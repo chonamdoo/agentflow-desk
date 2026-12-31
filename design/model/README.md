@@ -12,7 +12,7 @@
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
 - `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 및 추천 비전환 상태 기계(`F1`–`F8`, 구독 자동 전환 금지 `#2063`, 추천의 실행 중 전환 금지 `#2408`, 변이 14개)다(`SPEC/CONTRACTS.md` §26.7·§30.4, `ADR-0028`, `ADR-0035`, #322, #668, #2063, #2408).
 - `failover_output.txt`: `failover_model`의 출력이다.
-- `src/bin/session_failover_model.rs`: 세션 복수 계정 페일오버 및 새 작업 추천 격리 상태 기계(`F1`–`F9` + `POST /api/sessions/:id/switch-account`, `AccountChanged` 재시드, 구독 자동 전환 금지 `#2063`, `allBackupsLimited`, 사용량 한도 자동 재시도 펜스 `F8`, 교차 제공자 새 작업 추천 격리·자동 재시도 차단 `F9` `#2408`, 변이 21개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, `s26-7` PR 2b, #2063, #2408).
+- `src/bin/session_failover_model.rs`: 세션 복수 계정 페일오버 및 새 작업 추천 격리 상태 기계(`F1`–`F9` + `POST /api/sessions/:id/switch-account`, `AccountChanged` 재시드, 구독 자동 전환 금지 `#2063`, `allBackupsLimited`, 사용량 한도 자동 재시도 펜스 `F8`, 교차 제공자 새 작업 추천 격리·자동 재시도 차단 `F9` `#2408`, 변이 26개), 음성 인식 목적지 하위 모델(`voice_stt`, `V1`–`V8`, 변이 11개, §29 #4732), 일시 오류·한도 후 재개 정책 분리 및 예약 수명주기 하위 모델(`limit_resume_policy`, `S1`–`S8` 변이 19개 · `L1`–`L11` 변이 26개, §20.2·§23.1·§28·§30.1·§30.9 #4737)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, `s26-7` PR 2b, #2063, #2408).
 - `session_failover_output.txt`: `session_failover_model`의 출력이다.
 - `src/bin/resume_reseed_model.rs`: 1:1 봇 `--resume` 선행 삭제(pre-clear)·에포크 펜스·`TurnOrderRegistry` 직렬화·재시드 프로토콜(모델 1: `V1`–`V7`, 변이 8개)과 무상태 `visual_decision` 교차 모델(모델 2: `through_seq` 결합, 변이 5개)이다.
 - `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 18개)다.
@@ -263,7 +263,14 @@ cargo test --locked --manifest-path design/model/Cargo.toml --bin session_failov
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 1 | 세션 복수 계정 페일오버 상태 기계(구독 자동 전환 금지 `#2063`, 무지정 `switch-account`·`autoSwitchOnLimit=true` 승격·`retryPrompt` 자동 이전 차단, `AccountChanged` 1회 재시드·동시 전환 identity 가드 및 `--resume` 교차 계정 누수 차단, `allBackupsLimited` 즉시 중단 및 DB 오류·커밋 전 오발행 금지) | 19,279 | 45,510 | F1 F2 F3 F4 F5 F6 F7 F8 (반례 0, 순환 0) | 13 / 13 |
+| 1 | 세션 복수 계정 페일오버 상태 기계(구독 자동 전환 금지 `#2063`, 무지정 `switch-account`·`autoSwitchOnLimit=true` 승격·`retryPrompt` 자동 이전 차단, `AccountChanged` 1회 재시드·동시 전환 identity 가드 및 `--resume` 교차 계정 누수 차단, `allBackupsLimited` 즉시 중단 및 DB 오류·커밋 전 오발행 금지) | 82,489 | 221,747 | F1–F9 (반례 0) | 26 / 26 |
+| 2 | 음성 인식 요청의 처리 위치와 저장값, 키 유무, 설정 조회 실패(#4732) | 1,680조합 | 해당 없음 | V1–V8 (반례 0) | 11 / 11 |
+| 3 | 일시 오류 재시도와 한도 후 동작의 분리, 구버전 쓰기 차단, 롤백 동의 일관성(#4737) | 588 | 1,316 | S1–S8 (반례 0, 순환 0, 도달 14/14) | 19 / 19 |
+| 4 | 한도 실행·알림 예약 수명주기, 구버전 응답 격리, 재시작·취소·경합(#4737) | 1,484 | 3,268 | L1–L11 (반례 0, 순환 0, 도달 16/16) | 26 / 26 |
+
+2번은 `src/bin/session_failover_model/voice_stt.rs`에서 #4732의 요청 5종, 저장·조회 상태 7종, 두 제공자의 키 조합 4종, 로컬 실행 상태 3종, 호출 권한 4종을 검사한다. 변경 전에는 목적지를 생략한 요청 중 108개 조합이 외부 전송으로 이어졌고(`V1`), 108개는 키 부재로 다른 오류를 반환했다(`V8`). 변경 후에는 반례가 없고 고장 변이 11종을 모두 검출한다. 정상 형식의 음성과 수신 가능한 모의 제공자를 전제로 한다. 음성 검증과 통신 오류는 §29의 기존 응답을 유지한다. #4733에서 서버 동작을 검증한다.
+
+3·4번은 `src/bin/session_failover_model/limit_resume_policy.rs`에서 초기 상태별로 최대 네 단계까지 탐색한다. 3번은 기존의 결합 동작에서 `S1`·`S4`·`S7b`·`S8` 반례를 재현한다. 수정한 모델은 최초 기동 전에 설치 출처를 고정하고, 설정 조회와 복귀 전 저장·검증 오류를 구분한다. 구형 서버에서 재시도를 껐다 켜도 이전 자동 실행 동의를 되살리지 않는다. 4번은 설정 읽기 실패 중 실행 예약을 노출한 `L2` 반례를 재현한다. 재기동·전체 정지·취소·전역 하향·단건 동의·구버전의 끄기와 실행 접수의 순서를 바꾸어 대기 예약, 알림과 실행 횟수를 확인한다. 모델은 구형 서버의 설정 변경 이력과 실제 잠금 구현을 대신하지 않는다. #4738·#4739에서 실제 저장, 복귀와 경합을 확인해야 한다.
 
 - #1462: CLI가 성공했지만 커밋 전에 실패하는 `live_progress_persist_failed` 경로는 턴을 실패로 끝내고 `provider.failover` 알림을 내지 않으며 `session_account_reseed` 표지를 소비하지 않는다(변이 `mut_f4_notice_on_persist_failure` F4, `mut_f7_persist_failure_consumes_reseed` F7). 한 번 인용 블록과 `ContextThresholdExceeded`는 `--resume` 토큰을 버리는 재시드로 넣었고, 계정 재시드 표지가 있으면 `AccountChanged`가 앞선다. 인용 턴은 새 토큰을 저장하지 않는다. 사용량 한도 자동 재시도는 예약 뒤 estop이 켜지거나, af 결속이 아닌 세션에서 estop epoch가 바뀌거나, scope·project가 정지되면 턴을 시작하지 않는다(`F8`, 변이 `mut_f8_retry_ignores_estop`, `mut_f8_retry_ignores_policy_stop`).
 
@@ -685,3 +692,16 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 ## 설계가 바뀔 때
 
 `SPEC/IMPLEMENTER-GUIDE.md` §8의 설계 변경 절차: 반례를 찾은 사람은 `design-change` 이슈를 열고, 설계 담당이 **먼저 이 폴더의 모델을 고쳐** 그 반례를 변이로 넣고 설계에서 반례 0을 보인 뒤에 SPEC을 고친다.
+
+## 작업자가 요청한 스킬만 전달하는 모델 (#4794)
+
+`cargo run --release --manifest-path design/model/Cargo.toml --bin worker_skills_model -- --trace`로 실패 경로를 확인한다. 기본 출력은 [worker_skills_output.txt](worker_skills_output.txt)에 둔다.
+
+#4804에서 `coverage.tsv`의 기준 커밋을 `af35b9a421`로 갱신했다. 이 버전의 `pm_mcp.rs`와 `pm_runtime.rs`는 작업 세션에도 `select_coding_worker`를 적용한다. 모델은 등록·활성·승인·중단 조건을 공유하고 `completion`별로 붙이기와 제출·격리 검사를 분리한다. `RequireAttachedForWork`는 제출 가능한 작업을 거절하는 반례를, `LaunchWithoutIsolation`은 격리되지 않은 작업을 시작하는 반례를 찾는다. 새 전달 규칙은 목표 설계다. 모델 통과만으로 제품의 배선이나 모델의 선택 품질을 확인할 수 없다.
+
+- 시작과 목록은 `providers/mod.rs`의 `allows_skill_mcp`, `work_items.rs`의 `supports_scoped_session_mcp`, `orchestration/pm_work.rs`의 `start`, `pm_work_view.rs`의 `is_mcp_unsupported`에 대응한다. 일반 대화, 단일 코딩, 검사, 작업 세션별로 붙이기·결과 제출·격리·선택형 스킬 조회를 독립적으로 조합한다. `approved`는 그 경로의 유효한 시작 근거다. 단일 코딩은 사용자 턴으로 시작할 수 있고 추가 계획 승인을 요구하지 않는다.
+- 이미 승인한 혼합 계획에서 검사 항목과 작업 세션을 한 쌍씩 대조한다. 혼합 쌍은 양쪽이 `approved && !stopped` 일반 게이트를 공유한 상태만 보며, 단독 입장 검사는 네 게이트를 모두 따로 검사한다. 한쪽이 다른 쪽의 능력을 빌리거나 실행을 잘못 막는 변이를 확인한다. 승인 전 계획 전체의 유효성 판정은 별도다.
+- 작업 세션 입장에서는 승인만 소비하고(`run=false`) 즉시 `HandedOver { read }`로 이동한다(`RunBeforeHandover` 검출). 여기서 `connect_ok`면 `Listed` 또는 `Unsupported`(`run=true`)로, `connect_fail`이면 `ConnectFailed`(`run=false`, `failure_recorded`)로 이동한다. `invariant`는 실제 전이 사건(`Event::ConnectOk`·`Event::ConnectFail`·`Event::Reevaluate`)을 직접 받아 결과 상태로 성공을 역추정하지 않으며, `connect_fail`에서 성공 결과(`run=true`, `failure_recorded=false`, `Listed`/`Unsupported`)를 돌려주는 변이(`SuccessOnConnectFail`)와 `HandedOver`에서 `Listed`로 옮길 때 선제 `copy=true`를 일으키는 변이(`CopyOnHandoverList`)를 함께 검사한다. 실패 순간과 이후 재평가(`reevaluate`)에서 재발송·권한 축소·제공자 호출·실패 누락 변이를 모두 검사한다. `Listed`와 `Unsupported`에서는 인계 및 무효화 초기화를 두지 않는다. 실제 인계와 연결 사이의 경합은 #4797과 #4799 통합 시험에서 확인한다.
+- 조회 전 주입·복사는 `skill_mcp.rs`의 `maybe_prepare_session_skill_mcp_with_af_bin`과 `maybe_prepare_bot_skill_mcp_with_af_bin`에 대응한다. 후보를 좁히는 `auto_resolve.rs`의 `resolve_auto_skills_from_candidates`는 후속 구현에서 별도로 검사한다.
+- 승인과 응답은 `project_skill_trust.rs`의 `allowed`, `external_repo:agentFlow/crates/af-cli/src/skill_mcp.rs`와 `external_repo:agentFlow/crates/af-core/src/render.rs`에 대응한다. 전용 마이그레이션은 없다. 승인·시도 변경은 기존 권한을 무효화하는 사건으로 모델링한다.
+- 한 작업자의 선택형 항목 하나와 참고 파일 하나를 다룬다. 요청 전후에 한 조건이 깨지는 경우와 파일 0·1·2개 분량의 예산을 탐색한다. 다른 작업자와 프로젝트는 요청 주체 불일치로 표현한다. 실제 경합·바이트 계산·여러 페이지의 완전성은 통합 시험으로 확인한다. 필수 부착과 직접 지정은 이 모델의 범위 밖이다.

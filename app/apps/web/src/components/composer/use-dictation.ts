@@ -88,6 +88,7 @@ export function useDictation({
   draftKey,
   epoch,
   enabled,
+  allowStart = true,
   onText,
   language,
   engine: override,
@@ -96,6 +97,7 @@ export function useDictation({
   draftKey: string;
   epoch: number;
   enabled: boolean;
+  allowStart?: boolean;
   onText: (text: string, previous: string) => boolean;
   language?: string | null;
   engine?: SpeechToText;
@@ -109,7 +111,6 @@ export function useDictation({
   const [pending, setPending] = useState(0);
   const { t } = useI18n();
   const active = useRef<DictationRun | null>(null);
-  const detached = useRef<DictationRun | null>(null);
   const [level] = useState(createLevelStore);
   const phaseRef = useRef<DictationPhase>("idle");
   /** Whether the push-to-talk shortcut started this dictation (so releasing it stops it). */
@@ -140,16 +141,13 @@ export function useDictation({
   const start = () => {
     if (
       !enabled ||
+      !allowStart ||
       !draftKey ||
       epoch !== getComposerDraftAuthEpoch() ||
       !engine.supported ||
       active.current
     )
       return;
-    if (detached.current) {
-      detached.current = null;
-      release(engine);
-    }
     const update = (final: string) => {
       if (!final.trim() || epoch !== getComposerDraftAuthEpoch()) return;
       const text =
@@ -163,13 +161,8 @@ export function useDictation({
       text: baseText,
       failed: false,
       end(unconfirmed) {
-        if (active.current !== run && detached.current !== run) return;
-        if (unconfirmed) update(unconfirmed);
-        if (detached.current === run) {
-          detached.current = null;
-          return;
-        }
         if (active.current !== run) return;
+        if (unconfirmed) update(unconfirmed);
         reset();
         if (!unconfirmed && !run.failed && run.text !== run.original) run.ready?.(run.text);
       },
@@ -187,8 +180,8 @@ export function useDictation({
       engine.start({
         language,
         onText: ({ final, draft }) => {
-          if (active.current !== run && detached.current !== run) return;
-          if (active.current === run) setDraft(draft);
+          if (active.current !== run) return;
+          setDraft(draft);
           update(final);
         },
         onLevel: (value) => {
@@ -244,7 +237,7 @@ export function useDictation({
         handlers.current.cancel();
         return;
       }
-      if (!enabled || !engine.supported) return;
+      if (!enabled || !allowStart || !engine.supported) return;
       if (pushToTalk && matchesCombo(e, pushToTalk) && !typingWins(e)) {
         e.preventDefault();
         if (!e.repeat && phaseRef.current === "idle") {
@@ -275,13 +268,12 @@ export function useDictation({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [combo, pushToTalk, engine.supported, enabled]);
+  }, [combo, pushToTalk, engine.supported, enabled, allowStart]);
 
   useLayoutEffect(() => {
     if (!enabled || epoch !== getComposerDraftAuthEpoch()) return;
     return () => {
-      if (!active.current && !detached.current) return;
-      detached.current = null;
+      if (!active.current) return;
       handlers.current.reset();
       handlers.current.release(engine);
     };
@@ -290,10 +282,8 @@ export function useDictation({
   useLayoutEffect(() => {
     const run = active.current;
     if (!run || run.draftKey === draftKey) return;
-    const keepDraft = phaseRef.current === "finishing" && !run.ready && !run.failed;
-    if (keepDraft) detached.current = run;
     handlers.current.reset();
-    if (!keepDraft) handlers.current.release(engine);
+    handlers.current.release(engine);
   }, [draftKey, engine]);
 
   return {

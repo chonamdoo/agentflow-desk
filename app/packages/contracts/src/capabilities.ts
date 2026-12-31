@@ -13,6 +13,7 @@ export const CapabilityId = z.enum([
   "workbench.browser",
   "voice.speech",
   "voice.local_stt",
+  "voice.stt_explicit_engine",
   "studios.backup_verify",
   "studios.bot_command",
   "bots.browser",
@@ -94,10 +95,14 @@ export const CapabilityId = z.enum([
   "providers.multi_account_login",
   "skills.sync",
   "sessions.pm_work_tasks",
+  "sessions.limit_resume_policy",
+  "sessions.limit_reset_notify",
   "sessions.completion_checks",
   "sessions.inline_reports",
   "sessions.results",
   "sessions.human_checks",
+  "sessions.limit_resume_policy",
+  "sessions.limit_reset_notify",
   "host.managed_coding_worker",
   "host.mobile_qa",
   "live.surface",
@@ -106,6 +111,7 @@ export const CapabilityId = z.enum([
   "live.chrome",
   "live.remote_control",
   "remote.encrypted",
+  "notifications.turn_completed_category",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

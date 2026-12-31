@@ -170,4 +170,69 @@ describe("transcripts store", () => {
     load(next);
     expect(loaded().limitResume).toEqual(stopped);
   });
+
+  it("adopts a changed limitNotification or revision at the same seq", () => {
+    const { load } = useTranscriptsStore.getState();
+    const scheduled = {
+      state: "scheduled" as const,
+      failedTurnId: "u9",
+      notifyAt: at(30),
+      notifiedAt: null,
+      reason: null,
+      revision: "rev-a",
+    };
+    const cancelled = {
+      state: "not_scheduled" as const,
+      failedTurnId: "u9",
+      notifyAt: null,
+      notifiedAt: null,
+      reason: "cancelled",
+    };
+    const basePage = page(10, 6, 9);
+    load({ ...basePage, session: { ...basePage.session, limitNotification: scheduled } });
+    const next: SessionSnapshot = {
+      ...basePage,
+      session: { ...basePage.session, limitNotification: cancelled },
+    };
+    expect(coversTranscript(loaded(), transcriptFromSnapshot(next))).toBe(false);
+    load(next);
+    expect(loaded().limitNotification).toEqual(cancelled);
+  });
+
+  it("clears stale limitNotification when a snapshot includes limitResume and omits limitNotification", () => {
+    const { load } = useTranscriptsStore.getState();
+    const resume = {
+      state: "not_scheduled" as const,
+      failedTurnId: "u9",
+      resumeAt: null,
+      reason: "notify_only",
+    };
+    const scheduled = {
+      state: "scheduled" as const,
+      failedTurnId: "u9",
+      notifyAt: at(30),
+      notifiedAt: null,
+      reason: null,
+      revision: "rev-a",
+    };
+    const cleared = {
+      state: "not_scheduled" as const,
+      failedTurnId: "u9",
+      resumeAt: null,
+      reason: "setting_off",
+    };
+    const basePage = page(10, 6, 9);
+    load({
+      ...basePage,
+      session: { ...basePage.session, limitResume: resume, limitNotification: scheduled },
+    });
+    const next: SessionSnapshot = {
+      ...basePage,
+      session: { ...basePage.session, limitResume: cleared },
+    };
+    expect(coversTranscript(loaded(), transcriptFromSnapshot(next))).toBe(false);
+    load(next);
+    expect(loaded().limitResume).toEqual(cleared);
+    expect(loaded().limitNotification).toBeNull();
+  });
 });

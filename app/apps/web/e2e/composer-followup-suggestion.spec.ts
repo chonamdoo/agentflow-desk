@@ -131,14 +131,39 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
         const input = field.getBoundingClientRect();
         const outer = frame.getBoundingClientRect();
         const fieldStyle = getComputedStyle(field);
+        const narrow = window.innerWidth < 768;
+        const expectedBoxInset = narrow ? 12 : Math.min(16, Math.max(12, outer.width * 0.024));
+        const expectedBoxTopInset = narrow ? 10 : Math.min(16, Math.max(12, outer.width * 0.022));
+        const expectedVisualTextGap = narrow ? 16 : 8;
+        const boxTopInset = button.top - outer.top;
+        const rowBoxLeftInset = button.left - outer.left;
+        const rowBoxRightInset = outer.right - button.right;
+        const inputBoxLeftInset = input.left - outer.left;
+        const inputBoxRightInset = outer.right - input.right;
+        const rowTextLeftInset = rowBoxLeftInset + Number.parseFloat(style.paddingLeft);
+        const rowTextRightInset = rowBoxRightInset + Number.parseFloat(style.paddingRight);
+        const inputTextLeftInset = inputBoxLeftInset + Number.parseFloat(fieldStyle.paddingLeft);
+        const inputTextRightInset = inputBoxRightInset + Number.parseFloat(fieldStyle.paddingRight);
+        const gapToInput = input.top - button.bottom;
+        const visualTextGap = gapToInput + Number.parseFloat(fieldStyle.paddingTop);
         return {
           height: button.height,
           contrast: Math.round(((light + 0.05) / (dark + 0.05)) * 100) / 100,
           opacity: style.opacity,
-          gapToInput: input.top - button.bottom,
-          rowTextInset: button.left + Number.parseFloat(style.paddingLeft) - outer.left,
-          inputTextInset: input.left + Number.parseFloat(fieldStyle.paddingLeft) - outer.left,
-          inputRightInset: outer.right - input.right,
+          gapToInput,
+          visualTextGap,
+          boxTopInset,
+          rowBoxLeftInset,
+          rowBoxRightInset,
+          inputBoxLeftInset,
+          inputBoxRightInset,
+          rowTextLeftInset,
+          rowTextRightInset,
+          inputTextLeftInset,
+          inputTextRightInset,
+          expectedBoxInset,
+          expectedBoxTopInset,
+          expectedVisualTextGap,
           rowClipped: el.scrollHeight - el.clientHeight,
           overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         };
@@ -148,9 +173,23 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
       expect(box.contrast).toBeGreaterThanOrEqual(4.5);
       expect(box.opacity).toBe("1");
       expect(box.gapToInput).toBeGreaterThanOrEqual(8);
-      expect(box.inputTextInset).toBeGreaterThanOrEqual(16);
-      expect(box.inputRightInset).toBeGreaterThanOrEqual(16);
-      expect(Math.abs(box.rowTextInset - box.inputTextInset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.gapToInput - 8)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.visualTextGap - box.expectedVisualTextGap)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.boxTopInset - box.expectedBoxTopInset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowBoxLeftInset - box.expectedBoxInset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowBoxRightInset - box.expectedBoxInset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.inputBoxLeftInset - box.expectedBoxInset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.inputBoxRightInset - box.expectedBoxInset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowBoxLeftInset - box.inputBoxLeftInset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowBoxRightInset - box.inputBoxRightInset)).toBeLessThanOrEqual(1);
+      expect(box.inputTextLeftInset).toBeGreaterThanOrEqual(16);
+      expect(box.inputTextRightInset).toBeGreaterThanOrEqual(16);
+      expect(Math.abs(box.inputTextLeftInset - (box.expectedBoxInset + 4))).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.inputTextRightInset - (box.expectedBoxInset + 4))).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowTextLeftInset - (box.expectedBoxInset + 12))).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowTextRightInset - (box.expectedBoxInset + 12))).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowTextLeftInset - box.inputTextLeftInset - 8)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowTextRightInset - box.inputTextRightInset - 8)).toBeLessThanOrEqual(1);
       expect(box.rowClipped).toBeLessThanOrEqual(0);
       expect(box.overflowX).toBe(0);
       if (evidenceDir) await page.screenshot({ path: join(evidenceDir, `followup-${label}.png`) });
@@ -170,6 +209,18 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
         await expect(row).toBeVisible();
         await measure(`${theme}-${width}`);
       }
+      await page.setViewportSize({ width: 844, height: 390 });
+      await expect(page.locator('[data-e810-shell="true"]')).toHaveAttribute(
+        "data-phone-landscape",
+        "true",
+      );
+      const gap = await row.evaluate((el) => {
+        const input = el.closest(".message-box")?.querySelector(".message-body");
+        if (!input) throw new Error("Missing composer");
+        return el.getBoundingClientRect().top - input.getBoundingClientRect().bottom;
+      });
+      expect(gap).toBeGreaterThanOrEqual(8);
+      expect(gap).toBeLessThanOrEqual(9);
     }
 
     await page.setViewportSize({ width: 320, height: 700 });
@@ -188,6 +239,9 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
     await expectComposerValue(composer, LONG_PROMPT);
     await expect(composer).toBeFocused();
     await expect(bar).toHaveCount(0);
+    const frame = page.locator(".message-box").filter({ has: composer });
+    await expect(frame).not.toHaveAttribute("data-has-suggestion", "true");
+    await expect(frame).toHaveCSS("padding-top", "4px");
 
     await composer.fill("");
     await expect(row).toHaveText(LONG_PROMPT);

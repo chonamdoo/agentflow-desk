@@ -3,6 +3,7 @@ import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { invoke, parseRequest, supervise } from './managed-task.mjs'
+import { parseScreens } from './qa-execute.mjs'
 import { verifyAdditional } from './managed-qa.mjs'
 
 const preflight = fileURLToPath(new URL('./complete.sh', import.meta.url))
@@ -10,10 +11,14 @@ const check = (ok, message) => { if (!ok) throw new Error(message) }
 const hold = reason => ({ complete: false, state: 'held', reason })
 
 export function assignment(args, environment, cwd) {
-  const [mode, flag, project, spec, option, folder, separator, ...options] = args
+  const [mode, flag, project, spec, option, folder, ...rest] = args
+  const hasScreens = rest[0] === '--screens'
+  const screens = hasScreens ? rest[1] : undefined
+  if (hasScreens) parseScreens(screens)
+  const [separator, ...options] = hasScreens ? rest.slice(2) : rest
   check(!environment.CI, 'local_only')
   check(mode === 'run' || mode === 'finish', 'invalid_mode')
-  check(mode === 'run' ? separator === '--' : args.length === 6, 'invalid_arguments')
+  check(mode === 'run' ? separator === '--' : separator === undefined, 'invalid_arguments')
   check(option === '--evidence' && folder && isAbsolute(folder), 'invalid_evidence_folder')
   const evidence = realpathSync(folder)
   check(statSync(evidence).isDirectory() && !(evidence + sep).startsWith(realpathSync(cwd) + sep), 'invalid_evidence_folder')
@@ -23,7 +28,7 @@ export function assignment(args, environment, cwd) {
   check(item.task.length <= 200 && !item.task.startsWith('-'), 'invalid_task')
   const env = Object.fromEntries(Object.entries(environment).filter(([key]) => !key.startsWith('GIT_')))
   Object.assign(env, { AF_VERIFY_PR: item.pr, AF_VERIFY_PROJECT: project, AF_VERIFY_TASK: item.task, AF_VERIFY_REQUIRED: '1' })
-  return { mode, request, item, options, evidence, env }
+  return { mode, request, item, options, evidence, screens, env }
 }
 
 function launch(provider, options, env, cwd) {
@@ -35,7 +40,7 @@ function launch(provider, options, env, cwd) {
 }
 
 export async function manage(args, environment, cwd) {
-  const { mode, request, item, options, evidence, env } = assignment(args, environment, cwd)
+  const { mode, request, item, options, evidence, screens, env } = assignment(args, environment, cwd)
   const prepare = async () => {
     const probe = await invoke('/bin/sh', [preflight, '--preflight', item.provider], { cwd, env }, 15000)
     if (!probe.ok) return false
@@ -50,7 +55,7 @@ export async function manage(args, environment, cwd) {
   const inspect = async () => (await supervise(request, env, cwd)).tasks[0]
   const verified = await inspect()
   if (!verified.complete) return { ...hold(verified.evidence.reason ?? verified.runDone.reason), task: verified }
-  const qa = await verifyAdditional({ item: verified, cwd, evidence })
+  const qa = await verifyAdditional({ item: verified, cwd, evidence, screens })
   if (!qa.passed) return { ...hold('additional_qa_failed'), qa }
   const final = await inspect()
   if (!final.complete || final.evidence.head !== verified.evidence.head || final.evidence.base !== verified.evidence.base ||

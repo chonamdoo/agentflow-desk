@@ -293,7 +293,7 @@ decision: 2026-12-06 사용자가 §10의 Q1~Q8을 모두 추천안으로 정했
 | A3b | `contracts` | `attach` 스키마, `attach_stalled`, `maxStalledTurns`, 다시 붙이기의 요청·응답 타입 | `pnpm --dir app --filter ./packages/contracts test` (S15) | 이 문서의 승인 |
 | A3c | `af-desk-db` | 설정 검증, 읽기 함수, 기본값 | `cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db settings` (S13, S14) | 승인 |
 | A3d | `af-desk-server` | `attach` 필드, 계산 INBOX, 가드, 다시 붙이기, WS 프레임, 설정 읽기 | `cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test af_attach_loop_e2e contract_` (S1~S12) | A3a, A3b, A3c |
-| A3e | `desk-protocol`과 `desk-gpui` | 타입, 호출, 배지와 버튼, 카드의 사유 줄 | `cargo test --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol attach_`, `-p desk-gpui attach_` (S16, S17) | A3d의 응답 모양 |
+| A3e | `desk-protocol`과 `desk-gpui` | 타입, 호출, 배지와 버튼, 카드의 사유 줄 | `cargo test --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol attach_`, `-p desk-gpui --features desk-gpui/test-support attach_` (S16, S17) | A3d의 응답 모양 |
 | A3f | `web` | 묶음, 문구, 버튼, 카드의 사유 줄 | `pnpm --dir app --filter ./apps/web test` (S17) | A3b |
 | A3g | Android, iOS | 종류의 문구와 상태 매핑 | `mobile/android`와 `mobile/ios`의 매퍼 단위 시험 `[제안: 시험 이름은 그때 정한다]` | 없음(지금도 기본 분기로 받는다, E12) |
 

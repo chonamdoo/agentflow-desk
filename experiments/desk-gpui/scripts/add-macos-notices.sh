@@ -24,16 +24,60 @@ if [ -d "$APP_DIR/Contents/Helpers/AgentFlowComputerUse.app" ]; then
   fi
 fi
 
+INFO_PLIST="$APP_DIR/Contents/Info.plist"
+if [ -L "$INFO_PLIST" ] || [ ! -f "$INFO_PLIST" ] || [ ! -r "$INFO_PLIST" ]; then
+  printf 'ERROR: missing readable bundle Info.plist (%s)\n' "$INFO_PLIST" >&2
+  exit 1
+fi
+
+DISTRIBUTION_VERSION="$(python3 -I - "$INFO_PLIST" <<'PY'
+import plistlib
+import re
+import sys
+import xml.parsers.expat
+
+with open(sys.argv[1], "rb") as f:
+    try:
+        info = plistlib.load(f)
+    except (ValueError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError):
+        sys.exit("ERROR: invalid Info.plist")
+if not isinstance(info, dict):
+    sys.exit("ERROR: invalid Info.plist")
+
+def version(key, default=None):
+    value = info.get(key, default)
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._+-]+", value):
+        sys.exit(f"ERROR: missing or invalid {key} in Info.plist")
+    return value
+
+release = version("CFBundleShortVersionString")
+build = version("CFBundleVersion", release)
+print(release if release == build else f"{release} ({build})")
+PY
+)"
+
 case "$(uname -m)" in
   x86_64) TARGET=x86_64-apple-darwin ;;
   *) TARGET=aarch64-apple-darwin ;;
 esac
 
+OUT_NOTICES="$RESOURCES_DIR/THIRD_PARTY_NOTICES.txt"
+mkdir -p "$RESOURCES_DIR"
+TMP_NOTICES="$(mktemp "$RESOURCES_DIR/.THIRD_PARTY_NOTICES.tmp.XXXXXX")"
+TMP_STAMPED=""
+cleanup_notices_tmp() {
+  rm -f "$TMP_NOTICES" "$TMP_STAMPED"
+}
+trap cleanup_notices_tmp EXIT
+TMP_STAMPED="$(mktemp "$RESOURCES_DIR/.THIRD_PARTY_NOTICES.stamped.XXXXXX")"
+trap 'cleanup_notices_tmp; exit 130' INT
+trap 'cleanup_notices_tmp; exit 143' TERM
+
 set -- \
   --require-licenses \
   --target "$TARGET" \
   --app-root "$WEB_APP_ROOT" \
-  --out "$RESOURCES_DIR/THIRD_PARTY_NOTICES.txt" \
+  --out "$TMP_NOTICES" \
   --cargo-manifest "$REPO_ROOT/experiments/desk-gpui/Cargo.toml" \
   --cargo-manifest "$REPO_ROOT/server-rs/Cargo.toml" \
   --notice-file "$REPO_ROOT/THIRD_PARTY_NOTICES.md" \
@@ -97,3 +141,35 @@ done
 
 cp "$WEB_APP_ROOT/LICENSE" "$RESOURCES_DIR/LICENSE"
 "$TOOL" gen-third-party-notices "$@"
+awk -v dist_ver="$DISTRIBUTION_VERSION" '
+  NR == 1 {
+    if ($0 != "Nara Third-Party Notices") {
+      exit 11
+    }
+    print
+    next
+  }
+  NR == 2 {
+    if ($0 != "==================================") {
+      exit 12
+    }
+    print
+    printf "Distribution version: %s\n", dist_ver
+    next
+  }
+  NR <= 24 && $0 ~ /^[ \t]*Distribution version:/ {
+    exit 13
+  }
+  { print }
+  END {
+    if (NR < 2) {
+      exit 14
+    }
+  }
+' "$TMP_NOTICES" > "$TMP_STAMPED" || {
+  printf '%s\n' "ERROR: failed to stamp Distribution version into generated notices" >&2
+  exit 1
+}
+chmod 0644 "$TMP_STAMPED"
+mv "$TMP_STAMPED" "$OUT_NOTICES"
+rm -f "$TMP_NOTICES"

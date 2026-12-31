@@ -424,7 +424,9 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
         await expect.poll(() => outage.firstPost, { timeout: 3_000 }).toBe(stopPath);
         await expect(stop).toBeDisabled();
         await expect(input).toBeEnabled();
-        await expect(page.getByTestId("bots-status-bar")).toContainText("정상 동작 중");
+        await expect(page.getByTestId("bots-status-bar")).toHaveCount(0);
+        await expect(page.locator("[data-opens-stop-all]")).toHaveCount(0);
+        expect(await call("GET", "bots/status")).toMatchObject({ estop: false });
         const failure = page.waitForResponse(
           (res) => new URL(res.url()).pathname === stopPath && res.request().method() === "POST",
           { timeout: 5_000 },

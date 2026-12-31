@@ -202,7 +202,17 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 for session in &mut page.sessions {
                     registry.session(session);
                 }
-                Ok(page)
+                let mut body = serde_json::to_value(&page)?;
+                if let Some(sessions_val) = body.get_mut("sessions") {
+                    crate::policy_shadow::enrich_sessions_host_login_in_use_on_db(
+                        db,
+                        page.sessions
+                            .iter()
+                            .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
+                        sessions_val,
+                    );
+                }
+                Ok(body)
             })
             .await;
             Some(match res {

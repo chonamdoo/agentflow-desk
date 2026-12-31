@@ -986,11 +986,108 @@ pub(crate) fn render_sized_model_picker_trigger(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountIndicator {
+    pub provider_id: String,
+    pub account_id: Option<String>,
+    pub alias: Option<String>,
+    pub badge: String,
+    pub is_multi: bool,
+    pub is_unknown: bool,
+    pub is_host: bool,
+}
+
+impl AccountIndicator {
+    pub fn shows_badge(&self) -> bool {
+        self.is_unknown || self.is_host || self.is_multi
+    }
+
+    pub fn display_text(&self, lang: NaraDisplayLang) -> Option<String> {
+        if self.is_unknown {
+            Some(lang.text("계정 미확인", "Account unverified").to_string())
+        } else if self.is_host {
+            Some(
+                lang.text("서버 기본 로그인", "Server default login")
+                    .to_string(),
+            )
+        } else if self.is_multi {
+            self.alias.clone()
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerAccountOption {
+    pub provider_id: String,
+    pub account_id: String,
+    pub alias: String,
+    pub badge: String,
+    pub is_current: bool,
+    pub is_multi: bool,
+}
+
+pub(crate) fn render_provider_mark_with_badge(
+    provider_id: &str,
+    size: f32,
+    badge: &str,
+    is_unknown: bool,
+    palette: &ThemePalette,
+) -> AnyElement {
+    if badge.is_empty() {
+        return crate::icons::provider_mark_with_ring(provider_id, size, palette);
+    }
+    let size = component_size::ICON_LG;
+    let base = crate::icons::provider_mark_with_ring(provider_id, size, palette);
+    div()
+        .relative()
+        .flex_shrink_0()
+        .size(px(size + space::S1U))
+        .mr(px(space::S1U))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(base)
+        .child(
+            div()
+                .absolute()
+                .right(px(-space::S1_5U))
+                .bottom(px(-space::legacy::PX3))
+                .min_w(px(space::legacy::PX15))
+                .h(px(type_scale::legacy::LH_16 - space::S0_5U))
+                .px(px(space::legacy::PX3))
+                .rounded(px(radius::XS))
+                .bg(rgb(if is_unknown {
+                    palette.ambs
+                } else {
+                    palette.s3
+                }))
+                .border_1()
+                .border_color(rgb(palette.surface_card))
+                .text_size(px(type_scale::legacy::T9_5))
+                .line_height(px(space::S3U))
+                .whitespace_nowrap()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if is_unknown {
+                    palette.amb
+                } else {
+                    palette.fg
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(badge.to_string()),
+        )
+        .into_any_element()
+}
+
 pub(crate) struct ModelPickerTriggerOptions {
     pub full_access: bool,
     pub lang: NaraDisplayLang,
     pub layout: Option<crate::composer::ComposerLayout>,
     pub effort_cycle_hint: Option<&'static str>,
+    pub account_indicator: Option<AccountIndicator>,
 }
 
 pub(crate) fn render_sized_model_picker_trigger_with_hint(
@@ -1015,6 +1112,7 @@ pub(crate) fn render_sized_model_picker_trigger_with_hint(
             lang: NaraDisplayLang::Ko,
             layout,
             effort_cycle_hint: None,
+            account_indicator: None,
         },
         palette,
         trigger_bounds,
@@ -1037,6 +1135,7 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
         lang,
         layout,
         effort_cycle_hint,
+        account_indicator,
     } = options;
     let id_shared: SharedString = id.into();
     let is_thread_picker = id_shared.as_ref() == "thread-model-picker-btn";
@@ -1046,7 +1145,26 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
     let in_composer = layout.is_some();
     let compact = layout.is_some_and(|l| !l.full);
     let icon_only = layout.is_some_and(|l| !l.model);
-    let tooltip_text = tooltip_override.unwrap_or_else(|| label.clone());
+    let badged_indicator = account_indicator.filter(AccountIndicator::shows_badge);
+    let label = match badged_indicator
+        .as_ref()
+        .and_then(|ind| ind.display_text(lang))
+    {
+        Some(text) => format!("{label} · {text}"),
+        None => label,
+    };
+    let tooltip_text = tooltip_override.unwrap_or_else(|| {
+        let prefix = if badged_indicator.is_some() {
+            lang.text("모델과 계정 선택", "Select model and account")
+        } else {
+            lang.text("모델 선택", "Select model")
+        };
+        if label == prefix {
+            label.clone()
+        } else {
+            format!("{prefix} · {label}")
+        }
+    });
     let shield_tooltip = lang.text("실행 권한: 전체 허용", "Permission: Full access");
     div().min_w_0().max_w_full().child(
         div()
@@ -1130,14 +1248,33 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
                 .inset_0(),
             )
             .when(icon_only, |d| {
-                d.child(icon_svg(
-                    IconName::Settings,
-                    component_size::ICON_LG,
-                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
-                ))
+                if let Some(ind) = badged_indicator.as_ref() {
+                    d.child(render_provider_mark_with_badge(
+                        &ind.provider_id,
+                        component_size::ICON_MD,
+                        &ind.badge,
+                        ind.is_unknown,
+                        palette,
+                    ))
+                } else {
+                    d.child(icon_svg(
+                        IconName::Settings,
+                        component_size::ICON_LG,
+                        Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
+                    ))
+                }
             })
             .when(!icon_only, |d| {
-                d.child(
+                d.when_some(badged_indicator.as_ref(), |row, ind| {
+                    row.child(render_provider_mark_with_badge(
+                        &ind.provider_id,
+                        component_size::ICON_MD,
+                        &ind.badge,
+                        ind.is_unknown,
+                        palette,
+                    ))
+                })
+                .child(
                     div()
                         .min_w_0()
                         .max_w(px(space::S8U
@@ -1155,7 +1292,16 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
                         })
                         .truncate()
                         .text_size(px(type_scale::UI))
-                        .text_color(rgb(if disabled { palette.fg4 } else { palette.fg3 }))
+                        .text_color(rgb(if disabled {
+                            palette.fg4
+                        } else if badged_indicator
+                            .as_ref()
+                            .is_some_and(|ind| ind.is_unknown)
+                        {
+                            palette.amb
+                        } else {
+                            palette.fg3
+                        }))
                         .child(label),
                 )
             })
@@ -1217,6 +1363,17 @@ pub type ModelTabSwitchHandler =
 pub type ModelSelectHandler =
     Arc<dyn Fn(ModelSelection, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
 pub type ModelPickerCloseHandler = Arc<dyn Fn(&mut gpui::Window, &mut gpui::App) + Send + Sync>;
+pub type AccountPreviewHandler =
+    Arc<dyn Fn(String, String, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct ModelPickerAccountPicker {
+    pub interactive: bool,
+    pub preview_account: Option<(String, String)>,
+    pub on_preview_account: Option<AccountPreviewHandler>,
+    pub on_apply_account: Option<ModelPickerCloseHandler>,
+    pub on_cancel_account: Option<ModelPickerCloseHandler>,
+}
 
 fn resolve_active_popover_provider<'a>(
     providers: &'a [PickerProvider],
@@ -1322,6 +1479,9 @@ pub struct ModelPickerNaraExtras<'a> {
     pub read_only_unsupported_providers: Option<&'a HashSet<String>>,
     pub recipient_label: Option<String>,
     pub on_switch_recipient: Option<ModelPickerCloseHandler>,
+    pub active_account_indicator: Option<&'a AccountIndicator>,
+    pub provider_accounts: &'a [PickerAccountOption],
+    pub account_picker: ModelPickerAccountPicker,
 }
 
 pub(crate) fn is_provider_read_only_unsupported(
@@ -1350,6 +1510,7 @@ pub struct PermissionFooter {
 
 pub struct AccountFooter {
     pub label: String,
+    pub indicator: Option<AccountIndicator>,
     pub on_switch: Option<ModelPickerCloseHandler>,
 }
 
@@ -1364,6 +1525,8 @@ fn render_account_footer(
     } else {
         lang.text("계정", "Account")
     };
+    let badged = footer.indicator.filter(AccountIndicator::shows_badge);
+    let is_unknown = badged.as_ref().is_some_and(|ind| ind.is_unknown);
     div()
         .id("model-picker-account")
         .flex_shrink_0()
@@ -1380,12 +1543,25 @@ fn render_account_footer(
                 .text_color(rgb(palette.fg3))
                 .child(row_label),
         )
+        .when_some(badged, |row, ind| {
+            row.child(render_provider_mark_with_badge(
+                &ind.provider_id,
+                component_size::ICON_MD,
+                &ind.badge,
+                ind.is_unknown,
+                palette,
+            ))
+        })
         .child(
             div()
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_color(rgb(palette.fg))
+                .text_color(rgb(if is_unknown {
+                    palette.amb
+                } else {
+                    palette.fg
+                }))
                 .font_weight(FontWeight::MEDIUM)
                 .child(footer.label),
         )
@@ -1817,7 +1993,35 @@ pub fn render_model_picker_popover_full(
     permission: Option<PermissionFooter>,
     extras: ModelPickerNaraExtras<'_>,
 ) -> AnyElement {
+    let account_picker = &extras.account_picker;
     let lang = extras.display_lang;
+    let is_blocked_by_unknown_account = |provider_id: &str| -> bool {
+        if !account_picker.interactive || account_picker.on_preview_account.is_none() {
+            return false;
+        }
+        let ind_matches = extras
+            .active_account_indicator
+            .is_some_and(|ind| ind.is_unknown && ind.provider_id.eq_ignore_ascii_case(provider_id));
+        if !ind_matches {
+            return false;
+        }
+        let has_selectable = extras
+            .provider_accounts
+            .iter()
+            .any(|a| a.provider_id.eq_ignore_ascii_case(provider_id));
+        if !has_selectable {
+            return false;
+        }
+        !account_picker
+            .preview_account
+            .as_ref()
+            .is_some_and(|(p, aid)| {
+                p.eq_ignore_ascii_case(provider_id)
+                    && extras.provider_accounts.iter().any(|a| {
+                        a.provider_id.eq_ignore_ascii_case(provider_id) && a.account_id == *aid
+                    })
+            })
+    };
     let query_trimmed = extras.search_query.trim();
     let query_lower = query_trimmed.to_lowercase();
     let showing_search = !query_lower.is_empty();
@@ -1947,8 +2151,63 @@ pub fn render_model_picker_popover_full(
         };
         let pid = provider.id.clone();
         let switch_cb = Arc::clone(&on_switch_tab);
-        let mark =
-            crate::icons::provider_mark_with_ring(&provider.id, component_size::ICON_MD, palette);
+        let provider_accts: Vec<&PickerAccountOption> = extras
+            .provider_accounts
+            .iter()
+            .filter(|a| a.provider_id.eq_ignore_ascii_case(&provider.id))
+            .collect();
+        let is_indicator_provider = extras
+            .active_account_indicator
+            .is_some_and(|ind| ind.provider_id.eq_ignore_ascii_case(&provider.id));
+        let rail_unknown = is_indicator_provider
+            && extras
+                .active_account_indicator
+                .is_some_and(|ind| ind.is_unknown);
+        let rail_host = is_indicator_provider
+            && extras
+                .active_account_indicator
+                .is_some_and(|ind| ind.is_host);
+        let rail_current = provider_accts.iter().copied().find(|a| a.is_current);
+        let rail_badge = if rail_unknown {
+            Some(("?".to_string(), true))
+        } else if rail_host {
+            Some(("@".to_string(), false))
+        } else if provider_accts.len() >= 2 {
+            if let Some(cur) = rail_current {
+                Some((cur.badge.clone(), false))
+            } else {
+                Some((format!("+{}", provider_accts.len()), false))
+            }
+        } else {
+            None
+        };
+        let tab_tooltip = if rail_host {
+            format!(
+                "{tab_tooltip} · {}",
+                lang.text("서버 기본 로그인", "Server default login")
+            )
+        } else if let Some(cur) = rail_current.filter(|_| provider_accts.len() >= 2) {
+            format!("{tab_tooltip} · {}", cur.alias)
+        } else if rail_unknown {
+            format!(
+                "{tab_tooltip} · {}",
+                lang.text("계정 미확인", "Account unverified")
+            )
+        } else {
+            tab_tooltip
+        };
+        let mark = match rail_badge {
+            Some((badge, unknown)) => render_provider_mark_with_badge(
+                &provider.id,
+                component_size::ICON_MD,
+                &badge,
+                unknown,
+                palette,
+            ),
+            None => {
+                crate::icons::provider_mark_with_ring(&provider.id, component_size::ICON_MD, palette)
+            }
+        };
         rail = rail.child(
             div()
                 .id((id_prefix, 100 + ix))
@@ -2206,6 +2465,7 @@ pub fn render_model_picker_popover_full(
                     &provider.id,
                     extras.read_only_unsupported_providers,
                 );
+            let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
             for opt in matching_models {
                 let is_sel = active_model_in_prov == Some(opt.id.as_str());
                 let is_fav = is_favorite_model(extras.favorites, &provider.id, &opt.id);
@@ -2218,7 +2478,7 @@ pub fn render_model_picker_popover_full(
                     is_sel,
                     is_fav,
                     subtitle,
-                    disabled_by_ro,
+                    disabled_by_ro || disabled_by_unknown,
                     show_effort,
                     show_service_tier,
                     selected_effort,
@@ -2264,6 +2524,7 @@ pub fn render_model_picker_popover_full(
                         &provider.id,
                         extras.read_only_unsupported_providers,
                     );
+                let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
                 let is_sel = selected_provider_id == Some(provider.id.as_str())
                     && resolve_selected_model(provider, selected_model_id)
                         .is_some_and(|m| m.id == opt.id);
@@ -2275,7 +2536,7 @@ pub fn render_model_picker_popover_full(
                     is_sel,
                     true,
                     Some(provider.display_name.clone()),
-                    disabled_by_ro,
+                    disabled_by_ro || disabled_by_unknown,
                     show_effort,
                     show_service_tier,
                     fav.effort.as_deref().or(selected_effort),
@@ -2302,15 +2563,218 @@ pub fn render_model_picker_popover_full(
             );
         }
     } else if let Some(provider) = active_provider {
+        let prov_accounts: Vec<&PickerAccountOption> = extras
+            .provider_accounts
+            .iter()
+            .filter(|a| a.provider_id.eq_ignore_ascii_case(&provider.id))
+            .collect();
+        let active_ind_for_prov = extras
+            .active_account_indicator
+            .filter(|ind| ind.provider_id.eq_ignore_ascii_case(&provider.id));
+        let heading = match active_ind_for_prov {
+            Some(ind) if ind.is_unknown => Some(
+                lang.text("계정 미확인", "Account unverified").to_string(),
+            ),
+            Some(ind) if ind.is_host => Some(
+                lang.text("서버 기본 로그인", "Server default login")
+                    .to_string(),
+            ),
+            Some(ind) if ind.is_multi => ind.alias.clone(),
+            _ => prov_accounts
+                .iter()
+                .find(|a| a.is_current && a.is_multi)
+                .map(|a| a.alias.clone()),
+        };
+        let header_text = match heading {
+            Some(text) if !text.is_empty() => format!("{} · {text}", provider.display_name),
+            _ => provider.display_name.clone(),
+        };
         list_inner = list_inner.child(
             div()
                 .px(px(space::S2U))
                 .pb(px(space::S1U))
                 .text_size(px(type_scale::XS3))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg3))
-                .child(provider.display_name.clone()),
+                .text_color(rgb(
+                    if active_ind_for_prov.is_some_and(|ind| ind.is_unknown) {
+                        palette.amb
+                    } else {
+                        palette.fg3
+                    },
+                ))
+                .child(header_text),
         );
+        let is_unknown_for_prov = active_ind_for_prov.is_some_and(|ind| ind.is_unknown);
+        let is_host_for_prov = active_ind_for_prov.is_some_and(|ind| ind.is_host);
+        let can_pick_here = account_picker.interactive
+            && account_picker.on_preview_account.is_some()
+            && !prov_accounts.is_empty()
+            && (prov_accounts.len() >= 2 || is_unknown_for_prov);
+        if is_unknown_for_prov {
+            list_inner = list_inner.child(
+                div()
+                    .w_full()
+                    .mb(px(space::S1U))
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.ambs))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.amb))
+                    .child(if can_pick_here {
+                        lang.text(
+                            "계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.",
+                            "We can't verify the account. Please choose an account.",
+                        )
+                    } else {
+                        lang.text(
+                            "계정을 확인할 수 없어요. 새 대화나 설정에서 계정을 확인해 주세요.",
+                            "We can't verify the account. Check the account in a new chat or Settings.",
+                        )
+                    }),
+            );
+        } else if is_host_for_prov {
+            list_inner = list_inner.child(
+                div()
+                    .w_full()
+                    .mb(px(space::S1U))
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(lang.text(
+                        "서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요.",
+                        "Using Server default login. This is separate from the project default account.",
+                    )),
+            );
+        }
+        if prov_accounts.len() >= 2
+            || (is_unknown_for_prov && can_pick_here)
+            || (is_host_for_prov && !prov_accounts.is_empty())
+        {
+            let can_pick_acct =
+                account_picker.interactive && account_picker.on_preview_account.is_some();
+            let mut acct_strip = div()
+                .w_full()
+                .mb(px(space::S1_5U))
+                .px(px(space::S2U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U));
+            for (acct_ix, acct) in prov_accounts.iter().enumerate() {
+                let is_previewed = account_picker.preview_account.as_ref().is_some_and(|(p, aid)| {
+                    p.eq_ignore_ascii_case(&acct.provider_id) && aid == &acct.account_id
+                });
+                let mut row = div()
+                    .id((id_prefix, 4000 + acct_ix))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(space::S1_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(if is_previewed {
+                        rgba(palette.sel)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U));
+                if can_pick_acct
+                    && let Some(preview_cb) = account_picker.on_preview_account.as_ref()
+                {
+                    let cb_click = Arc::clone(preview_cb);
+                    let pid_click = acct.provider_id.clone();
+                    let aid_click = acct.account_id.clone();
+                    let cb_key = Arc::clone(preview_cb);
+                    let pid_key = acct.provider_id.clone();
+                    let aid_key = acct.account_id.clone();
+                    row = row
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| {
+                            if is_previewed {
+                                s.bg(rgba(palette.sel))
+                            } else {
+                                s.bg(rgba(palette.hov))
+                            }
+                        })
+                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                        .on_click(move |_, win, app| {
+                            cb_click(pid_click.clone(), aid_click.clone(), win, app);
+                        })
+                        .on_key_down(move |ev, win, app| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                cb_key(pid_key.clone(), aid_key.clone(), win, app);
+                                app.stop_propagation();
+                            }
+                        });
+                }
+                acct_strip = acct_strip.child(
+                    row.child(render_provider_mark_with_badge(
+                        &acct.provider_id,
+                        component_size::ICON_MD,
+                        &acct.badge,
+                        false,
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(if acct.is_current || is_previewed {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if acct.is_current || is_previewed {
+                                palette.fg
+                            } else {
+                                palette.fg2
+                            }))
+                            .child(acct.alias.clone()),
+                    )
+                    .when(is_previewed && !acct.is_current, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(space::S1_5U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::XS))
+                                .bg(rgb(palette.nara_mine()))
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.on_accent()))
+                                .child(lang.text("선택됨", "Selected")),
+                        )
+                    })
+                    .when(acct.is_current, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(space::S1_5U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::XS))
+                                .bg(rgba(palette.sel))
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(lang.text("사용 중", "In use")),
+                        )
+                    }),
+                );
+            }
+            list_inner = list_inner.child(acct_strip);
+        }
         let needs_auth = provider_needs_auth(&provider.id, auth_needed_providers);
         let is_pending = provider.discovery_status.as_deref() == Some("pending");
         let disabled_by_ro = read_only_active
@@ -2318,6 +2782,7 @@ pub fn render_model_picker_popover_full(
                 &provider.id,
                 extras.read_only_unsupported_providers,
             );
+        let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
         if provider.models.is_empty() {
             let empty_notice = if is_pending {
                 lang.text("모델 목록을 불러오는 중...", "Loading models...")
@@ -2456,7 +2921,7 @@ pub fn render_model_picker_popover_full(
                     is_sel,
                     is_fav,
                     subtitle,
-                    disabled_by_ro,
+                    disabled_by_ro || disabled_by_unknown,
                     show_effort,
                     show_service_tier,
                     selected_effort,
@@ -2479,6 +2944,23 @@ pub fn render_model_picker_popover_full(
                             "읽기 전용인 동안은 이 모델을 고를 수 없어요.",
                             "This model cannot be selected while Read only is active.",
                         )),
+                );
+            }
+            if disabled_by_unknown {
+                list_inner = list_inner.child(
+                    div()
+                        .px(px(space::S2U))
+                        .pt(px(space::S1U))
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.amb))
+                        .child(if account_picker.interactive && prov_accounts.len() >= 2 {
+                            lang.text("사용할 계정을 먼저 골라 주세요.", "Choose an account first.")
+                        } else {
+                            lang.text(
+                                "계정을 확인하기 전에는 모델을 바꿀 수 없어요.",
+                                "You can't change the model until the account is verified.",
+                            )
+                        }),
                 );
             }
         }
@@ -2788,7 +3270,198 @@ pub fn render_model_picker_popover_full(
         .child(rail)
         .child(center_col)
         .child(effort_col);
+    if let Some(ind) = extras
+        .active_account_indicator
+        .filter(|ind| ind.shows_badge())
+    {
+        let provider_display = providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&ind.provider_id))
+            .map(|p| p.display_name.as_str())
+            .unwrap_or(&ind.provider_id);
+        let acct_text = ind.display_text(lang).unwrap_or_default();
+        let summary_text = if provider_display.is_empty() {
+            acct_text
+        } else if acct_text.is_empty() {
+            provider_display.to_string()
+        } else {
+            format!("{provider_display} · {acct_text}")
+        };
+        card = card.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .bg(rgb(if ind.is_unknown {
+                    palette.ambs
+                } else {
+                    palette.s2
+                }))
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child(lang.text("사용 중", "In use")),
+                )
+                .child(render_provider_mark_with_badge(
+                    &ind.provider_id,
+                    component_size::ICON_MD,
+                    &ind.badge,
+                    ind.is_unknown,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if ind.is_unknown {
+                            palette.amb
+                        } else {
+                            palette.fg2
+                        }))
+                        .child(summary_text),
+                ),
+        );
+    }
     card = card.child(body);
+
+    let has_selectable_for_unknown = account_picker.on_preview_account.is_some()
+        && extras.active_account_indicator.is_some_and(|ind| {
+            ind.is_unknown
+                && extras
+                    .provider_accounts
+                    .iter()
+                    .any(|a| a.provider_id.eq_ignore_ascii_case(&ind.provider_id))
+        });
+    if account_picker.interactive
+        && (account_picker.preview_account.is_some() || has_selectable_for_unknown)
+    {
+        let preview_opt = account_picker
+            .preview_account
+            .as_ref()
+            .and_then(|(pid, aid)| {
+                extras
+                    .provider_accounts
+                    .iter()
+                    .find(|a| a.provider_id.eq_ignore_ascii_case(pid) && a.account_id == *aid)
+            });
+        let can_apply = preview_opt.is_some() && account_picker.on_apply_account.is_some();
+        let status_text = match preview_opt {
+            Some(opt) => {
+                let pname = providers
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(&opt.provider_id))
+                    .map(|p| p.display_name.as_str())
+                    .unwrap_or(&opt.provider_id);
+                match lang {
+                    NaraDisplayLang::Ko => format!("적용 예정 · {pname} · {}", opt.alias),
+                    NaraDisplayLang::En => format!("Pending · {pname} · {}", opt.alias),
+                }
+            }
+            None => lang
+                .text("사용할 계정을 골라 주세요.", "Choose an account to apply.")
+                .to_string(),
+        };
+        let mut preview_bar = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S2U))
+            .py(px(space::S1_5U))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(if preview_opt.is_some() {
+                        palette.fg
+                    } else {
+                        palette.amb
+                    }))
+                    .child(status_text),
+            );
+        if let Some(cancel_cb) = account_picker.on_cancel_account.clone() {
+            let cancel_key_cb = Arc::clone(&cancel_cb);
+            preview_bar = preview_bar.child(
+                div()
+                    .id((id_prefix, 601usize))
+                    .tab_index(0)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s3))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                    .on_click(move |_, win, app| cancel_cb(win, app))
+                    .on_key_down(move |ev, win, app| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cancel_key_cb(win, app);
+                            app.stop_propagation();
+                        }
+                    })
+                    .child(lang.text("취소", "Cancel")),
+            );
+        }
+        let mut apply_btn = div()
+            .id((id_prefix, 602usize))
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(space::S2_5U))
+            .py(px(space::S1U))
+            .rounded(px(radius::SM))
+            .bg(if can_apply {
+                rgb(palette.nara_mine())
+            } else {
+                rgb(palette.s3)
+            })
+            .text_size(px(type_scale::XS2))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if can_apply {
+                rgb(palette.on_accent())
+            } else {
+                rgb(palette.fg4)
+            })
+            .child(lang.text("적용", "Apply"));
+        if can_apply
+            && let Some(apply_cb) = account_picker.on_apply_account.clone()
+        {
+            let apply_key_cb = Arc::clone(&apply_cb);
+            apply_btn = apply_btn
+                .tab_index(0)
+                .cursor_pointer()
+                .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                .on_click(move |_, win, app| apply_cb(win, app))
+                .on_key_down(move |ev, win, app| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        apply_key_cb(win, app);
+                        app.stop_propagation();
+                    }
+                });
+        }
+        preview_bar = preview_bar.child(apply_btn);
+        card = card.child(preview_bar);
+    }
 
     if let Some(meta) = resolved_meta {
         let clamp_note = (!meta.availability.is_unverified_or_blocked())
@@ -2886,6 +3559,7 @@ pub fn render_model_picker_popover_full(
         None => (
             extras.recipient_label.map(|label| AccountFooter {
                 label,
+                indicator: None,
                 on_switch: extras.on_switch_recipient,
             }),
             true,
@@ -3528,6 +4202,7 @@ mod tests {
                     lang: NaraDisplayLang::En,
                     layout: None,
                     effort_cycle_hint: None,
+                    account_indicator: None,
                 },
                 palette,
                 Arc::new(Mutex::new(None)),
@@ -3557,6 +4232,7 @@ mod tests {
                 None,
                 Some(AccountFooter {
                     label: "Claude".to_string(),
+                    indicator: None,
                     on_switch: None,
                 }),
                 Some(PermissionFooter {
@@ -3581,6 +4257,9 @@ mod tests {
                     read_only_unsupported_providers: None,
                     recipient_label: None,
                     on_switch_recipient: None,
+                    active_account_indicator: None,
+                    provider_accounts: &[],
+                    account_picker: Default::default(),
                 },
             );
         }

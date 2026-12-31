@@ -15,12 +15,12 @@ path = "src/bin/desk-gpui.rs"
 unsafe_code = "forbid"
 
 [features]
-test-support = []
+test-support = ["desk-test-support-guard/enabled"]
 gallery = []
 gallery-observe = ["gallery"]
 
 [dev-dependencies]
-desk-gpui = { path = ".", features = ["test-support"] }
+desk-test-support-guard = { path = "../desk-test-support-guard" }
 
 [dependencies]
 desk-protocol = { path = "../desk-protocol" }
@@ -30,6 +30,7 @@ desk-pane-bots = { path = "../desk-pane-bots" }
 desk-pane-ops = { path = "../desk-pane-ops" }
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
@@ -366,4 +367,9 @@ harness = false
 [[test]]
 name = "nara_wave3_real_server_journey"
 path = "tests/entrypoints/run_nara_wave3_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "turn_jump_rail_layout"
+path = "tests/entrypoints/run_turn_jump_rail_layout.rs"
 harness = false

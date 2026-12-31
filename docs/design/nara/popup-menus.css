@@ -355,3 +355,470 @@
   height: auto;
   padding-block: 12px;
 }
+
+.naraBotHeaderHost {
+  display: flex !important;
+  align-items: center !important;
+  grid-template-columns: none !important;
+  padding-inline: 12px 8px !important;
+  position: relative;
+  z-index: 3;
+  background: var(--bg);
+}
+
+.phoneheader.naraBotHeaderHost {
+  height: auto !important;
+  min-height: 52px;
+  padding: 4px 6px !important;
+  border-bottom: 1px solid var(--line);
+}
+
+.phoneheader.naraBotHeaderHost .naraBotHeaderSlot .naraBotOffline {
+  width: auto;
+  height: auto;
+  min-width: 0;
+  min-height: 20px;
+  padding: 0 4px;
+  border-radius: var(--r1);
+  background: transparent;
+  box-shadow: none;
+  color: var(--fg4);
+}
+
+.phoneheader.naraBotHeaderHost .naraBotHeaderSlot .naraBotOffline::before {
+  content: "" !important;
+  position: static !important;
+  inset: auto !important;
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 50% !important;
+  background: var(--red) !important;
+  transform: none !important;
+  flex: none;
+  display: inline-block !important;
+}
+
+.phoneheader.naraBotHeaderHost .naraBotHeaderSlot .naraBotOffline:hover {
+  background: var(--s2);
+  color: var(--fg);
+}
+
+.phoneMain.naraBotPhoneMain {
+  display: flex !important;
+  flex-direction: column !important;
+  grid-template-rows: none !important;
+}
+
+.phoneMain.naraBotPhoneMain > .phonebody {
+  flex: 1 1 0 !important;
+  min-height: 0 !important;
+  margin-top: 0 !important;
+  padding-top: 0 !important;
+  overflow: hidden !important;
+  position: relative;
+  z-index: 1;
+}
+
+.phoneMain.naraBotPhoneMain > .phonebody .historyWrap {
+  display: flex !important;
+  flex-direction: column !important;
+  grid-template-rows: none !important;
+  grid-template-columns: none !important;
+  flex: 1 1 0 !important;
+  min-height: 0 !important;
+}
+
+.phoneMain.naraBotPhoneMain > .phoneheader,
+.phoneMain.naraBotPhoneMain > .naraBotEvents,
+.phoneMain.naraBotPhoneMain > .naraBotConfirmHost,
+.phoneMain.naraBotPhoneMain > .phonewrite,
+.phoneMain.naraBotPhoneMain > .phonetabs {
+  flex: none !important;
+}
+
+.naraBotHeaderHost > :not(.naraBotHeaderSlot) {
+  display: none !important;
+}
+
+.naraBotHeaderSlot {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.naraBotRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.naraBotRow[hidden] {
+  display: none;
+}
+
+.naraBotActive .historyHead,
+.naraBotActive .activityRow,
+.naraBotActive .turnRail,
+.naraBotActive [data-testid^="turn-rail"],
+.naraBotActive .netline {
+  display: none !important;
+}
+
+.naraBotActive:not(.naraBotShowDemo) .mirDock {
+  display: none !important;
+}
+
+.naraBotActive .naraBotSampleMode > :not([data-bot-sample]) {
+  display: none !important;
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction,
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotBack {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0 !important;
+  border-radius: var(--r2) !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--fg3);
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction::before,
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotBack::before {
+  content: none !important;
+  display: none !important;
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction:hover:not(:disabled),
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction[aria-expanded="true"],
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotBack:hover:not(:disabled) {
+  background: var(--s2) !important;
+  color: var(--fg);
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.naraBotBack[hidden] {
+  display: none !important;
+}
+
+.naraBotAvatarHost {
+  display: flex;
+  flex: none;
+  align-items: center;
+}
+
+.naraBotAvatarHost .avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+
+.naraBotTitle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.naraBotTitle h1 {
+  margin: 0;
+  min-width: 0;
+  font-size: var(--t3);
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.naraBotOffline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  min-height: 24px;
+  padding: 0 4px;
+  border-radius: var(--r1);
+  font-size: var(--t1);
+  color: var(--fg4);
+}
+
+.naraBotOffline::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--red);
+  flex: none;
+}
+
+.naraBotOffline:hover {
+  background: var(--s2);
+  color: var(--fg);
+}
+
+.naraBotOffline[hidden],
+.naraBotStateTag[hidden] {
+  display: none;
+}
+
+.naraBotStateTag {
+  flex: none;
+  font-size: var(--t1);
+  color: var(--fg3);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--s2);
+}
+
+.naraBotSk0 {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--r2);
+  background: var(--well);
+  color: var(--fg3);
+}
+
+.naraBotSk0:focus-within {
+  background: var(--s2);
+}
+
+.naraBotSk0 input {
+  border: 0 !important;
+  outline: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  border-radius: 0 !important;
+  flex: 1;
+  min-width: 0;
+  width: 0;
+  height: 100%;
+  padding: 0;
+  font-size: 14px;
+  color: var(--fg);
+}
+
+.naraBotSk0 input::placeholder {
+  color: var(--fg4);
+  opacity: 1;
+}
+
+.naraBotSk0 output {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg3);
+  white-space: nowrap;
+}
+
+.naraBotPrev svg {
+  transform: rotate(180deg);
+}
+
+.naraBotEvents {
+  flex: none;
+  position: relative;
+  z-index: 2;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--t1);
+}
+
+.naraBotEvents[hidden] {
+  display: none;
+}
+
+.naraBotEvents button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 0 4px;
+  border-radius: var(--r1);
+  color: var(--fg3);
+  font-size: var(--t1);
+  max-width: 100%;
+}
+
+.naraBotEvents button[hidden] {
+  display: none;
+}
+
+.naraBotEvents button:hover {
+  color: var(--fg);
+  background: var(--hov);
+}
+
+.naraBotNotice > svg:first-child {
+  color: var(--amb);
+}
+
+.naraBotNotice em {
+  font-style: normal;
+  color: var(--fg4);
+}
+
+.naraBotEvents button.naraBotPending {
+  color: var(--blue);
+  margin-left: auto;
+}
+
+.historyLog mark[data-bot-hit] {
+  border-radius: 3px;
+  background: var(--ambs);
+  color: var(--fg);
+}
+
+.historyLog mark[data-bot-hit].on {
+  background: var(--amb);
+  color: var(--ink);
+}
+
+.light .historyLog mark[data-bot-hit].on {
+  background: color-mix(in srgb, var(--term-bright-yellow) 45%, var(--ambs));
+  color: var(--fg);
+}
+
+.naraBotConfirmHost {
+  flex: none;
+  padding: 0 16px 8px;
+}
+
+.naraBotConfirmHost[hidden] {
+  display: none;
+}
+
+.naraBotConfirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-radius: var(--r3);
+  background: var(--s1);
+  padding: 12px 14px;
+}
+
+.naraBotConfirm p {
+  margin: 0;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.naraBotConfirmActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.naraBotStatus {
+  position: fixed;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 24px);
+  border-radius: var(--r2);
+  background: var(--solid);
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  padding: 6px 12px;
+  z-index: 120;
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot[data-phone="1"] .naraBotAction,
+.naraBotHeaderHost .naraBotHeaderSlot[data-phone="1"] .naraBotBack {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot[data-android="1"] .naraBotAction,
+.naraBotHeaderHost .naraBotHeaderSlot[data-android="1"] .naraBotBack {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
+}
+
+@media (max-width: 653px) {
+  .naraBotHeaderHost .naraBotHeaderSlot .naraBotAction,
+  .naraBotHeaderHost .naraBotHeaderSlot .naraBotBack {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .naraBotEvents {
+    padding: 4px 12px;
+  }
+}
+
+@media (max-width: 375px) {
+  .naraBotSk0 {
+    gap: 5px;
+    padding-inline: 8px;
+  }
+
+  .naraBotSearchRow:has(.naraBotOffline:not([hidden])) .naraBotSk0 > svg {
+    display: none;
+  }
+
+  .naraBotSk0 > svg {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+@media (max-height: 360px) {
+  .phoneheader.naraBotHeaderHost {
+    min-height: 44px;
+    padding: 2px 4px !important;
+  }
+
+  .naraBotEvents {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 2px 10px;
+    gap: 0 10px;
+  }
+
+  .naraBotEvents button {
+    white-space: nowrap;
+    flex: none;
+    min-height: 24px !important;
+    height: 24px !important;
+    padding: 0 4px !important;
+  }
+
+  .phoneMain.naraBotPhoneMain > .phonebody .historyHead {
+    padding-block: 2px;
+    min-height: 26px;
+  }
+}

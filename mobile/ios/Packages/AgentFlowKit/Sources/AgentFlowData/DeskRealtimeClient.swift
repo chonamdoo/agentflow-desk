@@ -460,6 +460,36 @@ public enum DeskRealtimeFrameParser {
         return output
     }
 
+    private struct WorkTasksFrameDTO: Decodable {
+        let type: String?
+        let action: String?
+        let projectId: String?
+        let sessionId: String?
+        let revision: String?
+        let at: String?
+    }
+
+    public static func parseWorkTasksEvents(from data: Data) -> [PmWorkTasksRealtimeEvent] {
+        guard let frame = try? JSONDecoder().decode(WorkTasksFrameDTO.self, from: data),
+              frame.type == PmWorkTasksContract.eventType,
+              frame.action == PmWorkTasksContract.updatedAction,
+              let projectId = frame.projectId?.trimmingCharacters(in: .whitespacesAndNewlines), !projectId.isEmpty,
+              let sessionId = frame.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionId.isEmpty,
+              let revision = frame.revision?.trimmingCharacters(in: .whitespacesAndNewlines), !revision.isEmpty,
+              let at = frame.at?.trimmingCharacters(in: .whitespacesAndNewlines), !at.isEmpty else {
+            return []
+        }
+        return [
+            PmWorkTasksRealtimeEvent(
+                action: PmWorkTasksContract.updatedAction,
+                projectId: projectId,
+                sessionId: sessionId,
+                revision: revision,
+                at: at
+            )
+        ]
+    }
+
     public static func parseInboxChangedEvents(from data: Data) -> [String] {
         let decoder = JSONDecoder()
         let envelopes: [WsEventEnvelope]
@@ -1813,6 +1843,20 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             emitResyncOnInitialHello: true
         ) { data, _ in
             HostResourcesRealtimeParser.parseEvents(from: data)
+        }
+    }
+
+    public func streamWorkTasksEvents(sessionId: String? = nil) -> AsyncStream<PmWorkTasksStreamEvent> {
+        let targetSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterId = (targetSessionId?.isEmpty == false) ? targetSessionId : nil
+        return streamWebSocketFrames(
+            onResync: { .resync },
+            onDisconnect: { .disconnected },
+            emitResyncOnInitialHello: true
+        ) { data, _ in
+            DeskRealtimeFrameParser.parseWorkTasksEvents(from: data)
+                .filter { filterId == nil || $0.matches(sessionId: filterId!) }
+                .map { .updated($0) }
         }
     }
 

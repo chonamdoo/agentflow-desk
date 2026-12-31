@@ -7,6 +7,7 @@ import {
   resolveRightPanelLayout,
   resolveSidebarWidth,
   SIDEBAR,
+  useLayoutStore,
 } from "./layout";
 
 export const LIVE_MIRROR_PANEL = {
@@ -406,8 +407,20 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
       surfaceId,
       connection: nextConnection,
       sidebarForceExpanded: false,
+      keepRightInlineAfterMirror: false,
       powerOffInFlight: null,
     });
+    if (
+      viewerMode !== "mobile_single" &&
+      typeof window !== "undefined" &&
+      window.innerHeight >= 480 &&
+      canFitThreePaneWithMirrorCollapsed({
+        viewportWidth: window.innerWidth,
+        inlineSidebar: window.innerWidth >= 860,
+      })
+    ) {
+      useLayoutStore.getState().restoreSavedRightForMirror();
+    }
     options?.callbacks?.onRefreshSurfaces?.(sessionId);
     void nextConnection.open(surfaceId, viewerMode);
     return nextConnection;

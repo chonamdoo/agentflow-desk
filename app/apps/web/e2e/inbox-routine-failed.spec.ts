@@ -117,7 +117,6 @@ test("a routine's failure notice runs that routine and opens its bot", async ({
 
     await notice.getByRole("link", { name: /^(봇 열기|Open bot)$/ }).click();
     await expect(page).toHaveURL(/\/bots\/checker$/);
-    await page.getByLabel("운영 상태 더보기").click();
     await page.getByTestId("toggle-inspector-btn").click();
     await page.getByTestId("inspector-disclosure-routines").locator("summary").click();
     const active = page.getByTestId(`routine-card-${morning.routineId}`);

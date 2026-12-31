@@ -263,12 +263,17 @@ fn extract_fallback_instructions(raw_bytes: &[u8]) -> Result<String, DbError> {
         code: "invalid_skill_markdown",
         message: "SKILL.md must be valid UTF-8".to_string(),
     })?;
-    let body = if let Some(after) = text.strip_prefix("---\n")
+    let normalized = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let body = if let Some(after) = normalized.strip_prefix("---\n")
         && let Some(end) = after.find("\n---\n")
     {
         &after[end + "\n---\n".len()..]
     } else {
-        text
+        normalized.as_str()
     };
     let trimmed = body.trim();
     if trimmed.is_empty() {

@@ -86,6 +86,14 @@ fn line_height(style: &TextStyle, window: &Window) -> Pixels {
         .to_pixels(font_size.into(), window.rem_size())
 }
 
+#[cfg(feature = "gallery-observe")]
+fn observe(text: &str, shaped: &[ShapedLine], style: &TextStyle, window: &Window) {
+    window.observe_shaped_text(text, shaped, line_height(style, window));
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+fn observe(_: &str, _: &[ShapedLine], _: &TextStyle, _: &Window) {}
+
 impl IntoElement for PageText {
     type Element = Self;
 
@@ -142,7 +150,9 @@ impl Element for PageText {
         window: &mut Window,
         _: &mut App,
     ) -> Vec<ShapedLine> {
-        lines(&self.0, style, Some(bounds.size.width), window)
+        let shaped = lines(&self.0, style, Some(bounds.size.width), window);
+        observe(&self.0, &shaped, style, window);
+        shaped
     }
 
     fn paint(

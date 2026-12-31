@@ -23,6 +23,7 @@ Review the current change against the approved design, product contracts and evi
 
 - After round 1, inspect **only the new commits/diff** since the last reviewed head to verify requested fixes and check for new regressions.
 - Do not re-audit untouched pre-existing code.
+- 같은 검사에서 같은 원인으로 두 번째 실패하면 PR 작성자가 공통 전제와 최소 반례를 다음 수정 전에 PR 본문에 적는다. 원인이 다른 실패는 따로 기록한다. §1의 3차 검토에서 미해결이면 기록을 남기고 수정 없이 사람 판단으로 넘긴다.
 
 ## 3. Finding Quality & Format
 
@@ -163,17 +164,23 @@ Every PR must satisfy [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029
   - Checks that could not run must be listed explicitly as unexecuted with reason (`NOT RUN (<reason>)` / `미실행(<사유>)`); unexecuted checks are never treated as passing.
   - Reviewers must raise a `BLOCKING` finding if a PR changing user-visible behavior submits only mocked-server unit tests or offline UI checks without a real-server + real-client journey test (or verified capability gating).
 - **No Over-Testing & Test Budget Gate (`ADR-0001`):**
-  - **Default path:** Feature PRs add 1–2 cases to an existing journey (`tests/journeys/`) or an existing domain integration suite rather than creating new unit tests or new top-level `server-rs/crates/af-desk-server/tests/*.rs` binaries.
+  - **Default path:** 영향을 받는 기존 여정·도메인 통합 스위트를 실행해 결과를 기록한다. 일반 기능 PR의 신규 단위 테스트는 기본 0개다. 사용자에게 보이는 변경은 §8과 `ADR-0029-VERTICAL-SLICE-DOD`가 우선한다. 기존 여정이 바뀐 경로를 놓치거나 diff 게이트가 보강을 요구하면 기존 여정 스위트에 해당 경로를 추가한다. 예외로 기존 흐름 1~2건을 보강하더라도 할당량으로 쓰지 않는다. 실제 결함·권한 등 중요 조건의 기존 실패 재현과 복구·실행 근거는 보존한다. 이 저장소에서는 스킬 선택 여부와 관계없이 같은 기준을 따른다. 기존 불변식 검사는 유지하고 새 최상위 `server-rs/crates/af-desk-server/tests/*.rs` 바이너리는 만들지 않는다.
   - **Allowed new unit tests (require a one-line defect rationale in the PR description):**
     1. Protecting one of the 7 domain invariants (idempotency, authorization, state transitions, scheduling/recovery, data preservation, concurrency, security).
     2. Reproducing a real observed bug.
     3. Verifying a pure algorithm, parser, or policy matrix `input -> output` contract.
   - **Mandatory `BLOCKING` findings for low-value tests:** Reviewers must block any PR that adds:
     - Generated token, CSS variable, or constant mirror assertions copied as literals.
-    - Mock/Fake echo tests that only re-assert configured stub return values.
+    - Class-only assertions that verify only a CSS class name (for example `expect(button).toHaveClass("btn-primary")` or `expect(el.classList.contains("is-open")).toBe(true)`) with no assertion on behavior, state transition, accessibility state, rendered output, or error handling. Counterexample: removing `onClick`, breaking `disabled` / `aria-expanded`, or deleting the style rule leaves the class attribute intact so the test still passes while the feature is broken.
+    - Mock/Fake echo tests that only re-assert configured stub return values without exercising real production logic. Counterexample: setting `vi.fn().mockResolvedValue({ id: "u1" })` or a stub HTTP response `{ ok: true }` and asserting that exact literal directly passes even if validation, state updates, error mapping, or the real contract is broken.
     - Source-file `include_str!` grep tests for rules that belong in `af-arch-lint` / `af-adr-lint`.
     - Standalone per-issue test files (for example `g55`, `c14`, `ds6`) instead of adding cases to the owning feature or domain suite.
     - Unretired temporary guard, mutation, or regression tests whose invariant has already been promoted to static types, linters, or property/model tests (`ADR-0002` §2.3).
+  - **Scope of automated check vs. manual review (and separation from customer CLI):**
+    - `.agent-flow/arch-rules.toml` `no-test-source-antipattern` (`mode = "blocking"`, disabled via `enabled = false`) statically blocks only unambiguous patterns: Rust source-file `include_str!` grep (excluding `fixtures`, `testdata`, `golden` directories), Rust constant literal self-mirror `assert_eq!(CONST, "...")`, and Web positive exact-count `totalVarRefs` snapshots. The web check skips simple comments. It can misread quoted text and regular expressions. Confirm the matched assertion in context.
+    - Class-only assertions and Mock/Fake echo tests are **not** statically blocked because lexical checks cannot reliably separate them from valid tests; use the `BLOCKING` review criteria above. Identify the behavior that can break while the assertion still passes and cite the affected line or a reproduced failure. If the example is ambiguous, record what remains unverified.
+    - Do **not** block class or mock usage itself. Preserve valid tests for public protocol/serialization contracts, accessibility state (`aria-*`, role, focus, `disabled`), real rendering/layout behavior, and external-dependency error handling (while keeping mocked own-server tests auxiliary and non-acceptance as stated above).
+    - These repository merge-blocking rules are separate from the customer-facing CLI advisory warning (`desk-skills verify` `no_low_value_test_antipattern`, `advisory_only`, exit code `0`, disabled via `AFDESK_B_OFF=1`). Existing `ADR-0002` §2.3 Unship triggers and verification procedures remain unchanged.
 
 ## 9. Pre-Merge Regression Checklist (#1494)
 
@@ -187,9 +194,9 @@ Every PR answers the four items below before merge. Real screen display, Behavio
 | Item | Required evidence when it applies | `N/A` is allowed only when |
 |---|---|---|
 | Real screen display | Screenshot or measurement captured from the real build for every touched surface (Web, Mac GPUI, Android, iOS), including both themes and the narrowest supported width for layout changes | No client file changes and no user-visible state, text, or list content changes |
-| Behavior | Real-server journey or E2E output from §8 that drives the changed user path end to end | The change is docs, process, or tooling only |
-| Permissions | Positive and negative case for every touched auth, credential, token, capability, TCC, or bot write-scope path (for example `401` clear, `403` deny, `snapshot.capabilities` hidden or disabled) | No auth, credential, capability, or write-scope path changes |
-| Related-path regression | The matching rows of [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md) plus the tests of every caller or consumer of the changed contract, route, store, or shared token | Never; list the searched callers even when the result is "none" |
+| Behavior | Real-server journey or E2E output from §8 that drives the changed user path end to end. 다단계 경로에서 바뀐 단계와 그 영향을 받는 단계별로 확인 결과와 미확인 범위를 적는다. 예를 들어 스킬 설정 저장, 선택, 전달, 작업자의 본문 읽기, 화면 표시를 각각 구분한다. | The change is docs, process, or tooling only |
+| Permissions | Positive and negative case for every touched auth, credential, token, capability, TCC, or bot write-scope path (for example `401` clear, `403` deny, `snapshot.capabilities` hidden or disabled). 권한 축소·거부가 적용되면 소비자가 받은 값(오류·누락·대체값 포함)을 기대 동작과 대조하고 불일치를 적는다. | No auth, credential, capability, or write-scope path changes |
+| Related-path regression | The matching rows of [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md) plus the tests of every caller or consumer of the changed contract, route, store, or shared token. 변경의 영향을 받는 구버전·미지원 소비자가 있으면 기대 동작과 실제 수신값을 대조한다. | Never; list the searched callers even when the result is "none" |
 
 Evidence rules:
 

@@ -5,6 +5,10 @@ use std::collections::VecDeque;
 
 fn setup() -> (Arc<DeskDb>, Arc<Batch2State>, PersonalAssistGrant) {
     let mut db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+    db.ensure_limit_resume_install_origin(
+        af_desk_db::settings::LimitResumeInstallOrigin::VerifiedExistingInstall,
+    )
+    .unwrap();
     db.start_personal_drafts();
     db.with_conn(|conn| {
         conn.execute(

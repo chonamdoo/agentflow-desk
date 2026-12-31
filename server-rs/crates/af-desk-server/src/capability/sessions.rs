@@ -115,21 +115,37 @@ fn session_delete_state(_: &ProbeCtx<'_>) -> State {
     }
 }
 
-pub(crate) fn pm_work_tasks_enabled(settings: Option<&serde_json::Value>) -> bool {
-    settings
-        .and_then(|s| s.pointer("/sessions/pmWorkTasks"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+pub fn pm_work_tasks_enabled(settings: Option<&serde_json::Value>) -> bool {
+    let Some(root) = settings.and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let Some(sessions) = root.get("sessions") else {
+        return true;
+    };
+    let Some(sessions_obj) = sessions.as_object() else {
+        return false;
+    };
+    match sessions_obj.get("pmWorkTasks") {
+        None => true,
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(_) => false,
+    }
 }
 
 pub fn pm_work_tasks_enabled_for_data_dir(data_dir: Option<&std::path::Path>) -> bool {
-    pm_work_tasks_enabled(data_dir.map(af_desk_db::read_settings_json).as_ref())
+    let Some(dir) = data_dir else {
+        return false;
+    };
+    let Ok(settings) = af_desk_db::settings::try_read_persisted_settings_json(dir) else {
+        return false;
+    };
+    pm_work_tasks_enabled(Some(&settings))
 }
 
 fn pm_work_tasks_state(probe: &ProbeCtx<'_>) -> State {
-    let enabled = match probe.settings_value() {
-        Some(settings) => pm_work_tasks_enabled(Some(settings)),
-        None => pm_work_tasks_enabled_for_data_dir(probe.data_dir_path()),
+    let enabled = match probe.data_dir_path() {
+        Some(dir) => pm_work_tasks_enabled_for_data_dir(Some(dir)),
+        None => pm_work_tasks_enabled(probe.settings_value()),
     };
     if enabled {
         State::Available
@@ -138,7 +154,28 @@ fn pm_work_tasks_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+fn limit_reservations_state(probe: &ProbeCtx<'_>) -> State {
+    if probe.db().is_some() && probe.data_dir_path().is_some() {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
+}
+
 pub(super) const ROWS: &[Row] = &[
+    Row {
+        capability: Capability::SessionsLimitResumePolicy,
+        routes: &[],
+        state: limit_reservations_state,
+    },
+    Row {
+        capability: Capability::SessionsLimitResetNotify,
+        routes: &[
+            route(Verb::Post, "/api/sessions/*/limit-resume/cancel"),
+            route(Verb::Post, "/api/sessions/*/limit-resume/change"),
+        ],
+        state: limit_reservations_state,
+    },
     Row {
         capability: Capability::SessionsSideChat,
         routes: &[route(Verb::Post, "/api/sessions/*/side-chat")],
@@ -254,19 +291,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pm_work_tasks_need_an_explicit_boolean_opt_in() {
-        let on = serde_json::json!({ "sessions": { "pmWorkTasks": true } });
-        assert!(pm_work_tasks_enabled(Some(&on)));
-        assert!(!pm_work_tasks_enabled(None));
-        for value in [
-            serde_json::json!(false),
-            serde_json::json!("true"),
-            serde_json::json!(1),
-            serde_json::Value::Null,
+    fn pm_work_tasks_defaults_on_and_fails_closed_on_invalid_or_missing_basis() {
+        for on in [
+            serde_json::json!({ "sessions": { "pmWorkTasks": true } }),
+            serde_json::json!({}),
+            serde_json::json!({ "sessions": {} }),
+            serde_json::json!({ "sessions": { "autoRetry": false } }),
         ] {
-            let settings = serde_json::json!({ "sessions": { "pmWorkTasks": value } });
-            assert!(!pm_work_tasks_enabled(Some(&settings)));
+            assert!(pm_work_tasks_enabled(Some(&on)), "{on}");
         }
+        assert!(!pm_work_tasks_enabled(None));
+        for off in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!("bad"),
+            serde_json::json!({ "sessions": "bad" }),
+            serde_json::json!({ "sessions": null }),
+            serde_json::json!({ "sessions": { "pmWorkTasks": false } }),
+            serde_json::json!({ "sessions": { "pmWorkTasks": "true" } }),
+            serde_json::json!({ "sessions": { "pmWorkTasks": 1 } }),
+            serde_json::json!({ "sessions": { "pmWorkTasks": null } }),
+        ] {
+            assert!(!pm_work_tasks_enabled(Some(&off)), "{off}");
+        }
+        let disabled = State::Unavailable(Reason::Disabled);
+        assert!(!pm_work_tasks_enabled_for_data_dir(None));
+        assert_eq!(pm_work_tasks_state(&ProbeCtx::default()), disabled);
+
+        let root = std::env::temp_dir().join(format!(
+            "af-pm-work-tasks-cap-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let probe = ProbeCtx::default().with_data_dir(Some(&root));
+        assert!(pm_work_tasks_enabled_for_data_dir(Some(&root)));
+        assert_eq!(pm_work_tasks_state(&probe), State::Available);
+
+        let settings_path = root.join("settings.json");
+        for raw in [r#"{}"#, r#"{"sessions":{"pmWorkTasks":true}}"#] {
+            std::fs::write(&settings_path, raw).expect("write enabled settings");
+            assert!(pm_work_tasks_enabled_for_data_dir(Some(&root)), "{raw}");
+            assert_eq!(pm_work_tasks_state(&probe), State::Available, "{raw}");
+        }
+        for raw in [
+            r#"{"sessions":{"pmWorkTasks":false}}"#,
+            r#"{"sessions":{"pmWorkTasks":"true"}}"#,
+            r#"{"sessions":"bad"}"#,
+            r#"{invalid json"#,
+            r#"{"factory":{"killSwitch":"bad"}}"#,
+        ] {
+            std::fs::write(&settings_path, raw).expect("write disabled settings");
+            assert!(!pm_work_tasks_enabled_for_data_dir(Some(&root)), "{raw}");
+            let sanitized = af_desk_db::read_settings_json(&root);
+            let conflicting = probe.with_settings(&sanitized);
+            assert_eq!(pm_work_tasks_state(&conflicting), disabled, "{raw}");
+        }
+
+        std::fs::remove_file(&settings_path).expect("remove settings file");
+        std::fs::create_dir(&settings_path).expect("make settings path unreadable dir");
+        assert!(!pm_work_tasks_enabled_for_data_dir(Some(&root)));
+        assert_eq!(pm_work_tasks_state(&probe), disabled);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

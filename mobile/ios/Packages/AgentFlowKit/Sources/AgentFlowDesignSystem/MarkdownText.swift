@@ -652,6 +652,40 @@ final class MarkdownRenderCache: @unchecked Sendable {
     }
 }
 
+struct MarkdownTableCardsView: View {
+    let cards: [[MarkdownRenderedField]]
+    let font: Font
+    let textColor: Color
+    let lineSpacing: CGFloat
+    let palette: AgentFlowPalette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            ForEach(Array(cards.enumerated()), id: \.offset) { _, fields in
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                            Text(field.label)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                            Text(field.value)
+                                .font(font)
+                                .foregroundStyle(textColor)
+                                .lineSpacing(lineSpacing)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(shape.fill(palette.s2))
+                .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            }
+        }
+    }
+}
+
 public struct MarkdownText: View {
     @Environment(\.colorScheme) private var colorScheme
     public let text: String
@@ -734,28 +768,13 @@ public struct MarkdownText: View {
             }
 
         case .tableCards(let cards):
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                ForEach(Array(cards.enumerated()), id: \.offset) { _, fields in
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
-                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                                Text(field.label)
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(palette.fg3)
-                                Text(field.value)
-                                    .font(font)
-                                    .foregroundStyle(textColor)
-                                    .lineSpacing(lineSpacing)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                    .padding(AgentFlowSpace.u2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(shape.fill(palette.s2))
-                    .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                }
-            }
+            MarkdownTableCardsView(
+                cards: cards,
+                font: font,
+                textColor: textColor,
+                lineSpacing: lineSpacing,
+                palette: palette
+            )
 
         case .code(let text):
             Text(verbatim: text)

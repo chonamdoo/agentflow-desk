@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
@@ -414,5 +414,143 @@ test.describe("archiving from the sidebar says why the folder stayed (#2596)", (
     await expect(toast).toHaveCSS("opacity", "1");
     await page.screenshot({ path: test.info().outputPath("sidebar-detached-folder.png") });
     expect(existsSync(join(worktree, "only-here.txt"))).toBe(true);
+  });
+
+  test("matches archive result and disk state across 4 cases when period cleanup is off (#4729)", async ({
+    page,
+  }) => {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await api(page, "POST", "/setup/complete");
+    const project = await ensureProjectId(page);
+
+    const beforeSettings = await api<{ worktrees?: { cleanup?: boolean; afterDays?: number } }>(
+      page,
+      "GET",
+      "/settings",
+    );
+    const savedWorktrees = {
+      cleanup: beforeSettings.worktrees?.cleanup ?? true,
+      afterDays: beforeSettings.worktrees?.afterDays ?? 7,
+    };
+    const cleanupPaths: string[] = [];
+
+    try {
+      await api(page, "PATCH", "/settings", {
+        worktrees: { cleanup: false, afterDays: 365 },
+      });
+      const updated = await api<{ worktrees: { cleanup: boolean; afterDays: number } }>(
+        page,
+        "GET",
+        "/settings",
+      );
+      expect(updated.worktrees).toEqual({ cleanup: false, afterDays: 365 });
+
+      await page.goto(`${env("CODEDEN_E2E_URL")}/settings`);
+      await expect(
+        page.getByText(
+          /대화를 보관하거나 영구 삭제할 때|When archiving or permanently deleting a chat/,
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByText(/보관한 작업 폴더 다시 정리|Re-clean archived work folders/),
+      ).toBeVisible();
+      await expect(page.getByText(/기간 정리 기준|Period cleanup threshold/)).toBeVisible();
+      await expect(
+        page.getByRole("textbox", {
+          name: /보관 폴더 정리 기준 일수|Days before archived folder cleanup/,
+        }),
+      ).toBeDisabled();
+
+      const clean = await continueIntoOwnFolder(page, project, "clean-4729");
+      cleanupPaths.push(clean.worktree);
+      const cleanBody = await archiveFromSidebar(page, project, clean.sessionId);
+      expect(cleanBody.worktree.status).toBe("removed");
+      expect(existsSync(clean.worktree)).toBe(false);
+
+      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}?tab=work&archived=true`);
+      const cleanRow = page.locator(`[data-session-id="${clean.sessionId}"]`);
+      await expect(cleanRow).toContainText(/작업 폴더는 정리됨|Work folder removed/);
+      await cleanRow.getByRole("button", { name: /^(?:Unarchive|보관 해제)/ }).click();
+      await expect(page.locator("[data-sonner-toast]").last()).toContainText(
+        /이미 삭제한 작업 폴더는 복원되지 않아요\.|A work folder that was already removed is not restored\./,
+      );
+      expect(existsSync(clean.worktree)).toBe(false);
+
+      const modified = await continueIntoOwnFolder(page, project, "modified-4729");
+      cleanupPaths.push(modified.worktree);
+      const trackedFile = join(modified.worktree, "tracked-4729.txt");
+      writeFileSync(trackedFile, "before\n", "utf8");
+      modified.git("add", "tracked-4729.txt");
+      modified.git(
+        "-c",
+        "user.name=e2e",
+        "-c",
+        "user.email=e2e@example.invalid",
+        "commit",
+        "-m",
+        "add tracked file",
+      );
+      const modifiedContent = "after-edit-4729\n";
+      writeFileSync(trackedFile, modifiedContent, "utf8");
+      const modifiedBody = await archiveFromSidebar(page, project, modified.sessionId);
+      expect(modifiedBody.worktree.status).toBe("kept_changes");
+      expect(modifiedBody.worktree.reason).toBe("dirty_files");
+      expect(existsSync(trackedFile)).toBe(true);
+      expect(readFileSync(trackedFile, "utf8")).toBe(modifiedContent);
+      await expect(page.locator("[data-sonner-toast]").last()).toContainText(
+        /(modified or untracked files|커밋되지 않은 변경이나 추적되지 않은 파일)/,
+      );
+
+      const untracked = await continueIntoOwnFolder(page, project, "untracked-4729");
+      cleanupPaths.push(untracked.worktree);
+      const untrackedFile = join(untracked.worktree, "untracked-4729.txt");
+      const untrackedContent = "untracked-keep-4729\n";
+      writeFileSync(untrackedFile, untrackedContent, "utf8");
+      const untrackedBody = await archiveFromSidebar(page, project, untracked.sessionId);
+      expect(untrackedBody.worktree.status).toBe("kept_changes");
+      expect(untrackedBody.worktree.reason).toBe("dirty_files");
+      expect(existsSync(untrackedFile)).toBe(true);
+      expect(readFileSync(untrackedFile, "utf8")).toBe(untrackedContent);
+      await expect(page.locator("[data-sonner-toast]").last()).toContainText(
+        /(modified or untracked files|커밋되지 않은 변경이나 추적되지 않은 파일)/,
+      );
+
+      const ignored = await continueIntoOwnFolder(page, project, "ignored-4729");
+      cleanupPaths.push(ignored.worktree);
+      writeFileSync(join(ignored.worktree, ".gitignore"), "ignored-4729.local\n", "utf8");
+      ignored.git("add", ".gitignore");
+      ignored.git(
+        "-c",
+        "user.name=e2e",
+        "-c",
+        "user.email=e2e@example.invalid",
+        "commit",
+        "-m",
+        "ignore local file",
+      );
+      const ignoredFile = join(ignored.worktree, "ignored-4729.local");
+      const ignoredContent = "IGNORED_KEEP=4729\n";
+      writeFileSync(ignoredFile, ignoredContent, "utf8");
+      const ignoredBody = await archiveFromSidebar(page, project, ignored.sessionId);
+      expect(ignoredBody.worktree.status).toBe("kept_changes");
+      expect(ignoredBody.worktree.reason).toBe("ignored_files");
+      expect(existsSync(ignoredFile)).toBe(true);
+      expect(readFileSync(ignoredFile, "utf8")).toBe(ignoredContent);
+      await expect(page.locator("[data-sonner-toast]").last()).toContainText(
+        /(ignored files|Git이 무시하는 파일)/,
+      );
+    } finally {
+      await api(page, "PATCH", "/settings", { worktrees: savedWorktrees });
+      const repo = env("CODEDEN_E2E_REPO");
+      for (const wt of cleanupPaths) {
+        if (!existsSync(wt)) continue;
+        try {
+          execFileSync("git", ["worktree", "remove", "--force", wt], { cwd: repo, stdio: "pipe" });
+        } catch {}
+        try {
+          rmSync(wt, { recursive: true, force: true });
+        } catch {}
+      }
+    }
   });
 });

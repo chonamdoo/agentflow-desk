@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -8,7 +10,7 @@ use gpui::{
     canvas, deferred, div, fill, point, px, rgb, rgba, size,
 };
 
-use crate::icons::IconName;
+use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     ThemeMode, ThemePalette, popover_surface_flat, radius, space, turn_rail, type_scale,
 };
@@ -75,6 +77,17 @@ pub fn is_turn_jump_shortcut(modifiers: &gpui::Modifiers, key: &str) -> Option<i
         "down" => Some(1),
         _ => None,
     }
+}
+
+pub fn filtered_turn_entries(
+    entries: &[TurnRailEntry],
+    bookmarked_only: bool,
+) -> Vec<(usize, &TurnRailEntry)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !bookmarked_only || entry.bookmarked)
+        .collect()
 }
 
 pub fn adjacent_turn_index(
@@ -597,6 +610,21 @@ pub type JumpHandler = Arc<dyn Fn(TurnRailEntry, &mut Window, &mut gpui::App) + 
 pub type ToggleBookmarkHandler =
     Arc<dyn Fn(TurnRailEntry, &mut gpui::App) -> Result<BookmarkToggleOutcome, String> + 'static>;
 
+fn reset_list_on_close(list_open: &mut bool) -> bool {
+    std::mem::take(list_open)
+}
+
+fn should_close_list_for_entries(entry_count: usize) -> bool {
+    entry_count <= 1
+}
+
+pub fn compute_list_popover_max_height(remaining_list_height: f32) -> f32 {
+    if !remaining_list_height.is_finite() || remaining_list_height <= 0.0 {
+        return 0.0;
+    }
+    (remaining_list_height - space::S3U).max(0.0)
+}
+
 fn perform_bookmark_toggle(rail: &Entity<TurnJumpRail>, entry: TurnRailEntry, cx: &mut gpui::App) {
     let toggle_cb = rail.read(cx).on_toggle_bookmark.clone();
     let entry_id = entry.id.clone();
@@ -605,26 +633,26 @@ fn perform_bookmark_toggle(rail: &Entity<TurnJumpRail>, entry: TurnRailEntry, cx
             Ok(BookmarkToggleOutcome::Saved { .. }) => {
                 rail.update(cx, |this, cx| {
                     this.mark_bookmark_state(&entry_id, true, cx);
-                    this.status_feedback = Some("책갈피를 저장했어요");
+                    this.status_feedback = Some(("책갈피를 저장했어요", false));
                     cx.notify();
                 });
             }
             Ok(BookmarkToggleOutcome::Removed) => {
                 rail.update(cx, |this, cx| {
                     this.mark_bookmark_state(&entry_id, false, cx);
-                    this.status_feedback = Some("책갈피를 해제했어요");
+                    this.status_feedback = Some(("책갈피를 해제했어요", false));
                     cx.notify();
                 });
             }
             Ok(BookmarkToggleOutcome::Locked) => {
                 rail.update(cx, |this, cx| {
-                    this.status_feedback = Some("연결을 확인한 뒤 저장할 수 있어요");
+                    this.status_feedback = Some(("연결을 확인한 뒤 저장할 수 있어요", true));
                     cx.notify();
                 });
             }
             Err(_) => {
                 rail.update(cx, |this, cx| {
-                    this.status_feedback = Some("저장하지 못했어요. 다시 시도해 주세요");
+                    this.status_feedback = Some(("저장하지 못했어요. 다시 시도해 주세요", true));
                     cx.notify();
                 });
             }
@@ -642,6 +670,8 @@ pub struct TurnJumpRail {
     entries_rev: u64,
     has_more_before: bool,
     bookmarked_only: bool,
+    list_open: bool,
+    list_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     active_id: Option<String>,
     explored_slot: Option<usize>,
     explored_id: Option<String>,
@@ -661,7 +691,7 @@ pub struct TurnJumpRail {
     measured_column_left: Option<f32>,
     last_geometry: Option<RailGeometry>,
     slot_cache: Option<(SlotCacheKey, Vec<SlotView>)>,
-    status_feedback: Option<&'static str>,
+    status_feedback: Option<(&'static str, bool)>,
     on_jump: Option<JumpHandler>,
     on_toggle_bookmark: Option<ToggleBookmarkHandler>,
 }
@@ -684,6 +714,8 @@ impl TurnJumpRail {
             entries_rev: 0,
             has_more_before: false,
             bookmarked_only: false,
+            list_open: false,
+            list_trigger_bounds: Rc::new(Cell::new(None)),
             active_id: None,
             explored_slot: None,
             explored_id: None,
@@ -710,7 +742,7 @@ impl TurnJumpRail {
     }
 
     pub fn is_open(&self) -> bool {
-        self.explored_slot.is_some() || !self.range_stack.is_empty()
+        self.list_open || self.explored_slot.is_some() || !self.range_stack.is_empty()
     }
 
     pub fn entry_count(&self) -> usize {
@@ -719,6 +751,31 @@ impl TurnJumpRail {
 
     pub fn bookmarked_only(&self) -> bool {
         self.bookmarked_only
+    }
+
+    pub fn toggle_bookmarked_only(&mut self, cx: &mut Context<Self>) {
+        self.bookmarked_only = !self.bookmarked_only;
+        cx.notify();
+    }
+
+    pub fn toggle_list_open(&mut self, cx: &mut Context<Self>) {
+        if self.entries.len() <= 1 {
+            self.list_open = false;
+            return;
+        }
+        self.list_open = !self.list_open;
+        if self.list_open {
+            self.cancel_leave_timer();
+            self.reset_exploration_fields();
+        }
+        cx.notify();
+    }
+
+    pub fn close_list(&mut self, cx: &mut Context<Self>) {
+        if self.list_open {
+            self.list_open = false;
+            cx.notify();
+        }
     }
 
     pub fn step_turn(
@@ -870,6 +927,7 @@ impl TurnJumpRail {
         if scope_changed {
             self.range_stack.clear();
             self.bookmarked_only = false;
+            self.list_open = false;
             self.last_geometry = None;
             self.reset_exploration_fields();
             return true;
@@ -880,12 +938,13 @@ impl TurnJumpRail {
             self.range_stack
                 .retain(|r| r.end <= self.entries.len() && r.start < r.end);
         }
-        if self.entries.len() <= 1 {
+        if should_close_list_for_entries(self.entries.len()) {
             self.range_stack.clear();
+            reset_list_on_close(&mut self.list_open);
         }
         let should_close = prev_explored_id
             .is_some_and(|id| !self.entries.iter().any(|e| e.id == id))
-            || self.entries.len() <= 1;
+            || should_close_list_for_entries(self.entries.len());
         if should_close {
             self.reset_exploration_fields();
         } else if let Some(explored_id) = self.explored_id.clone()
@@ -923,6 +982,7 @@ impl TurnJumpRail {
         self.entries_rev = self.entries_rev.wrapping_add(1);
         self.has_more_before = false;
         self.bookmarked_only = false;
+        self.list_open = false;
         self.active_id = None;
         self.range_stack.clear();
         self.last_geometry = None;
@@ -931,6 +991,11 @@ impl TurnJumpRail {
     }
 
     pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.list_open {
+            self.list_open = false;
+            cx.notify();
+            return true;
+        }
         if self.range_stack.pop().is_some() {
             self.explored_slot = None;
             self.explored_id = None;
@@ -951,8 +1016,9 @@ impl TurnJumpRail {
         false
     }
 
-    pub fn close_immediately(&mut self, cx: &mut Context<Self>) {
-        let had = self.explored_slot.is_some()
+    pub fn close_quiet(&mut self) -> bool {
+        let had = reset_list_on_close(&mut self.list_open)
+            || self.explored_slot.is_some()
             || self.explored_id.is_some()
             || self.pointer_in_rail
             || self.pointer_in_bridge
@@ -961,7 +1027,11 @@ impl TurnJumpRail {
             || self.keyboard_exploring
             || self.status_feedback.is_some();
         self.reset_exploration_fields();
-        if had {
+        had
+    }
+
+    pub fn close_immediately(&mut self, cx: &mut Context<Self>) {
+        if self.close_quiet() {
             cx.notify();
         }
     }
@@ -1203,6 +1273,7 @@ impl TurnJumpRail {
 
     fn jump_to_explored_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(entry) = self.entries.get(idx).cloned() {
+            self.list_open = false;
             self.range_stack.clear();
             self.last_geometry = None;
             self.slot_cache = None;
@@ -1296,6 +1367,465 @@ impl TurnJumpRail {
     }
 }
 
+pub fn render_turn_jump_rail_header_bar(
+    rail: &Entity<TurnJumpRail>,
+    theme_mode: ThemeMode,
+    list_viewport_bounds: Bounds<Pixels>,
+    cx: &mut gpui::App,
+) -> Option<AnyElement> {
+    let palette = ThemePalette::for_mode(theme_mode);
+    let (
+        active_idx,
+        total_entries,
+        bookmark_count,
+        bookmarked_only,
+        list_open,
+        active_id,
+        status_feedback,
+        list_items,
+        trigger_bounds_cell,
+    ) = rail.update(cx, |this, _| {
+        if this.entries.len() <= 1 {
+            this.list_open = false;
+            return None;
+        }
+        let active_idx = this
+            .active_id
+            .as_deref()
+            .and_then(|id| this.entries.iter().position(|e| e.id == id))
+            .unwrap_or_else(|| this.entries.len().saturating_sub(1));
+        let total_entries = this.entries.len();
+        let bookmark_count = this.entries.iter().filter(|e| e.bookmarked).count();
+        let list_items: Vec<(usize, TurnRailEntry)> = if this.list_open {
+            filtered_turn_entries(&this.entries, this.bookmarked_only)
+                .into_iter()
+                .map(|(ix, item)| (ix, item.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some((
+            active_idx,
+            total_entries,
+            bookmark_count,
+            this.bookmarked_only,
+            this.list_open,
+            this.active_id.clone(),
+            this.status_feedback,
+            list_items,
+            this.list_trigger_bounds.clone(),
+        ))
+    })?;
+
+    let vw: f32 = list_viewport_bounds.size.width.into();
+    let vh: f32 = list_viewport_bounds.size.height.into();
+    let origin_x: f32 = list_viewport_bounds.origin.x.into();
+    let origin_y: f32 = list_viewport_bounds.origin.y.into();
+
+    let rail_for_trigger = rail.clone();
+    let trigger_icon = if bookmarked_only || bookmark_count > 0 {
+        IconName::BookmarkFilled
+    } else {
+        IconName::Bookmark
+    };
+    let trigger_label = if bookmark_count > 0 {
+        format!(
+            "바로가기 {} / {} · {}",
+            active_idx + 1,
+            total_entries,
+            bookmark_count
+        )
+    } else {
+        format!("바로가기 {} / {}", active_idx + 1, total_entries)
+    };
+    let trigger_bounds_probe = trigger_bounds_cell.clone();
+    let trigger_btn = div()
+        .id("turn-jump-rail-list-trigger")
+        .flex_shrink_0()
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::MD))
+        .border_1()
+        .border_color(if list_open || bookmarked_only {
+            rgb(palette.line2)
+        } else {
+            rgb(palette.border_subtle)
+        })
+        .bg(rgb(palette.surface_card))
+        .when(list_open || bookmarked_only, |el| el.bg(rgba(palette.sel)))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(palette.hov)))
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .child(icon_svg(
+            trigger_icon,
+            space::S3U,
+            rgb(if bookmarked_only || bookmark_count > 0 {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            })
+            .into(),
+        ))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(palette.text_primary))
+                .whitespace_nowrap()
+                .child(trigger_label),
+        )
+        .child(icon_svg(
+            IconName::ChevronDown,
+            space::S3U,
+            rgb(palette.text_tertiary).into(),
+        ))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            rail_for_trigger.update(cx, |this, cx| {
+                this.toggle_list_open(cx);
+            });
+        });
+
+    let mut header_bar = div()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
+        .border_b_1()
+        .border_color(rgb(palette.border_subtle))
+        .bg(rgb(palette.bg))
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .on_children_prepainted(move |children, _, _| {
+            trigger_bounds_probe.set(children.first().copied());
+        })
+        .child(trigger_btn);
+
+    if list_open && vh > 0.0 {
+        let rail_for_filter = rail.clone();
+        let rail_for_close = rail.clone();
+        let rail_for_outside = rail.clone();
+        let trigger_bounds_out = trigger_bounds_cell;
+        let popover_width = (turn_rail::CARD_MAX_WIDTH + turn_rail::CARD_MIN_WIDTH)
+            .min((vw - space::S6U).max(turn_rail::CARD_MIN_WIDTH));
+        let popover_max_h = compute_list_popover_max_height(vh);
+        let anchor_x = origin_x + space::S3U;
+        let anchor_y = origin_y + space::S1U;
+        let filtered_count = list_items.len();
+
+        let filter_btn = div()
+            .id("turn-jump-rail-filter-bookmarked")
+            .px(px(space::S2U))
+            .py(px(space::S1U))
+            .rounded(px(radius::SM))
+            .border_1()
+            .border_color(if bookmarked_only {
+                rgb(palette.line2)
+            } else {
+                rgb(palette.border_subtle)
+            })
+            .bg(crate::theme::transparent())
+            .when(bookmarked_only, |el| el.bg(rgba(palette.sel)))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(palette.hov)))
+            .flex()
+            .items_center()
+            .gap(px(space::S1U))
+            .child(icon_svg(
+                if bookmarked_only {
+                    IconName::BookmarkFilled
+                } else {
+                    IconName::Bookmark
+                },
+                space::S3U,
+                rgb(if bookmarked_only {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                })
+                .into(),
+            ))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(if bookmarked_only {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    }))
+                    .whitespace_nowrap()
+                    .child("책갈피만"),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                rail_for_filter.update(cx, |this, cx| {
+                    this.toggle_bookmarked_only(cx);
+                });
+            });
+
+        let close_btn = render_icon_button_sm(
+            "turn-jump-rail-list-close",
+            IconName::Close,
+            "대화 턴 목록 닫기",
+            palette,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            rail_for_close.update(cx, |this, cx| {
+                this.close_list(cx);
+            });
+        });
+
+        let mut list_body = div()
+            .id("turn-jump-rail-list-scroll")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U));
+
+        if list_items.is_empty() {
+            list_body = list_body.child(
+                div()
+                    .id("turn-jump-rail-filter-empty")
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S4U))
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child("책갈피한 턴이 아직 없어요."),
+            );
+        } else {
+            for (orig_idx, item) in list_items {
+                let is_current = active_id.as_deref() == Some(item.id.as_str());
+                let is_bookmarked = item.bookmarked;
+                let rail_for_jump = rail.clone();
+                let rail_for_bm = rail.clone();
+                let item_for_bm = item.clone();
+                let preview_text = if item.preview.is_empty() {
+                    if item.streaming {
+                        "답변 작성 중…".to_string()
+                    } else {
+                        "표시할 답변 없음".to_string()
+                    }
+                } else {
+                    item.preview.clone()
+                };
+                let row = div()
+                    .id(("turn-jump-rail-list-row", orig_idx))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(crate::theme::transparent())
+                    .when(is_current, |el| el.bg(rgba(palette.sel)))
+                    .flex()
+                    .items_start()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .id(("turn-jump-rail-list-jump", orig_idx))
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(palette.hov)))
+                            .rounded(px(radius::XS))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                rail_for_jump.update(cx, |this, cx| {
+                                    this.jump_to_explored_index(orig_idx, window, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.text_tertiary))
+                                            .child(format!("{}", orig_idx + 1)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(type_scale::UI))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.text_primary))
+                                            .child(item.title),
+                                    ),
+                            )
+                            .when_some(item.speaker_label, |col, label| {
+                                col.child(
+                                    div()
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.text_secondary))
+                                        .truncate()
+                                        .child(label),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child(preview_text),
+                            ),
+                    )
+                    .child(
+                        render_icon_button_sm(
+                            ("turn-jump-rail-list-bookmark", orig_idx),
+                            if is_bookmarked {
+                                IconName::BookmarkFilled
+                            } else {
+                                IconName::Bookmark
+                            },
+                            if is_bookmarked {
+                                "책갈피 해제"
+                            } else {
+                                "이 기기에 저장"
+                            },
+                            palette,
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            perform_bookmark_toggle(&rail_for_bm, item_for_bm.clone(), cx);
+                        }),
+                    );
+                list_body = list_body.child(row);
+            }
+        }
+
+        let popover = popover_surface_flat(palette)
+            .id("turn-jump-rail-list-popover")
+            .occlude()
+            .w(px(popover_width))
+            .max_h(px(popover_max_h))
+            .p(px(space::S2_5U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down_out(move |event, _, cx| {
+                if !trigger_bounds_out
+                    .get()
+                    .is_some_and(|bounds| bounds.contains(&event.position))
+                {
+                    rail_for_outside.update(cx, |this, cx| {
+                        this.close_list(cx);
+                    });
+                }
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pb(px(space::S1_5U))
+                    .border_b_1()
+                    .border_color(rgb(palette.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .whitespace_nowrap()
+                                    .child("바로가기"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .whitespace_nowrap()
+                                    .child(format!("{filtered_count}/{total_entries}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .child(filter_btn)
+                            .child(close_btn),
+                    ),
+            )
+            .when_some(status_feedback, |el, (msg, is_error)| {
+                el.child(
+                    div()
+                        .id("turn-jump-rail-status-feedback")
+                        .w_full()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(if is_error {
+                            palette.failed
+                        } else {
+                            palette.done
+                        }))
+                        .child(msg),
+                )
+            })
+            .child(list_body);
+
+        header_bar = header_bar.child(
+            deferred(
+                anchored()
+                    .position(point(px(anchor_x), px(anchor_y)))
+                    .child(popover),
+            )
+            .with_priority(turn_rail::PREVIEW_PRIORITY),
+        );
+    }
+
+    Some(header_bar.into_any_element())
+}
+
 pub fn render_turn_jump_rail(
     rail: &Entity<TurnJumpRail>,
     theme_mode: ThemeMode,
@@ -1305,21 +1835,13 @@ pub fn render_turn_jump_rail(
     cx: &mut gpui::App,
 ) -> Option<AnyElement> {
     let palette = ThemePalette::for_mode(theme_mode);
-    let (
-        geom,
-        slots,
-        explored_slot,
-        explored_idx,
-        explored_entry,
-        is_expanded,
-        has_more_before,
-        focus_handle,
-        card_focus_handle,
-        bookmark_focus_handle,
-        status_feedback,
-    ) = rail.update(cx, |this, cx| {
+    let snapshot = rail.update(cx, |this, cx| {
         this.ensure_focus_subscriptions(window, cx);
         this.set_layout_inputs(viewport_bounds, measured_column_left);
+        if this.entries.len() <= 1 {
+            this.list_open = false;
+            return None;
+        }
         let geom = this.compute_geometry(viewport_bounds)?;
         this.last_geometry = Some(geom);
         this.sync_explored_slot_for_geometry(&geom);
@@ -1344,9 +1866,25 @@ pub fn render_turn_jump_rail(
         ))
     })?;
 
+    let (
+        geom,
+        slots,
+        explored_slot,
+        explored_idx,
+        explored_entry,
+        is_expanded,
+        has_more_before,
+        focus_handle,
+        card_focus_handle,
+        bookmark_focus_handle,
+        status_feedback,
+    ) = snapshot;
+
     let vh: f32 = viewport_bounds.size.height.into();
     let origin_x: f32 = viewport_bounds.origin.x.into();
     let origin_y: f32 = viewport_bounds.origin.y.into();
+
+    let mut wrapper = div().id("turn-jump-rail-root").absolute().inset_0();
 
     let rail_tick_color = Hsla::from(rgb(palette.text_primary));
     let slots_for_paint = slots.clone();
@@ -1505,11 +2043,7 @@ pub fn render_turn_jump_rail(
         )
         .child(rail_canvas);
 
-    let mut wrapper = div()
-        .id("turn-jump-rail-root")
-        .absolute()
-        .inset_0()
-        .child(hit_strip);
+    wrapper = wrapper.child(hit_strip);
 
     if is_expanded {
         if let Some(back_y) = geom.back_button_y {
@@ -1724,7 +2258,11 @@ pub fn render_turn_jump_rail(
                     .text_size(px(turn_rail::CARD_BODY_SIZE))
                     .line_height(px(turn_rail::CARD_BODY_LINE_HEIGHT))
                     .text_color(rgb(palette.text_tertiary))
-                    .child(status_feedback.map(str::to_string).unwrap_or(body_text)),
+                    .child(
+                        status_feedback
+                            .map(|(msg, _)| msg.to_string())
+                            .unwrap_or(body_text),
+                    ),
             );
 
         let overlay = div()
@@ -2072,6 +2610,32 @@ mod tests {
         }
         assert_eq!(adjacent_turn_index(&entries, 2, 1, true), None);
         assert_eq!(adjacent_turn_index(&entries, 2, -1, true), None);
+    }
+
+    #[test]
+    fn filtered_turn_entries_returns_only_bookmarked_turns_in_order() {
+        let mut entries = sample_entries(5);
+        entries[4].bookmarked = true;
+        assert_eq!(filtered_turn_entries(&entries, false).len(), 5);
+        let only_bm = filtered_turn_entries(&entries, true);
+        let indices: Vec<usize> = only_bm.iter().map(|(ix, _)| *ix).collect();
+        assert_eq!(indices, vec![2, 4]);
+        for entry in &mut entries {
+            entry.bookmarked = false;
+        }
+        assert!(filtered_turn_entries(&entries, true).is_empty());
+    }
+
+    #[test]
+    fn list_popover_max_height_clamps_to_remaining_height_at_400x380() {
+        assert_eq!(compute_list_popover_max_height(0.0), 0.0);
+        assert_eq!(compute_list_popover_max_height(-24.0), 0.0);
+        assert_eq!(compute_list_popover_max_height(space::S2U), 0.0);
+        assert_eq!(compute_list_popover_max_height(f32::NAN), 0.0);
+        let remaining_400x380 = 50.0;
+        let max_h = compute_list_popover_max_height(remaining_400x380);
+        assert!(max_h < remaining_400x380);
+        assert_eq!(max_h, remaining_400x380 - space::S3U);
     }
 
     #[test]

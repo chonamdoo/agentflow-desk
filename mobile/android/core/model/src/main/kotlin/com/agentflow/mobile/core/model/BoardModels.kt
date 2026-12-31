@@ -299,7 +299,13 @@ data class NotificationEntry(
     val cardState: CardState,
     val sessionId: String? = null,
     val rawKind: String = kindTag,
-)
+    val projectId: String? = null,
+    val requestId: String? = null,
+) {
+    val isWorkTaskRequest: Boolean
+        get() = id.startsWith(WORK_TASK_REQUEST_PREFIX) ||
+            requestId?.startsWith(WORK_TASK_REQUEST_PREFIX) == true
+}
 
 data class NotificationChip(val filter: NotificationFilter, val count: Int)
 

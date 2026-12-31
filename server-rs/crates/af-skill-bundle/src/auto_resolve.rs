@@ -1,13 +1,18 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::SkillBundleError;
+use crate::lock::is_lower_hex;
 use crate::registry::{ReviewedRelease, reviewed_releases};
+use crate::skill_md::is_valid_skill_name;
+use crate::store::SKILL_MD;
+use crate::tree::sha256_lower_hex;
 
 /// Default maximum number of auto-resolved skills returned per query.
 pub const DEFAULT_MAX_AUTO_SKILLS: usize = 6;
@@ -2320,4 +2325,476 @@ pub fn resolve_auto_skills(
         max_skills,
         DEFAULT_AUTO_SKILLS_BYTE_BUDGET,
     )
+}
+
+pub const EMBEDDED_REVIEWED_CATALOG_SOURCE: &str = "embedded_reviewed";
+pub const CATALOG_DESCRIPTION_MAX_BYTES: usize = 512;
+
+const CATALOG_SOURCE_MAX_BYTES: usize = 64;
+const CATALOG_NAME_MAX_BYTES: usize = 128;
+const CATALOG_VERSION_MAX_BYTES: usize = 64;
+const CATALOG_ORIGIN_MAX_BYTES: usize = 128;
+const REDACTED_CATALOG_DESCRIPTION: &str = "[redacted description]";
+const CATALOG_SNAPSHOT_DOMAIN: &[u8] = b"af-skill-catalog-v1\0";
+
+static EMBEDDED_SKILL_CATALOG: OnceLock<Result<RegisteredSkillCatalog, String>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillCatalogEntry {
+    pub source: String,
+    pub id: String,
+    pub version: String,
+    pub name: String,
+    pub description: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_count: Option<usize>,
+}
+
+impl SkillCatalogEntry {
+    pub fn pinned_ref(&self) -> String {
+        format!("{}@sha256:{}", self.id, self.sha256)
+    }
+
+    pub fn source_key(&self) -> (&str, &str) {
+        (self.source.as_str(), self.id.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredSkillCatalog {
+    entries: Vec<SkillCatalogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCatalogPage {
+    pub scope_key: String,
+    pub snapshot_sha256: String,
+    pub total_count: usize,
+    pub offset: usize,
+    pub entries: Vec<SkillCatalogEntry>,
+    pub next_cursor: Option<String>,
+}
+
+fn is_disallowed_catalog_char(ch: char) -> bool {
+    ch.is_control() || af_redact::is_bidi_or_invisible_control(ch) || matches!(ch, '<' | '>')
+}
+
+fn validate_catalog_source(raw: &str) -> Result<String, SkillBundleError> {
+    let bytes = raw.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= CATALOG_SOURCE_MAX_BYTES
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-')
+        })
+        && !raw.contains("..");
+    if !valid {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_source",
+            format!("Invalid catalog source identifier '{raw}'"),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_catalog_version(raw: &str) -> Result<String, SkillBundleError> {
+    let valid = !raw.is_empty()
+        && raw.len() <= CATALOG_VERSION_MAX_BYTES
+        && raw != "."
+        && !raw.contains("..")
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw
+            .chars()
+            .any(|c| c.is_whitespace() || is_disallowed_catalog_char(c));
+    if !valid {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_version",
+            format!("Invalid catalog version '{raw}'"),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_catalog_name(raw: &str) -> Result<String, SkillBundleError> {
+    let valid = !raw.is_empty()
+        && raw == raw.trim()
+        && raw.len() <= CATALOG_NAME_MAX_BYTES
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.chars().any(is_disallowed_catalog_char)
+        && af_redact::redact_sensitive_text_untruncated(raw) == raw;
+    if !valid {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_name",
+            "Catalog entry name is missing or contains disallowed characters",
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn sanitize_catalog_description(raw: &str) -> Result<String, SkillBundleError> {
+    if af_redact::redact_sensitive_text_untruncated(raw) != raw {
+        return Ok(REDACTED_CATALOG_DESCRIPTION.to_string());
+    }
+    let one_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_description",
+            "Catalog entry description is required",
+        ));
+    }
+    if af_redact::redact_sensitive_text_untruncated(&one_line) != one_line {
+        return Ok(REDACTED_CATALOG_DESCRIPTION.to_string());
+    }
+    let cleaned: String = one_line
+        .chars()
+        .map(|c| {
+            if is_disallowed_catalog_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_description",
+            "Catalog entry description is empty after sanitization",
+        ));
+    }
+    if af_redact::redact_sensitive_text_untruncated(&cleaned) != cleaned {
+        return Ok(REDACTED_CATALOG_DESCRIPTION.to_string());
+    }
+    if cleaned.len() <= CATALOG_DESCRIPTION_MAX_BYTES {
+        return Ok(cleaned);
+    }
+    let ellipsis = '…';
+    let budget = CATALOG_DESCRIPTION_MAX_BYTES.saturating_sub(ellipsis.len_utf8());
+    let mut out = String::new();
+    for ch in cleaned.chars() {
+        if out.len() + ch.len_utf8() > budget {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push(ellipsis);
+    Ok(out)
+}
+
+fn normalize_catalog_pin(raw: &str) -> Result<String, SkillBundleError> {
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    if !is_lower_hex(hex, 64) {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_pin",
+            "Catalog entry pin must be a 64-character lowercase sha256 hex digest",
+        ));
+    }
+    Ok(hex.to_string())
+}
+
+fn validate_catalog_origin(raw: Option<&str>) -> Result<Option<String>, SkillBundleError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let valid = !val.is_empty()
+        && val == val.trim()
+        && val.len() <= CATALOG_ORIGIN_MAX_BYTES
+        && !val.contains('/')
+        && !val.contains('\\')
+        && !val.chars().any(is_disallowed_catalog_char)
+        && af_redact::redact_sensitive_text_untruncated(val) == val;
+    if !valid {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_origin",
+            "Catalog entry origin is empty or contains disallowed characters",
+        ));
+    }
+    Ok(Some(val.to_string()))
+}
+
+fn validate_catalog_entry(entry: SkillCatalogEntry) -> Result<SkillCatalogEntry, SkillBundleError> {
+    let source = validate_catalog_source(&entry.source)?;
+    if !is_valid_skill_name(&entry.id) {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_id",
+            format!("Invalid catalog skill id '{}'", entry.id),
+        ));
+    }
+    let version = validate_catalog_version(&entry.version)?;
+    let name = validate_catalog_name(&entry.name)?;
+    let description = sanitize_catalog_description(&entry.description)?;
+    let sha256 = normalize_catalog_pin(&entry.sha256)?;
+    let origin = validate_catalog_origin(entry.origin.as_deref())?;
+    Ok(SkillCatalogEntry {
+        source,
+        id: entry.id,
+        version,
+        name,
+        description,
+        sha256,
+        origin,
+        body_bytes: entry.body_bytes,
+        reference_count: entry.reference_count,
+    })
+}
+
+fn validate_catalog_scope_key(scope_key: &str) -> Result<(), SkillBundleError> {
+    if scope_key.is_empty()
+        || scope_key != scope_key.trim()
+        || scope_key.chars().any(is_disallowed_catalog_char)
+    {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_scope",
+            "Catalog scope key must be non-empty without surrounding whitespace or control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            buf.push(1);
+            push_len_prefixed(buf, text.as_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn push_opt_u64(buf: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(num) => {
+            buf.push(1);
+            buf.extend_from_slice(&num.to_be_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn parse_catalog_cursor(raw: &str) -> Result<(usize, &str), SkillBundleError> {
+    let Some((offset_str, digest)) = raw.split_once(':') else {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_cursor",
+            "Catalog cursor must be formatted as '<offset>:<sha256>'",
+        ));
+    };
+    if offset_str.is_empty() || !offset_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_cursor",
+            "Catalog cursor offset must be an unsigned decimal integer",
+        ));
+    }
+    let offset = offset_str.parse::<usize>().map_err(|_| {
+        SkillBundleError::rejected("invalid_catalog_cursor", "Catalog cursor offset overflow")
+    })?;
+    if !is_lower_hex(digest, 64) {
+        return Err(SkillBundleError::rejected(
+            "invalid_catalog_cursor",
+            "Catalog cursor digest must be 64 lowercase hex characters",
+        ));
+    }
+    Ok((offset, digest))
+}
+
+impl RegisteredSkillCatalog {
+    pub fn from_entries(entries: Vec<SkillCatalogEntry>) -> Result<Self, SkillBundleError> {
+        let mut validated = Vec::with_capacity(entries.len());
+        for entry in entries {
+            validated.push(validate_catalog_entry(entry)?);
+        }
+        validated.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.sha256.cmp(&b.sha256))
+        });
+        let mut seen = BTreeSet::new();
+        for entry in &validated {
+            if !seen.insert((entry.source.as_str(), entry.id.as_str())) {
+                return Err(SkillBundleError::rejected(
+                    "duplicate_catalog_entry",
+                    format!(
+                        "Duplicate catalog entry for source '{}' and id '{}'",
+                        entry.source, entry.id
+                    ),
+                ));
+            }
+        }
+        Ok(Self { entries: validated })
+    }
+
+    pub fn from_reviewed_releases(releases: &[ReviewedRelease]) -> Result<Self, SkillBundleError> {
+        let mut latest_by_id: BTreeMap<&str, &ReviewedRelease> = BTreeMap::new();
+        for release in releases {
+            if !release.release.revoked
+                && !release.release.purged
+                && release.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            {
+                latest_by_id.insert(release.id.as_str(), release);
+            }
+        }
+        let mut entries = Vec::with_capacity(latest_by_id.len());
+        for release in latest_by_id.into_values() {
+            if release.release.provenance.origin.trim().is_empty() {
+                return Err(SkillBundleError::rejected(
+                    "missing_catalog_origin",
+                    format!(
+                        "Reviewed release {}@{} is missing provenance origin",
+                        release.id, release.release.version
+                    ),
+                ));
+            }
+            let reference_count = release
+                .release
+                .files
+                .iter()
+                .filter(|file| file.rel_path != SKILL_MD)
+                .count();
+            entries.push(SkillCatalogEntry {
+                source: EMBEDDED_REVIEWED_CATALOG_SOURCE.to_string(),
+                id: release.id.clone(),
+                version: release.release.version.clone(),
+                name: release.parsed.name.clone(),
+                description: release.parsed.description.clone(),
+                sha256: release.release.tree.sha256.clone(),
+                origin: Some(release.release.provenance.origin.clone()),
+                body_bytes: Some(release.release.body.bytes),
+                reference_count: Some(reference_count),
+            });
+        }
+        Self::from_entries(entries)
+    }
+
+    pub fn merge(&self, other: &Self) -> Result<Self, SkillBundleError> {
+        let mut combined = Vec::with_capacity(self.entries.len() + other.entries.len());
+        combined.extend(self.entries.iter().cloned());
+        combined.extend(other.entries.iter().cloned());
+        Self::from_entries(combined)
+    }
+
+    pub fn entries(&self) -> &[SkillCatalogEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn find(&self, source: &str, id: &str) -> Option<&SkillCatalogEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.source == source && entry.id == id)
+    }
+
+    pub fn snapshot_sha256(&self, scope_key: &str) -> Result<String, SkillBundleError> {
+        validate_catalog_scope_key(scope_key)?;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(CATALOG_SNAPSHOT_DOMAIN);
+        push_len_prefixed(&mut buf, scope_key.as_bytes());
+        buf.extend_from_slice(&(self.entries.len() as u64).to_be_bytes());
+        for entry in &self.entries {
+            push_len_prefixed(&mut buf, entry.source.as_bytes());
+            push_len_prefixed(&mut buf, entry.id.as_bytes());
+            push_len_prefixed(&mut buf, entry.version.as_bytes());
+            push_len_prefixed(&mut buf, entry.name.as_bytes());
+            push_len_prefixed(&mut buf, entry.description.as_bytes());
+            push_len_prefixed(&mut buf, entry.sha256.as_bytes());
+            push_opt_str(&mut buf, entry.origin.as_deref());
+            push_opt_u64(&mut buf, entry.body_bytes);
+            push_opt_u64(&mut buf, entry.reference_count.map(|n| n as u64));
+        }
+        Ok(sha256_lower_hex(&buf))
+    }
+
+    pub fn list_page(
+        &self,
+        scope_key: &str,
+        page_size: usize,
+        cursor: Option<&str>,
+    ) -> Result<SkillCatalogPage, SkillBundleError> {
+        if page_size == 0 {
+            return Err(SkillBundleError::rejected(
+                "invalid_page_size",
+                "Catalog page size must be greater than 0",
+            ));
+        }
+        let snapshot_sha256 = self.snapshot_sha256(scope_key)?;
+        let offset = match cursor {
+            None => 0usize,
+            Some(raw) => {
+                let (parsed_offset, digest) = parse_catalog_cursor(raw)?;
+                if digest != snapshot_sha256 {
+                    return Err(SkillBundleError::rejected(
+                        "catalog_cursor_scope_mismatch",
+                        "Catalog cursor does not match the current scope or snapshot",
+                    ));
+                }
+                if parsed_offset > self.entries.len() {
+                    return Err(SkillBundleError::rejected(
+                        "invalid_catalog_cursor",
+                        "Catalog cursor offset is out of range",
+                    ));
+                }
+                parsed_offset
+            }
+        };
+        let end = offset.saturating_add(page_size).min(self.entries.len());
+        let next_cursor = (end < self.entries.len()).then(|| format!("{end}:{snapshot_sha256}"));
+        Ok(SkillCatalogPage {
+            scope_key: scope_key.to_string(),
+            snapshot_sha256,
+            total_count: self.entries.len(),
+            offset,
+            entries: self.entries[offset..end].to_vec(),
+            next_cursor,
+        })
+    }
+
+    pub fn list_all(&self, scope_key: &str) -> Result<SkillCatalogPage, SkillBundleError> {
+        self.list_page(scope_key, self.entries.len().max(1), None)
+    }
+}
+
+pub fn registered_embedded_skill_catalog()
+-> Result<&'static RegisteredSkillCatalog, SkillBundleError> {
+    let cached = EMBEDDED_SKILL_CATALOG.get_or_init(|| {
+        let releases = reviewed_releases().map_err(|e| e.to_string())?;
+        RegisteredSkillCatalog::from_reviewed_releases(releases).map_err(|e| e.to_string())
+    });
+    match cached {
+        Ok(catalog) => Ok(catalog),
+        Err(msg) => Err(SkillBundleError::rejected(
+            "catalog_registration_failed",
+            msg.clone(),
+        )),
+    }
+}
+
+pub fn list_embedded_skill_catalog_page(
+    scope_key: &str,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> Result<SkillCatalogPage, SkillBundleError> {
+    registered_embedded_skill_catalog()?.list_page(scope_key, page_size, cursor)
 }

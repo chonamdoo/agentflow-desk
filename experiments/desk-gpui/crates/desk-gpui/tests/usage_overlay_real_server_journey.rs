@@ -20,8 +20,10 @@ use crate::icons::{DeskAssets, brand_logo_with_ring};
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::nara::{
     NaraDisplayLang, UsageOverlayRange, UsageOverlayTab, aggregate_usage_report,
-    group_limit_accounts, map_unavailable_status_label, primary_usable_account_index,
-    render_usage_limit_bar, render_usage_reset_badge, render_usage_stale_banner,
+    format_quota_window_accessibility_label, format_remaining_percent_label,
+    format_used_percent_pair, group_limit_accounts, map_unavailable_status_label,
+    primary_usable_account_index, render_usage_limit_bar, render_usage_limit_bar_with_state,
+    render_usage_reset_badge, render_usage_stale_banner,
 };
 use crate::usage_overlay::{
     UsageFilterMenu, UsageReportCacheKey, current_usage_report_query,
@@ -174,7 +176,12 @@ pub fn run() {
     let db_path = find_server_db(&server.root.join("data"));
     let now = Utc::now();
     let now_rfc = now.to_rfc3339();
-    let plus_2h = (now + Duration::hours(2)).to_rfc3339();
+    let plus_2h_dt = now + Duration::hours(2);
+    let plus_2h = plus_2h_dt.to_rfc3339();
+    let plus_2h_local_hhmm = plus_2h_dt
+        .with_timezone(&chrono::Local)
+        .format("%H:%M")
+        .to_string();
     let plus_3d = (now + Duration::days(3)).to_rfc3339();
     let plus_4d = (now + Duration::days(4)).to_rfc3339();
     let minus_1h = (now - Duration::hours(1)).to_rfc3339();
@@ -200,13 +207,19 @@ pub fn run() {
          INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, profile_dir, enabled, priority, auth_generation, created_at, updated_at)
          VALUES ('acc-cx-1', 'codex', 'default:codex', 'subscription_cli', 'isolated_dir', '{p}/cx1', 1, 0, 1, '{now_rfc}', '{now_rfc}');
          INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, observation_source)
-         VALUES ('acc-cl-1', 'claude', 1, 'five_hour', 'ok', 28.0, '{now_rfc}', '{plus_2h}', 300, '{now_rfc}', NULL, 'official_cli');
+         VALUES ('acc-cl-1', 'claude', 1, 'five_hour', 'ok', 20.0, '{now_rfc}', '{plus_2h}', 300, '{now_rfc}', NULL, 'official_cli');
+         INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, observation_source)
+         VALUES ('acc-cl-1', 'claude', 1, 'weekly', 'ok', 0.0, '{now_rfc}', '{plus_3d}', 10080, '{now_rfc}', NULL, 'official_cli');
          INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, observation_source)
          VALUES ('acc-cl-1', 'claude', 1, 'expired_win', 'ok', 100.0, '{now_rfc}', '{minus_1h}', 300, '{now_rfc}', NULL, 'official_cli');
          INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, observation_source)
          VALUES ('acc-cl-2', 'claude', 1, 'weekly', 'ok', 85.0, '{now_rfc}', '{plus_3d}', 10080, '{now_rfc}', NULL, 'official_cli');
          INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, observation_source)
+         VALUES ('acc-cl-2', 'claude', 1, 'five_hour', 'limited', 100.0, '{now_rfc}', '{plus_2h}', 300, '{now_rfc}', NULL, 'official_cli');
+         INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, observation_source)
          VALUES ('acc-cx-1', 'codex', 1, 'weekly', 'ok', 40.0, NULL, '{plus_4d}', NULL, '{now_rfc}', NULL, 'official_cli');
+         INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, observation_source)
+         VALUES ('acc-cx-1', 'codex', 1, 'unknown_win', 'unknown', NULL, NULL, NULL, NULL, '{now_rfc}', NULL, 'official_cli');
          INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, account_id, model, role, source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, updated_at)
          VALUES ('sess-cl-1', 't-1', 'th-1', 'p-1', 'claude', 'acc-cl-1', 'claude-opus-4-6', 'agent', 'user', 1000, 400, 200, 0, 0, 2.50, '{cur_ts}', '{cur_ts}');
          INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, account_id, model, role, source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, updated_at)
@@ -395,11 +408,127 @@ pub fn run() {
                         assert!(claude_group.accounts.len() >= 2);
                         let primary_idx = primary_usable_account_index(&claude_group.accounts);
                         let primary_acc = &claude_group.accounts[primary_idx];
-                        assert_eq!(primary_acc.lowest_remaining_percent, Some(72));
+                        assert_eq!(primary_acc.account_id, "acc-cl-1");
+                        assert_eq!(primary_acc.lowest_remaining_percent, Some(80));
+                        assert!(!primary_acc.is_exhausted);
+
+                        let five_hour = primary_acc
+                            .windows
+                            .iter()
+                            .find(|w| w.label == "5-hour window")
+                            .expect("five_hour window on acc-cl-1");
+                        assert_eq!(five_hour.remaining_percent, Some(80));
+                        assert_eq!(five_hour.used_percent_display, Some(20));
+                        assert_eq!(
+                            format_remaining_percent_label(
+                                five_hour.remaining_percent,
+                                five_hour.is_sub_one_percent,
+                                NaraDisplayLang::Ko
+                            ),
+                            "80% 남음"
+                        );
+                        assert_eq!(
+                            format_used_percent_pair(
+                                five_hour.remaining_percent,
+                                five_hour.is_sub_one_percent,
+                                NaraDisplayLang::Ko
+                            )
+                            .as_deref(),
+                            Some("20% 사용")
+                        );
                         assert!(
-                            primary_acc.windows.iter().any(|w| w.pace_tick_ratio.is_some()),
+                            five_hour.pace_tick_ratio.is_some(),
                             "window_minutes + future resets_at must produce pace tick"
                         );
+                        let reset_label = five_hour
+                            .resets_at_label
+                            .as_deref()
+                            .expect("five_hour resets_at_label");
+                        assert!(
+                            reset_label.contains(&plus_2h_local_hhmm)
+                                && reset_label.contains("UTC"),
+                            "resets_at_label must include local clock and timezone: {reset_label}"
+                        );
+                        assert!(
+                            five_hour
+                                .measured_at_label
+                                .as_deref()
+                                .is_some_and(|m| m.contains("UTC")),
+                            "measured_at_label must include timezone"
+                        );
+                        let five_hour_a11y = format_quota_window_accessibility_label(
+                            five_hour,
+                            NaraDisplayLang::Ko,
+                        );
+                        assert!(five_hour_a11y.contains("80% 남음(20% 사용)"));
+                        assert!(five_hour_a11y.contains("막대 방향 남음"));
+                        assert!(five_hour_a11y.contains("(호출량 아님)"));
+
+                        let zero_used = primary_acc
+                            .windows
+                            .iter()
+                            .find(|w| w.label == "Weekly")
+                            .expect("real zero-used weekly window on acc-cl-1");
+                        assert_eq!(zero_used.remaining_percent, Some(100));
+                        assert_eq!(zero_used.used_percent_display, Some(0));
+                        assert!(!zero_used.is_exhausted);
+                        assert_eq!(zero_used.quota_origin, "measured");
+                        assert_eq!(
+                            format_used_percent_pair(
+                                zero_used.remaining_percent,
+                                zero_used.is_sub_one_percent,
+                                NaraDisplayLang::Ko
+                            )
+                            .as_deref(),
+                            Some("0% 사용")
+                        );
+                        let zero_used_a11y = format_quota_window_accessibility_label(
+                            zero_used,
+                            NaraDisplayLang::Ko,
+                        );
+                        assert!(zero_used_a11y.contains("100% 남음(0% 사용)"));
+
+                        let expired = primary_acc
+                            .windows
+                            .iter()
+                            .find(|w| w.label == "expired_win")
+                            .expect("expired window on acc-cl-1");
+                        assert!(expired.expired);
+                        assert_eq!(expired.remaining_percent, None);
+                        assert_eq!(expired.last_remaining_percent, Some(0));
+                        assert_eq!(expired.last_used_percent, Some(100));
+                        assert_eq!(expired.pace_tick_ratio, None);
+                        assert!(!expired.is_exhausted);
+                        let expired_a11y = format_quota_window_accessibility_label(
+                            expired,
+                            NaraDisplayLang::Ko,
+                        );
+                        assert!(
+                            expired_a11y.contains("초기화 후 미확인"),
+                            "expired window a11y must not look live: {expired_a11y}"
+                        );
+
+                        let second_acc = claude_group
+                            .accounts
+                            .iter()
+                            .find(|a| a.account_id == "acc-cl-2")
+                            .expect("acc-cl-2 must remain separated from acc-cl-1");
+                        assert!(second_acc.is_exhausted);
+                        assert_eq!(second_acc.lowest_remaining_percent, Some(0));
+                        let exhausted = second_acc
+                            .windows
+                            .iter()
+                            .find(|w| w.label == "5-hour window")
+                            .expect("exhausted five_hour window on acc-cl-2");
+                        assert_eq!(exhausted.remaining_percent, Some(0));
+                        assert_eq!(exhausted.used_percent_display, Some(100));
+                        assert!(exhausted.is_exhausted);
+                        let exhausted_a11y = format_quota_window_accessibility_label(
+                            exhausted,
+                            NaraDisplayLang::Ko,
+                        );
+                        assert!(exhausted_a11y.contains("0% 남음(100% 사용, 소진됨)"));
+                        assert!(exhausted_a11y.contains("막대 방향 남음"));
 
                         let codex_group = groups
                             .iter()
@@ -407,8 +536,35 @@ pub fn run() {
                             .expect("codex group must exist");
                         let codex_acc = &codex_group.accounts[0];
                         assert_eq!(codex_acc.account_label, "내 계정");
-                        assert_eq!(codex_acc.windows[0].measured_at_label, None);
-                        assert_eq!(codex_acc.windows[0].pace_tick_ratio, None);
+                        assert_eq!(codex_acc.lowest_remaining_percent, Some(60));
+                        let codex_weekly = codex_acc
+                            .windows
+                            .iter()
+                            .find(|w| w.label == "Weekly")
+                            .expect("weekly window on acc-cx-1");
+                        assert_eq!(codex_weekly.measured_at_label, None);
+                        assert_eq!(codex_weekly.pace_tick_ratio, None);
+                        assert!(
+                            codex_weekly
+                                .resets_at_label
+                                .as_deref()
+                                .is_some_and(|s| s.contains("UTC"))
+                        );
+                        let unknown_win = codex_acc
+                            .windows
+                            .iter()
+                            .find(|w| w.label == "unknown_win")
+                            .expect("unknown window on acc-cx-1");
+                        assert_eq!(unknown_win.remaining_percent, None);
+                        assert_eq!(unknown_win.used_percent_display, None);
+                        assert_eq!(unknown_win.last_remaining_percent, None);
+                        assert!(!unknown_win.is_exhausted);
+                        assert_eq!(unknown_win.resets_at_label, None);
+                        let unknown_a11y = format_quota_window_accessibility_label(
+                            unknown_win,
+                            NaraDisplayLang::Ko,
+                        );
+                        assert!(unknown_a11y.contains("확인 안 됨, 측정 기록 없음"));
 
                         assert_eq!(
                             map_unavailable_status_label(
@@ -570,6 +726,22 @@ pub fn run() {
                     let _ring = brand_logo_with_ring(24.0, palette);
                     assert!(render_usage_limit_bar(Some(62), Some(0.4), palette).is_some());
                     assert!(render_usage_limit_bar(None, None, palette).is_none());
+                    assert!(
+                        render_usage_limit_bar_with_state(Some(80), false, false, Some(0.4), palette)
+                            .is_some()
+                    );
+                    assert!(
+                        render_usage_limit_bar_with_state(Some(0), true, false, Some(0.4), palette)
+                            .is_some()
+                    );
+                    assert!(
+                        render_usage_limit_bar_with_state(Some(0), false, true, Some(0.4), palette)
+                            .is_some()
+                    );
+                    assert!(
+                        render_usage_limit_bar_with_state(None, false, false, None, palette)
+                            .is_none()
+                    );
                 }
 
                 let focus_handle = app

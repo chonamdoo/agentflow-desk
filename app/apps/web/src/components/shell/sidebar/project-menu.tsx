@@ -40,6 +40,7 @@ export function useProjectMenu(
     entries.push({
       label: t("projectMenu.delete"),
       variant: "destructive",
+      keepFocus: true,
       onSelect: onArchive,
     });
   }

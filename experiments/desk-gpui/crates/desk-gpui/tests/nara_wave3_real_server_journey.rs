@@ -504,10 +504,19 @@ async fn wait_until(
     label: &str,
     pred: impl Fn(&DeskApp) -> bool,
 ) {
+    wait_until_app(cx, app, label, |app, _| pred(app)).await;
+}
+
+async fn wait_until_app(
+    cx: &mut AsyncApp,
+    app: &Entity<DeskApp>,
+    label: &str,
+    pred: impl Fn(&DeskApp, &App) -> bool,
+) {
     let started = Instant::now();
     loop {
         let met = app
-            .read_with(cx, |app, _| pred(app))
+            .read_with(cx, |app, cx| pred(app, cx))
             .unwrap_or_else(|err| panic!("read app: {err}"));
         if met {
             return;
@@ -520,6 +529,39 @@ async fn wait_until(
             .timer(StdDuration::from_millis(25))
             .await;
     }
+}
+
+async fn resize_window_and_draw(
+    cx: &mut AsyncApp,
+    window: AnyWindowHandle,
+    width: f32,
+    height: f32,
+) {
+    let target = size(px(width), px(height));
+    cx.update_window(window, |_, w, _| {
+        w.resize(target);
+    })
+    .expect("resize viewport");
+    let deadline = Instant::now() + StdDuration::from_secs(3);
+    loop {
+        let current = cx
+            .update_window(window, |_, w, _| w.viewport_size())
+            .expect("read viewport size");
+        if current == target {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for viewport resize to {target:?}, got {current:?}"
+        );
+        cx.background_executor()
+            .timer(StdDuration::from_millis(16))
+            .await;
+    }
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw resized viewport");
 }
 
 fn sample_a2ui_express_item(session_id: &str, message_id: &str) -> ThreadItemView {
@@ -1066,23 +1108,36 @@ pub fn run() {
                         app.workspace_rail_width_for_viewport(1100.0, 720.0),
                         crate::theme::nara_layout::SIDEBAR_WIDE_PX
                     );
+                    {
+                        let st = &app.live_surface_panel.read(cx).state;
+                        assert!(
+                            !st.dismissed
+                                && st.has_live_surface_capability()
+                                && st.surfaces.is_empty()
+                                && st.active_surface().is_none()
+                                && !st.connected,
+                            "expected un-dismissed empty mirror with capability: dismissed={} cap={} surfaces={} active={:?} connected={}",
+                            st.dismissed,
+                            st.has_live_surface_capability(),
+                            st.surfaces.len(),
+                            st.active_surface_id,
+                            st.connected,
+                        );
+                    }
                     app.right_panel.close_live_surface();
                     assert!(app.overview_open(960.0, 720.0));
                     app.overview_override = None;
                     app.sync_nara_fold(1440.0, 900.0, cx);
-                    assert!(app.right_panel.live_surface_open);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                    assert!(!app.right_panel.live_surface_open);
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::None);
+                    assert_eq!(app.nara_fold.saved_right_panel(), None);
                     assert!(app.overview_open(1440.0, 900.0));
                     assert_eq!(app.live_surface_width_px, 620.0);
-
-                    app.sync_nara_fold(960.0, 720.0, cx);
-                    app.live_surface_panel.update(cx, |panel, _| {
-                        panel.state.dismiss();
-                    });
-                    app.sync_nara_fold(1440.0, 900.0, cx);
-                    assert!(!app.right_panel.live_surface_open);
-                    app.live_surface_panel.update(cx, |panel, _| {
-                        panel.state.dismissed = false;
-                    });
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
                     app.overview_override = None;
                 })
                 .expect("verify 3->2->1 fold restore");
@@ -1225,13 +1280,257 @@ pub fn run() {
                     .expect("read width after right key");
                 assert_eq!(after_right_w, before_resize_w);
 
+                use crate::features::live_surface::state::LiveSurfacePanelMode;
+
+                app.update(cx, |app, cx| {
+                    app.show_sidebar = true;
+                    app.live_surface_width_px = 620.0;
+                    cx.notify();
+                })
+                .expect("set 620px width");
+                cx.update_window(window, |_, win, cx| win.draw(cx).clear())
+                    .expect("draw 620px mirror baseline");
+
+                let mirror_sid = app
+                    .read_with(cx, |app, cx| {
+                        let st = &app.live_surface_panel.read(cx).state;
+                        assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                        assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                        assert_eq!(st.mode, LiveSurfacePanelMode::RightPanel);
+                        assert!(st.connected && !st.dismissed && app.overview_open(1440.0, 900.0));
+                        assert!(app.sidebar_auto_collapsed_for_live_surface(1440.0, 900.0));
+                        assert_eq!(app.workspace_rail_width_for_viewport(1440.0, 900.0), 0.0);
+                        st.active_surface_id.clone().expect("active mirror id")
+                    })
+                    .expect("read connected mirror baseline");
+
+                let side_w = |ov: bool| {
+                    if ov { 0.0 } else { crate::theme::nara_layout::SIDEBAR_WIDE_PX }
+                };
+                let assert_mirror_fold = |app: &DeskApp, cx: &App, restored: bool, ov: bool| {
+                    let st = &app.live_surface_panel.read(cx).state;
+                    let (rp, saved) = if restored {
+                        (ActiveRightPanel::LiveSurface, None)
+                    } else {
+                        (ActiveRightPanel::None, Some(FoldableRightPanel::LiveSurface))
+                    };
+                    assert_eq!(app.active_right_panel(), rp);
+                    assert_eq!(app.nara_fold.saved_right_panel(), saved);
+                    if restored {
+                        assert_eq!(app.overview_open(1440.0, 900.0), ov);
+                        assert_eq!(app.overview_override, Some((app.center_mode, ov)));
+                        assert_eq!(app.sidebar_auto_collapsed_for_live_surface(1440.0, 900.0), ov);
+                        assert_eq!(app.workspace_rail_width_for_viewport(1440.0, 900.0), side_w(ov));
+                    } else {
+                        assert!(!app.overview_open(960.0, 720.0));
+                        if !ov {
+                            assert_eq!(app.overview_override, Some((app.center_mode, false)));
+                        }
+                    }
+                    assert!(!st.dismissed && st.connected);
+                    assert!(!st.pending_claim_request && !st.holds_local_control_lease);
+                    assert_eq!(st.active_surface_id.as_deref(), Some(mirror_sid.as_str()));
+                    assert_eq!(app.live_surface_width_px, 620.0);
+                    assert_eq!(app.thread_pane.read(cx).composer.text(), "미러 초안 유지");
+                };
+
+                for (label, toggle_before, ov) in [
+                    ("overview-on", false, true),
+                    ("overview-hidden", true, false),
+                    ("overview-reopened", true, true),
+                ] {
+                    if toggle_before {
+                        app.update(cx, |app, cx| {
+                            app.toggle_overview(1440.0, 900.0, cx);
+                            assert_eq!(app.overview_open(1440.0, 900.0), ov);
+                            assert_eq!(app.overview_override, Some((app.center_mode, ov)));
+                            assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                            assert_eq!(
+                                app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                                side_w(ov)
+                            );
+                        })
+                        .expect("toggle overview with connected mirror");
+                    }
+                    for (w, h, tier, open, mode, restored) in [
+                        (
+                            960.0,
+                            720.0,
+                            NaraDesktopTier::Medium,
+                            false,
+                            LiveSurfacePanelMode::Pip,
+                            false,
+                        ),
+                        (
+                            1440.0,
+                            900.0,
+                            NaraDesktopTier::Wide,
+                            true,
+                            LiveSurfacePanelMode::RightPanel,
+                            true,
+                        ),
+                    ] {
+                        resize_window_and_draw(cx, window, w, h).await;
+                        wait_until_app(cx, &app, &format!("mirror {w} ({label})"), |app, cx| {
+                            let st = &app.live_surface_panel.read(cx).state;
+                            app.nara_fold.tier() == tier
+                                && app.right_panel.live_surface_open == open
+                                && st.mode == mode
+                                && (!restored || st.connected)
+                        })
+                        .await;
+                        if restored {
+                            cx.update_window(window, |_, win, cx| win.draw(cx).clear())
+                                .expect("draw restored mirror");
+                        }
+                        app.read_with(cx, |app, cx| assert_mirror_fold(app, cx, restored, ov))
+                            .expect("verify connected mirror fold state");
+                    }
+                }
+
+                let prev_center_mode = app
+                    .read_with(cx, |app, _| app.center_mode)
+                    .expect("read center mode before non-chat roundtrip");
+                let is_collapsed_pip = |app: &DeskApp, cx: &App| {
+                    app.nara_fold.tier() == NaraDesktopTier::Medium
+                        && !app.right_panel.live_surface_open
+                        && app.live_surface_panel.read(cx).state.mode == LiveSurfacePanelMode::Pip
+                };
+                let is_restored_mirror = |app: &DeskApp, cx: &App| {
+                    let st = &app.live_surface_panel.read(cx).state;
+                    app.right_panel.live_surface_open
+                        && st.mode == LiveSurfacePanelMode::RightPanel
+                        && st.connected
+                };
+                let assert_parked_pip =
+                    |app: &DeskApp, cx: &App, saved: Option<FoldableRightPanel>| {
+                        let st = &app.live_surface_panel.read(cx).state;
+                        assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                        assert!(!app.right_panel.live_surface_open);
+                        assert_eq!(app.active_right_panel(), ActiveRightPanel::None);
+                        assert_eq!(st.mode, LiveSurfacePanelMode::Pip);
+                        assert_eq!(app.nara_fold.saved_right_panel(), saved);
+                    };
+
+                for (label, away_mode, deferred_race) in [
+                    ("confirm-roundtrip", crate::CenterMode::Confirm, false),
+                    ("schedule-roundtrip", crate::CenterMode::Schedule, false),
+                    ("deferred-race", crate::CenterMode::Confirm, true),
+                ] {
+                    resize_window_and_draw(cx, window, 960.0, 720.0).await;
+                    wait_until_app(cx, &app, &format!("collapsed before {label}"), is_collapsed_pip)
+                        .await;
+                    if deferred_race {
+                        app.update(cx, |app, cx| {
+                            app.sync_nara_fold(1440.0, 900.0, cx);
+                            assert!(app.right_panel.live_surface_open);
+                            app.center_mode = away_mode;
+                            cx.notify();
+                        })
+                        .expect("leave conversation before deferred restore runs");
+                        wait_until_app(cx, &app, "deferred restore cleared slot", |app, cx| {
+                            !app.right_panel.live_surface_open
+                                && app.live_surface_panel.read(cx).state.mode
+                                    == LiveSurfacePanelMode::Pip
+                        })
+                        .await;
+                    } else {
+                        app.update(cx, |app, cx| {
+                            app.center_mode = away_mode;
+                            cx.notify();
+                        })
+                        .expect("enter non-chat mode while collapsed");
+                    }
+                    resize_window_and_draw(cx, window, 1440.0, 900.0).await;
+                    app.read_with(cx, |app, cx| {
+                        assert_parked_pip(app, cx, Some(FoldableRightPanel::LiveSurface));
+                    })
+                    .expect("verify mirror stays pip while away on wide");
+                    app.update(cx, |app, cx| {
+                        app.center_mode = prev_center_mode;
+                        cx.notify();
+                    })
+                    .expect("return to conversation from non-chat mode");
+                    cx.update_window(window, |_, win, cx| win.draw(cx).clear())
+                        .expect("draw after returning to conversation");
+                    wait_until_app(cx, &app, &format!("restored after {label}"), is_restored_mirror)
+                        .await;
+                    app.read_with(cx, |app, cx| assert_mirror_fold(app, cx, true, true))
+                        .expect("verify mirror restored after away mode");
+                }
+
+                resize_window_and_draw(cx, window, 960.0, 720.0).await;
+                wait_until_app(cx, &app, "mirror collapsed before cap loss", is_collapsed_pip)
+                    .await;
+                app.update(cx, |app, cx| {
+                    app.center_mode = crate::CenterMode::Confirm;
+                    cx.notify();
+                })
+                .expect("enter confirm before capability loss");
+                resize_window_and_draw(cx, window, 1440.0, 900.0).await;
+                let saved_caps = app
+                    .update(cx, |app, cx| {
+                        let prev = app.live_surface_panel.update(cx, |panel, _| {
+                            panel.state.capabilities.take()
+                        });
+                        app.sync_nara_fold(1440.0, 900.0, cx);
+                        assert_eq!(app.nara_fold.saved_right_panel(), None);
+                        assert_eq!(
+                            app.saved_fold_overview_override,
+                            Some((prev_center_mode, true))
+                        );
+                        app.live_surface_panel.update(cx, |panel, _| {
+                            panel.state.capabilities = prev.clone();
+                        });
+                        app.center_mode = prev_center_mode;
+                        cx.notify();
+                        prev
+                    })
+                    .expect("drop capability while parked in confirm");
+                assert!(saved_caps.is_some());
+                cx.update_window(window, |_, win, cx| win.draw(cx).clear())
+                    .expect("draw after returning without ghost restore");
+                app.read_with(cx, |app, cx| {
+                    assert_parked_pip(app, cx, None);
+                    assert_eq!(app.overview_override, Some((prev_center_mode, true)));
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.thread_pane.read(cx).composer.text(), "미러 초안 유지");
+                })
+                .expect("verify no ghost restore and thread state preserved after cap loss");
                 app.update(cx, |app, cx| {
                     app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.expand_to_right_panel(cx);
+                    });
+                })
+                .expect("reopen mirror for dismiss check");
+                wait_until_app(cx, &app, "mirror reopened before dismiss", is_restored_mirror)
+                    .await;
+
+                resize_window_and_draw(cx, window, 960.0, 720.0).await;
+                wait_until_app(cx, &app, "mirror collapsed before dismiss", |app, cx| {
+                    app.nara_fold.tier() == NaraDesktopTier::Medium
+                        && !app.right_panel.live_surface_open
+                        && app.live_surface_panel.read(cx).state.mode == LiveSurfacePanelMode::Pip
+                })
+                .await;
+                app.update(cx, |app, cx| {
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::LiveSurface)
+                    );
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.request_delete_confirmation(cx);
+                        assert!(panel.state.confirm_delete_matches_active());
                         panel.dismiss(cx);
                     });
                     app.right_panel.close_live_surface();
                 })
-                .expect("dismiss live surface via X");
+                .expect("dismiss live surface via X while collapsed");
+                resize_window_and_draw(cx, window, 1440.0, 900.0).await;
+                wait_until_app(cx, &app, "wide after dismissed mirror", |app, _| {
+                    app.nara_fold.tier() == NaraDesktopTier::Wide
+                })
+                .await;
                 let (after_x_status, after_x_body) = http_json(
                     &server_url,
                     "GET",
@@ -1246,15 +1545,18 @@ pub fn run() {
                     "X must keep both server surfaces alive: {after_x_body}"
                 );
                 app.read_with(cx, |app, cx| {
-                    let panel = app.live_surface_panel.read(cx);
-                    assert!(panel.state.dismissed);
-                    assert!(!panel.state.connected);
-                    assert!(!panel.state.holds_local_control_lease);
-                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
-                    assert_eq!(
-                        app.thread_pane.read(cx).composer.text(),
-                        "미러 초안 유지"
+                    let st = &app.live_surface_panel.read(cx).state;
+                    assert!(!app.right_panel.live_surface_open);
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::None);
+                    assert_eq!(app.nara_fold.saved_right_panel(), None);
+                    assert!(st.dismissed && st.mode == LiveSurfacePanelMode::Hidden);
+                    assert!(
+                        !st.connected && !st.holds_local_control_lease && !st.pending_claim_request
                     );
+                    assert!(st.confirm_delete_surface_id.is_none() && st.text_notice.is_none());
+                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.thread_pane.read(cx).composer.text(), "미러 초안 유지");
                 })
                 .expect("verify state preserved after X");
 
@@ -2752,6 +3054,130 @@ pub fn run() {
                     "[pin_order] before={before_pin_order:?} after_server_settle={order_after_settle:?} lower_sid={lower_sid}"
                 );
 
+                app.update(cx, |app, cx| {
+                    let pin_view = |app: &DeskApp, cx: &gpui::App, sid: &str| {
+                        let tasks = &app
+                            .projects
+                            .iter()
+                            .find(|p| p.id == project_id_for_pin)
+                            .expect("project for local pin rollback")
+                            .tasks;
+                        let row_pin = app
+                            .task_pane
+                            .read(cx)
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .expect("visible session row")
+                            .pinned_at
+                            .clone();
+                        let task_pin = tasks
+                            .iter()
+                            .find(|t| t.id == sid)
+                            .expect("visible project task")
+                            .pinned_at
+                            .clone();
+                        let order: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+                        (row_pin, task_pin, order)
+                    };
+                    let visible_sid = app
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id_for_pin)
+                        .and_then(|p| p.tasks.last())
+                        .expect("visible task to pin")
+                        .id
+                        .clone();
+                    let baseline = pin_view(app, cx, &visible_sid);
+                    assert_eq!((&baseline.0, &baseline.1), (&None, &None));
+                    assert_ne!(baseline.2[0], visible_sid);
+
+                    let slot = app.session_slot.clone();
+                    let client_slot = app.backend.shared_client_slot();
+                    let client = client_slot.lock().expect("client slot").take();
+                    assert!(client.is_some());
+                    app.handle_backend_msg(
+                        crate::backend::BackendMsg::RequestToggleSessionPin {
+                            session_id: visible_sid.clone(),
+                            pinned: true,
+                        },
+                        &slot,
+                        cx,
+                    );
+                    *client_slot.lock().expect("client slot") = client;
+                    let optimistic = pin_view(app, cx, &visible_sid);
+                    assert!(optimistic.0.is_some() && optimistic.1.is_some());
+                    assert_eq!(optimistic.2[0], visible_sid);
+
+                    let pending = app
+                        .pending_pin_states
+                        .get(&visible_sid)
+                        .expect("pending pin");
+                    let (connection, seq) = (pending.connection, pending.latest_seq);
+                    app.handle_backend_msg(
+                        crate::backend::BackendMsg::SessionPinUpdated {
+                            session_id: visible_sid.clone(),
+                            connection,
+                            seq,
+                            pinned: true,
+                            result: Err("pin rejected".to_string()),
+                        },
+                        &slot,
+                        cx,
+                    );
+                    assert_eq!(
+                        pin_view(app, cx, &visible_sid),
+                        baseline,
+                        "failed pin must restore the local baseline before any refetch"
+                    );
+                    assert_eq!(
+                        app.action_notice.take(),
+                        Some(("pin rejected".to_string(), true))
+                    );
+                })
+                .expect("roll back failed pin on a visible session");
+
+                app.update(cx, |app, _| {
+                    *app.draft_home_model.lock().expect("home model draft") =
+                        Some(crate::model_picker::ModelSelection {
+                            provider: "codex".to_string(),
+                            model: None,
+                            effort: None,
+                            service_tier: None,
+                        });
+                    app.backend.update_role_provider_defaults(
+                        "disabled",
+                        "codex".to_string(),
+                        None,
+                        None,
+                    );
+                })
+                .expect("send a home model edit the live server rejects");
+                wait_until(cx, &app, "home model error kept after the snapshot", |app| {
+                    app.draft_home_model
+                        .lock()
+                        .expect("home model draft")
+                        .is_none()
+                        && app.action_notice.as_ref().is_some_and(|(msg, is_err)| {
+                            *is_err && msg == "기본 모델을 저장하지 못했습니다. 설정값을 다시 선택해 주세요."
+                        })
+                })
+                .await;
+
+                app.update(cx, |app, _| {
+                    app.backend.update_role_provider_defaults(
+                        "orchestrator",
+                        "codex".to_string(),
+                        None,
+                        None,
+                    );
+                })
+                .expect("retry the home model edit with a valid role");
+                wait_until(cx, &app, "home model error cleared on success", |app| {
+                    app.action_notice.is_none()
+                })
+                .await;
+
                 let (arch_create_st, arch_create_resp) = http_json(
                     &server_url,
                     "POST",
@@ -2895,18 +3321,15 @@ pub fn run() {
                         })
                 })
                 .await;
-                app.read_with(cx, |app, cx| {
-                    let rolled_back = app
-                        .task_pane
-                        .read(cx)
-                        .sessions
+                wait_until(cx, &app, "failed pin refetch drops the stale archived row", |app| {
+                    app.projects
                         .iter()
-                        .find(|s| s.id == archived_sid)
-                        .and_then(|s| s.pinned_at.clone());
-                    assert!(
-                        rolled_back.is_none(),
-                        "expected pin rollback to baseline None on archived session {archived_sid}, got {rolled_back:?}"
-                    );
+                        .find(|p| p.id == project_id_for_pin)
+                        .is_some_and(|p| p.tasks.iter().all(|t| t.id != archived_sid))
+                })
+                .await;
+                expected_rollback_order.retain(|id| *id != archived_sid);
+                app.read_with(cx, |app, cx| {
                     let after_rollback_order: Vec<String> = app
                         .projects
                         .iter()
@@ -2918,7 +3341,7 @@ pub fn run() {
                         .collect();
                     assert_eq!(
                         after_rollback_order, expected_rollback_order,
-                        "expected project task order restored after 409 session_archived rollback"
+                        "expected live task order restored after 409 session_archived rollback and refetch"
                     );
                     assert_eq!(
                         app.thread_pane.read(cx).composer.text(),
@@ -2992,7 +3415,11 @@ async fn verify_settings_overlay_journey(
             app.read_with(cx, |app, cx| {
                 app.settings_open
                     && app.center_mode == initial_mode
-                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
+                    && app
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(w)
             })
         })
         .expect("check settings search focus");
@@ -3032,8 +3459,22 @@ async fn verify_settings_overlay_journey(
         .expect("draw resized settings overlay");
         let mut seen_handles: Vec<gpui::FocusHandle> = Vec::new();
         for spec in [
-            "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "shift-tab", "shift-tab",
-            "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
         ] {
             dispatch_key(cx, spec);
             let (trapped, handle, single_col) = cx
@@ -3173,7 +3614,11 @@ async fn verify_settings_overlay_journey(
         .update_window(window, |_, w, cx| {
             app.read_with(cx, |app, cx| {
                 app.settings_open
-                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
+                    && app
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(w)
             })
         })
         .expect("check Cmd+F focuses settings search");
@@ -3232,7 +3677,10 @@ async fn verify_settings_overlay_journey(
         app.show_mobile_pairing_modal = true;
         app.pending_mobile_pairing_focus = true;
         let opt_in_clean = !app.mobile_pairing_view.read(cx).pending_tailscale_opt_in;
-        assert!(opt_in_clean, "reopening mobile pairing must start without pending opt-in");
+        assert!(
+            opt_in_clean,
+            "reopening mobile pairing must start without pending opt-in"
+        );
         app.handle_backend_msg(
             crate::backend::BackendMsg::CloseMobilePairing,
             &app.session_slot.clone(),
@@ -3246,15 +3694,28 @@ async fn verify_settings_overlay_journey(
         assert!(!app.settings_open);
         assert!(app.usage_overlay.open);
         app.close_usage_overlay(cx);
-        app.open_settings_overlay(Some(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General)), cx);
+        app.open_settings_overlay(
+            Some(crate::SettingsPage::Native(
+                crate::settings_pane::SettingsTab::General,
+            )),
+            cx,
+        );
         assert!(app.settings_open);
         app.select_session_inner(session_id.to_string(), true, None, cx);
-        assert!(!app.settings_open, "select_session_inner must dismiss settings overlay");
+        assert!(
+            !app.settings_open,
+            "select_session_inner must dismiss settings overlay"
+        );
     })
     .expect("verify usage overlay and session jump dismiss settings");
 
     app.update(cx, |app, cx| {
-        app.open_settings_overlay(Some(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::Models)), cx);
+        app.open_settings_overlay(
+            Some(crate::SettingsPage::Native(
+                crate::settings_pane::SettingsTab::Models,
+            )),
+            cx,
+        );
         app.open_subscription = Some(crate::subscription_rail::Selection::All);
     })
     .expect("open subscription popup inside models settings");
@@ -3374,9 +3835,8 @@ async fn verify_settings_overlay_journey(
     );
 
     app.update(cx, |app, cx| {
-        app.remote_attach_progress = Some(
-            crate::remote_attach::RemoteAttachProgress::checking_destination("demo"),
-        );
+        app.remote_attach_progress =
+            Some(crate::remote_attach::RemoteAttachProgress::checking_destination("demo"));
         app.open_settings_overlay(None, cx);
     })
     .expect("open settings while remote_attach_progress is visible");
@@ -3421,9 +3881,8 @@ async fn verify_settings_overlay_journey(
     );
     dispatch_key(cx, "escape");
     app.update(cx, |app, cx| {
-        app.remote_attach_progress = Some(
-            crate::remote_attach::RemoteAttachProgress::checking_destination("demo"),
-        );
+        app.remote_attach_progress =
+            Some(crate::remote_attach::RemoteAttachProgress::checking_destination("demo"));
         app.open_settings_overlay(None, cx);
         app.find_settings(cx);
         app.close_settings_overlay(None, cx);

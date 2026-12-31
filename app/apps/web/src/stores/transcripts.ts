@@ -1,4 +1,10 @@
-import type { AgentEvent, SessionSnapshot, TranscriptMessage } from "@codeden/contracts";
+import type {
+  AgentEvent,
+  LimitNotification,
+  LimitResume,
+  SessionSnapshot,
+  TranscriptMessage,
+} from "@codeden/contracts";
 import { create } from "zustand";
 import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
 import { coversTranscript, mergeTranscripts } from "@/lib/transcript/merge";
@@ -162,6 +168,12 @@ interface TranscriptsState {
   ) => void;
   applyTranscript: (msg: TranscriptMessage) => void;
   removeSession: (sessionId: string) => void;
+  setSessionLimitViews: (
+    sessionId: string,
+    limitResume: LimitResume | null,
+    limitNotification: LimitNotification | null,
+    expectedHostInstanceId?: string | null,
+  ) => void;
   clearSubagentControls: () => void;
   invalidateSubagentControl: (
     sessionId: string,
@@ -467,6 +479,37 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
               ...transcript.items,
               [itemId]: { ...entry, item: stripped },
             },
+          },
+        },
+      };
+    }),
+  setSessionLimitViews: (sessionId, limitResume, limitNotification, expectedHostInstanceId) =>
+    set((s) => {
+      if (
+        expectedHostInstanceId !== undefined &&
+        expectedHostInstanceId !== null &&
+        s.hostInstanceId !== null &&
+        s.hostInstanceId !== expectedHostInstanceId
+      ) {
+        return s;
+      }
+      const existing = s.byId[sessionId];
+      if (!existing) return s;
+      if (
+        expectedHostInstanceId !== undefined &&
+        expectedHostInstanceId !== null &&
+        existing.hostInstanceId &&
+        existing.hostInstanceId !== expectedHostInstanceId
+      ) {
+        return s;
+      }
+      return {
+        byId: {
+          ...s.byId,
+          [sessionId]: {
+            ...existing,
+            limitResume,
+            limitNotification,
           },
         },
       };

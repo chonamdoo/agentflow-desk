@@ -47,6 +47,7 @@ async fn reads_verified_body_only_after_discovery_and_selection() {
             client
                 .read_skill(&pin(), &[], native)
                 .await
+                .ok()
                 .map(|s| s.body)
                 .as_deref(),
             expected
@@ -78,6 +79,7 @@ async fn tool_fallback_requires_discovery_and_verified_body() {
             client
                 .read_skill(&pin(), &[], native)
                 .await
+                .ok()
                 .map(|s| s.body)
                 .as_deref(),
             expected
@@ -134,14 +136,14 @@ fn explicit_pins_take_priority_over_topic_matches() {
 }
 
 #[test]
-fn writing_requests_load_only_matching_skills() {
+fn writing_requests_load_only_named_skills() {
     for (query, expected) in [
         ("안녕", [false, false]),
-        ("업무 메일을 다듬어 줘", [true, false]),
+        ("업무 메일을 다듬어 줘", [false, false]),
         ("테이블 칼럼을 바꿔 줘", [false, false]),
         ("메일 서버 설정 검토", [false, false]),
-        ("에세이 원고 퇴고", [false, true]),
-        ("보고서와 소설을 다듬어 줘", [true, true]),
+        ("에세이 원고 퇴고", [false, false]),
+        ("보고서와 소설을 다듬어 줘", [false, false]),
         ("write-for-work 버전이 뭐야?", [false, false]),
         ("edit-manuscript 적용해 줘", [false, true]),
     ] {
@@ -151,7 +153,17 @@ fn writing_requests_load_only_matching_skills() {
             "{query}"
         );
     }
-    assert!(opted_out("스킬 없이 메일 초안 써 줘", &[]));
+    for phrase in ["스킬 없이", "스킬없이", "스킬  없이", "스킬\t없이"] {
+        let names = ["write-for-work", "edit-manuscript"];
+        let request = format!("{phrase} 메일 초안 써 줘");
+        assert!(opted_out(&selection_query(&request), &names), "{request}");
+        let named = format!("write-for-work {request}");
+        assert!(!opted_out(&named, &names), "{named}");
+        assert!(declines_named_skill(&named, names[0]));
+        assert!(!declines_named_skill(&named, names[1]));
+        let example = format!("메일 초안 써 줘\n> {request}\n```\n{request}\n```");
+        assert!(!opted_out(&selection_query(&example), &names));
+    }
     assert!(opted_out("Draft an email without skills", &[]));
     assert!(requested("/skill example", "example"));
     assert!(!requested("/skill example other", "other"));
@@ -238,7 +250,7 @@ fn sandbox_reads_only_its_own_catalog() {
 async fn failed_host_load_does_not_drop_native_catalog_or_record_a_success() {
     use super::super::{MaterializedSkillInput, materialize_manifest_session};
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-    let prompt = "메일 초안";
+    let prompt = "/skill write-for-work";
     for (transport, native) in [(SkillTransport::Stdio, true), (SkillTransport::Host, false)] {
         let active = materialize_manifest_session(
             &root,
@@ -417,7 +429,7 @@ async fn default_host_skill_transport_delivers_verified_references_and_rejects_t
         "<loaded-skill-reference name=\"codebase-gardener\" rel=\"references/general.md\">"
     ));
     assert!(ok_ctx.prompt.contains(ref_body));
-    assert_eq!(ok_ctx.events.len(), 1);
+    assert!(ok_ctx.events.is_empty());
 
     let bad_bin = write_fake_mcp("fake-mcp-ref-tamper.sh", "TAMPERED_REF_BODY");
     let mut bad_ctx = BotSkillContext {
@@ -492,7 +504,7 @@ async fn native_sep2640_loads_and_verifies_companion_references() {
         json!({"result":{"resultType":"complete","contents":[{"uri":ref_uri,"text":"FAKE"}]}}),
     ]);
     assert!(bad_client.discover().await.unwrap());
-    assert!(bad_client.read_skill(&pin, &refs, true).await.is_none());
+    assert!(bad_client.read_skill(&pin, &refs, true).await.is_err());
 }
 
 #[cfg(unix)]
@@ -617,7 +629,7 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
     ));
     assert!(ok_ctx.prompt.contains(fit_body));
     assert!(!ok_ctx.prompt.contains(big_rel));
-    assert_eq!(ok_ctx.events.len(), 1);
+    assert!(ok_ctx.events.is_empty());
 
     let bad_bin = write_fake_mcp("fake-large-tamper.sh", "TAMPERED_FITTING_REF");
     let mut bad_ctx = BotSkillContext {
@@ -640,7 +652,8 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
 
 #[cfg(unix)]
 #[tokio::test]
-async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejects_tamper() {
+async fn default_host_skill_transport_delivers_verified_body_without_model_event_and_rejects_tamper()
+ {
     use super::super::{MaterializedSkillInput, materialize_manifest_session};
     use std::os::unix::fs::PermissionsExt;
 
@@ -680,11 +693,11 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
     )
     .expect("materialize ok session");
     let mut ok_ctx = BotSkillContext {
-        prompt: "메일 초안을 써 줘".into(),
+        prompt: "/skill write-for-work".into(),
         ..Default::default()
     };
     ok_ctx
-        .attach(ok_session, BotTurnContext::Direct, "메일 초안을 써 줘")
+        .attach(ok_session, BotTurnContext::Direct, "/skill write-for-work")
         .await;
     assert!(ok_ctx.attachment().is_none());
     assert!(
@@ -693,11 +706,7 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
             .contains("<loaded-skill name=\"write-for-work\">")
     );
     assert!(ok_ctx.prompt.contains(verified_body));
-    assert_eq!(ok_ctx.events.len(), 1);
-    assert_eq!(ok_ctx.events[0]["kind"], "skill");
-    assert_eq!(ok_ctx.events[0]["name"], "write-for-work");
-    assert_eq!(ok_ctx.events[0]["status"], "done");
-    assert_eq!(ok_ctx.events[0]["summary"], "MCP 본문 확인");
+    assert!(ok_ctx.events.is_empty());
 
     let bad_bin = write_fake_mcp("fake-mcp-tamper.sh", "TAMPERED_HOST_BODY");
     let bad_session = materialize_manifest_session(
@@ -717,11 +726,11 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
     )
     .expect("materialize bad session");
     let mut bad_ctx = BotSkillContext {
-        prompt: "메일 초안을 써 줘".into(),
+        prompt: "/skill write-for-work".into(),
         ..Default::default()
     };
     bad_ctx
-        .attach(bad_session, BotTurnContext::Direct, "메일 초안을 써 줘")
+        .attach(bad_session, BotTurnContext::Direct, "/skill write-for-work")
         .await;
     assert!(bad_ctx.attachment().is_none());
     assert!(bad_ctx.events.is_empty());
@@ -871,7 +880,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
         missing_meta_with_raw_text,
     ]);
     assert_eq!(bad_client.discover().await, Some(false));
-    assert!(bad_client.read_skill(&pin, &refs, false).await.is_none());
+    assert!(bad_client.read_skill(&pin, &refs, false).await.is_err());
 
     let desk_skills_missing_structured_content = json!({
         "result": {
@@ -894,7 +903,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
         dist_no_sc_client
             .read_skill(&pin, &[], false)
             .await
-            .is_none()
+            .is_err()
     );
 
     let bad_sha_execution = json!({
@@ -915,7 +924,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
         bad_exec_client.server_kind,
         Some(SkillGetServerKind::Execution)
     );
-    assert!(bad_exec_client.read_skill(&pin, &[], false).await.is_none());
+    assert!(bad_exec_client.read_skill(&pin, &[], false).await.is_err());
 
     let mut undiscovered_client = replay(vec![json!({
         "result": {
@@ -928,7 +937,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
         undiscovered_client
             .read_skill(&pin, &[], false)
             .await
-            .is_none()
+            .is_err()
     );
 }
 
@@ -1007,7 +1016,7 @@ async fn bot_skill_context_blocks_no_tools_without_attaching_mcp() {
     )
     .await;
     assert!(allowed_ctx.attachment().is_some());
-    assert_eq!(allowed_ctx.events.len(), 1);
+    assert!(allowed_ctx.events.is_empty());
     assert!(
         allowed_ctx
             .prompt
@@ -1464,7 +1473,10 @@ async fn revoked_reviewed_bot_pin_is_blocked_on_new_turn_and_resume_does_not_esc
         "revoked pin must not attach on a new turn"
     );
     assert!(new_turn_ctx.events.is_empty());
-    assert_eq!(new_turn_ctx.prompt, "/skill project-review");
+    assert_eq!(
+        new_turn_ctx.prompt,
+        "Nara could not verify the requested skill (project-review (skill_revoked)). Do not substitute local files or claim the skill was applied. Report this limitation.\n\n/skill project-review"
+    );
 
     assert_eq!(active_snapshot.pins[0].source, "reviewed");
     assert_eq!(active_snapshot.pins[0].version.as_deref(), Some("1.0.1"));

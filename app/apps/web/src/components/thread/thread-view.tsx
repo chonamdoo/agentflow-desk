@@ -70,6 +70,7 @@ import {
   offlineActionErrorMessage,
   useClientDisconnected,
 } from "@/lib/offline-guard";
+import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import {
   snapshotKey,
   useEarlierTurns,
@@ -399,6 +400,8 @@ export function ThreadView({
   interceptSending,
   deferClearOnIntercept,
   suppressFollowups = false,
+  composerReadOnlyNotice,
+  composerPlaceholder,
 }: {
   sessionId: string;
   hideProjectMenu?: boolean;
@@ -419,6 +422,8 @@ export function ThreadView({
   interceptSending?: boolean;
   deferClearOnIntercept?: boolean;
   suppressFollowups?: boolean;
+  composerReadOnlyNotice?: string | null;
+  composerPlaceholder?: string;
 }) {
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
@@ -672,13 +677,16 @@ export function ThreadView({
   );
   const activeExpressQuestion =
     !activeRespondQuestion &&
+    !isWorkTaskSession(session) &&
     !archived &&
     !sessionArchived &&
     latestExpressQuestion &&
     !submittedExpressEntries.has(latestExpressQuestion.dockKey)
       ? latestExpressQuestion
       : null;
-  const dockedPayload = activeRespondPayload ?? activeExpressQuestion?.payload ?? null;
+  const dockedPayload = composerReadOnlyNotice
+    ? null
+    : (activeRespondPayload ?? activeExpressQuestion?.payload ?? null);
   const activeDockKey = activeRespondQuestion
     ? `respond:${activeRespondQuestion.requestId}`
     : activeExpressQuestion
@@ -1135,6 +1143,7 @@ export function ThreadView({
           }
           earlier={history ? undefined : earlier}
           hideTurnRail={Boolean(history)}
+          preserveScroll={!history && (session.role === "pm" || isWorkTaskSession(session))}
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
           hideScrollToEnd={
@@ -1381,6 +1390,8 @@ export function ThreadView({
                   onInterceptSend={onInterceptSend}
                   interceptSending={interceptSending}
                   deferClearOnIntercept={deferClearOnIntercept}
+                  readOnlyNotice={composerReadOnlyNotice}
+                  placeholderOverride={composerPlaceholder}
                   onMessageSent={() => setScrollSignal((n) => n + 1)}
                   followup={
                     followups &&

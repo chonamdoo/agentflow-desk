@@ -150,6 +150,23 @@ class NotificationsResolveAndPinsTest {
         assertFalse(canResolveInboxEntry(entries[3]))
         assertFalse(canResolveInboxEntry(entries[4]))
         assertFalse(canResolveInboxEntry(entries[5]))
+        assertFalse(
+            canResolveInboxEntry(
+                NotificationEntry(
+                    id = "wreq-mail",
+                    title = "홍보 메일 발송 승인",
+                    kindTag = "승인",
+                    createdAtEpochMs = 1L,
+                    isOpen = true,
+                    isError = false,
+                    cardState = CardState.NEEDS_YOU,
+                    sessionId = "session-mail",
+                    rawKind = "approval",
+                    projectId = "project-1",
+                    requestId = "wreq-mail",
+                ),
+            ),
+        )
 
         val calls = mutableListOf<Pair<String, String>>()
         var darkTheme by mutableStateOf(false)

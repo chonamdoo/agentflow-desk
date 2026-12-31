@@ -543,7 +543,7 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
   return { vitestLog, playwrightLog, viteLog }
 }
 
-test('catalog changes run the current screens and hold a broken prototype independently of components',t=>{
+test('catalog changes run the current screens and hold a broken prototype independently of components',async t=>{
   const {cwd,commit,run}=setup(t)
   const dir='docs/design/nara/'
   const path=dir+'Nara-설정-비교.html'
@@ -568,55 +568,89 @@ test('catalog changes run the current screens and hold a broken prototype indepe
       const argv=process.argv.slice(2)
       const [mode,query]=argv
       appendFileSync('${callsLog}', JSON.stringify(argv)+'\\n')
-      if (['sizes','approvals','onboarding'].includes(mode)&&argv.length>1) process.exit(1)
-      const matched=query==='894행'
+      if (['approvals','onboarding'].includes(mode) ? argv.length!==1 : !['focused','pair'].includes(mode) || !query) process.exit(1)
+      const matched=query!=='__qa_missing_map_row__'
+      const failures=ok?[]:[{rule:'screens',kind:'empty'}]
+      const bad=query==='menus' && readFileSync('${dir}popup-menus.js','utf8').includes('broken')
       console.log(JSON.stringify(mode==='pair' ?
         {matched:Number(matched),targetVisible:matched,errors:0} :
-        {checks:{rows:1,links:1,screens:1,requests:1},failures:ok?[]:[{rule:'screens',kind:'empty'}]}))
+        mode==='approvals' ? {approvalsCases:1,smallSendCases:1,failures} :
+        mode==='onboarding' ? {onboardingCases:1,journeys:1,failures} :
+        {scope:'focused-screen',fullCheckPassed:false,target:query,selectedRuns:query==='partial'?2:1,executedRuns:bad?0:1,failures}))
     `
   })
   const readCalls = () => existsSync(callsLog) ? readFileSync(callsLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
   const readCheckCalls = () => existsSync(checkCallsLog) ? readFileSync(checkCallsLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
   const resetCalls = () => { rmSync(callsLog, { force: true }); rmSync(checkCallsLog, { force: true }) }
+  const actions=()=>readCalls().filter(([mode])=>mode!=='pair')
+  const broken=run(commit(path,'<body></body>'),{base,screens:'updates'})
+  assert.ok(broken.result,broken.error)
+  assert.equal(broken.result.state,'held')
+  assert.ok(broken.result.reasons.some(reason=>reason.includes('focused')))
+  resetCalls()
   const working=commit(path,'<body>working</body>')
-  const pass=run(working,{base})
-  assert.deepEqual([pass.result.state,pass.result.targets],['passed',['design-catalog']])
-  assert.ok(readCalls().every(argv => !argv.includes('')))
+  const missing=run(working,{base})
+  assert.equal(missing.result.state,'held')
+  assert.deepEqual(readCalls(),[])
+  assert.equal(run(working,{base,screens:'updates,'}).status,2)
+  const pass=run(working,{base,screens:'updates,updates'})
+  assert.deepEqual([pass.result.state,pass.result.targets],['passed',['design-catalog']],JSON.stringify(pass.result.reasons))
+  assert.deepEqual(actions(),[['focused','updates']])
+  assert.ok(readCalls().some(([mode,query])=>mode==='pair'&&query==='updates'))
   installFakeWebRuntime(cwd)
   resetCalls()
   const script=commit(dir+'composer.js','const composer = true\n')
-  const composerRun=run(script,{base:working})
+  const composerRun=run(script,{base:working,screens:'attach'})
   assert.deepEqual([composerRun.result.state,composerRun.result.targets],['passed',['design-catalog']])
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['sizes'])))
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
-  assert.ok(readCalls().every(argv => !argv.includes('')))
+  assert.deepEqual(actions(),[['focused','attach']])
   resetCalls()
   const approvalsScript=commit(dir+'thread-approvals.js','const panel = true\n')
   const approvalsRun=run(approvalsScript,{base:script})
   assert.deepEqual(approvalsRun.result.targets,['design-catalog'])
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['approvals'])))
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
-  assert.ok(readCalls().every(argv => !argv.includes('')))
+  assert.ok(approvalsRun.result.reasons.includes('uncovered:property:'+dir+'thread-approvals.js'))
+  assert.ok(!approvalsRun.result.reasons.includes('failed:focused'))
+  assert.deepEqual(actions(),[['approvals']])
   let onboardingBase=approvalsScript
-  for (const [name,query] of [['popup-menus','menus'],['gallery-screens','gallery']]) {
-    for (const [ext,text] of [['js','const current = true\n'],['css','.current { display: block }\n']]) {
-      resetCalls()
-      const file=name+'.'+ext
-      const head=commit(dir+file,text)
-      const {result}=run(head,{base:onboardingBase})
-      assert.deepEqual([result.state,result.targets],['passed',['design-catalog']],file)
-      const focused=readCalls().filter(([mode]) => mode === 'focused')
-      assert.deepEqual(focused,[['focused',query],['focused']],file)
-      onboardingBase=head
-    }
+  for (const [name,...queries] of [['popup-menus','menus'],['gallery-screens','gallery'],['desktop-preview','desktopPreview'],
+    ['pm-work-tasks','pmWorkTasks'],['settings-about','aboutVersions','aboutHelp'],['settings-assist','suggestFollowup','readReply'],
+    ['settings-fork','forkConfirm'],['settings-limit-access','permissionScope','limitPolicy'],['settings-usage-time','usageTime']]) {
+    resetCalls()
+    commit(dir+name+'.js','const current = true\n')
+    commit(dir+name+'.css','.current { display: block }\n')
+    const head=commit(dir+'README.md',name+'\n')
+    const {result}=run(head,{base:onboardingBase})
+    assert.deepEqual([result.state,result.targets],['passed',['design-catalog']],JSON.stringify([name,result.reasons,actions()]))
+    assert.deepEqual(actions(),queries.map(query=>['focused',query]),name)
+    onboardingBase=head
   }
+  resetCalls()
+  const {designCatalogProbes}=await import('./qa-web-probes.mjs')
+  const probes=changes=>designCatalogProbes({root:cwd,scratch:callsDir,changes}).focused.run()
+  await probes([{path:dir+'desktop-preview.js',oldPath:dir+'popup-menus.js'}])
+  assert.deepEqual(actions(),[['focused','desktopPreview'],['focused','menus']])
+  resetCalls()
+  await assert.rejects(probes([]),/design_scope_missing/)
+  assert.deepEqual(actions(),[])
+  await assert.rejects(designCatalogProbes({root:cwd,scratch:callsDir,screens:['partial']}).focused.run(),/design_target_incomplete/)
+  assert.deepEqual(actions(),[['focused','partial']])
+  resetCalls()
+  const empty=commit(dir+'popup-menus.js','const broken = true\n')
+  assert.equal(run(empty,{base:onboardingBase}).result.state,'held')
+  assert.deepEqual(actions(),[['focused','menus']])
+  resetCalls()
+  commit(dir+'popup-menus.js','const working = true\n')
+  const mixed=commit(dir+'index.html','<body>changed index</body>\n')
+  assert.equal(run(mixed,{base:empty}).result.state,'held')
+  assert.deepEqual(readCalls(),[])
+  assert.equal(run(mixed,{base:empty,screens:'updates,menus'}).result.state,'passed')
+  assert.deepEqual(actions(),[['focused','updates'],['focused','menus']])
+  onboardingBase=mixed
   for (const [file,text,targets=['design-catalog','design-preview']] of [['onboarding.js','const onboarding = true\n',['design-catalog']],['common-parts.js','const parts = true\n'],['common-parts.css','.npg { display: flex }\n'],['icons.js','const icons = true\n']]) {
     resetCalls()
     const head=commit(dir+file,text)
-    const {result}=run(head,{base:onboardingBase})
+    const {result}=run(head,{base:onboardingBase,screens:'onboarding'})
     assert.deepEqual([result.state,result.targets],['passed',targets])
-    assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['onboarding'])))
-    assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
+    assert.deepEqual(actions(),[['onboarding']])
     if (targets.includes('design-preview')) {
       assert.deepEqual(readCheckCalls(), [['common']])
     }
@@ -624,17 +658,15 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   }
   resetCalls()
   const style=commit(dir+'composer.css','.voiceComposer { display: grid }\n')
-  const shared=run(style,{base:onboardingBase})
+  const shared=run(style,{base:onboardingBase,screens:'listen'})
   assert.deepEqual([shared.result.state,shared.result.targets],['passed',['design-catalog','design-preview']])
+  assert.deepEqual(actions(),[['focused','listen']])
   assert.deepEqual(readCheckCalls(), [['composer']])
   for (const kind of ['tokens','spacing']) {
     const token='app/apps/web/src/styles/generated-'+kind+'.css'
     const product=run(commit(token,':root{}\n'),{base:style})
     assert.ok(product.result.reasons.includes('uncovered:focused:'+token))
   }
-  const broken=run(commit(path,'<body></body>'),{base})
-  assert.equal(broken.result.state,'held')
-  assert.ok(broken.result.reasons.includes('failed:focused'))
 })
 
 test('design preview runs browser input and negative control probes and fails on defects',t=>{

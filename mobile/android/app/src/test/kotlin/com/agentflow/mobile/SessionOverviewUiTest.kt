@@ -1,22 +1,35 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraLayoutFoldState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutFoldState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SessionArtifactPreview
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionDiffSummary
@@ -31,6 +44,7 @@ import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.SessionWorkItemStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.HostLocalServerDto
+import com.agentflow.mobile.ui.captureOverviewMirrorReturnTarget
 import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.HostResourcesUiState
 import com.agentflow.mobile.ui.components.OverviewHostSwitcherSheet
@@ -38,7 +52,13 @@ import com.agentflow.mobile.ui.components.SessionArtifactsSheet
 import com.agentflow.mobile.ui.components.SessionFlowSheet
 import com.agentflow.mobile.ui.components.SessionOverviewBindings
 import com.agentflow.mobile.ui.components.computeBitmapSampleSize
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.shouldReopenOverviewAfterMirrorClose
+import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -249,5 +269,92 @@ class SessionOverviewUiTest {
         assertEquals(4, computeBitmapSampleSize(3201, 2400))
         assertEquals(4, computeBitmapSampleSize(1000, 3201))
         assertEquals(1, computeBitmapSampleSize(0, 0))
+    }
+
+    @Test
+    fun phoneShowsOverviewToggleInTopBarAndDisablesWhenOffline() {
+        var opened = 0
+        var offline by mutableStateOf(false)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(
+                        sessionId = "s-1",
+                        session = ProjectSessionSummary(
+                            sessionId = "s-1",
+                            projectId = "p-1",
+                            title = "배포 대화",
+                            status = "running",
+                        ),
+                    ),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    isOffline = offline,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    hostResourcesState = HostResourcesUiState(offline = offline),
+                    onOpenHostResourcesSheet = { opened += 1 },
+                )
+            }
+        }
+        compose.onNodeWithContentDescription("한눈에 보기").assertIsDisplayed().assertIsEnabled().performClick()
+        assertEquals(1, opened)
+        compose.runOnIdle { offline = true }
+        compose.onNodeWithContentDescription("한눈에 보기").assertIsNotEnabled()
+    }
+
+    @Test
+    fun wideLayoutOmitsDuplicateOverviewToggleFromSessionHead() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(
+                    LocalNaraLayoutFoldState provides NaraLayoutFoldState.initial(1440, 900),
+                ) {
+                    ProjectSessionScreen(
+                        state = ProjectSessionUiState(
+                            sessionId = "s-1",
+                            session = ProjectSessionSummary(
+                                sessionId = "s-1",
+                                projectId = "p-1",
+                                title = "배포 대화",
+                                status = "running",
+                            ),
+                        ),
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        onOpenHostResourcesSheet = {},
+                    )
+                }
+            }
+        }
+        compose.onAllNodesWithContentDescription("한눈에 보기").assertCountEquals(0)
+    }
+
+    @Test
+    fun mirrorReturnTargetReopensOverviewOnlyForMatchingOnlineSheetSession() {
+        assertNull(captureOverviewMirrorReturnTarget(sheetOpen = false, hostKey = "h1", sessionId = "s1", offline = false))
+        assertNull(captureOverviewMirrorReturnTarget(sheetOpen = true, hostKey = "h1", sessionId = "s1", offline = true))
+        assertNull(captureOverviewMirrorReturnTarget(sheetOpen = true, hostKey = null, sessionId = "s1", offline = false))
+        assertNull(captureOverviewMirrorReturnTarget(sheetOpen = true, hostKey = "h1", sessionId = "", offline = false))
+
+        val saved = captureOverviewMirrorReturnTarget(sheetOpen = true, hostKey = "h1", sessionId = "s1", offline = false)
+        assertTrue(shouldReopenOverviewAfterMirrorClose(saved, "h1", "s1", offline = false, hostResourcesOffline = false))
+        assertFalse(shouldReopenOverviewAfterMirrorClose(saved, "h2", "s1", offline = false, hostResourcesOffline = false))
+        assertFalse(shouldReopenOverviewAfterMirrorClose(saved, "h1", "s2", offline = false, hostResourcesOffline = false))
+        assertFalse(shouldReopenOverviewAfterMirrorClose(saved, "h1", "s1", offline = true, hostResourcesOffline = false))
+        assertFalse(shouldReopenOverviewAfterMirrorClose(saved, "h1", "s1", offline = false, hostResourcesOffline = true))
+        assertFalse(shouldReopenOverviewAfterMirrorClose(null, "h1", "s1", offline = false, hostResourcesOffline = false))
     }
 }

@@ -506,6 +506,13 @@ async fn p3_p4_p5_enforces_disabled_allowlist_default_model_no_fallback_and_owne
         .await;
     assert_eq!(st, StatusCode::OK, "{preflight}");
     assert_eq!(preflight["code"], "model_not_allowed");
+    assert_eq!(preflight["effectiveAutonomy"], Value::Null);
+    assert_eq!(preflight["requestedAutonomy"], "auto");
+    assert_eq!(preflight["requestedAutonomySource"], "global_default");
+    assert_eq!(
+        preflight["autonomyRestrictions"],
+        json!([{"reason": "non_owner_grant", "cap": "supervised"}])
+    );
     let (st, mobile_allowlist_deny) = fx
         .req_with_token(
             Method::PATCH,
@@ -1835,12 +1842,33 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
                     },
                     provider_contract: Default::default(),
                 });
+                let expected_source = if surface == "session" {
+                    "global_default"
+                } else {
+                    "surface_default"
+                };
                 let expected = match decision {
                     PolicyDecision::Deny(reason) => {
-                        json!({"allowed":false,"code":reason.as_str(),"reason":af_desk_server::policy_shadow::stop_deny_message(reason),"effectiveAutonomy":null})
+                        json!({
+                            "allowed": false,
+                            "code": reason.as_str(),
+                            "reason": af_desk_server::policy_shadow::stop_deny_message(reason),
+                            "effectiveAutonomy": null,
+                            "requestedAutonomy": requested.as_str(),
+                            "requestedAutonomySource": expected_source,
+                            "autonomyRestrictions": []
+                        })
                     }
                     PolicyDecision::Allow { autonomy, .. } => {
-                        json!({"allowed":true,"code":null,"reason":null,"effectiveAutonomy":autonomy.as_str()})
+                        json!({
+                            "allowed": true,
+                            "code": null,
+                            "reason": null,
+                            "effectiveAutonomy": autonomy.as_str(),
+                            "requestedAutonomy": requested.as_str(),
+                            "requestedAutonomySource": expected_source,
+                            "autonomyRestrictions": []
+                        })
                     }
                 };
                 assert_eq!(matrix[provider][surface], expected, "{provider}/{surface}");

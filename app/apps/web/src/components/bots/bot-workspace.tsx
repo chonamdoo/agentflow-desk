@@ -4,8 +4,8 @@ import {
   type BotRealtimeEvent,
   type BotResultChecklistResponse,
   isBotEnvelope,
-  type MaterialRef,
   MAX_ATTACHMENTS_PER_MESSAGE,
+  type MaterialRef,
   type PatchBotResultChecklistItemRequest,
   type RoomReplyProgress,
   type StopReason,
@@ -32,6 +32,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
@@ -59,6 +60,10 @@ import { ComposerContextToolsButton } from "@/components/composer/context-window
 import { DictationToolbar } from "@/components/composer/dictation-strip";
 import { ComposerInlineEditor, setDomSelection } from "@/components/composer/inline-chip-editor";
 import { useDictation } from "@/components/composer/use-dictation";
+import {
+  DictationTargetNotice,
+  useDictationTargetNotice,
+} from "@/components/composer/voice-button";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
@@ -217,7 +222,7 @@ import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-sea
 import { BotModelPicker } from "./bot-model-picker";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
 import { resolveBotDisplayName, resolveLocalizedPackCopy } from "./bot-pack-copy";
-import { useBotPauseConfirmation } from "./bot-pause-dialog";
+import { useBotStateConfirmations } from "./bot-pause-dialog";
 import { BotPermissionQuickEnable } from "./bot-permission-quick-enable";
 import { BotPinnedSkillsSection } from "./bot-pinned-skills-section";
 import { BotRoutingPanel } from "./bot-routing-panel";
@@ -257,11 +262,11 @@ import {
   patchBotResultChecklistItem,
   postBotRoomMessage,
   postResolveBotBrowserWall,
-  refuteImprovementCandidate,
-  selectImprovementCandidate,
   type RoomActionKind,
   type RoomActionProposalOption,
   type RoomReplyTarget,
+  refuteImprovementCandidate,
+  selectImprovementCandidate,
 } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
@@ -571,6 +576,8 @@ export interface BotWorkspaceProps {
   readonly onStopBotConversation?: (botId: string, conversationId: string) => Promise<boolean>;
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
+  readonly initialOpenSettings?: boolean;
+  readonly onInitialSettingsConsumed?: () => void;
   readonly botRuns?: readonly BotRunSummaryRow[];
   readonly botMessages?: readonly BotChatMessageRow[];
   readonly hasOlderMessages?: boolean;
@@ -831,6 +838,7 @@ function canEditBotPrompt(epoch: number) {
 
 function ActiveComposerVoiceSlot({
   enabled,
+  hiddenByInspector = false,
   baseText,
   draftKey,
   epoch,
@@ -839,10 +847,10 @@ function ActiveComposerVoiceSlot({
   stopWork,
   stopping,
   onVoiceSend,
-  stopDictationRef,
   children,
 }: {
   enabled: boolean;
+  hiddenByInspector?: boolean;
   baseText: string;
   draftKey: string;
   epoch: number;
@@ -851,8 +859,12 @@ function ActiveComposerVoiceSlot({
   stopWork?: () => void;
   stopping?: boolean;
   onVoiceSend?: () => void;
-  stopDictationRef?: RefObject<(() => void) | null>;
-  children: (voice: { active: boolean; toolbar: ReactNode; button: ReactNode }) => ReactNode;
+  children: (voice: {
+    active: boolean;
+    toolbar: ReactNode;
+    button: ReactNode;
+    notice: ReactNode;
+  }) => ReactNode;
 }) {
   const dictationLanguage = useOptionalSnapshotData(
     (s) => s.settings.voice.dictation.language,
@@ -863,22 +875,25 @@ function ActiveComposerVoiceSlot({
     draftKey,
     epoch,
     enabled,
+    allowStart: !hiddenByInspector,
     onText,
     language: dictationLanguage,
   });
   const active = dictation.phase !== "idle";
   const isListening = dictation.phase === "listening";
-  const stopDictation = dictation.stop;
+  const stopDictationRef = useRef(dictation.stop);
+  stopDictationRef.current = dictation.stop;
   const requested = useRef<{ draftKey: string; epoch: number; text: string } | null>(null);
   useLayoutEffect(() => {
-    if (stopDictationRef) {
-      stopDictationRef.current = isListening ? () => stopDictation() : null;
+    if (hiddenByInspector && isListening) {
+      stopDictationRef.current();
     }
     const request = requested.current;
     if (!request) return;
     if (
       busy ||
       !enabled ||
+      hiddenByInspector ||
       !onVoiceSend ||
       request.epoch !== epoch ||
       request.draftKey !== draftKey
@@ -903,11 +918,15 @@ function ActiveComposerVoiceSlot({
     draftKey,
     enabled,
     epoch,
+    hiddenByInspector,
     isListening,
     onVoiceSend,
-    stopDictation,
-    stopDictationRef,
   ]);
+
+  const inputBlocked = !enabled || hiddenByInspector;
+  const targetNotice = useDictationTargetNotice(
+    !inputBlocked && !active && dictation.engine.supported,
+  );
 
   const toolbar = (
     <DictationToolbar
@@ -916,7 +935,7 @@ function ActiveComposerVoiceSlot({
       stopWork={stopWork}
       stopping={stopping}
       send={
-        enabled && onVoiceSend && !busy
+        !inputBlocked && onVoiceSend && !busy
           ? () =>
               dictation.stop((text) => {
                 requested.current = { draftKey, epoch, text };
@@ -926,16 +945,17 @@ function ActiveComposerVoiceSlot({
     />
   );
 
-  const button = <ComposerVoiceButton dictation={dictation} disabled={!enabled} />;
+  const button = <ComposerVoiceButton dictation={dictation} disabled={inputBlocked} />;
+  const notice = targetNotice ? <DictationTargetNotice notice={targetNotice} /> : null;
 
-  return <>{children({ active, toolbar, button })}</>;
+  return <>{children({ active, toolbar, button, notice })}</>;
 }
 
 function ComposerVoiceSlot(props: Parameters<typeof ActiveComposerVoiceSlot>[0]) {
   const hasQueryClient = Boolean(useContext(QueryClientContext));
   const hasClient = Boolean(useOptionalClient());
   if (!hasQueryClient || !hasClient) {
-    return <>{props.children({ active: false, toolbar: null, button: null })}</>;
+    return <>{props.children({ active: false, toolbar: null, button: null, notice: null })}</>;
   }
   return <ActiveComposerVoiceSlot {...props} />;
 }
@@ -945,6 +965,8 @@ function isPausedAllowedLocalCommand(prompt: string): boolean {
   return token === "/status" || token === "/skills";
 }
 
+const WIDE_DESKTOP_QUERY = "(min-width: 1024px)";
+
 function isWideDesktopViewport(): boolean {
   if (
     typeof globalThis.window === "undefined" ||
@@ -952,7 +974,23 @@ function isWideDesktopViewport(): boolean {
   ) {
     return true;
   }
-  return globalThis.window.matchMedia("(min-width: 1024px)").matches;
+  return globalThis.window.matchMedia(WIDE_DESKTOP_QUERY).matches;
+}
+
+function subscribeWideDesktopViewport(onChange: () => void): () => void {
+  if (typeof globalThis.window === "undefined") {
+    return () => {};
+  }
+  const media =
+    typeof globalThis.window.matchMedia === "function"
+      ? globalThis.window.matchMedia(WIDE_DESKTOP_QUERY)
+      : null;
+  media?.addEventListener?.("change", onChange);
+  globalThis.window.addEventListener("resize", onChange);
+  return () => {
+    media?.removeEventListener?.("change", onChange);
+    globalThis.window.removeEventListener("resize", onChange);
+  };
 }
 
 const BOT_BUILTIN_SKILLS: ReadonlyArray<BotSlashEntry> = [
@@ -1726,10 +1764,7 @@ export function BotImprovementReportPanel({
         ) : null}
       </summary>
       {open ? (
-        <div
-          data-testid="bot-improvement-report"
-          className="mt-2 flex flex-col gap-2 text-xs"
-        >
+        <div data-testid="bot-improvement-report" className="mt-2 flex flex-col gap-2 text-xs">
           <div className="flex flex-col gap-1.5">
             <input
               type="text"
@@ -1955,6 +1990,8 @@ export function BotWorkspace({
   onStopBotConversation,
   onDeleteBot,
   focusBotTrigger,
+  initialOpenSettings = false,
+  onInitialSettingsConsumed,
   botRuns = [],
   botMessages = [],
   hasOlderMessages = false,
@@ -2101,10 +2138,31 @@ export function BotWorkspace({
   const [internalSelectedRoomId, setInternalSelectedRoomId] = useState<string | null>(
     controlledRoomId ?? null,
   );
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const stopDictationRef = useRef<(() => void) | null>(null);
-  const stopDictationOnCompact = () => {
-    if (!isWideDesktopViewport()) stopDictationRef.current?.();
+  const [inspectorOpen, setInspectorOpen] = useState(initialOpenSettings);
+  const prevInitialOpenSettingsRef = useRef(false);
+  useLayoutEffect(() => {
+    const changed = initialOpenSettings && !prevInitialOpenSettingsRef.current;
+    prevInitialOpenSettingsRef.current = initialOpenSettings;
+    if (changed) {
+      setInspectorOpen(true);
+      setInspectorTab("overview");
+      onInitialSettingsConsumed?.();
+    }
+  }, [initialOpenSettings, onInitialSettingsConsumed]);
+  const isWideDesktop = useSyncExternalStore(
+    subscribeWideDesktopViewport,
+    isWideDesktopViewport,
+    () => true,
+  );
+  useLayoutEffect(() => {
+    if (!isWideDesktop && inspectorOpen) messageSearchRef.current?.dismiss();
+  }, [inspectorOpen, isWideDesktop]);
+  const closeInspectorOnCompact = () => {
+    if (!isWideDesktop && inspectorOpen) {
+      setInspectorOpen(false);
+      return true;
+    }
+    return false;
   };
   const [msgContextMenu, setMsgContextMenu] = useState<BotMessageMenuTarget | null>(null);
   const openMessageMenu = (
@@ -2121,7 +2179,6 @@ export function BotWorkspace({
     });
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const toggleInspectorFromMenu = () => {
-    if (!inspectorOpen) stopDictationOnCompact();
     flushSync(() => setInspectorOpen(!inspectorOpen));
     const panel = inspectorRef.current;
     if (panel) panel.scrollTop = 0;
@@ -2130,7 +2187,6 @@ export function BotWorkspace({
       ?.focus({ preventScroll: true });
   };
   const openBotSettings = (fromMenu = false) => {
-    stopDictationOnCompact();
     const focusAndScroll = () => {
       scrollInspectorTarget('[data-testid="inspector-toggle-bot-state"]');
       const panel = inspectorRef.current;
@@ -2299,6 +2355,7 @@ export function BotWorkspace({
   const botSkillsSeqRef = useRef(0);
   const botSkillsAbortRef = useRef<AbortController | null>(null);
   const refreshBotSkillsRef = useRef<(targetBotId: string) => Promise<void>>(async () => undefined);
+  const localCommandPanelRef = useRef<HTMLDivElement>(null);
   const [localCommandView, setLocalCommandView] = useState<{
     readonly kind: "status" | "skills";
     readonly botId: string;
@@ -2508,15 +2565,16 @@ export function BotWorkspace({
   );
 
   const selectedView: "bot" | "room" | "empty" = activeRoom ? "room" : activeBot ? "bot" : "empty";
-  const { requestPause, pauseDialog } = useBotPauseConfirmation(
-    (id) =>
-      selectedView === "bot" &&
-      onToggleBotState &&
-      activeBot?.botId === id &&
-      activeBot.status !== "paused"
-        ? activeBot.name
-        : undefined,
-    (id) => onToggleBotState?.(id, "paused"),
+  const {
+    requestPause,
+    requestArchive,
+    confirmDialog: pauseDialog,
+  } = useBotStateConfirmations(
+    (id) => (selectedView === "bot" && activeBot?.botId === id ? activeBot.name : undefined),
+    {
+      pause: onToggleBotState ? (id) => onToggleBotState(id, "paused") : undefined,
+      archive: onDeleteBot ? (id) => onDeleteBot(id) : undefined,
+    },
   );
   useLayoutEffect(() => {
     void activeBotId;
@@ -2570,17 +2628,20 @@ export function BotWorkspace({
     },
     [activeHandle, draftEpoch, runPromptInputDisabled],
   );
+  const composerHiddenByInspector = Boolean(inspectorOpen && activeBot && !isWideDesktop);
   const liveBotVoiceGuardRef = useRef({
     selectedView,
     activeHandle,
     runPromptInputDisabled,
     promptLocked,
+    composerHiddenByInspector,
   });
   liveBotVoiceGuardRef.current = {
     selectedView,
     activeHandle,
     runPromptInputDisabled,
     promptLocked,
+    composerHiddenByInspector,
   };
   const liveRoomVoiceGuardRef = useRef<{
     draftKey: string;
@@ -2661,7 +2722,13 @@ export function BotWorkspace({
     wasStopped.current = estopActive;
     if (!triggerChanged && resuming && document.activeElement !== document.body) return;
     if (!triggerChanged && document.activeElement?.closest("[data-keep-focus]")) return;
-    if (selectedView !== "bot" || !activeHandle || runPromptInputDisabled) return;
+    if (
+      selectedView !== "bot" ||
+      !activeHandle ||
+      runPromptInputDisabled ||
+      liveBotVoiceGuardRef.current.composerHiddenByInspector
+    )
+      return;
     const saved = useBotDraftStore.getState().readDraft(activeHandle);
     const shouldFocus = triggerChanged || saved?.wasFocused !== false;
     const el = runPromptRef.current;
@@ -4614,7 +4681,12 @@ export function BotWorkspace({
   const handlePickSlashSuggestion = (suggestion: Suggestion) => {
     if (!slashTrigger) return;
     if (runPromptSegments !== undefined) {
-      const doc = resolveDocument(runPrompt, botFiles ?? [], runPromptSegments, botSelectionRef.current);
+      const doc = resolveDocument(
+        runPrompt,
+        botFiles ?? [],
+        runPromptSegments,
+        botSelectionRef.current,
+      );
       const suffix = botTriggerSlice.text.slice(botTriggerSlice.caret);
       const separator = /^\s/.test(suffix) ? "" : " ";
       const nextDoc = replaceRangeAtomic(
@@ -4647,7 +4719,12 @@ export function BotWorkspace({
   const handlePickMentionCandidate = (candidate: BotMentionCandidate) => {
     if (!mentionTrigger) return;
     if (runPromptSegments !== undefined) {
-      const doc = resolveDocument(runPrompt, botFiles ?? [], runPromptSegments, botSelectionRef.current);
+      const doc = resolveDocument(
+        runPrompt,
+        botFiles ?? [],
+        runPromptSegments,
+        botSelectionRef.current,
+      );
       const replacement = `@${candidate.displayName} `;
       const nextDoc = replaceRangeAtomic(
         doc,
@@ -4818,7 +4895,13 @@ export function BotWorkspace({
       botHasNewResponseRef.current = false;
       setBotHasNewResponse(false);
     };
-  }, [activeBot?.botId, activeBotConversationId, activeRoom?.roomId, selectedView, setActiveBotTurnId]);
+  }, [
+    activeBot?.botId,
+    activeBotConversationId,
+    activeRoom?.roomId,
+    selectedView,
+    setActiveBotTurnId,
+  ]);
 
   const lastBotMessage = chronologicalMessages.at(-1);
   const messageCount = chronologicalMessages.length;
@@ -4838,7 +4921,8 @@ export function BotWorkspace({
       botHasNewResponseRef.current = false;
       setBotHasNewResponse(false);
     } else {
-      const tailChanged = tailId !== undefined && prev.tailId !== undefined && tailId !== prev.tailId;
+      const tailChanged =
+        tailId !== undefined && prev.tailId !== undefined && tailId !== prev.tailId;
       if (tailId !== undefined) {
         lastBotSeenRef.current = { key: scopeKey, tailId };
       }
@@ -4909,18 +4993,26 @@ export function BotWorkspace({
     if (live?.text !== runPrompt || live.attachments !== botFiles) return;
     const commandToken = trimmed.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
     if (commandToken === "/status") {
-      if (isWideDesktopViewport()) {
-        setInspectorOpen(true);
-        setInspectorTab("overview");
-      } else {
-        setInspectorOpen(false);
-      }
-      setLocalCommandView({ kind: "status", botId: activeBot.botId });
+      botScrollStickRef.current = false;
+      flushSync(() => {
+        if (isWideDesktopViewport()) {
+          setInspectorOpen(true);
+          setInspectorTab("overview");
+        } else {
+          setInspectorOpen(false);
+        }
+        setLocalCommandView({ kind: "status", botId: activeBot.botId });
+      });
+      localCommandPanelRef.current?.scrollIntoView?.({ block: "nearest" });
       clearRunPromptInput();
       return;
     }
     if (commandToken === "/skills") {
-      setLocalCommandView({ kind: "skills", botId: activeBot.botId });
+      botScrollStickRef.current = false;
+      flushSync(() => {
+        setLocalCommandView({ kind: "skills", botId: activeBot.botId });
+      });
+      localCommandPanelRef.current?.scrollIntoView?.({ block: "start" });
       clearRunPromptInput();
       return;
     }
@@ -5172,7 +5264,6 @@ export function BotWorkspace({
         <DropdownMenuItem
           className="md:hidden"
           onSelect={() => {
-            if (!isWideDesktopViewport()) setInspectorOpen(false);
             onBeforeOpenOverlay?.(() => messageSearchRef.current?.focusInput());
             messageSearchRef.current?.open();
           }}
@@ -5186,7 +5277,6 @@ export function BotWorkspace({
         ) : null}
         <DropdownMenuItem
           onSelect={() => {
-            stopDictationOnCompact();
             setInspectorOpen(true);
             setInspectorTab("permissions");
           }}
@@ -5196,7 +5286,6 @@ export function BotWorkspace({
         {activeBot.routines.length > 0 ? (
           <DropdownMenuItem
             onSelect={() => {
-              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
               setRoutinesDisclosureOpen(true);
@@ -5210,17 +5299,35 @@ export function BotWorkspace({
             openBotSettings(true);
           }}
         >
-          봇 설정
+          {t("botMenu.settings")}
         </DropdownMenuItem>
+        {onToggleBotState ? (
+          <DropdownMenuItem
+            disabled={viewOnly || disconnected || (estopActive && activeBot.status === "paused")}
+            onSelect={() => {
+              if (activeBot.status === "paused") {
+                onToggleBotState(activeBot.botId, "active");
+              } else {
+                onBeforeOpenOverlay?.();
+                requestPause(activeBot.botId);
+              }
+            }}
+          >
+            {activeBot.status === "paused" ? t("botMenu.resume") : t("botMenu.pause")}
+          </DropdownMenuItem>
+        ) : null}
         {onDeleteBot ? (
           <>
             <DropdownMenuSeparator />
             <DropdownMenuItem
               variant="destructive"
-              disabled={viewOnly}
-              onSelect={() => onDeleteBot(activeBot.botId)}
+              disabled={viewOnly || disconnected}
+              onSelect={() => {
+                onBeforeOpenOverlay?.();
+                requestArchive(activeBot.botId);
+              }}
             >
-              이 봇 보관하기
+              {t("botMenu.delete")}
             </DropdownMenuItem>
           </>
         ) : null}
@@ -5281,6 +5388,7 @@ export function BotWorkspace({
                 hasOlder={Boolean(hasOlderMessages)}
                 triggerClassName="max-md:hidden"
                 returnFocusTo={searchReturnFocusRef}
+                onBeforeOpen={closeInspectorOnCompact}
                 badges={
                   <>
                     <span
@@ -5312,7 +5420,6 @@ export function BotWorkspace({
                   data-testid="toggle-inspector-btn"
                   aria-expanded={inspectorOpen}
                   onClick={() => {
-                    if (!inspectorOpen) stopDictationOnCompact();
                     setInspectorOpen((prev) => !prev);
                   }}
                   className="shrink-0 whitespace-nowrap px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
@@ -5538,7 +5645,6 @@ export function BotWorkspace({
               return;
             }
             flushSync(() => {
-              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
             });
@@ -5546,7 +5652,6 @@ export function BotWorkspace({
           };
           const openRoutinesSetup = () => {
             flushSync(() => {
-              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
               setRoutinesDisclosureOpen(true);
@@ -5663,7 +5768,6 @@ export function BotWorkspace({
                     size="sm"
                     data-testid="bot-guidance-permissions-btn"
                     onClick={() => {
-                      stopDictationOnCompact();
                       setInspectorOpen(true);
                       setInspectorTab("permissions");
                     }}
@@ -6569,8 +6673,8 @@ export function BotWorkspace({
         ) : null}
         <ComposerVoiceSlot
           enabled={!runPromptInputDisabled && Boolean(activeHandle) && canEditRunPrompt()}
+          hiddenByInspector={composerHiddenByInspector}
           baseText={runPrompt}
-          stopDictationRef={stopDictationRef}
           draftKey={
             activeHandle
               ? `bot:${activeHandle.scopeKey}:${activeHandle.authEpoch}:${activeHandle.editGen}:${draftEpoch}`
@@ -6616,7 +6720,12 @@ export function BotWorkspace({
           stopping={botStopPending}
           onVoiceSend={
             !directSendDisabled && activeBot.status !== "paused"
-              ? () => botRunFormRef.current?.requestSubmit()
+              ? () =>
+                  queueMicrotask(() => {
+                    if (!liveBotVoiceGuardRef.current.composerHiddenByInspector) {
+                      botRunFormRef.current?.requestSubmit();
+                    }
+                  })
               : undefined
           }
         >
@@ -6624,6 +6733,7 @@ export function BotWorkspace({
             <ComposerBox
               label={directBotRecipientLabel}
               legend={directBotRecipientLabel}
+              notice={voice.notice}
               pinnedBanner={
                 botMaterialRef || botMaterialBlocked ? (
                   <MaterialDraftBanner
@@ -6751,8 +6861,12 @@ export function BotWorkspace({
                         editorRef={runPromptRef}
                         doc={botDoc}
                         onDocChange={applyBotDoc}
-                        onDropFiles={(files, boundary) => void handleAttachBotFiles(files, boundary)}
-                        onPasteFiles={(files, boundary) => void handleAttachBotFiles(files, boundary)}
+                        onDropFiles={(files, boundary) =>
+                          void handleAttachBotFiles(files, boundary)
+                        }
+                        onPasteFiles={(files, boundary) =>
+                          void handleAttachBotFiles(files, boundary)
+                        }
                         onUndo={() => {
                           const hist = botHistoryByKeyRef.current[botKey];
                           if (!hist) return false;
@@ -6984,6 +7098,7 @@ export function BotWorkspace({
       <>
         {localCommandView?.botId === activeBot.botId && localCommandView.kind === "status" ? (
           <div
+            ref={localCommandPanelRef}
             data-testid="bot-status-summary-panel"
             className="flex flex-col gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3 text-xs"
           >
@@ -7010,6 +7125,7 @@ export function BotWorkspace({
 
         {localCommandView?.botId === activeBot.botId && localCommandView.kind === "skills" ? (
           <div
+            ref={localCommandPanelRef}
             data-testid="bot-skills-panel"
             className="flex flex-col gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-(--s3u) text-xs"
           >
@@ -7856,15 +7972,20 @@ export function BotWorkspace({
                           ) : undefined
                         }
                         notice={
-                          viewOnly ? (
-                            <p
-                              role="status"
-                              data-testid="room-view-only-notice"
-                              style={toneSurfaceStyle()}
-                              className="mx-3.5 mt-3 mb-2 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
-                            >
-                              {VIEW_ONLY_SEND_REASON}
-                            </p>
+                          viewOnly || voice.notice ? (
+                            <>
+                              {viewOnly ? (
+                                <p
+                                  role="status"
+                                  data-testid="room-view-only-notice"
+                                  style={toneSurfaceStyle()}
+                                  className="mx-3.5 mt-3 mb-2 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
+                                >
+                                  {VIEW_ONLY_SEND_REASON}
+                                </p>
+                              ) : null}
+                              {voice.notice}
+                            </>
                           ) : null
                         }
                         recording={voice.active}
@@ -8430,8 +8551,7 @@ export function BotWorkspace({
                   <div className="truncate text-[length:var(--t-body)] font-semibold text-foreground">
                     {activeBotDisplayName}
                   </div>
-                  {activeBotPackCopy?.packId &&
-                  activeBotPackCopy.title !== activeBotDisplayName ? (
+                  {activeBotPackCopy?.packId && activeBotPackCopy.title !== activeBotDisplayName ? (
                     <div
                       data-testid="inspector-bot-localized-title"
                       className="truncate text-[length:var(--t-2xs)] font-medium text-muted-foreground"
@@ -8909,7 +9029,9 @@ export function BotWorkspace({
                     <button
                       type="button"
                       data-testid="inspector-toggle-bot-state"
-                      disabled={viewOnly}
+                      disabled={
+                        viewOnly || disconnected || (estopActive && activeBot.status === "paused")
+                      }
                       onClick={() =>
                         activeBot.status === "paused"
                           ? onToggleBotState(activeBot.botId, "active")
@@ -8917,18 +9039,18 @@ export function BotWorkspace({
                       }
                       className={AF_BTN_SECONDARY}
                     >
-                      {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
+                      {activeBot.status === "paused" ? t("botMenu.resume") : t("botMenu.pause")}
                     </button>
                   ) : null}
                   {onDeleteBot ? (
                     <button
                       type="button"
                       data-testid="inspector-archive-bot"
-                      disabled={viewOnly}
-                      onClick={() => onDeleteBot(activeBot.botId)}
+                      disabled={viewOnly || disconnected}
+                      onClick={() => requestArchive(activeBot.botId)}
                       className={AF_BTN_DANGER}
                     >
-                      이 봇 보관하기
+                      {t("botMenu.delete")}
                     </button>
                   ) : null}
                 </div>

@@ -1201,3 +1201,156 @@ async fn restoring_the_deploy_backup_over_a_newer_schema_keeps_forgotten_notes_f
     let ids: Vec<&str> = notes.iter().filter_map(|n| n["noteId"].as_str()).collect();
     assert_eq!(ids, ["note-kept"]);
 }
+
+async fn prepare_legacy_rollback(home: &Path, extra: &[String]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_af-desk-host"))
+        .args(["host", "prepare-legacy-rollback", "--home", &p(home)])
+        .args(extra)
+        .output()
+        .await
+        .expect("run af-desk-host host prepare-legacy-rollback")
+}
+
+#[tokio::test]
+async fn prepare_legacy_rollback_cli_converts_verifies_preserves_schema_and_fails_closed() {
+    let help = Command::new(env!("CARGO_BIN_EXE_af-desk-host"))
+        .args(["host", "help"])
+        .output()
+        .await
+        .expect("run af-desk-host host help");
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("prepare-legacy-rollback"));
+
+    let dir = TempDir::new("prepare-legacy-rollback");
+    let home = dir.path.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let db_path = home.join("agentflow.db");
+
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+    db.ensure_limit_resume_install_origin(
+        af_desk_db::settings::LimitResumeInstallOrigin::VerifiedNewInstall,
+    )
+    .expect("seed new install origin");
+    fs::write(
+        home.join("settings.json"),
+        json!({
+            "version": 1,
+            "sessions": {
+                "autoRetry": true,
+                "limitResumeMode": "notify"
+            }
+        })
+        .to_string(),
+    )
+    .expect("seed settings");
+    db.close().expect("close db");
+    drop(db);
+
+    let fp_before = release_tool(&["db-fingerprint", "--db", &p(&db_path)]).await;
+
+    let mutual = prepare_legacy_rollback(&home, &[s("--inspect"), s("--verify-only")]).await;
+    assert_eq!(mutual.status.code(), Some(2));
+
+    let inspected = prepare_legacy_rollback(&home, &[s("--inspect"), s("--json")]).await;
+    assert!(
+        inspected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&inspected.stdout).expect("parse plan");
+    assert_eq!(plan["origin"], "new_install");
+    assert_eq!(plan["preRollbackAutoRetry"], true);
+    assert_eq!(plan["preRollbackLimitResumeMode"], "notify");
+    assert_eq!(plan["combinedLegacyAutoRetry"], false);
+
+    let prepared = prepare_legacy_rollback(&home, &[s("--json")]).await;
+    assert!(
+        prepared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    let report: Value = serde_json::from_slice(&prepared.stdout).expect("parse report");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["record"]["combinedLegacyAutoRetry"], false);
+
+    let fp_after = release_tool(&["db-fingerprint", "--db", &p(&db_path)]).await;
+    assert_eq!(fp_before, fp_after);
+
+    let disk_settings: Value =
+        serde_json::from_slice(&fs::read(home.join("settings.json")).expect("read settings"))
+            .expect("parse settings");
+    assert_eq!(disk_settings["version"], 1);
+    assert_eq!(disk_settings["sessions"]["autoRetry"], false);
+    assert!(disk_settings["sessions"].get("limitResumeMode").is_none());
+
+    let verified = prepare_legacy_rollback(&home, &[s("--verify-only"), s("--json")]).await;
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+
+    let replay = prepare_legacy_rollback(&home, &[s("--json")]).await;
+    assert!(replay.status.success());
+
+    fs::write(
+        home.join("settings.json"),
+        json!({
+            "version": 1,
+            "sessions": {
+                "autoRetry": true
+            }
+        })
+        .to_string(),
+    )
+    .expect("tamper settings");
+    let tampered = prepare_legacy_rollback(&home, &[s("--verify-only"), s("--json")]).await;
+    assert_eq!(tampered.status.code(), Some(1));
+
+    let corrupt_home = dir.path.join("corrupt-home");
+    fs::create_dir_all(&corrupt_home).expect("corrupt home");
+    let corrupt_db = DeskDb::open(&corrupt_home.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open corrupt db");
+    corrupt_db
+        .ensure_limit_resume_install_origin(
+            af_desk_db::settings::LimitResumeInstallOrigin::VerifiedExistingInstall,
+        )
+        .expect("seed existing origin");
+    corrupt_db.close().expect("close corrupt db");
+    drop(corrupt_db);
+    let bad_raw = r#"{"version":1,"sessions":{"autoRetry":"bad"}}"#;
+    fs::write(corrupt_home.join("settings.json"), bad_raw).expect("write corrupt settings");
+    let failed = prepare_legacy_rollback(&corrupt_home, &[s("--json")]).await;
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(corrupt_home.join("settings.json")).expect("read corrupt settings"),
+        bad_raw
+    );
+
+    let unknown_home = dir.path.join("unknown-home");
+    fs::create_dir_all(&unknown_home).expect("unknown home");
+    let unknown_db = DeskDb::open(&unknown_home.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open unknown db");
+    unknown_db
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [af_desk_db::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+            )?;
+            Ok(())
+        })
+        .expect("clear install origin");
+    unknown_db.close().expect("close unknown db");
+    drop(unknown_db);
+    let unknown_failed = prepare_legacy_rollback(&unknown_home, &[s("--json")]).await;
+    assert_eq!(unknown_failed.status.code(), Some(1));
+
+    fs::write(
+        home.join("desk.server.lock"),
+        format!("{}\n", std::process::id()),
+    )
+    .expect("write live lock");
+    let locked = prepare_legacy_rollback(&home, &[s("--verify-only")]).await;
+    assert_eq!(locked.status.code(), Some(1));
+}

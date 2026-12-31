@@ -81,7 +81,7 @@ async fn mac_personal_management_real_server_journey() {
     let cfg = DeskConfig::new(&url, token.clone()).expect("DeskConfig");
     let client = DeskClient::new(cfg).expect("DeskClient");
 
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().gzip(false).build().unwrap();
     let setup_resp = http
         .post(format!("{url}/api/setup/complete"))
         .bearer_auth(&token)

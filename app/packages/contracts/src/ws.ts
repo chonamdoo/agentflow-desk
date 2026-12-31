@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Capabilities } from "./capabilities";
-import { ErrorInfo, Id, ProviderId, Timestamp } from "./common";
+import { AutonomyLevel, ErrorInfo, Id, ProviderId, Timestamp } from "./common";
 import { Automation } from "./entities/automation";
 import { InboxItem } from "./entities/inbox";
 import { Project } from "./entities/project";
@@ -266,11 +266,44 @@ export const AfStateSchema = z.object({
 });
 export type AfState = z.infer<typeof AfStateSchema>;
 
+export const PolicyAutonomySource = z.enum([
+  "request",
+  "project_override",
+  "global_default",
+  "role_default",
+  "automation_approved",
+  "surface_default",
+]);
+export type PolicyAutonomySource = z.infer<typeof PolicyAutonomySource>;
+
+export const PolicyAutonomyRestrictionReason = z.enum([
+  "plan_mode",
+  "role_read_only",
+  "owner_cap",
+  "unattended_cap",
+  "blackbox_cap",
+  "parent_cap",
+  "non_owner_grant",
+]);
+export type PolicyAutonomyRestrictionReason = z.infer<typeof PolicyAutonomyRestrictionReason>;
+
+export const PolicyAutonomyRestriction = z.object({
+  reason: PolicyAutonomyRestrictionReason,
+  cap: AutonomyLevel,
+});
+export type PolicyAutonomyRestriction = z.infer<typeof PolicyAutonomyRestriction>;
+
+export const PolicySurface = z.enum(["session", "bot", "room", "automation", "workflow", "swarm"]);
+export type PolicySurface = z.infer<typeof PolicySurface>;
+
 export const ExecutionDecision = z.object({
   allowed: z.boolean(),
   code: z.string().nullable(),
   reason: z.string().nullable(),
-  effectiveAutonomy: z.enum(["read_only", "supervised", "auto", "full"]).nullable(),
+  effectiveAutonomy: AutonomyLevel.nullable(),
+  requestedAutonomy: AutonomyLevel.optional(),
+  requestedAutonomySource: PolicyAutonomySource.optional(),
+  autonomyRestrictions: z.array(PolicyAutonomyRestriction).optional(),
 });
 export type ExecutionDecision = z.infer<typeof ExecutionDecision>;
 

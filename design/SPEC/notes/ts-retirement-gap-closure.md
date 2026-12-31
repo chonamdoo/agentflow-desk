@@ -60,7 +60,7 @@ method: 소스 읽기뿐이다. 실행해서 확인한 것은 없다. 근거 줄
 | G15 | 릴리스 QA 요약 | 실행기가 `UnwiredModelExecutor` 하나다(`BP:2753`, `:3362`, `server:routes_batch3/qa_summary_turn.rs:68-76`) | 대화에 "미확정 — QA 조회를 수행할 수 없어요 (capability_unavailable)"가 저장된다(`server-rs/crates/af-skill-bundle/src/qa_summary.rs:614-616`). 거짓은 아니지만 내부 코드가 본문에 나온다 | **(a)** | P7 |
 | G16 | 업데이트 설치 | `install`·`restart`·`rollback`이 `{ok:true}`(`server:routes_batch2/providers_secrets.rs:676-687`). 자체 업데이트는 계약이 꺼 둔 기능이다(`M1.md:318`) | GPUI는 "업데이트 설치를 요청했습니다."(`settings_ext.rs:1487`) | **(c)** | K0a, C1, C2 |
 | G17 | 원격 이미지 | 허가 발급은 되고 가져오기는 늘 502(`automations_github_qa.rs:641-670`, `:2161-2168`) | 웹 이미지가 실패 상태 | **(a)** 작음 | P3 |
-| G18 | 훅·스킬 쓰기 | 501 `read_only_config`(`network_mobile_config.rs:1141-1155`). ADR-0023이 읽기 전용을 영구 코어로 적었다(§2.1 2축) | 웹에 쓰기 화면이 남아 토스트 오류(`web:…/hook-dialog.tsx:170`, `skill-switches.tsx:62`) | **(c)** 웹 쓰기 화면 삭제 | C1 |
+| G18 | 훅·스킬 쓰기 | 501 `read_only_config`(`network_mobile_config.rs:1141-1155`). ADR-0023이 읽기 전용을 영구 코어로 적었다(§2.1 2축) | 웹에 쓰기 화면이 남아 토스트 오류(`web:…/hook-dialog.tsx:170`, `2dc8c42f4`의 `skill-switches.tsx`에서 `client.agentConfig.switchSkill` 호출) | **(c)** 웹 쓰기 화면 삭제 | C1 |
 | G19 | 푸시 토큰 | `{ok:true}`(`network_mobile_config.rs:299-306`). 옛 TS는 푸시 서비스 둘에 직접 보냈다 | iOS는 디코드 실패, Android는 "푸시 토큰 등록 실패 (HTTP 200)" | **(b)**. 구조는 U10 | K0a, C3, C4 |
 | G20 | iOS 사건 목록 | iOS만 `/api/af/incidents/`를 부른다(`ios:SurfaceRepository.swift:78`). 서버는 슬래시 없는 경로만 맞춘다(`cli.rs:182`) | "장애 접수" 화면이 불러오기 실패 `[미확인: 실행하지 않음]` | **(a)** 클라이언트 경로 수정 | C3 |
 | G21 | GPUI 자동화 켜기 | `PATCH /automations/:id/enabled`를 부르는 함수에 호출부가 없다(`gpui:desk-protocol/src/automations.rs:62-79`) | — | **(c)** | C2 |
@@ -208,7 +208,7 @@ method: 소스 읽기뿐이다. 실행해서 확인한 것은 없다. 근거 줄
 | # | 내용 | 수락 명령 |
 |---|---|---|
 | C1 웹 | snapshot의 표지 읽기와 공용 "쓸 수 없음" 컴포넌트(`web:components/ui/`, `design-system.ts`로 내보냄), §1의 진입점 숨김·사유 표시, 비밀번호 화면 삭제, B5 상태 이름, G13·G18 삭제, G3(§6 V4 뒤) | `pnpm --dir app --filter ./apps/web typecheck && pnpm --dir app --filter ./apps/web test` (T15, T16) |
-| C2 GPUI | `Snapshot.capabilities`, `DeskError`의 표지 오류, `ui_components.rs`의 공용 줄(토큰만 쓴다), 낙관 문구 넷 수정("병합 요청됨", "연결 확인 성공", "동기화 완료", "업데이트 설치를 요청했습니다"), G21 삭제 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --tests` 와 `-p desk-gpui --test pane_layout_audit` (T17, T18) |
+| C2 GPUI | `Snapshot.capabilities`, `DeskError`의 표지 오류, `ui_components.rs`의 공용 줄(토큰만 쓴다), 낙관 문구 넷 수정("병합 요청됨", "연결 확인 성공", "동기화 완료", "업데이트 설치를 요청했습니다"), G21 삭제 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --tests` 와 `-p desk-gpui --features desk-gpui/test-support --test pane_layout_audit` (T17, T18) |
 | C3 iOS | snapshot DTO, `ApiClient`의 표지 오류, 공용 뷰, 푸시·티켓·생체·벽 카드 진입점, G20 경로 | `(cd mobile/ios/Packages/AgentFlowKit && swift test)` (T19) |
 | C4 Android | snapshot DTO, `ApiErrors.kt`, 디자인시스템 컴포저블, 같은 진입점 | `./mobile/android/gradlew -p mobile/android :app:testDebugUnitTest` (T20) |
 

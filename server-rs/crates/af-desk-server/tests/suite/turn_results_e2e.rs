@@ -334,7 +334,7 @@ fn write_fake_provider_script(
     outside_dir: &Path,
 ) {
     let script = format!(
-        r#"#!/bin/sh
+        r##"#!/bin/sh
 afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
 mode=$(/bin/cat "{}" 2>/dev/null || printf 'docs')
@@ -373,6 +373,15 @@ case "$mode" in
     printf '<h2>브라보</h2><p>비공개</p>' > bravo.html
     emit_ok "$@"
     ;;
+  structured)
+    printf '%s\n' '{{"schema":"nara.report.v1","title":"2026 봄 동네 서점 포스터전 신청 집계","asOf":"2026-05-11 14:10 KST","kpis":[{{"label":"총 신청","value":184,"unit":"건","delta":"+42건"}},{{"label":"예약 부수","value":218,"unit":"부","baseline":"목표 300부"}}],"channels":[{{"name":"동네 서점 QR","applications":78,"copies":94,"sharePct":42.4}},{{"name":"뉴스레터 링크","applications":52,"copies":61,"sharePct":28.3}}],"posterMix":[{{"name":"A2 리소그래프","copies":112,"sharePct":51.4}},{{"name":"A3 타이포그래피","copies":68,"sharePct":31.2}}]}}' > poster-channel-chart.json
+    printf '%s\n' '{{"nbformat":4,"nbformat_minor":5,"metadata":{{"language_info":{{"name":"python"}}}},"cells":[{{"cell_type":"markdown","source":["# 포스터 신청 집계 검증\n","<script>window.__xss_nb_md=1</script>\n"]}},{{"cell_type":"code","execution_count":1,"source":["print(218)\n"],"outputs":[{{"output_type":"stream","name":"stdout","text":["OK: 218\n"]}},{{"output_type":"display_data","data":{{"text/html":["<script>window.__xss_nb_out=1</script>"],"text/plain":["요약"]}},"metadata":{{}}}}]}}]}}' > poster-analysis.ipynb
+    printf '%s\n' '{{"theme":"dark","port":8080}}' > settings.json
+    printf '%s\n' '{{"schema":"nara.report.v1","title":""}}' > invalid-chart.json
+    printf '%s\n' '{{"nbformat":3,"cells":[]}}' > invalid.ipynb
+    printf '# Existing\nok\n' > keep-note.md
+    emit_ok "$@"
+    ;;
   stop)
     printf 'stopped output\n' > stopped-note.md
     printf 'ready\n' > "$markers/stop-ready"
@@ -382,7 +391,7 @@ case "$mode" in
     emit_ok "$@"
     ;;
 esac
-"#,
+"##,
         mode_file.display(),
         marker_dir.display(),
         outside_dir.display()
@@ -796,6 +805,43 @@ async fn turn_results_end_to_end() {
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
+
+    harness.set_mode("structured");
+    let structured_sid = harness
+        .create_session(
+            &alpha_id,
+            "claude",
+            &harness.repo_alpha,
+            "make chart and notebook",
+        )
+        .await;
+    harness.wait_settled(&structured_sid).await;
+    let structured_list = harness.wait_turn_artifacts(&structured_sid, 3).await;
+    let mut structured_names: Vec<&str> = structured_list
+        .iter()
+        .map(|a| a["name"].as_str().expect("name"))
+        .collect();
+    structured_names.sort_unstable();
+    assert_eq!(
+        structured_names,
+        vec![
+            "keep-note.md",
+            "poster-analysis.ipynb",
+            "poster-channel-chart.json",
+        ]
+    );
+    let chart_art = structured_list
+        .iter()
+        .find(|a| a["name"] == "poster-channel-chart.json")
+        .expect("chart artifact");
+    assert_eq!(chart_art["mediaType"], "application/json");
+    assert_eq!(chart_art["kind"], "file");
+    let nb_art = structured_list
+        .iter()
+        .find(|a| a["name"] == "poster-analysis.ipynb")
+        .expect("notebook artifact");
+    assert_eq!(nb_art["mediaType"], "application/x-ipynb+json");
+    assert_eq!(nb_art["kind"], "file");
 
     harness.shutdown().await;
 }

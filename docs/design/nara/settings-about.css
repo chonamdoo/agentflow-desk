@@ -1,0 +1,433 @@
+.naraAboutPanel {
+  display: block;
+}
+
+.naraAboutPanel[hidden],
+.naraAboutPanel [hidden] {
+  display: none;
+}
+
+.naraAboutDetail {
+  width: 100%;
+  max-width: calc(var(--s9u) * 9 + var(--s6u));
+  margin: 0 auto;
+  display: grid;
+  gap: var(--s5u);
+  outline: none;
+}
+
+.naraAboutPhone {
+  padding: var(--s4u) var(--s4u) var(--s7u);
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.naraAboutBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u) var(--s3u);
+  padding: var(--s2_5u) var(--s3u);
+  border-radius: var(--r-md);
+  background: var(--s1);
+  border: var(--border-hairline) solid var(--line);
+}
+
+.naraAboutBarGroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1u);
+  min-width: 0;
+}
+
+.naraAboutBarLabel {
+  font-size: var(--t-2xs);
+  font-weight: 600;
+  color: var(--fg3);
+  margin-right: var(--s1u);
+  white-space: nowrap;
+}
+
+.naraAboutPanel button.naraAboutChipBtn {
+  min-height: var(--sz-control-sm);
+  padding: 0 var(--s2_5u);
+  border-radius: var(--r-sm);
+  font-size: var(--t-2xs);
+  font-weight: 500;
+  color: var(--fg2);
+  background: transparent;
+  white-space: nowrap;
+  gap: var(--s1u);
+}
+
+.naraAboutPanel button.naraAboutChipBtn:hover {
+  background: var(--hov);
+  color: var(--fg);
+}
+
+.naraAboutPanel button.naraAboutChipBtn[aria-pressed="true"] {
+  background: var(--solid);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.naraAboutSubHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2u);
+}
+
+.naraAboutSubHead h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--t-title);
+  line-height: var(--lh-title);
+  font-weight: 600;
+  color: var(--fg);
+  outline: none;
+}
+
+.naraAboutHero {
+  display: flex;
+  align-items: center;
+  gap: var(--s4u);
+  padding: var(--s4u);
+  border-radius: var(--r-lg);
+  background: var(--lift);
+  box-shadow: var(--sh1);
+}
+
+.naraAboutLogo {
+  width: var(--s8u);
+  height: var(--s8u);
+  flex: none;
+  border-radius: var(--r-md);
+  overflow: hidden;
+  box-shadow: inset 0 0 0 var(--border-hairline) var(--mkl);
+}
+
+.naraAboutLogo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.naraAboutHeroInfo {
+  flex: 1;
+  min-width: 0;
+}
+
+.naraAboutHeroTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1_5u) var(--s2_5u);
+}
+
+.naraAboutHeroTitle strong {
+  font-size: var(--t-h2);
+  line-height: var(--lh-h2);
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.naraAboutVer {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--t-ui);
+  color: var(--fg2);
+  font-variant-numeric: tabular-nums;
+}
+
+.naraAboutHeroSub {
+  margin: var(--s1u) 0 0;
+  font-size: var(--t-ui);
+  line-height: var(--lh-ui);
+  color: var(--fg3);
+}
+
+.naraAboutHeroMeta {
+  margin-top: var(--s1_5u);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1_5u) var(--s3u);
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  color: var(--fg3);
+  font-variant-numeric: tabular-nums;
+}
+
+.naraAboutSection {
+  display: grid;
+  gap: var(--s2u);
+}
+
+.naraAboutSectionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s1u) var(--s2u);
+  padding: 0 var(--s1u);
+}
+
+.naraAboutSectionHead h3 {
+  margin: 0;
+  font-size: var(--t-ui);
+  line-height: var(--lh-ui);
+  font-weight: 600;
+  color: var(--fg3);
+}
+
+.naraAboutSectionHead span {
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  color: var(--fg4);
+}
+
+.naraAboutPill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1u);
+  min-height: var(--s6u);
+  padding: 0 var(--s2_5u);
+  border-radius: var(--r-pill);
+  background: var(--s2);
+  color: var(--fg2);
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+}
+
+.naraAboutPill[data-tone="ok"] {
+  background: color-mix(in srgb, var(--green) 16%, transparent);
+  color: var(--green);
+}
+
+.naraAboutPill[data-tone="warn"] {
+  background: var(--ambs);
+  color: var(--amb);
+}
+
+.naraAboutPill[data-tone="bad"] {
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  color: var(--red);
+}
+
+.naraAboutPill[data-tone="info"] {
+  background: color-mix(in srgb, var(--mine) 18%, transparent);
+  color: var(--blue);
+}
+
+.naraAboutPanel .note0 {
+  box-shadow: var(--sh1);
+}
+
+.naraAboutPanel .note0.bad {
+  border: var(--border-hairline) solid color-mix(in srgb, var(--red) 35%, transparent);
+}
+
+.naraAboutPanel .note0.warn {
+  border: var(--border-hairline) solid color-mix(in srgb, var(--amb) 38%, transparent);
+}
+
+.naraAboutPanel .note0.ok {
+  border: var(--border-hairline) solid color-mix(in srgb, var(--green) 32%, transparent);
+}
+
+.naraAboutPanel .note0.info {
+  border: var(--border-hairline) solid var(--line);
+}
+
+.naraAboutPanel .ld.ok {
+  color: var(--green);
+}
+
+.naraAboutPanel .ld.warn {
+  color: var(--amb);
+}
+
+.naraAboutPanel .ld.bad {
+  color: var(--red);
+}
+
+.naraAboutPanel .nls {
+  box-shadow: var(--sh1);
+}
+
+.naraAboutPanel .nitl {
+  gap: var(--s3u);
+  padding: var(--s2_5u) var(--s3_5u);
+}
+
+.naraAboutPanel .nitx {
+  gap: var(--s0_5u);
+}
+
+.naraAboutPanel .nitx b {
+  font-size: var(--t-body);
+  line-height: var(--lh-body);
+  color: var(--fg);
+}
+
+.naraAboutPanel .nitx small {
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  color: var(--fg3);
+}
+
+.naraAboutPanel .b {
+  min-height: var(--sz-control-md);
+  padding: 0 var(--s3_5u);
+  border-radius: var(--r-md);
+  gap: var(--s1_5u);
+  font-size: var(--t-ui);
+}
+
+.naraAboutPanel .b.sm {
+  min-height: var(--sz-control-sm);
+  padding: 0 var(--s2_5u);
+  font-size: var(--t-2xs);
+}
+
+.naraAboutPanel .b.p:hover:not(:disabled) {
+  background: var(--solid);
+  color: var(--ink);
+  opacity: 0.9;
+}
+
+.naraAboutPanel .b:not(.p):not(.q):hover:not(:disabled) {
+  background: var(--s2);
+  color: var(--fg);
+}
+
+.naraAboutSearchBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2u);
+}
+
+.naraAboutSearchBar .search {
+  flex: 1 1 calc(var(--s9u) * 3);
+  margin: 0;
+  min-height: var(--sz-control-md);
+}
+
+.naraAboutSearchBar .search input {
+  width: 100%;
+  min-height: var(--sz-control-md);
+  font-size: var(--t-body);
+}
+
+.naraAboutSearchBar .segment {
+  flex: none;
+}
+
+.naraAboutPanel .segment button {
+  min-height: var(--sz-control-sm);
+}
+
+.naraAboutMonoBox {
+  margin: 0;
+  padding: var(--s3u) var(--s3_5u);
+  border-radius: var(--r-md);
+  background: var(--well);
+  border: var(--border-hairline) solid var(--line);
+  color: var(--fg2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  overflow: auto;
+  max-height: calc(var(--s9u) * 4);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.naraAboutKv {
+  margin: 0;
+  display: grid;
+  grid-template-columns: calc(var(--s9u) + var(--s8u)) minmax(0, 1fr);
+  gap: var(--s2u) var(--s3u);
+  padding: var(--s3u) var(--s3_5u);
+}
+
+.naraAboutKv dt {
+  color: var(--fg3);
+  font-size: var(--t-ui);
+  line-height: var(--lh-ui);
+}
+
+.naraAboutKv dd {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--t-ui);
+  line-height: var(--lh-ui);
+  overflow-wrap: anywhere;
+}
+
+.naraAboutConfirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2_5u);
+  padding: var(--s2_5u) var(--s3_5u);
+  border-radius: var(--r-md);
+  background: var(--well);
+  border: var(--border-hairline) solid var(--line);
+}
+
+.naraAboutConfirm span {
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  color: var(--fg2);
+}
+
+.naraAboutStatus {
+  margin: 0;
+  padding: 0 var(--s1u);
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  color: var(--fg3);
+}
+
+.naraAboutStatus[data-tone="ok"] {
+  color: var(--green);
+}
+
+.naraAboutStatus[data-tone="warn"] {
+  color: var(--amb);
+}
+
+.naraAboutPhone :is(.b, .b.sm, button.naraAboutChipBtn, .segment button, .icon) {
+  min-height: var(--sz-control-lg);
+}
+
+@media (max-width: 652px) {
+  .naraAboutHero {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--s3u);
+  }
+
+  .naraAboutPanel .nitl {
+    flex-wrap: wrap;
+    row-gap: var(--s2u);
+  }
+
+  .naraAboutPanel .nitm {
+    padding-left: var(--s3_5u);
+  }
+
+  .naraAboutKv {
+    grid-template-columns: 1fr;
+    gap: var(--s1u);
+  }
+}

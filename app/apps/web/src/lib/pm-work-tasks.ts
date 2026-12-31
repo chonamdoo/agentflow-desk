@@ -1,6 +1,15 @@
 import type { Session } from "@codeden/contracts";
 import { z } from "zod";
+import type { HostMode } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
+import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 
 const WorkTaskOptionSchema = z.object({
   id: z.string(),
@@ -96,6 +105,9 @@ const WorkTaskMutationResponseSchema = z.object({
   task: WorkTaskItemSchema,
 });
 
+export type WorkTaskOption = z.infer<typeof WorkTaskOptionSchema>;
+export type WorkTaskRequestDetail = z.infer<typeof WorkTaskRequestDetailSchema>;
+export type WorkTaskResult = z.infer<typeof WorkTaskResultSchema>;
 export type WorkTaskItem = z.infer<typeof WorkTaskItemSchema>;
 export type WorkTaskListResponse = z.infer<typeof WorkTaskListResponseSchema>;
 export type WorkTaskDetailResponse = z.infer<typeof WorkTaskDetailResponseSchema>;
@@ -113,7 +125,17 @@ export function isWorkTaskSession(session: Pick<Session, "purpose"> | null | und
   return session?.purpose === "work_task";
 }
 
+export function resolvePmWorkTasksParentId(
+  session: Pick<Session, "id" | "role" | "projectId" | "purpose" | "parentSessionId"> | undefined,
+): string | null {
+  if (!session || !session.projectId) return null;
+  if (session.role === "pm") return session.id;
+  if (isWorkTaskSession(session) && session.parentSessionId) return session.parentSessionId;
+  return null;
+}
+
 export type WorkTaskTone = "running" | "needs" | "done" | "failed" | "idle";
+export type WorkTaskFilter = "all" | "needs_review" | "running";
 
 export interface WorkTaskStatusMeta {
   readonly labelKo: string;
@@ -169,6 +191,13 @@ export function workTaskStatusMeta(status: string, reason?: string | null): Work
   return WORK_TASK_STATUS_META[status] ?? UNKNOWN_WORK_TASK_META;
 }
 
+export function matchesWorkTaskFilter(task: WorkTaskItem, filter: WorkTaskFilter): boolean {
+  if (filter === "all") return true;
+  const meta = workTaskStatusMeta(task.status, task.reason);
+  if (filter === "needs_review") return meta.tone === "needs";
+  return meta.tone === "running";
+}
+
 export function summarizeWorkTasks(tasks: readonly WorkTaskItem[]) {
   let activeCount = 0;
   let needsReviewCount = 0;
@@ -182,21 +211,44 @@ export function summarizeWorkTasks(tasks: readonly WorkTaskItem[]) {
   return { total: tasks.length, activeCount, needsReviewCount, doneCount };
 }
 
+export function formatWorkTaskElapsedKo(elapsedMs: number | null): string | null {
+  if (elapsedMs === null || !Number.isFinite(elapsedMs) || elapsedMs < 0) return null;
+  const totalSeconds = Math.floor(elapsedMs / 1000);
+  if (totalSeconds < 60) return `${Math.max(1, totalSeconds)}초`;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  if (totalMinutes < 60) return `${totalMinutes}분`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  return mins > 0 ? `${hours}시간 ${mins}분` : `${hours}시간`;
+}
+
+function currentConnectionScopePrefix(): string {
+  const conn = useConnectionStore.getState();
+  const host = conn.hostInstanceId ?? "default";
+  const account = conn.draftScope?.accountScope ?? conn.accountScope ?? "default";
+  return `${host}:${account}`;
+}
+
 const pmAnswerCountSeen = new Map<string, number>();
 
+function pmAnswerSeenMemoryKey(pmSessionId: string): string {
+  return `${currentConnectionScopePrefix()}:${pmSessionId}`;
+}
+
 function pmAnswerSeenStorageKey(pmSessionId: string): string {
-  return `af:pm-answer-seen:${pmSessionId}`;
+  return `af:pm-answer-seen:${pmAnswerSeenMemoryKey(pmSessionId)}`;
 }
 
 export function readPmAnswerCountSeen(pmSessionId: string): number | null {
-  const cached = pmAnswerCountSeen.get(pmSessionId);
+  const memKey = pmAnswerSeenMemoryKey(pmSessionId);
+  const cached = pmAnswerCountSeen.get(memKey);
   if (cached !== undefined) return cached;
   try {
     const raw = globalThis.localStorage?.getItem(pmAnswerSeenStorageKey(pmSessionId));
     if (raw === null || raw === undefined) return null;
     const parsed = Number.parseInt(raw, 10);
     if (!Number.isFinite(parsed) || parsed < 0) return null;
-    pmAnswerCountSeen.set(pmSessionId, parsed);
+    pmAnswerCountSeen.set(memKey, parsed);
     return parsed;
   } catch {
     return null;
@@ -205,12 +257,398 @@ export function readPmAnswerCountSeen(pmSessionId: string): number | null {
 
 export function recordPmAnswerCountSeen(pmSessionId: string, answerCount: number): void {
   const safeCount = Math.max(0, Math.floor(answerCount));
-  pmAnswerCountSeen.set(pmSessionId, safeCount);
+  const memKey = pmAnswerSeenMemoryKey(pmSessionId);
+  pmAnswerCountSeen.set(memKey, safeCount);
   try {
     globalThis.localStorage?.setItem(pmAnswerSeenStorageKey(pmSessionId), String(safeCount));
   } catch {
     return;
   }
+}
+
+export interface PmConversationScrollSnapshot {
+  readonly scrollTop: number;
+  readonly atEnd: boolean;
+}
+
+const pmConversationScrolls = new Map<string, PmConversationScrollSnapshot>();
+
+function pmScrollMemoryKey(sessionId: string, threadId: string): string {
+  return `${currentConnectionScopePrefix()}:${getComposerDraftAuthEpoch()}:${sessionId}:${threadId}`;
+}
+
+export function readPmConversationScroll(
+  sessionId: string,
+  threadId: string,
+): PmConversationScrollSnapshot | null {
+  return pmConversationScrolls.get(pmScrollMemoryKey(sessionId, threadId)) ?? null;
+}
+
+export function writePmConversationScroll(
+  sessionId: string,
+  threadId: string,
+  snapshot: PmConversationScrollSnapshot,
+): void {
+  pmConversationScrolls.set(pmScrollMemoryKey(sessionId, threadId), {
+    scrollTop: Math.max(0, snapshot.scrollTop),
+    atEnd: snapshot.atEnd,
+  });
+}
+
+export function clearPmWorkTasksClientState(): void {
+  pmAnswerCountSeen.clear();
+  pmConversationScrolls.clear();
+}
+
+export type WorkTaskWriteBlockReason =
+  | "capability_disabled"
+  | "missing_parent"
+  | "parent_not_pm"
+  | "project_mismatch"
+  | "pm_mismatch"
+  | "loading"
+  | "lookup_error"
+  | "prior_attempt"
+  | "session_archived"
+  | "project_archived"
+  | "view_only"
+  | "offline"
+  | "host_locked";
+
+export interface WorkTaskSessionAccess {
+  readonly verifiedTask: WorkTaskItem | null;
+  readonly isPriorAttempt: boolean;
+  readonly canSend: boolean;
+  readonly canMutate: boolean;
+  readonly blockReason: WorkTaskWriteBlockReason | null;
+  readonly readOnlyNotice: string | null;
+  readonly inlineBlockMessage: string | null;
+}
+
+export function resolveWorkTaskSessionAccess(input: {
+  readonly session: Pick<
+    Session,
+    "id" | "projectId" | "purpose" | "parentSessionId" | "archivedAt"
+  >;
+  readonly parentSession?: Pick<Session, "id" | "role" | "projectId"> | undefined;
+  readonly capabilityAvailable: boolean;
+  readonly listStatus: "idle" | "loading" | "error" | "success";
+  readonly listData?: WorkTaskListResponse | undefined;
+  readonly viewOnly: boolean;
+  readonly offline: boolean;
+  readonly hostMode: HostMode;
+  readonly draftsLocked: boolean;
+  readonly projectArchived: boolean;
+}): WorkTaskSessionAccess {
+  if (!input.capabilityAvailable) {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "capability_disabled",
+      readOnlyNotice: "작업 세션 기능이 꺼져 있거나 현재 서버에서 지원하지 않아요.",
+      inlineBlockMessage: "작업 세션 기능이 꺼져 있어요.",
+    };
+  }
+  if (!input.session.parentSessionId || !input.session.projectId) {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "missing_parent",
+      readOnlyNotice: "연결된 PM 대화를 확인할 수 없어 읽기 전용으로 열렸어요.",
+      inlineBlockMessage: "연결된 PM 대화를 확인할 수 없어요.",
+    };
+  }
+  if (input.parentSession && input.parentSession.role !== "pm") {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "parent_not_pm",
+      readOnlyNotice: "상위 대화가 PM 세션이 아니어서 읽기 전용으로 열렸어요.",
+      inlineBlockMessage: "상위 대화가 PM 세션이 아니에요.",
+    };
+  }
+  if (input.parentSession && input.parentSession.projectId !== input.session.projectId) {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "project_mismatch",
+      readOnlyNotice: "프로젝트가 일치하지 않아 메시지를 보낼 수 없어요.",
+      inlineBlockMessage: "프로젝트가 일치하지 않아요.",
+    };
+  }
+  if (input.listStatus === "idle" || input.listStatus === "loading") {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "loading",
+      readOnlyNotice: null,
+      inlineBlockMessage: "작업 상태를 확인하는 중이에요. 잠시 후 다시 보내 주세요.",
+    };
+  }
+  if (input.listStatus === "error" || !input.listData) {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "lookup_error",
+      readOnlyNotice: null,
+      inlineBlockMessage: "작업 목록을 확인하지 못해 전송을 막았어요. 다시 불러온 뒤 보내 주세요.",
+    };
+  }
+  if (input.listData.sessionId !== input.session.parentSessionId) {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "pm_mismatch",
+      readOnlyNotice: "다른 PM 대화의 작업 목록이라 메시지를 보낼 수 없어요.",
+      inlineBlockMessage: "다른 PM 대화의 작업이에요.",
+    };
+  }
+  if (input.listData.projectId !== input.session.projectId) {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "project_mismatch",
+      readOnlyNotice: "다른 프로젝트의 작업 목록이라 메시지를 보낼 수 없어요.",
+      inlineBlockMessage: "다른 프로젝트의 작업이에요.",
+    };
+  }
+  const matched =
+    input.listData.tasks.find((task) => task.sessionId === input.session.id) ?? null;
+  if (!matched) {
+    return {
+      verifiedTask: null,
+      isPriorAttempt: true,
+      canSend: false,
+      canMutate: false,
+      blockReason: "prior_attempt",
+      readOnlyNotice:
+        "지난 시도의 대화는 읽기만 할 수 있어요. 새 말, 답, 멈춤, 이어 가기는 최신 시도에서 해 주세요.",
+      inlineBlockMessage: "지난 시도의 대화는 읽기만 할 수 있어요.",
+    };
+  }
+  if (input.session.archivedAt) {
+    return {
+      verifiedTask: matched,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "session_archived",
+      readOnlyNotice: null,
+      inlineBlockMessage: "보관된 대화에서는 보낼 수 없어요.",
+    };
+  }
+  if (input.projectArchived) {
+    return {
+      verifiedTask: matched,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "project_archived",
+      readOnlyNotice: null,
+      inlineBlockMessage: "보관된 프로젝트에서는 보낼 수 없어요.",
+    };
+  }
+  if (input.offline) {
+    return {
+      verifiedTask: matched,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "offline",
+      readOnlyNotice: null,
+      inlineBlockMessage: "오프라인 상태에서는 전송할 수 없어요.",
+    };
+  }
+  if (input.viewOnly) {
+    return {
+      verifiedTask: matched,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "view_only",
+      readOnlyNotice: null,
+      inlineBlockMessage: "보기만 권한에서는 전송할 수 없어요.",
+    };
+  }
+  if (input.hostMode !== "normal" || input.draftsLocked) {
+    return {
+      verifiedTask: matched,
+      isPriorAttempt: false,
+      canSend: false,
+      canMutate: false,
+      blockReason: "host_locked",
+      readOnlyNotice: null,
+      inlineBlockMessage: "지금 호스트 상태에서는 전송할 수 없어요.",
+    };
+  }
+  return {
+    verifiedTask: matched,
+    isPriorAttempt: false,
+    canSend: true,
+    canMutate: true,
+    blockReason: null,
+    readOnlyNotice: null,
+    inlineBlockMessage: null,
+  };
+}
+
+export interface WorkTaskChoiceOptionContent {
+  readonly id: string;
+  readonly title: string;
+  readonly format: "markdown" | "html" | "svg";
+  readonly content: string;
+}
+
+export interface WorkTaskSendContent {
+  readonly connectorId: string;
+  readonly kind: string;
+  readonly accountLabel: string;
+  readonly recipients: readonly string[];
+  readonly subject: string | null;
+  readonly body: string;
+  readonly threadId: string | null;
+}
+
+export type WorkTaskDecisionModel =
+  | {
+      readonly kind: "result_choice";
+      readonly title: string;
+      readonly summary: string | null;
+      readonly options: readonly WorkTaskChoiceOptionContent[];
+    }
+  | {
+      readonly kind: "result_approval";
+      readonly title: string;
+      readonly summary: string | null;
+      readonly format: "markdown" | "html" | "svg";
+      readonly content: string;
+    }
+  | {
+      readonly kind: "question";
+      readonly title: string;
+      readonly context: string | null;
+      readonly options: readonly WorkTaskOption[];
+    }
+  | {
+      readonly kind: "send";
+      readonly title: string;
+      readonly send: WorkTaskSendContent;
+    }
+  | {
+      readonly kind: "send_check";
+      readonly title: string;
+      readonly send: WorkTaskSendContent;
+      readonly options: readonly WorkTaskOption[];
+    };
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function normalizeFormat(value: unknown): "markdown" | "html" | "svg" {
+  if (value === "html" || value === "svg") return value;
+  return "markdown";
+}
+
+function parseSendContent(content: Record<string, unknown>): WorkTaskSendContent {
+  const recipients = Array.isArray(content.recipients)
+    ? content.recipients.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  return {
+    connectorId: typeof content.connectorId === "string" ? content.connectorId : "",
+    kind: typeof content.kind === "string" ? content.kind : "",
+    accountLabel: typeof content.accountLabel === "string" ? content.accountLabel : "",
+    recipients,
+    subject: nonEmptyString(content.subject),
+    body: typeof content.body === "string" ? content.body : "",
+    threadId: nonEmptyString(content.threadId),
+  };
+}
+
+export function extractWorkTaskDecisionModel(
+  task: Pick<WorkTaskItem, "completion">,
+  request: WorkTaskRequestDetail,
+): WorkTaskDecisionModel | null {
+  const content = request.content;
+  if (request.type === "send") {
+    return {
+      kind: "send",
+      title: request.title,
+      send: parseSendContent(content),
+    };
+  }
+  if (request.type === "send_check") {
+    return {
+      kind: "send_check",
+      title: request.title,
+      send: parseSendContent(content),
+      options:
+        request.options.length > 0
+          ? request.options
+          : [
+              { id: "sent", title: "보내졌어요" },
+              { id: "not_sent", title: "보내지지 않았어요" },
+            ],
+    };
+  }
+  if (request.type === "question") {
+    return {
+      kind: "question",
+      title: request.title,
+      context: nonEmptyString(content.context),
+      options: request.options,
+    };
+  }
+  if (request.type === "result") {
+    if (task.completion === "human_choice") {
+      const contentOptions = Array.isArray(content.options) ? content.options : [];
+      const optionById = new Map<string, Record<string, unknown>>();
+      for (const entry of contentOptions) {
+        if (entry && typeof entry === "object" && "id" in entry && typeof entry.id === "string") {
+          optionById.set(entry.id, entry as Record<string, unknown>);
+        }
+      }
+      const options: WorkTaskChoiceOptionContent[] = request.options.map((opt) => {
+        const raw = optionById.get(opt.id);
+        return {
+          id: opt.id,
+          title: opt.title,
+          format: normalizeFormat(raw?.format),
+          content: typeof raw?.content === "string" ? raw.content : "",
+        };
+      });
+      return {
+        kind: "result_choice",
+        title: request.title,
+        summary: nonEmptyString(content.summary),
+        options,
+      };
+    }
+    return {
+      kind: "result_approval",
+      title: request.title,
+      summary: nonEmptyString(content.summary),
+      format: normalizeFormat(content.format),
+      content: typeof content.content === "string" ? content.content : "",
+    };
+  }
+  return null;
 }
 
 class PmWorkTaskError extends Error {
@@ -230,8 +668,13 @@ async function requestWorkTaskJson<T>(
   schema: z.ZodType<T>,
   opts: { method?: "GET" | "POST"; signal?: AbortSignal } = {},
 ): Promise<T> {
+  const method = opts.method ?? "GET";
+  if (method === "POST" && isClientDisconnected()) {
+    throw createOfflineApiError("ko");
+  }
+  const guard = captureConnectionResponseGuard();
   const response = await fetch(`${serverOrigin}/api${path}`, {
-    method: opts.method ?? "GET",
+    method,
     credentials: "include",
     cache: "no-store",
     redirect: "error",
@@ -239,6 +682,19 @@ async function requestWorkTaskJson<T>(
   });
   const payload = await response.json().catch(() => null);
   opts.signal?.throwIfAborted();
+  if (!isConnectionResponseGuardCurrent(guard)) {
+    const { hostInstanceId } = useConnectionStore.getState();
+    if (
+      method === "GET" &&
+      response.ok &&
+      guard.hostInstanceId === null &&
+      hostInstanceId &&
+      isConnectionResponseGuardCurrent({ ...guard, hostInstanceId })
+    ) {
+      return requestWorkTaskJson(path, schema, opts);
+    }
+    throw new DOMException("Connection changed while reading work tasks", "AbortError");
+  }
   if (!response.ok) {
     const errObj =
       payload && typeof payload === "object" && "error" in payload
@@ -309,15 +765,43 @@ export function workTaskReadErrorMessageKo(error: unknown): string {
 }
 
 export function workTaskErrorMessageKo(error: unknown): string {
+  if (error instanceof ApiRequestError && error.code === "offline") {
+    return error.message;
+  }
   if (error instanceof PmWorkTaskError) {
     if (error.status === 403) return "보기만 권한에서는 작업 상태를 바꿀 수 없어요.";
     if (error.status === 404) return "이 작업 세션을 찾지 못했어요.";
     if (error.code === "task_already_done") return "이미 끝난 작업이에요.";
     if (error.code === "work_task_not_running") return "지금 바꿀 수 있는 상태가 아니에요.";
     if (error.code === "work_task_still_running") return "이전 실행이 아직 끝나지 않았어요.";
+    if (error.code === "estop_active") return "비상 정지 중에는 작업을 이어 갈 수 없어요.";
+    if (error.code === "work_session_archived")
+      return "보관된 작업 대화는 보관을 풀어야 이어 갈 수 있어요.";
+    if (error.code === "project_archived") return "보관된 프로젝트의 작업은 이어 갈 수 없어요.";
+    if (error.code === "provider_mcp_unsupported")
+      return "이 프로바이더는 결과 제출 도구를 지원하지 않아 이어 갈 수 없어요.";
+    if (error.code === "work_task_not_resumable") return "지금 상태에서는 작업을 이어 갈 수 없어요.";
+    if (error.code === "session_read_only") return "지난 시도의 대화는 읽기만 할 수 있어요.";
     if (error.status === 503) return "작업 세션 기능이 꺼져 있어요.";
   }
   return "작업 상태를 바꾸지 못했어요. 다시 시도해 주세요.";
+}
+
+export function workTaskRespondErrorMessageKo(error: unknown): string {
+  if (error instanceof ApiRequestError) {
+    if (error.code === "offline") return error.message;
+    if (error.status === 403 || error.code === "owner_required") {
+      return "보기만 권한에서는 답하거나 승인할 수 없어요.";
+    }
+    if (error.code === "request_already_settled") return "이미 처리된 요청이에요.";
+    if (error.code === "estop_active") return "비상 정지 중에는 발송을 승인할 수 없어요.";
+    if (error.code === "session_read_only") return "지난 시도의 대화는 읽기만 할 수 있어요.";
+    if (error.code === "project_forbidden" || error.status === 404) {
+      return "이 작업 요청을 찾지 못했어요.";
+    }
+    if (error.status === 503) return "작업 세션 기능이 꺼져 있어요.";
+  }
+  return "요청을 처리하지 못했어요. 다시 시도해 주세요.";
 }
 
 export function formatRequestContentSummary(content: Record<string, unknown>): string | null {

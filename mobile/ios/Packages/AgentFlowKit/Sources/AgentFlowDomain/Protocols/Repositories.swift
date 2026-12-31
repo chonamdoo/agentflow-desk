@@ -723,6 +723,7 @@ public protocol RoomRealtimeClient: Sendable {
     func streamInboxEvents() -> AsyncStream<Void>
     func streamWorkspaceEvents() -> AsyncStream<DeskWorkspaceRealtimeEvent>
     func streamHostResourcesEvents() -> AsyncStream<HostResourcesRealtimeEvent>
+    func streamWorkTasksEvents(sessionId: String?) -> AsyncStream<PmWorkTasksStreamEvent>
 }
 
 public extension RoomRealtimeClient {
@@ -751,6 +752,12 @@ public extension RoomRealtimeClient {
     }
 
     func streamHostResourcesEvents() -> AsyncStream<HostResourcesRealtimeEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
+
+    func streamWorkTasksEvents(sessionId: String? = nil) -> AsyncStream<PmWorkTasksStreamEvent> {
         AsyncStream { continuation in
             continuation.finish()
         }

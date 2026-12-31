@@ -101,6 +101,9 @@ pub(crate) fn settings_link_keywords(page: SettingsPage) -> &'static str {
         SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
             "서버 업데이트 네트워크 버전 진단 문제 해결 server update network diagnostics"
         }
+        SettingsPage::Native(SettingsTab::About) => {
+            "정보 버전 오픈소스 고지 라이선스 개인정보 진단 도움말 기타 about version notices license privacy diagnostics"
+        }
     }
 }
 
@@ -165,8 +168,6 @@ pub(crate) fn render_settings_overlay_shell(
         .overflow_hidden()
         .rounded(px(radius::XL))
         .bg(rgb(palette.bg))
-        .border_1()
-        .border_color(rgba(palette.line))
         .text_color(rgb(palette.fg))
         .shadow(palette.lift_3())
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -717,6 +718,17 @@ mod tests {
                 .flat_map(|(_, items)| items.iter())
                 .all(|link| link.page != SettingsPage::Native(SettingsTab::CodeReview))
         );
+
+        let about = filter_settings_groups(
+            SETTINGS_LINKS,
+            "오픈소스",
+            NaraDisplayLang::Ko,
+            false,
+            SettingsPage::Native(SettingsTab::General),
+        );
+        assert_eq!(about.len(), 1);
+        assert_eq!(about[0].0, "기타");
+        assert_eq!(about[0].1[0].page, SettingsPage::Native(SettingsTab::About));
 
         let empty = filter_settings_groups(
             SETTINGS_LINKS,

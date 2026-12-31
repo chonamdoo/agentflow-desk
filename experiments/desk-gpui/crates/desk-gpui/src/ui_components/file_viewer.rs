@@ -1,9 +1,14 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt;
 use std::fs::{self, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use desk_protocol::file_viewer::{
     FileMetaResponse, FileViewerClientError, GalleryItem, GalleryResponse,
@@ -11,17 +16,27 @@ use desk_protocol::file_viewer::{
     MAX_RAW_SERVE_BYTES, MAX_SVG_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES, ViewerKind,
     etags_match_strict, is_executable_meta, is_strong_etag, validate_executable_source_bytes,
 };
+use desk_protocol::{
+    InlineGenUiBlock, ParsedInlineReportEntry, compile_inline_report_json,
+    extract_inline_report_entries,
+};
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, RenderImage, ScrollHandle, SharedString, Styled, StyledImage, div, img, px, rgb,
-    rgba,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Pixels, Point, Render,
+    RenderImage, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, UTF16Selection, Window, div, img, prelude::*, px, relative, rgb, rgba, size,
 };
 use serde_json::Value;
 
+use crate::composer::{
+    ComposerBuffer, SingleLineInputContent, SingleLineInputStyle, paint_single_line_input,
+    request_single_line_input_layout, shape_single_line_input,
+};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, ThemePalette, border, component_size, danger_pill_colors, dim, radius, space,
-    type_scale,
+    MONO_FONT_FAMILY, ThemePalette, border, component_size, danger_pill_colors, dim,
+    is_primary_shortcut_modifier, radius, space, type_scale,
 };
 use crate::ui_components::{
     nara::NaraDisplayLang, render_block_scroll_viewport, render_sunk_toggle_group,
@@ -36,6 +51,26 @@ pub const MAX_EXPORT_BYTES: u64 = MAX_RAW_SERVE_BYTES;
 pub const MAX_CONFLICT_AUTO_RETRIES: u8 = 1;
 pub const VISIBLE_TABLE_ROWS_PER_PAGE: usize = 200;
 pub const VISIBLE_CODE_LINES_PER_PAGE: usize = 500;
+pub const MAX_NOTEBOOK_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_NOTEBOOK_CELLS: usize = 200;
+pub const MAX_NOTEBOOK_OUTPUTS_PER_CELL: usize = 20;
+const NOTEBOOK_MAX_IMAGE_BASE64_CHARS: usize = 512_000;
+const NOTEBOOK_MAX_IMAGES: usize = 16;
+const ACTIVE_NOTEBOOK_MIMES: &[&str] = &[
+    "text/html",
+    "application/javascript",
+    "text/javascript",
+    "application/vnd.jupyter.widget-view+json",
+];
+const CHART_SCHEMAS: &[&str] = &["nara.report.v1", "afdesk.chart/1", "report.v1"];
+pub const MAX_CHART_KPIS: usize = 12;
+pub const MAX_CHART_GROUPS: usize = 8;
+pub const MAX_CHART_BARS_PER_GROUP: usize = 50;
+pub const MAX_SVG_RENDER_EDGE_PX: f32 = 1024.0;
+pub const MAX_SVG_RENDER_PIXELS: u64 = 1024 * 1024;
+pub const MAX_SVG_ASPECT_RATIO: f32 = 8.0;
+pub const MAX_SVG_RENDER_NODES: usize = 2_000;
+pub const MAX_SVG_RENDER_SCALE: f32 = 2.0;
 
 static NEXT_VIEWER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -581,6 +616,121 @@ fn json_depth(value: &Value, depth: usize) -> usize {
     }
 }
 
+struct CachedJsonPreview {
+    etag: Option<String>,
+    text_hash: u64,
+    text_len: usize,
+    notebook: Option<Arc<ParsedNotebook>>,
+    chart: Option<Arc<ParsedChart>>,
+    table: Option<Arc<ParsedTable>>,
+    pretty: Option<Arc<String>>,
+}
+
+#[derive(Clone)]
+struct CachedJsonViews {
+    notebook: Option<Arc<ParsedNotebook>>,
+    chart: Option<Arc<ParsedChart>>,
+    table: Option<Arc<ParsedTable>>,
+}
+
+#[derive(Default)]
+struct CachedJsonSlotInner {
+    entry: Option<CachedJsonPreview>,
+    retired_images: Vec<Arc<RenderImage>>,
+}
+
+#[derive(Default)]
+struct CachedJsonSlot(Mutex<CachedJsonSlotInner>);
+
+fn retire_cached_json_images(target: &mut Vec<Arc<RenderImage>>, prev: Option<CachedJsonPreview>) {
+    if let Some(nb) = prev.and_then(|cached| cached.notebook) {
+        target.extend(nb.rendered_images.iter().cloned());
+    }
+}
+
+impl fmt::Debug for CachedJsonSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let populated = self.0.lock().ok().is_some_and(|g| g.entry.is_some());
+        f.debug_struct("CachedJsonSlot")
+            .field("populated", &populated)
+            .finish()
+    }
+}
+
+impl CachedJsonSlot {
+    fn clear(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            let prev = guard.entry.take();
+            retire_cached_json_images(&mut guard.retired_images, prev);
+        }
+    }
+
+    fn set(&self, value: CachedJsonPreview) {
+        if let Ok(mut guard) = self.0.lock() {
+            let prev = guard.entry.replace(value);
+            retire_cached_json_images(&mut guard.retired_images, prev);
+        }
+    }
+
+    fn take_retired_images(&self) -> Vec<Arc<RenderImage>> {
+        self.0
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::take(&mut guard.retired_images))
+            .unwrap_or_default()
+    }
+}
+
+fn hash_text_bytes(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.as_bytes().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn parse_json_value_bounded(input: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(input).ok()?;
+    if json_depth(&value, 0) > MAX_JSON_DEPTH {
+        return None;
+    }
+    Some(value)
+}
+
+fn build_json_cache(etag: Option<String>, text: &str) -> CachedJsonPreview {
+    let text_hash = hash_text_bytes(text);
+    let text_len = text.len();
+    let parsed_value = if text.len() as u64 <= MAX_NOTEBOOK_PREVIEW_BYTES && !text.contains('\0') {
+        parse_json_value_bounded(text)
+    } else {
+        None
+    };
+    let notebook = parsed_value
+        .as_ref()
+        .and_then(|value| parse_notebook_preview_from_value(value).map(Arc::new));
+    let chart = if notebook.is_none() {
+        parsed_value
+            .as_ref()
+            .and_then(|value| parse_chart_preview_from_value(text, value).map(Arc::new))
+    } else {
+        None
+    };
+    let table = if notebook.is_none() && chart.is_none() {
+        parsed_value
+            .as_ref()
+            .and_then(|value| parse_json_table_from_value(value).map(Arc::new))
+    } else {
+        None
+    };
+    CachedJsonPreview {
+        etag,
+        text_hash,
+        text_len,
+        notebook,
+        chart,
+        table,
+        pretty: None,
+    }
+}
+
 pub fn format_json_pretty(input: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(input).map_err(|err| err.to_string())?;
     if json_depth(&value, 0) > MAX_JSON_DEPTH {
@@ -600,10 +750,11 @@ fn format_json_cell(value: &Value) -> String {
 }
 
 pub fn parse_json_table(input: &str) -> Option<ParsedTable> {
-    let value: Value = serde_json::from_str(input).ok()?;
-    if json_depth(&value, 0) > MAX_JSON_DEPTH {
-        return None;
-    }
+    let value = parse_json_value_bounded(input)?;
+    parse_json_table_from_value(&value)
+}
+
+fn parse_json_table_from_value(value: &Value) -> Option<ParsedTable> {
     let Value::Array(items) = value else {
         return None;
     };
@@ -672,6 +823,22 @@ pub fn split_code_lines(input: &str) -> Vec<String> {
     content
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
+}
+
+pub fn find_line_matches(text: &str, query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let content = text.strip_prefix('\u{feff}').unwrap_or(text);
+    content
+        .split('\n')
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.strip_suffix('\r').unwrap_or(line);
+            trimmed.to_lowercase().contains(&needle).then_some(idx + 1)
+        })
         .collect()
 }
 
@@ -771,13 +938,19 @@ pub struct FileViewerState {
     pub gallery_conflict_retry_count: u8,
     pub load_state: FileViewerLoadState,
     pub active_tab: FileViewerTab,
+    pub expanded: bool,
     pub table_page: usize,
     pub code_page: usize,
+    pub find_query: String,
+    pub find_match_idx: usize,
+    pub find_epoch: u64,
     pub raw_bytes: Option<Vec<u8>>,
     pub raw_bytes_is_complete: bool,
     pub text_content: Option<String>,
     pub sanitized_preview: Option<String>,
     pub decoded_image: Option<Arc<RenderImage>>,
+    pub svg_decode_attempted: bool,
+    pub svg_block_reason: Option<String>,
     pub gallery: Option<GalleryResponse>,
     pub allow_export: bool,
     pub pending_action: Option<PendingFileAction>,
@@ -785,6 +958,7 @@ pub struct FileViewerState {
     pub error_message: Option<String>,
     executable_approvals: HashSet<ExecutableApprovalKey>,
     source_raw_in_flight: bool,
+    json_cache: CachedJsonSlot,
     pub temp_files: TempFileRegistry,
 }
 
@@ -807,13 +981,19 @@ impl FileViewerState {
             gallery_conflict_retry_count: 0,
             load_state: FileViewerLoadState::Idle,
             active_tab: FileViewerTab::Preview,
+            expanded: false,
             table_page: 0,
             code_page: 0,
+            find_query: String::new(),
+            find_match_idx: 0,
+            find_epoch: 0,
             raw_bytes: None,
             raw_bytes_is_complete: false,
             text_content: None,
             sanitized_preview: None,
             decoded_image: None,
+            svg_decode_attempted: false,
+            svg_block_reason: None,
             gallery: None,
             allow_export,
             pending_action: None,
@@ -821,6 +1001,7 @@ impl FileViewerState {
             error_message: None,
             executable_approvals: HashSet::new(),
             source_raw_in_flight: false,
+            json_cache: CachedJsonSlot::default(),
             temp_files: TempFileRegistry::new(),
         }
     }
@@ -861,13 +1042,18 @@ impl FileViewerState {
         self.text_content = None;
         self.sanitized_preview = None;
         self.decoded_image = None;
+        self.svg_decode_attempted = false;
+        self.svg_block_reason = None;
+        self.json_cache.clear();
         self.pending_action = None;
         self.status_message = None;
         self.error_message = None;
         self.table_page = 0;
         self.code_page = 0;
+        self.reset_find();
         self.load_state = FileViewerLoadState::LoadingMeta;
         self.active_tab = FileViewerTab::Preview;
+        self.expanded = false;
         self.request_generation
     }
 
@@ -1119,6 +1305,7 @@ impl FileViewerState {
                 self.active_tab = default_tab_for_kind(meta.viewer_kind);
                 self.table_page = 0;
                 self.code_page = 0;
+                self.reset_find();
                 self.status_message = None;
                 self.meta = Some(meta.clone());
                 self.error_message = None;
@@ -1127,6 +1314,9 @@ impl FileViewerState {
                 self.text_content = None;
                 self.sanitized_preview = None;
                 self.decoded_image = None;
+                self.svg_decode_attempted = false;
+                self.svg_block_reason = None;
+                self.json_cache.clear();
                 self.source_raw_in_flight = false;
                 if meta.viewer_kind != ViewerKind::Image {
                     self.gallery = None;
@@ -1166,6 +1356,7 @@ impl FileViewerState {
             }
             Err(err) => {
                 self.source_raw_in_flight = false;
+                self.reset_find();
                 self.load_state = FileViewerLoadState::Failed(err.to_string());
                 self.error_message = Some(err.to_string());
                 (RevocationAction::None, VersionConflictAction::None)
@@ -1285,6 +1476,7 @@ impl FileViewerState {
                             self.text_content = None;
                             self.raw_bytes = None;
                             self.raw_bytes_is_complete = false;
+                            self.reset_find();
                             self.load_state = FileViewerLoadState::Failed(err.to_string());
                             self.error_message = Some(err.to_string());
                         }
@@ -1305,6 +1497,7 @@ impl FileViewerState {
                             self.decoded_image = None;
                             self.raw_bytes = None;
                             self.raw_bytes_is_complete = false;
+                            self.reset_find();
                             self.load_state = FileViewerLoadState::Failed(msg.clone());
                             self.error_message = Some(msg);
                         }
@@ -1328,10 +1521,13 @@ impl FileViewerState {
                     {
                         self.source_raw_in_flight = false;
                     }
+                    let is_notebook_file = is_notebook_meta(&meta);
                     let cap = if is_export_full {
                         MAX_EXPORT_BYTES
                     } else if meta.viewer_kind == ViewerKind::Svg {
                         MAX_SVG_PREVIEW_BYTES
+                    } else if is_notebook_file {
+                        MAX_NOTEBOOK_PREVIEW_BYTES
                     } else {
                         MAX_TEXT_PREVIEW_BYTES
                     };
@@ -1339,6 +1535,7 @@ impl FileViewerState {
                         let msg = "파일 크기가 미리보기 제한을 넘었어요".to_string();
                         self.pending_action = None;
                         self.status_message = None;
+                        self.reset_find();
                         self.load_state = FileViewerLoadState::Failed(msg.clone());
                         self.error_message = Some(msg);
                         return (RevocationAction::None, VersionConflictAction::None);
@@ -1352,7 +1549,20 @@ impl FileViewerState {
                         return (RevocationAction::None, VersionConflictAction::None);
                     }
                     if let Ok(text) = String::from_utf8(bytes.clone()) {
+                        if meta.viewer_kind == ViewerKind::Svg {
+                            self.decoded_image = None;
+                            self.svg_decode_attempted = false;
+                            self.svg_block_reason = None;
+                        }
+                        if meta.viewer_kind == ViewerKind::Json {
+                            if self.initial_json_tab(&text) == FileViewerTab::Preview {
+                                self.active_tab = FileViewerTab::Preview;
+                            }
+                        } else {
+                            self.json_cache.clear();
+                        }
                         self.text_content = Some(text);
+                        self.reset_find();
                         if !matches!(meta.viewer_kind, ViewerKind::Html | ViewerKind::Svg) {
                             self.raw_bytes_is_complete = complete;
                             self.raw_bytes = Some(bytes);
@@ -1361,6 +1571,7 @@ impl FileViewerState {
                         self.load_state = FileViewerLoadState::Ready;
                     } else {
                         let msg = "UTF-8 텍스트로 읽을 수 없는 파일이에요".to_string();
+                        self.reset_find();
                         self.load_state = FileViewerLoadState::Failed(msg.clone());
                         self.error_message = Some(msg);
                     }
@@ -1395,6 +1606,7 @@ impl FileViewerState {
                 self.source_raw_in_flight = false;
                 self.pending_action = None;
                 self.status_message = None;
+                self.reset_find();
                 self.load_state = FileViewerLoadState::Failed(err.to_string());
                 self.error_message = Some(err.to_string());
                 (RevocationAction::None, VersionConflictAction::None)
@@ -1429,6 +1641,9 @@ impl FileViewerState {
                     return (RevocationAction::None, action);
                 }
                 self.sanitized_preview = Some(sanitized);
+                self.decoded_image = None;
+                self.svg_decode_attempted = false;
+                self.svg_block_reason = None;
                 self.conflict_retry_count = 0;
                 self.load_state = FileViewerLoadState::Ready;
                 (RevocationAction::None, VersionConflictAction::None)
@@ -1444,6 +1659,7 @@ impl FileViewerState {
                     self.load_state = FileViewerLoadState::Ready;
                     self.error_message = Some(err.to_string());
                 } else {
+                    self.reset_find();
                     self.load_state = FileViewerLoadState::Failed(err.to_string());
                     self.error_message = Some(err.to_string());
                 }
@@ -1499,9 +1715,14 @@ impl FileViewerState {
         self.text_content = None;
         self.sanitized_preview = None;
         self.decoded_image = None;
+        self.svg_decode_attempted = false;
+        self.svg_block_reason = None;
+        self.json_cache.clear();
         self.source_raw_in_flight = false;
         self.pending_action = None;
         self.temp_files.cleanup_all();
+        self.expanded = false;
+        self.reset_find();
         self.load_state = FileViewerLoadState::Conflict;
         if self.conflict_retry_count < MAX_CONFLICT_AUTO_RETRIES
             && let (Some(project_id), Some(path)) = (self.project_id.clone(), self.path.clone())
@@ -1532,11 +1753,16 @@ impl FileViewerState {
         self.text_content = None;
         self.sanitized_preview = None;
         self.decoded_image = None;
+        self.svg_decode_attempted = false;
+        self.svg_block_reason = None;
+        self.json_cache.clear();
         self.gallery = None;
         self.pending_action = None;
         self.status_message = None;
         self.table_page = 0;
         self.code_page = 0;
+        self.reset_find();
+        self.expanded = false;
         self.load_state = FileViewerLoadState::Revoked;
         self.error_message = Some("이 파일을 볼 권한이 없어요".to_string());
     }
@@ -1557,13 +1783,194 @@ impl FileViewerState {
         self.text_content = None;
         self.sanitized_preview = None;
         self.decoded_image = None;
+        self.svg_decode_attempted = false;
+        self.svg_block_reason = None;
+        self.json_cache.clear();
         self.gallery = None;
         self.pending_action = None;
         self.status_message = None;
         self.table_page = 0;
         self.code_page = 0;
+        self.reset_find();
+        self.expanded = false;
         self.error_message = None;
         self.load_state = FileViewerLoadState::Idle;
+    }
+
+    pub fn reset_find(&mut self) {
+        self.find_query.clear();
+        self.find_match_idx = 0;
+        self.find_epoch = self.find_epoch.wrapping_add(1);
+    }
+
+    pub fn clear_json_cache(&mut self) {
+        self.json_cache.clear();
+    }
+
+    pub fn take_retired_viewer_images(&mut self) -> Vec<Arc<RenderImage>> {
+        self.json_cache.take_retired_images()
+    }
+
+    pub(crate) fn initial_json_tab(&self, text: &str) -> FileViewerTab {
+        let cached = self.json_preview_cached(text);
+        if cached.notebook.is_some() || cached.chart.is_some() {
+            FileViewerTab::Preview
+        } else if cached.table.is_some() {
+            FileViewerTab::Table
+        } else {
+            FileViewerTab::Source
+        }
+    }
+
+    fn json_preview_cached(&self, text: &str) -> CachedJsonViews {
+        let text_hash = hash_text_bytes(text);
+        let text_len = text.len();
+        if let Ok(guard) = self.json_cache.0.lock()
+            && let Some(cached) = guard.entry.as_ref()
+            && cached.etag == self.active_etag
+            && cached.text_len == text_len
+            && cached.text_hash == text_hash
+        {
+            return CachedJsonViews {
+                notebook: cached.notebook.clone(),
+                chart: cached.chart.clone(),
+                table: cached.table.clone(),
+            };
+        }
+        let built = build_json_cache(self.active_etag.clone(), text);
+        let views = CachedJsonViews {
+            notebook: built.notebook.clone(),
+            chart: built.chart.clone(),
+            table: built.table.clone(),
+        };
+        self.json_cache.set(built);
+        views
+    }
+
+    fn json_pretty_cached(&self, text: &str) -> Arc<String> {
+        let text_hash = hash_text_bytes(text);
+        let text_len = text.len();
+        if let Ok(guard) = self.json_cache.0.lock()
+            && let Some(cached) = guard.entry.as_ref()
+            && cached.etag == self.active_etag
+            && cached.text_len == text_len
+            && cached.text_hash == text_hash
+            && let Some(pretty) = cached.pretty.as_ref()
+        {
+            return Arc::clone(pretty);
+        }
+        let formatted = Arc::new(format_json_pretty(text).unwrap_or_else(|_| text.to_string()));
+        if let Ok(mut guard) = self.json_cache.0.lock()
+            && let Some(cached) = guard.entry.as_mut()
+            && cached.etag == self.active_etag
+            && cached.text_len == text_len
+            && cached.text_hash == text_hash
+        {
+            cached.pretty = Some(Arc::clone(&formatted));
+        }
+        formatted
+    }
+
+    pub fn searchable_source_text(&self) -> Option<Cow<'_, str>> {
+        if self.load_state != FileViewerLoadState::Ready {
+            return None;
+        }
+        let meta = self.meta.as_ref()?;
+        if !meta.previewable && !is_executable_file(meta) && meta.viewer_kind != ViewerKind::Binary
+        {
+            return None;
+        }
+        match meta.viewer_kind {
+            ViewerKind::Image
+            | ViewerKind::Pdf
+            | ViewerKind::Audio
+            | ViewerKind::Video
+            | ViewerKind::Binary => None,
+            ViewerKind::Csv | ViewerKind::Markdown => {
+                if self.active_tab == FileViewerTab::Source {
+                    self.text_content.as_deref().map(Cow::Borrowed)
+                } else {
+                    None
+                }
+            }
+            ViewerKind::Json => {
+                let text = self.text_content.as_deref()?;
+                let cached = self.json_preview_cached(text);
+                if self.active_tab == FileViewerTab::Preview
+                    && (cached.notebook.is_some() || cached.chart.is_some())
+                {
+                    return None;
+                }
+                if self.active_tab == FileViewerTab::Table && cached.table.is_some() {
+                    return None;
+                }
+                Some(Cow::Owned((*self.json_pretty_cached(text)).clone()))
+            }
+            ViewerKind::Html | ViewerKind::Svg => {
+                if self.active_tab == FileViewerTab::Preview {
+                    if meta.viewer_kind == ViewerKind::Svg && self.decoded_image.is_some() {
+                        return None;
+                    }
+                    self.sanitized_preview
+                        .as_deref()
+                        .or(self.text_content.as_deref())
+                        .map(Cow::Borrowed)
+                } else {
+                    self.text_content.as_deref().map(Cow::Borrowed)
+                }
+            }
+            ViewerKind::Code | ViewerKind::Executable => {
+                self.text_content.as_deref().map(Cow::Borrowed)
+            }
+        }
+    }
+
+    pub fn active_find_matches(&self) -> Vec<usize> {
+        let Some(text) = self.searchable_source_text() else {
+            return Vec::new();
+        };
+        find_line_matches(text.as_ref(), &self.find_query)
+    }
+
+    pub fn sync_page_for_active_find_match(&mut self) -> Option<usize> {
+        let matches = self.active_find_matches();
+        if matches.is_empty() {
+            self.find_match_idx = 0;
+            return None;
+        }
+        let idx = self.find_match_idx % matches.len();
+        self.find_match_idx = idx;
+        let zero_based = matches[idx].saturating_sub(1);
+        self.code_page = zero_based / VISIBLE_CODE_LINES_PER_PAGE;
+        Some(zero_based % VISIBLE_CODE_LINES_PER_PAGE)
+    }
+
+    pub fn apply_find_query(&mut self, epoch: u64, query: String) -> (bool, Option<usize>) {
+        if epoch != self.find_epoch || self.find_query == query {
+            return (false, None);
+        }
+        self.find_query = query;
+        self.find_match_idx = 0;
+        let row = self.sync_page_for_active_find_match();
+        (true, row)
+    }
+
+    pub fn step_find_match(&mut self, epoch: u64, delta: isize) -> Option<usize> {
+        if epoch != self.find_epoch {
+            return None;
+        }
+        let matches = self.active_find_matches();
+        if matches.is_empty() {
+            self.find_match_idx = 0;
+            return None;
+        }
+        let len = matches.len() as isize;
+        let current = (self.find_match_idx % matches.len()) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.find_match_idx = next;
+        let zero_based = matches[next].saturating_sub(1);
+        self.code_page = zero_based / VISIBLE_CODE_LINES_PER_PAGE;
+        Some(zero_based % VISIBLE_CODE_LINES_PER_PAGE)
     }
 
     pub fn stage_quicklook_temp_copy(&self) -> Result<PathBuf, TempFileError> {
@@ -1591,25 +1998,30 @@ impl FileViewerState {
 
     pub fn copyable_text(&self) -> Option<String> {
         let meta = self.meta.as_ref()?;
-        if !can_export_file(meta, self.allow_export) {
+        if is_executable_file(meta) || meta.size_bytes > MAX_EXPORT_BYTES {
             return None;
         }
-        match self.active_tab {
-            FileViewerTab::Source => self
+        match meta.viewer_kind {
+            ViewerKind::Image | ViewerKind::Pdf | ViewerKind::Audio | ViewerKind::Video => None,
+            ViewerKind::Binary => (self.active_tab == FileViewerTab::Hex)
+                .then(|| {
+                    self.raw_bytes
+                        .as_deref()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| format_hex_dump(b, MAX_HEX_PREVIEW_BYTES))
+                })
+                .flatten(),
+            ViewerKind::Html
+            | ViewerKind::Svg
+            | ViewerKind::Markdown
+            | ViewerKind::Csv
+            | ViewerKind::Json
+            | ViewerKind::Code
+            | ViewerKind::Executable => self
                 .text_content
                 .clone()
                 .or_else(|| self.sanitized_preview.clone()),
-            FileViewerTab::Hex => self
-                .raw_bytes
-                .as_deref()
-                .filter(|b| !b.is_empty())
-                .map(|b| format_hex_dump(b, MAX_HEX_PREVIEW_BYTES)),
-            _ => self
-                .sanitized_preview
-                .clone()
-                .or_else(|| self.text_content.clone()),
         }
-        .or_else(|| Some(meta.path.clone()))
     }
 
     pub fn gallery_items(&self) -> &[GalleryItem] {
@@ -1624,11 +2036,13 @@ pub struct FileViewerCallbacks {
     pub on_select_tab: Arc<dyn Fn(FileViewerTab) + Send + Sync>,
     pub on_approve_executable: Arc<dyn Fn(String, String, String) + Send + Sync>,
     pub on_open_lightbox: Arc<dyn Fn() + Send + Sync>,
+    pub on_toggle_expand: Arc<dyn Fn() + Send + Sync>,
     pub on_copy: Arc<dyn Fn() + Send + Sync>,
     pub on_export: Arc<dyn Fn() + Send + Sync>,
     pub on_quicklook: Arc<dyn Fn() + Send + Sync>,
     pub on_page_table: Arc<dyn Fn(usize) + Send + Sync>,
     pub on_page_code: Arc<dyn Fn(usize) + Send + Sync>,
+    pub on_find_step: Arc<dyn Fn(u64, isize) + Send + Sync>,
     pub on_retry: Arc<dyn Fn() + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
@@ -1639,14 +2053,473 @@ impl Default for FileViewerCallbacks {
             on_select_tab: Arc::new(|_| {}),
             on_approve_executable: Arc::new(|_, _, _| {}),
             on_open_lightbox: Arc::new(|| {}),
+            on_toggle_expand: Arc::new(|| {}),
             on_copy: Arc::new(|| {}),
             on_export: Arc::new(|| {}),
             on_quicklook: Arc::new(|| {}),
             on_page_table: Arc::new(|_| {}),
             on_page_code: Arc::new(|_| {}),
+            on_find_step: Arc::new(|_, _| {}),
             on_retry: Arc::new(|| {}),
             on_close: Arc::new(|| {}),
         }
+    }
+}
+
+pub struct FileViewerFindInput {
+    pub focus_handle: FocusHandle,
+    composer: ComposerBuffer,
+    display_lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    bounds: Option<Bounds<Pixels>>,
+    caret_x: Option<Pixels>,
+    synced_epoch: u64,
+    on_change: Arc<dyn Fn(u64, String) + Send + Sync>,
+    on_step: Arc<dyn Fn(u64, isize) + Send + Sync>,
+}
+
+impl FileViewerFindInput {
+    pub fn new(palette: &'static ThemePalette, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            composer: ComposerBuffer::new(),
+            display_lang: NaraDisplayLang::Ko,
+            palette,
+            bounds: None,
+            caret_x: None,
+            synced_epoch: 0,
+            on_change: Arc::new(|_, _| {}),
+            on_step: Arc::new(|_, _| {}),
+        }
+    }
+
+    pub fn sync_state(
+        &mut self,
+        epoch: u64,
+        query: &str,
+        palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
+        on_change: Arc<dyn Fn(u64, String) + Send + Sync>,
+        on_step: Arc<dyn Fn(u64, isize) + Send + Sync>,
+    ) {
+        self.palette = palette;
+        self.display_lang = lang;
+        self.on_change = on_change;
+        self.on_step = on_step;
+        if self.synced_epoch != epoch {
+            self.synced_epoch = epoch;
+            self.composer = ComposerBuffer::new();
+            if !query.is_empty() {
+                self.composer.replace_text_in_range(None, query);
+            }
+        }
+    }
+
+    fn emit_change(&self) {
+        (self.on_change)(self.synced_epoch, self.composer.text().to_string());
+    }
+
+    fn emit_step(&self, delta: isize) {
+        (self.on_step)(self.synced_epoch, delta);
+    }
+
+    fn clear_and_emit(&mut self, cx: &mut Context<Self>) {
+        self.composer = ComposerBuffer::new();
+        self.emit_change();
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        if is_primary_shortcut_modifier(mods) {
+            if key.eq_ignore_ascii_case("v") {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let single = text.replace(['\r', '\n'], "");
+                    self.composer.replace_text_in_range(None, &single);
+                    self.emit_change();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("a") {
+                self.composer.select_all();
+                cx.notify();
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("c") {
+                let text = self
+                    .composer
+                    .selected_text()
+                    .unwrap_or_else(|| self.composer.text().to_string());
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("x")
+                && let Some(cut) = self.composer.cut_selected()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                self.emit_change();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.composer.is_composing() {
+            return;
+        }
+        match key {
+            "enter" if !mods.control && !mods.alt && !mods.platform => {
+                self.emit_step(if mods.shift { -1 } else { 1 });
+                cx.stop_propagation();
+            }
+            "escape" => {
+                if !self.composer.text().is_empty() {
+                    self.clear_and_emit(cx);
+                    cx.stop_propagation();
+                } else {
+                    window.blur();
+                }
+            }
+            "backspace" => {
+                if self.composer.backspace() {
+                    self.emit_change();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "delete" => {
+                if self.composer.delete() {
+                    self.emit_change();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "left" => {
+                self.composer.move_left();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.composer.move_right();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.composer.move_home();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.composer.move_end();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char
+                    && !mods.control
+                    && !mods.platform
+                    && !mods.alt
+                    && !ch.chars().all(char::is_control)
+                {
+                    let clean = ch.replace(['\r', '\n'], "");
+                    self.composer.replace_text_in_range(None, &clean);
+                    self.emit_change();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+}
+
+impl Focusable for FileViewerFindInput {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for FileViewerFindInput {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.composer.text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.composer.selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.composer.marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = new_text.replace(['\r', '\n'], "");
+        self.composer.replace_text_in_range(range_utf16, &single);
+        self.emit_change();
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = new_text.replace(['\r', '\n'], "");
+        self.composer.replace_and_mark_text_in_range(
+            range_utf16,
+            &single,
+            new_selected_range_utf16,
+        );
+        self.emit_change();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let base = self.bounds.unwrap_or(element_bounds);
+        let x = self.caret_x.unwrap_or_else(|| base.left());
+        Some(Bounds::new(
+            Point::new(x, base.top() + px(space::S1U)),
+            size(px(space::S0_5U), px(type_scale::LH_UI)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct FileViewerFindElement {
+    entity: Entity<FileViewerFindInput>,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_focused: bool,
+}
+
+impl IntoElement for FileViewerFindElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl FileViewerFindElement {
+    fn style() -> SingleLineInputStyle {
+        SingleLineInputStyle {
+            height: component_size::CONTROL_SM,
+            font_size: type_scale::UI,
+            line_height: type_scale::LH_UI,
+            pad_x: 0.0,
+            pad_y: space::S1U,
+            caret_height: type_scale::LH_UI,
+        }
+    }
+}
+
+impl Element for FileViewerFindElement {
+    type RequestLayoutState = ();
+    type PrepaintState = (ShapedLine, Pixels);
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (
+            request_single_line_input_layout(component_size::CONTROL_SM, window, cx),
+            (),
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (shaped, caret_x) = shape_single_line_input(
+            bounds,
+            SingleLineInputContent {
+                palette: self.palette,
+                placeholder: self.placeholder,
+                text: &self.text,
+                masked: false,
+                selected: &self.selected,
+                marked: self.marked.as_ref(),
+            },
+            Self::style(),
+            window,
+        );
+        self.entity.update(cx, |input, _| {
+            input.bounds = Some(bounds);
+            input.caret_x = Some(caret_x);
+        });
+        (shaped, caret_x)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.entity.read(cx).focus_handle.clone();
+        if self.is_focused {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.entity.clone()),
+                cx,
+            );
+        }
+        paint_single_line_input(
+            bounds,
+            prepaint.0.clone(),
+            &self.text,
+            false,
+            self.selected.end,
+            self.is_focused,
+            self.palette,
+            Self::style(),
+            window,
+            cx,
+        );
+    }
+}
+
+impl Render for FileViewerFindInput {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let is_focused = self.focus_handle.is_focused(window);
+        let has_text = !self.composer.text().is_empty();
+        let placeholder = self.display_lang.text("파일 안에서 찾기", "Find in file");
+        let element = FileViewerFindElement {
+            entity: cx.entity(),
+            palette,
+            placeholder,
+            text: self.composer.text().to_string(),
+            selected: self.composer.selected_range(),
+            marked: self.composer.marked_range(),
+            is_focused,
+        };
+
+        div()
+            .id("fv-find-input")
+            .w_full()
+            .min_w_0()
+            .whitespace_nowrap()
+            .h(px(component_size::CONTROL_SM))
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .px(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(palette.field_border(is_focused))
+            .cursor_text()
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(icon_svg(
+                IconName::Search,
+                component_size::ICON_SM,
+                Hsla::from(rgb(palette.fg3)),
+            ))
+            .child(div().flex_1().min_w_0().child(element))
+            .when(has_text, |row| {
+                row.child(
+                    div()
+                        .id("fv-find-clear")
+                        .size(px(component_size::ICON_LG))
+                        .flex_shrink_0()
+                        .rounded(px(radius::SM))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.clear_and_emit(cx);
+                            this.focus_handle.focus(window);
+                        }))
+                        .child(icon_svg(
+                            IconName::Close,
+                            component_size::ICON_SM,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                )
+            })
     }
 }
 
@@ -1655,6 +2528,7 @@ pub fn render_file_viewer(
     palette: &'static ThemePalette,
     lang: NaraDisplayLang,
     scroll: &ScrollHandle,
+    find_input: Option<AnyElement>,
     callbacks: FileViewerCallbacks,
     fallback_body: Option<AnyElement>,
     render_markdown_preview: impl FnOnce(&str, &'static ThemePalette, &ScrollHandle) -> AnyElement,
@@ -1811,6 +2685,7 @@ pub fn render_file_viewer(
             palette,
             lang,
             scroll,
+            find_input,
             &callbacks,
             fallback_body,
             render_markdown_preview,
@@ -1831,11 +2706,23 @@ fn render_toolbar(
     callbacks: &FileViewerCallbacks,
 ) -> Div {
     let mut tabs = render_sunk_toggle_group(palette);
-    let show_table_tab = matches!(meta.viewer_kind, ViewerKind::Csv | ViewerKind::Json);
+    let json_views = (meta.viewer_kind == ViewerKind::Json)
+        .then(|| {
+            state
+                .text_content
+                .as_deref()
+                .map(|text| state.json_preview_cached(text))
+        })
+        .flatten();
+    let is_notebook = json_views.as_ref().is_some_and(|v| v.notebook.is_some());
+    let is_chart = !is_notebook && json_views.as_ref().is_some_and(|v| v.chart.is_some());
+    let show_table_tab = meta.viewer_kind == ViewerKind::Csv
+        || (meta.viewer_kind == ViewerKind::Json && !is_notebook);
     let show_preview_tab = matches!(
         meta.viewer_kind,
         ViewerKind::Html | ViewerKind::Svg | ViewerKind::Markdown | ViewerKind::Image
-    );
+    ) || is_notebook
+        || is_chart;
     if show_preview_tab {
         let on_sel = Arc::clone(&callbacks.on_select_tab);
         tabs = tabs.child(render_tab_chip(
@@ -1898,12 +2785,38 @@ fn render_toolbar(
         let on_open = Arc::clone(&callbacks.on_open_lightbox);
         actions = actions.child(render_action_button(
             "fv-open-lightbox",
-            lang.text("크게 보기", "Expand"),
+            if state.expanded {
+                lang.text("복귀", "Restore")
+            } else {
+                lang.text("크게 보기", "Expand")
+            },
             palette,
             move || on_open(),
         ));
+    } else if !is_exec
+        && state.load_state == FileViewerLoadState::Ready
+        && matches!(
+            meta.viewer_kind,
+            ViewerKind::Html
+                | ViewerKind::Svg
+                | ViewerKind::Markdown
+                | ViewerKind::Csv
+                | ViewerKind::Json
+        )
+    {
+        let on_expand = Arc::clone(&callbacks.on_toggle_expand);
+        actions = actions.child(render_action_button(
+            "fv-toggle-expand",
+            if state.expanded {
+                lang.text("복귀", "Restore")
+            } else {
+                lang.text("확대", "Expand")
+            },
+            palette,
+            move || on_expand(),
+        ));
     }
-    if can_export && state.copyable_text().is_some() {
+    if state.load_state == FileViewerLoadState::Ready && state.copyable_text().is_some() {
         let on_copy = Arc::clone(&callbacks.on_copy);
         actions = actions.child(render_action_button(
             "fv-copy",
@@ -2169,6 +3082,7 @@ fn render_ready_body(
     palette: &'static ThemePalette,
     lang: NaraDisplayLang,
     scroll: &ScrollHandle,
+    find_input: Option<AnyElement>,
     callbacks: &FileViewerCallbacks,
     fallback_body: Option<AnyElement>,
     render_markdown_preview: impl FnOnce(&str, &'static ThemePalette, &ScrollHandle) -> AnyElement,
@@ -2218,15 +3132,8 @@ fn render_ready_body(
         ViewerKind::Csv => {
             let text = state.text_content.as_deref().unwrap_or("");
             if state.active_tab == FileViewerTab::Source {
-                render_code_lines(
-                    text,
-                    state.code_page,
-                    palette,
-                    lang,
-                    scroll,
-                    &callbacks.on_page_code,
-                )
-                .into_any_element()
+                render_source_with_find(text, state, palette, lang, scroll, find_input, callbacks)
+                    .into_any_element()
             } else {
                 let delimiter = if meta.mime_type == "text/tab-separated-values"
                     || meta.path.to_ascii_lowercase().ends_with(".tsv")
@@ -2236,24 +3143,47 @@ fn render_ready_body(
                     ','
                 };
                 let table = parse_delimited_table(text, delimiter);
-                render_table_view(
-                    &table,
-                    state.table_page,
-                    palette,
-                    lang,
-                    scroll,
-                    &callbacks.on_page_table,
-                )
-                .into_any_element()
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(render_safety_banner(
+                        lang.text(
+                            "수식은 실행하지 않고 문자로만 표시해요",
+                            "Formulas are shown as text and never executed",
+                        ),
+                        false,
+                        palette,
+                    ))
+                    .child(render_table_view(
+                        &table,
+                        state.table_page,
+                        palette,
+                        lang,
+                        scroll,
+                        &callbacks.on_page_table,
+                    ))
+                    .into_any_element()
             }
         }
         ViewerKind::Json => {
             let text = state.text_content.as_deref().unwrap_or("");
+            let cached = state.json_preview_cached(text);
+            if state.active_tab == FileViewerTab::Preview {
+                if let Some(nb) = cached.notebook.as_deref() {
+                    return render_notebook_preview(nb, palette, lang, scroll).into_any_element();
+                }
+                if let Some(chart) = cached.chart.as_deref() {
+                    return render_chart_preview(chart, palette, lang, scroll).into_any_element();
+                }
+            }
             if state.active_tab == FileViewerTab::Table
-                && let Some(table) = parse_json_table(text)
+                && let Some(table) = cached.table.as_deref()
             {
                 return render_table_view(
-                    &table,
+                    table,
                     state.table_page,
                     palette,
                     lang,
@@ -2262,14 +3192,15 @@ fn render_ready_body(
                 )
                 .into_any_element();
             }
-            let formatted = format_json_pretty(text).unwrap_or_else(|_| text.to_string());
-            render_code_lines(
-                &formatted,
-                state.code_page,
+            let formatted = state.json_pretty_cached(text);
+            render_source_with_find(
+                formatted.as_str(),
+                state,
                 palette,
                 lang,
                 scroll,
-                &callbacks.on_page_code,
+                find_input,
+                callbacks,
             )
             .into_any_element()
         }
@@ -2302,48 +3233,78 @@ fn render_ready_body(
                     }
                 }
             };
-            div()
+            let mut wrap = div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(space::S3U))
-                        .py(px(space::S2U))
-                        .bg(palette.tint_bg(palette.needs))
-                        .border_b_1()
-                        .border_color(palette.tint_border(palette.needs))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.needs))
-                        .child(banner_text),
-                )
-                .child(render_code_lines(
-                    content,
-                    state.code_page,
+                .child(render_safety_banner(banner_text, true, palette));
+            if meta.viewer_kind == ViewerKind::Svg && state.active_tab == FileViewerTab::Preview {
+                let summary = parse_svg_static_summary(
+                    state
+                        .text_content
+                        .as_deref()
+                        .or(state.sanitized_preview.as_deref())
+                        .unwrap_or(""),
+                );
+                wrap = wrap.child(render_svg_static_summary_bar(
+                    &summary,
+                    state.svg_block_reason.as_deref(),
                     palette,
                     lang,
-                    scroll,
-                    &callbacks.on_page_code,
-                ))
-                .into_any_element()
+                ));
+                if let Some(decoded) = state.decoded_image.as_ref() {
+                    return wrap
+                        .child(
+                            div()
+                                .id("fv-svg-stage")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .w_full()
+                                .p(px(space::S4U))
+                                .bg(rgb(palette.sunk))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(gpui::ImageSource::Render(decoded.clone()))
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .into_any_element();
+                }
+            }
+            wrap.child(render_source_with_find(
+                content, state, palette, lang, scroll, find_input, callbacks,
+            ))
+            .into_any_element()
         }
         ViewerKind::Markdown => {
             let text = state.text_content.as_deref().unwrap_or("");
             if state.active_tab == FileViewerTab::Preview {
-                render_markdown_preview(text, palette, scroll)
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(render_safety_banner(
+                        lang.text(
+                            "원시 HTML과 외부 이미지 자동 로드를 껐어요",
+                            "Raw HTML and automatic external image loading are disabled",
+                        ),
+                        false,
+                        palette,
+                    ))
+                    .child(render_markdown_preview(text, palette, scroll))
+                    .into_any_element()
             } else {
-                render_code_lines(
-                    text,
-                    state.code_page,
-                    palette,
-                    lang,
-                    scroll,
-                    &callbacks.on_page_code,
-                )
-                .into_any_element()
+                render_source_with_find(text, state, palette, lang, scroll, find_input, callbacks)
+                    .into_any_element()
             }
         }
         ViewerKind::Binary => {
@@ -2386,20 +3347,1712 @@ fn render_ready_body(
                 && meta.previewable
                 && let Some(code_body) = fallback_body
             {
-                return code_body;
+                let text = state.text_content.as_deref().unwrap_or("");
+                let matches = find_line_matches(text, &state.find_query);
+                let mut wrap = div().flex_1().min_h_0().w_full().flex().flex_col();
+                if let Some(input) = find_input {
+                    wrap = wrap.child(render_find_bar(
+                        input,
+                        &state.find_query,
+                        matches.len(),
+                        state.find_match_idx,
+                        state.find_epoch,
+                        palette,
+                        lang,
+                        &callbacks.on_find_step,
+                    ));
+                }
+                return wrap.child(code_body).into_any_element();
             }
             let text = state.text_content.as_deref().unwrap_or("");
-            render_code_lines(
-                text,
-                state.code_page,
-                palette,
-                lang,
-                scroll,
-                &callbacks.on_page_code,
-            )
-            .into_any_element()
+            render_source_with_find(text, state, palette, lang, scroll, find_input, callbacks)
+                .into_any_element()
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotebookCellKind {
+    Markdown,
+    Code,
+    Raw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookOutput {
+    pub label: String,
+    pub text: String,
+    pub has_static_image: bool,
+    pub image_indices: Vec<usize>,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookCell {
+    pub kind: NotebookCellKind,
+    pub execution_count: Option<u64>,
+    pub source: String,
+    pub outputs: Vec<NotebookOutput>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedNotebook {
+    pub cells: Vec<NotebookCell>,
+    pub language: Option<String>,
+    pub truncated: bool,
+    pub stripped_active_output_count: usize,
+    pub rendered_images: Vec<Arc<RenderImage>>,
+}
+
+pub fn is_notebook_path(path: &str) -> bool {
+    path.trim().to_ascii_lowercase().ends_with(".ipynb")
+}
+
+fn is_notebook_meta(meta: &FileMetaResponse) -> bool {
+    meta.viewer_kind == ViewerKind::Json
+        && (meta
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/x-ipynb+json")
+            || is_notebook_path(&meta.path))
+}
+
+fn matches_raster_magic(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+fn decode_notebook_raster_output(mime: &str, value: &Value) -> Option<Arc<RenderImage>> {
+    let raw = json_string_or_lines(Some(value));
+    let clean: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty()
+        || clean.len() > NOTEBOOK_MAX_IMAGE_BASE64_CHARS
+        || !clean.len().is_multiple_of(4)
+    {
+        return None;
+    }
+    let bytes = crate::composer::decode_base64(&clean)?;
+    if !matches_raster_magic(mime, &bytes) {
+        return None;
+    }
+    decode_raster_preview_bytes(&bytes).ok()
+}
+
+fn json_string_or_lines(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect::<String>(),
+        _ => String::new(),
+    }
+}
+
+pub fn parse_notebook_preview(input: &str) -> Option<ParsedNotebook> {
+    if input.len() as u64 > MAX_NOTEBOOK_PREVIEW_BYTES || input.contains('\0') {
+        return None;
+    }
+    let value = parse_json_value_bounded(input)?;
+    parse_notebook_preview_from_value(&value)
+}
+
+fn parse_notebook_preview_from_value(value: &Value) -> Option<ParsedNotebook> {
+    let obj = value.as_object()?;
+    if obj.get("nbformat").and_then(Value::as_u64) != Some(4) {
+        return None;
+    }
+    let raw_cells = obj.get("cells")?.as_array()?;
+    if raw_cells.is_empty() {
+        return None;
+    }
+    let language = obj
+        .get("metadata")
+        .and_then(|m| m.get("language_info"))
+        .and_then(|l| l.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut truncated = raw_cells.len() > MAX_NOTEBOOK_CELLS;
+    let mut stripped_active_output_count = 0usize;
+    let mut rendered_images: Vec<Arc<RenderImage>> = Vec::new();
+    let mut cells = Vec::with_capacity(raw_cells.len().min(MAX_NOTEBOOK_CELLS));
+    for raw in raw_cells.iter().take(MAX_NOTEBOOK_CELLS) {
+        let Some(cell_obj) = raw.as_object() else {
+            continue;
+        };
+        let kind = match cell_obj.get("cell_type").and_then(Value::as_str) {
+            Some("markdown") => NotebookCellKind::Markdown,
+            Some("code") => NotebookCellKind::Code,
+            _ => NotebookCellKind::Raw,
+        };
+        let execution_count = cell_obj.get("execution_count").and_then(Value::as_u64);
+        let source = json_string_or_lines(cell_obj.get("source"));
+        let mut outputs = Vec::new();
+        if let Some(raw_outputs) = cell_obj.get("outputs").and_then(Value::as_array) {
+            if raw_outputs.len() > MAX_NOTEBOOK_OUTPUTS_PER_CELL {
+                truncated = true;
+            }
+            for out in raw_outputs.iter().take(MAX_NOTEBOOK_OUTPUTS_PER_CELL) {
+                let Some(out_obj) = out.as_object() else {
+                    continue;
+                };
+                let output_type = out_obj
+                    .get("output_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("output");
+                match output_type {
+                    "stream" => {
+                        let name = out_obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("stdout");
+                        outputs.push(NotebookOutput {
+                            label: format!("stream ({name})"),
+                            text: json_string_or_lines(out_obj.get("text")),
+                            has_static_image: false,
+                            image_indices: Vec::new(),
+                            is_error: name == "stderr",
+                        });
+                    }
+                    "execute_result" | "display_data" => {
+                        let Some(data) = out_obj.get("data").and_then(Value::as_object) else {
+                            continue;
+                        };
+                        for active_mime in ACTIVE_NOTEBOOK_MIMES {
+                            if data.contains_key(*active_mime) {
+                                stripped_active_output_count += 1;
+                            }
+                        }
+                        let mut has_static_image = false;
+                        let mut image_indices = Vec::new();
+                        for raster_mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+                            if let Some(raw_img) = data.get(raster_mime) {
+                                has_static_image = true;
+                                if rendered_images.len() < NOTEBOOK_MAX_IMAGES
+                                    && let Some(img_handle) =
+                                        decode_notebook_raster_output(raster_mime, raw_img)
+                                {
+                                    image_indices.push(rendered_images.len());
+                                    rendered_images.push(img_handle);
+                                } else {
+                                    stripped_active_output_count += 1;
+                                }
+                            }
+                        }
+                        if let Some(raw_svg) = data.get("image/svg+xml") {
+                            has_static_image = true;
+                            let svg_text = json_string_or_lines(Some(raw_svg));
+                            if rendered_images.len() < NOTEBOOK_MAX_IMAGES
+                                && let Ok(img_handle) = decode_safe_svg_preview(&svg_text, None)
+                            {
+                                image_indices.push(rendered_images.len());
+                                rendered_images.push(img_handle);
+                            } else {
+                                stripped_active_output_count += 1;
+                            }
+                        }
+                        let text = data
+                            .get("text/plain")
+                            .map(|v| json_string_or_lines(Some(v)))
+                            .unwrap_or_default();
+                        if !text.is_empty() || !image_indices.is_empty() {
+                            outputs.push(NotebookOutput {
+                                label: output_type.to_string(),
+                                text,
+                                has_static_image,
+                                image_indices,
+                                is_error: false,
+                            });
+                        }
+                    }
+                    "error" => {
+                        let ename = out_obj
+                            .get("ename")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Error");
+                        let evalue = out_obj.get("evalue").and_then(Value::as_str).unwrap_or("");
+                        outputs.push(NotebookOutput {
+                            label: "error".to_string(),
+                            text: if evalue.is_empty() {
+                                ename.to_string()
+                            } else {
+                                format!("{ename}: {evalue}")
+                            },
+                            has_static_image: false,
+                            image_indices: Vec::new(),
+                            is_error: true,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cells.push(NotebookCell {
+            kind,
+            execution_count,
+            source,
+            outputs,
+        });
+    }
+    Some(ParsedNotebook {
+        cells,
+        language,
+        truncated,
+        stripped_active_output_count,
+        rendered_images,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartKpiItem {
+    pub label: String,
+    pub value: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartBarItem {
+    pub label: String,
+    pub value_label: String,
+    pub ratio: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartBarGroup {
+    pub key: String,
+    pub items: Vec<ChartBarItem>,
+}
+
+pub enum ParsedChart {
+    InlineReport(Vec<ParsedInlineReportEntry>),
+    Summary {
+        title: Option<String>,
+        as_of: Option<String>,
+        kpis: Vec<ChartKpiItem>,
+        groups: Vec<ChartBarGroup>,
+        truncated: bool,
+    },
+}
+
+fn format_chart_number(val: f64) -> String {
+    if val == 0.0 {
+        "0".to_string()
+    } else {
+        val.to_string()
+    }
+}
+
+fn finite_chart_number(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
+    obj.get(key).and_then(Value::as_f64).filter(|v| v.is_finite())
+}
+
+pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
+    let value = parse_json_value_bounded(input)?;
+    parse_chart_preview_from_value(input, &value)
+}
+
+fn parse_chart_preview_from_value(input: &str, value: &Value) -> Option<ParsedChart> {
+    if let Ok(compiled) = compile_inline_report_json(input, "fv-chart")
+        && let Ok(wire_blocks) = compiled.to_genui_blocks_value()
+    {
+        let blocks =
+            InlineGenUiBlock::list_from_item(&serde_json::json!({ "genuiBlocks": wire_blocks }));
+        let entries = extract_inline_report_entries(&blocks);
+        if !entries.is_empty() {
+            return Some(ParsedChart::InlineReport(entries));
+        }
+    }
+    let obj = value.as_object()?;
+    let schema = obj.get("schema").and_then(Value::as_str).map(str::trim)?;
+    if !CHART_SCHEMAS.contains(&schema) {
+        return None;
+    }
+    let title = obj.get("title").and_then(Value::as_str).map(str::to_string);
+    let as_of = obj.get("asOf").and_then(Value::as_str).map(str::to_string);
+    let root_unit = obj
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 24)
+        .unwrap_or("");
+    let mut truncated = false;
+    let mut kpis = Vec::new();
+    if let Some(raw_kpis) = obj.get("kpis").and_then(Value::as_array) {
+        if raw_kpis.len() > MAX_CHART_KPIS {
+            truncated = true;
+        }
+        for raw in raw_kpis.iter().take(MAX_CHART_KPIS) {
+            let Some(kobj) = raw.as_object() else {
+                continue;
+            };
+            let Some(label) = kobj.get("label").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(val_str) = kobj
+                .get("value")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .map(format_chart_number)
+            else {
+                continue;
+            };
+            let unit = kobj.get("unit").and_then(Value::as_str).unwrap_or("");
+            let detail = kobj
+                .get("delta")
+                .or_else(|| kobj.get("baseline"))
+                .or_else(|| kobj.get("note"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            kpis.push(ChartKpiItem {
+                label: label.to_string(),
+                value: format!("{val_str}{unit}"),
+                detail,
+            });
+        }
+    }
+    let mut groups = Vec::new();
+    for (key, val) in obj {
+        if key == "kpis" {
+            continue;
+        }
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        if arr.is_empty() || !arr.iter().all(Value::is_object) {
+            continue;
+        }
+        if groups.len() >= MAX_CHART_GROUPS {
+            truncated = true;
+            break;
+        }
+        let is_breakdown = matches!(key.as_str(), "posterMix" | "breakdown");
+        let group_unit = if is_breakdown { "" } else { root_unit };
+        let mut raw_items: Vec<(String, f64, Option<f64>)> = Vec::new();
+        if arr.len() > MAX_CHART_BARS_PER_GROUP {
+            truncated = true;
+        }
+        for entry in arr.iter().take(MAX_CHART_BARS_PER_GROUP) {
+            let Some(eobj) = entry.as_object() else {
+                continue;
+            };
+            let Some(label) = eobj
+                .get("name")
+                .or_else(|| eobj.get("label"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(metric) = (if is_breakdown {
+                finite_chart_number(eobj, "copies")
+                    .or_else(|| finite_chart_number(eobj, "value"))
+                    .or_else(|| finite_chart_number(eobj, "count"))
+            } else {
+                finite_chart_number(eobj, "applications")
+                    .or_else(|| finite_chart_number(eobj, "value"))
+                    .or_else(|| finite_chart_number(eobj, "count"))
+                    .or_else(|| finite_chart_number(eobj, "copies"))
+            }) else {
+                continue;
+            };
+            if metric < 0.0 {
+                continue;
+            }
+            let pct = finite_chart_number(eobj, "sharePct")
+                .or_else(|| finite_chart_number(eobj, "pct"))
+                .or_else(|| finite_chart_number(eobj, "percent"));
+            raw_items.push((label.to_string(), metric, pct));
+        }
+        if raw_items.is_empty() {
+            continue;
+        }
+        let raw_max = raw_items
+            .iter()
+            .map(|(_, m, _)| *m)
+            .fold(0.0_f64, f64::max);
+        let max_val = if raw_max > 0.0 { raw_max } else { 1.0 };
+        let items = raw_items
+            .into_iter()
+            .map(|(label, metric, pct)| {
+                let ratio = (metric / max_val).clamp(0.0, 1.0) as f32;
+                let value_label = match pct {
+                    Some(p) => format!("{}{} ({:.1}%)", format_chart_number(metric), group_unit, p),
+                    None => format!("{}{}", format_chart_number(metric), group_unit),
+                };
+                ChartBarItem {
+                    label,
+                    value_label,
+                    ratio,
+                }
+            })
+            .collect();
+        groups.push(ChartBarGroup {
+            key: key.clone(),
+            items,
+        });
+    }
+    if kpis.is_empty() && groups.is_empty() {
+        return None;
+    }
+    Some(ParsedChart::Summary {
+        title,
+        as_of,
+        kpis,
+        groups,
+        truncated,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvgStaticSummary {
+    pub view_box: Option<String>,
+    pub width: Option<String>,
+    pub height: Option<String>,
+    pub blocked_script_marker: bool,
+    pub blocked_external_ref: bool,
+}
+
+fn extract_xml_attr_value(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=");
+    let pos = tag.find(&needle)?;
+    let rest = tag[pos + needle.len()..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let after = &rest[quote.len_utf8()..];
+    let end = after.find(quote)?;
+    let value = after[..end].trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+pub fn parse_svg_static_summary(input: &str) -> SvgStaticSummary {
+    let lower = input.to_ascii_lowercase();
+    let svg_tag = lower.find("<svg").and_then(|start| {
+        let end = input[start..].find('>')?;
+        Some(&input[start..start + end + 1])
+    });
+    let view_box = svg_tag.and_then(|t| extract_xml_attr_value(t, "viewBox"));
+    let width = svg_tag.and_then(|t| extract_xml_attr_value(t, "width"));
+    let height = svg_tag.and_then(|t| extract_xml_attr_value(t, "height"));
+    let blocked_script_marker = lower.contains("<script")
+        || lower.contains("javascript:")
+        || lower.contains("onload=")
+        || lower.contains("onerror=");
+    let without_svg_ns = lower.replace("http://www.w3.org/2000/svg", "");
+    let blocked_external_ref =
+        without_svg_ns.contains("http://") || without_svg_ns.contains("https://");
+    SvgStaticSummary {
+        view_box,
+        width,
+        height,
+        blocked_script_marker,
+        blocked_external_ref,
+    }
+}
+
+fn render_safety_banner(text: &'static str, warn: bool, palette: &'static ThemePalette) -> Div {
+    let (bg, border_color, fg) = if warn {
+        (
+            palette.tint_bg(palette.needs),
+            palette.tint_border(palette.needs),
+            rgb(palette.needs),
+        )
+    } else {
+        (rgb(palette.s2), rgba(palette.line), rgb(palette.fg2))
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .bg(bg)
+        .border_b_1()
+        .border_color(border_color)
+        .text_size(px(type_scale::XS2))
+        .text_color(fg)
+        .child(text)
+}
+
+const SAFE_SVG_RENDER_TAGS: &[&str] = &[
+    "svg",
+    "g",
+    "defs",
+    "symbol",
+    "title",
+    "desc",
+    "path",
+    "circle",
+    "ellipse",
+    "rect",
+    "line",
+    "polyline",
+    "polygon",
+    "text",
+    "tspan",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "clipPath",
+];
+
+const BLOCKED_SVG_RENDER_TAGS: &[&str] = &[
+    "script",
+    "foreignobject",
+    "iframe",
+    "object",
+    "embed",
+    "style",
+    "animate",
+    "animatetransform",
+    "animatemotion",
+    "set",
+    "feimage",
+    "handler",
+    "listener",
+    "use",
+    "image",
+    "a",
+    "filter",
+    "mask",
+    "pattern",
+];
+
+const SAFE_SVG_RENDER_ATTRS: &[&str] = &[
+    "xmlns",
+    "viewBox",
+    "width",
+    "height",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "d",
+    "points",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-opacity",
+    "opacity",
+    "transform",
+    "clip-rule",
+    "clip-path",
+    "offset",
+    "stop-color",
+    "stop-opacity",
+    "gradientUnits",
+    "gradientTransform",
+    "spreadMethod",
+    "textLength",
+    "lengthAdjust",
+    "id",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "letter-spacing",
+    "text-anchor",
+    "dominant-baseline",
+    "dx",
+    "dy",
+    "preserveAspectRatio",
+    "version",
+    "fx",
+    "fy",
+    "fr",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedSvgRenderInput {
+    pub clean_svg: String,
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+    pub expected_width: u32,
+    pub expected_height: u32,
+}
+
+fn parse_svg_px_length(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let num_str = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .or_else(|| trimmed.strip_suffix("Px"))
+        .or_else(|| trimmed.strip_suffix("pX"))
+        .unwrap_or(trimmed)
+        .trim();
+    if num_str.is_empty() {
+        return None;
+    }
+    let mut saw_dot = false;
+    let mut saw_digit = false;
+    for b in num_str.bytes() {
+        match b {
+            b'0'..=b'9' => saw_digit = true,
+            b'.' if !saw_dot => saw_dot = true,
+            _ => return None,
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    let val = num_str.parse::<f32>().ok()?;
+    let max_dim = crate::media_preview::MAX_IMAGE_DIMENSION as f32;
+    (val.is_finite() && val > 0.0 && val <= max_dim).then_some(val)
+}
+
+fn parse_svg_view_box(raw: &str) -> Option<(f32, f32)> {
+    let parts: Vec<&str> = raw
+        .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let min_x = parts[0].parse::<f32>().ok()?;
+    let min_y = parts[1].parse::<f32>().ok()?;
+    let vb_w = parts[2].parse::<f32>().ok()?;
+    let vb_h = parts[3].parse::<f32>().ok()?;
+    let max_dim = crate::media_preview::MAX_IMAGE_DIMENSION as f32;
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !vb_w.is_finite()
+        || !vb_h.is_finite()
+        || vb_w <= 0.0
+        || vb_h <= 0.0
+        || vb_w > max_dim
+        || vb_h > max_dim
+    {
+        return None;
+    }
+    Some((vb_w, vb_h))
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_xml_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn decode_strict_xml_entities(input: &str) -> Result<String, String> {
+    if !input.contains('&') {
+        return Ok(input.to_string());
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err("비정상 XML 엔티티가 있어 SVG 그림을 차단했어요".to_string());
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if let Some(hex) = entity.strip_prefix("#x") => {
+                let code = u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| "비정상 문자 참조가 있어 SVG 그림을 차단했어요".to_string())?;
+                out.push(code);
+            }
+            _ if let Some(dec) = entity.strip_prefix('#') => {
+                let code = dec
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| "비정상 문자 참조가 있어 SVG 그림을 차단했어요".to_string())?;
+                out.push(code);
+            }
+            _ => return Err("허용되지 않은 XML 엔티티가 있어 SVG 그림을 차단했어요".to_string()),
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn is_safe_svg_fragment_ref(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed == "none" {
+        return true;
+    }
+    let Some(inner) = trimmed
+        .strip_prefix("url(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let Some(id) = inner.trim().strip_prefix('#') else {
+        return false;
+    };
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn svg_has_forbidden_value_marker(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let without_ns = lower.replace("http://www.w3.org/2000/svg", "");
+    lower.contains("javascript:")
+        || lower.contains("vbscript:")
+        || lower.contains("data:")
+        || lower.contains("file://")
+        || lower.contains("expression(")
+        || lower.contains("@import")
+        || without_ns.contains("http://")
+        || without_ns.contains("https://")
+}
+
+fn parse_svg_tag_attrs(raw: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let bytes = raw.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = raw[name_start..i].to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("비정상 SVG 속성 구문이 있어 그림을 차단했어요".to_string());
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err("닫히지 않은 SVG 속성값이 있어 그림을 차단했어요".to_string());
+                }
+                let v = raw[vstart..i].to_string();
+                i += 1;
+                Some(v)
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                Some(raw[vstart..i].to_string())
+            }
+        } else {
+            None
+        };
+        attrs.push((name, val));
+    }
+    Ok(attrs)
+}
+
+fn find_svg_tag_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn validate_svg_paint_attr(name: &str, decoded: &str) -> Result<(), String> {
+    let lower = decoded.to_ascii_lowercase();
+    if svg_has_forbidden_value_marker(&lower) {
+        return Err("외부 또는 활성 참조가 포함되어 SVG 그림을 차단했어요".to_string());
+    }
+    if name == "clip-path" {
+        if !is_safe_svg_fragment_ref(decoded) {
+            return Err("허용되지 않은 clip-path 참조가 있어 SVG 그림을 차단했어요".to_string());
+        }
+        return Ok(());
+    }
+    if lower.contains("url(") {
+        let first_token = decoded.split_whitespace().next().unwrap_or("");
+        if !is_safe_svg_fragment_ref(first_token) {
+            return Err("허용되지 않은 url() 참조가 있어 SVG 그림을 차단했어요".to_string());
+        }
+        let rest_lower = decoded[first_token.len()..].to_ascii_lowercase();
+        if rest_lower.contains("url(") {
+            return Err("복수 url() 참조가 있어 SVG 그림을 차단했어요".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_and_sanitize_svg_for_render(
+    input: &str,
+) -> Result<ValidatedSvgRenderInput, String> {
+    if input.len() as u64 > MAX_SVG_PREVIEW_BYTES {
+        return Err("SVG 파일 크기가 2 MiB 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let trimmed = {
+        let s = input.strip_prefix('\u{feff}').unwrap_or(input).trim_start();
+        if let Some(after_xml) = s.strip_prefix("<?xml")
+            && after_xml
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace())
+            && let Some(end_rel) = after_xml.find("?>")
+            && !after_xml[..end_rel].contains('<')
+        {
+            after_xml[end_rel + 2..].trim()
+        } else {
+            s.trim()
+        }
+    };
+    if trimmed.is_empty() {
+        return Err("비어 있는 SVG 파일이에요".to_string());
+    }
+    let mut clean = String::with_capacity(trimmed.len());
+    let mut open_stack: Vec<&'static str> = Vec::new();
+    let mut nodes = 0usize;
+    let mut saw_root_svg = false;
+    let mut root_width: Option<f32> = None;
+    let mut root_height: Option<f32> = None;
+    let mut root_view_box: Option<(f32, f32)> = None;
+    let mut i = 0usize;
+
+    while i < trimmed.len() {
+        let Some(rel_lt) = trimmed[i..].find('<') else {
+            let text = decode_strict_xml_entities(&trimmed[i..])?;
+            if !text.trim().is_empty() && open_stack.is_empty() {
+                return Err("SVG 루트 바깥 텍스트가 있어 그림을 차단했어요".to_string());
+            }
+            clean.push_str(&escape_xml_text(&text));
+            break;
+        };
+        let lt = i + rel_lt;
+        if lt > i {
+            let text = decode_strict_xml_entities(&trimmed[i..lt])?;
+            if !text.trim().is_empty() && open_stack.is_empty() {
+                return Err("SVG 루트 바깥 텍스트가 있어 그림을 차단했어요".to_string());
+            }
+            clean.push_str(&escape_xml_text(&text));
+        }
+        if trimmed[lt..].starts_with("<!--") {
+            let after = lt + 4;
+            let Some(end_rel) = trimmed[after..].find("-->") else {
+                return Err("닫히지 않은 SVG 주석이 있어 그림을 차단했어요".to_string());
+            };
+            i = after + end_rel + 3;
+            continue;
+        }
+        if trimmed[lt..].starts_with("<!")
+            || trimmed[lt..].starts_with("<?")
+            || trimmed[lt..].starts_with("<![CDATA[")
+        {
+            return Err("XML 선언·DOCTYPE·ENTITY가 있어 SVG 그림을 차단했어요".to_string());
+        }
+        nodes += 1;
+        if nodes > MAX_SVG_RENDER_NODES {
+            return Err("SVG 요소 개수가 제한을 넘어 그림을 차단했어요".to_string());
+        }
+        let Some(gt) = find_svg_tag_end(trimmed, lt + 1) else {
+            return Err("닫히지 않은 SVG 태그가 있어 그림을 차단했어요".to_string());
+        };
+        let inner = trimmed[lt + 1..gt].trim();
+        i = gt + 1;
+        if let Some(close_raw) = inner.strip_prefix('/') {
+            let close_name = close_raw
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Some(top) = open_stack.pop() else {
+                return Err("비정상 SVG 닫기 태그가 있어 그림을 차단했어요".to_string());
+            };
+            if !top.eq_ignore_ascii_case(&close_name) {
+                return Err("SVG 태그 짝이 맞지 않아 그림을 차단했어요".to_string());
+            }
+            clean.push_str("</");
+            clean.push_str(top);
+            clean.push('>');
+            continue;
+        }
+        let self_closing = inner.ends_with('/');
+        let body = inner.strip_suffix('/').map(str::trim_end).unwrap_or(inner);
+        let split_at = body
+            .find(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+            .unwrap_or(body.len());
+        let raw_name = &body[..split_at];
+        let raw_attrs = &body[split_at..];
+        let tag_lower = raw_name.to_ascii_lowercase();
+        if tag_lower.is_empty()
+            || !tag_lower
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':' || b == b'_')
+        {
+            return Err("비정상 SVG 태그 이름이 있어 그림을 차단했어요".to_string());
+        }
+        if BLOCKED_SVG_RENDER_TAGS.contains(&tag_lower.as_str()) || tag_lower.starts_with("fe") {
+            return Err(format!(
+                "보안상 차단된 SVG 요소(<{tag_lower}>)가 있어 그림을 표시하지 않았어요"
+            ));
+        }
+        let Some(&canonical_tag) = SAFE_SVG_RENDER_TAGS
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(&tag_lower))
+        else {
+            return Err(format!(
+                "지원되지 않는 SVG 요소(<{tag_lower}>)가 있어 원문으로 표시해요"
+            ));
+        };
+        if canonical_tag == "svg" {
+            if saw_root_svg || !open_stack.is_empty() {
+                return Err("중첩된 <svg> 요소는 그림으로 표시하지 않아요".to_string());
+            }
+            saw_root_svg = true;
+        } else if !saw_root_svg {
+            return Err("루트 <svg> 요소가 없어 그림을 표시하지 않아요".to_string());
+        }
+        let mut emitted_attrs = String::new();
+        let mut saw_xmlns = false;
+        for (attr_name, attr_val) in parse_svg_tag_attrs(raw_attrs)? {
+            if attr_name.starts_with("on")
+                || matches!(
+                    attr_name.as_str(),
+                    "style"
+                        | "href"
+                        | "xlink:href"
+                        | "src"
+                        | "data"
+                        | "formaction"
+                        | "filter"
+                        | "mask"
+                )
+            {
+                return Err("활성·외부 SVG 속성이 있어 그림을 차단했어요".to_string());
+            }
+            let Some(&canonical_attr) = SAFE_SVG_RENDER_ATTRS
+                .iter()
+                .find(|a| a.eq_ignore_ascii_case(&attr_name))
+            else {
+                continue;
+            };
+            let Some(raw_val) = attr_val else {
+                continue;
+            };
+            let decoded = decode_strict_xml_entities(&raw_val)?;
+            if canonical_attr == "xmlns" {
+                if canonical_tag == "svg" && decoded.trim() == "http://www.w3.org/2000/svg" {
+                    saw_xmlns = true;
+                    emitted_attrs.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                } else {
+                    return Err("허용되지 않은 SVG xmlns가 있어 그림을 차단했어요".to_string());
+                }
+                continue;
+            }
+            if matches!(canonical_attr, "fill" | "stroke" | "clip-path") {
+                validate_svg_paint_attr(canonical_attr, &decoded)?;
+            } else if svg_has_forbidden_value_marker(&decoded)
+                || decoded.to_ascii_lowercase().contains("url(")
+            {
+                return Err("외부 또는 활성 참조가 포함되어 SVG 그림을 차단했어요".to_string());
+            }
+            if canonical_tag == "svg" {
+                match canonical_attr {
+                    "width" => {
+                        root_width = Some(parse_svg_px_length(&decoded).ok_or_else(|| {
+                            "SVG width 단위가 제한되거나 올바르지 않아 그림을 차단했어요"
+                                .to_string()
+                        })?);
+                    }
+                    "height" => {
+                        root_height = Some(parse_svg_px_length(&decoded).ok_or_else(|| {
+                            "SVG height 단위가 제한되거나 올바르지 않아 그림을 차단했어요"
+                                .to_string()
+                        })?);
+                    }
+                    "viewBox" => {
+                        root_view_box = Some(parse_svg_view_box(&decoded).ok_or_else(|| {
+                            "SVG viewBox 값이 제한되거나 올바르지 않아 그림을 차단했어요"
+                                .to_string()
+                        })?);
+                    }
+                    _ => {}
+                }
+            }
+            emitted_attrs.push(' ');
+            emitted_attrs.push_str(canonical_attr);
+            emitted_attrs.push_str("=\"");
+            emitted_attrs.push_str(&escape_xml_attr(&decoded));
+            emitted_attrs.push('"');
+        }
+        if canonical_tag == "svg" && !saw_xmlns {
+            emitted_attrs.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+        }
+        clean.push('<');
+        clean.push_str(canonical_tag);
+        clean.push_str(&emitted_attrs);
+        if self_closing {
+            clean.push_str(" />");
+        } else {
+            clean.push('>');
+            open_stack.push(canonical_tag);
+        }
+    }
+
+    if !saw_root_svg {
+        return Err("루트 <svg> 요소가 없어 그림을 표시하지 않아요".to_string());
+    }
+    if !open_stack.is_empty() {
+        return Err("닫히지 않은 SVG 태그가 있어 그림을 차단했어요".to_string());
+    }
+    let (eff_w, eff_h) = match (root_width, root_height, root_view_box) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(_), None, _) | (None, Some(_), _) => {
+            return Err("SVG width와 height가 함께 지정되지 않아 그림을 차단했어요".to_string());
+        }
+        (None, None, Some((vb_w, vb_h))) => (vb_w, vb_h),
+        (None, None, None) => {
+            return Err(
+                "SVG 크기 정보(viewBox 또는 width/height)가 없어 그림을 차단했어요".to_string(),
+            );
+        }
+    };
+    let max_dim = eff_w.max(eff_h);
+    let min_dim = eff_w.min(eff_h);
+    if min_dim <= 0.0 || max_dim / min_dim > MAX_SVG_ASPECT_RATIO {
+        return Err("SVG 가로·세로 비율이 8:1 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let scale = (MAX_SVG_RENDER_EDGE_PX / eff_w)
+        .min(MAX_SVG_RENDER_EDGE_PX / eff_h)
+        .min(MAX_SVG_RENDER_SCALE);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("SVG 축척 계산이 올바르지 않아 그림을 차단했어요".to_string());
+    }
+    let expected_width = (eff_w * scale) as u32;
+    let expected_height = (eff_h * scale) as u32;
+    if expected_width == 0
+        || expected_height == 0
+        || expected_width as f32 > MAX_SVG_RENDER_EDGE_PX
+        || expected_height as f32 > MAX_SVG_RENDER_EDGE_PX
+        || (expected_width as u64).saturating_mul(expected_height as u64) > MAX_SVG_RENDER_PIXELS
+    {
+        return Err("SVG 렌더 픽셀 수가 1024×1024 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    Ok(ValidatedSvgRenderInput {
+        clean_svg: clean,
+        width: eff_w,
+        height: eff_h,
+        scale,
+        expected_width,
+        expected_height,
+    })
+}
+
+fn swap_rgba_pa_to_bgra(pixel: &mut [u8]) {
+    pixel.swap(0, 2);
+    if pixel[3] > 0 {
+        let a = pixel[3] as f32 / 255.0;
+        pixel[0] = ((pixel[0] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+        pixel[1] = ((pixel[1] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+        pixel[2] = ((pixel[2] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn safe_svg_usvg_options() -> resvg::usvg::Options<'static> {
+    static SVG_FONT_DB: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    });
+    let default_font_resolver = resvg::usvg::FontResolver::default_font_selector();
+    resvg::usvg::Options {
+        resources_dir: None,
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        font_resolver: resvg::usvg::FontResolver {
+            select_font: Box::new(
+                move |font: &resvg::usvg::Font, db: &mut Arc<resvg::usvg::fontdb::Database>| {
+                    if db.is_empty() {
+                        *db = SVG_FONT_DB.clone();
+                    }
+                    default_font_resolver(font, db)
+                },
+            ),
+            select_fallback: resvg::usvg::FontResolver::default_fallback_selector(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn decode_safe_svg_preview(
+    sanitized_svg: &str,
+    _raw_svg: Option<&str>,
+) -> Result<Arc<RenderImage>, String> {
+    let validated = validate_and_sanitize_svg_for_render(sanitized_svg)?;
+    let opts = safe_svg_usvg_options();
+    let tree = resvg::usvg::Tree::from_str(&validated.clean_svg, &opts)
+        .map_err(|err| format!("SVG 그림을 해석하지 못했어요: {err}"))?;
+    let svg_size = tree.size();
+    let tree_w = svg_size.width();
+    let tree_h = svg_size.height();
+    let max_dim = crate::media_preview::MAX_IMAGE_DIMENSION as f32;
+    if !tree_w.is_finite()
+        || !tree_h.is_finite()
+        || tree_w <= 0.0
+        || tree_h <= 0.0
+        || tree_w > max_dim
+        || tree_h > max_dim
+        || tree_w.max(tree_h) / tree_w.min(tree_h) > MAX_SVG_ASPECT_RATIO
+    {
+        return Err("SVG 크기·비율이 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let scale = (MAX_SVG_RENDER_EDGE_PX / tree_w)
+        .min(MAX_SVG_RENDER_EDGE_PX / tree_h)
+        .min(MAX_SVG_RENDER_SCALE);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("SVG 축척 계산이 올바르지 않아 그림을 차단했어요".to_string());
+    }
+    let out_w = (tree_w * scale) as u32;
+    let out_h = (tree_h * scale) as u32;
+    if out_w == 0
+        || out_h == 0
+        || out_w as f32 > MAX_SVG_RENDER_EDGE_PX
+        || out_h as f32 > MAX_SVG_RENDER_EDGE_PX
+        || (out_w as u64).saturating_mul(out_h as u64) > MAX_SVG_RENDER_PIXELS
+    {
+        return Err("SVG 렌더 픽셀 수가 1024×1024 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(out_w, out_h)
+        .ok_or_else(|| "SVG 픽스맵을 만들지 못했어요".to_string())?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let w = pixmap.width();
+    let h = pixmap.height();
+    if w == 0
+        || h == 0
+        || w as f32 > MAX_SVG_RENDER_EDGE_PX
+        || h as f32 > MAX_SVG_RENDER_EDGE_PX
+        || (w as u64).saturating_mul(h as u64) > MAX_SVG_RENDER_PIXELS
+    {
+        return Err("SVG 출력 픽셀 크기가 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let mut buffer = image::ImageBuffer::from_raw(w, h, pixmap.take())
+        .ok_or_else(|| "SVG 픽셀 버퍼를 만들지 못했어요".to_string())?;
+    for pixel in buffer.chunks_exact_mut(4) {
+        swap_rgba_pa_to_bgra(pixel);
+    }
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+fn render_svg_static_summary_bar(
+    summary: &SvgStaticSummary,
+    block_reason: Option<&str>,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+) -> Div {
+    let mut meta_parts = Vec::new();
+    if let Some(vb) = &summary.view_box {
+        meta_parts.push(format!("viewBox {vb}"));
+    }
+    if let Some(w) = &summary.width {
+        meta_parts.push(format!("width {w}"));
+    }
+    if let Some(h) = &summary.height {
+        meta_parts.push(format!("height {h}"));
+    }
+    if summary.blocked_script_marker {
+        meta_parts.push(
+            lang.text("스크립트 표식 차단", "Script marker blocked")
+                .to_string(),
+        );
+    }
+    if summary.blocked_external_ref {
+        meta_parts.push(
+            lang.text("외부 참조 차단", "External reference blocked")
+                .to_string(),
+        );
+    }
+    if let Some(reason) = block_reason {
+        meta_parts.push(reason.to_string());
+    }
+    let text = if meta_parts.is_empty() {
+        lang.text("SVG 정적 원문 보기", "Static SVG source view")
+            .to_string()
+    } else {
+        meta_parts.join(" · ")
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
+        .bg(rgb(palette.s1))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg3))
+        .child(text)
+}
+
+fn render_notebook_preview(
+    nb: &ParsedNotebook,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    scroll: &ScrollHandle,
+) -> Div {
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .p(px(space::S3U))
+        .gap(px(space::S3U));
+    if nb.truncated {
+        col = col.child(render_safety_banner(
+            lang.text(
+                "노트북이 커서 앞부분 셀과 출력만 표시해요.",
+                "Notebook exceeded limits; showing initial cells and outputs only.",
+            ),
+            false,
+            palette,
+        ));
+    }
+    let total = nb.cells.len();
+    for (idx, cell) in nb.cells.iter().enumerate() {
+        let tag = match cell.kind {
+            NotebookCellKind::Markdown => "Markdown".to_string(),
+            NotebookCellKind::Code => match cell.execution_count {
+                Some(n) => format!("In [{n}]"),
+                None => "Code".to_string(),
+            },
+            NotebookCellKind::Raw => "Raw".to_string(),
+        };
+        let meta_label = match cell.kind {
+            NotebookCellKind::Markdown => {
+                format!("{} {} / {}", lang.text("셀", "Cell"), idx + 1, total)
+            }
+            NotebookCellKind::Code => {
+                let lang_name = nb.language.as_deref().unwrap_or("code");
+                format!(
+                    "{lang_name} · {}",
+                    lang.text("저장된 셀 (실행 안 함)", "Saved cell (not executed)")
+                )
+            }
+            NotebookCellKind::Raw => lang.text("원시 셀", "Raw cell").to_string(),
+        };
+        let mut card = div()
+            .w_full()
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s1))
+            .border(px(border::HAIRLINE))
+            .border_color(rgba(palette.line))
+            .p(px(space::S3U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::XS))
+                            .bg(rgb(palette.s2))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(tag),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(meta_label),
+                    ),
+            );
+        if cell.kind == NotebookCellKind::Code {
+            card = card.child(
+                div()
+                    .w_full()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.sunk))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg))
+                    .child(SharedString::from(cell.source.clone())),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(palette.fg2))
+                    .child(SharedString::from(cell.source.clone())),
+            );
+        }
+        for out in &cell.outputs {
+            let text_color = if out.is_error {
+                rgb(palette.failed)
+            } else {
+                rgb(palette.fg2)
+            };
+            let mut out_box = div()
+                .w_full()
+                .p(px(space::S2U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .border_l(px(border::FOCUS))
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(out.label.clone()),
+                );
+            if !out.text.is_empty() {
+                out_box = out_box.child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(text_color)
+                        .child(SharedString::from(out.text.clone())),
+                );
+            }
+            for &img_idx in &out.image_indices {
+                if let Some(rendered_img) = nb.rendered_images.get(img_idx) {
+                    out_box = out_box.child(
+                        div()
+                            .w_full()
+                            .h(px(dim::legacy::D200))
+                            .p(px(space::S2U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.sunk))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(gpui::ImageSource::Render(rendered_img.clone()))
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    );
+                }
+            }
+            if out.has_static_image && out.image_indices.is_empty() {
+                out_box = out_box.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(lang.text(
+                            "저장된 정적 이미지 출력이 포함되어 있어요 (실행 차단 · 원문에서 확인)",
+                            "Contains saved static image output (execution blocked; view source)",
+                        )),
+                );
+            }
+            card = card.child(out_box);
+        }
+        col = col.child(card);
+    }
+    let mut wrap = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(render_safety_banner(
+            lang.text(
+                "저장된 결과만 보여 줘요. 코드는 실행하지 않아요.",
+                "Showing saved outputs only. Code is not executed.",
+            ),
+            false,
+            palette,
+        ));
+    if nb.stripped_active_output_count > 0 {
+        let notice = if matches!(lang, NaraDisplayLang::En) {
+            format!(
+                "Excluded {} active or invalid output(s) for safety.",
+                nb.stripped_active_output_count
+            )
+        } else {
+            format!(
+                "보안상 활성·검증 실패 출력 {}건을 제외했어요.",
+                nb.stripped_active_output_count
+            )
+        };
+        wrap = wrap.child(
+            div()
+                .flex_shrink_0()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .bg(palette.tint_bg(palette.needs))
+                .border_b_1()
+                .border_color(palette.tint_border(palette.needs))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.needs))
+                .child(notice),
+        );
+    }
+    wrap.child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(render_block_scroll_viewport(
+                "fv-notebook-scroll",
+                scroll,
+                col,
+            )),
+    )
+}
+
+fn render_chart_preview(
+    chart: &ParsedChart,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    scroll: &ScrollHandle,
+) -> Div {
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .p(px(space::S3U))
+        .gap(px(space::S3U));
+    match chart {
+        ParsedChart::InlineReport(entries) => {
+            col = col.child(crate::inline_report_view::render_inline_report_group(
+                0, entries, palette, true, None,
+            ));
+        }
+        ParsedChart::Summary {
+            title,
+            as_of,
+            kpis,
+            groups,
+            truncated,
+        } => {
+            if let Some(t) = title {
+                col = col.child(
+                    div()
+                        .text_size(px(type_scale::TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(t.clone()),
+                );
+            }
+            if let Some(ts) = as_of {
+                col = col.child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(ts.clone()),
+                );
+            }
+            if *truncated {
+                col = col.child(render_safety_banner(
+                    lang.text(
+                        "차트 항목이 많아 일부만 표시해요.",
+                        "Chart exceeded limits; showing partial items only.",
+                    ),
+                    false,
+                    palette,
+                ));
+            }
+            if !kpis.is_empty() {
+                let mut kpi_row = div().w_full().flex().flex_wrap().gap(px(space::S2U));
+                for kpi in kpis {
+                    let mut card = div()
+                        .flex_1()
+                        .min_w(px(dim::legacy::D80))
+                        .p(px(space::S3U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s1))
+                        .border(px(border::HAIRLINE))
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(kpi.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(kpi.value.clone()),
+                        );
+                    if let Some(detail) = &kpi.detail {
+                        card = card.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(detail.clone()),
+                        );
+                    }
+                    kpi_row = kpi_row.child(card);
+                }
+                col = col.child(kpi_row);
+            }
+            for group in groups {
+                let mut section = div()
+                    .w_full()
+                    .p(px(space::S3U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .border(px(border::HAIRLINE))
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child(group.key.clone()),
+                    );
+                for item in &group.items {
+                    section = section.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S2U))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .truncate()
+                                            .child(item.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(item.value_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(space::S2U))
+                                    .rounded(px(radius::XS))
+                                    .bg(rgb(palette.s3))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(item.ratio))
+                                            .rounded(px(radius::XS))
+                                            .bg(rgb(palette.done)),
+                                    ),
+                            ),
+                    );
+                }
+                col = col.child(section);
+            }
+        }
+    }
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(render_safety_banner(
+            lang.text(
+                "저장된 집계 데이터로 그린 읽기 전용 차트예요",
+                "Read-only chart rendered from saved data",
+            ),
+            false,
+            palette,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(render_block_scroll_viewport("fv-chart-scroll", scroll, col)),
+        )
 }
 
 fn render_metadata_card(
@@ -2556,6 +5209,168 @@ fn render_pagination_bar(
     bar
 }
 
+fn render_find_bar(
+    find_input: AnyElement,
+    find_query: &str,
+    match_count: usize,
+    active_match_idx: usize,
+    find_epoch: u64,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    on_step: &Arc<dyn Fn(u64, isize) + Send + Sync>,
+) -> Div {
+    let has_query = !find_query.trim().is_empty();
+    let mut bar = div()
+        .flex_shrink_0()
+        .w_full()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
+        .bg(rgb(palette.s1))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .child(div().flex_1().min_w_0().child(find_input));
+
+    if has_query {
+        let count_text = if match_count > 0 {
+            format!("{} / {}", (active_match_idx % match_count) + 1, match_count)
+        } else {
+            lang.text("일치 없음", "No matches").to_string()
+        };
+        let can_step = match_count > 0;
+        let on_prev = Arc::clone(on_step);
+        let on_next = Arc::clone(on_step);
+        bar = bar.child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .id("fv-find-count")
+                        .flex_shrink_0()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child(count_text),
+                )
+                .child(render_find_step_button(
+                    "fv-find-prev",
+                    "↑",
+                    can_step,
+                    palette,
+                    move || {
+                        if can_step {
+                            on_prev(find_epoch, -1);
+                        }
+                    },
+                ))
+                .child(render_find_step_button(
+                    "fv-find-next",
+                    "↓",
+                    can_step,
+                    palette,
+                    move || {
+                        if can_step {
+                            on_next(find_epoch, 1);
+                        }
+                    },
+                )),
+        );
+    }
+    bar
+}
+
+fn render_find_step_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut btn = div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(component_size::CONTROL_SM))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2))
+        .border(px(border::HAIRLINE))
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(type_scale::XS2))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if enabled {
+            rgb(palette.fg2)
+        } else {
+            rgb(palette.fg4)
+        })
+        .child(label);
+    if enabled {
+        btn = btn
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                on_click();
+            });
+    }
+    btn
+}
+
+struct CodeLinesFindView<'a> {
+    bar: Option<Div>,
+    matches: &'a [usize],
+    active_line: Option<usize>,
+}
+
+fn render_source_with_find(
+    text: &str,
+    state: &FileViewerState,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    scroll: &ScrollHandle,
+    find_input: Option<AnyElement>,
+    callbacks: &FileViewerCallbacks,
+) -> Div {
+    let matches = find_line_matches(text, &state.find_query);
+    let active_line = if matches.is_empty() {
+        None
+    } else {
+        Some(matches[state.find_match_idx % matches.len()])
+    };
+    let find_bar = find_input.map(|input| {
+        render_find_bar(
+            input,
+            &state.find_query,
+            matches.len(),
+            state.find_match_idx,
+            state.find_epoch,
+            palette,
+            lang,
+            &callbacks.on_find_step,
+        )
+    });
+    render_code_lines_with_find(
+        text,
+        state.code_page,
+        palette,
+        lang,
+        scroll,
+        &callbacks.on_page_code,
+        CodeLinesFindView {
+            bar: find_bar,
+            matches: &matches,
+            active_line,
+        },
+    )
+}
+
 fn render_code_lines(
     text: &str,
     page: usize,
@@ -2564,50 +5379,97 @@ fn render_code_lines(
     scroll: &ScrollHandle,
     on_page: &Arc<dyn Fn(usize) + Send + Sync>,
 ) -> Div {
+    render_code_lines_with_find(
+        text,
+        page,
+        palette,
+        lang,
+        scroll,
+        on_page,
+        CodeLinesFindView {
+            bar: None,
+            matches: &[],
+            active_line: None,
+        },
+    )
+}
+
+fn render_code_lines_with_find(
+    text: &str,
+    page: usize,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    scroll: &ScrollHandle,
+    on_page: &Arc<dyn Fn(usize) + Send + Sync>,
+    find: CodeLinesFindView<'_>,
+) -> Div {
     let lines = split_code_lines(text);
     let total_pages = lines.len().div_ceil(VISIBLE_CODE_LINES_PER_PAGE).max(1);
     let clamped_page = page.min(total_pages - 1);
     let start = clamped_page * VISIBLE_CODE_LINES_PER_PAGE;
     let end = (start + VISIBLE_CODE_LINES_PER_PAGE).min(lines.len());
-    let mut col = div()
+    let mut scroll_col = div()
+        .id("fv-code-scroll")
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
         .w_full()
         .flex()
         .flex_col()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
         .p(px(space::S3U))
         .gap(px(space::S0_5U));
     for (offset, line) in lines[start..end].iter().enumerate() {
         let line_no = start + offset + 1;
-        col = col.child(
-            div()
-                .w_full()
-                .flex()
-                .items_start()
-                .gap(px(space::S3U))
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::XS2))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(space::S8U))
-                        .text_color(rgb(palette.fg4))
-                        .child(format!("{line_no}")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(palette.fg))
-                        .child(SharedString::from(line.clone())),
-                ),
+        let is_active = find.active_line == Some(line_no);
+        let is_match = !is_active && find.matches.binary_search(&line_no).is_ok();
+        let mut row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_start()
+            .gap(px(space::S3U))
+            .px(px(space::S1U))
+            .rounded(px(radius::XS))
+            .font_family(MONO_FONT_FAMILY)
+            .text_size(px(type_scale::XS2));
+        if is_active {
+            row = row
+                .bg(palette.tint_bg(palette.needs))
+                .border_l(px(border::FOCUS))
+                .border_color(palette.tint_border(palette.needs));
+        } else if is_match {
+            row = row.bg(rgb(palette.s2));
+        }
+        scroll_col = scroll_col.child(
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(space::S8U))
+                    .text_color(if is_active {
+                        rgb(palette.needs)
+                    } else if is_match {
+                        rgb(palette.fg2)
+                    } else {
+                        rgb(palette.fg4)
+                    })
+                    .child(format!("{line_no}")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(palette.fg))
+                    .child(SharedString::from(line.clone())),
+            ),
         );
     }
-    let mut wrap = div().flex_1().min_h_0().w_full().flex().flex_col().child(
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(render_block_scroll_viewport("fv-code-scroll", scroll, col)),
-    );
+    let mut wrap = div().flex_1().min_h_0().w_full().flex().flex_col();
+    if let Some(bar) = find.bar {
+        wrap = wrap.child(bar);
+    }
+    wrap = wrap.child(scroll_col);
     if total_pages > 1 {
         wrap = wrap.child(render_pagination_bar(
             "code",
@@ -3623,5 +6485,304 @@ mod tests {
         assert!(state.status_message.is_none());
         assert!(matches!(state.load_state, FileViewerLoadState::Failed(_)));
         assert!(state.error_message.is_some());
+    }
+
+    #[test]
+    fn notebook_preview_parses_saved_cells_without_execution() {
+        let raw = r##"{
+            "nbformat": 4,
+            "metadata": { "language_info": { "name": "python" } },
+            "cells": [
+                { "cell_type": "markdown", "source": ["# Title\n", "Body"] },
+                {
+                    "cell_type": "code",
+                    "execution_count": 2,
+                    "source": ["print(1)"],
+                    "outputs": [
+                        { "output_type": "stream", "name": "stdout", "text": ["1\n"] },
+                        { "output_type": "display_data", "data": { "text/plain": ["fig"], "image/svg+xml": ["<svg></svg>"] } },
+                        { "output_type": "error", "ename": "ValueError", "evalue": "bad" }
+                    ]
+                }
+            ]
+        }"##;
+        let nb = parse_notebook_preview(raw).expect("notebook");
+        assert_eq!(nb.language.as_deref(), Some("python"));
+        assert_eq!(nb.cells.len(), 2);
+        assert_eq!(nb.cells[0].kind, NotebookCellKind::Markdown);
+        assert_eq!(nb.cells[1].execution_count, Some(2));
+        assert_eq!(nb.cells[1].outputs.len(), 3);
+        assert!(nb.cells[1].outputs[1].has_static_image);
+        assert!(nb.cells[1].outputs[2].is_error);
+        assert!(parse_notebook_preview(r#"{"cells":[]}"#).is_none());
+    }
+
+    #[test]
+    fn chart_preview_parses_inline_report_and_nara_report_v1() {
+        let inline_json = r#"{"version":1,"title":"지표","source":"ci","asOf":"2026-12-30T00:00:00Z","kpis":[{"label":"통과","value":3,"unit":"건"}]}"#;
+        assert!(matches!(
+            parse_chart_preview(inline_json),
+            Some(ParsedChart::InlineReport(_))
+        ));
+
+        let summary_json = r#"{
+            "schema": "nara.report.v1",
+            "title": "집계",
+            "asOf": "2026-12-31 01:00",
+            "kpis": [{ "label": "합계", "value": 10, "unit": "건", "delta": "+2" }],
+            "channels": [{ "name": "A", "applications": 7, "sharePct": 70.0 }]
+        }"#;
+        match parse_chart_preview(summary_json).expect("summary chart") {
+            ParsedChart::Summary {
+                title,
+                kpis,
+                groups,
+                ..
+            } => {
+                assert_eq!(title.as_deref(), Some("집계"));
+                assert_eq!(kpis.len(), 1);
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].items[0].value_label, "7 (70.0%)");
+            }
+            ParsedChart::InlineReport(_) => panic!("expected summary chart"),
+        }
+        assert!(parse_chart_preview(r#"[{"a":1}]"#).is_none());
+    }
+
+    #[test]
+    fn svg_static_summary_detects_dimensions_and_active_markers() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 560" width="420" height="560"><script>alert(1)</script><image href="https://example.com/x.png"/></svg>"#;
+        let summary = parse_svg_static_summary(svg);
+        assert_eq!(summary.view_box.as_deref(), Some("0 0 420 560"));
+        assert_eq!(summary.width.as_deref(), Some("420"));
+        assert_eq!(summary.height.as_deref(), Some("560"));
+        assert!(summary.blocked_script_marker);
+        assert!(summary.blocked_external_ref);
+    }
+
+    #[test]
+    fn copyable_text_excludes_non_text_binary_and_image_paths() {
+        let mut state = FileViewerState::new(true);
+        state.meta = Some(FileMetaResponse {
+            exists: true,
+            path: "img.png".to_string(),
+            name: "img.png".to_string(),
+            size_bytes: 16,
+            etag: "\"aaaaaaaaaaaaaaaa\"".to_string(),
+            viewer_kind: ViewerKind::Image,
+            mime_type: "image/png".to_string(),
+            is_executable: false,
+            previewable: true,
+            max_preview_bytes: MAX_IMAGE_PREVIEW_BYTES,
+        });
+        assert_eq!(state.copyable_text(), None);
+
+        state.meta = Some(FileMetaResponse {
+            exists: true,
+            path: "doc.svg".to_string(),
+            name: "doc.svg".to_string(),
+            size_bytes: 12,
+            etag: "\"bbbbbbbbbbbbbbbb\"".to_string(),
+            viewer_kind: ViewerKind::Svg,
+            mime_type: "image/svg+xml".to_string(),
+            is_executable: false,
+            previewable: true,
+            max_preview_bytes: MAX_SVG_PREVIEW_BYTES,
+        });
+        state.text_content = Some("<svg></svg>".to_string());
+        assert_eq!(state.copyable_text().as_deref(), Some("<svg></svg>"));
+    }
+
+    #[test]
+    fn svg_render_validator_bounds_size_ratio_and_blocks_unsafe_markup() {
+        let valid = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 560" role="img"><rect width="420" height="560" fill="#F6F3EC"/><circle cx="210" cy="238" r="88" fill="#EF8662" opacity="0.82"/></svg>"##;
+        let out = validate_and_sanitize_svg_for_render(valid).expect("valid svg");
+        assert_eq!(out.width, 420.0);
+        assert_eq!(out.height, 560.0);
+        assert!(out.expected_width <= 1024);
+        assert!(out.expected_height <= 1024);
+        assert!(
+            (out.expected_width as u64) * (out.expected_height as u64) <= MAX_SVG_RENDER_PIXELS
+        );
+        assert!(!out.clean_svg.contains("role="));
+
+        let extreme_height = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 100000" width="1" height="100000"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(extreme_height).is_err());
+
+        let extreme_ratio =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 200"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(extreme_ratio).is_err());
+
+        let with_image = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><image href="/etc/passwd"/></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_image).is_err());
+
+        let with_script = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><script>alert(1)</script></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_script).is_err());
+
+        let with_doctype = r#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_doctype).is_err());
+
+        let bad_unit =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100cm" height="100cm"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(bad_unit).is_err());
+
+        let partial_size = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(partial_size).is_err());
+
+        let with_external_url = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="10" height="10" fill="url(https://evil.example/g)"/></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_external_url).is_err());
+
+        let nested_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><svg viewBox="0 0 10 10"></svg></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(nested_svg).is_err());
+
+        let with_filter = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f"><feGaussianBlur stdDeviation="5"/></filter></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_filter).is_err());
+
+        let with_unknown_entity = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text>&secret;</text></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_unknown_entity).is_err());
+    }
+
+    #[test]
+    fn find_line_matches_handles_bom_crlf_unicode_and_whitespace() {
+        let text = "\u{feff}Header\r\nAlpha Item\r\n한글 검색 줄\r\nalpha two\n";
+        assert_eq!(find_line_matches(text, ""), Vec::<usize>::new());
+        assert_eq!(find_line_matches(text, "   "), Vec::<usize>::new());
+        assert_eq!(find_line_matches(text, " alpha "), vec![2, 4]);
+        assert_eq!(find_line_matches(text, "검색"), vec![3]);
+        assert_eq!(find_line_matches(text, "missing"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn file_viewer_find_steps_across_pages_and_respects_read_only_and_kind_gates() {
+        let mut state = FileViewerState::new(false);
+        let etag = "\"eeeeeeeeeeeeeeee\"";
+        let g = state.begin_open("p1".to_string(), "notes/out.md".to_string());
+        let mut md = sample_meta(ViewerKind::Markdown, false, etag);
+        md.path = "notes/out.md".to_string();
+        md.previewable = true;
+        let _ = state.apply_meta_result(g, Ok(md));
+        let mut lines = vec!["first".to_string(); VISIBLE_CODE_LINES_PER_PAGE + 5];
+        lines[1] = "target zero".to_string();
+        lines[VISIBLE_CODE_LINES_PER_PAGE] = "Target page2".to_string();
+        let body = lines.join("\n");
+        let _ = state.apply_raw_result(g, etag, Ok((etag.to_string(), body.into_bytes())));
+
+        assert!(!can_export_file(
+            state.meta.as_ref().expect("meta"),
+            state.allow_export
+        ));
+        assert!(state.searchable_source_text().is_none());
+        let _ = state.select_tab_source_request(FileViewerTab::Source);
+        assert!(state.searchable_source_text().is_some());
+
+        let epoch = state.find_epoch;
+        assert_eq!(
+            state.apply_find_query(epoch, "target".to_string()),
+            (true, Some(1))
+        );
+        assert_eq!(state.code_page, 0);
+        assert_eq!(state.step_find_match(epoch, 1), Some(0));
+        assert_eq!(state.code_page, 1);
+        assert_eq!(state.find_match_idx, 1);
+        assert_eq!(state.step_find_match(epoch, -1), Some(1));
+        assert_eq!(state.code_page, 0);
+        assert_eq!(state.find_match_idx, 0);
+        assert_eq!(state.step_find_match(epoch, -1), Some(0));
+        assert_eq!(state.code_page, 1);
+        assert_eq!(state.find_match_idx, 1);
+
+        let svg_g = state.begin_open("p1".to_string(), "art.svg".to_string());
+        assert_ne!(state.find_epoch, epoch);
+        assert!(state.find_query.is_empty());
+        assert_eq!(state.find_match_idx, 0);
+        assert_eq!(
+            state.apply_find_query(epoch, "stale".to_string()),
+            (false, None)
+        );
+        assert_eq!(state.step_find_match(epoch, 1), None);
+
+        let mut svg = sample_meta(ViewerKind::Svg, false, etag);
+        svg.path = "art.svg".to_string();
+        svg.previewable = true;
+        let _ = state.apply_meta_result(svg_g, Ok(svg));
+        let _ = state.apply_raw_result(
+            svg_g,
+            etag,
+            Ok((etag.to_string(), b"<svg><text>poster</text></svg>".to_vec())),
+        );
+        assert!(state.searchable_source_text().is_some());
+        state.decoded_image = Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )])));
+        assert!(state.searchable_source_text().is_none());
+        let _ = state.select_tab_source_request(FileViewerTab::Source);
+        assert!(state.searchable_source_text().is_some());
+
+        let img_g = state.begin_open("p1".to_string(), "photo.png".to_string());
+        let mut img = sample_meta(ViewerKind::Image, false, etag);
+        img.path = "photo.png".to_string();
+        img.previewable = true;
+        let _ = state.apply_meta_result(img_g, Ok(img));
+        state.load_state = FileViewerLoadState::Ready;
+        assert!(state.searchable_source_text().is_none());
+    }
+
+    #[test]
+    fn file_viewer_find_clears_on_file_conflict_revocation_and_close() {
+        let mut state = FileViewerState::new(false);
+        let etag = "\"ffffffffffffffff\"";
+        let g = state.begin_open("p1".to_string(), "a.txt".to_string());
+        let mut meta = sample_meta(ViewerKind::Code, false, etag);
+        meta.path = "a.txt".to_string();
+        meta.previewable = true;
+        let _ = state.apply_meta_result(g, Ok(meta.clone()));
+        let _ = state.apply_raw_result(g, etag, Ok((etag.to_string(), b"secret token".to_vec())));
+        let e1 = state.find_epoch;
+        assert_eq!(
+            state.apply_find_query(e1, "secret".to_string()),
+            (true, Some(0))
+        );
+
+        let _ = state.apply_raw_result(
+            g,
+            etag,
+            Err(FileViewerClientError::VersionConflict {
+                status: 412,
+                message: "conflict".to_string(),
+            }),
+        );
+        assert!(state.find_query.is_empty());
+        assert_eq!(state.find_match_idx, 0);
+        assert_ne!(state.find_epoch, e1);
+        assert_eq!(
+            state.apply_find_query(e1, "secret".to_string()),
+            (false, None)
+        );
+
+        let g2 = state.begin_open("p1".to_string(), "a.txt".to_string());
+        let _ = state.apply_meta_result(g2, Ok(meta.clone()));
+        let _ = state.apply_raw_result(g2, etag, Ok((etag.to_string(), b"secret token".to_vec())));
+        let e2 = state.find_epoch;
+        assert_eq!(
+            state.apply_find_query(e2, "secret".to_string()),
+            (true, Some(0))
+        );
+        state.wipe_on_revocation();
+        assert!(state.find_query.is_empty());
+        assert_eq!(state.find_match_idx, 0);
+        assert_ne!(state.find_epoch, e2);
+
+        let g3 = state.begin_open("p1".to_string(), "a.txt".to_string());
+        let _ = state.apply_meta_result(g3, Ok(meta));
+        let _ = state.apply_raw_result(g3, etag, Ok((etag.to_string(), b"secret token".to_vec())));
+        let e3 = state.find_epoch;
+        assert_eq!(
+            state.apply_find_query(e3, "secret".to_string()),
+            (true, Some(0))
+        );
+        state.close();
+        assert!(state.find_query.is_empty());
+        assert_eq!(state.find_match_idx, 0);
+        assert_ne!(state.find_epoch, e3);
     }
 }

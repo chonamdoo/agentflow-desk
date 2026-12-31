@@ -357,6 +357,7 @@ dependencies = [
  "af-arch-lint",
  "af-desk-bots",
  "af-desk-db",
+ "af-diff-text",
  "af-factory-core",
  "af-journey-runner",
  "af-policy",
@@ -497,6 +498,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-diff-text"
+version = "0.1.0"
+
+[[package]]
 name = "af-factory-core"
 version = "0.1.0"
 dependencies = [
@@ -624,8 +629,7 @@ dependencies = [
 name = "af-review-gate"
 version = "0.1.0"
 dependencies = [
- "af-adr-lint",
- "af-arch-lint",
+ "af-diff-text",
  "af-protocol",
  "af-skills-mcp",
  "serde",

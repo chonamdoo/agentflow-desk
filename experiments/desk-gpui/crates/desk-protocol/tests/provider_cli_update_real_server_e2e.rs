@@ -335,7 +335,7 @@ async fn real_server_provider_cli_update_polls_to_idle_and_reinstall_surfaces_ex
         .expect("autoUpdate status present");
     assert!(!auto_off_state.enabled);
 
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().gzip(false).build().unwrap();
     let updates_resp = http
         .get(format!("{base_url}/api/updates"))
         .bearer_auth(token)
@@ -438,7 +438,7 @@ async fn mobile_allow_account_management_roundtrips_against_real_server() {
 
     let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("DeskConfig"))
         .expect("DeskClient");
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().gzip(false).build().unwrap();
 
     let initial_settings = client
         .get_settings_document()

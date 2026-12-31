@@ -1328,7 +1328,6 @@ design/SPEC/notes/review-gate-rust-fable52.md factory.ts:100
 design/SPEC/notes/review-gate-rust-fable52.md factory.ts:56-63
 design/SPEC/notes/review-gate-rust-fable52.md factory.ts:73
 design/SPEC/notes/review-gate-rust-fable52.md fast-merge.ts:54,69,82,156
-design/SPEC/notes/review-gate-rust-fable52.md merge.ts:213
 design/SPEC/notes/review-gate-rust-fable52.md outcomes.ts:49-63
 design/SPEC/notes/review-gate-rust-fable52.md outcomes.ts:72-118
 design/SPEC/notes/review-gate-rust-fable52.md owned.ts:143-158
@@ -1516,7 +1515,6 @@ design/SPEC/notes/ts-retirement-gap-closure.md server:routes_wave0.rs:53-61
 design/SPEC/notes/ts-retirement-gap-closure.md server:server.rs:3061
 design/SPEC/notes/ts-retirement-gap-closure.md server:setup_status.rs:319
 design/SPEC/notes/ts-retirement-gap-closure.md server:work_items.rs:165
-design/SPEC/notes/ts-retirement-gap-closure.md skill-switches.tsx:62
 design/SPEC/notes/ts-retirement-gap-closure.md ts:af/routes-table.ts:435-456
 design/SPEC/notes/ts-retirement-gap-closure.md ts:realtime/hub.ts:141-145
 design/SPEC/notes/ts-retirement-gap-closure.md ts:realtime/hub.ts:277-317

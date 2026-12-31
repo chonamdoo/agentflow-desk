@@ -252,18 +252,42 @@ pub fn change_owner_settings(
     patch: &serde_json::Value,
     writer: af_desk_db::SettingsWriter,
 ) -> Result<serde_json::Value, DbError> {
+    change_owner_settings_with_project_skill_pins(db, b2, data_dir, patch, writer, None)
+}
+
+pub fn change_owner_settings_with_project_skill_pins(
+    db: &DeskDb,
+    b2: &Batch2State,
+    data_dir: &Path,
+    patch: &serde_json::Value,
+    writer: af_desk_db::SettingsWriter,
+    project_skill_pins: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+) -> Result<serde_json::Value, DbError> {
     let is_owner = writer != af_desk_db::SettingsWriter::Other;
+    if project_skill_pins.is_some() && !is_owner {
+        return Err(DbError::Forbidden {
+            code: "owner_required",
+            message: "Only the owner can approve project skills.".into(),
+        });
+    }
     b2.with_remote_access_lock(|| {
         let Some(target) = af_desk_db::settings::parse_reply_style_patch(patch, is_owner)? else {
             let reply_style_available =
                 b2.personal.reply_style_state_locked(db) == State::Available;
-            return db.patch_settings_json_for_actor_with_reply_style(
+            return db.patch_settings_json_for_server_with_project_skill_pins(
                 data_dir,
                 patch,
                 writer,
                 reply_style_available,
+                project_skill_pins,
             );
         };
+        if project_skill_pins.is_some() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "Change reply style separately.".into(),
+            });
+        }
         if !target {
             let was_enabled = b2.personal.enabled.swap(false, Ordering::AcqRel);
             b2.personal.retire_feature_generation();
@@ -274,7 +298,8 @@ pub fn change_owner_settings(
                     b2.personal.release.mark_cleanup_due();
                 }
             }
-            let result = db.patch_settings_json_for_actor(data_dir, patch, writer);
+            let result =
+                db.patch_settings_json_for_server_with_reply_style(data_dir, patch, writer, false);
             match &result {
                 Ok(_) => b2.personal.release.clear_cleanup_due(),
                 Err(error) => {
@@ -315,12 +340,11 @@ pub fn change_owner_settings(
         if b2.personal.enabled.load(Ordering::Acquire) {
             match b2.personal.release.verify_live(db) {
                 Ok(SafetyAccessVerdict::Allowed) => {
-                    return af_desk_db::settings::try_read_settings_json_with_reply_style(
-                        data_dir, true,
-                    )
-                    .inspect_err(|_| {
-                        b2.personal.stop(db, None);
-                    });
+                    return db
+                        .try_read_settings_json_for_limit_resume(data_dir, true)
+                        .inspect_err(|_| {
+                            b2.personal.stop(db, None);
+                        });
                 }
                 Ok(SafetyAccessVerdict::Blocked(block)) => {
                     b2.personal

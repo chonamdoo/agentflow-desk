@@ -4,6 +4,7 @@ import {
   type InboxItem,
   isKnownInboxItemKind,
   type Snapshot,
+  type UiLanguage,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -21,12 +22,27 @@ import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { ChecksBadge, ReviewDecisionBadge } from "@/components/github/github-bits";
 import { Button } from "@/components/ui/button";
 import { PrFeedbackFixButton } from "@/components/work-assist/pr-feedback-fix-button";
-import { ApiRequestError, useClient } from "@/lib/api";
-import { useI18n } from "@/lib/i18n";
+import { ApiRequestError, type ArchiveSessionResult, useClient } from "@/lib/api";
+import {
+  type ArchiveConnectionGuard,
+  captureArchiveConnectionGuard,
+} from "@/lib/api/http-orchestration";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
-import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
+import {
+  isClientDisconnected,
+  offlineActionErrorMessage,
+  useClientDisconnected,
+} from "@/lib/offline-guard";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
+import {
+  type ArchiveExecutionOutcome,
+  announceArchiveStatusUnknown,
+  formatArchiveErrorMessage,
+  recheckArchivedSession,
+  runArchiveWithRecovery,
+} from "@/lib/session-actions";
 import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import {
   canReviewPreservedWorktree,
@@ -82,6 +98,71 @@ export function PrReviewStatus({ item }: { item: InboxItem }) {
       )}
     </div>
   );
+}
+
+export function announceInboxWorktreeRemovalResult(
+  res: ArchiveSessionResult,
+  actions: {
+    readonly sessionId: string | null;
+    readonly translate: (key: MessageKey) => string;
+    readonly lang: UiLanguage;
+    readonly onForceDelete: () => void;
+    readonly onReviewRemoval: (sessionId: string) => void;
+  },
+): void {
+  const { status, reason, message, unpushed } = res.worktree;
+  if (status === "removed") {
+    toast.success(unpushed ? "Container deleted" : "Worktree removed", {
+      description: message ?? undefined,
+    });
+  } else if (status === "none") {
+    toast.success(
+      reason === "already_removed"
+        ? actions.translate("worktree.removal.alreadyRemoved")
+        : actions.translate("worktree.removal.none"),
+      {
+        description: message ?? undefined,
+      },
+    );
+  } else if (status === "kept_changes" && unpushed) {
+    toast.warning("The container was kept: it holds work that isn't pushed", {
+      description: [message, "Delete anyway deletes this work for good."]
+        .filter(Boolean)
+        .join(". "),
+      action: {
+        label: "Delete anyway",
+        onClick: (event?: { preventDefault?: () => void }) => {
+          if (isClientDisconnected()) {
+            event?.preventDefault?.();
+            toast.error(offlineActionErrorMessage(actions.lang));
+            return;
+          }
+          actions.onForceDelete();
+        },
+      },
+      duration: 20_000,
+    });
+  } else if (status === "skipped_external" || status === "kept_changes") {
+    const title = describeWorktreePreservationReason(status, reason, actions.translate);
+    const reviewSessionId = actions.sessionId;
+    toast(title, {
+      description: message ?? undefined,
+      action:
+        reviewSessionId && canReviewPreservedWorktree(reason)
+          ? {
+              label: actions.translate("worktree.removal.review"),
+              onClick: () => actions.onReviewRemoval(reviewSessionId),
+            }
+          : undefined,
+      duration: 10_000,
+    });
+  } else if (status === "failed") {
+    toast.error("Couldn't remove the worktree", { description: message ?? undefined });
+  } else {
+    toast.warning(actions.translate("worktree.removal.outcomeUnknown"), {
+      description: message ?? undefined,
+    });
+  }
 }
 
 /** The in-place answer for non-mirrored inbox items (§11.1); triage has its own card. */
@@ -174,42 +255,80 @@ export function InboxActions({ item }: { item: InboxItem }) {
   });
   // Archiving again retries the worktree removal; the server resolves the item when it works.
   // A container kept for work it hasn't pushed (#337) can be deleted anyway from here.
+  const announceWorktreeRemovalResult = (res: ArchiveSessionResult) => {
+    announceInboxWorktreeRemovalResult(res, {
+      sessionId: item.sessionId,
+      translate: t,
+      lang,
+      onForceDelete: () => removeAgain.mutate(true),
+      onReviewRemoval: (sessionId) => setWorktreeRemovalSessionId(sessionId),
+    });
+  };
+  const handleRemoveAgainOutcome = (
+    outcome: ArchiveExecutionOutcome,
+    guard: ArchiveConnectionGuard,
+    sessionId: string,
+  ) => {
+    switch (outcome.kind) {
+      case "archived":
+      case "recovered_archived":
+        void queryClient.invalidateQueries({ queryKey: snapshotKey });
+        announceWorktreeRemovalResult(outcome.result);
+        return;
+      case "server_switched":
+        toast.warning(t("sidebar.archiveChatServerSwitched"));
+        return;
+      case "status_unknown":
+        announceArchiveStatusUnknown(() => {
+          void recheckArchivedSession({
+            client,
+            queryClient,
+            sessionId,
+            guard,
+            wasArchived: true,
+            error: outcome.error,
+          }).then((rechecked) => {
+            if (rechecked.kind === "recovered_unarchived") {
+              toast(t("sidebar.archiveChatNotArchived"));
+              return;
+            }
+            handleRemoveAgainOutcome(rechecked, guard, sessionId);
+          });
+        });
+        return;
+      case "recovered_unarchived":
+        toast.error("Couldn't remove the worktree", {
+          description: formatArchiveErrorMessage(outcome.error),
+        });
+        return;
+      case "rejected":
+        toast.error("Couldn't update the item", {
+          description: formatArchiveErrorMessage(outcome.error),
+        });
+        return;
+    }
+  };
   const removeAgain = useMutation({
+    retry: false,
     mutationFn: async (force: boolean) => {
       if (!item.sessionId) throw new Error("This item has no session");
-      return client.archiveSession(item.sessionId, { force });
+      const guard = captureArchiveConnectionGuard();
+      const outcome = await runArchiveWithRecovery({
+        client,
+        queryClient,
+        sessionId: item.sessionId,
+        opts: { force },
+        guard,
+        wasArchived: true,
+      });
+      return { outcome, guard, sessionId: item.sessionId };
     },
-    onError: fail,
-    onSuccess: (res) => {
-      const { status, reason, message, unpushed } = res.worktree;
-      if (status === "removed") {
-        toast.success(unpushed ? "Container deleted" : "Worktree removed", {
-          description: message ?? undefined,
-        });
-      } else if (status === "kept_changes" && unpushed) {
-        toast.warning("The container was kept: it holds work that isn't pushed", {
-          description: [message, "Delete anyway deletes this work for good."]
-            .filter(Boolean)
-            .join(". "),
-          action: { label: "Delete anyway", onClick: () => removeAgain.mutate(true) },
-          duration: 20_000,
-        });
-      } else if (status === "skipped_external" || status === "kept_changes") {
-        const title = describeWorktreePreservationReason(status, reason, t);
-        toast(title, {
-          description: message ?? undefined,
-          action:
-            item.sessionId && canReviewPreservedWorktree(reason)
-              ? {
-                  label: t("worktree.removal.review"),
-                  onClick: () => setWorktreeRemovalSessionId(item.sessionId),
-                }
-              : undefined,
-          duration: 10_000,
-        });
-      } else {
-        toast.error("Couldn't remove the worktree", { description: message ?? undefined });
-      }
+    onError: (error) =>
+      toast.error("Couldn't update the item", {
+        description: formatArchiveErrorMessage(error),
+      }),
+    onSuccess: ({ outcome, guard, sessionId }) => {
+      handleRemoveAgainOutcome(outcome, guard, sessionId);
     },
   });
   const busy =

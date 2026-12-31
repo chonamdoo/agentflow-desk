@@ -11,7 +11,7 @@ import {
   Rows2,
   WrapText,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import {
@@ -82,6 +82,12 @@ import {
   useCommentButtonLabels,
   useReviewAnchors,
 } from "./diff-review";
+import {
+  captureDiffScrollAnchor,
+  type DiffScrollAnchor,
+  isDiffWrapReady,
+  restoreDiffScrollAnchor,
+} from "./diff-scroll-anchor";
 import { GitBar, useGitStatus } from "./git-bar";
 
 const noFiles: DiffFile[] = [];
@@ -258,6 +264,79 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   );
   const keys = useMemo(() => cardKeys(files), [files]);
   const body = useRef<HTMLDivElement>(null);
+  const wrapContextKey = `${listKey}\0${split ? "1" : "0"}`;
+  const wrapScrollRef = useRef<{
+    contextKey: string;
+    files: DiffFile[];
+    pending: DiffScrollAnchor | null;
+    retained: DiffScrollAnchor | null;
+    restored: { top: number; height: number; viewport: number } | null;
+  }>({ contextKey: "", files: noFiles, pending: null, retained: null, restored: null });
+  const clearWrapAnchor = useCallback(() => {
+    const state = wrapScrollRef.current;
+    state.pending = null;
+    state.retained = null;
+    state.restored = null;
+  }, []);
+  const toggleWrap = useCallback(() => {
+    const state = wrapScrollRef.current;
+    if (state.contextKey !== wrapContextKey || state.files !== files) {
+      clearWrapAnchor();
+      state.contextKey = wrapContextKey;
+      state.files = files;
+    }
+    const scroller = body.current;
+    if (scroller) {
+      if (
+        state.restored &&
+        (state.restored.height !== scroller.scrollHeight ||
+          state.restored.viewport !== scroller.clientHeight ||
+          Math.abs(scroller.scrollTop - state.restored.top) > 1.5)
+      ) {
+        clearWrapAnchor();
+      }
+      const anchor = state.retained ?? captureDiffScrollAnchor(scroller);
+      state.restored = null;
+      state.pending = anchor;
+      state.retained = anchor;
+    }
+    setWrap((v) => !v);
+  }, [clearWrapAnchor, files, wrapContextKey]);
+  useLayoutEffect(() => {
+    const state = wrapScrollRef.current;
+    if (state.contextKey !== wrapContextKey || state.files !== files) {
+      clearWrapAnchor();
+      return;
+    }
+    const anchor = state.pending;
+    const scroller = body.current;
+    if (!anchor || !scroller) return;
+
+    let cancelled = false;
+    let frame = 0;
+    let tries = 0;
+
+    const apply = () => {
+      if (cancelled || wrapScrollRef.current.pending !== anchor) return;
+      const top = isDiffWrapReady(scroller, wrap)
+        ? restoreDiffScrollAnchor(scroller, anchor)
+        : null;
+      if (top !== null) {
+        state.restored = { top, height: scroller.scrollHeight, viewport: scroller.clientHeight };
+        state.pending = null;
+      } else if (++tries < 12) {
+        frame = requestAnimationFrame(apply);
+      } else {
+        clearWrapAnchor();
+      }
+    };
+
+    apply();
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [wrap, wrapContextKey, files, clearWrapAnchor]);
   const [reveal, setReveal] = useState<string | null>(null);
   const show = useCallback(
     (c: ReviewComment) => {
@@ -386,7 +465,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
             variant="ghost"
             size="icon-sm"
             className={cn("text-muted-foreground", wrap && "text-foreground")}
-            onClick={() => setWrap((v) => !v)}
+            onClick={toggleWrap}
             aria-label={t("diff.toggleWrap")}
             title={t("diff.wrapLines")}
           >
@@ -419,7 +498,24 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           {commentsReadOnlyReason}
         </p>
       )}
-      <div ref={body} className="min-h-0 flex-1 overflow-y-auto pb-10 scroll-pb-10 scroll-thin">
+      <div
+        key={scopeKey}
+        ref={body}
+        data-panel-scroll={`diff:${scopeKey}`}
+        className="min-h-0 flex-1 overflow-y-auto pb-[calc(var(--s5u)*2)] scroll-pb-[calc(var(--s5u)*2)] scroll-thin"
+        onWheel={(e) => {
+          if (wrapScrollRef.current.pending && e.deltaY !== 0) clearWrapAnchor();
+        }}
+        onScroll={(e) => {
+          const state = wrapScrollRef.current;
+          if (!state.pending && !state.retained) return;
+          if (state.pending !== null) return;
+          if (state.restored && Math.abs(e.currentTarget.scrollTop - state.restored.top) <= 1.5) {
+            return;
+          }
+          clearWrapAnchor();
+        }}
+      >
         {riskBriefing && (
           <div className="p-2 pb-0">
             <RiskBriefingCard briefing={riskBriefing} />
