@@ -266,13 +266,12 @@ pub fn is_sensitive_account_name(raw: &str) -> bool {
         || text.contains('\\')
         || text.starts_with('~')
         || text.contains(":\\")
-        || lower.starts_with("sk-")
-        || lower.starts_with("bearer ")
-        || lower.starts_with("bearer\t")
-        || lower.starts_with("ghp_")
-        || lower.starts_with("gho_")
-        || lower.starts_with("xox")
-        || lower.starts_with("aiza")
+        || [
+            "sk-", "bearer ", "bearer\t", "basic ", "basic\t", "ghp_", "gho_", "ghu_", "ghs_",
+            "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "aiza", "ya29.",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 pub fn effective_account_display_name(
@@ -413,6 +412,14 @@ pub fn validate_account_alias(
             )
             .to_string());
     }
+    if is_sensitive_account_name(&collapsed) {
+        return Err(lang
+            .text(
+                "이메일, 경로, API 키처럼 보이는 이름은 쓸 수 없어요.",
+                "Names that look like emails, paths, or API keys are not allowed.",
+            )
+            .to_string());
+    }
     if is_reserved_account_number(&collapsed) && collapsed != base_label {
         return Err(lang
             .text(
@@ -484,6 +491,14 @@ pub fn validate_new_account_name(
             .text(
                 "글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력해 주세요.",
                 "Use up to 14 letters, numbers, spaces, periods, underscores, or hyphens.",
+            )
+            .to_string());
+    }
+    if is_sensitive_account_name(&name) {
+        return Err(lang
+            .text(
+                "이메일, 경로, API 키처럼 보이는 이름은 쓸 수 없어요.",
+                "Names that look like emails, paths, or API keys are not allowed.",
             )
             .to_string());
     }

@@ -5660,6 +5660,12 @@ impl DeskApp {
                         } else {
                             *this.draft_home_model.lock().expect("draft_home_model") =
                                 Some(next_sel.clone());
+                            this.backend.update_role_provider_defaults(
+                                "orchestrator",
+                                next_sel.provider.clone(),
+                                next_sel.model.clone(),
+                                next_sel.effort.clone(),
+                            );
                         }
                         *this.draft_model_slot.lock().expect("draft_model") = Some(next_sel);
                     }
@@ -11738,10 +11744,6 @@ impl DeskApp {
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
-        self.draft_accounts_slot
-            .lock()
-            .expect("draft_accounts")
-            .clear();
         if let Some(sid) = self.orchestrator_session_id.clone() {
             self.active_session_id = Some(sid.clone());
             *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -14457,6 +14459,10 @@ impl DeskApp {
                         self.new_task_draft_mode = false;
                         *self.draft_project_slot.lock().expect("draft_project") = None;
                         *self.draft_model_slot.lock().expect("draft_model") = None;
+                        self.draft_accounts_slot
+                            .lock()
+                            .expect("draft_accounts")
+                            .retain(|(pid, _), _| pid.is_some());
                         self.center_mode = CenterMode::Home;
                         self.last_workspace_mode = CenterMode::Home;
                         self.action_notice = None;
@@ -16690,8 +16696,16 @@ impl DeskApp {
                         && self.thread_pane.read(cx).unchanged_start(&intent)
                     {
                         self.new_task_draft_mode = false;
-                        *self.draft_project_slot.lock().expect("draft project") = None;
+                        let started_project_id = self
+                            .draft_project_slot
+                            .lock()
+                            .expect("draft project")
+                            .take();
                         *self.draft_model_slot.lock().expect("draft model") = None;
+                        self.draft_accounts_slot
+                            .lock()
+                            .expect("draft_accounts")
+                            .retain(|(pid, _), _| pid != &started_project_id);
                         self.thread_pane.update(cx, |pane, _| {
                             pane.draft_autonomy = None;
                         });
@@ -18217,6 +18231,10 @@ impl DeskApp {
                         m.state.clear_after_submit();
                     });
                     if let Some(sub) = started_submit {
+                        self.draft_accounts_slot
+                            .lock()
+                            .expect("draft_accounts")
+                            .retain(|(pid, _), _| pid != &sub.project_id);
                         if let Some(pid) = sub.project_id.as_deref()
                             && self.projects.iter().any(|p| p.id == pid)
                         {
@@ -22485,6 +22503,10 @@ impl DeskApp {
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_model_slot.lock().expect("draft_model") = None;
+                    self.draft_accounts_slot
+                        .lock()
+                        .expect("draft_accounts")
+                        .retain(|(pid, _), _| pid.as_deref() != Some(project_id.as_str()));
                     if let Some(next_sid) =
                         next_session_for_project(&self.projects, &project_id, None)
                     {
@@ -22864,6 +22886,12 @@ impl DeskApp {
                                 self.new_task_draft_mode = false;
                                 *self.draft_project_slot.lock().expect("draft_project") = None;
                                 *self.draft_model_slot.lock().expect("draft_model") = None;
+                                self.draft_accounts_slot
+                                    .lock()
+                                    .expect("draft_accounts")
+                                    .retain(|(pid, _), _| {
+                                        pid.as_deref() != Some(project_id.as_str())
+                                    });
                             }
                             if active_session_in_project {
                                 self.clear_active_session_surfaces(session_slot, cx);
@@ -24625,6 +24653,13 @@ impl DeskApp {
             .lock()
             .expect("draft_models_by_project")
             .retain(|pid, _| valid_project_ids.contains(pid));
+        self.draft_accounts_slot
+            .lock()
+            .expect("draft_accounts")
+            .retain(|(pid, _), _| {
+                pid.as_deref()
+                    .is_none_or(|id| valid_project_ids.contains(id))
+            });
         let agent_cfg_projects: Vec<AgentConfigProjectRef> = self
             .projects
             .iter()
@@ -28162,10 +28197,6 @@ impl DeskApp {
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
-        self.draft_accounts_slot
-            .lock()
-            .expect("draft_accounts")
-            .clear();
         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
         if changed {
             clear_side_chat_action_notice(&mut self.action_notice);

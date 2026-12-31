@@ -1535,6 +1535,7 @@ struct ThreadModelPickerController {
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
     lock_provider_for_session: bool,
+    preview_account: Option<(String, String)>,
 }
 
 impl ThreadModelPickerController {
@@ -1657,6 +1658,7 @@ impl ThreadModelPickerController {
     }
 
     fn toggle(&mut self) {
+        self.preview_account = None;
         if self.model_picker_open {
             self.model_picker_open = false;
         } else {
@@ -1676,6 +1678,7 @@ impl ThreadModelPickerController {
     }
 
     fn close(&mut self) -> bool {
+        self.preview_account = None;
         if self.model_picker_open {
             self.model_picker_open = false;
             true
@@ -1693,6 +1696,7 @@ impl ThreadModelPickerController {
     }
 
     fn select_option(&mut self, session_id: Option<String>, next: ModelSelection) {
+        self.preview_account = None;
         let Some(normalized) = normalize_selection(&self.picker_providers, &next, true) else {
             self.model_picker_open = false;
             return;
@@ -2824,7 +2828,6 @@ pub struct ThreadPane {
     active_account_label: Option<String>,
     active_account_indicator: Option<crate::model_picker::AccountIndicator>,
     picker_account_options: Vec<crate::model_picker::PickerAccountOption>,
-    model_picker_preview_account: Option<(String, String)>,
     can_switch_account_new_session: bool,
     model_picker: ThreadModelPickerController,
     model_picker_focus: FocusHandle,
@@ -3222,7 +3225,6 @@ impl ThreadPane {
             active_account_label: None,
             active_account_indicator: None,
             picker_account_options: Vec::new(),
-            model_picker_preview_account: None,
             can_switch_account_new_session: false,
             model_picker: ThreadModelPickerController::default(),
             model_picker_focus: cx.focus_handle().tab_stop(true),
@@ -7217,7 +7219,7 @@ impl ThreadPane {
         let indicator_changed = self.active_account_indicator != indicator;
         let list_changed = self.picker_account_options != picker_accounts;
         if !self.model_picker_account_interactive() {
-            self.model_picker_preview_account = None;
+            self.model_picker.preview_account = None;
         }
         if indicator_changed || list_changed {
             self.active_account_indicator = indicator;
@@ -7250,15 +7252,17 @@ impl ThreadPane {
         self.model_picker.toggle();
         if !self.model_picker.model_picker_open {
             self.model_picker_search.clear();
-            self.model_picker_preview_account = None;
         }
         cx.notify();
     }
 
     fn close_model_picker(&mut self, cx: &mut Context<Self>) {
-        self.model_picker_preview_account = None;
-        if self.model_picker.close() {
+        let had_preview = self.model_picker.preview_account.is_some();
+        let closed = self.model_picker.close();
+        if closed {
             self.model_picker_search.clear();
+        }
+        if closed || had_preview {
             cx.notify();
         }
     }
@@ -7271,7 +7275,7 @@ impl ThreadPane {
 
     pub fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
         if let Some((preview_provider, preview_account_id)) =
-            self.model_picker_preview_account.take()
+            self.model_picker.preview_account.take()
             && self.model_picker_account_interactive()
             && preview_provider.eq_ignore_ascii_case(&next.provider)
         {
@@ -7532,11 +7536,11 @@ impl ThreadPane {
             let pane_for_cancel = cx.entity().clone();
             ModelPickerAccountPicker {
                 interactive: true,
-                preview_account: self.model_picker_preview_account.clone(),
+                preview_account: self.model_picker.preview_account.clone(),
                 on_preview_account: Some(Arc::new(move |pid, aid, _, app| {
                     pane_for_preview.update(app, |this, cx| {
                         if this.model_picker_account_interactive() {
-                            this.model_picker_preview_account = Some((pid, aid));
+                            this.model_picker.preview_account = Some((pid, aid));
                             cx.notify();
                         }
                     });
@@ -7544,7 +7548,7 @@ impl ThreadPane {
                 on_apply_account: Some(Arc::new(move |_, app| {
                     pane_for_apply.update(app, |this, cx| {
                         if let Some((provider_id, account_id)) =
-                            this.model_picker_preview_account.take()
+                            this.model_picker.preview_account.take()
                             && this.model_picker_account_interactive()
                             && this.picker_account_options.iter().any(|opt| {
                                 opt.provider_id.eq_ignore_ascii_case(&provider_id)

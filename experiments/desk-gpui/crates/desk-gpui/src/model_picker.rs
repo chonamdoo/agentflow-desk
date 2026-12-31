@@ -1975,10 +1975,20 @@ pub fn render_model_picker_popover_full(
     let account_picker = &extras.account_picker;
     let lang = extras.display_lang;
     let is_blocked_by_unknown_account = |provider_id: &str| -> bool {
+        if !account_picker.interactive || account_picker.on_preview_account.is_none() {
+            return false;
+        }
         let ind_matches = extras
             .active_account_indicator
             .is_some_and(|ind| ind.is_unknown && ind.provider_id.eq_ignore_ascii_case(provider_id));
         if !ind_matches {
+            return false;
+        }
+        let has_selectable = extras
+            .provider_accounts
+            .iter()
+            .any(|a| a.provider_id.eq_ignore_ascii_case(provider_id));
+        if !has_selectable {
             return false;
         }
         !account_picker
@@ -2558,10 +2568,12 @@ pub fn render_model_picker_popover_full(
                 ))
                 .child(header_text),
         );
-        if active_ind_for_prov.is_some_and(|ind| ind.is_unknown) {
-            let can_pick_here = account_picker.interactive
-                && account_picker.on_preview_account.is_some()
-                && prov_accounts.len() >= 2;
+        let is_unknown_for_prov = active_ind_for_prov.is_some_and(|ind| ind.is_unknown);
+        let can_pick_here = account_picker.interactive
+            && account_picker.on_preview_account.is_some()
+            && !prov_accounts.is_empty()
+            && (prov_accounts.len() >= 2 || is_unknown_for_prov);
+        if is_unknown_for_prov {
             list_inner = list_inner.child(
                 div()
                     .w_full()
@@ -2585,7 +2597,7 @@ pub fn render_model_picker_popover_full(
                     }),
             );
         }
-        if prov_accounts.len() >= 2 {
+        if prov_accounts.len() >= 2 || (is_unknown_for_prov && can_pick_here) {
             let can_pick_acct =
                 account_picker.interactive && account_picker.on_preview_account.is_some();
             let mut acct_strip = div()
@@ -3265,11 +3277,16 @@ pub fn render_model_picker_popover_full(
     }
     card = card.child(body);
 
+    let has_selectable_for_unknown = account_picker.on_preview_account.is_some()
+        && extras.active_account_indicator.is_some_and(|ind| {
+            ind.is_unknown
+                && extras
+                    .provider_accounts
+                    .iter()
+                    .any(|a| a.provider_id.eq_ignore_ascii_case(&ind.provider_id))
+        });
     if account_picker.interactive
-        && (account_picker.preview_account.is_some()
-            || extras
-                .active_account_indicator
-                .is_some_and(|ind| ind.is_unknown))
+        && (account_picker.preview_account.is_some() || has_selectable_for_unknown)
     {
         let preview_opt = account_picker
             .preview_account
@@ -3323,6 +3340,7 @@ pub fn render_model_picker_popover_full(
                     .child(status_text),
             );
         if let Some(cancel_cb) = account_picker.on_cancel_account.clone() {
+            let cancel_key_cb = Arc::clone(&cancel_cb);
             preview_bar = preview_bar.child(
                 div()
                     .id((id_prefix, 601usize))
@@ -3336,7 +3354,14 @@ pub fn render_model_picker_popover_full(
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
                     .cursor_pointer()
+                    .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
                     .on_click(move |_, win, app| cancel_cb(win, app))
+                    .on_key_down(move |ev, win, app| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cancel_key_cb(win, app);
+                            app.stop_propagation();
+                        }
+                    })
                     .child(lang.text("취소", "Cancel")),
             );
         }
@@ -3363,10 +3388,18 @@ pub fn render_model_picker_popover_full(
         if can_apply
             && let Some(apply_cb) = account_picker.on_apply_account.clone()
         {
+            let apply_key_cb = Arc::clone(&apply_cb);
             apply_btn = apply_btn
                 .tab_index(0)
                 .cursor_pointer()
-                .on_click(move |_, win, app| apply_cb(win, app));
+                .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                .on_click(move |_, win, app| apply_cb(win, app))
+                .on_key_down(move |ev, win, app| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        apply_key_cb(win, app);
+                        app.stop_propagation();
+                    }
+                });
         }
         preview_bar = preview_bar.child(apply_btn);
         card = card.child(preview_bar);
