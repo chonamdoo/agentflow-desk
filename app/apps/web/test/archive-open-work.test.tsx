@@ -90,6 +90,61 @@ it("keeps every day step when the previous cleanup save has not returned", async
   expect((field as HTMLInputElement).value).toBe("12");
 });
 
+it.each(["stay", "leave", "reconnect", "switch"])(
+  "keeps the final cleanup period scoped to the original server on %s",
+  async (action) => {
+    const connection = useConnectionStore.getState();
+    const client = createMockClient();
+    await client.updateSettings({ worktrees: { cleanup: true, afterDays: 14 } });
+    const stored = await client.getSnapshot();
+    const first = Promise.withResolvers<void>();
+    const save = client.updateSettings.bind(client);
+    const writes = vi.spyOn(client, "updateSettings").mockImplementationOnce(async (patch) => {
+      await first.promise;
+      return save(patch);
+    });
+    useConnectionStore.setState({
+      auth: "ok",
+      hostInstanceId: "period-a",
+      checkingDrafts: false,
+      hostOriginExpired: false,
+      disconnected: false,
+    });
+    const view = renderWithClient(<GeneralSettings />, client, { withRouter: true });
+    try {
+      act(() => {
+        view.queryClient.setQueryData(snapshotKey, stored);
+      });
+      const field = await screen.findByRole<HTMLInputElement>("textbox", {
+        name: t("settings.general.daysBeforeCleanup"),
+      });
+      await waitFor(() => expect(field.value).toBe("14"));
+      fireEvent.change(field, { target: { value: "3" } });
+      await waitFor(() => expect(writes).toHaveBeenCalledWith({ worktrees: { afterDays: 3 } }));
+      fireEvent.change(field, { target: { value: "30" } });
+      expect(field.value).toBe("30");
+      if (action === "reconnect") act(() => useConnectionStore.setState({ checkingDrafts: true }));
+      if (action !== "stay") view.unmount();
+      if (action === "switch") useConnectionStore.setState({ hostInstanceId: "period-b" });
+      first.resolve();
+      await waitFor(() => expect(view.queryClient.isMutating()).toBe(0));
+      if (action === "reconnect") {
+        expect(writes).toHaveBeenCalledTimes(1);
+        useConnectionStore.setState({ checkingDrafts: false });
+      }
+      const expected = action === "switch" ? 3 : 30;
+      await waitFor(async () =>
+        expect((await client.getSnapshot()).settings.worktrees.afterDays).toBe(expected),
+      );
+      expect(writes).toHaveBeenCalledTimes(action === "switch" ? 1 : 2);
+    } finally {
+      first.resolve();
+      if (action === "stay") view.unmount();
+      useConnectionStore.setState(connection);
+    }
+  },
+);
+
 it.each(["same", "switch", "switch-before-response"])(
   "scopes queued cleanup days and late responses to one server (%s)",
   async (transition) => {

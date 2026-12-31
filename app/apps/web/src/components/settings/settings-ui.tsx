@@ -13,10 +13,7 @@ import { Button } from "@/components/ui/button";
 import { usageKeys } from "@/components/usage/api";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
-import {
-  captureArchiveConnectionGuard,
-  hasArchiveServerSwitched,
-} from "@/lib/api/http-orchestration";
+import { captureArchiveConnectionGuard, isWorktreeSaveAborted } from "@/lib/api/http-orchestration";
 import { formatCompactionThresholdError } from "@/lib/compact-session";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -133,7 +130,7 @@ export function useSettings(): {
       return { next, hasThemePatch, themeGeneration, seq };
     },
     onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }, { patch, worktreeScope }) => {
-      if (worktreeScope && hasArchiveServerSwitched(worktreeScope)) return;
+      if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
       const change = languageMutationByClient.get(queryClient);
       if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
         change.savedSeq = seq;
@@ -159,7 +156,7 @@ export function useSettings(): {
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
       ]);
-      if (worktreeScope && hasArchiveServerSwitched(worktreeScope)) return;
+      if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
       clearSnapshotCoalesce(client);
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       if (
@@ -193,7 +190,7 @@ export function useSettings(): {
       ]);
     },
     onError: async (e, { patch, seq, worktreeScope }) => {
-      if (worktreeScope && hasArchiveServerSwitched(worktreeScope)) return;
+      if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
       if (patch.appearance?.language !== undefined) {
         const change = languageMutationByClient.get(queryClient);
         if (!change || change.seq !== seq) return;
@@ -205,6 +202,7 @@ export function useSettings(): {
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
       ]);
+      if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
       if (
         patch.appearance?.language !== undefined &&
         languageMutationByClient.get(queryClient)?.seq !== seq

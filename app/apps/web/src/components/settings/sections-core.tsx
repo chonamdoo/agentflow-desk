@@ -1,7 +1,8 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
-import { type CSSProperties, useState, useSyncExternalStore } from "react";
+import { type CSSProperties, useSyncExternalStore } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -15,8 +16,8 @@ import { Switch } from "@/components/ui/switch";
 import {
   type ArchiveConnectionGuard,
   captureArchiveConnectionGuard,
-  hasArchiveServerSwitched,
   isArchiveServerIdentityCertain,
+  isWorktreeSaveAborted,
 } from "@/lib/api/http-orchestration";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useGlobalStopSetting } from "@/lib/factory";
@@ -90,17 +91,6 @@ function StopAllSettingRow() {
   );
 }
 
-function isWorktreeSaveAborted(guard: ArchiveConnectionGuard): boolean {
-  const conn = useConnectionStore.getState();
-  if (hasArchiveServerSwitched(guard)) return true;
-  if (conn.auth === "unauthorized" || conn.hostOriginExpired) return true;
-  if (guard.auth === "ok" && conn.auth !== "ok") return true;
-  if (guard.hostInstanceId === null && conn.connectionPeriod !== guard.connectionPeriod) {
-    return true;
-  }
-  return false;
-}
-
 type SaveWorktreeDays = ReturnType<typeof useSettings>["updateAsync"];
 
 function createWorktreeDaysStore() {
@@ -111,10 +101,16 @@ function createWorktreeDaysStore() {
     inFlight: boolean;
   };
   let pending: Save | null = null;
-  let changed: (() => void) | undefined;
+  const listeners = new Set<() => void>();
+  let detach: (() => void) | undefined;
+  function changed() {
+    for (const listener of listeners) listener();
+  }
   function clear() {
     pending = null;
-    changed?.();
+    detach?.();
+    detach = undefined;
+    changed();
   }
   async function flush() {
     const save = pending;
@@ -143,14 +139,9 @@ function createWorktreeDaysStore() {
   return {
     read: () => pending?.days ?? null,
     subscribe(onChange: () => void) {
-      changed = onChange;
-      const offConnection = useConnectionStore.subscribe(flush);
-      const offEpoch = useComposerDraftAuthEpoch.subscribe(flush);
+      listeners.add(onChange);
       return () => {
-        changed = undefined;
-        pending = null;
-        offConnection();
-        offEpoch();
+        listeners.delete(onChange);
       };
     },
     save(days: number, update: SaveWorktreeDays) {
@@ -159,14 +150,29 @@ function createWorktreeDaysStore() {
       } else {
         pending = { scope: captureArchiveConnectionGuard(), days, update, inFlight: false };
       }
-      changed?.();
+      if (!detach) {
+        const offConnection = useConnectionStore.subscribe(flush);
+        const offEpoch = useComposerDraftAuthEpoch.subscribe(flush);
+        detach = () => {
+          offConnection();
+          offEpoch();
+        };
+      }
+      changed();
       return flush();
     },
   };
 }
 
+const daysByClient = new WeakMap<QueryClient, ReturnType<typeof createWorktreeDaysStore>>();
+
 function useWorktreeDays(saved: number, update: SaveWorktreeDays) {
-  const [store] = useState(createWorktreeDaysStore);
+  const client = useQueryClient();
+  let store = daysByClient.get(client);
+  if (!store) {
+    store = createWorktreeDaysStore();
+    daysByClient.set(client, store);
+  }
   const draft = useSyncExternalStore(store.subscribe, store.read, store.read);
   return [draft ?? saved, (days: number) => store.save(days, update)] as const;
 }

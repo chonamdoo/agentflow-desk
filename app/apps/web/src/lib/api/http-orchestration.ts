@@ -496,17 +496,24 @@ export function hasArchiveAuthContextChanged(
   return hasArchiveServerSwitched(guard);
 }
 
+export function isWorktreeSaveAborted(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  if (hasArchiveServerSwitched(guard)) return true;
+  if (conn.auth === "unauthorized" || conn.hostOriginExpired) return true;
+  if (guard.auth === "ok" && conn.auth !== "ok") return true;
+  if (guard.hostInstanceId === null && conn.connectionPeriod !== guard.connectionPeriod) {
+    return true;
+  }
+  return false;
+}
+
 export function isArchiveServerIdentityCertain(guard: ArchiveConnectionGuard): boolean {
   const conn = useConnectionStore.getState();
-  if (hasArchiveServerSwitched(guard)) return false;
-  if (conn.auth === "unauthorized" || conn.hostOriginExpired) return false;
-  if (guard.auth === "ok" && conn.auth !== "ok") return false;
-  if (conn.checkingDrafts) return false;
-  if (guard.origin !== null && conn.draftScope === null) return false;
-  if (guard.hostInstanceId === null && conn.connectionPeriod !== guard.connectionPeriod) {
-    return false;
-  }
-  return true;
+  return (
+    !isWorktreeSaveAborted(guard) &&
+    !conn.checkingDrafts &&
+    (guard.origin === null || conn.draftScope !== null)
+  );
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

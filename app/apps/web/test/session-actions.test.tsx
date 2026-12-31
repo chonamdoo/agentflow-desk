@@ -1229,31 +1229,36 @@ describe("archived sessions", () => {
       },
     );
 
-    it("rechecks a server error but not an explicit capability rejection", async () => {
-      const client = createMockClient();
-      const archiveSpy = vi
-        .spyOn(client, "archiveSession")
-        .mockRejectedValueOnce(new ApiRequestError(500, "internal_error", "Internal server error"))
-        .mockRejectedValueOnce(
-          new ApiRequestError(503, "capability_unavailable", "Archive unavailable"),
-        );
-      const getSessionsSpy = vi
-        .spyOn(client, "getSessions")
-        .mockResolvedValueOnce([archivedRemoved]);
+    it.each([408, 500, 501])(
+      "rechecks HTTP %i but not an explicit capability rejection",
+      async (status) => {
+        const client = createMockClient();
+        const archiveSpy = vi
+          .spyOn(client, "archiveSession")
+          .mockRejectedValueOnce(
+            new ApiRequestError(status, "internal_error", "Internal server error"),
+          )
+          .mockRejectedValueOnce(
+            new ApiRequestError(503, "capability_unavailable", "Archive unavailable"),
+          );
+        const getSessionsSpy = vi
+          .spyOn(client, "getSessions")
+          .mockResolvedValueOnce([archivedRemoved]);
 
-      const { actions, unmount } = await actionsFor(target, client);
-      actions.archive();
-      await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
-      expect(getSessionsSpy).toHaveBeenCalledTimes(1);
-      expect(toast.error).not.toHaveBeenCalled();
+        const { actions, unmount } = await actionsFor(target, client);
+        actions.archive();
+        await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+        expect(getSessionsSpy).toHaveBeenCalledTimes(1);
+        expect(toast.error).not.toHaveBeenCalled();
 
-      actions.archive();
-      await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
-      expect(toast.error).toHaveBeenLastCalledWith("Archive unavailable");
-      expect(getSessionsSpy).toHaveBeenCalledTimes(1);
-      expect(archiveSpy).toHaveBeenCalledTimes(2);
-      unmount();
-    });
+        actions.archive();
+        await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+        expect(toast.error).toHaveBeenLastCalledWith("Archive unavailable");
+        expect(getSessionsSpy).toHaveBeenCalledTimes(1);
+        expect(archiveSpy).toHaveBeenCalledTimes(2);
+        unmount();
+      },
+    );
     it("keeps the recheck action available while offline", () => {
       useConnectionStore.setState({ disconnected: true, hostOriginExpired: false });
       const onRecheck = vi.fn();

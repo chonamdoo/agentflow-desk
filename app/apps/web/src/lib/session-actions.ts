@@ -208,7 +208,7 @@ export function classifyArchiveError(
     ) {
       return "uncertain";
     }
-    if (error.status >= 500 && error.status < 600 && error.status !== 501) {
+    if (error.status === 408 || (error.status >= 500 && error.status < 600)) {
       return "uncertain";
     }
     return "rejected";
