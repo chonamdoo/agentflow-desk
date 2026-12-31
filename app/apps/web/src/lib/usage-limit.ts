@@ -92,17 +92,6 @@ export function mayCallBot(
   );
 }
 
-export function limitStreak(state: TranscriptState | undefined): number {
-  const ids = rootTurnIds(state);
-  let streak = 0;
-  for (const id of ids.toReversed()) {
-    const turn = state?.turns[id];
-    if (turn?.status !== "failed" || turn.error?.code !== "usage_limit_reached") break;
-    streak += 1;
-  }
-  return streak;
-}
-
 interface ZonedParts {
   readonly y: number;
   readonly m: number;

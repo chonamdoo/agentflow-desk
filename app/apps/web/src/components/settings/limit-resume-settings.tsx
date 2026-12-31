@@ -72,7 +72,7 @@ export function LimitResumeSettings() {
       : null;
   const splitSupported = supportsLimitResumeSplit(capabilities, settings);
   const limitResumeMode = settings.sessions.limitResumeMode;
-  const disabled = isPending || offline;
+  const disabled = isPending || !serverConfirmed;
 
   const commit = async (patch: Parameters<typeof updateAsync>[0]) => {
     if (disabled) return;

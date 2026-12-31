@@ -1600,8 +1600,6 @@ export const enPages = {
   "limit.switch": "Switch to this account",
   "limit.switched": "Switched the account for this conversation",
   "limit.switchedOutlook": "This conversation now uses {account}. Send the stopped request again.",
-  "limit.switchedResumes":
-    "This conversation now uses {account}. Send the stopped request again to continue now. Otherwise it usually continues on the new account after the limit resets.",
   "limit.unconfirmed": "Couldn't confirm the account. Check it again above the message box.",
   "limit.switchError": "Couldn't switch the account",
   "setup.fix.upgrade": "Upgrade",

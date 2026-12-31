@@ -3328,7 +3328,9 @@ fn verify_issue_2764_limit_resume_real_server(
         .as_ref()
         .ok_or_else(|| "expected unchanged setting_off limitResume after stop".to_string())?;
     if stopped_lr != off_lr {
-        return Err(format!("expected unchanged setting_off limitResume after stop, got {stopped_lr:?}"));
+        return Err(format!(
+            "expected unchanged setting_off limitResume after stop, got {stopped_lr:?}"
+        ));
     }
     let stopped_banner = thread_pane::format_limit_resume_banner(
         Some(stopped_lr),
