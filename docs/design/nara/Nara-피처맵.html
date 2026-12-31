@@ -204,6 +204,35 @@ work.push(["4748","앱과 서버 버전 및 기기 연결 (승인 시안)","§13
 work.push(["4749","오픈소스 고지와 개인정보 (승인 시안)","§13.35","현재 배포본에 맞는 고지와 개인정보 안내를 확인한다. 버전을 확인할 수 없을 때는 일치한다고 표시하지 않는다.","https://github.com/chonamdoo/agentflow-desk/issues/4749"])
 work.push(["4750","남은 한도와 초기화 시각 (승인 시안)","§13.35","사용량과 남은 양을 대조하고 날짜와 시간대를 확인한다. 오래된 기록과 값이 없을 때를 0%와 구분한다.","https://github.com/chonamdoo/agentflow-desk/issues/4750"])
 work.push(["4805","공통 다이얼로그와 대화 보관","§13.1, §13.19","제목·본문·버튼 영역이 한 배경이다. 창 외곽선과 내부 구분선이 없다.|닫기는 ×만 표시하고 키보드 초점이 보인다. 취소 버튼의 테두리, 취소·확인 동작과 위험 안내는 유지한다.","https://github.com/chonamdoo/agentflow-desk/issues/4805"])
+requests.push(["시안 검토","복수 계정 제공자 아이콘 배지와 모델 선택창","같은 제공자에 계정이 둘 이상일 때만 입력창 제공자 아이콘 귀퉁이에 짧은 글자 배지(최대 2~3자, 단일 계정은 기존 배치 보존)를 붙이고, 모델 선택창에 계정별 제공자 아이콘과 선택한 계정 이름을 표시합니다. 색만 의존하지 않고 긴 이름·같은 약자는 자동 구분(예: 업1·업2)하며, 임시 탐색·적용·취소를 구분하고 계정 미확인은 임의 지정하지 않습니다.",["4849"]])
+work.push(["4849","계정 이름 입력과 모델 선택","§13.6, §13.11, §13.36","계정은 첫 등록부터 이름을 직접 입력한다. 빈 값, 자동 번호, 같은 서비스의 중복 이름을 거부한다. 단일 계정은 기존 배치를 유지한다. 여러 계정은 아이콘에 구분자를 붙이고 선택기에 전체 이름을 표시한다. 사용 중인 계정과 적용할 선택을 구분한다. 미확인 계정을 임의로 지정하지 않는다.","https://github.com/chonamdoo/agentflow-desk/issues/4849"])
+const accountBadgeShots=[
+  ["Mac","복수 계정 아이콘 배지 · 입력창 (#4849)","작업 공간","+accountBadge","Nara-설정-비교.html?screen=accountBadge&platform=mac&layout=b&acctCase=multi&theme=THEME","accountBadge-THEME",false],
+  ["웹","복수 계정 아이콘 배지 · 모델 선택 (#4849)","작업 공간","+browser-accountBadge","Nara-설정-비교.html?screen=accountBadge&platform=web&layout=b&acctCase=multi&acctOpen=1&theme=THEME&size=1100x800","browser-accountBadge-THEME",false],
+  ["Mac","긴 이름·같은 약자 구분 (#4849)","작업 공간","+accountBadgeCollision","Nara-설정-비교.html?screen=accountBadge&platform=mac&layout=b&acctCase=collision&acctOpen=1&theme=THEME","accountBadgeCollision-THEME",false],
+  ["Mac","계정 미확인 · 임의 지정 금지 (#4849)","작업 공간","+accountBadgeUnknown","Nara-설정-비교.html?screen=accountBadge&platform=mac&layout=b&acctCase=unknown&acctOpen=1&theme=THEME","accountBadgeUnknown-THEME",false],
+  ["iPhone","복수 계정 아이콘 배지 · 시트 (#4849)","입력과 확인","+ios-accountBadge","Nara-설정-비교.html?screen=accountBadge&platform=phone&layout=b&acctCase=multi&acctOpen=1&theme=THEME","ios-accountBadge-THEME",true],
+  ["Android","복수 계정 아이콘 배지 · 시트 (#4849)","입력과 확인","+android-accountBadge","Nara-설정-비교.html?screen=accountBadge&platform=phone&layout=a&acctCase=multi&acctOpen=1&theme=THEME","android-accountBadge-THEME",true],
+  ["모바일 웹","복수 계정 아이콘 배지 · 입력창 (#4849)","입력과 확인","+web-accountBadge","Nara-설정-비교.html?screen=accountBadge&platform=phone&device=web&layout=b&acctCase=multi&theme=THEME","web-accountBadge-THEME",true],
+  ["Mac","계정 추가 · 이름 필수 (#4849)","작업 공간","+accountBadgeAdd","Nara-설정-비교.html?screen=accountBadge&platform=mac&layout=b&acctCase=multi&acctOpen=add&theme=THEME","accountBadgeAdd-THEME",false],
+  ["웹","계정 추가 · 이름 필수 (#4849)","작업 공간","+browser-accountBadgeAdd","Nara-설정-비교.html?screen=accountBadge&platform=web&layout=b&acctCase=multi&acctOpen=add&theme=THEME&size=1100x800","browser-accountBadgeAdd-THEME",false],
+  ["iPhone","계정 추가 · 이름 필수 (#4849)","입력과 확인","+ios-accountBadgeAdd","Nara-설정-비교.html?screen=accountBadge&platform=phone&layout=b&acctCase=multi&acctOpen=add&theme=THEME","ios-accountBadgeAdd-THEME",true],
+  ["Android","계정 추가 · 이름 필수 (#4849)","입력과 확인","+android-accountBadgeAdd","Nara-설정-비교.html?screen=accountBadge&platform=phone&layout=a&acctCase=multi&acctOpen=add&theme=THEME","android-accountBadgeAdd-THEME",true],
+  ["모바일 웹","계정 추가 · 이름 필수 (#4849)","입력과 확인","+web-accountBadgeAdd","Nara-설정-비교.html?screen=accountBadge&platform=phone&device=web&layout=b&acctCase=multi&acctOpen=add&theme=THEME","web-accountBadgeAdd-THEME",true],
+]
+shots.push(...accountBadgeShots)
+for(const s of accountBadgeShots)labels.set(s[3],s)
+const acctRow694=map.find(r=>r[0]==="시안 연결 · 13.6 · 694행")
+if(acctRow694){
+  acctRow694[2]=acctRow694[2]+" [#4849 시안 연결] 같은 제공자 계정이 2개 이상이면 하단 입력창 제공자 아이콘 귀퉁이에 짧은 글자 배지(예: 기·업, 충돌 시 업1·업2)를 붙이고, 단일 계정은 배지 없이 기존 배치를 보존한다. 모델 선택창(screen=accountBadge)에서 계정별 제공자 아이콘·전체 별칭·미리 보기(적용 전)·적용·취소를 구분하며 계정 미확인은 ?로 표시하고 임의 지정하지 않는다."
+  acctRow694[3]=[...new Set([...acctRow694[3],...accountBadgeShots.map(item=>item[3])])]
+}
+const acctRow804=map.find(r=>r[0]==="시안 연결 · 13.11 · 804행")
+if(acctRow804){
+  acctRow804[2]=acctRow804[2]+" [#4849 시안 연결] Android(48dp)·iPhone(44pt)·모바일 웹(44px) 하단 .phonewrite 입력창과 바텀시트에서 복수 계정 배지·긴 이름 구분·계정 미확인(?)·임시 탐색/적용/취소를 확인한다."
+  acctRow804[3]=[...new Set([...acctRow804[3],...accountBadgeShots.filter(item=>item[6]).map(item=>item[3])])]
+}
+map.push(["시안 연결 · 13.36 · 1103행","계정 이름 입력과 모델 선택 (#4849)","계정은 첫 등록부터 이름을 직접 입력한다. 빈 값, 자동 번호, 같은 서비스의 중복 이름을 거부한다. 단일 계정은 기존 배치를 유지한다. 여러 계정은 아이콘에 구분자를 붙이고 선택기에 전체 이름을 표시한다. 사용 중인 계정과 적용할 선택을 구분한다. 미확인 계정을 임의로 지정하지 않는다.",accountBadgeShots.map(item=>item[3]),"4849","시안 연결","예시 계정만 사용한다. 공통 입력창과 대화상자를 쓴다.","Nara-설정-비교.html?screen=accountBadge&platform=mac&layout=b&acctCase=multi&theme=THEME"])
 const el=(t,s,c)=>{const n=document.createElement(t);if(s)n.textContent=s;if(c)n.className=c;return n}
 function link(t,url,css='tag'){const a=el('a',t,css);a.href=url;return a}
 function action(t,cb,css='btn'){const n=el('button',t,css);n.type='button';n.onclick=cb;return n}

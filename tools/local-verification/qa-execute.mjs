@@ -135,6 +135,7 @@ const designFiles = [
   'docs/design/nara/screens-3.js',
   'docs/design/nara/screens-4.js',
   'docs/design/nara/rotate.js',
+  'docs/design/nara/account-name.js',
   'docs/design/nara/remote-login.js',
   'docs/design/nara/model.js',
   'docs/design/nara/usage.js',
