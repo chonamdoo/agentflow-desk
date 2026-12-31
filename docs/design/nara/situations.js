@@ -311,12 +311,12 @@ nus('소유자 아님',g10,'acauto','소유자가 아닌 사람이 자동 전환
 nus('모두 막힘',g10,'acauto','자동 전환할 계정이 남지 않았을 때',{apv:CX,az:CX},{z:{['apv/'+CX+'//'+ART]:true},v:()=>C.note(`쓸 수 있는 ${wn(CX)} 계정이 없어요`,'하던 일은 멈췄고 그대로 남아 있어요.','','','bad')})
 nus('처음 보는 AI',g10,'acauto','처음 보는 AI의 자동 전환을 볼 때',{apv:'새로 더한 곳'},{z:{['apv/새로 더한 곳//'+ART]:true},v:()=>FLO('내 계정','둘째 계정')})
 const rls=(rl,g,k,t,set,o)=>SIT.push({g,k,t,rl,set,b:()=>'',...o})
-const lgz=(rl,t,p,st,o={})=>{const lg={p,h:'seoul',st,fr:o.fr||''};rls(rl,g10,'login',t,{host:'seoul',lg,...o.set},{v:()=>`<div inert>${LGV({...lg,op:o.op})}</div>`})}
-lgz('약관','새 컴퓨터에서 처음 로그인할 때',CL,'terms')
+const lgz=(rl,t,p,st,o={})=>{const lg={p,h:'seoul',st,fr:o.fr||'',...o.lg};rls(rl,g10,'login',t,{host:'seoul',lg,...o.set},{v:()=>`<div inert>${LGV({...lg,op:o.op})}</div>`})}
+lgz('약관','새 컴퓨터에서 처음 로그인할 때',CL,'terms',{lg:{isNew:true,name:''}})
 lgz('준비 중','로그인을 준비하는 중',CX,'start')
 lgz('기기 코드','기기 코드로 로그인할 때',CX,'wait')
 lgz('브라우저','브라우저로 로그인할 때',CL,'wait')
-lgz('주소 붙여넣기','로그인이 자동으로 이어지지 않을 때',CL,'wait',{op:1,set:{open:{['more acct n_login '+LUF]:true}}})
+lgz('주소 붙여넣기','로그인이 자동으로 이어지지 않을 때',CL,'wait',{lg:{isNew:true,name:'업무용'},op:1,set:{open:{['more acct n_login '+LUF]:true}}})
 lgz('확인 중','로그인한 계정을 확인하는 중',CL,'check')
 lgz('완료','AI 계정이 연결됐을 때',CL,'ok')
 lgz('실패','AI 계정에 로그인하지 못했을 때',CL,'fail')

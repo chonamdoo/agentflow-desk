@@ -40,6 +40,7 @@
     const a = selected(s);
     return s.model + (!a ? " · 계정 미확인" : accounts[s.p].length > 1 ? " · " + a.alias : "");
   };
+  const summary = s => provider(s.p).name + " · " + label(s);
   const badgeIcon = (p, a, key) => {
     const index = providers.findIndex(option => option.id === p);
     const src = typeof FD !== "undefined" ? FD[index] : null;
@@ -57,9 +58,17 @@
     const line = handheld ? box : box.querySelector(".line");
     if (!line) return;
     const original = line.querySelector("button.model:not(.naraAcctTrigger)");
+    const single = providers.every(item => accounts[item.id].length === 1) && !!selected(active);
     if (original) {
-      original.hidden = true;
-      original.dataset.naraAcctOrig = "1";
+      original.hidden = !single;
+      original.toggleAttribute("data-nara-acct-orig", !single);
+      if (!original.dataset.naraBound) {
+        original.dataset.naraBound = "1";
+        original.addEventListener("click", event => {
+          event.stopPropagation();
+          open(false, original);
+        });
+      }
     }
     let button = byId("trigger");
     if (!button || !line.contains(button)) {
@@ -73,8 +82,10 @@
       else if (original) original.after(button);
       else line.querySelector(".grow")?.after(button);
     }
+    button.hidden = single;
+    button.classList.toggle("isAndroid", phone === "android");
     button.setAttribute("aria-expanded", String(!!root && !newAccount));
-    button.title = "모델과 계정 선택 · " + provider(active.p).name + " · " + label(active);
+    button.title = "모델과 계정 선택 · " + summary(active);
     button.setAttribute("aria-label", button.title);
     button.innerHTML = badgeIcon(active.p, selected(active), "corner-badge") +
       `<span class="naraAcctTriggerLabel" data-testid="nara-acct-trigger-label">${html(label(active))}</span>` +
@@ -87,12 +98,23 @@
       controls.className = "naraAcctDemoBar";
       controls.innerHTML = `<select aria-label="시안 상태">${Object.entries(cases).map(([id,text]) =>
         `<option value="${id}" data-testid="nara-acct-case-${id}">${text}</option>`).join("")}</select>
+        <button type="button" data-testid="nara-acct-pick">모델 선택</button>
         <button type="button" class="naraAcctDemoBtn" data-testid="nara-acct-add">${icon("plus")}계정 추가</button>`;
       controls.querySelector("select").onchange = e => { reset(e.target.value); syncComposer(); };
-      controls.querySelector("button").onclick = e => open(true, e.currentTarget);
+      controls.querySelector('[data-testid="nara-acct-add"]').onclick = e => open(true, e.currentTarget);
+      controls.querySelector('[data-testid="nara-acct-pick"]').onclick = e => open(false, e.currentTarget);
       host.before(controls);
     }
+    byId("pick").hidden = !single || !handheld;
     controls.querySelector("select").value = scenario;
+    if (root && !previous?.isConnected) previous = openerFor(newAccount);
+  }
+
+  function openerFor(adding) {
+    if (adding) return byId("add");
+    const trigger = byId("trigger");
+    if (!trigger?.hidden) return trigger;
+    return document.querySelector('[data-part="input"] button.model:not(.naraAcctTrigger)') || byId("pick");
   }
 
   function close(message) {
@@ -100,7 +122,8 @@
     root?.remove();
     root = draft = null;
     syncComposer();
-    previous?.focus({ preventScroll:true });
+    const target = previous?.isConnected && !previous.hidden ? previous : openerFor(newAccount);
+    target?.focus({ preventScroll:true });
     if (message) {
       const toast = document.createElement("div");
       toast.className = "naraAcctToast";
@@ -186,7 +209,7 @@
     return `<div class="naraAcctSummaryStrip">
         <div class="naraAcctSummaryRow" data-testid="nara-acct-current-summary">
           <strong>사용 중</strong>${badgeIcon(active.p,current,"active")}
-          <span class="naraAcctSummaryText">${html(label(active))}</span></div>
+          <span class="naraAcctSummaryText">${html(summary(active))}</span></div>
       </div>
       <div class="naraAcctBody">
         <div class="naraAcctRail" role="group" aria-label="제공자와 계정">${rail}</div>
@@ -198,7 +221,7 @@
           ${chosen ? `<div class="naraAcctBalance">${html(chosen.balance)}</div>` : ""}
         </div>
       </div>
-      <div class="naraAcctPending" data-testid="nara-acct-preview-status" role="status">${dirty && chosen ? "적용할 선택 · " + html(label(draft)) : ""}</div>`;
+      <div class="naraAcctPending" data-testid="nara-acct-preview-status" role="status">${dirty && chosen ? (draft.added ? "계정을 추가했어요. " : "") + "적용할 선택 · " + html(summary(draft)) : ""}</div>`;
   }
 
   function renderModels() {
@@ -258,9 +281,9 @@
       const p = select.value;
       const a = sample(p,accounts[p].length + 1,result.name,"사용량 미확인");
       accounts[p].push(a);
-      close("계정을 추가했어요.");
-      open(false,byId("trigger"));
-      draft = { p, id:a.id, model:p === active.p ? active.model : provider(p).models[0], query:"" };
+      close();
+      open(false,openerFor(false));
+      draft = { p, id:a.id, model:p === active.p ? active.model : provider(p).models[0], query:"", added:true };
       render();
       focus("rail-" + p + "-" + a.id);
     };
@@ -270,10 +293,10 @@
 
   reset(initial);
   const observer = new MutationObserver(() => {
-    if (!byId("trigger") && document.querySelector('.phonewrite textarea, .compose .line > button.model')) syncComposer();
+    if ((!byId("trigger") || !byId("demo-bar")) && document.querySelector('.phonewrite textarea, .compose .line > button.model')) syncComposer();
   });
   observer.observe(document.body, { childList:true, subtree:true });
   syncComposer();
-  if (params.get("acctOpen") === "1") open(false,byId("trigger"));
-  if (params.get("acctOpen") === "add") open(true,byId("add"));
+  if (params.get("acctOpen") === "1") open(false,openerFor(false));
+  if (params.get("acctOpen") === "add") open(true,openerFor(true));
 })();

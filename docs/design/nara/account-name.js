@@ -8,7 +8,7 @@ const NaraAccountName = (() => {
   const validate = (raw, names) => {
     const name = normalize(raw);
     if (!name) return { ok: false, reason: raw ? "blank" : "empty", msg: "계정 이름을 입력해 주세요." };
-    if (name.length > limit || !/^[\p{L}\p{N} _.-]+$/u.test(name))
+    if (Array.from(name).length > limit || !/[\p{L}\p{N}]/u.test(name) || !/^[\p{L}\p{N} _.-]+$/u.test(name))
       return { ok: false, reason: "invalid", msg: "글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력해 주세요." };
     if (/^(계정|account) *[0-9]+$/i.test(name))
       return { ok: false, reason: "reserved", msg: "자동으로 붙는 번호 대신 직접 정한 이름을 입력해 주세요." };
@@ -29,7 +29,7 @@ const NaraAccountName = (() => {
       const key = mark(account.alias);
       const ids = groups.get(key);
       const badge = ids.length === 1 ? key : key + (ids.indexOf(account.id) + 1);
-      return { ...account, badge: key ? badge : "?" };
+      return { ...account, badge: key ? badge : String(ids.indexOf(account.id) + 1) };
     });
   };
   return { limit, normalize, mark, validate, badges };

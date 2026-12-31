@@ -1243,13 +1243,14 @@ const remote = async ([device, width, height, light]) => {
       const row = $$(".rw").find(e => e.querySelector("b")?.innerText.trim() === wn(p) && e.querySelector(".lk"));
       expect(row?.querySelector(".lk").innerText.trim() === "로그인", "로그인 버튼이 없음"); row?.querySelector(".lk").click();
       expect(sheet().querySelector("h2").innerText === `${wn(p)} 로그인` && names()[0] === "확인하고 로그인", "첫 로그인인데 약관이 없음");
+      type(sheet().querySelector('input[data-z="lg/name"]'), "업무용");
       click("확인하고 로그인"); expect(S.lg.st === "start", "준비로 안 넘어감");
       svE("lg.wait"); draw(); look();
       const kind = LGP[p].deviceUserCode ? "code" : "browser";
       const shape = [...sheet().querySelectorAll(".list *, :scope>.acts, :scope>.acts *")].map(e => e.tagName + e.className).join();
       kinds[kind] ??= shape; expect(kinds[kind] === shape, "같은 방식인데 모양이 다름");
       svE("lg.check"); draw(); expect(names().join() === "취소", "확인 중 버튼"); svE("lg.ok"); draw(); click("닫기");
-      expect(!sheet() && acn("seoul", p) === 1 && (ph() ? $$(".log")[0] : $$(".config-ov .setcontent")[0]).innerText.includes("내 계정 · 연결됨"), "연결한 계정이 목록에 없음");
+      expect(!sheet() && acn("seoul", p) === 1 && (ph() ? $$(".log")[0] : $$(".config-ov .setcontent")[0]).innerText.includes("업무용 · 연결됨"), "연결한 계정이 목록에 없음");
       HD.lgo(p); draw(); expect(S.lg.st === "start", "약관을 두 번 물음"); click("취소"); expect(!sheet() && !S.lg, "취소가 안 됨");
       HD.lgo(p); draw(); expect(S.lg.st === "recheck" && names().join() === "다시 확인,닫기" && !$$(".sheet .note0.bad").length, "취소한 뒤 다시 들어왔는데 재확인하지 않음"); click("다시 확인"); expect(S.lg.st === "check", "재확인이 확인으로 안 감"); svE("lg.fail"); draw(); click("다시 시도"); expect(S.lg.st === "start" && !S.lg.cx, "재확인에 실패한 뒤 새로 시작할 수 없음"); svE("lg.ok"); draw(); click("닫기"); HD.lgo(p); draw(); expect(S.lg.st === "start", "연결한 뒤에도 재확인을 물음"); svE("lg.expired"); draw(); expect(names().join() === "다시 시도,닫기" && sheet().innerText.includes("시간이 지나"), "만료가 먼저 보이지 않음"); S.sheet = ""; draw(); HD.lgo(p); draw(); expect(S.lg.st === "recheck", "만료를 닫은 뒤 재확인하지 않음"); S.lg = null; S.lgc = {}; S.sheet = "";
       HD.view("acctadd"); draw();
@@ -1271,7 +1272,7 @@ const remote = async ([device, width, height, light]) => {
     const secret = "http://127.0.0.1:51121/callback?code=demo-code-1234";
     const url = () => sheet().querySelector("input");
     const clean = () => !Z.v["lg/url"] && !document.documentElement.innerHTML.includes("demo-code-1234") && ![...document.querySelectorAll("input")].some(e => e.value.includes("demo-code"));
-    start(1); at = "주소 접기"; S.host = "seoul"; HD.view("acct"); HD.lgo(CL); lgs("wait"); draw();
+    start(1); at = "주소 접기"; S.host = "seoul"; HD.view("acct"); HD.lgo(CL); draw(); type(sheet().querySelector('input[data-z="lg/name"]'), "업무용"); click("확인하고 로그인"); lgs("wait"); draw();
     expect(!url() && strong() === "브라우저에서 로그인", "처음부터 펼쳐짐"); click(LUF); expect(url() && strong() === "주소 보내기", "펼쳐도 강조가 안 옮겨짐");
     click("주소 보내기"); expect(S.lg.st === "wait" && S.toast.includes("먼저"), "빈 주소를 보냄");
     type(url(), "demo-code-1234"); click("주소 보내기"); expect(S.lg.st === "wait" && clean(), "틀린 주소를 보내거나 남김");
@@ -1283,7 +1284,7 @@ const remote = async ([device, width, height, light]) => {
     at = "로그인 둘"; S.sheet = ""; HD.lgo(CX); draw(); expect(S.lg.p === CL && S.lg.st === "wait" && !sheet() && S.toast.includes("먼저 끝내거나"), "둘째 로그인이 첫 로그인을 지움");
     S.at = "new"; S.setOpen = 0; S.sheet = ""; draw(); HD.lgn(); draw(); expect(S.lg.p === CL && S.lg.fr === "new" && S.sheet === "n_login", "새 대화에서 이어 해도 돌아갈 곳이 없음");
     svE("lg.ok"); draw(); sheet().querySelector('[aria-label="닫기"]').click(); expect(!S.lg && !sheet() && document.activeElement.id === "msg", "✕로 닫으면 초점이 입력창에 없음");
-    start(1); at = "뒤에서 끝남"; S.host = "seoul"; S.lg = { p: CL, h: "seoul", st: "check", fr: "new" }; HD.go("new"); draw(); document.activeElement.blur(); svE("lg.ok"); draw(); expect(!S.lg && document.activeElement.id !== "msg" && S.toast.includes("연결했어요"), "닫아 둔 로그인이 끝나며 초점을 뺏음");
+    start(1); at = "뒤에서 끝남"; S.host = "seoul"; S.lg = { p: CL, h: "seoul", st: "check", fr: "new", isNew: true, name: "업무용" }; HD.go("new"); draw(); document.activeElement.blur(); svE("lg.ok"); draw(); expect(!S.lg && document.activeElement.id !== "msg" && S.toast.includes("연결했어요"), "닫아 둔 로그인이 끝나며 초점을 뺏음");
 
     if (ph()) {
       start(0); at = "휴대폰 잠금"; S.host = "seoul"; HD.view("acct"); draw();
@@ -1351,6 +1352,7 @@ const remote = async ([device, width, height, light]) => {
     const note = $$(".pgx > .note0")[0]; expect(box(note).bottom <= box($$(".comp")[0]).top && !note.matches(".bad") && note.innerText.includes("이 컴퓨터에 로그인된 AI 계정이 없어요"), "알림 자리나 글");
     if (ph()) expect(button("실행할 컴퓨터") && box(button("실행할 컴퓨터")).top > box(button("프로젝트")).top, "프로젝트 아래에 실행할 컴퓨터가 없음");
     click("지금 로그인"); expect(sheet().querySelector("h2").innerText === "어떤 AI에 로그인할까요?" && $$("[role=dialog]").length === 1 && !rows().some(x => x.startsWith("우리집 모델")), "모델이 자동인데 AI를 안 물음");
+    type(sheet().querySelector('input[data-z="lg/name"]'), "업무용");
     click("Codex"); click("확인하고 로그인"); svE("lg.wait"); draw(); svE("lg.check"); draw(); svE("lg.ok"); draw(); expect(names().join() === "대화로 돌아가기", "돌아가는 버튼");
     click("대화로 돌아가기"); expect(document.activeElement.id === "msg" && $$("#msg")[0].value === line && S.at === "new" && !Object.values(S.said).flat().length, "글, 초점, 보내기");
     expect(!send().disabled && !$$(".pgx > .note0").length, "로그인했는데 잠겨 있음"); send().click(); expect(S.at === "chat" && Object.values(S.said).flat().length === 1, "보내지 못함");
@@ -1361,7 +1363,7 @@ const remote = async ([device, width, height, light]) => {
     for (const a of kinds2) { pans().find(e => e.dataset.a === a).click(); inside(a.slice(4)); }
     for (const k of ["info", "flow"]) { HD.view(`x_${k}`); draw(); inside(k); }
     S.open = {}; S.ov = 1; S.sheet = ""; draw(); at = "새 대화"; HD.go("pj"); HD.tab("chat"); draw(); expect(S.at === "chat" && $$("#log")[0].innerText.includes(line), "보낸 대화로 못 돌아감"); HD.hsw("mac"); HD.tab("chat"); draw(); expect(S.job === "J05" && jj() === J.J05 && $$("#log")[0].innerText.trim().length > 50, "이 Mac의 대화가 안 돌아옴"); HD.hsw("seoul"); HD.tab("chat"); draw(); expect(S.at === "chat" && $$("#log")[0].innerText.includes(line), "보낸 대화가 사라짐");
-    start(1); at = "우리집 모델"; S.host = "seoul"; HD.go("new"); Z.v["new//누구에게"] = "우리집 모델"; draw(); expect(send().disabled && !!$$(".pgx > .note0").length && !button("지금 로그인") && strong() === (ph() ? "컴퓨터 바꾸기" : "우리집 모델 연결"), `계정이 없는 우리집 모델 ${strong()}`); if (!ph()) { click("우리집 모델 연결"); click("연결하기"); expect(!sheet() && !send().disabled && document.activeElement.id === "msg", "우리집 모델을 연결해도 잠겨 있음"); }
+    start(1); at = "우리집 모델"; S.host = "seoul"; HD.go("new"); Z.v["new//누구에게"] = "우리집 모델"; draw(); expect(send().disabled && !!$$(".pgx > .note0").length && !button("지금 로그인") && strong() === (ph() ? "컴퓨터 바꾸기" : "우리집 모델 연결"), `계정이 없는 우리집 모델 ${strong()}`); if (!ph()) { click("우리집 모델 연결"); type(sheet().querySelector('input[data-z="lg/name"]'), "집 서버"); click("연결하기"); expect(!sheet() && !send().disabled && document.activeElement.id === "msg", "우리집 모델을 연결해도 잠겨 있음"); }
     start(1); at = "계정 자세히에서 바꾸기"; S.ac = CX; HD.go("acct"); HD.ac1(CX); draw(); HD.hsw("seoul"); draw(); expect((S.setOpen ? S.setPage : S.at) === "acct" && !button("로그아웃") && !button("계정 삭제"), "계정이 없는 컴퓨터에 로그아웃이나 삭제가 남음");
     start(1); S.ac = CL; HD.go("acct"); HD.ac1(CL); HD.hsw("mini"); draw(); expect((S.setOpen ? S.setPage : S.at) === "acct1", "계정이 있는데 목록으로 나감");
     start(1); at = "이름에 표시 글자"; S.hl = [{ id: "h_x", n: '<i id="bad">', ic: "pc", m: "normal", ac: {} }]; HD.hsw("h_x"); draw(); for (const id of ["acct", "dev", "new"]) { HD.go(id); draw(); HD.sheet("n_host"); draw(); expect(!document.querySelector("#bad"), "컴퓨터 이름이 HTML로 들어감"); S.sheet = ""; }
@@ -1409,7 +1411,9 @@ const remoteLive = async () => {
   const page = await open(errors);
   await page.evaluate(() => { reset(); S.dev = "Mac"; S.tab = "job"; S.host = "seoul"; HD.go("new"); draw(); });
   await page.fill("#msg", "쓰던 글");
-  for (const name of ["지금 로그인", "Claude", "확인하고 로그인", "브라우저에서 로그인", "대화로 돌아가기"]) await page.locator(".f").getByRole("button", { name }).last().click();
+  await page.locator(".f").getByRole("button", { name: "지금 로그인" }).last().click();
+  await page.fill('.f [role=dialog] input[data-z="lg/name"]', "업무용");
+  for (const name of ["Claude", "확인하고 로그인", "브라우저에서 로그인", "대화로 돌아가기"]) await page.locator(".f").getByRole("button", { name }).last().click();
   assert.deepEqual(await page.evaluate(() => [document.activeElement.id, document.querySelector("#msg").value, S.at, acn("seoul", CL)]), ["msg", "쓰던 글", "new", 1]);
   await page.evaluate(() => { HD.sheet("n_hadd_ex"); draw(); });
   await page.fill('[data-z="ha/addr"]', "afdesk@100.64.0.33");
