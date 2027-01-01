@@ -1230,7 +1230,14 @@ fn parse_exact_semver(token: &str) -> Option<String> {
 }
 
 fn parse_standalone_version_line(line: &str) -> Option<String> {
-    let mut parts = line.split_whitespace();
+    let head = line
+        .split_once('(')
+        .map_or(line, |(before, _)| before)
+        .trim();
+    if head.is_empty() || is_update_notice_line(head) {
+        return None;
+    }
+    let mut parts = head.split_whitespace();
     let first = parts.next()?;
     let Some(second) = parts.next() else {
         return parse_exact_semver(first);
@@ -1249,18 +1256,21 @@ fn parse_standalone_version_line(line: &str) -> Option<String> {
 }
 
 pub fn parse_version(output: &str) -> Option<String> {
-    let candidates: Vec<&str> = output
+    let lines: Vec<&str> = output
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !is_update_notice_line(line))
+        .filter(|line| !line.is_empty())
         .collect();
-    if let Some(version) = candidates
+    if let Some(version) = lines
         .iter()
         .find_map(|line| parse_standalone_version_line(line))
     {
         return Some(version);
     }
-    candidates.iter().find_map(|line| parse_first_version(line))
+    lines
+        .iter()
+        .filter(|line| !is_update_notice_line(line))
+        .find_map(|line| parse_first_version(line))
 }
 
 fn parse_first_version(output: &str) -> Option<String> {
@@ -1498,6 +1508,9 @@ mod tests {
             ("agy 1.6.7\nUpdate available: 1.7.0", Some("1.6.7")),
             ("A new version 1.7.0 is available.", None),
             ("Update available: 1.7.0", None),
+            ("2.1.300 (Claude Code)", Some("2.1.300")),
+            ("gh version 2.60.0 (2024-10-01)", Some("2.60.0")),
+            ("agy 1.6.7 (new version 1.7.0 is available)", Some("1.6.7")),
         ] {
             assert_eq!(
                 parse_version(raw).as_deref(),

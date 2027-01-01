@@ -415,6 +415,11 @@ fn child_env_builder_strips_parent_session_subscription_and_publish_credential_v
         child.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
         Some("true")
     );
+    assert_eq!(child.get("MISE_OFFLINE").map(String::as_str), Some("1"));
+    assert_eq!(
+        child.get("AQUA_DISABLE_LAZY_INSTALL").map(String::as_str),
+        Some("true")
+    );
     assert_eq!(
         child.get("AGY_HOME").map(String::as_str),
         Some("/tmp/home/.gemini/antigravity-cli")
@@ -464,6 +469,7 @@ fn child_env_builder_strips_parent_session_subscription_and_publish_credential_v
         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
         "1".to_string(),
     );
+    isolated_env.insert("MISE_OFFLINE".to_string(), "0".to_string());
     let child_iso =
         build_agy_probe_child_env(&parent, "/tmp/bin", Path::new("/tmp/home"), &isolated_env);
     assert_eq!(
@@ -471,6 +477,13 @@ fn child_env_builder_strips_parent_session_subscription_and_publish_credential_v
             .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
             .map(String::as_str),
         Some("1")
+    );
+    assert_eq!(child_iso.get("MISE_OFFLINE").map(String::as_str), Some("0"));
+    assert_eq!(
+        child_iso
+            .get("AQUA_DISABLE_LAZY_INSTALL")
+            .map(String::as_str),
+        Some("true")
     );
 }
 
