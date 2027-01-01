@@ -134,7 +134,8 @@ impl RecordDigest for ClaudeTeammate {
             .map(str::to_string)
             .or(self.found.model.take());
         if let Some((id, cells)) = message_usage(record) {
-            self.spent.insert(id.to_string(), cells);
+            let seen = self.spent.entry(id.to_string()).or_default();
+            *seen = seen.max_each(cells);
             let spent = sum(&self.spent);
             self.found.tokens = u64::try_from(spent.total()).ok();
             self.found.usage = Some(spent);

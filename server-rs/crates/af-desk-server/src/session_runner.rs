@@ -9182,21 +9182,16 @@ pub async fn persist_usage_snapshot(
     let source = target.source;
     let automation_id = target.automation_id;
     let initiator_kind = target.initiator_kind;
-    let codex_thread_id = snapshot
-        .codex_thread_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            target
-                .codex_thread_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_default()
-        .to_string();
-    let codex_is_resumed = target.codex_is_resumed;
+    let named = |id: &Option<String>| {
+        id.as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+    };
+    let expected_thread = named(&target.codex_thread_id);
+    let codex_thread_id = named(&snapshot.codex_thread_id).or_else(|| expected_thread.clone());
+    let codex_is_resumed = target.codex_is_resumed && codex_thread_id == expected_thread;
+    let codex_thread_id = codex_thread_id.unwrap_or_default();
     let prefix_sha256 = target.prefix_sha256;
     let started_at = target.started_at;
     let auth_generation = target.auth_generation;
@@ -9373,10 +9368,7 @@ async fn persist_session_turn_usage(
     stage: UsageStage,
 ) {
     if let Some(snapshot) = snapshot {
-        let mut target = session_usage_target(db, session, meta).await;
-        if let Some(observed) = snapshot.codex_thread_id.as_deref() {
-            target.codex_is_resumed &= session.resume_token.as_deref() == Some(observed.trim());
-        }
+        let target = session_usage_target(db, session, meta).await;
         let mut snapshot = snapshot.clone();
         if let Some(total) = snapshot.session_cost_total.as_mut() {
             let is_resumed =
@@ -9406,22 +9398,18 @@ async fn session_usage_target(
         .await
         .ok()
         .flatten();
-    let codex_is_resumed = session
+    let resumed_thread = session
         .resume_token
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let codex_thread_id = meta
         .parsed_resume_token
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            session
-                .resume_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(ToString::to_string);
+        .or(resumed_thread);
+    let codex_is_resumed = codex_thread_id.is_some() && codex_thread_id == resumed_thread;
+    let codex_thread_id = codex_thread_id.map(ToString::to_string);
     let prefix_sha256 = meta.prefix_sha256.map(ToString::to_string);
     let executed_model_override = normalize_optional_model(meta.executed_model);
     match attr {

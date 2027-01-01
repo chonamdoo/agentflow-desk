@@ -49,7 +49,7 @@ struct LeftOpen {
 }
 
 pub async fn keep_open_turn(db: &Arc<DeskDb>, usage_turn_id: &str, turn: OpenTurn) {
-    if crate::mcp_schema_compat::is_class_b_off() || turn.recover_with().is_none() {
+    if crate::mcp_schema_compat::is_class_b_disabled() || turn.recover_with().is_none() {
         return;
     }
     let key = usage_open_turn_key(&turn.session_id, usage_turn_id);
@@ -85,7 +85,7 @@ pub async fn close_open_turn(db: &Arc<DeskDb>, session_id: &str, usage_turn_id: 
 }
 
 pub async fn recover_cut_turns(db: &Arc<DeskDb>, session_id: Option<&str>) {
-    if crate::mcp_schema_compat::is_class_b_off() {
+    if crate::mcp_schema_compat::is_class_b_disabled() {
         return;
     }
     let prefix = usage_open_turn_key_prefix(session_id);

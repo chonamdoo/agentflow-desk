@@ -412,6 +412,18 @@ struct StoredCodexCumulativeState {
     confirmed: Option<TokenCells>,
     #[serde(default)]
     baseline: ThreadBaseline,
+    #[serde(default)]
+    missing_turn_id: Option<String>,
+}
+
+impl StoredCodexCumulativeState {
+    fn baseline_in(&self, turn_id: &str) -> ThreadBaseline {
+        if self.missing_turn_id.as_deref() == Some(turn_id) {
+            ThreadBaseline::Missing
+        } else {
+            ThreadBaseline::Known
+        }
+    }
 }
 
 fn load_codex_cumulative_state(
@@ -433,8 +445,12 @@ fn same_model(stored: Option<&str>, now: &str) -> bool {
     stored.and_then(named) == named(now)
 }
 
+fn codex_thread_key_prefix(session_id: &str) -> String {
+    format!("codex_cum:{}:", session_id.trim())
+}
+
 fn codex_thread_key(turn: &RecordTurnUsageInput, thread_id: &str) -> String {
-    format!("codex_cum:{}:{thread_id}", turn.session_id.trim())
+    format!("{}{thread_id}", codex_thread_key_prefix(&turn.session_id))
 }
 
 fn keep_codex_thread(
@@ -496,10 +512,10 @@ fn advance_codex_thread(
     } else {
         (now, TokenCells::default(), TokenCells::default())
     };
-    let baseline = match (earlier_in_turn, &stored, thread.origin) {
-        (Some(earlier), _, _) => earlier.baseline,
-        (None, None, ThreadOrigin::Resumed) => ThreadBaseline::Missing,
-        (None, _, _) => ThreadBaseline::Known,
+    let (baseline, missing_turn_id) = match (&stored, thread.origin) {
+        (Some(kept), _) => (kept.baseline, kept.missing_turn_id.clone()),
+        (None, ThreadOrigin::Resumed) => (ThreadBaseline::Missing, Some(turn_id.to_string())),
+        (None, ThreadOrigin::Started) => (ThreadBaseline::Known, None),
     };
     let prev = earlier_in_turn.map_or(base, |earlier| earlier.prev);
     let next = StoredCodexCumulativeState {
@@ -513,13 +529,14 @@ fn advance_codex_thread(
             confirmed
         }),
         baseline,
+        missing_turn_id,
     };
     keep_codex_thread(conn, &flag_key, &next)?;
     Ok(ThreadShare {
         grown: last.grown_from(base),
         this_turn: last.grown_from(prev),
         before: prev,
-        baseline,
+        baseline: next.baseline_in(turn_id),
     })
 }
 
@@ -549,7 +566,12 @@ fn move_codex_thread_past_share(
         } else {
             confirmed
         }),
-        baseline: earlier_in_turn.map_or(ThreadBaseline::Known, |earlier| earlier.baseline),
+        baseline: stored
+            .as_ref()
+            .map_or(ThreadBaseline::Known, |kept| kept.baseline),
+        missing_turn_id: stored
+            .as_ref()
+            .and_then(|kept| kept.missing_turn_id.clone()),
     };
     keep_codex_thread(conn, &key, &next)
 }
@@ -1183,6 +1205,20 @@ pub fn move_running_usage_on_conn(
             usage_open_turn_key(session_id, to_turn_id)
         ],
     )?;
+    for field in ["$.lastTurnId", "$.missingTurnId"] {
+        tx.execute(
+            "UPDATE desk_flags SET value = json_set(value, ?4, ?3)
+             WHERE substr(key, 1, length(?1)) = ?1
+               AND json_valid(value)
+               AND json_extract(value, ?4) = ?2",
+            params![
+                codex_thread_key_prefix(session_id),
+                from_turn_id,
+                to_turn_id,
+                field
+            ],
+        )?;
+    }
     Ok(())
 }
 

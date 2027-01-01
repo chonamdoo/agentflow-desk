@@ -6291,7 +6291,7 @@ where
     }
     let child_home = child_home(&command, request.clear_inherited_env);
     let team_brain = brain_dir(command.as_std().get_args(), child_home.as_deref())
-        .filter(|_| !crate::mcp_schema_compat::is_class_b_off());
+        .filter(|_| !crate::mcp_schema_compat::is_class_b_disabled());
     let reap_grace = pgid_reap_grace_duration();
     let AcpProcess {
         mut child,

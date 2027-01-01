@@ -5486,7 +5486,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 끊긴 턴은 되찾은 뒤에도 `usageComplete: false`다. 만들던 중에 끊긴 답은 기록에 없을 수 있다. 읽지 못하면 마지막 도는 값을 그대로 둔다.
 
-**Codex의 누적값(`#4988`).** Codex 스레드마다 `확정 누적`과 `마지막으로 본 누적`을 둔다(`desk_flags`의 `codex_cum:<세션>:<Codex 스레드>`, `server-rs/crates/af-desk-db-usage/src/write_usage.rs:464`). 적을 때마다 늘어난 만큼을 그 턴의 행에 더하고, 같은 트랜잭션에서 `마지막으로 본 누적`을 이번 값으로 바꾼다. 턴을 확정하면 `확정 누적`도 이번 값으로 바꾼다. 늘어난 만큼은 이렇게 정한다.
+**Codex의 누적값(`#4988`).** Codex 스레드마다 `확정 누적`과 `마지막으로 본 누적`을 둔다(`desk_flags`의 `codex_cum:<세션>:<Codex 스레드>`, `server-rs/crates/af-desk-db-usage/src/write_usage.rs:480`). 적을 때마다 늘어난 만큼을 그 턴의 행에 더하고, 같은 트랜잭션에서 `마지막으로 본 누적`을 이번 값으로 바꾼다. 턴을 확정하면 `확정 누적`도 이번 값으로 바꾼다. 늘어난 만큼은 이렇게 정한다.
 
 1. 이번 누적이 `마지막으로 본 누적` 이상이면 `이번 − 마지막으로 본 누적`이다.
 2. 아니고 이 턴에서 그 스레드를 이미 한 번 적었으면 0이다. 늦게 온 값이므로 버리고 두 누적을 바꾸지 않는다.
@@ -5511,10 +5511,11 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   | 팀(계산). 리더 72,821. 새 팀원의 두 턴은 30,000과 12,000이고 누적은 38,000 | 114,821 | 팀원 50,000 − 38,000 = 12,000 | 126,821 |
 
   잰 두 줄의 합계는 기록의 응답을 모두 더한 값과 같다. 팀원 스레드의 `token_usage_record`도 뜻이 같다(잼, `#4988`): `root_turn_id`는 리더의 턴이고 `turn_token_usage`는 그 팀원 턴의 누적이다(17,730 → 35,564).
+- **다시 시도.** 이어 하려던 스레드가 없어서 새 스레드로 바뀌면, 도는 값이든 확정값이든 새 스레드로 세고 0에서 시작한다. 시도를 다른 턴 ID로 옮길 때는 행, `usage_open_turn`, `codex_cum`의 턴 ID를 한 트랜잭션에서 함께 옮긴다.
 - **되풀이와 팀원.** 같은 턴을 같은 값으로 다시 확정하면 늘어난 만큼이 0이다. 그래도 `provisional`은 0으로 바꾼다. 단, 아래 "옛 기록"처럼 기준 없이 이어 한 턴은 몇 번을 확정해도 `1`로 둔다. 팀원 스레드는 기준이 따로이고 늘어난 만큼만 한 행에 모인다.
-- **순서.** 한 대화의 기록은 읽은 순서대로, 앞 기록이 끝난 뒤에 적는다. 확정은 남은 도는 값 기록을 기다린다(`server-rs/crates/af-desk-server/src/session_runner.rs:10131`). 출력은 한 곳에서 차례로 읽고(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3670`), 앞 프로세스를 확인한 뒤 새로 띄운다(`server-rs/crates/af-desk-server/src/session_runner.rs:9782`).
+- **순서.** 한 대화의 기록은 읽은 순서대로, 앞 기록이 끝난 뒤에 적는다. 확정은 남은 도는 값 기록을 기다린다(`server-rs/crates/af-desk-server/src/session_runner.rs:10119`). 출력은 한 곳에서 차례로 읽고(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3670`), 앞 프로세스를 확인한 뒤 새로 띄운다(`server-rs/crates/af-desk-server/src/session_runner.rs:9770`).
 - **한계.** 0부터 다시 센 값이 처음 적을 때 이미 `확정 누적` 이상이면 가를 수 없어 적게 센다. 끊긴 몫이 이어지지 않은 값이 처음 적을 때 이미 `마지막으로 본 누적` 이상일 때도 같다. 지금 코드에도 있는 한계다.
-- **옛 기록.** 같은 Codex 스레드의 `codex_cum` 기록만 기준으로 쓴다. `확정 누적`이 없는 옛 기록은 두 값을 `last`에서 시작한다. `usage_ledger`의 앞 행으로 대신하지 않는다. 그 표의 `thread_id`는 우리 대화의 스레드이고 값은 턴의 몫이라 누적값인지 확인할 수 없다. 기준이 없으면 0에서 시작한다. 새로 연 스레드와 새 팀원 스레드는 이것이 정확하다. 이어 한 스레드면 실제보다 많게 셀 수 있으므로 그 턴은 몇 번을 확정해도 `provisional = 1`이고 `usageComplete: false`다. 이때 `codex_cum` 값에 `"baseline": "missing"`을 남긴다. 상한 안내가 `옛 대화라 실제보다 많게 셌을 수 있다`를 말하는 근거는 이 값이다(`#4990`).
+- **옛 기록.** 같은 Codex 스레드의 `codex_cum` 기록만 기준으로 쓴다. `확정 누적`이 없는 옛 기록은 두 값을 `last`에서 시작한다. `usage_ledger`의 앞 행으로 대신하지 않는다. 그 표의 `thread_id`는 우리 대화의 스레드이고 값은 턴의 몫이라 누적값인지 확인할 수 없다. 기준이 없으면 0에서 시작한다. 새로 연 스레드와 새 팀원 스레드는 이것이 정확하다. 이어 한 스레드면 실제보다 많게 셀 수 있으므로 그 턴은 몇 번을 확정해도 `provisional = 1`이고 `usageComplete: false`다. 이때 `codex_cum` 값에 `"baseline": "missing"`과 그 턴의 `missingTurnId`를 남긴다. 다음 턴을 확정해도 `"missing"`은 지우지 않는다. 다음 턴의 행은 늘어난 만큼이 정확하므로 `provisional = 0`이다. 상한 안내가 `옛 대화라 실제보다 많게 셌을 수 있다`를 말하는 근거는 이 값이다(`#4990`).
 - **스레드 ID를 읽지 못한 턴.** `codex_cum`을 읽지도 쓰지도 않고, 우리 대화의 스레드 ID로 대신하지 않는다. 받은 값을 그 턴의 값으로 적고 `provisional = 1`로 둔다. 누적이 아닌 값(`is_cumulative = false`)은 위 네 규칙으로 견주지 않고 그 턴의 값으로 적으며 `provisional = 1`로 둔다. 스레드 ID를 알면 `마지막으로 본 누적`만 그만큼 앞으로 옮긴다. 다음 누적값에 그 몫이 들어 있어서, 옮기지 않으면 두 번 센다.
 - **한계.** 팀원이 띄운 하위 팀원의 스레드는 기록에서 보이지 않아 세지 않는다.
 
@@ -5524,7 +5525,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 |---|---|---|---|---|
 | `agy` | `result.usage`(리더만)에 팀원 `transcript.jsonl`을 더함 | 캐시가 없음 | 출력 안 | 생각 토큰을 더하지 않는다(`server-rs/crates/af-policy/src/providers.rs:266`, `#4953`) |
 | Claude | 답마다 오는 `model_usage_since_last_result`를 더함(`#4944`) | 캐시가 없음 | 출력 안 | CLI가 차이를 보내므로 앞 값을 빼지 않는다 |
-| Codex | 리더와 팀원의 `token_count`를 더함. `app-server`는 스레드별 누적 | 캐시가 들어 있음 | 출력 안 | 입력에서 캐시를 뺀다. 누적값의 차이는 DB에서 한 번만 낸다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:464`) |
+| Codex | 리더와 팀원의 `token_count`를 더함. `app-server`는 스레드별 누적 | 캐시가 들어 있음 | 출력 안 | 입력에서 캐시를 뺀다. 누적값의 차이는 DB에서 한 번만 낸다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:480`) |
 | Grok ACP | `_meta.usage`. 팀원을 띄운 턴은 닫기 전에 `_x.ai/session/usage`로 리더, 팀원, 후속 답의 합을 다시 읽음(`#4946`). 불완전할 때는 아래 "상한" 4. 값은 프로세스마다 0부터 세므로 이은 대화에서 앞 값을 빼지 않는다(잼) | 캐시가 들어 있음 | 출력 안 | 입력에서 `cachedReadTokens`를 뺀다 |
 
 **상한.** 팀 키 하나에 환산 100만 토큰이다. 환산은 새 입력 + 캐시 쓰기 + 출력 + 캐시 읽기 ÷ 10이다. 10이라는 비율과 100만은 한곳의 설정값이다. 비율은 제공자마다 다를 수 있다.

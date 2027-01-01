@@ -141,7 +141,7 @@ impl TeamRecordRef {
     }
 
     pub fn read_result(&self, bases: RecordBases<'_>) -> Option<String> {
-        if crate::mcp_schema_compat::is_class_b_off() {
+        if crate::mcp_schema_compat::is_class_b_disabled() {
             return None;
         }
         let spec = SupportedProvider::from_id(&self.provider)
@@ -498,7 +498,7 @@ impl LiveTeamRecords {
         home: &Path,
         data: &Path,
     ) -> Option<Self> {
-        if crate::mcp_schema_compat::is_class_b_off() {
+        if crate::mcp_schema_compat::is_class_b_disabled() {
             return None;
         }
         let spec = descriptor.team.records?;

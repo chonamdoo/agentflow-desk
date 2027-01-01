@@ -136,11 +136,11 @@ fn recover(turn: &CutTurn) -> Option<RecoveredUsage> {
         .iter()
         .map(|thread| CutThread::read(turn, thread).ok())
         .collect();
-    let whole = mates
-        .iter()
-        .try_fold(leader.spent_under(&leader.roots)?, |sum, mate| {
+    let whole = leader.spent_under(&leader.roots).and_then(|lead| {
+        mates.iter().try_fold(lead, |sum, mate| {
             Some(sum.plus(mate.as_ref()?.spent_under(&leader.roots)?))
-        });
+        })
+    });
     let threads = std::iter::once(&turn.lead).chain(&turn.mates);
     let totals = threads
         .zip(std::iter::once(Some(&leader)).chain(mates.iter().map(Option::as_ref)))

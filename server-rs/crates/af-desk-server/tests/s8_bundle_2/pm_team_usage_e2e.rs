@@ -4,8 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use af_desk_db::write_usage::{CodexCumulativeContext, record_turn_usage_and_limits_on_conn};
-use af_desk_db::{DeskDb, RecordTurnUsageInput};
+use af_desk_db::write_usage::{
+    CodexCumulativeContext, UsageStage, move_running_usage_on_conn,
+    record_turn_usage_and_limits_on_conn,
+};
+use af_desk_db::{DeskDb, RecordTurnUsageInput, ThreadOrigin, ThreadTotal, TokenCells};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -148,9 +151,9 @@ fn claude_records(recording: &Value, leader: usize, mates: &[usize]) -> Vec<Valu
     steps
 }
 
-fn codex_opening() -> Vec<Value> {
+fn codex_opening(thread: &str) -> Vec<Value> {
     sends(&[
-        json!({"type": "thread.started", "thread_id": "@id:lead"}),
+        json!({"type": "thread.started", "thread_id": format!("@id:{thread}")}),
         json!({"type": "turn.started"}),
     ])
 }
@@ -175,14 +178,14 @@ fn codex_closing(usage: &Value) -> Vec<Value> {
 
 fn codex_finished(tokens: i64) -> Vec<Value> {
     let usage = codex_usage(tokens);
-    let mut steps = codex_opening();
+    let mut steps = codex_opening("lead");
     steps.push(json!(["write", "rollout:lead", [codex_count(&usage)]]));
     steps.extend(codex_closing(&usage));
     steps
 }
 
 fn codex_cut(tokens: i64) -> Vec<Value> {
-    let mut steps = codex_opening();
+    let mut steps = codex_opening("lead");
     let count = codex_count(&codex_usage(tokens));
     steps.push(json!(["write", "rollout:lead", [count]]));
     steps.push(json!(["exit", 1]));
@@ -190,7 +193,7 @@ fn codex_cut(tokens: i64) -> Vec<Value> {
 }
 
 fn cut_by_share(tokens: i64) -> Vec<Value> {
-    let mut steps = codex_opening();
+    let mut steps = codex_opening("lead");
     steps.push(json!(["send", {"type": "token_count",
         "info": {"last_token_usage": codex_usage(tokens)}}]));
     steps.push(json!(["exit", 1]));
@@ -198,7 +201,7 @@ fn cut_by_share(tokens: i64) -> Vec<Value> {
 }
 
 fn codex_team(recording: &Value, hold: bool) -> Vec<Value> {
-    let mut steps = codex_opening();
+    let mut steps = codex_opening("lead");
     steps.push(json!(["write", "rollout:lead", recording["leader"]]));
     for (index, rows) in list(&recording["mates"]).iter().enumerate() {
         let mate = format!("mate{index}");
@@ -350,7 +353,12 @@ impl Room {
     async fn open(provider: &str, turns: &[Vec<Value>], env: &[(&str, &str)]) -> Self {
         let mut room = Self::idle(provider, turns, env).await;
         let cwd = room.root.join("work");
-        let ask = json!({"text": "Delegate work", "provider": provider, "cwd": cwd});
+        let text = if provider == "agy" {
+            "/swarm Delegate work"
+        } else {
+            "Delegate work"
+        };
+        let ask = json!({"text": text, "provider": provider, "cwd": cwd});
         let created = room.ask(Method::POST, "/api/sessions", ask).await;
         room.sid = created["sessionId"].as_str().expect("session").to_string();
         room.turns = 1;
@@ -593,7 +601,7 @@ async fn a_turn_cut_by_a_killed_server_is_counted_once_and_stays_incomplete() {
             &record[starts[2]..],
         ]
         .map(|rows| {
-            let mut steps = codex_opening();
+            let mut steps = codex_opening("lead");
             steps.push(json!(["write", "rollout:lead", rows]));
             if rows.last().expect("record")["payload"]["type"] == "task_complete" {
                 let total = rows
@@ -639,6 +647,153 @@ async fn a_turn_cut_by_a_killed_server_is_counted_once_and_stays_incomplete() {
     .await;
 }
 
+fn codex_threads(db: &DeskDb) -> Vec<Value> {
+    db.with_conn(|conn| {
+        Ok(conn
+            .prepare("SELECT value FROM desk_flags WHERE key LIKE 'codex_cum:%'")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?)
+    })
+    .expect("thread totals")
+    .iter()
+    .map(|value| serde_json::from_str(value).expect("thread total"))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_cut_codex_turn_without_response_records_gets_its_last_thread_total() {
+    let count = |tokens: i64| json!(["write", "rollout:lead", [codex_count(&codex_usage(tokens))]]);
+    let mut turn = codex_opening("lead");
+    turn.extend([
+        count(50_000),
+        json!(["gate", "release"]),
+        count(55_000),
+        json!(["gate", "never"]),
+    ]);
+    let mut room = Room::open("codex", &[turn], &[]).await;
+    room.usage_when(|(total, _)| total == 50_000).await;
+    room.release("release");
+    room.reached("never").await;
+    room.killed_and_started_again().await;
+    assert_eq!(
+        room.usage_when(|(total, _)| total > 50_000).await,
+        (55_000, false)
+    );
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_codex_thread_after_a_lost_one_is_complete() {
+    let lost = vec![json!(["exit", "Error: no rollout found for thread id"])];
+    let usage = codex_usage(50_000);
+    let mut fresh = codex_opening("fresh");
+    fresh.push(json!(["write", "rollout:fresh", [codex_count(&usage)]]));
+    fresh.push(json!(["gate", "release"]));
+    fresh.extend(codex_closing(&usage));
+    let turns = [codex_finished(600_000), lost, fresh];
+    let mut room = Room::open("codex", &turns, &[]).await;
+    assert_eq!(room.turn_end().await, "completed");
+    room.say().await;
+    assert_eq!(
+        room.usage_when(|(total, _)| total > 600_000).await,
+        (650_000, false)
+    );
+    room.release("release");
+    assert_eq!(room.turn_end().await, "completed");
+    assert_eq!(room.usage().await, (650_000, true));
+    room.stop().await;
+}
+
+#[test]
+fn a_moved_attempt_takes_its_codex_threads_along() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+    let (session, _) = db
+        .create_session(
+            &json!({"provider": "codex", "startedBy": {"kind": "user"}}),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("session");
+    let share = |tokens: i64| TokenCells {
+        input_tokens: tokens,
+        ..TokenCells::default()
+    };
+    let write = |turn: &str, lead: &str, is_cumulative: bool, tokens: i64, mate: i64, stage| {
+        let input = RecordTurnUsageInput {
+            session_id: session.id.clone(),
+            turn_id: turn.to_string(),
+            thread_id: "ours".to_string(),
+            provider: "codex".to_string(),
+            model: "some-model".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: tokens,
+            usage_observed: true,
+            stage,
+            team_threads: vec![ThreadTotal {
+                thread_id: format!("{lead}-mate"),
+                origin: ThreadOrigin::Started,
+                total: share(mate),
+            }],
+            ..RecordTurnUsageInput::default()
+        };
+        let thread = CodexCumulativeContext {
+            codex_thread_id: lead.to_string(),
+            is_resumed: true,
+            is_cumulative,
+        };
+        db.with_write_tx(|tx| {
+            record_turn_usage_and_limits_on_conn(tx, Some(input), Some(thread), &[])
+        })
+        .expect("record");
+    };
+    let moved = |from: &str, to: &str| {
+        db.with_write_tx(|tx| move_running_usage_on_conn(tx, &session.id, from, to))
+            .expect("move");
+    };
+    let row = |turn: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT input_tokens, provisional FROM usage_ledger WHERE turn_id = ?1",
+                [turn],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )?)
+        })
+        .expect("row")
+    };
+
+    write(
+        "first",
+        "shared",
+        false,
+        10_000,
+        30_000,
+        UsageStage::Running,
+    );
+    moved("first", "first:retry");
+    write(
+        "first",
+        "shared",
+        false,
+        10_000,
+        50_000,
+        UsageStage::Confirmed,
+    );
+    assert_eq!(row("first:retry"), (40_000, true));
+    assert_eq!(row("first"), (30_000, true));
+
+    write(
+        "second:retry",
+        "old",
+        true,
+        90_000,
+        20_000,
+        UsageStage::Running,
+    );
+    moved("second:retry", "second");
+    write("second", "old", true, 90_000, 20_000, UsageStage::Confirmed);
+    assert_eq!(row("second"), (110_000, true));
+}
+
 fn confirm_last_codex_turn_again(db: &DeskDb, sid: &str, total: i64) {
     let (turn_id, thread_id, model, flag): (String, String, String, String) = db
         .with_conn(|conn| {
@@ -679,7 +834,7 @@ async fn codex_adds_only_what_a_thread_grew_across_cuts_and_resumes() {
     let held = |seen: &[i64], last: i64| {
         let count =
             |tokens: i64| json!(["write", "rollout:lead", [codex_count(&codex_usage(tokens))]]);
-        let mut steps = codex_opening();
+        let mut steps = codex_opening("lead");
         steps.push(count(seen[0]));
         steps.push(json!(["gate", "release"]));
         steps.extend(seen[1..].iter().map(|tokens| count(*tokens)));
@@ -772,24 +927,26 @@ async fn a_codex_total_without_a_known_start_never_claims_to_be_complete() {
         room.start_again().await;
         assert_eq!(room.usage().await, (sum, false), "confirmed again");
     }
-    room.stop().await;
+    shutdown_subagent_server(&mut room.server).await;
+    let (threads, unsure) = room.with_db(|db| {
+        let unsure: i64 = db
+            .with_conn(|conn| {
+                let count = "SELECT COUNT(*) FROM usage_ledger WHERE provisional = 1";
+                Ok(conn.query_row(count, [], |r| r.get(0))?)
+            })
+            .expect("unsure turns");
+        (codex_threads(db), unsure)
+    });
+    assert_eq!(threads[0]["baseline"], "missing");
+    assert_eq!(unsure, 1);
+    let _ = fs::remove_dir_all(&room.root);
 
     let nameless = codex_closing(&codex_usage(500_000));
     let mut room = Room::open("codex", &[nameless], &[]).await;
     assert_eq!(room.turn_end().await, "completed");
     assert_eq!(room.usage().await, (500_000, false));
     shutdown_subagent_server(&mut room.server).await;
-    let baselines: i64 = room.with_db(|db| {
-        db.with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM desk_flags WHERE key LIKE 'codex_cum:%'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .expect("thread totals")
-    });
-    assert_eq!(baselines, 0);
+    assert!(room.with_db(codex_threads).is_empty());
     let _ = fs::remove_dir_all(&room.root);
 }
 
@@ -832,18 +989,18 @@ async fn a_stopped_team_keeps_its_share_and_the_switch_leaves_only_the_leader() 
     assert_eq!(room.usage().await, (154_724, false));
     room.stop().await;
 
-    let off = [("AFDESK_B_OFF", "1")];
     let mut agy = agy_team(&recorded["agy_team"]);
     agy.push(agy_answer(&recorded["agy_team"]["result"]));
-    for (provider, turn, sum) in [
-        ("agy", agy, (160_534, true)),
+    for (provider, switch, turn, sum) in [
+        ("agy", "AFDESK_B_OFF", agy, (160_534, false)),
         (
             "codex",
+            "AF_B_OFF",
             codex_team(&recorded["codex_team"], true),
             (83_395, false),
         ),
     ] {
-        let room = Room::open(provider, &[turn], &off).await;
+        let room = Room::open(provider, &[turn], &[(switch, "1")]).await;
         room.reached("release").await;
         room.release("release");
         assert_eq!(room.turn_end().await, "completed", "{provider}");
