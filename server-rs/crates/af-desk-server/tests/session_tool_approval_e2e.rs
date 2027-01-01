@@ -1295,6 +1295,7 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     assert_eq!(Path::new(&received), fx.workspace);
     assert_eq!(edit_card["executionCwd"].as_str(), Some(received.as_str()));
     assert!(edit_card.get("projectId").is_none());
+    assert!(edit_card.get("notice").is_none(), "{edit_card}");
     let (st_ok, _) = send_json(
         fx.port,
         "POST",
@@ -1315,6 +1316,12 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     let exec_card = fx.wait_pending_approval(&sid, "Bash").await;
     assert_eq!(exec_card["riskLevel"], "high");
     assert_eq!(exec_card["mobileApprovable"], false);
+    assert!(
+        exec_card["notice"]
+            .as_str()
+            .is_some_and(|notice| notice.contains("작업 폴더에 쓸 수 없어요")),
+        "{exec_card}"
+    );
     let (st_deny, _) = send_json(
         fx.port,
         "POST",
@@ -1353,9 +1360,10 @@ const PARALLEL_ACP_REQUEST_IDS: [i64; 2] = [201, 202];
 
 fn write_fake_agy_acp_parallel_script(path: &Path) {
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, sys, threading
 
 log = open(sys.argv[0] + ".replies", "a", encoding="utf-8")
+TEAMMATE_CALL = "04d33ae4-bc62-461e-a50c-b37506a4b18e:call-201"
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1364,10 +1372,10 @@ def send(obj):
 def update(body):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-par", "update": body}})
 
-def ask(rid):
+def ask(rid, call_id=None):
     send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
         "sessionId": "agy-par",
-        "toolCall": {"toolCallId": f"call-{rid}", "title": f"Edit {rid}", "kind": "edit", "rawInput": {"file_path": f"{rid}.txt"}},
+        "toolCall": {"toolCallId": call_id or f"call-{rid}", "title": f"Edit {rid}", "kind": "edit", "rawInput": {"file_path": f"{rid}.txt"}},
         "options": [
             {"optionId": f"allow-{rid}", "kind": "allow_once"},
             {"optionId": f"reject-{rid}", "kind": "reject_once"},
@@ -1393,6 +1401,12 @@ for raw in sys.stdin:
         }})
     elif method == "session/prompt":
         prompt_id = rid
+        if "teammate gives up" in json.dumps(msg["params"]["prompt"]):
+            waiting.add("turn")
+            ask(201, TEAMMATE_CALL)
+            ask(202, TEAMMATE_CALL)
+            threading.Timer(1, update, [{"sessionUpdate": "tool_call_update", "toolCallId": TEAMMATE_CALL, "status": "failed"}]).start()
+            continue
         ask(201)
         ask(202)
         update({"sessionUpdate": "tool_call", "toolCallId": "call-bg", "title": "Background check", "kind": "execute", "status": "in_progress", "rawInput": {"command": "true"}})
@@ -1534,6 +1548,58 @@ async fn agy_acp_stop_closes_every_waiting_approval_without_a_late_allow() {
     let snap = wait_turns_terminal(&fx, &sid, 1).await;
     assert_eq!(snap["turns"][0]["status"], "interrupted", "{snap}");
     wait_acp_replies(&stage, &closed).await;
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn agy_acp_closes_the_card_when_the_cli_gives_up_while_the_turn_keeps_running() {
+    let stage = temp_dir("agy-gave-up-stage");
+    let fake_agy = stage.join("agy");
+    write_fake_agy_acp_parallel_script(&fake_agy);
+    let fx = ApprovalFixture::start("agy-gave-up", fake_agy, None).await;
+    let sid = fx.create_supervised_session("agy").await;
+    fx.send_message(&sid, "teammate gives up").await;
+    let card = fx.wait_pending_approval(&sid, "Edit 201").await;
+    let same_tool_card = fx.wait_pending_approval(&sid, "Edit 202").await;
+    let at = |key: &str| {
+        chrono::DateTime::parse_from_rfc3339(card[key].as_str().expect(key)).expect("timestamp")
+    };
+    assert_eq!((at("expiresAt") - at("createdAt")).num_seconds(), 60);
+
+    let both_rejected = || {
+        let log = fs::read_to_string(stage.join("agy.replies")).unwrap_or_default();
+        let mut lines: Vec<&str> = log.lines().collect();
+        lines.sort_unstable();
+        lines == ["201:reject-201", "202:reject-202"]
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !both_rejected() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both requests of the failed tool must be answered"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (_, list) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    for (row, card) in [&same_tool_card, &card].into_iter().enumerate() {
+        let closed = &list["approvals"][row];
+        assert_eq!(closed["status"], "expired", "{list}");
+        assert_eq!(closed["decisionReason"], "tool_ended", "{list}");
+        assert_eq!(closed["decidedBy"], "system:provider", "{list}");
+        let (st, body) = decide_card(&fx, &sid, card, "approve").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    }
+    assert!(both_rejected(), "a late approval must not reach the CLI");
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);

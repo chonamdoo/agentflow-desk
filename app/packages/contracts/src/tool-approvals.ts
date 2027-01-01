@@ -37,6 +37,7 @@ export const SessionToolApprovalRecordSchema = z.object({
   sessionId: Id,
   projectId: z.string().min(1).optional(),
   executionCwd: z.string().min(1).optional(),
+  notice: z.string().min(1).optional(),
   turnId: z.string().min(1),
   provider: z.string().min(1),
   requestId: z.string().min(1),

@@ -228,7 +228,6 @@ async function expectStartComposer(page: Page, project?: string, expectTarget = 
   );
   expect(overflow, "Page and start area must not scroll sideways").toEqual([0, 0]);
   const frame = await readableBox(composer);
-  await expect(composer.getByTestId("execution-location-bar")).toHaveCount(0);
   await expect(composer.getByText(/읽기 전용/)).toHaveCount(0);
   await expect(composer.locator(".message-shortcuts")).toHaveCount(0);
   await expect(composer.getByRole("button", { name: /^@\s*(멘션|Mention)$/ })).toHaveCount(0);

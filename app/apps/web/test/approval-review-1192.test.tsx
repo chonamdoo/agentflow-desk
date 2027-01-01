@@ -622,9 +622,15 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       decision: "deny",
       decisionReason: "expired",
     };
+    const timedOut: SessionToolApprovalRecord = {
+      ...expired,
+      approvalId: "tapp-cli-1",
+      requestId: "req-cli-1",
+      decisionReason: "provider_timeout",
+    };
     const unknownCards = renderWithClient(
       <>
-        {[unknownTool, expired].map((rec) => (
+        {[unknownTool, expired, timedOut].map((rec) => (
           <ApprovalCard
             key={rec.approvalId}
             item={toApprovalRequestItem(rec)}
@@ -638,6 +644,9 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     const settled = screen.getByTestId("approval-card-settled-req-old-1");
     expect(settled.textContent).toContain("Expired");
     expect(settled.textContent).not.toContain("Denied");
+    expect(screen.getByTestId("approval-card-settled-req-cli-1").textContent).toContain(
+      "cancelled it",
+    );
     expect(screen.getByTestId("approval-original-request").textContent).toBe("지금 턴의 요청");
     fireEvent.click(screen.getByTestId("approval-allow-once-btn"));
     const review = await screen.findByTestId("approval-confirm-dialog");

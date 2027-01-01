@@ -1,7 +1,9 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
+import { BotAvatarEditor } from "@/components/bots/bot-avatar-editor";
 import { type BotCardItem, safeAfHref } from "@/components/bots/bot-cards";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+import { BotCallCardList, parseBotCallToolEvents } from "@/components/ui/bot-call-card";
 import { ClientWrapper } from "./utils";
 
 afterEach(() => {
@@ -88,6 +90,46 @@ const SAMPLE_BOTS: BotRosterItem[] = [
 ];
 
 describe("P4-7 BotWorkspace & BotCardView", () => {
+  it("uses the sender ID before a legacy name and avoids guessing between namesakes", () => {
+    const bots = [
+      { botId: "writer", name: "기획", avatarSeed: "preset:13" },
+      { botId: "editor", name: "기획", avatarSeed: "preset:14" },
+      { botId: "review", name: "검토", avatarSeed: "preset:15" },
+    ];
+    const items = parseBotCallToolEvents(
+      [
+        { kind: "incoming", peerBotId: "editor", peerBotName: "기획" },
+        { kind: "reply", peerBotName: "검토" },
+        { kind: "incoming", peerBotName: "기획" },
+      ].map((event) => ({ tool: "bot.call", status: "ok", summary: JSON.stringify(event) })),
+    );
+    const { container } = render(<BotCallCardList items={items} bots={bots} />);
+    const faces = Array.from(container.querySelectorAll("[data-preset]"), (el) =>
+      el.getAttribute("data-preset"),
+    );
+    expect(faces.slice(0, 2)).toEqual(["preset:14", "preset:15"]);
+    expect(faces).toHaveLength(3);
+    expect(["preset:13", "preset:14"]).not.toContain(faces[2]);
+  });
+
+  it.each([
+    ["preset:16", "preset:2"],
+    ["preset:08", "preset:8"],
+    ["preset:+8", "preset:8"],
+    ["legacy", "preset:5"],
+  ])("keeps the preview and selection aligned for %s until an edit", async (seed, expected) => {
+    render(<BotAvatarEditor botId="bot-alpha" name="봇" seed={seed} locked={false} />);
+    fireEvent.click(screen.getByTestId("edit-bot-avatar"));
+    const sheet = within(await screen.findByRole("dialog"));
+    const selected = sheet.getByRole("button", { pressed: true });
+    expect(selected.querySelector("[data-preset]")?.getAttribute("data-preset")).toBe(expected);
+    expect(sheet.getByRole("button", { name: "적용" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(sheet.getAllByRole("button", { pressed: false })[0]!);
+    expect(sheet.getByRole("button", { name: "적용" }).hasAttribute("disabled")).toBe(false);
+    fireEvent.click(selected);
+    expect(sheet.getByRole("button", { name: "적용" }).hasAttribute("disabled")).toBe(true);
+  });
+
   it("blocks unsafe af href schemes including protocol-relative URLs and keeps delegation/af cards strictly link-only even when questionOptions are present", () => {
     expect(safeAfHref("/af/runs/run-1")).toBe("/af/runs/run-1");
     expect(safeAfHref("agentflow-desk:runs/run-1")).toBe("agentflow-desk:runs/run-1");

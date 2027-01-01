@@ -12,6 +12,23 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("keeps the branch and permitted paths in input tools without a workbench", async () => {
+  const base = makeSession({ id: "pm-scope", status: "idle", provider: "claude" });
+  const session = {
+    ...base,
+    role: "pm" as const,
+    branch: "preview",
+    baseBranch: "main",
+    worktreePath: null,
+    rootThreadId: null,
+    scope: { ...base.scope, paths: ["src/ui", "design"] },
+  };
+  renderWithClient(<SessionComposer session={session} running={false} />, createMockClient());
+  fireEvent.keyDown(screen.getByRole("button", { name: "Input tools" }), { key: "Enter" });
+  expect(await screen.findByText("Scope src/ui, design")).toBeTruthy();
+  expect(screen.getByText("Branch preview → main")).toBeTruthy();
+});
+
 it("preserves both text and attachments when SessionComposer send fails", async () => {
   const session = makeSession({ id: "s-err-att", status: "idle", provider: "claude" });
   const client = createMockClient();

@@ -665,6 +665,93 @@ impl Fx {
         .await;
     }
 
+    fn db(&self) -> Arc<DeskDb> {
+        let state = self.server.as_ref().expect("server").state();
+        Arc::clone(state.db.as_ref().expect("db"))
+    }
+
+    fn gather_for(&self, window: Duration) {
+        let server = self.server.as_ref().expect("server");
+        server
+            .orchestration()
+            .coalescer
+            .with_coalescer(|coalescer| {
+                *coalescer = WakeCoalescer::new(WakeCoalesceConfig {
+                    window,
+                    ..WakeCoalesceConfig::default()
+                });
+            });
+    }
+
+    fn pm_wakes(&self, desk: &Desk) -> Vec<(String, String)> {
+        self.db()
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT t.status, COALESCE((SELECT json_extract(i.data, '$.input.text') \
+                     FROM items i WHERE i.session_id = t.session_id AND i.turn_id = t.id \
+                     AND i.kind = 'user_message'), t.error) FROM turns t \
+                     WHERE t.session_id = ?1 AND t.kind = 'pm_wake' ORDER BY t.rowid",
+                )?;
+                let rows = stmt.query_map([&desk.pm], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("pm wakes")
+    }
+
+    async fn settled_wakes(&self, desk: &Desk) -> Vec<(String, String)> {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        self.pm_wakes(desk)
+    }
+
+    async fn woken(&self, desk: &Desk, times: usize, status: &str) -> Vec<(String, String)> {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let wakes = self.pm_wakes(desk);
+            if wakes.len() >= times && wakes.iter().all(|(now, _)| now == status) {
+                let settled = self.settled_wakes(desk).await;
+                assert_eq!(settled.len(), times, "{settled:#?}");
+                return settled;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the PM was not woken {times} times: {wakes:#?}"
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    async fn refuses_unstartable(&self, desk: &Desk, plan: &Value) {
+        let path = format!(
+            "/api/projects/{}/swarm/batches/{}",
+            desk.project_id,
+            plan["data"]["plan_id"].as_str().expect("plan id")
+        );
+        let detail = self.ok(Method::GET, &path, None).await;
+        for item in detail["slices"].as_array().expect("slices") {
+            let blocked = item["ref"] == "blocked";
+            assert_eq!(item["startable"], !blocked, "{detail}");
+            assert_eq!(
+                item["blocked"]["code"].as_str(),
+                blocked.then_some("provider_mcp_unsupported"),
+                "{detail}"
+            );
+        }
+        let sessions = session_count(&self.db());
+        let (status, refused) = self.approve(desk, plan).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(
+            refused["error"]["code"], "provider_mcp_unsupported",
+            "{refused}"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let view = self.tasks(desk).await;
+        for task in view["tasks"].as_array().expect("tasks") {
+            assert_eq!(task["reason"], "plan_not_approved", "{view:#}");
+        }
+        assert_eq!(session_count(&self.db()), sessions);
+        assert!(self.af_calls("start").is_empty());
+    }
+
     async fn tasks(&self, desk: &Desk) -> Value {
         self.ok(Method::GET, &desk.tasks_path(), None).await
     }
@@ -4221,7 +4308,7 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
 
 #[cfg(feature = "synthetic-provider")]
 #[tokio::test]
-async fn post_approval_mcp_unsupported_provider_leaves_approval_unconsumed() {
+async fn a_plan_with_an_mcp_unsupported_provider_cannot_be_approved() {
     let unsupported = SupportedProvider::Synthetic;
     assert!(
         unsupported.descriptor().capabilities.af_coding_delegation,
@@ -4232,7 +4319,7 @@ async fn post_approval_mcp_unsupported_provider_leaves_approval_unconsumed() {
         "synthetic provider must stay unsupported for session work tools MCP"
     );
 
-    let fx = Fx::start("mcp-unsupported-after-approve").await;
+    let fx = Fx::start("mcp-unsupported-plan").await;
     let synthetic_log = fx.root.join("logs/synthetic-exec.log");
     write_exec(
         &fx.root
@@ -4245,29 +4332,6 @@ async fn post_approval_mcp_unsupported_provider_leaves_approval_unconsumed() {
     );
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
-    let db = fx
-        .server
-        .as_ref()
-        .expect("server")
-        .state()
-        .db
-        .clone()
-        .expect("db");
-    let count_sessions = || -> i64 {
-        db.with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
-                .map_err(af_desk_db::DbError::from)
-        })
-        .expect("count sessions")
-    };
-
-    fx.rule(
-        "# follow",
-        json!([work_tool(
-            "submit_result",
-            json!({ "title": "Independent ready", "content": "ok" })
-        )]),
-    );
     let plan = fx
         .plan(
             &desk,
@@ -4294,84 +4358,8 @@ async fn post_approval_mcp_unsupported_provider_leaves_approval_unconsumed() {
         Some(2),
         "{plan}"
     );
-    let before_sessions = count_sessions();
-    let (status, approved) = fx.approve(&desk, &plan).await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
-    assert!(fx.af_calls("start").is_empty());
-
-    let view = fx
-        .until_status(
-            &desk,
-            &[
-                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
-                ("follow", "needs_review", Some("result")),
-            ],
-        )
-        .await;
-    let blocked = task(&view, "blocked");
-    let follow = task(&view, "follow");
-    assert_eq!(blocked["canPause"], false, "{blocked}");
-    assert_eq!(blocked["canResume"], false, "{blocked}");
-    assert!(blocked["sessionId"].is_null(), "{blocked}");
-    assert!(follow["sessionId"].is_string(), "{follow}");
-    assert_eq!(count_sessions(), before_sessions + 1);
+    fx.refuses_unstartable(&desk, &plan).await;
     assert!(!synthetic_log.exists(), "unsupported provider executed");
-
-    let blocked_id = blocked["id"].as_str().expect("blocked id");
-    let stored = db
-        .get_pm_work_task(blocked_id)
-        .expect("load blocked")
-        .expect("blocked task");
-    assert!(stored.plan_approved, "{stored:?}");
-    assert_eq!(
-        stored.slice.state,
-        af_desk_db::SliceState::Approved,
-        "{stored:?}"
-    );
-    assert!(stored.session_id.is_none(), "{stored:?}");
-    assert!(stored.started_at.is_none(), "{stored:?}");
-    assert!(stored.outbox.is_empty(), "{stored:?}");
-    assert!(stored.turn.is_none(), "{stored:?}");
-
-    fx.refused(
-        Method::POST,
-        &desk.action(&blocked, "resume"),
-        None,
-        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
-    )
-    .await;
-
-    let (status, answered) = fx
-        .answer(
-            &follow,
-            json!({ "kind": "approval", "decision": "allow_once" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{answered}");
-    let settled = fx
-        .until_status(
-            &desk,
-            &[
-                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
-                ("follow", "done", None),
-            ],
-        )
-        .await;
-    assert!(
-        task(&settled, "blocked")["sessionId"].is_null(),
-        "{settled}"
-    );
-    assert_eq!(count_sessions(), before_sessions + 1);
-    assert!(!synthetic_log.exists(), "unsupported provider executed");
-    assert!(
-        fx.turns().iter().all(|turn| {
-            !turn["prompt"]
-                .as_str()
-                .is_some_and(|p| p.contains("# blocked"))
-        }),
-        "blocked task started a provider turn"
-    );
-    assert!(fx.af_calls("start").is_empty());
 }
 
 #[tokio::test]
@@ -4392,12 +4380,12 @@ async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed()
     fx.ok(
         Method::PATCH,
         "/api/settings",
-        Some(json!({ "providers": { "agyReadOnlySandbox": false } })),
+        Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
     )
     .await;
     assert!(
-        !read_only_supported(Some(&fx.root.join("data")), agy),
-        "agy read_only opt-in must stay off"
+        read_only_supported(Some(&fx.root.join("data")), agy),
+        "agy read_only opt-in must start on"
     );
 
     let desk = fx.project("alpha").await;
@@ -4424,7 +4412,11 @@ async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed()
                 slice(
                     "blocked",
                     agy.id(),
-                    json!({ "kind": "ad", "completion": "human_approval" })
+                    json!({
+                        "kind": "ad",
+                        "completion": "human_approval",
+                        "dependsOn": ["follow"]
+                    })
                 ),
                 slice(
                     "follow",
@@ -4444,14 +4436,42 @@ async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed()
     assert_eq!(status, StatusCode::OK, "{approved}");
     assert!(fx.af_calls("start").is_empty());
 
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "agyReadOnlySandbox": false } })),
+    )
+    .await;
+    assert!(
+        !read_only_supported(Some(&fx.root.join("data")), agy),
+        "agy read_only opt-in must stay off"
+    );
+
     let view = fx
-        .until(&desk, "agy blocked and follow ready", |view| {
-            let blocked = task(view, "blocked");
-            let follow = task(view, "follow");
-            follow["status"] == "needs_review"
-                && follow["reason"] == "result"
-                && !matches!(blocked["status"].as_str(), Some("waiting" | "running"))
-        })
+        .until_status(
+            &desk,
+            &[
+                ("blocked", "waiting", Some("dependency")),
+                ("follow", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let follow = task(&view, "follow");
+    let (status, answered) = fx
+        .answer(
+            &follow,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
+                ("follow", "done", None),
+            ],
+        )
         .await;
     let blocked = task(&view, "blocked");
     let follow = task(&view, "follow");
@@ -4488,26 +4508,7 @@ async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed()
     )
     .await;
 
-    let (status, answered) = fx
-        .answer(
-            &follow,
-            json!({ "kind": "approval", "decision": "allow_once" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{answered}");
-    let settled = fx
-        .until_status(
-            &desk,
-            &[
-                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
-                ("follow", "done", None),
-            ],
-        )
-        .await;
-    assert!(
-        task(&settled, "blocked")["sessionId"].is_null(),
-        "{settled}"
-    );
+    assert!(task(&view, "blocked")["sessionId"].is_null(), "{view}");
     assert_eq!(session_count(&db), before_sessions + 1);
     assert!(!agy_log.exists(), "agy executed without read_only opt-in");
     assert!(
@@ -4761,7 +4762,7 @@ async fn existing_session_provider_loss_refuses_resume_and_preserves_pending_del
 }
 
 #[tokio::test]
-async fn mixed_checks_and_unsupported_human_plan_starts_only_checks() {
+async fn mixed_checks_and_unsupported_human_plan_starts_nothing() {
     let unsupported = SupportedProvider::Grok;
     assert!(!unsupported.descriptor().capabilities.af_coding_delegation);
     assert!(!unsupported.supports_session_work_tools_mcp());
@@ -4779,14 +4780,6 @@ async fn mixed_checks_and_unsupported_human_plan_starts_only_checks() {
     );
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
-    let db = fx
-        .server
-        .as_ref()
-        .expect("server")
-        .state()
-        .db
-        .clone()
-        .expect("db");
 
     let plan = fx
         .plan(
@@ -4815,53 +4808,8 @@ async fn mixed_checks_and_unsupported_human_plan_starts_only_checks() {
         Some(2),
         "{plan}"
     );
-    let before_sessions = session_count(&db);
-    let (status, approved) = fx.approve(&desk, &plan).await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
-
-    let view = fx
-        .until(&desk, "checks running and human blocked", |view| {
-            let app = task(view, "app");
-            let blocked = task(view, "blocked");
-            app["status"] == "running"
-                && app["runId"] == "run-1"
-                && !matches!(blocked["status"].as_str(), Some("waiting" | "running"))
-        })
-        .await;
-    let blocked = task(&view, "blocked");
-    assert_eq!(fx.af_calls("start").len(), 1);
-    assert_eq!(blocked["status"], "needs_review", "{blocked}");
-    assert_eq!(blocked["reason"], "provider_mcp_unsupported", "{blocked}");
-    assert_eq!(blocked["canPause"], false, "{blocked}");
-    assert_eq!(blocked["canResume"], false, "{blocked}");
-    assert!(blocked["sessionId"].is_null(), "{blocked}");
-    assert_eq!(session_count(&db), before_sessions);
+    fx.refuses_unstartable(&desk, &plan).await;
     assert!(!grok_log.exists(), "unsupported provider executed");
-
-    let blocked_id = blocked["id"].as_str().expect("blocked id");
-    let stored = db
-        .get_pm_work_task(blocked_id)
-        .expect("load blocked")
-        .expect("blocked task");
-    assert!(stored.plan_approved, "{stored:?}");
-    assert_eq!(
-        stored.slice.state,
-        af_desk_db::SliceState::Approved,
-        "{stored:?}"
-    );
-    assert!(stored.session_id.is_none(), "{stored:?}");
-    assert!(stored.started_at.is_none(), "{stored:?}");
-    assert!(stored.outbox.is_empty(), "{stored:?}");
-    assert!(stored.turn.is_none(), "{stored:?}");
-
-    fx.refused(
-        Method::POST,
-        &desk.action(&blocked, "resume"),
-        None,
-        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
-    )
-    .await;
-    assert_eq!(fx.af_calls("start").len(), 1);
 }
 
 #[tokio::test]
@@ -5842,6 +5790,232 @@ async fn a_general_project_can_run_non_code_tasks_without_setup() {
     fx.until_status(&desk, &[("one", "done", None), ("two", "done", None)])
         .await;
     assert!(fx.af_calls("start").is_empty());
+}
+
+#[tokio::test]
+async fn task_changes_wake_their_pm_once_and_a_restart_gathers_the_missed_ones() {
+    let mut fx = Fx::start("wake-once").await;
+    fx.gather_for(Duration::from_millis(300));
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let fails = |fx: &Fx, name: &str| {
+        fx.rule_with(json!({ "when": format!("# {name}"), "steps": [], "fail": true }));
+    };
+    fails(&fx, "bad");
+    fx.rule(
+        "# good",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "보세요", "content": "결과" })
+        )]),
+    );
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("bad", json!({})),
+            approval_task("good", json!({}))
+        ]),
+    )
+    .await;
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("bad", "failed", Some("turn_failed")),
+                ("good", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let wakes = fx.woken(&desk, 1, "completed").await;
+    assert!(
+        wakes[0]
+            .1
+            .contains("[bad] status=failed reason=turn_failed"),
+        "{wakes:#?}"
+    );
+    assert!(!wakes[0].1.contains("[good]"), "{wakes:#?}");
+
+    let (status, answered) = fx
+        .answer(
+            &task(&view, "good"),
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let wakes = fx.woken(&desk, 2, "completed").await;
+    assert!(
+        wakes[1].1.contains("plan over: done=1 failed=1"),
+        "{wakes:#?}"
+    );
+    assert!(!wakes[1].1.contains("[bad]"), "{wakes:#?}");
+
+    fx.gather_for(Duration::from_secs(60));
+    fails(&fx, "late-a");
+    fails(&fx, "late-b");
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("late-a", json!({})),
+            approval_task("late-b", json!({}))
+        ]),
+    )
+    .await;
+    fx.until_status(
+        &desk,
+        &[
+            ("late-a", "failed", Some("turn_failed")),
+            ("late-b", "failed", Some("turn_failed")),
+        ],
+    )
+    .await;
+    assert_eq!(fx.pm_wakes(&desk).len(), 2);
+    fx.restart().await;
+    fx.gather_for(Duration::from_millis(300));
+    let wakes = fx.woken(&desk, 3, "completed").await;
+    for part in ["[late-a]", "[late-b]", "plan over: done=0 failed=2"] {
+        assert!(wakes[2].1.contains(part), "{wakes:#?}");
+    }
+
+    fx.rule("# cut", json!([{ "hold": "cut" }]));
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("cut", json!({})),
+            approval_task("next", json!({ "dependsOn": ["cut"] }))
+        ]),
+    )
+    .await;
+    fx.held("cut").await;
+    fx.rule("오래 걸리는 일", json!([{ "hold": "pm" }]));
+    fx.say(&desk.pm, "오래 걸리는 일").await;
+    fx.held("pm").await;
+    fx.restart().await;
+    fx.gather_for(Duration::from_millis(300));
+    fx.until_status(&desk, &[("cut", "paused", Some("server_restarted"))])
+        .await;
+    fx.woken(&desk, 3, "completed").await;
+    fx.rule("이어서 해 줘", json!([]));
+    fx.say(&desk.pm, "이어서 해 줘").await;
+    let carried = fx.turn("이어서 해 줘").await;
+    let prompt = carried["prompt"].as_str().expect("prompt");
+    assert!(
+        prompt.contains("[cut] status=paused reason=server_restarted"),
+        "{prompt}"
+    );
+    fx.woken(&desk, 3, "completed").await;
+}
+
+#[tokio::test]
+async fn a_failed_wake_about_failures_is_not_repeated_and_other_wakes_stop_at_six() {
+    let fx = Fx::start("wake-limit").await;
+    fx.gather_for(Duration::from_secs(60));
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    for failing in ["# bad", "[Worker transition]"] {
+        fx.rule_with(json!({ "when": failing, "steps": [], "fail": true }));
+    }
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("next", json!({ "dependsOn": ["bad"] })),
+            approval_task("bad", json!({}))
+        ]),
+    )
+    .await;
+    fx.until(&desk, "bad fails", |view| {
+        task(view, "bad")["status"] == "failed"
+    })
+    .await;
+    let change = |sql: String| {
+        fx.db()
+            .with_conn(|conn| Ok(conn.execute_batch(&sql)?))
+            .expect("change what refuses the wake");
+    };
+    let mut other_cli = Command::new("/bin/sleep")
+        .arg("120")
+        .spawn()
+        .expect("another live process");
+    change(format!(
+        "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, \
+         cli_start_time, unverified_at, created_at, updated_at) \
+         VALUES ('{0}', 'old', {1}, {1}, 'another start', 'now', 'now', 'now')",
+        desk.pm,
+        other_cli.id()
+    ));
+    fx.gather_for(Duration::from_millis(100));
+    let unverified = fx.settled_wakes(&desk).await;
+    change(format!(
+        "CREATE TRIGGER no_wake BEFORE INSERT ON items WHEN NEW.session_id = '{}' \
+         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END; DELETE FROM session_cli_processes",
+        desk.pm
+    ));
+    other_cli.kill().expect("stop the other process");
+    other_cli.wait().expect("reap the other process");
+    let unwritten = fx.settled_wakes(&desk).await;
+    assert_eq!((unverified, unwritten), (Vec::new(), Vec::new()));
+    change("DROP TRIGGER no_wake".to_string());
+    let wakes = fx.woken(&desk, 1, "failed").await;
+    assert!(wakes[0].1.contains("[bad] status=failed"), "{wakes:#?}");
+    fx.rule("어떻게 됐어", json!([]));
+    fx.say(&desk.pm, "어떻게 됐어").await;
+    let told = fx.turn("어떻게 됐어").await;
+    let prompt = told["prompt"].as_str().expect("prompt");
+    assert!(prompt.contains("[bad] status=failed"), "{prompt}");
+    fx.woken(&desk, 1, "failed").await;
+
+    fx.gather_for(Duration::from_secs(60));
+    for name in ["left", "right"] {
+        fx.rule(
+            &format!("# {name}"),
+            json!([work_tool(
+                "submit_result",
+                json!({ "title": "보세요", "content": "결과" })
+            )]),
+        );
+    }
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("left", json!({})),
+            approval_task("right", json!({}))
+        ]),
+    )
+    .await;
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("left", "needs_review", Some("result")),
+                ("right", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    for name in ["left", "right"] {
+        let (status, answered) = fx
+            .answer(
+                &task(&view, name),
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answered}");
+    }
+    let disabled = |ids: Value| json!({ "providers": { "disabled": ids } });
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(disabled(json!(["claude"]))),
+    )
+    .await;
+    fx.gather_for(Duration::from_millis(100));
+    let wakes = fx.woken(&desk, 7, "failed").await;
+    assert!(wakes[6].1.contains("provider_disabled"), "{wakes:#?}");
+
+    fx.ok(Method::PATCH, "/api/settings", Some(disabled(json!([]))))
+        .await;
+    fx.rule("다 끝났어", json!([]));
+    fx.say(&desk.pm, "다 끝났어").await;
+    fx.turn("다 끝났어").await;
+    fx.woken(&desk, 7, "failed").await;
 }
 
 #[tokio::test]

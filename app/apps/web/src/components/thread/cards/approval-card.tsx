@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { useNow } from "@/components/factory-view/hooks";
 import {
   ApprovalFileEvidenceList,
   type ApprovalLifecyclePhase,
@@ -56,12 +57,30 @@ const actionLabel: Record<ItemOf<"approval_request">["action"], string> = {
   other: "Action",
 };
 
-const EXPIRED_LABELS: Readonly<Record<string, MessageKey>> = {
-  expired: "approval.expired",
-  target_changed: "approval.targetChanged",
-};
+const CLOSED_LABELS: ReadonlyMap<string, MessageKey> = new Map([
+  ["expired", "approval.expired"],
+  ["target_changed", "approval.targetChanged"],
+  ["provider_timeout", "approval.providerTimedOut"],
+  ["tool_ended", "approval.toolEnded"],
+]);
 
 const revisionDraftsByScope = new Map<string, string>();
+
+function ApprovalTimeLeft({ expiresAt }: { readonly expiresAt: string }) {
+  const { t } = useI18n();
+  const seconds = Math.ceil((Date.parse(expiresAt) - useNow(1_000)) / 1_000);
+  if (!(seconds > 0)) return null;
+  return (
+    <span
+      data-testid="approval-time-left"
+      className="text-3xs font-medium text-[var(--fg3)] tabular-nums"
+    >
+      {seconds < 60
+        ? t("approval.secondsLeft", { seconds })
+        : t("approval.minutesLeft", { minutes: Math.floor(seconds / 60) })}
+    </span>
+  );
+}
 
 export function ApprovalCard({
   item,
@@ -293,10 +312,8 @@ function ActionApprovalCard({
   if (!pending) {
     const denied = item.decision === "deny" || item.status === "declined";
     const allowed = item.decision === "allow_once" || item.decision === "allow_session";
-    const expiredLabel =
-      toolApproval?.status === "expired"
-        ? EXPIRED_LABELS[toolApproval.decisionReason ?? ""]
-        : undefined;
+    const closedLabel =
+      item.status === "declined" ? undefined : CLOSED_LABELS.get(item.reason ?? "");
     const Icon = allowed ? ShieldCheck : ShieldX;
     return (
       <div
@@ -316,12 +333,12 @@ function ActionApprovalCard({
         />
         <span className="min-w-0 truncate">{item.title}</span>
         <span className="ml-auto shrink-0 text-2xs">
-          {expiredLabel
-            ? t(expiredLabel)
-            : item.decision === "allow_once"
-              ? t("approval.approvedOnce")
-              : item.decision === "allow_session"
-                ? t("approval.alwaysAllowedSession")
+          {item.decision === "allow_once"
+            ? t("approval.approvedOnce")
+            : item.decision === "allow_session"
+              ? t("approval.alwaysAllowedSession")
+              : closedLabel
+                ? t(closedLabel, { provider: session?.provider ?? "CLI" })
                 : item.decision === "deny"
                   ? t("approval.denied")
                   : t("approval.cancelled")}
@@ -359,6 +376,7 @@ function ActionApprovalCard({
         <span className="ml-auto rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs)]">
           {actionLabel[item.action]}
         </span>
+        {toolApproval ? <ApprovalTimeLeft expiresAt={toolApproval.expiresAt} /> : null}
       </AskCardHeader>
 
       <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s3_5u)] wrap-break-word">

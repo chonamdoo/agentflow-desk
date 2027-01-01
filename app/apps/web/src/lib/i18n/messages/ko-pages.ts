@@ -165,7 +165,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "role.projectFallback": "프로젝트",
   "role.firstMessageStarts": "메시지를 보내면 {role}가 시작됩니다.",
   "role.orchestratorLower": "총괄 대화",
-  "role.scratchWorkspace": "임시 작업 공간",
   "role.startingChat": "대화 시작하는 중",
   "role.swarmMissingTask": "이전 계획에 작업 지시가 없습니다. 거절한 뒤 새 계획을 요청하세요.",
   "role.swarmReview": "워커 계획 검토",
