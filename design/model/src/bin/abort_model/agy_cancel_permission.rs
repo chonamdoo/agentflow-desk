@@ -106,7 +106,6 @@ struct ResultState {
     close_session_called: bool,
     failure_reported: bool,
     db_pending_left: bool,
-    card_opened_after_stop: bool,
     new_turn_consumed_old_approval: bool,
 }
 
@@ -168,6 +167,20 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         && row.status == ApprovalStatus::Pending
     {
         row.status = ApprovalStatus::Expired;
+    }
+
+    if fault == Fault::RecordQueuedAfterStop
+        && case.race == ApprovalRace::QueuedUnrecorded
+        && matches!(
+            case.perm_rpc,
+            PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
+        )
+    {
+        approval_row = Some(ApprovalRow {
+            turn_id: TURN_1_ID,
+            status: ApprovalStatus::Pending,
+            consumed: false,
+        });
     }
 
     let mut cancel_notify_sent = false;
@@ -354,13 +367,6 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         elapsed_ms = elapsed_ms.saturating_add(CLOSE_GRACE_MS);
     }
 
-    let card_opened_after_stop = fault == Fault::RecordQueuedAfterStop
-        && case.race == ApprovalRace::QueuedUnrecorded
-        && matches!(
-            case.perm_rpc,
-            PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
-        );
-
     let cancel_notify_before_pending_reply = if cancel_notify_sent
         && (cancelled_sent[SLOT_PENDING_1] > 0 || cancelled_sent[SLOT_PENDING_2] > 0)
     {
@@ -394,7 +400,6 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         close_session_called,
         failure_reported,
         db_pending_left,
-        card_opened_after_stop,
         new_turn_consumed_old_approval,
     }
 }
@@ -402,9 +407,6 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
 fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
     if res.db_pending_left {
         return Some("db_pending_left");
-    }
-    if res.card_opened_after_stop {
-        return Some("card_opened_after_stop");
     }
     if case.io == IoOutcome::NoSessionId && res.cancel_notify_sent {
         return Some("unauth_cancel_notify");
@@ -588,7 +590,7 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::SendAllowOnCancelRace, "late_allow_sent"),
         (Fault::SendConsumedAllowOnCancel, "late_allow_sent"),
         (Fault::SendCancelWithoutSessionId, "unauth_cancel_notify"),
-        (Fault::RecordQueuedAfterStop, "card_opened_after_stop"),
+        (Fault::RecordQueuedAfterStop, "db_pending_left"),
     ];
     let mut detected = 0;
     for (fault, property) in mutations {

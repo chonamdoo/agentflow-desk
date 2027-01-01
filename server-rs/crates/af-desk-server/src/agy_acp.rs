@@ -2933,11 +2933,6 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         permission_reply(&settled.request_id, &outcome)
     }
 
-    async fn stop_waiting_approvals(&mut self) {
-        self.approval_stop.send_replace(true);
-        while self.waiting_approvals.next().await.is_some() {}
-    }
-
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
         let reply = match method {
             "session/request_permission" => {
@@ -5931,7 +5926,15 @@ where
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },
     };
-    state.stop_waiting_approvals().await;
+    state.approval_stop.send_replace(true);
+    if matches!(
+        outcome,
+        Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut)
+    ) && let Some(ctx) = &request.tool_approval
+    {
+        ctx.expire_all_pending_for_turn("turn_cancelled").await;
+    }
+    while state.waiting_approvals.next().await.is_some() {}
     let should_block_history = match state.pending_identity_rejection {
         PendingIdentityRejection::None => false,
         PendingIdentityRejection::ConfirmedDifferent => true,
@@ -5952,9 +5955,6 @@ where
     match &outcome {
         Ok(_) => conn.close_session(&mut state).await,
         Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut) => {
-            if let Some(ctx) = &request.tool_approval {
-                ctx.expire_all_pending_for_turn("turn_cancelled").await;
-            }
             let cancel_report = conn.cancel_session(&mut state, SESSION_CANCEL_GRACE).await;
             cancel_permission_detail = cancel_report.format_unreplied_detail();
             if cancel_report.allows_close_session() {
