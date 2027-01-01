@@ -1024,12 +1024,31 @@ async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_
     assert_eq!(mix_doc_ok["improvementScope"], "mixed", "{mix_doc_ok}");
     assert_eq!(mix_doc_ok["improvementPhase"], "doc", "{mix_doc_ok}");
 
+    let (st, nogit_doc_ok) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_v2_id}/messages"),
+            json!({
+                "projectId": "proj-gate-coding-nogit",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "v2 coding without git must allow doc phase: {nogit_doc_ok}"
+    );
+    assert_eq!(nogit_doc_ok["improvementScope"], "coding", "{nogit_doc_ok}");
+    assert_eq!(nogit_doc_ok["improvementPhase"], "doc", "{nogit_doc_ok}");
+
     let (st, err) = fixture
         .request(
             Method::POST,
             &format!("/api/bots/{bot_v2_id}/messages"),
             json!({
                 "projectId": "proj-gate-coding-nogit",
+                "improvementPhase": "code",
                 "content": "/skill:codebase-gardener 점검해 줘"
             }),
         )

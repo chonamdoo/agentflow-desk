@@ -150,6 +150,9 @@ pub mod state_journey_contract;
 #[cfg(unix)]
 #[path = "../state_journey_real_server.rs"]
 pub mod state_journey_real_server;
+#[cfg(unix)]
+#[path = "../tool_approval_redaction_real_server_journey.rs"]
+pub mod tool_approval_redaction_real_server_journey;
 #[path = "../turn_jump_rail_layout.rs"]
 pub mod turn_jump_rail_layout;
 #[path = "../ui_layout_audit.rs"]

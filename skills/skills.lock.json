@@ -942,6 +942,36 @@
             "upstream": "agentFlow@b421c977"
           },
           "revoked": false
+        },
+        {
+          "version": "1.2.1",
+          "source": {
+            "path": "skills/desk/code-review/1.2.1",
+            "baseCommit": "c322698bb75336b7b71e405cf30b81017a9bd86b"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "bbc5415aa93a52ec37dfc0cd11cad19c66149689042369af74c4a159994caf2a",
+              "bytes": 5950
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "2314e1889e88ea2a99e569193a34e57c691dc73476ab4c15d911223f8a8e6ca9"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "2768b44ef8d41fb16dab36890a2ab6357c93838f1a8820f7adf613103506bdcf",
+            "bytes": 5695
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
         }
       ]
     },

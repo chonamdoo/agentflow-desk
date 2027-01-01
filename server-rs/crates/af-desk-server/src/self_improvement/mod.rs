@@ -159,6 +159,40 @@ fn project_not_found(ctx: &AfHttpContext<'_>, project_id: &str) -> Response<Full
     )
 }
 
+async fn project_code_check_skip(
+    project: &af_desk_db::models::ProjectRecord,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    match project.project_mode {
+        af_desk_db::models::ProjectMode::General => Some((
+            "general",
+            "general_project",
+            crate::providers::improvement_scope::GENERAL_PROJECT_SKIP_NOTICE,
+        )),
+        af_desk_db::models::ProjectMode::Mixed => Some((
+            "mixed",
+            crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE,
+            MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
+        )),
+        af_desk_db::models::ProjectMode::Coding => {
+            let proj = project.clone();
+            let is_git = tokio::task::spawn_blocking(move || {
+                crate::providers::improvement_scope::is_project_git_repo_live(&proj)
+            })
+            .await
+            .unwrap_or(false);
+            if is_git {
+                None
+            } else {
+                Some((
+                    "coding",
+                    crate::providers::improvement_scope::GIT_UNAVAILABLE_CODE,
+                    crate::providers::improvement_scope::GIT_UNAVAILABLE_SKIP_NOTICE,
+                ))
+            }
+        }
+    }
+}
+
 async fn handle_af_retro_proposals_get(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let q = parse_query_map(ctx.raw_query);
     let project_id = q
@@ -243,34 +277,18 @@ async fn handle_af_retro_proposals_get(ctx: &AfHttpContext<'_>) -> Response<Full
         Ok(proj) => proj,
         Err(_) => return project_not_found(ctx, &project_id),
     };
-    if project.project_mode == af_desk_db::models::ProjectMode::General {
+    if let Some((project_mode, reason_code, notice)) = project_code_check_skip(&project).await {
         return json_response_opts(
             StatusCode::OK,
             &json!({
                 "ok": true,
                 "status": "skipped",
-                "reasonCode": "general_project",
+                "reasonCode": reason_code,
                 "projectId": project_id,
-                "projectMode": "general",
+                "projectMode": project_mode,
                 "skipped": true,
-                "notice": GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE,
-                "proposals": [],
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    if project.project_mode == af_desk_db::models::ProjectMode::Mixed {
-        return json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "status": "skipped",
-                "reasonCode": "mixed_scope_unenforceable",
-                "projectId": project_id,
-                "projectMode": "mixed",
-                "skipped": true,
-                "notice": MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
+                "notice": notice,
+                "message": notice,
                 "proposals": [],
             }),
             ctx.csp_host,
@@ -1015,9 +1033,11 @@ pub async fn handle_project_route(
 
     if sub.is_empty() && matches!(*method, Method::GET | Method::HEAD) {
         let pid_check = pid.clone();
-        if let Err(err) = run_db(ctx.db, move |db| db.get_project(&pid_check)).await {
-            return Some(db_error_response(err, &b1));
-        }
+        let project = match run_db(ctx.db, move |db| db.get_project(&pid_check)).await {
+            Ok(p) => p,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let skip = project_code_check_skip(&project).await;
         let settings_raw = read_settings_json(ctx.data_dir);
         let settings = read_self_improvement_settings(&settings_raw);
         let pid_p = pid.clone();
@@ -1038,17 +1058,28 @@ pub async fn handle_project_route(
             Ok(v) => v,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
+        let mut payload = json!({
+            "projectId": pid,
+            "settings": settings,
+            "slopMeter": slop_meter,
+            "g7PromotionBlocked": true,
+            "maxAllowedStage": "proposed",
+            "proposals": proposals,
+            "lessons": lessons,
+        });
+        if let Some((project_mode, reason_code, notice)) = skip
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("status".to_string(), json!("skipped"));
+            obj.insert("skipped".to_string(), json!(true));
+            obj.insert("reasonCode".to_string(), json!(reason_code));
+            obj.insert("projectMode".to_string(), json!(project_mode));
+            obj.insert("notice".to_string(), json!(notice));
+            obj.insert("message".to_string(), json!(notice));
+        }
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({
-                "projectId": pid,
-                "settings": settings,
-                "slopMeter": slop_meter,
-                "g7PromotionBlocked": true,
-                "maxAllowedStage": "proposed",
-                "proposals": proposals,
-                "lessons": lessons,
-            }),
+            &payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -1315,8 +1346,6 @@ fn extract_review_lessons_from_retro(report: &AfRetroReport) -> Vec<(String, Str
     lessons
 }
 
-const GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE: &str =
-    "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.";
 const MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE: &str = "혼합 프로젝트라 저장소 전체 코드 점검은 건너뛰었어요. 허용 범위가 강제되는 작업만 실행할 수 있어요.";
 
 async fn handle_project_refresh(
@@ -1345,35 +1374,13 @@ async fn handle_project_refresh(
         Ok(p) => p,
         Err(err) => return db_error_response(err, &b1),
     };
-    if project.project_mode == af_desk_db::models::ProjectMode::General {
-        let pid_lessons = project.id.clone();
-        let lessons = run_db(ctx.db, move |db| {
-            db.list_self_improvement_lessons(&pid_lessons)
-        })
-        .await
-        .unwrap_or_default();
-        return json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "status": "skipped",
-                "reasonCode": "general_project",
-                "projectId": project_id,
-                "projectMode": "general",
-                "settings": settings,
-                "g7PromotionBlocked": true,
-                "maxAllowedStage": "proposed",
-                "mode": REFRESH_MODE,
-                "skipped": true,
-                "notice": GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE,
-                "proposals": [],
-                "lessons": lessons,
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    if project.project_mode == af_desk_db::models::ProjectMode::Mixed
-        && body.get("retro").or_else(|| body.get("report")).is_none()
+    let has_explicit_retro = body.get("retro").or_else(|| body.get("report")).is_some();
+    if let Some((project_mode, reason_code, notice)) =
+        if project.project_mode == af_desk_db::models::ProjectMode::General || !has_explicit_retro {
+            project_code_check_skip(&project).await
+        } else {
+            None
+        }
     {
         let pid_lessons = project.id.clone();
         let lessons = run_db(ctx.db, move |db| {
@@ -1385,15 +1392,16 @@ async fn handle_project_refresh(
             StatusCode::OK,
             &json!({
                 "status": "skipped",
-                "reasonCode": "mixed_scope_unenforceable",
+                "reasonCode": reason_code,
                 "projectId": project_id,
-                "projectMode": "mixed",
+                "projectMode": project_mode,
                 "settings": settings,
                 "g7PromotionBlocked": true,
                 "maxAllowedStage": "proposed",
                 "mode": REFRESH_MODE,
                 "skipped": true,
-                "notice": MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
+                "notice": notice,
+                "message": notice,
                 "proposals": [],
                 "lessons": lessons,
             }),
@@ -2245,7 +2253,10 @@ mod tests {
         assert_eq!(retro_json["status"], "skipped");
         assert_eq!(retro_json["reasonCode"], "general_project");
         assert_eq!(retro_json["skipped"], true);
-        assert_eq!(retro_json["notice"], GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE);
+        assert_eq!(
+            retro_json["notice"],
+            crate::providers::improvement_scope::GENERAL_PROJECT_SKIP_NOTICE
+        );
 
         let b3_ctx = Batch3Context {
             model_discovery: &model_discovery,
@@ -2278,7 +2289,7 @@ mod tests {
         assert_eq!(refresh_json["skipped"], true);
         assert_eq!(
             refresh_json["notice"],
-            GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE
+            crate::providers::improvement_scope::GENERAL_PROJECT_SKIP_NOTICE
         );
 
         let mixed_dir = dir.join("mixed-proj");
@@ -2322,6 +2333,85 @@ mod tests {
             "mixed_scope_unenforceable"
         );
         assert_eq!(mixed_refresh_json["skipped"], true);
+
+        let nogit_dir = dir.join("coding-no-git");
+        fs::create_dir_all(&nogit_dir).unwrap();
+        db.create_project(&json!({
+            "id": "proj-s2-nogit",
+            "name": "Coding No Git",
+            "path": nogit_dir,
+            "projectMode": "coding"
+        }))
+        .unwrap();
+        let af_nogit_ctx = AfHttpContext {
+            raw_query: Some("project=proj-s2-nogit"),
+            ..af_mixed_ctx
+        };
+        let nogit_retro_resp =
+            handle_af_retro_route(&Method::GET, "/af/retro/proposals", &af_nogit_ctx)
+                .await
+                .expect("matched retro route");
+        assert_eq!(nogit_retro_resp.status(), StatusCode::OK);
+        let nogit_retro_bytes = http_body_util::BodyExt::collect(nogit_retro_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let nogit_retro_json: Value = serde_json::from_slice(&nogit_retro_bytes).unwrap();
+        assert_eq!(nogit_retro_json["status"], "skipped");
+        assert_eq!(nogit_retro_json["reasonCode"], "git_unavailable");
+        assert_eq!(nogit_retro_json["skipped"], true);
+        assert_eq!(
+            nogit_retro_json["notice"],
+            crate::providers::improvement_scope::GIT_UNAVAILABLE_SKIP_NOTICE
+        );
+        assert_eq!(
+            nogit_retro_json["message"],
+            crate::providers::improvement_scope::GIT_UNAVAILABLE_SKIP_NOTICE
+        );
+
+        let nogit_refresh_resp = handle_project_refresh("proj-s2-nogit", &b3_ctx).await;
+        assert_eq!(nogit_refresh_resp.status(), StatusCode::OK);
+        let nogit_refresh_bytes = http_body_util::BodyExt::collect(nogit_refresh_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let nogit_refresh_json: Value = serde_json::from_slice(&nogit_refresh_bytes).unwrap();
+        assert_eq!(nogit_refresh_json["status"], "skipped");
+        assert_eq!(nogit_refresh_json["reasonCode"], "git_unavailable");
+        assert_eq!(nogit_refresh_json["skipped"], true);
+        assert_eq!(
+            nogit_refresh_json["notice"],
+            crate::providers::improvement_scope::GIT_UNAVAILABLE_SKIP_NOTICE
+        );
+        assert_eq!(
+            nogit_refresh_json["message"],
+            crate::providers::improvement_scope::GIT_UNAVAILABLE_SKIP_NOTICE
+        );
+
+        let nogit_get_resp = handle_project_route(
+            &Method::GET,
+            "/projects/proj-s2-nogit/self-improvement",
+            &b3_ctx,
+        )
+        .await
+        .expect("matched get route");
+        assert_eq!(nogit_get_resp.status(), StatusCode::OK);
+        let nogit_get_bytes = http_body_util::BodyExt::collect(nogit_get_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let nogit_get_json: Value = serde_json::from_slice(&nogit_get_bytes).unwrap();
+        assert_eq!(nogit_get_json["status"], "skipped");
+        assert_eq!(nogit_get_json["reasonCode"], "git_unavailable");
+        assert_eq!(nogit_get_json["skipped"], true);
+        assert_eq!(
+            nogit_get_json["notice"],
+            crate::providers::improvement_scope::GIT_UNAVAILABLE_SKIP_NOTICE
+        );
+        assert_eq!(
+            nogit_get_json["message"],
+            crate::providers::improvement_scope::GIT_UNAVAILABLE_SKIP_NOTICE
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

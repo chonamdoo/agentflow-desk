@@ -187,6 +187,7 @@ pub struct ProbeCtx<'a> {
     completion_checks_override: Option<State>,
     human_checks_override: Option<State>,
     inline_reports_override: Option<State>,
+    project_improvement_handoff_override: Option<State>,
     direct_api: Option<DirectApiCapabilityProbe>,
     ssh_attach_enabled: bool,
     af_available: bool,
@@ -214,6 +215,7 @@ impl<'a> ProbeCtx<'a> {
             completion_checks_override: None,
             human_checks_override: None,
             inline_reports_override: None,
+            project_improvement_handoff_override: None,
             direct_api: None,
             ssh_attach_enabled: false,
             af_available: false,
@@ -400,6 +402,17 @@ impl<'a> ProbeCtx<'a> {
 
     pub(crate) fn inline_reports_override(&self) -> Option<State> {
         self.inline_reports_override
+    }
+
+    pub fn with_project_improvement_handoff_state(self, state: State) -> Self {
+        Self {
+            project_improvement_handoff_override: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn project_improvement_handoff_override(&self) -> Option<State> {
+        self.project_improvement_handoff_override
     }
 
     pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {

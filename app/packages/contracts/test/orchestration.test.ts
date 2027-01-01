@@ -78,6 +78,7 @@ describe("session archive and worktree cleanup (§9)", () => {
       "interrupt",
       "stop",
       "resume_recovery",
+      "pm_wake",
       "normal",
     ]) {
       expect(WireTurnKind.parse(alias)).toBe("work");

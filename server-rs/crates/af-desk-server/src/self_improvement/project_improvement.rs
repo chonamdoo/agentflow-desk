@@ -49,9 +49,10 @@ use crate::bot_chat_runner::{
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
-    is_real_git_repo, start_af_delegation,
+    start_af_delegation,
 };
 use crate::features::read_api::registry::Registry;
+use crate::git_env::is_real_git_repo;
 use crate::http_primitives::{is_owner_approval_actor, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
@@ -2496,6 +2497,30 @@ pub(crate) async fn try_handle_improvement_execute(
             }
             Err(err) => map_db_err(ctx, err),
         });
+    }
+
+    let handoff_probe = crate::capability::ProbeCtx::default();
+    #[cfg(any(test, feature = "test-support"))]
+    let handoff_probe = if let Some(handoff_state) = *ctx
+        .state
+        .test_project_improvement_handoff_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+    {
+        handoff_probe.with_project_improvement_handoff_state(handoff_state)
+    } else {
+        handoff_probe
+    };
+    if let crate::capability::State::Unavailable(reason) = crate::capability::capability_state(
+        crate::capability::Capability::BotsProjectImprovementHandoff,
+        &handoff_probe,
+    ) {
+        return Some(with_no_store(crate::capability::unavailable_response(
+            crate::capability::Capability::BotsProjectImprovementHandoff,
+            reason,
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
     }
 
     let host_mode = ctx.host_state.current_mode();

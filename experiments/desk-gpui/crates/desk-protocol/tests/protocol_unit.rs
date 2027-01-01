@@ -877,7 +877,10 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert_eq!(registry.display_name("antigravity"), "Antigravity");
     assert_eq!(registry.display_name("grok"), "Grok Build");
     assert_eq!(registry.display_name("custom-cli"), "custom-cli");
-    assert_eq!(registry.config_root_ids(), vec!["claude", "codex", "grok"]);
+    assert_eq!(
+        registry.config_root_ids(),
+        vec!["claude", "codex", "agy", "grok"]
+    );
 
     let agy = registry.resolve("antigravity").expect("agy resolves");
     assert_eq!(agy.id, "agy");
@@ -887,7 +890,7 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert!(!agy.capabilities.auto_fallback);
     assert!(agy.capabilities.routing_tools);
     assert_eq!(agy.cli_sync_path.as_deref(), Some(".gemini/GEMINI.md"));
-    assert_eq!(agy.config_root, None);
+    assert_eq!(agy.config_root.as_deref(), Some("agy"));
 
     let grok = registry.resolve("grok").expect("grok resolves");
     assert_eq!(grok.id, "grok");

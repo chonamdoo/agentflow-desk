@@ -535,7 +535,8 @@ fn write_plan_columns(
     for task in tasks {
         conn.execute(
             "UPDATE pm_swarm_slices SET executor = ?2, completion_kind = ?3, task_kind = ?4, \
-             title = ?5, depends_on_json = ?6, parent_session_id = ?7 WHERE slice_id = ?1",
+             title = ?5, depends_on_json = ?6, parent_session_id = ?7, wake_seen = '[]' \
+             WHERE slice_id = ?1",
             params![
                 task.slice.slice_id,
                 task.completion.executor(),
@@ -575,8 +576,8 @@ pub(super) fn copy_plan_columns_on_conn(
     };
     conn.execute(
         "UPDATE pm_swarm_slices SET (executor, completion_kind, task_kind, title, \
-         depends_on_json, parent_session_id) = (SELECT executor, completion_kind, task_kind, \
-         title, depends_on_json, parent_session_id FROM pm_swarm_slices WHERE slice_id = ?2) \
+         depends_on_json, parent_session_id, wake_seen) = (SELECT executor, completion_kind, \
+         task_kind, title, depends_on_json, parent_session_id, '[]' FROM pm_swarm_slices WHERE slice_id = ?2) \
          WHERE slice_id = ?1",
         params![created.slice_id, from],
     )?;

@@ -1976,6 +1976,19 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_project_improvement_handoff_state(
+        &self,
+        state: Option<crate::capability::State>,
+    ) {
+        *self
+            .state
+            .batch3_state
+            .test_project_improvement_handoff_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = state;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_telegram_receive_interval(&self, interval: Option<Duration>) {
         *self
             .state
@@ -5626,7 +5639,7 @@ fn qa_artifact_too_large_response(
 
 fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
     let af_cli_caps = state.af_cli_probe.cached_summary();
-    ProbeCtx::new(Some(&*state.computer_use))
+    let probe = ProbeCtx::new(Some(&*state.computer_use))
         .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(
             state
@@ -5692,7 +5705,19 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
             state.db.as_deref(),
             state.data_dir.as_deref(),
             Some(state.direct_api.keystore()),
-        ))
+        ));
+    #[cfg(any(test, feature = "test-support"))]
+    let probe = if let Some(handoff_state) = *state
+        .batch3_state
+        .test_project_improvement_handoff_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+    {
+        probe.with_project_improvement_handoff_state(handoff_state)
+    } else {
+        probe
+    };
+    probe
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {
