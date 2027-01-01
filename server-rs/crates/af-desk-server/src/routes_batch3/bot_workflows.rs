@@ -570,11 +570,26 @@ pub async fn handle_workflow_handoff_complete(
     }
     let host_mode_adv = ctx.host_state.current_mode();
     let rid_stop = rid.clone();
+    let hid_stop = hid.clone();
     let data_dir_adv = ctx.data_dir.to_path_buf();
     let actor_grant_adv = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let provider_update_adv = std::sync::Arc::clone(&ctx.state.env.provider_update);
     let stop_check = run_db(ctx.db, move |db| {
         let bot_id = db.get_workflow_run_bot_id(&rid_stop).ok().flatten();
+        let handoff_repo_id = db
+            .list_workflow_steps(&rid_stop)?
+            .get("handoffs")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|h| h.get("handoffId").and_then(Value::as_str) == Some(hid_stop.as_str()))
+            })
+            .and_then(|h| h.pointer("/goal/repoId"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let project_paused = handoff_repo_id
+            .as_deref()
+            .is_some_and(|repo_id| crate::policy_shadow::is_project_scope_paused(db, repo_id));
         let settings_adv = af_desk_db::read_settings_json(&data_dir_adv);
         let (req_provider, pref_model, pref_account, bot_paused) =
             crate::policy_shadow::bot_requested_provider_target(db, bot_id.as_deref())?;
@@ -594,7 +609,7 @@ pub async fn handle_workflow_handoff_complete(
                 data_dir: &data_dir_adv,
                 host_mode: host_mode_adv,
                 scope_paused: bot_paused,
-                project_paused: false,
+                project_paused,
                 requested_provider: &req_provider,
                 requested_model: pref_model.as_deref(),
                 requested_account: pref_account.as_deref(),
@@ -805,6 +820,28 @@ pub async fn handle_workflow_handoff_complete(
                 return;
             };
             let actual_estop = shadow_db.is_estop_active().unwrap_or(false);
+            let (handoff_project_id, project_paused) =
+                match shadow_db.list_workflow_steps(&shadow_rid) {
+                    Ok(trace) => {
+                        let repo_id = trace
+                            .get("handoffs")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find(|h| {
+                                    h.get("handoffId").and_then(Value::as_str)
+                                        == Some(shadow_hid.as_str())
+                                })
+                            })
+                            .and_then(|h| h.pointer("/goal/repoId"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let paused = repo_id.as_deref().is_some_and(|id| {
+                            crate::policy_shadow::is_project_scope_paused(&shadow_db, id)
+                        });
+                        (repo_id, paused)
+                    }
+                    Err(_) => (None, true),
+                };
             let _ = crate::policy_shadow::evaluate_provider_site_shadow(
                 crate::policy_shadow::ProviderShadowParams {
                     db: &shadow_db,
@@ -814,11 +851,11 @@ pub async fn handle_workflow_handoff_complete(
                     session_id: None,
                     ctx: crate::policy_shadow::ShadowContext {
                         bot_id,
-                        project_id: None,
+                        project_id: handoff_project_id,
                         reference_id: Some(format!("{shadow_rid}:{shadow_hid}")),
                     },
                     scope_paused: bot_paused,
-                    project_paused: false,
+                    project_paused,
                     requested_provider: &req_provider,
                     requested_model: pref_model.as_deref(),
                     requested_account: pref_account.as_deref(),

@@ -2661,7 +2661,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   - 구버전 앱에는 실제 자동 실행 예약만 `limitResume`으로 노출하고, 알림 예약(`limitNotification`)은 `sessions.limit_reset_notify`를 지원하는 앱에만 보인다. 클라이언트는 두 표지가 모두 `available`일 때만 3선택(직접 계속·알림만·자동 계속)과 이번 예약 취소·변경 전체 UI(`#4740`, `ADR-0008 §3.5` 별도 승인)를 노출한다. 표지가 없거나 `unavailable`인 구형·전환기 서버에서는 `#4730` 안내와 서버가 지원하는 조작만 노출한다. `AFDESK_B_OFF=1`은 Class A 권한 분리·읽기 실패 보류·자동 권한 확대 차단·알림 전용 실행 `0`건 불변식을 끄지 않는다.
 - **일반 대화 완료 알림 분류 표지 (`notifications.turn_completed_category`, `#4741`, §7.6, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `notifications.turn_completed_category`(`CapabilityId::NotificationsTurnCompletedCategory`, `routes: []`, `capabilities.schema` `1` 유지)를 등록해 서버가 독립 영속 키 `notifications.categories.turn_completed` 저장·소비와 기존 `needs_you` 호환 규칙을 지원함을 알린다. 새 라우트나 권한/인증 정책을 추가하지 않으며 기본 상태는 `Available`이다. 구형 서버(`items` 부재)에서는 클라이언트가 이 키를 지원하지 않는 것으로 본다.
 
-### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
+### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].capabilities`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
 서버는 프로바이더 차이를 아래 필드로 보낸다. 클라이언트는 프로바이더 이름이나 모델 이름으로 이 차이를 판단하지 않는다. 필드는 추가만 하며 `capabilities.schema`는 `1`을 유지한다.
 
@@ -2680,6 +2680,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | `providers[].capabilities` | `mcpSse` | 불리언 | CLI가 SSE 방식 MCP 서버에 직접 연결하는지. CLI 자체 설정에 SSE를 쓸 수 있는지 고를 때 본다. 서버가 바꿔 주는 경우(§30.5)는 `false`다 |
 | `providers[].capabilities` | `mcpSseInstalls` | 불리언 | 마켓플레이스에 등록한 SSE 방식 MCP 서버를 턴에 붙일 수 있는지. 직접 연결과 서버가 바꿔 주는 경우(§30.5)가 `true`다 |
 | `providers[].capabilities` | `visualDecision` | `every_model`, `listed_models`, `unsupported` | 화면을 보고 다음 동작을 고를 수 있는 모델의 범위 |
+| `runner.providers[].capabilities` | `approvals` | 불리언 | 실행 중 도구 승인을 물어보고 답을 받을 수 있는지 (`Capabilities::live_tool_approval`에서 도출. `auto_edit_tool_approval`이 `true`여도 `live_tool_approval`이 전제다) |
+| `runner.providers[].capabilities` | `vendorHistory` | 불리언 | CLI 자체 앱 목록에서 이 서버가 시작한 대화를 숨길 수 있는지 (`Capabilities::history_hide`에서 도출. `providers[].capabilities.historyHide`와 같은 원천 필드다) |
 | `runner.providers[].models[]` | `contextWindow` | 토큰 수(정수) | 모델의 문맥 크기. CLI가 보고한 값이 서버 표보다 우선한다 |
 | `runner.providers[].models[]` | `family` | 문자열 | 모델 계열. 프로바이더와 무관하다 |
 | `runner.providers[].models[]` | `visualDecision` | 불리언 | 이 프로바이더에서 이 모델이 화면 판단을 할 수 있는지 |
@@ -5186,7 +5188,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `approved_plan`은 시작 자리를 확보하는 트랜잭션 안에서 판정하고, `af start` 직전에 `estop_epoch`를 다시 본다. 다르면 시작 0회다.
 - 승인 하나로 작업 하나를 한 번만 시작한다. `approved → submitting` 전이가 승인을 쓴다. 결과를 모르면 `unknown`이고 스스로 다시 시작하지 않는다. 다시 시작은 사람의 새 조작이다.
 - **거절과 모름을 가른다(#5041).** 아래 둘만 거절이다. 거절이면 `failure_code`와 `failure_detail`을 남기고 `withdrawn`으로 끝내 파일 자리를 놓는다. 화면에는 `failed`(`start_failed`)와 그 이유가 보인다. 그 작업 하나만 닫는다. 그 작업을 기다리는 작업은 닫지 않고 `waiting`(`dependency`)으로 둔다. 기다리는 작업까지 닫는 것은 §54.2의 흐름 거절뿐이다.
-  - `af start`를 부르기 전에 호스트가 멈춘 경우.
+  - `af start`를 부르기 전에 호스트가 멈춘 경우. 단, `project_paused`로 막힌 계획 작업(`parent_session_id IS NOT NULL`이고 부모 세션이 삭제되지 않은 작업)은 `withdrawn` 대신 `approved`로 되돌려 일시 정지를 풀면 감시 루프가 재개한다(#5178).
   - `af start`가 종료 코드 `2`로 끝났고 표준 출력 JSON에 `refused`가 있으며, 보드에 그 작업의 run이 없는 경우.
   - 그 밖의 실패(연결 끊김, 시간 초과, 이유 없는 종료)는 `unknown`이다. 파일 자리를 놓지 않는다. 호스트는 `af` 보드만 다시 읽는다. run이 있으면 그 run을 기록한다. 보드에 그 프로젝트가 있고 run이 없으며 거절 이유를 아는 때만 거절로 바꾼다. run이 있는 작업의 파일 자리를 놓는 쪽이 더 위험하기 때문이다.
 - **작업자가 혼자 일할 권한이 없으면 시작하지 않는다(#5042).** `checks` 작업의 작업자는 사람이 지켜보지 않는 실행이다. 유효 권한(프로젝트 권한, `ownerCap`, `unattendedCap` 가운데 가장 낮은 것)으로 그 프로바이더가 묻지 않고 일할 수 없으면 `af start`는 0회다. 화면에는 §54.4의 `worker_permission`이 보인다. 승인은 쓰지 않은 채 남는다. 사람이 권한을 올리면 같은 작업을 시작한다.

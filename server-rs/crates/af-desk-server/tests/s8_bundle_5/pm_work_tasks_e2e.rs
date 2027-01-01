@@ -7217,3 +7217,226 @@ async fn sandboxed_agy_hands_in_its_result_on_a_port_that_closes_with_the_turn()
     .await;
     until_closed(port).await;
 }
+
+#[tokio::test]
+async fn paused_project_keeps_approved_af_and_session_tasks_waiting_until_resumed() {
+    let mut fx = Fx::start("paused-work").await;
+    let desk = fx.project("paused-work").await;
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "app",
+                    "claude",
+                    json!({
+                        "kind": "dev",
+                        "completion": "checks",
+                        "ownedPaths": ["src/a.rs"],
+                        "acceptanceCommand": "cargo test"
+                    })
+                ),
+                slice("copy", "codex", json!({ "completion": "human_approval" })),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    let plan_id = plan["data"]["plan_id"]
+        .as_str()
+        .expect("plan_id")
+        .to_string();
+    let plan_sha = plan["data"]["plan_sha"]
+        .as_str()
+        .expect("plan_sha")
+        .to_string();
+    let before = fx
+        .until_status(
+            &desk,
+            &[
+                ("app", "not_started", Some("plan_not_approved")),
+                ("copy", "not_started", Some("plan_not_approved")),
+            ],
+        )
+        .await;
+    let app_id = task(&before, "app")["id"]
+        .as_str()
+        .expect("app id")
+        .to_string();
+    let copy_id = task(&before, "copy")["id"]
+        .as_str()
+        .expect("copy id")
+        .to_string();
+
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+    db.set_project_kill_switch(&desk.project_id, true)
+        .expect("pause project");
+    let (status, denied) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["error"]["code"], "project_paused", "{denied}");
+
+    fx.server.take().expect("running").shutdown().await;
+    db.set_project_kill_switch(&desk.project_id, false)
+        .expect("resume for approval");
+    db.decide_pm_batch(&desk.project_id, &plan_id, &plan_sha, true, |_, _| Ok(()))
+        .expect("approve batch");
+    db.set_project_kill_switch(&desk.project_id, true)
+        .expect("pause before boot");
+    let before_sessions = session_count(&db);
+    fx.boot().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        db.get_pm_swarm_slice(&app_id)
+            .expect("app slice")
+            .expect("present")
+            .state,
+        af_desk_db::SliceState::Approved
+    );
+    assert_eq!(
+        db.get_pm_swarm_slice(&copy_id)
+            .expect("copy slice")
+            .expect("present")
+            .state,
+        af_desk_db::SliceState::Approved
+    );
+    assert_eq!(session_count(&db), before_sessions);
+    assert!(fx.af_calls("start").is_empty());
+
+    db.set_project_kill_switch(&desk.project_id, false)
+        .expect("resume project");
+    fx.held("copy").await;
+    fx.until_status(
+        &desk,
+        &[("app", "running", None), ("copy", "running", None)],
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").is_empty()
+            || db
+                .get_pm_swarm_slice(&app_id)
+                .expect("app slice")
+                .and_then(|s| s.af_run_id)
+                .is_none()
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "app af start timed out: starts={:?}, slice={:?}",
+            fx.af_calls("start"),
+            db.get_pm_swarm_slice(&app_id)
+        )
+    });
+    assert_eq!(fx.af_calls("start").len(), 1);
+    assert_eq!(session_count(&db), before_sessions + 1);
+
+    let desk2 = fx.project("paused-race").await;
+    let plan2 = fx
+        .plan(
+            &desk2,
+            json!([slice(
+                "race",
+                "claude",
+                json!({
+                    "kind": "dev",
+                    "completion": "checks",
+                    "ownedPaths": ["src/r.rs"],
+                    "acceptanceCommand": "cargo test"
+                })
+            )]),
+        )
+        .await;
+    let plan2_id = plan2["data"]["plan_id"]
+        .as_str()
+        .expect("plan2_id")
+        .to_string();
+    let plan2_sha = plan2["data"]["plan_sha"]
+        .as_str()
+        .expect("plan2_sha")
+        .to_string();
+    let before2 = fx
+        .until_status(
+            &desk2,
+            &[("race", "not_started", Some("plan_not_approved"))],
+        )
+        .await;
+    let race_id = task(&before2, "race")["id"]
+        .as_str()
+        .expect("race id")
+        .to_string();
+
+    fx.server.take().expect("running").shutdown().await;
+    db.decide_pm_batch(
+        &desk2.project_id,
+        &plan2_id,
+        &plan2_sha,
+        true,
+        |_, _| Ok(()),
+    )
+    .expect("approve batch 2");
+    let claimed = db
+        .claim_pm_work_run(&race_id, &[])
+        .expect("claim before race pause");
+    assert_eq!(claimed.state, af_desk_db::SliceState::Submitting);
+    assert!(claimed.start_attempted);
+    db.set_project_kill_switch(&desk2.project_id, true)
+        .expect("pause during race window");
+    assert!(
+        db.requeue_pm_slice_after_pause(&race_id)
+            .expect("requeue after pause")
+    );
+    let requeued = db
+        .get_pm_swarm_slice(&race_id)
+        .expect("race slice")
+        .expect("present");
+    assert_eq!(requeued.state, af_desk_db::SliceState::Approved);
+    assert!(!requeued.start_attempted);
+
+    fx.boot().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        db.get_pm_swarm_slice(&race_id)
+            .expect("race slice")
+            .expect("present")
+            .state,
+        af_desk_db::SliceState::Approved
+    );
+    assert_eq!(fx.af_calls("start").len(), 1);
+
+    db.set_project_kill_switch(&desk2.project_id, false)
+        .expect("resume race project");
+    fx.until_status(&desk2, &[("race", "running", None)]).await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").len() < 2
+            || db
+                .get_pm_swarm_slice(&race_id)
+                .expect("race slice")
+                .and_then(|s| s.af_run_id)
+                .is_none()
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "race af start timed out: starts={:?}, slice={:?}",
+            fx.af_calls("start"),
+            db.get_pm_swarm_slice(&race_id)
+        )
+    });
+    assert_eq!(fx.af_calls("start").len(), 2);
+}

@@ -1543,7 +1543,7 @@ pub(crate) fn runner_provider_capabilities_from_caps(
         "resume": true,
         "steer": false,
         "interrupt": true,
-        "approvals": true,
+        "approvals": caps.live_tool_approval,
         "userQuestions": caps.interactive_question,
         "subagents": caps.subagents,
         "rollback": false,
@@ -1557,6 +1557,7 @@ pub(crate) fn runner_provider_capabilities_from_caps(
         "followups": caps.text_only_one_shot,
         "mcp": true,
         "skills": true,
+        "vendorHistory": caps.history_hide,
         "liveTodoStream": caps.live_todo_stream.is_supported(),
         "liveSubagentStream": caps.live_subagent_stream.is_supported(),
         "discoveryStatus": status,
@@ -3179,6 +3180,8 @@ mod tests {
             None,
             None,
         );
+        assert_eq!(claude["approvals"], true);
+        assert_eq!(claude["vendorHistory"], false);
         assert_eq!(claude["userQuestions"], true);
         assert_eq!(claude["subagents"], true);
         assert_eq!(claude["fork"], true);
@@ -3192,11 +3195,28 @@ mod tests {
             None,
             None,
         );
+        assert_eq!(codex["approvals"], false);
+        assert_eq!(codex["vendorHistory"], true);
         assert_eq!(codex["userQuestions"], false);
         assert_eq!(codex["subagents"], true);
         assert_eq!(codex["fork"], true);
         assert_eq!(codex["images"], true);
         assert_eq!(codex["planMode"], true);
+
+        let grok = runner_provider_capabilities_json(
+            SupportedProvider::Grok.descriptor(),
+            true,
+            "live",
+            None,
+            None,
+        );
+        assert_eq!(grok["approvals"], true);
+        assert_eq!(grok["vendorHistory"], false);
+        assert_eq!(grok["userQuestions"], false);
+        assert_eq!(grok["subagents"], true);
+        assert_eq!(grok["fork"], true);
+        assert_eq!(grok["images"], false);
+        assert_eq!(grok["planMode"], false);
 
         let agy_locked = runner_provider_capabilities_json(
             SupportedProvider::Agy.descriptor(),
@@ -3205,6 +3225,8 @@ mod tests {
             None,
             None,
         );
+        assert_eq!(agy_locked["approvals"], true);
+        assert_eq!(agy_locked["vendorHistory"], false);
         assert_eq!(agy_locked["userQuestions"], false);
         assert_eq!(agy_locked["subagents"], false);
         assert_eq!(agy_locked["fork"], true);
@@ -3219,11 +3241,15 @@ mod tests {
             None,
             None,
         );
+        assert_eq!(agy_unlocked["approvals"], true);
+        assert_eq!(agy_unlocked["vendorHistory"], false);
         assert_eq!(agy_unlocked["planMode"], true);
         assert_eq!(agy_unlocked["oneShot"], true);
         assert_eq!(agy_unlocked["followups"], false);
 
         let mut custom_caps = SupportedProvider::Agy.descriptor().capabilities;
+        custom_caps.live_tool_approval = false;
+        custom_caps.history_hide = true;
         custom_caps.interactive_question = true;
         custom_caps.subagents = true;
         custom_caps.fork_handoff = false;
@@ -3237,12 +3263,16 @@ mod tests {
             None,
             None,
         );
+        assert_eq!(custom["approvals"], false);
+        assert_eq!(custom["vendorHistory"], true);
         assert_eq!(custom["userQuestions"], true);
         assert_eq!(custom["subagents"], true);
         assert_eq!(custom["fork"], false);
         assert_eq!(custom["images"], true);
         assert_eq!(custom["planMode"], true);
 
+        custom_caps.live_tool_approval = true;
+        custom_caps.history_hide = false;
         custom_caps.interactive_question = false;
         custom_caps.subagents = false;
         custom_caps.fork_handoff = true;
@@ -3256,6 +3286,8 @@ mod tests {
             None,
             None,
         );
+        assert_eq!(custom_flipped["approvals"], true);
+        assert_eq!(custom_flipped["vendorHistory"], false);
         assert_eq!(custom_flipped["userQuestions"], false);
         assert_eq!(custom_flipped["subagents"], false);
         assert_eq!(custom_flipped["fork"], true);
