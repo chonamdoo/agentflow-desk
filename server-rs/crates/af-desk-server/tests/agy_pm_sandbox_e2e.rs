@@ -135,6 +135,7 @@ impl Drop for TempFixture {
 
 fn read_only_plan(prompt: &str) -> AcpTurnPlan {
     AcpTurnPlan {
+        private_store: false,
         provider: SupportedProvider::Agy,
         prompt: prompt.to_string(),
         fallback_prompt: None,

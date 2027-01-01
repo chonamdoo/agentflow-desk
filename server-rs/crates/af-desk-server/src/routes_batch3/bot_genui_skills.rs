@@ -32,12 +32,13 @@ use crate::http_primitives::run_db;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
-    drivers::{ProviderCli, TurnHandles, run_turn},
+    display_text::{OneShotTextWatch, one_shot_text_effort},
+    drivers::{ProviderCli, TurnHandles, run_turn_with_evidence},
 };
 use crate::routes_batch3::qa_summary_turn::{
     ModelOneShotRequest, ModelOneShotResponse, ProposedQaToolCall, QaSummaryTurnParams,
     TextOnlyModelExecutor, TextOnlyProviderTarget, execute_qa_summary_turn, is_non_chat_mode,
-    parse_turn_skill_selection,
+    parse_turn_skill_selection, provider_capabilities_for_harness,
 };
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
@@ -764,6 +765,9 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
         target: &TextOnlyProviderTarget,
         request: &ModelOneShotRequest,
     ) -> Result<ModelOneShotResponse, &'static str> {
+        if !provider_capabilities_for_harness(&target.provider_id).text_only_one_shot {
+            return Err("capability_unavailable");
+        }
         self.invoke_guarded(target, request, None, None)
     }
 }
@@ -778,12 +782,12 @@ impl HostTextOnlyModelExecutor {
     ) -> Result<ModelOneShotResponse, &'static str> {
         let provider = SupportedProvider::from_id(&target.provider_id)
             .map_err(|_| "capability_unavailable")?;
-        if !provider.descriptor().capabilities.text_only_one_shot {
+        let one_shot_settings = af_desk_db::read_settings_json(&self.data_dir);
+        if !crate::providers::display_text_supported(provider, &one_shot_settings) {
             return Err("capability_unavailable");
         }
         let shadow_host_mode = self.state.current_host_mode();
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(&self.db, &self.bot_id);
-        let one_shot_settings = af_desk_db::read_settings_json(&self.data_dir);
         let one_shot_autonomy = crate::policy_shadow::autonomy_input_for_kind(
             crate::policy_shadow::ExecutionAutonomyKind::BotOneShot,
             &one_shot_settings,
@@ -902,14 +906,14 @@ impl HostTextOnlyModelExecutor {
                     },
                 );
             });
-            let transport = provider
+            let mut transport = provider
                 .try_launch_in(
                     Some(&self.data_dir),
                     &TurnRequest {
                         prompt: &request.user_prompt,
                         resume_token: None,
                         model: resolved_model.as_deref(),
-                        effort: provider.text_only_one_shot_effort(),
+                        effort: one_shot_text_effort(provider),
                         service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
@@ -940,7 +944,7 @@ impl HostTextOnlyModelExecutor {
             });
             let disabled_providers =
                 af_desk_db::settings::disabled_providers_from_settings(&one_shot_settings);
-            let handles = TurnHandles {
+            let mut handles = TurnHandles {
                 provider_label: &pid,
                 disabled_providers: &disabled_providers,
                 heartbeat_interval,
@@ -952,7 +956,15 @@ impl HostTextOnlyModelExecutor {
                     .map(|gate| gate as &crate::providers::drivers::LaunchGate<'_>),
                 cancel_rx: Some(acp_cancel_rx),
             };
-            let mut turn_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |_| {}));
+            let watch = OneShotTextWatch::attach(provider, &mut transport, &mut handles);
+            let evidence = watch.evidence();
+            let mut turn_fut = std::pin::pin!(watch.run(run_turn_with_evidence(
+                &cli,
+                &transport,
+                handles,
+                evidence,
+                |_| {},
+            )));
             let out = tokio::select! {
                 biased;
                 _ = async {

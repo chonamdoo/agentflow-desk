@@ -108,7 +108,9 @@ function formatSettingsSaveError(e: unknown, patch?: SettingsPatch): string {
   if (
     e instanceof ApiRequestError &&
     e.code === "capability_unavailable" &&
-    (e.capability === "text_only_one_shot" || e.message.includes("text_only_one_shot"))
+    ["display_text", "text_only_one_shot"].some(
+      (name) => e.capability === name || e.message.includes(`'${name}'`),
+    )
   ) {
     return t("settings.utility.oneShotUnavailableError");
   }

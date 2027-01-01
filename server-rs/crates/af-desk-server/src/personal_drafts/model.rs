@@ -75,9 +75,6 @@ pub(super) fn invoke<A: DraftAccess>(
         capabilities: provider_capabilities_for_harness(&provider_id),
         provider_id,
     };
-    if !target.capabilities.text_only_one_shot {
-        return DraftCompletion::Failed;
-    }
     let (request, generation) = build_one_shot_request(input);
     let executor = HostTextOnlyModelExecutor {
         db: Arc::clone(&db),

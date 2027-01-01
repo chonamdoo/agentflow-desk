@@ -31,6 +31,7 @@ codex subagent_stop #4996
 grok af_coding_delegation #5017
 grok auto_fallback #5004
 grok cli_sync #5014
+grok display_text #4943
 grok history_hide #5010
 grok hooks #5006
 grok images #5003

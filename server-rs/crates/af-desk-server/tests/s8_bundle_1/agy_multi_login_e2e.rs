@@ -97,6 +97,7 @@ fn minimal_acp_plan(
     profile: ToolProfile,
 ) -> AcpTurnPlan {
     AcpTurnPlan {
+        private_store: false,
         provider: SupportedProvider::Agy,
         prompt: prompt.to_string(),
         fallback_prompt: None,
