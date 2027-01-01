@@ -300,7 +300,7 @@ impl ProviderAdapter for AgyAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
-            mcp_sse: false,
+            mcp_sse: super::McpSseSupport::ServerRelay,
             forbids_supervised_mutating_mcp: false,
             cli_memory: crate::providers::CliMemory::Unknown,
         },

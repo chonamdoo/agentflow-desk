@@ -442,7 +442,7 @@ impl ProviderAdapter for CodexAdapter {
             history_hide: true,
             hooks: false,
             skill_switches: true,
-            mcp_sse: false,
+            mcp_sse: super::McpSseSupport::ServerRelay,
             forbids_supervised_mutating_mcp: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },

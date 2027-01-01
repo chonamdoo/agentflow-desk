@@ -348,7 +348,7 @@ export const McpCustomSpec = z.discriminatedUnion("type", [
     env: z.record(z.string(), z.string()).optional(),
   }),
   z.object({
-    type: z.literal("http"),
+    type: z.enum(["http", "sse"]),
     url: z.string().min(1),
     headers: z.record(z.string(), z.string()).optional(),
   }),
@@ -359,7 +359,7 @@ export const McpCustomInstallRequest = z.object({
   catalogId: z.literal("custom"),
   installId: McpMarketplaceInstallId,
   name: z.string().min(1),
-  transport: z.enum(["stdio", "streamable-http"]),
+  transport: McpMarketplaceTransport,
   pinnedVersion: z.string().min(1),
   specWithoutSecrets: McpCustomSpec,
   secrets: z.record(z.string(), z.string()).default({}),

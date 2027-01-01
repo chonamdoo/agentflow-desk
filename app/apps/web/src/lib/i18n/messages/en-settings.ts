@@ -1324,6 +1324,7 @@ export const enSettings = {
   "mcp.custom.transport": "Connection",
   "mcp.custom.stdio": "Run on this computer",
   "mcp.custom.http": "Remote URL (HTTP)",
+  "mcp.custom.sse": "Remote URL (SSE)",
   "mcp.custom.command": "Command",
   "mcp.custom.args": "Arguments (one per line)",
   "mcp.custom.url": "Server URL",

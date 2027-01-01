@@ -1300,6 +1300,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "mcp.custom.transport": "연결 방식",
   "mcp.custom.stdio": "이 컴퓨터에서 실행",
   "mcp.custom.http": "원격 주소(HTTP)",
+  "mcp.custom.sse": "원격 주소(SSE)",
   "mcp.custom.command": "실행 명령",
   "mcp.custom.args": "인수(한 줄에 하나)",
   "mcp.custom.url": "서버 URL",

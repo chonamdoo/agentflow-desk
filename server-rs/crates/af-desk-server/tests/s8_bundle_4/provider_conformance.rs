@@ -1715,7 +1715,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             ("historyHide", desc.capabilities.history_hide),
             ("hooks", desc.capabilities.hooks),
             ("skillSwitches", desc.capabilities.skill_switches),
-            ("mcpSse", desc.capabilities.mcp_sse),
+            ("mcpSse", desc.capabilities.mcp_sse.is_native()),
         ] {
             assert_eq!(
                 dto["capabilities"][field],
