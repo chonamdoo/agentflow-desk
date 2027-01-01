@@ -848,13 +848,11 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
 
     const blockedRoom = await screen.findByTestId("room-material-send-blocked");
     expect(blockedRoom.getAttribute("data-error-code")).toBe("material_version_mismatch");
-    expect(onSendRoomMessage).toHaveBeenCalledWith(
-      "room-event",
-      expect.objectContaining({
-        content: "모두 같이 일정 검토해 주세요",
-        materialRef: expectedRef,
-      }),
-    );
+    const expectedMessage = expect.objectContaining({
+      content: "모두 같이 일정 검토해 주세요",
+      materialRef: expectedRef,
+    });
+    expect(onSendRoomMessage).toHaveBeenNthCalledWith(1, "room-event", expectedMessage);
     expect(readComposerText(roomInput)).toBe("모두 같이 일정 검토해 주세요");
     expect(screen.getByTestId("room-mat-state").textContent).toBe("mat-event-plan");
 
@@ -863,7 +861,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       expect(screen.getByTestId("room-mat-state").textContent).toBe("none");
     });
     expect(onSendRoomMessage).toHaveBeenCalledTimes(2);
-    expect(onSendRoomMessage.mock.calls[1]?.[1].materialRef).toEqual(expectedRef);
+    expect(onSendRoomMessage).toHaveBeenNthCalledWith(2, "room-event", expectedMessage);
   });
 
   it("prevents stale Home refreshMaterial from overwriting newer unlink/selection and never reuses requestId after materialRef change or unlink", async () => {
