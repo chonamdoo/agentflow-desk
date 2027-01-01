@@ -179,6 +179,11 @@ public struct BotVisualIdentity: Sendable, Equatable, Hashable {
         self.hueIndex = min(max(hueIndex, 1), 7)
     }
 
+    public var profilePreset: BotProfilePreset {
+        let index = BotSilhouette.allCases.firstIndex(of: silhouette) ?? 0
+        return BotProfilePreset(rawValue: index) ?? .circle
+    }
+
     public static func derived(from seed: String) -> BotVisualIdentity {
         let all = BotSilhouette.allCases
         let index = BotProfilePreset.resolve(avatarSeed: seed, fallbackKey: seed, paletteLength: all.count).rawValue % all.count

@@ -619,6 +619,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(fallback, .shield)
         XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:+8", fallbackKey: "bot-alpha"), .cat)
         XCTAssertEqual(BotProfilePreset(seed: "preset:08"), .cat)
+        XCTAssertEqual(BotVisualIdentity(silhouette: .egg, hueIndex: 4).profilePreset, .egg)
         XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "planner", id: "b-1"), "b-1")
         XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "  ", id: "b-1"), "b-1")
     }

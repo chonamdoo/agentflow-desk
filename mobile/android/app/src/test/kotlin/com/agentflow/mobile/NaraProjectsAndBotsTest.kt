@@ -430,6 +430,8 @@ class NaraProjectsAndBotsTest {
         assertEquals(5, fallback)
         assertEquals(8, BotIdentity.resolvePreset("preset:+8", "bot-alpha"))
         assertEquals(8, BotIdentity.resolvePreset("preset:08", "bot-alpha"))
+        val identity = BotIdentity.of("preset:6")
+        assertEquals(6, BotIdentity(identity.silhouette, identity.hue).preset)
         assertEquals("preset:4", BotIdentity.resolveSeed(" preset:4 ", "bot-alpha"))
         assertEquals("bot-alpha", BotIdentity.resolveSeed("img:custom.png", "bot-alpha"))
         assertEquals("bot-alpha", BotIdentity.resolveSeed(null, "bot-alpha"))

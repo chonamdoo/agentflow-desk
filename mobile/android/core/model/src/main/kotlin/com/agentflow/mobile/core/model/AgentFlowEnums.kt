@@ -185,7 +185,7 @@ enum class AgentHueSlot {
 
 enum class BotSilhouette { CIRCLE, HEX, DROP, TRI, CLOUD, SHIELD, EGG }
 
-data class BotIdentity(val silhouette: BotSilhouette, val hue: AgentHueSlot, val preset: Int = 0) {
+data class BotIdentity(val silhouette: BotSilhouette, val hue: AgentHueSlot, val preset: Int = silhouette.ordinal) {
     companion object {
         const val PRESET_COUNT = 16
         const val FALLBACK_PALETTE_LEN = 7

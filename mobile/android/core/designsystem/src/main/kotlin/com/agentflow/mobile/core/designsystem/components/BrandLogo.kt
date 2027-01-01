@@ -140,7 +140,7 @@ fun BotCharacter(
     val tokens = AgentFlowTokens.colors
     val pipColor = tokens.toneColor(state.tone)
     val compact = size <= 20.dp
-    val tile = (preset ?: BotIdentity.resolvePreset(null, "")).coerceIn(0, BotIdentity.PRESET_COUNT - 1)
+    val tile = (preset ?: silhouette.ordinal).coerceIn(0, BotIdentity.PRESET_COUNT - 1)
     val profiles = ImageBitmap.imageResource(if (tokens.isDark) R.drawable.af_bot_profiles_dark else R.drawable.af_bot_profiles)
 
     val face = modifier.size(size)

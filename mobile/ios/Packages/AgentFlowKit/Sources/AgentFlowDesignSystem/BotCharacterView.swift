@@ -4,7 +4,7 @@ import SwiftUI
 public struct BotCharacterView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let identity: BotVisualIdentity
-    private let preset: BotProfilePreset?
+    private let preset: BotProfilePreset
     private let state: BotCharacterState
     private let size: CGFloat
     private let groundColor: Color?
@@ -19,7 +19,7 @@ public struct BotCharacterView: View {
         showPip: Bool = true
     ) {
         self.identity = identity
-        self.preset = preset
+        self.preset = preset ?? identity.profilePreset
         self.state = state
         self.size = size
         self.groundColor = groundColor
@@ -51,7 +51,6 @@ public struct BotCharacterView: View {
 
     private var presetImage: Image? {
         #if canImport(UIKit)
-        guard let preset else { return nil }
         let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
         guard let sheet = UIImage(named: "BotProfiles", in: .main, compatibleWith: traits)?.cgImage else { return nil }
         let side = 4
@@ -122,7 +121,6 @@ public struct BotCharacterView: View {
 
     private var accessibilityTitle: String {
         let status = "봇 상태 \(state.localizedLabelKo)"
-        guard let preset else { return status }
         return "\(preset.localizedLabelKo), \(status)"
     }
 
