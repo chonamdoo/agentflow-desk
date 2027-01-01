@@ -7888,7 +7888,7 @@ done
             public_project_id: None,
             cwd: Some(cwd.to_path_buf()),
             execution_cwd: Some(cwd.to_path_buf()),
-            hide_known_secrets: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         (db, ctx, sess.id)
     }
@@ -8313,7 +8313,7 @@ done
             public_project_id: None,
             cwd: Some(dir.clone()),
             execution_cwd: Some(dir.clone()),
-            hide_known_secrets: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
 
         let log2 = dir.join("race-2.log");

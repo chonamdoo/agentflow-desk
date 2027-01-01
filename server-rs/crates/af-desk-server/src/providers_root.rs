@@ -96,8 +96,6 @@ pub use af_desk_core::static_web;
 pub use af_desk_core::stop_guard;
 pub mod swarm_scope_core;
 pub use af_desk_core::timezone;
-mod command_text_redaction;
-pub mod tool_approval_redaction;
 pub mod tool_approvals;
 pub use af_desk_core::turn_control_wire;
 pub use af_desk_core::turn_files;

@@ -110,7 +110,7 @@ mod known_secrets;
 mod live_tool_calls;
 
 use known_secrets::KnownSecrets;
-use live_tool_calls::{LiveToolCalls, queued_tool_calls, redact_text};
+use live_tool_calls::{LiveToolCalls, queued_tool_calls, record_redactor, redact_text};
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
 const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
@@ -9869,9 +9869,7 @@ async fn run_gated_session_turn_attempt(
                 evidence_sink: Some(Arc::clone(evidence_sink)),
                 tool_approval: ctx.tool_approval_ctx.clone().map(|approval| {
                     crate::tool_approvals::TurnToolApprovalContext {
-                        hide_known_secrets: Some(Arc::new(move |text: &str| {
-                            known_secrets.hide(text).into_owned()
-                        })),
+                        redact_for_record: record_redactor(known_secrets),
                         ..approval
                     }
                 }),
@@ -10572,7 +10570,7 @@ struct LiveTurnProgressProjector {
 impl LiveTurnProgressProjector {
     #[cfg(test)]
     fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
-        let tool_calls = LiveToolCalls::new(PathBuf::new(), KnownSecrets::default());
+        let tool_calls = LiveToolCalls::new(PathBuf::new(), Arc::default());
         Self::with_control(session_id, root_thread_id, turn_id, tool_calls, None, None)
     }
 
@@ -13801,7 +13799,7 @@ pub fn spawn_session_turn_with_provenance(
                 public_project_id,
                 cwd: Some(cli.cwd.clone()),
                 execution_cwd: None,
-                hide_known_secrets: None,
+                redact_for_record: record_redactor(Arc::default()),
             });
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
