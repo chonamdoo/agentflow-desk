@@ -1455,8 +1455,8 @@ fn evaluate_installed_gardener_pins(bot_skills: &[Value]) -> InstalledGardenerPi
     }
 }
 
-pub(crate) fn is_project_git_repo_live(project: &ProjectRecord) -> bool {
-    crate::features::af_cli::delegation::is_real_git_repo(Path::new(&project.path))
+pub fn is_project_git_repo_live(project: &ProjectRecord) -> bool {
+    crate::git_env::is_real_git_repo(Path::new(&project.path))
 }
 
 pub fn resolve_bot_improvement_plan(

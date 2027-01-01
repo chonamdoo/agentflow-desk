@@ -49,9 +49,10 @@ use crate::bot_chat_runner::{
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
-    is_real_git_repo, start_af_delegation,
+    start_af_delegation,
 };
 use crate::features::read_api::registry::Registry;
+use crate::git_env::is_real_git_repo;
 use crate::http_primitives::{is_owner_approval_actor, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
