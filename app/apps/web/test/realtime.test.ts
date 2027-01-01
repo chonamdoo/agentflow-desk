@@ -1442,8 +1442,9 @@ describe("realtime runner status", () => {
     const targetSessionId = snapshot.sessions[0]?.id ?? "session-1";
     const threadId = snapshot.sessions[0]?.rootThreadId ?? `th-${targetSessionId}`;
 
+    const cachedKey = ["session", targetSessionId, 20, null, null, null] as const;
     useTranscriptsStore.getState().clearAll();
-    queryClient.setQueryData(["session", targetSessionId, 20, null, null, null], {
+    queryClient.setQueryData(cachedKey, {
       seq: snapshot.seq,
     });
     stop = startRealtime(client, queryClient);
@@ -1468,14 +1469,7 @@ describe("realtime runner status", () => {
         },
       ],
     });
-    await expect
-      .poll(() =>
-        invalidateSpy.mock.calls.some(
-          (call) =>
-            JSON.stringify(call[0]) === JSON.stringify({ queryKey: ["session", targetSessionId] }),
-        ),
-      )
-      .toBe(true);
+    await expect.poll(() => queryClient.getQueryState(cachedKey)?.isInvalidated).toBe(true);
 
     const targetSession = snapshot.sessions[0];
     if (!targetSession) throw new Error("Missing session in snapshot");
@@ -1704,11 +1698,28 @@ describe("realtime runner status", () => {
   });
 
   it.each([
-    { label: "first load without cached data", hasCachedData: false },
-    { label: "re-entry with cached data", hasCachedData: true },
+    { scenario: "first-load", label: "first load without cached data" },
+    { scenario: "re-entry-cached", label: "re-entry with cached data" },
+    { scenario: "leave-during-load", label: "leave while loading and return" },
+    {
+      scenario: "miss-item-leave-complete",
+      label: "miss item.completed while opening, leave, then turn.completed",
+    },
+    {
+      scenario: "evicted-miss-item",
+      label: "evicted inactive cached session misses item.completed before returning",
+    },
+    {
+      scenario: "rapid-events",
+      label: "rapid turn events faster than fetch response",
+    },
+    {
+      scenario: "same-seq-missing-item",
+      label: "same seq snapshot carries a missing reply item",
+    },
   ])(
-    "cancels a stale transcript request synchronously on $label without clearing cached data",
-    async ({ hasCachedData }) => {
+    "keeps missed transcript events until a newer request succeeds ($label)",
+    async ({ scenario }) => {
       const { snapshot, client, push } = await liveClient();
       const queryClient = new QueryClient();
       const targetSession = snapshot.sessions[0];
@@ -1719,48 +1730,37 @@ describe("realtime runner status", () => {
       const staleCachedSeq = snapshot.seq - 1;
       const inFlightStaleSeq = snapshot.seq;
       const completedSeq = snapshot.seq + 1;
-      if (hasCachedData) {
-        queryClient.setQueryData(queryKey, { seq: staleCachedSeq });
-      }
-      const resolvers: Array<(value: { seq: number }) => void> = [];
-      let fetchCount = 0;
-      const observer = new QueryObserver(queryClient, {
-        queryKey,
-        staleTime: Infinity,
-        queryFn: () => {
-          fetchCount += 1;
-          return new Promise<{ seq: number }>((resolve) => {
-            resolvers.push(resolve);
-          });
-        },
-      });
-      const seenSeqs: Array<number | undefined> = [];
-      const seenLoading: boolean[] = [];
-      const seenErrors: boolean[] = [];
-      const unsubscribe = observer.subscribe((result) => {
-        seenSeqs.push(result.data?.seq);
-        seenLoading.push(result.isLoading);
-        seenErrors.push(result.status === "error");
-      });
-      try {
-        useTranscriptsStore.getState().clearAll();
-        stop = startRealtime(client, queryClient);
-        await expect
-          .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
-          .toBe(snapshot.seq);
-        if (hasCachedData) {
-          void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
-        }
-        await expect.poll(() => fetchCount).toBe(1);
-        seenSeqs.length = 0;
-        seenLoading.length = 0;
-        seenErrors.length = 0;
-
+      const lateCompletedSeq = snapshot.seq + 2;
+      const sendItemCompleted = (seq: number) => {
         push({
           type: "events",
           events: [
             {
-              seq: completedSeq,
+              seq,
+              sessionId: targetSessionId,
+              ts: snapshot.generatedAt,
+              type: "agent.item.completed",
+              payload: {
+                sessionId: targetSessionId,
+                threadId,
+                turnId: "turn-race-1",
+                item: {
+                  id: `item-race-${seq}`,
+                  kind: "assistant_message",
+                  status: "completed",
+                  text: "ok",
+                },
+              },
+            },
+          ],
+        });
+      };
+      const sendTurnCompleted = (seq: number) => {
+        push({
+          type: "events",
+          events: [
+            {
+              seq,
               sessionId: targetSessionId,
               ts: snapshot.generatedAt,
               type: "agent.turn.completed",
@@ -1772,10 +1772,194 @@ describe("realtime runner status", () => {
             },
           ],
         });
+      };
+      if (scenario === "re-entry-cached" || scenario === "evicted-miss-item") {
+        queryClient.setQueryData(queryKey, { seq: staleCachedSeq });
+      }
+      const resolvers: Array<(value: { seq: number }) => void> = [];
+      let fetchCount = 0;
+      const makeObserver = () =>
+        new QueryObserver(queryClient, {
+          queryKey,
+          staleTime: Infinity,
+          queryFn: () => {
+            fetchCount += 1;
+            return new Promise<{ seq: number }>((resolve) => {
+              resolvers.push(resolve);
+            });
+          },
+        });
+      const seenSeqs: Array<number | undefined> = [];
+      const seenLoading: boolean[] = [];
+      const seenErrors: boolean[] = [];
+      const track = (observer: ReturnType<typeof makeObserver>) =>
+        observer.subscribe((result) => {
+          seenSeqs.push(result.data?.seq);
+          seenLoading.push(result.isLoading);
+          seenErrors.push(result.status === "error");
+        });
+      let unsubscribe = () => {};
+      try {
+        useTranscriptsStore.getState().clearAll();
+        stop = startRealtime(client, queryClient);
+        await expect
+          .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+          .toBe(snapshot.seq);
+
+        if (scenario === "same-seq-missing-item") {
+          const sameSeq = snapshot.seq + 2;
+          const baseTurn = {
+            id: "turn-same-seq-1",
+            sessionId: targetSessionId,
+            threadId,
+            status: "completed" as const,
+            startedAt: snapshot.generatedAt,
+            completedAt: snapshot.generatedAt,
+            error: null,
+          };
+          const baseThread = {
+            id: threadId,
+            sessionId: targetSessionId,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: snapshot.generatedAt,
+          };
+          useTranscriptsStore.getState().load(
+            {
+              seq: sameSeq,
+              session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+              threads: [baseThread],
+              turns: [baseTurn],
+              items: [],
+              earlierTurns: 0,
+            },
+            { replace: true },
+          );
+          useTranscriptsStore.getState().load(
+            {
+              seq: sameSeq,
+              session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+              threads: [baseThread],
+              turns: [baseTurn],
+              items: [
+                {
+                  sessionId: targetSessionId,
+                  turnId: baseTurn.id,
+                  threadId,
+                  position: 1,
+                  createdAt: snapshot.generatedAt,
+                  updatedAt: snapshot.generatedAt,
+                  item: {
+                    id: "item-missed-11",
+                    kind: "assistant_message",
+                    status: "completed",
+                    text: "recovered reply",
+                  },
+                },
+              ],
+              earlierTurns: 0,
+            },
+            { replace: false },
+          );
+          expect(
+            useTranscriptsStore.getState().byId[targetSessionId]?.items["item-missed-11"],
+          ).toMatchObject({
+            item: { text: "recovered reply" },
+          });
+          return;
+        }
+
+        if (scenario === "evicted-miss-item") {
+          sendItemCompleted(completedSeq);
+          unsubscribe = track(makeObserver());
+          await expect.poll(() => fetchCount).toBe(1);
+          resolvers[0]?.({ seq: completedSeq });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(completedSeq);
+          return;
+        }
+
+        unsubscribe = track(makeObserver());
+        if (scenario === "re-entry-cached") {
+          void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
+        }
+        await expect.poll(() => fetchCount).toBe(1);
+        seenSeqs.length = 0;
+        seenLoading.length = 0;
+        seenErrors.length = 0;
+
+        if (scenario === "leave-during-load") {
+          unsubscribe();
+          sendTurnCompleted(completedSeq);
+          resolvers[0]?.({ seq: inFlightStaleSeq });
+          await new Promise((r) => setTimeout(r, 20));
+          unsubscribe = track(makeObserver());
+          await expect.poll(() => fetchCount).toBe(2);
+          resolvers[1]?.({ seq: completedSeq });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(completedSeq);
+          return;
+        }
+
+        if (scenario === "miss-item-leave-complete") {
+          sendItemCompleted(completedSeq);
+          unsubscribe();
+          resolvers[0]?.({ seq: inFlightStaleSeq });
+          useTranscriptsStore.getState().load(
+            {
+              seq: inFlightStaleSeq,
+              session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+              threads: [
+                {
+                  id: threadId,
+                  sessionId: targetSessionId,
+                  parentThreadId: null,
+                  parentItemId: null,
+                  title: null,
+                  agentType: null,
+                  createdAt: snapshot.generatedAt,
+                },
+              ],
+              turns: [],
+              items: [],
+              earlierTurns: 0,
+            },
+            { replace: true },
+          );
+          await new Promise((r) => setTimeout(r, 20));
+          sendTurnCompleted(lateCompletedSeq);
+          unsubscribe = track(makeObserver());
+          await expect.poll(() => fetchCount).toBe(2);
+          resolvers[1]?.({ seq: lateCompletedSeq });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(lateCompletedSeq);
+          return;
+        }
+
+        if (scenario === "rapid-events") {
+          for (let i = 1; i <= 5; i += 1) {
+            sendTurnCompleted(snapshot.seq + i);
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          expect(fetchCount).toBe(1);
+          resolvers[0]?.({ seq: inFlightStaleSeq });
+          await expect.poll(() => fetchCount).toBe(2);
+          resolvers[1]?.({ seq: snapshot.seq + 5 });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(snapshot.seq + 5);
+          return;
+        }
+
+        sendTurnCompleted(completedSeq);
         resolvers[0]?.({ seq: inFlightStaleSeq });
         await expect.poll(() => fetchCount).toBe(2);
-        expect(seenSeqs).not.toContain(inFlightStaleSeq);
-        if (hasCachedData) {
+        if (scenario === "re-entry-cached") {
           expect(seenSeqs).not.toContain(undefined);
           expect(seenLoading).not.toContain(true);
         }
