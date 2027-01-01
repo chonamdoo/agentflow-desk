@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use af_desk_db::{DbError, PmWorkTask, SliceState};
 use serde_json::{Value, json};
 
+use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::orchestration::pm_runtime::read_run_facts;
 use crate::orchestration::pm_work_view::{RunFacts, WorkSnapshot};
@@ -14,6 +15,7 @@ fn attempt_json(
     task: PmWorkTask,
     session_visible: bool,
     session_provider: Option<String>,
+    skill_evidence: Option<Value>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Value> {
     let task_id = task.slice.slice_id.clone();
@@ -29,14 +31,20 @@ fn attempt_json(
     } else {
         Value::Null
     };
-    Some(json!({
+    let mut value = json!({
         "attempt": view["attempt"],
         "sessionId": session_id,
         "status": view["status"],
         "reason": view["reason"],
         "startedAt": view["startedAt"],
         "endedAt": view["endedAt"],
-    }))
+    });
+    if let (true, Some(evidence), Some(obj)) =
+        (session_visible, skill_evidence, value.as_object_mut())
+    {
+        obj.insert("skillEvidence".to_string(), evidence);
+    }
+    Some(value)
 }
 
 pub(super) async fn load_attempts_json(
@@ -46,8 +54,12 @@ pub(super) async fn load_attempts_json(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Value, DbError> {
     let task_id = task.slice.slice_id.clone();
+    let snapshot_session_id = snapshot.session_id.clone();
+    let snapshot_project_id = snapshot.project_id.clone();
     let prior = run_db(ctx.db, move |db| {
         let attempts = db.list_prior_pm_work_attempts(&task_id)?;
+        let aliases = Registry::aliases(db)?;
+        let stored_project_id = aliases.stored_id(&snapshot_project_id);
         let mut out = Vec::with_capacity(attempts.len());
         for (prior_task, session_visible) in attempts {
             let session_provider = if prior_task.session_id.is_some() {
@@ -55,7 +67,14 @@ pub(super) async fn load_attempts_json(
             } else {
                 None
             };
-            out.push((prior_task, session_visible, session_provider));
+            let skill_evidence = super::skill_evidence::load_from_db_for_stored_project(
+                db,
+                &snapshot_session_id,
+                stored_project_id,
+                &prior_task,
+                session_visible,
+            )?;
+            out.push((prior_task, session_visible, session_provider, skill_evidence));
         }
         Ok(out)
     })
@@ -63,7 +82,7 @@ pub(super) async fn load_attempts_json(
     if prior.is_empty() {
         return Ok(json!([]));
     }
-    let needs_board = prior.iter().any(|(prior_task, _, _)| {
+    let needs_board = prior.iter().any(|(prior_task, _, _, _)| {
         !prior_task.runs_in_session()
             && !snapshot.runs.contains_key(&prior_task.slice.slice_id)
             && matches!(
@@ -85,16 +104,19 @@ pub(super) async fn load_attempts_json(
     };
     let items: Vec<Value> = prior
         .into_iter()
-        .filter_map(|(prior_task, session_visible, session_provider)| {
-            attempt_json(
-                snapshot,
-                &runs,
-                prior_task,
-                session_visible,
-                session_provider,
-                now,
-            )
-        })
+        .filter_map(
+            |(prior_task, session_visible, session_provider, skill_evidence)| {
+                attempt_json(
+                    snapshot,
+                    &runs,
+                    prior_task,
+                    session_visible,
+                    session_provider,
+                    skill_evidence,
+                    now,
+                )
+            },
+        )
         .collect();
     Ok(Value::Array(items))
 }
