@@ -59,6 +59,7 @@ pub mod personal_oauth;
 pub mod personal_safety;
 pub mod personal_web_sessions;
 pub mod pm_swarm;
+pub mod pm_wake;
 pub mod post_merge_watch;
 pub mod project_brief_read;
 pub use af_desk_db_base::project_config;

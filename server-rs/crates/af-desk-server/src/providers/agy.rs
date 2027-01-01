@@ -1356,6 +1356,9 @@ pub fn build_agy_probe_child_env(
     if let Some((key, value)) = AgyAdapter::DESCRIPTOR.cli_update.disable_auto_update_env {
         child_env.insert(key.to_string(), value.to_string());
     }
+    for (key, value) in crate::setup_status::VERSION_MANAGER_OFFLINE_ENV {
+        child_env.insert(key.to_string(), value.to_string());
+    }
     for (key, value) in account_env {
         child_env.insert(key.clone(), value.clone());
     }
