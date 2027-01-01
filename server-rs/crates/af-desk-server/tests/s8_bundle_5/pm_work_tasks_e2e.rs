@@ -208,6 +208,12 @@ PY
     fi
     ;;
   --version) printf '%s\n' 'af 2.5.0' ;;
+  doctor)
+    if [ -f "$root/slow-doctor.json" ]; then
+      sleep 4
+      cat "$root/slow-doctor.json"
+    fi
+    ;;
   decl)
     printf '%s\n' '{"ok":true,"expanded":{"nodes":[{"name":"work","kind":"agent_step"},{"name":"done","kind":"done","params":{"disposition":"pr"}}],"edges":[]},"errors":[]}'
     ;;
@@ -2836,6 +2842,12 @@ async fn an_approved_task_waits_for_the_worker_permission_and_goes_on_when_the_o
     fx.turn_on().await;
     let desk = fx.project_without_permission("alpha").await;
     let providers = ["claude", "codex"];
+    fs::write(
+        fx.root.join("slow-doctor.json"),
+        json!({ "doctor": { "checks": [{ "id": "host.reviewers", "fix": "af install" }] } })
+            .to_string(),
+    )
+    .expect("doctor");
     let plan = fx
         .plan(
             &desk,
@@ -2861,17 +2873,24 @@ async fn an_approved_task_waits_for_the_worker_permission_and_goes_on_when_the_o
     let proposed = fx.ok(Method::GET, &batches, None).await;
     let all = format!("{batches}?state=all");
     let all = fx.ok(Method::GET, &all, None).await;
-    for warnings in [
-        &plan["data"]["warnings"],
-        &proposed["batches"][0]["warnings"],
-        &all["batches"][0]["warnings"],
+    for (warnings, codes) in [
+        (&plan["data"]["warnings"], &["worker_permission"][..]),
+        (
+            &proposed["batches"][0]["warnings"],
+            &["worker_permission", "reviewers_missing"],
+        ),
+        (
+            &all["batches"][0]["warnings"],
+            &["worker_permission", "reviewers_missing"],
+        ),
     ] {
-        assert_eq!(
-            warnings.as_array().map(Vec::len),
-            Some(1),
-            "{plan} {proposed} {all}"
-        );
-        assert_eq!(warnings[0]["code"], "worker_permission");
+        let shown: Vec<&str> = warnings
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert_eq!(shown, codes, "{plan} {proposed} {all}");
         assert_eq!(warnings[0]["unblock"], "project_permission");
     }
 

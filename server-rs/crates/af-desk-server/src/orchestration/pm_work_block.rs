@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_protocol::policy::{PolicyDenyReason, StopInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::watch;
 
 use super::pm_mcp::PmPlanSlice;
 use super::pm_runtime::check_providers;
@@ -36,7 +36,8 @@ const PERMISSION_LIMITS: &str = "permission_limits";
 const INBOX: &str = "inbox";
 const REVIEWER_CHECK: &str = "host.reviewers";
 const REVIEWER_CHECK_MAX_AGE: Duration = Duration::from_secs(60);
-const REVIEWER_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+const REVIEWER_CHECK_WAIT: Duration = Duration::from_secs(3);
+const REVIEWER_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkBlock {
@@ -200,21 +201,33 @@ async fn project_cwd(db: &Arc<DeskDb>, data_dir: &Path, project_id: &str) -> Opt
         .ok()
 }
 
-type ReviewerChecks = HashMap<(PathBuf, PathBuf), (Instant, Option<Value>)>;
+type ReviewerCheck = watch::Receiver<Option<Option<Value>>>;
+type ReviewerChecks = HashMap<(PathBuf, PathBuf), (Instant, ReviewerCheck)>;
 static REVIEWER_CHECKS: LazyLock<Mutex<ReviewerChecks>> = LazyLock::new(Mutex::default);
 
 async fn reviewer_warning(data_dir: &Path, cwd: &Path) -> Option<Value> {
+    let mut check = reviewer_check(data_dir, cwd);
+    let read = check.wait_for(Option::is_some);
+    let read = tokio::time::timeout(REVIEWER_CHECK_WAIT, read).await;
+    read.ok()?.ok()?.clone().flatten()
+}
+
+fn reviewer_check(data_dir: &Path, cwd: &Path) -> ReviewerCheck {
+    let mut checks = REVIEWER_CHECKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    checks.retain(|_, (started, _)| started.elapsed() < REVIEWER_CHECK_MAX_AGE);
     let key = (data_dir.to_path_buf(), cwd.to_path_buf());
-    let mut checks = REVIEWER_CHECKS.lock().await;
-    if let Some((read_at, warning)) = checks.get(&key)
-        && read_at.elapsed() < REVIEWER_CHECK_MAX_AGE
-    {
-        return warning.clone();
+    if let Some((_, check)) = checks.get(&key) {
+        return check.clone();
     }
-    let warning = read_reviewer_warning(data_dir, cwd).await;
-    checks.retain(|_, (read_at, _)| read_at.elapsed() < REVIEWER_CHECK_MAX_AGE);
-    checks.insert(key, (Instant::now(), warning.clone()));
-    warning
+    let (done, check) = watch::channel(None);
+    checks.insert(key, (Instant::now(), check.clone()));
+    let (data_dir, cwd) = (data_dir.to_path_buf(), cwd.to_path_buf());
+    tokio::spawn(async move {
+        let _ = done.send(Some(read_reviewer_warning(&data_dir, &cwd).await));
+    });
+    check
 }
 
 async fn read_reviewer_warning(data_dir: &Path, cwd: &Path) -> Option<Value> {

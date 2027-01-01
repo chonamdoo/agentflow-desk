@@ -5894,7 +5894,10 @@ async fn approve_a_plan_with_a_workflow(
                 .collect();
             assert_eq!(
                 named,
-                [Some("작업 흐름: 조사 보고서 · 보고서로 끝남"), None]
+                [
+                    Some("작업 흐름: 조사 보고서 · 보고서로 끝남"),
+                    Some("작업 흐름: 기본 개발 흐름 · PR로 끝남")
+                ]
             );
             assert!(plan.can_approve);
             app.decide_swarm_plan(&batch_id, &plan_sha, SwarmBatchDecisionAction::Approve, cx);
