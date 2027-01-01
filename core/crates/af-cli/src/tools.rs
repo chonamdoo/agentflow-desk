@@ -346,7 +346,7 @@ fn tool_entry(path: &Path, version: Option<&str>) -> Result<Value, String> {
     let path_str = path
         .to_str()
         .ok_or_else(|| format!("non-UTF-8 executable path: {}", path.display()))?;
-    let bytes = control::read_regular_file_limited(path, 512 * 1024 * 1024)
+    let bytes = control::read_regular_file_limited(path, control::MAX_PINNED_BINARY_BYTES)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let sha256 = af_core::ledger::sha256_hex(&bytes);
     let mut obj = json!({

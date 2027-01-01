@@ -81,6 +81,7 @@ mod render_cmd;
 mod retro;
 mod review;
 mod review_excerpt;
+mod review_unavailable;
 mod roles;
 mod routing;
 mod runsel;

@@ -341,9 +341,9 @@ impl Journal {
                 entries.next(); // the rename source
             }
             let new_file = code == "?? " || code == "!! ";
-            let ours = new_file
-                && (self.carried_digests.get(rel).is_some_and(|d| same(rel, d))
-                    || (own_spec && rel == ".agent-flow/spec.md"));
+            let replaced = code == " M " && !self.reuse;
+            let ours = (new_file && self.carried_digests.get(rel).is_some_and(|d| same(rel, d)))
+                || ((new_file || replaced) && own_spec && rel == ".agent-flow/spec.md");
             if !ours {
                 return Ok(Some(false));
             }
