@@ -2003,7 +2003,7 @@ const fn is_guardable_settings_dir(dir: &str) -> bool {
 
 const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
     let config_ok = match descriptor.config_root {
-        Some(spec) => is_guardable_settings_dir(spec.dir),
+        Some(spec) => is_guardable_login_dir(spec.dir),
         None => true,
     };
     let sync_ok = match descriptor.cli_sync {
@@ -2068,7 +2068,7 @@ const _: () = {
         );
         assert!(
             has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
-            "config_root and cli_sync must use a lowercase single-segment dot directory"
+            "config_root must use a lowercase dot path without empty, `.` or `..` segments, and cli_sync must use a lowercase single-segment dot directory"
         );
         assert!(
             has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),

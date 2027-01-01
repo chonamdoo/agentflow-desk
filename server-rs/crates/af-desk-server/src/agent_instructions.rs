@@ -5563,7 +5563,9 @@ pub fn discover_agent_config_files(
     for provider in SupportedProvider::ALL {
         let desc = provider.descriptor();
         if let Some(sync) = desc.cli_sync
-            && desc.config_root.is_some()
+            && desc
+                .config_root
+                .is_some_and(|spec| spec.dir == sync.user_dir)
         {
             let description = format!("사용자 {} 지침 (참고 · 가져오기)", desc.display_name);
             files.push(build_config_file_entry(ConfigFileEntrySpec {
@@ -6488,8 +6490,10 @@ pub fn discover_loaded_session_config_with_context(
 
     if let Ok(resolved_provider) = SupportedProvider::from_id(&norm_provider) {
         let desc = resolved_provider.descriptor();
-        if desc.config_root.is_none()
-            && let Some(sync) = desc.cli_sync
+        if let Some(sync) = desc.cli_sync
+            && desc
+                .config_root
+                .is_none_or(|spec| spec.dir != sync.user_dir)
         {
             let cli_md = home.join(sync.user_dir).join(sync.file_name);
             if is_regular_non_symlink_file(&cli_md) {

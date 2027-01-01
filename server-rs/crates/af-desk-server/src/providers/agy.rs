@@ -52,13 +52,13 @@ use crate::providers::drivers::{
 use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
-    DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelOrchestrationEntry,
-    ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy, OrchestrationTransport,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
-    TurnTransport, VisualDecisionSupport, resolve_model_orchestration_from_table,
+    ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel,
+    InstructionPolicy, IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer,
+    ModelOrchestrationEntry, ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy,
+    OrchestrationTransport, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest,
+    TurnSpec, TurnTransport, VisualDecisionSupport, resolve_model_orchestration_from_table,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
@@ -72,6 +72,7 @@ use af_protocol::pm_delegation::{
     ModelOrchestrationMode, NativeControlSupport, OrchestrationCapability,
     OrchestrationEvidenceKind,
 };
+use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const SANDBOX_ARG: &str = "--sandbox";
@@ -241,10 +242,21 @@ impl ProviderAdapter for AgyAdapter {
             file_name: "GEMINI.md",
             project_legacy_file: None,
         }),
-        config_root: None,
+        config_root: Some(ConfigRootSpec {
+            dir: ".gemini/antigravity-cli",
+            blocked_files: &[
+                "oauth_creds.json",
+                "google_accounts.json",
+                "installation_id",
+                "jetski_state.pbtxt",
+                "antigravity_state.pbtxt",
+                "antigravity-unified-session",
+            ],
+            write_root: ConfigWriteRoot::Agy,
+        }),
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".gemini", ".gemini/antigravity-cli", ".config/agy", ".agy"],
-            files: &["oauth_creds.json"],
+            files: &["oauth_creds.json", "google_accounts.json"],
             data_dirs: &[crate::agy_account::REVIEW_HOME_DIR],
         }),
         login_dir_rule: LoginDirRule::AcpSettings,
