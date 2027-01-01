@@ -6,8 +6,9 @@ use std::process::Command;
 use serde::Serialize;
 
 use crate::feature_map::{
-    ScopedTempDir, collect_web_testids, is_ident_byte, is_selector_byte, read_text_lossy,
-    skip_ascii_ws, verify_feature_map, walk_files_with_extension, web_testids_in_text,
+    DynamicTestid, ScopedTempDir, collect_web_testids, is_ident_byte, is_selector_byte,
+    parse_dynamic_testid_expr, read_text_lossy, skip_ascii_ws, verify_feature_map,
+    walk_files_with_extension, web_dynamic_testids_in_text, web_testids_in_text,
 };
 
 pub const WEB_CONTROLS_BASELINE: &str = "tools/feature-map-unmapped-web-controls-pending.txt";
@@ -90,6 +91,7 @@ pub const ACTION_ROLES: [&str; 15] = [
 pub struct JsxAttr {
     pub name: String,
     pub literal: Option<String>,
+    pub expr: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +111,25 @@ impl JsxOpeningTag {
     pub fn testid(&self) -> Option<&str> {
         self.literal("data-testid")
             .filter(|v| !v.is_empty() && v.bytes().all(is_selector_byte))
+    }
+
+    pub fn testids(&self) -> Vec<String> {
+        let Some(attr) = self.attrs.iter().find(|a| a.name == "data-testid") else {
+            return Vec::new();
+        };
+        if let Some(lit) = attr
+            .literal
+            .as_deref()
+            .filter(|v| !v.is_empty() && v.bytes().all(is_selector_byte))
+        {
+            return vec![lit.to_string()];
+        }
+        if let Some(expr) = attr.expr.as_deref()
+            && let DynamicTestid::Conditional { ids, .. } = parse_dynamic_testid_expr(expr)
+        {
+            return ids;
+        }
+        Vec::new()
     }
 
     pub fn component_test_id_prop(&self) -> Option<&str> {
@@ -164,7 +185,7 @@ fn is_attr_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')
 }
 
-fn skip_quoted(bytes: &[u8], open: usize) -> usize {
+pub(crate) fn skip_quoted(bytes: &[u8], open: usize) -> usize {
     let quote = bytes[open];
     let mut cur = open + 1;
     while cur < bytes.len() {
@@ -178,7 +199,7 @@ fn skip_quoted(bytes: &[u8], open: usize) -> usize {
     bytes.len()
 }
 
-fn skip_template(bytes: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn skip_template(bytes: &[u8], open: usize) -> Option<usize> {
     let mut cur = open + 1;
     while cur < bytes.len() {
         match bytes[cur] {
@@ -287,6 +308,7 @@ fn parse_opening_tag(text: &str, name_start: usize) -> Option<JsxOpeningTag> {
                 let attr_name = text[attr_start..cur].to_string();
                 let after_name = skip_ascii_ws(bytes, cur);
                 let mut literal = None;
+                let mut expr = None;
                 if bytes.get(after_name) == Some(&b'=') {
                     cur = skip_ascii_ws(bytes, after_name + 1);
                     match *bytes.get(cur)? {
@@ -298,13 +320,18 @@ fn parse_opening_tag(text: &str, name_start: usize) -> Option<JsxOpeningTag> {
                             literal = Some(text[cur + 1..end - 1].to_string());
                             cur = end;
                         }
-                        b'{' => cur = skip_braced(bytes, cur)?,
+                        b'{' => {
+                            let end = skip_braced(bytes, cur)?;
+                            expr = Some(text[cur + 1..end - 1].to_string());
+                            cur = end;
+                        }
                         _ => return None,
                     }
                 }
                 attrs.push(JsxAttr {
                     name: attr_name,
                     literal,
+                    expr,
                 });
             }
             _ => return None,
@@ -334,33 +361,36 @@ pub fn scan_jsx_opening_tags(text: &str) -> Vec<JsxOpeningTag> {
 pub struct WebTestidClassification {
     pub all: BTreeSet<String>,
     pub action: BTreeMap<String, ActionRule>,
+    pub unparsed_dynamic_testids: usize,
 }
 
 pub fn classify_web_testids(repo_root: &Path) -> WebTestidClassification {
     let all = collect_web_testids(repo_root);
     let mut located: BTreeMap<String, Option<ActionRule>> = BTreeMap::new();
     let mut partially_parsed: BTreeSet<String> = BTreeSet::new();
+    let mut unparsed_dynamic_testids = 0usize;
     for path in walk_files_with_extension(&repo_root.join(WEB_SOURCE_ROOT), "tsx") {
         let text = read_text_lossy(&path);
+        let (conditional, _templates, unparsed) = web_dynamic_testids_in_text(&text);
+        unparsed_dynamic_testids += unparsed;
         let mut raw_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for testid in web_testids_in_text(&text) {
+        for testid in web_testids_in_text(&text).into_iter().chain(conditional) {
             *raw_counts.entry(testid).or_insert(0) += 1;
         }
         let mut parsed_counts: BTreeMap<String, usize> = BTreeMap::new();
         for tag in scan_jsx_opening_tags(&text) {
-            let Some(testid) = tag.testid() else {
-                continue;
-            };
-            if !all.contains(testid) {
-                continue;
-            }
-            *parsed_counts.entry(testid.to_string()).or_insert(0) += 1;
             let rule = classify_tag(&tag);
-            let slot = located.entry(testid.to_string()).or_insert(None);
-            *slot = match (*slot, rule) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            for testid in tag.testids() {
+                if !all.contains(&testid) {
+                    continue;
+                }
+                *parsed_counts.entry(testid.clone()).or_insert(0) += 1;
+                let slot = located.entry(testid).or_insert(None);
+                *slot = match (*slot, rule) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
         }
         for (testid, raw) in raw_counts {
             if parsed_counts.get(&testid).copied().unwrap_or(0) < raw {
@@ -380,7 +410,11 @@ pub fn classify_web_testids(repo_root: &Path) -> WebTestidClassification {
             }
         }
     }
-    WebTestidClassification { all, action }
+    WebTestidClassification {
+        all,
+        action,
+        unparsed_dynamic_testids,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -391,6 +425,7 @@ pub struct WebControlsReport {
     pub total_testids: usize,
     pub user_action_testids: usize,
     pub display_testids: usize,
+    pub unparsed_dynamic_testids: usize,
     pub user_action_by_rule: BTreeMap<ActionRule, usize>,
     pub unlocated_testids: Vec<String>,
     pub mapped_user_action_testids: usize,
@@ -415,6 +450,12 @@ pub fn is_canonical_feature_map(repo_root: &Path, feature_map_path: &Path) -> bo
     }
 }
 
+fn is_baseline_entry(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.starts_with('*')
+        && entry.bytes().all(|b| is_selector_byte(b) || b == b'*')
+}
+
 pub fn parse_baseline(raw: &str, label: &str, errors: &mut Vec<String>) -> BTreeSet<String> {
     let mut entries = BTreeSet::new();
     let mut prev: Option<String> = None;
@@ -424,7 +465,7 @@ pub fn parse_baseline(raw: &str, label: &str, errors: &mut Vec<String>) -> BTree
             continue;
         }
         let line_no = idx + 1;
-        if !entry.bytes().all(is_selector_byte) {
+        if !is_baseline_entry(entry) {
             errors.push(format!("{label}:{line_no}: invalid testid `{entry}`"));
             continue;
         }
@@ -545,6 +586,7 @@ pub fn audit_web_controls(
         total_testids: classification.all.len(),
         user_action_testids: user_action,
         display_testids: classification.all.len() - user_action,
+        unparsed_dynamic_testids: classification.unparsed_dynamic_testids,
         user_action_by_rule: by_rule,
         unlocated_testids: classification
             .action
@@ -587,7 +629,7 @@ const WEB_CONTROL_FIXTURE_SOURCE: &str = r#"export function Probe() {
 const WEB_CONTROL_FIXTURE_MAP: &str =
     "`testid:probe-mapped-action` `gpui-id:probe-gpui` `ios-id:probe-ios` `api:/api/probe`\n";
 
-const WEB_CONTROL_PROBES: [WebControlProbe; 9] = [
+const WEB_CONTROL_PROBES: [WebControlProbe; 10] = [
     WebControlProbe {
         name: "clean-fixture",
         extra_source: "",
@@ -667,6 +709,15 @@ const WEB_CONTROL_PROBES: [WebControlProbe; 9] = [
         baseline: "probe-legacy-action\n",
         expect_ok: false,
         expect_new: &["probe-partial"],
+        expect_stale: &[],
+    },
+    WebControlProbe {
+        name: "conditional-unmapped-action",
+        extra_source: "export const C = ({ flag }: { flag: boolean }) => <Button data-testid={flag ? \"probe-cond-a\" : \"probe-cond-b\"} />;\n",
+        extra_map: "",
+        baseline: "probe-legacy-action\n",
+        expect_ok: false,
+        expect_new: &["probe-cond-a", "probe-cond-b"],
         expect_stale: &[],
     },
 ];
@@ -812,9 +863,10 @@ mod tests {
     #[test]
     fn baseline_rejects_unsorted_duplicate_and_invalid() {
         let mut errors = Vec::new();
-        let parsed = parse_baseline("b\na\na\nbad id\n", "x", &mut errors);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(errors.len(), 3, "{errors:?}");
+        let parsed = parse_baseline("b\na\na\nbad id\n*-bad\nfoo-*\n", "x", &mut errors);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains("foo-*"));
+        assert_eq!(errors.len(), 4, "{errors:?}");
     }
 
     #[test]

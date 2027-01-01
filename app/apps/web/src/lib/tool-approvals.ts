@@ -26,7 +26,14 @@ const FILE_CHANGE_TOOLS = new Set([
 
 const COMMAND_TOOLS = new Set(["bash", "execute", "shell", "terminal", "run_command"]);
 
-const PATH_KEYS = ["file_path", "filepath", "path", "target_file", "target_path"] as const;
+const PATH_KEYS = [
+  "file_path",
+  "filepath",
+  "path",
+  "target_file",
+  "target_path",
+  "notebook_path",
+] as const;
 const COMMAND_KEYS = ["command", "cmd", "script", "shell_command"] as const;
 
 export const sessionToolApprovalsKey = (sessionId: string) =>
@@ -120,7 +127,7 @@ export function sessionToolApprovalToInboxItem(
   projectId: string | null = null,
 ): InboxItem {
   const paths = extractPathsFromInput(rec.toolInput);
-  const command = extractCommandFromInput(rec.toolInput);
+  const command = extractExecutedCommand(rec);
   const summaryParts = [rec.decisionReason?.trim(), command, paths.join(", ")].filter(
     (v): v is string => Boolean(v && v.trim().length > 0),
   );
@@ -235,6 +242,12 @@ function extractCommandFromInput(toolInput: unknown): string | undefined {
   return undefined;
 }
 
+function extractExecutedCommand(rec: SessionToolApprovalRecord): string | undefined {
+  return mapToolAction(rec.toolName) === "file_change"
+    ? undefined
+    : extractCommandFromInput(rec.toolInput);
+}
+
 function mapToolAction(toolName: string): ItemOf<"approval_request">["action"] {
   const normalized = toolName.trim().toLowerCase();
   if (FILE_CHANGE_TOOLS.has(normalized)) return "file_change";
@@ -245,7 +258,7 @@ function mapToolAction(toolName: string): ItemOf<"approval_request">["action"] {
 export function toApprovalRequestItem(rec: SessionToolApprovalRecord): ItemOf<"approval_request"> {
   const action = mapToolAction(rec.toolName);
   const paths = extractPathsFromInput(rec.toolInput);
-  const command = extractCommandFromInput(rec.toolInput);
+  const command = extractExecutedCommand(rec);
   const status: ItemOf<"approval_request">["status"] =
     rec.status === "pending" ? "in_progress" : rec.status === "denied" ? "declined" : "completed";
   const decision: ApprovalDecision | undefined =
