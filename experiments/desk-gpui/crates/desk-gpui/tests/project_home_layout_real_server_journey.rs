@@ -1561,6 +1561,30 @@ async fn assert_pre_send_keyboard_order(
 }
 
 #[cfg(feature = "gallery-observe")]
+async fn reveal_account_preview(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    let preview = observe_frame(cx, window)
+        .into_iter()
+        .find(|node| node.id.as_deref() == Some("account-impact-preview-box"))
+        .expect("disconnect preview in account settings");
+    app.update(cx, |app, cx| {
+        let offset = app.settings_scroll.offset();
+        let delta = preview.clip.center().y - preview.bounds.center().y;
+        app.settings_scroll
+            .set_offset(gpui::point(offset.x, offset.y + delta));
+        cx.notify();
+    })
+    .expect("scroll account preview into view");
+    settle_and_draw(cx, window).await;
+    let nodes = observe_frame(cx, window);
+    visible_center(&nodes, "account-impact-cancel");
+    visible_center(&nodes, "account-impact-confirm");
+}
+
+#[cfg(feature = "gallery-observe")]
 async fn capture_product(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -1586,6 +1610,9 @@ async fn capture_product(
             app.update(cx, |app, cx| app.set_theme_mode(mode, cx))
                 .unwrap();
             settle_and_draw(cx, window).await;
+            if stage == "disconnect" {
+                reveal_account_preview(cx, app, window).await;
+            }
             let ((w,h,mut bytes),rows)=window.update(cx,|_,win,cx| {
                 win.observe_begin(); win.draw(cx).clear(); let nodes=win.observe_take();
                 let rect=|b: gpui::Bounds<gpui::Pixels>| [f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)];
@@ -2239,6 +2266,82 @@ async fn assert_subscription_layout(
             println!("FOOTER registered={registered} theme={mode:?} bounds={footer:?}");
         }
     }
+    let probe_id = registered_account_id.expect("registered subscription");
+    let account_id = app
+        .read_with(cx, |app, _| {
+            app.provider_accounts_state
+                .accounts
+                .iter()
+                .find(|item| {
+                    item.account.auth_mode == desk_protocol::ProviderAccountAuthMode::ApiKey
+                })
+                .expect("separate account for disconnect")
+                .account
+                .id
+                .clone()
+        })
+        .expect("read isolated key account");
+    app.update(cx, |app, cx| {
+        app.open_settings_overlay(
+            Some(crate::SettingsPage::Native(
+                crate::settings_pane::SettingsTab::Models,
+            )),
+            cx,
+        );
+        app.provider_accounts_state.accounts_collapsed = true;
+        app.probe_subscription_account(probe_id.clone(), cx);
+        assert_eq!(
+            app.provider_accounts_state.probing_account_id.as_ref(),
+            Some(&probe_id)
+        );
+        let generation = app
+            .quota_connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        app.backend.fetch_provider_account_impact(
+            generation,
+            account_id.clone(),
+            crate::provider_accounts_view::AccountImpactActionMode::Disconnect,
+        );
+    })
+    .expect("request disconnect preview in account settings");
+    wait_for_drawn_app(cx, app, window, "disconnect preview", |app, _| {
+        app.provider_accounts_state
+            .pending_impact
+            .as_ref()
+            .is_some_and(|dialog| dialog.account_id == account_id && !dialog.loading)
+    })
+    .await;
+    app.read_with(cx, |app, _| {
+        let state = &app.provider_accounts_state;
+        let dialog = state.pending_impact.as_ref().expect("active preview");
+        assert_eq!(
+            dialog.impact.as_ref().expect("server impact").account_id,
+            account_id
+        );
+        assert!(state.accounts_collapsed && state.show_accounts());
+    })
+    .expect("impact keeps the collapsed account list visible");
+    #[cfg(feature = "gallery-observe")]
+    {
+        capture_product(cx, app, window, "disconnect").await;
+        reveal_account_preview(cx, app, window).await;
+        click_node(cx, window, "account-impact-cancel");
+    }
+    #[cfg(not(feature = "gallery-observe"))]
+    app.read_with(cx, |app, _| {
+        app.backend
+            .ui_tx
+            .try_send(BackendMsg::DismissAccountImpactDialog)
+            .expect("cancel disconnect");
+    })
+    .expect("dismiss account preview");
+    wait_for_drawn_app(cx, app, window, "restore collapsed list", |app, _| {
+        let state = &app.provider_accounts_state;
+        state.pending_impact.is_none() && state.accounts_collapsed && !state.show_accounts()
+    })
+    .await;
+    app.update(cx, |app, cx| app.close_settings_overlay(None, cx))
+        .expect("close account settings");
 }
 
 async fn assert_settings_layout(
@@ -2676,6 +2779,15 @@ async fn assert_home_fits_the_login_banner(
             && app.thread_pane.read(cx).shows_login_banner()
     })
     .await;
+    assert_home_login_banner_geometry(cx, app, window).await;
+}
+
+async fn assert_home_login_banner_geometry(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    let mode = app.read_with(cx, |app, _| app.theme_mode).expect("theme");
     let probe: crate::bots_pane::LayoutProbe = Default::default();
     app.update(cx, |app, cx| {
         app.thread_pane.update(cx, |pane, cx| {
@@ -2695,7 +2807,9 @@ async fn assert_home_fits_the_login_banner(
         let geometry = probe.lock().expect("read geometry");
         let banner = geometry["composer-login-banner"];
         let composer = geometry["thread-composer-card"];
-        println!("LOGIN_BANNER_HOME {width}x{height} banner={banner:?} composer={composer:?}");
+        println!(
+            "LOGIN_BANNER_HOME {width}x{height} theme={mode:?} banner={banner:?} composer={composer:?}"
+        );
         assert!(
             banner.size.height > px(0.)
                 && banner.bottom() <= composer.top()
@@ -2775,6 +2889,32 @@ fn open_only_claude_login(app: &mut DeskApp, cx: &mut gpui::Context<DeskApp>) {
     app.open_composer_login(cx);
 }
 
+async fn submit_login_name(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    wait_for_drawn_app(cx, app, window, "account name", |app, cx| {
+        app.show_add_account_modal && app.add_account_modal.read(cx).state.login_mode
+    })
+    .await;
+    app.update(cx, |app, cx| {
+        app.add_account_modal.update(cx, |modal, cx| {
+            modal
+                .state
+                .label_composer
+                .replace_text_in_range(None, "첫 계정");
+            cx.notify();
+        });
+    })
+    .expect("name the first account");
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("confirm name"), cx);
+        })
+        .expect("submit the account name");
+}
+
 async fn assert_first_login_unlocks_new_conversation(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -2846,6 +2986,49 @@ async fn assert_first_login_unlocks_new_conversation(
         open_only_claude_login(app, cx);
     })
     .expect("send without an account, then open login");
+    let local = app
+        .update(cx, |app, _| {
+            std::mem::replace(
+                &mut app.connection_mode,
+                ConnectionMode::Remote {
+                    destination: "fixture.invalid".to_string(),
+                    instance_id: "terms".to_string(),
+                    local_port: 1,
+                },
+            )
+        })
+        .expect("show remote terms with the isolated client");
+    submit_login_name(cx, app, window).await;
+    wait_for_drawn_app(
+        cx,
+        app,
+        window,
+        "terms before account creation",
+        |app, cx| app.remote_access.login.read(cx).view() == Some(LoginView::Terms),
+    )
+    .await;
+    app.update(cx, |app, cx| {
+        app.remote_access
+            .login
+            .update(cx, |modal, cx| modal.run_action(LoginAction::Cancel, cx));
+        app.connection_mode = local;
+    })
+    .expect("cancel before accepting terms");
+    settle_and_draw(cx, window).await;
+    assert!(
+        ctx.runtime
+            .block_on(ctx.client.list_provider_accounts())
+            .expect("cancelled before creation")
+            .accounts
+            .is_empty()
+    );
+    assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+    app.update(cx, |app, cx| {
+        assert!(!app.thread_pane.read(cx).can_send());
+        open_only_claude_login(app, cx);
+    })
+    .expect("return to local login");
+    submit_login_name(cx, app, window).await;
     wait_for_drawn_app(cx, app, window, "login page", |app, cx| {
         app.remote_access.login.read(cx).view() == Some(LoginView::Authorize)
     })
@@ -2857,27 +3040,81 @@ async fn assert_first_login_unlocks_new_conversation(
     login
         .update(cx, |modal, cx| modal.run_action(LoginAction::Cancel, cx))
         .expect("cancel login");
-    let account_id = ctx
+    let after_cancel = ctx
         .runtime
         .block_on(ctx.client.list_provider_accounts())
         .expect("accounts after cancel")
-        .accounts
-        .first()
-        .expect("account made by the first attempt")
-        .account
-        .id
-        .clone();
+        .accounts;
+    assert_eq!(after_cancel.len(), 1);
+    let created = &after_cancel[0];
+    assert_eq!(created.account.display_alias.as_deref(), Some("첫 계정"));
+    assert_eq!(
+        created.status.auth_state,
+        desk_protocol::AccountAuthState::NeedsLogin
+    );
+    let account_id = created.account.id.clone();
+    assert!(account_id.starts_with("acct_"));
     wait_for_drawn_app(cx, app, window, "still locked after cancel", |app, cx| {
         let pane = app.thread_pane.read(cx);
-        app.provider_accounts_state
-            .accounts
-            .iter()
-            .any(|item| item.account.id == account_id)
-            && app.remote_access.login.read(cx).view().is_none()
+        app.provider_accounts_state.accounts.iter().any(|item| {
+            item.account.id == account_id
+                && item.status.auth_state == desk_protocol::AccountAuthState::NeedsLogin
+        }) && app.remote_access.login.read(cx).view().is_none()
             && pane.start.as_ref().is_some_and(|start| start.locks_send())
     })
     .await;
+    let original_mode = app.read_with(cx, |app, _| app.theme_mode).expect("theme");
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.update(cx, |app, cx| app.set_theme_mode(mode, cx))
+            .expect("switch theme after cancelling login");
+        assert_home_login_banner_geometry(cx, app, window).await;
+        assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+        app.read_with(cx, |app, cx| {
+            assert!(!app.thread_pane.read(cx).can_send());
+        })
+        .expect("first login remains unconfirmed");
+    }
+    let external = ctx
+        .root
+        .join("data")
+        .join("profiles")
+        .join(&account_id)
+        .join("authenticated");
+    for signed_in in [true, false] {
+        if signed_in {
+            std::fs::write(&external, "1").expect("sign in elsewhere");
+        } else {
+            std::fs::remove_file(&external).expect("sign out elsewhere");
+        }
+        let status = ctx
+            .runtime
+            .block_on(ctx.client.probe_provider_account_manual(&account_id))
+            .expect("external account check")
+            .status
+            .auth_state;
+        assert_eq!(
+            status,
+            if signed_in {
+                desk_protocol::AccountAuthState::Ready
+            } else {
+                desk_protocol::AccountAuthState::NeedsLogin
+            }
+        );
+        app.update(cx, |app, _| app.backend.refresh_provider_accounts())
+            .expect("refresh only the account list");
+        wait_for_drawn_app(cx, app, window, "external change", |app, cx| {
+            app.provider_accounts_state
+                .accounts
+                .iter()
+                .any(|item| item.account.id == account_id && item.status.auth_state == status)
+                && app.thread_pane.read(cx).can_send() == signed_in
+        })
+        .await;
+        assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+        assert_eq!(sent(), before, "refresh must not send the draft");
+    }
     app.update(cx, |app, cx| {
+        app.set_theme_mode(original_mode, cx);
         app.provider_accounts_state
             .mark_account_auth_expired(&account_id);
         open_only_claude_login(app, cx);

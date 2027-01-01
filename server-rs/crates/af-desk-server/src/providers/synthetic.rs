@@ -156,6 +156,7 @@ impl ProviderAdapter for SyntheticAdapter {
             reasoning_effort: false,
             strict_live_effort_validation: false,
             visual_decision: VisualDecisionSupport::Unsupported,
+            boxing_decision: VisualDecisionSupport::Unsupported,
         },
         quota_refresh: QuotaRefreshPolicy::NotTracked,
         limit_scope: REGISTRATION.limit_scope,

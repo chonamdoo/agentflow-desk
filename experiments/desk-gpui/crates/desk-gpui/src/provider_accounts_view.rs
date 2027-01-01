@@ -154,6 +154,7 @@ pub enum AccountImpactActionMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountImpactDialogState {
+    pub request: u64,
     pub account_id: String,
     pub mode: AccountImpactActionMode,
     pub loading: bool,
@@ -536,6 +537,14 @@ fn is_reserved_account_name(value: &str) -> bool {
     !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
+pub(crate) fn account_name_conflict(lang: NaraDisplayLang) -> String {
+    lang.text(
+        "이 서비스에서 이미 쓰는 이름이에요. 다른 이름을 입력해 주세요.",
+        "This name is already used for this service. Enter a different name.",
+    )
+    .to_string()
+}
+
 pub fn validate_new_account_name(
     raw_input: &str,
     same_provider_items: &[&ProviderAccountWithStatus],
@@ -580,12 +589,7 @@ pub fn validate_new_account_name(
         normalize_account_name(&other_name).to_lowercase() == target_key
     });
     if has_conflict {
-        return Err(lang
-            .text(
-                "이 서비스에서 이미 쓰는 이름이에요. 다른 이름을 입력해 주세요.",
-                "This name is already used for this service. Enter a different name.",
-            )
-            .to_string());
+        return Err(account_name_conflict(lang));
     }
     Ok(name)
 }
@@ -1167,6 +1171,23 @@ pub fn format_isolated_login_command(cmd: &AccountLoginCommandResponse) -> Strin
 }
 
 impl ProviderAccountsViewState {
+    pub(crate) fn finish_impact(&mut self, request: u64, result: &Result<(), String>) -> bool {
+        let Some(dialog) = &mut self.pending_impact else {
+            return false;
+        };
+        if dialog.request != request || !dialog.submitting {
+            return false;
+        }
+        match result {
+            Ok(()) => self.pending_impact = None,
+            Err(message) => {
+                dialog.submitting = false;
+                dialog.error = Some(message.clone());
+            }
+        }
+        true
+    }
+
     pub fn show_accounts(&self) -> bool {
         !self.accounts_collapsed || self.account_feedback_visible()
     }
@@ -1175,6 +1196,7 @@ impl ProviderAccountsViewState {
         self.error_message.is_some()
             || self.login_command.is_some()
             || self.probing_account_id.is_some()
+            || self.pending_impact.is_some()
     }
 
     pub fn sync_from_snapshot(&mut self, snap: &Snapshot) {
@@ -4477,7 +4499,24 @@ mod tests {
         state.error_message = None;
         state.probing_account_id = Some("probe".into());
         assert!(state.show_accounts());
+        state.pending_impact = Some(AccountImpactDialogState {
+            request: 2,
+            account_id: "selected".into(),
+            mode: AccountImpactActionMode::Disconnect,
+            loading: true,
+            submitting: false,
+            impact: None,
+            error: None,
+        });
         state.probing_account_id = None;
+        assert!(state.show_accounts());
+        state.pending_impact.as_mut().unwrap().loading = false;
+        assert!(state.show_accounts());
+        state.pending_impact.as_mut().unwrap().submitting = true;
+        assert!(state.show_accounts());
+        assert!(state.finish_impact(2, &Err("connection lost".into())));
+        assert!(state.show_accounts());
+        state.pending_impact = None;
         assert!(!state.show_accounts());
         state.accounts_collapsed = false;
         assert!(state.show_accounts());
@@ -6506,6 +6545,29 @@ exit 1
                 name: "Next".to_string(),
             });
         assert!(impact_snapshot_changed(&base, &with_extra_project));
+
+        let mut state = ProviderAccountsViewState {
+            pending_impact: Some(AccountImpactDialogState {
+                request: 2,
+                account_id: base.account_id.clone(),
+                mode: AccountImpactActionMode::Disconnect,
+                loading: false,
+                submitting: true,
+                impact: Some(base),
+                error: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!state.finish_impact(1, &Ok(())));
+        assert!(state.finish_impact(2, &Err("connection lost".into())));
+        assert!(!state.finish_impact(1, &Ok(())));
+        let dialog = state.pending_impact.as_mut().unwrap();
+        assert_eq!(dialog.error.as_deref(), Some("connection lost"));
+        assert!(!dialog.submitting);
+        dialog.request = 3;
+        dialog.submitting = true;
+        assert!(state.finish_impact(3, &Ok(())));
+        assert!(state.pending_impact.is_none());
     }
 
     #[test]

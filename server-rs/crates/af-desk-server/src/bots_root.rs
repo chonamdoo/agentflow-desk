@@ -75,6 +75,7 @@ pub use af_desk_factory::lock;
 pub use af_desk_factory::lsp_manager;
 pub use af_desk_factory::mcp_caller;
 pub use af_desk_factory::mcp_contract;
+pub use af_desk_factory::mcp_env_exec;
 pub use af_desk_factory::mcp_http;
 pub use af_desk_factory::mcp_marketplace_runtime;
 pub use af_desk_factory::mcp_schema_compat;

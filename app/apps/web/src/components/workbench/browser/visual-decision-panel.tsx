@@ -164,6 +164,14 @@ export function VisualDecisionPanel({
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
       if (game) {
+        if (reason === "invalid_visual_decision") {
+          setStatus(
+            ko
+              ? "응답 형식이 맞지 않거나 화면을 볼 수 없습니다 · 다시 부르지 않았습니다. 직접 선택하거나 그림을 볼 수 있는 모델을 고르세요."
+              : "Invalid reply format or model cannot view images · not retried. Choose manually or pick a vision-capable model.",
+          );
+          return;
+        }
         if (reason === "video_unavailable") {
           setStatus(ko ? "새 영상 프레임을 확인할 수 없습니다" : "Fresh video frames unavailable");
           return;
@@ -226,6 +234,12 @@ export function VisualDecisionPanel({
       )
         setStatus(
           ko ? "화면 변경 또는 시간 초과 · 입력 없음" : "Page changed or expired · no input",
+        );
+      else if (reason === "invalid_visual_decision")
+        setStatus(
+          ko
+            ? "응답 형식이 맞지 않거나 화면을 볼 수 없습니다 · 다시 부르지 않았습니다. 직접 선택하거나 그림을 볼 수 있는 모델을 고르세요."
+            : "Invalid reply format or model cannot view images · not retried. Choose manually or pick a vision-capable model.",
         );
       else if (applying)
         setStatus(
@@ -367,7 +381,9 @@ export function VisualDecisionPanel({
                 <span>{ko ? "먼저 봇을 만들어 주세요" : "Create a bot first"}</span>
               ) : botId && options?.length === 0 ? (
                 <span>
-                  {ko ? "사용 가능한 구독 모델이 없습니다" : "No supported subscription model"}
+                  {ko
+                    ? "그림을 볼 수 있는 구독 모델이 없습니다. 그림을 볼 수 있는 모델을 선택해 주세요."
+                    : "No vision-capable subscription model available. Select a model that can view images."}
                 </span>
               ) : null}
               <div className="flex gap-2">

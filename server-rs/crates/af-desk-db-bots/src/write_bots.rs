@@ -9019,6 +9019,7 @@ impl BotsDb<'_> {
                         "SELECT run_id FROM bot_runs \
                          WHERE bot_id = ?1 AND routine_id = ?2 \
                            AND finished_at IS NULL AND state = 'QUEUED' \
+                           AND resumed_from IS NULL \
                            AND NOT EXISTS ( \
                                SELECT 1 FROM bot_restart_continues brc \
                                WHERE brc.kind = 'routine_run' \
@@ -9054,6 +9055,7 @@ impl BotsDb<'_> {
                  WHERE r.routine_id IS NOT NULL \
                    AND r.finished_at IS NULL \
                    AND r.state = 'QUEUED' \
+                   AND r.resumed_from IS NULL \
                    AND b.state = 'active' \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM bot_runs a \

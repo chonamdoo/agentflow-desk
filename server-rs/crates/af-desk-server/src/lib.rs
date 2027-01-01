@@ -92,6 +92,7 @@ pub use af_desk_routes::personal_host;
 pub use af_desk_routes::phone_send;
 mod policy_api;
 pub use af_desk_routes::attachment_mcp;
+pub use af_desk_routes::mcp_env_exec;
 pub use af_desk_routes::policy_shadow;
 pub use af_desk_routes::power_gate;
 pub use af_desk_routes::project_materials;

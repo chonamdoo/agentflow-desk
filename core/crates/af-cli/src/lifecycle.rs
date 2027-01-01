@@ -1003,6 +1003,16 @@ fn decision_hints(
                 "skill_read_pending: read required index-mode skill file(s) in full ({list}), then af continue --worktree {ws}"
             ));
         }
+        Decision::Blocked(Blocked::ProviderUnavailable {
+            category: af_core::taxonomy::ProviderCategory::Auth,
+            exhausted: true,
+            ..
+        }) if stopped_by_reviewer(records) => out.push(format!(
+            "provider_unavailable: stopped on a reviewer login failure — fix the login, then from the project root, outside the worker session, \
+             af policy override provider_retry.max <n> --worktree {ws} --run {} and af continue --worktree {ws} \
+             (<n>: not the current value, at least this review's provider errors so far, at most the run's pinned override_max)",
+            ws.trim_start_matches("int-")
+        )),
         Decision::Done => {
             let left = af_core::decisions::open_non_blocking(records);
             if !left.is_empty() {
@@ -1016,6 +1026,17 @@ fn decision_hints(
         _ => {}
     }
     out
+}
+
+fn stopped_by_reviewer(records: &[Record]) -> bool {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match &record.payload {
+            Payload::ProviderError(error) => Some(error.kind),
+            _ => None,
+        })
+        .is_some_and(|kind| kind == af_core::taxonomy::ProviderKind::Reviewer)
 }
 
 fn target_changed_paths(records: &[Record]) -> Option<Vec<String>> {

@@ -295,3 +295,75 @@ it("filters decisionModels using server supportsBoxing and supportsHorizontal fl
   const models = await decisionModels("http://localhost", "bot", new AbortController().signal);
   expect(models.map((m) => m.model)).toEqual(["aurora-box", "aurora-horiz"]);
 });
+
+it("sends horizontal mode even when a model supports both boxing and horizontal", async () => {
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ assistantMessage: target }))
+    .mockResolvedValueOnce(Response.json({ items: [reply] }));
+  vi.stubGlobal("fetch", fetcher);
+  const dual = {
+    ...selection,
+    model: {
+      ...selection.model,
+      provider: "agy",
+      model: "gemini-4-neon",
+      supportsBoxing: true,
+      supportsHorizontal: true,
+    },
+  };
+  const listeners = new Set<(msg: BrowserServerMessage) => void>();
+  const emit = (msg: BrowserServerMessage) => {
+    for (const listener of listeners) listener(msg);
+  };
+  const channel: BrowserChannel = {
+    decision: vi.fn(() => true),
+    close: vi.fn(),
+    onMessage(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    onConnection: () => () => {},
+    input: vi.fn(),
+    watch: vi.fn(),
+    unwatch: vi.fn(),
+    open: vi.fn(),
+    viewport: vi.fn(),
+    dialog: vi.fn(),
+  };
+  const pending = runVisualDecision(
+    { openChannel: () => channel },
+    dual,
+    new AbortController().signal,
+    vi.fn(),
+  );
+  emit({
+    type: "state",
+    engine: "runner",
+    open: true,
+    watching: false,
+    viewerId: "one",
+    tabs: [{ tabId: "t1", title: "board", url: "about:blank", active: true }],
+  });
+  await Promise.resolve();
+  emit({
+    type: "decision.observed",
+    observationId,
+    tabId: "t1",
+    mediaType: "image/png",
+    data: "AA==",
+    validForMs: 15000,
+  });
+  await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  const init = fetcher.mock.calls[0]?.[1] as RequestInit | undefined;
+  expect(init?.body).toBeDefined();
+  const sentBody = JSON.parse(String(init?.body));
+  expect(sentBody.visualDecision).toBe("horizontal");
+  emit({
+    type: "decision.applied",
+    observationId,
+    choice: "left",
+    sent: true,
+  });
+  await pending;
+});

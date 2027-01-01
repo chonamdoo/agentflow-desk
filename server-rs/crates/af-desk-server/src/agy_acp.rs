@@ -194,6 +194,7 @@ pub struct AcpTurnPlan {
     pub attachments: Vec<SavedChatAttachment>,
     pub extra_readable_dirs: Vec<PathBuf>,
     pub extra_attachment_roots: Vec<PathBuf>,
+    pub require_inline_image: bool,
 }
 
 pub(crate) struct AcpTurnRequest<'a, 'g> {
@@ -246,6 +247,7 @@ enum AcpFailure {
     Exited,
     Silent(String),
     Protocol(String),
+    InvalidVisualDecision(String),
     Io(std::io::Error),
 }
 
@@ -290,7 +292,9 @@ impl AcpFailure {
                     format!("agy acp 프로세스가 응답 전에 종료되었습니다: {tail}")
                 }
             }
-            Self::Silent(message) | Self::Protocol(message) => message.clone(),
+            Self::Silent(message)
+            | Self::Protocol(message)
+            | Self::InvalidVisualDecision(message) => message.clone(),
             Self::Io(err) => format!("agy acp 통신 오류: {err}"),
         }
     }
@@ -2209,6 +2213,7 @@ struct TurnState<F> {
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
     allowed_attachment_roots: Vec<PathBuf>,
+    data_dir: Option<PathBuf>,
     login_dirs: Option<LoginDirs>,
     child_home: Option<PathBuf>,
     has_attachments: bool,
@@ -2286,6 +2291,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             cwd: None,
             readable_dirs: Vec::new(),
             allowed_attachment_roots: Vec::new(),
+            data_dir: None,
             login_dirs: None,
             child_home: None,
             has_attachments: false,
@@ -4840,6 +4846,42 @@ fn has_one_inline_image(blocks: &[Value]) -> bool {
     matches!(blocks,[text,image] if text["type"]=="text" && image["type"]=="image" && image["data"].as_str().is_some_and(|data|!data.is_empty()))
 }
 
+async fn build_verified_acp_prompt_blocks(
+    prompt: &str,
+    plan: &AcpTurnPlan,
+    can_image_prompt: bool,
+    allowed_roots: &[PathBuf],
+    data_dir: Option<&Path>,
+) -> Result<Vec<Value>, AcpFailure> {
+    let is_boxing = matches!(plan.routing, Some(RoutingToolset::Boxing));
+    let requires_image = plan.require_inline_image || is_boxing;
+    if requires_image && !can_image_prompt {
+        return Err(AcpFailure::InvalidVisualDecision(format!(
+            "이 모델은 그림을 볼 수 없어 화면 판단을 실행하지 않았습니다. {}",
+            crate::providers::feature_flags::visual_decision_model_guidance_for(
+                data_dir,
+                is_boxing,
+                Some(plan.provider),
+            )
+        )));
+    }
+    let prompt_blocks =
+        build_acp_prompt_blocks(prompt, &plan.attachments, can_image_prompt, allowed_roots)
+            .await
+            .map_err(|err| match err {
+                AcpFailure::Protocol(msg) if requires_image => {
+                    AcpFailure::InvalidVisualDecision(msg)
+                }
+                other => other,
+            })?;
+    if requires_image && !has_one_inline_image(&prompt_blocks) {
+        return Err(AcpFailure::InvalidVisualDecision(
+            "Visual decision requires one verified inline image".to_owned(),
+        ));
+    }
+    Ok(prompt_blocks)
+}
+
 fn mcp_capabilities(init: &Value) -> (bool, bool) {
     let http_supported = init
         .pointer("/agentCapabilities/mcpCapabilities/http")
@@ -5131,19 +5173,14 @@ where
     }
     state.usage.model = effective_model_for_state(effective_plan, state, &opened.setup);
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
-    let prompt_blocks = build_acp_prompt_blocks(
+    let prompt_blocks = build_verified_acp_prompt_blocks(
         &guarded_prompt,
-        &plan.attachments,
+        plan,
         caps.can_image_prompt,
         &state.allowed_attachment_roots,
+        state.data_dir.as_deref(),
     )
     .await?;
-    if matches!(plan.routing, Some(RoutingToolset::Boxing)) && !has_one_inline_image(&prompt_blocks)
-    {
-        return Err(AcpFailure::Protocol(
-            "Boxing requires an inline image".to_owned(),
-        ));
-    }
     if opened.is_loaded_history() {
         let guard = LoadingHistoryGuard::enter(state);
         conn.drain_buffered_notifications(guard.state).await?;
@@ -6327,6 +6364,10 @@ where
         }
     }
     state.readable_dirs = readable_dirs;
+    state.data_dir = request
+        .sandbox_host
+        .and_then(|host| host.data_dir.as_deref())
+        .map(Path::to_path_buf);
     state.allowed_attachment_roots = build_allowed_attachment_roots(
         request
             .sandbox_host
@@ -6533,6 +6574,14 @@ where
                 reason.user_message(),
             )))
         }
+        Err(TurnInterrupt::Failure(AcpFailure::InvalidVisualDecision(message))) => {
+            settle_child(&mut child, child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
+            state.end_team(TeamEnd::TurnStopped);
+            let _ = collect_stderr(stderr_task).await;
+            Err(state.attach_usage(CliTurnError::new("invalid_visual_decision", message)))
+        }
         Err(TurnInterrupt::Failure(failure)) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
@@ -6673,6 +6722,7 @@ mod tests {
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
             extra_attachment_roots: Vec::new(),
+            require_inline_image: false,
         }
     }
 
@@ -7411,6 +7461,7 @@ mod tests {
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
             extra_attachment_roots: Vec::new(),
+            require_inline_image: false,
         };
         let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
             .await
@@ -12438,6 +12489,60 @@ done
         }));
         assert!(!caps_no.can_image_prompt);
 
+        let mut required_plan = plan(ToolProfile::NoTools);
+        required_plan.require_inline_image = true;
+        required_plan.attachments = plan_with_img.attachments.clone();
+        let verified = build_verified_acp_prompt_blocks(
+            &required_plan.prompt,
+            &required_plan,
+            true,
+            &[root.join("chat-attachments")],
+            None,
+        )
+        .await
+        .expect("verified inline image");
+        assert!(has_one_inline_image(&verified));
+        let no_vision = build_verified_acp_prompt_blocks(
+            &required_plan.prompt,
+            &required_plan,
+            false,
+            &[root.join("chat-attachments")],
+            None,
+        )
+        .await
+        .expect_err("non-vision model must fail before prompt");
+        assert!(
+            matches!(no_vision, AcpFailure::InvalidVisualDecision(ref msg) if msg.contains("그림을 볼 수 있는 모델") && !msg.contains("Antigravity")),
+            "expected InvalidVisualDecision excluding failed provider: {no_vision:?}"
+        );
+        let outside = build_verified_acp_prompt_blocks(
+            &required_plan.prompt,
+            &required_plan,
+            true,
+            &[root.join("other-root")],
+            None,
+        )
+        .await
+        .expect_err("outside allowed root must be rejected");
+        assert!(matches!(outside, AcpFailure::InvalidVisualDecision(_)));
+        #[cfg(unix)]
+        {
+            let link_path = att_dir.join("link.png");
+            std::os::unix::fs::symlink(&png_path, &link_path).expect("symlink");
+            let mut link_plan = required_plan.clone();
+            link_plan.attachments[0].path = link_path;
+            let symlink_err = build_verified_acp_prompt_blocks(
+                &link_plan.prompt,
+                &link_plan,
+                true,
+                &[root.join("chat-attachments")],
+                None,
+            )
+            .await
+            .expect_err("symlink image must be rejected");
+            assert!(matches!(symlink_err, AcpFailure::InvalidVisualDecision(_)));
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -14747,6 +14852,7 @@ for line in sys.stdin:
             extra_attachment_roots: Vec::new(),
             web_url: false,
             surface_session_not_found: false,
+            require_inline_image: false,
         };
         assert_eq!(
             effective_model_for_state(&plan, &state, &json!({})).as_deref(),

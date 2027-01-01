@@ -757,6 +757,14 @@ fn close_routine_run_rows_on_conn(
     if changed == 0 {
         return Ok(false);
     }
+    let routine_id: Option<String> = conn
+        .query_row(
+            "SELECT routine_id FROM bot_runs WHERE run_id = ?1 LIMIT 1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
     let step_state = if target_state == "NEEDS_YOU" {
         "failed"
     } else {
@@ -789,6 +797,24 @@ fn close_routine_run_rows_on_conn(
         }),
         Some(now_ms),
     )?;
+    if routine_id.is_some() {
+        let schedule_action = if target_state == "NEEDS_YOU" {
+            "routine_run_needs_you"
+        } else {
+            "routine_run_failed"
+        };
+        append_schedule_updated_on_conn(
+            conn,
+            &ScheduleUpdatedEvent {
+                action: schedule_action,
+                bot_id: Some(bot_id),
+                routine_id: routine_id.as_deref(),
+                run_id: Some(run_id),
+                paused: None,
+                estop: None,
+            },
+        )?;
+    }
     Ok(true)
 }
 
@@ -1672,8 +1698,26 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
                             "initiatorKind": "owner_routine",
                         })
                     });
+                    let new_wf_id = input_payload
+                        .get("workflowId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            linked_wf_before_close
+                                .as_ref()
+                                .map(|(_, actual_wf_id, _, _)| actual_wf_id.clone())
+                        });
                     if let Some(obj) = input_payload.as_object_mut() {
                         obj.insert("resumedFrom".to_string(), json!(run_id));
+                        if let Some(ref wf_id) = new_wf_id
+                            && obj
+                                .get("workflowId")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| s.trim().is_empty())
+                        {
+                            obj.insert("workflowId".to_string(), json!(wf_id));
+                        }
                         if obj
                             .get("prompt")
                             .and_then(Value::as_str)
@@ -1697,16 +1741,6 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
                          VALUES (?1, ?2, 1, 'llm_turn', 'write_external', 1, 'planned')",
                         params![step_id, new_run_id],
                     )?;
-                    let new_wf_id = input_payload
-                        .get("workflowId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(ToString::to_string)
-                        .or_else(|| {
-                            linked_wf_before_close
-                                .as_ref()
-                                .map(|(_, actual_wf_id, _, _)| actual_wf_id.clone())
-                        });
                     let mut created_wf_run_id: Option<String> = None;
                     if let Some((_, _, _, _)) = linked_wf_before_close.as_ref()
                         && let Some(wf_id) = new_wf_id.as_deref()

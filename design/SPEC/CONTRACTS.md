@@ -1922,6 +1922,7 @@ gates:
   - 실제 검증기 연결 전(Phase B)에는 미연결 `delegate_af` 실행과 승인 소비를 거절한다. 연결 후(Phase D)에는 승인 소비, 위임 제출 기록, `workflow_af_delegations` 연결, `RUNNING` 전이를 하나의 트랜잭션에서 기록한다. 실행 상태에는 선택적 위임 진행 정보를 추가할 수 있다.
   - 위임 단계는 §26.2 위임 완료 검증의 조건 1–3을 통과한 동일 `af_run_id`, 저장소, 단계의 `DONE_VERIFIED`와 유효한 `af_run_seals`를 같은 트랜잭션에서 확인할 때만 한 번 완료한다. 이후 다음 단계를 실행하거나 마지막 단계이면 `SUCCEEDED`로 전이한다. 다른 실행·저장소·단계·이전 세대에서 도착한 늦은 증거는 무시하고 현재 실행의 `RUNNING` 상태를 유지한다. 현재 실행의 완료 증거 누락·변조 판정 실패·봉인 해시 불일치·봉인 누락은 `FAILED`로 종결한다.
   - 정의 변경·상태 손상으로 무효화된 `NEEDS_YOU` 실행은 소유자 취소만 허용하고 늦게 도착한 `DONE_VERIFIED`·봉인은 무시한다. 종결 이후 도착한 응답은 실행 상태를 변경하지 않는다. 과거 `SUCCEEDED` 기록은 재작성하지 않는다.
+- **놓친 워크플로 예약 건너뛰기(#5216, 소유자 결정 2027-01-02).** 봇 워크플로 예약(`type: "schedule"`)은 예정 시각에서 10분 넘게 지난 회차를 실행하지 않고 건너뛴다. 정확히 10분 늦은 회차는 실행하고, 그보다 늦으면 건너뛴다. 이 규칙은 봇 루틴의 `missedPolicy`와 자동화의 `catchUpMissed`에는 적용하지 않는다.
 
 ### 26.3 Desk 봇 `estop`과 코딩 `af` 중단의 비침범 (`M-07`, `F-05`, `F-06`)
 
@@ -2681,7 +2682,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | `providers[].capabilities` | `skillSwitches` | 불리언 | 스킬을 하나씩 켜고 끌 수 있는지 |
 | `providers[].capabilities` | `mcpSse` | 불리언 | CLI가 SSE 방식 MCP 서버에 직접 연결하는지. CLI 자체 설정에 SSE를 쓸 수 있는지 고를 때 본다. 서버가 바꿔 주는 경우(§30.5)는 `false`다 |
 | `providers[].capabilities` | `mcpSseInstalls` | 불리언 | 마켓플레이스에 등록한 SSE 방식 MCP 서버를 턴에 붙일 수 있는지. 직접 연결과 서버가 바꿔 주는 경우(§30.5)가 `true`다 |
-| `providers[].capabilities` | `visualDecision` | `every_model`, `listed_models`, `unsupported` | 화면을 보고 다음 동작을 고를 수 있는 모델의 범위 |
+| `providers[].capabilities` | `visualDecision` | `every_model`, `listed_models`, `unsupported` | 화면을 보고 다음 동작을 고를 수 있는 모델의 범위 (`#5005`: 네 제공자 모두 `every_model`. `boxing_decision`은 별도 설명자 필드로 구분하며, `TurnOutput::AcpEvents` 답 글 형식 검사는 Class B 보완으로 `AFDESK_B_OFF=1`·`AF_B_OFF=1`에서 닫힌다. `promptCapabilities.image != true`이거나 미지원 모델이면 스폰·프롬프트 전에 그림을 볼 수 있는 모델을 안내하고, 응답 형식 오류 시 재호출 0회로 사용자 선택으로 넘긴다) |
 | `runner.providers[].capabilities` | `approvals` | 불리언 | 실행 중 도구 승인을 물어보고 답을 받을 수 있는지 (`Capabilities::live_tool_approval`에서 도출. `auto_edit_tool_approval`이 `true`여도 `live_tool_approval`이 전제다) |
 | `runner.providers[].capabilities` | `vendorHistory` | 불리언 | CLI 자체 앱 목록에서 이 서버가 시작한 대화를 숨길 수 있는지 (`Capabilities::history_hide`에서 도출. `providers[].capabilities.historyHide`와 같은 원천 필드다) |
 | `runner.providers[].models[]` | `contextWindow` | 토큰 수(정수) | 모델의 문맥 크기. CLI가 보고한 값이 서버 표보다 우선한다 |
@@ -6833,6 +6834,12 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §20.2와 §30.9 ⑧에 `bot_restart_continues`, `bot_chat_messages.resumed_from`, `bot_runs.resumed_from`, 멈춤 선기록, 답 ID 접두사 한정 프로세스 검사, `tool_events_json` 외부 MCP 첨부 표시 보존, `done`/사전 `failed` 답의 루틴 정합 닫기와 단일 재실행을 구현 반영했다. 팀(§54.7)은 별도 PR로 남긴다. | 서버 재시작 뒤 끊긴 봇 답과 루틴을 외부 부작용·직접 API 이중 실행 없이 1회 안전하게 이어 하기 위함이다. | `af-desk-db-bots`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
+
+### 2027-01-02 · 놓친 워크플로 예약 건너뛰기 (#5216)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.2에 예정 시각에서 10분 넘게 지난 봇 워크플로 예약 회차를 실행하지 않고 건너뛰는 규칙(정확히 10분 늦은 회차는 실행, 루틴 `missedPolicy`·자동화 `catchUpMissed` 미적용)을 더했다. | 빈 커서나 지연된 확인에서 지난 예약이 뒤늦게 실행되는 일을 막기로 소유자가 정했다(2027-01-02, `#5216`). | `af-desk-server` |
 
 ### 2027-01-02 · 팀원까지 합친 사용량, 도는 값과 확정값 (#4988)
 

@@ -80,14 +80,19 @@ type Selection = {
   goal: string;
 };
 
-async function answerFor(selection: Selection, frame: Observed, signal: AbortSignal) {
+async function answerFor(
+  selection: Selection,
+  frame: Observed,
+  signal: AbortSignal,
+  mode: "boxing" | "horizontal",
+) {
   const { origin, botId, model, effort, goal } = selection;
   const path = `/${encodeURIComponent(botId)}/messages`;
   const receipt = BrowserDecisionReceipt.parse(
     await request(origin, path, signal, {
       clientMessageId: crypto.randomUUID(),
       content: goal,
-      visualDecision: model.supportsBoxing ? "boxing" : "horizontal",
+      visualDecision: mode,
       modelSelection: {
         provider: model.provider,
         accountId: model.accountId,
@@ -164,6 +169,7 @@ export async function runBoxing(
             subscription,
             preview,
             AbortSignal.any([signal, AbortSignal.timeout(40000)]),
+            "boxing",
           ),
         ),
       );
@@ -249,7 +255,7 @@ export async function runVisualDecision(
     const remaining = Math.floor(frame.validForMs - (performance.now() - start));
     if (remaining <= 0) throw new Error("stale_observation");
     const valid = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
-    const answer = await answerFor(selection, frame, valid);
+    const answer = await answerFor(selection, frame, valid, "horizontal");
     valid.throwIfAborted();
     if (performance.now() - start >= frame.validForMs) throw new Error("stale_observation");
     applying();

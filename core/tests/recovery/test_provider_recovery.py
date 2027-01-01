@@ -104,6 +104,87 @@ def test_reviewer_respawn_waits_for_the_backoff_and_launches_nothing_before_it(a
     assert sh.ledger_path(rp, body["run"]).read_bytes() == ledger
 
 
+HOST = {"CLAUDECODE": "1"}
+NOT_LOGGED_IN = {"stdout": "Not logged in \u00b7 Please run /login", "exit": 1, "usd": 0,
+                 "envelope": {"is_error": True}}
+
+
+def _diagnoses(rp, body) -> dict[int, Path]:
+    directory = lf.run_dir(rp.common, body["run"]) / "review"
+    return {int(p.name.split(".")[0]): p for p in directory.glob("*.unavailable.json")}
+
+
+def test_a_login_failure_relaunches_no_reviewer_until_a_person_overrides(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6 해소 표·§21(2027-01-02, agentflow-desk#5200): Claude reviewer의 `Not logged in · Please run /login`은 `provider.error{auth}` → `blocked{auth, retry_after: null, exhausted: true}`이고, 단순 `continue`는 이미 승인한 Codex도 Claude도 다시 띄우지 않는다; `review/<seq>.unavailable.json`이 남고, 로그인을 고친 사람의 `policy override provider_retry.max` 뒤 같은 run이 두 승인으로 `done`이다."""
+    rp, body, _ = _setup(af_bin, tmp_path, [0])
+    _, first = rh.to_review(rp, body, rh.config(tmp_path, {"claude": NOT_LOGGED_IN}))
+    waits = {"decision": "blocked", "reason": "provider_unavailable", "category": "auth",
+             "retry_after": None, "exhausted": True}
+    assert rh.decision(first) == waits, first.stdout + first.stderr
+    assert any(line.startswith("review_auth:") for line in first.stderr.splitlines())
+    assert "af policy override provider_retry.max" in first.stderr
+    [error] = vh.of_type(rp, body, "provider.error")
+    [(seq, kept)] = _diagnoses(rp, body).items()
+    assert seq == error["seq"] and kept.stat().st_mode & 0o777 == 0o600
+    assert json.loads(kept.read_text()) == {"reviewer": "claude", "cause": "not_authenticated", "exit_code": 1,
+                                            "signal": None, "evidence": None}
+    assert len(rh.launches(rp, "codex")) == len(rh.launches(rp, "claude")) == 1
+    renders = len(rh.reviewer_renders(rp, body))
+    rh.config(tmp_path, {"claude": {"model": MODEL}})
+    for _ in range(2):
+        again = vh.cont(rp, body)
+        assert rh.decision(again) == waits, again.stdout + again.stderr
+    assert len(rh.reviewer_renders(rp, body)) == renders and len(_errors(rp, body)) == 1
+    raised = sh.af(rp, "policy", "override", "provider_retry.max", "4", "--worktree", body["ws"]["name"],
+                   "--run", body["run"], extra_env=HOST)
+    assert raised.returncode == 0, raised.stdout + raised.stderr
+    done = vh.cont(rp, body)
+    assert rh.decision(done) == {"decision": "done"}, done.stdout + done.stderr
+    replay = sh.af(rp, "replay", "--run", body["run"])
+    assert json.loads(replay.stdout)["verdict"] == "reproduced", replay.stdout
+
+
+def test_every_recorded_auth_failure_is_named_as_one(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §21·§35 14(2027-01-02, agentflow-desk#5200): reviewer `provider.error{auth}`이면 문구와 무관하게 진단 사본은 `not_authenticated`이고 `review_auth:`가 나온다."""
+    for name, text, fields in (("revoked", "OAuth token revoked", {}), ("status", "refused", {"error_status": 401}),
+                               ("kind", "refused", {"error": "authentication_failed"})):
+        (tmp_path / name).mkdir()
+        rp, body, _ = _setup(af_bin, tmp_path / name, [0])
+        failing = {"stdout": text, "exit": 1, "usd": 0, "envelope": {"is_error": True, **fields}}
+        _, result = rh.to_review(rp, body, rh.config(tmp_path / name, {"claude": failing}))
+        assert [e["category"] for e in _errors(rp, body)] == ["auth"], name
+        [kept] = _diagnoses(rp, body).values()
+        assert json.loads(kept.read_text())["cause"] == "not_authenticated", name
+        assert [l for l in result.stderr.splitlines() if l.startswith("review_auth:")], (name, result.stderr)
+
+
+def test_an_outage_that_drops_a_verdict_still_keeps_a_diagnosis(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §21(2027-01-02, agentflow-desk#5200): 깨끗하게 끝나 판정을 냈어도 비소비 `provider.error`라 `evidence.review`가 없으면 진단 사본(`no_verdict`)이 남는다."""
+    rp, body, _ = _setup(af_bin, tmp_path, [30])
+    dropped = {**OVERLOADED, "stdout": "verdict: approve\n", "exit": 0}
+    rh.to_review(rp, body, rh.config(tmp_path, {"claude": dropped}))
+    [error] = vh.of_type(rp, body, "provider.error")
+    [(seq, kept)] = _diagnoses(rp, body).items()
+    assert seq == error["seq"] and json.loads(kept.read_text())["cause"] == "no_verdict"
+    assert "claude" not in [r["payload"]["reviewer"] for r in rh.reviews(rp, body)]
+
+
+def test_an_outage_keeps_its_redacted_diagnosis_and_its_retry(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §21(2027-01-02, agentflow-desk#5200): `evidence.review`가 없는 일시 장애도 `provider.error`의 seq로 `review/<seq>.unavailable.json`을 남기고(비밀 줄은 `<redacted>`), Decision은 지금처럼 backoff 재시도다."""
+    secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+    rp, body, _ = _setup(af_bin, tmp_path, [30])
+    table = {"claude": {**OVERLOADED, "stderr": f"EPERM: cannot use {secret}\n"}}
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, table))
+    assert rh.decision(result) == {"decision": "blocked", "reason": "provider_unavailable", "category": "overloaded",
+                                   "retry_after": 30, "exhausted": False}, result.stdout + result.stderr
+    [error] = vh.of_type(rp, body, "provider.error")
+    [(seq, kept)] = _diagnoses(rp, body).items()
+    assert seq == error["seq"] and kept.stat().st_mode & 0o777 == 0o600
+    assert json.loads(kept.read_text()) == {"reviewer": "claude", "cause": "access_denied", "exit_code": 1,
+                                            "signal": None, "evidence": "<redacted>"}
+    assert secret not in kept.read_text() + result.stdout + result.stderr
+
+
 # --- the provider_retry generation property ---------------------------------------------
 
 BACKOFF = [30, 120, 600]

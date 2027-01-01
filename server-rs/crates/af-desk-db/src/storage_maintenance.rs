@@ -23,6 +23,17 @@ use rusqlite::{Connection, params};
 
 use crate::migrate::{DbError, DeskDb};
 
+fn close_pending_bot_restart_for_conversation_on_tx(
+    tx: &Connection,
+    conversation_id: &str,
+) -> Result<usize, DbError> {
+    crate::bot_restart_continue::close_pending_for_conversation_on_conn(
+        tx,
+        conversation_id,
+        crate::bot_restart_continue::BotRestartContinueReason::Stopped,
+    )
+}
+
 pub fn apply_migrations_to_staged_db_path(
     staged_db_path: &Path,
     migrations_dir: Option<&Path>,
@@ -105,8 +116,11 @@ impl DeskDb {
         }
         let bot = self.get_bot(bot_id)?;
         let canonical_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
-        BaseDb(&self.handle)
-            .enqueue_bot_conversation_purge_for_canonical(&canonical_bot_id, conversation_id)
+        BaseDb(&self.handle).enqueue_bot_conversation_purge_for_canonical(
+            &canonical_bot_id,
+            conversation_id,
+            close_pending_bot_restart_for_conversation_on_tx,
+        )
     }
 
     pub fn run_history_purge_batch(

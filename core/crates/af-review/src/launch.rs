@@ -600,6 +600,7 @@ pub fn unauthenticated(provider: &str, stdout: &[u8], stderr: &[u8]) -> bool {
             "Invalid API key",
             "Please run /login",
             "Not logged in",
+            "OAuth token revoked",
             "authentication_error",
         ],
         _ => &[],
@@ -609,6 +610,20 @@ pub fn unauthenticated(provider: &str, stdout: &[u8], stderr: &[u8]) -> bool {
     signatures
         .iter()
         .any(|s| out.contains(s) || err.contains(s))
+}
+
+pub fn claude_login_missing(result: &str) -> bool {
+    const SEGMENTS: [&str; 4] = [
+        "Not logged in",
+        "Invalid API key",
+        "OAuth token revoked",
+        "Please run /login",
+    ];
+    let line = result.trim();
+    !line.contains('\n')
+        && line
+            .split(" \u{b7} ")
+            .any(|segment| SEGMENTS.contains(&segment.trim()))
 }
 
 /// The stderr line a Codex outage was decided from, and the signature that
@@ -712,6 +727,31 @@ mod tests {
             provider: provider.to_owned(),
             model: model.map(str::to_owned),
             effort: None,
+        }
+    }
+
+    #[test]
+    fn only_the_cli_login_notice_itself_is_a_missing_login() {
+        for notice in [
+            "Not logged in \u{b7} Please run /login",
+            "Invalid API key \u{b7} Please run /login\n",
+            "Invalid API key \u{b7} Fix external API key",
+            "OAuth token revoked \u{b7} Please run /login",
+            "Please run /login \u{b7} API Error: 401 refused",
+            "Not logged in",
+        ] {
+            assert!(claude_login_missing(notice), "{notice}");
+        }
+        for other in [
+            "",
+            "API Error: 503 Service Unavailable",
+            "API Error: 429 rate_limit_error",
+            "Request timed out",
+            "The page prints Not logged in when the session ends",
+            "src/auth.rs:3 returns \"Please run /login\" on a timeout",
+            "## Review\nNot logged in \u{b7} Please run /login\nverdict: approve",
+        ] {
+            assert!(!claude_login_missing(other), "{other}");
         }
     }
 

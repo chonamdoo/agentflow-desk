@@ -828,10 +828,26 @@ impl DeskClient {
         &self,
         req: &CreateProviderAccountRequest,
     ) -> Result<ProviderAccountWithStatus, DeskError> {
+        self.create_provider_account_with_id(req, None).await
+    }
+
+    pub async fn create_provider_account_with_id(
+        &self,
+        req: &CreateProviderAccountRequest,
+        id: Option<&str>,
+    ) -> Result<ProviderAccountWithStatus, DeskError> {
+        #[derive(Serialize)]
+        struct Create<'a> {
+            #[serde(flatten)]
+            account: &'a CreateProviderAccountRequest,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            id: Option<&'a str>,
+        }
+
         let url = self.config().http_url("api/provider-accounts")?;
         let response = self
             .authorized_request(Method::POST, url)?
-            .json(req)
+            .json(&Create { account: req, id })
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;

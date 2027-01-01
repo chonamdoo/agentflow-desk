@@ -133,8 +133,59 @@ pub fn supports_subagent_stop(raw: &str) -> bool {
     capabilities_of(raw).is_some_and(|capabilities| capabilities.subagent_stop)
 }
 
-pub fn chooses_screen_action_by_move_calls(raw: &str) -> bool {
-    SupportedProvider::from_id(raw).is_ok_and(|provider| provider.stream_dialect().is_none())
+pub const UNSHIP_TRIGGER: &str = "Remove UNSHIP_TRIGGER, is_acp_visual_text_validation_disabled(), the AcpEvents branch inside supports_horizontal_visual_decision() (keeping the function itself), the wrapper functions in bot_chat_runner/visual_decision.rs (is_acp_text_validation_disabled, supports_horizontal), acp_class_b_off in DecisionFormat::for_output, acp_off in visual_decision_model_guidance_for, and the TurnOutput::AcpEvents branch in DecisionFormat::for_output/configure once every ACP provider enforces JSON Schema structured output natively on session/prompt (ADR-0002 §2.3). After removal, bind the native ACP schema parameter directly.";
+
+pub fn is_acp_visual_text_validation_disabled() -> bool {
+    crate::mcp_schema_compat::is_class_b_disabled()
+}
+
+pub fn supports_horizontal_visual_decision(provider: SupportedProvider, model: &str) -> bool {
+    let desc = provider.descriptor();
+    if !desc.capabilities.images || !desc.models.visual_decision.supports(model) {
+        return false;
+    }
+    match desc.turn.output {
+        super::TurnOutput::Stream(_) => true,
+        super::TurnOutput::AcpEvents => !is_acp_visual_text_validation_disabled(),
+    }
+}
+
+pub fn supports_boxing_visual_decision(provider: SupportedProvider, model: &str) -> bool {
+    provider.supports_boxing_decision(model)
+}
+
+pub fn visual_decision_model_guidance_for(
+    data_dir: Option<&std::path::Path>,
+    boxing: bool,
+    excluded: Option<SupportedProvider>,
+) -> String {
+    let acp_off = is_acp_visual_text_validation_disabled();
+    let names: Vec<&str> = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| Some(*provider) != excluded)
+        .filter(|provider| super::read_only_supported(data_dir, *provider))
+        .filter_map(|provider| {
+            let desc = provider.descriptor();
+            if !desc.capabilities.images {
+                return None;
+            }
+            let supported = if boxing {
+                desc.models.boxing_decision != super::VisualDecisionSupport::Unsupported
+            } else {
+                desc.models.visual_decision != super::VisualDecisionSupport::Unsupported
+                    && (matches!(desc.turn.output, super::TurnOutput::Stream(_)) || !acp_off)
+            };
+            supported.then_some(desc.display_name)
+        })
+        .collect();
+    if names.is_empty() {
+        "그림을 볼 수 있는 다른 모델을 선택해 주세요.".to_string()
+    } else {
+        format!(
+            "그림을 볼 수 있는 모델({})을 선택해 주세요.",
+            names.join(", ")
+        )
+    }
 }
 
 pub const SHARED_PROJECT_SKILLS_DIR: &str = ".agent-flow/skills";
@@ -364,7 +415,6 @@ mod tests {
         }
         assert!(capabilities_of("newcli").is_none());
         assert!(!supports_subagent_stop("newcli"));
-        assert!(!chooses_screen_action_by_move_calls("newcli"));
         assert!(!reads_project_skill_dir("newcli", ".agents/skills"));
         assert_eq!(sole_reader_of_project_skill_dir(".agents/skills"), None);
         assert_eq!(

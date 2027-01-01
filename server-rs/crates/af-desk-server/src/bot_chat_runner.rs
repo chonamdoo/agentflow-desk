@@ -975,7 +975,7 @@ enum BoundDirectMemory {
 }
 
 pub struct BotChatTurn {
-    visual_decision: bool,
+    visual_decision: Option<visual_decision::VisualDecisionMode>,
     pub(crate) model_selection: Option<ChatTurnModel>,
     pub(crate) subscription_only: bool,
     pub(crate) effort_override: Option<String>,
@@ -1068,7 +1068,7 @@ impl BotChatTurn {
 
     fn clone_for_subagent(&self) -> Self {
         Self {
-            visual_decision: false,
+            visual_decision: None,
             model_selection: self.model_selection.clone(),
             subscription_only: self.subscription_only,
             effort_override: self.effort_override.clone(),
@@ -1441,18 +1441,18 @@ fn prepare_chat_turn(
     } else {
         None
     };
-    let visual_decision = body.get("visualDecision").is_some();
-    if visual_decision
+    let visual_decision = body.get("visualDecision").map(|raw| {
+        raw.as_str()
+            .and_then(visual_decision::VisualDecisionMode::parse)
+    });
+    if visual_decision.is_some()
         && (direct != Some(af_protocol::policy::ElevationGrant::Owner)
             || memory_boundary != MemoryInjectionBoundary::DirectOwner
             || delegation.is_some()
             || is_deep_drill_bot(&bot)
             || direct_cwd.is_some()
             || body.get("proposedAction").is_some()
-            || !matches!(
-                body.get("visualDecision").and_then(Value::as_str),
-                Some("horizontal" | "boxing")
-            )
+            || visual_decision == Some(None)
             || !matches!(uploads.files(), [image] if image.is_image))
     {
         return Err(DbError::InvalidInput {
@@ -1460,6 +1460,7 @@ fn prepare_chat_turn(
             message: "An isolated, single-pass owner turn with one image is required".to_owned(),
         });
     }
+    let visual_decision = visual_decision.flatten();
     let ((result, attachments), ticket) = registry.enqueue_with_commit(|| {
         let result = db.upsert_checked_bot_chat_turn_with_hook(
             &canonical_id,
@@ -7961,7 +7962,7 @@ async fn resolve_bot_execution_target(
         && turn.initiator_kind == UsageInitiatorKind::Owner
         && turn.memory_boundary == MemoryInjectionBoundary::DirectOwner
         && is_direct_origin;
-    let visual_decision = turn.visual_decision;
+    let visual_decision = turn.visual_decision.is_some();
     let has_delegation = turn.delegation.is_some();
     let model_selection = turn.model_selection.clone();
     let requested_effort =
@@ -8220,7 +8221,7 @@ async fn run_direct_api_turn(
     {
         return Err(bot_db_error(direct_api_owner_only_error()));
     }
-    if turn.visual_decision {
+    if turn.visual_decision.is_some() {
         return Err(CliTurnError::new(
             "invalid_visual_decision",
             "Direct API runtimes do not support visual decision turns",
@@ -8734,8 +8735,8 @@ async fn run_bot_passes(
         }
         BotExecutionTarget::Installed(_) => {}
     }
-    if turn.visual_decision {
-        return visual_decision::run(runtime, turn, cancel, tool_events).await;
+    if let Some(mode) = turn.visual_decision {
+        return visual_decision::run(runtime, turn, mode, cancel, tool_events).await;
     }
     let (delegation_context, delegation_events) =
         resolve_direct_delegation_context(runtime, turn, cancel.as_deref_mut()).await?;
@@ -9450,7 +9451,7 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     let mut awake_guard = None;
     let mut result: Result<BotTurnOutcome, CliTurnError> = async {
         if matches!(turn.origin, BotChatOrigin::Direct) {
-            let unsupported = turn.visual_decision
+            let unsupported = turn.visual_decision.is_some()
                 || turn.delegation.is_some()
                 || turn.improvement_phase.is_some()
                 || turn.pinned_skill.is_some()
@@ -9824,7 +9825,7 @@ pub fn claim_and_prepare_resumed_bot_message_turn(
         claimed.user_prompt
     );
     Ok(BotChatTurn {
-        visual_decision: false,
+        visual_decision: None,
         model_selection,
         subscription_only: true,
         effort_override,
