@@ -2893,3 +2893,351 @@ async fn desktop_keep_awake_live_settings_patch_toggles_active_turn_hold() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn grok_text_only_one_shot_generates_title_rejects_permissions_and_recovers() {
+    let root = unique_temp_dir("grok-one-shot-e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let work_dir = root.join("work");
+    let log_path = root.join("grok-calls.jsonl");
+    let mode_path = root.join("utility-mode.txt");
+    for dir in [&data_dir, &lock_dir, &work_dir] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let fake_grok = root.join("grok");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+LOG = {log_path:?}
+MODE_FILE = {mode_path:?}
+args = sys.argv[1:]
+if args == ["whoami"] or args[:2] == ["whoami", "--format"]:
+    print(json.dumps({{"isAuthenticated": True, "authMethod": "subscription", "userId": "grok-u1"}}))
+    sys.exit(0)
+if args == ["models"]:
+    print("Available models:\n  * grok-4.7 (default)\n")
+    sys.exit(0)
+
+is_no_tools = False
+for i in range(len(args) - 1):
+    if args[i] == "--deny" and args[i + 1] == "*":
+        is_no_tools = True
+
+mode = "ok"
+if os.path.exists(MODE_FILE):
+    with open(MODE_FILE, "r", encoding="utf-8") as f:
+        mode = f.read().strip() or "ok"
+
+record = {{
+    "isNoTools": is_no_tools,
+    "mode": mode,
+    "args": args,
+    "env": {{
+        "GROK_WORKFLOWS": os.environ.get("GROK_WORKFLOWS"),
+        "GROK_CLAUDE_MCPS_ENABLED": os.environ.get("GROK_CLAUDE_MCPS_ENABLED"),
+        "GROK_CURSOR_MCPS_ENABLED": os.environ.get("GROK_CURSOR_MCPS_ENABLED"),
+    }},
+    "events": [],
+    "permissionReply": None,
+}}
+
+def write_log():
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+pending_prompt_id = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method is None:
+        if rid == 900:
+            record["permissionReply"] = msg.get("result")
+            if pending_prompt_id is not None:
+                send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": "s1",
+                        "update": {{
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {{"type": "text", "text": "POLLUTED_TITLE"}}
+                        }}
+                    }}
+                }})
+                send({{"jsonrpc": "2.0", "id": pending_prompt_id, "result": {{"stopReason": "end_turn"}}}})
+                pending_prompt_id = None
+        continue
+    record["events"].append({{"method": method, "params": msg.get("params")}})
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "s1", "modes": {{"currentModeId": "default"}}}}}})
+    elif method == "session/resume":
+        send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32600, "message": "resume forbidden"}}}})
+    elif method == "_x.ai/hooks/list":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"result": {{"hooks": [
+            {{"name": "plugin/desk-ask-first/0", "matcher": "^Bash$", "disabled": False}},
+            {{"name": "plugin/desk-ask-first/1", "matcher": "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$", "disabled": False}}
+        ]}}}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": []}}}})
+    elif method == "session/prompt":
+        if is_no_tools and mode == "fail":
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32000, "message": "simulated failure"}}}})
+            continue
+        if is_no_tools and mode == "ask_permission":
+            pending_prompt_id = rid
+            send({{
+                "jsonrpc": "2.0",
+                "id": 900,
+                "method": "session/request_permission",
+                "params": {{
+                    "sessionId": "s1",
+                    "toolCall": {{"toolCallId": "tc-1", "title": "Edit", "kind": "edit"}},
+                    "options": [
+                        {{"optionId": "allow", "kind": "allow_once"}},
+                        {{"optionId": "reject", "kind": "reject_once"}}
+                    ]
+                }}
+            }})
+            continue
+        text = "Grok Auto Title" if is_no_tools else "Main answer done"
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "s1",
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": text}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+    else:
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+
+write_log()
+"#,
+        log_path = log_path.display().to_string(),
+        mode_path = mode_path.display().to_string(),
+    );
+    fs::write(&fake_grok, script).expect("write fake grok");
+    fs::set_permissions(&fake_grok, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let srv = spawn_server(test_config(data_dir, lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+    srv.set_test_provider_bin(Some(fake_grok));
+
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": { "default": "grok", "disabled": ["claude"] },
+            "followups": { "enabled": false },
+            "utilityModel": {
+                "provider": "grok",
+                "model": null,
+                "jobs": {
+                    "sessionTitles": true,
+                    "followups": false,
+                    "noticeSummaries": true,
+                    "handoffSummaries": true
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let read_utility_logs = || -> Vec<Value> {
+        let Ok(raw) = fs::read_to_string(&log_path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["isNoTools"] == true)
+            .collect()
+    };
+
+    let run_case = |mode: &str, prompt: &str| {
+        let mode_path = mode_path.clone();
+        let work_dir = work_dir.clone();
+        let prompt = prompt.to_string();
+        let mode = mode.to_string();
+        async move {
+            fs::write(&mode_path, &mode).expect("write mode");
+            let (status, created) = http_req(
+                port,
+                Method::POST,
+                "/api/sessions",
+                Some(json!({ "provider": "grok", "cwd": work_dir.display().to_string() })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let sid = created["sessionId"].as_str().expect("sid").to_string();
+            let (status, sent) = http_req(
+                port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": prompt })),
+            )
+            .await;
+            assert!(status.is_success(), "{status} {sent}");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let (_, sess) =
+                    http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+                if sess["session"]["status"] == "idle" {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "session idle timeout: {sess}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            sid
+        }
+    };
+
+    let sid_ok = run_case("ok", "hello grok ok").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let final_ok_title = loop {
+        let (_, sess) = http_req(port, Method::GET, &format!("/api/sessions/{sid_ok}"), None).await;
+        let current = sess["session"]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if current == "Grok Auto Title" {
+            break current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected auto title, got {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(final_ok_title, "Grok Auto Title");
+    let ok_logs = read_utility_logs();
+    assert_eq!(ok_logs.len(), 1, "{ok_logs:?}");
+    let ok_args: Vec<&str> = ok_logs[0]["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for flag in [
+        "--no-memory",
+        "--disable-web-search",
+        "--no-subagents",
+        "--no-leader",
+        "agent",
+        "stdio",
+    ] {
+        assert!(ok_args.contains(&flag), "{ok_args:?}");
+    }
+    assert!(
+        ok_args.windows(2).any(|w| w == ["--deny", "*"]),
+        "{ok_args:?}"
+    );
+    assert!(
+        ok_args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "default"]),
+        "{ok_args:?}"
+    );
+    let expected_sandbox = if cfg!(target_os = "macos") {
+        "off"
+    } else {
+        "workspace"
+    };
+    assert!(
+        ok_args
+            .windows(2)
+            .any(|w| w == ["--sandbox", expected_sandbox]),
+        "{ok_args:?}"
+    );
+    assert_eq!(ok_logs[0]["env"]["GROK_WORKFLOWS"], "0");
+    assert_eq!(ok_logs[0]["env"]["GROK_CLAUDE_MCPS_ENABLED"], "false");
+    assert_eq!(ok_logs[0]["env"]["GROK_CURSOR_MCPS_ENABLED"], "false");
+    let events = ok_logs[0]["events"].as_array().expect("events");
+    assert!(
+        events.iter().all(|e| e["method"] != "session/resume"),
+        "{events:?}"
+    );
+    let session_new = events
+        .iter()
+        .find(|e| e["method"] == "session/new")
+        .expect("session/new");
+    assert_eq!(session_new["params"]["mcpServers"], json!([]));
+
+    let sid_perm = run_case("ask_permission", "hello grok perm").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if read_utility_logs().len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "permission utility call missing"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let perm_logs = read_utility_logs();
+    assert_eq!(perm_logs.len(), 2, "{perm_logs:?}");
+    assert_eq!(
+        perm_logs[1]["permissionReply"]["outcome"]["optionId"], "reject",
+        "{:?}",
+        perm_logs[1]["permissionReply"]
+    );
+    let (_, perm_sess) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid_perm}"),
+        None,
+    )
+    .await;
+    assert_eq!(perm_sess["session"]["status"], "idle");
+    assert_eq!(perm_sess["session"]["title"], "hello grok perm");
+
+    let sid_fail = run_case("fail", "hello grok fail").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if read_utility_logs().len() >= 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fail utility call missing"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let fail_logs = read_utility_logs();
+    assert_eq!(fail_logs.len(), 3, "{fail_logs:?}");
+    let (_, fail_sess) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid_fail}"),
+        None,
+    )
+    .await;
+    assert_eq!(fail_sess["session"]["status"], "idle");
+    assert_eq!(fail_sess["session"]["title"], "hello grok fail");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

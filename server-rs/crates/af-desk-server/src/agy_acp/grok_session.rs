@@ -534,7 +534,10 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         let read_only = self.state.tool_profile == ToolProfile::ReadOnlyExplorer
             || policy == TurnPermissionPolicy::ReadOnly;
         let kind = tool_call.get("kind").and_then(Value::as_str);
-        let refused = !self.state.capture_updates
+        let no_tools = self.state.tool_profile == ToolProfile::NoTools
+            || policy == TurnPermissionPolicy::UnattendedReject;
+        let refused = no_tools
+            || !self.state.capture_updates
             || !self.comes_from_team(params)
             || self.state.touches_closed_login_dir(params)
             || is_interaction_tool_call(tool_call)
@@ -704,6 +707,14 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             .join(", ");
         let answered = !self.said.is_empty();
         let error = match stop_reason {
+            "end_turn" | "cancelled"
+                if self.state.tool_profile == ToolProfile::NoTools && !self.denied.is_empty() =>
+            {
+                Some((
+                    "tool_denied",
+                    format!("이 대화의 권한으로 쓸 수 없는 도구라 멈췄습니다: {denied_tools}"),
+                ))
+            }
             "end_turn" if self.denied.is_empty() || answered => None,
             "cancelled" if denied_by_user && answered => None,
             "end_turn" | "cancelled" if denied_by_user => Some((
@@ -1077,6 +1088,12 @@ where
     }
     if let Some(dir) = opening.ask_hook_dir {
         params["_meta"]["pluginDirs"] = json!([dir]);
+    }
+    if plan.tool_profile == ToolProfile::NoTools && plan.resume_session_id.is_some() {
+        return Err(Stop::Told(CliTurnError::new(
+            crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+            format!("{LABEL} 도구 없는 호출에서는 기존 대화를 이어갈 수 없습니다."),
+        )));
     }
     let (session_id, mut setup) = if let Some(resume_id) = plan.resume_session_id.as_deref() {
         params["sessionId"] = json!(resume_id);
@@ -2840,5 +2857,47 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_tools_rejects_resume_and_every_permission_request() {
+        let (mut grok, mut conn, mut turn) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        turn.state.tool_profile = ToolProfile::NoTools;
+        let mut plan = plan(ToolProfile::NoTools);
+        plan.resume_session_id = Some("lead".to_string());
+        let agent = async {
+            grok.reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+        };
+        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
+        match stop.err().expect("resume must be refused") {
+            Stop::Told(error) => {
+                assert_eq!(error.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
+            }
+            Stop::Agent(other) => panic!("{other:?}"),
+        }
+
+        let (_, _, mut perm_turn) = start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        perm_turn.state.tool_profile = ToolProfile::NoTools;
+        perm_turn.state.capture_updates = true;
+        perm_turn.state.session_id = Some("lead".to_string());
+        let params = json!({
+            "sessionId": "lead",
+            "toolCall": { "toolCallId": "t1", "title": "Write", "kind": "edit" },
+            "options": [
+                { "optionId": "allow", "kind": "allow_once" },
+                { "optionId": "deny", "kind": "reject_once" }
+            ]
+        });
+        let outcome = perm_turn
+            .judge_permission(&json!(1), &params)
+            .expect("must reject immediately");
+        assert_eq!(outcome["optionId"], "deny");
+        let err = perm_turn
+            .finish("end_turn")
+            .err()
+            .expect("denied tool must fail NoTools turn");
+        assert_eq!(err.code, "tool_denied");
     }
 }
