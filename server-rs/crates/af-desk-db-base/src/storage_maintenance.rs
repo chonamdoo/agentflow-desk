@@ -1967,6 +1967,30 @@ impl BaseDb<'_> {
         }))
     }
 
+    pub fn pending_bot_conversation_purges(
+        &self,
+        finished_after_ms: i64,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        self.with_conn(|conn| {
+            if !table_exists(conn, "history_purge")? || !table_exists(conn, "bot_conversations")? {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT hp.owner_id, bc.bot_id
+                 FROM history_purge hp
+                 JOIN bot_conversations bc ON bc.conversation_id = hp.owner_id
+                 WHERE hp.kind = 'bot_conversation'
+                   AND (hp.done = 0 OR hp.finished_ms >= ?1)",
+            )?;
+            let rows = stmt
+                .query_map([finished_after_ms], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn is_bot_conversation_purging(&self, conversation_id: &str) -> Result<bool, DbError> {
         let trimmed_conv = conversation_id.trim();
         if trimmed_conv.is_empty() {
