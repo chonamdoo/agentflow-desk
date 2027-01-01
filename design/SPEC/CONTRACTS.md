@@ -1307,7 +1307,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   - **한 번만.** 열쇠는 `(작업, attempt, status, reason)`이고 계획의 끝은 `(계획, 끝남)`이다. 30초 안의 변화는 한 번에 보낸다.
   - **상한.** 부모 대화마다 마지막 사용자 메시지 뒤로 6번이다. 실패한 시작도 센다. 넘으면 깨우지 않고 `PM 대화` 줄에 바뀐 수만 보인다.
   - **전달.** 턴이 실제로 시작된 뒤에만 PM에게 알린 것으로 적는다. 시작 직전에 정지와 보관을 다시 확인한다.
-  - **재시작.** PM의 턴이 끊겼으면 §54.7의 이어 하기가 먼저다. 바뀐 작업은 그 턴의 안내에 함께 싣고 따로 깨우지 않는다. `이어 하기` 단추만 남은 대화는 깨우기로 대신 시작하지 않는다. 자동으로 이어 할 작업의 중단은 깨우는 변화가 아니다. 끊긴 PM 턴이 없으면 부모 대화의 마지막 턴이 시작된 뒤 바뀐 작업을 모아서 한 번 깨운다. 지금은 재시작 뒤 첫 관찰을 기준값으로만 쓴다.
+  - **재시작.** PM의 턴이 끊겼으면 이어 하기(§30.9)가 먼저다. 바뀐 작업은 그 턴의 안내에 함께 싣고 따로 깨우지 않는다. `이어 하기` 단추만 남은 대화는 깨우기로 대신 시작하지 않는다. 자동으로 이어 할 작업의 중단은 깨우는 변화가 아니다. 끊긴 PM 턴이 없으면 부모 대화의 마지막 턴이 시작된 뒤 바뀐 작업을 모아서 한 번 깨운다. 지금은 재시작 뒤 첫 관찰을 기준값으로만 쓴다.
 - 구독 목록, 필터, 라우팅 같은 일반 기계는 만들지 않는다(M7, DESIGN §0.8).
 - **공장 루프와의 경계(§7.7, H3).** §7.7 공장 루프의 GitHub 이슈 접수·시작은 `wakeRole` 경로를 쓰지 않으며 PM이나 Orchestrator 역할 세션을 깨우지 않는다. 역할 세션에 대한 `schedule`·`external` 금지 규칙은 변하지 않는다.
 - **`afdesk_pm` 5-도구 루프백 MCP 계약 (`M2`/`M3`, `HD-3 (가)`, 2026-12-09).**
@@ -1431,6 +1431,13 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **결과물의 출처 (`artifacts.thread_id`·`item_id`, `#3224`).** 턴에서 등록한 결과물은 두 값을 채운다. `NULL`은 사람 첨부, 그 밖의 서버 등록, 이 규칙 전의 자료다. 열을 더하지 않는다.
 - **직접 확인 (`session_human_checks`, `session_human_check_results`, `#3223`).** 확인 항목과 확인 결과를 `<home>/agentflow.db`에 둔다. 결과는 더하기만 한다. 요청 `requestId`와 처리 결과도 함께 저장해 서버를 다시 켜도 한 번만 보낸다. 마이그레이션은 §26.4의 단일 체인을 따른다.
 - **세션 CLI 고아 추적과 재시작 회수 (`session_cli_processes`, #3258).** 서버가 일반 세션 턴을 위해 CLI 프로세스 그룹을 띄울 때마다 `(session_id, turn_id)` 단위로 `cli_pid`, `cli_pgid`, `cli_start_time`, `cli_boot_id`를 `session_cli_processes`에 기록한다. 기록에 실패하거나 기존 `unverified_at` 행과 충돌하면 방금 띄운 프로세스 그룹을 즉시 정리하고 턴을 실패(fail-closed)시킨다. 서버 재시작 시(`HostMode::Normal` 진입 뒤) 남은 행은 부팅 ID·시작 시각·PGID·자기 프로세스 그룹 제외가 모두 일치할 때만 `TERM`→유예→`KILL`로 회수하고, `TERM` 뒤 리더가 먼저 종료돼도 비-좀비 그룹원이 남아 있으면 유예 후 `KILL`까지 확인한다. 불일치나 비-좀비 없음이 확인된 행만 지우며, 생존 여부를 증명할 수 없으면 `unverified_at`으로 남기고 `409 previous_cli_unverified`로 같은 세션의 새 턴·재개·같은 턴 내 재시도·전환·페일오버를 차단한다. 대기가 끝난 뒤의 큐 드레인 대기는 일시 DB 오류에 백오프로 재시도한다.
+- **재시작 뒤 이어 하기의 저장 자리 (`#4952`·`#4835`, 설계, 구현 전).** 모두 `<home>/agentflow.db`다. 규칙은 §30.9와 §54.10이다.
+  - `session_restart_continues`: 대화마다 한 행이다. `session_id`(기본 키), `cut_turn_id`, `turn_id`(새 턴), `state`(`pending`·`started`·`closed`), `reason`, `starts`, `first_started_at`, `provider`, `account_id`, `sender_device_id`, `estop_epoch`, `created_at`. 대화를 삭제하면 함께 지운다.
+  - `bot_runs.resumed_from`, `bot_chat_messages.resumed_from`: 끊긴 실행의 ID. `NULL`이 아니면 유일하다.
+  - `usage_ledger.team_key`, `pm_swarm_slices.team_key`: 상한을 함께 세는 팀. `NULL`이면 팀이 아니다.
+  - `usage_ledger.provisional`: 도는 중의 값이면 `1`, 확정값이면 `0`이다.
+  - `turns.delivery_state`: `지금 전하기`의 결과. `delivered`나 `unsure`이고 쓰지 않았으면 `NULL`이다(§7.4).
+  - `pm_swarm_slices.wake_seen`: PM에게 이미 알린 변화의 열쇠. 깨운 횟수는 마지막 사용자 메시지 뒤의 `turns.kind = 'pm_wake'` 행을 센다(§18.4).
 - **한도 해제 실행 예약과 초기화 알림 예약 분리 (`session_limit_resumes` · `session_limit_notifications` · `inbox_items`, `#4737`, `#4738`, `#4739`).**
   - 기존 `session_limit_resumes`는 `auto_resume`(자동 계속) 실행 예약 전용으로 유지한다. `notify`(알림만) 예약은 절대로 `session_limit_resumes`의 `resume_at IS NOT NULL` 행으로 저장하지 않고 별도 테이블 `session_limit_notifications`(기본 키 `session_id`, `failed_turn_id`, `notify_at`, `notified_at`, `reason`, `estop_epoch`, `provider`, `model`, `account_id`, `resolved_account_id`, `auth_generation`, `revision`)에 분리 저장한다. 실행 표에도 `revision`과 해당 실패 턴에 한정한 `single_exec_grant`(기본 거짓)를 저장한다. 기존 대기 행에는 고유 버전을 부여한다. 예약 변경·마감과 동의 갱신은 같은 트랜잭션에서 처리하고, 마감한 동의는 복원하지 않는다. 구버전 서버로 되돌려도 알림 예약이 실행 예약으로 읽혀 자동 모델 호출로 바뀌는 건수는 `0`건이다.
   - 알림 발송이 확정되면 같은 DB 쓰기 트랜잭션에서 `session_limit_notifications`를 `notified`로 마감하고 `inbox_items`에 기존 종류 `message`(`notify: needs_you`, `priority: normal`, 결정적 `id = limit-reset:<sessionId>:<failedTurnId>`, `sessionId`·`projectId` 연결, 대화 본문·비밀 미포함) 행을 최대 1건 생성한다. 같은 `id`는 재시작·중복 전달·치움 뒤에도 다시 만들지 않는다.
@@ -2740,14 +2747,14 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
      |---|---|---|---|
      | 일반 기동(`Normal` 재시작) | 미종결 대기 행만 복원 후 직전 재검사 | 미종결 대기 행만 복원 후 직전 재검사 | 닫힌·취소·`manual` 행 부활 `0`건(**재시작은 새 동의 아님**) |
      | 기동 보류(`BootHold`) | 발화 `0`건(보류) | 발송 `0`건(보류) | `Normal` 전환 시 만료·취소·설정·정책 재검사 |
-     | 사람의 메시지 · 수동 이어 하기(§30.9) | 같은 트랜잭션에서 제거(실행 `0`건) | 같은 트랜잭션에서 제거(발송 `0`건) | 옛 예약 소비 차단, `limitResume`=`null` |
+     | 사람의 메시지 · 이어 하기(§30.9) | 같은 트랜잭션에서 제거(실행 `0`건) | 같은 트랜잭션에서 제거(발송 `0`건) | 옛 예약 소비 차단, `limitResume`=`null` |
      | 중단 · 세션/프로젝트 보관 · PM 작업 종결 | 같은 트랜잭션에서 `stopped` 마감(실행 `0`건) | 같은 트랜잭션에서 `stopped` 마감(발송 `0`건) | 실행 중 턴 중단은 `abort`와 분리 |
      | 전체 정지(`estop`) · `estop_epoch` 이동 | `estop` 중 전 세션 보류/차단; `af` 비결속 세션 `stopped` 마감(실행 `0`건) | `estop` 중 전 세션 보류/차단; `af` 비결속 세션 `stopped` 마감(발송 `0`건) | `af` 결속은 `estop_epoch` 비교 제외; `estop` 해제가 닫힌 예약을 되살리지 않음 |
      | 계정 · 모델 · 프로바이더 · `auth_generation` 변경 | `account_changed` 마감(실행 `0`건) | `account_changed` 마감(발송 `0`건) | 다른 계정·프로바이더·모델 대체 금지 |
      | 권한 축소 · 정책 거부 · 설정 읽기 오류 | 설정 하향 `setting_off`, 정책/예산/권한 거부 `policy_denied`, 읽기 오류 보류(실행 `0`건) | 모든 전역 하향 `setting_off`, 정책 거부 `policy_denied`, 읽기 오류 보류(발송 `0`건) | 읽기 오류 중 `limitResume`/`limitNotification` `"scheduled"` 금지, 설정 파일 덮어쓰기 금지 |
      | 기한 만료(예약 시각 +24시간 초과) | `expired` 마감(실행 `0`건) | `expired` 마감(발송 `0`건) | 낡은 예약 실행·알림 폭탄 차단 |
      | 연속 한도 실패 상한(`> 3`회) · `resetsAt` 미상 | `attempts_exhausted` / `reset_unknown`(예약·실행 `0`건) | `reset_unknown`(예약·발송 `0`건) | 다른 창·다른 계정 시각으로 채우기 금지 |
-     | 중복 접수 · 중복 발송 · 동시 경합 | 예약 소비 + 새 턴 접수 단일 트랜잭션(**최대 1회**) | `pending → notified` + `inbox_items` `limit-reset:*` 단일 트랜잭션(**최대 1회**) | 접수 뒤 서버 종료 턴 자동 재전송 금지(§30.9), 늦은 취소·변경 `409` |
+     | 중복 접수 · 중복 발송 · 동시 경합 | 예약 소비 + 새 턴 접수 단일 트랜잭션(**최대 1회**) | `pending → notified` + `inbox_items` `limit-reset:*` 단일 트랜잭션(**최대 1회**) | 접수 뒤 서버가 꺼져 끊긴 턴은 한도 예약으로 다시 보내지 않음(이어 하기는 §30.9), 늦은 취소·변경 `409` |
 - **직접 API 호출마다 판정과 고정 (`P1`, `P3`, `P20`, `#2418`).** 직접 API 턴 한 번이 여러 번의 HTTP 호출이면(최초 호출과 도구 결과를 보내는 모든 후속 호출 포함) 호출마다 시작 직전에 최신 입력(소유자, 고정 공식 HTTPS 호스트·리디렉션 0건·헤더 전용 인증, 계정 상태, `key_generation`, `binding_generation`, `estop_epoch`, E-stop 활성 여부)을 다시 읽어 `effective_policy`를 부르고, 허용 직후 실행 지점에서 봇 누적 정수 비용 예약을 수행한다(§26.6, §30.2 순서 9). 정지·프로바이더 끄기·런타임 표지·허용 목록·소유자 설정·예산이 바뀌어 거부가 되면 해당 호출의 HTTP 전송은 0건이며 턴을 그 거부 코드로 닫는다. 서버는 첫 호출에서 `binding_generation`·`runtime`·`model`·`account_id`·`key_generation`·`estop_epoch`·`rate_revision`을 그 턴과 예약 행에 고정하고, 후속 호출은 고정값 전부를 현재 값과 비교한다. 현재 선택이 설치형으로 바뀐 경우, 키 교체·폐기·동일 ID 재등록, 세대 증가, E-stop 발동 후 해제(`estop_epoch` 불일치)를 포함해 하나라도 다르면 새 선택이 정책을 통과해도 이어 가지 않고 도구 결과를 보내기 전에 턴을 `binding_changed`(409)로 닫고 사용자에게 다시 확인한다. 이미 전송한 호출의 확정 비용은 유지하고 결과 불명 호출은 `UNKNOWN_OUTCOME`으로 보존한다(§26.6).
 - **`af start`.** 정지 판정은 그대로 적용한다. 프로바이더·모델 판정은 Desk가 `--provider`, `--model`을 넘길 때 그 값에 적용하고, 넘기지 않으면 `af`의 pin이 정한다. `enforce_af_start_policy_with_autonomy`(및 DB 래퍼 `enforce_af_start_policy`)는 저장된 `settings.autonomy.ownerCap`·`settings.autonomy.unattendedCap`을 읽고 하드코딩하지 않으며, 판정 결과와 함께 클램핑된 실효 자율성(`effective_autonomy`)을 돌려준다. 호출자는 별도 선행 조회 없이 이 실효 자율성으로 워커 권한 인자를 만든다. `settings.autonomy.ownerCap`이 `read_only`이면 `af start`를 부르지 않고 진입점별 계약에 맞춰 거부한다: UI `POST /api/af/start`·`POST /api/af/pm-start`는 HTTP 403 `owner_autonomy_cap_read_only`, 봇·방 코딩 위임(`delegate-af`)은 기존 `FallbackPrefill` 계약대로 HTTP 200 `delegated: false`·`fallbackReasonCode: "owner_autonomy_cap_read_only"`, PM 분할 작업은 도구 결과 `dispatchError.code = "owner_autonomy_cap_read_only"`, 공장 pass는 전체 패스를 중단하지 않고 `StartInitiated` 전에 `StartDeferred(worker_refused)`·`workerRefusal.code = "owner_autonomy_cap_read_only"`로 기록한다(모두 안내 문구에 `settings.autonomy.ownerCap`과 해소 방법 포함). Desk가 `af start`에 싣는 작업자 권한 인자는 프로젝트 권한(봇 위임은 봇 등급)과 `settings.autonomy.ownerCap` 중 작은 값으로 만든다. 사람이 직접 시작하지 않은 작업(PM, 봇 위임, 자동화)에는 `settings.autonomy.unattendedCap`도 함께 적용한다(§30.5). `ownerCap`이 `supervised` 이상이고 결과가 `supervised` 이하이면 지금의 `supervised` 프로젝트와 똑같이 권한 인자 없이 시작하며(전 프로바이더 설명자 기준 우회 인자 0건), 붙이기 루프가 `needs_interactive_session`으로 멈추면 `/api/inbox`에 중복 제거된 `attach_needs_interactive` 항목을 노출해 실제 제한 원인(`owner_cap`, `unattended_cap`, `settings_unreadable`, `project_supervised`), 재시작 필요 여부(`restartRequired: true`), 원인별 다음 행동을 안내한다(§20.3). 설정을 읽지 못하면 거부하지 않고 권한 인자 없이 시작한다. 이미 시작한 작업의 인자는 바꾸지 않는다. 줄 서 있는 요청의 권한이 상한보다 높으면, 서버는 시작 직전에 그 요청을 `af abort --request`로 취소하고 낮춘 인자와 새 `request_id`로 다시 적는다. 그 사이 서버가 꺼지면 요청은 취소된 채 남고 사람이 다시 시작한다. 그 밖의 권한 결과는 `af`에 넘기지 않는다(코딩 run 안의 권한은 §4). `af status`, `af abort`, `af hold`와 보드의 `actions[].argv`(§7.2)는 실행 지점이 아니며 정지 중에도 그대로 부른다.
 
@@ -2868,12 +2875,38 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **계약을 지키는 제공자.** 네 조건이 모두 성립하지 않으면 결과는 순서 2a가 없을 때와 같다(`P25`). 프로바이더·모델만 바꿔 같은 요청을 다시 보내면 허용·거부와 부작용 수는 각 제공자의 계약과 이 표만으로 정해진다.
 - **부작용.** 거부는 프로바이더 프로세스 0개로 닫는다. 동기 요청의 거부는 턴 레코드를 만들기 전에 돌려준다. 이미 접수된 턴(큐 소진·재시도·재개)의 거부는 그 턴의 종결 사유에 같은 코드를 남기고 재시도 불가로 표시한다. 거부된 대화 턴은 예약된 한도 재시도를 취소하지 않는다.
 
-### 30.9 서버가 꺼져 끊긴 대화 이어 하기 (#3210)
+### 30.9 서버가 꺼져 끊긴 일 이어 하기 (#3210, #4952)
 
-- **① 기록.** 서버를 켤 때 `running`·`starting` 턴을 `interrupted`로 바꾸며, `turns.error`가 비었으면 `{"code":"server_restarted","message":…}`를 저장한다. 새 열은 없다. 사용자 중단과 한도 정지에는 붙이지 않는다. 옛 기록은 소급하지 않는다.
+서버가 꺼져 끊긴 일은 서버가 스스로 이어 한다. 사람이 일부러 멈춘 일은 이어 하지 않는다(2027-01-01 소유자 결정). 일반 대화, PM, PM이 맡긴 작업, 봇, 예약, 자동화와 네 제공자에 같은 규칙을 쓴다. 공통 규칙은 이 절에만 적는다. PM과 팀의 다른 점은 §54.7이다. 자동 시작은 `#4952`가 구현한다. 그 전에는 사람이 누르는 `이어 하기`만 있다. 모델은 `pm_work_tasks_model`의 `RR1`~`RR10`과 `RF1`~`RF5`다.
+
+- **① 기록.** 멈춤의 뜻을 적는 칸은 `turns.stop_reason`이다(§56).
+  1. 사람이나 정책이 멈추면 이 칸을 먼저 저장하고 그다음 실행을 끊는다. 멈출 대상이 여럿이면 모두 한 트랜잭션에서 저장한다. 저장하지 못했으면 실행은 끊되 멈췄다고 답하지 않는다.
+  2. 서버를 켤 때 `running`·`starting` 턴을 `interrupted`로 바꾼다. `turns.error`가 비었으면 `{"code":"server_restarted","message":…}`를 저장한다. 이미 값이 있는 `stop_reason`은 덮어쓰지 않는다. 지금은 덮어쓴다(`server-rs/crates/af-desk-db/src/write_sessions.rs:2487`).
+  3. 사용자 중단과 한도 정지에는 `server_restarted`를 붙이지 않는다. 옛 기록은 소급하지 않는다.
 - **② 목록.** `GET /api/sessions/resumable`은 기존 보관·역할·프로젝트 조건에 더해, 실행 중 턴이 없고 `queued`가 아닌 최근 턴이 `server_restarted`인 대화를 한 번 싣는다. 이때 `status`와 `reason`은 `interrupted`다. 이어 하기 접수, 새 턴 시작, 보관이면 빠진다. 시작하지 않고 지운 대기 말은 최근 턴으로 치지 않는다.
-- **③ 겹침.** 대기 말이 먼저다(원문 그대로, 안내 없음). 한도 예약(§30.1의 `auto_resume` 실행 예약 및 `notify` 알림 예약)은 `failed` 턴에만 있으며, 이미 접수돼 실행 중이던 턴이 서버 종료로 끊긴 `interrupted`(`server_restarted`)는 자동 재개하거나 한도 알림으로 되살리지 않는다. 사람이 이 절의 이어 하기를 접수하면 같은 DB 쓰기 트랜잭션에서 해당 대화의 남아 있는 옛 한도 실행·알림 예약을 정리한다. 완료 검사(§51.3)는 기동 복구가 연쇄를 먼저 닫고, 이어 하기는 다시 열지 않는다.
-- **④ 글.** 대기 말이 없으면 이어 하기는 아래 글을 보낸다. 첨부는 지금처럼 보낸다.
+- **③ 예약과 시작.** 예약은 `session_restart_continues`에 대화마다 한 행이다(§20.2).
+  1. **예약.** ①의 2와 같은 트랜잭션에서, 이번에 켤 때 끊긴 턴에만 `pending`을 남긴다. 예약이 없는 턴은 스스로 시작하지 않는다. 그래서 기능을 켜기 전의 옛 기록은 시작하지 않는다.
+  2. **닫기.** 아래 표의 까닭이 있으면 예약을 `closed`로 닫고 시작하지 않는다. 까닭이 나중에 풀려도 다시 열지 않는다. 사람이 `이어 하기`를 눌러야 한다.
+  3. **프로세스.** 이전 프로세스가 0개인지 확인한다(`session_cli_processes`). 자동 시작, PM 깨우기, 줄 선 말, 사람의 시작이 같은 검사를 쓴다(`server-rs/crates/af-desk-server/src/session_cli_process.rs:278`). 확인하기 전에는 예약을 `pending`으로 두고, 세션 응답에 선택 필드 `stopping: true`를 싣는다. 다시 켠 뒤에도 같다. 사람은 `POST /api/sessions/:id/interrupt`를 다시 보내 다시 멈추거나, 본문에 `checkOnly: true`를 넣어 신호 없이 다시 확인한다.
+  4. **시작.** 한 트랜잭션에서 조건을 다시 보고, 예약을 `started`로 바꾸고, `starts`를 1 늘리고, 새 턴을 적는다. 이것이 "보내는 중"의 기록이다. CLI는 그 뒤에 띄운다. 띄우기 직전에 멈춤과 정지를 한 번 더 본다. 여기서 또 꺼지면 새로 적은 턴이 끊긴 턴이 된다. 그래서 끊긴 턴 하나는 한 번만 시작한다.
+  5. **횟수.** 첫 시작부터 5분 안에 세 번 시작했는데 또 끊기면 `start_limit`으로 닫는다. 실패한 시작도 센다. 닫힌 턴은 시간이 지나도 풀리지 않는다. 닫히지 않았으면 5분이 지난 뒤, 턴이 정상으로 끝난 뒤, 사람이 시작한 뒤에 0부터 센다.
+  6. **속도.** 한 번에 하나씩 5초 간격으로 시작한다. 자리가 없으면 예약을 `pending`으로 두고 기다린다.
+
+  | `reason` | 때 | `이어 하기` 단추 |
+  |---|---|---|
+  | `stopped` | 예약이 생긴 뒤 멈춤, 비상 정지, 프로젝트 멈춤, 보관 | 정지나 보관을 푼 뒤 |
+  | `waiting_for_person` | 도구 승인, 답, 비밀 값을 기다리던 중에 꺼짐. 켤 때 ①의 2와 함께 적는다 | 있음 |
+  | `start_limit` | 위 5 | 있음 |
+  | `budget` | 되찾은 사용량이 상한의 100% 이상(§54.10) | 있음 |
+  | `device_removed` | 말을 보낸 기기의 연결이 풀림 | 있음 |
+  | `account_changed` | 제공자나 계정이 바뀜 | 있음 |
+  | `setting_off` | 설정이 꺼진 동안 끊겼거나, 기다리는 동안 설정을 끔 | 있음 |
+  | `policy_denied`, `unavailable` | ⑤에서 거절됨, 폴더나 첨부를 열 수 없음 | 있음 |
+  | `replaced` | 새 말이 먼저 시작함 | 없음 |
+
+  - **겹침.** 줄 선 말이 있으면 그 말이 먼저이고 예약은 `replaced`로 닫는다. 말은 원문 그대로 보낸다. 팀이 있었으면 §54.7 3의 안내만 앞에 따로 붙인다. 한도 예약(§30.1)은 `failed` 턴에만 있고 끊긴 턴을 한도 예약으로 되살리지 않는다. 자동이든 사람이든 이어 하기를 접수하면 같은 트랜잭션에서 그 대화의 옛 한도 실행·알림 예약을 정리한다. 완료 검사(§51.3)는 기동 복구가 연쇄를 먼저 닫고, 이어 하기는 다시 열지 않는다.
+  - **보이기.** 자동으로 이어 한 턴, 잇지 않은 까닭, 확인을 기다리는 중을 대화에 한 줄씩 남긴다. 코드는 `continued_after_restart`, `not_continued_after_restart`(`data.reason`), `waiting_to_continue_after_restart`다.
+- **④ 글.** 대기 말이 없으면 이어 하기는 아래 글을 보낸다. 첨부는 지금처럼 보낸다. 서버가 스스로 시작한 턴은 사용자의 말이나 승인이 아니라는 문장을 앞에 붙인다.
 
   ```text
   The server stopped before the previous turn finished. Some of the work may already be done. Check the files and current state first, then continue without repeating completed work.
@@ -2883,9 +2916,10 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   ```
 
   마지막 사용자 글은 그 대화가 마지막으로 접수한 글이다(사람, PM이 넘긴 말, 자동화 모두). 취소된 글, 서버가 꺼질 때 기다리다가 시작하지 않고 버려진 말, 한도 재시도 안내는 건너뛴다. 그런 글이 없으면 `Last request:`를 뺀다.
-- **⑤ 권한.** 보낸 사람 확인 → 권한 좁히기 → 정책 재판정을 그대로 쓴다. 마지막 접수 글을 건너뛰고 앞 글을 쓰면 두 보낸 사람의 권한 중 좁은 쪽을 쓴다. 자동으로 시작하지 않는다.
-- **⑥ 끄기.** `AFDESK_B_OFF=1`이면 ②·④를 끈다(이 절 이전 동작). ①은 남는다.
+- **⑤ 권한.** 보낸 사람 확인 → 권한 좁히기 → 정책 재판정을 그대로 쓴다. 마지막 접수 글을 건너뛰고 앞 글을 쓰면 두 보낸 사람의 권한 중 좁은 쪽을 쓴다. 이어 한 턴은 끊긴 턴의 권한을 넘지 않는다. 끊긴 턴에서 받은 도구 승인은 만료이고 다시 쓰지 않는다. 이어 한 턴에서 새로 받은 승인은 쓴다.
+- **⑥ 끄기.** 설정은 `sessions.continueAfterRestart`이고 기본은 켜짐이다(§50.1). 끄면 기다리던 예약을 모두 닫는다. `AFDESK_B_OFF=1`이면 자동 시작과 ②·④를 끈다. ①은 남는다.
 - **⑦ 떼기.** 모든 CLI가 첫 턴 중 끊겨도 한 일을 스스로 알려 주면 ④를 지운다(실측은 소유자 승인 필요).
+- **⑧ 봇, 예약, 자동화.** 대화 턴으로 도는 것은 위와 같다. 대화 턴이 없는 봇의 답과 루틴은 기동 복구가 실행을 닫는 트랜잭션에서 같은 요청의 새 실행을 하나 접수하고, 끊긴 실행의 ID를 `resumed_from`에 적는다(§20.2). 끊긴 실행 하나에 한 번이다. 닫는 까닭, 횟수, 속도, 설정은 ③과 같다. 출처와 무인 상한은 끊긴 실행의 것이다. 지나간 예약 시각을 새로 발화하지 않는다.
 
 ## 31. 프로바이더 깨진 설치와 남은 shim 진단 (`GET /api/setup/status`, #727)
 
@@ -3200,11 +3234,12 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - 리더(`coordinator`)는 팀원 수에 넣지 않는다. `monitor`와 `narrator`는 역할을 적어 카드에 보이고 사용량에 넣되 팀원 수에는 넣지 않는다.
 - 팀이 있을 때만 5초마다 늘어난 부분을 읽는다. 끝나지 않은 줄은 다음에 읽는다. 턴을 닫기 전에 마지막으로 한 번 읽는다.
 - 그 턴의 리더와 명단에 있는 팀원의 기록만 연다. ID의 모양을 검사하고 심볼릭 링크를 따라가지 않는다.
+- **결과는 요약과 위치만 저장한다.** DB에는 가린 요약 240자(§33.2)와 결과 위치를 적는다. 원문은 `GET /api/sessions/:id/items/:itemId/output`이 권한을 확인하고 CLI 기록에서 읽어 비밀을 가린 뒤 준다. 지금 이 경로는 `tool_call`만 받으므로 `subagent`를 더한다. 기록이 지워졌으면 없다고 답한다.
 - 게시판 글과 팀의 계획 파일은 저장하지 않는다(§33.2).
 
 **읽기 전용 `agy` 턴의 기록 폴더.** 지금 샌드박스는 팀 폴더를 만들지 못하게 막아 팀원이 0명이 된다. 샌드박스를 더 열지 않고, 승인도 건너뛰지 않는다. `--gemini-dir`로 `agy`의 데이터 폴더만 그 턴의 임시 폴더로 옮긴다. 승인 검토 턴이 이미 같은 인자를 쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:5229`).
 
-1. 턴이 끝나면 명단, 팀원의 마지막 글과 상태, 토큰을 DB에 적는다. 그다음 폴더를 지운다. 강제 종료로 남은 폴더는 서버가 시작할 때 먼저 읽어 같은 값을 DB에 적는다. 이어 할 턴(§54.7)은 같은 폴더를 쓰고, 그 턴이 끝나면 지운다. 이어 할 턴이 없으면 바로 지운다. 이 폴더로 리더의 대화가 이어지는지는 `[미확인]`이다. 이어지지 않으면 새 대화에 안내 글을 보낸다.
+1. 턴이 끝나면 명단, 상태, 토큰, 결과를 DB에 적고 폴더를 지운다. 강제 종료로 남은 폴더는 서버가 시작할 때 먼저 읽어 같은 값을 적는다. `이어 하기` 단추가 남은 동안에는 폴더를 지우지 않는다. 새 말을 보내거나 대화를 보관하거나 삭제하면 지운다. 이어 한 턴은 같은 폴더를 쓴다. 이 폴더로 리더의 대화가 이어지는지는 `[미확인]`이다. 이어지지 않으면 새 대화에 안내 글을 보낸다.
 2. 이 턴의 지침에 셸 명령 대신 파일 읽기 도구를 쓰라고 적는다(Class B). 읽기 전용은 셸 명령을 내용과 상관없이 거절하고, 거절 한 번에 턴이 끝난다.
 3. 팀이 끝까지 도는 것은 글만 쓰는 과제로 한 번 확인했다. 팀원이 프로젝트 파일을 읽는 과제는 `[미확인]`이고 구현 뒤 첫 실측이다.
 4. 새 폴더에는 사용자의 `agy` 설정, 스킬, `GEMINI.md`가 없다. 필요한 것만 서버가 넣는다.
@@ -4246,6 +4281,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | `lsp.directDownload` | `boolean` | `desktop_owner:`·`Local` 전용 | 레거시 `AFDESK_LSP_DIRECT_DOWNLOAD` 폴백, 없으면 `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
 | `sessions.conversationQuote` | `boolean` | `is_owner_approval_actor` | `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
 | `sessions.pmWorkTasks` | `boolean` | `is_owner_approval_actor` | `true` (정상 파일·새 설치 부재 시만; 명시 `false`·손상·비불리언·비객체 `sessions`·읽기 실패·실행 근거 부재 시 `false`) | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
+| `sessions.continueAfterRestart`(`#4952`, 구현 전) | `boolean` | `is_owner_approval_actor` | `true` (비불리언·비객체 `sessions`면 `false`. 읽기 실패면 시작하지 않고 기다린다) | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
+| `sessions.teamTurnLimit`(`#4835`, 구현 전) | `integer` 1~8 | `is_owner_approval_actor` | `4` | 비소유자 `403 owner_required`, 범위 밖이나 비정수 `400 invalid_settings_patch` |
 | `sessions.approvedRecall` | `boolean` | `is_owner_approval_actor` | `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch`, 선행 조건 미충족 시 `true` 쓰기 `409 release_prerequisite_unmet` |
 | `bots.memoryRestoreReview` | `boolean` | `desktop_owner:`·`Local` 전용 | `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch` |
 | `providers.multiAccountLogin` | `boolean` | `is_owner_approval_actor` | 출시 조건 충족 시 `AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE` 폴백, 미충족 시 `false` | 비소유자 `403 owner_required`, 비불리언 `400 invalid_settings_patch`, 선행 조건 미충족 시 `true` 쓰기 `409 release_prerequisite_unmet` |
@@ -4254,7 +4291,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 - **부모 객체 우회 차단:** `lsp`, `sessions`, `bots`, `providers` 부모 키를 `null`이나 비객체로 보내 보호된 하위 키를 통째로 지우는 요청도 비소유자에게 `403 owner_required`, 소유자에게 `400 invalid_settings_patch`로 거절한다.
 - **음성 사례:** `mobile:readonly`는 공용 인증 계층(`server-rs/crates/af-desk-server/src/auth.rs:715-744`, `server-rs/crates/af-desk-server/src/auth.rs:1104-1113`)이 먼저 `403 forbidden`으로 거절하고, `mobile:standard`가 옵트인 키를 쓰거나 `ssh_attach:`가 `desktop_owner:`·`Local` 전용 키(`lsp.*`, `bots.memoryRestoreReview`)를 쓰면 `server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs:439-460`·`af_desk_db::SettingsWriter`가 `403 owner_required`로 거절하며 실효 변경은 모두 `0`건이다. (`#2472`로 3계층 `SettingsWriter` 가드가 반영됨.)
-- **우선순위:** (1) 전역 안전·Class B 끄기 스위치(`AFDESK_B_OFF=1` 등) → (2) 필수 플랫폼·의존성·보안 검사 및 출시 선행 조건 게이트 → (3) 저장된 소유자 설정값 → (4) 레거시 환경변수 폴백(부재 시에만) → (5) 기본 꺼짐(단, `sessions.pmWorkTasks`는 `#4710`에 따라 정상 파일·새 설치 부재 시 기본 켜짐이며 손상·읽기 실패·실행 근거 부재 시 닫힘).
+- **우선순위:** (1) 전역 안전·Class B 끄기 스위치(`AFDESK_B_OFF=1` 등) → (2) 필수 플랫폼·의존성·보안 검사 및 출시 선행 조건 게이트 → (3) 저장된 소유자 설정값 → (4) 레거시 환경변수 폴백(부재 시에만) → (5) 기본 꺼짐(단, `sessions.pmWorkTasks`는 `#4710`에 따라 정상 파일·새 설치 부재 시 기본 켜짐이며 손상·읽기 실패·실행 근거 부재 시 닫힘. `sessions.continueAfterRestart`도 기본 켜짐이다).
 - **명시적 `false` 우선 및 업그레이드 안내:** 저장된 `false`는 긍정 레거시 환경변수보다 항상 우선한다. 환경변수 폴백이 있는 키는 부재 상태와 명시적 `false`를 구분하며, 폴백 해석 전에 기본 `false`를 디스크에 채우지 않는다. 기존 `lsp_opt_in_enabled`(`server-rs/crates/af-desk-server/src/capability/misc.rs:69-76`)는 `AFDESK_LSP_ENABLED=1`이 저장된 `false`를 이겼고 `agy_pm_sandbox_support_for_opt_in`(`server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs:309-316`)도 `Some(false)`에서 환경변수로 내려갔다. 이 변경으로 의도적으로 우선순위가 역전되므로, 디스크에 `lsp.enabled: false`가 있는 채로 `AFDESK_LSP_ENABLED=1`을 쓰던 설치는 업그레이드 후 실효값이 `false`가 되며 `GET /api/settings/feature-status`·`GET /api/lsp/status`·변경 기록으로 드러난다.
 - **`lsp.bridgeEnabled` 상속 식:** `lsp_bridge_effective = lsp_manager_effective && (lsp.bridgeEnabled ?? lsp_manager_effective)`. 매니저 실효 상태가 `false`이면 브리지 설정값과 무관하게 `false`다.
 - **`O-09` 필수 검증과 강제 재검사 분리:** 필수 구독 신원·과금 검증은 일반 비테스트 실행에서 항상 동작하며 설정으로 끌 수 없다. `providers.claudeForceLivePreflight: true`의 추가 실효 효과는 `CANARY_CACHE_TTL`(60초, `server-rs/crates/af-desk-server/src/providers/claude_auth.rs:30`, `server-rs/crates/af-desk-server/src/providers/claude_auth.rs:1019`) 캐시를 우회해 즉시 새 라이브 사전 검사를 수행하고, 테스트·격리 환경(`AFDESK_TEST=1` 또는 격리 bin dir)에서도 사전 검사를 강제하는 것이다.
@@ -5100,7 +5137,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - 판정 순서는 `done`, `failed`(되돌릴 수 없는 것), 열린 요청, `paused`, `running`, `waiting`, 나머지다. 멈춘 작업에 열린 요청이 있으면 `needs_review`다.
 - `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 결과 제출 또는 격리를 확인할 수 없어 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
-- `server_restarted`는 서버가 꺼져 끊겼고 자동으로 이어 하지 않는 작업이다(§54.7). 자동으로 이어 할 작업은 시작할 때까지 `waiting`과 `slot`이다.
+- `server_restarted`는 서버가 꺼져 끊겼고 자동으로 이어 하지 않는 작업이다(§30.9 ③). 자동으로 이어 할 작업은 시작할 때까지 `waiting`과 `slot`이다.
 - `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
 - 모르는 `status`나 `reason`을 받은 클라이언트는 `확인 필요`로 보인다.
 
@@ -5145,24 +5182,23 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - `pause`는 작업 하나에만 걸린다. 도는 턴을 취소하고 다음 턴을 보내지 않는다. `checks` 작업은 `af pause`와 `af resume`을 사람의 조작으로 부른다. `resume`은 정지 중이면 `409 estop_active`다. `canResume`이 `false`인 작업(예: `run_blocked`, `provider_mcp_unsupported`, 프로바이더 거절)은 `409`로 거절하며, 그 외 재개 불가 상태는 `409 work_task_not_resumable`이다. 끝난 작업이면 둘 다 `409 task_already_done`이고 `af`를 부르지 않는다. `pause`, `resume`, 보관은 저장해 둔 보드가 아니라 새로 읽은 보드로 판정한다.
 - 사용자가 작업 세션에 직접 말하면 멈춤이 풀린다. PM의 다음 턴 문맥에 같은 작업 세션에서 사용자가 보낸 최근 글과 작업 상태가 들어간다. 작업마다 가장 최근 글부터 8개, 조회량 1MiB, 민감한 값을 가린 뒤 합계 2,000자까지 담아 시간순으로 전달한다. 가장 최근 글 하나가 2,000자를 넘으면 첫 부분과 끝부분을 남긴다. 글이 일부 빠졌거나 원문을 확인할 수 없으면 `owner_messages_incomplete=true`로 알리고 누락된 조건에 의존하기 전에 사용자에게 확인한다. 삭제 대기 중인 글은 전달하지 않는다. 이 문맥은 게시나 발송 승인을 대신할 수 없다.
-- 서버를 다시 켜면 `approved`인 작업은 남아서 계속 기다린다. 끊긴 턴은 아래 `재시작 뒤 이어 하기`를 따른다. 시작한 작업에 세션을 하나 더 만들지 않는다. 표지가 꺼져 있으면 `approved`는 지금처럼 `withdrawn`이 된다.
-- **재시작 뒤 이어 하기(`#4952`, 설계, 구현 전. 모델 `pm_work_tasks_model`의 `RR1`~`RR9`·`W11`).** 서버가 꺼져 끊긴 PM의 턴, 작업 세션의 턴, 팀을 자동으로 이어 한다. 네 제공자가 같다. 사용자가 일부러 멈춘 것은 이어 하지 않는다. 제외 조건, 안내 글, 5분 안의 횟수, 동시에 시작하는 수, 설정, 화면 표시는 일반 대화와 같은 규칙이며 `#4952`의 계약이 정한다. §30.9의 "자동으로 시작하지 않는다"도 그 계약이 바꾼다. 여기에는 PM과 팀의 몫만 적는다.
-  1. **순서.** 끊긴 턴을 적는다 → 이전 프로세스가 0개인지 확인한다 → 팀의 기록과 토큰을 DB에 적는다 → 제외 조건을 본다 → 한 트랜잭션에서 이어 할 턴 하나를 확보한다 → 시작 직전에 조건을 다시 본다. 이전 프로세스를 확인하지 못했으면 시작하지 않는다. 확보한 뒤 또 꺼지면 그 턴을 쓰고 하나 더 만들지 않는다.
-  2. **팀은 리더를 이어 한다.** 서버가 팀원을 하나씩 되살리지 않는다. 안내에 끝난 팀원의 이름과 결과, 끊긴 팀원의 이름을 넣고 필요한 것만 다시 시키게 한다. 새 턴이므로 팀원 항목도 새로 만든다(§33 7항).
-  3. **상한은 이어서 센다.** 끊기기 전에 쓴 환산 토큰에 더한다. 상한이나 60분으로 멈춘 팀은 이어 하지 않는다.
-  4. **승인은 다시 쓰지 않는다.** 이어 한 턴은 끊기기 전에 받은 승인을 쓰지 않는다. 결과를 모르는 발송은 `send_check`로 두고 다시 보내지 않는다(§54.6). 권한, 출처, 남은 시작 횟수는 끊긴 턴의 것을 그대로 쓴다.
-  5. **기다리던 작업은 그대로 둔다.** 승인이나 답을 기다리던 작업은 같은 요청을 다시 보인다. 사람이 답하면 평소처럼 다음 턴으로 나간다.
-  6. **멈춤이 닿은 곳까지 뺀다.** 팀을 멈췄으면 그 팀원, `"workTasks":"stop"`을 보냈으면 그 작업들도 이어 하지 않는다. PM의 답만 멈췄으면 승인한 작업은 계속 도는 것이므로 이어 한다.
-  7. **`checks` 작업은 대상이 아니다.** `af` run은 서버가 꺼져도 남고 §7.3의 붙이기 루프가 맡는다. 이 규칙으로 `af start`를 다시 부르지 않는다.
+- 서버를 다시 켜면 `approved`인 작업은 남아서 계속 기다린다. 끊긴 턴은 §30.9를 따른다. 시작한 작업에 세션을 하나 더 만들지 않는다. 표지가 꺼져 있으면 `approved`는 지금처럼 `withdrawn`이 된다.
+- **재시작 뒤 이어 하기(`#4952`, 설계, 구현 전).** 규칙은 §30.9다. PM과 팀은 아래만 다르다.
+  1. **멈춤 칸.** 작업은 `turns.stop_reason`과 함께 `pm_swarm_slices.stopped_at`·`stop_reason`에도 적는다. 팀 전체 정지와 `"workTasks":"stop"`은 닿은 대화와 작업을 모두 한 트랜잭션에서 적는다. `checks` 작업의 `af pause`는 그 뒤에 부른다.
+  2. **PM의 답만 멈췄으면** 승인한 작업은 이어 한다. 그 밖에는 멈춤이 닿은 곳까지 이어 하지 않는다.
+  3. **팀은 리더를 이어 한다.** 팀원을 하나씩 되살리지 않고 항목도 새로 만든다(§33 7항). 이어 한 첫 턴 앞에 끝난 팀원의 이름과 요약, 끊긴 팀원의 이름을 안내로 붙인다. 첫 턴이 줄 선 말이어도 붙인다. 안내는 모두 합쳐 8,000자까지다. 넘으면 뒤를 빼고 `and <n> more`를 적는다.
+  4. **상한은 이어서 센다.** 끊기기 전 사용량을 물려받는다(§54.10). 첫 턴이 줄 선 말이어도 같다. 60분으로 멈춘 팀은 이어 하지 않는다.
+  5. **기다리던 일.** DB에 남는 작업 요청(`request_json`)은 그대로 다시 보인다. 답하면 평소처럼 다음 턴으로 나간다. 도구 승인은 만료로 보이고 `이어 하기` 단추를 낸다. 팀원 한 명이라도 도구 승인을 기다렸으면 팀 전체가 `waiting_for_person`이다. 결과를 모르는 발송은 `send_check`로 두고 다시 보내지 않는다(§54.6).
+  6. **`checks` 작업은 대상이 아니다.** `af` run은 서버가 꺼져도 남고 §7.3의 붙이기 루프가 맡는다. `af start`를 다시 부르지 않는다.
 - 자리는 `af` run과 함께 센다(§16.7, 전체 8, 프로바이더 6). 턴이 도는 작업 세션만 자리를 차지한다. 사람을 기다리는 동안은 비운다.
 - 끝나지 않은 작업이 있어도 보관과 제거를 거절하지 않는다. 대화 보관(`POST /api/sessions/:id/archive`), PM 새로 시작(`POST /api/orchestration/projects/:id/pm/start-fresh`), 프로젝트 제거(`DELETE /api/projects/:id`, `POST /api/af/project-remove`)는 `workTasks`를 보내지 않으면 작업을 보지 않고 바로 진행한다. 부모 대화가 보관돼도 작업은 계속된다.
 - 같은 요청의 본문에 `"workTasks":"stop"`을 넣으면 멈출 수 있는 작업을 모두 멈춘 뒤 진행한다. 작업 세션을 보관하면 그 작업만, 프로젝트를 제거하면 보관된 부모 대화의 작업까지 멈춘다. 다른 값은 `400 invalid_work_tasks`다.
 - `stop`을 보냈는데 멈추지 못한 작업(예: 시작 결과를 모르는 run)이 있으면 진행하지 않고 `409 work_tasks_not_stopped`를 준다. 본문은 `{"error":{"code","message"},"openCount":n}`이고 `openCount`는 멈추지 못한 작업의 수다. `workTasks` 없이 다시 부르면 그대로 진행한다.
 - **팀까지 멈춘다(`#4835`, 설계, 구현 전. 모델 `abort_model`의 `TS1`~`TS5`).** 사용자의 멈춤, 비상 정지, 사용량 상한, 60분 상한이 모두 아래 한 길을 쓴다.
-  1. 멈춘다는 뜻을 DB에 먼저 적고 그 대화의 새 턴을 막는다. 그사이 온 말은 줄을 선다. 적은 뒤 서버가 꺼져도 이어 하지 않는다. 지금은 실행을 먼저 끊는다(`server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs:1394`).
+  1. 멈춤 칸을 먼저 적고(§30.9 ①) 그 대화의 새 턴을 막는다. 그사이 온 말은 줄을 선다. 지금은 실행을 먼저 끊는다(`server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs:1394`).
   2. 리더에게 멈춤을 보낸다. 리더의 멈춤이 팀원에게 닿지 않는 연결은 아는 팀원마다 보낸다. 멈추는 동안 늦게 발견한 팀원에게도 하나씩 보낸다. Codex `app-server`가 그렇다.
   3. 정해진 시간이 지나면 그 턴의 프로세스 그룹을 끝낸다. 신호를 놓친 팀원과 막 시작한 팀원도 여기서 끝난다.
-  4. 남은 프로세스가 0개인지 센다. 0개일 때만 멈췄다고 답한다. 남으면 멈추지 못했다고 답하고 다음 턴과 보관을 시작하지 않는다.
+  4. 남은 프로세스가 0개인지 센다. 0개일 때만 멈췄다고 답한다. 남으면 `stopping`이라고 답하고 다음 턴과 보관을 시작하지 않는다. 다시 멈추기와 다시 확인하기는 §30.9 ③이다.
   5. 이미 끝난 팀원의 결과는 그대로 둔다. 나머지는 `cancelled`다.
 - **`stop`의 범위.** 작업 세션 하나를 보관하면 그 작업만 멈춘다. 부모 대화 보관, PM 새로 시작, 프로젝트 제거는 부모 대화의 도는 턴도 멈춘다. 작업이 0개여도 도는 턴이 있으면 대상이다. 지금은 작업 목록만 돈다(`server-rs/crates/af-desk-server/src/routes_batch3/work_tasks.rs:522`). 멈추지 못한 대화가 있으면 같은 `409 work_tasks_not_stopped`에 `openConversations`(대화 수)를 더한다. `openCount`의 뜻은 바뀌지 않는다.
 - 보관된 작업 세션의 작업은 `resume`이 `409 work_session_archived`다. 보관을 풀면 이어 간다. 제거된 프로젝트의 작업은 시작하지 않고 `resume`은 `409 project_archived`다. 이 거절들은 `af resume`을 부르기 전에 한다.
@@ -5223,7 +5259,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - **팀과 팀원(`#4835`, 설계, 구현 전).** 아래 선택 필드를 더한다. 없는 서버에서는 화면이 지금과 같다.
   - `tasks[].children`과 `pm.children`: `{"running","waiting","blocked","done","failed","cancelled","unconfirmed"}`의 수다. `waiting`은 차례와 승인, `blocked`는 한도다. 작업 수와 완료 수에 더하지 않는다. `pm.children`은 지금 도는 턴과 바로 앞에 끝난 턴의 팀원을 센다.
-  - `tasks[].team`과 `pm.team`: `{"state":"running"|"stopping"|"stopped"|"finished","stopReason":null|"user"|"estop"|"budget"|"timeout"|"server_restarted"|"denied","usedTokens":n,"limitTokens":1000000,"usageComplete":true}`. 토큰은 §54.10의 환산값이다. 팀이 없으면 `null`이다.
+  - `tasks[].team`과 `pm.team`: `{"state":"running"|"stopping"|"stopped"|"finished","stopReason":null|"user"|"estop"|"budget"|"timeout"|"server_restarted"|"denied","usedTokens":n,"limitTokens":1000000,"usageComplete":true}`. 토큰은 같은 팀 키의 환산값 합계다(§54.10). `usageComplete: false`면 정확하지 않은 값이다. 팀이 없으면 `null`이다.
   - `tasks[].unobserved`와 `pm.unobserved`: 서버가 볼 수 없는 칸의 이름이다(`todo`, `children`, `changedFiles`). 개발 작업은 시작 신호를 본 칸만 넣는다. 화면은 `확인할 수 없음`으로 보인다.
   - 작업 하나를 읽는 응답은 `childItems`를 더한다: `[{"id","parentId","title","role","model","status","waiting","unconfirmed","summary","totalTokens","startedAt","endedAt"}]`.
   - 목록 응답, PM 요약, 알림은 부모 세션의 `subagent`를 읽은 같은 집계 하나를 쓴다. 작업이 0개여도 나온다. 지금은 작업이 없으면 건너뛴다(`server-rs/crates/af-desk-server/src/orchestration/pm_work.rs:1065`, `server-rs/crates/af-desk-db-sessions/src/pm_swarm/work.rs:2057`).
@@ -5264,7 +5300,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - 팀원이 하나라도 일하면 턴을 정상 종료로 닫지 않고 작업도 끝난 것으로 보지 않는다.
 - Claude는 첫 답 뒤에도 입력을 연다. 일하는 팀원이 0명이고, **마지막 완료 알림 뒤에 시작한 답**이 끝나면 닫는다(`#4944`). 지금은 첫 답에서 입력을 닫아 팀원의 승인이 모두 실패한다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3386`). 나머지 셋은 팀이 끝나야 요청이 끝난다.
-- 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 자동으로 이어 하고 끝난 팀원의 결과와 끊긴 팀원을 알려 준다(§54.7).
+- 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 이어 한다(§54.7).
 
 **말 걸기.** PM 대화는 팀이 도는 작업 세션과 따로다. 그래서 PM은 팀이 도는 동안에도 보드를 읽고 바로 답한다. 팀에게 직접 말하려면 작업 세션에 쓴다. 줄 서기, `지금 전하기`, `지금 보내기`는 §7.4다.
 
@@ -5280,9 +5316,11 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `agy`는 지금 답이 올 때까지 다음 줄을 읽지 않는다(`server-rs/crates/af-desk-server/src/agy_acp.rs:2850`). 그래서 둘째 승인과 진행 표시가 멈춘다. Grok의 ACP 연결(`#4946`)도 이 방식을 그대로 쓰면 안 된다. Claude는 이미 함께 받는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3266`).
 - Codex `app-server`의 승인 번호는 프로세스마다 0부터다. 프로세스 구분값을 붙여 저장하고 답한다. 깨진 출력 한 줄은 건너뛰고 다음 줄을 읽는다.
 
-**결과와 완료.** 리더의 마지막 답이 작업의 결과다. 서버가 그 답으로 확인 요청(`result`)을 낸다. 팀원의 마지막 글은 카드에서 읽는다. 결과 제출 도구와 `[done]` 같은 글은 제공자 팀의 완료 근거로 쓰지 않는다. 그래서 팀 명령으로 만든 작업에는 §54.3의 제출 능력 검사를 걸지 않는다.
+**결과와 완료.** 리더의 마지막 답이 작업의 결과다. 서버가 그 답으로 확인 요청(`result`)을 낸다. 팀원의 결과는 카드의 요약으로 보인다(§33.3). 결과 제출 도구와 `[done]` 같은 글은 제공자 팀의 완료 근거로 쓰지 않는다. 그래서 팀 명령으로 만든 작업에는 §54.3의 제출 능력 검사를 걸지 않는다.
 
 **사용량.** `usage_ledger`에 턴마다 한 줄, 리더와 팀원을 합친 전체를 적는다. 한 턴에 요청이 여럿이면 더한다. 지금 `agy`는 마지막 요청으로 덮어쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3175`). 팀원 몫은 카드에만 보이고 부모에 다시 더하지 않는다.
+
+**도는 값과 확정값.** 네 제공자 모두 도는 중의 환산값이 1만 늘 때마다 그 턴의 행에 `provisional = 1`로 적는다. 확정값이 오면 같은 행의 도는 값을 대신한다. 더하지 않는다. Codex의 누적 기준값은 확정할 때만 바꾼다. 갑자기 꺼졌으면 마지막 도는 값이 남고 `usageComplete: false`로 보인다.
 
 같은 이름의 칸도 CLI마다 뜻이 다르다. 저장하기 전에 아래 표로 한 번만 맞춘다. 상한, 카드, 비용은 맞춘 값만 쓴다. 맞춘 뒤의 뜻은 하나다: 새 입력에는 캐시가 없고, 출력에는 생각 토큰이 들어 있다.
 
@@ -5293,12 +5331,17 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | Codex | 리더와 팀원의 `token_count`를 더함. `app-server`는 스레드별 누적 | 캐시가 들어 있음 | 출력 안 | 입력에서 캐시를 뺀다. 누적값의 차이는 DB에서 한 번만 낸다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:335`) |
 | Grok ACP | `_meta.usage`. `usageIsIncomplete`면 `usageComplete: false`로 보인다 | 캐시가 들어 있음 | `[미확인]` | 입력에서 `cachedReadTokens`를 뺀다 |
 
-**상한.** 팀 하나에 환산 100만 토큰이다. 환산은 새 입력 + 캐시 쓰기 + 출력 + 캐시 읽기 ÷ 10이다. 10이라는 비율과 100만은 한곳의 설정값이다. 비율은 제공자마다 다를 수 있다. 팀원을 처음 본 때부터 그 턴 전체를 센다.
+**상한.** 팀 키 하나에 환산 100만 토큰이다. 환산은 새 입력 + 캐시 쓰기 + 출력 + 캐시 읽기 ÷ 10이다. 10이라는 비율과 100만은 한곳의 설정값이다. 비율은 제공자마다 다를 수 있다.
+
+- **팀 키.** `usage_ledger`에서 키가 같은 행을 모두 더한다. 우리 팀은 한 계획의 작업 세션을 모두 더한다. 제공자 팀은 리더와 팀원을 더하고, 팀원을 처음 본 때 그 턴 전체에 키를 붙인다. 작업 세션 안에서 생긴 제공자 팀은 그 작업의 키를 쓴다. 재시작, 계획 수정, 작업 추가 뒤에도 키는 같다. `af` run은 더하지 않는다.
+- **시작 직전에도 본다.** 합계가 100% 이상이면 그 키의 작업과 턴을 시작하지 않는다.
 
 1. 80%에 한 번 알린다: `이 팀이 정한 양의 80%를 썼어요.`
-2. 100%에 §54.7의 길로 멈춘다. 서버는 CLI 안의 호출을 미리 막지 못하므로 조금 넘을 수 있다.
-3. 멈춘 뒤 끝난 팀원의 결과는 남는다. 카드에 `모은 결과로 마무리`와 `100만 더 쓰기`를 보인다. 둘 다 사용자의 새 말이고 새 턴이며 상한을 처음부터 센다. 누르기 전에는 이어지지 않는다. 이미 줄 선 말이 있으면 평소처럼 다음 턴으로 나간다.
+2. 100%에 그 키의 도는 턴을 모두 §54.7의 길로 멈춘다. 서버는 CLI 안의 호출을 미리 막지 못하므로 조금 넘을 수 있다.
+3. 멈춘 뒤 끝난 팀원의 결과는 남는다. 카드에 `이어 하기` 단추 하나와 `100만을 더 쓸 수 있어요`를 보인다. 사람이 누르거나 새 말을 보내면 남은 작업과 새 턴에 새 키를 붙여 0부터 센다. 서버나 PM이 넣어 둔 말은 그때까지 나가지 않는다.
 4. 도는 중에 정확한 값이 없는 Grok은 답 완료 신호 수와 리더 문맥의 크기로 어림한다. 화면에 `약`을 붙이고, 끝나면 정확한 값으로 바꾼다.
+
+**동시 수.** 제공자 팀이 도는 턴은 호스트 전체에서 4개까지다(`sessions.teamTurnLimit`). 팀 명령과 이어 하는 팀은 시작하기 전에 자리를 기다린다(`waiting`, `slot`). 턴 도중에 스스로 생긴 팀은 멈추지 않고 수에 넣는다. 우리 팀의 작업 세션은 기존 자리(§16.7)를 쓴다.
 
 **승인 전에 알린다.** 계획 상세의 항목은 `startable`과 `blocked: {"code","message"}`를 더한다. 시작할 때와 같은 검사를 쓴다. 하나라도 `false`면 승인은 같은 코드의 `409`이고 시작은 0이다.
 
@@ -5309,7 +5352,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 사용자가 아닌 출처로 깨어난 턴은 읽고 말하기만 한다.
 
-**모델.** 턴과 항목, 말 넣기, 상한, 깨우기는 `pm_work_tasks_model`의 `TT1`~`TT16`·`WK1`~`WK5`, 재시작은 같은 모델의 `RR1`~`RR9`, 멈춤은 `abort_model`의 `TS1`~`TS5`가 검사한다. Grok ACP와 Codex `app-server`의 전송, 승인을 함께 받으며 바뀌는 취소 순서는 각 PR이 `abort_model`을 먼저 고친다. 부류와 지울 조건은 ADR-0041 §7.4다.
+**모델.** 턴과 항목, 말 넣기, 상한, 깨우기는 `pm_work_tasks_model`의 `TT1`~`TT16`·`WK1`~`WK5`, 재시작은 같은 모델의 `RR1`~`RR10`·`RF1`~`RF5`, 멈춤은 `abort_model`의 `TS1`~`TS5`가 검사한다. Grok ACP와 Codex `app-server`의 전송, 승인을 함께 받으며 바뀌는 취소 순서는 각 PR이 `abort_model`을 먼저 고친다. 부류와 지울 조건은 ADR-0041 §7.4다.
 
 ## 55. 일반 Desk 대화 삭제 (`#2977`)
 
@@ -5337,7 +5380,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 추가 이관(`20261226090000_turn_stop_reason`)으로 `turns` 표에 nullable `stop_reason TEXT` 열을 더한다. 기존 행과 비-중단 행은 `NULL`이며 직렬화·역직렬화에서 `null`/생략으로 호환된다.
 - 중단 사유 값은 다음과 같다.
   - `"user_stop"`: 소유자의 `stop`/`interrupt` 요청 또는 대기 턴 삭제.
-  - `"server_restart"`: 서버 부팅 시 고아 `running`/`starting` 턴 복구(`repair_orphaned_running_turns_on_conn`).
+  - `"server_restart"`: 서버 부팅 시 고아 `running`/`starting` 턴 복구(`repair_orphaned_running_turns_on_conn`). 이미 저장한 값은 덮어쓰지 않는다(§30.9 ①, 구현 전).
   - `"policy_stop"`: 호스트가 정책 중지·estop 사유(`reason`)로 턴을 중단한 경우.
   - `"system_interrupted"`: 세션 보관, 압축, 새 턴 교체, 사유 없는 호스트 중단 등 그 밖의 중단 경로.
 - `TurnRecord`와 `GET /api/sessions/:id`의 턴 객체, `agent.turn.completed`/`agent.turn.cancelled`(`turn.interrupted`) 이벤트의 최상위와 `turn` 객체에 camelCase `stopReason`을 싣는다.
@@ -6442,5 +6485,6 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 3 | §7.4에 `지금 전하기`를 더했다. | 지금은 도는 턴에 말하려면 팀을 멈춰야 한다. | 위와 같다. |
 | 4 | §54.7에 팀 전체를 멈추는 한 길과 `stop`의 범위를 더했다. | Codex는 리더만 멈추면 팀원이 계속 일했다. | 위와 같다. |
 | 5 | §18.4에 PM을 깨우는 변화와 상한 6을 더하고 낡은 TS 경로를 Rust 위치로 바꿨다. §53.8에 `agy`와 Grok을 여는 순서를 더했다. | 비개발 작업의 실패를 PM이 알게 하고, 반복 깨우기를 막는다. | 위와 같다. |
-| 6 | 서버가 꺼져 끊긴 PM, 작업, 팀을 자동으로 이어 하도록 §18.4·§33.3·§54.4·§54.7·§54.10을 고쳤다(`#4952`). 자동으로 다시 돌리지 않는다는 규칙을 바꾼다. | 소유자가 기본으로 이어 하고 일부러 멈춘 것만 빼기로 정했다. 일반 대화의 규칙은 `#4952`가 고친다. | 위와 같다. |
+| 6 | §30.9를 서버가 스스로 이어 하는 공통 규칙으로 다시 쓰고 §18.4·§20.2·§30.1·§33.3·§50.1·§54.4·§54.7을 맞췄다(`#4952`). 사람이 누를 때만 시작한다는 규칙을 바꾼다. | 소유자가 기본으로 이어 하고 일부러 멈춘 것만 빼기로 정했다. 공통 규칙을 한 곳에 둔다. | 위와 같다. `af-desk-db`, `af-desk-db-bots`도 고친다. |
 | 7 | §54.10에 토큰 뜻을 맞추는 표와 승인을 함께 받는 규칙을 더했다. §33.3에 `agy` 팀원의 구분과 리더 토큰을 더했다. | 같은 이름의 칸이 CLI마다 달라 상한이 틀린다. 승인 하나를 기다리면 다른 팀원이 멈춘다. | 위와 같다. 환산의 바탕값은 `af-policy`도 고친다. |
+| 8 | §54.10에 팀 키, 도는 값과 확정값, 호스트 전체의 동시 수 4를 더하고 상한 뒤의 단추 둘을 하나로 합쳤다. | 두 실행 방법의 상한이 같은 단위여야 한다. 갑자기 꺼져도 쓴 양을 잃지 않아야 한다. | 위와 같다. |

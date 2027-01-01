@@ -97,7 +97,7 @@ D22 작업 세션 도달 가능성: 6 / 6
 D22 작업 세션 변이 검출: 10 / 10
 
 == #4835: 팀이 끝날 때까지 여는 턴 모델 ==
-팀 턴 모델  상태 540848  전이 1024612  반례 0  순환 0
+팀 턴 모델  상태 787720  전이 1474370  반례 0  순환 0
   도달 team_answer_collected
   도달 unreadable_member_marked
   도달 message_injected_and_answered_with_team_alive
@@ -109,8 +109,9 @@ D22 작업 세션 변이 검출: 10 / 10
   도달 send_now_stops_team_first
   도달 revoked_sender_message_held
   도달 unsure_message_waits_for_person
+  도달 server_message_held_after_budget_stop
   도달 person_accepts_result
-팀 턴 도달 가능성: 12 / 12
+팀 턴 도달 가능성: 13 / 13
   CloseOnFirstAnswer -> TT1
   CloseOnStaleAnswer -> TT1
   CloseInputEarly -> TT2
@@ -129,11 +130,12 @@ D22 작업 세션 변이 검출: 10 / 10
   NoticeTwice -> TT11
   IgnoreFullBudget -> TT12
   ContinueWithoutPerson -> TT13
+  ServerMessageAfterBudget -> TT13
   SendNowOverlapsTeam -> TT14
   MarkDeliveredBeforeAck -> TT15
   ResendUnsureMessage -> TT16
   WaitForUnreadable -> L_TT
-팀 턴 변이 검출: 22 / 22
+팀 턴 변이 검출: 23 / 23
 PM 깨우기 모델  상태 7120  전이 27792  반례 0  순환 0
   도달 limit_reached_and_waits_for_user
   도달 woken_after_restart
@@ -149,28 +151,67 @@ PM 깨우기 도달 가능성: 3 / 3
   ForgetOnRestart -> L_WK
 PM 깨우기 변이 검출: 8 / 8
 
-== #4952: 서버가 꺼져 끊긴 팀과 PM을 이어 하는 모델 ==
-이어 하기 모델  상태 150912  전이 434960  반례 0  순환 0
+== #4952: 서버가 꺼져 끊긴 대화와 팀을 이어 하는 모델 ==
+이어 하기 모델  상태 516318  전이 1436570  반례 0  순환 0
   도달 resumed_without_a_person_and_ended
-  도달 resumed_with_team_report
-  도달 crash_during_claim_still_one_turn
-  도달 crash_loop_stops_at_limit
+  도달 crash_between_reserve_and_start
+  도달 third_failure_waits_for_person
+  도달 person_resumes_after_third_failure
   도달 stop_then_crash_stays_stopped
-  도달 waiting_approval_kept
+  도달 still_stopping_after_restart
+  도달 waiting_approval_shows_button
+  도달 new_approval_after_restart_is_used
   도달 setting_off_shows_button
-  도달 budget_carried_over
-이어 하기 도달 가능성: 8 / 8
-  ForgetStopIntent -> RR1
-  IgnoreBlocks -> RR1
+  도달 released_hold_shows_button
+  도달 resumed_below_budget
+  도달 full_budget_shows_button
+  도달 queued_message_goes_first
+  도달 revoked_sender_shows_button
+  도달 old_record_waits_for_person
+이어 하기 도달 가능성: 15 / 15
+  StopBeforeSaving -> RR1
+  BootOverwritesStop -> RR1
+  ReleaseReopens -> RR1
+  ResumesWaiting -> RR1
+  AutoBeforeQueued -> RR1
   SkipRecheckBeforeStart -> RR1
-  IgnoreOldProcess -> RR2
+  AutoIgnoresProcess -> RR2
+  PersonIgnoresProcess -> RR2
   NoLimit -> RR3
-  ClaimTwice -> RR4
-  OmitTeamReport -> RR5
-  ResetBudget -> RR6
+  LimitExpires -> RR3
+  CountOnlySuccess -> RR3
+  ReservationNotConsumed -> RR4
+  OldReservationRevived -> RR4
+  AutoOmitsReport -> RR5
+  QueueOmitsReport -> RR5
+  BudgetForgotten -> RR6
+  FullBudgetResumes -> RR6
   KeepApproval -> RR7
-  WakeDuringResume -> RR8
-  IgnoreSetting -> RR9
+  WakeInsteadOfResume -> RR8
+  SettingReopens -> RR9
+  ScanOldRecords -> RR10
   NeverResume -> L_RR
-이어 하기 변이 검출: 12 / 12
+이어 하기 변이 검출: 22 / 22
+
+== #4952: PM 하나와 작업 둘을 이어 하는 모델 ==
+PM과 작업 이어 하기 모델  상태 69011  전이 271823  반례 0  순환 0
+  도달 pm_answer_stopped_tasks_resume
+  도달 whole_stop_resumes_nothing
+  도달 stop_while_waiting_stays_stopped
+  도달 tool_waiter_button_others_resume
+  도달 asking_task_kept
+  도달 second_team_waits_for_slot
+  도달 shared_budget_closes_both
+PM과 작업 이어 하기 도달 가능성: 7 / 7
+  StopSavedOneByOne -> RF1
+  ApprovalRevivesStopped -> RF1
+  StartAfterStop -> RF1
+  ResumesAskingTask -> RF2
+  ResumesToolWaiter -> RF2
+  TwoStarters -> RF3
+  IgnoreTeamSlots -> RF4
+  BudgetPerTask -> RF5
+  BudgetNotRechecked -> RF5
+  PmStopStopsTasks -> L_RF
+PM과 작업 이어 하기 변이 검출: 10 / 10
 결과: 기대대로

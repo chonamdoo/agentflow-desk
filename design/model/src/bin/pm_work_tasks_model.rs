@@ -1,5 +1,7 @@
 #[path = "pm_work_tasks_model/d22_work_tasks.rs"]
 mod d22_work_tasks;
+#[path = "pm_work_tasks_model/restart_family.rs"]
+mod restart_family;
 #[path = "pm_work_tasks_model/restart_resume.rs"]
 mod restart_resume;
 #[path = "pm_work_tasks_model/team_turn.rs"]
@@ -1483,5 +1485,7 @@ fn main() {
     team_turn::check(show_trace);
     println!();
     restart_resume::check(show_trace);
+    println!();
+    restart_family::check(show_trace);
     println!("결과: 기대대로");
 }

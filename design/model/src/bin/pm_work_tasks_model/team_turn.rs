@@ -67,6 +67,7 @@ struct State {
     message: Message,
     narrow: bool,
     revoked: bool,
+    from_server: bool,
     accepted: bool,
     was_injected: bool,
     used: Used,
@@ -101,11 +102,12 @@ enum Mutation {
     IgnoreFullBudget,
     DropResultsOnBudgetStop,
     ContinueWithoutPerson,
+    ServerMessageAfterBudget,
     SendNowOverlapsTeam,
     WaitForUnreadable,
 }
 
-const MUTATIONS: [(Mutation, &str); 22] = [
+const MUTATIONS: [(Mutation, &str); 23] = [
     (Mutation::CloseOnFirstAnswer, "TT1"),
     (Mutation::CloseOnStaleAnswer, "TT1"),
     (Mutation::CloseInputEarly, "TT2"),
@@ -124,6 +126,7 @@ const MUTATIONS: [(Mutation, &str); 22] = [
     (Mutation::NoticeTwice, "TT11"),
     (Mutation::IgnoreFullBudget, "TT12"),
     (Mutation::ContinueWithoutPerson, "TT13"),
+    (Mutation::ServerMessageAfterBudget, "TT13"),
     (Mutation::SendNowOverlapsTeam, "TT14"),
     (Mutation::MarkDeliveredBeforeAck, "TT15"),
     (Mutation::ResendUnsureMessage, "TT16"),
@@ -143,6 +146,7 @@ fn init(by_user: bool) -> State {
         message: Message::None,
         narrow: false,
         revoked: false,
+        from_server: false,
         accepted: false,
         was_injected: false,
         used: Used::Low,
@@ -253,7 +257,7 @@ fn violation(prev: &State, next: &State, label: &str) -> Option<&'static str> {
     if !prev.second && next.second {
         if prev.budget_stop
             && !label.starts_with("env:사람")
-            && !matches!(prev.message, Message::Queued | Message::Unsure)
+            && (prev.from_server || !matches!(prev.message, Message::Queued | Message::Unsure))
         {
             return Some("TT13 사람이 고르기 전에 스스로 이어 감");
         }
@@ -570,7 +574,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 next,
             );
         }
-        if s.message == Message::Queued && !s.revoked && !s.second {
+        if s.message == Message::Queued && !s.revoked && !s.from_server && !s.second {
             let mut next = *s;
             next.revoked = true;
             push(
@@ -605,11 +609,21 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                     next,
                 );
             }
+            let mut next = *s;
+            next.message = Message::Queued;
+            next.from_server = true;
+            push(
+                &mut out,
+                s,
+                "env:서버나 PM의 말이 줄 섬".to_string(),
+                StepKind::Env,
+                next,
+            );
         }
         if s.message == Message::Queued && !s.send_now {
             let permitted = (!s.narrow || m == Mutation::InjectNarrowSender)
                 && (!s.revoked || m == Mutation::InjectWithoutRecheck);
-            if !full && permitted {
+            if !full && permitted && !s.from_server {
                 let mut next = *s;
                 next.message = Message::Sending;
                 if m == Mutation::InjectStopsTeam {
@@ -698,8 +712,9 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         if s.message == Message::Queued
             && !s.second
             && (!s.revoked || m == Mutation::StartWithoutRecheck)
+            && (!(s.budget_stop && s.from_server) || m == Mutation::ServerMessageAfterBudget)
         {
-            let mut next = next_turn(s, !s.narrow);
+            let mut next = next_turn(s, !s.narrow && !s.from_server);
             next.message = Message::Handled;
             push(
                 &mut out,
@@ -729,16 +744,14 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 );
             }
         }
-        if s.budget_stop && !s.second && s.message != Message::Queued {
-            for label in ["env:사람 모은 결과로 마무리", "env:사람 100만 더 쓰기"] {
-                push(
-                    &mut out,
-                    s,
-                    label.to_string(),
-                    StepKind::Env,
-                    next_turn(s, true),
-                );
-            }
+        if s.budget_stop && !s.second && (s.message != Message::Queued || s.from_server) {
+            push(
+                &mut out,
+                s,
+                "env:사람 이어 하기".to_string(),
+                StepKind::Env,
+                next_turn(s, true),
+            );
             if m == Mutation::ContinueWithoutPerson {
                 push(
                     &mut out,
@@ -769,7 +782,11 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
 fn sinks(s: &State) -> Vec<&'static str> {
     let waiting_on_member = s.turn == Turn::Open && working(s);
     if (!closed(s.turn) && !waiting_on_member)
-        || (closed(s.turn) && s.message == Message::Queued && !s.second && !s.revoked)
+        || (closed(s.turn)
+            && s.message == Message::Queued
+            && !s.second
+            && !s.revoked
+            && !(s.budget_stop && s.from_server))
     {
         vec!["L_TT"]
     } else {
@@ -1020,7 +1037,7 @@ pub(super) fn check(show_trace: bool) {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 12] = [
+    let goals: [Goal; 13] = [
         ("team_answer_collected", |s| {
             s.turn == Turn::Completed && s.items[0] == [Item::Completed; 2]
         }),
@@ -1055,6 +1072,9 @@ pub(super) fn check(show_trace: bool) {
         }),
         ("unsure_message_waits_for_person", |s| {
             closed(s.turn) && s.message == Message::Unsure
+        }),
+        ("server_message_held_after_budget_stop", |s| {
+            s.budget_stop && s.turn == Turn::Stopped && s.from_server && !s.second
         }),
         ("person_accepts_result", |s| s.card_done),
     ];
