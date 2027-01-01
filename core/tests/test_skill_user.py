@@ -28,7 +28,7 @@ import start_helpers as sh
 from afdesk import harness
 
 NAME = "qa-summary"
-KIT_NAME = "grilling"
+KIT_NAME = "domain-modeling"
 TEAM_DECLARED = """schema: 1
 skills:
   - {{name: house-rules, source: repo, path: .agent-flow/project-skills/house-rules{extra}}}
