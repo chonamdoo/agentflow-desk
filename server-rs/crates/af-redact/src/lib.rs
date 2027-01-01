@@ -131,11 +131,6 @@ pub const KNOWN_PLAINTEXT_SECRET_PREFIX_RULES: &[PlaintextSecretPrefixRule] = &[
         hyphen_min_tail: 6,
     },
     PlaintextSecretPrefixRule {
-        prefix: "xai-",
-        runtime_value: true,
-        hyphen_min_tail: 6,
-    },
-    PlaintextSecretPrefixRule {
         prefix: "ntn_",
         runtime_value: false,
         hyphen_min_tail: 6,
@@ -177,7 +172,7 @@ pub const KNOWN_PLAINTEXT_SECRET_PREFIX_RULES: &[PlaintextSecretPrefixRule] = &[
     },
 ];
 
-pub const RUNTIME_EXTRA_SECRET_VALUE_PREFIXES: &[&str] = &["-----begin ", "bearer "];
+pub const RUNTIME_EXTRA_SECRET_VALUE_PREFIXES: &[&str] = &["-----begin ", "bearer ", "xai-"];
 
 pub const HYPHEN_EXTRA_SECRET_PREFIX_RULES: &[PlaintextSecretPrefixRule] =
     &[PlaintextSecretPrefixRule {
@@ -4192,7 +4187,7 @@ mod tests {
             let mut small_min = Duration::MAX;
             let mut mid_min = Duration::MAX;
             let mut large_min = Duration::MAX;
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let small_start = Instant::now();
                 let small_verdict =
                     std::hint::black_box(inspect_text_for_persistence(&small_input));
@@ -4224,6 +4219,10 @@ mod tests {
                 "linear_check canary={tail_canary:?} 32K={small_min:?} 256K={mid_min:?} 512K={large_min:?} ratio_2x={ratio_2x:.2}"
             );
             assert!(
+                ratio_2x < 3.5,
+                "non-linear 2x scaling for '{tail_canary}': 256K={mid_min:?}, 512K={large_min:?}, ratio_2x={ratio_2x:.2}"
+            );
+            assert!(
                 large_min < Duration::from_secs(5),
                 "absolute latency bound exceeded for '{tail_canary}': took {large_min:?}"
             );
@@ -4233,17 +4232,53 @@ mod tests {
             );
         }
 
+        for (label, piece, mid_reps, large_reps, expected_clean) in [
+            ("quoted_env_flag", "--token \"$A\" ", 4_096, 8_192, true),
+            ("xai_dot_repeat", "xai-a.", 8_192, 16_384, true),
+            ("flag_zwsp_repeat", "--a\u{200B}", 8_192, 16_384, true),
+        ] {
+            let mid_in = piece.repeat(mid_reps);
+            let large_in = piece.repeat(large_reps);
+            let mut mid_min = Duration::MAX;
+            let mut large_min = Duration::MAX;
+            for _ in 0..5 {
+                let t_mid = Instant::now();
+                let v_mid = std::hint::black_box(inspect_text_for_persistence(&mid_in));
+                mid_min = mid_min.min(t_mid.elapsed());
+                assert_eq!(v_mid == SecretVerdict::Clean, expected_clean, "{label}");
+
+                let t_large = Instant::now();
+                let v_large = std::hint::black_box(inspect_text_for_persistence(&large_in));
+                large_min = large_min.min(t_large.elapsed());
+                assert_eq!(v_large == SecretVerdict::Clean, expected_clean, "{label}");
+            }
+            let ratio_2x = large_min.as_secs_f64() / mid_min.as_secs_f64().max(1e-9);
+            eprintln!(
+                "linear_check adversarial={label} mid={mid_min:?} large={large_min:?} ratio_2x={ratio_2x:.2}"
+            );
+            assert!(
+                ratio_2x < 3.5,
+                "non-linear 2x scaling for adversarial '{label}': mid={mid_min:?}, large={large_min:?}, ratio_2x={ratio_2x:.2}"
+            );
+        }
+
         let xai_small = "xai-".repeat(4_096);
         let xai_large = "xai-".repeat(8_192);
-        let t1 = Instant::now();
-        assert!(!core_token_pattern(&xai_small));
-        let d1 = t1.elapsed();
-        let t2 = Instant::now();
-        assert!(!core_token_pattern(&xai_large));
-        let d2 = t2.elapsed();
-        eprintln!(
-            "linear_check core_token_xai 16K={d1:?} 32K={d2:?} ratio_2x={:.2}",
-            d2.as_secs_f64() / d1.as_secs_f64().max(1e-9)
+        let mut d1 = Duration::MAX;
+        let mut d2 = Duration::MAX;
+        for _ in 0..5 {
+            let t1 = Instant::now();
+            assert!(!core_token_pattern(&xai_small));
+            d1 = d1.min(t1.elapsed());
+            let t2 = Instant::now();
+            assert!(!core_token_pattern(&xai_large));
+            d2 = d2.min(t2.elapsed());
+        }
+        let xai_ratio = d2.as_secs_f64() / d1.as_secs_f64().max(1e-9);
+        eprintln!("linear_check core_token_xai 16K={d1:?} 32K={d2:?} ratio_2x={xai_ratio:.2}");
+        assert!(
+            xai_ratio < 3.5,
+            "non-linear 2x scaling for core_token_xai: 16K={d1:?}, 32K={d2:?}, ratio_2x={xai_ratio:.2}"
         );
 
         let oversized = "a".repeat(MAX_PERSISTENCE_INSPECT_BYTES + 1);
@@ -4322,6 +4357,15 @@ mod tests {
             "curl -H 'Authorization: ya29.a1a1a1a1a1a1a1a1' https://example.com",
             "deploy --token myfakevalue123",
             "deploy --app AbCdEf1234567890",
+            "deploy --pass=mySecretPass123",
+            "deploy --app=AbCdEf1234567890",
+            r#"deploy --token=\"mySecret123\""#,
+            "deploy --password '$uperSecret99'",
+            "deploy --token \"$USER:realSecretValue1\"",
+            "deploy --token '${X:-realSecret}'",
+            "deploy --password \"abc$(id)realSecret\"",
+            "deploy --password Ab1,restOfSecret",
+            "deploy --token 'abc\\' --api-key 'REAL_SECRET_2'",
             "API_KEY='fake value with space'",
             sntrys_sample.as_str(),
             dp_pt_sample.as_str(),

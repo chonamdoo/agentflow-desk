@@ -1389,6 +1389,39 @@ mod tests {
                     "--app 1234567890123456",
                 ],
             ),
+            (
+                "leak --password '$uperSecret99' --token \"$USER:realSecretValue1\" --token '${X:-realSecret}' --password \"abc$(id)realSecret\" --password Ab1,restOfSecret --pass=mySecretPass123 --app=AbCdEf1234567890 --token 'abc\\' --api-key 'REAL_SECRET_2'\n".to_string(),
+                vec![
+                    "$uperSecret99",
+                    "realSecretValue1",
+                    "realSecret",
+                    "Ab1,restOfSecret",
+                    "mySecretPass123",
+                    "AbCdEf1234567890",
+                    "REAL_SECRET_2",
+                ],
+                vec!["--password '", "--token \"", "--api-key '", "--pass=", "--app="],
+            ),
+            (
+                "safe --max-tokens 4096 --password-stdin --with-token --rm --stat --cached origin-main-2026 --onto origin-main-2026 --service app-backend-net-1 --network prod-us-east-1-eks --context feature-branch-5077-fix --custom claude-fable-5-2 docker build --secret id=npmrc,src=.npmrc Pass --token to authenticate sort --key 2\n".to_string(),
+                vec![],
+                vec![
+                    "--max-tokens 4096",
+                    "--password-stdin",
+                    "--with-token",
+                    "--rm",
+                    "--stat",
+                    "--cached origin-main-2026",
+                    "--onto origin-main-2026",
+                    "--service app-backend-net-1",
+                    "--network prod-us-east-1-eks",
+                    "--context feature-branch-5077-fix",
+                    "claude-fable-5-2",
+                    "docker build --secret id=npmrc,src=.npmrc",
+                    "Pass --token to authenticate",
+                    "sort --key 2",
+                ],
+            ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);
             for piece in hidden {

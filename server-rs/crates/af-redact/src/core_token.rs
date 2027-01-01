@@ -49,14 +49,6 @@ fn alnum_dash_dot_underscore_eq(b: u8) -> bool {
     alnum_dash_dot_underscore(b) || b == b'='
 }
 
-fn base64_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')
-}
-
-fn doppler_slug_byte(b: u8) -> bool {
-    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
-}
-
 fn upper_or_digit(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit()
 }
@@ -80,50 +72,6 @@ fn xai_token_at(bytes: &[u8], start: usize, failed_run_end: &mut usize) -> bool 
     }
     *failed_run_end = end;
     false
-}
-
-fn sentry_org_token_at(bytes: &[u8], start: usize) -> bool {
-    let prefix = b"sntrys_";
-    if !bytes.get(start..).is_some_and(|r| r.starts_with(prefix)) {
-        return false;
-    }
-    let payload_start = start + prefix.len();
-    let payload_len = run_len(bytes, payload_start, |b| base64_byte(b) || b == b'=');
-    if payload_len == 0 {
-        return false;
-    }
-    let sep = payload_start + payload_len;
-    if bytes.get(sep) != Some(&b'_') {
-        return false;
-    }
-    let secret_start = sep + 1;
-    let secret_len = run_len(bytes, secret_start, |b| base64_byte(b) || b == b'=');
-    secret_len >= 43
-}
-
-fn doppler_token_at(bytes: &[u8], start: usize) -> bool {
-    let Some(rest) = bytes.get(start..) else {
-        return false;
-    };
-    let (after_prefix, allow_slug) = if rest.starts_with(b"dp.pt.") || rest.starts_with(b"dp.ct.") {
-        (start + 6, false)
-    } else if rest.starts_with(b"dp.st.") {
-        (start + 6, true)
-    } else {
-        return false;
-    };
-    let mut body_start = after_prefix;
-    if allow_slug {
-        let slug_len = run_len(bytes, body_start, doppler_slug_byte);
-        if (2..=35).contains(&slug_len) && bytes.get(body_start + slug_len) == Some(&b'.') {
-            body_start += slug_len + 1;
-        }
-    }
-    let body_len = run_len(bytes, body_start, alnum);
-    body_len >= 40
-        && !bytes
-            .get(body_start + body_len)
-            .is_some_and(|b| alnum_dash_underscore(*b))
 }
 
 fn jwt_shaped_at(bytes: &[u8], start: usize) -> bool {
@@ -175,8 +123,8 @@ pub fn core_token_pattern(text: &str) -> bool {
             || api_key
             || jwt
             || xai_token_at(bytes, start, &mut xai_failed_end)
-            || sentry_org_token_at(bytes, start)
-            || doppler_token_at(bytes, start)
+            || crate::spans::sentry_org_token_len(bytes, start).is_some()
+            || crate::spans::doppler_token_len(bytes, start).is_some()
     })
 }
 
