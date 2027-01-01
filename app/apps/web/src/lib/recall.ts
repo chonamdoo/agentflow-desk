@@ -355,6 +355,7 @@ export interface RecallCopy {
   excludeOnce: string;
   includeAgain: string;
   excludedOnce: string;
+  excludedChecking: string;
   excludedUnchecked: string;
   skipped: string;
   manage: string;
@@ -399,6 +400,7 @@ const KO: RecallCopy = {
   excludeOnce: "이번에는 빼기",
   includeAgain: "다시 넣기",
   excludedOnce: "이번에는 뺌",
+  excludedChecking: "뺀 기억을 확인하는 중입니다. 확인이 끝나면 보낼 수 있습니다.",
   excludedUnchecked: "뺀 기억을 확인하지 못해 전송을 막았습니다. 다시 시도해 주세요.",
   skipped: "제외됨",
   manage: "기억 관리",
@@ -469,6 +471,7 @@ const EN: RecallCopy = {
   excludeOnce: "Leave out this time",
   includeAgain: "Include again",
   excludedOnce: "Left out this time",
+  excludedChecking: "Checking the memory you left out. You can send once that finishes.",
   excludedUnchecked:
     "Sending is paused because the memory you left out couldn't be checked. Try again.",
   skipped: "Skipped",

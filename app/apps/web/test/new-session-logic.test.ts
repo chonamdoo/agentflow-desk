@@ -1,4 +1,9 @@
-import type { ProviderCapabilities, ProviderInfo, ReasoningEffort } from "@codeden/contracts";
+import {
+  type ProviderCapabilities,
+  type ProviderInfo,
+  RECALL_MAX_EXCLUDED_MEMORY_IDS,
+  type ReasoningEffort,
+} from "@codeden/contracts";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   applyHeadroomProvider,
@@ -464,11 +469,15 @@ describe("New session draft persistence", () => {
           contentSha256: "b".repeat(64),
         },
       ],
-      excludedMemoryIds: ["mem-1"],
+      excludedMemoryIds: Array.from(
+        { length: RECALL_MAX_EXCLUDED_MEMORY_IDS },
+        (_, i) => `mem-${i}`,
+      ).sort(),
     };
     store.setMaterialRef("p1", held.materialRef);
     for (const ref of held.quoteRefs) store.addQuoteRef("p1", ref);
     store.setExcludedMemoryIds("p1", held.excludedMemoryIds);
+    store.setExcludedMemoryIds("p1", [...held.excludedMemoryIds, "one-too-many"]);
     store.setFirstMessage("s1", { text: "hello" });
     expect(localStorage.getItem("codeden.new-session")).toBeNull();
     const saved = JSON.parse(sessionStorage.getItem("agentflow.session-drafts") ?? "{}");

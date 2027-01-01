@@ -257,17 +257,25 @@ describe("the new chat with a quote and memory", () => {
   it("says why the send is held and recovers when the left-out memory can't be checked", async () => {
     const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
     const recall = recallFake();
-    vi.mocked(recall.listMemories).mockRejectedValueOnce(new Error("down"));
+    let fail = (_error: Error) => {};
+    vi.mocked(recall.listMemories).mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+    );
     useNewSessionStore.getState().setExcludedMemoryIds(PROJECT, ["mem-2"]);
     const box = await openDraft(
       clientWith({ quote: ON, memory: ON }, recall, { startSession: start }),
     );
-    const panel = await screen.findByTestId("recall-memory-panel");
-    expect((await within(panel).findByRole("alert")).textContent).toContain("Sending is paused");
+    const banner = within(await screen.findByTestId("composer-pinned-banner"));
+    expect(banner.getByRole("status").textContent).toContain("Checking the memory you left out");
     setComposerText(box, "보내기");
     fireEvent.keyDown(box, { key: "Enter" });
+    fail(new Error("down"));
+    expect((await banner.findByRole("alert")).textContent).toContain("Sending is paused");
+    fireEvent.keyDown(box, { key: "Enter" });
     expect(start).not.toHaveBeenCalled();
-    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    fireEvent.click(banner.getByRole("button", { name: "Try again" }));
     await screen.findByTestId("recall-memory-mem-2");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
