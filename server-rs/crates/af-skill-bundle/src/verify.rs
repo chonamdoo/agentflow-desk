@@ -1438,23 +1438,25 @@ fn evaluate_diff(
             }
 
             let result = match check_id {
-                CHECK_NO_LINT_SUPPRESSION => run_check_no_lint_suppression(&skill.id, &added_lines),
-                CHECK_KOTLIN_CONCURRENCY => run_check_kotlin_concurrency(&skill.id, &added_lines),
-                CHECK_TS_NO_EXPLICIT_ANY => run_check_ts_no_explicit_any(&skill.id, &added_lines),
-                CHECK_DART_NO_IGNORE => run_check_dart_no_ignore(&skill.id, &added_lines),
+                CHECK_NO_LINT_SUPPRESSION => run_check_no_lint_suppression(&skill.id, added_lines),
+                CHECK_KOTLIN_CONCURRENCY => run_check_kotlin_concurrency(&skill.id, added_lines),
+                CHECK_TS_NO_EXPLICIT_ANY => run_check_ts_no_explicit_any(&skill.id, added_lines),
+                CHECK_DART_NO_IGNORE => run_check_dart_no_ignore(&skill.id, added_lines),
                 CHECK_PYTHON_NO_BARE_EXCEPT => {
-                    run_check_python_no_bare_except(&skill.id, &added_lines)
+                    run_check_python_no_bare_except(&skill.id, added_lines)
                 }
-                CHECK_NO_HARDCODED_SECRET => run_check_no_hardcoded_secret(&skill.id, &added_lines),
-                CHECK_TEST_EVIDENCE => {
-                    run_check_test_evidence(&skill.id, &test_evidence, options.require_test_evidence)
-                }
+                CHECK_NO_HARDCODED_SECRET => run_check_no_hardcoded_secret(&skill.id, added_lines),
+                CHECK_TEST_EVIDENCE => run_check_test_evidence(
+                    &skill.id,
+                    &test_evidence,
+                    options.require_test_evidence,
+                ),
                 CHECK_TEST_EXECUTION => {
                     run_check_test_execution(&skill.id, &test_evidence, input_digest_error)
                 }
                 CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN => {
                     let (check, found) =
-                        low_value_tests::run_check(&skill.id, &added_lines, workspace_root);
+                        low_value_tests::run_check(&skill.id, added_lines, workspace_root);
                     has_low_value_finding |= found;
                     check
                 }

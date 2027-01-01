@@ -910,7 +910,7 @@ where
             first
         }
         TurnTransport::AcpSession { spawn, plan } => {
-            run_agy_acp_turn(
+            Box::pin(run_agy_acp_turn(
                 cli.command_from_spec(spawn),
                 AcpTurnRequest {
                     plan,
@@ -932,7 +932,7 @@ where
                     disabled_providers: handles.disabled_providers,
                 },
                 on_progress,
-            )
+            ))
             .await
         }
     }
@@ -1112,7 +1112,7 @@ where
     tracker.live_progress_tx = live_progress_tx;
     let collected = tokio::time::timeout(
         timeout,
-        collect_child_output_with_limits_and_control(
+        Box::pin(collect_child_output_with_limits_and_control(
             &mut child,
             ChildCollectConfig {
                 child_pgid,
@@ -1127,7 +1127,7 @@ where
             control,
             handles.cancel_rx,
             on_progress,
-        ),
+        )),
     )
     .await;
 
