@@ -5982,11 +5982,10 @@ async fn wait_for_workspace_write_lease(
         None => (None, AbortOnDrop(None)),
     };
     let timeout = ctx.state.workspace_write_lease_timeout();
-    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_for_request(
         workdir,
         cancel_rx.as_mut(),
         timeout,
-        || {},
     )
     .await
     {

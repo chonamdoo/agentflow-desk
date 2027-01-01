@@ -1,6 +1,6 @@
 # ADR-0044 영지식 E2EE 원격 중계(`encrypted-remote`)와 하이브리드 PM 멀티호스트 병렬 실행
 
-- **상태**: 채택 (Accepted — Phase 0 정본 계약, 구현은 `R0`–`R3` 단계별 진행)
+- **상태**: 채택 (Accepted — 계약과 코드 병합, 기능은 꺼짐. §4.3 참고)
 - **날짜**: 2026-12-29
 - **기준 커밋**: `4308580a76` (`origin/main`)
 - **승인 구분**: 소유자 승인 `design-change` ([IMPLEMENTER-GUIDE §8](../../design/SPEC/IMPLEMENTER-GUIDE.md#8-설계-변경-절차))
@@ -16,7 +16,7 @@
 
 ## 1. 배경 및 대안 비교
 
-현재 원격 진입은 `local`(`127.0.0.1:4317`), `ssh-attach`(`127.0.0.1:4327`), `tailscale-remote`(Tailscale Serve → 임시 loopback 포트) 3종뿐이다(`server-rs/crates/af-desk-server/src/auth.rs:425-434`). GCP `afdesk-vm`은 IPv4/IPv6 공인 인바운드를 모두 차단한다(`deploy/vm/gcp/firewall-zero-ingress.sh:245-269`). 일반 사용자에게는 VPN 설치 없는 로그인 기반 접속과 모바일 Wi-Fi ↔ 5G/LTE 무중단 전환, 그리고 클라우드 코딩과 로컬 MacBook QA/빌드의 병렬 실행이 필요하다.
+결정 당시 원격 진입은 `local`(`127.0.0.1:4317`), `ssh-attach`(`127.0.0.1:4327`), `tailscale-remote`(Tailscale Serve → 임시 loopback 포트) 3종뿐이었다. 지금은 `server-rs/crates/af-desk-server/src/auth.rs`의 `IngressMode`에 꺼진 `EncryptedRemote`가 더 있다. GCP `afdesk-vm`은 IPv4/IPv6 공인 인바운드를 모두 차단한다(`deploy/vm/gcp/firewall-zero-ingress.sh:245-269`). 일반 사용자에게는 VPN 설치 없는 로그인 기반 접속과 모바일 Wi-Fi ↔ 5G/LTE 무중단 전환, 그리고 클라우드 코딩과 로컬 MacBook QA/빌드의 병렬 실행이 필요하다.
 
 | 항목 | 기존 Tailscale Serve/SSH | 일반 HTTP 종료 터널 | 채택: 영지식 E2EE 중계(`encrypted-remote`) |
 |---|---|---|---|
@@ -40,7 +40,7 @@
 - `encrypted-remote`는 기본 비활성(옵트인)이며 기존 `tailscale-remote` 및 `ssh-attach`를 대체하거나 약화하지 않는다.
 - 기존 `af-desk-server`는 loopback 바인딩(`127.0.0.1`)을 유지한다.
 - 중계 어댑터는 절대 `127.0.0.1:4317`로 요청을 그대로 포워딩하거나 가짜 loopback IP를 만들지 않으며, 설치 토큰을 호스트 밖으로 내보내거나 내부 요청에 대신 주입하지 않는다.
-- 서버 진입 모델에는 향후 `IngressMode::EncryptedRemote { session: VerifiedRemoteSession }`를 추가해(Phase 1, `R1-06`), 암호화·기기 서명 검증을 통과한 모듈만 `VerifiedRemoteSession`을 생성하도록 제한한다.
+- 서버 진입 모델에는 `IngressMode::EncryptedRemote { session: VerifiedRemoteSession }`가 있다(`R1-06`). 암호화·기기 서명 검증을 통과한 모듈만 `VerifiedRemoteSession`을 생성하도록 제한한다.
 - 호스트 부팅 모드가 `quarantine` 또는 `adopting`이면 중계 등록과 데이터 연결을 모두 거절한다.
 - 원격 경로는 기존 거절 목록(`/mcp`, `/runner/*`, `/api/shutdown`, `/api/secrets`, `/api/network` 관리, `/api/files`, `/api/directories`, `/api/fs`, `/api/lsp/*`, `/ws/pty`, 미등록 신규 경로)에 더해 명시적 허용 목록을 적용하고, 클라이언트가 지정한 `Host`, `Origin`, `Cookie`, `Authorization`, `Forwarded`, `X-Forwarded-*`, `Connection`, `Transfer-Encoding`, 절대 URL, `CONNECT` 요청을 차단한다.
 - 암호화 협상 실패·키 불일치·무결성 오류 시 평문 또는 무인증 경로로 절대 자동 전환하지 않는다(fail-closed).
@@ -94,7 +94,7 @@
 - **단일 정본 `af` 원장**: 프로젝트마다 정본 호스트(GCP Cloud Worker 또는 Local MacBook)를 하나만 둔다. 원격 작업자는 결과를 제출할 뿐 `run.done`을 직접 생성하지 않는다.
 - **능력 기반 병렬 배정**: 각 실행 노드는 시작 시 도구·환경을 검사해 서명된 `WorkerCapabilities`(예: `macos`, `xcode`, `ios_simulator`, `android_emulator`, `gpui` vs `linux`, `rust`, `web_e2e`)를 등록한다. 이는 Desk 서버 자체 표지(`CONTRACTS.md §28`)와 분리한다. PM(`server-rs/crates/af-desk-server/src/orchestration/pm_runtime.rs:2751`)은 기존 `plan_slices`·`plan_sha`·`estop_epoch` 사람 승인 범위 안에서 독립 작업을 Cloud Sandbox와 MacBook에 동시 배정한다. 노드 오프라인 시 대상 플랫폼·저장소·커밋·권한·모델·샌드박스 수준을 조용히 대체하지 않는다.
 - **이중 서명 허가와 고정 실행기**: 클라우드 PM 호스트가 완전히 침해돼도 맥북에서 임의 셸 명령을 실행할 수 없도록, 맥북은 (1) 클라우드 외부 승인 기기가 서명한 `OwnerApprovedPlan`과 (2) 현재 PM 호스트가 서명한 `WorkerTaskLease`를 모두 검증한다. 허용 명령은 사전 등록된 실행기(`macos.gpui.build`, `macos.gpui.test`, `ios.simulator.build`, `ios.simulator.qa`, `android.emulator.build`, `android.emulator.qa`)로 고정한다.
-- **역할별 키 분리와 횡적 이동 차단**: 맥북은 개인 서버(`MacHost*`), 빌드 작업자(`MacWorker*`), QA 노드(`MacQaNode*`), 화면 공급자(`MacSurface*`) 키를 분리한다. Cloud Sandbox → MacBook 직접 연결 및 임의 호출은 기본 거절한다. `qa:node`는 `/api/qa-node/*`와 `GET /api/health` 외 접근을 차단한다(`server-rs/crates/af-desk-server/src/auth.rs:1284-1288`).
+- **역할별 키 분리와 횡적 이동 차단**: 맥북은 개인 서버(`MacHost*`), 빌드 작업자(`MacWorker*`), QA 노드(`MacQaNode*`), 화면 공급자(`MacSurface*`) 키를 분리한다. Cloud Sandbox → MacBook 직접 연결 및 임의 호출은 기본 거절한다. `qa:node`는 `/api/qa-node/*`와 `GET /api/health` 외 접근을 차단한다(`server-rs/crates/af-desk-server/src/auth.rs`의 `is_cds_denied_path_with_flags`).
 - **서명된 Git bundle 전달**: 공유 파일시스템 없이 승인된 커밋을 서명된 Git bundle로 E2EE 분할 전송한다. 맥북은 승인 서명·임대 대상·크기·SHA-256·`git bundle verify`·커밋 객체·허용 경로를 모두 검증한 뒤 전용 체크아웃에서만 빌드한다.
 - **§27 QA 임대·증거 결속 및 MacBook 잠자기 대응**:
   - 기존 §27.3 5단계 빌드·설치 결속 사슬과 `isAfRunDone: false`를 그대로 유지하고, 아래 하이브리드 임대 검증(`coordinator_host_id`별 저널 분리·활성 임대 재검증·`H0`–`H3` 이중 서명)을 그 사슬과 나란히 추가 적용한다.
@@ -145,6 +145,17 @@
 ### 4.2 하이브리드 멀티호스트 추가 단계 (순차 추정: `19~29주`, `[미확인]`)
 
 `H0`(계약·위협·임대 모델) → `H1`(맥북 QA 노드 E2EE 등록) → `H2`(능력 등록·호스트 선택기·통합 화면) → `H3`(PM 병렬 배정·서명 임대) → `H4`(Git bundle·격리 macOS 빌드) → `H5`(증거 분할 전송·원격 미러링) → `H6`(잠자기·네트워크 전환 복구) → `H7`(격리 강화·외부 감사).
+
+### 4.3 구현 상태 (2027-01-01)
+
+| 단계 | 병합된 것 |
+|---|---|
+| `R0` | 계약(#4158), 중단·임대 모델(#4165) |
+| `R1` | 원격 프레임과 암호화 크레이트 `af-remote-secure`(#4164), 중계 크레이트 `af-remote-relay`(#4167), 기기 등록과 키 교체(#4232), 서버 진입(#4248), Mac(#4240)·iOS(#4256)·Android(#4242)·웹(#4239) 연결 부품 |
+| `R2`·`R3` | 연결 유지와 등록 보안(#4246) |
+| `H0`–`H6` | 이중 서명 임대와 저널 분리(#4229), 실행 노드(#4260), 실행 컴퓨터 화면(#4372) |
+
+병합은 출시가 아니다. 기능 표지 `remote.encrypted`는 아직 `unavailable(disabled)`이다. 중계 서버 배포, 외부 감사, §5의 실기기·성능 수락 기준은 통과했다는 기록이 없다(`[미확인]`).
 
 ---
 

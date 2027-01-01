@@ -71,7 +71,8 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
     8. `desk-gpui-ui-components-pure` (`graph_adapter`, `layer_deny`, `blocking`, 전이): `desk_gpui::theme`와 `ui_components`가 `backend`·`server_host`·`remote_attach`·`chat_transport`를 참조하지 않음.
     9. `no-rust-dead-code-allow` (`diff_token_ratchet`, `ratchet_diff`, `net_delta=false`): `server-rs/crates/**/*.rs`에 `#[allow(dead_code)]`·`#![allow(dead_code)]` 신규 추가 차단(기존 예외 경로 `af-skills-sync/tests/common/mod.rs`는 제거 시 `exclude_globs` 삭제).
     10. `no-rust-clippy-allow` (`diff_token_ratchet`, `ratchet_diff`, `net_delta=false`): `server-rs/crates/**/*.rs`에 `#[allow(clippy::`·`#![allow(clippy::` 신규 추가 차단(기존 예외 경로 `room_runner.rs`·`rooms.rs`는 정리 시 `exclude_globs` 삭제).
-  - **CI Stage 9/10 강제 (`tools/check-adr-ci.sh`)**: Stage 9/10에 `af-arch-lint check --repo-root "$REPO_ROOT" --config "$REPO_ROOT/.agent-flow/arch-rules.toml"`을 연결해 매 CI 실행마다 10쌍의 픽스처 증명과 규칙 검사를 fail-closed로 강제한다.
+  - **지금 규칙 목록:** 위 10개는 도입 당시 규칙이다. 지금 목록과 예외 경로의 정본은 `.agent-flow/arch-rules.toml`이다.
+  - **CI Stage 9 강제 (`tools/check-adr-ci.sh`)**: Stage 9에 `af-arch-lint check --repo-root "$REPO_ROOT" --config "$REPO_ROOT/.agent-flow/arch-rules.toml"`을 연결해 실행할 때마다 모든 규칙의 쌍 픽스처 증명과 규칙 검사를 fail-closed로 강제한다.
   - **후속 구조 이동 분할**: `desk-gpui` 미사용 코드 정리, `desk-gpui` 기능별 디렉터리 이동, `routes_batch1..4` 도메인 이동은 규칙 도입 PR과 분리된 순수 구조 PR로 후속 진행한다.
 - **불변식**:
   - 어댑터는 `AF_ARCH_MODE` 같은 모드 분기를 두지 않으며, 쌍 픽스처 중 하나라도 실패하면 `exit 2`로 즉시 차단된다.
@@ -131,7 +132,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - **`deploy/vm/` 순수 Rust 전환 (`ADR-0006`)**:
     - `deploy/vm/systemd/user/afdesk-server.service`의 `ExecStart`를 `/usr/local/bin/af-desk-server --port 4317 --home /home/afdesk/.agentflow-desk --headless-host --host-mode-file /run/afdesk/mode --attach-port 4327`로 교체한다.
     - `deploy/vm/ssh/authorized_keys.template`의 강제 명령을 `/usr/local/bin/af-desk-host session issue --scope desktop:attach --json`으로 교체한다.
-    - **판 배치 (`#2575`, 승인·구현 전):** 소유자가 2026-12-22에 `CONTRACTS.md` §23.1을 승인했다. `#2576`이 구현하면 위 두 경로는 `/opt/afdesk/current`를 가리키는 링크가 되고 `ExecStart`는 `/opt/afdesk/current/af-desk-server`를 쓴다.
+    - **판 배치 (`#2575`, `#2576`, 구현됨):** 소유자가 2026-12-22에 `CONTRACTS.md` §23.1을 승인했고 `deploy/vm/afdesk-release.py`가 구현한다. 위 두 경로는 `/opt/afdesk/current`를 가리키는 링크이고 `ExecStart`는 `/opt/afdesk/current/af-desk-server`를 쓴다.
     - `deploy/vm/{README.md,RESTORE-DRILL.md,restore-volume.sh,test-static.sh,test-bk1.sh,versions.env,systemd/user/afdesk-runner.service}`를 순수 Rust 바이너리와 `CD-1` SHA 기준으로 일치시키고 정적 시험으로 레거시 `codeden` 회귀를 차단한다.
   - **`boot_hold.rs` 신규 변경 경로 확장**:
     - 복구 직후 `boot-hold` 상태에서 실행·변경 시작을 막는 `is_boot_hold_blocked_start_path`를 확장해 `POST /api/rooms/:id/(messages|advance|chains|trigger)`, `POST /api/rooms/:id/cards/:cid/commit`, `POST /api/qa/(sessions|browser/sessions|requests/:id/run|requests/:id/jobs/:plat/rerun|mobile/devices/:p/:id/(boot|launch))`, `POST /api/projects/:id/self-improvement/**`를 `409 host_boot_hold`로 차단한다.
@@ -173,6 +174,8 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 
 ### 3.6 D6 — `#192`, `#195`, `#171`, `#135` 범위 및 이연 경계
 
+아래 표는 결정 당시(2026-12-03) 구분이다. 2027-01-01 기준 `#135`, `#169`, `#170`, `#171`, `#195`는 모두 닫혔다. 닫힌 이슈가 실기기·외부 인프라 검증을 대신하지는 않는다.
+
 로컬 결정론 검증으로 지금 완료할 수 있는 단위와, 외부 클라우드 VM·실기기·유료 평가·사람 승인에 의존해 명시적으로 이연해야 하는 단위를 아래 기준으로 분리한다.
 
 | 구분 | 대상 이슈·단위 | 경계 근거 | 완료·해제 조건 |
@@ -193,7 +196,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - `desk-doctor`는 비밀 비열람 원칙을 지키기 위해 설치 토큰이 필요한 인증 API 내부 상태를 직접 조회하지 않으며, 해당 항목은 공개 헬스·로컬 파일·읽기 전용 DB 프로브로 대체하거나 건너뜀·안내로 보고한다.
   - `af-arch-lint` Stage 9가 활성화되므로 `.agent-flow/arch-rules.toml` 규칙 변경이나 새 어댑터 추가 시 반드시 쌍 픽스처와 `--allow-policy-update` 절차를 거쳐야 한다.
   - `qa:node` 세션 바인딩과 `boot-hold` 확장 경로는 기존 테스트나 수동 호출에서 본문 `nodeId`만 보내던 느슨한 호출을 `403`/`409`로 거부하므로, 모든 QA 노드 클라이언트는 발급된 `qa:node` 베어러 토큰을 사용해야 한다.
-  - `#171`, `#135`, `#195` Track C는 로컬 모의 실행으로 닫지 않으며, 외부 인프라·실기기·사람 승인 증거가 확보될 때까지 명시적 이연 상태를 유지한다.
+  - 외부 인프라·실기기·사람 승인이 필요한 검증은 로컬 모의 실행으로 통과 처리하지 않는다.
 
 ## 5. ADR-0002 삭제 전제(Unship / Deletable Harness) 경계
 
@@ -208,4 +211,4 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 | `.agent-flow/checks/rust-module-graph.sh` + `.agent-flow/arch-rules.toml` 규칙 | `ADR-0014` 외부 모듈 경계 어댑터 | 없음(정적 검사) | 어댑터 파일과 규칙 항목 제거로 분리 가능; `af-arch-lint` 언어 중립 코어는 무변경 유지 |
 | `bot_skill_health` (`af-desk-db/src/bot_skill_health.rs`, `GET /api/bots/health-summary`) | 읽기 전용 원장 집계 API | 없음(읽기 전용) | 모듈·단일 GET 핸들러·테스트 제거만으로 분리 가능; 기존 테이블 스키마·쓰기 경로 무영향 |
 | `#210` 캐시 계측·프리픽스 위생 (`usage_ledger` 6컬럼, `providers/claude.rs` 스텝 파싱) | 선택적 관측 컬럼·프롬프트 배치 | 없음(`usage_ledger` 보조 열) | 추가 컬럼은 `NULL`/기본값 허용이므로 집계 참조 제거만으로 하위 호환 유지 |
-| 서버 배포의 확인 시간과 횟수 (`#2575`, 승인. `CONTRACTS.md` §23.1.9) | 조정 가능한 값 | 없음 | 값만 바꾸거나 배포 도구가 같은 전이와 DB 비교를 제공하면 `afdesk-hostctl`의 배포 명령을 제거. 판 배치와 `#2574`의 DB 거절은 유지 |
+| 서버 배포의 확인 시간과 횟수 (`#2575`, 구현됨. `CONTRACTS.md` §23.1.9) | 조정 가능한 값 | 없음 | 값만 바꾸거나 배포 도구가 같은 전이와 DB 비교를 제공하면 `afdesk-hostctl`의 배포 명령을 제거. 판 배치와 `#2574`의 DB 거절은 유지 |
