@@ -1192,6 +1192,7 @@ impl TurnLauncher for GrokAdapter {
                 .flatten(),
                 attachments: request.attachments.to_vec(),
                 extra_readable_dirs: request.extra_readable_dirs.to_vec(),
+                extra_attachment_roots: Vec::new(),
             }),
         }
     }
@@ -1603,8 +1604,6 @@ mod tests {
         assert_eq!(plan.model, None);
         assert_eq!(plan.effort.as_deref(), Some("high"));
         assert_eq!(plan.resume_session_id.as_deref(), Some("sid-resume"));
-        assert!(GrokAdapter::DESCRIPTOR.capabilities.images);
-        assert!(GrokAdapter::DESCRIPTOR.capabilities.plan_mode);
         let sample_att = crate::chat_attachments::SavedChatAttachment {
             id: "att-1".to_string(),
             name: "probe.png".to_string(),

@@ -192,6 +192,7 @@ pub struct AcpTurnPlan {
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
     pub extra_readable_dirs: Vec<PathBuf>,
+    pub extra_attachment_roots: Vec<PathBuf>,
 }
 
 pub(crate) struct AcpTurnRequest<'a, 'g> {
@@ -2206,7 +2207,7 @@ struct TurnState<F> {
     permission_policy: TurnPermissionPolicy,
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
-    attachments_root: Option<PathBuf>,
+    allowed_attachment_roots: Vec<PathBuf>,
     login_dirs: Option<LoginDirs>,
     child_home: Option<PathBuf>,
     has_attachments: bool,
@@ -2282,7 +2283,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             permission_policy: default_policy_for_profile(tool_profile),
             cwd: None,
             readable_dirs: Vec::new(),
-            attachments_root: None,
+            allowed_attachment_roots: Vec::new(),
             login_dirs: None,
             child_home: None,
             has_attachments: false,
@@ -4758,22 +4759,35 @@ pub(crate) fn evaluate_pre_connect_pm_mcp_guard(
     PreConnectPmMcpGuard::Verified(capability)
 }
 
+fn build_allowed_attachment_roots(data_dir: Option<&Path>, plan: &AcpTurnPlan) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = data_dir {
+        roots.push(dir.join("chat-attachments"));
+    }
+    for root in &plan.extra_attachment_roots {
+        if !root.as_os_str().is_empty() && !roots.iter().any(|existing| existing == root) {
+            roots.push(root.clone());
+        }
+    }
+    roots
+}
+
 async fn build_acp_prompt_blocks(
     guarded_prompt: &str,
     attachments: &[SavedChatAttachment],
     allow_image_blocks: bool,
-    allowed_root: Option<&Path>,
+    allowed_roots: &[PathBuf],
 ) -> Result<Vec<Value>, AcpFailure> {
     let mut blocks = vec![json!({ "type": "text", "text": guarded_prompt })];
     if !allow_image_blocks {
         return Ok(blocks);
     }
-    let root = allowed_root.map(Path::to_path_buf);
+    let roots = allowed_roots.to_vec();
     for att in crate::chat_attachments::ordered_images_for_provider(attachments) {
         let att_owned = att.clone();
-        let root_owned = root.clone();
+        let roots_owned = roots.clone();
         let read_result = tokio::task::spawn_blocking(move || {
-            read_verified_image_attachment(&att_owned, root_owned.as_deref())
+            read_verified_image_attachment(&att_owned, &roots_owned)
         })
         .await
         .map_err(|err| AcpFailure::Protocol(format!("Image attachment read task failed: {err}")))?;
@@ -5096,7 +5110,7 @@ where
         &guarded_prompt,
         &plan.attachments,
         caps.can_image_prompt,
-        state.attachments_root.as_deref(),
+        &state.allowed_attachment_roots,
     )
     .await?;
     if matches!(plan.routing, Some(RoutingToolset::Boxing)) && !has_one_inline_image(&prompt_blocks)
@@ -6282,10 +6296,12 @@ where
         }
     }
     state.readable_dirs = readable_dirs;
-    state.attachments_root = request
-        .sandbox_host
-        .and_then(|host| host.data_dir.as_deref())
-        .map(|data_dir| data_dir.join("chat-attachments"));
+    state.allowed_attachment_roots = build_allowed_attachment_roots(
+        request
+            .sandbox_host
+            .and_then(|host| host.data_dir.as_deref()),
+        request.plan,
+    );
     state.login_dirs = request
         .sandbox_host
         .and_then(|host| host.data_dir.as_deref())
@@ -6624,6 +6640,7 @@ mod tests {
             external_mcp: None,
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
+            extra_attachment_roots: Vec::new(),
         }
     }
 
@@ -7361,6 +7378,7 @@ mod tests {
             external_mcp: None,
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
+            extra_attachment_roots: Vec::new(),
         };
         let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
             .await
@@ -12346,7 +12364,7 @@ done
             &plan_with_img.prompt,
             &plan_with_img.attachments,
             true,
-            None,
+            &[root.join("chat-attachments")],
         )
         .await
         .expect("prompt blocks supported");
@@ -12368,7 +12386,7 @@ done
             &plan_with_img.prompt,
             &plan_with_img.attachments,
             false,
-            None,
+            &[root.join("chat-attachments")],
         )
         .await
         .expect("prompt blocks unsupported");
@@ -12416,9 +12434,10 @@ done
             is_image: true,
             image_number: Some(2),
         };
-        let err = build_acp_prompt_blocks("check", &[missing, second.clone()], true, None)
-            .await
-            .expect_err("missing numbered image must fail closed");
+        let err =
+            build_acp_prompt_blocks("check", &[missing, second.clone()], true, &[root.clone()])
+                .await
+                .expect_err("missing numbered image must fail closed");
         assert!(format!("{err:?}").contains("#1"));
 
         let empty_path = root.join("empty.png");
@@ -12432,7 +12451,7 @@ done
             is_image: true,
             image_number: Some(1),
         };
-        let err_empty = build_acp_prompt_blocks("check", &[empty, second], true, None)
+        let err_empty = build_acp_prompt_blocks("check", &[empty, second], true, &[root.clone()])
             .await
             .expect_err("empty numbered image must fail closed");
         assert!(format!("{err_empty:?}").contains("#1"));
@@ -14693,6 +14712,7 @@ for line in sys.stdin:
             external_mcp: None,
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
+            extra_attachment_roots: Vec::new(),
             web_url: false,
             surface_session_not_found: false,
         };

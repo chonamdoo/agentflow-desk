@@ -4188,6 +4188,12 @@ impl BotCliTurn {
                 },
             );
             let transport = match launched.and_then(|mut transport| {
+                if let (Some(staged), crate::providers::TurnTransport::AcpSession { plan, .. }) =
+                    (staged_ro_attachments.as_ref(), &mut transport)
+                {
+                    plan.extra_attachment_roots
+                        .push(staged.root_dir().to_path_buf());
+                }
                 if holds_device_answer {
                     let memory = provider.descriptor().capabilities.cli_memory;
                     memory.turn_off(&mut transport)?;
@@ -4342,6 +4348,14 @@ impl BotCliTurn {
                     },
                 );
                 let rebuilt = match launched.and_then(|mut transport| {
+                    if let (
+                        Some(staged),
+                        crate::providers::TurnTransport::AcpSession { plan, .. },
+                    ) = (staged_ro_attachments.as_ref(), &mut transport)
+                    {
+                        plan.extra_attachment_roots
+                            .push(staged.root_dir().to_path_buf());
+                    }
                     if holds_device_answer {
                         let memory = provider.descriptor().capabilities.cli_memory;
                         memory.turn_off(&mut transport)?;

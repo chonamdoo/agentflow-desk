@@ -3503,12 +3503,79 @@ fn verify_image_magic(mime: &str, bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn verify_no_symlink_components_under(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<(PathBuf, PathBuf), String> {
+    let mut matched_root: Option<(PathBuf, PathBuf)> = None;
+    for root in allowed_roots {
+        if root.as_os_str().is_empty() || !root.is_absolute() {
+            continue;
+        }
+        let Ok(canon_root) = fs::canonicalize(root) else {
+            continue;
+        };
+        let suffix_match = path
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| (root.clone(), rel))
+            .or_else(|| {
+                path.strip_prefix(&canon_root)
+                    .ok()
+                    .map(|rel| (canon_root.clone(), rel))
+            });
+        let Some((base, rel)) = suffix_match else {
+            continue;
+        };
+        let components: Vec<std::path::Component<'_>> = rel.components().collect();
+        if components.is_empty()
+            || components
+                .iter()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let mut cursor = base;
+        let mut ok = true;
+        for (idx, comp) in components.iter().enumerate() {
+            cursor.push(comp.as_os_str());
+            let Ok(meta) = fs::symlink_metadata(&cursor) else {
+                ok = false;
+                break;
+            };
+            let is_last = idx + 1 == components.len();
+            if meta.file_type().is_symlink() {
+                return Err("image attachment path traverses a symbolic link".to_string());
+            }
+            if is_last {
+                if !meta.file_type().is_file() {
+                    return Err("image attachment is not a regular file".to_string());
+                }
+            } else if !meta.file_type().is_dir() {
+                return Err("image attachment ancestor is not a regular directory".to_string());
+            }
+        }
+        if ok {
+            let canon_path =
+                fs::canonicalize(path).map_err(|err| format!("file canonicalize failed: {err}"))?;
+            if canon_path.starts_with(&canon_root) {
+                matched_root = Some((canon_root, canon_path));
+                break;
+            }
+        }
+    }
+    matched_root.ok_or_else(|| "image attachment is outside allowed directory".to_string())
+}
+
 pub fn read_verified_image_attachment(
     att: &SavedChatAttachment,
-    allowed_root: Option<&Path>,
+    allowed_roots: &[PathBuf],
 ) -> Result<(Vec<u8>, &'static str), String> {
     if !att.is_image || !is_vision_safe_image_mime(&att.mime_type) {
         return Err("unsupported image mime type".to_string());
+    }
+    if allowed_roots.is_empty() {
+        return Err("no allowed image attachment roots configured".to_string());
     }
     let path = &att.path;
     if path.as_os_str().is_empty()
@@ -3536,19 +3603,11 @@ pub fn read_verified_image_attachment(
     if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
         return Err("image attachment is not a regular file".to_string());
     }
+    let (_canon_root, canon_path) = verify_no_symlink_components_under(path, allowed_roots)?;
     let canon_parent =
         fs::canonicalize(parent).map_err(|err| format!("parent canonicalize failed: {err}"))?;
-    let canon_path =
-        fs::canonicalize(path).map_err(|err| format!("file canonicalize failed: {err}"))?;
     if canon_path != canon_parent.join(file_name) {
         return Err("image attachment path traverses a symbolic link".to_string());
-    }
-    if let Some(root) = allowed_root {
-        let canon_root =
-            fs::canonicalize(root).map_err(|err| format!("root canonicalize failed: {err}"))?;
-        if !canon_path.starts_with(&canon_root) {
-            return Err("image attachment is outside allowed directory".to_string());
-        }
     }
     let file = open_regular_file_openat(path)
         .ok_or_else(|| "image attachment could not be opened safely".to_string())?;

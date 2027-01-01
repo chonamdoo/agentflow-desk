@@ -766,6 +766,7 @@ impl TurnLauncher for AgyAdapter {
             .flatten(),
             attachments: request.attachments.to_vec(),
             extra_readable_dirs: request.extra_readable_dirs.to_vec(),
+            extra_attachment_roots: Vec::new(),
         };
 
         let mut env = request.account_env.env.clone();

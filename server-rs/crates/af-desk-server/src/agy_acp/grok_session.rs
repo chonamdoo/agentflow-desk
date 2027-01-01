@@ -16,12 +16,14 @@ use super::{
     AcpTurnPlan, AcpTurnRequest, AgentCapabilities, CHILD_EXIT_GRACE, JSONRPC_METHOD_NOT_FOUND,
     MAX_ACP_ERROR_CHARS, MAX_WAITING_APPROVALS, MODEL_CONFIG_ID, REJECT_ONCE_ONLY, SettledApproval,
     TurnInterrupt, TurnState, absolute_cwd, acp_initialize_params, build_acp_prompt_blocks,
-    child_home, collect_stderr, config_option_current_value, effective_model,
-    extract_acp_tool_approval_fields, find_config_option, grok_ask_hook, is_interaction_tool_call,
-    json_i64_field, mcp_capabilities, permission_outcome_for_policy_with_context, permission_reply,
-    read_bounded_line, select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
+    build_allowed_attachment_roots, child_home, collect_stderr, config_option_current_value,
+    effective_model, extract_acp_tool_approval_fields, find_config_option, grok_ask_hook,
+    is_interaction_tool_call, json_i64_field, mcp_capabilities,
+    permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
+    select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
     verify_protocol_version, wait_cancel,
 };
+use crate::chat_attachments::collect_attachment_parent_dirs;
 use crate::cli_output::{classify_cli_turn_error, inactivity_timeout_duration};
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, ParsedCliOutput, ProviderCliOutput, TeamResults, ToolProfile,
@@ -1221,7 +1223,7 @@ where
         &plan.prompt,
         &plan.attachments,
         caps.can_image_prompt,
-        turn.state.attachments_root.as_deref(),
+        &turn.state.allowed_attachment_roots,
     )
     .await?;
     turn.state.capture_updates = true;
@@ -1462,9 +1464,15 @@ where
     state.permission_policy = plan.permission_policy;
     state.cwd = Some(cwd.clone());
     state.login_dirs = login_dirs;
-    state.attachments_root = data_dir.map(|dir| dir.join("chat-attachments"));
+    state.allowed_attachment_roots = build_allowed_attachment_roots(data_dir, plan);
     state.child_home = child_home;
-    state.readable_dirs = plan.extra_readable_dirs.clone();
+    let mut readable_dirs = collect_attachment_parent_dirs(&plan.attachments);
+    for extra in &plan.extra_readable_dirs {
+        if !extra.as_os_str().is_empty() && !readable_dirs.iter().any(|d| d == extra) {
+            readable_dirs.push(extra.clone());
+        }
+    }
+    state.readable_dirs = readable_dirs;
     state.file_sink = turn_request.file_sink.take();
     state.evidence_sink = turn_request.evidence_sink.take();
     state.external_mcp = turn_request.plan.external_mcp.as_deref().cloned();
@@ -2610,7 +2618,7 @@ mod tests {
 
         let (mut grok, mut conn, mut turn) =
             start(TurnPermissionPolicy::FullBypass, None, &outside_dir);
-        turn.state.attachments_root = Some(att_root.clone());
+        turn.state.allowed_attachment_roots = vec![att_root.clone()];
         let mut plan_ok = plan(ToolProfile::WriteWorker);
         plan_ok.attachments = vec![make_att("ok", &valid_png, Some(1))];
         let agent = async {
@@ -2644,7 +2652,7 @@ mod tests {
 
         let (mut grok_no_img, mut conn_no_img, mut turn_no_img) =
             start(TurnPermissionPolicy::FullBypass, None, &outside_dir);
-        turn_no_img.state.attachments_root = Some(att_root.clone());
+        turn_no_img.state.allowed_attachment_roots = vec![att_root.clone()];
         let no_img_agent = async {
             grok_no_img
                 .reply(
@@ -2678,11 +2686,27 @@ mod tests {
             let link_png = att_dir.join("link.png");
             std::os::unix::fs::symlink(&outside_png, &link_png).expect("symlink");
             bad_paths.push(link_png);
+
+            let room_dir = att_root.join("rooms").join("room-b");
+            std::fs::create_dir_all(&room_dir).expect("room dir");
+            std::fs::write(room_dir.join("secret-room.png"), png_bytes).expect("room png");
+            let ancestor_link = att_root.join("sessions-v2").join("evil-ancestor");
+            std::os::unix::fs::symlink(&room_dir, &ancestor_link).expect("ancestor symlink");
+            bad_paths.push(ancestor_link.join("secret-room.png"));
         }
+        let empty_root_err = crate::chat_attachments::read_verified_image_attachment(
+            &make_att("empty-roots", &valid_png, Some(1)),
+            &[],
+        )
+        .expect_err("empty allowed_roots must fail closed");
+        assert!(
+            empty_root_err.contains("no allowed"),
+            "unexpected error: {empty_root_err}"
+        );
         for bad in &bad_paths {
             let err = crate::chat_attachments::read_verified_image_attachment(
                 &make_att("bad", bad, Some(1)),
-                Some(&att_root),
+                std::slice::from_ref(&att_root),
             )
             .expect_err("unsafe image must be rejected");
             assert!(!err.is_empty());
@@ -2691,7 +2715,7 @@ mod tests {
                 "skip unsafe",
                 &[make_att("bad-unnumbered", bad, None)],
                 true,
-                Some(&att_root),
+                std::slice::from_ref(&att_root),
             )
             .await
             .expect("unnumbered unsafe image is skipped");
@@ -2702,13 +2726,73 @@ mod tests {
                 "fail closed",
                 &[make_att("bad-numbered", bad, Some(1))],
                 true,
-                Some(&att_root),
+                std::slice::from_ref(&att_root),
             )
             .await
             .expect_err("numbered unsafe image must fail closed");
             assert!(format!("{num_err:?}").contains("#1"));
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn bot_workspace_write_staged_numbered_image_passes_for_grok_and_agy() {
+        let root = std::env::temp_dir().join(format!("af-bww-staged-img-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let src_dir = data_dir.join("chat-attachments").join("bots").join("b1");
+        std::fs::create_dir_all(&src_dir).expect("src dir");
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+        let src_png = src_dir.join("shot.png");
+        std::fs::write(&src_png, png_bytes).expect("write png");
+        let att = crate::chat_attachments::SavedChatAttachment {
+            id: "staged-1".to_string(),
+            name: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: png_bytes.len(),
+            path: src_png,
+            is_image: true,
+            image_number: Some(1),
+        };
+        let staged = crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
+            std::slice::from_ref(&att),
+            &[],
+        )
+        .expect("stage")
+        .expect("some staged");
+        let mut bww_plan = plan(ToolProfile::WriteWorker);
+        bww_plan.permission_policy = TurnPermissionPolicy::BotWorkspaceWrite;
+        bww_plan.attachments = staged.attachments().to_vec();
+        bww_plan.extra_attachment_roots = vec![staged.root_dir().to_path_buf()];
+
+        let roots_without_staging =
+            build_allowed_attachment_roots(Some(&data_dir), &plan(ToolProfile::WriteWorker));
+        let err_without =
+            build_acp_prompt_blocks("check", &bww_plan.attachments, true, &roots_without_staging)
+                .await
+                .expect_err("staged image without explicit root must be rejected");
+        assert!(format!("{err_without:?}").contains("#1"));
+
+        let roots_with_staging = build_allowed_attachment_roots(Some(&data_dir), &bww_plan);
+        for provider in [SupportedProvider::Agy, SupportedProvider::Grok] {
+            let blocks =
+                build_acp_prompt_blocks("check", &bww_plan.attachments, true, &roots_with_staging)
+                    .await
+                    .unwrap_or_else(|e| panic!("{provider:?} staged image failed: {e:?}"));
+            assert_eq!(blocks.len(), 2, "{provider:?}");
+            assert_eq!(blocks[1]["type"], "image");
+            assert_eq!(blocks[1]["mimeType"], "image/png");
+            assert_eq!(
+                blocks[1]["data"],
+                crate::chat_attachments::encode_base64(&png_bytes)
+            );
+        }
+        let parent_dirs = collect_attachment_parent_dirs(&bww_plan.attachments);
+        assert!(
+            parent_dirs.contains(&staged.root_dir().to_path_buf()),
+            "parent dir merge must include staged root"
+        );
+        drop(staged);
         let _ = std::fs::remove_dir_all(&root);
     }
 
