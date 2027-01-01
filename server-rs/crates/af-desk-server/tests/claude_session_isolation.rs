@@ -106,6 +106,7 @@ async fn spawn_server_subprocess(
         cmd.env("AFDESK_B_OFF", "1");
     } else {
         cmd.env_remove("AFDESK_B_OFF");
+        cmd.env_remove("AF_B_OFF");
     }
     cmd.args([
         "--host",
@@ -1429,11 +1430,22 @@ fn assert_resume_args_invariant(argv: &[String], expected_resume_id: &str) {
         Some(expected_resume_id),
         "expected --resume {expected_resume_id} in {argv:?}"
     );
-    for forbidden in ["--fork-session", "--allow-account-switch", "--continue"] {
+    for forbidden in [
+        "--fork-session",
+        "--allow-account-switch",
+        "--continue",
+        "--resume=",
+        "-r",
+        "-c",
+    ] {
         assert!(
-            !argv
-                .iter()
-                .any(|arg| arg == forbidden || arg.starts_with(&format!("{forbidden}="))),
+            !argv.iter().any(|arg| {
+                if forbidden.ends_with('=') {
+                    arg.starts_with(forbidden)
+                } else {
+                    arg == forbidden || arg.starts_with(&format!("{forbidden}="))
+                }
+            }),
             "forbidden flag {forbidden} appeared in {argv:?}"
         );
     }
@@ -1445,12 +1457,13 @@ async fn missing_resume_class_b_guides_only_exact_match_and_preserves_resume_sta
     const OTHER_ID: &str = "99999999-2222-4333-8444-555555555555";
     const EXPECTED_GUIDANCE: &str = "현재 실행 환경에서 이어 갈 Claude 대화 기록을 찾지 못했습니다.\n원래 계정에서 이 대화를 다시 열거나, 현재 계정으로 새 대화를 직접 시작해주세요.\n기존 대화와 재개 ID는 바꾸지 않았고 자동 재시도는 하지 않았습니다.";
 
-    fn write_fake_claude(
-        root: &Path,
-        mode_file: &Path,
-        log_file: &Path,
-        spawns_file: &Path,
-    ) -> PathBuf {
+    struct FakeClaudeState<'a> {
+        mode_file: &'a Path,
+        log_file: &'a Path,
+        spawns_file: &'a Path,
+    }
+
+    fn write_fake_claude(root: &Path, state: &FakeClaudeState<'_>) -> PathBuf {
         let fake_claude = root.join("bin/claude");
         let script = r#"#!/usr/bin/env python3
 import json, sys
@@ -1470,6 +1483,15 @@ elif mode == "ok_resume":
 elif mode == "missing_exact":
     sys.stderr.write(f"No conversation found with session ID: {__RESUME_ID__}\n")
     sys.exit(1)
+elif mode == "missing_exact_cli_error":
+    print(json.dumps({
+        "type": "result",
+        "is_error": True,
+        "startup_failure_reason": "resume_target_not_found",
+        "result": f"No conversation found with session ID: {__RESUME_ID__}"
+    }))
+    sys.stderr.write(f"No conversation found with session ID: {__RESUME_ID__}\n")
+    sys.exit(1)
 elif mode == "missing_other_id":
     sys.stderr.write(f"No conversation found with session ID: {__OTHER_ID__}\n")
     sys.exit(1)
@@ -1486,15 +1508,15 @@ else:
 "#
         .replace(
             "__SPAWNS__",
-            &serde_json::to_string(&spawns_file.display().to_string()).unwrap(),
+            &serde_json::to_string(&state.spawns_file.display().to_string()).unwrap(),
         )
         .replace(
             "__MODE__",
-            &serde_json::to_string(&mode_file.display().to_string()).unwrap(),
+            &serde_json::to_string(&state.mode_file.display().to_string()).unwrap(),
         )
         .replace(
             "__LOG__",
-            &serde_json::to_string(&log_file.display().to_string()).unwrap(),
+            &serde_json::to_string(&state.log_file.display().to_string()).unwrap(),
         )
         .replace("__RESUME_ID__", &serde_json::to_string(RESUME_ID).unwrap())
         .replace("__OTHER_ID__", &serde_json::to_string(OTHER_ID).unwrap());
@@ -1505,18 +1527,16 @@ else:
     async fn send_turn_and_read(
         port: u16,
         sid: &str,
-        mode_file: &Path,
-        log_file: &Path,
-        spawns_file: &Path,
+        state: &FakeClaudeState<'_>,
         mode: &str,
         prompt: &str,
         expected_turns: usize,
     ) -> (Value, Vec<String>, usize) {
-        let before_spawns = fs::read_to_string(spawns_file)
+        let before_spawns = fs::read_to_string(state.spawns_file)
             .unwrap_or_default()
             .lines()
             .count();
-        fs::write(mode_file, mode).expect("write mode");
+        fs::write(state.mode_file, mode).expect("write mode");
         let (st_msg, msg_resp) = http_req(
             port,
             Method::POST,
@@ -1526,12 +1546,13 @@ else:
         .await;
         assert_eq!(st_msg, StatusCode::OK, "{msg_resp}");
         let snap = wait_for_session_turn_count(port, sid, expected_turns).await;
-        let after_spawns = fs::read_to_string(spawns_file)
+        let after_spawns = fs::read_to_string(state.spawns_file)
             .unwrap_or_default()
             .lines()
             .count();
-        let logged: Value = serde_json::from_str(&fs::read_to_string(log_file).expect("read log"))
-            .expect("parse log");
+        let logged: Value =
+            serde_json::from_str(&fs::read_to_string(state.log_file).expect("read log"))
+                .expect("parse log");
         let argv = logged["argv"]
             .as_array()
             .expect("argv array")
@@ -1548,7 +1569,12 @@ else:
     let log_file = root.join("argv.json");
     let spawns_file = root.join("spawns.txt");
     fs::write(&spawns_file, "").expect("init spawns");
-    let fake_claude = write_fake_claude(&root, &mode_file, &log_file, &spawns_file);
+    let state = FakeClaudeState {
+        mode_file: &mode_file,
+        log_file: &log_file,
+        spawns_file: &spawns_file,
+    };
+    let fake_claude = write_fake_claude(&root, &state);
     let srv = spawn_server_subprocess(&root, &fake_claude, false, None).await;
 
     let (st, created) = http_req(
@@ -1566,17 +1592,8 @@ else:
     assert_eq!(st, StatusCode::CREATED, "{created}");
     let sid = created["sessionId"].as_str().expect("sid").to_string();
 
-    let (snap1, _argv1, delta1) = send_turn_and_read(
-        srv.port,
-        &sid,
-        &mode_file,
-        &log_file,
-        &spawns_file,
-        "ok_seed",
-        "seed turn",
-        1,
-    )
-    .await;
+    let (snap1, _argv1, delta1) =
+        send_turn_and_read(srv.port, &sid, &state, "ok_seed", "seed turn", 1).await;
     assert_eq!(delta1, 1);
     assert_eq!(snap1["session"]["resumeToken"], json!(RESUME_ID), "{snap1}");
     let seen1 = turn_ids(&snap1);
@@ -1584,9 +1601,7 @@ else:
     let (snap2, argv2, delta2) = send_turn_and_read(
         srv.port,
         &sid,
-        &mode_file,
-        &log_file,
-        &spawns_file,
+        &state,
         "missing_exact",
         "turn 2 exact missing",
         2,
@@ -1604,9 +1619,7 @@ else:
     let (snap3, argv3, delta3) = send_turn_and_read(
         srv.port,
         &sid,
-        &mode_file,
-        &log_file,
-        &spawns_file,
+        &state,
         "missing_other_id",
         "turn 3 wrong id",
         3,
@@ -1628,9 +1641,7 @@ else:
     let (snap4, argv4, delta4) = send_turn_and_read(
         srv.port,
         &sid,
-        &mode_file,
-        &log_file,
-        &spawns_file,
+        &state,
         "stdout_other_error",
         "turn 4 stdout error",
         4,
@@ -1654,9 +1665,7 @@ else:
     let (snap5, argv5, delta5) = send_turn_and_read(
         srv.port,
         &sid,
-        &mode_file,
-        &log_file,
-        &spawns_file,
+        &state,
         "other_stderr",
         "turn 5 other stderr",
         5,
@@ -1678,19 +1687,28 @@ else:
     let (snap6, argv6, delta6) = send_turn_and_read(
         srv.port,
         &sid,
-        &mode_file,
-        &log_file,
-        &spawns_file,
-        "ok_resume",
-        "turn 6 resume ok",
+        &state,
+        "missing_exact_cli_error",
+        "turn 6 exact missing cli_error",
         6,
     )
     .await;
-    assert_eq!(delta6, 1);
+    assert_eq!(delta6, 1, "must not auto-retry missing resume cli_error");
     assert_resume_args_invariant(&argv6, RESUME_ID);
     assert_eq!(snap6["session"]["resumeToken"], json!(RESUME_ID), "{snap6}");
     let t6 = latest_turn_not_in(&snap6, &seen5);
-    assert_eq!(t6["status"], json!("completed"), "{t6}");
+    assert_eq!(t6["status"], json!("failed"), "{t6}");
+    assert_eq!(t6["error"]["code"], json!("cli_error"), "{t6}");
+    assert_eq!(t6["error"]["message"], json!(EXPECTED_GUIDANCE), "{t6}");
+    let seen6 = turn_ids(&snap6);
+
+    let (snap7, argv7, delta7) =
+        send_turn_and_read(srv.port, &sid, &state, "ok_resume", "turn 7 resume ok", 7).await;
+    assert_eq!(delta7, 1);
+    assert_resume_args_invariant(&argv7, RESUME_ID);
+    assert_eq!(snap7["session"]["resumeToken"], json!(RESUME_ID), "{snap7}");
+    let t7 = latest_turn_not_in(&snap7, &seen6);
+    assert_eq!(t7["status"], json!("completed"), "{t7}");
 
     drop(srv);
     let _ = fs::remove_dir_all(&root);
@@ -1702,7 +1720,12 @@ else:
     let log_off = root_off.join("argv.json");
     let spawns_off = root_off.join("spawns.txt");
     fs::write(&spawns_off, "").expect("init spawns off");
-    let fake_claude_off = write_fake_claude(&root_off, &mode_off, &log_off, &spawns_off);
+    let state_off = FakeClaudeState {
+        mode_file: &mode_off,
+        log_file: &log_off,
+        spawns_file: &spawns_off,
+    };
+    let fake_claude_off = write_fake_claude(&root_off, &state_off);
     let srv_off = spawn_server_subprocess(&root_off, &fake_claude_off, true, None).await;
 
     let (st_off, created_off) = http_req(
@@ -1726,9 +1749,7 @@ else:
     let (snap_off1, _, delta_off1) = send_turn_and_read(
         srv_off.port,
         &sid_off,
-        &mode_off,
-        &log_off,
-        &spawns_off,
+        &state_off,
         "ok_seed",
         "seed turn off",
         1,
@@ -1745,9 +1766,7 @@ else:
     let (snap_off2, argv_off2, delta_off2) = send_turn_and_read(
         srv_off.port,
         &sid_off,
-        &mode_off,
-        &log_off,
-        &spawns_off,
+        &state_off,
         "missing_exact",
         "turn 2 exact missing off",
         2,
