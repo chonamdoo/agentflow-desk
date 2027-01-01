@@ -711,6 +711,7 @@ pub fn normalize_usage_source(raw: &str, automation_id: Option<&str>) -> &'stati
         "pm" => "pm",
         "automation" => "automation",
         "factory" => "factory",
+        "utility" => "utility",
         "user" => "user",
         _ if automation_id.map(str::trim).is_some_and(|s| !s.is_empty()) => "automation",
         _ => "user",
@@ -735,6 +736,7 @@ pub fn usage_source_label(source: &str) -> &str {
         "factory" => "Factory",
         "orchestrator" => "Orchestrator",
         "pm" => "Project manager",
+        "utility" => "Utility",
         _ => "You",
     }
 }
@@ -962,6 +964,7 @@ pub fn parse_usage_source_filter(raw: Option<&str>) -> Option<&'static str> {
         "pm" => Some("pm"),
         "automation" => Some("automation"),
         "factory" => Some("factory"),
+        "utility" => Some("utility"),
         _ => None,
     }
 }

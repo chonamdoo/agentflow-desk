@@ -3426,6 +3426,24 @@ fn reset_retry_sinks(
     reset_file_evidence_sink(file_sink);
 }
 
+async fn persist_superseded_retry_attempt_usage(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    meta: SessionTurnUsageMeta<'_>,
+    outcome: Option<&Result<ProviderCliOutput, CliTurnError>>,
+    usage_sink: &UsageSnapshotSink,
+) {
+    let snapshot = match outcome {
+        Some(Ok(out)) => out.usage.clone(),
+        Some(Err(err)) => err.usage.as_deref().cloned(),
+        None => None,
+    }
+    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+    if snapshot.is_some() {
+        persist_session_turn_usage(db, session, meta, snapshot.as_ref()).await;
+    }
+}
+
 pub(crate) fn emit_turn_progress(
     realtime: &Batch4State,
     session_id: &str,
@@ -14043,6 +14061,24 @@ pub fn spawn_session_turn_with_provenance(
                         will_start: true,
                         deny_reason: None,
                     });
+                    let fallback_retry_turn_id = format!("{turn_id}:retry:claude_auto_fallback");
+                    persist_superseded_retry_attempt_usage(
+                        &db,
+                        &session,
+                        SessionTurnUsageMeta {
+                            resolved_account_id: resolved_account_id.as_deref(),
+                            auth_generation: turn_auth_generation,
+                            thread_id: &thread_id,
+                            turn_id: &fallback_retry_turn_id,
+                            parsed_resume_token: None,
+                            prefix_sha256: prefix_sha256.as_deref(),
+                            started_at: Some(turn_started_at_ms),
+                            executed_model: model_executed.as_deref(),
+                        },
+                        maybe_outcome.as_ref(),
+                        &usage_sink,
+                    )
+                    .await;
                     reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
                     let (fallback_fut_cli, fallback_fut_transport) =
                         role_extras.exec_target(&cli, &fallback_transport);
@@ -14393,7 +14429,7 @@ pub fn spawn_session_turn_with_provenance(
             .unwrap_or(false)
         };
         if can_auto_retry {
-            for delay in auto_retry_delays {
+            for (retry_idx, delay) in auto_retry_delays.into_iter().enumerate() {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
                 };
@@ -14570,6 +14606,24 @@ pub fn spawn_session_turn_with_provenance(
                     skill_obs_tracker.finish_aborted_retry(&mut session_skill_mcp, "failed");
                     break;
                 };
+                let transient_retry_turn_id = format!("{turn_id}:retry:transient_{retry_idx}");
+                persist_superseded_retry_attempt_usage(
+                    &db,
+                    &session,
+                    SessionTurnUsageMeta {
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        auth_generation: turn_auth_generation,
+                        thread_id: &thread_id,
+                        turn_id: &transient_retry_turn_id,
+                        parsed_resume_token: None,
+                        prefix_sha256: prefix_sha256.as_deref(),
+                        started_at: Some(turn_started_at_ms),
+                        executed_model: model_executed.as_deref(),
+                    },
+                    maybe_outcome.as_ref(),
+                    &usage_sink,
+                )
+                .await;
                 reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
                 active_transport = apply_runtime_launch(retry_base);
                 let (tr_fut_cli, tr_fut_transport) =
@@ -26440,6 +26494,61 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(usage_sink.lock().expect("usage").is_none());
         assert!(activity_sink.lock().expect("activity").is_none());
         assert!(!file_sink.lock().expect("file sink").has_records());
+    }
+
+    #[tokio::test]
+    async fn persist_superseded_retry_attempt_usage_saves_attempt_one_before_reset() {
+        let mig = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&mig)).expect("mem db"));
+        let (session, _) = db
+            .create_session(
+                &serde_json::json!({ "provider": "claude", "startedBy": { "kind": "user" } }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("session");
+        let usage_sink: super::UsageSnapshotSink =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(super::CliUsageSnapshot {
+                input_tokens: 777,
+                output_tokens: 88,
+                usage_observed: true,
+                ..Default::default()
+            })));
+        let evidence_sink: crate::providers::TurnExecutionEvidenceSink = std::sync::Arc::new(
+            std::sync::Mutex::new(crate::providers::TurnExecutionEvidence::for_turn(true)),
+        );
+        let activity_sink: crate::providers::drivers::ActivityLabelSink =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let file_sink = super::FileEvidenceSink::default();
+        super::persist_superseded_retry_attempt_usage(
+            &db,
+            &session,
+            super::SessionTurnUsageMeta {
+                resolved_account_id: None,
+                auth_generation: None,
+                thread_id: "thread-1",
+                turn_id: "turn-1:retry:claude_auto_fallback",
+                parsed_resume_token: None,
+                prefix_sha256: None,
+                started_at: Some(1_000),
+                executed_model: Some("claude-sonnet-4-6"),
+            },
+            None,
+            &usage_sink,
+        )
+        .await;
+        super::reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
+        assert!(usage_sink.lock().expect("cleared").is_none());
+        let (inp, outp): (i64, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens FROM usage_ledger WHERE session_id = ?1 AND turn_id = 'turn-1:retry:claude_auto_fallback'",
+                    [session.id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .expect("attempt one persisted");
+        assert_eq!((inp, outp), (777, 88));
     }
 
     #[test]
