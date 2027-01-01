@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::completion_checks::resend_checked_code_items_on_conn;
 use crate::migrate::{DbError, DeskDb};
 use crate::models::serialize_session_record_value;
 use crate::read::get_session_on_conn;
@@ -555,6 +556,18 @@ fn latest_result(
         .optional()?)
 }
 
+pub(crate) fn is_code_confirmed_by_human_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    code_state: &str,
+) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "WITH latest AS (SELECT check_id, result, MAX(seq) FROM session_human_check_results WHERE session_id = ?1 AND code_state = ?2 GROUP BY check_id) SELECT NOT EXISTS (SELECT 1 FROM latest WHERE result = 'differs') AND EXISTS (SELECT 1 FROM session_human_checks c LEFT JOIN latest l ON l.check_id = c.id WHERE c.session_id = ?1 GROUP BY c.list_id HAVING COUNT(*) = SUM(l.result IS 'matches'))",
+        params![session_id, code_state],
+        |r| r.get(0),
+    )?)
+}
+
 fn mark_request_failed(
     conn: &Connection,
     session_id: &str,
@@ -1038,6 +1051,9 @@ impl DeskDb {
                 params![id, input.session_id, input.check_id, input.result.as_str(), note, att_json, commit_sha, code_state, approved_by, input.approved_by_kind.as_str(), now],
             )?;
             let seq = tx.last_insert_rowid();
+            if let Some(checked) = code_state.as_deref() {
+                resend_checked_code_items_on_conn(tx, input.session_id, checked, &now)?;
+            }
             let event_seq = emit_session_updated(tx, input.session_id)?;
             Ok(AppendHumanCheckResultOutcome {
                 result: HumanCheckResultRecord {

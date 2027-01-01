@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::human_checks::is_code_confirmed_by_human_on_conn;
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{SessionCheckUsageSummary, SessionRecord, serialize_session_record_value};
 use crate::project_config::{CHECK_DEFAULT_TIMEOUT_SEC, ProjectCheckConfig};
@@ -54,6 +55,9 @@ pub const STOP_POLICY_DENIED: &str = "policy_denied";
 pub const STOP_APPROVAL_CHANGED: &str = "approval_changed";
 pub const STOP_FEATURE_DISABLED: &str = "feature_disabled";
 
+pub const BEHAVIOR_CONFIRMED: &str = "confirmed";
+pub const BEHAVIOR_UNCONFIRMED: &str = "unconfirmed";
+
 pub const DETAIL_ESTOP_ACTIVE: &str = "estop_active";
 pub const DETAIL_UNATTENDED_WRITE_UNAVAILABLE: &str = "unattended_write_unavailable";
 pub const DETAIL_AUTO_RETRY_OFF: &str = "auto_retry_off";
@@ -98,6 +102,8 @@ pub struct CompletionCheckLastResult {
     pub failures: Vec<CompletionCheckFailureSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +223,7 @@ pub struct CompletionCheckClose<'a> {
     pub stop_detail: Option<&'a str>,
     pub failures: Option<&'a [CompletionCheckFailureSummary]>,
     pub code_fingerprint: Option<&'a str>,
+    pub code_state: Option<&'a str>,
 }
 
 impl<'a> CompletionCheckClose<'a> {
@@ -228,6 +235,7 @@ impl<'a> CompletionCheckClose<'a> {
             stop_detail: None,
             failures: Some(&[]),
             code_fingerprint: None,
+            code_state: None,
         }
     }
 
@@ -239,6 +247,7 @@ impl<'a> CompletionCheckClose<'a> {
             stop_detail: None,
             failures: None,
             code_fingerprint: None,
+            code_state: None,
         }
     }
 
@@ -262,11 +271,17 @@ impl<'a> CompletionCheckClose<'a> {
             stop_detail: None,
             failures: Some(failures),
             code_fingerprint: None,
+            code_state: None,
         }
     }
 
     pub fn with_code_fingerprint(mut self, code_fingerprint: Option<&'a str>) -> Self {
         self.code_fingerprint = code_fingerprint;
+        self
+    }
+
+    pub fn with_code_state(mut self, code_state: Option<&'a str>) -> Self {
+        self.code_state = code_state;
         self
     }
 }
@@ -517,6 +532,7 @@ pub fn build_completion_check_item_json(chain: &CompletionCheckChainRecord) -> V
         "reason": chain.reason,
         "stoppedBy": stopped_by_val,
         "stopDetail": stop_detail_val,
+        "behaviorCheck": (chain.state == STATE_REPORTED).then_some(BEHAVIOR_UNCONFIRMED),
         "returnedCount": chain.returned_count,
         "maxReturns": COMPLETION_CHECK_MAX_RETURNS,
         "commandsHash": chain.commands_hash,
@@ -878,6 +894,39 @@ fn resolve_origin_thread_id_on_conn(
     Ok(chain.session_id.clone())
 }
 
+fn is_behavior_confirmed_on_conn(
+    conn: &Connection,
+    chain: &CompletionCheckChainRecord,
+) -> Result<bool, DbError> {
+    if chain.state != STATE_REPORTED {
+        return Ok(false);
+    }
+    let Some(code_state) = parse_last_result(chain).code_state else {
+        return Ok(false);
+    };
+    is_code_confirmed_by_human_on_conn(conn, &chain.session_id, &code_state)
+}
+
+pub(crate) fn resend_checked_code_items_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    code_state: &str,
+    now: &str,
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare(&format!(
+        "{CHAIN_SELECT} WHERE session_id = ?1 AND state = 'reported' \
+         AND CASE WHEN json_valid(last_result_json) \
+             THEN json_extract(last_result_json, '$.codeState') END = ?2"
+    ))?;
+    let chains = stmt
+        .query_map(params![session_id, code_state], row_to_chain)?
+        .collect::<Result<Vec<_>, _>>()?;
+    for chain in &chains {
+        upsert_completion_check_item_on_conn(conn, chain, None, now)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn upsert_completion_check_item_on_conn(
     conn: &Connection,
     chain: &CompletionCheckChainRecord,
@@ -898,6 +947,9 @@ pub(crate) fn upsert_completion_check_item_on_conn(
     let checks = read_session_checks(stored_checks);
     let max_returns = session_retry_choice(checks.as_ref()).max_returns;
     item_json["maxReturns"] = json!(max_returns.max(chain.returned_count));
+    if is_behavior_confirmed_on_conn(conn, chain)? {
+        item_json["behaviorCheck"] = json!(BEHAVIOR_CONFIRMED);
+    }
     let item_data = serde_json::to_string(&item_json)?;
     let item_status = if chain.state == STATE_REPORTED {
         "completed"
@@ -1943,6 +1995,7 @@ impl DeskDb {
                 }
                 if !already_stopped {
                     last.code_fingerprint = close.code_fingerprint.map(ToString::to_string);
+                    last.code_state = close.code_state.map(ToString::to_string);
                 }
                 let last_json = serde_json::to_string(&last)?;
                 let updated = tx.execute(
@@ -2017,6 +2070,7 @@ impl DeskDb {
                 let last_json = serde_json::to_string(&CompletionCheckLastResult {
                     failures: input.failures.to_vec(),
                     code_fingerprint: input.stable_code_fingerprint.map(ToString::to_string),
+                    code_state: None,
                 })?;
                 let updated = tx.execute(
                     "UPDATE completion_check_chains \
