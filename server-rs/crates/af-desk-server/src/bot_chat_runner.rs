@@ -54,7 +54,7 @@ use crate::runtime_state::BotRuntimeState;
 use crate::session_runner::{CliInvocation, CliTurnInvocationInput};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, InvocationTrace,
-    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsagePersistenceTarget,
+    ProviderCliOutput, TeamResults, ToolProfile, TurnPermissionPolicy, UsagePersistenceTarget,
     UsageSnapshotSink, classify_cli_turn_error, compute_static_prefix_sha256, emit_turn_progress,
     format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
     persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
@@ -467,6 +467,7 @@ where
             usage,
             routing_call: None,
             observed_account_identity: None,
+            team_results: TeamResults::Collected,
         });
     }
     let error_output = match out.stream_terminal.error_record() {

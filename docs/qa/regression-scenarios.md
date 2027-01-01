@@ -93,8 +93,9 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 | **RT-5** | 자동화·운영 점검·MCP 마켓·설정·GitHub 해제 반영 | 예약/자동화 생성·수정·실행·취소(`automation.*`), 운영 점검, MCP 마켓플레이스 설치·토글·제거, 설정 변경, GitHub 로컬 전환(`project.updated`) | 열린 `AutomationsPane`, `SchedulePane`, `ThreadPane`/`BotsPane` MCP 미리보기, `AgentConfigPane`, Web 사이드바·목록이 즉시 동기화된다. |
 | **RT-6** | WS 재연결 및 보존 갭(retention gap) 복구 | WS 단절 후 재연결(`fromSeq` 이어받기) 및 이벤트 보존 구간 갭 강제 유발 | 일반 재연결에서는 놓친 이벤트를 이어받고 GPUI(`RealtimeResynced`)가 열린 화면을 재동기화한다. 이벤트 보존 갭 발생 시 서버가 `{ "type": "resync", "reason": "gap", "seq": ... }` 프레임을 전송하고 GPUI와 Web이 스냅샷을 재동기화한다. |
 | **RT-7** | 라이브 모델 탐색 후 `GET /api/snapshot` 계약 파싱 | 백그라운드 라이브 모델 탐색 완료 후(Codex raw `ultra` 등 신규 effort 값, 홈 러너 미연결 `responsive`/`capabilities`, `claude`/`codex` agent-config root 포함) Web 클라이언트 로드 | `app/packages/contracts` `Snapshot.safeParse`와 `agent-config` 파싱이 오류 없이 통과하고 UI 설정 변경·저장이 정상 동작한다. |
+| **RT-8** | 팀 결과가 빠진 채 끝난 턴의 알림과 작업 요청 (#5062) | 화면을 연 채 팀원을 띄운 작업 턴이 결과를 낸 뒤, ① 후속 답 없이 끝남 ② 실패하거나 멈춤 ③ 줄 선 다음 턴에서만 팀 결과가 빠짐 (`pm_work_tasks_e2e`의 `a_result_handed_in_without_its_team_is_told_and_not_counted`, `only_the_turn_that_lost_its_team_loses_its_request`) | ①은 새로고침 없이 답 **아래**에 `팀 결과가 빠졌을 수 있어요`가 보이고 그 턴의 요청을 거둔다. ②도 요청을 거두며, 팀이 없던 턴의 요청은 남는다. ③에서 앞 턴의 요청은 그대로 승인할 수 있다. 팀이 도는 턴의 요청은 `409 team_still_working`이다. |
 
-- [ ] **RT-1 ~ RT-7** GPUI, Web, Server 실시간 동기화 회귀 검증 통과
+- [ ] **RT-1 ~ RT-8** GPUI, Web, Server 실시간 동기화 회귀 검증 통과
 
 ---
 

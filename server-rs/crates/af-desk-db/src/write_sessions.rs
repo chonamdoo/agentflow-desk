@@ -676,6 +676,75 @@ fn is_manual_compact_resume_blocked_on_conn(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingTeamUsage {
+    Exact { total_tokens: Option<i64> },
+    Approximate { total_tokens: Option<i64> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnTeamResults {
+    Collected,
+    Missing(MissingTeamUsage),
+}
+
+fn with_thousands_separators(value: i64) -> String {
+    let digits = value.max(0).to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn record_missing_team_results_on_tx(
+    tx: &Connection,
+    session_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    usage: MissingTeamUsage,
+) -> Result<(), DbError> {
+    let (message, data) = match usage {
+        MissingTeamUsage::Exact { total_tokens } => (
+            "팀 결과가 빠졌을 수 있어요".to_string(),
+            json!({ "usageComplete": true, "totalTokens": total_tokens }),
+        ),
+        MissingTeamUsage::Approximate { total_tokens } => (
+            total_tokens.map_or_else(
+                || "팀 결과가 빠졌을 수 있어요".to_string(),
+                |tokens| {
+                    format!(
+                        "팀 결과가 빠졌을 수 있어요. 사용량은 약 {}토큰이에요.",
+                        with_thousands_separators(tokens)
+                    )
+                },
+            ),
+            json!({ "usageComplete": false, "totalTokens": total_tokens }),
+        ),
+    };
+    crate::turn_results::record_turn_notice_on_tx(
+        tx,
+        &crate::turn_results::TurnNoticeInput {
+            session_id,
+            turn_id,
+            thread_id: Some(thread_id),
+            level: "warning",
+            code: "team_result_missing",
+            message: &message,
+            data: Some(data),
+        },
+    )?;
+    crate::pm_swarm::work::withdraw_requests_of_turn_on_conn(
+        tx,
+        session_id,
+        turn_id,
+        crate::read::get_inbox_item_on_conn,
+    )
+}
+
 pub struct CompleteSessionTurnParams<'a> {
     pub session_id: &'a str,
     pub thread_id: &'a str,
@@ -753,7 +822,18 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
     )
 }
 
-pub(crate) use af_desk_db_sessions::tool_call_items::finalize_aborted_subagents_on_conn;
+pub(crate) fn finalize_aborted_subagents_on_conn(
+    conn: &Connection,
+    session_id: Option<&str>,
+    now: &str,
+) -> Result<(), DbError> {
+    af_desk_db_sessions::tool_call_items::finalize_aborted_subagents_on_conn(
+        conn,
+        session_id,
+        now,
+        crate::read::get_inbox_item_on_conn,
+    )
+}
 pub use af_desk_db_sessions::worktree_claims::worktree_path_covers_cwd;
 pub(crate) use af_desk_db_sessions::worktree_claims::{
     has_parent_dir_component, normalize_worktree_path_key, project_path_covers_cwd,
@@ -4246,7 +4326,7 @@ impl DeskDb {
                     params![sid, archived_val, ended_val, status, now, i64::from(archived)],
                 )?;
                 if archived {
-                    crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now)?;
+                    crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now, crate::read::get_inbox_item_on_conn)?;
                     crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
                     if !was_archived {
@@ -6101,7 +6181,7 @@ impl DeskDb {
         &self,
         input: CompleteSessionTurnParams<'_>,
     ) -> Result<Value, DbError> {
-        self.complete_session_turn_inner(input, None, None, None)
+        self.complete_session_turn_inner(input, None, None, None, TurnTeamResults::Collected)
     }
 
     pub fn complete_session_turn_with_focus_delivery(
@@ -6109,7 +6189,13 @@ impl DeskDb {
         input: CompleteSessionTurnParams<'_>,
         compact_focus_delivery: CompactFocusDelivery,
     ) -> Result<Value, DbError> {
-        self.complete_session_turn_inner(input, Some(compact_focus_delivery), None, None)
+        self.complete_session_turn_inner(
+            input,
+            Some(compact_focus_delivery),
+            None,
+            None,
+            TurnTeamResults::Collected,
+        )
     }
 
     pub fn complete_session_turn_with_human_check(
@@ -6123,6 +6209,7 @@ impl DeskDb {
             Some(compact_focus_delivery),
             human_check_finalize,
             None,
+            TurnTeamResults::Collected,
         )
     }
 
@@ -6132,12 +6219,14 @@ impl DeskDb {
         compact_focus_delivery: CompactFocusDelivery,
         human_check_finalize: Option<crate::human_checks::HumanCheckTurnFinalize>,
         pm_delegation_isolated: Option<bool>,
+        team_results: TurnTeamResults,
     ) -> Result<Value, DbError> {
         self.complete_session_turn_inner(
             input,
             Some(compact_focus_delivery),
             human_check_finalize,
             pm_delegation_isolated,
+            team_results,
         )
     }
 
@@ -6147,6 +6236,7 @@ impl DeskDb {
         compact_focus_delivery: Option<CompactFocusDelivery>,
         human_check_finalize: Option<crate::human_checks::HumanCheckTurnFinalize>,
         pm_delegation_isolated: Option<bool>,
+        team_results: TurnTeamResults,
     ) -> Result<Value, DbError> {
         let sid = input.session_id.to_string();
         let tid = input.thread_id.to_string();
@@ -6358,6 +6448,9 @@ impl DeskDb {
                         "bodyOmitted": true
                     }),
                 )?;
+                if let TurnTeamResults::Missing(usage) = team_results {
+                    record_missing_team_results_on_tx(tx, &sid, &tid, &trid, usage)?;
+                }
                 append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -9119,7 +9212,7 @@ impl DeskDb {
                          status = 'archived', pinned_at = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
                     )?;
-                    crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
+                    crate::archived_turns::end_running_turns_on_conn(tx, sid, &now, crate::read::get_inbox_item_on_conn)?;
                     crate::held_queue::park_queued_for_archive_on_tx(tx, sid, &now)?;
                     close_limit_resume_on_conn(tx, sid, LimitResumeReason::Stopped)?;
                     let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, sid)? {

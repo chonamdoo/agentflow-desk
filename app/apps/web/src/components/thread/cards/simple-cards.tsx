@@ -189,6 +189,7 @@ function unknownKindOf({ data }: ItemOf<"notice">) {
 const FULL_TEXT_NOTICES = new Set([
   "continued_after_restart",
   "not_continued_after_restart",
+  "team_result_missing",
   "waiting_to_continue_after_restart",
 ]);
 
