@@ -1,6 +1,6 @@
 # 스킬 판정표
 
-기준은 `CRITERIA.md`, 근거의 원문 인용과 참조는 `verdicts.json`, 평가 결과는 `RESULTS.md`에 있다. "일반 지식"은 검토자의 판단이며 실측이 아니다. 제거는 제안이며 소유자 승인 뒤에 한다.
+기준은 `CRITERIA.md`, 근거의 원문 인용과 참조는 `verdicts.json`, 평가 결과는 `RESULTS.md`에 있다. "일반 지식"은 검토자의 판단이며 실측이 아니다. 제거는 제안이며 소유자 승인 뒤에 한다. 이 판정에 따라 지금까지 삭제한 것은 코어 `grilling`과 `solid-architecture-review`뿐이다. Desk `grilling`과 `plan-reviewer`의 철회는 다음 PR에서 한다.
 
 ## 유지 (15)
 
@@ -78,7 +78,7 @@
 | 저장소 | 스킬 | 옮길 곳 | 근거 | 이유 |
 | --- | --- | --- | --- | --- |
 | core | `ddd-architecture` | - | 없음 | E1~E4에 해당하는 줄이 없다. |
-| core | `grilling` | - | E1 | 처음 판정은 보류였다. 평가에서 스킬 없음보다 나은 점을 찾지 못해(RESULTS.md) 제거로 바꿨다. 소유자가 2027-01-01에 제거를 승인했다. 프리셋 3개와 agent-flow의 라운드 상한 참조를 먼저 정리해야 한다. |
+| core | `grilling` | - | E1 | 처음 판정은 보류였다. 평가에서 스킬 없음보다 나은 점을 찾지 못해(RESULTS.md) 제거로 바꿨다. 소유자가 2027-01-01에 제거를 승인했다. 코어 프리셋 3개와 `ideation-partner`, `to-prd`의 참조는 삭제할 때 함께 정리했다. |
 | core | `ideation-partner` | - | 없음 | E1~E4에 해당하는 줄이 없다. 일반 대화 모드용으로 소유자가 고른 말투라면 말투 규칙 12-15행만 프리셋에 옮길 수 있다. |
 | core | `resolving-merge-conflicts` | - | 없음 | E1~E4에 해당하는 줄이 없다. |
 | core | `solid-architecture-review` | - | 없음 | E1~E4에 해당하는 줄이 없다. |
@@ -97,7 +97,7 @@
 | desk | `flutter-clean-architecture` | - | 없음 | Riverpod과 get_it의 일반 사용법에 코어 안내문을 더한 것이다. |
 | desk | `flutter-development-guide` | - | 없음 | 저장소 고유 이름, 소유자 선택, 실행 자산이 없다. |
 | desk | `ga4-ecommerce-events` | - | 없음 | 저장소 고유 계약이나 막은 실패가 없다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단) |
-| desk | `grilling` | - | E1 | 처음 판정은 보류였다. 평가에서 스킬 없음보다 나은 점을 찾지 못해(RESULTS.md) 제거로 바꿨다. 소유자가 2027-01-01에 제거를 승인했다. 프리셋 3개와 agent-flow의 라운드 상한 참조를 먼저 정리해야 한다. |
+| desk | `grilling` | - | E1 | 처음 판정은 보류였다. 평가에서 스킬 없음보다 나은 점을 찾지 못해(RESULTS.md) 제거로 바꿨다. 소유자가 2027-01-01에 제거를 승인했다. 아직 철회하지 않았고 다음 PR에서 한다. `auto_resolve.rs`의 자동 선택 항목과 `publish.config.json`의 발행 항목을 함께 빼야 한다. `codebase-gardener` 2.0.0과 `to-prd` 1.0.0이 이 스킬을 가리킨다. |
 | desk | `ios-clean-architecture` | - | 없음 | E1~E4가 없다. 코어 계약을 읽으라는 안내와 일반 DI 지식이다. |
 | desk | `kotlin-backend-development-guide` | - | 없음 | E1~E4를 찾지 못했다. 이 저장소에는 Kotlin 서버 코드도 없다. |
 | desk | `kotlin-backend-hexagonal-architecture` | - | 없음 | E1~E4를 찾지 못했다. Exposed 1.x처럼 새로운 사실도 공개 문서의 사용법이라 근거로 세지 않았다. |

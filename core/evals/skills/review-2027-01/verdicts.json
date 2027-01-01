@@ -3395,7 +3395,7 @@
   "problems": [
    "agent-flow 53행은 질문을 최대 3라운드, 라운드당 5개로 제한한다. 이 스킬에는 상한이 없어 함께 쓰면 충돌한다. 상한을 정한 기록은 docs/design/agent-flow-v2-design.md:1363이다."
   ],
-  "reason": "평가에서 스킬 없음보다 나은 점이 없었다(RESULTS.md). 기준에 따라 유지 근거로 쓸 수 없다. 프리셋 3개와 agent-flow의 라운드 상한 참조를 먼저 정리해야 한다."
+  "reason": "처음 판정은 보류였다. 평가에서 스킬 없음보다 나은 점을 찾지 못해(RESULTS.md) 제거로 바꿨다. 소유자가 2027-01-01에 제거를 승인했다. 코어 프리셋 3개와 `ideation-partner`, `to-prd`의 참조는 삭제할 때 함께 정리했다."
  },
  {
   "skill": "ideation-partner",
@@ -3892,10 +3892,16 @@
    "docs/handoff/skills-over-mcp-77-migration.md:35",
    "docs/handoff/skills-over-mcp-77-migration.md:54",
    "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1165",
-   "server-rs/crates/af-skills-mcp/publish.config.json:35"
+   "server-rs/crates/af-skills-mcp/publish.config.json:35",
+   "skills/desk/codebase-gardener/2.0.0/SKILL.md:50",
+   "skills/desk/codebase-gardener/2.0.0/SKILL.md:54",
+   "skills/desk/to-prd/1.0.0/SKILL.md:3",
+   "skills/desk/to-prd/1.0.0/SKILL.md:17",
+   "skills/desk/to-prd/1.0.0/SKILL.md:20",
+   "skills/desk/to-prd/1.0.0/SKILL.md:30"
   ],
   "problems": [],
-  "reason": "평가에서 스킬 없음보다 나은 점이 없었다(RESULTS.md). 기준에 따라 유지 근거로 쓸 수 없다. 프리셋 3개와 agent-flow의 라운드 상한 참조를 먼저 정리해야 한다."
+  "reason": "처음 판정은 보류였다. 평가에서 스킬 없음보다 나은 점을 찾지 못해(RESULTS.md) 제거로 바꿨다. 소유자가 2027-01-01에 제거를 승인했다. 아직 철회하지 않았고 다음 PR에서 한다. `auto_resolve.rs`의 자동 선택 항목과 `publish.config.json`의 발행 항목을 함께 빼야 한다. `codebase-gardener` 2.0.0과 `to-prd` 1.0.0이 이 스킬을 가리킨다."
  },
  {
   "skill": "ios-clean-architecture",
