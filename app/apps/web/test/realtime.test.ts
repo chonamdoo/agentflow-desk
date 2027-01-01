@@ -1,5 +1,5 @@
 import { FactoryLoop, type Project, Session, type Snapshot } from "@codeden/contracts";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
 import { usageKeys } from "@/components/usage/api";
@@ -1443,6 +1443,9 @@ describe("realtime runner status", () => {
     const threadId = snapshot.sessions[0]?.rootThreadId ?? `th-${targetSessionId}`;
 
     useTranscriptsStore.getState().clearAll();
+    queryClient.setQueryData(["session", targetSessionId, 20, null, null, null], {
+      seq: snapshot.seq,
+    });
     stop = startRealtime(client, queryClient);
     await expect
       .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
@@ -1699,4 +1702,92 @@ describe("realtime runner status", () => {
       useConnectionStore.getState().resetHostConnection();
     }
   });
+
+  it.each([
+    { label: "first load without cached data", hasCachedData: false },
+    { label: "re-entry with cached data", hasCachedData: true },
+  ])(
+    "cancels a stale transcript request synchronously on $label without clearing cached data",
+    async ({ hasCachedData }) => {
+      const { snapshot, client, push } = await liveClient();
+      const queryClient = new QueryClient();
+      const targetSession = snapshot.sessions[0];
+      if (!targetSession) throw new Error("Missing session in snapshot");
+      const targetSessionId = targetSession.id;
+      const threadId = targetSession.rootThreadId ?? `th-${targetSessionId}`;
+      const queryKey = ["session", targetSessionId, 20, null, null, null] as const;
+      const staleCachedSeq = snapshot.seq - 1;
+      const inFlightStaleSeq = snapshot.seq;
+      const completedSeq = snapshot.seq + 1;
+      if (hasCachedData) {
+        queryClient.setQueryData(queryKey, { seq: staleCachedSeq });
+      }
+      const resolvers: Array<(value: { seq: number }) => void> = [];
+      let fetchCount = 0;
+      const observer = new QueryObserver(queryClient, {
+        queryKey,
+        staleTime: Infinity,
+        queryFn: () => {
+          fetchCount += 1;
+          return new Promise<{ seq: number }>((resolve) => {
+            resolvers.push(resolve);
+          });
+        },
+      });
+      const seenSeqs: Array<number | undefined> = [];
+      const seenLoading: boolean[] = [];
+      const seenErrors: boolean[] = [];
+      const unsubscribe = observer.subscribe((result) => {
+        seenSeqs.push(result.data?.seq);
+        seenLoading.push(result.isLoading);
+        seenErrors.push(result.status === "error");
+      });
+      try {
+        useTranscriptsStore.getState().clearAll();
+        stop = startRealtime(client, queryClient);
+        await expect
+          .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+          .toBe(snapshot.seq);
+        if (hasCachedData) {
+          void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
+        }
+        await expect.poll(() => fetchCount).toBe(1);
+        seenSeqs.length = 0;
+        seenLoading.length = 0;
+        seenErrors.length = 0;
+
+        push({
+          type: "events",
+          events: [
+            {
+              seq: completedSeq,
+              sessionId: targetSessionId,
+              ts: snapshot.generatedAt,
+              type: "agent.turn.completed",
+              payload: {
+                sessionId: targetSessionId,
+                threadId,
+                turnId: "turn-race-1",
+              },
+            },
+          ],
+        });
+        resolvers[0]?.({ seq: inFlightStaleSeq });
+        await expect.poll(() => fetchCount).toBe(2);
+        expect(seenSeqs).not.toContain(inFlightStaleSeq);
+        if (hasCachedData) {
+          expect(seenSeqs).not.toContain(undefined);
+          expect(seenLoading).not.toContain(true);
+        }
+        expect(seenErrors).not.toContain(true);
+
+        resolvers[1]?.({ seq: completedSeq });
+        await expect
+          .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+          .toBe(completedSeq);
+      } finally {
+        unsubscribe();
+      }
+    },
+  );
 });
