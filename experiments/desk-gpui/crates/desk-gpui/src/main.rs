@@ -21556,6 +21556,7 @@ impl DeskApp {
                     pane.read_only_connection = true;
                     cx.notify();
                 });
+                self.sync_tool_approvals(cx);
                 self.mcp_marketplace_pane.update(cx, |pane, cx| {
                     pane.read_only_connection = true;
                     cx.notify();
