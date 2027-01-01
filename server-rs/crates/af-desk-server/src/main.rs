@@ -42,6 +42,9 @@ async fn main() -> ExitCode {
     if let Some(status) = af_desk_server::scrub_approval_secrets::cli_entry() {
         return status;
     }
+    if let Some(status) = af_desk_server::mcp_env_exec::entry() {
+        return status;
+    }
     if let Some(status) = af_desk_server::attachment_mcp::stdio_entry() {
         return status;
     }

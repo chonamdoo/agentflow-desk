@@ -112,6 +112,7 @@ pub use af_desk_bots::provider_headroom;
 pub use af_desk_bots::provider_kinds;
 pub mod provider_login_sessions;
 pub use af_desk_bots::attachment_mcp;
+pub use af_desk_bots::mcp_env_exec;
 pub use af_desk_bots::provider_secrets_store;
 pub use af_desk_bots::provider_update;
 pub use af_desk_bots::provider_update_auto;

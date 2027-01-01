@@ -2072,10 +2072,13 @@ impl ProviderError {
     /// that started to answer and died (§5 rule (iv)) — a crash, not a
     /// provider report.
     pub fn provider_reported(&self) -> bool {
-        matches!(
-            self.observed_from,
-            ObservedFrom::Result | ObservedFrom::Transcript | ObservedFrom::Stderr
-        )
+        self.observed_from.provider_reported()
+    }
+}
+
+impl ObservedFrom {
+    pub fn provider_reported(self) -> bool {
+        matches!(self, Self::Result | Self::Transcript | Self::Stderr)
     }
 }
 

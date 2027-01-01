@@ -2676,6 +2676,15 @@ async fn assert_home_fits_the_login_banner(
             && app.thread_pane.read(cx).shows_login_banner()
     })
     .await;
+    assert_home_login_banner_geometry(cx, app, window).await;
+}
+
+async fn assert_home_login_banner_geometry(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    let mode = app.read_with(cx, |app, _| app.theme_mode).expect("theme");
     let probe: crate::bots_pane::LayoutProbe = Default::default();
     app.update(cx, |app, cx| {
         app.thread_pane.update(cx, |pane, cx| {
@@ -2695,7 +2704,9 @@ async fn assert_home_fits_the_login_banner(
         let geometry = probe.lock().expect("read geometry");
         let banner = geometry["composer-login-banner"];
         let composer = geometry["thread-composer-card"];
-        println!("LOGIN_BANNER_HOME {width}x{height} banner={banner:?} composer={composer:?}");
+        println!(
+            "LOGIN_BANNER_HOME {width}x{height} theme={mode:?} banner={banner:?} composer={composer:?}"
+        );
         assert!(
             banner.size.height > px(0.)
                 && banner.bottom() <= composer.top()
@@ -2775,6 +2786,32 @@ fn open_only_claude_login(app: &mut DeskApp, cx: &mut gpui::Context<DeskApp>) {
     app.open_composer_login(cx);
 }
 
+async fn submit_login_name(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    wait_for_drawn_app(cx, app, window, "account name", |app, cx| {
+        app.show_add_account_modal && app.add_account_modal.read(cx).state.login_mode
+    })
+    .await;
+    app.update(cx, |app, cx| {
+        app.add_account_modal.update(cx, |modal, cx| {
+            modal
+                .state
+                .label_composer
+                .replace_text_in_range(None, "첫 계정");
+            cx.notify();
+        });
+    })
+    .expect("name the first account");
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("confirm name"), cx);
+        })
+        .expect("submit the account name");
+}
+
 async fn assert_first_login_unlocks_new_conversation(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -2846,6 +2883,49 @@ async fn assert_first_login_unlocks_new_conversation(
         open_only_claude_login(app, cx);
     })
     .expect("send without an account, then open login");
+    let local = app
+        .update(cx, |app, _| {
+            std::mem::replace(
+                &mut app.connection_mode,
+                ConnectionMode::Remote {
+                    destination: "fixture.invalid".to_string(),
+                    instance_id: "terms".to_string(),
+                    local_port: 1,
+                },
+            )
+        })
+        .expect("show remote terms with the isolated client");
+    submit_login_name(cx, app, window).await;
+    wait_for_drawn_app(
+        cx,
+        app,
+        window,
+        "terms before account creation",
+        |app, cx| app.remote_access.login.read(cx).view() == Some(LoginView::Terms),
+    )
+    .await;
+    app.update(cx, |app, cx| {
+        app.remote_access
+            .login
+            .update(cx, |modal, cx| modal.run_action(LoginAction::Cancel, cx));
+        app.connection_mode = local;
+    })
+    .expect("cancel before accepting terms");
+    settle_and_draw(cx, window).await;
+    assert!(
+        ctx.runtime
+            .block_on(ctx.client.list_provider_accounts())
+            .expect("cancelled before creation")
+            .accounts
+            .is_empty()
+    );
+    assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+    app.update(cx, |app, cx| {
+        assert!(!app.thread_pane.read(cx).can_send());
+        open_only_claude_login(app, cx);
+    })
+    .expect("return to local login");
+    submit_login_name(cx, app, window).await;
     wait_for_drawn_app(cx, app, window, "login page", |app, cx| {
         app.remote_access.login.read(cx).view() == Some(LoginView::Authorize)
     })
@@ -2857,27 +2937,81 @@ async fn assert_first_login_unlocks_new_conversation(
     login
         .update(cx, |modal, cx| modal.run_action(LoginAction::Cancel, cx))
         .expect("cancel login");
-    let account_id = ctx
+    let after_cancel = ctx
         .runtime
         .block_on(ctx.client.list_provider_accounts())
         .expect("accounts after cancel")
-        .accounts
-        .first()
-        .expect("account made by the first attempt")
-        .account
-        .id
-        .clone();
+        .accounts;
+    assert_eq!(after_cancel.len(), 1);
+    let created = &after_cancel[0];
+    assert_eq!(created.account.display_alias.as_deref(), Some("첫 계정"));
+    assert_eq!(
+        created.status.auth_state,
+        desk_protocol::AccountAuthState::NeedsLogin
+    );
+    let account_id = created.account.id.clone();
+    assert!(account_id.starts_with("acct_"));
     wait_for_drawn_app(cx, app, window, "still locked after cancel", |app, cx| {
         let pane = app.thread_pane.read(cx);
-        app.provider_accounts_state
-            .accounts
-            .iter()
-            .any(|item| item.account.id == account_id)
-            && app.remote_access.login.read(cx).view().is_none()
+        app.provider_accounts_state.accounts.iter().any(|item| {
+            item.account.id == account_id
+                && item.status.auth_state == desk_protocol::AccountAuthState::NeedsLogin
+        }) && app.remote_access.login.read(cx).view().is_none()
             && pane.start.as_ref().is_some_and(|start| start.locks_send())
     })
     .await;
+    let original_mode = app.read_with(cx, |app, _| app.theme_mode).expect("theme");
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.update(cx, |app, cx| app.set_theme_mode(mode, cx))
+            .expect("switch theme after cancelling login");
+        assert_home_login_banner_geometry(cx, app, window).await;
+        assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+        app.read_with(cx, |app, cx| {
+            assert!(!app.thread_pane.read(cx).can_send());
+        })
+        .expect("first login remains unconfirmed");
+    }
+    let external = ctx
+        .root
+        .join("data")
+        .join("profiles")
+        .join(&account_id)
+        .join("authenticated");
+    for signed_in in [true, false] {
+        if signed_in {
+            std::fs::write(&external, "1").expect("sign in elsewhere");
+        } else {
+            std::fs::remove_file(&external).expect("sign out elsewhere");
+        }
+        let status = ctx
+            .runtime
+            .block_on(ctx.client.probe_provider_account_manual(&account_id))
+            .expect("external account check")
+            .status
+            .auth_state;
+        assert_eq!(
+            status,
+            if signed_in {
+                desk_protocol::AccountAuthState::Ready
+            } else {
+                desk_protocol::AccountAuthState::NeedsLogin
+            }
+        );
+        app.update(cx, |app, _| app.backend.refresh_provider_accounts())
+            .expect("refresh only the account list");
+        wait_for_drawn_app(cx, app, window, "external change", |app, cx| {
+            app.provider_accounts_state
+                .accounts
+                .iter()
+                .any(|item| item.account.id == account_id && item.status.auth_state == status)
+                && app.thread_pane.read(cx).can_send() == signed_in
+        })
+        .await;
+        assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+        assert_eq!(sent(), before, "refresh must not send the draft");
+    }
     app.update(cx, |app, cx| {
+        app.set_theme_mode(original_mode, cx);
         app.provider_accounts_state
             .mark_account_auth_expired(&account_id);
         open_only_claude_login(app, cx);

@@ -121,6 +121,8 @@ pub mod swarm_view;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod swarm_view;
 pub(crate) mod task_pane;
+#[cfg(test)]
+mod test_http;
 #[cfg(any(test, feature = "test-support"))]
 mod test_server_bin;
 pub mod theme;
@@ -13254,7 +13256,6 @@ impl DeskApp {
                 .update(cx, |m, _| m.state = Default::default());
             self.show_add_account_modal = false;
             self.pending_add_account_focus = false;
-            self.remote_access.pending_login_after_create = None;
             self.failover_toast = None;
             self.thread_pane.update(cx, |pane, _| {
                 pane.clear_all_failover_notices();
@@ -22074,11 +22075,7 @@ impl DeskApp {
                 self.backend.refresh_snapshot();
             }
             BackendMsg::ProviderAccountCreated(_, res) => match res {
-                Ok(created) => {
-                    let account_id = created.id;
-                    let created_provider = created.provider_kind;
-                    let created_auth_mode = created.auth_mode;
-                    let pending_login = self.remote_access.pending_login_after_create.take();
+                Ok(()) => {
                     self.show_add_account_modal = false;
                     let host_kind = self.provider_accounts_state.host_kind;
                     self.add_account_modal.update(cx, |m, _| {
@@ -22088,23 +22085,6 @@ impl DeskApp {
                     self.backend.refresh_usage_limits();
                     if self.center_mode == CenterMode::Reports {
                         self.backend.load_usage_server_limits();
-                    }
-                    if let Some(pending) = pending_login
-                        && created_auth_mode == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
-                        && crate::remote_login_modal::login_session_available(
-                            self.remote_access.login_session_supported,
-                            self.connection_mode.is_remote(),
-                        )
-                    {
-                        let provider_id = self
-                            .provider_registry
-                            .normalize_or_raw(&created_provider);
-                        let choice = crate::remote_login_modal::LoginChoice {
-                            display_name: self.provider_registry.display_name(&provider_id),
-                            provider_id,
-                            account: crate::remote_login_modal::LoginAccount::Existing(account_id),
-                        };
-                        self.open_login(pending.origin, vec![choice], cx);
                     }
                     cx.notify();
                 }
@@ -22134,6 +22114,9 @@ impl DeskApp {
                     is_latest,
                     res.is_ok(),
                 );
+                if self.provider_accounts_state.finish_impact(request, &res) {
+                    cx.notify();
+                }
                 if res.is_ok() {
                     if let Some(account_id) = recheck_account {
                         self.provider_accounts_state
@@ -22143,7 +22126,6 @@ impl DeskApp {
                             self.setup_state.loading = true;
                         }
                     }
-                    self.provider_accounts_state.pending_impact = None;
                     if is_latest
                         && self.show_add_account_modal
                         && self.add_account_modal.read(cx).state.is_rename_mode()
@@ -22241,6 +22223,7 @@ impl DeskApp {
                 }
                 self.provider_accounts_state.pending_impact =
                     Some(crate::provider_accounts_view::AccountImpactDialogState {
+                        request,
                         account_id,
                         mode,
                         loading: true,
@@ -22251,23 +22234,29 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ProviderAccountImpactSubmitting(_, request, account_id, mode) => {
-                if !self.backend.latest_account_action(request) {
-                    return;
-                }
                 if let Some(dialog) = &mut self.provider_accounts_state.pending_impact
                     && dialog.account_id == account_id
                     && dialog.mode == mode
+                    && request > dialog.request
                 {
+                    dialog.request = request;
                     dialog.submitting = true;
+                    cx.notify();
                 }
-                cx.notify();
             }
             BackendMsg::ProviderAccountImpactLoaded(_, request, account_id, mode, res) => {
-                if !self.backend.latest_account_action(request) {
+                let Some(dialog) = &self.provider_accounts_state.pending_impact else {
+                    return;
+                };
+                if dialog.request != request
+                    || dialog.account_id != account_id
+                    || dialog.mode != mode
+                {
                     return;
                 }
                 self.provider_accounts_state.pending_impact =
                     Some(crate::provider_accounts_view::AccountImpactDialogState {
+                        request,
                         account_id,
                         mode,
                         loading: false,
@@ -22740,7 +22729,6 @@ impl DeskApp {
             BackendMsg::OpenComposerLogin => self.open_composer_login(cx),
             BackendMsg::RequestToggleStopAll => self.request_toggle_stop_all(cx),
             BackendMsg::OpenAddAccountModal(connection) => {
-                self.remote_access.pending_login_after_create = None;
                 self.provider_accounts_state.accounts_collapsed = false;
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
                 let display_lang = self.display_lang;
@@ -22765,7 +22753,6 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenRenameAliasModal(connection, account_id) => {
-                self.remote_access.pending_login_after_create = None;
                 let Some(target) = self
                     .provider_accounts_state
                     .accounts
@@ -22797,7 +22784,6 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::CloseAddAccountModal(_) => {
-                self.remote_access.pending_login_after_create = None;
                 self.show_add_account_modal = false;
                 let host_kind = self.provider_accounts_state.host_kind;
                 let account_registry = self.provider_registry.clone();

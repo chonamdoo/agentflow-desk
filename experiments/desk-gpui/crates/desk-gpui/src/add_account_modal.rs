@@ -389,6 +389,10 @@ impl AddAccountModalState {
     }
 }
 
+pub(crate) struct NamedLogin(pub CreateProviderAccountRequest);
+
+impl gpui::EventEmitter<NamedLogin> for AddAccountModal {}
+
 pub type SubmitAccountHandler = Arc<dyn Fn(CreateProviderAccountRequest) + Send + Sync>;
 pub type RenameAccountHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 pub type CloseAddAccountHandler = Arc<dyn Fn() + Send + Sync>;
@@ -465,7 +469,11 @@ impl AddAccountModal {
                 self.state.clear_secrets();
                 self.state.submitting = true;
                 self.state.error_message = None;
-                (self.on_submit)(req);
+                if self.state.login_mode {
+                    cx.emit(NamedLogin(req));
+                } else {
+                    (self.on_submit)(req);
+                }
                 cx.notify();
             }
             Err(err) => {

@@ -2,16 +2,13 @@ use super::*;
 use crate::backend::install_desk_client_with_mode;
 use crate::bots_pane::BotPromptTicket;
 use crate::composer::ComposerAttachmentKind;
+use crate::test_http::{Server, respond};
 use crate::thread_pane::chat_send::{Origin, SendContent, SendOutbox};
 use desk_protocol::{DeskClient, DeskConfig, StartSessionRequest};
 use serde_json::{Value, json};
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-
 struct Harness {
     backend: Arc<BackendController>,
     receipts: async_channel::Receiver<BackendMsg>,
@@ -51,72 +48,6 @@ fn run(test: impl AsyncFnOnce(&mut Harness)) {
             .await
             .expect("send did not settle")
     });
-}
-
-struct Server {
-    listener: TcpListener,
-    client: DeskClient,
-}
-
-impl Server {
-    async fn new() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let client =
-            DeskClient::new(DeskConfig::new(url.as_str(), "t".repeat(32)).unwrap()).unwrap();
-        Self { listener, client }
-    }
-
-    async fn request(&self, method: &str, path: &str) -> (TcpStream, Vec<u8>) {
-        let (socket, request, body) = self.read_request().await;
-        assert_eq!(request, format!("{method} {path} HTTP/1.1"));
-        (socket, body)
-    }
-
-    async fn read_request(&self) -> (TcpStream, String, Vec<u8>) {
-        let (mut socket, _) = self.listener.accept().await.unwrap();
-        let mut reader = BufReader::new(&mut socket);
-        let mut line = String::new();
-        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-        let request = line.trim_end().to_owned();
-        let mut len = None;
-        loop {
-            line.clear();
-            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((header, value)) = line.split_once(':')
-                && header.eq_ignore_ascii_case("content-length")
-            {
-                len = Some(value.trim().parse().unwrap());
-            }
-        }
-        let mut bytes = vec![0; len.unwrap_or(0)];
-        reader.read_exact(&mut bytes).await.unwrap();
-        (socket, request, bytes)
-    }
-
-    async fn post(&self, path: &str) -> (TcpStream, Value) {
-        let (socket, bytes) = self.request("POST", path).await;
-        (socket, serde_json::from_slice(&bytes).unwrap())
-    }
-
-    fn no_more(self) {
-        assert_eq!(
-            self.listener
-                .into_std()
-                .unwrap()
-                .accept()
-                .unwrap_err()
-                .kind(),
-            ErrorKind::WouldBlock
-        );
-    }
-}
-
-async fn respond(mut socket: TcpStream, status: &str, json: &str) {
-    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json}", json.len()).as_bytes()).await.unwrap();
 }
 
 impl Harness {

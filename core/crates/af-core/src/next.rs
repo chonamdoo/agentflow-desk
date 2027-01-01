@@ -44,8 +44,8 @@ use crate::ledger::{Read, ReadError, Record, read};
 use crate::policy::{Limits, Policy};
 use crate::record::{
     AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, ManagedAllocated, ManagedStarted,
-    ManagedStopped, Payload, ReviewVerdict, Seq, SpecCheckResult, SpecItem, UnknownReason,
-    VerifierKind, VerifyResult,
+    ManagedStopped, Payload, ProviderError, ReviewVerdict, Seq, SpecCheckResult, SpecItem,
+    UnknownReason, VerifierKind, VerifyResult,
 };
 use crate::stacks::affected;
 use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause};
@@ -53,6 +53,31 @@ use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, Worker
 /// `(invocation, provider kind, task)` — one provider-retry slot (G-P1,
 /// v2.10 §32.2 (6)).
 type SlotKey = (Option<String>, ProviderKind, Option<String>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Recovery {
+    #[default]
+    Backoff,
+    Person(ProviderCategory),
+}
+
+impl Recovery {
+    fn of(error: &ProviderError) -> Self {
+        match (error.kind, error.category) {
+            (ProviderKind::Reviewer, ProviderCategory::Auth) if error.provider_reported() => {
+                Self::Person(error.category)
+            }
+            _ => Self::Backoff,
+        }
+    }
+
+    fn after(self, next: Self) -> Self {
+        match next {
+            Self::Person(_) => next,
+            Self::Backoff => self,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct Slot {
@@ -63,6 +88,7 @@ struct Slot {
     last_attempt: Option<u64>,
     category: Option<ProviderCategory>,
     retry_after_s: Option<u64>,
+    recovery: Recovery,
     error_calls: BTreeSet<String>,
 }
 
@@ -429,6 +455,7 @@ impl State {
         slot.errors = 0;
         slot.category = None;
         slot.retry_after_s = None;
+        slot.recovery = Recovery::Backoff;
     }
 
     fn active_id(&self) -> Option<String> {
@@ -606,6 +633,7 @@ impl State {
                     slot.last_attempt = attempt;
                     slot.category = Some(error.category);
                     slot.retry_after_s = error.retry_after_s;
+                    slot.recovery = slot.recovery.after(Recovery::of(error));
                     slot.error_calls.insert(error.call_id.clone());
                 }
             }
@@ -645,6 +673,11 @@ impl State {
                 if over.effective && OVERRIDE_KEYS.contains(&over.key.as_str()) =>
             {
                 if let Some(value) = over.value.as_u64() {
+                    if over.key == "provider_retry.max" {
+                        for slot in self.slots.values_mut() {
+                            slot.recovery = Recovery::Backoff;
+                        }
+                    }
                     self.overrides.insert(over.key.clone(), value);
                 }
             }
@@ -750,6 +783,13 @@ impl State {
                 )
             {
                 return Next::just(Decision::Blocked(blocked));
+            }
+            if let Recovery::Person(category) = slot.recovery {
+                return Next::just(Decision::Blocked(Blocked::ProviderUnavailable {
+                    category,
+                    retry_after: None,
+                    exhausted: true,
+                }));
             }
             let retry = &policy.limits.provider_retry;
             let max = self
@@ -4418,6 +4458,64 @@ mod tests {
         r.insert("task".into(), json!("t1"));
         r.insert("attempt".into(), json!(1));
         r
+    }
+
+    fn reviewer_error(call_id: &str, category: &str, observed_from: &str) -> Map<String, Value> {
+        rec(
+            "provider.error",
+            json!({"call_id": call_id, "kind": "reviewer", "category": category,
+                   "observed_from": observed_from, "observed_at": "t"}),
+        )
+    }
+
+    fn retry_max(value: u64, effective: bool) -> Map<String, Value> {
+        rec(
+            "policy.override",
+            json!({"key": "provider_retry.max", "value": value, "source": "user", "effective": effective}),
+        )
+    }
+
+    fn outage(extra: Vec<Map<String, Value>>) -> Option<(ProviderCategory, Option<u64>, bool)> {
+        match blocked(&ledger(extra)) {
+            Some(Blocked::ProviderUnavailable {
+                category,
+                retry_after,
+                exhausted,
+            }) => Some((category, retry_after, exhausted)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_reviewer_login_failure_waits_for_a_person_and_an_outage_for_its_backoff() {
+        use ProviderCategory as C;
+        let person = Some((C::Auth, None, true));
+        let auth = || reviewer_error("a", "auth", "result");
+        let limited = || reviewer_error("b", "rate_limit", "stderr");
+        assert_eq!(outage(vec![auth()]), person);
+        assert_eq!(outage(vec![auth(), limited()]), person);
+        assert_eq!(outage(vec![limited(), auth()]), person);
+        assert_eq!(outage(vec![auth(), retry_max(5, false)]), person);
+        assert_eq!(outage(vec![retry_max(5, true), auth()]), person);
+        assert_eq!(
+            outage(vec![auth(), retry_max(5, true)]),
+            Some((C::Auth, Some(1), false))
+        );
+        for (category, seen) in [
+            ("unknown", C::Unknown),
+            ("rate_limit", C::RateLimit),
+            ("server_error", C::ServerError),
+            ("timeout", C::Timeout),
+        ] {
+            assert_eq!(
+                outage(vec![reviewer_error("c", category, "result")]),
+                Some((seen, Some(1), false))
+            );
+        }
+        assert_eq!(
+            outage(vec![reviewer_error("d", "auth", "api_retry")]),
+            Some((C::Auth, Some(1), false))
+        );
     }
 
     #[test]
