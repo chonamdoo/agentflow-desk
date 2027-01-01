@@ -337,12 +337,12 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
         .expect("issue host tok");
 
     for (req_id, tool_name, target_bot) in [
-        (1, "desk.bots.memory.pack", bot_b.as_str()),
-        (2, "desk.bots.memory.pack", "http-bot-b-slug"),
-        (3, "desk.bots.memory.pack", "nonexistent-bot"),
-        (4, "desk.bots.skills.list", bot_b.as_str()),
-        (5, "desk.bots.skills.list", "http-bot-b-slug"),
-        (6, "desk.bots.skills.list", "nonexistent-bot"),
+        (1, "desk_bots_memory_pack", bot_b.as_str()),
+        (2, "desk_bots_memory_pack", "http-bot-b-slug"),
+        (3, "desk_bots_memory_pack", "nonexistent-bot"),
+        (4, "desk_bots_skills_list", bot_b.as_str()),
+        (5, "desk_bots_skills_list", "http-bot-b-slug"),
+        (6, "desk_bots_skills_list", "nonexistent-bot"),
     ] {
         let (st_idor, resp_idor) = send_json(
             port,
@@ -391,7 +391,7 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "method": "tools/call",
-                "params": { "name": "desk.bots.memory.pack", "arguments": arguments }
+                "params": { "name": "desk_bots_memory_pack", "arguments": arguments }
             }),
         )
         .await;
@@ -412,7 +412,7 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
                 "jsonrpc": "2.0",
                 "id": req_id + 10,
                 "method": "tools/call",
-                "params": { "name": "desk.bots.skills.list", "arguments": arguments }
+                "params": { "name": "desk_bots_skills_list", "arguments": arguments }
             }),
         )
         .await;
@@ -425,8 +425,8 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
     }
 
     for (req_id, tool_name, arguments) in [
-        (20, "desk.bots.memory.pack", json!({ "botId": bot_a })),
-        (21, "desk.bots.skills.list", json!({ "botId": bot_a })),
+        (20, "desk_bots_memory_pack", json!({ "botId": bot_a })),
+        (21, "desk_bots_skills_list", json!({ "botId": bot_a })),
         (22, "qa_mobile_devices", json!({})),
     ] {
         let (st_sess_bot, resp_sess_bot) = send_json(
@@ -461,11 +461,11 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
     }
 
     let global_tools = [
-        "desk.snapshot",
-        "desk.projects.list",
-        "desk.sessions.list",
-        "desk.bots.list",
-        "desk.inbox.list",
+        "desk_snapshot",
+        "desk_projects_list",
+        "desk_sessions_list",
+        "desk_bots_list",
+        "desk_inbox_list",
     ];
 
     for tok in ["http-bot-a-tok", "http-sess-tok"] {
@@ -568,7 +568,7 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
                 "id": 42,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.bots.memory.pack",
+                    "name": "desk_bots_memory_pack",
                     "arguments": { "botId": bot_b }
                 }
             }),
@@ -591,7 +591,7 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
                 "id": 43,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.bots.skills.list",
+                    "name": "desk_bots_skills_list",
                     "arguments": { "botId": bot_b }
                 }
             }),

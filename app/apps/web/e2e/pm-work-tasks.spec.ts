@@ -111,7 +111,7 @@ function pmWorkTasksProvider() {
       "  } else {",
       '    console.log(JSON.stringify({ type: "assistant", message: { id: `todo-${sid}`, content: [{ type: "tool_use", id: `tu-${sid}`, name: "TodoWrite", input: { todos: [{ content: "배경 색 구성", status: "completed", activeForm: "배경 색 구성" }, { content: "최종 시안 확인", status: "in_progress", activeForm: "최종 시안 확인" }] } }] } }));',
       '    console.log(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: `tu-${sid}`, is_error: false, content: "Todos updated" }] } }));',
-      '    await callTool(servers.afdesk_work_items, "desk.session.work.submit_result", {',
+      '    await callTool(servers.afdesk_work_items, "desk_session_work_submit_result", {',
       '      title: "시안을 골라 주세요",',
       '      summary: "두 가지 색으로 그렸어요",',
       "      options: [",

@@ -881,7 +881,7 @@ fn task(view: &Value, slice: &str) -> Value {
 fn work_tool(name: &str, arguments: Value) -> Value {
     json!({
         "server": "afdesk_work_items",
-        "tool": format!("desk.session.work.{name}"),
+        "tool": format!("desk_session_work_{name}"),
         "arguments": arguments,
     })
 }
@@ -1083,7 +1083,7 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert!(
-        tools.contains(&"desk.session.work.submit_result"),
+        tools.contains(&"desk_session_work_submit_result"),
         "{tools:?}"
     );
     assert!(

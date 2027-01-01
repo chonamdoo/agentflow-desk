@@ -3280,7 +3280,7 @@ impl ReadOnlyMcpAttachment {
     }
 }
 
-/// Per-turn session-scoped loopback MCP attachment exposing only `desk.session.work_items.*`.
+/// Per-turn session-scoped loopback MCP attachment exposing only `desk_session_work_items_*`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionWorkItemsMcpAttachment {
     pub url: String,
@@ -4542,7 +4542,7 @@ pub(crate) mod tests {
             token: secret.to_string(),
             server_name: "afdesk_work_items".to_string(),
             token_env_var: "AFDESK_WORK_ITEMS_TOKEN".to_string(),
-            allowed_tool_names: vec!["desk.session.work_items.list".to_string()],
+            allowed_tool_names: vec!["desk_session_work_items_list".to_string()],
             mcp_config_path: None,
         };
         let wi_dbg = format!("{wi:?}");
@@ -4567,7 +4567,7 @@ pub(crate) mod tests {
         for (tool, allowed) in [
             (crate::harness_issue_tool::SUBMIT_RESULT, true),
             (crate::harness_issue_tool::REPORT_HARNESS_ISSUE, true),
-            ("desk.session.work_items.list", false),
+            ("desk_session_work_items_list", false),
         ] {
             let attachment = SessionWorkItemsMcpAttachment {
                 url: "http://127.0.0.1:45123/mcp".to_string(),

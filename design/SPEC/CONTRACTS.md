@@ -1924,7 +1924,7 @@ gates:
 - **코딩 `af` 비침범(`M-07`, `ADR-0005` `DC2`).** Desk `estop`(`desk_flags.estop = 1` 영속 및 `estop_epoch` 증가)은 **Desk 서버가 시작하는 모든 실행(§30.1의 실행 지점 전부: 일반 세션 턴, 봇 턴, 방 턴, 루틴 디스패치, 자동화 실행, 봇 워크플로 단계, 역할 턴, 새 `af start` 호출, 블랙박스 노드와 위임 폴링·대기, `HarnessGate`, `CredentialBroker`, `InputArbiter`)을 즉시 정지**(새 시작은 누가 시작했든 `estop_active`로 거부하고, 돌던 실행은 §30.3대로 끊으며, `WAITING_DELEGATION` 포함 비종결 봇 run은 종결 상태 `ESTOPPED`로 전이)하며, **진행 중인 코딩 `af` run에 `af abort`나 취소 신호를 보내지 않는다.** 긴급 정지(`estop`)·일시정지·`policy_epoch`·출처 제약은 지속 대화 턴과 도구 호출 양쪽에 적용한다. 진행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 상태를 조회한다.
 - **공장 루프와의 구분 (§7.7).** `desk_flags.estop = 1`일 때 공장 루프(§7.7)는 pass 문지기에서 즉시 정지해 새 `af` 호출을 0건으로 막되, 이 절의 비침범 규칙대로 진행 중인 코딩 `af` run에 `af abort`를 보내지 않는다. 반면 사람이 공장 전용 `kill switch`를 켠 경우(`HostMode::Normal`·`estop == false`)에만 §7.7 규칙으로 PR이 없는 미종결 빌드에 `af abort --cause user`를 보낸다.
 - **모바일 세션의 해제.** 모바일 세션의 `estop` 해제는 생체 서명 검증 뒤에만 허용한다.
-- 봇·세션 토큰은 `estop`을 해제할 수 없다. MCP `desk.bots.estop`의 해제는 설치 토큰만 허용한다.
+- 봇·세션 토큰은 `estop`을 해제할 수 없다. MCP `desk_bots_estop`의 해제는 설치 토큰만 허용한다.
 - **재기동 내구화(`F-05`).** 서버 재기동 시 `HarnessGate`와 `CredentialBroker`를 포함한 모든 봇 게이트는 영속 `desk_flags.estop`과 `estop_epoch`를 필수 재수화하며(읽기 실패 시 fail-closed `estopped = true`), `HarnessGate`는 프로세스당 임시 무작위 서명 키(`randomBytes(32)`)만 사용해 재기동 이전 capability 토큰을 자동 무효화하고, `CredentialBroker`도 재기동 시 기존 `af_tok_*` 토큰을 전부 무효화한다.
 - **호스트 제어 평면 경계(`F-06`, §6·§7 연동).** TypeScript 측 `fenced-lease`나 OOB 직렬 큐는 Core `af` 최종 writer가 lock 안에서 호스트 lease epoch를 원자적으로 검증하도록 `design/model/src/bin/abort_model.rs`·`gates_model.rs`와 `CONTRACTS.md`를 선행 개정하기 전까지 `af` 쓰기 루프에 배선하지 않는다. 사람의 `af abort` / `af hold`는 어떤 경우에도 OOB 큐 뒤에 줄 서지 않고 §7.2 직접 호출 경로를 유지한다.
 
@@ -3803,7 +3803,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    - 1:1 봇 대화 결과 카드의 비승인 체크리스트(예: 행사 준비 목록 체크 유지)는 `POST /api/bots/:id/genui/:blockId/submit`(승인 요청 `approvalId` 생성 경로)으로 라우팅하는 것을 금지한다. 체크리스트 토글로 생성되는 `bot_approvals` 행은 **0건**이어야 한다(`C1`).
    - 체크리스트 항목의 일부 또는 전체 체크 완료는 `af` 코딩 실행의 완료 근거가 아니며 `run.done` 진실을 변경하지 않는다(§2.1, §26.1). 모든 조회·수정 응답은 명시적으로 **`"isRunDoneTruth": false`**와 **`"createsApproval": false`**를 싣는다(`C2`).
    - 세션 단위 체크리스트는 기존 `GET/POST/PATCH /api/sessions/:id/work-items`(`isRunDoneTruth: false`, `work_items.rs`)를 그대로 사용한다.
-   - **에이전트의 끝냄 보고(`doneReport`).** 세션 할 일은 선택 칸 `doneReport`를 싣는다. 값은 `null`이거나 `{"evidence","reportedAt"}`다. MCP 도구 `desk.session.work_items.transition`은 `status`가 `in_progress`일 때만 선택 값 `doneEvidence`(빈 글이 아닌 2,000자 이하, 비밀은 가린다)를 받고, 받으면 `doneReport`를 적는다. 상태는 `in_progress` 그대로이고 `verified_done`이 되지 않는다. `user_confirmed`와 프로바이더 할 일 목록은 근거로 받지 않으며 오류 코드는 끝냄 근거와 같다. 사람이 `PATCH`로 끝냄(`verified_done`)을 정할 때는 지금처럼 `evidenceRef`를 보내야 한다. 서버가 `doneReport`를 근거로 저절로 옮기지 않는다. 보고한 뒤 누구든 상태나 제목을 바꾸거나 `doneEvidence` 없이 다시 옮기면 `doneReport`는 `null`이 된다. 보고는 모델 호출, 푸시, 승인을 만들지 않고 `run.done`과 관계가 없다. 바뀌면 `session.work_items.updated`를 지금처럼 1건 보낸다. 누가 읽고 쓸 수 있는지는 바뀌지 않는다.
+   - **에이전트의 끝냄 보고(`doneReport`).** 세션 할 일은 선택 칸 `doneReport`를 싣는다. 값은 `null`이거나 `{"evidence","reportedAt"}`다. MCP 도구 `desk_session_work_items_transition`은 `status`가 `in_progress`일 때만 선택 값 `doneEvidence`(빈 글이 아닌 2,000자 이하, 비밀은 가린다)를 받고, 받으면 `doneReport`를 적는다. 상태는 `in_progress` 그대로이고 `verified_done`이 되지 않는다. `user_confirmed`와 프로바이더 할 일 목록은 근거로 받지 않으며 오류 코드는 끝냄 근거와 같다. 사람이 `PATCH`로 끝냄(`verified_done`)을 정할 때는 지금처럼 `evidenceRef`를 보내야 한다. 서버가 `doneReport`를 근거로 저절로 옮기지 않는다. 보고한 뒤 누구든 상태나 제목을 바꾸거나 `doneEvidence` 없이 다시 옮기면 `doneReport`는 `null`이 된다. 보고는 모델 호출, 푸시, 승인을 만들지 않고 `run.done`과 관계가 없다. 바뀌면 `session.work_items.updated`를 지금처럼 1건 보낸다. 누가 읽고 쓸 수 있는지는 바뀌지 않는다.
 2. **전용 엔드포인트·DB 경계 및 기능 표지 (`C3`, `C4`).**
    - 기능 표지(§28): `CapabilityId::BotsResultChecklists`(`"bots.result_checklists"`).
    - 조회: `GET /api/bots/:id/result-checklists/:blockId`
@@ -5118,7 +5118,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 54.3 시작 근거
 
-결과 제출이 필요한 작업 세션은 실행 직전에 해당 시도의 `desk.session.work.submit_result` 전송 능력과 허가를 확인한다. 해당 작업자·시도·프로젝트에만 도구와 자료를 허용하는 격리도 확인한다. 제출이나 격리를 확인할 수 없으면 승인 소비·작업 턴 시작·제공자 호출 없이 §54.4의 `provider_mcp_unsupported`를 표시한다. 이미 진행 중인 턴이나 처리할 요청·결과가 있으면 먼저 기존 상태를 표시한다. 일반 대화와 `checks` 실행에는 이 검사를 적용하지 않는다.
+결과 제출이 필요한 작업 세션은 실행 직전에 해당 시도의 `desk_session_work_submit_result` 전송 능력과 허가를 확인한다. 해당 작업자·시도·프로젝트에만 도구와 자료를 허용하는 격리도 확인한다. 제출이나 격리를 확인할 수 없으면 승인 소비·작업 턴 시작·제공자 호출 없이 §54.4의 `provider_mcp_unsupported`를 표시한다. 이미 진행 중인 턴이나 처리할 요청·결과가 있으면 먼저 기존 상태를 표시한다. 일반 대화와 `checks` 실행에는 이 검사를 적용하지 않는다.
 
 메시지를 세션에 인계한 뒤 실제 연결 준비가 실패하면 해당 시도를 실패로 남긴다. 일반 대화 권한으로 바꾸거나 인계한 메시지를 자동으로 다시 보내지 않는다. 재개는 §54.7을 따른다. 게시·메일에는 §54.6의 별도 승인이 필요하다.
 
@@ -5170,7 +5170,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 54.5 요청
 
-- 작업 세션의 에이전트에게는 도구 세 개를 준다: `desk.session.work.submit_result`, `desk.session.work.ask_owner`, `desk.session.work.request_send`. 작업 세션이 아니면 보이지 않는다. 어떤 도구도 작업을 완료로 만들지 못한다.
+- 작업 세션의 에이전트에게는 도구 세 개를 준다: `desk_session_work_submit_result`, `desk_session_work_ask_owner`, `desk_session_work_request_send`. 작업 세션이 아니면 보이지 않는다. 어떤 도구도 작업을 완료로 만들지 못한다.
+- **MCP 도구 이름.** 이 규칙은 Desk가 내보내는 모든 MCP 도구에 걸린다. 이름은 `a-z`, `A-Z`, `0-9`, `_`, `-`만 쓴다. CLI가 서버 이름을 앞에 붙인 길이까지 64자 이하다. 이름은 하나이며 제공자마다 다르게 두지 않는다.
+  - **옛 이름.** 점이 든 옛 이름 14개(`desk.session.work.submit_result` 등)로 온 호출은 서버가 점을 `_`로 바꿔 받는다. 목록에는 새 이름만 내보낸다. 권한은 바꾼 이름으로 똑같이 검사하므로 넓어지지 않는다. 이름이 바뀐 첫 배포판이 나오고 90일이 지나면 옛 이름을 받지 않는다. 그때 `LEGACY_DOTTED_MCP_TOOLS`와 `current_mcp_tool_name`(`server-rs/crates/af-desk-server/src/mcp_contract.rs`)을 지운다.
 - 요청은 작업마다 하나만 열린다. 새 결과는 앞 결과 요청을 닫고 대신한다. 다른 요청이 열려 있으면 `request_already_open`, 완료된 작업이면 `task_already_done`이다.
 - 요청 하나가 `inbox_items` 행 하나다. INBOX의 `id`, `requestId`, 부모 대화의 `workTasks[].request.id`가 모두 같고 `wreq-`로 시작한다. 계산 항목(§20.3)이 아니다. `question` 행은 읽을 때 `questions`에 답 열쇠(`choice` 또는 `answer`)와 보기를 담아 `확인` 화면에서도 답할 수 있다.
 
@@ -5190,7 +5192,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 54.6 외부 발송
 
-- 게시와 메일은 `desk.session.work.request_send`로만 한다. 발송마다 승인을 새로 받는다. 승인 카드는 받는 곳, 제목, 본문을 그대로 보인다.
+- 게시와 메일은 `desk_session_work_request_send`로만 한다. 발송마다 승인을 새로 받는다. 승인 카드는 받는 곳, 제목, 본문을 그대로 보인다.
 - 커넥터가 전달하지 못하는 값은 요청할 때 `invalid_params`로 거절한다. 승인 카드에 보인 값이 말없이 빠지지 않게 하기 위해서다.
 
 | 커넥터 종류 | `recipients` | `subject` | `threadId` |
@@ -5519,6 +5521,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2027-01-01 · MCP 도구 이름에서 점을 없앰 (`§26.3`·`§46.3`·`§54.3`·`§54.5`·`§54.6`, #5043)
+
+agy는 점이 든 도구 이름을 거절한다. 그래서 작업 결과 제출과 할 일 도구를 쓰지 못했다. 도구 14개의 점을 `_`로 바꾸고 이름 규칙을 §54.5에 적었다. 옛 이름의 호출은 첫 배포판 뒤 90일까지 받는다. 도구의 권한, 입력, 출력, 상태 전이는 그대로다. 닿는 패키지는 `af-desk-server`다.
 
 ### 2027-01-01 · 완료 검사의 명령 통과와 동작 확인 구분 (`§51`·`§59`, `ADR-0038` §7)
 

@@ -663,7 +663,7 @@ async fn http_routes_sse_stream_and_mcp_tools_work_end_to_end() {
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.estop",
+                "name": "desk_bots_estop",
                 "arguments": { "enabled": true }
             }
         })),
@@ -683,7 +683,7 @@ async fn http_routes_sse_stream_and_mcp_tools_work_end_to_end() {
             "id": 5,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.estop",
+                "name": "desk_bots_estop",
                 "arguments": { "enabled": false }
             }
         })),

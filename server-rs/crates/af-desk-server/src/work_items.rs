@@ -59,7 +59,7 @@ pub const MCP_ROLE_SESSION_WORK_ITEMS: &str = "session_work_items";
 /// Deterministic error code returned when a scoped MCP token requests a different session's work items.
 pub const ERR_MCP_SESSION_SCOPE_MISMATCH: &str = "mcp_session_scope_mismatch";
 
-/// Returns `true` when `tool` is one of the 3 closed `desk.session.work_items.*` MCP tools.
+/// Returns `true` when `tool` is one of the 3 closed `desk_session_work_items_*` MCP tools.
 pub fn is_mcp_work_items_tool(tool: &str) -> bool {
     SESSION_WORK_ITEMS_MCP_TOOLS.contains(&tool)
 }
@@ -1613,7 +1613,7 @@ fn work_item_record_output_schema(nullable: bool) -> Value {
     })
 }
 
-/// Returns MCP tool descriptors for `desk.session.work_items.{list,upsert,transition}`.
+/// Returns MCP tool descriptors for `desk_session_work_items_{list,upsert,transition}`.
 pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
     let session_id_prop = json!({
         "type": "string",
@@ -2023,7 +2023,7 @@ async fn reject_undeclared_evidence_ref_preserving_policy(
     }
 }
 
-/// Executes a `desk.session.work_items.*` MCP tool call with session scope and agent authority checks.
+/// Executes a `desk_session_work_items_*` MCP tool call with session scope and agent authority checks.
 pub async fn execute_mcp_work_items_tool(
     tool: &str,
     args: &Value,
