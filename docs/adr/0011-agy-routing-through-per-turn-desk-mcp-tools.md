@@ -108,7 +108,7 @@ agy가 실행하는 패스 가운데 아래 경우에만 서버를 연다. 나�
   - `toolCall._meta.is_mcp_tool_call`이 불리언 `true`이고, `_meta.mcp.server == "afdesk"`, `_meta.mcp.tool == <이번 턴 도구>`여야 한다.
   - 제목·`kind`·`rawInput`은 판정에 쓰지 않는다.
 - 나머지 요청은 기존 도구 프로필 정책을 따른다.
-- 라우팅이 아닌 Desk MCP 서버(작업 결과 제출, 할 일, 보고 등)는 `_meta`에 `is_mcp_tool_call`과 `mcp`가 모두 없을 때만 `toolCall.name`이 `mcp_<서버>_<허용 도구>`와 정확히 같은지 본다(#5105). `_meta`에 둘 중 하나라도 있으면 위 기준만 쓴다. 서버별 도구 프로필 조건과 `allow_once`는 그대로다. 라우팅 도구와 외부 MCP는 아직 `_meta`만 본다.
+- 라우팅이 아닌 Desk MCP 서버(작업 결과 제출, 할 일, 보고 등)는 `_meta`에 `is_mcp_tool_call`과 `mcp`가 모두 없을 때만 `toolCall.name`이 `mcp_<서버>_<허용 도구>`와 정확히 같은지 본다(#5105). `_meta`에 둘 중 하나라도 있으면 위 기준만 쓴다. 같은 턴에 붙은 외부 MCP 서버 이름으로도 그 `name`이 만들어질 수 있으면 승인하지 않는다. 외부 MCP 서버는 `af`, `afdesk`나 `af_`, `af-`, `afdesk_`, `afdesk-`로 시작하는 이름을 쓰지 못하고 앞에 `ext_`가 붙는다. 서버별 도구 프로필 조건과 `allow_once`는 그대로다. 라우팅 도구와 외부 MCP는 아직 `_meta`만 본다.
 - 같은 `_meta`를 가진 `tool_call`은 봇 활동 기록(`toolEvents`)에 넣지 않고, 같은 호출 id의 뒤 업데이트도 넣지 않는다.
 - 라우팅 서버를 여는 턴은 `session/new`(재개 요청 포함)에 `_meta.antigravity.eagerMcpServers: ["afdesk"]`를 함께 보낸다.
 

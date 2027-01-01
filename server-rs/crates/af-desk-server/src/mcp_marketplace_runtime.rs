@@ -5353,11 +5353,18 @@ pub fn prepare_install_patch_payload(body: &Value) -> Result<Value, RouteErr> {
 
 fn is_reserved_internal_mcp_server_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if ["afdesk_", "afdesk-", "af_", "af-"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
     matches!(
         lower.as_str(),
-        "afdesk"
+        "af" | "afdesk"
             | "afdesk_pm"
             | "afdesk_harness"
+            | "afdesk_todo"
             | crate::readonly_brief_mcp::READONLY_BRIEF_SERVER_NAME
             | crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME
             | crate::mcp_contract::INLINE_REPORT_MCP_SERVER_NAME
@@ -9578,17 +9585,25 @@ mod tests {
             crate::qa_mcp::NAME,
             "agentflow-desk-mcp",
             "AGENTFLOW-DESK-MCP",
+            "af",
+            "AF",
+            "af-docs",
+            "af_docs",
+            "afdesk_todo",
+            "afdesk-work",
         ];
         for name in reserved {
             let mut seen = BTreeSet::new();
             let derived = derive_safe_external_server_name(name, &mut seen).expect("derived");
             assert_eq!(derived, format!("ext_{name}"), "name={name}");
         }
-        let mut seen = BTreeSet::new();
-        assert_eq!(
-            derive_safe_external_server_name("my-custom-mcp", &mut seen).as_deref(),
-            Some("my-custom-mcp")
-        );
+        for name in ["my-custom-mcp", "affine", "afdeskless"] {
+            let mut seen = BTreeSet::new();
+            assert_eq!(
+                derive_safe_external_server_name(name, &mut seen).as_deref(),
+                Some(name)
+            );
+        }
     }
 
     #[test]
