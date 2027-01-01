@@ -9,7 +9,7 @@ use af_desk_db::write::append_event_on_conn;
 use af_desk_db::write_sessions::sync_item_search_by_id_on_conn;
 use af_desk_db::{DbError, DeskDb};
 use af_redact::{
-    RedactedText, is_sensitive_key, redacted_marker, sha256_hex,
+    RedactedText, is_exact_redacted_marker, is_sensitive_key, redacted_marker, sha256_hex,
     strip_untrusted_control_and_bidi_chars,
 };
 use serde_json::{Map, Value, json};
@@ -542,16 +542,41 @@ fn redact_once<'a>(
         .clone()
 }
 
+pub fn redact_tool_record_text(raw: &str) -> String {
+    redact_text(&KnownSecrets::default(), raw)
+}
+
+pub fn redact_tool_record_value(value: &Value) -> Value {
+    let known = KnownSecrets::default();
+    redact_value_inner(&known, &mut HashMap::new(), "", value, true)
+}
+
 fn redact_value<'a>(
     known: &KnownSecrets,
     seen: &mut HashMap<&'a str, String>,
     key: &str,
     value: &'a Value,
 ) -> Value {
+    redact_value_inner(known, seen, key, value, false)
+}
+
+fn redact_value_inner<'a>(
+    known: &KnownSecrets,
+    seen: &mut HashMap<&'a str, String>,
+    key: &str,
+    value: &'a Value,
+    preserve_markers: bool,
+) -> Value {
     let named_secret = is_sensitive_key(key);
     match value {
         Value::Null | Value::Bool(_) => value.clone(),
-        Value::String(text) if named_secret => Value::String(redacted_marker(text)),
+        Value::String(text) if named_secret => {
+            if preserve_markers && (text == "[REDACTED]" || is_exact_redacted_marker(text)) {
+                value.clone()
+            } else {
+                Value::String(redacted_marker(text))
+            }
+        }
         Value::Number(_) | Value::Array(_) | Value::Object(_) if named_secret => {
             Value::String(redacted_marker(&value.to_string()))
         }
@@ -563,10 +588,12 @@ fn redact_value<'a>(
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| redact_value(known, seen, "", item))
+                .map(|item| redact_value_inner(known, seen, "", item, preserve_markers))
                 .collect(),
         ),
-        Value::Object(fields) => Value::Object(redact_fields(known, seen, fields)),
+        Value::Object(fields) => {
+            Value::Object(redact_fields_inner(known, seen, fields, preserve_markers))
+        }
     }
 }
 
@@ -575,12 +602,21 @@ fn redact_fields<'a>(
     seen: &mut HashMap<&'a str, String>,
     fields: &'a Map<String, Value>,
 ) -> Map<String, Value> {
+    redact_fields_inner(known, seen, fields, false)
+}
+
+fn redact_fields_inner<'a>(
+    known: &KnownSecrets,
+    seen: &mut HashMap<&'a str, String>,
+    fields: &'a Map<String, Value>,
+    preserve_markers: bool,
+) -> Map<String, Value> {
     fields
         .iter()
         .map(|(key, value)| {
             (
                 redact_once(known, seen, key),
-                redact_value(known, seen, key, value),
+                redact_value_inner(known, seen, key, value, preserve_markers),
             )
         })
         .collect()
