@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use af_desk_db::history_paging::{CHAIN_SUMMARY_MAX_BYTES, ChainPassReserveOutcome};
 use af_desk_db::material_refs::MaterialDelivery;
+use af_desk_db::read::{UsageSample, sample_total_tokens, uncached_ledger_input};
 use af_desk_db::room_summary::RoomQueuedLaunchTicket;
 use af_desk_db::rooms::reply::ReplyAttempt;
 use af_desk_db::rooms::{
@@ -1516,14 +1517,19 @@ fn emit_room_progress(
     );
 }
 
-fn usage_total_tokens(snapshot: &CliUsageSnapshot) -> i64 {
-    snapshot
-        .input_tokens
-        .max(0)
-        .saturating_add(snapshot.output_tokens.max(0))
-        .saturating_add(snapshot.cache_read_tokens.max(0))
-        .saturating_add(snapshot.cache_write_tokens.max(0))
-        .saturating_add(snapshot.reasoning_tokens.max(0))
+fn usage_total_tokens(provider: SupportedProvider, snapshot: &CliUsageSnapshot) -> i64 {
+    let provider = provider.id();
+    let cache_writes = snapshot.cache_write_tokens.max(0);
+    sample_total_tokens(&UsageSample {
+        provider,
+        inp: uncached_ledger_input(provider, snapshot.input_tokens.max(0), cache_writes),
+        outp: snapshot.output_tokens.max(0),
+        cr: snapshot.cache_read_tokens.max(0),
+        cw: cache_writes,
+        reas: snapshot.reasoning_tokens,
+        cost: None,
+        cost_source: "unpriced",
+    })
 }
 
 struct BotTurnOutput {
@@ -1850,7 +1856,9 @@ async fn record_partial_chain_tokens(
     params: &RoomCliRunParams<'_>,
     snapshot: Option<&CliUsageSnapshot>,
 ) {
-    let tokens = snapshot.map(usage_total_tokens).unwrap_or(0);
+    let tokens = snapshot
+        .map(|usage| usage_total_tokens(params.provider, usage))
+        .unwrap_or(0);
     if tokens <= 0 {
         return;
     }
@@ -3327,7 +3335,11 @@ async fn run_room_cli_pass(
                     Some(started_at_ms),
                 )
                 .await;
-                let tokens_used = out.usage.as_ref().map(usage_total_tokens).unwrap_or(0);
+                let tokens_used = out
+                    .usage
+                    .as_ref()
+                    .map(|usage| usage_total_tokens(params.provider, usage))
+                    .unwrap_or(0);
                 let empty_reply = out.machine_fallback || out.parsed.text.trim().is_empty();
                 if empty_reply && route_fallback_text(out.routing_call.as_deref()).is_none() {
                     TurnExecutionResult::Failed(BotTurnFailure::new(
@@ -3385,7 +3397,10 @@ async fn run_room_cli_pass(
                     Some(started_at_ms),
                 )
                 .await;
-                let tokens_used = fallback.as_ref().map(usage_total_tokens).unwrap_or(0);
+                let tokens_used = fallback
+                    .as_ref()
+                    .map(|usage| usage_total_tokens(params.provider, usage))
+                    .unwrap_or(0);
                 TurnExecutionResult::Failed(BotTurnFailure::new(
                     err,
                     Some(provider_id.to_string()),
@@ -8495,7 +8510,19 @@ mod tests {
             reasoning_tokens: 25,
             ..CliUsageSnapshot::default()
         };
-        assert_eq!(usage_total_tokens(&snap), 240);
+        for (provider, expected) in [
+            (SupportedProvider::Claude, 215),
+            (SupportedProvider::Codex, 200),
+            (SupportedProvider::Agy, 215),
+            (SupportedProvider::Grok, 215),
+        ] {
+            assert_eq!(
+                usage_total_tokens(provider, &snap),
+                expected,
+                "{}",
+                provider.id()
+            );
+        }
 
         let neg = CliUsageSnapshot {
             input_tokens: -50,
@@ -8505,7 +8532,7 @@ mod tests {
             reasoning_tokens: 5,
             ..CliUsageSnapshot::default()
         };
-        assert_eq!(usage_total_tokens(&neg), 15);
+        assert_eq!(usage_total_tokens(SupportedProvider::Agy, &neg), 10);
     }
 
     #[test]
