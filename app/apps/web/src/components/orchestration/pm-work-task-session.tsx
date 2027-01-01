@@ -982,12 +982,14 @@ export function WorkTaskSessionDock({
       ? detailQuery.data.task
       : null;
 
+  const evidenceTarget = evidenceTask ?? (detailQuery.isError && task ? task : null);
+
   return (
     <>
-      {evidenceTask ? (
+      {evidenceTarget ? (
         <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-3 pb-2 sm:px-6">
           <details
-            data-testid={`pm-result-detail-${evidenceTask.id}`}
+            data-testid={`pm-result-detail-${evidenceTarget.id}`}
             className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] px-2.5"
           >
             <summary className="nara-focus-inset flex min-h-8 cursor-pointer items-center rounded-[var(--r-sm)] text-[length:var(--t-2xs)] font-medium text-[var(--fg2)] pointer-coarse:min-h-11">
@@ -995,12 +997,13 @@ export function WorkTaskSessionDock({
             </summary>
             <div className="max-h-64 overflow-y-auto pb-2.5">
               <WorkTaskEvidenceCard
-                task={evidenceTask}
-                result={detailQuery.data?.result ?? null}
-                scopeMatches
+                task={evidenceTarget}
+                result={evidenceTask ? (detailQuery.data?.result ?? null) : null}
+                scopeMatches={Boolean(evidenceTask)}
                 connectionStale={
                   offline || socket !== "open" || detailQuery.isFetching || detailQuery.isError
                 }
+                readError={detailQuery.isError}
               />
             </div>
           </details>

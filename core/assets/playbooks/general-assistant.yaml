@@ -1,0 +1,10 @@
+# Everyday / ideation non-coding playbook (zero coding/architecture skills; mode: general)
+schema: 1
+architecture: none
+skills:
+  - {name: ideation-partner, source: kit}
+  - {name: domain-modeling, source: kit}
+  - {name: to-prd, source: kit}
+attach:
+  doc-stage1@1:
+    work: [ideation-partner, domain-modeling, to-prd]

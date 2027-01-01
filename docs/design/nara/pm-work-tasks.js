@@ -8,6 +8,8 @@
   const isPhone = Boolean(params.get("phone"));
   const isAndroid = params.get("phone") === "android";
   const demo = params.get("pmDemo") || "";
+  const isResultsDemo = demo === "results";
+  const RESULTS_STORAGE_KEY = "nara-pm-results-v1";
   const DIRECT_MSG = "일정을 금요일로 바꿔 주세요";
   const SEND_SEL = 'button.send, button[aria-label="보내기"], button[aria-label="메시지 보내기"], button[title="보내기"], button[title="메시지 보내기"]';
   const ATTACH_SEL = 'button[title="첨부"], button[aria-label="첨부"]';
@@ -18,7 +20,120 @@
     needs_review: { label: "확인 필요", tone: "needs" },
     paused: { label: "멈춤", tone: "neutral" },
     done: { label: "완료", tone: "done" },
+    failed: { label: "실패", tone: "failed" },
+    deferred: { label: "보류", tone: "needs" },
+    missing: { label: "누락", tone: "needs" },
   };
+
+  const RESULT_BUCKET_META = {
+    succeeded: { label: "성공", tone: "done" },
+    failed: { label: "실패", tone: "failed" },
+    deferred: { label: "보류", tone: "needs" },
+    missing: { label: "누락", tone: "needs" },
+  };
+
+  const makeResultsEvidenceMap = () => ({
+    "slice-page": {
+      workKind: "code",
+      workKindLabel: "코드 작업",
+      resultBucket: "failed",
+      attempt: 1,
+      completionRule: "run.done 필요",
+      completionState: "미충족",
+      deliveryState: "실패",
+      deliveryTone: "failed",
+      deliveryDetail: "참고 파일 응답 오류",
+      readLevel: "관측 불가",
+      submitSupport: "지원함",
+      submitSupported: true,
+      source: {
+        origin: "내장",
+        name: "code-check",
+        version: "v2.1",
+        bytes: "미수신",
+        reasonCode: "ref_error",
+        channel: "MCP 요청",
+      },
+      reuseNote: "이전 시도의 성공을 재사용하지 않습니다.",
+      nextAction: "실패한 작업만 다시 시도",
+      updatedAt: "14:06",
+    },
+    "slice-poster": {
+      workKind: "non_dev",
+      workKindLabel: "비개발 작업",
+      resultBucket: "deferred",
+      attempt: 1,
+      completionRule: "사람 선택 필요",
+      completionState: "선택 대기",
+      deliveryState: "미전달 (listed)",
+      deliveryTone: "needs",
+      deliveryDetail: "목록만 제공됨",
+      readLevel: "미전달",
+      submitSupport: "선택형 미지원",
+      submitSupported: false,
+      source: {
+        origin: "목록",
+        name: "visual-brief",
+        version: "미수신",
+        bytes: "미수신",
+        reasonCode: "listed_only",
+        channel: "목록 제공",
+      },
+      reuseNote: "선택형 제출을 지원하지 않아 결과를 직접 확인합니다.",
+      nextAction: "선택형 미지원 · 결과 직접 확인 후 결정",
+      updatedAt: "14:04",
+    },
+    "slice-copy": {
+      workKind: "non_dev",
+      workKindLabel: "비개발 작업",
+      resultBucket: "succeeded",
+      attempt: 1,
+      completionRule: "사람 승인 필요",
+      completionState: "승인 완료",
+      deliveryState: "전달 성공",
+      deliveryTone: "done",
+      deliveryDetail: "본문 응답 확인",
+      readLevel: "읽기 미확인",
+      submitSupport: "지원함",
+      submitSupported: true,
+      source: {
+        origin: "내장",
+        name: "copy-guide",
+        version: "v1.4",
+        bytes: "2,480 B",
+        reasonCode: "task_match",
+        channel: "본문 응답",
+      },
+      reuseNote: "본문 응답 확인과 실제 읽기 확인을 구분합니다.",
+      nextAction: "전달 확인됨 · 실제 읽기는 별도 확인",
+      updatedAt: "14:05",
+    },
+    "slice-mail": {
+      workKind: "non_dev",
+      workKindLabel: "비개발 작업",
+      resultBucket: "missing",
+      attempt: 1,
+      completionRule: "발송 별도 승인 필요",
+      completionState: "승인 대기",
+      deliveryState: "관측 불가",
+      deliveryTone: "neutral",
+      deliveryDetail: "응답 기록 없음",
+      readLevel: "관측 불가",
+      submitSupport: "결과 제출 불가",
+      submitSupported: false,
+      source: {
+        origin: "미확인",
+        name: "미수신",
+        version: "미수신",
+        bytes: "미수신",
+        reasonCode: "unobserved",
+        channel: "관측 불가",
+      },
+      reuseNote: "인라인 전달·자기 보고를 확인된 사용으로 올리지 않습니다.",
+      nextAction: "제출 불가 · 승인 전 발송 중단",
+      updatedAt: "14:05",
+    },
+  });
 
   const makeFixture = () => ([
     {
@@ -88,6 +203,70 @@
     },
   ]);
 
+  const loadPersistedResults = () => {
+    try {
+      if (params.get("pmReset") === "1") {
+        window.sessionStorage.removeItem(RESULTS_STORAGE_KEY);
+        return null;
+      }
+      const raw = window.sessionStorage.getItem(RESULTS_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const savePersistedResults = () => {
+    if (!isResultsDemo) return;
+    try {
+      const entries = {};
+      for (const t of state.tasks) {
+        if (!t.resultEvidence) continue;
+        entries[t.id] = {
+          status: t.status,
+          resultEvidence: t.resultEvidence,
+          turns: t.turns,
+        };
+      }
+      window.sessionStorage.setItem(RESULTS_STORAGE_KEY, JSON.stringify({
+        clockMin: state.clockMin,
+        retriedIds: state.retriedIds,
+        entries,
+      }));
+    } catch {
+      return;
+    }
+  };
+
+  const applyResultsDemoFixture = (tasks, persisted = null) => {
+    const evMap = makeResultsEvidenceMap();
+    for (const t of tasks) {
+      const saved = persisted?.entries?.[t.id];
+      t.resultEvidence = saved?.resultEvidence || evMap[t.id] || null;
+      const savedTurns = Array.isArray(saved?.turns) ? saved.turns : null;
+      if (savedTurns) t.turns = savedTurns;
+      if (t.id === "slice-page") {
+        t.status = "failed";
+        if (!savedTurns) t.turns.push({ role: "assistant", text: "참고 파일 응답 오류로 실패했습니다. 이전 시도의 성공은 재사용하지 않습니다.", at: "14:06" });
+      } else if (t.id === "slice-poster") {
+        t.status = "needs_review";
+        t.request = null;
+        t.staleNotice = "선택형 제출을 지원하지 않아 결과를 직접 확인한 뒤 진행합니다.";
+      } else if (t.id === "slice-copy") {
+        t.status = "done";
+        t.request = null;
+        t.staleNotice = "사람 승인을 마친 예시입니다. 본문 응답 확인과 실제 읽기 확인은 따로 표시합니다.";
+      } else if (t.id === "slice-mail") {
+        t.status = "missing";
+        t.request = null;
+        t.staleNotice = "결과를 제출할 수 없어 발송 승인 요청을 열지 않았습니다.";
+      }
+      if (saved?.status) t.status = saved.status;
+    }
+  };
+
   const state = {
     tasks: makeFixture(),
     activeTaskId: demo !== "plan" && pmMode === "detail" ? (params.get("pmTask") || "slice-poster") : null,
@@ -105,11 +284,23 @@
       { role: "assistant", text: "앱 수정·포스터 시안·광고 문구·게시 준비를 한 계획으로 묶었습니다. 항목을 누르면 진행과 대화를 바로 보고 직접 요청할 수 있어요.", at: "14:02", links: true },
     ],
     relays: [],
+    retriedIds: [],
     lastOpenerTestId: null,
     attachSeq: 0,
     clockMin: 7,
     scrollToBottom: false,
   };
+
+  if (isResultsDemo) {
+    const persisted = loadPersistedResults();
+    applyResultsDemoFixture(state.tasks, persisted);
+    if (persisted && typeof persisted.clockMin === "number") state.clockMin = persisted.clockMin;
+    if (persisted && Array.isArray(persisted.retriedIds)) state.retriedIds = persisted.retriedIds;
+    state.pmTurns = [
+      { role: "user", text: "신청 페이지 준비를 대표 PM이 나눠서 진행해 줘.", at: "14:01" },
+      { role: "assistant", text: "승인된 계획의 필수 작업별 결과와 전달 근거를 모았어요. 결과 없는 작업이나 미검증 요약은 완료로 세지 않습니다.", at: "14:06", links: true },
+    ];
+  }
 
   let isRendering = false;
   let isSyncingComposer = false;
@@ -218,11 +409,82 @@
   };
 
   const statusEl = t => {
-    const m = STATUS_META[t.status] || { label: "확인 필요", tone: "needs" };
+    const ev = isResultsDemo ? t.resultEvidence : null;
+    const m = ev ? (RESULT_BUCKET_META[ev.resultBucket] || STATUS_META.needs_review) : (STATUS_META[t.status] || { label: "확인 필요", tone: "needs" });
     const s = el("span", "naraPmStatus", m.label);
     s.dataset.tone = m.tone;
     s.dataset.testid = `pm-work-task-status-${t.id}`;
     return s;
+  };
+
+  const summarizeResults = () => {
+    const counts = { required: 0, succeeded: 0, failed: 0, deferred: 0, missing: 0 };
+    for (const t of state.tasks) {
+      if (!t.resultEvidence) continue;
+      counts.required += 1;
+      const b = t.resultEvidence.resultBucket;
+      if (Object.hasOwn(counts, b)) counts[b] += 1;
+    }
+    counts.sum = counts.succeeded + counts.failed + counts.deferred + counts.missing;
+    counts.allComplete = counts.required > 0 && counts.succeeded === counts.required && counts.missing === 0 && counts.failed === 0 && counts.deferred === 0;
+    return counts;
+  };
+
+  const retryResultTask = taskId => {
+    const task = state.tasks.find(t => t.id === taskId);
+    const ev = task?.resultEvidence;
+    if (!task || !ev || ev.resultBucket !== "failed") return;
+    const at = nextAt();
+    const nextAttempt = ev.attempt + 1;
+    task.resultEvidence = {
+      ...ev,
+      resultBucket: "deferred",
+      attempt: nextAttempt,
+      completionState: "재시도 확인 대기",
+      deliveryState: "미전달",
+      deliveryTone: "needs",
+      deliveryDetail: "새 시도 대기 중",
+      readLevel: "미전달",
+      source: {
+        ...ev.source,
+        version: "미수신",
+        bytes: "미수신",
+        reasonCode: "retry_pending",
+        channel: "재시도 요청",
+      },
+      reuseNote: `시도 ${nextAttempt} 기록됨 · 이전 시도의 성공을 재사용하지 않습니다.`,
+      nextAction: ev.workKind === "code" ? "새 시도의 run.done 수신 대기" : "새 시도의 사람 확인 대기",
+      updatedAt: at,
+    };
+    task.status = "running";
+    task.turns.push({
+      role: "assistant",
+      text: `시도 ${nextAttempt}를 다시 요청했습니다. 이전 시도의 성공과 응답은 재사용하지 않으며 새로고침 뒤에도 유지됩니다.`,
+      at,
+    });
+    if (!state.retriedIds.includes(taskId)) state.retriedIds.push(taskId);
+    savePersistedResults();
+    setPendingFocus(
+      state.activeTaskId
+        ? { type: "testid", testid: "work-task-back-to-pm" }
+        : { type: "testid", testid: `pm-result-open-${taskId}` },
+    );
+    renderAll();
+  };
+
+  const resetResultsDemo = () => {
+    try {
+      window.sessionStorage.removeItem(RESULTS_STORAGE_KEY);
+    } catch {
+      state.retriedIds = [];
+    }
+    state.tasks = makeFixture();
+    state.retriedIds = [];
+    state.clockMin = 7;
+    state.filter = "all";
+    applyResultsDemoFixture(state.tasks, null);
+    setPendingFocus({ type: "testid", testid: "pm-result-retry-slice-page" });
+    renderAll();
   };
 
   const nextAt = () => {
@@ -686,6 +948,122 @@
     return wrap;
   };
 
+  const makeResultEvidenceCard = (task, { showOpen = true } = {}) => {
+    const ev = task.resultEvidence;
+    if (!ev) return null;
+    const bm = RESULT_BUCKET_META[ev.resultBucket] || { label: "확인 필요", tone: "needs" };
+    const card = el("section", "naraPmCard naraPmResultCard");
+    card.dataset.testid = showOpen ? `pm-result-row-${task.id}` : `pm-result-detail-${task.id}`;
+    const head = el("div", "naraPmCardHead");
+    const titleWrap = el("div", "naraPmResultTitleGroup");
+    titleWrap.append(el("h3", "naraPmCardTitle", task.title), el("span", "naraPmResultKind", `${ev.workKindLabel} · 시도 ${ev.attempt}`));
+    const badges = el("div", "naraPmResultBadges");
+    const st = el("span", "naraPmStatus", bm.label);
+    st.dataset.tone = bm.tone;
+    st.dataset.testid = `pm-result-outcome-${task.id}`;
+    badges.append(st);
+    head.append(titleWrap, badges);
+    card.append(head);
+
+    const kv = el("dl", "naraPmKv naraPmResultKv");
+    kv.append(el("dt", null, "완료 기준"), el("dd", null, `${ev.completionRule} · ${ev.completionState}`));
+    const delVal = el("dd", "naraPmResultToneText", `${ev.deliveryState} · ${ev.deliveryDetail}`);
+    delVal.dataset.tone = ev.deliveryTone;
+    delVal.dataset.testid = `pm-result-delivery-${task.id}`;
+    kv.append(el("dt", null, "전달 상태"), delVal);
+    kv.append(el("dt", null, "확인 수준"), el("dd", null, ev.readLevel));
+    kv.append(el("dt", null, "제출 지원"), el("dd", null, ev.submitSupport));
+    kv.append(el("dt", null, "실행 결과"), el("dd", null, `${bm.label} (${ev.updatedAt})`));
+    kv.append(el("dt", null, "출처"), el("dd", null, `${ev.source.origin} · ${ev.source.name} · ${ev.source.version} · ${ev.source.bytes} · ${ev.source.reasonCode} · ${ev.source.channel}`));
+    kv.append(el("dt", null, "다음 조치"), el("dd", null, ev.nextAction));
+    card.append(kv);
+
+    if (ev.reuseNote) {
+      const note = el("p", "naraPmCardDesc", ev.reuseNote);
+      card.append(note);
+    }
+
+    const acts = el("div", "naraPmCardActions");
+    if (ev.resultBucket === "failed") {
+      const retry = el("button", "b p", "다시 시도");
+      retry.type = "button";
+      retry.dataset.testid = `pm-result-retry-${task.id}`;
+      retry.addEventListener("click", () => retryResultTask(task.id));
+      acts.append(retry);
+    }
+    if (showOpen) {
+      const openBtn = el("button", "b", "상세 보기");
+      openBtn.type = "button";
+      openBtn.dataset.testid = `pm-result-open-${task.id}`;
+      openBtn.addEventListener("click", () => openTask(task.id, false, { type: "testid", testid: "work-task-back-to-pm" }));
+      acts.append(openBtn);
+    }
+    if (acts.childNodes.length > 0) card.append(acts);
+    return card;
+  };
+
+  const makeResultsSummarySection = () => {
+    const s = summarizeResults();
+    const wrap = el("div", "naraPmResultsWrap");
+    wrap.dataset.testid = "pm-results-overview";
+
+    const card = el("section", "naraPmCard naraPmResultCard");
+    card.dataset.testid = "pm-results-summary-card";
+    const head = el("div", "naraPmCardHead");
+    head.append(el("h2", "naraPmCardTitle", "작업 결과와 근거"));
+    const badges = el("div", "naraPmResultBadges");
+    const approved = el("span", "naraPmStatus", "승인된 계획");
+    approved.dataset.tone = "neutral";
+    const gate = el("span", "naraPmStatus", s.allComplete ? "완료 조건 충족" : "전체 완료 아님");
+    gate.dataset.tone = s.allComplete ? "done" : "needs";
+    gate.dataset.testid = "pm-results-overall-gate";
+    badges.append(approved, gate);
+    head.append(badges);
+    card.append(head);
+
+    const grid = el("div", "naraPmTotalsGrid");
+    grid.dataset.testid = "pm-results-totals";
+    for (const [key, label, val, tone] of [
+      ["required", "필수", s.required, "neutral"],
+      ["succeeded", "성공", s.succeeded, "done"],
+      ["failed", "실패", s.failed, s.failed > 0 ? "failed" : "neutral"],
+      ["deferred", "보류", s.deferred, s.deferred > 0 ? "needs" : "neutral"],
+      ["missing", "누락", s.missing, s.missing > 0 ? "needs" : "neutral"],
+    ]) {
+      const cell = el("div", "naraPmTotalCell");
+      cell.dataset.testid = `pm-results-total-${key}`;
+      cell.dataset.tone = tone;
+      cell.append(el("small", null, label), el("strong", null, String(val)));
+      grid.append(cell);
+    }
+    card.append(grid);
+
+    const sumText = s.sum === s.required
+      ? `합계 ${s.sum} / 필수 ${s.required} · 코드 작업은 run.done, 비개발 작업은 사람 선택·승인으로 구분합니다.`
+      : `합계 불일치 (${s.sum} / 필수 ${s.required})`;
+    card.append(el("p", "naraPmCardDesc", `${sumText} 결과 없는 작업과 미검증 요약은 완료로 세지 않습니다.`));
+    if (state.retriedIds.length > 0) {
+      const acts = el("div", "naraPmCardActions");
+      const meta = el("span", "naraPmResultPersistNote", `재시도 기록 ${state.retriedIds.length}건 · 새로고침 후 유지`);
+      const reset = el("button", "b q", "예시 초기화");
+      reset.type = "button";
+      reset.dataset.testid = "pm-result-reset-btn";
+      reset.addEventListener("click", resetResultsDemo);
+      acts.append(meta, reset);
+      card.append(acts);
+    }
+    wrap.append(card);
+
+    const list = el("div", "naraPmResultsList");
+    list.dataset.testid = "pm-results-task-list";
+    for (const t of state.tasks) {
+      const item = makeResultEvidenceCard(t, { showOpen: true });
+      if (item) list.append(item);
+    }
+    wrap.append(list);
+    return wrap;
+  };
+
   const buildTaskList = (inSheet = false, containerSel = ".rail") => {
     const root = el("div", "naraPmRail");
     if (!state.planApproved) return root;
@@ -695,11 +1073,25 @@
       head.append(el("b", null, "작업 목록"), el("span", null, `${state.tasks.length}`));
       root.append(head);
     }
-    const needsN = state.tasks.filter(t => t.status === "needs_review").length;
-    const runN = state.tasks.filter(t => t.status === "running").length;
     const filters = el("div", "naraPmFilterBar");
     filters.setAttribute("role", "group");
-    for (const [k, label] of [["all", `전체 ${state.tasks.length}`], ["needs_review", `확인 필요 ${needsN}`], ["running", `진행 중 ${runN}`]]) {
+    const filterDefs = isResultsDemo
+      ? (() => {
+        const s = summarizeResults();
+        return [
+          ["all", `전체 ${s.required}`],
+          ["succeeded", `성공 ${s.succeeded}`],
+          ["failed", `실패 ${s.failed}`],
+          ["deferred", `보류 ${s.deferred}`],
+          ["missing", `누락 ${s.missing}`],
+        ];
+      })()
+      : [
+        ["all", `전체 ${state.tasks.length}`],
+        ["needs_review", `확인 필요 ${state.tasks.filter(t => t.status === "needs_review").length}`],
+        ["running", `진행 중 ${state.tasks.filter(t => t.status === "running").length}`],
+      ];
+    for (const [k, label] of filterDefs) {
       const b = el("button", "naraPmFilterBtn", label);
       b.type = "button";
       b.dataset.pmFilter = k;
@@ -714,7 +1106,11 @@
     root.append(filters);
 
     const list = el("div", "naraPmTaskList");
-    const rows = state.filter === "all" ? state.tasks : state.tasks.filter(t => t.status === state.filter);
+    const rows = state.filter === "all"
+      ? state.tasks
+      : isResultsDemo
+        ? state.tasks.filter(t => t.resultEvidence?.resultBucket === state.filter)
+        : state.tasks.filter(t => t.status === state.filter);
     for (const t of rows) {
       const row = el("button", "naraPmTaskRow");
       row.type = "button";
@@ -723,8 +1119,12 @@
       const top = el("div", "naraPmTaskHead");
       top.append(el("span", "naraPmTaskTitle", t.title), statusEl(t));
       const meta = [t.provider];
-      if (t.todos?.length) meta.push(`할 일 ${todoCount(t)}`);
-      if (t.elapsed) meta.push(t.elapsed);
+      if (isResultsDemo && t.resultEvidence) {
+        meta.push(t.resultEvidence.workKindLabel, `시도 ${t.resultEvidence.attempt}`, t.resultEvidence.deliveryState);
+      } else {
+        if (t.todos?.length) meta.push(`할 일 ${todoCount(t)}`);
+        if (t.elapsed) meta.push(t.elapsed);
+      }
       row.append(top, el("span", "naraPmTaskMeta", meta.join(" · ")));
       row.addEventListener("click", () => {
         const focusSpec = !inSheet && containerSel === ".rail"
@@ -741,6 +1141,7 @@
   const buildPmBody = () => {
     const scroll = el("div", "naraPmCenterScroll");
     scroll.append(makeTurns(state.pmTurns, "대표 PM"));
+    if (isResultsDemo) scroll.append(makeResultsSummarySection());
     const pend = waitingRelays();
     if (pend.length > 0) {
       const line = el("div", "naraPmRelayLine");
@@ -763,6 +1164,10 @@
 
   const buildTaskBody = task => {
     const scroll = el("div", "naraPmCenterScroll");
+    if (isResultsDemo) {
+      const evCard = makeResultEvidenceCard(task, { showOpen: false });
+      if (evCard) scroll.append(evCard);
+    }
     if (task.todos?.length) scroll.append(makeTodoSection(task));
     scroll.append(makeTurns(task.turns));
     const dec = makeDecision(task);

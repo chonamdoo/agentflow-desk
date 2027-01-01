@@ -1,6 +1,6 @@
 # #174 실측 절차서: `qa-summary` 스킬 전달·유지·조회·판정 측정 (macOS)
 
-- **기준 문서:** `docs/handoff/178-174/HANDOFF.md`, `docs/adr/0010-skills-over-mcp-central-distribution.md`, `docs/adr/0011-agy-routing-through-per-turn-desk-mcp-tools.md`, `chonamdoo/agentflow-desk#174`(본문 및 재설계 코멘트 3건), `chonamdoo/agentflow-core#238`, `agentflow-core` 설계 정본 §8.1–§8.3·§33.8·§33.13·§33.15·§37
+- **기준 문서:** `docs/adr/0010-skills-over-mcp-central-distribution.md`, `docs/adr/0011-agy-routing-through-per-turn-desk-mcp-tools.md`, `chonamdoo/agentflow-desk#174`(본문 및 재설계 코멘트 3건), `chonamdoo/agentflow-core#238`, `agentflow-core` 설계 정본 §8.1–§8.3·§33.8·§33.13·§33.15·§37
 - **실행 환경:** 소유자 MacBook (macOS). Claude, Codex, agy 세 레인 모두 macOS에서 직접 실행하며 Linux 전용 선행 조건을 두지 않는다.
 - **모델 호출 원칙:** 이 문서의 오프라인 사전 점검은 모델 호출 0회로 실행한다. 실제 모델 호출이 필요한 본 측정은 소유자가 본인 MacBook에서 승인된 본인 구독·할당량 안에서 직접 실행한다. 유료 모델 호출을 자동 시험이나 CI에 넣지 않는다.
 

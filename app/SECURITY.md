@@ -13,7 +13,7 @@ You should get an acknowledgement within a few days. Once the issue is confirmed
 
 ## Scope
 
-In scope: anything that lets another website, another local user or process, or an agent escape the protections described in [docs/security.md](docs/archive-upstream/security.md). For example:
+In scope: anything that lets another website, another local user or process, or an agent cross a security boundary. For example:
 
 - reaching the local API, WebSocket or MCP endpoint without the install token, or from another origin;
 - an agent's MCP token reaching tools outside its role or another session's data;

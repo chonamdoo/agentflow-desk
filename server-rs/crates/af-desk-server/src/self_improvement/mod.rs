@@ -1,23 +1,15 @@
 pub mod project_improvement;
 pub mod retro_proposals;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use af_arch_lint::backtest::{
-    ArchRuleProposal, BacktestOptions, DEFAULT_BACKTEST_COMMITS, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES,
-    DEFAULT_MAX_TOTAL_DIFF_BYTES, DismissalStats, MAX_BACKTEST_COMMITS, run_backtest,
-    validate_git_branch_ref,
-};
-use af_arch_lint::bootstrap::build_bootstrap_plan;
-use af_arch_lint::schema::validate_config;
-use af_arch_lint::toml_io::parse_rules_toml;
 use af_desk_db::migrate::DbError;
 use af_desk_db::self_improvement::{
     ProposalAuditUpdate, ReplayAttemptInput, validate_proposal_status_or_stage,
 };
-use af_desk_db::{SelfImprovementSettingsData, read_self_improvement_settings, read_settings_json};
+use af_desk_db::{read_self_improvement_settings, read_settings_json};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -1083,10 +1075,6 @@ pub async fn handle_project_route(
         return Some(handle_project_refresh(&pid, ctx).await);
     }
 
-    if sub == "/arch-proposals" && *method == Method::POST {
-        return Some(handle_project_arch_proposals(&pid, ctx).await);
-    }
-
     if let Some(prop_tail) = sub.strip_prefix("/proposals/") {
         if let Some(proposal_id) = prop_tail.strip_suffix("/export")
             && !proposal_id.is_empty()
@@ -1217,45 +1205,25 @@ pub async fn handle_project_route(
     None
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RefreshMode {
-    Auto,
-    Retro,
-    Local,
-}
+const REFRESH_MODE: &str = "retro";
 
-impl RefreshMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Retro => "retro",
-            Self::Local => "local",
-        }
-    }
-}
-
-fn parse_refresh_mode(
+fn validate_refresh_mode(
     body: &Value,
     ctx: &Batch3Context<'_>,
-) -> Result<RefreshMode, Box<Response<Full<Bytes>>>> {
-    match body.get("mode") {
-        None | Some(Value::Null) => Ok(RefreshMode::Retro),
+) -> Result<(), Box<Response<Full<Bytes>>>> {
+    let message = match body.get("mode") {
+        None | Some(Value::Null) => return Ok(()),
         Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(RefreshMode::Auto),
-            "retro" | "ledger" => Ok(RefreshMode::Retro),
-            "local" | "arch" => Ok(RefreshMode::Local),
-            _ => Err(Box::new(ctx.err(
-                StatusCode::BAD_REQUEST,
-                "invalid_refresh_mode",
-                "mode must be one of: auto, retro, local",
-            ))),
+            "auto" | "retro" | "ledger" => return Ok(()),
+            _ => "mode must be one of: auto, retro",
         },
-        Some(_) => Err(Box::new(ctx.err(
-            StatusCode::BAD_REQUEST,
-            "invalid_refresh_mode",
-            "mode must be a string",
-        ))),
-    }
+        Some(_) => "mode must be a string",
+    };
+    Err(Box::new(ctx.err(
+        StatusCode::BAD_REQUEST,
+        "invalid_refresh_mode",
+        message,
+    )))
 }
 
 fn has_review_signals(report: &AfRetroReport) -> bool {
@@ -1347,163 +1315,6 @@ fn extract_review_lessons_from_retro(report: &AfRetroReport) -> Vec<(String, Str
     lessons
 }
 
-fn map_arch_proposals_to_values(items: &[ArchRuleProposal]) -> Vec<Value> {
-    items
-        .iter()
-        .map(|p| {
-            json!({
-                "proposalId": p.proposal_id,
-                "kind": p.kind,
-                "deviceClass": "J",
-                "routingTarget": "text_proposal_only",
-                "applyCandidate": false,
-                "status": "proposed",
-                "maxAllowedStage": "proposed",
-                "provenance": p.provenance,
-                "authorId": "system:arch_backtest",
-                "llmCallsUsed": 0,
-                "cue": p.cue,
-                "lesson": p.lesson,
-                "evidence": p.evidence,
-                "removeWhen": p.remove_when,
-                "targetPath": p.target_path,
-                "suggestedCommand": p.suggested_command,
-                "payload": {
-                    "ruleId": p.rule_id,
-                    "recommendedMode": p.recommended_mode,
-                    "fpRatio": p.fp_ratio,
-                    "shadowHits": p.shadow_hits,
-                    "truePositiveHits": p.true_positive_hits,
-                    "estimatedFalsePositives": p.estimated_false_positives,
-                    "pairedFixtures": p.paired_fixtures,
-                    "proposedTomlPatch": p.proposed_toml_patch,
-                    "provenance": p.provenance,
-                    "applyCandidate": false,
-                }
-            })
-        })
-        .collect()
-}
-
-fn load_repo_arch_config(
-    repo_path: &Path,
-    fallback_config: Option<af_arch_lint::schema::ArchRulesConfig>,
-) -> Result<af_arch_lint::schema::ArchRulesConfig, String> {
-    let rules_path = repo_path.join(".agent-flow/arch-rules.toml");
-    if rules_path.is_file() {
-        let raw = fs::read_to_string(&rules_path)
-            .map_err(|e| format!("failed to read {}: {e}", rules_path.display()))?;
-        let parsed = parse_rules_toml(&raw)?;
-        validate_config(&parsed).map_err(|e| e.to_string())?;
-        Ok(parsed)
-    } else if let Some(config) = fallback_config {
-        Ok(config)
-    } else {
-        Ok(build_bootstrap_plan(repo_path)?.config)
-    }
-}
-
-async fn run_local_refresh_fallback(
-    project_id: &str,
-    project_path: &str,
-    mode: RefreshMode,
-    settings: &SelfImprovementSettingsData,
-    fallback_reason: Option<&'static str>,
-    ctx: &Batch3Context<'_>,
-) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
-    let repo_path = PathBuf::from(project_path);
-    let local_proposals = if repo_path.join(".git").exists() {
-        match tokio::task::spawn_blocking(move || {
-            let config = load_repo_arch_config(&repo_path, None)?;
-            let backtest = run_backtest(
-                &repo_path,
-                &config,
-                &BacktestOptions {
-                    branch: None,
-                    max_commits: DEFAULT_BACKTEST_COMMITS,
-                    max_total_diff_bytes: DEFAULT_MAX_TOTAL_DIFF_BYTES,
-                    max_per_commit_diff_bytes: DEFAULT_MAX_PER_COMMIT_DIFF_BYTES,
-                    provenance: "git_history",
-                    dismissal_counts: BTreeMap::new(),
-                },
-            )?;
-            Ok::<_, String>(map_arch_proposals_to_values(&backtest.proposals))
-        })
-        .await
-        {
-            Ok(Ok(proposals)) => proposals,
-            Ok(Err(err)) => return ctx.err(StatusCode::BAD_REQUEST, "arch_backtest_failed", &err),
-            Err(err) => {
-                return ctx.err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "arch_backtest_task_failed",
-                    &format!("arch backtest worker failed: {err}"),
-                );
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    let projection_proposals = local_proposals.clone();
-    let pid_prop = project_id.to_string();
-    let proposals = if local_proposals.is_empty() {
-        match run_db(ctx.db, move |db| {
-            db.list_self_improvement_proposals(&pid_prop)
-        })
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => return db_error_response(err, &b1),
-        }
-    } else {
-        match run_db(ctx.db, move |db| {
-            db.upsert_self_improvement_proposals(&pid_prop, &local_proposals)
-        })
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => return db_error_response(err, &b1),
-        }
-    };
-
-    let pid_lessons = project_id.to_string();
-    let lessons = match run_db(ctx.db, move |db| {
-        db.list_self_improvement_lessons(&pid_lessons)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
-    };
-
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "projectId": project_id,
-            "settings": settings,
-            "g7PromotionBlocked": true,
-            "maxAllowedStage": "proposed",
-            "mode": mode.as_str(),
-            "projection": {
-                "schemaVersion": "af-retro-proposals/1",
-                "format": "af-retro-proposals/1",
-                "projectId": project_id,
-                "provenance": "local",
-                "fallbackReason": fallback_reason,
-                "readOnly": true,
-                "llmCallsUsed": 0,
-                "proposals": projection_proposals,
-            },
-            "proposals": proposals,
-            "lessons": lessons,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
-}
-
 const GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE: &str =
     "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.";
 const MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE: &str = "혼합 프로젝트라 저장소 전체 코드 점검은 건너뛰었어요. 허용 범위가 강제되는 작업만 실행할 수 있어요.";
@@ -1521,10 +1332,9 @@ async fn handle_project_refresh(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let mode = match parse_refresh_mode(&body, ctx) {
-        Ok(m) => m,
-        Err(resp) => return *resp,
-    };
+    if let Err(resp) = validate_refresh_mode(&body, ctx) {
+        return *resp;
+    }
     let mut pid_lookup = project_id.to_string();
     let project = match run_db(ctx.db, move |db| {
         Registry::aliases(db)?.storage_id(&mut pid_lookup);
@@ -1552,7 +1362,7 @@ async fn handle_project_refresh(
                 "settings": settings,
                 "g7PromotionBlocked": true,
                 "maxAllowedStage": "proposed",
-                "mode": mode.as_str(),
+                "mode": REFRESH_MODE,
                 "skipped": true,
                 "notice": GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE,
                 "proposals": [],
@@ -1581,7 +1391,7 @@ async fn handle_project_refresh(
                 "settings": settings,
                 "g7PromotionBlocked": true,
                 "maxAllowedStage": "proposed",
-                "mode": mode.as_str(),
+                "mode": REFRESH_MODE,
                 "skipped": true,
                 "notice": MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
                 "proposals": [],
@@ -1600,9 +1410,6 @@ async fn handle_project_refresh(
             other => parse_af_retro_value(other),
         };
         (parsed, "client")
-    } else if mode == RefreshMode::Local {
-        return run_local_refresh_fallback(project_id, &project.path, mode, &settings, None, ctx)
-            .await;
     } else {
         let cwd = PathBuf::from(&project.path);
         let invoked = invoke_af_with_options(AfInvokeOptions {
@@ -1626,17 +1433,6 @@ async fn handle_project_refresh(
                     format!("af retro exited {:?}", out.code)
                 };
                 return ctx.err(StatusCode::BAD_GATEWAY, "af_retro_failed", &msg);
-            }
-            Err(err) if mode == RefreshMode::Auto && err.code == "tools_lock_missing" => {
-                return run_local_refresh_fallback(
-                    project_id,
-                    &project.path,
-                    mode,
-                    &settings,
-                    Some("tools_lock_missing"),
-                    ctx,
-                )
-                .await;
             }
             Err(err) => return ctx.err(StatusCode::BAD_GATEWAY, err.code, &err.message),
         };
@@ -1868,7 +1664,7 @@ async fn handle_project_refresh(
             "settings": settings,
             "g7PromotionBlocked": true,
             "maxAllowedStage": "proposed",
-            "mode": mode.as_str(),
+            "mode": REFRESH_MODE,
             "projection": projection,
             "proposals": proposals,
             "lessons": lessons,
@@ -2292,243 +2088,6 @@ async fn handle_proposal_export(
     )
 }
 
-async fn handle_project_arch_proposals(
-    project_id: &str,
-    ctx: &Batch3Context<'_>,
-) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
-    let settings = match require_self_improvement_enabled(ctx) {
-        Ok(s) => s,
-        Err(resp) => return *resp,
-    };
-    let body = match ctx.parse_json_or_empty() {
-        Ok(v) => v,
-        Err(r) => return *r,
-    };
-
-    let apply_keys = [
-        "apply",
-        "promote",
-        "autoApply",
-        "writeFiles",
-        "auto_apply",
-        "write_files",
-    ];
-    let auto_apply_requested = apply_keys
-        .iter()
-        .any(|key| body.get(*key).is_some_and(is_non_false_write_request_value));
-    if auto_apply_requested {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            "promotion_gated_by_m7_g7",
-            "Automated CI/rule writes and promotion are blocked by M7/G7; arch-proposals is strictly read-only",
-        );
-    }
-    let stage_keys = [
-        "stage",
-        "status",
-        "targetStage",
-        "requestedStage",
-        "target_stage",
-        "requested_stage",
-    ];
-    for key in stage_keys {
-        if let Some(stage_val) = body.get(key)
-            && !stage_val.is_null()
-        {
-            let Some(stage_str) = stage_val.as_str() else {
-                return ctx.err(
-                    StatusCode::FORBIDDEN,
-                    "promotion_gated_by_m7_g7",
-                    "Non-string stage/status mutation is blocked by M7/G7",
-                );
-            };
-            if let Err(err) = validate_proposal_status_or_stage(stage_str) {
-                return db_error_response(err, &b1);
-            }
-        }
-    }
-
-    let branch = match body.get("branch") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(raw)) => {
-            if raw.is_empty() {
-                None
-            } else if let Err(err) = validate_git_branch_ref(raw) {
-                return ctx.err(StatusCode::BAD_REQUEST, "invalid_branch", &err);
-            } else {
-                Some(raw.clone())
-            }
-        }
-        Some(_) => {
-            return ctx.err(
-                StatusCode::BAD_REQUEST,
-                "invalid_branch",
-                "branch must be a string",
-            );
-        }
-    };
-
-    let mut pid_lookup = project_id.to_string();
-    let project = match run_db(ctx.db, move |db| {
-        Registry::aliases(db)?.storage_id(&mut pid_lookup);
-        db.get_project(&pid_lookup)
-    })
-    .await
-    {
-        Ok(p) => p,
-        Err(err) => return db_error_response(err, &b1),
-    };
-    if project.project_mode == af_desk_db::models::ProjectMode::General {
-        return json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "status": "skipped",
-                "reasonCode": "general_project",
-                "projectId": project_id,
-                "projectMode": "general",
-                "skipped": true,
-                "notice": GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE,
-                "g7PromotionBlocked": true,
-                "proposals": [],
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    if project.project_mode == af_desk_db::models::ProjectMode::Mixed {
-        return json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "status": "skipped",
-                "reasonCode": "mixed_scope_unenforceable",
-                "projectId": project_id,
-                "projectMode": "mixed",
-                "skipped": true,
-                "notice": MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
-                "g7PromotionBlocked": true,
-                "proposals": [],
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-
-    let max_commits = body
-        .get("commits")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, MAX_BACKTEST_COMMITS))
-        .unwrap_or(DEFAULT_BACKTEST_COMMITS);
-    let max_total_diff_bytes = body
-        .get("maxTotalDiffBytes")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(4096, DEFAULT_MAX_TOTAL_DIFF_BYTES))
-        .unwrap_or(DEFAULT_MAX_TOTAL_DIFF_BYTES);
-    let max_per_commit_diff_bytes = body
-        .get("maxPerCommitDiffBytes")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1024, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES))
-        .unwrap_or(DEFAULT_MAX_PER_COMMIT_DIFF_BYTES);
-    let dismissal_counts: BTreeMap<String, DismissalStats> = match body.get("dismissals") {
-        None | Some(Value::Null) => BTreeMap::new(),
-        Some(val) => match serde_json::from_value(val.clone()) {
-            Ok(m) => m,
-            Err(err) => {
-                return ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_dismissals",
-                    &format!("Invalid dismissals map: {err}"),
-                );
-            }
-        },
-    };
-    let config_toml_override = body
-        .get("configToml")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-
-    let repo_path = PathBuf::from(&project.path);
-    let computed = tokio::task::spawn_blocking(move || {
-        let plan = build_bootstrap_plan(&repo_path)?;
-        let config = if let Some(ref raw_override) = config_toml_override {
-            let parsed = parse_rules_toml(raw_override)?;
-            validate_config(&parsed).map_err(|e| e.to_string())?;
-            parsed
-        } else {
-            load_repo_arch_config(&repo_path, Some(plan.config))?
-        };
-
-        let backtest = run_backtest(
-            &repo_path,
-            &config,
-            &BacktestOptions {
-                branch,
-                max_commits,
-                max_total_diff_bytes,
-                max_per_commit_diff_bytes,
-                provenance: "git_history",
-                dismissal_counts,
-            },
-        )?;
-        Ok::<_, String>((plan.discovery, backtest))
-    })
-    .await;
-
-    let (discovery, backtest) = match computed {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => return ctx.err(StatusCode::BAD_REQUEST, "arch_backtest_failed", &err),
-        Err(err) => {
-            return ctx.err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "arch_backtest_task_failed",
-                &format!("arch backtest worker failed: {err}"),
-            );
-        }
-    };
-
-    let proposal_values = map_arch_proposals_to_values(&backtest.proposals);
-
-    let persisted = if proposal_values.is_empty() {
-        let pid_list = project_id.to_string();
-        match run_db(ctx.db, move |db| {
-            db.list_self_improvement_proposals(&pid_list)
-        })
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => return db_error_response(err, &b1),
-        }
-    } else {
-        let pid_upsert = project_id.to_string();
-        match run_db(ctx.db, move |db| {
-            db.upsert_self_improvement_proposals(&pid_upsert, &proposal_values)
-        })
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => return db_error_response(err, &b1),
-        }
-    };
-
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "projectId": project_id,
-            "settings": settings,
-            "g7PromotionBlocked": true,
-            "maxAllowedStage": "proposed",
-            "applyCandidate": false,
-            "llmCallsUsed": 0,
-            "provenance": backtest.provenance,
-            "discovery": discovery,
-            "backtest": backtest,
-            "proposals": persisted,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
-}
-
 fn validate_reviewer_actor(raw: &str) -> Result<&str, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || matches!(trimmed, "anonymous" | "proxy") {
@@ -2555,9 +2114,6 @@ fn is_non_false_write_request_value(val: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use af_arch_lint::backtest::ArchRuleProposal;
-    use af_arch_lint::schema::{RuleFixtures, RuleMode};
-
     use super::*;
 
     #[test]
@@ -2573,42 +2129,6 @@ mod tests {
             validate_reviewer_actor("mobile:standard"),
             Ok("mobile:standard")
         );
-    }
-
-    #[test]
-    fn map_arch_proposals_places_author_id_at_top_level() {
-        let proposal = ArchRuleProposal {
-            proposal_id: "arch-prop-1".to_string(),
-            kind: "gate_first_note".to_string(),
-            rule_id: "no-raw-sql".to_string(),
-            device_class: "J".to_string(),
-            routing_target: "text_proposal_only".to_string(),
-            apply_candidate: false,
-            status: "proposed".to_string(),
-            max_allowed_stage: "proposed".to_string(),
-            provenance: "git_history".to_string(),
-            llm_calls_used: 0,
-            recommended_mode: RuleMode::Shadow,
-            fp_ratio: 0.0,
-            shadow_hits: 2,
-            true_positive_hits: 2,
-            estimated_false_positives: 0,
-            target_path: ".agent-flow/arch-rules.toml".to_string(),
-            cue: "When writing DB queries".to_string(),
-            lesson: "Use parameterized statements".to_string(),
-            evidence: vec!["commit abc".to_string()],
-            remove_when: "Zero violations over 5 runs".to_string(),
-            paired_fixtures: RuleFixtures {
-                positive: "bad_sql()".to_string(),
-                negative: "good_sql()".to_string(),
-            },
-            proposed_toml_patch: "mode = \"blocking\"".to_string(),
-            suggested_command: "af-arch-lint check".to_string(),
-        };
-        let mapped = map_arch_proposals_to_values(&[proposal]);
-        assert_eq!(mapped.len(), 1);
-        assert_eq!(mapped[0]["authorId"], "system:arch_backtest");
-        assert!(mapped[0]["payload"].get("authorId").is_none());
     }
 
     #[test]
@@ -2761,18 +2281,6 @@ mod tests {
             GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE
         );
 
-        let arch_resp = handle_project_arch_proposals("proj-s2-gen", &b3_ctx).await;
-        assert_eq!(arch_resp.status(), StatusCode::OK);
-        let arch_bytes = http_body_util::BodyExt::collect(arch_resp.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let arch_json: Value = serde_json::from_slice(&arch_bytes).unwrap();
-        assert_eq!(arch_json["status"], "skipped");
-        assert_eq!(arch_json["reasonCode"], "general_project");
-        assert_eq!(arch_json["skipped"], true);
-        assert_eq!(arch_json["notice"], GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE);
-
         let mixed_dir = dir.join("mixed-proj");
         fs::create_dir_all(&mixed_dir).unwrap();
         db.create_project(&json!({
@@ -2814,21 +2322,6 @@ mod tests {
             "mixed_scope_unenforceable"
         );
         assert_eq!(mixed_refresh_json["skipped"], true);
-
-        let mixed_arch_resp = handle_project_arch_proposals("proj-s2-mix", &b3_ctx).await;
-        assert_eq!(mixed_arch_resp.status(), StatusCode::OK);
-        let mixed_arch_bytes = http_body_util::BodyExt::collect(mixed_arch_resp.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let mixed_arch_json: Value = serde_json::from_slice(&mixed_arch_bytes).unwrap();
-        assert_eq!(mixed_arch_json["status"], "skipped");
-        assert_eq!(mixed_arch_json["reasonCode"], "mixed_scope_unenforceable");
-        assert_eq!(mixed_arch_json["skipped"], true);
-        assert_eq!(
-            mixed_arch_json["notice"],
-            MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }

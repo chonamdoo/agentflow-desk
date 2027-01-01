@@ -1,0 +1,10 @@
+......                                                                   [100%]
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED tests/test_reviewer_reads.py::test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths
+PASSED tests/test_reviewer_reads.py::test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task
+PASSED tests/test_reviewer_reads.py::test_reviewer_cannot_read_controller_files_beside_its_own_review_paths
+PASSED tests/test_reviewer_reads.py::test_reviewer_has_no_shared_memory_directory
+PASSED tests/test_reviewer_reads.py::test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name
+PASSED tests/test_sandbox.py::test_landlock_profile_is_allow_list_and_denies_outside_paths
+6 passed in 158.30s (0:02:38)

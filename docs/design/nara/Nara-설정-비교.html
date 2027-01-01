@@ -116,7 +116,7 @@ const galleryMap={gallerySwarm:['chat','swarm'],galleryDraft:['threadEmpty','dra
 const pmWorkTaskScreens={pmWorkTasks:'PM 작업 목록 · 계획 승인',pmWorkTaskDetail:'PM 작업 세션 전환 · 결과·발송 승인'}
 const pmWorkTaskMap={pmWorkTasks:'list',pmWorkTaskDetail:'detail'}
 desktop['첫 실행']=onboarding
-const featureRows={"permissionScope":1083,"limitPolicy":1084,"suggestFollowup":1085,"readReply":1086,"forkConfirm":1087,"aboutVersions":1088,"aboutHelp":1089,"usageTime":1090,"desktopPreview":936,"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010,"botHeader":823,"gallerySwarm":1041,"galleryDraft":1042,"galleryFirstRun":1043,"galleryDecision":1044,"pmWorkTasks":1052,"pmWorkTaskDetail":1053,"accountBadge":694}
+const featureRows={"permissionScope":1084,"limitPolicy":1085,"suggestFollowup":1086,"readReply":1087,"forkConfirm":1088,"aboutVersions":1089,"aboutHelp":1090,"usageTime":1091,"desktopPreview":936,"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010,"botHeader":823,"gallerySwarm":1041,"galleryDraft":1042,"galleryFirstRun":1043,"galleryDecision":1044,"pmWorkTasks":1052,"pmWorkTaskDetail":1053,"accountBadge":694}
 desktop['PM 작업 세션']=pmWorkTaskScreens
 handheld['PM 작업 세션']=pmWorkTaskScreens
 desktop['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내',botHeader:'개별 봇 대화 머리줄 (목표 A안)'}
@@ -180,7 +180,7 @@ function draw(){
  const current=screenPick.value,comparable=isPhone?!mobileWeb:!!desktop['설정'][current]
  const offline=!!desktop['연결 상태'][current]
  const featureUrl=new URL('Nara-피처맵.html',location.href)
- if(featureRows[current])featureUrl.searchParams.set('row',platform.value!=='mac'&&current.startsWith('onboard')?996:featureRows[current])
+ if(featureRows[current])featureUrl.searchParams.set('row',platform.value!=='mac'&&current.startsWith('onboard')?996:current==='pmWorkTasks'&&new URLSearchParams(location.search).get('pmDemo')==='results'?1054:featureRows[current])
  featureUrl.searchParams.set('theme',theme.value)
  $('featureMap').href=featureUrl
  $('drop').hidden=isPhone&&['offline','confirm','project','pair','check','manual','lost'].includes(current)
@@ -238,7 +238,7 @@ function draw(){
   options.set('screen',isPhone?'paired':'chat')
   options.set('pmWorkTasks',pmWorkTaskMap[current])
   const _pmp=new URLSearchParams(location.search)
-  for(const k of ['pmTask','pmSheet','pmDemo'])if(_pmp.get(k))options.set(k,_pmp.get(k))
+  for(const k of ['pmTask','pmSheet','pmDemo','pmReset'])if(_pmp.get(k))options.set(k,_pmp.get(k))
  }
  if(platform.value==='mac'&&Object.hasOwn(galleryMap,current)){
   const [baseScreen,galleryId]=galleryMap[current]

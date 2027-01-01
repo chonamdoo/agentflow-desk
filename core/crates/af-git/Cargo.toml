@@ -1,0 +1,23 @@
+[package]
+name = "af-git"
+description = "Controller Git observation and private task object boundaries (§7.1a–§7.2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustix = { workspace = true, features = ["std", "fs", "process"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+af-sandbox.workspace = true
+
+[dev-dependencies]
+af-sandbox.workspace = true

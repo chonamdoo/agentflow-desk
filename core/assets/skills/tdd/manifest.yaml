@@ -1,0 +1,9 @@
+name: tdd
+host_delivery: none
+inject: []
+requires_skills:
+- codebase-design
+skip_when:
+  mode:
+  - doc
+  - general

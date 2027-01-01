@@ -1,0 +1,19 @@
+[package]
+name = "af-host"
+description = "Host adapters {claude, generic}: HostEvent normalization, capability declaration, result/exit collection, transcript usage (design §8.2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+af-core.workspace = true
+hex = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

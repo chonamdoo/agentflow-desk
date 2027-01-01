@@ -1,0 +1,11 @@
+{
+ "_about": "Claude Code `Stop` hook input as documented in the hooks reference (design §32.x feat/1b-hooks-3; not captured from a model run). `stop_hook_active` is true when the session already continues because of a Stop hook.",
+ "payload": {
+  "session_id": "${SESSION}",
+  "transcript_path": "${HOME}/.claude/projects/repo/${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "permission_mode": "default",
+  "hook_event_name": "Stop",
+  "stop_hook_active": false
+ }
+}

@@ -1,0 +1,603 @@
+
+running 25 tests
+test comment::tests::patches_judge_added_lines_with_context_state ... ok
+test comment::tests::literals_regexes_and_urls_are_not_comments ... ok
+test comment::tests::scope_excludes_generated_git_and_memory_paths ... ok
+test comment::tests::restating_and_decorating_comments_are_low_value ... ok
+test comment::tests::reasons_constraints_and_public_names_are_kept ... ok
+test comment::tests::the_report_caps_lines_and_withholds_secrets ... ok
+test comment::tests::a_reason_block_shelters_only_lines_without_leaks ... ok
+test judge::tests::destructive_detection_sees_wrappers_and_flags ... ok
+test judge::tests::lifecycle_commands_skip_cwd_but_not_checkout_options ... ok
+test shell::tests::ansi_c_quoting_decodes_like_bash ... ok
+test judge::tests::undecidable_targets_are_refused ... ok
+test shell::tests::deep_or_unterminated_input_is_an_error_not_a_panic ... ok
+test shell::tests::process_substitutions_and_braces_are_dynamic_words ... ok
+test shell::tests::reserved_words_count_only_as_bare_literals_in_command_position ... ok
+test shell::tests::static_prefixes_and_substitutions ... ok
+test shell::tests::redirections_fd_syntax_and_heredocs ... ok
+test snapshot::tests::only_ds_store_and_runtime_records_are_exempt ... ok
+test snapshot::tests::porcelain_parsing_keeps_status_and_path ... ok
+test snapshot::tests::unreadable_files_get_a_stable_sentinel_distinct_from_other_states ... ok
+test tests::constants_are_sorted_and_need_no_json_escaping ... ok
+test tests::dump_is_a_single_json_object ... ok
+test tests::own_abort_is_not_a_lifecycle_exemption ... ok
+test spool::tests::several_long_words_terminate ... ok
+test spool::tests::long_argv_is_truncated_to_one_write_and_keeps_the_original_digest ... ok
+test snapshot::tests::tracked_only_sweep_still_sees_tracked_changes ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+
+running 59 tests
+test compose::tests::the_shipped_core_stage1_asset_is_the_builtin_graph ... ok
+test compose::tests::the_shipped_node_prompts_are_plain_utf8_text ... ok
+test doctor::tests::every_registering_host_has_the_one_verifier ... ok
+test doctor::tests::only_the_disagreement_banner_is_a_warning ... ok
+test doctor::tests::the_retirement_window_is_thirty_days_and_inclusive ... ok
+test doctor::tests::rows_are_sorted_deduplicated_and_rc_follows_warnings ... ok
+test export::tests::listed_names_are_plain_and_never_secret_shaped ... ok
+test events::tests::spans_follow_invocations_attempts_and_commands ... ok
+test gradle::tests::md5_matches_the_rfc_1321_vectors ... ok
+test gradle::tests::properties_follow_java_syntax ... ok
+test gradle::tests::the_wrapper_names_its_distribution_like_gradle ... ok
+test hook::rework_tests::bounded_steps_from_full_to_reasons_elided_to_suffix_to_pointer ... ok
+test hook::rework_tests::the_reasons_stage_keeps_the_header_and_copy_lines_and_drops_the_body ... ok
+test host::tests::embedded_pricing_parses_strictly ... ok
+test host::tests::numbers_are_canonical_decimal ... ok
+test host::tests::only_known_hosts_parse ... ok
+test interp::member_tests::bundle_member_reads_are_classified_by_what_failed ... ok
+test conformance::tests::the_embedded_record_parses_and_matches_this_binary ... ok
+test export::tests::ustar_round_trips_and_long_paths_use_the_prefix ... ok
+test conformance::tests::host_compat_records_available_roles_and_the_lowest_grade ... ok
+test picker::tests::answers_are_numbers_once_each ... ok
+test review::tests::a_refresh_is_written_back_only_over_the_copied_original ... ok
+test review::tests::managed_hooks_are_judged_from_the_opened_regular_file ... ok
+test review::tests::the_review_copy_is_kept_before_the_fact_is_appended ... ok
+test sandbox_cmd::tests::exec_parses_a_verify_request_with_defaults ... ok
+test sandbox_cmd::tests::exec_rejects_incomplete_or_mixed_requests ... ok
+test skill_cmd::tests::host_roots_are_never_registered_in_place ... ok
+test skill_cmd::tests::options_are_exact ... ok
+test skill_cmd::tests::secret_shaped_arguments_are_refused_without_echoing_them ... ok
+test skill_source::tests::a_path_source_resolves_lexically ... ok
+test skill_source::tests::source_options_are_exact_and_urls_are_checked ... ok
+test stack::tests::every_profile_the_rules_name_is_in_the_builtin_catalog ... ok
+test stack::tests::options_are_exact_and_bounded ... ok
+test stack::tests::path_components_escape_invalid_bytes_and_percent_only ... ok
+test stack_apply::tests::items_spell_only_what_differs_from_the_defaults ... ok
+test stack_apply::tests::sequential_application_is_idempotent ... ok
+test stack_staging::tests::confirmed_ids_are_default_for_one_stack_and_root_derived_otherwise ... ok
+test stack_staging::tests::normalized_spells_out_every_default ... ok
+test stack_staging::tests::options_are_exact_and_paths_are_checkout_relative ... ok
+test stack_staging::tests::secret_shaped_arguments_are_refused_without_echoing_them ... ok
+test stack_staging::tests::selectors_name_a_profile_and_optionally_its_root ... ok
+test start::tests::globs_match_one_component ... ok
+test start::tests::spec_items_are_strict ... ok
+test start::tests::the_c0_trace_is_parsed_beside_the_items ... ok
+test start::tests::uuidv7_is_well_formed ... ok
+test store::tests::a_creator_that_loses_the_anchor_race_does_not_pin_a_second_inode ... ok
+test store::tests::a_lock_initialisation_interrupted_after_the_first_link_resumes ... ok
+test store::tests::nested_sidecars_never_walk_an_intermediate_symlink ... ok
+test tests::install_entry_points_and_relay_classes ... ok
+test tests::only_the_known_commands_parse ... ok
+test tests::the_success_receipt_follows_only_an_rc_0_status_line ... ok
+test tests::timestamps_are_utc_rfc3339_seconds ... ok
+test tests::version_line_names_the_workspace_version ... ok
+test verify::tests::a_none_gate_of_an_enforced_run_is_isolated_or_does_not_run ... ok
+test watch::tests::the_comparable_projection_ignores_only_the_tail ... ok
+test watch::tests::watch_options_parse_only_with_watch_and_inside_their_bounds ... ok
+test leader_ff::tests::a_range_another_run_reaches_is_not_fast_forwarded ... ok
+test leader_ff::tests::the_fast_forward_moves_the_ref_and_the_tree_only_from_the_base ... ok
+test leader_ff::tests::a_detached_moved_or_dirty_leader_is_skipped_and_left_as_it_is ... ok
+
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+
+running 62 tests
+test decision::tests::blocked_serialises_flat_under_decision ... ok
+test decisions::tests::ids_and_finding_refs_are_closed_words ... ok
+test decision::tests::every_listed_reason_round_trips_and_unknown_ones_fail ... ok
+test detect::tests::only_declarations_outside_comments_name_a_plugin ... ok
+test detect::tests::skip_reasons_follow_the_fixed_order_and_app_roots_own_their_folders ... ok
+test detect::tests::the_rule_table_names_only_known_profiles ... ok
+test detect::tests::every_gradle_build_without_the_android_plugin_is_never_exact_android ... ok
+test detect::tests::the_rules_digest_is_the_golden_value ... ok
+test detect::tests::version_catalog_plugins_resolve_by_normalised_key ... ok
+test graph::tests::a_rework_key_into_a_non_collector_on_a_cycle_is_v07 ... ok
+test detect::tests::damage_is_an_error_candidate_and_invalid_utf8_is_read_lossily ... ok
+test detect::tests::the_same_tree_gives_the_same_report_in_any_input_order ... ok
+test graph::tests::core_stage1_expanded_digest_is_the_golden_value ... ok
+test graph::tests::declared_stale_edges_and_foreign_keys_are_v03 ... ok
+test graph::tests::missing_and_duplicate_edges_are_v04 ... ok
+test graph::tests::the_builtin_stage1_graph_passes_its_own_validator ... ok
+test graph::tests::the_done_premise_is_fixed ... ok
+test ledger::tests::a_float_that_a_lossy_parser_misreads_round_trips_byte_exact ... ok
+test ledger::tests::another_runs_ledger_is_corrupt_here ... ok
+test ledger::tests::a_flipped_byte_breaks_the_chain ... ok
+test ledger::tests::canonical_form_sorts_keys_bytewise_and_is_compact ... ok
+test graph::tests::expansion_digest_is_stable_and_independent_of_mapping_order ... ok
+test ledger::tests::empty_and_torn_ledgers_are_corrupt_not_empty ... ok
+test ledger::tests::sealed_records_read_back ... ok
+test ledger::tests::test_ledger_writer_refuses_secret_shaped_free_strings_in_every_enumerated_field ... ok
+test next::tests::a_pin_the_kit_cannot_reproduce_is_bundle_invalid ... ok
+test next::tests::a_lost_int_ws_is_claim_missing ... ok
+test next::tests::spec_then_plan_then_render_at_work ... ok
+test next::tests::an_ack_rebaselines_exactly_the_reported_status ... ok
+test next::tests::observation_facts_block_from_the_ledger ... ok
+test paths::tests::decoding_is_the_inverse_and_rejects_foreign_forms ... ok
+test paths::tests::only_invalid_bytes_and_percent_are_escaped ... ok
+test paths::tests::raw_order_differs_from_encoded_order_and_is_the_one_used ... ok
+test record::tests::entry_cause_is_a_word_or_a_tagged_number ... ok
+test record::tests::record_type_names_are_unique_and_sorted_by_family ... ok
+test record::tests::stage5_approval_kinds_parse_and_bad_names_do_not ... ok
+test record::tests::unknown_payload_keys_are_rejected ... ok
+test recovery::tests::conditional_and_detail_dependent_exits ... ok
+test recovery::tests::every_reason_has_one_class_and_the_enumeration_is_closed ... ok
+test render::tests::a_closed_fence_is_not_reopened_and_a_long_first_line_is_cut_at_a_character ... ok
+test render::tests::a_review_body_is_escaped_and_cut_at_a_line_inside_the_budget ... ok
+test render::tests::protocol_text_names_the_rework_wording ... ok
+test render::tests::secret_lines_are_withheld_and_control_characters_are_spelled_out ... ok
+test render::tests::subagents_policy_changes_only_the_end_of_rule_3 ... ok
+test secret::tests::a_non_ascii_character_before_an_equals_sign_is_not_a_panic ... ok
+test secret::tests::a_redacted_basic_auth_value_passes_the_writer_recheck ... ok
+test secret::tests::credential_shaped_words_are_detected ... ok
+test secret::tests::every_enumerated_field_is_checked_and_only_its_path_is_reported ... ok
+test secret::tests::ordinary_prose_and_commands_are_clean ... ok
+test secret::tests::redaction_covers_every_free_string_field ... ok
+test secret::tests::redaction_keeps_structure_and_passes_the_writer_check ... ok
+test specdelta::tests::delta_is_ordered_and_digest_is_none_without_change ... ok
+test specdelta::tests::item_digest_changes_with_the_text_only ... ok
+test stacks::tests::a_root_with_a_percent_matches_its_encoded_paths_only ... ok
+test stacks::tests::closure_runs_to_a_fixed_point_regardless_of_pin_order ... ok
+test stacks::tests::fallbacks_are_all ... ok
+test token::tests::a_revision_cap_token_names_one_count_of_one_run ... ok
+test token::tests::an_approval_token_names_one_report_of_one_run ... ok
+test token::tests::stale_attempt_token_is_rejected ... ok
+test next::tests::the_three_leader_axes_come_from_recorded_observations_only ... ok
+test next::tests::test_first_takes_green_only_from_a_bound_controller_receipt ... ok
+test next::tests::a_confirmed_delta_takes_one_revision_and_the_reentered_plan_asks_again ... ok
+
+test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+
+running 31 tests
+test edit::tests::a_block_list_gets_one_more_line ... ok
+test edit::tests::a_flow_list_gets_one_more_element_and_keeps_its_comment ... ok
+test edit::tests::an_empty_flow_mapping_becomes_a_block ... ok
+test edit::tests::a_pin_is_set_in_place_in_flow_and_block_items ... ok
+test edit::tests::names_that_read_as_other_types_are_quoted ... ok
+test edit::tests::missing_keys_are_created_at_the_end_of_their_block ... ok
+test edit::tests::removal_takes_emptied_keys_along_and_keeps_the_rest ... ok
+test edit::tests::sequence_items_are_added_and_removed_by_name ... ok
+test edit::tests::the_sugar_line_becomes_the_sequence_it_stands_for ... ok
+test edit::tests::unsafe_structures_are_refused ... ok
+test policy::tests::kit_defaults_pass_the_envelope_bounds ... ok
+test policy::tests::kit_defaults_spell_out_every_defaulted_key_without_enabling_a_budget ... ok
+test policy::tests::the_pin_refuses_a_fallback_other_than_forbid ... ok
+test edit::tests::stack_items_are_set_in_place_appended_and_removed_by_id ... ok
+test profile::tests::file_names_imply_the_profile_id ... ok
+test profile::tests::gate_defaults_are_spelled_out ... ok
+test profile::tests::gate_network_is_closed_and_only_spelled_when_declared ... ok
+test profile::tests::init_scripts_are_gradle_names_unique_and_not_the_controllers ... ok
+test profile::tests::overrides_merge_mappings_and_replace_lists ... ok
+test skills::tests::composition_keys_and_node_paths ... ok
+test profile::tests::ro_dep_cache_is_absolute_or_home_relative_without_dot_components ... ok
+test stacks::tests::prefixes_walk_every_component ... ok
+test stacks::tests::cycles_are_reported_in_declaration_order ... ok
+test yaml::tests::empty_values_take_the_line_of_their_indicator ... ok
+test yaml::tests::json_surrogate_pair_escapes_load_as_their_character ... ok
+test yaml::tests::json_is_checked_as_json_and_keeps_lines ... ok
+test yaml::tests::lines_are_one_based_and_point_at_the_key ... ok
+test yaml::tests::plain_scalars_resolve_by_the_core_schema ... ok
+test yaml::tests::structural_refusals_name_the_line ... ok
+test conformance::tests::a_well_formed_record_reads ... ok
+test conformance::tests::unknown_keys_and_values_are_errors_with_their_line ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 4 tests
+test damaged_staging_or_invalid_entry_is_never_rewritten ... ok
+test append_refuses_a_fifo_or_symlinked_runtime_root_like_read_does ... ok
+test test_append_all_is_one_cas_for_the_whole_change ... ok
+test test_staging_append_is_cas_on_the_previewed_declaration_digest ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 36 tests
+test changed::tests::above_the_limit_the_list_is_compressed_and_truncated ... ok
+test changed::tests::paths_are_raw_sorted_unique_and_escaped ... ok
+test env::proxy::tests::ambiguous_numeric_hosts_are_not_valid_proxy_or_bypass_addresses ... ok
+test changed::tests::empty_output_is_an_empty_list ... ok
+test env::proxy::tests::bare_and_bracketed_ipv6_use_the_same_java_selector_pattern ... ok
+test env::proxy::tests::conflicting_or_invalid_settings_never_select_a_direct_fallback ... ok
+test env::proxy::tests::diagnostic_scrub_covers_normalized_urls_overlap_and_property_forms ... ok
+test env::proxy::tests::echoed_environment_and_generated_java_options_are_scrubbed ... ok
+test env::proxy::tests::generated_jvm_options_respect_the_source_backed_jdk8_input_bound ... ok
+test env::proxy::tests::non_unicode_proxy_values_are_refused_and_unrelated_values_are_omitted ... ok
+test env::proxy::tests::malformed_bypass_tokens_do_not_silently_disable_the_proxy ... ok
+test env::proxy::tests::plain_http_connect_generates_only_safe_java_properties_and_aliases_agree ... ok
+test env::proxy::tests::prefetch_identity_changes_with_validated_proxy_configuration_not_case_aliases ... ok
+test env::proxy::tests::wildcard_bypass_is_only_supported_as_the_sole_nonempty_token ... ok
+test env::proxy::tests::unsupported_jvm_tls_and_bypass_are_errors_without_the_values ... ok
+test env::proxy_tests::credential_free_proxy_is_forwarded_but_secrets_and_malformed_urls_are_not ... ok
+test env::tests::only_allowlisted_non_secret_variables_pass_and_home_is_scratch ... ok
+test gate::tests::optional_gates_only_count_when_they_time_out ... ok
+test gate::tests::timeout_and_missing_receipt_are_errors_and_zero_tests_fail ... ok
+test gate::tests::exec_failures_and_126_127_are_unavailable_not_red ... ok
+test gate::tests::a_gate_that_could_not_be_isolated_is_unavailable_not_red ... ok
+test junit::tests::a_document_without_a_suite_is_not_a_receipt ... ok
+test glob::tests::stars_stay_in_a_segment_and_double_stars_cross ... ok
+test relativize::tests::checkout_paths_become_relative_on_segment_boundaries ... ok
+test junit::tests::cases_and_their_outcomes_are_read ... ok
+test relativize::tests::other_paths_and_embedded_roots_stay ... ok
+test junit::tests::commented_and_unterminated_cases_do_not_count ... ok
+test relativize::tests::scratch_and_other_local_paths_never_stay ... ok
+test spec::tests::symbols_come_from_added_lines_only ... ok
+test test_first::tests::baselines_and_no_self_declared_bypass ... ok
+test spec::tests::a_test_is_met_only_when_every_case_of_its_name_passed ... ok
+test spec::tests::manual_items_are_not_judged ... ok
+test test_first::tests::red_requires_a_closure_only_diff_and_real_failures ... ok
+test test_first::tests::test_self_declared_behavior_preserving_never_skips_test_first ... ok
+test test_first::tests::green_requires_passing_tests_an_unchanged_closure_and_a_real_change ... ok
+test write_scope::tests::paths_outside_the_scope_are_violations ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 2 tests
+test tests::broken_pointers_are_errors_not_guesses ... ok
+test tests::leader_and_linked_checkout_resolve_to_one_common_dir ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 25 tests
+test allocation_uses_its_own_config_even_with_source_attributes_and_executable_hooks ... ok
+test allocation_exports_only_the_pinned_base_closure ... ok
+test committed_ref_with_lost_output_is_unknown_and_reobserved_without_republishing ... ok
+test actual_partial_write_leaves_no_final_object_and_retry_succeeds ... ok
+test copied_pack_is_reindexed_without_using_a_workers_index_or_alternates ... ok
+test corrupt_or_incomplete_private_candidate_closure_never_publishes ... ok
+test metadata_entries_cannot_bypass_the_collection_count_bound ... ok
+test cross_pack_worker_collection_and_publication_preserve_exact_oids_in_both_orders ... ok
+test object_info_is_bounded_and_unreadable_info_fails_closed ... FAILED
+test directory_replacement_corruption_and_hardlinks_fail_without_touching_worker_files ... ok
+test opus_h1_quota_refusal_must_not_publish_a_truncated_controller_object ... ok
+test private_objects_and_multi_commit_empty_commit_oids_survive_collection ... ok
+test opus_h2_valid_cross_pack_store_must_allocate_in_both_pack_orders ... ok
+test publication_checks_only_candidate_closure_despite_unreachable_controller_corruption ... ok
+test publication_excludes_worker_dangling_objects_and_preserves_controller_packs ... ok
+test publication_write_failure_child ... ok
+test publication_reobservation_refuses_both_live_and_dangling_symbolic_aliases ... ok
+test symbolic_ref_race_at_transaction_dispatch_cannot_write_the_leader ... ok
+test publication_rejects_valid_replacement_repositories_and_wrong_ref_names ... ok
+test symlinked_object_component_handoff_mismatch_and_quota_refuse_without_adoption ... ok
+test ignored_pack_metadata_has_independent_type_link_and_byte_guards ... ok
+test symbolic_task_ref_cannot_redirect_publication_into_the_leader ... ok
+test worker_git_config_and_hooks_are_never_executed_during_collection ... ok
+test unrelated_handoff_and_symlinked_loose_object_fail_closed ... ok
+test validated_history_publishes_only_the_task_ref_with_expected_integration_cas ... ok
+
+failures:
+
+---- object_info_is_bounded_and_unreadable_info_fails_closed stdout ----
+
+thread 'object_info_is_bounded_and_unreadable_info_fails_closed' (21939) panicked at crates/af-git/tests/task_git.rs:800:9:
+assertion failed: result.is_err()
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/std/src/panicking.rs:689:5
+   1: core::panicking::panic_fmt
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/panicking.rs:80:14
+   2: core::panicking::panic
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/panicking.rs:150:5
+   3: task_git::object_info_is_bounded_and_unreadable_info_fails_closed
+             at ./tests/task_git.rs:800:9
+   4: task_git::object_info_is_bounded_and_unreadable_info_fails_closed::{closure#0}
+             at ./tests/task_git.rs:763:61
+   5: <task_git::object_info_is_bounded_and_unreadable_info_fails_closed::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/ops/function.rs:250:5
+   6: <fn() -> core::result::Result<(), alloc::string::String> as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/ops/function.rs:250:5
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    object_info_is_bounded_and_unreadable_info_fails_closed
+
+test result: FAILED. 24 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.08s
+
+
+running 8 tests
+test crash_child ... ok
+
+running 1 test
+test interrupted_staging_links_resume_but_foreign_links_are_rejected ... ok
+
+running 1 test
+test external_managed_registration_is_readonly_and_ignores_mutable_private_git ... ok
+test lock_changed_requests_corruption_and_replaced_paths_never_adopt_or_overwrite ... ok
+
+running 1 test
+test prepared_receipt_requires_syncable_private_git_metadata ... ok
+
+running 1 test
+test unrecorded_generation_is_preserved_and_a_fresh_generation_recovers ... ok
+test actual_process_restart_at_intent_prepared_and_published_is_idempotent ... ok
+test replaced_lock_and_unsupported_or_corrupt_preparation_fail_closed ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+
+running 8 tests
+test admitted_registered_child_observes_controller_entry_refusal ... ignored, requires AF_MANAGED_TEST_BIN pointing to the candidate af binary
+
+running 1 test
+test controller_death_after_ownership_before_release_preserves_unknown_generation ... ok
+test launch_ownership_is_once_and_durable_before_first_write ... ok
+test launch_refuses_unregistered_layout_before_publishing_owner ... ok
+test immutable_launch_owner_survives_a_live_workers_private_git_replacement ... ok
+test launch_requires_the_published_identity_and_preserves_unsafe_records ... ok
+test own_crash_left_manifest_stage_is_cleaned_before_launch_registration ... ok
+test readonly_launch_observer_is_independent_of_the_live_writer_lease ... ok
+
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+
+running 44 tests
+test collect::tests::generic_reads_no_stream ... ok
+test collect::tests::every_consuming_category_has_a_host_value ... ok
+test caps::tests::availability_follows_required_capabilities ... ok
+test collect::tests::status_wins_over_the_error_kind_and_unknown_statuses_fall_through ... ok
+test caps::tests::declared_events_are_ones_the_adapter_maps ... ok
+test collect::tests::oversized_streams_keep_only_the_process_end ... ok
+test collect::tests::observations_fit_the_ledger_record ... ok
+test decision::tests::context_is_additional_context_on_post_tool_session_start_and_prompt_submit_only ... ok
+test decision::tests::generic_never_signals ... ok
+test decision::tests::json_channel_hosts_block_pre_tool_and_never_exit_2_after_a_tool ... ok
+test decision::tests::no_output_rewrites_tool_input ... ok
+test decision::tests::judge_error_is_allow_and_only_pre_tool_blocks ... ok
+test decision::tests::notices_never_block_and_stop_answers_are_json_on_every_host ... ok
+test decision::tests::only_a_failed_bind_on_a_post_event_is_exit_2 ... ok
+test decision::tests::the_tripwire_notice_is_exit_2_on_post_events_only ... ok
+test event::tests::command_tools_are_plain_names ... ok
+test event::tests::every_host_normalizes ... ok
+test event::tests::attribution_mismatch_is_diagnostic_only ... ok
+test event::tests::codex_apply_patch_is_an_edit_of_its_header_paths ... ok
+test event::tests::failure_first_line_must_be_exactly_exit_code_n ... ok
+test event::tests::exit_code_location_order_is_fixed ... ok
+test event::tests::key_allowlist_is_sorted_and_unique ... ok
+test event::tests::output_lines_need_the_prefix_at_line_start ... ok
+test event::tests::extension_results_report_success_only_when_finished_and_not_an_error ... ok
+test input::tests::only_unpaired_surrogates_change ... ok
+test input::tests::truncated_escapes_do_not_panic ... ok
+test input::tests::repaired_documents_parse ... ok
+test prefix::tests::body_text_and_incomplete_tokens_are_not_types ... ok
+test prefix::tests::finds_the_top_level_type_anywhere_in_the_prefix ... ok
+test prefix::tests::hostile_prefixes_do_not_panic ... ok
+test prefix::tests::reads_the_event_type_of_a_stream_event ... ok
+test tests::every_host_has_an_adapter_and_only_measured_markers ... ok
+test tests::host_field_table_accepts_known_hosts_and_unknown_only ... ok
+test tests::host_names_round_trip_and_are_exact ... ok
+test time::tests::parses_utc_offsets_and_fractions ... ok
+test time::tests::rejects_anything_else ... ok
+test usage::tests::civil_days_reads_only_real_dates ... ok
+test usage::tests::cache_writes_use_the_ttl_split_or_the_five_minute_rate ... ok
+test usage::tests::codex_records_are_deduplicated_by_response_and_cached_tokens_split_out ... ok
+test usage::tests::overflowing_sums_are_null_not_wrapped ... ok
+test usage::tests::pricing_is_strict ... ok
+test usage::tests::usage_fits_the_ledger_cost_call ... ok
+test usage::tests::usd_is_computed_only_when_every_message_is_priced_and_complete ... ok
+test input::tests::bounded_reads_keep_the_whole_digest ... ok
+
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 57 tests
+test claude::tests::portable_entries_carry_no_machine_value_and_match_only_their_literal_argv0 ... ok
+test claude::tests::merge_is_idempotent_and_keeps_custom_entries ... ok
+test claude::tests::quoting_round_trips ... ok
+test claude::tests::remove_hooks_drops_only_selected_entries_and_emptied_containers ... ok
+test active::tests::durable_judgement ... ok
+test exclude::tests::a_block_without_its_end_marker_is_damage ... ok
+test exclude::tests::remove_block_restores_the_user_lines ... ok
+test extension::tests::the_source_names_its_host_and_binary_and_no_session_handlers ... ok
+test frontmatter::tests::block_scalars_follow_yaml_chomping_and_folding ... ok
+test exclude::tests::rewrite_is_idempotent_keeps_user_bytes_and_all_negations ... ok
+test frontmatter::tests::quoted_and_plain_scalars ... ok
+test frontmatter::tests::missing_or_unclosed_frontmatter ... ok
+test claude::tests::a_matcher_added_to_a_managed_block_changes_the_projection ... ok
+test fsutil::tests::a_parent_replaced_by_a_symlink_is_never_written_through ... ok
+test claude::tests::the_prompt_context_opt_in_adds_one_claude_entry_with_a_timeout ... ok
+test fsutil::tests::an_edit_made_while_the_staging_file_is_written_is_never_replaced ... ok
+test inflate::tests::a_dynamic_huffman_block_decodes ... ok
+test inflate::tests::crc32_matches_the_reference_vector ... ok
+test inflate::tests::stored_fixed_and_dynamic_blocks_decode ... ok
+test fsutil::tests::write_checked_refuses_a_file_changed_since_the_plan ... ok
+test inflate::tests::the_cap_is_a_refusal_and_corruption_is_detected ... ok
+test gc::tests::gc_never_touches_active_or_unverifiable_runs ... ok
+test gc::tests::every_gc_crash_point_converges_on_rerun ... ok
+test install::tests::every_crash_point_resumes_on_the_next_install ... ok
+test install::tests::versions_order_pre_releases_below_releases ... ok
+test kitjson::tests::damage_is_an_error ... ok
+test kitjson::tests::origin_kinds ... ok
+test records::tests::journal_rejects_malformed_steps ... ok
+test records::tests::receipt_rejects_unknown_versions_keys_and_bad_digests ... ok
+test skill_export::tests::export_directories_are_root_and_name ... ok
+test skill_export::tests::no_frontmatter_gets_one_and_the_body_is_kept ... ok
+test skill_export::tests::the_codex_policy_is_kept_only_when_explicit ... ok
+test skill_export::tests::the_derivation_keeps_the_allowlist_only ... ok
+test skill_export::tests::the_exclude_block_is_ours_alone ... ok
+test skill_export::tests::what_cannot_be_made_prompt_only_is_not_exported ... ok
+test skill_source::tests::tar_reports_every_entry_type_and_checks_integrity ... ok
+test skill_source::tests::the_digest_is_order_free_and_content_bound ... ok
+test install::tests::every_recover_crash_point_resumes_the_same_recovery ... ok
+test skills::tests::name_rule ... ok
+test skill_source::tests::the_safe_set_refuses_links_escapes_and_caps ... ok
+test state_root::tests::passwd_lookup_by_uid ... ok
+test state_root::tests::judgement_table ... ok
+test target::tests::containers_are_marker_worktrees_dirs ... ok
+test target::tests::leader_is_the_parent_of_a_dot_git_common_dir ... ok
+test tests::asset_paths_are_sorted_relative_and_unique ... ok
+test tests::every_listed_path_resolves_to_its_bytes ... ok
+test tests::stage1_composition_registry_files_are_embedded ... ok
+test status::portable_tests::the_portable_link_must_resolve_to_the_installed_inode ... ok
+test toolchain::tests::only_etc_java_link_targets_widen_the_read_dirs ... ok
+test txn::tests::a_failure_rolls_back_to_the_previous_generation ... ok
+test txn::tests::backups_are_byte_exact_and_a_corrupt_journal_is_kept_aside ... ok
+test txn::tests::every_crash_point_resumes_to_the_same_files ... ok
+test install::tests::every_maintenance_crash_point_resumes_without_losing_bytes has been running for over 60 seconds
+test install::tests::every_v1_removal_crash_point_resumes_without_losing_bytes has been running for over 60 seconds
+test install::tests::every_maintenance_crash_point_resumes_without_losing_bytes ... ok
+test v1::tests::only_exact_v1_registrations_are_removable ... ok
+test install::tests::every_v1_removal_crash_point_resumes_without_losing_bytes ... ok
+test uninstall::tests::every_purge_crash_point_converges_on_rerun has been running for over 60 seconds
+test uninstall::tests::every_uninstall_crash_point_resumes_and_keeps_user_bytes has been running for over 60 seconds
+test uninstall::tests::every_purge_crash_point_converges_on_rerun ... ok
+test uninstall::tests::every_uninstall_crash_point_resumes_and_keeps_user_bytes ... ok
+
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 155.96s
+
+
+running 16 tests
+test launch::tests::an_authentication_failure_is_told_apart_and_names_its_env_keys ... ok
+test launch::tests::codex_outages_are_read_from_known_stderr_signatures_only ... ok
+test launch::tests::codex_disables_project_instructions_once_and_runs_in_the_checkout ... ok
+test launch::tests::a_declaration_narrows_the_pool_and_never_expands_it ... ok
+test parse::tests::bytes_that_are_not_text_fail_closed ... ok
+test parse::tests::fail_marker_overrides_approve_only_outside_fences ... ok
+test parse::tests::fences_close_only_with_a_long_enough_run_of_the_same_character ... ok
+test launch::tests::no_launcher_passes_a_forbidden_flag ... ok
+test parse::tests::exactly_one_unfenced_verdict_line_decides ... ok
+test parse::tests::non_ascii_whitespace_and_lookalikes_fail_closed ... ok
+test prompt::tests::attached_skills_are_in_the_prefix_byte_exact_between_delimiters ... ok
+test prompt::tests::the_prefix_holds_no_review_scoped_value_and_the_suffix_only_ids ... ok
+test parse::tests::the_golden_corpus_reads_as_expected ... ok
+test usage::tests::a_claude_envelope_yields_the_review_text_and_its_cost ... ok
+test usage::tests::the_codex_total_is_the_line_after_tokens_used ... ok
+test usage::tests::missing_review_text_does_not_discard_measured_cost ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 44 tests
+test landlock::tests::bounding_drop_is_required_only_with_setpcap ... ok
+test landlock::tests::handled_rights_include_refer_from_the_minimum_abi ... ok
+test landlock::tests::abi_below_the_minimum_is_no_backend ... ok
+test epoch::tests::strict_boot_uuid_roundtrips_and_rejects_missing_or_guessed_epochs ... ok
+test epoch::tests::actual_kernel_epoch_matches_and_a_different_epoch_is_unknown ... ok
+test landlock::tests::no_backend_means_an_empty_launchable_list ... ok
+test landlock::tests::read_rights_never_include_a_write_right ... ok
+test landlock::tests::scope_is_shown_from_abi_6_and_never_refuses ... ok
+test network::tests::identity_maps_name_one_id_onto_itself ... ok
+test network::tests::ifreq_has_the_kernel_layout ... ok
+test network::tests::the_isolation_errno_is_not_an_exec_errno ... ok
+test profile::tests::profile_names_round_trip_and_are_sorted ... ok
+test profile::tests::managed_worker_has_private_writes_and_exact_environment ... ok
+test profile::tests::verify_reads_only_the_enumerated_system_set ... ok
+test profile::tests::reviewer_reads_only_its_enumerated_paths_and_gets_a_named_environment ... ok
+test profile::tests::verify_skips_entries_this_host_does_not_have ... ok
+test profile::tests::verify_writes_only_checkout_cache_scratch_and_devices ... ok
+test protect::tests::conflicting_candidates_are_not_launchable ... ok
+test protect::tests::a_name_that_ends_like_a_deleted_mark_is_not_deleted ... ok
+test protect::tests::dot_dot_is_applied_after_symlink_expansion ... ok
+test protect::tests::deleted_writable_roots_are_refused ... ok
+test protect::tests::mountinfo_fields_are_unescaped ... ok
+test protect::tests::mountinfo_is_parsed_as_bytes ... ok
+test protect::tests::ancestry_and_mounted_subtrees_decide_containment_across_devices ... ok
+test protect::tests::identity_is_the_object_not_the_path ... ok
+test protect::tests::resolution_errors_are_reported ... ok
+test protect::tests::review_missing_whole_authority_root_is_unresolvable ... ok
+test seatbelt::tests::an_isolated_profile_denies_the_network_and_protected_names_are_denied_last ... ok
+test protect::tests::links_into_the_writable_set_conflict_existing_or_dangling ... ok
+test seatbelt::tests::paths_are_quoted_as_sbpl_strings ... ok
+test seatbelt::tests::rules_become_read_and_write_filters_in_order ... ok
+test supervise::tests::a_zombie_is_no_longer_running ... ok
+test supervise::tests::start_time_is_field_22_counted_after_the_command_name ... ok
+test seatbelt::tests::review_managed_policy_omits_global_posix_ipc ... ok
+test supervise::tests::stream_keeps_at_most_the_limit_and_flags_truncation ... ok
+test supervise::tests::this_process_is_identified_by_pid_and_start_time ... ok
+test tests::errno_names_cover_exec_failures_and_confinement ... ok
+test protect::tests::writable_intermediate_links_and_reverse_containment_conflict ... ok
+test tests::execute_refuses_to_run_without_a_backend ... ok
+test tests::json_strings_escape_controls_and_replace_invalid_utf8 ... ok
+test protect::tests::whole_protected_roots_and_aliases_cannot_overlap_writable_rules ... ok
+test tests::probe_without_backend_lists_no_launchable_profile ... ok
+test tests::review_managed_profile_requires_pre_exec_owner_and_protection ... ok
+test tests::an_isolated_profile_gets_its_own_network_namespace_or_does_not_run ... ok
+
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 8 tests
+test a_panicking_owner_callback_closes_the_gate_without_hanging ... ok
+
+running 1 test
+test closed_standard_descriptors_do_not_replace_the_admission_channel ... ok
+test controller_death_while_publishing_owner_never_executes_the_worker ... ok
+test admission_refusal_is_distinct_from_a_spawn_errno ... ok
+test owner_receipt_is_durable_before_the_workers_first_write ... ok
+test pre_admission_chdir_failure_keeps_the_actual_spawn_errno ... ok
+test pre_callback_supervisor_refusal_reports_its_reason_not_ecanceled ... ok
+test refusing_ownership_never_executes_the_worker ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+
+running 6 tests
+test managed_worker_inherits_only_standard_streams ... ignored, requires actual OS sandbox backend
+test managed_worker_metadata_reach_on_controller_paths_is_measured ... ignored, requires actual OS sandbox backend; measures metadata reach on disposable fixture paths (U1)
+test managed_worker_profile_confines_private_data_and_owner_first ... ignored, requires actual supported OS sandbox backend; native host capability is not simulated
+test managed_worker_signal_scope_matches_the_actual_backend ... ignored, requires actual OS sandbox backend; measures only a disposable same-uid sentinel
+test managed_worker_profile_child ... ok
+test managed_worker_signal_supervisor_helper ... ok
+
+test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

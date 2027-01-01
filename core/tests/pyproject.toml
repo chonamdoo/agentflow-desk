@@ -1,0 +1,14 @@
+[project]
+name = "agentflow-guards"
+version = "0"
+description = "Black-box guards for the af binary (not distributed)."
+requires-python = ">=3.11"
+dependencies = [
+    "pytest>=8.3,<10",
+    "pyyaml>=6.0.2,<7",
+    "packaging>=24",
+    "jsonschema>=4.23,<5",
+]
+
+[tool.uv]
+package = false

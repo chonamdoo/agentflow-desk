@@ -289,17 +289,23 @@ function resolveWorkTaskEvidence(
 
 function toSkillEvidenceViewModel(
   evidence: WorkTaskSkillEvidence | null,
-  options: { readonly isChecks: boolean; readonly connectionStale: boolean },
+  options: {
+    readonly isChecks: boolean;
+    readonly connectionStale: boolean;
+    readonly readError?: boolean;
+  },
 ): SkillEvidenceViewModel {
   if (!evidence) {
     return {
       label: "미확인",
       tone: "idle",
-      note: options.connectionStale
-        ? "최신 기록을 확인하고 있어요."
-        : options.isChecks
-          ? "코드 작업은 실행 기록에서 확인하세요."
-          : "이 시도의 전달 기록이 없어요.",
+      note: options.readError
+        ? "최신 기록을 불러오지 못했어요."
+        : options.connectionStale
+          ? "최신 기록을 확인하고 있어요."
+          : options.isChecks
+            ? "코드 작업은 실행 기록에서 확인하세요."
+            : "이 시도의 전달 기록이 없어요.",
       countsText: null,
       skills: [],
     };
@@ -357,16 +363,18 @@ function SkillEvidenceSection({
   evidence,
   isChecks,
   connectionStale,
+  readError = false,
   testId,
   compact = false,
 }: {
   evidence: WorkTaskSkillEvidence | null;
   isChecks: boolean;
   connectionStale: boolean;
+  readError?: boolean;
   testId: string;
   compact?: boolean;
 }) {
-  const model = toSkillEvidenceViewModel(evidence, { isChecks, connectionStale });
+  const model = toSkillEvidenceViewModel(evidence, { isChecks, connectionStale, readError });
 
   return (
     <div data-testid={testId} className="space-y-1 text-[length:var(--t-3xs)]">
@@ -630,24 +638,27 @@ export function WorkTaskEvidenceCard({
   result,
   scopeMatches,
   connectionStale,
+  readError = false,
 }: {
   task: WorkTaskItem;
   result: WorkTaskResult | null;
   scopeMatches: boolean;
   connectionStale: boolean;
+  readError?: boolean;
 }) {
   const resultMissing =
     !result || (task.completion === "human_choice" && result.type === "result" && !result.choice);
   const evidence = resolveWorkTaskEvidence(task, resultMissing);
   const bucketMeta = RESULT_BUCKET_META[evidence.bucket];
   const isChecks = task.completion === "checks";
+  const effectiveStale = connectionStale || readError;
   const scopedSkillEvidence = resolveScopedSkillEvidence({
     evidence: task.skillEvidence,
     expectedAttempt: task.attempt,
     expectedSessionId: task.sessionId,
     completion: task.completion,
     scopeMatches,
-    connectionStale,
+    connectionStale: effectiveStale,
   });
   const sourceParts = [
     task.provider,
@@ -682,7 +693,8 @@ export function WorkTaskEvidenceCard({
       <SkillEvidenceSection
         evidence={scopedSkillEvidence}
         isChecks={isChecks}
-        connectionStale={connectionStale}
+        connectionStale={effectiveStale}
+        readError={readError}
         testId={`pm-result-skill-evidence-${task.id}`}
       />
       {evidence.reuseNote ? (
@@ -720,14 +732,23 @@ function WorkTaskDetailBody({
       </p>
     );
   }
-  if (detailQuery.isError || !detailQuery.data) {
+  if (!detailQuery.data) {
     return (
-      <p
-        role="alert"
-        className="text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
+      <div
+        data-testid={`pm-work-task-detail-${expectedTask.id}`}
+        className="space-y-2 rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] p-2.5 text-[length:var(--t-2xs)] text-[var(--fg2,var(--muted-foreground))]"
       >
-        {workTaskReadErrorMessageKo(detailQuery.error)}
-      </p>
+        <p role="alert" className="text-[var(--failed,var(--status-failed))]">
+          {workTaskReadErrorMessageKo(detailQuery.error)}
+        </p>
+        <SkillEvidenceSection
+          evidence={null}
+          isChecks={expectedTask.completion === "checks"}
+          connectionStale={connectionStale || detailQuery.isFetching || detailQuery.isError}
+          readError={detailQuery.isError}
+          testId={`pm-result-skill-evidence-${expectedTask.id}`}
+        />
+      </div>
     );
   }
 
@@ -748,18 +769,24 @@ function WorkTaskDetailBody({
       </p>
     );
   }
-  const effectiveStale = connectionStale || detailQuery.isFetching;
+  const effectiveStale = connectionStale || detailQuery.isFetching || detailQuery.isError;
 
   return (
     <div
       data-testid={`pm-work-task-detail-${expectedTask.id}`}
       className="space-y-2 rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] p-2.5 text-[length:var(--t-2xs)] text-[var(--fg2,var(--muted-foreground))]"
     >
+      {detailQuery.isError ? (
+        <p role="alert" className="text-[var(--failed,var(--status-failed))]">
+          {workTaskReadErrorMessageKo(detailQuery.error)}
+        </p>
+      ) : null}
       <WorkTaskEvidenceCard
         task={detailTask}
         result={result ?? null}
         scopeMatches={detailScopeMatches}
         connectionStale={effectiveStale}
+        readError={detailQuery.isError}
       />
 
       {request ? (
@@ -821,6 +848,7 @@ function WorkTaskDetailBody({
                     evidence={attemptEvidence}
                     isChecks={isChecks}
                     connectionStale={effectiveStale}
+                    readError={detailQuery.isError}
                     testId={`pm-work-task-attempt-evidence-${expectedTask.id}-${attempt.attempt}`}
                     compact
                   />

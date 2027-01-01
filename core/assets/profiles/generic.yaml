@@ -1,0 +1,18 @@
+# Built-in profile `generic` (stage 1a catalogue; packaging r1 §4.5, P15: no
+# architecture-lint gate). Project-specific values go in
+# `.agent-flow/profiles/generic.local.yaml`, never in this file: install
+# refreshes it. Reviewer model and effort are not pinned here (#282).
+id: generic
+branching:
+  strategy: trunk
+  base: main
+  integration: main
+  naming:
+    prefix: "feat/"
+pr:
+  target_branch: main
+  merge_strategy: squash
+gates: []
+test_paths:
+  - "tests/**"
+  - "test/**"

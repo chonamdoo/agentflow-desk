@@ -5843,3 +5843,207 @@ async fn a_general_project_can_run_non_code_tasks_without_setup() {
         .await;
     assert!(fx.af_calls("start").is_empty());
 }
+
+#[tokio::test]
+async fn skill_evidence_projects_matching_turns_aliases_and_mixed_failures() {
+    let fx = Fx::start("skill-evidence").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# one",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "결과", "content": "완료" })
+        )]),
+    );
+    let plan = fx.plan(&desk, one_then_two()).await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("one", "needs_review", Some("result")),
+                ("two", "waiting", Some("dependency")),
+            ],
+        )
+        .await;
+    let one = task(&view, "one");
+    let task_id = one["id"].as_str().expect("task id").to_string();
+    let session_id = one["sessionId"].as_str().expect("session id").to_string();
+    let db = DeskDb::open(&fx.root.join("data/agentflow.db"), None).expect("server db");
+    let turn_id: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT id FROM turns WHERE session_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                [&session_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("turn id");
+    let detail_path = format!("{}/{task_id}", desk.tasks_path());
+
+    let clear_events = |db: &DeskDb, sid: &str| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM events WHERE session_id = ?1 AND type = 'provider.model_telemetry'",
+                [sid],
+            )?;
+            Ok(())
+        })
+        .expect("clear telemetry");
+    };
+    let make_payload = |sid: &str, pid: &str, tid: &str, extra_skill: Option<Value>| {
+        let mut skills = vec![json!({
+            "slug": "alpha-skill",
+            "status": "delivered",
+            "deliveryChannel": "mcp",
+        })];
+        if let Some(extra) = extra_skill {
+            skills.push(extra);
+        }
+        json!({
+            "scope": "session",
+            "sessionId": sid,
+            "projectId": pid,
+            "turnId": tid,
+            "skillObservation": {
+                "schema": 1,
+                "latestAttemptSeq": 1,
+                "attempts": [{
+                    "attemptSeq": 1,
+                    "attemptOutcome": "completed",
+                    "provider": "claude",
+                    "skillTransport": "host",
+                    "promptDispatched": true,
+                    "catalogAttached": true,
+                    "catalogStatus": "delivered",
+                    "catalog": {
+                        "status": "delivered",
+                        "bodyDeliveredAllowedCount": 1,
+                        "skills": [{
+                            "skillId": "alpha-skill",
+                            "status": "delivered",
+                            "bodyStatus": "delivered",
+                            "source": "desk",
+                            "version": "1.0.0",
+                            "approvalVersion": 1,
+                            "bodyBytes": 42,
+                        }],
+                    },
+                    "skills": skills,
+                }],
+            },
+        })
+    };
+
+    let rename_to_alias = || {
+        let renamed = json!([{
+            "id": "alpha-public",
+            "path": desk.dir.display().to_string(),
+            "board": { "cards": [], "runs": [] },
+        }]);
+        fx.write_board(renamed.clone());
+        let report = af_desk_db::ProjectionWriter::for_data_dir(&fx.root.join("data"))
+            .apply_snapshot_value(&json!({ "schema": "af-board/1", "projects": renamed }))
+            .expect("projection");
+        assert!(report.is_complete(), "{report:?}");
+    };
+
+    let cases: Vec<(&str, Option<Value>, bool, Option<&str>)> = vec![
+        ("no_record", None, false, None),
+        (
+            "wrong_turn",
+            Some(make_payload(
+                &session_id,
+                &desk.project_id,
+                "other-turn",
+                None,
+            )),
+            false,
+            None,
+        ),
+        (
+            "wrong_session",
+            Some(make_payload(
+                "other-session",
+                &desk.project_id,
+                &turn_id,
+                None,
+            )),
+            false,
+            None,
+        ),
+        (
+            "wrong_project",
+            Some(make_payload(&session_id, "other-project", &turn_id, None)),
+            false,
+            None,
+        ),
+        (
+            "matching_turn",
+            Some(make_payload(&session_id, &desk.project_id, &turn_id, None)),
+            false,
+            Some("delivered"),
+        ),
+        (
+            "mixed_direct_failed",
+            Some(make_payload(
+                &session_id,
+                &desk.project_id,
+                &turn_id,
+                Some(json!({
+                    "slug": "pinned-fail",
+                    "status": "failed",
+                    "deliveryChannel": "inline_body",
+                    "reason": "missing_file",
+                })),
+            )),
+            false,
+            Some("failed"),
+        ),
+        (
+            "mixed_direct_missing",
+            Some(make_payload(
+                &session_id,
+                &desk.project_id,
+                &turn_id,
+                Some(json!({
+                    "slug": "pinned-missing",
+                    "status": "unobservable",
+                    "deliveryChannel": "inline_body",
+                    "missing": true,
+                })),
+            )),
+            false,
+            Some("failed"),
+        ),
+        (
+            "aliased_project",
+            Some(make_payload(&session_id, &desk.project_id, &turn_id, None)),
+            true,
+            Some("delivered"),
+        ),
+    ];
+
+    for (label, payload, alias, expected) in cases {
+        clear_events(&db, &session_id);
+        if alias {
+            rename_to_alias();
+            fx.until(&desk, "public alias id", |v| {
+                v["projectId"] == "alpha-public"
+            })
+            .await;
+        }
+        if let Some(ev) = payload {
+            db.append_event(Some(&session_id), "provider.model_telemetry", &ev)
+                .expect("append telemetry");
+        }
+        let detail = fx.ok(Method::GET, &detail_path, None).await;
+        let actual = detail["task"]
+            .get("skillEvidence")
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str);
+        assert_eq!(actual, expected, "case {label}: {detail:#}");
+    }
+}

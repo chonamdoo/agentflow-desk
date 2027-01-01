@@ -1,0 +1,17 @@
+# Android engineering playbook (Clean Arch + AppShell + optional chrisbanes/skills Compose/Kotlin)
+schema: 1
+architecture: clean
+skill_sources:
+  - {id: chrisbanes, kind: git, url: "https://github.com/chrisbanes/skills.git", ref: main}
+skills:
+  - {name: code-generation-discipline, source: kit, lock: true}
+  - {name: clean-architecture-core, source: kit}
+  - {name: app-shell-error-contract, source: kit}
+  - {name: code-review, source: kit}
+  - {name: security-audit, source: kit}
+attach:
+  core-stage1@1:
+    work: [code-generation-discipline, clean-architecture-core, app-shell-error-contract]
+    review:correctness: [code-review]
+    review:architecture: [clean-architecture-core]
+    review:io-safety: [security-audit]

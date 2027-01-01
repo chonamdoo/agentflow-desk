@@ -1,0 +1,19 @@
+# Language-agnostic engineering playbook (TDD, deep modules, domain modeling, QA)
+schema: 1
+architecture: custom
+skills:
+  - {name: code-generation-discipline, source: kit, lock: true}
+  - {name: code-review, source: kit}
+  - {name: tdd, source: kit}
+  - {name: codebase-design, source: kit}
+  - {name: domain-modeling, source: kit}
+  - {name: comment-authoring-discipline, source: kit}
+  - {name: diagnosing-bugs, source: kit}
+  - {name: resolving-merge-conflicts, source: kit}
+  - {name: qa, source: kit}
+  - {name: to-prd, source: kit}
+attach:
+  core-stage1@1:
+    plan: [domain-modeling, codebase-design, to-prd]
+    work: [code-generation-discipline, tdd, comment-authoring-discipline]
+    review:correctness: [code-review, comment-authoring-discipline]

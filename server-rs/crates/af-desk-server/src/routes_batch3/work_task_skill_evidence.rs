@@ -4,6 +4,7 @@ use af_desk_db::{DbError, DeskDb, PmWorkTask};
 use af_skill_bundle::lock::is_lower_hex;
 use serde_json::{Map, Value, json};
 
+use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::orchestration::pm_work_view::WorkSnapshot;
 use crate::routes_batch3::Batch3Context;
@@ -62,10 +63,14 @@ pub(super) fn load_from_db(
     if !session_visible || !task.runs_in_session() {
         return Ok(None);
     }
-    if snapshot_session_id.is_empty()
-        || snapshot_project_id.is_empty()
+    if snapshot_session_id.is_empty() || snapshot_project_id.is_empty() {
+        return Ok(None);
+    }
+    let aliases = Registry::aliases(db)?;
+    let stored_project_id = aliases.stored_id(snapshot_project_id);
+    if stored_project_id.is_empty()
         || task.parent_session_id != snapshot_session_id
-        || task.slice.project_id != snapshot_project_id
+        || task.slice.project_id != stored_project_id
     {
         return Ok(None);
     }
@@ -82,7 +87,7 @@ pub(super) fn load_from_db(
     };
     let Some(telemetry) = db.latest_pm_work_skill_telemetry(
         snapshot_session_id,
-        snapshot_project_id,
+        stored_project_id,
         &task.slice.slice_id,
         session_id,
         turn_id,
@@ -94,7 +99,7 @@ pub(super) fn load_from_db(
         &telemetry,
         task.attempt.saturating_add(1),
         session_id,
-        snapshot_project_id,
+        stored_project_id,
         turn_id,
     ))
 }
@@ -123,7 +128,7 @@ fn project_skill_evidence(
         return None;
     }
     let catalog = selected.get("catalog").and_then(Value::as_object);
-    let status = match (
+    let base_status = match (
         parse_delivery_status(selected.get("catalogStatus")),
         catalog.and_then(|c| parse_delivery_status(c.get("status"))),
     ) {
@@ -158,6 +163,11 @@ fn project_skill_evidence(
         .and_then(opt_positive_u64);
     let counts = project_counts(catalog);
     let skills = project_skills(selected, catalog, prompt_dispatched);
+    let status = if has_failed_or_missing_skill(selected, catalog, &skills) {
+        "failed"
+    } else {
+        base_status
+    };
     Some(json!({
         "schema": 1,
         "status": status,
@@ -183,6 +193,28 @@ fn project_skill_evidence(
         "counts": counts,
         "skills": skills,
     }))
+}
+
+fn has_failed_or_missing_skill(
+    attempt: &Map<String, Value>,
+    catalog: Option<&Map<String, Value>>,
+    projected: &[Value],
+) -> bool {
+    let entry_failed = |entry: &Map<String, Value>| {
+        parse_delivery_status(entry.get("status")) == Some("failed") || opt_bool(entry, "missing")
+    };
+    projected
+        .iter()
+        .filter_map(Value::as_object)
+        .any(entry_failed)
+        || attempt
+            .get("skills")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().filter_map(Value::as_object).any(entry_failed))
+        || catalog
+            .and_then(|cat| cat.get("skills"))
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().filter_map(Value::as_object).any(entry_failed))
 }
 
 fn select_attempt(attempts: &[Value]) -> Option<&Map<String, Value>> {

@@ -437,7 +437,6 @@ function Workspace() {
     keepRightInlineAfterMirror,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
-  const narrowFullScreenDock = isNarrowSingleScreenDock(viewportWidth, viewport.phone);
   const sideChatFallback =
     panel && hasSideChat && (!hasSessionDock || layout.rightTab === "side-chat")
       ? panel
@@ -698,9 +697,7 @@ function Workspace() {
               onCloseAutoFocus={(event) => focusParentAfterSheet(event, sideChatFallback)}
               className={cn(
                 "gap-0 p-0 data-[side=right]:sm:max-w-none",
-                narrowFullScreenDock
-                  ? "data-[side=right]:w-full"
-                  : "data-[side=right]:w-[min(400px,85vw)]",
+                "data-[side=right]:w-[min(400px,85vw)] data-[side=right]:has-[[data-part=dock][data-full-screen=true]]:w-full",
               )}
               data-testid="right-sheet"
               onInteractOutside={keepOpenOnToast}
@@ -712,7 +709,8 @@ function Workspace() {
                   sessionId={panel}
                   width="100%"
                   fill
-                  mobileFullScreen={narrowFullScreenDock}
+                  mobileFullScreen={viewport.phone}
+                  fullScreenResults={isNarrowSingleScreenDock(viewportWidth, viewport.phone)}
                   allowCloseButton
                   allowSessionTabs={hasSessionDock}
                 />

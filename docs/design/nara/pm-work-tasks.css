@@ -17,6 +17,25 @@
 .naraPmStatus[data-tone="needs"]{color:var(--amb)}
 .naraPmStatus[data-tone="running"]{color:var(--fg)}
 .naraPmStatus[data-tone="done"]{color:var(--green)}
+.naraPmStatus[data-tone="failed"]{color:var(--red)}
+.naraPmResultsWrap,.naraPmResultsList{display:flex;flex-direction:column;gap:var(--s2_5u);min-width:0}
+.naraPmResultCard{gap:var(--s2u)}
+.naraPmResultCard .naraPmCardHead{flex-wrap:wrap;align-items:flex-start}
+.naraPmResultTitleGroup{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--s1_5u);min-width:0}
+.naraPmResultKind,.naraPmResultPersistNote{font-size:var(--t1);color:var(--fg3);font-variant-numeric:tabular-nums}
+.naraPmResultBadges{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1_5u);flex:none}
+.naraPmTotalsGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(64px,1fr));gap:var(--s1_5u);min-width:0}
+.naraPmTotalCell{display:flex;flex-direction:column;gap:var(--s0_5u);padding:var(--s2u);border-radius:var(--r2);background:var(--well);min-width:0}
+.naraPmTotalCell small{font-size:var(--t1);color:var(--fg3)}
+.naraPmTotalCell strong{font-size:var(--t3);font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums}
+.naraPmTotalCell[data-tone="done"] strong{color:var(--green)}
+.naraPmTotalCell[data-tone="failed"] strong{color:var(--red)}
+.naraPmTotalCell[data-tone="needs"] strong{color:var(--amb)}
+.naraPmResultKv{grid-template-columns:minmax(64px,auto) minmax(0,1fr)}
+.naraPmResultToneText[data-tone="done"]{color:var(--green)}
+.naraPmResultToneText[data-tone="failed"]{color:var(--red)}
+.naraPmResultToneText[data-tone="needs"]{color:var(--amb)}
+.naraPmResultCard .naraPmCardActions{align-items:center}
 .naraPmDeskRailHost{display:flex;flex-direction:column;padding:var(--s3u);height:100%;box-sizing:border-box;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .naraPmBackBar{display:flex;align-items:center;justify-content:space-between;gap:var(--s2u);padding:var(--s2u) var(--s3u);border-bottom:1px solid var(--line);background:var(--bg);flex:none;min-width:0}
 .naraPmBackGroup{display:flex;align-items:center;gap:var(--s1_5u);min-width:0}
