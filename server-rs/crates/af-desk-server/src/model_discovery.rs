@@ -3442,7 +3442,14 @@ mod tests {
             .subscription_models_cached(&data_dir, &[], Some("host:codex"))
             .await;
         assert_eq!(first.len(), 1);
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !cache.is_in_revalidation_cooldown("account:host:codex", std::time::Instant::now()) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the failed account refresh to start its cooldown"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(
             fs::read_to_string(&count_file)
                 .unwrap_or_default()
@@ -3450,11 +3457,10 @@ mod tests {
                 .count(),
             1
         );
-        assert!(cache.is_in_revalidation_cooldown("account:host:codex", std::time::Instant::now()));
         let _second = cache
             .subscription_models_cached(&data_dir, &[], Some("host:codex"))
             .await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(cache.in_flight.lock().expect("lock").is_empty());
         assert_eq!(
             fs::read_to_string(&count_file)
                 .unwrap_or_default()
