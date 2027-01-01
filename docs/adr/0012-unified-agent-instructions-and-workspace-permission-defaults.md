@@ -80,11 +80,13 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | 정책 (`TurnPermissionPolicy`) | 적용 대상 | `claude` | `codex` | `agy` (ACP) | `grok` |
 | --- | --- | --- | --- | --- | --- |
 | `ReadOnly` | `ToolProfile::ReadOnlyExplorer` (`orchestrator`, `pm`, `explorer`, `researcher`, `readonly`, `read-only`), `plan_mode`, 또는 유효 권한이 `read_only`인 `WriteWorker` | 세션: `--tools Read,Grep,Glob --permission-mode dontAsk`; 봇·룸(`IsolationScope::Bot` + `ReadOnlyExplorer`): `--tools Read,Grep,Glob,WebSearch,WebFetch --allowedTools Read,Grep,Glob,WebSearch,WebFetch` | `--sandbox read-only` (재개 턴 `-c sandbox_mode="read-only"`) | 서버가 macOS 샌드박스로 감싼다. 쓸 수 없으면 거절한다(`providers.agy_read_only`, ADR-0024 §2.5) | `plan`(승인 거절 실행은 `dontAsk`) + `read_file,grep,list_dir` |
-| `UnattendedReject` | `ToolProfile::NoTools`로 좁힌 실행. 세션 역할은 이 프로필을 쓰지 않는다 | `--tools "" --permission-mode dontAsk` | `--sandbox read-only` (재개 `-c sandbox_mode="read-only"`) + `-c approval_policy="never"` | `ReadOnly`와 같은 샌드박스 + 권한 요청 즉시 `reject_once` (`interaction_*`는 `cancelled`) | `dontAsk` + 빈 도구 목록 |
+| `UnattendedReject` | `ToolProfile::NoTools`로 좁힌 실행. 세션 역할은 이 프로필을 쓰지 않는다 | `--tools "" --permission-mode dontAsk` | `--sandbox read-only` (재개 `-c sandbox_mode="read-only"`) + `-c approval_policy="never"` + 아래 `NoTools` 인자 | `ReadOnly`와 같은 샌드박스 + 권한 요청 즉시 `reject_once` (`interaction_*`는 `cancelled`) | `dontAsk` + 빈 도구 목록 |
 | `Supervised` | 유효 권한이 `supervised`인 `WriteWorker` | 승인 질문을 Desk로 넘긴다(`--permission-prompt-tool stdio`). 승인 거절 실행은 `--permission-mode dontAsk` | `--sandbox read-only`(재개 `-c sandbox_mode="read-only"`) + `-c approval_policy="never"` | `--sandbox` + `WriteWorker` 기본 가드(`interaction_*` 취소, `toolCallId` 부재 거절) | `default`(승인 거절 실행은 `dontAsk`) |
 | `WorkspaceAutoEdit` (옵션 1 기본) | 유효 권한이 `auto`인 `WriteWorker` | `--permission-mode auto` (헤드리스 `-p`에서도 워크스페이스 내 빌드·테스트·QA 명령 허용, 자동 모드 안전 경계 유지) | `-c sandbox_mode="workspace-write" -c approval_policy="never"` | 워크스페이스 작업 허용 (`WriteWorker` 가드 유지) | `acceptEdits`(승인 거절 실행은 `dontAsk`) |
 | `FullBypass` (원클릭 Dangerous) | 유효 권한이 `full`인 `WriteWorker` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | 전체 도구 허용 (비활성/세션 불일치/`cancelling`/잘못된 요청 가드 유지) | `bypassPermissions` |
 | `BotWorkspaceWrite` | 격리 작업 폴더의 봇 턴(ADR-0024 §2.3) | ADR-0024 §2.4 | ADR-0024 §2.4 | ADR-0024 §2.4 | ADR-0024 §2.4 |
+
+   - **Codex `NoTools` (#4998):** 읽기 전용 샌드박스는 셸 실행과 파일 읽기를 막지 않는다. 그래서 정책과 무관하게 `ToolProfile::NoTools`이면 `-c features.view_image=false`, `-c features.image_generation=false`, `-c agents.enabled=false`, `-c features.shell_tool=false`, `-c features.unified_exec=false`, `-c web_search="disabled"`를 더한다. 예외는 둘이다. 이미지가 아닌 첨부가 있는 턴은 첨부를 읽을 방법이 셸뿐이라 셸 두 항목을 끄지 않는다. 요청에 웹 주소가 있어 `--search`를 받은 턴은 웹 검색을 끄지 않는다. 연결한 제품 MCP 도구와 이미지 첨부(`-i`)는 그대로 쓴다.
 
 2. **보호 대상 격리 유지**
    - `ReadOnlyExplorer`는 `autonomy` 값과 무관하게 항상 `TurnPermissionPolicy::ReadOnly`로 고정해 오케스트레이터·탐색기 역할이 임의로 파일을 수정하지 못하게 막는다.

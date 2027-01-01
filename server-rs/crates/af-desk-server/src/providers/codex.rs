@@ -94,6 +94,43 @@ pub const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "--",
 ];
 
+const CODEX_NO_TOOLS_ARGS: &[&str] = &[
+    "-c",
+    "features.view_image=false",
+    "-c",
+    "features.image_generation=false",
+    "-c",
+    "agents.enabled=false",
+];
+
+const CODEX_NO_SHELL_ARGS: &[&str] = &[
+    "-c",
+    "features.shell_tool=false",
+    "-c",
+    "features.unified_exec=false",
+];
+
+const CODEX_NO_WEB_SEARCH_ARGS: &[&str] = &["-c", "web_search=\"disabled\""];
+
+fn codex_no_tools_args(
+    request: &TurnRequest<'_>,
+    web_search_granted: bool,
+) -> impl Iterator<Item = String> {
+    let no_tools = request.permission.profile() == ToolProfile::NoTools;
+    let needs_shell_to_read_attachment = request.attachments.iter().any(|att| !att.is_image);
+    [
+        (no_tools, CODEX_NO_TOOLS_ARGS),
+        (
+            no_tools && !needs_shell_to_read_attachment,
+            CODEX_NO_SHELL_ARGS,
+        ),
+        (no_tools && !web_search_granted, CODEX_NO_WEB_SEARCH_ARGS),
+    ]
+    .into_iter()
+    .filter(|(applies, _)| *applies)
+    .flat_map(|(_, args)| args.iter().map(|arg| (*arg).to_string()))
+}
+
 fn read_codex_flag_value<'a>(
     args: &'a [String],
     index: usize,
@@ -1262,6 +1299,7 @@ impl TurnLauncher for CodexAdapter {
             self.permission_plan_for_scope(request.permission, request.isolation)
                 .into_args(clean_resume.is_some()),
         );
+        args.extend(codex_no_tools_args(request, enable_web_search));
         let mut env = request.account_env.env.clone();
         match request.isolation {
             IsolationScope::AfWorker => {}
