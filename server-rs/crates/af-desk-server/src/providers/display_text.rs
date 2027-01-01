@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use super::drivers::{ProviderCli, TurnHandles, run_turn, run_turn_with_evidence};
+use super::drivers::TurnHandles;
 use super::{SupportedProvider, TurnExecutionEvidenceSink, TurnTransport};
 use crate::cli_turn_types::{CliTurnError, ProviderCliOutput};
 
@@ -25,51 +25,75 @@ pub fn one_shot_text_effort(provider: SupportedProvider) -> Option<&'static str>
         .or_else(|| provider.text_only_one_shot_effort())
 }
 
-pub async fn run_one_shot_text_turn(
-    provider: SupportedProvider,
-    cli: &ProviderCli,
-    mut transport: TurnTransport,
-    mut handles: TurnHandles<'_>,
-) -> Result<ProviderCliOutput, CliTurnError> {
-    if provider
-        .descriptor()
-        .capabilities
-        .display_only_text
-        .is_none()
-    {
-        return run_turn(cli, &transport, handles, |_| {}).await;
+pub struct OneShotTextWatch(Option<ToolRequestStop>);
+
+struct ToolRequestStop {
+    evidence: TurnExecutionEvidenceSink,
+    stop_tx: oneshot::Sender<()>,
+    caller_cancel: Option<oneshot::Receiver<()>>,
+}
+
+impl OneShotTextWatch {
+    pub fn attach(
+        provider: SupportedProvider,
+        transport: &mut TurnTransport,
+        handles: &mut TurnHandles<'_>,
+    ) -> Self {
+        if provider
+            .descriptor()
+            .capabilities
+            .display_only_text
+            .is_none()
+        {
+            return Self(None);
+        }
+        if let TurnTransport::AcpSession { plan, .. } = transport {
+            plan.private_store = true;
+        }
+        let (stop_tx, stop_rx) = oneshot::channel();
+        Self(Some(ToolRequestStop {
+            evidence: TurnExecutionEvidenceSink::default(),
+            stop_tx,
+            caller_cancel: handles.cancel_rx.replace(stop_rx),
+        }))
     }
-    if let TurnTransport::AcpSession { plan, .. } = &mut transport {
-        plan.private_store = true;
+
+    pub fn evidence(&self) -> Option<TurnExecutionEvidenceSink> {
+        self.0.as_ref().map(|stop| stop.evidence.clone())
     }
-    let evidence = TurnExecutionEvidenceSink::default();
-    let (stop_tx, stop_rx) = oneshot::channel();
-    let caller_cancel = handles.cancel_rx.replace(stop_rx);
-    let mut turn = std::pin::pin!(run_turn_with_evidence(
-        cli,
-        &transport,
-        handles,
-        Some(evidence.clone()),
-        |_| {},
-    ));
-    tokio::select! {
-        biased;
-        () = wait_tool_request(&evidence) => {}
-        () = wait_caller_cancel(caller_cancel) => {
-            let _ = stop_tx.send(());
+
+    pub async fn run(
+        self,
+        turn: impl Future<Output = Result<ProviderCliOutput, CliTurnError>>,
+    ) -> Result<ProviderCliOutput, CliTurnError> {
+        let Some(ToolRequestStop {
+            evidence,
+            stop_tx,
+            caller_cancel,
+        }) = self.0
+        else {
             return turn.await;
+        };
+        let mut turn = std::pin::pin!(turn);
+        tokio::select! {
+            biased;
+            () = wait_tool_request(&evidence) => {}
+            () = wait_caller_cancel(caller_cancel) => {
+                let _ = stop_tx.send(());
+                return turn.await;
+            }
+            result = &mut turn => {
+                return if has_tool_request(&evidence) {
+                    Err(tool_requested_error())
+                } else {
+                    result
+                };
+            }
         }
-        result = &mut turn => {
-            return if has_tool_request(&evidence) {
-                Err(tool_requested_error())
-            } else {
-                result
-            };
-        }
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(STOP_GRACE, &mut turn).await;
+        Err(tool_requested_error())
     }
-    let _ = stop_tx.send(());
-    let _ = tokio::time::timeout(STOP_GRACE, &mut turn).await;
-    Err(tool_requested_error())
 }
 
 fn has_tool_request(evidence: &TurnExecutionEvidenceSink) -> bool {
@@ -107,6 +131,7 @@ mod tests {
     use super::*;
     use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
     use crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext;
+    use crate::providers::drivers::{ProviderCli, run_turn_with_evidence};
     use crate::providers::{
         AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
         TurnInstructions, TurnRequest,
@@ -170,7 +195,7 @@ done
             "title".to_string(),
             EffectiveInstructions::empty_for_compat(),
         );
-        let transport = provider
+        let mut transport = provider
             .try_launch_in(
                 Some(&data_dir),
                 &TurnRequest {
@@ -207,7 +232,7 @@ done
                 },
             )
             .expect("launch");
-        let handles = TurnHandles {
+        let mut handles = TurnHandles {
             provider_label: provider.id(),
             disabled_providers: &[],
             heartbeat_interval: Duration::from_secs(5),
@@ -217,9 +242,17 @@ done
             launch_gate: None,
             cancel_rx: None,
         };
+        let watch = OneShotTextWatch::attach(provider, &mut transport, &mut handles);
+        let evidence = watch.evidence();
         tokio::time::timeout(
             Duration::from_secs(10),
-            run_one_shot_text_turn(provider, &cli, transport, handles),
+            watch.run(run_turn_with_evidence(
+                &cli,
+                &transport,
+                handles,
+                evidence,
+                |_| {},
+            )),
         )
         .await
         .expect("turn must stop by itself")

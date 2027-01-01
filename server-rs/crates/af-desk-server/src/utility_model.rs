@@ -23,9 +23,9 @@ use crate::providers::contract::{
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
-    display_text::{one_shot_text_effort, run_one_shot_text_turn},
+    display_text::{OneShotTextWatch, one_shot_text_effort},
     display_text_supported,
-    drivers::{ProviderCli, TurnHandles},
+    drivers::{ProviderCli, TurnHandles, run_turn_with_evidence},
 };
 use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 use crate::session_state::SessionRuntimeState;
@@ -611,7 +611,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                 TurnPermissionPolicy::UnattendedReject,
                 true,
             );
-            let transport = provider
+            let mut transport = provider
                 .try_launch_in(
                     Some(&self.data_dir),
                     &TurnRequest {
@@ -646,7 +646,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let disabled_providers =
                 af_desk_db::settings::disabled_providers_from_settings(&settings);
-            let handles = TurnHandles {
+            let mut handles = TurnHandles {
                 provider_label: provider.id(),
                 disabled_providers: &disabled_providers,
                 heartbeat_interval: state.progress_heartbeat_interval(),
@@ -658,8 +658,15 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             };
             let outer_budget = request.timeout_ms.clamp(100, DEFAULT_UTILITY_TIMEOUT_MS);
             let inner_timeout_ms = outer_budget.saturating_sub(500).max(50);
-            let mut turn_fut =
-                std::pin::pin!(run_one_shot_text_turn(provider, &cli, transport, handles));
+            let watch = OneShotTextWatch::attach(provider, &mut transport, &mut handles);
+            let evidence = watch.evidence();
+            let mut turn_fut = std::pin::pin!(watch.run(run_turn_with_evidence(
+                &cli,
+                &transport,
+                handles,
+                evidence,
+                |_| {},
+            )));
             let out = tokio::select! {
                 biased;
                 _ = estop_rx.changed() => {

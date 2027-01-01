@@ -32,8 +32,8 @@ use crate::http_primitives::run_db;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
-    display_text::{one_shot_text_effort, run_one_shot_text_turn},
-    drivers::{ProviderCli, TurnHandles},
+    display_text::{OneShotTextWatch, one_shot_text_effort},
+    drivers::{ProviderCli, TurnHandles, run_turn_with_evidence},
 };
 use crate::routes_batch3::qa_summary_turn::{
     ModelOneShotRequest, ModelOneShotResponse, ProposedQaToolCall, QaSummaryTurnParams,
@@ -906,7 +906,7 @@ impl HostTextOnlyModelExecutor {
                     },
                 );
             });
-            let transport = provider
+            let mut transport = provider
                 .try_launch_in(
                     Some(&self.data_dir),
                     &TurnRequest {
@@ -944,7 +944,7 @@ impl HostTextOnlyModelExecutor {
             });
             let disabled_providers =
                 af_desk_db::settings::disabled_providers_from_settings(&one_shot_settings);
-            let handles = TurnHandles {
+            let mut handles = TurnHandles {
                 provider_label: &pid,
                 disabled_providers: &disabled_providers,
                 heartbeat_interval,
@@ -956,8 +956,15 @@ impl HostTextOnlyModelExecutor {
                     .map(|gate| gate as &crate::providers::drivers::LaunchGate<'_>),
                 cancel_rx: Some(acp_cancel_rx),
             };
-            let mut turn_fut =
-                std::pin::pin!(run_one_shot_text_turn(provider, &cli, transport, handles));
+            let watch = OneShotTextWatch::attach(provider, &mut transport, &mut handles);
+            let evidence = watch.evidence();
+            let mut turn_fut = std::pin::pin!(watch.run(run_turn_with_evidence(
+                &cli,
+                &transport,
+                handles,
+                evidence,
+                |_| {},
+            )));
             let out = tokio::select! {
                 biased;
                 _ = async {
