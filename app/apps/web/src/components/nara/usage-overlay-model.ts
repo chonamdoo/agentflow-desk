@@ -1055,6 +1055,10 @@ export function computeAccountReportGroups(
     else dailyMap.set(key, [row]);
   }
 
+  const serverLabels = new Map((report.series.provider ?? []).map((s) => [s.key, s.label]));
+  const providerName = (id: string) =>
+    serverLabels.get(id) || resolveProviderDisplayName(id, providers);
+
   const cards: UsageAccountReportCard[] = [];
   const attributedByProvider = new Map<
     string,
@@ -1104,7 +1108,7 @@ export function computeAccountReportGroups(
       key,
       hostId: h,
       provider: bucket.provider,
-      providerDisplayName: resolveProviderDisplayName(bucket.provider, providers),
+      providerDisplayName: providerName(bucket.provider),
       accountId: bucket.accountId,
       accountLabel: isInternal ? (lang === "ko" ? "내 계정" : "My account") : rawLabel,
       accountSource: bucket.accountSource ?? null,
@@ -1162,7 +1166,7 @@ export function computeAccountReportGroups(
         key,
         hostId: h,
         provider,
-        providerDisplayName: resolveProviderDisplayName(provider, providers),
+        providerDisplayName: providerName(provider),
         accountId,
         accountLabel: isInternal ? (lang === "ko" ? "내 계정" : "My account") : rawLabel,
         accountSource: s.accountSource ?? null,
@@ -1213,7 +1217,7 @@ export function computeAccountReportGroups(
           key: buildAccountSelectionKey(h, pSeries.key, "__unattributed__"),
           hostId: h,
           provider: pSeries.key,
-          providerDisplayName: resolveProviderDisplayName(pSeries.key, providers),
+          providerDisplayName: providerName(pSeries.key),
           accountId: "__unattributed__",
           accountLabel: lang === "ko" ? "계정 미확인" : "Unattributed",
           accountSource: null,
