@@ -1423,16 +1423,18 @@ async fn pr_feedback_conflict_is_reported_while_a_delivered_review_is_still_open
 
 #[tokio::test]
 async fn pr_feedback_inbox_summary_appears_only_when_a_model_wrote_it() {
-    for (label, provider, expected_calls, reused_in_prompts) in [
-        ("summary-auto", "auto", 0, "0"),
-        ("summary-model", "claude", 1, "1"),
-        ("summary-display-only", "agy", 1, "0"),
+    let sandboxed_calls = usize::from(cfg!(target_os = "macos"));
+    for (label, provider, sandbox, expected_calls, reused_in_prompts) in [
+        ("summary-auto", "auto", true, 0, "0"),
+        ("summary-model", "claude", false, 1, "1"),
+        ("summary-display-only", "agy", true, sandboxed_calls, "0"),
+        ("summary-sandbox-off", "agy", false, 0, "0"),
     ] {
         let (root, runtime, _pid, sid) = test_runtime(
             label,
             json!({
                 "sessions": { "prFeedback": true },
-                "providers": { "allowlist": [
+                "providers": { "agyReadOnlySandbox": sandbox, "allowlist": [
                     { "provider": "claude", "model": "haiku-4.5" },
                     { "provider": "agy", "model": "default" }
                 ] },
