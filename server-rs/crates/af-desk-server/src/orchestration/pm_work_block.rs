@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_protocol::policy::{PolicyDenyReason, StopInput};
+use af_redact::redact_sensitive_text_untruncated;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
@@ -30,14 +32,30 @@ use crate::session_extensions::BlockedRun;
 pub const WORKER_PERMISSION: &str = "worker_permission";
 pub const WORKER_NOT_ATTACHED: &str = "worker_not_attached";
 pub const REVIEWERS_MISSING: &str = "reviewers_missing";
+pub const REVIEWER_AUTH_MISSING: &str = "reviewer_auth_missing";
+pub const RUN_BLOCKED: &str = "run_blocked";
 
 const PROJECT_PERMISSION: &str = "project_permission";
 const PERMISSION_LIMITS: &str = "permission_limits";
 const INBOX: &str = "inbox";
 const REVIEWER_CHECK: &str = "host.reviewers";
+const REVIEWER_AUTH_CHECK: &str = "host.reviewer_auth";
 const REVIEWER_CHECK_MAX_AGE: Duration = Duration::from_secs(60);
 const REVIEWER_CHECK_WAIT: Duration = Duration::from_secs(3);
 const REVIEWER_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_UNAVAILABLE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ReviewUnavailableDiagnosis {
+    pub reviewer: String,
+    pub cause: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub evidence: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkBlock {
@@ -161,7 +179,7 @@ pub struct PlanWarnings<'a> {
     db: &'a Arc<DeskDb>,
     data_dir: &'a Path,
     project_id: &'a str,
-    reviewers: OnceCell<Option<Value>>,
+    reviewers: OnceCell<Vec<Value>>,
 }
 
 impl<'a> PlanWarnings<'a> {
@@ -194,15 +212,21 @@ impl<'a> PlanWarnings<'a> {
                 }
             }
         }
-        warnings.extend(self.reviewers().await.clone());
+        for warning in self.reviewers().await {
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
+        }
         warnings
     }
 
-    async fn reviewers(&self) -> &Option<Value> {
+    async fn reviewers(&self) -> &[Value] {
         self.reviewers
             .get_or_init(|| async {
-                let cwd = project_cwd(self.db, self.data_dir, self.project_id).await?;
-                reviewer_warning(self.data_dir, &cwd).await
+                let Some(cwd) = project_cwd(self.db, self.data_dir, self.project_id).await else {
+                    return Vec::new();
+                };
+                reviewer_warnings(self.data_dir, &cwd).await
             })
             .await
     }
@@ -218,15 +242,18 @@ async fn project_cwd(db: &Arc<DeskDb>, data_dir: &Path, project_id: &str) -> Opt
         .ok()
 }
 
-type ReviewerCheck = watch::Receiver<Option<Option<Value>>>;
+type ReviewerCheck = watch::Receiver<Option<Vec<Value>>>;
 type ReviewerChecks = HashMap<(PathBuf, PathBuf), (Instant, ReviewerCheck)>;
 static REVIEWER_CHECKS: LazyLock<Mutex<ReviewerChecks>> = LazyLock::new(Mutex::default);
 
-async fn reviewer_warning(data_dir: &Path, cwd: &Path) -> Option<Value> {
+async fn reviewer_warnings(data_dir: &Path, cwd: &Path) -> Vec<Value> {
     let mut check = reviewer_check(data_dir, cwd);
     let read = check.wait_for(Option::is_some);
     let read = tokio::time::timeout(REVIEWER_CHECK_WAIT, read).await;
-    read.ok()?.ok()?.clone().flatten()
+    read.ok()
+        .and_then(Result::ok)
+        .and_then(|value| value.clone())
+        .unwrap_or_default()
 }
 
 fn reviewer_check(data_dir: &Path, cwd: &Path) -> ReviewerCheck {
@@ -242,13 +269,13 @@ fn reviewer_check(data_dir: &Path, cwd: &Path) -> ReviewerCheck {
     checks.insert(key, (Instant::now(), check.clone()));
     let (data_dir, cwd) = (data_dir.to_path_buf(), cwd.to_path_buf());
     tokio::spawn(async move {
-        let _ = done.send(Some(read_reviewer_warning(&data_dir, &cwd).await));
+        let _ = done.send(Some(read_reviewer_warnings(&data_dir, &cwd).await));
     });
     check
 }
 
-async fn read_reviewer_warning(data_dir: &Path, cwd: &Path) -> Option<Value> {
-    let out = invoke_af_with_options(AfInvokeOptions {
+async fn read_reviewer_warnings(data_dir: &Path, cwd: &Path) -> Vec<Value> {
+    let Ok(out) = invoke_af_with_options(AfInvokeOptions {
         home_dir: data_dir,
         cwd,
         argv: &["doctor".to_string()],
@@ -260,22 +287,225 @@ async fn read_reviewer_warning(data_dir: &Path, cwd: &Path) -> Option<Value> {
         publish_credential: None,
     })
     .await
-    .ok()?;
-    let report: Value = serde_json::from_str(out.stdout.trim()).ok()?;
-    let found = report
-        .pointer("/doctor/checks")?
-        .as_array()?
+    else {
+        return Vec::new();
+    };
+    let Ok(report) = serde_json::from_str::<Value>(out.stdout.trim()) else {
+        return Vec::new();
+    };
+    reviewer_warnings_from_report(&report)
+}
+
+pub fn redact_diagnostic_text(raw: &str) -> String {
+    let redacted = redact_sensitive_text_untruncated(raw);
+    mask_user_home_paths(&redacted)
+}
+
+fn mask_user_home_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let next = ["/Users/", "/home/"]
+            .into_iter()
+            .filter_map(|prefix| rest.find(prefix).map(|idx| (idx, prefix)))
+            .min_by_key(|(idx, _)| *idx);
+        let Some((idx, prefix)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        let after_prefix = &rest[idx + prefix.len()..];
+        let seg_len = after_prefix
+            .find(|ch: char| {
+                ch == '/' || ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ',' | ';')
+            })
+            .unwrap_or(after_prefix.len());
+        if seg_len > 0 {
+            out.push_str("<home>");
+            rest = &after_prefix[seg_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after_prefix;
+        }
+    }
+    out
+}
+
+pub fn reviewer_warnings_from_report(report: &Value) -> Vec<Value> {
+    let Some(checks) = report.pointer("/doctor/checks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    if let Some(found) = checks.iter().find(|check| check["id"] == REVIEWER_CHECK) {
+        let fix = found["fix"]
+            .as_str()
+            .map(str::trim)
+            .filter(|fix| !fix.is_empty())
+            .map(redact_diagnostic_text)
+            .map(|fix| format!(" 고치는 명령: {fix}"))
+            .unwrap_or_default();
+        warnings.push(warning_json(
+            REVIEWERS_MISSING,
+            &format!(
+                "결과를 검토할 제공자가 모자라 이대로는 완료까지 갈 수 없어요. 제공자 2곳을 준비해 주세요.{fix}"
+            ),
+            None,
+        ));
+    }
+    for found in checks
         .iter()
-        .find(|check| check["id"] == REVIEWER_CHECK)?;
-    let fix = found["fix"]
-        .as_str()
-        .map(|fix| format!(" 고치는 명령: {fix}"))
+        .filter(|check| check["id"] == REVIEWER_AUTH_CHECK)
+    {
+        let subject = found["subject"]
+            .as_str()
+            .map(str::trim)
+            .filter(|subject| !subject.is_empty())
+            .map(redact_diagnostic_text)
+            .unwrap_or_else(|| "리뷰어".to_string());
+        let fix = found["fix"]
+            .as_str()
+            .map(str::trim)
+            .filter(|fix| !fix.is_empty())
+            .map(redact_diagnostic_text)
+            .map(|fix| format!(" 준비 방법: {fix}"))
+            .unwrap_or_default();
+        let warning = warning_json(
+            REVIEWER_AUTH_MISSING,
+            &format!(
+                "{subject} 리뷰어의 인증 정보가 이 환경에 없어요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행되므로, 별도 환경 변수나 인증 준비가 없으면 검토 단계에서 막힐 수 있어요.{fix}"
+            ),
+            None,
+        );
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    warnings
+}
+
+pub fn review_unavailable_block(diagnosis: &ReviewUnavailableDiagnosis) -> WorkBlock {
+    let reviewer = redact_diagnostic_text(diagnosis.reviewer.trim());
+    let reviewer = if reviewer.is_empty() {
+        "리뷰어".to_string()
+    } else {
+        reviewer
+    };
+    let detail = diagnosis
+        .evidence
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| format!(" ({})", redact_diagnostic_text(text)))
         .unwrap_or_default();
-    Some(warning_json(
-        REVIEWERS_MISSING,
-        &format!(
-            "결과를 검토할 제공자가 모자라 이대로는 완료까지 갈 수 없어요. 제공자 2곳을 준비해 주세요.{fix}"
+    let text = if diagnosis.cause == "not_authenticated" {
+        format!(
+            "{reviewer} 리뷰어 인증이 필요해요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행되므로, 별도 환경 변수나 인증 정보를 설정해 주세요.{detail}"
+        )
+    } else {
+        let cause = redact_diagnostic_text(diagnosis.cause.trim());
+        format!("{reviewer} 리뷰어가 결과를 내지 못해 막혔어요({cause}).{detail}")
+    };
+    WorkBlock {
+        reason: RUN_BLOCKED,
+        text,
+        unblock: None,
+    }
+}
+
+pub fn provider_unavailable_block(detail: Option<&str>) -> WorkBlock {
+    let text = match detail.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(detail) => format!(
+            "제공자를 사용할 수 없어 실행이 막혔어요: {}",
+            redact_diagnostic_text(detail)
         ),
-        None,
-    ))
+        None => "제공자 또는 리뷰어를 사용할 수 없어 실행이 막혔어요. 인증 상태와 실행 환경을 확인해 주세요.".to_string(),
+    };
+    WorkBlock {
+        reason: RUN_BLOCKED,
+        text,
+        unblock: None,
+    }
+}
+
+pub fn read_latest_review_unavailable(
+    project_root: &Path,
+    run_id: &str,
+) -> Option<ReviewUnavailableDiagnosis> {
+    if !is_safe_run_id(run_id) {
+        return None;
+    }
+    let common = resolve_git_common_dir(project_root)?;
+    let review_dir = checked_real_dir_chain(&common, &["agent-flow", "runs", run_id, "review"])?;
+    let mut seqs: Vec<u64> = std::fs::read_dir(&review_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            text.strip_suffix(".unavailable.json")?.parse::<u64>().ok()
+        })
+        .collect();
+    seqs.sort_unstable();
+    seqs.reverse();
+    let seq = seqs.into_iter().next()?;
+    let name = format!("{seq}.unavailable.json");
+    let bytes = read_regular_file_bounded(&review_dir.join(name), MAX_UNAVAILABLE_BYTES as u64)?;
+    serde_json::from_slice::<ReviewUnavailableDiagnosis>(&bytes).ok()
+}
+
+fn is_safe_run_id(run_id: &str) -> bool {
+    !run_id.is_empty() && run_id != "." && run_id != ".." && !run_id.contains(['/', '\\', '\0'])
+}
+
+fn resolve_git_common_dir(project_root: &Path) -> Option<PathBuf> {
+    let out = crate::git_env::git_std_command()
+        .current_dir(project_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(out.stdout).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        project_root.join(candidate)
+    };
+    std::fs::canonicalize(resolved).ok()
+}
+
+fn checked_real_dir_chain(base: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let mut current = base.to_path_buf();
+    for part in parts {
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    Some(current)
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
 }

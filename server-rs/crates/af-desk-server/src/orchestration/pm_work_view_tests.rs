@@ -118,6 +118,7 @@ fn run(status: RunStatus) -> RunFacts {
         changed_files: None,
         activity: None,
         ended_at: None,
+        block: None,
     }
 }
 

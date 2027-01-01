@@ -68,6 +68,7 @@ pub struct RunFacts {
     pub changed_files: Option<usize>,
     pub activity: Option<String>,
     pub ended_at: Option<String>,
+    pub block: Option<WorkBlock>,
 }
 
 pub struct WorkSnapshot {
@@ -177,7 +178,7 @@ impl WorkSnapshot {
             || !self.missing_full_result_refs(task).is_empty()
     }
 
-    fn run(&self, task: &PmWorkTask) -> Option<&RunFacts> {
+    pub(super) fn run(&self, task: &PmWorkTask) -> Option<&RunFacts> {
         self.runs.get(&task.slice.slice_id)
     }
 
@@ -488,7 +489,10 @@ impl WorkSnapshot {
             (_, Some(RunStatus::NeedsYou)) => {
                 Standing::new(WorkStatus::NeedsReview, "run_needs_you")
             }
-            (_, Some(RunStatus::Blocked)) => Standing::new(WorkStatus::NeedsReview, "run_blocked"),
+            (_, Some(RunStatus::Blocked)) => match self.blocks.get(&task.slice.slice_id) {
+                Some(block) => Standing::new(WorkStatus::NeedsReview, block.reason),
+                None => Standing::new(WorkStatus::NeedsReview, "run_blocked"),
+            },
             (_, Some(RunStatus::Unknown)) | (SliceState::Unknown, None) => {
                 Standing::new(WorkStatus::NeedsReview, "start_unknown")
             }

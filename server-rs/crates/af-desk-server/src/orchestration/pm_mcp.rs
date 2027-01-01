@@ -326,6 +326,15 @@ pub trait PmMcpBackend: Send + Sync {
         Box::pin(async { Vec::new() })
     }
 
+    fn resolve_base_oid(&self) -> BoxBackendFuture<'_, Result<String, PmToolError>> {
+        Box::pin(async {
+            Err(PmToolError::new(
+                "invalid_base_oid",
+                "Base commit is required because this host cannot resolve HEAD",
+            ))
+        })
+    }
+
     fn work_tasks_enabled(&self) -> bool {
         false
     }
@@ -726,7 +735,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
         ToolAnnotations::local_write(false),
         object_schema(
             json!({
-                "baseOid": string_schema("Base commit the slices are planned against.", 64),
+                "baseOid": string_schema("Base commit OID. Optional: when omitted or blank, the project repository's current HEAD commit is resolved automatically.", 64),
                 "planId": string_schema("Optional existing unconsumed plan id to revise in place.", MAX_ID_LEN),
                 "expectedPlanSha": string_schema("Optional current plan sha for CAS when revising an existing plan.", 64),
                 "slices": {
@@ -748,7 +757,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                     "maxItems": MAX_PLAN_SLICES,
                 },
             }),
-            &["baseOid", "slices"],
+            &["slices"],
         ),
         PM_PLAN_SLICES_SCHEMA_ID,
         object_schema(
@@ -1008,6 +1017,25 @@ pub fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Resul
         ))),
         None => Ok(()),
     }
+}
+
+fn opt_base_oid(args: &Map<String, Value>) -> Result<Option<String>, PmToolError> {
+    let Some(value) = args.get("baseOid") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str().map(str::trim) else {
+        return Err(PmToolError::invalid("`baseOid` must be a string"));
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text.len() > 64 {
+        return Err(PmToolError::invalid("`baseOid` must be 1..=64 bytes"));
+    }
+    Ok(Some(text.to_string()))
 }
 
 fn opt_str(
@@ -1866,10 +1894,14 @@ impl PmShared {
             });
             chosen_workflows.push(opt_str(slice, "composition", MAX_ID_LEN)?);
         }
+        let explicit_base = opt_base_oid(args)?;
         let base_oid = if slices.iter().any(|slice| slice.work.uses_checks()) {
-            req_str(args, "baseOid", 64)?
+            match explicit_base {
+                Some(oid) => oid,
+                None => self.turn.backend.resolve_base_oid().await?,
+            }
         } else {
-            opt_str(args, "baseOid", 64)?.unwrap_or_default()
+            explicit_base.unwrap_or_default()
         };
         check_dependencies(&slices)?;
         check_task_count(&slices)?;
@@ -2579,10 +2611,7 @@ mod tests {
             .iter()
             .find(|t| t["name"] == PM_TOOL_PLAN_SLICES)
             .unwrap();
-        assert_eq!(
-            base_plan["inputSchema"]["required"],
-            json!(["baseOid", "slices"])
-        );
+        assert_eq!(base_plan["inputSchema"]["required"], json!(["slices"]));
         assert_eq!(
             base_plan["inputSchema"]["properties"]["slices"]["items"]["required"],
             json!([

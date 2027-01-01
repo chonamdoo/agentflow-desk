@@ -28,7 +28,10 @@ use super::pm_mcp::{
     start_pm_mcp_server,
 };
 use super::pm_spec;
-use super::pm_work_block::PlanWarnings;
+use super::pm_work_block::{
+    PlanWarnings, provider_unavailable_block, read_latest_review_unavailable,
+    review_unavailable_block,
+};
 use super::pm_work_plan::{
     PmWorkFields, check_dependencies, check_task_count, new_work_task, stored_slice_json,
 };
@@ -1171,6 +1174,20 @@ pub async fn read_run_facts(
                     .is_some_and(|state| state.eq_ignore_ascii_case("blocked")),
                 _ => false,
             };
+            let is_provider_unavailable = run.is_some_and(|run| {
+                run.waiting_on
+                    .as_deref()
+                    .is_some_and(|waiting| waiting.eq_ignore_ascii_case("provider"))
+                    || run
+                        .waiting_kind
+                        .as_deref()
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("provider_unavailable"))
+            });
+            let is_provider_backoff = run.is_some_and(|run| {
+                run.waiting_kind
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("provider_backoff"))
+            });
             let waits_for_person = run.is_some_and(|run| {
                 run.waiting_kind
                     .as_deref()
@@ -1199,13 +1216,30 @@ pub async fn read_run_facts(
             });
             let refusal = board_refusal(&board, project_id, slice);
             let refused = refusal.is_some();
+            let is_terminal = matches!(status, "done" | "merged" | "failed" | "cancelled");
+            let inspect_review_diag =
+                !is_terminal && (is_provider_unavailable || is_provider_backoff || is_blocked);
+            let review_block = if inspect_review_diag {
+                run_id
+                    .as_deref()
+                    .and_then(|rid| read_latest_review_unavailable(&root, rid))
+                    .map(|diag| review_unavailable_block(&diag))
+            } else {
+                None
+            };
+            let block = if !is_terminal {
+                review_block
+                    .or_else(|| is_provider_unavailable.then(|| provider_unavailable_block(None)))
+            } else {
+                None
+            };
             let facts = RunFacts {
                 status: match status {
                     "done" | "merged" => RunStatus::Done,
                     "failed" => RunStatus::Failed,
                     "cancelled" if refused => RunStatus::Refused,
                     "cancelled" => RunStatus::Cancelled,
-                    _ if is_blocked => RunStatus::Blocked,
+                    _ if is_blocked || block.is_some() => RunStatus::Blocked,
                     _ if waits_for_person => RunStatus::NeedsYou,
                     _ if run.is_none() && refused => RunStatus::Refused,
                     "unknown" => RunStatus::Unknown,
@@ -1225,6 +1259,7 @@ pub async fn read_run_facts(
                     }
                     None => RunEvidence::Unclear,
                 },
+                block,
             };
             (slice.slice_id.clone(), facts)
         })
@@ -3532,6 +3567,25 @@ impl PmMcpBackend for DeskPmBackend {
             PlanWarnings::new(&self.db, &self.data_dir, &self.project_id)
                 .read(&providers)
                 .await
+        })
+    }
+
+    fn resolve_base_oid(&self) -> BoxBackendFuture<'_, Result<String, PmToolError>> {
+        Box::pin(async move {
+            let project_root = self.project_root().await?;
+            tokio::task::spawn_blocking(move || {
+                resolve_head_oid_with_timeout(&project_root, DEFAULT_STERILE_GIT_TIMEOUT)
+            })
+            .await
+            .map_err(|_| {
+                PmToolError::new("invalid_base_oid", "Failed to resolve project HEAD commit")
+            })?
+            .map_err(|_| {
+                PmToolError::new(
+                    "invalid_base_oid",
+                    "Cannot resolve project HEAD commit; pass baseOid explicitly or initialize a git commit",
+                )
+            })
         })
     }
 

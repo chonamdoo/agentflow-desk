@@ -519,6 +519,11 @@ pub fn parse_af_status_board_for_run(
             let waiting_on = non_empty_json_str(run_obj, &["waiting_on", "waitingOn"])
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
+            let waiting_kind = run_obj
+                .get("waiting")
+                .and_then(|waiting| non_empty_json_str(waiting, &["kind"]))
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
             let branch = non_empty_json_str(run_obj, &["branch", "branchName", "branch_name"])
                 .map(ToString::to_string);
             let worktree =
@@ -548,7 +553,9 @@ pub fn parse_af_status_board_for_run(
                     worktree,
                 });
             }
-            if !waiting_on.is_empty() && waiting_on != "none" {
+            if (!waiting_on.is_empty() && waiting_on != "none")
+                || waiting_kind == "provider_unavailable"
+            {
                 return Some(PolledAfRunStatus::NeedsYou);
             }
             return Some(PolledAfRunStatus::Running);

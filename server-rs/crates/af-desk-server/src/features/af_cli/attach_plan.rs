@@ -66,6 +66,7 @@ pub struct BoardRun {
     pub worktree: Option<String>,
     pub attempt_task: Option<String>,
     pub attempt_n: u64,
+    pub waiting_on: Option<String>,
     pub waiting_kind: Option<String>,
     pub exec_args: Option<Vec<String>>,
     pub worker_path: Option<WorkerPath>,
@@ -316,6 +317,7 @@ fn parse_card(val: &Value) -> Option<BoardCard> {
 fn parse_run(val: &Value) -> Option<BoardRun> {
     let run = non_empty_str(val, "run")?;
     let (attempt_task, attempt_n) = parse_attempt(val.get("attempt"));
+    let waiting_on = non_empty_str(val, "waiting_on");
     let waiting_kind = val
         .get("waiting")
         .and_then(|w| w.get("kind"))
@@ -338,6 +340,7 @@ fn parse_run(val: &Value) -> Option<BoardRun> {
         worktree: non_empty_str(val, "worktree"),
         attempt_task,
         attempt_n,
+        waiting_on,
         waiting_kind,
         exec_args: string_vec_field(val, "exec_args"),
         worker_path: parse_worker_path(val),
@@ -509,6 +512,19 @@ pub fn plan_attach(
             };
 
             if run_row.desired.as_deref().is_some_and(|d| d != "live") {
+                decisions.push(skip(AttachSkipReason::NotIdle));
+                continue;
+            }
+
+            if run_row
+                .waiting_on
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case("provider"))
+                || run_row
+                    .waiting_kind
+                    .as_deref()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("provider_unavailable"))
+            {
                 decisions.push(skip(AttachSkipReason::NotIdle));
                 continue;
             }
