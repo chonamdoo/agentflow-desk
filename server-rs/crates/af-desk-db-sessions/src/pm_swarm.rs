@@ -1777,7 +1777,9 @@ impl SessionsDb<'_> {
                 "UPDATE pm_swarm_slices \
                  SET state = 'approved', start_attempted = 0, started_at = NULL, \
                      failure_code = NULL, failure_detail = NULL, updated_at = ?2 \
-                 WHERE slice_id = ?1 AND state = 'submitting' AND af_run_id IS NULL",
+                 WHERE slice_id = ?1 AND state = 'submitting' AND af_run_id IS NULL \
+                   AND parent_session_id IS NOT NULL \
+                   AND parent_session_id NOT IN (SELECT id FROM sessions WHERE deleted_at IS NOT NULL)",
                 params![slice_id, now],
             )?;
             if changed > 0 {
