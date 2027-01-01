@@ -2,7 +2,7 @@
 
 > 서버·러너·프로바이더 어댑터는 이 폴더에 없다. Desk 서버(임베디드 러너 허브와 프로바이더 드라이버 포함)는 Rust `server-rs/`(`af-desk-server`, `af-desk-db`)이고, TS 서버(`apps/server`)와 TS CLI(`apps/cli`)는 `1c2b7368e`에서, Electron 데스크톱(`apps/desktop`)은 `c23a631e8`에서, TS 러너(`apps/runner`)는 `27d7d6b2b`에서, TS 프로바이더(`packages/providers`)는 후속 정리에서 지웠다. 데스크톱은 `experiments/desk-gpui/`다. 저장소 전체 규칙은 루트 `AGENTS.md`를 먼저 따른다.
 
-이 파일은 `app/` 아래 남은 TypeScript 패키지(웹, 공용 패키지)를 다룰 때만 쓴다. `docs/archive-upstream/`에는 upstream 문서 둘만 남긴다. 코드 주석과 VM 설계가 인용하는 `remote-access.md`(휴대폰 접속)와 `remote-runners.md`(원격 러너)다. 둘 다 지금 코드와 다르므로 구현 근거로 쓰지 않는다. `docs/factory-loop.md`는 웹 앱이 번들하는 화면 안 안내라서(`apps/web/src/lib/factory-guide.ts:6`) 제자리에 둔다.
+이 파일은 `app/` 아래 남은 TypeScript 패키지(웹, 공용 패키지)를 다룰 때만 쓴다. `docs/archive-upstream/`에는 upstream 문서 셋만 남긴다. 코드 주석과 VM 설계가 인용하는 `remote-access.md`(휴대폰 접속)와 `remote-runners.md`(원격 러너), 소유자 결정을 기다리는 VM 샌드박스 로그인 제안 `agent-execution.md`다. 셋 다 지금 코드와 다르므로 구현 근거로 쓰지 않는다. `docs/factory-loop.md`는 웹 앱이 번들하는 화면 안 안내라서(`apps/web/src/lib/factory-guide.ts:6`) 제자리에 둔다.
 
 ## 구성
 
