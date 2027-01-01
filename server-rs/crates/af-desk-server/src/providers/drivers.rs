@@ -1767,14 +1767,21 @@ const HOST_TURN_SECTION_HEADERS: [&str; 6] = [
     AUTO_SKILLS_REMINDER_HEADER,
 ];
 
-const HOST_SKILL_NOTICE_PREFIXES: [&str; 3] = [
+const HOST_PREFIXES_WITH_USER_MESSAGE: [&str; 6] = [
     "Product skill catalog (metadata-only MCP; ",
     "Product skill catalog unavailable (reason=",
     "Project approved skills unavailable (reason=",
+    "[Open Work Items]\n",
+    "[Active AI Plan] (rev=",
+    "[Slash Command: /",
 ];
 
 fn is_host_framed_prompt(prompt: &str) -> bool {
-    starts_with_host_turn_section(prompt) && prompt.contains("\n\n[User Message]\n")
+    starts_with_host_turn_section(prompt)
+        || (HOST_PREFIXES_WITH_USER_MESSAGE
+            .iter()
+            .any(|prefix| prompt.starts_with(prefix))
+            && prompt.contains("\n\n[User Message]\n"))
 }
 
 fn starts_with_host_turn_section(prompt: &str) -> bool {
@@ -1782,9 +1789,7 @@ fn starts_with_host_turn_section(prompt: &str) -> bool {
         prompt
             .strip_prefix(header)
             .is_some_and(|rest| rest.starts_with('\n'))
-    }) || HOST_SKILL_NOTICE_PREFIXES
-        .iter()
-        .any(|prefix| prompt.starts_with(prefix))
+    })
 }
 
 pub fn is_safe_effort_token(s: &str) -> bool {
@@ -4688,6 +4693,18 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             framed_cleared.ends_with("[User Message]\ncontinue cleared"),
             "{framed_cleared}"
         );
+
+        for host_prompt in [
+            "[Turn Context]\nattachment only",
+            "[Open Work Items]\n- item\n\n[User Message]\ncontinue",
+            "[Active AI Plan] (rev=7)\n- step\n\n[User Message]\ncontinue",
+            "[Slash Command: /check]\n\nRun it\n\n[User Message]\ncontinue",
+        ] {
+            assert_eq!(
+                super::frame_prompt(host_prompt, Some("Role instructions"), None),
+                format!("[Role & Workspace Context]\nRole instructions\n\n{host_prompt}")
+            );
+        }
     }
 
     #[cfg(unix)]
