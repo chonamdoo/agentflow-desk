@@ -84,6 +84,7 @@ function MirroredToolApproval({
         sessionId={matched.sessionId}
         approvalId={matched.approvalId}
         actionHash={matched.actionHash}
+        toolApproval={matched}
         compact={!matched.notice}
         requireConfirmDialog
         scopeRevision={item.updatedAt}

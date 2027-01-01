@@ -257,6 +257,7 @@ dependencies = [
  "af-desk-core",
  "af-desk-db",
  "af-policy",
+ "af-redact",
  "af-vault",
  "bytes",
  "chrono",

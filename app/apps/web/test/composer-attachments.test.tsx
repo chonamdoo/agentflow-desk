@@ -13,7 +13,7 @@ afterEach(() => {
 });
 
 it("preserves both text and attachments when SessionComposer send fails", async () => {
-  const session = makeSession({ id: "s-err-att", status: "idle" });
+  const session = makeSession({ id: "s-err-att", status: "idle", provider: "claude" });
   const client = createMockClient();
   client.sendMessage = vi.fn(async () => {
     throw new Error("Network down");
