@@ -498,6 +498,12 @@ async fn a_resume_accepted_right_before_a_crash_is_not_sent_again() {
     for (sid, _) in &chats {
         desk.edit_reservation(sid, &resume_at(TimeDelta::minutes(-1)));
     }
+    desk.call(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "continueAfterRestart": false } })),
+    )
+    .await;
 
     let root = desk.shut_down().await;
     let db = DeskDb::open(
