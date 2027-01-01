@@ -2401,7 +2401,7 @@ mod tests {
 
         write_exec(
             &bin_dir.join("grok"),
-            "#!/bin/sh\n[ \"$1\" = models ] && printf '* grok-live-2 (default)\\n- grok-live-1\\n'\n",
+            "#!/bin/sh\n[ \"$1\" = models ] && printf 'Available models:\\n* grok-live-2 (default)\\n- grok-live-1\\n'\n",
         );
         let manual_grok = reloaded.refresh_provider(&data_dir, "grok", &[]).await;
         let grok_labels: Vec<&Value> = manual_grok.models.iter().map(|m| &m["label"]).collect();

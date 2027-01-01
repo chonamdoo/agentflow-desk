@@ -807,6 +807,7 @@ impl TurnLauncher for AgyAdapter {
                     perm.sandbox,
                 ),
                 settings_at: None,
+                write_boundary: Default::default(),
             },
             plan: Box::new(plan),
         }

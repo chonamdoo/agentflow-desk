@@ -25,6 +25,7 @@ pub mod bot_answer;
 pub use af_desk_factory::bot_chat_runner;
 pub use af_desk_factory::bot_shared;
 pub mod bot_write_scope;
+pub use af_desk_factory::attachment_mcp;
 pub use af_desk_factory::budget_alerts;
 pub use af_desk_factory::capability;
 pub use af_desk_factory::capability_status;

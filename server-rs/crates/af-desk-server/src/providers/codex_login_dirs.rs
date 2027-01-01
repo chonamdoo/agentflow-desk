@@ -434,6 +434,7 @@ network_access = true
             env_remove: &[],
             inherits_env: false,
             cwd: &cwd,
+            write_boundary: Default::default(),
         };
         let build_args = |content: &str| {
             std::fs::write(codex_home.join("config.toml"), content).expect("write config");

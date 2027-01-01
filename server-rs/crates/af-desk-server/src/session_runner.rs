@@ -111,6 +111,7 @@ mod live_tool_calls;
 
 use known_secrets::KnownSecrets;
 use live_tool_calls::{LiveToolCalls, queued_tool_calls, record_redactor, redact_text};
+pub use live_tool_calls::{redact_tool_record_text, redact_tool_record_value};
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
 const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
@@ -8222,6 +8223,7 @@ mod file_stream_tests {
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
                 settings_at: None,
+                write_boundary: Default::default(),
             };
             let actual = crate::providers::drivers::run_one_shot(
                 &cli,

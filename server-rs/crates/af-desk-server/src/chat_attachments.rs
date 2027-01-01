@@ -2484,7 +2484,7 @@ pub fn load_room_turn_attachments(
 }
 
 #[cfg(unix)]
-fn open_regular_file_openat(path: &Path) -> Option<fs::File> {
+pub fn open_regular_file_openat(path: &Path) -> Option<fs::File> {
     use rustix::fs::{Mode, OFlags, open, openat};
     let parent = path.parent()?;
     let file_name = path.file_name()?;
@@ -2505,7 +2505,7 @@ fn open_regular_file_openat(path: &Path) -> Option<fs::File> {
 }
 
 #[cfg(not(unix))]
-fn open_regular_file_openat(path: &Path) -> Option<fs::File> {
+pub fn open_regular_file_openat(path: &Path) -> Option<fs::File> {
     let parent = path.parent()?;
     let parent_meta = fs::symlink_metadata(parent).ok()?;
     if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {

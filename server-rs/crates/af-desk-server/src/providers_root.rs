@@ -69,6 +69,7 @@ pub mod power_gate;
 pub use af_desk_core::process_group;
 pub mod provider_headroom;
 pub use af_desk_core::provider_kinds;
+pub mod attachment_mcp;
 pub mod provider_secrets_store;
 pub mod provider_update;
 pub mod provider_update_auto;

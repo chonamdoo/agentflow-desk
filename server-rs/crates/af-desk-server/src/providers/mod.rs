@@ -3835,6 +3835,7 @@ pub struct ProcessSpec {
     pub env_remove: Vec<String>,
     pub login_guard: login_dirs::LoginDirGuard,
     pub settings_at: Option<usize>,
+    pub write_boundary: login_dirs::WriteBoundary,
 }
 
 fn is_redacted_process_env_key(key: &str) -> bool {
@@ -3915,6 +3916,7 @@ impl std::fmt::Debug for ProcessSpec {
             .field("env_remove", &self.env_remove)
             .field("login_guard", &self.login_guard)
             .field("settings_at", &self.settings_at)
+            .field("write_boundary", &self.write_boundary)
             .finish()
     }
 }
@@ -5741,6 +5743,7 @@ pub(crate) mod tests {
             env_remove: Vec::new(),
             login_guard: login_dirs::LoginDirGuard::default(),
             settings_at: None,
+            write_boundary: login_dirs::WriteBoundary::default(),
         };
         let dbg = format!("{spec:?}");
         for secret in [
