@@ -1594,6 +1594,8 @@ async fn assert_compact_host_notice(
     );
     visible_center(&absent, "thread-composer-card");
     let long_name = "사무실 디자인 작업용 공유 컴퓨터 ".repeat(5);
+    let decomposed = "\u{1109}\u{1162}".repeat(60);
+    let fits_two_lines = "가".repeat(33);
     for name in [
         "작업실",
         "Office-MacBook-Pro",
@@ -1601,6 +1603,8 @@ async fn assert_compact_host_notice(
         "studio-mac-seoul-b.local",
         "사무실 디자인 작업용 공유 \u{1109}\u{1162}맥북",
         "very-long-development-workstation-hostname-01",
+        fits_two_lines.as_str(),
+        decomposed.as_str(),
         long_name.as_str(),
     ] {
         app.update(cx, |app, cx| {
@@ -1625,7 +1629,12 @@ async fn assert_compact_host_notice(
             .find(|t| t.shown.ends_with("바빠요"))
             .expect("visible host pressure title");
         assert!(title.shown.starts_with(name.chars().next().unwrap()));
-        if name == long_name {
+        if name == decomposed {
+            let (first, last) = title.shown.split_once('…').expect("shortened host name");
+            assert!(first.replace("\u{1109}\u{1162}", "").is_empty());
+            let tail = last.strip_suffix("가 바빠요").unwrap();
+            assert!(!tail.is_empty() && tail.replace("\u{1109}\u{1162}", "").is_empty());
+        } else if name == long_name {
             assert!(title.shown.contains('…'));
         } else if name != "very-long-development-workstation-hostname-01" {
             assert!(
@@ -1678,10 +1687,18 @@ async fn assert_compact_host_notice(
         );
         visible_center(&folded, "host-alert-more");
     }
-    for (kind, text) in [
-        (HostPressureKind::Disk, "저장 공간이 부족해요"),
-        (HostPressureKind::Memory, "메모리가 거의 다 찼어요"),
-        (HostPressureKind::Cpu, "바빠요"),
+    for (kind, text, metric) in [
+        (
+            HostPressureKind::Disk,
+            "저장 공간이 부족해요",
+            "남은 공간 3 GB",
+        ),
+        (
+            HostPressureKind::Memory,
+            "메모리가 거의 다 찼어요",
+            "15 / 16 GB 사용 중",
+        ),
+        (HostPressureKind::Cpu, "바빠요", "CPU 94%"),
     ] {
         app.update(cx, |app, cx| {
             let snapshot = app.surface_state.host_resources.as_mut().unwrap();
@@ -1694,7 +1711,7 @@ async fn assert_compact_host_notice(
         })
         .unwrap();
         let nodes = observe_frame(cx, window);
-        for expected in [text, "남은 공간"] {
+        for expected in [text, metric, "남은 공간 3 GB"] {
             let n = nodes
                 .iter()
                 .find(|n| n.text.as_ref().is_some_and(|t| t.shown.contains(expected)))

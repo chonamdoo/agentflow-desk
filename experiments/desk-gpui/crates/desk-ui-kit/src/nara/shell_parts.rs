@@ -846,9 +846,11 @@ impl HostResourceNotice {
             let run = style.to_run(label.len());
             text.shape_line(label.into(), px(type_scale::XS2), &[run], None)
                 .width
+                .ceil()
         };
-        let bar = (center_width - space::S8U).min(nara_layout::HOST_BAR_MAX_WIDTH_PX);
-        let mut width = px(bar - space::S8U - component_size::ICON_MD - space::S2U);
+        let padding = space::S4U * 2.0;
+        let bar = (center_width - padding).min(nara_layout::HOST_BAR_MAX_WIDTH_PX);
+        let mut width = px(bar - padding - component_size::ICON_MD - space::S2U).floor();
         if !action.is_empty() {
             width -= small_width(action) + px(space::S4U + space::S3U);
         }
