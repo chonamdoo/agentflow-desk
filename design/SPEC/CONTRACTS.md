@@ -2244,7 +2244,7 @@ gates:
     - 읽기·찾기·목록 도구와 웹 검색은 CLI 기본값을 따른다. 신뢰하지 않은 폴더의 프로젝트 `allow`는 CLI가 읽지 않는다.
     - 사용자의 전역 Grok 훅은 그대로 실행된다.
     - MCP 서버: `GROK_CLAUDE_MCPS_ENABLED=false`는 Claude 설정에, `GROK_CURSOR_MCPS_ENABLED=false`는 Cursor 설정에 적힌 서버만 끈다. 프로젝트의 `.mcp.json`과 Grok `config.toml`에 적힌 서버는 끄지 않는다. 프로젝트에 적힌 서버는 사용자가 그 폴더를 신뢰한 뒤에만 CLI가 켠다. 켜진 서버의 도구는 위 훅의 `mcp__.*`가 호출마다 `ask`로 답한다.
-  - **샌드박스.** 모든 권한에서 쓰기를 작업 폴더, 그 저장소의 `.git`, 임시 폴더, Grok 홈으로 제한한다. 리눅스는 CLI에 `--sandbox workspace`를 넘긴다. macOS는 서버가 로그인 폴더를 막으려고 이미 `sandbox-exec`로 감싸고, 그 안에서는 CLI가 자기 샌드박스를 켜지 못해 시작을 거절한다. 그래서 macOS는 서버의 `sandbox-exec` 프로필이 같은 쓰기 범위를 막고, 감싼 실행에만 `--sandbox off`를 넘긴다. 감싸지 않은 실행에는 `off`를 넘기지 않는다.
+  - **샌드박스.** 일반 세션에서는 쓰기를 작업 폴더, 그 저장소의 `.git`, 임시 폴더, Grok 홈으로 제한한다. `BotWorkspaceWrite` 봇 턴은 `.git`·`.agent-flow` 쓰기를 차단하고(저장소 `.git` 디렉터리를 쓰기 허용 목록에서 제외), `cwd`가 `BotWorkspaceWrite` 경계로 검증되지 않거나 `grok-ask-first` 승인 질문 훅·macOS `sandbox-exec` 래핑을 적용할 수 없으면 프로세스를 띄우지 않고 `capability_unavailable`로 거절한다(`#5020`). macOS `BotWorkspaceWrite`의 `sandbox-exec` 프로필은 `cwd`와 임시 쓰기 경로(`/tmp`·`/var/tmp`·`TMPDIR` 등) 아래 모든 깊이의 `.git`·`.agent-flow`(대소문자 무시) 쓰기를 차단하며, `cwd`의 엄격 경로 확인 실패나 SBPL로 안전하게 표현할 수 없는 문자(`"`, `\0`, `\n`, `\r`)도 실행 전 거절한다. `GrokAdapter::launch`는 `cwd`가 있을 때 `Edit`·`Write`·`Delete`의 `.git`·`.agent-flow` `--deny` 규칙도 함께 붙인다. 리눅스는 CLI에 `--sandbox workspace`를 넘긴다. macOS는 서버가 로그인 폴더를 막으려고 이미 `sandbox-exec`로 감싸고, 그 안에서는 CLI가 자기 샌드박스를 켜지 못해 시작을 거절한다. 그래서 macOS는 서버의 `sandbox-exec` 프로필이 같은 쓰기 범위를 막고, 감싼 실행에만 `--sandbox off`를 넘긴다. 감싸지 않은 실행에는 `off`를 넘기지 않는다.
   - **승인 질문.** 대화형 `Supervised`는 CLI가 묻는 요청을 모두 사람에게 보여 준다. `WorkspaceAutoEdit`는 하드 거절에 걸리지 않고 `BotWorkspaceWrite`의 편집 판정도 통과한 `edit` 요청에 서버가 `allow_once`로 답하고, 나머지는 사람에게 보여 준다. 팀원 시작 요청은 도구 입력이 비어 있어, `_meta.subagentInput`의 지시문을 카드의 입력으로 보여 준다. 다른 계정의 로그인 폴더를 가리키는 요청은 `FullBypass`에서도 거절한다. 읽기 전용 턴의 웹 요청은 거절한다. 위 `#427`의 불변식 (1)–(4)를 그대로 따른다. 승인 질문을 거절하는 실행은 셸·편집·MCP·웹 가져오기를 거부 규칙으로 막는다. `NoTools`와 `UnattendedReject`는 `--deny '*'`로 모든 도구를 막는다(`#4998`). 거부 규칙을 쓰는 실행은 `--no-subagents`와 `GROK_WORKFLOWS=0`을 함께 넘긴다. 앞의 것만으로는 CLI의 스크립트 도구가 하위 에이전트를 띄울 수 있다.
   - **동시 승인.** 답을 기다리는 동안에도 ACP 줄을 계속 읽는다. 답은 사람이 정한 순서대로 요청 `id`에 맞춰 보낸다. 동시에 기다리는 승인은 최대 32개이고, 넘으면 거절한다. 기다리는 승인이 있으면 무출력 제한을 적용하지 않는다. 이미 쓴 승인은 전송이 실패해도 되살리지 않는다. 승인을 기다리는 채로 턴이 끝나면 남은 승인을 만료한다.
   - **요청한 세션.** 대표 세션과 시작 알림으로 확인한 팀원 세션의 승인 요청만 받는다. 다른 세션의 요청은 거절하고 거절 표시에 적는다.
@@ -6693,3 +6693,9 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 |---|---|---|---|
 | 1 | §30.5에 SSE 방식 외부 MCP의 연결 방법, 비밀 값, 주소 제한, 상한을 더했다. §28.1에 `mcpSse`를 적었다. | Codex와 `agy`는 SSE를 직접 받지 못해 등록한 서버를 쓸 수 없었다. | `af-desk-direct-api`, `af-desk-sessions`, `af-desk-providers`, `app`. 원장과 중단 절차는 바뀌지 않는다. |
 | 2 | §30.5에 뺀 이유를 알리는 `blockedProviders[]`, 늦은 `POST`, 1 MiB를 넘은 답, 끊긴 연결의 처리를 더했다. §28.1에 `mcpSseInstalls`를 적었다. | 붙지 않는 까닭을 화면과 응답에서 알 수 없었고, 10초 넘게 걸리는 도구가 일부 서버에서 실패했다. | 1과 같다. |
+
+### 2027-01-01 · Grok 봇 작업 폴더 쓰기 경계 적용 (#5020)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.7 Grok 대화 연결의 **샌드박스** 항목에서 `BotWorkspaceWrite` 봇 턴은 `.git`·`.agent-flow` 쓰기를 차단하고(저장소 `.git` 제외, 임시 쓰기 경로 포함) 경계·훅·macOS 래핑 미비 시 `capability_unavailable`로 무실행 거절함을 명시했다. | PR `#5148` 이후 Grok 봇 쓰기 턴에도 `ADR-0024` 작업 폴더 경계를 일관되게 강제하기 위함(`#5020`). | `af-desk-providers`(`login_dirs`, `drivers`, `grok`, `grok_session`), `af-desk-server`(`s8_bundle_3`). |

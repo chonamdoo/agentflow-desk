@@ -268,13 +268,37 @@ impl LoginDirs {
         }
         profile.push_str(&reopened);
         if boundary == WriteBoundary::BotWorkspace {
-            let root = resolved(cwd);
+            let root = resolve_path_for_policy_strict(cwd)
+                .ok_or_else(|| "봇 작업 폴더 경로를 확인할 수 없습니다".to_string())?;
             if !root.is_absolute() {
                 return Err("봇 작업 폴더 경로가 절대 경로가 아닙니다".to_string());
             }
-            for name in crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES {
-                let regex = sbpl_protected_name_regex(&root, name)?;
-                profile.push_str(&format!("(deny file-write* (regex #\"{regex}\"))"));
+            if !root.is_dir() {
+                return Err("봇 작업 폴더가 존재하는 디렉터리가 아닙니다".to_string());
+            }
+            let mut protected_roots = vec![root];
+            for dir in writable {
+                if self.own.iter().any(|own| same_dir(own, dir)) || dir == Path::new("/dev") {
+                    continue;
+                }
+                let candidate = resolve_path_for_policy_strict(dir)
+                    .unwrap_or_else(|| normalize_lexical_path(dir).into());
+                if candidate.is_absolute() && !protected_roots.contains(&candidate) {
+                    protected_roots.push(candidate);
+                }
+            }
+            for raw_tmp in ["/tmp", "/var/tmp"] {
+                let candidate = resolve_path_for_policy_strict(Path::new(raw_tmp))
+                    .unwrap_or_else(|| PathBuf::from(raw_tmp));
+                if !protected_roots.contains(&candidate) {
+                    protected_roots.push(candidate);
+                }
+            }
+            for protected_root in &protected_roots {
+                for name in crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES {
+                    let regex = sbpl_protected_name_regex(protected_root, name)?;
+                    profile.push_str(&format!("(deny file-write* (regex #\"{regex}\"))"));
+                }
             }
         }
         params.push("-p".to_string());
@@ -1215,6 +1239,7 @@ done
                             );
                             let dirs = LoginDirs::for_data_dir(&stage.at("data"));
                             let quoted = stage.at("ws\"quoted");
+                            std::fs::create_dir_all(&quoted).expect("mkdir quoted");
                             assert!(
                                 dirs.wrapper_command_for_boundary(
                                     &[quoted.clone()],
@@ -1223,6 +1248,35 @@ done
                                 )
                                 .is_err()
                                     || !cfg!(target_os = "macos")
+                            );
+                            let missing_cwd = stage.at("missing-bot-cwd");
+                            assert!(
+                                dirs.wrapper_command_for_boundary(
+                                    &[],
+                                    WriteBoundary::BotWorkspace,
+                                    &missing_cwd,
+                                )
+                                .is_err()
+                                    || !cfg!(target_os = "macos")
+                            );
+                            let loop_cwd = stage.at("project/loop");
+                            assert!(
+                                dirs.wrapper_command_for_boundary(
+                                    &[],
+                                    WriteBoundary::BotWorkspace,
+                                    &loop_cwd,
+                                )
+                                .is_err()
+                                    || !cfg!(target_os = "macos")
+                            );
+                            let temp_git = stage.at("tmp/.git");
+                            let temp_af = stage.at("tmp/.agent-flow");
+                            std::fs::create_dir_all(&temp_git).expect("mkdir tmp/.git");
+                            std::fs::create_dir_all(&temp_af).expect("mkdir tmp/.agent-flow");
+                            assert!(!writes("tmp/.git/config").await, "{label} tmp/.git/config");
+                            assert!(
+                                !writes("tmp/.agent-flow/state").await,
+                                "{label} tmp/.agent-flow/state"
                             );
                             let repo_ws = stage.at("repo-ws");
                             std::fs::create_dir_all(repo_ws.join(".git")).expect("mkdir repo .git");

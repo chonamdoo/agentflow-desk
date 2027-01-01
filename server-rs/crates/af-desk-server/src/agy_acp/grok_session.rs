@@ -2111,7 +2111,60 @@ mod tests {
         .await
         .err()
         .expect("BotWorkspaceWrite without guard must fail closed");
+        assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
         assert!(!marker.exists(), "must not spawn without guard: {err:?}");
+
+        if cfg!(target_os = "macos") {
+            let data_dir = root.join("data-hook");
+            std::fs::create_dir_all(&data_dir).expect("mkdir data_hook");
+            let host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+                data_dir: Some(data_dir),
+                ..Default::default()
+            };
+            let unwrapped_err = run_turn(
+                Command::new(&fake),
+                AcpTurnRequest {
+                    plan: &plan,
+                    cwd: &ws,
+                    heartbeat_interval: Duration::from_secs(60),
+                    usage_sink: None,
+                    file_sink: None,
+                    evidence_sink: None,
+                    cancel_rx: None,
+                    launch_gate: None,
+                    tool_approval: None,
+                    live_progress: None,
+                    sandbox_host: Some(&host),
+                    clear_inherited_env: false,
+                    auth_records:
+                        &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
+                    chat_id: None,
+                    cli_process_tracker: None,
+                    expected_session_identity: None,
+                    disabled_providers: &[],
+                },
+                SessionRules {
+                    system_prompt: None,
+                    asks_user: false,
+                },
+                |_| {},
+            )
+            .await
+            .err()
+            .expect("BotWorkspaceWrite without macOS wrapper must fail closed");
+            assert_eq!(
+                unwrapped_err.code,
+                crate::providers::CAPABILITY_UNAVAILABLE_CODE
+            );
+            assert!(
+                unwrapped_err.message.contains("샌드박스가 적용되지 않아"),
+                "{unwrapped_err:?}"
+            );
+            assert!(
+                !marker.exists(),
+                "must not spawn unwrapped command on macOS: {unwrapped_err:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
