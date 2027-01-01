@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use af_desk_db::DeskDb;
 use af_desk_db::write::{sha256_lower_hex, write_json_atomic};
@@ -576,12 +577,15 @@ type ConfigRouteError = (StatusCode, &'static str, String);
 struct LoadedConfigText {
     content: String,
     sha256: String,
+    snap: crate::file_viewer::FileSnapshotMeta,
 }
 
 struct ResolvedAgentConfigTarget {
     root_name: String,
     rel_display: String,
     normalized_rel: String,
+    read_base_dir: PathBuf,
+    read_rel: String,
     target_path: PathBuf,
     project_root: Option<PathBuf>,
     allow_create_parent: bool,
@@ -592,23 +596,77 @@ struct AgentConfigBaseline {
     is_default: bool,
     content: String,
     sha256: String,
+    snap: Option<crate::file_viewer::FileSnapshotMeta>,
+}
+
+const DEFAULT_NEW_CONFIG_FILE_MODE: u32 = 0o600;
+
+pub(super) enum ExpectedConfigBaseline {
+    AnyNonSymlink,
+    Missing,
+    MatchSnapshotAndSha {
+        snap: crate::file_viewer::FileSnapshotMeta,
+        sha256: String,
+    },
+}
+
+pub(super) enum ConfigWriteError {
+    Conflict(String),
+    Forbidden(String),
+    InvalidPath(String),
+    Io(String),
+}
+
+fn config_file_write_lock_map() -> &'static Mutex<HashMap<String, Weak<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn config_file_lock_key(target: &Path) -> String {
+    let resolved = resolve_path_for_guard(target).unwrap_or_else(|| target.to_path_buf());
+    af_protocol::policy::fold_path_case(&resolved.to_string_lossy())
+}
+
+pub(super) fn with_config_file_write_lock<T>(target: &Path, f: impl FnOnce() -> T) -> T {
+    let key = config_file_lock_key(target);
+    let lock = {
+        let mut map = match config_file_write_lock_map().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let created = Arc::new(Mutex::new(()));
+            map.insert(key, Arc::downgrade(&created));
+            created
+        }
+    };
+    let _guard = match lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    f()
 }
 
 fn read_agent_config_baseline(
     resolved: &ResolvedAgentConfigTarget,
 ) -> Result<AgentConfigBaseline, ConfigRouteError> {
-    match read_agent_config_file_text(&resolved.target_path)? {
+    match read_agent_config_file_text(&resolved.read_base_dir, &resolved.read_rel)? {
         Some(loaded) => Ok(AgentConfigBaseline {
             exists: true,
             is_default: false,
             content: loaded.content,
             sha256: loaded.sha256,
+            snap: Some(loaded.snap),
         }),
         None => Ok(AgentConfigBaseline {
             exists: false,
             is_default: false,
             content: String::new(),
             sha256: sha256_lower_hex(b""),
+            snap: None,
         }),
     }
 }
@@ -822,84 +880,112 @@ async fn handle_agent_config(
                     });
                 }
 
-                if *method == Method::POST && resolved.target_path.exists() {
-                    return Some(json_error_opts(
-                        StatusCode::CONFLICT,
-                        "file_exists",
-                        "File already exists",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
+                let write_result = with_config_file_write_lock(&resolved.target_path, || {
+                    if *method == Method::POST {
+                        match fs::symlink_metadata(&resolved.target_path) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                return Err((
+                                    StatusCode::FORBIDDEN,
+                                    "forbidden_file",
+                                    "Symlinked target file is not allowed".to_string(),
+                                ));
+                            }
+                            Ok(_) => {
+                                return Err((
+                                    StatusCode::CONFLICT,
+                                    "file_exists",
+                                    "File already exists".to_string(),
+                                ));
+                            }
+                            Err(err) if err.kind() == ErrorKind::NotFound => {}
+                            Err(err) => {
+                                return Err((
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "storage_write_failed",
+                                    err.to_string(),
+                                ));
+                            }
+                        }
+                    }
 
-                if *method == Method::PUT
-                    && let Some(expected) = expected_sha256
-                {
-                    let baseline = match read_agent_config_baseline(&resolved) {
-                        Ok(b) => b,
-                        Err((status, code, msg)) => {
-                            return Some(json_error_opts(
-                                status,
-                                code,
-                                &msg,
-                                ctx.csp_host,
-                                ctx.skip_csp,
+                    let expected_baseline = if *method == Method::POST {
+                        ExpectedConfigBaseline::Missing
+                    } else if let Some(expected) = expected_sha256 {
+                        let baseline = read_agent_config_baseline(&resolved)?;
+                        let empty_sha = sha256_lower_hex(b"");
+                        let matches = expected.eq_ignore_ascii_case(&baseline.sha256)
+                            || (baseline.is_default && expected.eq_ignore_ascii_case(&empty_sha));
+                        if !matches {
+                            return Err((
+                                StatusCode::CONFLICT,
+                                "file_changed",
+                                "File changed on disk since it was loaded".to_string(),
                             ));
                         }
+                        match baseline.snap {
+                            Some(snap) => ExpectedConfigBaseline::MatchSnapshotAndSha {
+                                snap,
+                                sha256: baseline.sha256,
+                            },
+                            None => ExpectedConfigBaseline::Missing,
+                        }
+                    } else {
+                        ExpectedConfigBaseline::AnyNonSymlink
                     };
-                    let empty_sha = sha256_lower_hex(b"");
-                    let matches = expected.eq_ignore_ascii_case(&baseline.sha256)
-                        || (baseline.is_default && expected.eq_ignore_ascii_case(&empty_sha));
-                    if !matches {
+
+                    if resolved.allow_create_parent
+                        && let Some(parent) = resolved.target_path.parent()
+                        && let Err(err) = ensure_non_symlink_dir(parent)
+                    {
+                        return Err((StatusCode::BAD_REQUEST, "invalid_path", err));
+                    }
+                    let backup_path = if *method == Method::PUT {
+                        backup_agent_config_file(ctx.data_dir, &resolved)?
+                    } else {
+                        None
+                    };
+                    write_regular_file_atomic_checked(
+                        &resolved.read_base_dir,
+                        &resolved.read_rel,
+                        &resolved.target_path,
+                        content.as_bytes(),
+                        expected_baseline,
+                    )
+                    .map_err(|err| match err {
+                        ConfigWriteError::Conflict(msg) => {
+                            let code = if *method == Method::POST {
+                                "file_exists"
+                            } else {
+                                "file_changed"
+                            };
+                            (StatusCode::CONFLICT, code, msg)
+                        }
+                        ConfigWriteError::Forbidden(msg) => {
+                            (StatusCode::FORBIDDEN, "forbidden_file", msg)
+                        }
+                        ConfigWriteError::InvalidPath(msg) => {
+                            (StatusCode::BAD_REQUEST, "invalid_path", msg)
+                        }
+                        ConfigWriteError::Io(msg) => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "storage_write_failed",
+                            msg,
+                        ),
+                    })?;
+                    Ok(backup_path)
+                });
+                let backup_path = match write_result {
+                    Ok(bp) => bp,
+                    Err((status, code, msg)) => {
                         return Some(json_error_opts(
-                            StatusCode::CONFLICT,
-                            "file_changed",
-                            "File changed on disk since it was loaded",
+                            status,
+                            code,
+                            &msg,
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
                     }
-                }
-
-                if resolved.allow_create_parent
-                    && let Some(parent) = resolved.target_path.parent()
-                    && let Err(err) = ensure_non_symlink_dir(parent)
-                {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_path",
-                        &err,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-                let backup_path = if *method == Method::PUT {
-                    match backup_agent_config_file(ctx.data_dir, &resolved.target_path) {
-                        Ok(bp) => bp,
-                        Err((status, code, msg)) => {
-                            return Some(json_error_opts(
-                                status,
-                                code,
-                                &msg,
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ));
-                        }
-                    }
-                } else {
-                    None
                 };
-                if let Err(err) =
-                    write_regular_file_atomic(&resolved.target_path, content.as_bytes())
-                {
-                    return Some(json_error_opts(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "storage_write_failed",
-                        &err,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
                 if let Some(ref root) = resolved.project_root {
                     crate::project_materials::invalidate_project_materials_cache(root);
                 }
@@ -945,46 +1031,43 @@ async fn handle_agent_config(
                     Ok(t) => t,
                     Err(resp) => return Some(*resp),
                 };
-                let mut deleted = false;
-                let mut backup_path: Option<String> = None;
-                if let Ok(meta) = fs::symlink_metadata(&resolved.target_path) {
-                    if meta.file_type().is_symlink() {
+                let delete_result =
+                    with_config_file_write_lock(
+                        &resolved.target_path,
+                        || match fs::symlink_metadata(&resolved.target_path) {
+                            Ok(meta) if meta.file_type().is_symlink() => Err((
+                                StatusCode::BAD_REQUEST,
+                                "invalid_path",
+                                "Symlinked file cannot be deleted".to_string(),
+                            )),
+                            Ok(meta) if meta.is_file() => {
+                                let bp = backup_agent_config_file(ctx.data_dir, &resolved)?;
+                                fs::remove_file(&resolved.target_path).map_err(|err| {
+                                    (
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "storage_write_failed",
+                                        err.to_string(),
+                                    )
+                                })?;
+                                Ok((true, bp))
+                            }
+                            Ok(_) | Err(_) => Ok((false, None)),
+                        },
+                    );
+                let (deleted, backup_path) = match delete_result {
+                    Ok(pair) => pair,
+                    Err((status, code, msg)) => {
                         return Some(json_error_opts(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_path",
-                            "Symlinked file cannot be deleted",
+                            status,
+                            code,
+                            &msg,
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
                     }
-                    if meta.is_file() {
-                        backup_path =
-                            match backup_agent_config_file(ctx.data_dir, &resolved.target_path) {
-                                Ok(bp) => bp,
-                                Err((status, code, msg)) => {
-                                    return Some(json_error_opts(
-                                        status,
-                                        code,
-                                        &msg,
-                                        ctx.csp_host,
-                                        ctx.skip_csp,
-                                    ));
-                                }
-                            };
-                        if let Err(err) = fs::remove_file(&resolved.target_path) {
-                            return Some(json_error_opts(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "storage_write_failed",
-                                &err.to_string(),
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ));
-                        }
-                        if let Some(ref root) = resolved.project_root {
-                            crate::project_materials::invalidate_project_materials_cache(root);
-                        }
-                        deleted = true;
-                    }
+                };
+                if deleted && let Some(ref root) = resolved.project_root {
+                    crate::project_materials::invalidate_project_materials_cache(root);
                 }
                 Some(json_response_opts(
                     StatusCode::OK,
@@ -1847,10 +1930,16 @@ async fn resolve_agentflow_config_target(
         )));
     }
 
+    let read_rel = target
+        .strip_prefix(&base_dir)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| AGENTFLOW_INSTRUCTIONS_FILENAME.to_string());
     Ok(ResolvedAgentConfigTarget {
         root_name: "agentflow".to_string(),
         rel_display: rel.to_string(),
         normalized_rel,
+        read_base_dir: base_dir,
+        read_rel,
         target_path: target,
         project_root: None,
         allow_create_parent: true,
@@ -2021,7 +2110,9 @@ async fn resolve_agent_config_file_target(
     Ok(ResolvedAgentConfigTarget {
         root_name: root_name.to_string(),
         rel_display: rel.to_string(),
-        normalized_rel,
+        normalized_rel: normalized_rel.clone(),
+        read_base_dir: base.clone(),
+        read_rel: normalized_rel,
         target_path,
         project_root: (root_name == "project").then_some(base),
         allow_create_parent: true,
@@ -2147,89 +2238,49 @@ fn ensure_non_symlink_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|err| err.to_string())
 }
 
-fn read_agent_config_file_text(path: &Path) -> Result<Option<LoadedConfigText>, ConfigRouteError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "file_read_failed",
-                err.to_string(),
-            ));
+fn read_agent_config_file_text(
+    base_dir: &Path,
+    normalized_rel: &str,
+) -> Result<Option<LoadedConfigText>, ConfigRouteError> {
+    let outcome = crate::file_viewer::read_pinned_config_file(
+        base_dir,
+        normalized_rel,
+        MAX_AGENT_CONFIG_BYTES as u64,
+    )
+    .map_err(|err| (err.status, err.code, err.message))?;
+    match outcome {
+        crate::file_viewer::ConfigFileReadOutcome::Missing => Ok(None),
+        crate::file_viewer::ConfigFileReadOutcome::File(loaded) => {
+            let sha256 = sha256_lower_hex(&loaded.bytes);
+            let content = String::from_utf8(loaded.bytes).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_encoding",
+                    "File is not valid UTF-8".to_string(),
+                )
+            })?;
+            Ok(Some(LoadedConfigText {
+                content,
+                sha256,
+                snap: loaded.snap,
+            }))
         }
-    };
-    if meta.file_type().is_symlink() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "Symlinked file cannot be read".to_string(),
-        ));
     }
-    if !meta.is_file() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "Target path is not a regular file".to_string(),
-        ));
-    }
-    if meta.len() > MAX_AGENT_CONFIG_BYTES as u64 {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "file_too_large",
-            "File exceeds 2 MiB read limit".to_string(),
-        ));
-    }
-    let bytes = fs::read(path).map_err(|err| {
-        (
-            StatusCode::FORBIDDEN,
-            "file_unreadable",
-            format!("Cannot read file: {err}"),
-        )
-    })?;
-    let sha256 = sha256_lower_hex(&bytes);
-    let content = String::from_utf8(bytes).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "invalid_encoding",
-            "File is not valid UTF-8".to_string(),
-        )
-    })?;
-    Ok(Some(LoadedConfigText { content, sha256 }))
 }
 
 fn backup_agent_config_file(
     data_dir: &Path,
-    target: &Path,
+    resolved: &ResolvedAgentConfigTarget,
 ) -> Result<Option<String>, ConfigRouteError> {
-    let meta = match fs::symlink_metadata(target) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_write_failed",
-                err.to_string(),
-            ));
-        }
+    let bytes = match crate::file_viewer::read_pinned_config_file(
+        &resolved.read_base_dir,
+        &resolved.read_rel,
+        MAX_AGENT_CONFIG_BYTES as u64,
+    ) {
+        Ok(crate::file_viewer::ConfigFileReadOutcome::Missing) => return Ok(None),
+        Ok(crate::file_viewer::ConfigFileReadOutcome::File(loaded)) => loaded.bytes,
+        Err(err) => return Err((err.status, err.code, err.message)),
     };
-    if meta.file_type().is_symlink() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "Symlinked file cannot be backed up".to_string(),
-        ));
-    }
-    if !meta.is_file() {
-        return Ok(None);
-    }
-    let bytes = fs::read(target).map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage_write_failed",
-            format!("Cannot read file for backup: {err}"),
-        )
-    })?;
     let backups_parent = data_dir.join("backups");
     ensure_non_symlink_dir(&backups_parent)
         .map_err(|err| (StatusCode::BAD_REQUEST, "invalid_path", err))?;
@@ -2239,37 +2290,147 @@ fn backup_agent_config_file(
     let stamp = Utc::now()
         .to_rfc3339_opts(SecondsFormat::Millis, true)
         .replace([':', '.'], "-");
-    let base_name = target
+    let base_name = resolved
+        .target_path
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '\0']))
         .unwrap_or("config");
-    let mut backup_path = backup_root.join(format!("{stamp}-{base_name}"));
-    if backup_path.exists() {
-        backup_path = backup_root.join(format!("{stamp}-{}-{base_name}", Uuid::new_v4()));
+    let mut backup_name = format!("{stamp}-{base_name}");
+    if backup_root.join(&backup_name).exists() {
+        backup_name = format!("{stamp}-{}-{base_name}", Uuid::new_v4());
     }
-    write_regular_file_atomic(&backup_path, &bytes).map_err(|err| {
-        (
+    let backup_path = backup_root.join(&backup_name);
+    write_regular_file_atomic_checked(
+        &backup_root,
+        &backup_name,
+        &backup_path,
+        &bytes,
+        ExpectedConfigBaseline::AnyNonSymlink,
+    )
+    .map_err(|err| match err {
+        ConfigWriteError::Conflict(msg) => (StatusCode::CONFLICT, "file_changed", msg),
+        ConfigWriteError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden_file", msg),
+        ConfigWriteError::InvalidPath(msg) => (StatusCode::BAD_REQUEST, "invalid_path", msg),
+        ConfigWriteError::Io(msg) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_write_failed",
-            err,
-        )
+            msg,
+        ),
     })?;
     Ok(Some(backup_path.display().to_string()))
 }
 
-fn write_regular_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| "Target path has no parent directory".to_string())?;
-    ensure_non_symlink_dir(parent)?;
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err("Refusing to overwrite symlinked file".to_string());
+fn target_mode_for_atomic_write(target: &Path) -> Result<u32, ConfigWriteError> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ConfigWriteError::Forbidden(
+                    "Refusing to overwrite symlinked file".to_string(),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(ConfigWriteError::InvalidPath(
+                    "Target path is a directory".to_string(),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(ConfigWriteError::Forbidden(
+                    "Target path is not a regular file".to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if meta.nlink() != 1 {
+                    return Err(ConfigWriteError::Forbidden(
+                        "Files with multiple or zero hard links are rejected".to_string(),
+                    ));
+                }
+                Ok(meta.permissions().mode() & 0o777)
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(DEFAULT_NEW_CONFIG_FILE_MODE)
+            }
         }
-        if meta.is_dir() {
-            return Err("Target path is a directory".to_string());
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(DEFAULT_NEW_CONFIG_FILE_MODE),
+        Err(err) => Err(ConfigWriteError::Io(err.to_string())),
+    }
+}
+
+fn verify_expected_baseline_before_rename(
+    read_base_dir: &Path,
+    read_rel: &str,
+    target: &Path,
+    expected: &ExpectedConfigBaseline,
+) -> Result<(), ConfigWriteError> {
+    match expected {
+        ExpectedConfigBaseline::AnyNonSymlink => {
+            let _ = target_mode_for_atomic_write(target)?;
+            Ok(())
         }
+        ExpectedConfigBaseline::Missing => match fs::symlink_metadata(target) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(meta) if meta.file_type().is_symlink() => Err(ConfigWriteError::Forbidden(
+                "Refusing to overwrite symlinked file".to_string(),
+            )),
+            Ok(_) => Err(ConfigWriteError::Conflict(
+                "File changed on disk since it was loaded".to_string(),
+            )),
+            Err(err) => Err(ConfigWriteError::Io(err.to_string())),
+        },
+        ExpectedConfigBaseline::MatchSnapshotAndSha { snap, sha256 } => {
+            let outcome = crate::file_viewer::read_pinned_config_file(
+                read_base_dir,
+                read_rel,
+                MAX_AGENT_CONFIG_BYTES as u64,
+            )
+            .map_err(|err| match err.status {
+                StatusCode::FORBIDDEN => ConfigWriteError::Forbidden(err.message),
+                StatusCode::CONFLICT => ConfigWriteError::Conflict(err.message),
+                StatusCode::BAD_REQUEST => ConfigWriteError::InvalidPath(err.message),
+                _ => ConfigWriteError::Io(err.message),
+            })?;
+            match outcome {
+                crate::file_viewer::ConfigFileReadOutcome::Missing => {
+                    Err(ConfigWriteError::Conflict(
+                        "File changed on disk since it was loaded".to_string(),
+                    ))
+                }
+                crate::file_viewer::ConfigFileReadOutcome::File(current) => {
+                    let current_sha = sha256_lower_hex(&current.bytes);
+                    if !current.snap.same_snapshot(snap)
+                        || !current_sha.eq_ignore_ascii_case(sha256)
+                    {
+                        Err(ConfigWriteError::Conflict(
+                            "File changed on disk since it was loaded".to_string(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn write_regular_file_atomic_checked(
+    read_base_dir: &Path,
+    read_rel: &str,
+    target: &Path,
+    bytes: &[u8],
+    expected: ExpectedConfigBaseline,
+) -> Result<(), ConfigWriteError> {
+    let parent = target.parent().ok_or_else(|| {
+        ConfigWriteError::InvalidPath("Target path has no parent directory".to_string())
+    })?;
+    ensure_non_symlink_dir(parent).map_err(ConfigWriteError::InvalidPath)?;
+    let target_mode = target_mode_for_atomic_write(target)?;
+    if matches!(expected, ExpectedConfigBaseline::Missing) && fs::symlink_metadata(target).is_ok() {
+        return Err(ConfigWriteError::Conflict(
+            "File changed on disk since it was loaded".to_string(),
+        ));
     }
     let tmp_path = parent.join(format!(
         ".af-cfg-{}-{}.tmp",
@@ -2277,25 +2438,36 @@ fn write_regular_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> 
         Uuid::new_v4()
     ));
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(target_mode).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp_path)?;
         f.write_all(bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
         f.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err.to_string());
+        return Err(ConfigWriteError::Io(err.to_string()));
     }
-    if is_symlink_path_flag(target) {
+    if let Err(err) =
+        verify_expected_baseline_before_rename(read_base_dir, read_rel, target, &expected)
+    {
         let _ = fs::remove_file(&tmp_path);
-        return Err("Refusing to overwrite symlinked file".to_string());
+        return Err(err);
     }
     if let Err(err) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err.to_string());
+        return Err(ConfigWriteError::Io(err.to_string()));
     }
     Ok(())
 }
@@ -2579,7 +2751,21 @@ fn apply_scoped_mcp_remove(
 }
 
 fn read_stored_mcp_json(store_path: &Path) -> Result<(bool, Value), ConfigRouteError> {
-    match read_agent_config_file_text(store_path)? {
+    let Some(parent) = store_path.parent() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Stored MCP path has no parent directory".to_string(),
+        ));
+    };
+    let Some(file_name) = store_path.file_name().and_then(|s| s.to_str()) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Stored MCP path has invalid filename".to_string(),
+        ));
+    };
+    match read_agent_config_file_text(parent, file_name)? {
         None => Ok((false, json!({ "servers": {} }))),
         Some(loaded) => {
             let val: Value = serde_json::from_str(&loaded.content).map_err(|err| {

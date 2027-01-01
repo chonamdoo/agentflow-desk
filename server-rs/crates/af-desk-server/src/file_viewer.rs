@@ -45,6 +45,7 @@ pub const MAX_PDF_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_MEDIA_PREVIEW_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_RAW_SERVE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_RAW_OPEN_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const ETAG_HASH_BUF_BYTES: usize = 64 * 1024;
 const SNIFF_BYTES_LEN: usize = 8_192;
 const MAX_GALLERY_SCAN_ENTRIES: usize = 5_000;
@@ -934,6 +935,70 @@ pub fn open_pinned_regular_file_with_protected(
         ));
     }
     Ok((file, snap, root_id))
+}
+
+pub struct PinnedConfigFileRead {
+    pub bytes: Vec<u8>,
+    pub snap: FileSnapshotMeta,
+}
+
+pub enum ConfigFileReadOutcome {
+    Missing,
+    File(PinnedConfigFileRead),
+}
+
+pub fn read_pinned_config_file(
+    base_dir: &Path,
+    normalized_rel: &str,
+    max_bytes: u64,
+) -> Result<ConfigFileReadOutcome, ViewerError> {
+    let trimmed = normalized_rel
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('\\') || seg.contains('\0') {
+            return Err(ViewerError::bad_request(
+                "invalid_path",
+                "Path escapes root directory",
+            ));
+        }
+        segments.push(seg);
+    }
+    let Some(&leaf_name) = segments.last() else {
+        return Err(ViewerError::bad_request(
+            "invalid_path",
+            "Path must not be empty",
+        ));
+    };
+    if is_forbidden_secret_filename_only(leaf_name) {
+        return Err(ViewerError::forbidden(
+            "forbidden_file",
+            "Reading credential or daemon state files is not allowed",
+        ));
+    }
+    let clean_rel = segments.join("/");
+    let (mut file, snap) = match open_pinned_regular_file_unchecked_segments(base_dir, &clean_rel) {
+        Ok(opened) => opened,
+        Err(err) if err.status == StatusCode::NOT_FOUND => {
+            return Ok(ConfigFileReadOutcome::Missing);
+        }
+        Err(err) => return Err(err),
+    };
+    if snap.size_bytes > max_bytes {
+        return Err(ViewerError::too_large(
+            "file_too_large",
+            "File exceeds 2 MiB read limit",
+        ));
+    }
+    let bytes = read_pinned_file_prefix(&mut file, &snap, max_bytes as usize)?;
+    Ok(ConfigFileReadOutcome::File(PinnedConfigFileRead {
+        bytes,
+        snap,
+    }))
 }
 
 pub fn open_pinned_regular_file_unchecked_segments(

@@ -1303,54 +1303,74 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         );
     }
 
-    if let Some(expected_sha) = body.get("expectedSha256").and_then(Value::as_str) {
-        match fs::read(&resolved) {
-            Ok(existing) => {
-                let cur_sha = sha256_lower_hex(&existing);
-                if cur_sha != expected_sha {
-                    return json_error_opts(
-                        StatusCode::CONFLICT,
-                        "file_conflict",
-                        "File changed since it was read",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    );
+    let write_outcome =
+        super::network_mobile_config::with_config_file_write_lock(&resolved, || {
+            let expected_baseline = if let Some(expected_sha) =
+                body.get("expectedSha256").and_then(Value::as_str)
+            {
+                match crate::file_viewer::read_pinned_config_file(
+                    &base_dir,
+                    &normalized_rel,
+                    crate::file_viewer::MAX_CONFIG_FILE_BYTES,
+                ) {
+                    Ok(crate::file_viewer::ConfigFileReadOutcome::File(loaded)) => {
+                        let cur_sha = sha256_lower_hex(&loaded.bytes);
+                        if cur_sha != expected_sha {
+                            return Err((
+                                StatusCode::CONFLICT,
+                                "file_conflict",
+                                "File changed since it was read".to_string(),
+                            ));
+                        }
+                        super::network_mobile_config::ExpectedConfigBaseline::MatchSnapshotAndSha {
+                            snap: loaded.snap,
+                            sha256: cur_sha,
+                        }
+                    }
+                    Ok(crate::file_viewer::ConfigFileReadOutcome::Missing) => {
+                        super::network_mobile_config::ExpectedConfigBaseline::Missing
+                    }
+                    Err(err) => {
+                        if err.code == "forbidden_file"
+                            && fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_dir())
+                        {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                "file_unreadable",
+                                "Cannot read file: target is a directory".to_string(),
+                            ));
+                        }
+                        return Err((err.status, err.code, err.message));
+                    }
                 }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "file_unreadable",
-                    &format!("Cannot read file: {err}"),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                );
-            }
-        }
-    }
+            } else {
+                super::network_mobile_config::ExpectedConfigBaseline::AnyNonSymlink
+            };
 
-    if let Some(parent) = resolved.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
-        return json_error_opts(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "write_failed",
-            "Cannot create parent folder",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    let tmp = resolved.with_extension(format!("{}.tmp", new_uuid()));
-    if fs::write(&tmp, content.as_bytes()).is_err() || fs::rename(&tmp, &resolved).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return json_error_opts(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "write_failed",
-            "Cannot write file",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+            super::network_mobile_config::write_regular_file_atomic_checked(
+                &base_dir,
+                &normalized_rel,
+                &resolved,
+                content.as_bytes(),
+                expected_baseline,
+            )
+            .map_err(|err| match err {
+                super::network_mobile_config::ConfigWriteError::Conflict(msg) => {
+                    (StatusCode::CONFLICT, "file_conflict", msg)
+                }
+                super::network_mobile_config::ConfigWriteError::Forbidden(msg) => {
+                    (StatusCode::FORBIDDEN, "forbidden_file", msg)
+                }
+                super::network_mobile_config::ConfigWriteError::InvalidPath(msg) => {
+                    (StatusCode::BAD_REQUEST, "invalid_path", msg)
+                }
+                super::network_mobile_config::ConfigWriteError::Io(msg) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "write_failed", msg)
+                }
+            })
+        });
+    if let Err((status, code, msg)) = write_outcome {
+        return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
     }
     if root_kind == "project" {
         crate::project_materials::invalidate_project_materials_cache(&base_dir);

@@ -2007,3 +2007,94 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue_5092_project_config_hardlink_mode_and_concurrent_save_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_temp_dir("issue-5092-project-e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    for dir in [&data_dir, &lock_dir, &repo_dir] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st_proj, proj_body) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "id": "p5092", "name": "p5092", "path": repo_dir })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{proj_body}");
+
+    let outside = root.join("outside-target.md");
+    let linked = repo_dir.join("linked.md");
+    fs::write(&outside, "secret-outside\n").expect("write outside");
+    fs::hard_link(&outside, &linked).expect("hard link");
+    for url in [
+        "/api/files?root=project&projectId=p5092&path=linked.md",
+        "/api/agent-config/file?root=project&projectId=p5092&path=linked.md",
+    ] {
+        let (st, body) = http_req(port, Method::GET, url, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "GET {url}: {body}");
+        assert_eq!(body["error"]["code"], "forbidden_file");
+    }
+
+    let cfg = repo_dir.join("project-config.md");
+    fs::write(&cfg, "v0\n").expect("write cfg");
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    let (st_get, get_body) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/file?root=project&projectId=p5092&path=project-config.md",
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK, "{get_body}");
+    let sha = get_body["sha256"].as_str().expect("sha256").to_string();
+
+    let (st_a, st_b) = tokio::join!(
+        http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "project",
+                "projectId": "p5092",
+                "path": "project-config.md",
+                "content": "v1-a\n",
+                "expectedSha256": sha,
+            })),
+        ),
+        http_req(
+            port,
+            Method::PUT,
+            "/api/files",
+            Some(json!({
+                "root": "project",
+                "projectId": "p5092",
+                "path": "project-config.md",
+                "content": "v1-b\n",
+                "expectedSha256": sha,
+            })),
+        ),
+    );
+    let mut statuses = [st_a.0, st_b.0];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(
+        fs::metadata(&cfg).expect("meta").permissions().mode() & 0o777,
+        0o600
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

@@ -45,7 +45,6 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
-const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
 const DOCKER_DETECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DOCKER_DETAIL_CHARS: usize = 200;
 const MAX_DOCKER_VERSION_CHARS: usize = 64;
@@ -1614,105 +1613,29 @@ async fn read_config_file(
         );
     }
 
-    let lmeta_res = fs::symlink_metadata(&resolved);
-    if matches!(&lmeta_res, Ok(m) if m.file_type().is_symlink()) {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "forbidden_file",
-            "Reading credential or daemon state files is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    let clean_rel = clean_rel_segments(&normalized_rel);
-    if matches!(&lmeta_res, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
-        if let Some(ref clean) = clean_rel
-            && let Err(err) =
-                crate::file_viewer::open_pinned_regular_file_unchecked_segments(&base_dir, clean)
-            && err.status == StatusCode::FORBIDDEN
-        {
-            return json_error_opts(
-                err.status,
-                err.code,
-                &err.message,
+    let (bytes, snap) = match crate::file_viewer::read_pinned_config_file(
+        &base_dir,
+        &normalized_rel,
+        crate::file_viewer::MAX_CONFIG_FILE_BYTES,
+    ) {
+        Ok(crate::file_viewer::ConfigFileReadOutcome::Missing) => {
+            return json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "root": root_kind,
+                    "path": normalized_rel,
+                    "absolutePath": resolved.display().to_string(),
+                    "exists": false,
+                    "content": "",
+                    "sha256": Value::Null,
+                    "sizeBytes": 0,
+                    "isExecutable": is_executable_file(&normalized_rel, None),
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             );
         }
-        return json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "root": root_kind,
-                "path": normalized_rel,
-                "absolutePath": resolved.display().to_string(),
-                "exists": false,
-                "content": "",
-                "sha256": Value::Null,
-                "sizeBytes": 0,
-                "isExecutable": is_executable_file(&normalized_rel, None),
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    if lmeta_res.is_err() {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "forbidden_file",
-            "Reading credential or daemon state files is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-
-    let Some(clean_rel) = clean_rel else {
-        return json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "Path must not be empty",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    };
-    let leaf_name = clean_rel.rsplit('/').next().unwrap_or(&clean_rel);
-    if crate::file_viewer::is_forbidden_secret_filename_only(leaf_name) {
-        return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "forbidden_file",
-            "Reading credential or daemon state files is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    let (mut file, snap) = match crate::file_viewer::open_pinned_regular_file_unchecked_segments(
-        &base_dir, &clean_rel,
-    ) {
-        Ok(opened) => opened,
-        Err(err) => {
-            return json_error_opts(
-                err.status,
-                err.code,
-                &err.message,
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
-        }
-    };
-    if snap.size_bytes > MAX_CONFIG_READ_BYTES {
-        return json_error_opts(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "file_too_large",
-            "File exceeds 2 MiB read limit",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    let bytes = match crate::file_viewer::read_pinned_file_prefix(
-        &mut file,
-        &snap,
-        MAX_CONFIG_READ_BYTES as usize,
-    ) {
-        Ok(bytes) => bytes,
+        Ok(crate::file_viewer::ConfigFileReadOutcome::File(loaded)) => (loaded.bytes, loaded.snap),
         Err(err) => {
             return json_error_opts(
                 err.status,

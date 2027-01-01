@@ -34,6 +34,74 @@ pub const HOME_CONFIG_ALLOWED_PREFIXES: &[&str] = &[
 
 pub const HOME_CONFIG_ALLOWED_FILES: &[&str] = &[".gemini/GEMINI.md"];
 
+pub const FORBIDDEN_PROVIDER_HISTORY_DIRS: &[&str] = &[
+    "log",
+    "logs",
+    "child-logs",
+    "brain",
+    "sessions",
+    "archived_sessions",
+    "conversations",
+    "transcripts",
+    "history",
+    "file-history",
+    "dictation-history",
+    "debug",
+    "crash",
+    "crashes",
+    "memtrace",
+    "paste-cache",
+    "shell-snapshots",
+    "shell_snapshots",
+    "turn-diff-snapshots",
+    "telemetry",
+    "annotations",
+    "projects",
+];
+
+pub const FORBIDDEN_PROVIDER_HISTORY_FILES: &[&str] = &[
+    "history.jsonl",
+    "history.sqlite",
+    "history.sqlite-shm",
+    "history.sqlite-wal",
+    "logs_2.sqlite",
+    "logs_2.sqlite-shm",
+    "logs_2.sqlite-wal",
+    "thread_history_1.sqlite",
+    "thread_history_1.sqlite-shm",
+    "thread_history_1.sqlite-wal",
+    "session_index.jsonl",
+    "session_index.jsonl.lock",
+    "transcription-history.jsonl",
+    "active_sessions.json",
+    "active_sessions.json.lock",
+    "conversation_summaries.db",
+    "cli.log",
+];
+
+pub fn is_forbidden_provider_history_rel_path(sub_rel: &str) -> bool {
+    let norm = normalize_slash_path(sub_rel);
+    let mut parts = norm
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".");
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let first_folded = fold_path_case(first);
+    if FORBIDDEN_PROVIDER_HISTORY_DIRS.contains(&first_folded.as_str()) {
+        return true;
+    }
+    let Some(leaf) = norm.rsplit('/').next().filter(|seg| !seg.is_empty()) else {
+        return false;
+    };
+    let leaf_folded = fold_path_case(leaf);
+    if FORBIDDEN_PROVIDER_HISTORY_FILES.contains(&leaf_folded.as_str()) {
+        return true;
+    }
+    leaf_folded.ends_with(".jsonl")
+}
+
 pub fn is_allowed_home_config_relative_path(normalized_rel: &str) -> bool {
     HOME_CONFIG_ALLOWED_FILES.contains(&normalized_rel)
         || HOME_CONFIG_ALLOWED_PREFIXES
@@ -635,6 +703,33 @@ mod tests {
         assert!(is_allowed_home_config_relative_path(".agents/rules.md"));
         assert!(!is_allowed_home_config_relative_path(".ssh/config"));
         assert!(!is_allowed_home_config_relative_path(".claude"));
+        assert!(is_forbidden_provider_history_rel_path("history.jsonl"));
+        assert!(is_forbidden_provider_history_rel_path("./HISTORY.JSONL"));
+        assert!(is_forbidden_provider_history_rel_path("log/cli.log"));
+        assert!(is_forbidden_provider_history_rel_path("logs/agent.log"));
+        assert!(is_forbidden_provider_history_rel_path("brain/state.json"));
+        assert!(is_forbidden_provider_history_rel_path("sessions/s1.json"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "conversations/c1.db"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "transcripts/t1.json"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("projects/p1/a.json"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "skills/my-skill/custom.jsonl"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path("settings.json"));
+        assert!(!is_forbidden_provider_history_rel_path("config.toml"));
+        assert!(!is_forbidden_provider_history_rel_path("mcp_config.json"));
+        assert!(!is_forbidden_provider_history_rel_path("CLAUDE.md"));
+        assert!(!is_forbidden_provider_history_rel_path("AGENTS.md"));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/my-skill/SKILL.md"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/my-skill/references/logs/note.md"
+        ));
         assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
             root: ConfigWriteRoot::Agentflow,
             resolved_base_dir: "/policy-test-root/repo/.git",
