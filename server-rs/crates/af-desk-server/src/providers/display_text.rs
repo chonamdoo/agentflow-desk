@@ -16,6 +16,15 @@ pub struct DisplayOnlyText {
     pub effort: &'static str,
 }
 
+pub fn one_shot_text_effort(provider: SupportedProvider) -> Option<&'static str> {
+    provider
+        .descriptor()
+        .capabilities
+        .display_only_text
+        .map(|display| display.effort)
+        .or_else(|| provider.text_only_one_shot_effort())
+}
+
 pub async fn run_one_shot_text_turn(
     provider: SupportedProvider,
     cli: &ProviderCli,

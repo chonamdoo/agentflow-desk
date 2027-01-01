@@ -108,7 +108,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         ("auto_fallback", auto_fallback),
         ("af_coding_delegation", af_coding_delegation),
         ("text_only_one_shot", text_only_one_shot),
-        ("display_text", capabilities.supports_display_text()),
+        ("display_text", capabilities.supports_display_text(true)),
         (
             "supports_session_continuation",
             supports_session_continuation,

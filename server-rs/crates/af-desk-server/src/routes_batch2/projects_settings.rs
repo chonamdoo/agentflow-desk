@@ -767,7 +767,14 @@ pub async fn handle(
         if let Some(provider) = body
             .pointer("/utilityModel/provider")
             .and_then(Value::as_str)
-            && let Err(rejection) = crate::utility_model::ensure_utility_provider_capable(provider)
+            && let Err(rejection) = crate::utility_model::ensure_utility_provider_capable(
+                &{
+                    let mut settings = af_desk_db::read_settings_json(ctx.data_dir);
+                    af_desk_db::write::merge_settings_value(&mut settings, &body);
+                    settings
+                },
+                provider,
+            )
         {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,

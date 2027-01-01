@@ -4668,8 +4668,8 @@ impl SettingsPane {
             )
         } else {
             lang.text(
-                "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않아 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
-                "Setup needed: the selected provider does not support one-shot text calls, so new suggestion calls are 0 and it does not switch to the main model.",
+                "준비 필요: 선택한 제공자로는 후속 제안을 만들 수 없어 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
+                "Setup needed: the selected provider can't create follow-up suggestions, so new suggestion calls are 0 and it does not switch to the main model.",
             )
         }
     }
@@ -7253,8 +7253,8 @@ impl SettingsPane {
                     } else if !self.one_shot_provider_ids.contains(&p.id) {
                         lang_format!(
                             lang,
-                            "현재: {} · 단발 글 호출을 지원하지 않아 보조 모델을 부르지 않습니다. 본문 모델로 바꾸지 않습니다.",
-                            "Current: {} · It doesn't support one-shot text calls, so no utility model is called. It does not switch to the main model.",
+                            "현재: {} · 지금 단발 글 호출을 쓸 수 없어 보조 모델을 부르지 않습니다. 읽기 전용 샌드박스가 필요한 제공자라면 켜야 합니다. 본문 모델로 바꾸지 않습니다.",
+                            "Current: {} · One-shot text calls are not available now, so no utility model is called. If it needs the read-only sandbox, turn that on. It does not switch to the main model.",
                             p.display_name
                         )
                     } else {

@@ -3538,6 +3538,24 @@ async fn handoff_brief_uses_utility_model_summary_and_falls_back_when_disabled()
     assert_eq!(st, StatusCode::CREATED, "{sess}");
     let source_sid = sess["sessionId"].as_str().expect("source sid");
     let _ = wait_for_session_idle(&harness, source_sid).await;
+    let (st, titled) = harness
+        .call(
+            Method::PATCH,
+            &format!("/api/sessions/{source_sid}"),
+            Some(json!({ "title": "SCREEN_ONLY_TITLE" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{titled}");
+    let (st, side) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{source_sid}/side-chat"),
+            Some(json!({})),
+        )
+        .await;
+    assert!(st.is_success(), "{side}");
+    assert!(side.to_string().contains("Side chat: "), "{side}");
+    assert!(!side.to_string().contains("SCREEN_ONLY_TITLE"), "{side}");
 
     let (st, _) = harness
         .call(
@@ -3583,6 +3601,19 @@ async fn handoff_brief_uses_utility_model_summary_and_falls_back_when_disabled()
         enabled_text.contains("E2E_UTILITY_HANDOFF_SUMMARY_OK"),
         "expected utility summary in handoff brief: {enabled_text}"
     );
+    let brief = snap_enabled["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find_map(|record| record["item"]["input"]["text"].as_str())
+        })
+        .expect("handoff brief");
+    assert!(
+        brief.contains("another Nara session, \"Do initial step\""),
+        "{brief}"
+    );
+    assert!(!brief.contains("SCREEN_ONLY_TITLE"), "{brief}");
     let _ = wait_for_session_idle(&harness, ho_enabled_sid).await;
     let _ = harness
         .call(

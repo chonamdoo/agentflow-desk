@@ -1553,7 +1553,7 @@ pub(crate) fn runner_provider_capabilities_from_caps(
         "compact": true,
         "readOnly": read_only,
         "reasoningEffort": reasoning_effort,
-        "oneShot": caps.supports_display_text(),
+        "oneShot": caps.supports_display_text(read_only),
         "followups": caps.text_only_one_shot,
         "mcp": true,
         "skills": true,
@@ -3209,6 +3209,7 @@ mod tests {
         assert_eq!(agy_locked["fork"], true);
         assert_eq!(agy_locked["images"], true);
         assert_eq!(agy_locked["planMode"], false);
+        assert_eq!(agy_locked["oneShot"], false);
 
         let agy_unlocked = runner_provider_capabilities_json(
             SupportedProvider::Agy.descriptor(),
@@ -3218,6 +3219,8 @@ mod tests {
             None,
         );
         assert_eq!(agy_unlocked["planMode"], true);
+        assert_eq!(agy_unlocked["oneShot"], true);
+        assert_eq!(agy_unlocked["followups"], false);
 
         let mut custom_caps = SupportedProvider::Agy.descriptor().capabilities;
         custom_caps.interactive_question = true;

@@ -32,7 +32,7 @@ use crate::http_primitives::run_db;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
-    display_text::run_one_shot_text_turn,
+    display_text::{one_shot_text_effort, run_one_shot_text_turn},
     drivers::{ProviderCli, TurnHandles},
 };
 use crate::routes_batch3::qa_summary_turn::{
@@ -782,12 +782,12 @@ impl HostTextOnlyModelExecutor {
     ) -> Result<ModelOneShotResponse, &'static str> {
         let provider = SupportedProvider::from_id(&target.provider_id)
             .map_err(|_| "capability_unavailable")?;
-        if !provider.descriptor().capabilities.supports_display_text() {
+        let one_shot_settings = af_desk_db::read_settings_json(&self.data_dir);
+        if !crate::providers::display_text_supported(provider, &one_shot_settings) {
             return Err("capability_unavailable");
         }
         let shadow_host_mode = self.state.current_host_mode();
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(&self.db, &self.bot_id);
-        let one_shot_settings = af_desk_db::read_settings_json(&self.data_dir);
         let one_shot_autonomy = crate::policy_shadow::autonomy_input_for_kind(
             crate::policy_shadow::ExecutionAutonomyKind::BotOneShot,
             &one_shot_settings,
@@ -913,12 +913,7 @@ impl HostTextOnlyModelExecutor {
                         prompt: &request.user_prompt,
                         resume_token: None,
                         model: resolved_model.as_deref(),
-                        effort: provider
-                            .descriptor()
-                            .capabilities
-                            .display_only_text
-                            .map(|display| display.effort)
-                            .or_else(|| provider.text_only_one_shot_effort()),
+                        effort: one_shot_text_effort(provider),
                         service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,

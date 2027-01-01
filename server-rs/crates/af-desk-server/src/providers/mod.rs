@@ -638,6 +638,15 @@ pub fn read_only_supported(data_dir: Option<&Path>, provider: SupportedProvider)
     ))
 }
 
+pub fn display_text_supported(provider: SupportedProvider, settings: &Value) -> bool {
+    let capabilities = &provider.descriptor().capabilities;
+    let read_only = read_only_supported_for_lock(lock_state_for_probe(
+        capabilities.read_only,
+        &crate::capability::ProbeCtx::default().with_settings(settings),
+    ));
+    capabilities.supports_display_text(read_only)
+}
+
 pub fn lock_state_for_row(row_state: Option<crate::capability::State>) -> crate::capability::State {
     row_state.unwrap_or(crate::capability::State::Unavailable(
         crate::capability::Reason::Disabled,
@@ -1691,8 +1700,8 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    pub const fn supports_display_text(&self) -> bool {
-        self.text_only_one_shot || self.display_only_text.is_some()
+    pub const fn supports_display_text(&self, read_only: bool) -> bool {
+        self.text_only_one_shot || (self.display_only_text.is_some() && read_only)
     }
 }
 

@@ -228,7 +228,7 @@ export const enSettings = {
   "settings.general.followupsReadyHelp":
     "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. It runs only for server-allowed models, and suggestion count does not show request count or cost.",
   "settings.general.followupsUnsupportedHelp":
-    "Setup needed: the selected provider does not support one-shot text calls, so new suggestion calls are 0 and it does not switch to the main model.",
+    "Setup needed: the selected provider can't create follow-up suggestions, so new suggestion calls are 0 and it does not switch to the main model.",
   "settings.general.followupsUnconfirmedHelp":
     "Setup needed: the selected provider could not be confirmed from this list. If the server allows it as a one-shot text provider and model, an extra request with the reply may run; otherwise no call is made and it does not switch to the main model.",
   "settings.general.followupsAutoLink": "Utility model settings",
@@ -1251,15 +1251,16 @@ export const enSettings = {
   "settings.utility.desc":
     "A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped.",
   "settings.utility.model": "Model",
-  "settings.utility.modelHelp": "Only providers that support one-shot text calls are listed.",
+  "settings.utility.modelHelp":
+    "Only providers that can run one-shot text calls now are listed. A provider that needs the read-only sandbox appears once it is on.",
   "settings.utility.incapableWarning":
-    "{provider} can't run side jobs: it lacks one-shot text calls. No model runs until you pick another.",
+    "{provider} can't run side jobs: one-shot text calls are not available now. If it needs the read-only sandbox, turn that on or pick another model. No model runs until then.",
   "settings.utility.noCapableProviders":
     "None of the connected providers support one-shot text calls. Auto (no model) will be used.",
   "settings.utility.autoPlaceholder": "Auto (no model)",
   "settings.utility.autoFooter": "Auto: no model, local rules only",
   "settings.utility.oneShotUnavailableError":
-    "The selected provider does not support one-shot text calls and cannot be saved as the utility model. Pick another provider or Auto.",
+    "The selected provider can't run one-shot text calls now and cannot be saved as the utility model. If it needs the read-only sandbox, turn that on, or pick another provider or Auto.",
   "settings.utility.job.followups.label": "Follow-up suggestions",
   "settings.utility.job.followups.help":
     "Whether follow-ups already exist is checked only when saving. When the conditions below are met, an extra request may run after each reply.",
