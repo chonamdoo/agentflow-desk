@@ -3038,7 +3038,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    |---|---|---|---|---|
    | `claude` | `["update"]`(`claude --help` 실측) | 비움. `DISABLE_AUTOUPDATER` 문자열이 실행 파일에 있으나 효과는 `[미확인]`이다 | 설치 방식별 공식 읽기 전용 출처(`#1984`, 2026-12-20 실측 `v2.1.353`·설치본 `2.1.353 (Claude Code)` 일치): Native·Homebrew → `https://api.github.com/repos/anthropics/claude-code/releases/latest`(`tag_name`·`published_at`), npm → `https://registry.npmjs.org/@anthropic-ai/claude-code/latest`(동일 버전 확인 시 GitHub `published_at` 병행 조회); 기타 설치 방식은 미지원 | `false` (`#1988`·`#1990` 검증 전 닫힘) |
    | `codex` | `["update"]`(openai/codex `external:codex-rs/tui/src/update_action.rs:10-22`) | 해당 없음. Desk가 쓰는 `codex exec`에는 갱신 코드가 없다 | 설치 방식별 공식 읽기 전용 출처(`#1984`, 2026-12-20 실측 `0.179.0`·`rust-v0.179.0`·설치본 `codex-cli 0.179.0` 일치): npm → `https://registry.npmjs.org/@openai/codex/latest`(동일 버전 확인 시 GitHub `published_at` 병행 조회), Native·Homebrew → `https://api.github.com/repos/openai/codex/releases/latest`(`tag_name`·`published_at`); 기타 설치 방식은 미지원 | `false` (`#1988`·`#1990` 검증 전 닫힘) |
-   | `agy` | `["update"]`(소유자 확인, #667 D6) | `AGY_CLI_DISABLE_AUTO_UPDATE=true`(지금 값, `agy_acp.rs:45` `AGY_ACP_ENV_DEFAULTS`를 이 칸으로 옮긴다) | 비움(`None`, `ADR-0028` T2로 Google 엔드포인트 직접 호출 금지; 비-Google 공식 읽기 전용 버전 피드 미확인 → `unavailable` fail-closed 유지) | `false` (`#1988`·`#1990` 검증 전 닫힘) |
+   | `agy` | `["update"]`(소유자 확인, #667 D6) | `AGY_CLI_DISABLE_AUTO_UPDATE=true`(`server-rs/crates/af-desk-server/src/providers/agy.rs:335`) | 비움(`None`, `ADR-0028` T2로 Google 엔드포인트 직접 호출 금지; 비-Google 공식 읽기 전용 버전 피드 미확인 → `unavailable` fail-closed 유지) | `false` (`#1988`·`#1990` 검증 전 닫힘) |
    | 신규 CLI · API 전용 · 로컬 모델 | 능력 표가 공식 지원 명령을 선언한 CLI만 허용(API 전용·로컬 모델 없음) | 해당 CLI 확인값 | API 전용·로컬 모델 해당 없음 | API 전용·로컬 모델 항상 `false` |
 
    - **세션 안 자동 갱신.** Desk가 띄운 세션에서 CLI가 스스로 내려받아 바뀌는 것은 §32의 유휴·24시간 유예·동의 경계를 우회한다. 값이 확인된 CLI는 이 칸의 환경 변수로 세션 안 자체 갱신을 끄고, CLI 자체 자동 갱신이 있는 경우 중복 실행을 방지한다. 확인되지 않은 변수는 넣지 않는다.
@@ -3238,14 +3238,14 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **`agy`의 `phase`와 `KILLED`는 쓰지 않는다.** `phase`만으로 끝을 판단하지 않는다. `phase`는 끝나도 `RUNNING`이고, 리더는 일을 마친 팀원도 `KILLED`로 바꾼다. 마지막 답이 있으면 완료다. 강제로 끝난 뒤에는 `members.json`의 `wake_mode`도 계속 `working`이라 일하는 중이나 끝의 근거로 쓰지 않는다.
 - **종료 이유만으로 성공이라고 하지 않는다.** 팀 명령을 보낸 턴에서 본 팀원이 0명이면 `팀원 없이 끝났어요.`를 보이고 팀 결과로 적지 않는다. `agy`는 팀을 만들지 못해도 `end_turn`을 보낸다.
 - **이어 한 Claude의 첫 신호는 답이 아니다.** 끊긴 팀은 `task_notification`의 `status: stopped`, `reason: unfinished_at_resume`로 온다. 그 작업의 팀원을 `cancelled`로 둔다. 바로 뒤에 `num_turns: 0`이고 사용량이 0인 빈 `result`가 하나 온다. 이것을 새 턴의 답, 사용량, 입력을 닫는 신호로 쓰지 않는다.
-- **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 지금 읽기 전용 턴은 빈 글을 성공으로 돌려준다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3226`).
+- **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 지금 읽기 전용 턴은 빈 글을 성공으로 돌려준다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3273`).
 - 리더(`coordinator`)는 팀원 수에 넣지 않는다. `monitor`와 `narrator`는 역할을 적어 카드에 보이고 사용량에 넣되 팀원 수에는 넣지 않는다.
 - 팀이 있을 때만 5초마다 늘어난 부분을 읽는다. 끝나지 않은 줄은 다음에 읽는다. 턴을 닫기 전에 마지막으로 한 번 읽는다.
 - 그 턴의 리더와 명단에 있는 팀원의 기록만 연다. ID의 모양을 검사하고 심볼릭 링크를 따라가지 않는다.
 - **결과는 요약과 위치만 저장한다.** DB에는 가린 요약 240자(§33.2)와 결과 위치를 적는다. 원문은 `GET /api/sessions/:id/items/:itemId/output`이 권한을 확인하고 CLI 기록에서 읽어 비밀을 가린 뒤 준다. 지금 이 경로는 `tool_call`만 받으므로 `subagent`를 더한다. 기록이 지워졌으면 없다고 답한다.
 - 게시판 글과 팀의 계획 파일은 저장하지 않는다(§33.2).
 
-**읽기 전용 `agy` 턴의 기록 폴더.** 지금 샌드박스는 팀 폴더를 만들지 못하게 막아 팀원이 0명이 된다. 샌드박스를 더 열지 않고, 승인도 건너뛰지 않는다. `--gemini-dir`로 `agy`의 데이터 폴더만 그 턴의 임시 폴더로 옮긴다. 승인 검토 턴이 이미 같은 인자를 쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:5229`).
+**읽기 전용 `agy` 턴의 기록 폴더.** 지금 샌드박스는 팀 폴더를 만들지 못하게 막아 팀원이 0명이 된다. 샌드박스를 더 열지 않고, 승인도 건너뛰지 않는다. `--gemini-dir`로 `agy`의 데이터 폴더만 그 턴의 임시 폴더로 옮긴다. 승인 검토 턴이 이미 같은 인자를 쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:5789`).
 
 1. 턴이 끝나면 명단, 상태, 토큰, 결과를 DB에 적고 폴더를 지운다. 강제 종료로 남은 폴더는 서버가 시작할 때 먼저 읽어 같은 값을 적는다. `이어 하기` 단추가 남은 동안에는 폴더를 지우지 않는다. 새 말을 보내거나 대화를 보관하거나 삭제하면 지운다. 이어 한 턴은 같은 폴더를 쓴다. 리더의 대화는 이 폴더로 이어진다(ADR-0041 §7.2).
 2. 이 턴의 지침에 셸 명령 대신 파일 읽기 도구를 쓰라고 적는다(Class B). 읽기 전용은 셸 명령을 내용과 상관없이 거절하고, 거절 한 번에 턴이 끝난다.
@@ -5333,7 +5333,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 **수명.** 턴 하나가 프로세스 하나다. 팀이 끝나고 리더가 답할 때까지 그 턴을 연다. 상한은 기존 60분이다(`server-rs/crates/af-desk-server/src/cli_turn_types.rs:9`).
 
 - 팀원이 하나라도 일하면 턴을 정상 종료로 닫지 않고 작업도 끝난 것으로 보지 않는다.
-- 팀이 일하는 중에 첫 답이 끝나도 턴과 입력을 닫지 않는다(Claude `#4944`, Grok `#4946`). 팀 결과가 빠졌으면 완료로 세지 않고 사용자에게 알린다. 받은 답과 대화의 기억은 남긴다. 닫는 조건은 두 이슈가 모델의 `TT1`을 먼저 고치고 적는다. 지금은 첫 답에서 입력을 닫아 팀원의 승인이 모두 실패한다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3386`). `agy`와 Codex는 팀이 끝나야 요청이 끝난다.
+- 팀이 일하는 중에 첫 답이 끝나도 턴과 입력을 닫지 않는다(Claude `#4944`, Grok `#4946`). 팀 결과가 빠졌으면 완료로 세지 않고 사용자에게 알린다. 받은 답과 대화의 기억은 남긴다. 닫는 조건은 두 이슈가 모델의 `TT1`을 먼저 고치고 적는다. 지금은 첫 답에서 입력을 닫아 팀원의 승인이 모두 실패한다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3529`). `agy`와 Codex는 팀이 끝나야 요청이 끝난다.
 - 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`).
 - 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 이어 한다(§54.7).
 
@@ -5348,12 +5348,12 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 **승인은 함께 받는다.** 한 승인의 답을 기다리는 동안에도 다른 팀원의 승인과 진행 소식을 계속 받는다. 답은 요청마다 따로 보낸다.
 
-- `agy`는 지금 답이 올 때까지 다음 줄을 읽지 않는다(`server-rs/crates/af-desk-server/src/agy_acp.rs:2850`). 그래서 둘째 승인과 진행 표시가 멈춘다. Grok의 ACP 연결(`#4946`)도 이 방식을 그대로 쓰면 안 된다. Claude는 이미 함께 받는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3266`).
+- `agy`는 승인을 여러 개 함께 기다리고 답은 요청 `id`별로 보낸다(`server-rs/crates/af-desk-server/src/agy_acp.rs:2904`). 한 턴에 32개까지이고 넘으면 카드 없이 거절한다. 기한은 15분이고 지나면 거절한다(`server-rs/crates/af-desk-server/src/tool_approvals.rs:35`). Grok의 ACP 연결(`#4946`)도 이렇게 한다. Claude는 이미 함께 받는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3285`).
 - `agy`의 승인 번호는 숫자가 아니라 글자다. Codex `app-server`의 승인 번호는 프로세스마다 0부터다. 프로세스 구분값을 붙여 저장하고 답한다. 깨진 출력 한 줄은 건너뛰고 다음 줄을 읽는다.
 
 **결과와 완료.** 리더의 마지막 답이 작업의 결과다. 서버가 그 답으로 확인 요청(`result`)을 낸다. 팀원의 결과는 카드의 요약으로 보인다(§33.3). 결과 제출 도구와 `[done]` 같은 글은 제공자 팀의 완료 근거로 쓰지 않는다. 그래서 팀 명령으로 만든 작업에는 §54.3의 제출 능력 검사를 걸지 않는다.
 
-**사용량.** `usage_ledger`에 턴마다 한 줄, 리더와 팀원을 합친 전체를 적는다. 한 턴에 요청이 여럿이면 더한다. 지금 `agy`는 마지막 요청으로 덮어쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3175`). 팀원 몫은 카드에만 보이고 부모에 다시 더하지 않는다.
+**사용량.** `usage_ledger`에 턴마다 한 줄, 리더와 팀원을 합친 전체를 적는다. 한 턴에 요청이 여럿이면 더한다. 지금 `agy`는 마지막 요청으로 덮어쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3222`). 팀원 몫은 카드에만 보이고 부모에 다시 더하지 않는다.
 
 **도는 값과 확정값.** 네 제공자 모두 도는 중의 환산값이 1만 늘 때마다 그 턴의 행에 `provisional = 1`로 적는다. 확정값이 오면 같은 행의 도는 값을 대신한다. 더하지 않는다. Codex만 누적값을 보내므로 아래처럼 늘어난 만큼씩 더한다.
 
