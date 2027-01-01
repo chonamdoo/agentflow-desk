@@ -1,4 +1,9 @@
-import type { ProviderCapabilities, ProviderInfo, ReasoningEffort } from "@codeden/contracts";
+import {
+  type ProviderCapabilities,
+  type ProviderInfo,
+  RECALL_MAX_EXCLUDED_MEMORY_IDS,
+  type ReasoningEffort,
+} from "@codeden/contracts";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   applyHeadroomProvider,
@@ -447,6 +452,32 @@ describe("New session draft persistence", () => {
     const store = useNewSessionStore.getState();
     store.setChoice("p1", { provider: "plain", planMode: true, serviceTier: "fast" });
     store.setWorkKey("p1", "issue:7");
+    const held = {
+      materialRef: {
+        id: "mat-1",
+        projectId: "p1",
+        sha256: "a".repeat(64),
+        kind: "document" as const,
+        relPath: "docs/plan.md",
+        title: "plan",
+      },
+      quoteRefs: [
+        {
+          sessionId: "s-past",
+          itemId: "i-past",
+          contentRevision: 1,
+          contentSha256: "b".repeat(64),
+        },
+      ],
+      excludedMemoryIds: Array.from(
+        { length: RECALL_MAX_EXCLUDED_MEMORY_IDS },
+        (_, i) => `mem-${i}`,
+      ).sort(),
+    };
+    store.setMaterialRef("p1", held.materialRef);
+    for (const ref of held.quoteRefs) store.addQuoteRef("p1", ref);
+    store.setExcludedMemoryIds("p1", held.excludedMemoryIds);
+    store.setExcludedMemoryIds("p1", [...held.excludedMemoryIds, "one-too-many"]);
     store.setFirstMessage("s1", { text: "hello" });
     expect(localStorage.getItem("codeden.new-session")).toBeNull();
     const saved = JSON.parse(sessionStorage.getItem("agentflow.session-drafts") ?? "{}");
@@ -455,6 +486,7 @@ describe("New session draft persistence", () => {
       p1: {
         choice: { ...emptyChoice, provider: "plain", planMode: true, serviceTier: "fast" },
         workKey: "issue:7",
+        ...held,
       },
     };
     expect(saved.newSessions).toEqual(drafts);

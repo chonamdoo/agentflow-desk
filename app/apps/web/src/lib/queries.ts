@@ -306,17 +306,21 @@ function transcriptQuery(
       hostInstanceId ?? null,
       accountScope ?? null,
     ] as const,
-    queryFn: async () => {
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const guard = {
         hostInstanceId,
         accountScope,
         authEpoch: getComposerDraftAuthEpoch(),
       };
-      const snap = await client.getSessionSnapshot(sessionId ?? "", {
-        turns,
-        countEarlier: false,
-        ...(item ? { item } : {}),
-      });
+      const snap = await client.getSessionSnapshot(
+        sessionId ?? "",
+        {
+          turns,
+          countEarlier: false,
+          ...(item ? { item } : {}),
+        },
+        { signal },
+      );
       if (!isConnectionResponseGuardCurrent(guard)) {
         throw new Error("Connection scope changed while loading session snapshot");
       }

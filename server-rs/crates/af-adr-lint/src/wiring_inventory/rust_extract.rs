@@ -218,16 +218,20 @@ impl LiteralArgs {
     }
 
     fn mark_tokens_unresolved(&mut self, tokens: proc_macro2::TokenStream) {
-        for token in tokens {
-            match token {
-                proc_macro2::TokenTree::Ident(ident) => {
-                    self.unresolved.insert(ident.to_string());
-                }
-                proc_macro2::TokenTree::Group(group) => {
-                    self.mark_tokens_unresolved(group.stream());
-                }
-                _ => {}
+        collect_token_idents(tokens, &mut self.unresolved);
+    }
+}
+
+pub(super) fn collect_token_idents(tokens: proc_macro2::TokenStream, out: &mut BTreeSet<String>) {
+    for token in tokens {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => {
+                out.insert(ident.to_string());
             }
+            proc_macro2::TokenTree::Group(group) => {
+                collect_token_idents(group.stream(), out);
+            }
+            _ => {}
         }
     }
 }

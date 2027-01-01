@@ -60,7 +60,7 @@ function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
     '        diff: "@@ -1 +1 @@\\n-const phase = 1;\\n+const phase = 2;"',
     "      });",
     '      if (editBehavior === "allow") appendFileSync(editMarker, "executed:edit\\n");',
-    '      const requests = [["allow", "Write", { file_path: "docs/p2-allow.md", content: "허용할 글" }], ["deny", "Write", { file_path: "docs/p2-deny.md", content: "거절할 글" }], ["edit-deny", "Edit", { file_path: "docs/p2-edit.md", old_string: "지워질 줄", new_string: "" }], ["empty", "Write", { file_path: "docs/p2-empty.md" }]];',
+    '      const requests = [["allow", "Write", { file_path: "docs/p2-allow.md", content: "허용할 글" }], ["deny", "Write", { file_path: "docs/p2-deny.md", content: "거절할 글" }], ["edit-deny", "Edit", { file_path: "docs/p2-edit.md", old_string: "지워질 줄", new_string: "" }], ["empty", "Write", { file_path: "docs/p2-empty.md" }], ["cell", "NotebookEdit", { notebook_path: "p2.ipynb", cell_id: "sum", edit_mode: "delete", new_source: "" }], ["cell-gone", "NotebookEdit", { notebook_path: "p2.ipynb", cell_id: "gone", edit_mode: "delete", new_source: "" }]];',
     "      for (const [key, toolName, input] of requests) {",
     '        const behavior = await askApproval("req-p2-write-" + key, toolName, input);',
     '        if (behavior === "allow") writeFileSync(join(markerDir, "write_" + key + ".marker"), input.content ?? "");',
@@ -230,6 +230,10 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     ).toBeLessThan(300);
 
     const otherRepo = makeTempRepo(join(runRoot, "other"));
+    writeFileSync(
+      join(server.repo, "p2.ipynb"),
+      JSON.stringify({ cells: [{ id: "sum", cell_type: "code", source: "print(1 + 1)" }] }),
+    );
     const createProject = async (repoPath: string) => {
       const r = await fetch(`${server.url}/api/projects`, {
         method: "POST",
@@ -444,6 +448,15 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     await expect(writeCard("empty").getByTestId("approval-blocked-reason")).toBeVisible();
     await expect(writeCard("empty").getByTestId("approval-allow-once-btn")).toBeDisabled();
     await writeCard("empty").getByTestId("approval-deny-btn").click();
+    await writeCard("cell").getByTestId("approval-allow-once-btn").click();
+    await expect(confirmEvidence).toContainText("print(1 + 1)");
+    await expect(confirmEvidence).toContainText("지금 셀 종류: 코드");
+    await widePage.getByTestId("approval-confirm-once-btn").click();
+    await expect(writeCard("cell-gone").getByTestId("approval-blocked-reason")).toContainText(
+      "이 셀을 찾지 못해",
+    );
+    await expect(writeCard("cell-gone").getByTestId("approval-allow-once-btn")).toBeDisabled();
+    await writeCard("cell-gone").getByTestId("approval-deny-btn").click();
 
     let bashRow: ToolApprovalRow | undefined;
     await expect
@@ -457,8 +470,10 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
       )
       .toBeTruthy();
 
-    expect(existsSync(join(markerDir, "write_allow.marker"))).toBe(true);
-    for (const key of ["deny", "edit-deny", "empty"]) {
+    for (const key of ["allow", "cell"]) {
+      expect(existsSync(join(markerDir, `write_${key}.marker`))).toBe(true);
+    }
+    for (const key of ["deny", "edit-deny", "empty", "cell-gone"]) {
       expect(existsSync(join(markerDir, `write_${key}.marker`))).toBe(false);
     }
 

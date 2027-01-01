@@ -40,6 +40,7 @@ use crate::providers::{
 };
 mod bot_skill_host;
 mod catalog_host;
+pub use catalog_host::{validate_catalog_source, validate_catalog_version};
 pub mod wire_contract;
 use crate::http_primitives::run_db;
 pub use bot_skill_host::BotSkillContext;

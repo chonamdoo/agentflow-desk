@@ -581,7 +581,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                         prompt: &request.prompt,
                         resume_token: None,
                         model: resolved_model.as_deref(),
-                        effort: None,
+                        effort: provider.text_only_one_shot_effort(),
                         service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,

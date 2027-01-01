@@ -37,8 +37,8 @@ import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/compose
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
-import { OrchestratorChat } from "./orchestrator-chat";
 import { readComposerText, setComposerText } from "./composer-test-helpers";
+import { OrchestratorChat } from "./orchestrator-chat";
 import { renderWithClient } from "./utils";
 
 const SHA_V1 = "a".repeat(64);
@@ -345,6 +345,12 @@ describe("Issue #1194 Phase B Web: B1 recent materials browse, preview, and draf
       expect(getDraft(useComposerStore.getState(), draftKey).attachments).toHaveLength(1);
     });
 
+    const pasted = getDraft(useComposerStore.getState(), draftKey);
+    const segments = (pasted.segments ?? []).map((segment) =>
+      segment.kind === "text" ? { ...segment, text: `[Image #1] ${segment.text}` } : segment,
+    );
+    expect(segments.map((segment) => segment.kind)).toEqual(["text", "chip"]);
+    act(() => useComposerStore.getState().setDocument(draftKey, segments, pasted.attachments));
     fireEvent.click(screen.getByTestId("pm-materials-select-mat-guest-notes"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     expect(dialog).toBeDefined();
@@ -357,6 +363,7 @@ describe("Issue #1194 Phase B Web: B1 recent materials browse, preview, and draf
     );
 
     fireEvent.click(screen.getByTestId("pm-materials-undo-replace"));
+    expect(getDraft(useComposerStore.getState(), draftKey).segments).toEqual(segments);
     expect(getDraft(useComposerStore.getState(), draftKey).text).toContain("가을 행사 기획안");
     expect(getDraft(useComposerStore.getState(), draftKey).attachments).toHaveLength(1);
     expect(screen.getByTestId("pm-material-draft-pill").getAttribute("data-material-id")).toBe(

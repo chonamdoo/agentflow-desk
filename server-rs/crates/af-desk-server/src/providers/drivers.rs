@@ -42,9 +42,11 @@ pub use crate::process_group::{signal_process, signal_process_group};
 use crate::providers::agy::process_agy_auth_records;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
-    CLAUDE_SESSION_NOT_FOUND_SIGNATURES, ingest_claude_value, is_claude_terminal_record,
+    CLAUDE_SESSION_NOT_FOUND_SIGNATURES, claude_answer_text, ingest_claude_value,
+    is_claude_leftover_team_notice, is_claude_terminal_record,
     matches_claude_session_not_found_signature, parse_claude_output,
 };
+use crate::providers::claude_team_stdin::ClaudeTeamStdinHold;
 use crate::providers::codex::{
     CODEX_SESSION_NOT_FOUND_SIGNATURES, archive_codex_thread, codex_assistant_message_text,
     codex_object_has_assistant_message, ingest_codex_value, is_codex_archived_thread_error,
@@ -597,6 +599,8 @@ pub struct LiveProgressStreamConfig {
     pub initial_todos: Vec<NormalizedTodoEntry>,
 }
 
+type AnswerSink = Arc<std::sync::Mutex<Option<String>>>;
+
 pub type CliProcessTrackFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
 pub trait TrackedCliProcessGuard: Send {
@@ -608,6 +612,10 @@ pub trait CliProcessRecorder: Send + Sync {
         &self,
         child_pid: u32,
     ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>>;
+
+    fn keep_unfinished_answer(&self, _answer: String) -> CliProcessTrackFuture<()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 #[derive(Clone)]
@@ -629,6 +637,10 @@ impl CliProcessTracker {
             recorder: Arc::clone(&self.recorder),
             clear_flag: Some(flag),
         }
+    }
+
+    pub(crate) async fn keep_unfinished_answer(&self, answer: String) {
+        self.recorder.keep_unfinished_answer(answer).await;
     }
 
     pub async fn record_spawned(
@@ -1105,6 +1117,8 @@ where
         .usage_sink
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
     tracker.set_usage_sink(Some(Arc::clone(&usage_sink)));
+    let answer_sink = AnswerSink::default();
+    tracker.answer_sink = Some(Arc::clone(&answer_sink));
     tracker.file_sink = handles.file_sink.clone();
     tracker.activity_sink = handles.activity_sink.clone();
     tracker.evidence_sink = evidence_sink;
@@ -1173,6 +1187,7 @@ where
                 } else if err.kind() == ErrorKind::TimedOut
                     && err.to_string() == "cli_inactivity_timeout"
                 {
+                    keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
                     CliTurnError::new(
                         "turn_timeout",
                         format!(
@@ -1196,6 +1211,7 @@ where
             });
             pgid_guard.disarm();
             let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
+            keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
             let mut cli_err = CliTurnError::new(
                 "turn_timeout",
                 format!("Turn timed out after {}s", timeout.as_secs()),
@@ -1227,6 +1243,15 @@ where
         stream_terminal,
         streamed_files,
     })
+}
+
+async fn keep_unfinished_answer(tracker: Option<&CliProcessTracker>, answer_sink: &AnswerSink) {
+    let answer = answer_sink.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(tracker) = tracker
+        && let Some(answer) = answer
+    {
+        tracker.keep_unfinished_answer(answer).await;
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2389,6 +2414,7 @@ pub struct StreamingUsageTracker {
     pub claude_terminal: Option<Value>,
     pub stream_terminal: StreamTerminal,
     sink: Option<UsageSnapshotSink>,
+    answer_sink: Option<AnswerSink>,
     pub file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
@@ -2430,6 +2456,7 @@ impl StreamingUsageTracker {
             claude_terminal: None,
             stream_terminal: StreamTerminal::default(),
             sink,
+            answer_sink: None,
             file_sink: None,
             activity_sink: None,
             evidence_sink: None,
@@ -2582,7 +2609,15 @@ impl StreamingUsageTracker {
                 | Value::Number(_)
                 | Value::String(_) => is_claude_terminal_record(&value).then_some(value),
             };
-            if let Some(result) = terminal {
+            if let Some(result) = terminal
+                && (self.claude_terminal.is_some() || !is_claude_leftover_team_notice(&result))
+            {
+                if let Some(sink) = &self.answer_sink
+                    && let Some(answer) = claude_answer_text(&result)
+                    && let Ok(mut guard) = sink.lock()
+                {
+                    *guard = Some(answer);
+                }
                 self.claude_terminal = Some(result);
             }
         }
@@ -3284,6 +3319,7 @@ where
     let mut control_line_buf: Vec<u8> = Vec::new();
     let mut pending_approvals: FuturesUnordered<PendingControlApprovalFut> =
         FuturesUnordered::new();
+    let mut team_stdin_hold = ClaudeTeamStdinHold::default();
 
     let mut stdout_reader = child.stdout.take();
     let mut stderr_reader = child.stderr.take();
@@ -3319,6 +3355,17 @@ where
         || (!cancelled && stderr_reader.is_some())
     {
         let next_stop_deadline = pending_stop_requests.values().map(|(_, d)| *d).min();
+        let only_team_holds_stdin = child_stdin.is_some()
+            && tracker.claude_terminal.is_some()
+            && pending_approvals.is_empty()
+            && pending_stop_requests.is_empty();
+        if only_team_holds_stdin && team_stdin_hold.is_released(tokio::time::Instant::now()) {
+            child_stdin = None;
+            stdin_alive_guard.mark_dead();
+        }
+        let stdin_release_at = team_stdin_hold
+            .release_at()
+            .filter(|_| only_team_holds_stdin && child_stdin.is_some());
         tokio::select! {
             biased;
             _ = wait_cancel_opt_mut(&mut cancel_rx), if !cancelled && cancel_rx.is_some() => {
@@ -3402,13 +3449,6 @@ where
             _ = sleep_until_opt(next_stop_deadline), if next_stop_deadline.is_some() && !cancelled => {
                 let now = tokio::time::Instant::now();
                 pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
-                if tracker.claude_terminal.is_some()
-                    && pending_approvals.is_empty()
-                    && pending_stop_requests.is_empty()
-                {
-                    child_stdin = None;
-                    stdin_alive_guard.mark_dead();
-                }
             }
             Some((req_id, tool_input, verdict)) = pending_approvals.next(), if !pending_approvals.is_empty() && !cancelled => {
                 let response_line = crate::tool_approvals::build_claude_control_response(
@@ -3424,10 +3464,6 @@ where
                 }
                 let now = tokio::time::Instant::now();
                 pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
-                if tracker.claude_terminal.is_some() && pending_approvals.is_empty() && pending_stop_requests.is_empty() {
-                    child_stdin = None;
-                    stdin_alive_guard.mark_dead();
-                }
             }
             res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
                 match res {
@@ -3447,6 +3483,7 @@ where
                             while let Some(nl_pos) = control_line_buf.iter().position(|&b| b == b'\n') {
                                 let line_bytes: Vec<u8> = control_line_buf.drain(..=nl_pos).collect();
                                 if let Ok(val) = serde_json::from_slice::<Value>(&line_bytes) {
+                                    team_stdin_hold.observe(&val, tokio::time::Instant::now());
                                     if let Some((resp_req_id, outcome)) =
                                         crate::turn_control_wire::parse_claude_control_response(&val)
                                         && let Some((reply_tx, _)) = pending_stop_requests.remove(resp_req_id)
@@ -3526,13 +3563,6 @@ where
                             }
                             let now = tokio::time::Instant::now();
                             pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
-                            if tracker.claude_terminal.is_some()
-                                && pending_approvals.is_empty()
-                                && pending_stop_requests.is_empty()
-                            {
-                                child_stdin = None;
-                                stdin_alive_guard.mark_dead();
-                            }
                         }
                         let is_first_output = !saw_output;
                         saw_output = true;
@@ -3585,6 +3615,7 @@ where
                     Err(err) => return Err(err),
                 }
             }
+            _ = sleep_until_opt(stdin_release_at), if stdin_release_at.is_some() => {}
             _ = heartbeat.tick(), if exit_status.is_none() && !cancelled => {
                 on_progress(CliProgressSignal {
                     heartbeat: true,
