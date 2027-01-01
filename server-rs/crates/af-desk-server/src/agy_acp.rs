@@ -2416,9 +2416,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if !self.capture_updates || !self.matches_active_session(params) || !addressable {
             return false;
         }
-        let Some(meta) = tool_call.get("_meta") else {
-            return false;
-        };
+        let meta = tool_call.get("_meta").unwrap_or(&Value::Null);
+        if meta.get("is_mcp_tool_call").is_none() && meta.get("mcp").is_none() {
+            let called = tool_call.get("name").and_then(Value::as_str);
+            return allowed_tool_names
+                .iter()
+                .any(|tool| called == Some(format!("mcp_{server_name}_{tool}").as_str()));
+        }
         meta.get("is_mcp_tool_call").and_then(Value::as_bool) == Some(true)
             && meta.pointer("/mcp/server").and_then(Value::as_str) == Some(server_name)
             && meta
@@ -6071,9 +6075,7 @@ where
             ctx.expire_all_pending_for_turn("turn_cancelled").await;
         }
     };
-    let drain_approvals = async {
-        while state.waiting_approvals.next().await.is_some() {}
-    };
+    let drain_approvals = async { while state.waiting_approvals.next().await.is_some() {} };
     tokio::join!(expire_pending, drain_approvals);
     let should_block_history = match state.pending_identity_rejection {
         PendingIdentityRejection::None => false,
@@ -11685,6 +11687,54 @@ done
             json!({ "outcome": "selected", "optionId": "reject-once" }),
             "ReadOnly must reject tool on foreign MCP server"
         );
+
+        let server = crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME;
+        let listed = crate::mcp_contract::MCP_TOOL_WORK_ITEMS_LIST;
+        let called = format!("mcp_{server}_{listed}");
+        for (tool_call, answer) in [
+            (json!({ "name": called }), "allow-once"),
+            (
+                json!({ "name": called, "_meta": { "antigravity": {} } }),
+                "allow-once",
+            ),
+            (
+                json!({ "name": format!("mcp_{server}_desk_bots_estop") }),
+                "reject-once",
+            ),
+            (
+                json!({ "name": format!("mcp_other_{listed}") }),
+                "reject-once",
+            ),
+            (json!({ "name": listed }), "reject-once"),
+            (
+                json!({ "name": "run_command", "title": called, "rawInput": { "name": called } }),
+                "reject-once",
+            ),
+            (
+                json!({ "name": called, "_meta": { "is_mcp_tool_call": false } }),
+                "reject-once",
+            ),
+            (
+                json!({ "name": called, "_meta": { "mcp": { "server": "other", "tool": listed } } }),
+                "reject-once",
+            ),
+        ] {
+            let mut request = make_perm_req(server, listed);
+            request["toolCall"] = tool_call;
+            request["toolCall"]["toolCallId"] = json!("call-1");
+            request["toolCall"]["kind"] = json!("other");
+            let reply: Value = serde_json::from_str(&readonly_state.answer_request(
+                &json!(4),
+                "session/request_permission",
+                &request,
+            ))
+            .expect("json reply");
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": answer }),
+                "{request}"
+            );
+        }
 
         let init_http = json!({
             "agentCapabilities": { "mcpCapabilities": { "http": true } }

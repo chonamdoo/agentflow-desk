@@ -160,7 +160,13 @@ def rpc(server, token, method, params):
     except urllib.error.HTTPError as exc:
         return {"http": exc.code}
 
-def work():
+def allowed(session_id, name, args):
+    call = {"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": name, "args": args, "status": "pending", "kind": "other", "title": "Run " + name, "rawInput": args}
+    options = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]
+    emit({"jsonrpc": "2.0", "id": "ask-" + name, "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": call, "options": options}})
+    return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId")
+
+def work(session_id):
     seen = {}
     try:
         socket.create_connection(("127.0.0.1", __DESK_PORT__), timeout=5).close()
@@ -176,6 +182,9 @@ def work():
     seen["otherTool"] = rpc(server, token, "tools/call", {"name": "desk_snapshot", "arguments": {}})["error"]["data"]["code"]
     seen["otherToken"] = rpc(server, "Bearer __INSTALL_TOKEN__", "tools/list", {})
     result = {"title": "확인해 주세요", "content": "가" * 60000}
+    seen["asked"] = {name: allowed(session_id, name, {"title": "t"}) for name in ["run_command", "mcp_afdesk_work_items_desk_snapshot", "mcp_afdesk_work_items_desk_session_work_submit_result"]}
+    if seen["asked"]["mcp_afdesk_work_items_desk_session_work_submit_result"] != "allow":
+        return seen
     seen["submitted"] = "result" in rpc(server, token, "tools/call", {"name": "desk_session_work_submit_result", "arguments": result})
     return seen
 
@@ -194,7 +203,7 @@ for line in sys.stdin:
     if method == "session/set_config_option":
         result = {"configOptions": [{"id": params["configId"], "type": "select", "currentValue": params["value"]}]}
     if method == "session/prompt":
-        text = json.dumps(work())
+        text = json.dumps(work(params["sessionId"]))
         emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": params["sessionId"], "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
         result = {"stopReason": "end_turn"}
     emit({"jsonrpc": "2.0", "id": msg["id"], "result": result})
@@ -6690,6 +6699,14 @@ async fn sandboxed_agy_hands_in_its_result_on_a_port_that_closes_with_the_turn()
     .await
     .expect("agy report");
     assert_eq!(seen["desk"], "EPERM", "{seen}");
+    assert_eq!(
+        seen["asked"],
+        json!({
+            "run_command": "deny",
+            "mcp_afdesk_work_items_desk_snapshot": "deny",
+            "mcp_afdesk_work_items_desk_session_work_submit_result": "allow",
+        })
+    );
     assert_eq!(one["reason"], "result", "{seen}");
     assert_eq!(seen["submitted"], true, "{seen}");
     assert_eq!(seen["otherTool"], "mcp_tool_not_allowed_for_scope");
