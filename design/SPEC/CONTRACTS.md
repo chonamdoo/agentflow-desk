@@ -5222,18 +5222,18 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 끝나지 않은 작업이 있어도 보관과 제거를 거절하지 않는다. 대화 보관(`POST /api/sessions/:id/archive`), PM 새로 시작(`POST /api/orchestration/projects/:id/pm/start-fresh`), 프로젝트 제거(`DELETE /api/projects/:id`, `POST /api/af/project-remove`)는 `workTasks`를 보내지 않으면 작업을 보지 않고 바로 진행한다. 부모 대화가 보관돼도 작업은 계속된다.
 - 같은 요청의 본문에 `"workTasks":"stop"`을 넣으면 멈출 수 있는 작업을 모두 멈춘 뒤 진행한다. 작업 세션을 보관하면 그 작업만, 프로젝트를 제거하면 보관된 부모 대화의 작업까지 멈춘다. 다른 값은 `400 invalid_work_tasks`다.
 - `stop`을 보냈는데 멈추지 못한 작업(예: 시작 결과를 모르는 run)이 있으면 진행하지 않고 `409 work_tasks_not_stopped`를 준다. 본문은 `{"error":{"code","message"},"openCount":n}`이고 `openCount`는 멈추지 못한 작업의 수다. `workTasks` 없이 다시 부르면 그대로 진행한다.
-- **팀까지 멈춘다(`#4835`, 설계, 구현 전. 모델 `abort_model`의 `TS1`~`TS8`).** 사용자의 멈춤, 비상 정지, 사용량 상한, 60분 상한이 모두 아래 한 길을 쓴다.
+- **팀까지 멈춘다(`#4835`, 설계, 구현 전. 모델 `abort_model`의 `TS1`~`TS8`).** 사용자의 멈춤, 비상 정지, 사용량 상한, 60분 상한, 600초 무응답이 모두 아래 한 길을 쓴다.
   1. 멈춤 칸을 먼저 적고(§30.9 ①) 그 대화의 새 턴을 막는다. 그사이 온 말은 줄을 선다. 지금은 실행을 먼저 끊는다(`server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs:1394`).
   2. 리더에게 멈춤을 보낸다. 리더의 멈춤이 팀원에게 닿지 않는 연결은 아는 팀원마다 보낸다. 멈추는 동안 늦게 발견한 팀원에게도 하나씩 보낸다. Codex `app-server`가 그렇다.
   3. 정해진 시간이 지나면 그 턴의 CLI 그룹과 **목록의 프로세스**를 끝낸다. 신호를 놓친 팀원과 막 시작한 팀원도 여기서 끝난다.
      - **까닭.** Codex와 Claude가 돌리던 명령, Grok의 도우미는 CLI와 그룹이 달라 CLI 그룹만 끝내면 남는다. 지금은 CLI 그룹에만 신호를 보낸다(`server-rs/crates/af-desk-server/src/process_group.rs:185`).
-     - **목록.** CLI에서 부모와 자식으로 이어진 프로세스를 적는다(§20.2). `af`와 그 아래 프로세스는 적지 않고 신호도 보내지 않는다. `af` run은 `af` 동사로만 멈춘다.
-     - **읽는 때.** 명령 시작 신호(Codex `item/started`, Claude `task_started`, ACP 도구 호출)가 올 때, 2에서 멈춤을 보내기 전, 끝내기 직전, 서버를 다시 켰을 때다. 그 밖에는 읽지 않는다. 한꺼번에 온 신호는 호스트에서 한 번 읽어 나눠 쓴다.
-     - **놓치는 경우.** 목록을 읽기 전에 부모가 먼저 끝난 프로세스는 찾지 못한다.
+     - **목록.** CLI와 **목록에 살아 있는 프로세스**에서 부모와 자식으로 이어진 것을 적는다(§20.2). 그래서 CLI가 먼저 끝나도 남은 명령이 새로 띄운 것을 찾는다. `af`와 그 아래 프로세스는 적지도 세지도 않고 신호도 보내지 않는다. `af` run은 `af` 동사로만 멈춘다.
+     - **읽는 때.** 명령 시작 신호(Codex `item/started`, Claude `task_started`, ACP 도구 호출)가 올 때, 2에서 멈춤을 보내기 전, CLI 그룹을 끝내기 직전, 끝낸 뒤 목록에 신호를 보내기 전, 서버를 다시 켰을 때다. 그 밖에는 읽지 않는다. 한꺼번에 온 신호는 호스트에서 한 번 읽어 나눠 쓴다.
+     - **놓치는 경우.** 목록을 읽기 전에 부모가 먼저 끝났고 그룹도 목록의 프로세스와 다르면 찾지 못한다. 승인이 필요 없던 `agy` 팀원의 명령은 시작 신호가 없어 다음에 읽을 때까지 목록에 없다.
      - **신호.** 그룹 전체에 보내는 신호는 서버가 만든 CLI 전용 그룹에만 쓴다. 목록의 프로세스에는 하나씩 보낸다.
-     - **같은 프로세스인지.** 신호를 보내기 직전과 셀 때마다 부팅 ID, PID, 시작 시각을 견준다. 다르면 PID를 물려받은 남의 것이므로 신호를 보내지 않고 세지도 않는다. 확인할 수 없으면 신호를 보내지 않고 남은 것으로 센다. 지금의 그룹 비교(`server-rs/crates/af-qa-node/src/process_identity.rs:799`)는 그룹의 주인이 아닌 자식을 늘 "증명 못 함"으로 보므로 자식에는 쓰지 않는다.
+     - **같은 프로세스인지.** 신호를 보내기 직전과 셀 때마다 부팅 ID, PID, 시작 시각을 견준다. 다르면 PID를 물려받은 남의 것이므로 신호를 보내지 않고 세지도 않는다. 확인할 수 없으면 신호를 보내지 않고 남은 것으로 센다. 그 PID가 살아 있는 동안은 계속 그렇다. 화면이 PID를 보이고, 사람이 직접 끝낸 뒤 다시 확인하면 풀린다. 지금의 그룹 비교(`server-rs/crates/af-qa-node/src/process_identity.rs:799`)는 그룹의 주인이 아닌 자식을 늘 "증명 못 함"으로 보므로 자식에는 쓰지 않는다.
      - **개발 서버.** 멈췄거나 끊긴 턴이 켠 개발 서버도 목록에 있으면 함께 끈다. 지금은 CLI와 그룹이 다르면 남으므로 동작이 달라진다. 정상으로 끝난 턴의 것은 남긴다. 그때는 목록을 보지 않고 행을 지금처럼 지워 다음 턴을 막지 않는다.
-  4. CLI 그룹과 목록에서 남은 프로세스를 센다. 0개일 때만 멈췄다고 답한다. 남으면 `stopping`이라고 답하고 다음 턴과 보관을 시작하지 않는다. 다시 멈추기와 다시 확인하기는 §30.9 ③이다.
+  4. CLI 그룹과 목록에서 남은 프로세스를 센다. 목록의 프로세스와 그룹이 같은데 목록에 없는 것도 신호 없이 남은 것으로 센다. 부모가 먼저 끝나 소속을 증명하지 못한 것이다. 모두 0개일 때만 멈췄다고 답한다. 남으면 `stopping`이라고 답하고 다음 턴과 보관을 시작하지 않는다. 다시 멈추기와 다시 확인하기는 §30.9 ③이다.
   5. 이미 끝난 팀원의 결과는 그대로 둔다. 나머지는 `cancelled`다.
 - **Codex 팀원 한 명만 멈추기(`#4996`, 설계, 구현 전).** 팀 전체 멈춤과 다른 길이고 위 1~5를 바꾸지 않는다. 단추는 네 제공자를 함께 연다(ADR-0041 §7.3).
   1. 그 팀원의 스레드에만 `turn/interrupt`를 보낸다. 다른 팀원과 리더는 계속한다.
@@ -5299,7 +5299,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - **팀과 팀원(`#4835`, 설계, 구현 전).** 아래 선택 필드를 더한다. 없는 서버에서는 화면이 지금과 같다.
   - `tasks[].children`과 `pm.children`: `{"running","waiting","blocked","done","failed","cancelled","unconfirmed"}`의 수다. `waiting`은 차례와 승인, `blocked`는 한도다. 작업 수와 완료 수에 더하지 않는다. `pm.children`은 지금 도는 턴과 바로 앞에 끝난 턴의 팀원을 센다.
-  - `tasks[].team`과 `pm.team`: `{"state":"running"|"stopping"|"stopped"|"finished","stopReason":null|"user"|"estop"|"budget"|"timeout"|"server_restarted"|"denied","usedTokens":n,"limitTokens":1000000,"usageComplete":true}`. 토큰은 같은 팀 키의 환산값 합계다(§54.10). `usageComplete: false`면 정확하지 않은 값이다. 팀이 없으면 `null`이다.
+  - `tasks[].team`과 `pm.team`: `{"state":"running"|"stopping"|"stopped"|"finished","stopReason":null|"user"|"estop"|"budget"|"timeout"|"server_restarted"|"denied"|"follow_up_missing","usedTokens":n,"limitTokens":1000000,"usageComplete":true}`. 토큰은 같은 팀 키의 환산값 합계다(§54.10). `usageComplete: false`면 정확하지 않은 값이다. `follow_up_missing`은 `state`가 `finished`일 때만 온다(§54.10의 수명). 팀이 없으면 `null`이다.
   - `tasks[].unobserved`와 `pm.unobserved`: 서버가 볼 수 없는 칸의 이름이다(`todo`, `children`, `changedFiles`). 개발 작업은 시작 신호를 본 칸만 넣는다. 화면은 `확인할 수 없음`으로 보인다.
   - 작업 하나를 읽는 응답은 `childItems`를 더한다: `[{"id","parentId","title","role","model","status","waiting","unconfirmed","summary","totalTokens","startedAt","endedAt"}]`.
   - 목록 응답, PM 요약, 알림은 부모 세션의 `subagent`를 읽은 같은 집계 하나를 쓴다. 작업이 0개여도 나온다. 지금은 작업이 없으면 건너뛴다(`server-rs/crates/af-desk-server/src/orchestration/pm_work.rs:1065`, `server-rs/crates/af-desk-db-sessions/src/pm_swarm/work.rs:2057`).
@@ -5339,13 +5339,13 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 **수명.** 턴 하나가 프로세스 하나다. 팀이 끝나고 리더가 답할 때까지 그 턴을 연다. 상한은 기존 60분이다(`server-rs/crates/af-desk-server/src/cli_turn_types.rs:9`).
 
 - 팀원이 하나라도 일하면 턴을 정상 종료로 닫지 않고 작업도 끝난 것으로 보지 않는다.
-- **Claude와 Grok은 팀이 일하는 중에 첫 답이 끝날 수 있다.** 그래도 턴과 입력을 열어 둔다. 팀원이 끝나면 리더가 **후속 답**을 스스로 시작한다. 일하는 팀원이 0명이고 후속 답이 끝나면 닫는다. 일하는 팀원도 도는 답도 없는데 올 후속 답이 남았으면 3초만 기다리고, 프로세스를 남기지 않고 닫는다. 3초는 한 번만 재고 다른 신호로 늘리지 않는다. `agy`와 Codex는 팀이 끝나야 요청이 끝난다.
-  - Claude(`#4944`): 후속 답은 마지막 완료 알림 뒤에 시작한 답이다. 지금은 첫 답에서 입력을 닫아 팀원의 승인이 모두 실패한다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3386`).
+- **Claude와 Grok은 팀이 일하는 중에 첫 답이 끝날 수 있다.** 그래도 턴과 입력을 열어 둔다. 팀원이 끝나면 리더가 **후속 답**을 스스로 시작한다. 일하거나 쉬는 팀원이 없고, 도는 답이 없고, 올 후속 답이 모두 끝나면 닫는다. `agy`와 Codex는 팀이 끝나야 요청이 끝난다.
+  - Claude(`#4944`): `background_tasks_changed`의 `tasks`나 `waiting_task_ids`에 있는 팀 작업은 아직 남은 것이다. 빠진 팀 작업마다 후속 답을 하나씩 기다리고 `result`의 `origin.runId`로 잇는다. 지금은 첫 답에서 입력을 닫아 팀원의 승인이 모두 실패한다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3386`).
   - Grok(`#4946`): 리더가 팀원을 백그라운드로 띄우면 요청이 `end_turn`과 `usageIsIncomplete: true`로 먼저 끝난다. 그 뒤에도 팀원의 승인이 온다.
-    - 요청이 끝날 때 일하던 팀원마다 후속 답을 하나씩 기다린다. `prompt_id`(`subagent-completed-<팀원 ID>#…`)의 팀원 ID로 잇는다. 후속 답이 그 팀원의 `subagent_finished`보다 먼저 시작할 수 있어 시간 순서로 잇지 않는다.
+    - 요청이나 후속 답이 끝날 때 일하던 팀원마다 후속 답을 하나씩 기다린다. 값 `subagent-completed-<팀원 ID>#…`의 팀원 ID로 잇는다. 답의 시작은 `params._meta.promptId`에, 끝은 `turn_completed`의 `update.prompt_id`에 이 값이 온다. 시작이 그 팀원의 `subagent_finished`보다 먼저 올 수 있어 시간 순서로 잇지 않는다.
     - 이번 말을 보낸 뒤 `subagent_spawned`가 온 팀원만 센다. 이어 하면 옛 팀원의 신호가 다시 온다.
-    - 3초 안에 오지 않은 후속 답이 있으면 성공이 아니라 `turn_timeout`으로 닫고, 받은 답은 남긴다. 팀의 결과가 빠진 답일 수 있어서다. 취소되거나 실패한 팀원도 같다.
-    - 요청이 열린 채 팀이 끝났으면 그 요청이 끝날 때 닫는다.
+- **후속 답이 안 온 턴(Claude와 Grok 공통).** 남은 팀원도 도는 답도 없는데 올 후속 답이 3초 안에 시작하지 않으면, CLI를 남기지 않고 턴을 보통으로 닫는다. 그사이 답이 시작하면 3초를 없애고, 다른 신호로는 늘리지 않는다. `resume_token`과 받은 답은 남긴다. 이유 `follow_up_missing`(§54.8)을 적고 `팀 결과가 빠졌을 수 있어요`를 답과 함께 보인다. 사용량은 `usageComplete: false`이고 `약`으로 보인다. PM이 맡긴 작업은 `결과 확인`에 이 사실을 붙이고 완료로 세지 않는다.
+- **600초 동안 조용한 턴(`#4944`, 2027-01-01 소유자 결정).** 쉬는 팀원만 남은 때도 같다. `turn_timeout`으로 끝내고 성공으로 적지 않는다. 받은 답은 남기고, 다음 턴의 리더에게도 그 답을 알린다. 지금은 `turn_timeout`이면 `resume_token`을 지우고(`server-rs/crates/af-desk-db/src/write_sessions.rs:6542`) 넘겨줄 기록에서도 그 턴을 뺀다(`server-rs/crates/af-desk-server/src/session_runner.rs:1248`, `server-rs/crates/af-desk-server/src/session_runner.rs:1562`).
 - 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 이어 한다(§54.7).
 
 **말 걸기.** PM 대화는 팀이 도는 작업 세션과 따로다. 그래서 PM은 팀이 도는 동안에도 보드를 읽고 바로 답한다. 팀에게 직접 말하려면 작업 세션에 쓴다. 줄 서기, `지금 전하기`, `지금 보내기`는 §7.4다.
@@ -6588,9 +6588,9 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
-| 1 | §54.7의 팀 멈춤 3~4에 그룹 밖 프로세스의 목록과 PID 확인을 더했다. 멈춘 턴이 켠 개발 서버도 끈다. §20.2에 `session_cli_processes.children`을 더하고 §30.9 ③을 맞췄다. 모델 `TS6`~`TS8`. | CLI 그룹만 끝내면 Codex와 Claude의 명령, Grok의 도우미가 남았다. | `af-desk-server`, `af-desk-db`, `af-qa-node` |
+| 1 | §54.7의 팀 멈춤 3~4에 그룹 밖 프로세스의 목록과 PID 확인을 더했다. §20.2에 `session_cli_processes.children`을 더하고 §30.9 ③을 맞췄다. 모델 `TS6`~`TS8`. | CLI 그룹만 끝내면 Codex와 Claude의 명령, Grok의 도우미가 남았다. | `af-desk-server`, `af-desk-db`, `af-qa-node` |
 | 2 | §54.7에 Codex 팀원 한 명만 멈추는 규칙을 더했다. | 팀원이 멈춰도 명령은 20초, 리더의 기다림은 90초 이어졌다. | `af-desk-server` |
 | 3 | §54.10에 끊긴 턴의 사용량을 기록 파일의 값으로 바꾸는 규칙을 더했다. | 이어 해도 끊긴 몫이 오지 않았다. | `af-desk-server`, `af-desk-db-usage` |
-| 4 | §54.10에서 Grok의 턴을 팀원 ID로 이어 닫고, 불완전한 사용량은 어림값으로 두고, 생각 토큰의 뜻을 채웠다. | 팀이 일하는 중에 요청이 먼저 끝났다. | `af-desk-server` |
+| 4 | §54.10에서 Claude와 Grok의 턴을 후속 답까지 열고, 후속 답이 안 온 턴과 600초 동안 조용한 턴을 나눴다. §54.8에 `follow_up_missing`을 더했다. Grok의 불완전한 사용량은 어림값으로 두고 생각 토큰의 뜻을 채웠다. | 팀이 일하는 중에 요청이 먼저 끝났다. | `af-desk-server` |
 | 5 | §54.10의 팀 명령 6에서 Claude `Workflow`를 잴 때까지 닫고, 열리면 사용자가 친 명령에만 열기로 했다. | `dontAsk`가 도구를 거절했다. | `af-desk-server` |
 | 6 | §33.3에 이어 한 Claude의 빈 `result`, `agy` 팀원의 호출 ID와 `wake_mode`를 적고 확인된 `[미확인]`을 지웠다. | 실측으로 확인했다. | `af-desk-server` |

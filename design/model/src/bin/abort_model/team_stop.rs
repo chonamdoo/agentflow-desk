@@ -9,7 +9,7 @@ enum Channel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Scope {
     TwoMembers,
-    OneMemberAndOutside,
+    LeaderAndOutside,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,6 +47,13 @@ enum Verdict {
 enum Outside {
     Absent,
     Running,
+    Gone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Child {
+    Absent,
+    Running { same_group: bool },
     Gone,
 }
 
@@ -93,6 +100,11 @@ struct State {
     parent_gone: bool,
     readable_once: bool,
     entry: Entry,
+    child: Child,
+    child_late: bool,
+    child_readable: bool,
+    child_listed: bool,
+    reread: bool,
     pid_reused: bool,
     shares_group: bool,
     signaled: Option<Owner>,
@@ -123,6 +135,9 @@ enum Mutation {
     EndGroupOnly,
     SkipReadAtStart,
     SkipReadBeforeEnd,
+    SkipReadAfterEnd,
+    ReadFromCliOnly,
+    IgnoreGroupMates,
     ListInMemory,
     ListNotCounted,
     SignalByPidOnly,
@@ -132,7 +147,7 @@ enum Mutation {
     UnsureIsGone,
 }
 
-const MUTATIONS: [(Mutation, &str); 21] = [
+const MUTATIONS: [(Mutation, &str); 24] = [
     (Mutation::LeaderStopIsEnough, "TS1"),
     (Mutation::BudgetStopsLeaderOnly, "TS1"),
     (Mutation::TrustKnownMembersOnly, "TS1"),
@@ -145,6 +160,9 @@ const MUTATIONS: [(Mutation, &str); 21] = [
     (Mutation::EndGroupOnly, "TS6"),
     (Mutation::SkipReadAtStart, "TS6"),
     (Mutation::SkipReadBeforeEnd, "TS6"),
+    (Mutation::SkipReadAfterEnd, "TS6"),
+    (Mutation::ReadFromCliOnly, "TS6"),
+    (Mutation::IgnoreGroupMates, "TS6"),
     (Mutation::ListInMemory, "TS6"),
     (Mutation::ListNotCounted, "TS6"),
     (Mutation::UnsureIsGone, "TS6"),
@@ -178,6 +196,11 @@ fn init() -> State {
         parent_gone: false,
         readable_once: false,
         entry: Entry::Unlisted,
+        child: Child::Absent,
+        child_late: false,
+        child_readable: false,
+        child_listed: false,
+        reread: false,
         pid_reused: false,
         shares_group: false,
         signaled: None,
@@ -217,15 +240,31 @@ fn identify(s: &State, start_read: bool, compare_start: bool) -> Identity {
     }
 }
 
-fn read_children(s: &State, keep: bool) -> Vec<State> {
+fn child_runs(s: &State) -> bool {
+    matches!(s.child, Child::Running { .. })
+}
+
+fn read_child(mut s: State, m: Mutation, keep: bool) -> State {
+    let from_cli = !s.parent_gone && !s.group_ended;
+    let parent_runs = s.outside == Outside::Running;
+    if child_runs(&s) && parent_runs {
+        s.child_readable |= s.readable_once;
+        s.child_listed |=
+            keep && s.entry != Entry::Unlisted && (from_cli || m != Mutation::ReadFromCliOnly);
+    }
+    s
+}
+
+fn read_processes(s: &State, m: Mutation, keep: bool) -> Vec<State> {
     let mut next = *s;
     let found = s.outside == Outside::Running && !s.parent_gone && !s.group_ended;
     next.readable_once |= found;
+    let keep = keep && m != Mutation::EndGroupOnly;
     if !found || !keep || s.entry != Entry::Unlisted {
-        return vec![next];
+        return vec![read_child(next, m, keep)];
     }
     [Entry::Started(Owner::Team), Entry::StartUnread]
-        .map(|entry| State { entry, ..next })
+        .map(|entry| read_child(State { entry, ..next }, m, keep))
         .to_vec()
 }
 
@@ -258,12 +297,18 @@ fn violation(prev: &State, next: &State) -> Option<&'static str> {
     if next.verdict == Verdict::Stopped && next.outside == Outside::Running && next.readable_once {
         return Some("TS6 적을 수 있었던 그룹 밖 프로세스가 남았는데 멈췄다고 답함");
     }
+    let child_visible = next.child_readable
+        || next.entry != Entry::Unlisted && next.child == Child::Running { same_group: true };
+    if next.verdict == Verdict::Stopped && child_runs(next) && child_visible {
+        return Some("TS6 찾을 수 있었던 프로세스의 자식이 남았는데 멈췄다고 답함");
+    }
     if next.signaled == Some(Owner::Stranger) {
         return Some("TS7 남의 프로세스에 신호를 보냄");
     }
     if next.verdict == Verdict::NotStopped
         && !team_running(next)
         && next.outside != Outside::Running
+        && !child_runs(next)
         && !next.unsure
     {
         return Some("TS8 남은 것이 없고 확인도 했는데 멈추지 못했다고 답함");
@@ -339,6 +384,31 @@ fn outside_changes(out: &mut Vec<Step<State>>, s: &State) {
             );
         }
     }
+    if s.outside == Outside::Running && s.child == Child::Absent {
+        for same_group in [true, false] {
+            let mut next = *s;
+            next.child = Child::Running { same_group };
+            next.child_late = s.group_ended;
+            push(
+                out,
+                s,
+                format!("env:명령이 자식을 새로 띄움 같은 그룹={same_group}"),
+                StepKind::Env,
+                next,
+            );
+        }
+    }
+    if child_runs(s) {
+        let mut next = *s;
+        next.child = Child::Gone;
+        push(
+            out,
+            s,
+            "env:자식이 스스로 끝남".to_string(),
+            StepKind::Env,
+            next,
+        );
+    }
     if s.outside == Outside::Gone && s.entry != Entry::Unlisted && !s.pid_reused {
         let mut next = *s;
         next.pid_reused = true;
@@ -365,45 +435,43 @@ fn sweep(out: &mut Vec<Step<State>>, s: &State, m: Mutation, start_read: bool) {
             pid_owner(s)
         };
     }
-    if next.signaled == Some(Owner::Team) {
-        push(
-            out,
-            s,
-            "env:목록의 명령이 끝나지 않음".to_string(),
-            StepKind::Env,
-            next,
-        );
-        next.outside = Outside::Gone;
+    let label = format!("prog:목록의 프로세스 {identity:?} 신호={sends}");
+    let ends_child = s.child_listed && child_runs(s) && start_read;
+    for parent_ends in [true, false] {
+        for child_ends in [true, false] {
+            let mut after = next;
+            if parent_ends && next.signaled == Some(Owner::Team) {
+                after.outside = Outside::Gone;
+            }
+            if child_ends && ends_child {
+                after.child = Child::Gone;
+            }
+            push(out, s, label.clone(), StepKind::Prog, after);
+        }
     }
-    push(
-        out,
-        s,
-        format!("prog:목록의 프로세스 {identity:?} 신호={sends}"),
-        StepKind::Prog,
-        next,
-    );
 }
 
 fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
     let m = *m;
-    let keeps_list = m != Mutation::EndGroupOnly;
-    let with_outside = s.scope == Scope::OneMemberAndOutside;
+    let with_outside = s.scope == Scope::LeaderAndOutside;
     let mut out = Vec::new();
 
     if s.channel.is_none() {
-        for channel in [Channel::Shared, Channel::PerMember] {
-            for scope in [Scope::TwoMembers, Scope::OneMemberAndOutside] {
-                let mut next = *s;
-                next.channel = Some(channel);
-                next.scope = scope;
-                push(
-                    &mut out,
-                    s,
-                    format!("env:멈춤 길 {channel:?} 범위 {scope:?}"),
-                    StepKind::Env,
-                    next,
-                );
-            }
+        for (channel, scope) in [
+            (Channel::Shared, Scope::TwoMembers),
+            (Channel::PerMember, Scope::TwoMembers),
+            (Channel::Shared, Scope::LeaderAndOutside),
+        ] {
+            let mut next = *s;
+            next.channel = Some(channel);
+            next.scope = scope;
+            push(
+                &mut out,
+                s,
+                format!("env:멈춤 길 {channel:?} 범위 {scope:?}"),
+                StepKind::Env,
+                next,
+            );
         }
         return out;
     }
@@ -437,7 +505,9 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         next.gate = true;
         next.grace_over = true;
         next.swept = false;
-        for next in read_children(&next, keeps_list) {
+        next.reread = false;
+        next.signaled = None;
+        for next in read_processes(&next, m, true) {
             push(
                 &mut out,
                 s,
@@ -454,6 +524,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         next.server_down = true;
         if m == Mutation::ListInMemory {
             next.entry = Entry::Unlisted;
+            next.child_listed = false;
         }
         push(
             &mut out,
@@ -466,7 +537,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
 
     if s.verdict == Verdict::Pending && !s.group_ended {
         for i in 0..2 {
-            if s.members[i] == Member::Absent && s.leader_running && !(with_outside && i == 1) {
+            if s.members[i] == Member::Absent && s.leader_running && !with_outside {
                 let mut next = *s;
                 next.members[i] = Member::Running;
                 next.late_start |= s.cause.is_some();
@@ -513,7 +584,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
     if s.verdict == Verdict::Pending && s.outside == Outside::Running && !s.start_signal {
         let mut next = *s;
         next.start_signal = true;
-        for next in read_children(&next, keeps_list && m != Mutation::SkipReadAtStart) {
+        for next in read_processes(&next, m, m != Mutation::SkipReadAtStart) {
             push(
                 &mut out,
                 s,
@@ -538,7 +609,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             next.cause = Some(cause);
             next.archive = archive;
             next.gate = true;
-            for next in read_children(&next, keeps_list) {
+            for next in read_processes(&next, m, true) {
                 push(
                     &mut out,
                     s,
@@ -642,7 +713,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             );
         }
         if s.grace_over && all_sent && !s.group_ended {
-            for read in read_children(s, keeps_list && m != Mutation::SkipReadBeforeEnd) {
+            for read in read_processes(s, m, m != Mutation::SkipReadBeforeEnd) {
                 let mut next = read;
                 next.group_ended = true;
                 next.leader_running = false;
@@ -672,18 +743,36 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             }
         }
         let listed = s.entry != Entry::Unlisted;
-        if s.group_ended && listed && !s.swept {
+        if s.group_ended && !s.reread {
+            for mut next in read_processes(s, m, m != Mutation::SkipReadAfterEnd) {
+                next.reread = true;
+                push(
+                    &mut out,
+                    s,
+                    "prog:그룹을 끝낸 뒤 목록을 다시 읽음".to_string(),
+                    StepKind::Prog,
+                    next,
+                );
+            }
+        }
+        if s.reread && listed && !s.swept {
             for start_read in [true, false] {
                 sweep(&mut out, s, m, start_read);
             }
         }
-        if s.group_ended && (s.swept || !listed) {
+        if s.reread && (s.swept || !listed) {
             for start_read in [true, false] {
                 let identity = identify(s, start_read, m != Mutation::CountByPidOnly);
                 let counted = listed && m != Mutation::ListNotCounted;
-                let unsure = counted && identity == Identity::Unsure;
-                let outside_left =
-                    counted && identity == Identity::Same || unsure && m != Mutation::UnsureIsGone;
+                let group_mate = s.shares_group
+                    || !s.child_listed && s.child == Child::Running { same_group: true };
+                let mate_left = counted && group_mate && m != Mutation::IgnoreGroupMates;
+                let unsure = counted && identity == Identity::Unsure || mate_left;
+                let child_left = counted && s.child_listed && child_runs(s);
+                let outside_left = counted && identity == Identity::Same
+                    || child_left
+                    || mate_left
+                    || unsure && m != Mutation::UnsureIsGone;
                 let clean =
                     !(team_running(s) || outside_left) || m == Mutation::SuccessWithoutCheck;
                 let verdict = if clean {
@@ -795,7 +884,7 @@ pub(super) fn check(show_trace: bool) -> bool {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 15] = [
+    let goals: [Goal; 17] = [
         ("both_members_stopped", |s| {
             s.verdict == Verdict::Stopped && s.members == [Member::Stopped; 2]
         }),
@@ -842,6 +931,19 @@ pub(super) fn check(show_trace: bool) -> bool {
         }),
         ("unread_orphan_missed", |s| {
             s.verdict == Verdict::Stopped && s.outside == Outside::Running && !s.readable_once
+        }),
+        ("child_born_after_group_end_ended", |s| {
+            s.verdict == Verdict::Stopped
+                && s.child_late
+                && s.child_listed
+                && s.signaled == Some(Owner::Team)
+        }),
+        ("group_mate_reported_not_stopped", |s| {
+            s.verdict == Verdict::NotStopped
+                && !team_running(s)
+                && s.outside == Outside::Gone
+                && child_runs(s)
+                && !s.child_listed
         }),
     ];
     let mut reached = 0;

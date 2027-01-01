@@ -296,7 +296,7 @@ agy 취소 대기 승인 #4187  경로 294  반례 0
 agy 취소 대기 승인 변이 검출: 11 / 11
 
 == #4835: 팀 전체 멈춤과 남은 수 확인 모델 ==
-팀 전체 멈춤 모델  상태 267409  전이 597342  반례 0  순환 0
+팀 전체 멈춤 모델  상태 134290  전이 432056  반례 0  순환 0
   도달 both_members_stopped
   도달 finished_result_kept
   도달 late_member_stopped
@@ -312,7 +312,9 @@ agy 취소 대기 승인 변이 검출: 11 / 11
   도달 listed_process_ended_after_restart
   도달 unsure_reported_not_stopped
   도달 unread_orphan_missed
-팀 전체 멈춤 도달 가능성: 15 / 15
+  도달 child_born_after_group_end_ended
+  도달 group_mate_reported_not_stopped
+팀 전체 멈춤 도달 가능성: 17 / 17
   LeaderStopIsEnough -> TS1
   BudgetStopsLeaderOnly -> TS1
   TrustKnownMembersOnly -> TS1
@@ -325,6 +327,9 @@ agy 취소 대기 승인 변이 검출: 11 / 11
   EndGroupOnly -> TS6
   SkipReadAtStart -> TS6
   SkipReadBeforeEnd -> TS6
+  SkipReadAfterEnd -> TS6
+  ReadFromCliOnly -> TS6
+  IgnoreGroupMates -> TS6
   ListInMemory -> TS6
   ListNotCounted -> TS6
   UnsureIsGone -> TS6
@@ -334,6 +339,6 @@ agy 취소 대기 승인 변이 검출: 11 / 11
   CountByPidOnly -> TS8
   WaitForMemberForever -> L_TS
   LeaveItemsRunning -> L_TS
-팀 전체 멈춤 변이 검출: 21 / 21
+팀 전체 멈춤 변이 검출: 24 / 24
 
 결과: 기대대로
