@@ -46,6 +46,8 @@ struct EnabledWorkflowDef {
     updated_at_ms: i64,
 }
 
+const WORKFLOW_SCHEDULE_MAX_LATENESS_MS: i64 = 10 * 60 * 1000;
+
 fn list_enabled_workflow_definitions(db: &DeskDb) -> Result<Vec<EnabledWorkflowDef>, DbError> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -350,7 +352,10 @@ pub async fn evaluate_workflow_schedule_triggers(
                 updated_map.insert(key, since);
                 continue;
             }
-            if let Some(slot_ms) = parsed.latest_in_range(since.saturating_add(1), now_ms, offset) {
+            let scan_start_ms = since
+                .saturating_add(1)
+                .max(now_ms.saturating_sub(WORKFLOW_SCHEDULE_MAX_LATENESS_MS));
+            if let Some(slot_ms) = parsed.latest_in_range(scan_start_ms, now_ms, offset) {
                 let dedup_key = sha256_lower_hex(
                     format!("schedule:{}:{}:{slot_ms}", def.workflow_id, def.version).as_bytes(),
                 );

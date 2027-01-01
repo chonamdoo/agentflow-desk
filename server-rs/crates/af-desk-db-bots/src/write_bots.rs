@@ -7224,7 +7224,7 @@ impl BotsDb<'_> {
                         message: format!("Workflow run {rid} not found"),
                     });
                 }
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE workflow_runs SET status = 'CANCELLED', updated_at = ?2 \
                      WHERE workflow_run_id = ?1 AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
                     params![rid, now],
@@ -7239,12 +7239,14 @@ impl BotsDb<'_> {
                     &rid,
                     crate::bot_restart_continue::BotRestartContinueReason::Stopped,
                 )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "workflow.run.cancelled",
-                    &json!({ "workflowRunId": rid }),
-                )?;
+                if changed == 1 {
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "workflow.run.cancelled",
+                        &json!({ "workflowRunId": rid }),
+                    )?;
+                }
                 Ok(())
             })
         })?;
