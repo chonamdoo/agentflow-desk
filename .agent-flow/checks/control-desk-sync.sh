@@ -205,12 +205,284 @@ def component_test_id_props(text: str) -> set:
     return found
 
 
-def template_testids(text: str) -> set:
+def skip_quoted(text: str, open_idx: int) -> int:
+    quote = text[open_idx]
+    cur = open_idx + 1
+    n = len(text)
+    while cur < n:
+        ch = text[cur]
+        if ch == "\\":
+            cur += 2
+        elif ch == "\n":
+            return cur
+        elif ch == quote:
+            return cur + 1
+        else:
+            cur += 1
+    return n
+
+
+def skip_comment(text: str, start: int) -> int:
+    if text.startswith("//", start):
+        end = text.find("\n", start + 2)
+        return len(text) if end == -1 else end
+    end = text.find("*/", start + 2)
+    return len(text) if end == -1 else end + 2
+
+
+def skip_template(text: str, open_idx: int):
+    cur = open_idx + 1
+    n = len(text)
+    while cur < n:
+        ch = text[cur]
+        if ch == "\\":
+            cur += 2
+        elif ch == "`":
+            return cur + 1
+        elif text.startswith("${", cur):
+            cur = skip_braced(text, cur + 1)
+            if cur is None:
+                return None
+        else:
+            cur += 1
+    return None
+
+
+def skip_braced(text: str, open_idx: int):
+    depth = 0
+    cur = open_idx
+    n = len(text)
+    while cur < n:
+        ch = text[cur]
+        if ch == "{":
+            depth += 1
+            cur += 1
+        elif ch == "}":
+            depth -= 1
+            cur += 1
+            if depth == 0:
+                return cur
+        elif ch in ('"', "'"):
+            cur = skip_quoted(text, cur)
+        elif ch == "`":
+            cur = skip_template(text, cur)
+            if cur is None:
+                return None
+        elif text.startswith("//", cur) or text.startswith("/*", cur):
+            cur = skip_comment(text, cur)
+        else:
+            cur += 1
+    return None
+
+
+def strip_outer_parens(expr: str) -> str:
+    while True:
+        trimmed = expr.strip()
+        if not (trimmed.startswith("(") and trimmed.endswith(")")):
+            return trimmed
+        depth = 0
+        wraps = True
+        cur = 0
+        n = len(trimmed)
+        while cur < n:
+            ch = trimmed[cur]
+            if ch in ('"', "'"):
+                cur = skip_quoted(trimmed, cur)
+            elif ch == "`":
+                end = skip_template(trimmed, cur)
+                if end is None:
+                    return trimmed
+                cur = end
+            elif ch == "(":
+                depth += 1
+                cur += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and cur + 1 < n:
+                    wraps = False
+                    break
+                cur += 1
+            else:
+                cur += 1
+        if wraps and depth == 0:
+            expr = trimmed[1:-1]
+        else:
+            return trimmed
+
+
+def is_ternary_qmark(text: str, idx: int) -> bool:
+    return text[idx] == "?" and (idx + 1 >= len(text) or text[idx + 1] not in ("?", "."))
+
+
+def find_top_level_ternary(expr: str):
+    n = len(expr)
+    paren = brace = bracket = 0
+    cur = 0
+    qmark = None
+    while cur < n:
+        ch = expr[cur]
+        if ch in ('"', "'"):
+            cur = skip_quoted(expr, cur)
+        elif ch == "`":
+            cur = skip_template(expr, cur)
+            if cur is None:
+                return None
+        elif ch == "(":
+            paren += 1
+            cur += 1
+        elif ch == ")":
+            paren -= 1
+            if paren < 0:
+                return None
+            cur += 1
+        elif ch == "{":
+            brace += 1
+            cur += 1
+        elif ch == "}":
+            brace -= 1
+            if brace < 0:
+                return None
+            cur += 1
+        elif ch == "[":
+            bracket += 1
+            cur += 1
+        elif ch == "]":
+            bracket -= 1
+            if bracket < 0:
+                return None
+            cur += 1
+        elif paren == 0 and brace == 0 and bracket == 0 and is_ternary_qmark(expr, cur):
+            qmark = cur
+            break
+        elif expr.startswith("??", cur):
+            cur += 2
+        else:
+            cur += 1
+    if qmark is None:
+        return None
+    start = qmark + 1
+    nested = 0
+    paren = brace = bracket = 0
+    cur = start
+    while cur < n:
+        ch = expr[cur]
+        if ch in ('"', "'"):
+            cur = skip_quoted(expr, cur)
+        elif ch == "`":
+            cur = skip_template(expr, cur)
+            if cur is None:
+                return None
+        elif ch == "(":
+            paren += 1
+            cur += 1
+        elif ch == ")":
+            paren -= 1
+            if paren < 0:
+                return None
+            cur += 1
+        elif ch == "{":
+            brace += 1
+            cur += 1
+        elif ch == "}":
+            brace -= 1
+            if brace < 0:
+                return None
+            cur += 1
+        elif ch == "[":
+            bracket += 1
+            cur += 1
+        elif ch == "]":
+            bracket -= 1
+            if bracket < 0:
+                return None
+            cur += 1
+        elif paren == 0 and brace == 0 and bracket == 0 and is_ternary_qmark(expr, cur):
+            nested += 1
+            cur += 1
+        elif expr.startswith("??", cur):
+            cur += 2
+        elif paren == 0 and brace == 0 and bracket == 0 and ch == ":":
+            if nested == 0:
+                return expr[start:cur], expr[cur + 1 :]
+            nested -= 1
+            cur += 1
+        else:
+            cur += 1
+    return None
+
+
+def template_testid_expr(expr: str):
+    trimmed = expr.strip()
+    if not trimmed.startswith("`"):
+        return None
+    cur = 1
+    n = len(trimmed)
+    pattern = []
+    while cur < n:
+        ch = trimmed[cur]
+        if ch == "`":
+            break
+        if trimmed.startswith("${", cur) and pattern:
+            end = skip_braced(trimmed, cur + 1)
+            if end is None:
+                return None
+            pattern.append("*")
+            cur = end
+        elif ch in SELECTOR_CH:
+            pattern.append(ch)
+            cur += 1
+        else:
+            return None
+    if cur + 1 == n and "*" in pattern:
+        return "".join(pattern)
+    return None
+
+
+def parse_quoted_selector(expr: str):
+    trimmed = expr.strip()
+    if len(trimmed) >= 2 and trimmed[0] in ('"', "'") and trimmed[-1] == trimmed[0]:
+        val = trimmed[1:-1]
+        if val and all(ch in SELECTOR_CH for ch in val):
+            return val
+    return None
+
+
+def parse_branch_testids(expr: str) -> list:
+    trimmed = strip_outer_parens(expr)
+    if trimmed in ("undefined", "null"):
+        return []
+    ternary = find_top_level_ternary(trimmed)
+    if ternary is not None:
+        return parse_branch_testids(ternary[0]) + parse_branch_testids(ternary[1])
+    quoted = parse_quoted_selector(trimmed)
+    if quoted is not None:
+        return [quoted]
+    tmpl = template_testid_expr(trimmed)
+    return [tmpl] if tmpl is not None else []
+
+
+def dynamic_testids(text: str) -> set:
     found = set()
-    for m in re.finditer(r"data-testid=\{\s*`([^`]*)`\s*\}", text):
-        pattern = re.sub(r"\$\{(?:[^{}]|\{[^{}]*\})*\}", "*", m.group(1))
-        if re.fullmatch(r"[A-Za-z0-9_.:-]+(\*[A-Za-z0-9_.:-]*)+", pattern):
-            found.add(pattern)
+    marker = "data-testid={"
+    pos = 0
+    while True:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            break
+        open_brace = idx + len(marker) - 1
+        end = skip_braced(text, open_brace)
+        pos = idx + len(marker)
+        if end is None:
+            continue
+        expr = strip_outer_parens(text[open_brace + 1 : end - 1])
+        ternary = find_top_level_ternary(expr)
+        if ternary is not None:
+            found.update(parse_branch_testids(ternary[0]))
+            found.update(parse_branch_testids(ternary[1]))
+        else:
+            tmpl = template_testid_expr(expr)
+            if tmpl is not None:
+                found.add(tmpl)
     return found
 
 
@@ -220,7 +492,7 @@ def collect_web_testids(root: Path) -> set:
         txt = p.read_text(encoding="utf-8", errors="replace")
         found.update(extract_quoted_after(txt, "data-testid=", False, "", False, SELECTOR_CH))
         found.update(component_test_id_props(txt))
-        found.update(template_testids(txt))
+        found.update(dynamic_testids(txt))
     return found
 
 

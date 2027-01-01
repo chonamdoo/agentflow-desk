@@ -85,6 +85,7 @@ const envelope = z.object({
         accountId: z.string().nullish(),
         model: z.string().nullable(),
         effort: ReasoningEffort.nullable(),
+        serviceTier: z.string().min(1).nullish(),
         autonomy: AutonomyLevel.nullable(),
         planMode: z.boolean(),
         untilChecksPass: z.boolean().optional(),
