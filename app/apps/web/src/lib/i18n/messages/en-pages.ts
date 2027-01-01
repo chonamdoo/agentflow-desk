@@ -1050,11 +1050,12 @@ export const enPages = {
     "Lesson collection is off, so you can't add lessons. Turn it on first.",
   "improve.lesson.blocked.readOnly": "This view is read-only, so you can't add lessons.",
   "improve.lesson.blocked.archived": "This project is archived, so you can't add lessons.",
-  "improve.skipped.general_project": "Automatic code improvement is skipped for general projects.",
+  "improve.skipped.general_project":
+    "Code checks were skipped because this is a general project. You can still check records and documents.",
   "improve.skipped.mixed_scope_unenforceable":
-    "Automatic code improvement is skipped because the mixed project code scope can't be enforced.",
+    "Repository-wide code checks were skipped for this mixed project. Only tasks within the enforced code scope can run.",
   "improve.skipped.git_unavailable":
-    "Automatic code improvement is skipped because Git is unavailable.",
+    "Code checks were skipped because a Git repository could not be verified. Initialize Git or connect a repository folder and try again.",
   "improve.skipped.outside_code_scope":
     "Automatic code improvement is skipped because changes are outside the allowed code scope.",
   "improve.skipped.generic": "Automatic code improvement is skipped for this project.",
@@ -2439,6 +2440,7 @@ export const enPages = {
   "bots.improvement.loadFailed": "Could not load the report.",
   "bots.improvement.refuteFailed": "Could not request refutation.",
   "bots.improvement.select": "Request approval",
+  "bots.improvement.handoffClosed": "Development handoff is not open yet.",
   "bots.improvement.selecting": "Selecting…",
   "bots.improvement.selectRequested": "Created an approval request for the selected candidate.",
   "bots.improvement.selectFailed": "Could not create an approval request.",
@@ -2926,6 +2928,9 @@ export const enPages = {
   "botModel.defaultNamed": "{base} ({name})",
   "botModel.empty": "No models available.",
   "botModel.loadFailed": "Failed to load models.",
+  "bots.project.aria": "Target project",
+  "bots.project.placeholder": "Select project",
+  "bots.project.none": "No project",
   "github.retrying": "Retrying…",
   "github.loadIssueFailed": "Couldn't load issue #{number}",
   "github.issueUnavailable": "Issue details are currently unavailable.",

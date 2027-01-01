@@ -1,4 +1,6 @@
 use std::ffi::OsStr;
+use std::path::Path;
+use std::process::Stdio;
 
 pub const GIT_ENV_STRIP_KEYS: [&str; 7] = [
     "GIT_DIR",
@@ -42,6 +44,27 @@ pub fn git_std_command() -> std::process::Command {
 
 pub fn git_tokio_command() -> tokio::process::Command {
     command_tokio_without_git_env("git")
+}
+
+pub fn is_real_git_repo(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    if path.join(".git").exists() {
+        return true;
+    }
+    let mut cmd = git_std_command();
+    crate::vault::scrub_std_command_env(&mut cmd);
+    cmd.arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        })
 }
 
 #[cfg(test)]
