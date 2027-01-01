@@ -185,11 +185,17 @@ pub(super) fn install_recording(harness: &SandboxHarness, provider: SupportedPro
     let recorded = harness.root.join("arguments");
     let mut script = std::fs::read_to_string(&binary).expect("fake CLI");
     for (line, added) in [
-        ("set -eu\n", "arguments=\"$*\"\n".to_string()),
+        (
+            "set -eu\n",
+            include_str!("../fixtures/fake_acp_asks_to_run.sh").replace("__SESSION__", "s-1")
+                + "arguments=\"$*\"\n",
+        ),
         (
             "take() {\n",
             format!(
-                "  printf '{RUN_MARK}%s\\n' \"$arguments\" >> \"{}\"\n",
+                r#"  printf '{RUN_MARK}%s\n' "$arguments" >> "{0}"
+  case "$arguments" in --no-memory*) ask_to_run; printf '%s\n' "$answer" >> "{0}" ;; esac
+"#,
                 recorded.display()
             ),
         ),

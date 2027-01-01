@@ -6048,6 +6048,198 @@ async fn task_changes_wake_their_pm_once_and_a_restart_gathers_the_missed_ones()
         assert!(wakes[2].1.contains(part), "{wakes:#?}");
     }
 
+    fx.rule("# auto-cut", json!([{ "hold": "auto-cut" }]));
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("auto-cut", json!({})),
+            approval_task("auto-next", json!({ "dependsOn": ["auto-cut"] }))
+        ]),
+    )
+    .await;
+    fx.held("auto-cut").await;
+    let auto_view = fx
+        .until(&desk, "auto-cut session started", |view| {
+            task(view, "auto-cut")["sessionId"].is_string()
+        })
+        .await;
+    let auto_task = task(&auto_view, "auto-cut");
+    let auto_task_id = auto_task["id"].as_str().expect("auto-cut id").to_string();
+    let auto_session = auto_task["sessionId"]
+        .as_str()
+        .expect("auto-cut session id")
+        .to_string();
+    let mut auto_blocker = Command::new("/bin/sleep")
+        .arg("120")
+        .spawn()
+        .expect("another live process for auto-cut");
+    fx.db()
+        .with_conn(|conn| {
+            Ok(conn.execute_batch(&format!(
+                "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, \
+                 cli_start_time, unverified_at, created_at, updated_at) \
+                 VALUES ('{0}', 'old', {1}, {1}, 'another start', 'now', 'now', 'now')",
+                auto_session,
+                auto_blocker.id()
+            ))?)
+        })
+        .expect("insert unverified cli row");
+    fx.restart().await;
+    fx.gather_for(Duration::from_millis(300));
+    fx.until_status(&desk, &[("auto-cut", "paused", Some("server_restarted"))])
+        .await;
+    let settled = fx.settled_wakes(&desk).await;
+    let restart_state: String = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state FROM session_restart_continues WHERE session_id = ?1",
+                [&auto_session],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("restart continue state");
+    let wake_seen: Option<String> = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT wake_seen FROM pm_swarm_slices WHERE slice_id = ?1",
+                [&auto_task_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("wake_seen");
+    fx.ok(
+        Method::POST,
+        &format!("/api/sessions/{auto_session}/interrupt"),
+        None,
+    )
+    .await;
+    let closed_state: (String, Option<String>) = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state, reason FROM session_restart_continues WHERE session_id = ?1",
+                [&auto_session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("closed restart continue state");
+    let after_interrupt = fx.settled_wakes(&desk).await;
+    auto_blocker.kill().expect("stop auto-cut blocker");
+    auto_blocker.wait().expect("reap auto-cut blocker");
+    fx.db()
+        .with_conn(|conn| {
+            Ok(conn.execute_batch(&format!(
+                "DELETE FROM session_cli_processes WHERE session_id = '{auto_session}' AND turn_id = 'old'"
+            ))?)
+        })
+        .expect("remove auto-cut blocker row");
+    assert_eq!(restart_state, "pending");
+    assert_eq!(settled.len(), 3, "{settled:#?}");
+    assert!(
+        !wake_seen.as_deref().is_some_and(
+            |text| text.contains("server_restarted") || text.contains("turn_interrupted")
+        ),
+        "{wake_seen:?}"
+    );
+    assert_eq!(
+        closed_state,
+        ("closed".to_string(), Some("stopped".to_string()))
+    );
+    assert_eq!(after_interrupt.len(), 3, "{after_interrupt:#?}");
+
+    fx.rule("# setting-cut", json!([{ "hold": "setting-cut" }]));
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("setting-cut", json!({})),
+            approval_task("setting-next", json!({ "dependsOn": ["setting-cut"] }))
+        ]),
+    )
+    .await;
+    fx.held("setting-cut").await;
+    let setting_view = fx
+        .until(&desk, "setting-cut session started", |view| {
+            task(view, "setting-cut")["sessionId"].is_string()
+        })
+        .await;
+    let setting_session = task(&setting_view, "setting-cut")["sessionId"]
+        .as_str()
+        .expect("setting-cut session id")
+        .to_string();
+    let mut setting_blocker = Command::new("/bin/sleep")
+        .arg("120")
+        .spawn()
+        .expect("another live process for setting-cut");
+    fx.db()
+        .with_conn(|conn| {
+            Ok(conn.execute_batch(&format!(
+                "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, \
+                 cli_start_time, unverified_at, created_at, updated_at) \
+                 VALUES ('{0}', 'old', {1}, {1}, 'another start', 'now', 'now', 'now')",
+                setting_session,
+                setting_blocker.id()
+            ))?)
+        })
+        .expect("insert unverified cli row for setting-cut");
+    fx.restart().await;
+    fx.gather_for(Duration::from_millis(300));
+    fx.until_status(
+        &desk,
+        &[("setting-cut", "paused", Some("server_restarted"))],
+    )
+    .await;
+    let setting_pending_wakes = fx.settled_wakes(&desk).await;
+    let setting_restart_state: String = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state FROM session_restart_continues WHERE session_id = ?1",
+                [&setting_session],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("setting restart continue state");
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "continueAfterRestart": false } })),
+    )
+    .await;
+    let setting_closed_state: (String, Option<String>) = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state, reason FROM session_restart_continues WHERE session_id = ?1",
+                [&setting_session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("setting closed restart continue state");
+    setting_blocker.kill().expect("stop setting-cut blocker");
+    setting_blocker.wait().expect("reap setting-cut blocker");
+    fx.db()
+        .with_conn(|conn| {
+            Ok(conn.execute_batch(&format!(
+                "DELETE FROM session_cli_processes WHERE session_id = '{setting_session}' AND turn_id = 'old'"
+            ))?)
+        })
+        .expect("remove setting-cut blocker row");
+    assert_eq!(setting_restart_state, "pending");
+    assert_eq!(setting_pending_wakes.len(), 3, "{setting_pending_wakes:#?}");
+    assert_eq!(
+        setting_closed_state,
+        ("closed".to_string(), Some("setting_off".to_string()))
+    );
+    let setting_wakes = fx.woken(&desk, 4, "completed").await;
+    assert!(
+        setting_wakes[3]
+            .1
+            .contains("[setting-cut] status=paused reason=server_restarted"),
+        "{setting_wakes:#?}"
+    );
+
     fx.rule("# cut", json!([{ "hold": "cut" }]));
     fx.run_plan(
         &desk,
@@ -6071,7 +6263,7 @@ async fn task_changes_wake_their_pm_once_and_a_restart_gathers_the_missed_ones()
     fx.gather_for(Duration::from_millis(300));
     fx.until_status(&desk, &[("cut", "paused", Some("server_restarted"))])
         .await;
-    fx.woken(&desk, 3, "completed").await;
+    fx.woken(&desk, 4, "completed").await;
     fx.rule("이어서 해 줘", json!([]));
     fx.say(&desk.pm, "이어서 해 줘").await;
     let carried = fx.turn("이어서 해 줘").await;
@@ -6080,7 +6272,7 @@ async fn task_changes_wake_their_pm_once_and_a_restart_gathers_the_missed_ones()
         prompt.contains("[cut] status=paused reason=server_restarted"),
         "{prompt}"
     );
-    fx.woken(&desk, 3, "completed").await;
+    fx.woken(&desk, 4, "completed").await;
 }
 
 #[tokio::test]

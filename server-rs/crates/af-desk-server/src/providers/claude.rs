@@ -1335,6 +1335,7 @@ impl ProviderAdapter for ClaudeAdapter {
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
             live_tool_approval: true,
+            auto_edit_tool_approval: false,
             interactive_question: true,
             subagents: true,
             fork_handoff: true,
@@ -1349,6 +1350,7 @@ impl ProviderAdapter for ClaudeAdapter {
             config_dir_override: true,
             cli_memory: crate::providers::CliMemory::AutoSaves {
                 turn_off: turn_off_claude_auto_memory,
+                drops_resume: false,
             },
         },
         af_worker: super::AfWorkerSpec {

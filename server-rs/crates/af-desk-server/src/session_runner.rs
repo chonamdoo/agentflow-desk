@@ -16747,7 +16747,9 @@ const fn is_live_tool_approval_enabled(
     permission: ResolvedPermission,
 ) -> bool {
     provider_supports_live_tool_approval(provider)
-        && matches!(permission.policy(), TurnPermissionPolicy::Supervised)
+        && (matches!(permission.policy(), TurnPermissionPolicy::Supervised)
+            || provider.descriptor().capabilities.auto_edit_tool_approval
+                && matches!(permission.policy(), TurnPermissionPolicy::WorkspaceAutoEdit))
         && !permission.rejects_interactive_prompts()
 }
 
@@ -26708,6 +26710,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         ));
         assert!(!super::is_live_tool_approval_enabled(
             SupportedProvider::Claude,
+            workspace_auto
+        ));
+        assert!(super::is_live_tool_approval_enabled(
+            SupportedProvider::Grok,
             workspace_auto
         ));
         assert!(!super::is_live_tool_approval_enabled(

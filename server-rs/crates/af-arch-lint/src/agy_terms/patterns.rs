@@ -2,6 +2,8 @@ pub(crate) const PATTERNS_SELF_PATH: &str =
     "server-rs/crates/af-arch-lint/src/agy_terms/patterns.rs";
 pub(crate) const AGY_ACCOUNT_PATH: &str = "server-rs/crates/af-desk-server/src/agy_account.rs";
 pub(crate) const PROVIDERS_AGY_PATH: &str = "server-rs/crates/af-desk-server/src/providers/agy.rs";
+pub(crate) const PROVIDERS_GROK_PATH: &str =
+    "server-rs/crates/af-desk-server/src/providers/grok.rs";
 pub(crate) const AGY_ACP_PATH: &str = "server-rs/crates/af-desk-server/src/agy_acp.rs";
 pub(crate) const AGY_USAGE_PROBE_PATH: &str =
     "server-rs/crates/af-desk-server/src/providers/agy_usage_probe.rs";
@@ -85,8 +87,7 @@ pub(crate) const MSG_LAUNCH_STR: &str =
     "launching agy binary via command string outside allowlisted modules is forbidden (T2)";
 pub(crate) const MSG_LAUNCH_WRAP: &str =
     "launching agy binary via command wrapper outside allowlisted modules is forbidden (T2)";
-pub(crate) const MSG_ACP_SESSION: &str =
-    "constructing TurnTransport::AcpSession outside providers/agy.rs is forbidden (T2)";
+pub(crate) const MSG_ACP_SESSION: &str = "constructing TurnTransport::AcpSession outside providers/agy.rs and providers/grok.rs is forbidden (T2)";
 pub(crate) const MSG_SUBCMD: &str = "agy invocation must use allowlisted subcommand (acp, usage, models, conversations, --version) (T2)";
 pub(crate) const MSG_SUBCMD_VAR: &str =
     "disallowed agy subcommand variable passed to argv construction (T2)";

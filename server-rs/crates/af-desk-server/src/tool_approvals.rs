@@ -21,9 +21,9 @@ use tokio::sync::{oneshot, watch};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::http_primitives::RouteRequest;
-use crate::http_primitives::db_error_response_opts;
-use crate::http_primitives::{parse_query_map, run_db};
+use crate::http_primitives::{
+    RouteRequest, db_error_response_opts, parse_query_map, run_db, with_no_store,
+};
 use crate::notebook_cell::{TargetCell, read_target_cell};
 use crate::providers::SupportedProvider;
 use crate::routes_wave0::json_response_opts;
@@ -102,14 +102,29 @@ const BLOCKED_SYSTEM_ROOTS: &[&str] = &[
 const PATH_INPUT_KEYS: &[&str] = &[
     "file_path",
     "filepath",
+    "notebook_path",
     "path",
+    "paths",
+    "absolute_path",
+    "absolutepath",
     "target_file",
+    "targetfile",
     "target_path",
+    "old_path",
+    "oldpath",
+    "new_path",
+    "newpath",
+    "destination",
+    "dest",
     "cwd",
     "directory",
+    "directory_path",
+    "directorypath",
     "dir",
     "uri",
 ];
+
+const TRANSFER_INPUT_KEYS: &[&str] = &["source", "src", "target", "destination", "dest"];
 
 const COMMAND_INPUT_KEYS: &[&str] = &["command", "cmd", "script", "shell_command"];
 
@@ -1219,11 +1234,11 @@ fn check_resolved_path_hard_deny(raw: &str, cwd: Option<&Path>) -> Option<String
     None
 }
 
-fn inspect_value_hard_deny(
-    val: &Value,
-    key_hint: Option<&str>,
-    cwd: Option<&Path>,
-) -> Option<String> {
+fn is_listed_key(keys: &[&str], key: &str) -> bool {
+    keys.iter().any(|listed| key.eq_ignore_ascii_case(listed))
+}
+
+fn inspect_value_hard_deny(val: &Value, is_path: bool, cwd: Option<&Path>) -> Option<String> {
     match val {
         Value::String(s) => {
             if contains_sensitive_pattern(s) {
@@ -1232,11 +1247,7 @@ fn inspect_value_hard_deny(
                         .to_string(),
                 );
             }
-            let is_path_key = key_hint.is_some_and(|k| {
-                let lk = k.to_ascii_lowercase();
-                PATH_INPUT_KEYS.iter().any(|pk| *pk == lk)
-            });
-            if is_path_key {
+            if is_path {
                 if path_has_parent_traversal(s) {
                     return Some("Blocked path traversal segment in tool input".to_string());
                 }
@@ -1256,15 +1267,22 @@ fn inspect_value_hard_deny(
         }
         Value::Array(items) => {
             for item in items {
-                if let Some(reason) = inspect_value_hard_deny(item, key_hint, cwd) {
+                if let Some(reason) = inspect_value_hard_deny(item, is_path, cwd) {
                     return Some(reason);
                 }
             }
             None
         }
         Value::Object(map) => {
+            let is_transfer = map
+                .keys()
+                .filter(|k| is_listed_key(TRANSFER_INPUT_KEYS, k))
+                .count()
+                > 1;
             for (k, v) in map {
-                if let Some(reason) = inspect_value_hard_deny(v, Some(k.as_str()), cwd) {
+                let names_path = is_listed_key(PATH_INPUT_KEYS, k)
+                    || (is_transfer && is_listed_key(TRANSFER_INPUT_KEYS, k));
+                if let Some(reason) = inspect_value_hard_deny(v, names_path, cwd) {
                     return Some(reason);
                 }
             }
@@ -1282,7 +1300,7 @@ pub fn check_tool_hard_deny(
     if tool_name.trim().is_empty() {
         return Some("Empty tool name is forbidden".to_string());
     }
-    inspect_value_hard_deny(tool_input, None, cwd)
+    inspect_value_hard_deny(tool_input, false, cwd)
 }
 
 fn has_critical_command_pattern(val: &Value, key_hint: Option<&str>) -> bool {
@@ -1790,12 +1808,12 @@ pub async fn handle_route(
         })
         .await;
         return Some(match res {
-            Ok(list) => json_response_opts(
+            Ok(list) => with_no_store(json_response_opts(
                 StatusCode::OK,
                 &json!({ "approvals": list, "items": list }),
                 ctx.csp_host,
                 ctx.skip_csp,
-            ),
+            )),
             Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
         });
     }
@@ -1849,12 +1867,12 @@ pub async fn handle_route(
             })
             .await;
             return Some(match res {
-                Ok(list) => json_response_opts(
+                Ok(list) => with_no_store(json_response_opts(
                     StatusCode::OK,
                     &json!({ "approvals": list, "items": list }),
                     ctx.csp_host,
                     ctx.skip_csp,
-                ),
+                )),
                 Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
             });
         }

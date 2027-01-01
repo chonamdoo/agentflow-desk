@@ -76,6 +76,8 @@ pub fn is_allowed_child_env_key(key: &str) -> bool {
                 | "PWD"
                 | "SHLVL"
                 | "_"
+                | "GROK_CLAUDE_MCPS_ENABLED"
+                | "GROK_CURSOR_MCPS_ENABLED"
         )
 }
 

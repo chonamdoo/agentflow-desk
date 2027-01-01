@@ -247,6 +247,12 @@ fn trans_s(s: &StateS, c: &CfgS) -> Vec<Step<StateS>> {
         next[AUTO_STARTS] = 0;
         out.push(step(StepKind::Env, "사람이 이어 하기를 누름", next));
     }
+    if s[STOP] == STOP_SAVED && s[CLI] == 0 {
+        let mut next = *s;
+        next[STOP] = STOP_NONE;
+        next[SCOPE] = NOBODY;
+        out.push(step(StepKind::Env, "멈춤·보관·비상 정지 해제", next));
+    }
     out
 }
 

@@ -1093,16 +1093,11 @@ fn assert_bot_skill_transport(
         SupportedProvider::Grok => {
             assert_eq!(provider.skill_transport(), SkillTransport::Host);
             assert!(attachment.mcp_config_path.is_none());
-            let TurnTransport::OneShotCli { spawn, .. } = transport else {
-                panic!("expected CLI")
+            let TurnTransport::AcpSession { spawn, plan } = transport else {
+                panic!("expected ACP")
             };
             assert!(spawn.args.windows(2).any(|w| w == ["--deny", "MCPTool"]));
-            assert!(
-                !spawn
-                    .args
-                    .iter()
-                    .any(|a| a == "--mcp-config" || a.contains("mcp_servers.af_skills"))
-            );
+            assert!(plan.skill_mcp.is_none());
         }
         #[cfg(feature = "synthetic-provider")]
         SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
