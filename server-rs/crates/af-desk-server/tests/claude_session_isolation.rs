@@ -1361,3 +1361,420 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "inherited c
     drop(srv);
     let _ = fs::remove_dir_all(&root);
 }
+
+async fn wait_for_session_turn_count(port: u16, sid: &str, expected_turns: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let turns = snap["turns"].as_array();
+        if let Some(turns) = turns
+            && turns.len() == expected_turns
+            && turns
+                .iter()
+                .all(|turn| matches!(turn["status"].as_str(), Some("completed" | "failed")))
+        {
+            return snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session {sid} did not finish {expected_turns} turns: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn latest_turn_not_in<'a>(snap: &'a Value, seen_ids: &[String]) -> &'a Value {
+    let turns = snap["turns"].as_array().expect("turns array");
+    let matching: Vec<&Value> = turns
+        .iter()
+        .filter(|turn| {
+            turn["id"]
+                .as_str()
+                .is_some_and(|id| !seen_ids.iter().any(|seen| seen == id))
+        })
+        .collect();
+    assert_eq!(matching.len(), 1, "expected 1 new turn in {snap}");
+    matching[0]
+}
+
+fn turn_ids(snap: &Value) -> Vec<String> {
+    snap["turns"]
+        .as_array()
+        .expect("turns array")
+        .iter()
+        .filter_map(|turn| turn["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn assert_resume_args_invariant(argv: &[String], expected_resume_id: &str) {
+    let resume_positions: Vec<usize> = argv
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| (arg == "--resume").then_some(idx))
+        .collect();
+    assert_eq!(
+        resume_positions.len(),
+        1,
+        "expected exactly one --resume flag in {argv:?}"
+    );
+    assert_eq!(
+        argv.get(resume_positions[0] + 1).map(String::as_str),
+        Some(expected_resume_id),
+        "expected --resume {expected_resume_id} in {argv:?}"
+    );
+    for forbidden in ["--fork-session", "--allow-account-switch", "--continue"] {
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == forbidden || arg.starts_with(&format!("{forbidden}="))),
+            "forbidden flag {forbidden} appeared in {argv:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_resume_class_b_guides_only_exact_match_and_preserves_resume_state() {
+    const RESUME_ID: &str = "11111111-2222-4333-8444-555555555555";
+    const OTHER_ID: &str = "99999999-2222-4333-8444-555555555555";
+    const EXPECTED_GUIDANCE: &str = "현재 실행 환경에서 이어 갈 Claude 대화 기록을 찾지 못했습니다.\n원래 계정에서 이 대화를 다시 열거나, 현재 계정으로 새 대화를 직접 시작해주세요.\n기존 대화와 재개 ID는 바꾸지 않았고 자동 재시도는 하지 않았습니다.";
+
+    fn write_fake_claude(
+        root: &Path,
+        mode_file: &Path,
+        log_file: &Path,
+        spawns_file: &Path,
+    ) -> PathBuf {
+        let fake_claude = root.join("bin/claude");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+with open(__SPAWNS__, "a", encoding="utf-8") as f:
+    f.write("spawn\n")
+
+mode = open(__MODE__, "r", encoding="utf-8").read().strip()
+argv = sys.argv[1:]
+with open(__LOG__, "w", encoding="utf-8") as f:
+    json.dump({"argv": argv}, f)
+
+if mode == "ok_seed":
+    print(json.dumps({"type": "result", "subtype": "success", "result": "seed ok", "session_id": __RESUME_ID__}))
+elif mode == "ok_resume":
+    print(json.dumps({"type": "result", "subtype": "success", "result": "resume ok", "session_id": __RESUME_ID__}))
+elif mode == "missing_exact":
+    sys.stderr.write(f"No conversation found with session ID: {__RESUME_ID__}\n")
+    sys.exit(1)
+elif mode == "missing_other_id":
+    sys.stderr.write(f"No conversation found with session ID: {__OTHER_ID__}\n")
+    sys.exit(1)
+elif mode == "stdout_other_error":
+    print(json.dumps({"type": "result", "is_error": True, "result": "API Error: 500 upstream unavailable"}))
+    sys.stderr.write(f"No conversation found with session ID: {__RESUME_ID__}\n")
+    sys.exit(1)
+elif mode == "other_stderr":
+    sys.stderr.write("Unexpected flag --unknown-option passed to provider CLI\n")
+    sys.exit(1)
+else:
+    sys.stderr.write(f"unexpected mode: {mode}\n")
+    sys.exit(2)
+"#
+        .replace(
+            "__SPAWNS__",
+            &serde_json::to_string(&spawns_file.display().to_string()).unwrap(),
+        )
+        .replace(
+            "__MODE__",
+            &serde_json::to_string(&mode_file.display().to_string()).unwrap(),
+        )
+        .replace(
+            "__LOG__",
+            &serde_json::to_string(&log_file.display().to_string()).unwrap(),
+        )
+        .replace("__RESUME_ID__", &serde_json::to_string(RESUME_ID).unwrap())
+        .replace("__OTHER_ID__", &serde_json::to_string(OTHER_ID).unwrap());
+        write_executable(&fake_claude, &script);
+        fake_claude
+    }
+
+    async fn send_turn_and_read(
+        port: u16,
+        sid: &str,
+        mode_file: &Path,
+        log_file: &Path,
+        spawns_file: &Path,
+        mode: &str,
+        prompt: &str,
+        expected_turns: usize,
+    ) -> (Value, Vec<String>, usize) {
+        let before_spawns = fs::read_to_string(spawns_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        fs::write(mode_file, mode).expect("write mode");
+        let (st_msg, msg_resp) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": prompt })),
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK, "{msg_resp}");
+        let snap = wait_for_session_turn_count(port, sid, expected_turns).await;
+        let after_spawns = fs::read_to_string(spawns_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        let logged: Value = serde_json::from_str(&fs::read_to_string(log_file).expect("read log"))
+            .expect("parse log");
+        let argv = logged["argv"]
+            .as_array()
+            .expect("argv array")
+            .iter()
+            .map(|v| v.as_str().expect("argv str").to_string())
+            .collect();
+        (snap, argv, after_spawns - before_spawns)
+    }
+
+    let root = unique_temp_dir("missing-resume-on");
+    let ws = root.join("workspace");
+    fs::create_dir_all(&ws).expect("ws");
+    let mode_file = root.join("mode.txt");
+    let log_file = root.join("argv.json");
+    let spawns_file = root.join("spawns.txt");
+    fs::write(&spawns_file, "").expect("init spawns");
+    let fake_claude = write_fake_claude(&root, &mode_file, &log_file, &spawns_file);
+    let srv = spawn_server_subprocess(&root, &fake_claude, false, None).await;
+
+    let (st, created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": ws.to_str().unwrap(),
+            "title": "Missing resume guidance test"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let (snap1, _argv1, delta1) = send_turn_and_read(
+        srv.port,
+        &sid,
+        &mode_file,
+        &log_file,
+        &spawns_file,
+        "ok_seed",
+        "seed turn",
+        1,
+    )
+    .await;
+    assert_eq!(delta1, 1);
+    assert_eq!(snap1["session"]["resumeToken"], json!(RESUME_ID), "{snap1}");
+    let seen1 = turn_ids(&snap1);
+
+    let (snap2, argv2, delta2) = send_turn_and_read(
+        srv.port,
+        &sid,
+        &mode_file,
+        &log_file,
+        &spawns_file,
+        "missing_exact",
+        "turn 2 exact missing",
+        2,
+    )
+    .await;
+    assert_eq!(delta2, 1, "must not auto-retry missing resume");
+    assert_resume_args_invariant(&argv2, RESUME_ID);
+    assert_eq!(snap2["session"]["resumeToken"], json!(RESUME_ID), "{snap2}");
+    let t2 = latest_turn_not_in(&snap2, &seen1);
+    assert_eq!(t2["status"], json!("failed"), "{t2}");
+    assert_eq!(t2["error"]["code"], json!("cli_exit_nonzero"), "{t2}");
+    assert_eq!(t2["error"]["message"], json!(EXPECTED_GUIDANCE), "{t2}");
+    let seen2 = turn_ids(&snap2);
+
+    let (snap3, argv3, delta3) = send_turn_and_read(
+        srv.port,
+        &sid,
+        &mode_file,
+        &log_file,
+        &spawns_file,
+        "missing_other_id",
+        "turn 3 wrong id",
+        3,
+    )
+    .await;
+    assert_eq!(delta3, 1);
+    assert_resume_args_invariant(&argv3, RESUME_ID);
+    assert_eq!(snap3["session"]["resumeToken"], json!(RESUME_ID), "{snap3}");
+    let t3 = latest_turn_not_in(&snap3, &seen2);
+    assert_eq!(t3["status"], json!("failed"), "{t3}");
+    assert_eq!(t3["error"]["code"], json!("cli_exit_nonzero"), "{t3}");
+    assert_eq!(
+        t3["error"]["message"],
+        json!(format!("No conversation found with session ID: {OTHER_ID}")),
+        "{t3}"
+    );
+    let seen3 = turn_ids(&snap3);
+
+    let (snap4, argv4, delta4) = send_turn_and_read(
+        srv.port,
+        &sid,
+        &mode_file,
+        &log_file,
+        &spawns_file,
+        "stdout_other_error",
+        "turn 4 stdout error",
+        4,
+    )
+    .await;
+    assert_eq!(delta4, 1);
+    assert_resume_args_invariant(&argv4, RESUME_ID);
+    assert_eq!(snap4["session"]["resumeToken"], json!(RESUME_ID), "{snap4}");
+    let t4 = latest_turn_not_in(&snap4, &seen3);
+    assert_eq!(t4["status"], json!("failed"), "{t4}");
+    assert_eq!(t4["error"]["code"], json!("cli_error"), "{t4}");
+    assert!(
+        t4["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("API Error: 500 upstream unavailable")
+                && !m.contains("이어 갈 Claude 대화 기록을 찾지 못했습니다")),
+        "{t4}"
+    );
+    let seen4 = turn_ids(&snap4);
+
+    let (snap5, argv5, delta5) = send_turn_and_read(
+        srv.port,
+        &sid,
+        &mode_file,
+        &log_file,
+        &spawns_file,
+        "other_stderr",
+        "turn 5 other stderr",
+        5,
+    )
+    .await;
+    assert_eq!(delta5, 1);
+    assert_resume_args_invariant(&argv5, RESUME_ID);
+    assert_eq!(snap5["session"]["resumeToken"], json!(RESUME_ID), "{snap5}");
+    let t5 = latest_turn_not_in(&snap5, &seen4);
+    assert_eq!(t5["status"], json!("failed"), "{t5}");
+    assert_eq!(t5["error"]["code"], json!("cli_exit_nonzero"), "{t5}");
+    assert_eq!(
+        t5["error"]["message"],
+        json!("Unexpected flag --unknown-option passed to provider CLI"),
+        "{t5}"
+    );
+    let seen5 = turn_ids(&snap5);
+
+    let (snap6, argv6, delta6) = send_turn_and_read(
+        srv.port,
+        &sid,
+        &mode_file,
+        &log_file,
+        &spawns_file,
+        "ok_resume",
+        "turn 6 resume ok",
+        6,
+    )
+    .await;
+    assert_eq!(delta6, 1);
+    assert_resume_args_invariant(&argv6, RESUME_ID);
+    assert_eq!(snap6["session"]["resumeToken"], json!(RESUME_ID), "{snap6}");
+    let t6 = latest_turn_not_in(&snap6, &seen5);
+    assert_eq!(t6["status"], json!("completed"), "{t6}");
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+
+    let root_off = unique_temp_dir("missing-resume-off");
+    let ws_off = root_off.join("workspace");
+    fs::create_dir_all(&ws_off).expect("ws off");
+    let mode_off = root_off.join("mode.txt");
+    let log_off = root_off.join("argv.json");
+    let spawns_off = root_off.join("spawns.txt");
+    fs::write(&spawns_off, "").expect("init spawns off");
+    let fake_claude_off = write_fake_claude(&root_off, &mode_off, &log_off, &spawns_off);
+    let srv_off = spawn_server_subprocess(&root_off, &fake_claude_off, true, None).await;
+
+    let (st_off, created_off) = http_req(
+        srv_off.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": ws_off.to_str().unwrap(),
+            "title": "Missing resume class B off test"
+        })),
+    )
+    .await;
+    assert_eq!(st_off, StatusCode::CREATED, "{created_off}");
+    let sid_off = created_off["sessionId"]
+        .as_str()
+        .expect("sid off")
+        .to_string();
+
+    let (snap_off1, _, delta_off1) = send_turn_and_read(
+        srv_off.port,
+        &sid_off,
+        &mode_off,
+        &log_off,
+        &spawns_off,
+        "ok_seed",
+        "seed turn off",
+        1,
+    )
+    .await;
+    assert_eq!(delta_off1, 1);
+    assert_eq!(
+        snap_off1["session"]["resumeToken"],
+        json!(RESUME_ID),
+        "{snap_off1}"
+    );
+    let seen_off1 = turn_ids(&snap_off1);
+
+    let (snap_off2, argv_off2, delta_off2) = send_turn_and_read(
+        srv_off.port,
+        &sid_off,
+        &mode_off,
+        &log_off,
+        &spawns_off,
+        "missing_exact",
+        "turn 2 exact missing off",
+        2,
+    )
+    .await;
+    assert_eq!(delta_off2, 1);
+    assert_resume_args_invariant(&argv_off2, RESUME_ID);
+    assert_eq!(
+        snap_off2["session"]["resumeToken"],
+        json!(RESUME_ID),
+        "{snap_off2}"
+    );
+    let t_off2 = latest_turn_not_in(&snap_off2, &seen_off1);
+    assert_eq!(t_off2["status"], json!("failed"), "{t_off2}");
+    assert_eq!(
+        t_off2["error"]["code"],
+        json!("cli_exit_nonzero"),
+        "{t_off2}"
+    );
+    assert_eq!(
+        t_off2["error"]["message"],
+        json!(format!(
+            "No conversation found with session ID: {RESUME_ID}"
+        )),
+        "{t_off2}"
+    );
+
+    drop(srv_off);
+    let _ = fs::remove_dir_all(&root_off);
+}

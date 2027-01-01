@@ -152,6 +152,75 @@ pub fn matches_claude_session_not_found_signature(
     })
 }
 
+pub mod missing_resume_class_b {
+    use super::{SupportedProvider, for_each_claude_option_token};
+    use crate::cli_turn_types::CliTurnError;
+
+    pub const UNSHIP_TRIGGER: &str = "Remove missing_resume_class_b and its single call in providers/drivers.rs once the turn error path shows recovery guidance from the structured startup_failure_reason resume_target_not_found that Claude CLI 2.1.358 already returns, or once the CLI stderr itself tells the person how to recover.";
+    const MISSING_RESUME_STDERR_PREFIX: &str = "No conversation found with session ID: ";
+    const MISSING_RESUME_GUIDANCE: &str = "현재 실행 환경에서 이어 갈 Claude 대화 기록을 찾지 못했습니다.\n원래 계정에서 이 대화를 다시 열거나, 현재 계정으로 새 대화를 직접 시작해주세요.\n기존 대화와 재개 ID는 바꾸지 않았고 자동 재시도는 하지 않았습니다.";
+
+    fn is_canonical_hyphenated_uuid(raw: &str) -> bool {
+        raw.len() == 36
+            && uuid::Uuid::parse_str(raw)
+                .is_ok_and(|parsed| parsed.to_string().eq_ignore_ascii_case(raw))
+    }
+
+    fn extract_single_resume_token(args: &[String]) -> Option<&str> {
+        let mut found = None;
+        let mut count = 0usize;
+        for_each_claude_option_token(args, |flag, values| {
+            if flag != "--resume" {
+                return;
+            }
+            count += 1;
+            if let [raw] = values
+                && !raw.is_empty()
+                && !raw.starts_with('-')
+            {
+                found = Some(*raw);
+            }
+        });
+        if count == 1 { found } else { None }
+    }
+
+    fn matches_exact_missing_resume_stderr(stderr: &str, requested_token: &str) -> bool {
+        if !is_canonical_hyphenated_uuid(requested_token) {
+            return false;
+        }
+        let Some(found_id) = stderr.trim().strip_prefix(MISSING_RESUME_STDERR_PREFIX) else {
+            return false;
+        };
+        found_id == requested_token
+    }
+
+    pub(crate) fn annotate_if_matched(
+        provider_label: &str,
+        mut error: CliTurnError,
+        args: &[String],
+        stderr: &str,
+        resume_requested: bool,
+        class_b_disabled: bool,
+    ) -> CliTurnError {
+        if class_b_disabled
+            || !resume_requested
+            || !matches!(error.code, "cli_error" | "cli_exit_nonzero")
+            || SupportedProvider::from_id(provider_label) != Ok(SupportedProvider::Claude)
+        {
+            return error;
+        }
+        let Some(requested_token) = extract_single_resume_token(args) else {
+            return error;
+        };
+        if matches_exact_missing_resume_stderr(stderr, requested_token)
+            && (error.code != "cli_error" || error.message.contains(stderr.trim()))
+        {
+            error.message = MISSING_RESUME_GUIDANCE.to_string();
+        }
+        error
+    }
+}
+
 mod auto_mode_fallback {
     use super::*;
 
