@@ -43,6 +43,8 @@ use crate::af_exec::{
 };
 use crate::cli_turn_types::pgid_reap_grace_duration;
 use crate::http_primitives::run_db;
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::provider_update::lookup::set_test_allow_cli_check;
 pub use crate::provider_update::lookup::{
     DEFAULT_LOOKUP_FAILURE_BACKOFF_BASE_MS, DEFAULT_LOOKUP_FAILURE_BACKOFF_MAX_MS,
     DEFAULT_LOOKUP_SUCCESS_TTL_MS, LatestVersionSnapshot, LookupCacheConfig, LookupCacheKey,
@@ -51,8 +53,8 @@ pub use crate::provider_update::lookup::{
 };
 pub use crate::provider_update::registry::{
     AGY_INSTALL_METHODS, CLAUDE_INSTALL_METHODS, CODEX_INSTALL_METHODS, CliUpdateDescriptor,
-    CliUpdateRegistry, InstalledCliTarget, detect_install_method, inspect_installed_cli_target,
-    is_same_install_target, resolve_install_policy,
+    CliUpdateRegistry, GROK_INSTALL_METHODS, InstalledCliTarget, detect_install_method,
+    inspect_installed_cli_target, is_same_install_target, resolve_install_policy,
 };
 pub use crate::provider_update::verdict::{
     UpdateVerdict, UpdateVerdictInput, evaluate_update_verdict, verdict_for_estop,

@@ -186,13 +186,13 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `models.refresh` | 모델 목록을 다시 읽는 때다. agy의 `ManualOnly`는 자동 호출을 줄이는 약관 경계다(`ADR-0028` T5). 사용자가 누르면 목록을 읽는다 |
 | `native_availability`, `capture_kind`, `can_disable_native` | CLI가 만드는 할 일의 모양이다. 화면에 보이는지는 `live_todo_stream`으로 본다 |
 | `subagent_format`, `override_store`, `af_worker`, `cli_update` | 각각 `skills.subagent_dir`, `skill_switches`, `af_coding_delegation`, `latest_version_check`를 구현하는 값이다 |
-
-`OfficialVersionSource::CliCheckJson { argv }`(`#5014`)는 공식 공개 HTTP 릴리스 API 대신 CLI 자체의 `--check --json` 명령이 채널별 `latestVersion`을 반환할 때 사용한다. 시간 초과·비정상 종료·손상 JSON·누락 필드는 항상 `Unavailable`과 `new_version_available: None`으로 닫는다.
 | `extra_user_dirs`, `user_command_dirs`, `project_command_dirs` | 그 CLI가 더 읽는 폴더의 위치다 |
 | `display_only_text` | `text_only_one_shot`을 구현하는 값이다(화면 표시 전용 짧은 글의 추론 강도). 닫힘 여부는 `text_only_one_shot`으로 본다 |
 | `teammate_approval_limit` | CLI가 팀원의 승인을 기다리는 시간이다. 승인 기능이 있는지를 뜻하지 않는다. 값이 없으면 Desk의 승인 기한만 쓴다(`#5056`) |
 | `boxing_decision` | `visual_decision`의 게임 연속 동작 도구 방식이다. 닫힘 여부는 `visual_decision`으로 본다(`#5005`) |
 | `handoff_on_resume`, `sdk_required`, 그 밖의 이름·로그인·격리·전송 값 | CLI를 다루는 방법을 적은 값이다 |
+
+`OfficialVersionSource::CliCheckJson { argv }`(`#5014`)는 공식 공개 HTTP 릴리스 API 대신 CLI 자체의 `--check --json` 명령이 채널별 `latestVersion`을 반환할 때 사용한다. 시간 초과·비정상 종료·손상 JSON·누락 필드는 항상 `Unavailable`과 `new_version_available: None`으로 닫는다.
 
 - **못 잡는 것.**
   - 값은 열려 있는데 실제로는 안 되는 칸. 부록 A의 17단계로 실제 CLI에서 확인한다.

@@ -42,6 +42,25 @@ pub trait LookupClock: Send + Sync {
 
 static PROCESS_MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
+#[cfg(any(test, feature = "test-support"))]
+static TEST_ALLOW_CLI_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_allow_cli_check(allow: bool) {
+    TEST_ALLOW_CLI_CHECK.store(allow, AtomicOrdering::SeqCst);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn is_test_cli_check_allowed() -> bool {
+    TEST_ALLOW_CLI_CHECK.load(AtomicOrdering::SeqCst)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn is_test_cli_check_allowed() -> bool {
+    false
+}
+
 #[derive(Debug, Default)]
 pub struct SystemLookupClock;
 
@@ -585,7 +604,11 @@ pub async fn fetch_official_release_metadata(
         .or_else(env_test_registry_override)
         .filter(|ov| is_loopback_http_url(&ov.base_url));
 
-    if effective_override.is_none() && !should_allow_live_network(probe_env) {
+    let cli_check_allowed = matches!(
+        target.version_source,
+        OfficialVersionSource::CliCheckJson { .. }
+    ) && is_test_cli_check_allowed();
+    if effective_override.is_none() && !cli_check_allowed && !should_allow_live_network(probe_env) {
         return RemoteReleaseMetadata::unavailable(checked_at, "live_network_disabled");
     }
 
@@ -692,7 +715,14 @@ pub async fn fetch_official_release_metadata(
                 let url = format!("{}/provider/{provider_id}/latest", ov.base_url);
                 return fetch_and_validate_generic_provider(&url, target, true, checked_at).await;
             }
-            fetch_cli_check_json(target, argv, HTTP_LOOKUP_TIMEOUT, checked_at).await
+            fetch_cli_check_json(
+                target,
+                argv,
+                probe_env,
+                probe_env.command_timeout.min(HTTP_LOOKUP_TIMEOUT),
+                checked_at,
+            )
+            .await
         }
     }
 }
@@ -700,24 +730,42 @@ pub async fn fetch_official_release_metadata(
 async fn fetch_cli_check_json(
     target: &InstalledCliTarget,
     argv: &[&str],
+    probe_env: &SetupProbeEnv,
     timeout: Duration,
     checked_at: String,
 ) -> RemoteReleaseMetadata {
     let mut cmd = crate::git_env::command_tokio_without_git_env(&target.resolved_path);
+    if crate::providers::drivers::isolated_bin_dir_from_env().is_some() {
+        crate::providers::drivers::apply_isolated_env_clear(&mut cmd);
+    }
+    strip_publish_credential_env(&mut cmd);
+    crate::providers::drivers::strip_parent_session_env(&mut cmd);
     cmd.args(argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
-    strip_publish_credential_env(&mut cmd);
+        .kill_on_drop(true)
+        .env("PATH", probe_env.effective_search_path())
+        .env("HOME", &probe_env.home)
+        .envs(crate::setup_status::VERSION_MANAGER_OFFLINE_ENV);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => return RemoteReleaseMetadata::unavailable(checked_at, "cli_check_spawn_failed"),
     };
+    let child_pgid = child.id();
+    let reap_grace = crate::cli_turn_types::pgid_reap_grace_duration();
+    let mut pgid_guard = crate::process_group::ProcessGroupGuard::new(child_pgid, reap_grace);
     let mut stdout = match child.stdout.take() {
         Some(out) => out,
         None => {
             let _ = child.kill().await;
+            crate::process_group::reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return RemoteReleaseMetadata::unavailable(checked_at, "cli_check_failed");
         }
     };
@@ -744,14 +792,22 @@ async fn fetch_cli_check_json(
     })
     .await;
     let body = match read_result {
-        Ok(Ok(bytes)) => bytes,
+        Ok(Ok(bytes)) => {
+            pgid_guard.disarm();
+            bytes
+        }
         Ok(Err(code)) => {
             let _ = child.kill().await;
+            crate::process_group::reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return RemoteReleaseMetadata::unavailable(checked_at, code);
         }
         Err(_) => {
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            crate::process_group::reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return RemoteReleaseMetadata::unavailable(checked_at, "cli_check_timeout");
         }
     };
@@ -1508,6 +1564,8 @@ mod tests {
         });
         target.resolved_path = bin.clone();
         target.canonical_path_str = bin.display().to_string();
+        let probe_env =
+            SetupProbeEnv::for_isolated_path(dir.clone(), dir.clone(), Duration::from_secs(5));
         target.max_compatible_major = None;
 
         write_script(
@@ -1516,6 +1574,7 @@ mod tests {
         let ok = fetch_cli_check_json(
             &target,
             &["update", "--check", "--json"],
+            &probe_env,
             Duration::from_secs(5),
             "2027-01-02T00:00:00Z".to_string(),
         )
@@ -1534,6 +1593,7 @@ mod tests {
         let bad_json = fetch_cli_check_json(
             &target,
             &["update", "--check", "--json"],
+            &probe_env,
             Duration::from_secs(5),
             "2027-01-02T00:00:00Z".to_string(),
         )
@@ -1555,6 +1615,7 @@ mod tests {
         let failed = fetch_cli_check_json(
             &target,
             &["update", "--check", "--json"],
+            &probe_env,
             Duration::from_secs(5),
             "2027-01-02T00:00:00Z".to_string(),
         )
@@ -1565,16 +1626,18 @@ mod tests {
         let missing = fetch_cli_check_json(
             &target,
             &["update", "--check", "--json"],
+            &probe_env,
             Duration::from_secs(5),
             "2027-01-02T00:00:00Z".to_string(),
         )
         .await;
         assert_eq!(missing.error.as_deref(), Some("missing_latest_version"));
 
-        write_script("#!/bin/sh\nsleep 5\n");
+        write_script("#!/bin/sh\n/bin/sleep 5\n");
         let timed_out = fetch_cli_check_json(
             &target,
             &["update", "--check", "--json"],
+            &probe_env,
             Duration::from_millis(120),
             "2027-01-02T00:00:00Z".to_string(),
         )

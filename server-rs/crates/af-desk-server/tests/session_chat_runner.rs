@@ -5172,7 +5172,15 @@ for line in sys.stdin:
         ),
     );
 
-    let srv = spawn_server_subprocess(&root, &fake_grok).await;
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    std::os::unix::fs::symlink(&fake_grok, bin_dir.join("grok")).expect("symlink grok");
+    let srv = spawn_server_subprocess_with_env(
+        &root,
+        &fake_grok,
+        &[("AFDESK_ISOLATED_BIN_DIR", &bin_dir)],
+    )
+    .await;
     let port = srv.port;
 
     let (snap_st, snap) = http_req(port, Method::GET, "/api/snapshot", None)
@@ -6021,5 +6029,301 @@ async fn bot_restart_prefix_scoped_process_check_ignores_other_and_resumed_rows(
     let _ = unrelated_child.kill();
     let _ = unrelated_child.wait();
     kill_child_server(&mut server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn grok_reasoning_effort_discovery_selection_and_rejection_e2e() {
+    let root = unique_temp_dir("grok-effort-e2e");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let capture_dir = root.join("captures");
+    fs::create_dir_all(&capture_dir).expect("capture dir");
+
+    let fake_grok = root.join("fake-grok");
+    write_executable(
+        &fake_grok,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+capture_dir = {capture_dir:?}
+seq = len([n for n in os.listdir(capture_dir) if n.endswith('.json')]) + 1
+record = {{"set_config_calls": [], "effort": None}}
+session_id = "grok-effort-session"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{"protocolVersion": 1, "agentCapabilities": {{}}}},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "sessionId": session_id,
+                "models": {{
+                    "currentModelId": "grok-4.7",
+                    "availableModels": [
+                        {{
+                            "modelId": "default",
+                            "name": "Auto",
+                            "description": None,
+                            "_meta": {{}},
+                        }},
+                        {{
+                            "modelId": "grok-4.7",
+                            "name": "Grok 4.7",
+                            "description": None,
+                            "_meta": {{
+                                "supportsReasoningEffort": True,
+                                "reasoningEfforts": [
+                                    {{"id": "low", "value": "low", "label": "Low", "description": None, "default": False}},
+                                    {{"id": "medium", "value": "medium", "label": "Medium", "description": None, "default": False}},
+                                    {{"id": "high", "value": "high", "label": "High", "description": None, "default": True}},
+                                    {{"id": "xhigh", "value": "xhigh", "label": "Extra High", "description": None, "default": False}},
+                                ],
+                                "reasoningEffort": "high",
+                            }},
+                        }},
+                    ],
+                }},
+                "configOptions": [
+                    {{
+                        "id": "model",
+                        "currentValue": "grok-4.7",
+                        "options": [{{"value": "default"}}, {{"value": "grok-4.7"}}],
+                    }},
+                    {{
+                        "id": "reasoning_effort",
+                        "currentValue": "high",
+                        "options": [
+                            {{"value": "low"}},
+                            {{"value": "medium"}},
+                            {{"value": "high"}},
+                            {{"value": "xhigh"}},
+                        ],
+                    }}
+                ],
+            }},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "_x.ai/hooks/list":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{"result": {{"hooks": []}}}},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        params = msg.get("params", {{}})
+        record["set_config_calls"].append(params)
+        val = params.get("value")
+        if params.get("configId") == "model":
+            sys.stdout.write(json.dumps({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{"configOptions": [{{"id": "model", "currentValue": val, "options": [{{"value": val}}]}}]}},
+            }}) + "\n")
+            sys.stdout.flush()
+            continue
+        if params.get("configId") == "reasoning_effort":
+            if val == "xhigh":
+                sys.stdout.write(json.dumps({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {{
+                        "configOptions": [
+                            {{"id": "reasoning_effort", "currentValue": "high", "options": [{{"value": "low"}}, {{"value": "xhigh"}}]}}
+                        ]
+                    }},
+                }}) + "\n")
+                sys.stdout.flush()
+                with open(os.path.join(capture_dir, f"turn-{{seq}}.json"), "w") as f:
+                    json.dump(record, f)
+                continue
+            record["effort"] = val
+            sys.stdout.write(json.dumps({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "configOptions": [
+                        {{"id": "reasoning_effort", "currentValue": val, "options": [{{"value": "low"}}, {{"value": "medium"}}, {{"value": "high"}}, {{"value": "xhigh"}}]}}
+                    ]
+                }},
+            }}) + "\n")
+            sys.stdout.flush()
+    elif method == "session/prompt":
+        with open(os.path.join(capture_dir, f"turn-{{seq}}.json"), "w") as f:
+            json.dump(record, f)
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": session_id,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": "effort-ok"}},
+                }},
+            }},
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{"stopReason": "end_turn"}},
+        }}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+            capture_dir = capture_dir.display().to_string(),
+        ),
+    );
+
+    let srv = spawn_server_subprocess(&root, &fake_grok).await;
+    let port = srv.port;
+
+    let (ref_st, ref_body) = http_req(port, Method::GET, "/api/providers/models?refresh=1", None)
+        .await
+        .expect("refresh grok models");
+    assert_eq!(ref_st, StatusCode::OK, "{ref_body}");
+    let models = ref_body["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .find(|p| p["id"] == "grok")
+        .expect("grok provider")["models"]
+        .as_array()
+        .expect("models");
+    let grok47 = models
+        .iter()
+        .find(|m| m["id"] == "grok-4.7")
+        .unwrap_or_else(|| panic!("grok-4.7 missing from {ref_body}"));
+    assert_eq!(
+        grok47["efforts"],
+        json!(["low", "medium", "high", "xhigh"]),
+        "{grok47}"
+    );
+    assert_eq!(grok47["defaultEffort"], "high");
+
+    let (bad_st, bad_body) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "grok",
+            "model": "grok-4.7",
+            "effort": "bogus",
+            "cwd": workspace.display().to_string(),
+        })),
+    )
+    .await
+    .expect("invalid effort session");
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_body}");
+
+    let (ok_st, ok_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "grok",
+            "model": "grok-4.7",
+            "effort": "low",
+            "autonomy": "full",
+            "cwd": workspace.display().to_string(),
+        })),
+    )
+    .await
+    .expect("valid effort session");
+    assert_eq!(ok_st, StatusCode::CREATED, "{ok_sess}");
+    let ok_sid = ok_sess["sessionId"].as_str().expect("sid");
+
+    let (msg_st, msg_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{ok_sid}/messages"),
+        Some(json!({
+            "input": { "text": "check effort" },
+            "clientMessageId": "grok-eff-1",
+        })),
+    )
+    .await
+    .expect("send turn");
+    assert!(msg_st.is_success(), "{msg_st} {msg_body}");
+
+    let cap1 = capture_dir.join("turn-1.json");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !cap1.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for turn-1.json"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rec1: Value =
+        serde_json::from_str(&fs::read_to_string(&cap1).expect("read turn-1")).expect("json");
+    assert_eq!(rec1["effort"], "low", "{rec1}");
+
+    let (rej_st, rej_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "grok",
+            "model": "grok-4.7",
+            "effort": "xhigh",
+            "autonomy": "full",
+            "cwd": workspace.display().to_string(),
+        })),
+    )
+    .await
+    .expect("unapplied effort session");
+    assert_eq!(rej_st, StatusCode::CREATED, "{rej_sess}");
+    let rej_sid = rej_sess["sessionId"].as_str().expect("sid");
+    let (m2_st, m2_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{rej_sid}/messages"),
+        Some(json!({
+            "input": { "text": "unconfirmed effort" },
+            "clientMessageId": "grok-eff-2",
+        })),
+    )
+    .await
+    .expect("send unconfirmed effort turn");
+    assert!(m2_st.is_success(), "{m2_st} {m2_body}");
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_, sess_view) = http_req(port, Method::GET, &format!("/api/sessions/{rej_sid}"), None)
+            .await
+            .expect("get session");
+        let text = sess_view.to_string();
+        let status = sess_view["session"]["status"].as_str().unwrap_or("");
+        if matches!(status, "failed" | "error" | "idle" | "completed" | "ended")
+            || text.contains("unsupported_effort")
+        {
+            assert!(
+                text.contains("unsupported_effort") || text.contains("추론 강도"),
+                "expected unsupported_effort rejection, got: {text}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for unsupported_effort rejection: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    drop(srv);
     let _ = fs::remove_dir_all(&root);
 }

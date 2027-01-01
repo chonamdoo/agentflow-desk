@@ -404,7 +404,8 @@ impl ProviderAdapter for AgyAdapter {
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
-            latest_version_check: true,
+            latest_version_check: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES
+                .latest_version_check,
             opt_in_auto_update: false,
             update_argv: &["update"],
             disable_auto_update_env: Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),

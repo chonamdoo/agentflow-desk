@@ -2662,3 +2662,131 @@ async fn extensible_registry_supports_future_cli_and_excludes_api_only_models() 
     let _ = fs::remove_dir_all(&root);
     mock.stop();
 }
+
+#[tokio::test]
+async fn grok_descriptor_cli_check_json_covers_up_to_date_update_available_error_and_timeout() {
+    struct AllowGuard;
+    impl Drop for AllowGuard {
+        fn drop(&mut self) {
+            af_desk_server::provider_update::set_test_allow_cli_check(false);
+        }
+    }
+    let _allow_guard = AllowGuard;
+    af_desk_server::provider_update::set_test_allow_cli_check(true);
+
+    let mut fx = UpdateFx::start(HostMode::Normal).await;
+    let clock = Arc::new(ManualLookupClock::new(1_766_188_800_000));
+    af_desk_server::test_support::set_test_provider_update_lookup_clock(fx.server(), clock.clone());
+    af_desk_server::test_support::set_test_provider_update_lookup_cache_config(
+        fx.server(),
+        LookupCacheConfig {
+            success_ttl_ms: 10_000,
+            failure_backoff_base_ms: 5_000,
+            failure_backoff_max_ms: 20_000,
+        },
+    );
+
+    let mode_file = fx.root.join("grok-mode");
+    let grok_bin = fx.bin_dir.join("grok");
+    fs::write(
+        &grok_bin,
+        format!(
+            r#"#!/bin/sh
+mode=$(/bin/cat "{mode}" 2>/dev/null || echo up_to_date)
+if [ "$1" = "--version" ]; then
+  if [ "$mode" = "update_available" ]; then
+    echo "grok 2.0.30 (demo, public 1.0.121) [unified]"
+  else
+    echo "grok 2.0.31 (demo, public 1.0.122) [unified]"
+  fi
+  exit 0
+fi
+if [ "$1" = "update" ] && [ "$2" = "--check" ] && [ "$3" = "--json" ]; then
+  case "$mode" in
+    up_to_date)
+      printf '{{"currentVersion":"2.0.31","installedVersion":"2.0.31","latestVersion":"2.0.31","updateAvailable":false}}\n'
+      exit 0 ;;
+    update_available)
+      printf '{{"currentVersion":"2.0.31","installedVersion":"2.0.31","latestVersion":"2.0.32","updateAvailable":true}}\n'
+      exit 0 ;;
+    error)
+      echo "not json"
+      exit 1 ;;
+    timeout)
+      /bin/sleep 10
+      exit 0 ;;
+  esac
+fi
+exit 1
+"#,
+            mode = mode_file.display()
+        ),
+    )
+    .expect("write fake grok");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&grok_bin, fs::Permissions::from_mode(0o755)).expect("chmod grok");
+    }
+
+    fs::write(&mode_file, "up_to_date").expect("mode");
+    let (st, up_to_date) = fx
+        .req(Method::GET, "/api/providers/grok/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{up_to_date}");
+    assert_eq!(up_to_date["currentVersion"], "2.0.31");
+    assert_eq!(up_to_date["latestVersion"], "2.0.31");
+    assert_eq!(up_to_date["newVersionAvailable"], false);
+    assert_eq!(up_to_date["checkStatus"], "up_to_date");
+
+    clock.advance_ms(11_000);
+    fs::write(&mode_file, "update_available").expect("mode");
+    let (st, avail) = fx
+        .req(Method::GET, "/api/providers/grok/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{avail}");
+    assert_eq!(avail["currentVersion"], "2.0.30");
+    assert_eq!(avail["latestVersion"], "2.0.32");
+    assert_eq!(avail["newVersionAvailable"], true);
+    assert_eq!(avail["checkStatus"], "update_available");
+
+    clock.advance_ms(11_000);
+    fs::write(&mode_file, "error").expect("mode");
+    let (st, errored) = fx
+        .req(Method::GET, "/api/providers/grok/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{errored}");
+    assert!(errored["latestVersion"].is_null());
+    assert!(errored["newVersionAvailable"].is_null());
+    assert_eq!(errored["checkStatus"], "unavailable");
+
+    clock.advance_ms(21_000);
+    let mgr = fx.server().provider_update_manager();
+    let probe_env = af_desk_server::setup_status::SetupProbeEnv::for_isolated_path(
+        fx.bin_dir.clone(),
+        fx.home_dir.clone(),
+        Duration::from_millis(150),
+    );
+    fs::write(&mode_file, "timeout").expect("mode");
+    let desc = af_desk_server::providers::SupportedProvider::Grok.descriptor();
+    let timed = mgr
+        .lookup_latest_version_for_descriptor(
+            &af_desk_server::provider_update::CliUpdateDescriptor {
+                id: desc.id.to_string(),
+                binary_name: desc.binary_name.to_string(),
+                spec: desc.cli_update,
+            },
+            &probe_env,
+            true,
+        )
+        .await;
+    assert_eq!(
+        timed.check_status,
+        ProviderCliUpdateCheckStatus::Unavailable
+    );
+    assert_eq!(timed.latest_version, None);
+    assert_eq!(timed.new_version_available, None);
+    assert_eq!(timed.source_error.as_deref(), Some("cli_check_timeout"));
+
+    fx.shutdown_server().await;
+}
