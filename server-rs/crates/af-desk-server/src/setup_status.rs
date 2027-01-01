@@ -21,6 +21,8 @@ pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LOGIN_EXPIRY_WARNING_DAYS: i64 = 3;
 const MIN_NODE_MAJOR: u64 = 24;
 const MAX_DETAIL_CHARS: usize = 300;
+pub(crate) const VERSION_MANAGER_OFFLINE_ENV: [(&str, &str); 2] =
+    [("MISE_OFFLINE", "1"), ("AQUA_DISABLE_LAZY_INSTALL", "true")];
 
 /// Fix command shown for a setup check item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1043,7 +1045,8 @@ pub(crate) async fn run_cli_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env("PATH", env.effective_search_path())
-        .env("HOME", &env.home);
+        .env("HOME", &env.home)
+        .envs(VERSION_MANAGER_OFFLINE_ENV);
 
     let child = match cmd.spawn() {
         Ok(child) => child,
@@ -1112,6 +1115,7 @@ pub(crate) async fn run_account_cli_command(
         .kill_on_drop(true)
         .env("PATH", env.effective_search_path())
         .env("HOME", &env.home)
+        .envs(VERSION_MANAGER_OFFLINE_ENV)
         .envs(extra_env);
 
     let child = match cmd.spawn() {
@@ -1191,7 +1195,116 @@ pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
         .contains(&needle.to_ascii_lowercase())
 }
 
+pub(crate) fn is_update_notice_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.contains("update available")
+        || lower.contains("new version")
+        || lower.contains("is available")
+        || lower.contains("upgrade available")
+        || lower.contains("latest version")
+        || lower.contains("please update")
+        || lower.contains("please upgrade")
+        || lower.contains("outdated")
+        || lower.contains("downloading")
+        || lower.contains("installing")
+        || lower.starts_with("update ")
+        || lower.starts_with("latest ")
+        || lower.starts_with("mise ")
+        || lower.starts_with("mise:")
+        || lower.starts_with("aqua ")
+        || lower.starts_with("aqua:")
+}
+
+fn is_notice_name_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "update"
+            | "updated"
+            | "latest"
+            | "current"
+            | "new"
+            | "available"
+            | "upgrade"
+            | "outdated"
+            | "notice"
+            | "warn"
+            | "warning"
+            | "info"
+            | "downloading"
+            | "installing"
+            | "mise"
+            | "aqua"
+    )
+}
+
+fn is_cli_name_token(token: &str) -> bool {
+    !token.is_empty()
+        && !is_notice_name_token(token)
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_version_trailing_sep(token: &str) -> bool {
+    matches!(token, "-" | "--" | "–" | "—" | "|" | ":" | ",")
+}
+
+fn parse_exact_semver(token: &str) -> Option<String> {
+    let candidate = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token);
+    let parsed = parse_first_version(candidate)?;
+    (parsed.len() == candidate.len()).then_some(parsed)
+}
+
+fn parse_standalone_version_line(line: &str) -> Option<String> {
+    let head = line
+        .split_once('(')
+        .map_or(line, |(before, _)| before)
+        .trim();
+    if head.is_empty() {
+        return None;
+    }
+    let mut parts = head.split_whitespace();
+    let first = parts.next()?;
+    let Some(second) = parts.next() else {
+        return parse_exact_semver(first);
+    };
+    let Some(third) = parts.next() else {
+        return is_cli_name_token(first)
+            .then(|| parse_exact_semver(second))
+            .flatten();
+    };
+    if is_cli_name_token(first) && second.eq_ignore_ascii_case("version") && parts.next().is_none()
+    {
+        return parse_exact_semver(third);
+    }
+    if is_cli_name_token(first) && is_version_trailing_sep(third) {
+        return parse_exact_semver(second);
+    }
+    None
+}
+
 pub fn parse_version(output: &str) -> Option<String> {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if let Some(version) = lines
+        .iter()
+        .find_map(|line| parse_standalone_version_line(line))
+    {
+        return Some(version);
+    }
+    lines
+        .iter()
+        .filter(|line| !is_update_notice_line(line))
+        .find_map(|line| parse_first_version(line))
+}
+
+fn parse_first_version(output: &str) -> Option<String> {
     let bytes = output.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1414,6 +1527,33 @@ mod tests {
         );
         assert_eq!(parse_version("v24.2.0").as_deref(), Some("24.2.0"));
         assert_eq!(parse_version("no version here"), None);
+        for (raw, expected) in [
+            ("agy 1.6.7", Some("1.6.7")),
+            (
+                "Update available: 1.7.0 (current: 1.6.7)\nagy 1.6.7",
+                Some("1.6.7"),
+            ),
+            ("mise WARN 2026.1.0 is outdated\nagy 1.6.7", Some("1.6.7")),
+            ("Downloading helper 3.2.1...\n1.6.7", Some("1.6.7")),
+            ("helper v0.9.1 starting...\nagy 1.6.7", Some("1.6.7")),
+            ("agy 1.6.7\nUpdate available: 1.7.0", Some("1.6.7")),
+            ("A new version 1.7.0 is available.", None),
+            ("Update available: 1.7.0", None),
+            ("2.1.300 (Claude Code)", Some("2.1.300")),
+            ("gh version 2.60.0 (2024-10-01)", Some("2.60.0")),
+            ("agy 1.6.7 (new version 1.7.0 is available)", Some("1.6.7")),
+            ("Latest 1.7.0 (update available)\nagy 1.6.7", Some("1.6.7")),
+            ("Update 1.7.0 (current: 1.6.7)\nagy 1.6.7", Some("1.6.7")),
+            ("agy 1.6.7 - update available: 1.7.0", Some("1.6.7")),
+            ("mise WARN 2026.1.0 is outdated", None),
+            ("Latest 1.7.0", None),
+        ] {
+            assert_eq!(
+                parse_version(raw).as_deref(),
+                expected,
+                "raw version output: {raw:?}"
+            );
+        }
 
         let claude = parse_claude_auth(
             r#"{"loggedIn":true,"authMethod":"oauth","email":"dev@example.com","loginExpiresAt":"2099-01-01T00:00:00Z"}"#,
@@ -1865,6 +2005,18 @@ mod tests {
             .collect();
         assert!(keys.contains(&"PATH"), "missing PATH: {keys:?}");
         assert!(keys.contains(&"HOME"), "missing HOME: {keys:?}");
+        assert!(
+            run.stdout.lines().any(|line| line == "MISE_OFFLINE=1"),
+            "missing MISE_OFFLINE=1: {}",
+            run.stdout
+        );
+        assert!(
+            run.stdout
+                .lines()
+                .any(|line| line == "AQUA_DISABLE_LAZY_INSTALL=true"),
+            "missing AQUA_DISABLE_LAZY_INSTALL=true: {}",
+            run.stdout
+        );
         for forbidden in [
             "AFDESK_TEST",
             "AFDESK_ISOLATED_BIN_DIR",

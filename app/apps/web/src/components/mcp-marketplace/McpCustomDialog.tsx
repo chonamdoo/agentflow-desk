@@ -2,6 +2,7 @@ import {
   type McpCustomSpec,
   McpMarketplaceInstallId,
   type McpMarketplaceInstallView,
+  McpMarketplaceTransport,
   type McpVaultWarning,
 } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
@@ -22,13 +23,19 @@ import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
+import { useOptionalSnapshotData } from "@/lib/queries";
+import { McpBlockedNotice } from "./McpBlockedNotice";
 
-type Transport = "stdio" | "streamable-http";
+const TRANSPORT_LABELS = {
+  stdio: "mcp.custom.stdio",
+  "streamable-http": "mcp.custom.http",
+  sse: "mcp.custom.sse",
+} as const satisfies Record<McpMarketplaceTransport, string>;
 
 interface CustomForm {
   name: string;
   installId: string;
-  transport: Transport;
+  transport: McpMarketplaceTransport;
   command: string;
   args: string;
   url: string;
@@ -51,6 +58,7 @@ const EMPTY_FORM: CustomForm = {
 
 function specOf(form: CustomForm): McpCustomSpec {
   if (form.transport === "streamable-http") return { type: "http", url: form.url.trim() };
+  if (form.transport === "sse") return { type: "sse", url: form.url.trim() };
   return {
     type: "stdio",
     command: form.command.trim(),
@@ -76,7 +84,14 @@ export function McpCustomDialog({
   const providerChoices = useProviderChoices({});
   const [form, setForm] = useState<CustomForm>(EMPTY_FORM);
   const [confirmed, setConfirmed] = useState(false);
+  const snapshotProviders = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const providers = form.providers ?? [providerChoices.first];
+  const sseBlocked =
+    form.transport === "sse"
+      ? snapshotProviders
+          .filter((p) => providers.includes(p.id) && p.capabilities?.mcpSseInstalls === false)
+          .map((p) => p.id)
+      : [];
   const secrets = Object.fromEntries(
     form.secrets
       .map((row) => [row.name.trim(), row.value.trim()] as const)
@@ -175,7 +190,7 @@ export function McpCustomDialog({
               {t("mcp.custom.transport")}
             </legend>
             <div className="flex flex-wrap gap-[var(--s2u)]">
-              {(["stdio", "streamable-http"] as const).map((value) => (
+              {McpMarketplaceTransport.options.map((value) => (
                 <button
                   key={value}
                   type="button"
@@ -191,7 +206,7 @@ export function McpCustomDialog({
                     }
                   }}
                 >
-                  {t(value === "stdio" ? "mcp.custom.stdio" : "mcp.custom.http")}
+                  {t(TRANSPORT_LABELS[value])}
                 </button>
               ))}
             </div>
@@ -336,6 +351,7 @@ export function McpCustomDialog({
                 );
               })}
             </div>
+            <McpBlockedNotice providers={sseBlocked} />
           </fieldset>
           <label className="well flex cursor-pointer items-center gap-[var(--s2u)] p-[var(--s3u)] text-xs font-semibold text-fg">
             <input

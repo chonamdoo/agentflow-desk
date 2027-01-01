@@ -1,4 +1,4 @@
-import type { SessionUsage } from "@codeden/contracts";
+import type { SessionUsage, UsageTotals } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Coins } from "lucide-react";
 import { useEffect, useRef } from "react";
@@ -7,7 +7,7 @@ import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { usageKeys, useSessionUsage } from "./api";
-import { money, percent, resolveOutputTokens, resolveTotalsTokens, tokens } from "./format";
+import { areTokensUnknown, money, percent, tokens } from "./format";
 
 export function useLiveSessionUsage(
   sessionId: string,
@@ -87,6 +87,32 @@ export function SessionCostText({
   );
 }
 
+function totalTokensText(totals: UsageTotals): string {
+  if (areTokensUnknown(totals.totalTokens, totals.unknownTokenTurns)) {
+    return translateCurrent("usage.cost.tokensUnknown");
+  }
+  return `${tokens(totals.totalTokens)} tok`;
+}
+
+function tokenPartLines(totals: UsageTotals): string[] {
+  const unknownLine =
+    totals.unknownTokenTurns > 0
+      ? [translateCurrent("usage.cost.unknownTokenTurns", { count: totals.unknownTokenTurns })]
+      : [];
+  if (areTokensUnknown(totals.totalTokens, totals.unknownTokenTurns)) return unknownLine;
+  return [
+    [
+      translateCurrent("usage.cost.inputTokens", { count: tokens(totals.inputTokens) }),
+      translateCurrent("usage.cost.outputTokens", { count: tokens(totals.displayOutputTokens) }),
+    ].join(" · "),
+    [
+      translateCurrent("usage.cost.cacheReads", { count: tokens(totals.cacheReadTokens) }),
+      translateCurrent("usage.cost.cacheWrites", { count: tokens(totals.cacheWriteTokens) }),
+    ].join(" · "),
+    ...unknownLine,
+  ];
+}
+
 export function SessionTotalTokensText({
   sessionId,
   conversationId,
@@ -100,20 +126,13 @@ export function SessionTotalTokensText({
     return null;
   }
   const t = data.totals;
-  const cumulative = resolveTotalsTokens(t);
   return (
     <span
       data-testid="details-total-tokens"
       className="tabular-nums"
-      title={[
-        tr("usage.cost.inputTokens", { count: tokens(t.inputTokens) }),
-        tr("usage.cost.outputTokens", { count: tokens(resolveOutputTokens(t)) }),
-        tr("usage.cost.cacheReads", { count: tokens(t.cacheReadTokens) }),
-        tr("usage.cost.cacheWrites", { count: tokens(t.cacheWriteTokens) }),
-      ].join(" · ")}
+      title={tokenPartLines(t).join(" · ")}
     >
-      {tokens(cumulative)} tok · {t.turns}{" "}
-      {tr(t.turns === 1 ? "usage.cost.turn" : "usage.cost.turns")}
+      {totalTokensText(t)} · {t.turns} {tr(t.turns === 1 ? "usage.cost.turn" : "usage.cost.turns")}
     </span>
   );
 }
@@ -130,7 +149,6 @@ export function SessionCostChip({
   const { data } = useLiveSessionUsage(sessionId);
   if (!data || data.totals.turns === 0 || data.totals.usageStatus === "no_data") return null;
   const t = data.totals;
-  const cumulative = resolveTotalsTokens(t);
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -144,19 +162,16 @@ export function SessionCostChip({
           <Coins className="size-3 shrink-0" />
           <span className="hidden text-foreground/90 @[32rem]:inline">{costLabel(data)}</span>
           <span className="hidden text-muted-foreground/60 @[32rem]:inline">·</span>
-          {tokens(cumulative)} tok
+          {totalTokensText(t)}
         </span>
       </TooltipTrigger>
       <TooltipContent className="space-y-1 text-2xs">
         <div className="font-medium">{costHeading(data)}</div>
-        <div className="tabular-nums">
-          {tr("usage.cost.inputTokens", { count: tokens(t.inputTokens) })} ·{" "}
-          {tr("usage.cost.outputTokens", { count: tokens(resolveOutputTokens(t)) })}
-        </div>
-        <div className="tabular-nums">
-          {tr("usage.cost.cacheReads", { count: tokens(t.cacheReadTokens) })} ·{" "}
-          {tr("usage.cost.cacheWrites", { count: tokens(t.cacheWriteTokens) })}
-        </div>
+        {tokenPartLines(t).map((line) => (
+          <div key={line} className="tabular-nums">
+            {line}
+          </div>
+        ))}
         <div className="tabular-nums">
           {tr("usage.cost.cacheHitRate", { turns: t.turns, rate: percent(t.cacheHitRate) })}
         </div>

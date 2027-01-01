@@ -396,19 +396,10 @@ fn outside(s: &State, m: Mutation, steps: &mut Steps) {
         next.process = false;
         steps.env("env:이전 프로세스가 끝난 것을 확인", next);
     }
-    if s.tries > 0 && !live(s) {
+    if m == Mutation::LimitExpires && s.attempts > 0 {
         let mut next = *s;
-        if s.barred != Barred::Exhausted {
-            next.tries = 0;
-            next.attempts = 0;
-        } else if m == Mutation::LimitExpires {
-            next.tries = 0;
-            next.attempts = 0;
-            next.reserve = Reserve::Pending;
-        }
-        if next != *s {
-            steps.env("env:5분 지남", next);
-        }
+        next.attempts = 0;
+        steps.env("env:시간이 지나 횟수를 지움", next);
     }
     if !s.queued && !s.change {
         let mut next = *s;

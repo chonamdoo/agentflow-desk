@@ -32,8 +32,8 @@ use crate::http_primitives::run_db;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
-    display_text::run_one_shot_text_turn,
-    drivers::{ProviderCli, TurnHandles},
+    display_text::{OneShotTextWatch, one_shot_text_effort},
+    drivers::{ProviderCli, TurnHandles, run_turn_with_evidence},
 };
 use crate::routes_batch3::qa_summary_turn::{
     ModelOneShotRequest, ModelOneShotResponse, ProposedQaToolCall, QaSummaryTurnParams,
@@ -782,12 +782,12 @@ impl HostTextOnlyModelExecutor {
     ) -> Result<ModelOneShotResponse, &'static str> {
         let provider = SupportedProvider::from_id(&target.provider_id)
             .map_err(|_| "capability_unavailable")?;
-        if !provider.descriptor().capabilities.supports_display_text() {
+        let one_shot_settings = af_desk_db::read_settings_json(&self.data_dir);
+        if !crate::providers::display_text_supported(provider, &one_shot_settings) {
             return Err("capability_unavailable");
         }
         let shadow_host_mode = self.state.current_host_mode();
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(&self.db, &self.bot_id);
-        let one_shot_settings = af_desk_db::read_settings_json(&self.data_dir);
         let one_shot_autonomy = crate::policy_shadow::autonomy_input_for_kind(
             crate::policy_shadow::ExecutionAutonomyKind::BotOneShot,
             &one_shot_settings,
@@ -906,19 +906,14 @@ impl HostTextOnlyModelExecutor {
                     },
                 );
             });
-            let transport = provider
+            let mut transport = provider
                 .try_launch_in(
                     Some(&self.data_dir),
                     &TurnRequest {
                         prompt: &request.user_prompt,
                         resume_token: None,
                         model: resolved_model.as_deref(),
-                        effort: provider
-                            .descriptor()
-                            .capabilities
-                            .display_only_text
-                            .map(|display| display.effort)
-                            .or_else(|| provider.text_only_one_shot_effort()),
+                        effort: one_shot_text_effort(provider),
                         service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
@@ -949,7 +944,7 @@ impl HostTextOnlyModelExecutor {
             });
             let disabled_providers =
                 af_desk_db::settings::disabled_providers_from_settings(&one_shot_settings);
-            let handles = TurnHandles {
+            let mut handles = TurnHandles {
                 provider_label: &pid,
                 disabled_providers: &disabled_providers,
                 heartbeat_interval,
@@ -961,8 +956,15 @@ impl HostTextOnlyModelExecutor {
                     .map(|gate| gate as &crate::providers::drivers::LaunchGate<'_>),
                 cancel_rx: Some(acp_cancel_rx),
             };
-            let mut turn_fut =
-                std::pin::pin!(run_one_shot_text_turn(provider, &cli, transport, handles));
+            let watch = OneShotTextWatch::attach(provider, &mut transport, &mut handles);
+            let evidence = watch.evidence();
+            let mut turn_fut = std::pin::pin!(watch.run(run_turn_with_evidence(
+                &cli,
+                &transport,
+                handles,
+                evidence,
+                |_| {},
+            )));
             let out = tokio::select! {
                 biased;
                 _ = async {
@@ -1472,9 +1474,12 @@ mod tests {
             base_tool_profile: ToolProfile::ReadOnlyExplorer,
             is_legacy_v1_pin: false,
         });
-        let err = gate_gardener_release_turn(&coding_ng_plan, false, None)
+        let doc_ok = gate_gardener_release_turn(&coding_ng_plan, false, None)
+            .expect("coding without git allows doc phase");
+        assert_eq!(doc_ok.phase, ImprovementPhase::Doc);
+        let err = gate_gardener_release_turn(&coding_ng_plan, false, Some(ImprovementPhase::Code))
             .err()
-            .expect("coding without git blocked");
+            .expect("coding without git blocks code phase");
         assert_eq!(err.1, GIT_UNAVAILABLE_CODE);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1486,6 +1491,7 @@ mod tests {
         let mixed_dir = dir.join("mixed");
         let coding_no_git_dir = dir.join("coding-no-git");
         std::fs::create_dir_all(mixed_dir.join("src")).expect("mixed src");
+        std::fs::create_dir_all(mixed_dir.join(".git")).expect("mixed git");
         std::fs::create_dir_all(&coding_no_git_dir).expect("coding no git");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
@@ -1564,9 +1570,16 @@ mod tests {
         )
         .expect("resolve coding no git")
         .expect("strict gardener must remain gated");
-        let ng_err = gate_gardener_release_turn(&coding_ng, coding_ng.is_legacy_v1_pin, None)
-            .err()
-            .expect("coding without git must block");
+        let ng_doc = gate_gardener_release_turn(&coding_ng, coding_ng.is_legacy_v1_pin, None)
+            .expect("coding without git allows doc phase");
+        assert_eq!(ng_doc.phase, ImprovementPhase::Doc);
+        let ng_err = gate_gardener_release_turn(
+            &coding_ng,
+            coding_ng.is_legacy_v1_pin,
+            Some(ImprovementPhase::Code),
+        )
+        .err()
+        .expect("coding without git must block code phase");
         assert_eq!(ng_err.0, StatusCode::CONFLICT);
         assert_eq!(ng_err.1, GIT_UNAVAILABLE_CODE);
 

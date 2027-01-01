@@ -7,6 +7,7 @@ use crate::session_read::get_session_on_conn;
 use af_desk_db_core::LimitResumeReason;
 use af_desk_db_core::UsageInitiatorKind;
 use af_desk_db_core::append_event_on_conn;
+use af_desk_db_core::models::TURN_STOP_REASON_USER_STOP;
 
 pub const WORK_REQUEST_PREFIX: &str = "wreq-";
 pub const WORK_SESSION_PURPOSE: &str = "work_task";
@@ -387,6 +388,13 @@ fn attach_session_facts(conn: &Connection, task: &mut PmWorkTask) -> Result<(), 
     Ok(())
 }
 
+pub fn pm_work_task_for_session_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<PmWorkTask>, DbError> {
+    load_work_task(conn, "session_id", session_id)
+}
+
 fn load_work_task(
     conn: &Connection,
     column: &str,
@@ -527,7 +535,8 @@ fn write_plan_columns(
     for task in tasks {
         conn.execute(
             "UPDATE pm_swarm_slices SET executor = ?2, completion_kind = ?3, task_kind = ?4, \
-             title = ?5, depends_on_json = ?6, parent_session_id = ?7 WHERE slice_id = ?1",
+             title = ?5, depends_on_json = ?6, parent_session_id = ?7, wake_seen = '[]' \
+             WHERE slice_id = ?1",
             params![
                 task.slice.slice_id,
                 task.completion.executor(),
@@ -567,8 +576,8 @@ pub(super) fn copy_plan_columns_on_conn(
     };
     conn.execute(
         "UPDATE pm_swarm_slices SET (executor, completion_kind, task_kind, title, \
-         depends_on_json, parent_session_id) = (SELECT executor, completion_kind, task_kind, \
-         title, depends_on_json, parent_session_id FROM pm_swarm_slices WHERE slice_id = ?2) \
+         depends_on_json, parent_session_id, wake_seen) = (SELECT executor, completion_kind, \
+         task_kind, title, depends_on_json, parent_session_id, '[]' FROM pm_swarm_slices WHERE slice_id = ?2) \
          WHERE slice_id = ?1",
         params![created.slice_id, from],
     )?;
@@ -2014,6 +2023,74 @@ impl SessionsDb<'_> {
         })
     }
 
+    pub fn latest_pm_work_skill_telemetry(
+        &self,
+        parent_session_id: &str,
+        project_id: &str,
+        task_id: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<Value>, DbError> {
+        if parent_session_id.is_empty()
+            || project_id.is_empty()
+            || task_id.is_empty()
+            || session_id.is_empty()
+            || turn_id.is_empty()
+        {
+            return Ok(None);
+        }
+        self.with_conn(|conn| {
+            let owned: bool = conn.query_row(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM pm_swarm_slices s \
+                    JOIN sessions sess ON sess.id = s.session_id \
+                    JOIN turns t ON t.session_id = s.session_id AND t.id = ?5 \
+                    WHERE s.slice_id = ?3 \
+                      AND s.parent_session_id = ?1 \
+                      AND s.project_id = ?2 \
+                      AND s.session_id = ?4 \
+                      AND sess.parent_session_id = ?1 \
+                      AND sess.project_id = ?2 \
+                      AND sess.purpose = ?6 \
+                      AND sess.deleted_at IS NULL \
+                      AND sess.archived_at IS NULL \
+                )",
+                params![
+                    parent_session_id,
+                    project_id,
+                    task_id,
+                    session_id,
+                    turn_id,
+                    WORK_SESSION_PURPOSE,
+                ],
+                |r| r.get(0),
+            )?;
+            if !owned {
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM events INDEXED BY events_session_seq \
+                 WHERE session_id = ?1 AND type = 'provider.model_telemetry' \
+                 ORDER BY seq DESC LIMIT 64",
+            )?;
+            let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+                    return Ok(None);
+                };
+                if payload.get("scope").and_then(Value::as_str) == Some("session")
+                    && payload.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                    && payload.get("projectId").and_then(Value::as_str) == Some(project_id)
+                    && payload.get("turnId").and_then(Value::as_str) == Some(turn_id)
+                {
+                    return Ok(Some(payload));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     pub fn pm_answer_summary(&self, session_id: &str) -> Result<PmAnswerSummary, DbError> {
         self.with_conn(|conn| {
             Ok(conn.query_row(
@@ -2286,6 +2363,28 @@ impl SessionsDb<'_> {
         session_id: &str,
     ) -> Result<Option<PmWorkTask>, DbError> {
         self.with_conn(|conn| load_work_task(conn, "session_id", session_id))
+    }
+
+    pub fn is_open_approved_pm_work_session(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let Some(task) = load_work_task(conn, "session_id", session_id)? else {
+                return Ok(false);
+            };
+            let is_project_active: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+                [&task.slice.project_id],
+                |r| r.get(0),
+            )?;
+            let holds_epoch = !is_estop_on_conn(conn)?
+                && task.slice.authorized_estop_epoch == estop_epoch_on_conn(conn)?;
+            let parent_visible = attempts::session_is_visible(conn, Some(&task.parent_session_id))?;
+            Ok(task.plan_approved
+                && is_project_active
+                && holds_epoch
+                && parent_visible
+                && attempts::session_is_visible(conn, Some(session_id))?
+                && !is_work_task_closed_on_conn(conn, session_id)?)
+        })
     }
 
     pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
@@ -2579,6 +2678,62 @@ impl SessionsDb<'_> {
                 end_limit_resume(conn, session_id, LimitResumeReason::Stopped)?;
             }
             require_work_task(conn, task_id)
+        })
+    }
+
+    pub fn record_pm_work_stop(
+        &self,
+        parents: &[String],
+        task_ids: &[String],
+        end_limit_resume: fn(&Connection, &str, LimitResumeReason) -> Result<(), DbError>,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_write_tx(|conn| {
+            let now = now_iso();
+            let mut stop_running = conn.prepare(
+                "UPDATE turns SET stop_reason = ?2 \
+                 WHERE session_id = ?1 AND status IN ('running', 'starting') \
+                   AND (stop_reason IS NULL OR stop_reason <> ?2) RETURNING id",
+            )?;
+            let mut stop = |session_id: &str| {
+                stop_running
+                    .query_map(params![session_id, TURN_STOP_REASON_USER_STOP], |r| {
+                        r.get(0)
+                    })?
+                    .collect::<Result<Vec<String>, _>>()
+            };
+            let mut parent_turns = Vec::new();
+            for parent in parents {
+                parent_turns.extend(stop(parent)?);
+            }
+            for task_id in task_ids {
+                let task = require_work_task(conn, task_id)?;
+                let waits_for_desk =
+                    task.runs_in_session() || task.slice.state == SliceState::Approved;
+                if !waits_for_desk || ensure_unfinished(&task).is_err() {
+                    continue;
+                }
+                if !task.is_paused_by_user() {
+                    mark_paused(conn, task_id, &now, PAUSED_BY_USER)?;
+                }
+                if let Some(session_id) = &task.session_id {
+                    end_limit_resume(conn, session_id, LimitResumeReason::Stopped)?;
+                    stop(session_id)?;
+                }
+            }
+            Ok(parent_turns)
+        })
+    }
+
+    pub fn take_back_pm_stop(&self, turn_ids: &[String]) -> Result<(), DbError> {
+        self.with_write_tx(|conn| {
+            for turn_id in turn_ids {
+                conn.execute(
+                    "UPDATE turns SET stop_reason = NULL \
+                     WHERE id = ?1 AND stop_reason = ?2 AND status IN ('running', 'starting')",
+                    params![turn_id, TURN_STOP_REASON_USER_STOP],
+                )?;
+            }
+            Ok(())
         })
     }
 

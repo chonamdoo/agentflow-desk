@@ -423,7 +423,7 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": { "name": "desk.bots.list", "arguments": {} }
+            "params": { "name": "desk_bots_list", "arguments": {} }
         })),
     )
     .await;
@@ -436,7 +436,7 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
         mcp_bots
             .iter()
             .any(|b| b["effectiveWriteScope"]["direct"]["mode"].is_string()),
-        "desk.bots.list must carry effectiveWriteScope: {call_resp}"
+        "desk_bots_list must carry effectiveWriteScope: {call_resp}"
     );
 
     let mut runner_ws = connect_ws(&format!("ws://127.0.0.1:{port}/runner"), Some(token))

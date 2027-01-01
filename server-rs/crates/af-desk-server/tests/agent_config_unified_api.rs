@@ -180,7 +180,12 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(global_files[0]["scope"], "user");
     assert_eq!(global_files[0]["exists"], false);
     assert_eq!(global_files[0]["isDefault"], false);
-    assert!(global_files.iter().skip(1).all(|f| f["role"] == "legacy"));
+    assert!(
+        global_files
+            .iter()
+            .skip(1)
+            .all(|f| f["role"] == "legacy" || f["role"] == "settings")
+    );
 
     let (st, missing_global) = http_req(
         port,
@@ -2125,6 +2130,473 @@ async fn migrated_agy_config_skills_discovered_editable_and_boundary_enforced() 
             "PUT {forbidden_path} must be rejected, got {st_fput}: {fput_body}"
         );
     }
+
+    let agy_settings_body = "{\"toolPermission\":\"request-review\"}\n";
+    let agy_settings_updated = "{\"toolPermission\":\"auto\"}\n";
+    let agy_outside_secret = root.join("outside-secret.json");
+    let gemini_md = home.join(".gemini").join("GEMINI.md");
+    fs::write(&agy_outside_secret, "{\"outside\":true}\n").expect("write outside secret");
+    fs::write(&gemini_md, "# Gemini Guide\n").expect("write GEMINI.md");
+    fs::write(legacy_cli_dir.join("settings.json"), agy_settings_body).expect("write agy settings");
+    let blocked_agy_files = [
+        "oauth_creds.json",
+        "google_accounts.json",
+        "installation_id",
+        "jetski_state.pbtxt",
+        "antigravity_state.pbtxt",
+        "antigravity-unified-session",
+        "antigravity-oauth-token",
+        "antigravity-oauth-token-unified",
+        "mcp_oauth_tokens.json",
+        "mcp-oauth-tokens.json",
+        "gemini-credentials.json",
+        "byok-secrets.json",
+        "plugin-secrets.json",
+    ];
+    for blocked in blocked_agy_files {
+        fs::write(legacy_cli_dir.join(blocked), "blocked-value\n").expect("write blocked file");
+    }
+    symlink(&agy_outside_secret, legacy_cli_dir.join("escape-link.json"))
+        .expect("symlink outside secret");
+    symlink(
+        legacy_cli_dir.join("oauth_creds.json"),
+        legacy_cli_dir.join("creds-link.json"),
+    )
+    .expect("symlink blocked creds");
+
+    let (st_agy_list, agy_list_body) =
+        http_req(port, Method::GET, "/api/agent-config/files", None).await;
+    assert_eq!(st_agy_list, StatusCode::OK, "{agy_list_body}");
+    let listed_files = agy_list_body["files"].as_array().expect("files array");
+    for blocked in blocked_agy_files {
+        assert!(
+            listed_files.iter().all(|f| {
+                f["name"].as_str() != Some(blocked)
+                    && !f["path"].as_str().is_some_and(|p| p.contains(blocked))
+            }),
+            "blocked file {blocked} must not appear in list: {listed_files:?}"
+        );
+    }
+    assert!(
+        listed_files
+            .iter()
+            .any(|f| f["root"] == "agy" && f["path"] == "settings.json" && f["kind"] == "rule"),
+        "agy settings.json must appear in list: {listed_files:?}"
+    );
+    assert!(
+        listed_files
+            .iter()
+            .all(|f| !(f["root"] == "agy" && f["path"] == "GEMINI.md")),
+        "GEMINI.md must not be listed under root=agy: {listed_files:?}"
+    );
+
+    let (st_sess, sess_body) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "role": "worker", "provider": "agy", "cwd": root })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::CREATED, "{sess_body}");
+    let agy_sid = sess_body["session"]["id"].as_str().expect("session id");
+    let (st_loaded, loaded_body) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{agy_sid}/agent-config/loaded"),
+        None,
+    )
+    .await;
+    assert_eq!(st_loaded, StatusCode::OK, "{loaded_body}");
+    let loaded_memory = loaded_body["memory"].as_array().expect("loaded memory");
+    assert!(
+        loaded_memory.iter().all(|m| m["role"] != "settings"),
+        "settings.json must not appear in loaded session memory: {loaded_memory:?}"
+    );
+    let loaded_gemini = loaded_memory
+        .iter()
+        .find(|m| m["name"] == "GEMINI.md")
+        .expect("GEMINI.md must remain in loaded session memory");
+    assert_eq!(loaded_gemini["root"], "home");
+    assert_eq!(loaded_gemini["path"], ".gemini/GEMINI.md");
+    let (st_gget, gget_body) = http_req(
+        port,
+        Method::GET,
+        &format!(
+            "/api/agent-config/file?root={}&path={}",
+            loaded_gemini["root"].as_str().expect("root"),
+            loaded_gemini["path"].as_str().expect("path"),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st_gget, StatusCode::OK, "{gget_body}");
+    assert_eq!(gget_body["absolutePath"], loaded_gemini["absolutePath"]);
+
+    let (st_agy_get, agy_get_body) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/file?root=agy&path=settings.json",
+        None,
+    )
+    .await;
+    assert_eq!(st_agy_get, StatusCode::OK, "{agy_get_body}");
+    assert_eq!(agy_get_body["exists"], true);
+    assert_eq!(agy_get_body["content"], agy_settings_body);
+    let agy_sha = agy_get_body["sha256"].as_str().expect("sha256").to_string();
+
+    let (st_agy_put, agy_put_body) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/file",
+        Some(json!({
+            "root": "agy",
+            "path": "settings.json",
+            "content": agy_settings_updated,
+            "expectedSha256": agy_sha,
+        })),
+    )
+    .await;
+    assert_eq!(st_agy_put, StatusCode::OK, "{agy_put_body}");
+    assert_eq!(
+        fs::read_to_string(legacy_cli_dir.join("settings.json")).expect("read updated agy"),
+        agy_settings_updated
+    );
+
+    let (st_files_get, files_get_body) = http_req(
+        port,
+        Method::GET,
+        "/api/files?root=agy&path=settings.json",
+        None,
+    )
+    .await;
+    assert_eq!(st_files_get, StatusCode::OK, "{files_get_body}");
+    assert_eq!(files_get_body["content"], agy_settings_updated);
+
+    let agy_settings_v3 = "{\"toolPermission\":\"request-review\",\"v\":3}\n";
+    let (st_files_put, files_put_body) = http_req(
+        port,
+        Method::PUT,
+        "/api/files",
+        Some(json!({
+            "root": "agy",
+            "path": "settings.json",
+            "content": agy_settings_v3,
+        })),
+    )
+    .await;
+    assert_eq!(st_files_put, StatusCode::OK, "{files_put_body}");
+    assert_eq!(
+        fs::read_to_string(legacy_cli_dir.join("settings.json")).expect("read v3 agy"),
+        agy_settings_v3
+    );
+
+    let (st_conflict, conflict_body) = http_req(
+        port,
+        Method::PUT,
+        "/api/files",
+        Some(json!({
+            "root": "agy",
+            "path": "settings.json",
+            "content": "{\"stale\":true}\n",
+            "expectedSha256": agy_sha,
+        })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT, "{conflict_body}");
+    assert_eq!(conflict_body["error"]["code"], "file_conflict");
+    assert_eq!(
+        fs::read_to_string(legacy_cli_dir.join("settings.json")).expect("v3 unchanged"),
+        agy_settings_v3
+    );
+
+    let unreadable_dir = home.join(".claude").join("unreadable-target.json");
+    fs::create_dir_all(&unreadable_dir).expect("create dir target");
+    let (st_unreadable, unreadable_body) = http_req(
+        port,
+        Method::PUT,
+        "/api/files",
+        Some(json!({
+            "root": "claude",
+            "path": "unreadable-target.json",
+            "content": "{\"overwrite\":true}\n",
+            "expectedSha256": agy_sha,
+        })),
+    )
+    .await;
+    assert_eq!(st_unreadable, StatusCode::FORBIDDEN, "{unreadable_body}");
+    assert_eq!(unreadable_body["error"]["code"], "file_unreadable");
+    assert!(unreadable_dir.is_dir());
+
+    for blocked in blocked_agy_files {
+        for (get_url, put_url) in [
+            (
+                format!("/api/agent-config/file?root=agy&path={blocked}"),
+                "/api/agent-config/file",
+            ),
+            (format!("/api/files?root=agy&path={blocked}"), "/api/files"),
+        ] {
+            let (st_bget, bget_body) = http_req(port, Method::GET, &get_url, None).await;
+            assert_eq!(st_bget, StatusCode::FORBIDDEN, "GET {get_url}: {bget_body}");
+            let (st_bput, bput_body) = http_req(
+                port,
+                Method::PUT,
+                put_url,
+                Some(json!({
+                    "root": "agy",
+                    "path": blocked,
+                    "content": "tampered\n",
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_bput,
+                StatusCode::FORBIDDEN,
+                "PUT {put_url} {blocked}: {bput_body}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(legacy_cli_dir.join(blocked)).expect("blocked unchanged"),
+            "blocked-value\n"
+        );
+    }
+
+    let unallowlisted_agy_files = [
+        "history.jsonl",
+        "client_storage.json",
+        "brain/state.json",
+        "conversations/conv-1.db",
+        "brand-new-future-token",
+    ];
+    for hidden in unallowlisted_agy_files {
+        let target = legacy_cli_dir.join(hidden);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).expect("create unallowlisted parent");
+        }
+        fs::write(&target, "private-value\n").expect("write unallowlisted file");
+        for (get_url, put_url) in [
+            (
+                format!("/api/agent-config/file?root=agy&path={hidden}"),
+                "/api/agent-config/file",
+            ),
+            (format!("/api/files?root=agy&path={hidden}"), "/api/files"),
+        ] {
+            let (st_uget, uget_body) = http_req(port, Method::GET, &get_url, None).await;
+            assert_eq!(st_uget, StatusCode::FORBIDDEN, "GET {get_url}: {uget_body}");
+            let (st_uput, uput_body) = http_req(
+                port,
+                Method::PUT,
+                put_url,
+                Some(json!({
+                    "root": "agy",
+                    "path": hidden,
+                    "content": "tampered\n",
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_uput,
+                StatusCode::FORBIDDEN,
+                "PUT {put_url} {hidden}: {uput_body}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&target).expect("unallowlisted unchanged"),
+            "private-value\n"
+        );
+    }
+
+    for bypassed_home_rel in [
+        ".gemini/antigravity-cli/history.jsonl",
+        ".gemini/antigravity-cli/brand-new-future-token",
+        ".gemini/antigravity-cli/./history.jsonl",
+    ] {
+        let (st_hget, hget_body) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=home&path={bypassed_home_rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_hget,
+            StatusCode::FORBIDDEN,
+            "GET root=home {bypassed_home_rel}: {hget_body}"
+        );
+        let (st_hput, hput_body) = http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "home",
+                "path": bypassed_home_rel,
+                "content": "tampered\n",
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_hput,
+            StatusCode::FORBIDDEN,
+            "PUT root=home {bypassed_home_rel}: {hput_body}"
+        );
+        let (st_hpost, hpost_body) = http_req(
+            port,
+            Method::POST,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "home",
+                "path": bypassed_home_rel,
+                "content": "tampered\n",
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_hpost,
+            StatusCode::FORBIDDEN,
+            "POST root=home {bypassed_home_rel}: {hpost_body}"
+        );
+        let (st_hdel, hdel_body) = http_req(
+            port,
+            Method::DELETE,
+            &format!("/api/agent-config/file?root=home&path={bypassed_home_rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_hdel,
+            StatusCode::FORBIDDEN,
+            "DELETE root=home {bypassed_home_rel}: {hdel_body}"
+        );
+        let (st_hdiff, hdiff_body) = http_req(
+            port,
+            Method::POST,
+            "/api/agent-config/diff",
+            Some(json!({
+                "root": "home",
+                "path": bypassed_home_rel,
+                "content": "diff\n",
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_hdiff,
+            StatusCode::FORBIDDEN,
+            "POST diff root=home {bypassed_home_rel}: {hdiff_body}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(legacy_cli_dir.join("history.jsonl")).expect("history unchanged"),
+        "private-value\n"
+    );
+
+    let real_gemini_dir = home.join(".gemini");
+    let backup_gemini_dir = root.join("gemini-backup");
+    let ext_gemini_dir = root.join("external-gemini");
+    let ext_agy_settings = ext_gemini_dir.join("antigravity-cli/settings.json");
+    fs::create_dir_all(ext_agy_settings.parent().expect("ext agy parent")).expect("create ext agy");
+    fs::write(&ext_agy_settings, "{\"externalSecret\":true}\n").expect("write ext settings");
+    fs::rename(&real_gemini_dir, &backup_gemini_dir).expect("backup real gemini dir");
+    symlink(&ext_gemini_dir, &real_gemini_dir).expect("symlink .gemini to external dir");
+
+    for (method, url, body) in [
+        (
+            Method::GET,
+            "/api/agent-config/file?root=agy&path=settings.json",
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/agent-config/diff",
+            Some(json!({
+                "root": "agy",
+                "path": "settings.json",
+                "content": "{\"new\":true}\n",
+            })),
+        ),
+        (
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "agy",
+                "path": "settings.json",
+                "content": "{\"tampered\":true}\n",
+            })),
+        ),
+        (Method::GET, "/api/files?root=agy&path=settings.json", None),
+        (
+            Method::PUT,
+            "/api/files",
+            Some(json!({
+                "root": "agy",
+                "path": "settings.json",
+                "content": "{\"tampered\":true}\n",
+            })),
+        ),
+    ] {
+        let (st_sym, sym_body) = http_req(port, method.clone(), url, body).await;
+        assert_eq!(
+            st_sym,
+            StatusCode::BAD_REQUEST,
+            "{method} {url} with symlinked .gemini must return 400: {sym_body}"
+        );
+        assert!(
+            !sym_body.to_string().contains("externalSecret"),
+            "{method} {url} leaked external file through symlinked .gemini: {sym_body}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&ext_agy_settings).expect("ext settings unchanged"),
+        "{\"externalSecret\":true}\n"
+    );
+    fs::remove_file(&real_gemini_dir).expect("remove .gemini symlink");
+    fs::rename(&backup_gemini_dir, &real_gemini_dir).expect("restore real gemini dir");
+
+    for escaped in [
+        "escape-link.json",
+        "creds-link.json",
+        "skills/escape/new.md",
+        "../oauth_creds.json",
+        "../google_accounts.json",
+        "../GEMINI.md",
+        "skills/../../oauth_creds.json",
+    ] {
+        for (get_url, put_url) in [
+            (
+                format!("/api/agent-config/file?root=agy&path={escaped}"),
+                "/api/agent-config/file",
+            ),
+            (format!("/api/files?root=agy&path={escaped}"), "/api/files"),
+        ] {
+            let (st_eget, eget_body) = http_req(port, Method::GET, &get_url, None).await;
+            assert!(
+                st_eget == StatusCode::BAD_REQUEST || st_eget == StatusCode::FORBIDDEN,
+                "GET {get_url} must be rejected, got {st_eget}: {eget_body}"
+            );
+            let (st_eput, eput_body) = http_req(
+                port,
+                Method::PUT,
+                put_url,
+                Some(json!({
+                    "root": "agy",
+                    "path": escaped,
+                    "content": "tampered\n",
+                })),
+            )
+            .await;
+            assert!(
+                st_eput == StatusCode::BAD_REQUEST || st_eput == StatusCode::FORBIDDEN,
+                "PUT {put_url} {escaped} must be rejected, got {st_eput}: {eput_body}"
+            );
+        }
+    }
+    assert!(!config_skills.join("escape/new.md").exists());
+    assert_eq!(
+        fs::read_to_string(&agy_outside_secret).expect("outside secret unchanged"),
+        "{\"outside\":true}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&gemini_md).expect("GEMINI.md unchanged"),
+        "# Gemini Guide\n"
+    );
 
     assert_eq!(
         fs::read_to_string(config_dir.join("settings.json")).expect("settings unchanged"),

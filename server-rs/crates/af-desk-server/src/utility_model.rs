@@ -23,8 +23,9 @@ use crate::providers::contract::{
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
-    display_text::run_one_shot_text_turn,
-    drivers::{ProviderCli, TurnHandles},
+    display_text::{OneShotTextWatch, one_shot_text_effort},
+    display_text_supported,
+    drivers::{ProviderCli, TurnHandles, run_turn_with_evidence},
 };
 use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 use crate::session_state::SessionRuntimeState;
@@ -334,11 +335,14 @@ fn is_utility_provider_off(provider: &str) -> bool {
     matches!(provider, "none" | "off" | "disabled")
 }
 
-pub fn ensure_utility_provider_capable(provider: &str) -> Result<(), ProviderContractRejection> {
+pub fn ensure_utility_provider_capable(
+    settings: &Value,
+    provider: &str,
+) -> Result<(), ProviderContractRejection> {
     if provider == "auto" || is_utility_provider_off(provider) {
         return Ok(());
     }
-    ensure_provider_feature(provider, ContractFeature::DisplayText)
+    ensure_provider_feature(settings, provider, ContractFeature::DisplayText)
 }
 
 pub fn utility_text_is_display_only(settings: &Value) -> bool {
@@ -347,10 +351,11 @@ pub fn utility_text_is_display_only(settings: &Value) -> bool {
 }
 
 fn ensure_provider_feature(
+    settings: &Value,
     provider: &str,
     feature: ContractFeature,
 ) -> Result<(), ProviderContractRejection> {
-    evaluate_provider_contract_action(
+    let spec = evaluate_provider_contract_action(
         None,
         &[],
         &ProviderContractAction {
@@ -361,8 +366,17 @@ fn ensure_provider_feature(
             forwards_credentials: false,
             claims_coding_done_from_provider_signal: false,
         },
-    )
-    .map(|_| ())
+    )?;
+    if feature == ContractFeature::DisplayText
+        && !SupportedProvider::from_id(spec.id)
+            .is_ok_and(|official| display_text_supported(official, settings))
+    {
+        return Err(ProviderContractRejection::UnsupportedFeature {
+            provider: spec.id.to_string(),
+            feature: feature.as_str(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_utility_route(
@@ -428,7 +442,8 @@ pub(crate) fn resolve_utility_route(
             reason: "provider_not_allowed",
         };
     }
-    if let Err(rejection) = ensure_provider_feature(&cfg.provider, job.required_feature()) {
+    if let Err(rejection) = ensure_provider_feature(settings, &cfg.provider, job.required_feature())
+    {
         return UtilityRoute::Denied {
             reason: match rejection {
                 ProviderContractRejection::UnsupportedFeature { feature, .. } => feature,
@@ -596,19 +611,14 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                 TurnPermissionPolicy::UnattendedReject,
                 true,
             );
-            let transport = provider
+            let mut transport = provider
                 .try_launch_in(
                     Some(&self.data_dir),
                     &TurnRequest {
                         prompt: &request.prompt,
                         resume_token: None,
                         model: resolved_model.as_deref(),
-                        effort: provider
-                            .descriptor()
-                            .capabilities
-                            .display_only_text
-                            .map(|display| display.effort)
-                            .or_else(|| provider.text_only_one_shot_effort()),
+                        effort: one_shot_text_effort(provider),
                         service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
@@ -636,7 +646,7 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let disabled_providers =
                 af_desk_db::settings::disabled_providers_from_settings(&settings);
-            let handles = TurnHandles {
+            let mut handles = TurnHandles {
                 provider_label: provider.id(),
                 disabled_providers: &disabled_providers,
                 heartbeat_interval: state.progress_heartbeat_interval(),
@@ -648,8 +658,15 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             };
             let outer_budget = request.timeout_ms.clamp(100, DEFAULT_UTILITY_TIMEOUT_MS);
             let inner_timeout_ms = outer_budget.saturating_sub(500).max(50);
-            let mut turn_fut =
-                std::pin::pin!(run_one_shot_text_turn(provider, &cli, transport, handles));
+            let watch = OneShotTextWatch::attach(provider, &mut transport, &mut handles);
+            let evidence = watch.evidence();
+            let mut turn_fut = std::pin::pin!(watch.run(run_turn_with_evidence(
+                &cli,
+                &transport,
+                handles,
+                evidence,
+                |_| {},
+            )));
             let out = tokio::select! {
                 biased;
                 _ = estop_rx.changed() => {
@@ -1240,6 +1257,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::agy_sandbox_support::probe_agy_pm_sandbox_support;
 
     struct FakeUtilityExecutor {
         calls: AtomicUsize,
@@ -1661,11 +1679,14 @@ mod tests {
             UtilityJob::Followups,
             UtilityJob::HandoffSummaries,
         ];
-        for (provider, job) in SupportedProvider::ALL
-            .into_iter()
-            .flat_map(|provider| jobs.map(|job| (provider, job)))
-        {
-            let settings = json!({ "utilityModel": { "provider": provider.id() } });
+        for (provider, job, sandbox) in SupportedProvider::ALL.into_iter().flat_map(|provider| {
+            jobs.into_iter()
+                .flat_map(move |job| [false, true].map(|sandbox| (provider, job, sandbox)))
+        }) {
+            let settings = json!({
+                "providers": { "agyReadOnlySandbox": sandbox },
+                "utilityModel": { "provider": provider.id() }
+            });
             let fake = FakeUtilityExecutor::ok("Summary ok");
             let exec: Arc<dyn UtilityModelExecutor> = fake.clone();
             let caller = UtilityCaller {
@@ -1691,7 +1712,11 @@ mod tests {
             let caps = provider.descriptor().capabilities;
             let (allowed, reason) = match job {
                 UtilityJob::SessionTitles | UtilityJob::NoticeSummaries => {
-                    (caps.supports_display_text(), "display_text")
+                    let sandboxed = sandbox && probe_agy_pm_sandbox_support().is_supported();
+                    (
+                        caps.text_only_one_shot || (caps.display_only_text.is_some() && sandboxed),
+                        "display_text",
+                    )
                 }
                 _ => (caps.text_only_one_shot, "text_only_one_shot"),
             };

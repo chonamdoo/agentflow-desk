@@ -128,6 +128,16 @@ impl SessionsDb<'_> {
         })
     }
 
+    pub fn is_session_stopping(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(
+            |conn| match ensure_no_unverified_cli_process_on_conn(conn, session_id) {
+                Ok(()) => Ok(false),
+                Err(DbError::Conflict { .. }) => Ok(true),
+                Err(err) => Err(err),
+            },
+        )
+    }
+
     pub fn mark_session_cli_process_unverified(
         &self,
         session_id: &str,

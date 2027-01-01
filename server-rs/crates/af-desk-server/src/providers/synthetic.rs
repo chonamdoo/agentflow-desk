@@ -164,6 +164,7 @@ impl ProviderAdapter for SyntheticAdapter {
         config_root: Some(ConfigRootSpec {
             dir: ".synthetic",
             blocked_files: &["synthetic-login.json"],
+            editable_files: &[],
             write_root: ConfigWriteRoot::Home,
         }),
         login_store: Some(LoginStoreSpec {
@@ -214,8 +215,9 @@ impl ProviderAdapter for SyntheticAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
-            mcp_sse: false,
+            mcp_sse: super::McpSseSupport::Unsupported,
             forbids_supervised_mutating_mcp: false,
+            config_dir_override: false,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         af_worker: super::AfWorkerSpec {

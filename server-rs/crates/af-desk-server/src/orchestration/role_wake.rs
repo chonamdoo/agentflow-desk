@@ -135,6 +135,7 @@ pub fn authorize_session_turn_with_host_mode(
         home_relay: None,
         estop_epoch: current_estop_epoch(db, host_mode)?,
         binding: None,
+        pm_wake: false,
     }))
 }
 

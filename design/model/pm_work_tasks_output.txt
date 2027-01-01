@@ -157,7 +157,7 @@ PM 깨우기 도달 가능성: 3 / 3
 PM 깨우기 변이 검출: 8 / 8
 
 == #4952: 서버가 꺼져 끊긴 대화와 팀을 이어 하는 모델 ==
-이어 하기 모델  상태 516318  전이 1436570  반례 0  순환 0
+이어 하기 모델  상태 460290  전이 1249488  반례 0  순환 0
   도달 resumed_without_a_person_and_ended
   도달 crash_between_reserve_and_start
   도달 third_failure_waits_for_person

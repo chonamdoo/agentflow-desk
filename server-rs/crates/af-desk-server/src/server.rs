@@ -568,6 +568,11 @@ impl ServerState {
                     if config.host_mode == HostMode::Normal {
                         crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
                     }
+                    if !crate::restart_resume::enabled()
+                        && let Err(err) = opened.forget_restart_continues()
+                    {
+                        eprintln!("waiting continues were not cleared: {err}");
+                    }
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
                     let _ =
@@ -1266,6 +1271,7 @@ impl ServerState {
                         realtime: Arc::clone(&batch4_state),
                         data_dir: dir.clone(),
                     },
+                    af_desk_routes::restart_continue::line(),
                     shutdown_tx.subscribe(),
                 );
             }
@@ -1967,6 +1973,19 @@ impl RunningServer {
             .test_improvement_proposal_runner
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = runner;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_project_improvement_handoff_state(
+        &self,
+        state: Option<crate::capability::State>,
+    ) {
+        *self
+            .state
+            .batch3_state
+            .test_project_improvement_handoff_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = state;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -5620,7 +5639,7 @@ fn qa_artifact_too_large_response(
 
 fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
     let af_cli_caps = state.af_cli_probe.cached_summary();
-    ProbeCtx::new(Some(&*state.computer_use))
+    let probe = ProbeCtx::new(Some(&*state.computer_use))
         .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(
             state
@@ -5686,7 +5705,19 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
             state.db.as_deref(),
             state.data_dir.as_deref(),
             Some(state.direct_api.keystore()),
-        ))
+        ));
+    #[cfg(any(test, feature = "test-support"))]
+    let probe = if let Some(handoff_state) = *state
+        .batch3_state
+        .test_project_improvement_handoff_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+    {
+        probe.with_project_improvement_handoff_state(handoff_state)
+    } else {
+        probe
+    };
+    probe
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {

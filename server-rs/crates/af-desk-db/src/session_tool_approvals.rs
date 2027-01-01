@@ -70,11 +70,13 @@ impl DeskDb {
         &self,
         approval_id: &str,
         reason: &str,
+        decided_by: &str,
         now_rfc3339: &str,
     ) -> Result<Option<SessionToolApprovalRecord>, DbError> {
         SessionsDb(&self.handle).expire_unconsumed_session_tool_approval(
             approval_id,
             reason,
+            decided_by,
             now_rfc3339,
         )
     }

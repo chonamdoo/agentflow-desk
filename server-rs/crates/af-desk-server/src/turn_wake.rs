@@ -48,6 +48,7 @@ pub enum WakeProvenance {
     User,
     TransitionNotice,
     Relay,
+    TaskChange,
 }
 
 impl WakeProvenance {
@@ -56,6 +57,7 @@ impl WakeProvenance {
             Self::User => "user",
             Self::TransitionNotice => "transition_notice",
             Self::Relay => "relay",
+            Self::TaskChange => "task_change",
         }
     }
 }
@@ -150,6 +152,7 @@ impl WakeGrant {
             home_relay: self.home_relay.clone(),
             estop_epoch: self.estop_epoch,
             binding: self.binding_id.clone().zip(self.pending_consume.clone()),
+            pm_wake: self.provenance == WakeProvenance::TaskChange,
         }
     }
 

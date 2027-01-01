@@ -223,7 +223,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.followupsReadyHelp":
     "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 서버가 허용한 모델일 때만 호출하며, 제안 수로 요청 수나 요금은 알 수 없어요.",
   "settings.general.followupsUnsupportedHelp":
-    "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않아 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
+    "준비 필요: 선택한 제공자로는 후속 제안을 만들 수 없어 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsUnconfirmedHelp":
     "준비 필요: 이 목록에서 선택한 제공자를 확인할 수 없어 지원 여부를 단정할 수 없어요. 서버가 허용한 단발 글 호출 제공자·모델이면 추가 요청으로 답변을 보낼 수 있고, 아니면 호출하지 않으며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsAutoLink": "유틸리티 모델 설정",
@@ -235,6 +235,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.prFeedback": "PR 피드백 자동 전달",
   "settings.general.prFeedbackHelp":
     '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
+  "settings.general.continueAfterRestart": "서버가 다시 켜지면 하던 일 이어 하기",
+  "settings.general.continueAfterRestartHelp":
+    "켬: 서버가 꺼져서 끊긴 대화와 PM이 맡긴 작업을 스스로 이어 해요. 모델을 다시 부를 수 있어요. 직접 멈춘 일은 이어 하지 않아요. 끔: 이어 하기 버튼을 눌러야 계속해요.",
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "켬: API 과부하나 연결 끊김은 20초, 90초, 5분 뒤에 재시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다(추가 모델 호출 가능). 끔: 짧은 일시 오류 재시도와 한도 후 자동 실행이 모두 꺼집니다.",
@@ -1230,15 +1233,16 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.utility.desc":
     "보조 작업에 쓸 모델입니다. 설치된 프로바이더로 실행되며 추가 API 키가 필요 없습니다. 자동에서는 모델을 부르지 않고, 제목은 첫 답변 글에서 만들며 후속 제안과 요약은 건너뜁니다.",
   "settings.utility.model": "모델",
-  "settings.utility.modelHelp": "단발 글 호출을 지원하는 프로바이더만 표시됩니다.",
+  "settings.utility.modelHelp":
+    "지금 단발 글 호출을 쓸 수 있는 프로바이더만 표시됩니다. 읽기 전용 샌드박스가 필요한 프로바이더는 켠 뒤에 나옵니다.",
   "settings.utility.incapableWarning":
-    "{provider} 프로바이더는 단발 글 호출을 지원하지 않아 보조 작업을 실행할 수 없습니다. 다른 모델을 고르기 전까지 모델이 실행되지 않습니다.",
+    "{provider} 프로바이더는 지금 단발 글 호출을 쓸 수 없어 보조 작업을 실행할 수 없습니다. 읽기 전용 샌드박스가 필요한 프로바이더라면 켜거나 다른 모델을 고르세요. 그 전까지 모델이 실행되지 않습니다.",
   "settings.utility.noCapableProviders":
     "연결된 프로바이더 중 단발 글 호출을 지원하는 항목이 없습니다. 자동(모델 없음)으로 동작합니다.",
   "settings.utility.autoPlaceholder": "자동 (모델 없음)",
   "settings.utility.autoFooter": "자동: 모델 없이 로컬 규칙만 사용",
   "settings.utility.oneShotUnavailableError":
-    "선택한 프로바이더는 단발 글 호출을 지원하지 않아 보조 모델로 저장할 수 없습니다. 다른 프로바이더나 자동(모델 없음)을 선택하세요.",
+    "선택한 프로바이더는 지금 단발 글 호출을 쓸 수 없어 보조 모델로 저장할 수 없습니다. 읽기 전용 샌드박스가 필요한 프로바이더라면 켜거나, 다른 프로바이더나 자동(모델 없음)을 선택하세요.",
   "settings.utility.job.followups.label": "후속 제안",
   "settings.utility.job.followups.help":
     "이미 제안이 있는지 여부는 저장할 때만 확인해요. 아래 조건이 맞으면 답이 끝날 때마다 추가 요청이 생길 수 있어요.",
@@ -1300,6 +1304,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "mcp.custom.transport": "연결 방식",
   "mcp.custom.stdio": "이 컴퓨터에서 실행",
   "mcp.custom.http": "원격 주소(HTTP)",
+  "mcp.custom.sse": "원격 주소(SSE)",
   "mcp.custom.command": "실행 명령",
   "mcp.custom.args": "인수(한 줄에 하나)",
   "mcp.custom.url": "서버 URL",
@@ -1310,6 +1315,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "mcp.custom.envName": "환경 변수 이름",
   "mcp.custom.headerName": "헤더 이름",
   "mcp.custom.providers": "연결할 코딩 에이전트",
+  "mcp.custom.sseBlocked":
+    "{providers}에는 SSE 서버가 연결되지 않아요. HTTP 주소가 있으면 원격 주소(HTTP)로 등록해 주세요.",
   "mcp.custom.confirm": "위 명령·주소를 확인했고 실행을 승인해요.",
   "mcp.custom.test": "연결 시험",
   "mcp.custom.testing": "시험 중…",

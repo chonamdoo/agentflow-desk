@@ -5,6 +5,8 @@ import {
   type SessionToolApprovalRecord,
   SessionToolApprovalRecordSchema,
   type Snapshot,
+  type ToolApprovalKind,
+  type ToolApprovalTargetCell,
   type UiServerMessage,
 } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -426,6 +428,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       turnId: "turn-1",
       provider: "claude",
       requestId: "req-edit-1",
+      toolKind: "edit",
       toolName: "Edit",
       toolInput: {
         file_path: "docs/approval-guide.md",
@@ -449,6 +452,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       ...editRec,
       approvalId: "tapp-bash-1",
       requestId: "req-bash-1",
+      toolKind: "execute",
       toolName: "Bash",
       toolInput: { command: "git status --short" },
       riskLevel: "high",
@@ -467,11 +471,24 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     );
     expect(pathOnlyEv.approvalBlockedReason).toContain("원문이 없어");
 
-    const readLive = (toolName: string, toolInput: JsonValue, actionHash = hash64) => {
-      const live = extractApprovalEvidence(
-        toApprovalRequestItem({ ...editRec, toolName, toolInput }),
-        { actionHash },
-      );
+    const readLive = (
+      toolName: string,
+      toolInput: JsonValue,
+      actionHash = hash64,
+      targetCell?: ToolApprovalTargetCell,
+      toolKind: ToolApprovalKind = "edit",
+    ) => {
+      const toolApproval: SessionToolApprovalRecord = {
+        ...editRec,
+        toolKind,
+        toolName,
+        toolInput,
+        targetCell,
+      };
+      const live = extractApprovalEvidence(toApprovalRequestItem(toolApproval), {
+        actionHash,
+        toolApproval,
+      });
       return {
         allowed: live.approvalBlockedReason === null,
         unused: live.hasUnusedArguments,
@@ -523,7 +540,57 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
         new_source: "decoy",
       }),
     ).toEqual({ allowed: false, unused: true, shown: [["n.ipynb", null, null, "removed"]] });
-    expect(readLive("delete", { path: "a.ts", content: "decoy" }).allowed).toBe(false);
+    const deleteCell = (targetCell: ToolApprovalTargetCell) =>
+      readLive(
+        "NotebookEdit",
+        { notebook_path: "n.ipynb", cell_id: "c1", edit_mode: "delete", new_source: "" },
+        hash64,
+        targetCell,
+      );
+    for (const source of ["print(1)", ""]) {
+      expect(deleteCell({ status: "read", cellType: "code", source })).toEqual({
+        allowed: true,
+        unused: false,
+        shown: [["n.ipynb", source, null, "removed"]],
+      });
+    }
+    expect(deleteCell({ status: "unavailable", reason: "cell_not_found" }).allowed).toBe(false);
+    expect(readLive("Write", { file_path: "a.ts", content: "" })).toEqual({
+      allowed: true,
+      unused: false,
+      shown: [["a.ts", null, null, "empty"]],
+    });
+    const readGiven = (toolInput: JsonValue, toolKind: ToolApprovalKind) => {
+      const toolApproval = { ...editRec, toolName: "File a.ts", toolInput, toolKind };
+      const { approvalBlockedReason, files, needsAllArguments } = extractApprovalEvidence(
+        toApprovalRequestItem(toolApproval),
+        { actionHash: hash64, toolApproval },
+      );
+      const change = files[0]?.changes[0];
+      return {
+        shown: [approvalBlockedReason === null, needsAllArguments, change?.given],
+        reason: approvalBlockedReason,
+        lacksDestination: change?.lacksDestination,
+      };
+    };
+    const located = { Path: "a.ts", locations: [{ path: "a.ts" }] };
+    expect(readGiven({ ...located, Content: "new", Overwrite: true }, "edit").shown).toEqual([
+      true,
+      true,
+      [{ name: "Content", text: "new" }],
+    ]);
+    expect(readGiven({ ...located, Overwrite: true }, "edit").reason).toContain("쓸 내용이 없어");
+    expect(readGiven(located, "delete").reason).toBeNull();
+    for (const [destination, lacksDestination] of [
+      [{}, true],
+      [{ Destination: " " }, true],
+      [{ Destination: "b.ts" }, false],
+    ] as const) {
+      expect(readGiven({ ...located, ...destination }, "move")).toMatchObject({
+        reason: null,
+        lacksDestination,
+      });
+    }
     expect(readLive("Edit", { file_path: "a.ts", ...swap }, `sha256:${hash64}`).allowed).toBe(
       false,
     );
@@ -537,6 +604,54 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     expect(bashItem.command).toBe("git status --short");
     const bashEv = extractApprovalEvidence(bashItem, { actionHash: bashRec.actionHash });
     expect(bashEv.approvalBlockedReason).toBeNull();
+
+    const unknownTool: SessionToolApprovalRecord = {
+      ...editRec,
+      approvalId: "tapp-mcp-1",
+      requestId: "req-mcp-1",
+      toolName: "mcp__fs__write_file",
+      toolKind: "other",
+      toolInput: { target: "a.ts", body: "x".repeat(300) },
+      requestText: "지금 턴의 요청",
+    };
+    const expired: SessionToolApprovalRecord = {
+      ...unknownTool,
+      approvalId: "tapp-old-1",
+      requestId: "req-old-1",
+      status: "expired",
+      decision: "deny",
+      decisionReason: "expired",
+    };
+    const timedOut: SessionToolApprovalRecord = {
+      ...expired,
+      approvalId: "tapp-cli-1",
+      requestId: "req-cli-1",
+      decisionReason: "provider_timeout",
+    };
+    const unknownCards = renderWithClient(
+      <>
+        {[unknownTool, expired, timedOut].map((rec) => (
+          <ApprovalCard
+            key={rec.approvalId}
+            item={toApprovalRequestItem(rec)}
+            sessionId="sess-1"
+            actionHash={rec.actionHash}
+            toolApproval={rec}
+          />
+        ))}
+      </>,
+    );
+    const settled = screen.getByTestId("approval-card-settled-req-old-1");
+    expect(settled.textContent).toContain("Expired");
+    expect(settled.textContent).not.toContain("Denied");
+    expect(screen.getByTestId("approval-card-settled-req-cli-1").textContent).toContain(
+      "cancelled it",
+    );
+    expect(screen.getByTestId("approval-original-request").textContent).toBe("지금 턴의 요청");
+    fireEvent.click(screen.getByTestId("approval-allow-once-btn"));
+    const review = await screen.findByTestId("approval-confirm-dialog");
+    expect(review.querySelector("details")?.open).toBe(true);
+    unknownCards.unmount();
 
     const onDecide = vi.fn().mockResolvedValue({ ok: true });
     renderWithClient(
@@ -593,6 +708,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       turnId: "turn-409",
       provider: "claude",
       requestId: "req-409-1",
+      toolKind: "execute",
       toolName: "Bash",
       toolInput: { command: "git status --short" },
       riskLevel: "high",
@@ -648,6 +764,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       turnId: "turn-race",
       provider: "vendor-never-seen",
       requestId: "req-race-1",
+      toolKind: "execute",
       toolName: "Bash",
       toolInput: { command: "git status --short" },
       riskLevel: "high",

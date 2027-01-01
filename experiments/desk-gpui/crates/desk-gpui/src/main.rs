@@ -861,6 +861,13 @@ struct StatusBarUsagePillContent {
     has_data: bool,
 }
 
+fn format_status_bar_tokens(totals: &TokenCountsSummary, lang: NaraDisplayLang) -> String {
+    if totals.are_tokens_unknown() {
+        return lang.text("토큰 모름", "Tokens unknown").to_string();
+    }
+    format_tokens_compact(totals.total_tokens)
+}
+
 fn format_status_bar_usage_pill(
     center_mode: CenterMode,
     active_session_id: Option<&str>,
@@ -871,7 +878,7 @@ fn format_status_bar_usage_pill(
 ) -> StatusBarUsagePillContent {
     if center_mode == CenterMode::Project && active_session_id.is_some() {
         if let Some(su) = session_usage {
-            let tokens = format_tokens_compact(su.totals.total_tokens);
+            let tokens = format_status_bar_tokens(&su.totals, lang);
             let cost = format_usd(su.totals.cost_usd);
             let label = if width_tier == StatusBarWidthTier::Narrow {
                 format!("{tokens} · {cost}")
@@ -894,7 +901,7 @@ fn format_status_bar_usage_pill(
     }
 
     if let Some(totals) = today_usage {
-        let tokens = format_tokens_compact(totals.total_tokens);
+        let tokens = format_status_bar_tokens(totals, lang);
         let cost = format_usd(totals.cost_usd);
         let label = if width_tier == StatusBarWidthTier::Narrow {
             lang_format!(lang, "오늘 {cost}", "Today {cost}")
@@ -7837,6 +7844,7 @@ impl DeskApp {
                 app.backend.refresh_bots_summary();
                 app.hydration.bots_dirty = true;
                 app.backend.refresh_rooms(None);
+                app.backend.refresh_resumable_sessions();
                 app.backend.refresh_provider_accounts();
                 app.backend.refresh_usage_limits();
                 app.backend.fetch_host_status();
@@ -7948,6 +7956,11 @@ impl DeskApp {
                     let recovery_changed = app
                         .thread_pane
                         .update(cx, |pane, _| pane.tick_recovery_timer(now_ms));
+                    app.inbox_pane.update(cx, |pane, cx| {
+                        if !pane.tool_approvals.is_empty() {
+                            cx.notify();
+                        }
+                    });
                     if changed || recovery_changed {
                         cx.notify();
                     }
@@ -8039,8 +8052,12 @@ impl DeskApp {
             })
             .cloned();
         let now_ms = now_epoch_ms();
-        self.thread_pane.update(cx, |pane, cx| {
-            pane.set_resumable_session(candidate, now_ms, cx);
+        let open_sid = active_sid.map(str::to_string);
+        self.thread_pane.update(cx, |pane, cx| match candidate {
+            Some(entry) if Some(&entry.id) == open_sid.as_ref() => {
+                pane.keep_resumable_session(entry, cx);
+            }
+            candidate => pane.set_resumable_session(candidate, now_ms, cx),
         });
     }
 
@@ -16584,6 +16601,9 @@ impl DeskApp {
                         let prev_running = self.last_active_session_was_running;
                         let now_running = is_active_turn_status(&payload.status);
                         self.last_active_session_was_running = now_running;
+                        if prev_running != now_running {
+                            self.backend.refresh_resumable_sessions();
+                        }
                         if let Some(pid) = payload
                             .project_id
                             .as_deref()
@@ -21551,6 +21571,7 @@ impl DeskApp {
                     pane.read_only_connection = true;
                     cx.notify();
                 });
+                self.sync_tool_approvals(cx);
                 self.mcp_marketplace_pane.update(cx, |pane, cx| {
                     pane.read_only_connection = true;
                     cx.notify();
@@ -25644,6 +25665,9 @@ impl DeskApp {
             let now_running = meta_status.as_deref().is_some_and(is_active_turn_status);
             let prev_running = self.last_active_session_was_running;
             self.last_active_session_was_running = now_running;
+            if prev_running != now_running {
+                self.backend.refresh_resumable_sessions();
+            }
             let mut should_request_thread = false;
             let mut pane_was_running = false;
             if let Some(next_status) = meta_status {

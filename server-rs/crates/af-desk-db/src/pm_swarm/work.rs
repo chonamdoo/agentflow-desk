@@ -35,6 +35,23 @@ impl DeskDb {
         SessionsDb(&self.handle).pm_work_session_notes(session_id)
     }
 
+    pub fn latest_pm_work_skill_telemetry(
+        &self,
+        parent_session_id: &str,
+        project_id: &str,
+        task_id: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<serde_json::Value>, DbError> {
+        SessionsDb(&self.handle).latest_pm_work_skill_telemetry(
+            parent_session_id,
+            project_id,
+            task_id,
+            session_id,
+            turn_id,
+        )
+    }
+
     pub fn pm_answer_summary(&self, session_id: &str) -> Result<PmAnswerSummary, DbError> {
         SessionsDb(&self.handle).pm_answer_summary(session_id)
     }
@@ -96,6 +113,10 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Option<PmWorkTask>, DbError> {
         SessionsDb(&self.handle).pm_work_task_for_session(session_id)
+    }
+
+    pub fn is_open_approved_pm_work_session(&self, session_id: &str) -> Result<bool, DbError> {
+        SessionsDb(&self.handle).is_open_approved_pm_work_session(session_id)
     }
 
     pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
@@ -177,6 +198,22 @@ impl DeskDb {
     pub fn pause_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
         SessionsDb(&self.handle)
             .pause_pm_work_task(task_id, crate::limit_resume::end_limit_resume_on_conn)
+    }
+
+    pub fn record_pm_work_stop(
+        &self,
+        parents: &[String],
+        task_ids: &[String],
+    ) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).record_pm_work_stop(
+            parents,
+            task_ids,
+            crate::limit_resume::end_limit_resume_on_conn,
+        )
+    }
+
+    pub fn take_back_pm_stop(&self, turn_ids: &[String]) -> Result<(), DbError> {
+        SessionsDb(&self.handle).take_back_pm_stop(turn_ids)
     }
 
     pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {

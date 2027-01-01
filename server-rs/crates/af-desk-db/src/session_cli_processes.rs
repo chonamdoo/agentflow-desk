@@ -29,6 +29,10 @@ impl DeskDb {
         SessionsDb(&self.handle).mark_session_cli_process_unverified(session_id, turn_id, cli_pid)
     }
 
+    pub fn is_session_stopping(&self, session_id: &str) -> Result<bool, DbError> {
+        SessionsDb(&self.handle).is_session_stopping(session_id)
+    }
+
     pub fn list_session_cli_processes(
         &self,
         session_id: Option<&str>,

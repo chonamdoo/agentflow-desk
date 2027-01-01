@@ -952,12 +952,8 @@ impl DeskDb {
                         params![i64::from(ks), now, pid],
                     )?;
                     if ks {
-                        let _ = crate::completion_checks::record_stop_for_project_on_conn(
-                            tx,
-                            &pid,
-                            crate::completion_checks::STOP_PROJECT_PAUSED,
-                            Some(crate::completion_checks::STOP_PROJECT_PAUSED),
-                            &now,
+                        crate::restart_continue::stop_work_of_paused_project_on_conn(
+                            tx, &pid, &now,
                         )?;
                     }
                 }

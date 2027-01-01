@@ -1175,6 +1175,42 @@ impl DeskPmBackend {
         pm_workflow::check_team_pin_for_selector(&project.1, selector)
     }
 
+    fn check_planned_provider(
+        &self,
+        planned: &PmPlanSlice,
+        settings: &serde_json::Value,
+    ) -> Result<(), PmToolError> {
+        super::pm_work::check_provider(
+            &self.data_dir,
+            &planned.provider,
+            planned.work.uses_checks(),
+            settings,
+        )?;
+        Ok(())
+    }
+
+    async fn show_startable(&self, planned: &[PmPlanSlice], items: &mut [serde_json::Value]) {
+        let settings = self.settings_json();
+        for item in items {
+            let Some(planned) = planned
+                .iter()
+                .find(|planned| item["ref"] == planned.slice_ref.as_str())
+            else {
+                continue;
+            };
+            let checked = match self.check_planned_provider(planned, &settings) {
+                Ok(()) => self.confirm_workflow(planned).await,
+                Err(refused) => Err(refused),
+            };
+            item["startable"] = json!(checked.is_ok());
+            item["blocked"] = json!(
+                checked
+                    .err()
+                    .map(|error| json!({ "code": error.code, "message": error.message }))
+            );
+        }
+    }
+
     async fn confirm_workflow(&self, planned: &PmPlanSlice) -> Result<(), PmToolError> {
         if planned.composition.is_none() && !planned.work.uses_checks() {
             return Ok(());
@@ -1492,11 +1528,7 @@ impl DeskPmBackend {
         }
         let settings = self.settings_json();
         for planned in &body.slices {
-            super::pm_mcp::require_provider_for_slice(
-                &planned.provider,
-                planned.work.uses_checks(),
-                &settings,
-            )?;
+            self.check_planned_provider(planned, &settings)?;
         }
         pm_workflow::require_shown(&body.slices, compositions_shown)?;
         for planned in &body.slices {
@@ -2310,7 +2342,7 @@ impl DeskPmBackend {
         .await
         .map_err(db_error)?;
         let accepted = self.accepted_slices(&plan.plan_id).await?;
-        Ok(build_batch_detail_view(
+        let mut detail = build_batch_detail_view(
             &self.project_id,
             &plan,
             &body,
@@ -2318,7 +2350,13 @@ impl DeskPmBackend {
             board.as_ref(),
             &scope_measure,
             &accepted,
-        ))
+        );
+        if plan.consumed_at.is_none()
+            && let Some(items) = detail["slices"].as_array_mut()
+        {
+            self.show_startable(&body.slices, items).await;
+        }
+        Ok(detail)
     }
 
     pub async fn retry_batch_failed(

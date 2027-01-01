@@ -1,10 +1,4 @@
-import type {
-  BillingMode,
-  RateLimitWindow,
-  SubagentCost,
-  UiLanguage,
-  UsageTotals,
-} from "@codeden/contracts";
+import type { BillingMode, RateLimitWindow, SubagentCost, UiLanguage } from "@codeden/contracts";
 import { t } from "@/lib/i18n";
 
 /** "$3.20", "$0.042", "$1,284"; estimates read "≈ $3.20". */
@@ -49,13 +43,12 @@ export function percent(fraction: number | null): string {
   return `${Math.round(p)}%`;
 }
 
-export function resolveTotalsTokens(t: UsageTotals): number {
-  return t.totalTokens ?? t.inputTokens + t.outputTokens + t.cacheReadTokens + t.cacheWriteTokens;
+export function areTokensUnknown(count: number, unknownTokenTurns: number): boolean {
+  return count === 0 && unknownTokenTurns > 0;
 }
 
-export function resolveOutputTokens(t: UsageTotals): number {
-  const otherTokens = t.inputTokens + t.cacheReadTokens + t.cacheWriteTokens;
-  return Math.max(t.outputTokens, resolveTotalsTokens(t) - otherTokens);
+export function tokensOrUnknown(count: number, unknownTokenTurns: number): string {
+  return areTokensUnknown(count, unknownTokenTurns) ? t("usage.cost.unknown") : tokens(count);
 }
 
 /** A subagent card's cost figure, "≈ $0.42" for estimates; null when nothing could be priced. */

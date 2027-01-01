@@ -747,7 +747,10 @@ impl UsageOverlayState {
                         .totals
                         .cache_read_tokens
                         .saturating_add(b.totals.cache_write_tokens);
-                    (pkey, (b.totals.input_tokens, b.totals.output_tokens, cache))
+                    (
+                        pkey,
+                        (b.totals.input_tokens, b.totals.shown_output_tokens(), cache),
+                    )
                 })
                 .collect();
 
@@ -766,6 +769,7 @@ impl UsageOverlayState {
                                 item.label.clone()
                             },
                             tokens: item.tokens,
+                            unknown_token_turns: item.unknown_token_turns,
                             input_tokens: in_tok,
                             output_tokens: out_tok,
                             cache_tokens: cache_tok,
@@ -803,8 +807,9 @@ impl UsageOverlayState {
                                 b.label.clone()
                             },
                             tokens: b.totals.total_tokens,
+                            unknown_token_turns: b.totals.unknown_token_turns,
                             input_tokens: b.totals.input_tokens,
-                            output_tokens: b.totals.output_tokens,
+                            output_tokens: b.totals.shown_output_tokens(),
                             cache_tokens: cache,
                             cost_usd: b.totals.cost_usd,
                             resolved_cost_usd: resolved,
@@ -825,6 +830,7 @@ impl UsageOverlayState {
                         key: item.key.clone(),
                         label: item.label.clone(),
                         tokens: item.tokens,
+                        unknown_token_turns: item.unknown_token_turns,
                         input_tokens: 0,
                         output_tokens: 0,
                         cache_tokens: 0,
@@ -857,8 +863,9 @@ impl UsageOverlayState {
                             key: b.key.clone(),
                             label: b.label.clone(),
                             tokens: b.totals.total_tokens,
+                            unknown_token_turns: b.totals.unknown_token_turns,
                             input_tokens: b.totals.input_tokens,
-                            output_tokens: b.totals.output_tokens,
+                            output_tokens: b.totals.shown_output_tokens(),
                             cache_tokens: cache,
                             cost_usd: b.totals.cost_usd,
                             resolved_cost_usd: resolved,
@@ -883,40 +890,48 @@ impl UsageOverlayState {
                 .cache_read_tokens
                 .saturating_add(report.totals.cache_write_tokens);
 
-            let (prev_tokens, prev_cost_usd, prev_resolved, prev_status, prev_unpriced) =
-                if let Some((prev_from, prev_to)) = prior_week_dates.as_ref() {
-                    let prior_key = UsageReportCacheKey {
-                        host_id: host_id.clone(),
-                        from: prev_from.clone(),
-                        to: prev_to.clone(),
-                        provider_filter: used_scope.clone(),
-                    };
-                    if let Some(prev_rep) = self.prior_week_cache.get(&prior_key) {
-                        (
-                            prev_rep.totals.total_tokens,
-                            prev_rep.totals.cost_usd,
-                            prev_rep
-                                .totals
-                                .resolved_cost_usd
-                                .or(prev_rep.totals.known_cost_usd),
-                            prev_rep.totals.cost_status.clone(),
-                            prev_rep.totals.unpriced_turns,
-                        )
-                    } else {
-                        (0, 0.0, None, "no_data".to_string(), 0)
-                    }
-                } else {
-                    (
-                        report.previous_totals.total_tokens,
-                        report.previous_totals.cost_usd,
-                        report
-                            .previous_totals
-                            .resolved_cost_usd
-                            .or(report.previous_totals.known_cost_usd),
-                        report.previous_totals.cost_status.clone(),
-                        report.previous_totals.unpriced_turns,
-                    )
+            let (
+                prev_tokens,
+                prev_unknown_tokens,
+                prev_cost_usd,
+                prev_resolved,
+                prev_status,
+                prev_unpriced,
+            ) = if let Some((prev_from, prev_to)) = prior_week_dates.as_ref() {
+                let prior_key = UsageReportCacheKey {
+                    host_id: host_id.clone(),
+                    from: prev_from.clone(),
+                    to: prev_to.clone(),
+                    provider_filter: used_scope.clone(),
                 };
+                if let Some(prev_rep) = self.prior_week_cache.get(&prior_key) {
+                    (
+                        prev_rep.totals.total_tokens,
+                        prev_rep.totals.unknown_token_turns,
+                        prev_rep.totals.cost_usd,
+                        prev_rep
+                            .totals
+                            .resolved_cost_usd
+                            .or(prev_rep.totals.known_cost_usd),
+                        prev_rep.totals.cost_status.clone(),
+                        prev_rep.totals.unpriced_turns,
+                    )
+                } else {
+                    (0, 0, 0.0, None, "no_data".to_string(), 0)
+                }
+            } else {
+                (
+                    report.previous_totals.total_tokens,
+                    report.previous_totals.unknown_token_turns,
+                    report.previous_totals.cost_usd,
+                    report
+                        .previous_totals
+                        .resolved_cost_usd
+                        .or(report.previous_totals.known_cost_usd),
+                    report.previous_totals.cost_status.clone(),
+                    report.previous_totals.unpriced_turns,
+                )
+            };
 
             let mut daily_by_acc: BTreeMap<(String, String), BTreeMap<String, (i64, f64)>> =
                 BTreeMap::new();
@@ -980,8 +995,9 @@ impl UsageOverlayState {
                                 label,
                                 account_source: b.account_source.clone(),
                                 tokens: b.totals.total_tokens,
+                                unknown_token_turns: b.totals.unknown_token_turns,
                                 input_tokens: b.totals.input_tokens,
-                                output_tokens: b.totals.output_tokens,
+                                output_tokens: b.totals.shown_output_tokens(),
                                 cache_tokens: cache,
                                 turns: b.totals.turns,
                                 cost_usd: b.totals.cost_usd,
@@ -1031,6 +1047,7 @@ impl UsageOverlayState {
                                 label,
                                 account_source: s.account_source.clone(),
                                 tokens: s.tokens,
+                                unknown_token_turns: s.unknown_token_turns,
                                 input_tokens: 0,
                                 output_tokens: 0,
                                 cache_tokens: 0,
@@ -1057,7 +1074,7 @@ impl UsageOverlayState {
                 model_provider_hints,
                 total_tokens: report.totals.total_tokens,
                 input_tokens: report.totals.input_tokens,
-                output_tokens: report.totals.output_tokens,
+                output_tokens: report.totals.shown_output_tokens(),
                 cache_tokens,
                 cost_usd: report.totals.cost_usd,
                 resolved_cost_usd: report
@@ -1067,6 +1084,7 @@ impl UsageOverlayState {
                 cost_status: report.totals.cost_status.clone(),
                 unpriced_turns: report.totals.unpriced_turns,
                 previous_total_tokens: prev_tokens,
+                previous_unknown_token_turns: prev_unknown_tokens,
                 previous_cost_usd: prev_cost_usd,
                 previous_resolved_cost_usd: prev_resolved,
                 previous_cost_status: prev_status,

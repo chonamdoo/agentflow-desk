@@ -16,16 +16,36 @@ export type ToolApprovalStatus = z.infer<typeof ToolApprovalStatusSchema>;
 export const ToolApprovalDecisionSchema = z.enum(["approve", "deny"]);
 export type ToolApprovalDecision = z.infer<typeof ToolApprovalDecisionSchema>;
 
+export const ToolApprovalTargetCellSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("read"), cellType: z.string(), source: z.string() }),
+  z.object({
+    status: z.literal("unavailable"),
+    reason: z
+      .enum(["outside_workspace", "file_unreadable", "cell_not_found", "cell_too_large"])
+      .catch("file_unreadable"),
+  }),
+]);
+export type ToolApprovalTargetCell = z.infer<typeof ToolApprovalTargetCellSchema>;
+
+export const ToolApprovalKindSchema = z
+  .enum(["edit", "delete", "move", "execute", "read", "search", "fetch", "think", "other"])
+  .catch("other");
+export type ToolApprovalKind = z.infer<typeof ToolApprovalKindSchema>;
+
 export const SessionToolApprovalRecordSchema = z.object({
   approvalId: Id,
   sessionId: Id,
   projectId: z.string().min(1).optional(),
   executionCwd: z.string().min(1).optional(),
+  notice: z.string().min(1).optional(),
   turnId: z.string().min(1),
   provider: z.string().min(1),
   requestId: z.string().min(1),
   toolName: z.string().min(1),
   toolInput: z.unknown(),
+  toolKind: ToolApprovalKindSchema.optional(),
+  requestText: z.string().optional(),
+  targetCell: ToolApprovalTargetCellSchema.optional(),
   riskLevel: ToolApprovalRiskLevelSchema,
   mobileApprovable: z.boolean(),
   actionHash: z.string().regex(/^[0-9a-f]{64}$/i),

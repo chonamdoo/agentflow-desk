@@ -948,7 +948,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT status,
+                    "SELECT id, status,
                             CASE WHEN json_valid(error) THEN json_extract(error, '$.code') END
                      FROM turns
                      WHERE session_id = ?1
@@ -957,10 +957,25 @@ impl DeskDb {
                      ORDER BY COALESCE(completed_at, started_at) DESC, started_at DESC, rowid DESC
                      LIMIT 1",
                     params![session_id, exclude_turn_id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            Ok(row)
+            let Some((turn_id, status, code)) = row else {
+                return Ok(None);
+            };
+            let kept = match code.as_deref() {
+                Some(code) => crate::restart_continue::kept_provider_session_on_conn(
+                    conn, session_id, &turn_id, code,
+                )?,
+                None => false,
+            };
+            Ok(Some((status, code.filter(|_| !kept))))
         })
     }
 }

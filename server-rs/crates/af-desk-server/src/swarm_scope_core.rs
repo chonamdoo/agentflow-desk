@@ -14,10 +14,14 @@ pub use crate::providers::{ProviderDescriptor, registered_descriptors};
 
 /// Top-level repository directories permanently blocked from swarm slice ownership.
 pub static PROTECTED_ROOT_DIRS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    [".git", ".agent-flow"]
-        .into_iter()
-        .chain(registered_descriptors().flat_map(ProviderDescriptor::settings_dirs))
-        .collect()
+    let mut dirs = vec![".git", ".agent-flow"];
+    for dir in registered_descriptors().flat_map(ProviderDescriptor::settings_dirs) {
+        let top = dir.split('/').next().unwrap_or(dir);
+        if !top.is_empty() && !dirs.contains(&top) {
+            dirs.push(top);
+        }
+    }
+    dirs
 });
 
 /// Recommended default board-wide frozen paths (monorepo lockfiles, migrations, generated outputs, contracts).
@@ -1618,7 +1622,8 @@ mod tests {
             has_protected_pattern_segment, has_protected_segment,
         };
         for descriptor in registered_descriptors() {
-            for dir in descriptor.settings_dirs() {
+            for raw_dir in descriptor.settings_dirs() {
+                let dir = raw_dir.split('/').next().unwrap_or(raw_dir);
                 for bad in [
                     dir.to_string(),
                     format!("{dir}/settings.json"),

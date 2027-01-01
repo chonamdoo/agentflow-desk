@@ -9,7 +9,7 @@ import {
 } from "@/components/ui/table";
 import { useCachedProviders } from "@/lib/queries";
 import { useResolvedTheme } from "@/stores/theme";
-import { money, percent, tokens } from "./format";
+import { money, percent, tokensOrUnknown } from "./format";
 import { colorSlots, OTHER_COLOR, SERIES_COLORS } from "./palette";
 
 export const DIMENSION_LABELS: Record<UsageDimension, string> = {
@@ -102,7 +102,9 @@ export function BreakdownTable({
               <TableCell className="num font-medium">
                 {money(s.costUsd, s.estimatedCostUsd > 0)}
               </TableCell>
-              <TableCell className="num text-fg2">{tokens(s.tokens)}</TableCell>
+              <TableCell className="num text-fg2">
+                {tokensOrUnknown(s.tokens, s.unknownTokenTurns)}
+              </TableCell>
               <TableCell className="num text-fg2">{s.turns.toLocaleString("en-US")}</TableCell>
               <TableCell className="num text-fg2">{s.sessions.toLocaleString("en-US")}</TableCell>
             </TableRow>

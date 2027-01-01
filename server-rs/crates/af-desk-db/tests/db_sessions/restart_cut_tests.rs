@@ -63,6 +63,40 @@ fn a_user_stop_is_not_a_restart_cut() {
 }
 
 #[test]
+fn an_automatic_continue_without_an_answer_keeps_the_provider_session() {
+    let (db, sid) = chat();
+    let token = || db.get_session(&sid).expect("session").resume_token;
+    let begin = |turn: &Value| {
+        let turn_id = turn["turnId"].as_str().expect("turn").to_string();
+        let thread_id = turn["threadId"].as_str().expect("thread").to_string();
+        db.start_queued_session_turn(&sid, &thread_id, &turn_id)
+            .expect("start");
+        (thread_id, turn_id)
+    };
+    let (thread_id, turn_id) = begin(&send(&db, &sid, "messages"));
+    db.complete_session_turn(&sid, &thread_id, &turn_id, "done", Some("old"), None)
+        .expect("complete");
+    let cut = send(&db, &sid, "messages");
+    restart(&db);
+
+    let automatic = db
+        .continue_session_after_restart(&sid, cut["turnId"].as_str().expect("cut"), None)
+        .expect("continue");
+    let (thread_id, turn_id) = begin(&automatic);
+    db.set_session_resume_token_if_identity_matches(&sid, "new", "codex", None)
+        .expect("empty answer");
+    assert_eq!(token().as_deref(), Some("old"));
+    db.fail_session_turn(&sid, &thread_id, &turn_id, "cli_missing_result", "x", None)
+        .expect("fail");
+    assert_eq!(token().as_deref(), Some("old"));
+
+    let (thread_id, turn_id) = begin(&send(&db, &sid, "messages"));
+    db.fail_session_turn(&sid, &thread_id, &turn_id, "cli_missing_result", "x", None)
+        .expect("fail");
+    assert_eq!(token(), None);
+}
+
+#[test]
 fn waiting_messages_that_never_ran_do_not_hide_the_cut_turn() {
     let (db, sid) = chat();
     send(&db, &sid, "messages");
@@ -114,5 +148,68 @@ fn waiting_messages_that_never_ran_do_not_hide_the_cut_turn() {
             !drained,
             "drained: {drained}"
         );
+    }
+}
+
+#[test]
+fn a_waiting_continue_stays_closed_after_a_pause_an_archive_or_an_emergency_stop() {
+    type Change = fn(&DeskDb, &str, bool);
+    let pause: Change = |db, project, on| {
+        db.set_project_kill_switch(project, on).expect("pause");
+    };
+    let patch: Change = |db, project, on| {
+        db.update_project(project, &json!({ "killSwitch": on }))
+            .expect("patch");
+    };
+    let archive: Change = |db, project, on| {
+        if on {
+            db.archive_project(project).expect("archive");
+        } else {
+            db.restore_registered_project(project).expect("restore");
+        }
+    };
+    let estop: Change = |db, _, on| {
+        db.set_estop(on).expect("estop");
+    };
+    for (name, change, before_restart) in [
+        ("pause", pause, false),
+        ("patch", patch, false),
+        ("archive", archive, false),
+        ("estop", estop, false),
+        ("already paused", pause, true),
+    ] {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let (project, _) = db
+            .create_project(&json!({ "name": "Stop", "path": "/tmp/ws" }))
+            .expect("project");
+        let project = project.id;
+        let (session, _) = db
+            .create_session(
+                &json!({"provider": "codex", "cwd": "/tmp/ws", "projectId": project}),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let cut = send(&db, &session.id, "messages");
+        if before_restart {
+            change(&db, &project, true);
+            restart(&db);
+        } else {
+            restart(&db);
+            assert!(
+                db.next_restart_continue_except(&[])
+                    .expect("next")
+                    .is_some()
+            );
+            change(&db, &project, true);
+        }
+        change(&db, &project, false);
+
+        assert_eq!(
+            db.next_restart_continue_except(&[]).expect("next"),
+            None,
+            "{name}"
+        );
+        db.continue_session_after_restart(&session.id, cut["turnId"].as_str().expect("cut"), None)
+            .expect_err(name);
     }
 }

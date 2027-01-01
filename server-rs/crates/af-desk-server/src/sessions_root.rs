@@ -72,6 +72,7 @@ pub use af_desk_providers::mcp_contract;
 pub use af_desk_providers::mcp_http;
 pub mod mcp_marketplace_runtime;
 pub use af_desk_providers::mcp_schema_compat;
+pub mod mcp_sse_relay;
 pub mod mobile_project_guard;
 pub use af_desk_providers::mobile_project_scope;
 pub mod mobile_project_writes;
