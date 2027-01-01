@@ -2893,6 +2893,64 @@ pub fn is_bot_scope_paused(db: &DeskDb, bot_id: &str) -> bool {
     }
 }
 
+pub fn is_project_scope_paused(db: &DeskDb, project_id: &str) -> bool {
+    let trimmed = project_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut storage_id = trimmed.to_string();
+    let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) else {
+        return true;
+    };
+    aliases.storage_id(&mut storage_id);
+    match db.get_project(&storage_id) {
+        Ok(project) => project.kill_switch,
+        Err(DbError::NotFound { .. }) => false,
+        Err(_) => true,
+    }
+}
+
+pub fn is_project_scope_paused_by_id_or_path(
+    db: &DeskDb,
+    project_id: Option<&str>,
+    project_path: Option<&Path>,
+) -> bool {
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut storage_id = pid.to_string();
+        let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) else {
+            return true;
+        };
+        aliases.storage_id(&mut storage_id);
+        match db.get_project(&storage_id) {
+            Ok(project) => return project.kill_switch,
+            Err(DbError::NotFound { .. }) => {}
+            Err(_) => return true,
+        }
+    }
+    let Some(path) = project_path else {
+        return false;
+    };
+    match db.list_projects(true) {
+        Ok(projects) => {
+            let canon_target = std::fs::canonicalize(path).ok();
+            projects.into_iter().any(|p| {
+                if !p.kill_switch || p.path.trim().is_empty() {
+                    return false;
+                }
+                let p_path = Path::new(&p.path);
+                if path.starts_with(p_path) {
+                    return true;
+                }
+                match (canon_target.as_deref(), std::fs::canonicalize(p_path).ok()) {
+                    (Some(target), Some(root)) => target.starts_with(root),
+                    _ => false,
+                }
+            })
+        }
+        Err(_) => true,
+    }
+}
+
 pub fn resolve_unattended_automation_stop_flags(
     db: &DeskDb,
     data_dir: &Path,

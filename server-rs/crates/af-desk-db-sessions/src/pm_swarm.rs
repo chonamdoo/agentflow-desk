@@ -676,6 +676,17 @@ fn require_slice(conn: &Connection, slice_id: &str) -> Result<PmSwarmSlice, DbEr
     load_slice(conn, slice_id)?.ok_or_else(|| conflict("slice_not_found", "PM slice not found"))
 }
 
+fn is_project_paused_on_conn(conn: &Connection, project_id: &str) -> Result<bool, DbError> {
+    let flag: Option<i64> = conn
+        .query_row(
+            "SELECT kill_switch FROM projects WHERE id = ?1 LIMIT 1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(flag.is_some_and(|v| v != 0))
+}
+
 fn claim_slot_on_conn(
     conn: &Connection,
     slice_id: &str,
@@ -694,6 +705,9 @@ fn claim_slot_on_conn(
             code: "slice_not_single",
             message: "only single-mode slices claim a user-turn slot".to_string(),
         });
+    }
+    if approved && is_project_paused_on_conn(conn, &slice.project_id)? {
+        return Err(conflict("project_paused", "Project is paused"));
     }
     let estop = approved && is_estop_on_conn(conn)?;
     let approval = if approved && !estop {
@@ -1475,6 +1489,9 @@ impl SessionsDb<'_> {
                 if estop {
                     return Err(conflict("estop_active", "Nara emergency stop is active"));
                 }
+                if is_project_paused_on_conn(conn, project_id)? {
+                    return Err(conflict("project_paused", "Project is paused"));
+                }
                 validate(&project, estop)?;
                 approve_pm_plan(conn, project_id, plan_id, plan_sha)?;
                 if let Committed::Refused(err) =
@@ -1650,6 +1667,9 @@ impl SessionsDb<'_> {
                     message: "Nara emergency stop is active".to_string(),
                 });
             }
+            if is_project_paused_on_conn(conn, project_id)? {
+                return Err(conflict("project_paused", "Project is paused"));
+            }
             let epoch = estop_epoch_on_conn(conn)?;
             if approved_epoch != epoch {
                 return Err(conflict(
@@ -1748,6 +1768,26 @@ impl SessionsDb<'_> {
             ));
         }
         self.with_write_tx(|conn| transition_slice_on_conn(conn, slice_id, from, to))
+    }
+
+    pub fn requeue_pm_slice_after_pause(&self, slice_id: &str) -> Result<bool, DbError> {
+        self.with_write_tx(|conn| {
+            let now = now_iso();
+            let changed = conn.execute(
+                "UPDATE pm_swarm_slices \
+                 SET state = 'approved', start_attempted = 0, started_at = NULL, \
+                     failure_code = NULL, failure_detail = NULL, updated_at = ?2 \
+                 WHERE slice_id = ?1 AND state = 'submitting' AND af_run_id IS NULL",
+                params![slice_id, now],
+            )?;
+            if changed > 0 {
+                conn.execute(
+                    "DELETE FROM pm_swarm_user_turn_slots WHERE slice_id = ?1",
+                    [slice_id],
+                )?;
+            }
+            Ok(changed > 0)
+        })
     }
 
     pub fn claim_pm_swarm_slice_slot(&self, slice_id: &str) -> Result<PmSwarmSlice, DbError> {
