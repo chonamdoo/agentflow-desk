@@ -2405,6 +2405,151 @@ async fn migrated_agy_config_skills_discovered_editable_and_boundary_enforced() 
         );
     }
 
+    for bypassed_home_rel in [
+        ".gemini/antigravity-cli/history.jsonl",
+        ".gemini/antigravity-cli/brand-new-future-token",
+        ".gemini/antigravity-cli/./history.jsonl",
+    ] {
+        let (st_hget, hget_body) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?root=home&path={bypassed_home_rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_hget,
+            StatusCode::FORBIDDEN,
+            "GET root=home {bypassed_home_rel}: {hget_body}"
+        );
+        let (st_hput, hput_body) = http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "home",
+                "path": bypassed_home_rel,
+                "content": "tampered\n",
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_hput,
+            StatusCode::FORBIDDEN,
+            "PUT root=home {bypassed_home_rel}: {hput_body}"
+        );
+        let (st_hpost, hpost_body) = http_req(
+            port,
+            Method::POST,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "home",
+                "path": bypassed_home_rel,
+                "content": "tampered\n",
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_hpost,
+            StatusCode::FORBIDDEN,
+            "POST root=home {bypassed_home_rel}: {hpost_body}"
+        );
+        let (st_hdel, hdel_body) = http_req(
+            port,
+            Method::DELETE,
+            &format!("/api/agent-config/file?root=home&path={bypassed_home_rel}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_hdel,
+            StatusCode::FORBIDDEN,
+            "DELETE root=home {bypassed_home_rel}: {hdel_body}"
+        );
+        let (st_hdiff, hdiff_body) = http_req(
+            port,
+            Method::POST,
+            "/api/agent-config/diff",
+            Some(json!({
+                "root": "home",
+                "path": bypassed_home_rel,
+                "content": "diff\n",
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_hdiff,
+            StatusCode::FORBIDDEN,
+            "POST diff root=home {bypassed_home_rel}: {hdiff_body}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(legacy_cli_dir.join("history.jsonl")).expect("history unchanged"),
+        "private-value\n"
+    );
+
+    let real_gemini_dir = home.join(".gemini");
+    let backup_gemini_dir = root.join("gemini-backup");
+    let ext_gemini_dir = root.join("external-gemini");
+    let ext_agy_settings = ext_gemini_dir.join("antigravity-cli/settings.json");
+    fs::create_dir_all(ext_agy_settings.parent().expect("ext agy parent")).expect("create ext agy");
+    fs::write(&ext_agy_settings, "{\"externalSecret\":true}\n").expect("write ext settings");
+    fs::rename(&real_gemini_dir, &backup_gemini_dir).expect("backup real gemini dir");
+    symlink(&ext_gemini_dir, &real_gemini_dir).expect("symlink .gemini to external dir");
+
+    for (method, url, body) in [
+        (
+            Method::GET,
+            "/api/agent-config/file?root=agy&path=settings.json",
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/agent-config/diff",
+            Some(json!({
+                "root": "agy",
+                "path": "settings.json",
+                "content": "{\"new\":true}\n",
+            })),
+        ),
+        (
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "agy",
+                "path": "settings.json",
+                "content": "{\"tampered\":true}\n",
+            })),
+        ),
+        (Method::GET, "/api/files?root=agy&path=settings.json", None),
+        (
+            Method::PUT,
+            "/api/files",
+            Some(json!({
+                "root": "agy",
+                "path": "settings.json",
+                "content": "{\"tampered\":true}\n",
+            })),
+        ),
+    ] {
+        let (st_sym, sym_body) = http_req(port, method.clone(), url, body).await;
+        assert_eq!(
+            st_sym,
+            StatusCode::BAD_REQUEST,
+            "{method} {url} with symlinked .gemini must return 400: {sym_body}"
+        );
+        assert!(
+            !sym_body.to_string().contains("externalSecret"),
+            "{method} {url} leaked external file through symlinked .gemini: {sym_body}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&ext_agy_settings).expect("ext settings unchanged"),
+        "{\"externalSecret\":true}\n"
+    );
+    fs::remove_file(&real_gemini_dir).expect("remove .gemini symlink");
+    fs::rename(&backup_gemini_dir, &real_gemini_dir).expect("restore real gemini dir");
+
     for escaped in [
         "escape-link.json",
         "creds-link.json",

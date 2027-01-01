@@ -1175,6 +1175,18 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
                     ctx.skip_csp,
                 );
             }
+            if let Err(msg) = super::network_mobile_config::ensure_no_symlink_components_under(
+                Path::new(&home),
+                cr.dir,
+            ) {
+                return json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
             (
                 PathBuf::from(&home).join(cr.dir),
                 cr.blocked_files,

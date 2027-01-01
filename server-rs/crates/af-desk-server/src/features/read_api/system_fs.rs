@@ -334,6 +334,32 @@ pub(crate) fn resolve_path_for_guard(path: &Path) -> Option<PathBuf> {
     af_protocol::policy::resolve_path_for_policy_strict(&abs)
 }
 
+pub(crate) fn ensure_no_symlink_components_under(base: &Path, rel: &str) -> Result<(), String> {
+    match fs::symlink_metadata(base) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("Symlinked root directory is not allowed".to_string());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    }
+    let mut cursor = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err("Symlinked path component is not allowed".to_string());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_daemon_state_path(resolved: &Path, data_dir: &Path, home: &str) -> bool {
     let Some(canon_data) = resolve_path_for_guard(data_dir) else {
         return true;
@@ -1513,6 +1539,15 @@ async fn read_config_file(
                 StatusCode::FORBIDDEN,
                 "forbidden_file",
                 "Reading credential or daemon state files is not allowed",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        if let Err(msg) = ensure_no_symlink_components_under(Path::new(&home), cr.dir) {
+            return json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                &msg,
                 ctx.csp_host,
                 ctx.skip_csp,
             );
