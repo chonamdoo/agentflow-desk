@@ -61,6 +61,9 @@ struct State {
     input_open: bool,
     by_user: bool,
     leader: Leader,
+    follow_up: bool,
+    covered: bool,
+    missing_told: bool,
     members: [Member; 2],
     readable: bool,
     items: [[Item; 2]; 2],
@@ -84,6 +87,9 @@ enum Mutation {
     None,
     CloseOnFirstAnswer,
     CloseOnStaleAnswer,
+    CloseWithoutNotice,
+    CloseWhileAnswering,
+    TellWhenCovered,
     CloseInputEarly,
     LeaveItemsOnNormalClose,
     ReuseItemAndRevive,
@@ -107,9 +113,11 @@ enum Mutation {
     WaitForUnreadable,
 }
 
-const MUTATIONS: [(Mutation, &str); 23] = [
+const MUTATIONS: [(Mutation, &str); 26] = [
     (Mutation::CloseOnFirstAnswer, "TT1"),
     (Mutation::CloseOnStaleAnswer, "TT1"),
+    (Mutation::CloseWithoutNotice, "TT1"),
+    (Mutation::CloseWhileAnswering, "TT1"),
     (Mutation::CloseInputEarly, "TT2"),
     (Mutation::LeaveItemsOnNormalClose, "TT3"),
     (Mutation::ReuseItemKeepsFirstTurn, "TT3"),
@@ -130,6 +138,7 @@ const MUTATIONS: [(Mutation, &str); 23] = [
     (Mutation::SendNowOverlapsTeam, "TT14"),
     (Mutation::MarkDeliveredBeforeAck, "TT15"),
     (Mutation::ResendUnsureMessage, "TT16"),
+    (Mutation::TellWhenCovered, "TT17"),
     (Mutation::WaitForUnreadable, "L_TT"),
 ];
 
@@ -140,6 +149,9 @@ fn init(by_user: bool) -> State {
         input_open: true,
         by_user,
         leader: Leader::Answering { fresh: false },
+        follow_up: false,
+        covered: false,
+        missing_told: false,
         members: [Member::Absent; 2],
         readable: true,
         items: [[Item::None; 2]; 2],
@@ -185,10 +197,13 @@ fn violation(prev: &State, next: &State, label: &str) -> Option<&'static str> {
     if next.turn == Turn::Completed
         && prev.turn == Turn::Open
         && (prev.members.iter().any(|m| busy(*m))
-            || (prev.members.contains(&Member::Reported)
-                && prev.leader != Leader::Answered { fresh: true }))
+            || matches!(prev.leader, Leader::Answering { .. })
+            || (prev.members.contains(&Member::Reported) && !prev.covered && !next.missing_told))
     {
-        return Some("TT1 팀이 일하거나 마지막 답이 없는데 턴을 닫음");
+        return Some("TT1 팀이나 리더가 일하거나, 팀 결과가 빠졌는데 알리지 않고 턴을 닫음");
+    }
+    if next.missing_told && !prev.missing_told && prev.covered {
+        return Some("TT17 결과를 다룬 답이 있는데 빠졌다고 알림");
     }
     if next.members.contains(&Member::AskingApproval) && !next.input_open {
         return Some("TT2 팀원이 승인을 묻는데 입력이 닫힘");
@@ -309,6 +324,9 @@ fn next_turn(s: &State, by_user: bool) -> State {
     next.by_user = by_user;
     next.starts_allowed = by_user;
     next.leader = Leader::Answering { fresh: false };
+    next.follow_up = false;
+    next.covered = false;
+    next.missing_told = false;
     next.members = [Member::Absent; 2];
     next.readable = true;
     next.used = Used::Low;
@@ -383,6 +401,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 }
                 Member::Finished => {
                     next.members[i] = Member::Reported;
+                    next.covered = false;
                     if s.readable && s.items[now][i] == Item::Running {
                         next.items[now][i] = Item::Completed;
                     }
@@ -419,6 +438,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             Leader::Answering { fresh } => {
                 let mut next = *s;
                 next.leader = Leader::Answered { fresh };
+                next.covered |= s.follow_up;
                 if s.message == Message::Injected {
                     next.message = Message::Handled;
                 }
@@ -438,6 +458,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 if owes_final || s.message == Message::Injected {
                     let mut next = *s;
                     next.leader = Leader::Answering { fresh: quiet };
+                    next.follow_up = true;
                     push(
                         &mut out,
                         s,
@@ -485,6 +506,34 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 s,
                 "prog:턴 정상 종료".to_string(),
                 StepKind::Prog,
+                next,
+            );
+        }
+
+        let answering = matches!(s.leader, Leader::Answering { .. });
+        if quiet
+            && s.members.contains(&Member::Reported)
+            && !final_answer
+            && s.message != Message::Injected
+            && (!answering || m == Mutation::CloseWhileAnswering)
+        {
+            let mut next = *s;
+            next.turn = Turn::Completed;
+            next.input_open = false;
+            next.missing_told = match m {
+                Mutation::CloseWithoutNotice => false,
+                Mutation::TellWhenCovered => true,
+                _ => !s.covered,
+            };
+            if s.message == Message::Sending {
+                next.message = Message::Unsure;
+            }
+            close_items(&mut next, m, true);
+            push(
+                &mut out,
+                s,
+                "env:후속 답이 3초 안에 시작하지 않음".to_string(),
+                StepKind::Env,
                 next,
             );
         }
@@ -1037,9 +1086,19 @@ pub(super) fn check(show_trace: bool) {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 13] = [
+    let goals: [Goal; 15] = [
         ("team_answer_collected", |s| {
             s.turn == Turn::Completed && s.items[0] == [Item::Completed; 2]
+        }),
+        ("one_follow_up_covers_both_members", |s| {
+            s.turn == Turn::Completed
+                && s.leader == Leader::Answered { fresh: false }
+                && s.members == [Member::Reported; 2]
+                && s.covered
+                && !s.missing_told
+        }),
+        ("missing_team_result_told", |s| {
+            s.turn == Turn::Completed && s.missing_told
         }),
         ("unreadable_member_marked", |s| {
             s.turn == Turn::Completed && s.items[0].contains(&Item::Unconfirmed)

@@ -46,6 +46,7 @@ fn validate_purged_entry_successor(entry: &SkillLockEntry) -> Result<(), SkillBu
     let has_active_release = entry.releases.iter().any(|r| !r.revoked && !r.purged);
     if let Some(purged_rel) = entry.releases.iter().find(|r| r.purged)
         && !has_active_release
+        && !crate::lock::allows_purge_without_active_successor(entry)
     {
         validate_release_metadata(&entry.id, purged_rel)?;
         return Err(SkillBundleError::rejected(

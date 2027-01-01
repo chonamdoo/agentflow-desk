@@ -917,7 +917,8 @@ impl HostTextOnlyModelExecutor {
                             .descriptor()
                             .capabilities
                             .display_only_text
-                            .map(|display| display.effort),
+                            .map(|display| display.effort)
+                            .or_else(|| provider.text_only_one_shot_effort()),
                         service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,

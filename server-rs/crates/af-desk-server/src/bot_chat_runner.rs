@@ -4501,6 +4501,13 @@ impl BotCliTurn {
             let mut cli_fut = std::pin::pin!(async {
                 match &exec_transport {
                     BotPassTransport::Official(transport) => {
+                        let private_chat_id = matches!(pass.pass_context, BotTurnContext::Direct)
+                            .then(|| {
+                                crate::agy_account::bot_private_chat_id(
+                                    &self.bot_id,
+                                    cancel_ctx.conversation_id,
+                                )
+                            });
                         run_turn_with_live_progress_and_control(
                             &self.cli,
                             transport,
@@ -4510,7 +4517,7 @@ impl BotCliTurn {
                                 tool_approval: None,
                                 live_progress: None,
                                 subagent_control: None,
-                                chat_id: Some(cancel_ctx.conversation_id.to_owned()),
+                                chat_id: private_chat_id,
                                 cli_process_tracker: None,
                                 expected_session_identity: None,
                             },
@@ -4563,8 +4570,9 @@ impl BotCliTurn {
         .await
         .unwrap_or(false);
         if purging {
-            crate::agy_account::remove_private_chat_gemini_dir(
+            crate::agy_account::remove_private_chat_gemini_dir_for_bot(
                 &cancel_ctx.runtime.data_dir,
+                &self.bot_id,
                 cancel_ctx.conversation_id,
             );
         }
@@ -9893,6 +9901,20 @@ mod tests {
                 "gpt-5.4",
                 "--sandbox",
                 "read-only",
+                "-c",
+                "features.view_image=false",
+                "-c",
+                "features.image_generation=false",
+                "-c",
+                "agents.enabled=false",
+                "-c",
+                "features.multi_agent_v2=false",
+                "-c",
+                "features.shell_tool=false",
+                "-c",
+                "features.unified_exec=false",
+                "-c",
+                "web_search=\"disabled\"",
                 "--ephemeral",
                 "--ignore-user-config",
                 "--ignore-rules",

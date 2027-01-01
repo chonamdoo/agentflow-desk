@@ -892,6 +892,19 @@ pub fn existing_private_chat_gemini_dir(
     std::fs::canonicalize(&target).map(Some)
 }
 
+pub fn bot_private_chat_id(canonical_bot_id: &str, conversation_id: &str) -> String {
+    format!("{canonical_bot_id}:{conversation_id}")
+}
+
+pub fn remove_private_chat_gemini_dir_for_bot(
+    data_dir: &Path,
+    canonical_bot_id: &str,
+    conversation_id: &str,
+) {
+    let key = bot_private_chat_id(canonical_bot_id, conversation_id);
+    remove_private_chat_gemini_dir(data_dir, &key);
+}
+
 pub fn remove_private_chat_gemini_dir(data_dir: &Path, chat_id: &str) {
     if let Ok(Some(dir)) = existing_private_chat_gemini_dir(data_dir, chat_id) {
         let _ = std::fs::remove_dir_all(dir);

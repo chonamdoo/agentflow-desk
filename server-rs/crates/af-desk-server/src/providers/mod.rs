@@ -9,6 +9,7 @@ pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_auth;
 pub mod claude_isolation;
+mod claude_team_stdin;
 pub mod codex;
 pub mod codex_auth;
 mod codex_login_dirs;
@@ -191,6 +192,12 @@ macro_rules! supported_providers {
             pub const fn requires_pm_delegation_isolation_reseed(self) -> bool {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::REQUIRES_PM_DELEGATION_ISOLATION_RESEED),+
+                }
+            }
+
+            pub const fn text_only_one_shot_effort(self) -> Option<&'static str> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TEXT_ONLY_ONE_SHOT_EFFORT),+
                 }
             }
 
@@ -2272,6 +2279,7 @@ pub trait ProviderAdapter:
     const REQUIRES_EXACT_PROFILE_DIR: bool = false;
     const USES_LEGACY_TOKEN_RESEED: bool = false;
     const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = false;
+    const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = None;
     const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
     const RUNTIME_SAFE_ARGS: &'static [runtime_settings::AllowedArgRule] = &[];
     const DESCRIPTOR: ProviderDescriptor;

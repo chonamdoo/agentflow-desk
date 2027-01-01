@@ -52,9 +52,24 @@ pub async fn run_storage_maintenance_tick(
         .unwrap_or(false);
     report.estop_active = estop_active;
 
+    let now_ms = Utc::now().timestamp_millis();
     if let Ok(sessions) = run_db(db, |d| d.pending_session_purges()).await {
         for session_id in sessions {
             remove_deleted_session_files(data_dir, &session_id);
+        }
+    }
+    let recent_cutoff_ms = now_ms.saturating_sub(86_400_000);
+    if let Ok(bot_convs) = run_db(db, move |d| {
+        d.pending_bot_conversation_purges(recent_cutoff_ms)
+    })
+    .await
+    {
+        for (conversation_id, bot_id) in bot_convs {
+            crate::agy_account::remove_private_chat_gemini_dir_for_bot(
+                data_dir,
+                &bot_id,
+                &conversation_id,
+            );
         }
     }
     if let Ok(purge) = run_db(db, |d| d.run_history_purge_batch(MAINTENANCE_BATCH_ROWS)).await {
@@ -62,7 +77,6 @@ pub async fn run_storage_maintenance_tick(
     }
 
     let dir_for_gc = data_dir.to_path_buf();
-    let now_ms = Utc::now().timestamp_millis();
     let now_u64 = u64::try_from(now_ms).unwrap_or(0);
     let _ = run_db(db, move |d| {
         let _ = crate::secret_requests::sweep_expired_secret_requests(d, None, now_u64);

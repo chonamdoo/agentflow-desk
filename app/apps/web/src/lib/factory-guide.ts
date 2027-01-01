@@ -63,7 +63,7 @@ export function parseGuide(markdown: string): Guide {
 }
 
 /** Where a link to another doc (`software-factory.md#settings-and-limits`) opens: on GitHub. */
-export const DOCS_URL = "https://github.com/chonamdoo/agentflow-desk/blob/main/docs/";
+export const DOCS_URL = "https://github.com/chonamdoo/agentflow-desk/blob/main/app/docs/";
 
 const RELATIVE_LINK = /\]\((?!#|[a-z][a-z0-9+.-]*:)(?:\.\/)?([^)\s]+)\)/gi;
 

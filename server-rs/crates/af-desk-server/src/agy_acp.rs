@@ -2146,6 +2146,7 @@ struct TurnState<F> {
     session_id: Option<String>,
     observed_identity: Option<AgyAccountIdentity>,
     pending_identity_rejection: PendingIdentityRejection,
+    missing_private_chat_dir: bool,
     resumed_session: bool,
     active_mode: Option<String>,
     active_model: Option<String>,
@@ -2217,6 +2218,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             session_id: None,
             observed_identity: None,
             pending_identity_rejection: PendingIdentityRejection::None,
+            missing_private_chat_dir: false,
             resumed_session: false,
             active_mode: None,
             active_model: None,
@@ -4775,6 +4777,34 @@ where
         .request("initialize", acp_initialize_params(), state)
         .await?;
     verify_protocol_version(&init)?;
+    if state.missing_private_chat_dir {
+        let expected = pending_resume_identity
+            .or_else(|| identity_guard.and_then(|guard| guard.expected_identity.as_ref()));
+        if let Some(expected_id) = expected {
+            let init_identity = extract_acp_non_secret_identity(&init);
+            let matches = init_identity.as_ref().is_some_and(|actual| {
+                actual.subject == expected_id.subject
+                    && actual.organization == expected_id.organization
+            });
+            if !matches {
+                state.pending_identity_rejection = if init_identity.is_some() {
+                    PendingIdentityRejection::ConfirmedDifferent
+                } else {
+                    PendingIdentityRejection::MissingUnverified
+                };
+                return Err(AcpFailure::IdentityUnverified {
+                    reason: if init_identity.is_some() {
+                        AgyIdentityBlockReason::IdentityMismatchAfterReconnect
+                    } else {
+                        AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect
+                    },
+                });
+            }
+        }
+        return Err(AcpFailure::SessionNotFound {
+            detail: "previous private conversation directory not found".to_string(),
+        });
+    }
     let mut resolved_plan;
     let pending_guard;
     let (effective_plan, effective_history_needed, effective_identity_guard) =
@@ -5623,6 +5653,7 @@ where
         .sandbox_host
         .and_then(|host| host.data_dir.as_deref());
     let mut persistent_private_gemini_dir: Option<PathBuf> = None;
+    let mut missing_private_chat_dir = false;
     if is_sandboxed
         && profile.is_none()
         && !request.plan.private_store
@@ -5633,21 +5664,31 @@ where
             match crate::agy_account::existing_private_chat_gemini_dir(data_dir, cid) {
                 Ok(Some(existing)) => {
                     crate::agy_account::prepare_private_gemini_dir(&existing, Some(&settings))
+                        .map(Some)
                 }
                 Ok(None) => {
-                    let provider_err = ProviderError::SessionNotFound {
-                        provider: ACP_PROVIDER,
-                        detail: "previous private conversation directory not found".to_string(),
-                    };
-                    return Err(CliTurnError::new(
-                        "session_not_found",
-                        provider_err.to_string(),
-                    ));
+                    let needs_identity_check = pending_resume_identity.is_some()
+                        || effective_identity_guard
+                            .is_some_and(|guard| guard.require_verified_on_reconnect);
+                    if needs_identity_check {
+                        missing_private_chat_dir = true;
+                        Ok(None)
+                    } else {
+                        let provider_err = ProviderError::SessionNotFound {
+                            provider: ACP_PROVIDER,
+                            detail: "previous private conversation directory not found".to_string(),
+                        };
+                        return Err(CliTurnError::new(
+                            "session_not_found",
+                            provider_err.to_string(),
+                        ));
+                    }
                 }
                 Err(err) => Err(err),
             }
         } else {
             crate::agy_account::prepare_private_chat_gemini_dir(data_dir, cid, Some(&settings))
+                .map(Some)
         }
         .map_err(|err| {
             CliTurnError::new(
@@ -5655,7 +5696,7 @@ where
                 format!("Antigravity 대화 전용 폴더를 준비하지 못했습니다: {err}"),
             )
         })?;
-        persistent_private_gemini_dir = Some(prepared);
+        persistent_private_gemini_dir = prepared;
     }
     let sandbox_session = if is_sandboxed {
         let mut allowed_loopback_ports = Vec::new();
@@ -5975,6 +6016,8 @@ where
         request.plan.secret_request_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
+    state.pending_identity_rejection = PendingIdentityRejection::None;
+    state.missing_private_chat_dir = missing_private_chat_dir;
     state.tool_approval = request.tool_approval.clone();
     if let Some(context) = &mut state.tool_approval {
         context.execution_cwd = Some(abs_cwd.clone());
@@ -15494,6 +15537,105 @@ for line in sys.stdin:
                 } else {
                     assert!(state.has_side_effect_evidence(), "{}", case.label);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_private_chat_dir_verifies_identity_before_returning_session_not_found() {
+        let expected = AgyAccountIdentity {
+            subject: "acct-expected".to_string(),
+            organization: Some("org-one".to_string()),
+            source: AgyIdentitySource::AcpSession,
+        };
+        for (init_subject, expect_mismatch) in [("acct-other", true), ("acct-expected", false)] {
+            let (client_read, mut agent_write) = tokio::io::duplex(4096);
+            let (mut agent_read, client_write) = tokio::io::duplex(4096);
+            let saw_session_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_flag = Arc::clone(&saw_session_open);
+            let init_subject = init_subject.to_string();
+            let agent = tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut agent_read);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let msg: Value = serde_json::from_str(&line).expect("jsonrpc");
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    if matches!(
+                        method,
+                        "session/new" | "session/resume" | "session/load" | "session/prompt"
+                    ) {
+                        saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    let resp = if method == "initialize" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "_meta": {
+                                    "antigravity": {
+                                        "account": {
+                                            "subject": init_subject,
+                                            "organization": "org-one"
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                    };
+                    let mut buf = resp.to_string();
+                    buf.push('\n');
+                    if agent_write.write_all(buf.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+            let mut turn_plan = plan(ToolProfile::ReadOnlyExplorer);
+            turn_plan.permission_policy = TurnPermissionPolicy::ReadOnly;
+            turn_plan.resume_session_id = Some("old-sid".to_string());
+            turn_plan.fallback_prompt = Some("handoff".to_string());
+            let mut state = TurnState::new(
+                turn_plan.tool_profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(5),
+                |_| {},
+            );
+            state.missing_private_chat_dir = true;
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(5));
+            let res = drive_turn_with_identity_guard(
+                &mut conn,
+                &mut state,
+                &turn_plan,
+                "/tmp/work",
+                None,
+                false,
+                Some(&expected),
+            )
+            .await;
+            drop(conn);
+            let _ = agent.await;
+            assert!(
+                !saw_session_open.load(std::sync::atomic::Ordering::SeqCst),
+                "must never open session or send prompt when private chat dir is missing"
+            );
+            if expect_mismatch {
+                assert!(
+                    matches!(res, Err(AcpFailure::IdentityUnverified { .. })),
+                    "expected IdentityUnverified, got {res:?}"
+                );
+                assert_eq!(
+                    state.pending_identity_rejection,
+                    PendingIdentityRejection::ConfirmedDifferent
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(AcpFailure::SessionNotFound { .. })),
+                    "expected SessionNotFound, got {res:?}"
+                );
             }
         }
     }
