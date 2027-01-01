@@ -132,6 +132,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -280,7 +281,7 @@ fun RoomThreadScreen(
                 botId = id,
                 displayName = installed?.displayName ?: detail?.displayName ?: id,
                 handle = installed?.slug?.takeIf { it.isNotBlank() } ?: id,
-                avatarSeed = installed?.identitySeed ?: detail?.avatarSeed ?: id,
+                avatarSeed = BotIdentity.resolveSeed(installed?.identitySeed ?: detail?.avatarSeed, id),
                 characterState = installed?.characterState ?: BotCharacterState.IDLE,
                 providerModelBadge = detail?.providerModelBadge
                     ?: formatProviderModelBadge(installed?.provider, installed?.model),

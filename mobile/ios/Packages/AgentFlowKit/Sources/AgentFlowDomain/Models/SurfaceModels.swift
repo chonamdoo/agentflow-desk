@@ -1051,6 +1051,7 @@ public struct RoomMemberDetail: Identifiable, Codable, Sendable, Equatable, Hash
     public let provider: String?
     public let model: String?
     public let state: String?
+    public let avatarSeed: String?
 
     public var id: String { botId }
 
@@ -1062,7 +1063,8 @@ public struct RoomMemberDetail: Identifiable, Codable, Sendable, Equatable, Hash
         role: String? = nil,
         provider: String? = nil,
         model: String? = nil,
-        state: String? = nil
+        state: String? = nil,
+        avatarSeed: String? = nil
     ) {
         self.botId = botId
         self.ordinal = ordinal
@@ -1072,6 +1074,7 @@ public struct RoomMemberDetail: Identifiable, Codable, Sendable, Equatable, Hash
         self.provider = provider
         self.model = model
         self.state = state
+        self.avatarSeed = avatarSeed
     }
 
     public var providerModelBadge: String? {

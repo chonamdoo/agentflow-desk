@@ -2119,7 +2119,7 @@ internal fun buildRoomWorkingItems(
         )
         WorkingCardModel(
             id = "room-${room.roomId}-${bot.botId}",
-            bot = WorkingBotSubject.fromSeed(bot.displayName, bot.botId),
+            bot = WorkingBotSubject.fromSeed(bot.displayName, bot.identitySeed),
             plain = false,
             stage = stage,
             status = status,

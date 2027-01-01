@@ -647,6 +647,7 @@ public struct BriefingView: View {
                     cards: boardState.attentionCards,
                     totalAttentionCount: boardState.titleCount,
                     estopActive: estopActive,
+                    bots: bots,
                     isExpanded: $attentionExpanded,
                     onOpenCard: onOpenCard,
                     onOpenConfirmations: onOpenConfirmations
@@ -708,6 +709,7 @@ public struct BriefingView: View {
                     cards: boardState.attentionCards,
                     totalAttentionCount: boardState.titleCount,
                     estopActive: estopActive,
+                    bots: bots,
                     isExpanded: $attentionExpanded,
                     onOpenCard: onOpenCard,
                     onOpenConfirmations: onOpenConfirmations

@@ -604,19 +604,20 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertNil(reset.state.lastReadAt)
     }
 
-    func testNaraBotFaceMapperUsesFourSilhouettesAndCanonicalSeed() {
-        let allowed = Set(NaraBotFaceMapper.allowedSilhouettes)
-        XCTAssertEqual(allowed, Set([.circle, .drop, .tri, .cloud]))
-        for seed in ["alpha", "beta", "gamma", "delta", "ops", "qa", "review", "release"] {
-            let identity = NaraBotFaceMapper.identity(for: seed)
-            XCTAssertTrue(allowed.contains(identity.silhouette))
-            XCTAssertTrue([1, 3, 4, 5].contains(identity.hueIndex))
-        }
+    func testNaraBotFaceMapperResolvesPresetsAndCanonicalIdSeed() {
+        XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:4", fallbackKey: "bot-1role"), .cloud)
         for preset in BotProfilePreset.allCases {
-            let identity = NaraBotFaceMapper.identity(for: "seed-\(preset.rawValue)", preset: preset)
-            XCTAssertTrue(allowed.contains(identity.silhouette))
+            let resolved = NaraBotFaceMapper.preset(for: "seed-\(preset.rawValue)", preset: preset)
+            XCTAssertEqual(resolved, preset)
+            XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:\(preset.rawValue)", fallbackKey: "bot-1role"), preset)
         }
-        XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "planner", id: "b-1"), "planner")
+        XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:16", fallbackKey: "bot-1role"), .drop)
+        let fallback = BotProfilePreset.resolve(avatarSeed: nil, fallbackKey: "bot-alpha")
+        XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "img:../etc/passwd.png", fallbackKey: "bot-alpha"))
+        XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "preset:bad", fallbackKey: "bot-alpha"))
+        XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "  ", fallbackKey: "bot-alpha"))
+        XCTAssertTrue((0..<BotProfilePreset.fallbackPaletteCount).contains(fallback.rawValue))
+        XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "planner", id: "b-1"), "b-1")
         XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "  ", id: "b-1"), "b-1")
     }
 

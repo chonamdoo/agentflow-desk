@@ -120,7 +120,7 @@ fun GlobalHaltScreen(
                 )
                 if (active) {
                     Text(
-                        "캐릭터의 빈 눈이 정지 상태를 그대로 말합니다.",
+                        "전체 정지 상태입니다.",
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                     )

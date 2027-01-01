@@ -190,7 +190,7 @@ object DeskMappers {
     private const val SESSION_BLOCK_SOURCE = "어시스턴트"
     fun mapBot(dto: BotDto, fallbackExecutionMode: String? = null): BotSummary {
         val cardState = if (dto.state.equals("active", ignoreCase = true)) CardState.IDLE else mapCardState(dto.state)
-        val seed = dto.avatarSeed ?: dto.botId
+        val seed = BotIdentity.resolveSeed(dto.avatarSeed, dto.botId)
         return BotSummary(
             botId = dto.botId,
             slug = dto.slug.ifBlank { dto.botId },
@@ -736,7 +736,7 @@ object DeskMappers {
         provider = dto.provider?.takeIf { it.isNotBlank() },
         model = dto.model?.takeIf { it.isNotBlank() },
         state = dto.state?.takeIf { it.isNotBlank() },
-        avatarSeed = dto.avatarSeed?.takeIf { it.isNotBlank() },
+        avatarSeed = dto.avatarSeed?.trim()?.takeIf { it.isNotEmpty() },
     )
 
     fun mapRoomMessage(dto: RoomMessageDto, fallbackRoomId: String = ""): RoomMessage {

@@ -34,9 +34,10 @@ public struct BotCharacterView: View {
         groundColor: Color? = nil,
         showPip: Bool = true
     ) {
+        let resolvedPreset = preset ?? BotProfilePreset.resolve(avatarSeed: seed, fallbackKey: seed)
         self.init(
             identity: BotVisualIdentity.derived(from: seed),
-            preset: preset,
+            preset: resolvedPreset,
             state: state,
             size: size,
             groundColor: groundColor,

@@ -1249,6 +1249,7 @@ public struct RootView: View {
             NavigationStack(path: $router.confirmationsPath) {
                 BoardView(
                     board: stores.board,
+                    bots: stores.bots,
                     connection: stores.connection,
                     unreadCount: stores.notifications.state.unreadCount,
                     estopActive: stores.halt.state.estop.active,
@@ -1743,6 +1744,7 @@ public struct RootView: View {
             ApprovalDetailView(
                 approvalId: id,
                 inbox: stores.inbox,
+                bots: stores.bots,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
