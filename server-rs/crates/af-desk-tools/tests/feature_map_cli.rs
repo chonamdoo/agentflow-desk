@@ -190,6 +190,41 @@ fn reverse_check_rejects_new_unmapped_action_until_feature_map_cites_it() {
     let mapped = fx.run(&[]);
     assert!(mapped.status.success(), "stderr: {}", stderr_of(&mapped));
     assert!(stdout_of(&mapped).contains("PASS [web-controls]: testids=5 user_action=3"));
+
+    let cond_src = r#"export const C = ({ flag, dyn }: { flag: boolean; dyn: string }) => (
+  <>
+    <button data-testid={flag ? "probe-cond-a" : "probe-cond-b"} />
+    <span data-testid={dyn} />
+  </>
+);
+"#;
+    fx.rewrite(cond_src, "", CLEAN_BASELINE);
+    let cond_unmapped = fx.run(&["--format", "json"]);
+    assert_eq!(cond_unmapped.status.code(), Some(1));
+    let cond_json: Value = serde_json::from_slice(&cond_unmapped.stdout).expect("json");
+    let cond_web = &cond_json["webControls"];
+    assert_eq!(
+        cond_web["newUnmapped"],
+        serde_json::json!(["probe-cond-a", "probe-cond-b"])
+    );
+    assert_eq!(cond_web["unparsedDynamicTestids"], 1);
+
+    fx.rewrite(
+        cond_src,
+        "`testid:probe-cond-a` `testid:probe-cond-b`\n",
+        CLEAN_BASELINE,
+    );
+    let cond_mapped = fx.run(&[]);
+    assert!(
+        cond_mapped.status.success(),
+        "stderr: {}",
+        stderr_of(&cond_mapped)
+    );
+    assert!(
+        stdout_of(&cond_mapped).contains("unparsed_dynamic=1"),
+        "{}",
+        stdout_of(&cond_mapped)
+    );
 }
 
 #[test]

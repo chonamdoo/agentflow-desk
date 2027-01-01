@@ -12,7 +12,8 @@ use crate::feature_map_ledger::{
 };
 use crate::feature_map_web_controls::{
     CANONICAL_FEATURE_MAP, WebControlsReport, audit_web_controls, is_canonical_feature_map,
-    run_web_control_self_test_probes, scan_jsx_opening_tags, skip_braced,
+    run_web_control_self_test_probes, scan_jsx_opening_tags, skip_braced, skip_quoted,
+    skip_template,
 };
 
 pub const ALL_KINDS: [&str; 5] = ["testid", "gpui-id", "ios-id", "android-tag", "api"];
@@ -276,22 +277,160 @@ pub(crate) fn web_testids_in_text(text: &str) -> Vec<String> {
     extract_quoted_after(text, "data-testid=", false, "", false, is_selector_byte)
 }
 
-pub fn collect_web_testids(repo_root: &Path) -> BTreeSet<String> {
-    let web_root = repo_root.join("app").join("apps").join("web").join("src");
-    let mut found = BTreeSet::new();
-    for path in walk_files_with_extension(&web_root, "tsx") {
-        found.extend(web_testids_in_text(&read_text_lossy(&path)));
-    }
-    found
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DynamicTestid {
+    Conditional(Vec<String>),
+    Template(String),
+    Unparsed,
 }
 
-fn web_template_testid(text: &str, after_open_brace: usize) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut cur = skip_ascii_ws(bytes, after_open_brace);
-    if bytes.get(cur) != Some(&b'`') {
+fn strip_outer_parens(mut expr: &str) -> &str {
+    loop {
+        let trimmed = expr.trim();
+        let Some(inner) = trimmed
+            .strip_prefix('(')
+            .and_then(|rest| rest.strip_suffix(')'))
+        else {
+            return trimmed;
+        };
+        let bytes = trimmed.as_bytes();
+        let mut depth = 0usize;
+        let mut wraps = true;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' | b'\'' => i = skip_quoted(bytes, i),
+                b'`' => {
+                    let Some(end) = skip_template(bytes, i) else {
+                        return trimmed;
+                    };
+                    i = end;
+                }
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if wraps && depth == 0 {
+            expr = inner;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_ternary_qmark(bytes: &[u8], i: usize) -> bool {
+    bytes[i] == b'?' && !matches!(bytes.get(i + 1), Some(b'?' | b'.'))
+}
+
+fn find_top_level_ternary(expr: &str) -> Option<(&str, &str)> {
+    let bytes = expr.as_bytes();
+    let (mut paren, mut brace, mut bracket) = (0usize, 0usize, 0usize);
+    let mut i = 0usize;
+    let mut qmark = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_quoted(bytes, i),
+            b'`' => i = skip_template(bytes, i)?,
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.checked_sub(1)?;
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.checked_sub(1)?;
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.checked_sub(1)?;
+                i += 1;
+            }
+            b'?' if paren == 0 && brace == 0 && bracket == 0 && is_ternary_qmark(bytes, i) => {
+                qmark = Some(i);
+                break;
+            }
+            b'?' if bytes.get(i + 1) == Some(&b'?') => i += 2,
+            _ => i += 1,
+        }
+    }
+    let start = qmark? + 1;
+    let mut nested = 0usize;
+    let (mut paren, mut brace, mut bracket) = (0usize, 0usize, 0usize);
+    i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_quoted(bytes, i),
+            b'`' => i = skip_template(bytes, i)?,
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.checked_sub(1)?;
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.checked_sub(1)?;
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.checked_sub(1)?;
+                i += 1;
+            }
+            b'?' if paren == 0 && brace == 0 && bracket == 0 && is_ternary_qmark(bytes, i) => {
+                nested += 1;
+                i += 1;
+            }
+            b'?' if bytes.get(i + 1) == Some(&b'?') => i += 2,
+            b':' if paren == 0 && brace == 0 && bracket == 0 => {
+                if nested == 0 {
+                    return Some((&expr[start..i], &expr[i + 1..]));
+                }
+                nested -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn web_template_testid_expr(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'`') {
         return None;
     }
-    cur += 1;
+    let mut cur = 1usize;
     let mut pattern = String::new();
     loop {
         match *bytes.get(cur)? {
@@ -307,33 +446,83 @@ fn web_template_testid(text: &str, after_open_brace: usize) -> Option<String> {
             _ => return None,
         }
     }
-    let closed = bytes.get(skip_ascii_ws(bytes, cur + 1)) == Some(&b'}');
-    (closed && pattern.contains('*')).then_some(pattern)
+    (cur + 1 == bytes.len() && pattern.contains('*')).then_some(pattern)
 }
 
-fn web_conditional_testids(text: &str, open_brace: usize) -> Vec<String> {
-    let Some(end) = skip_braced(text.as_bytes(), open_brace) else {
-        return Vec::new();
-    };
-    let expr = &text[open_brace + 1..end - 1];
-    let Some((_, choices)) = expr.rsplit_once('?') else {
-        return Vec::new();
-    };
-    let Some((when_true, when_false)) = choices.split_once(':') else {
-        return Vec::new();
-    };
-    let quoted = |choice: &str| {
-        choice
-            .trim()
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .filter(|id| !id.is_empty() && id.bytes().all(is_selector_byte))
-            .map(str::to_string)
-    };
-    match (quoted(when_true), quoted(when_false)) {
-        (Some(when_true), Some(when_false)) => vec![when_true, when_false],
-        _ => Vec::new(),
+fn parse_quoted_selector(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    let quote = trimmed.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let id = trimmed
+        .strip_prefix(quote)
+        .and_then(|rest| rest.strip_suffix(quote))?;
+    (!id.is_empty() && id.bytes().all(is_selector_byte)).then(|| id.to_string())
+}
+
+fn parse_branch_testids(expr: &str) -> Option<Vec<String>> {
+    let trimmed = strip_outer_parens(expr);
+    if matches!(trimmed, "undefined" | "null") {
+        return Some(Vec::new());
     }
+    if let Some((when_true, when_false)) = find_top_level_ternary(trimmed) {
+        let mut ids = parse_branch_testids(when_true)?;
+        ids.extend(parse_branch_testids(when_false)?);
+        return Some(ids);
+    }
+    if let Some(id) = parse_quoted_selector(trimmed) {
+        return Some(vec![id]);
+    }
+    web_template_testid_expr(trimmed).map(|pattern| vec![pattern])
+}
+
+pub(crate) fn parse_dynamic_testid_expr(expr: &str) -> DynamicTestid {
+    let trimmed = strip_outer_parens(expr);
+    if let Some((when_true, when_false)) = find_top_level_ternary(trimmed) {
+        return match (
+            parse_branch_testids(when_true),
+            parse_branch_testids(when_false),
+        ) {
+            (Some(mut a), Some(b)) if !a.is_empty() || !b.is_empty() => {
+                a.extend(b);
+                DynamicTestid::Conditional(a)
+            }
+            _ => DynamicTestid::Unparsed,
+        };
+    }
+    if let Some(pattern) = web_template_testid_expr(trimmed) {
+        return DynamicTestid::Template(pattern);
+    }
+    DynamicTestid::Unparsed
+}
+
+pub(crate) fn web_dynamic_testids_in_text(text: &str) -> (Vec<String>, Vec<String>, usize) {
+    let mut conditional = Vec::new();
+    let mut templates = Vec::new();
+    let mut unparsed = 0usize;
+    for (at, open) in text.match_indices("data-testid={") {
+        let open_brace = at + open.len() - 1;
+        let Some(end) = skip_braced(text.as_bytes(), open_brace) else {
+            unparsed += 1;
+            continue;
+        };
+        let expr = &text[open_brace + 1..end - 1];
+        match parse_dynamic_testid_expr(expr) {
+            DynamicTestid::Conditional(ids) => conditional.extend(ids),
+            DynamicTestid::Template(pattern) => templates.push(pattern),
+            DynamicTestid::Unparsed => unparsed += 1,
+        }
+    }
+    (conditional, templates, unparsed)
+}
+
+pub fn collect_web_testids(repo_root: &Path) -> BTreeSet<String> {
+    let web_root = repo_root.join("app").join("apps").join("web").join("src");
+    let mut found = BTreeSet::new();
+    for path in walk_files_with_extension(&web_root, "tsx") {
+        let text = read_text_lossy(&path);
+        found.extend(web_testids_in_text(&text));
+        found.extend(web_dynamic_testids_in_text(&text).0);
+    }
+    found
 }
 
 pub fn collect_citable_web_testids(repo_root: &Path) -> BTreeSet<String> {
@@ -346,14 +535,7 @@ pub fn collect_citable_web_testids(repo_root: &Path) -> BTreeSet<String> {
                 .iter()
                 .filter_map(|tag| tag.component_test_id_prop().map(str::to_string)),
         );
-        found.extend(
-            text.match_indices("data-testid={")
-                .filter_map(|(at, open)| web_template_testid(&text, at + open.len())),
-        );
-        found.extend(
-            text.match_indices("data-testid={")
-                .flat_map(|(at, open)| web_conditional_testids(&text, at + open.len() - 1)),
-        );
+        found.extend(web_dynamic_testids_in_text(&text).1);
     }
     found
 }
@@ -1417,7 +1599,7 @@ fn write_web_controls_text(
     stderr: &mut dyn Write,
 ) {
     let summary = format!(
-        "testids={} user_action={} display={} mapped={} unmapped={} baseline={} base_baseline={}",
+        "testids={} user_action={} display={} mapped={} unmapped={} baseline={} base_baseline={} unparsed_dynamic={}",
         web.total_testids,
         web.user_action_testids,
         web.display_testids,
@@ -1425,7 +1607,8 @@ fn write_web_controls_text(
         web.unmapped_user_action_testids,
         web.baseline_count,
         web.base_baseline_count
-            .map_or_else(|| "-".to_string(), |n| n.to_string())
+            .map_or_else(|| "-".to_string(), |n| n.to_string()),
+        web.unparsed_dynamic_testids
     );
     if web.ok {
         let _ = writeln!(stdout, "PASS [web-controls]: {summary}");
