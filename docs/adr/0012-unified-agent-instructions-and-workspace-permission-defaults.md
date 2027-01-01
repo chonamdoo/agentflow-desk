@@ -86,7 +86,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `FullBypass` (원클릭 Dangerous) | 유효 권한이 `full`인 `WriteWorker` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | 전체 도구 허용 (비활성/세션 불일치/`cancelling`/잘못된 요청 가드 유지) | `bypassPermissions` |
 | `BotWorkspaceWrite` | 격리 작업 폴더의 봇 턴(ADR-0024 §2.3) | ADR-0024 §2.4 | ADR-0024 §2.4 | ADR-0024 §2.4 | ADR-0024 §2.4 |
 
-   - **Codex `NoTools` (#4998):** 읽기 전용 샌드박스는 셸 실행과 파일 읽기를 막지 않는다. 그래서 정책과 무관하게 `ToolProfile::NoTools`이면 `-c features.view_image=false`, `-c features.image_generation=false`, `-c agents.enabled=false`, `-c features.shell_tool=false`, `-c features.unified_exec=false`, `-c web_search="disabled"`를 더한다. 예외는 둘이다. 이미지가 아닌 첨부가 있는 턴은 첨부를 읽을 방법이 셸뿐이라 셸 두 항목을 끄지 않는다. 요청에 웹 주소가 있어 `--search`를 받은 턴은 웹 검색을 끄지 않는다. 연결한 제품 MCP 도구와 이미지 첨부(`-i`)는 그대로 쓴다.
+   - **Codex `NoTools` (#4998):** 읽기 전용 샌드박스는 셸 실행과 파일 읽기를 막지 않는다. 그래서 정책과 무관하게 `ToolProfile::NoTools`이면 `-c features.view_image=false`, `-c features.image_generation=false`, `-c agents.enabled=false`, `-c features.multi_agent_v2=false`, `-c features.shell_tool=false`, `-c features.unified_exec=false`, `-c web_search="disabled"`를 더한다. 예외는 둘이다. 이미지가 아닌 첨부가 있는 턴은 첨부를 읽을 방법이 셸뿐이라 셸 두 항목을 끄지 않는다. 요청에 웹 주소가 있어 `--search`를 받은 턴은 웹 검색을 끄지 않는다. `UnattendedReject`에는 두 예외를 모두 적용하지 않는다. Codex는 모르는 기능 이름이면 오류로 끝나지만, 폐기(`removed`)한 이름은 오류 없이 무시할 수 있다. 그러면 도구가 다시 켜져도 드러나지 않으므로, Codex 버전을 올릴 때 `NoTools` 실행의 도구 목록을 다시 확인한다. 연결한 제품 MCP 도구와 이미지 첨부(`-i`)는 그대로 쓴다.
 
 2. **보호 대상 격리 유지**
    - `ReadOnlyExplorer`는 `autonomy` 값과 무관하게 항상 `TurnPermissionPolicy::ReadOnly`로 고정해 오케스트레이터·탐색기 역할이 임의로 파일을 수정하지 못하게 막는다.

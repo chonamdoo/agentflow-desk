@@ -9880,6 +9880,8 @@ mod tests {
                 "-c",
                 "agents.enabled=false",
                 "-c",
+                "features.multi_agent_v2=false",
+                "-c",
                 "features.shell_tool=false",
                 "-c",
                 "features.unified_exec=false",

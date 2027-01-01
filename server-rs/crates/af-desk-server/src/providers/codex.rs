@@ -101,6 +101,8 @@ const CODEX_NO_TOOLS_ARGS: &[&str] = &[
     "features.image_generation=false",
     "-c",
     "agents.enabled=false",
+    "-c",
+    "features.multi_agent_v2=false",
 ];
 
 const CODEX_NO_SHELL_ARGS: &[&str] = &[
@@ -117,7 +119,9 @@ fn codex_no_tools_args(
     web_search_granted: bool,
 ) -> impl Iterator<Item = String> {
     let no_tools = request.permission.profile() == ToolProfile::NoTools;
-    let needs_shell_to_read_attachment = request.attachments.iter().any(|att| !att.is_image);
+    let needs_shell_to_read_attachment = request.permission.policy()
+        != TurnPermissionPolicy::UnattendedReject
+        && request.attachments.iter().any(|att| !att.is_image);
     [
         (no_tools, CODEX_NO_TOOLS_ARGS),
         (
