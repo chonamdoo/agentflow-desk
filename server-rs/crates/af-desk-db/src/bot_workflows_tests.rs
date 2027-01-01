@@ -1470,6 +1470,164 @@ mod handoff_guard_tests {
         }
         let _ = fs::remove_dir_all(&root);
     }
+
+    fn cancelled_event_count(db: &DeskDb, run_id: &str) -> i64 {
+        db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM events \
+                 WHERE type = 'workflow.run.cancelled' \
+                   AND json_extract(payload, '$.workflowRunId') = ?1",
+                [run_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("count cancelled events")
+    }
+
+    #[test]
+    fn cancel_workflow_run_appends_cancelled_event_only_on_transition() {
+        let (root, db) = open_test_db("cancel-event-once");
+        seed_bot_and_workflow(&db, "c15-bot", "c15-wf", "c15.txt");
+
+        for (label, status) in [
+            ("succeeded", "SUCCEEDED"),
+            ("failed", "FAILED"),
+            ("cancelled", "CANCELLED"),
+        ] {
+            let run_id = format!("c15-term-{label}");
+            db.start_bot_workflow_run("c15-bot", "c15-wf", &json!({ "workflowRunId": run_id }))
+                .expect("start terminal run");
+            let now = now_millis();
+            db.with_conn(|c| {
+                if status == "SUCCEEDED" {
+                    c.execute(
+                        "UPDATE workflow_runs \
+                         SET status = 'SUCCEEDED', completed_steps = step_count, state_seq = 1 \
+                         WHERE workflow_run_id = ?1",
+                        [&run_id],
+                    )?;
+                } else {
+                    c.execute(
+                        "UPDATE workflow_runs SET status = ?2 WHERE workflow_run_id = ?1",
+                        params![run_id, status],
+                    )?;
+                }
+                let queued = c.execute(
+                    "UPDATE workflow_handoffs SET state = 'queued', updated_at = ?2 \
+                     WHERE workflow_run_id = ?1",
+                    params![run_id, now],
+                )?;
+                assert_eq!(queued, 1, "{label}");
+                Ok(())
+            })
+            .expect("set terminal status and queued handoff");
+            let resp = db.cancel_workflow_run(&run_id).expect("late cancel");
+            assert_eq!(resp["workflowRunId"], run_id, "{label}");
+            assert_eq!(resp["status"], status, "{label}");
+            assert_eq!(cancelled_event_count(&db, &run_id), 0, "{label}");
+
+            let active_handoffs: i64 = db
+                .with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM workflow_handoffs \
+                         WHERE workflow_run_id = ?1 AND state IN ('queued', 'dispatched')",
+                        [&run_id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("count remaining handoffs");
+            assert_eq!(active_handoffs, 0, "{label}");
+        }
+
+        for (label, status) in [
+            ("running", "RUNNING"),
+            ("pending", "PENDING"),
+            ("waiting", "WAITING_HANDOFF"),
+            ("needs-you", "NEEDS_YOU"),
+        ] {
+            let run_id = format!("c15-active-{label}");
+            db.start_bot_workflow_run("c15-bot", "c15-wf", &json!({ "workflowRunId": run_id }))
+                .expect("start active run");
+            db.with_conn(|c| {
+                c.execute(
+                    "UPDATE workflow_runs SET status = ?2 WHERE workflow_run_id = ?1",
+                    params![run_id, status],
+                )?;
+                Ok(())
+            })
+            .expect("set active status");
+
+            let first = db.cancel_workflow_run(&run_id).expect("first cancel");
+            assert_eq!(first["workflowRunId"], run_id, "{label}");
+            assert_eq!(first["status"], "CANCELLED", "{label}");
+            assert_eq!(cancelled_event_count(&db, &run_id), 1, "{label}");
+
+            let second = db.cancel_workflow_run(&run_id).expect("second cancel");
+            assert_eq!(second["workflowRunId"], run_id, "{label}");
+            assert_eq!(second["status"], "CANCELLED", "{label}");
+            assert_eq!(cancelled_event_count(&db, &run_id), 1, "{label}");
+        }
+
+        let bot_run = db
+            .create_bot_run(
+                "c15-bot",
+                &json!({
+                    "domain": "custom",
+                    "prompt": "routine",
+                    "workflowId": "c15-wf"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create bot run");
+        let bot_run_id = bot_run["runId"].as_str().expect("runId").to_string();
+        let linked_wf_run_id: String = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT json_extract(payload_json, '$.workflowRunId') \
+                     FROM bot_run_events WHERE run_id = ?1 AND seq = 1",
+                    [&bot_run_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("read linked workflow run id");
+        let now = now_millis();
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE workflow_runs SET status = 'CANCELLED' WHERE workflow_run_id = ?1",
+                [&linked_wf_run_id],
+            )?;
+            c.execute(
+                "INSERT INTO bot_restart_continues \
+                 (kind, cut_id, resumed_id, bot_id, conversation_id, routine_id, state, reason, \
+                  starts, provider, account_id, estop_epoch, created_at_ms) \
+                 VALUES ('routine_run', ?1, NULL, 'c15-bot', NULL, 'c15-routine', 'pending', NULL, \
+                         0, 'claude', NULL, 0, ?2)",
+                params![bot_run_id, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed cancelled linked restart continue");
+
+        let linked_resp = db
+            .cancel_workflow_run(&linked_wf_run_id)
+            .expect("late cancel linked run");
+        assert_eq!(linked_resp["status"], "CANCELLED");
+        assert_eq!(cancelled_event_count(&db, &linked_wf_run_id), 0);
+        let (rc_state, rc_reason): (String, Option<String>) = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT state, reason FROM bot_restart_continues \
+                     WHERE kind = 'routine_run' AND cut_id = ?1",
+                    [&bot_run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .expect("read restart continue");
+        assert_eq!(rc_state, "closed");
+        assert_eq!(rc_reason.as_deref(), Some("stopped"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(all(test, unix))]
