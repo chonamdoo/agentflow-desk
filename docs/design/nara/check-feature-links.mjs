@@ -90,6 +90,13 @@ try {
     if (dev) url.searchParams.set("dev", dev);
     return url.href;
   };
+  const composerTool = async (frame, name) => {
+    const entry = frame.locator('[data-part="input"] button[data-more="composer"]').first();
+    if (await entry.isVisible()) {
+      await entry.click();
+      await frame.locator('[data-part="composer-tools"]').getByRole("button", { name, exact:true }).click();
+    } else await frame.locator('[data-part="input"]').getByRole("button", { name, exact:true }).first().click();
+  };
   const verifyComposerFlow = async ({ id, address, purpose, theme }) => {
     await index.goto(new URL(address, catalog).href);
     const frame = index.frameLocator("iframe");
@@ -130,13 +137,13 @@ try {
       assert.match(await flow.getByRole("timer").innerText(), /^\d+:\d{2}$/);
       await press("취소");
       await editor.fill("이전 초안");
-      await tool("말하기").click();
+      await composerTool(frame, "말하기");
       await press("허용");
       await press("녹음 완료");
       await flow.getByLabel("받아쓴 내용", { exact: true }).fill("취소할 내용");
       await press("취소");
       assert.equal(await editor.inputValue(), "이전 초안");
-      await tool("말하기").click();
+      await composerTool(frame, "말하기");
       await press("허용");
       await press("녹음 완료");
       const sample = await flow.getByLabel("받아쓴 내용", { exact: true }).inputValue();
@@ -198,6 +205,15 @@ try {
         await dot.first().waitFor();
         assert.equal(await dot.count(), 1, label);
         await dot.click();
+        if (label === "+ios-updateEntry" || label === "+android-updateEntry") {
+          const category = label === "+ios-updateEntry" ? "기기와 업데이트" : "기기";
+          const device = frame.locator('[data-part="settings-hub"] button').filter({ has: frame.locator(".releaseDot") });
+          assert.equal(await device.count(), 1, label);
+          assert.ok((await device.innerText()).includes(category), label);
+          await device.click();
+          const update = frame.getByRole("button", { name: /^업데이트/ }).filter({ has: frame.locator(".releaseDot") });
+          assert.equal(await update.count(), 1, label);
+        }
         await dot.click();
       }
       if (target.startsWith("update")) {
@@ -459,12 +475,27 @@ try {
     } else if (steps?.length) {
       const area = frame.locator('[data-detail="' + target.slice(6) + '"]');
       const start = await area.innerText();
+      if (target === "detail146" || target === "detail148") {
+        await area.evaluate(() => Object.defineProperty(navigator,"clipboard",{
+          configurable:true, value:{writeText:async text=>{window.copiedAnswer=text}},
+        }));
+      }
       let previous = start;
       for (const [operation, name, value] of steps) {
         const control = role => area.getByRole(role, { name, exact: true });
         if (operation !== "see") previous = await area.innerText();
         if (operation === "click") {
           await control("button").click();
+        } else if (operation === "disclose") {
+          const summary = area.getByText(name, { exact: true }).and(area.locator("summary"));
+          await summary.click();
+          assert.ok(await summary.evaluate(element => element.closest("details").open), label);
+        } else if (operation === "switch") {
+          const toggle = control("switch");
+          const before = await toggle.getAttribute("aria-checked");
+          assert.ok(["true", "false"].includes(before), label);
+          await toggle.click();
+          assert.equal(await toggle.getAttribute("aria-checked"), String(before === "false"), label);
         } else if (operation === "select") {
           await control("combobox").selectOption({ label: value });
         } else if (operation === "fill") {
@@ -474,8 +505,25 @@ try {
           await area.filter({ hasText: name }).waitFor();
         }
       }
+      if (target === "detail338") {
+        assert.equal(await area.getByRole("button", { name: /승인하고|다시 실행/ }).count(), 0, label);
+      }
       assert.notEqual(await area.innerText(), start, label);
       assert.ok(!previous.includes(steps.at(-1)[1]), label);
+      if (target === "detail146" || target === "detail148") {
+        const text = await area.evaluate(()=>window.copiedAnswer);
+        if (target==="detail146") {
+          const record=JSON.parse(text);
+          assert.equal(record.title,"운동 저장할 때 앱이 죽음");
+          assert.deepEqual(record.messages.map(row=>row.role),["user","assistant","user"]);
+        } else {
+          assert.match(text,/저장할 때 앱이 죽는대[\s\S]*여는 순서[\s\S]*오류가 나는 부분만/);
+        }
+      }
+      if (target === "detail143" || target === "detail325") {
+        await page.keyboard.press("Escape");
+        await area.locator("dialog[open]").waitFor({state:"detached"});
+      }
       if (["detail17", "detail102", "detail448", "detail515", "detail516", "detail523"].includes(target)) {
         assert.equal(await area.getByRole("button", { name: /^(모델마다 비교하기|놓친 것 모음|평가 문제 고치기|승인하기|말 보내기|Pixel 10 켜기|직접 조작|화면 누르기|글 입력)$/ }).count(), 0);
       }
@@ -1053,6 +1101,7 @@ try {
       assert.equal(await frame.getByTestId("routine-detail-timezone-rule").innerText(), "기존 규칙", `${label} rt-1 explicit revert`);
     }
     const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
+      : target === "action855" ? '[data-part="check-result"][data-case="passed"]'
       : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : target.startsWith("onboard") ? ".npg" : ".stage,.phone";
     const gallery = galleryScreens.find(([key]) => key === target);
     const content = gallery ? frame.getByTestId(gallery[3]) : frame.locator(settingsRoots.get(target) ?? selector).first();
@@ -1067,6 +1116,11 @@ try {
     assert.equal(rendered.light, theme === "light", label);
     assert.ok(rendered.text, label);
     assert.ok(rendered.fits, label);
+    if (target === "action855") {
+      assert.equal(await frame.locator('[data-part="check-result"]').count(), 1, label);
+      assert.equal(await content.locator("[data-result]").innerText(), "검사 명령 통과", label);
+      assert.equal(await content.locator('[data-part="behavior-check"]').innerText(), "동작 확인 안 됨", label);
+    }
     if (target === "action68" || target === "action481") {
       const shortcuts = target === "action68";
       const dialog = frame.getByRole("dialog", { name: shortcuts ? "키보드 단축키" : "대화 보관", exact: true });
@@ -1166,9 +1220,31 @@ try {
         await page.goto(catalog.href);
         await page.locator("#tabs").getByText("피처맵", { exact: true }).click();
         const desc = await page.locator("#desc").innerText();
-        assert.ok(desc.startsWith("575행 중 536행에 시안을 연결했습니다("), `desc count: ${desc}`);
-        assert.ok(desc.includes("세부 동작 469행[462/6/1] 외 67행[58/8/1]"), `desc breakdown: ${desc}`);
-        assert.ok(desc.includes("시안 연결 2행"), `desc linked state: ${desc}`);
+        const rows = await page.evaluate(() => map.map(row => [row[0], row[5], row[7]]));
+        const linked = rows.filter(([, , href]) => href).length;
+        const numbers = rows.map(([title]) => Number(title.match(/ · (\d+)행$/)?.[1]));
+        assert.equal(new Set(numbers).size, rows.length, "피처맵 행 중복");
+        for (const number of numbers) assert.ok(source[number-1]?.startsWith("|"), "문서에서 찾을 수 없는 행 " + number);
+        const rendered = await page.evaluate(() => {
+          const result = [];
+          const next = () => document.querySelector("#pager button:last-child");
+          do {
+            for (const article of document.querySelectorAll("#grid article")) {
+              const action = [...article.querySelectorAll("a")].find(a => a.textContent === "동작 열기 ↗");
+              result.push([article.querySelector("h2")?.innerText, Boolean(action)]);
+            }
+            if (!next() || next().disabled) break;
+            next().click();
+          } while (result.length <= map.length);
+          return result;
+        });
+        assert.equal(rendered.length, rows.length, "피처맵 목록과 원본");
+        assert.equal(rendered.filter(row => row[1]).length, linked, "동작 링크 개수");
+        assert.ok(desc.startsWith(`${rows.length}행 중 ${linked}행에 시안을 연결했습니다.`), "피처맵 설명과 동작 링크 개수");
+        for (const state of new Set(rows.map(row => row[1]))) {
+          const count = rows.filter(row => row[1] === state).length;
+          assert.ok(desc.includes(state + " " + count + "행"), "피처맵 분류와 설명 " + state);
+        }
         await page.locator("#q").fill("봇 메뉴");
         assert.ok(await page.locator("article").count() >= 1, "normal text filter works");
         assert.ok((await page.locator("article").first().innerText()).includes("봇 메뉴"));
@@ -1207,9 +1283,9 @@ try {
         const fpFrame = currentPreview(index);
         await fpFrame.locator("[data-testid=first-project-empty]").waitFor();
         const fpCheck = await fpFrame.locator("body").evaluate(() => {
-          const side = document.querySelector(".naraMenuDemoSide");
+          const side = document.querySelector("[data-testid=sidebar-add-project]").parentElement;
           const center = document.querySelector("[data-testid=first-project-empty]");
-          const sideBtns = [...side.querySelectorAll("button")].map(b => b.textContent.trim());
+          const sideBtns = [side.textContent.trim(), ...[...side.querySelectorAll("button")].map(b => b.title)];
           const centerText = center.innerText;
           return {
             sideBtns,
@@ -1221,7 +1297,7 @@ try {
           };
         });
         assert.deepEqual(fpCheck, {
-          sideBtns: ["+"],
+          sideBtns: ["프로젝트", "프로젝트 추가"],
           hasTitle: true,
           hasBody: true,
           hasAdd: true,
@@ -1255,7 +1331,7 @@ try {
             const labels = items.map(el => el.textContent.trim());
             const lastItem = items.at(-1);
             const lastDestructive = lastItem?.dataset?.destructive === "true";
-            const sideBadge = document.querySelector(".naraMenuDemoBadge")?.textContent?.trim() || "";
+            const sideBadge = document.querySelector("[data-part=bot-status]")?.textContent?.trim() || "";
             return {
               inBounds: mr.left >= 0 && mr.top >= 0 && mr.right <= innerWidth + 1 && mr.bottom <= innerHeight + 1,
               aligned,
@@ -1277,7 +1353,7 @@ try {
           assert.equal(m.fontOk, true, `${tag} font14`);
           assert.equal(m.hasHeader, false, `${tag} noHeader`);
           assert.equal(m.overflowX, false, `${tag} overflowX`);
-          assert.equal(m.sideBadge, "멈춤", `${tag} stopped badge`);
+          assert.equal(m.sideBadge, kind === "bot" ? "멈춤" : "", `${tag} stopped badge`);
           if (hasDestructive) assert.equal(m.lastDestructive, true, `${tag} destructive bottom`);
           if (kind === "bot") {
             assert.equal(m.labels.some(t => t.includes("멈추기") || t.includes("다시 켜기")), false, `${tag} no legacy pause label in bot menu`);
@@ -1303,7 +1379,10 @@ try {
             await index.keyboard.press("ArrowDown");
             await index.keyboard.press("Enter");
             await menuLoc.waitFor({ state: "detached" });
-            assert.match(await frame.locator(".naraPopupStatus").innerText(), /선택함:/, `${tag} enter selects`);
+            if (kind === "message") await frame.locator(".naraSideChatPanel").waitFor();
+            else if (kind === "bot") await frame.locator(".naraPopupStatus").filter({hasText:/복사/}).waitFor();
+            else if(kind==="thread")await frame.locator('.pinarea [data-testid="trigger-thread"]').waitFor();
+            else assert.equal(await frame.locator('.sidebar .project').nth(1).getAttribute('data-target-id'),"project-0",`${tag} project moved`);
             if (kind === "bot") {
               const roUrl = new URL(url);
               roUrl.searchParams.set("readOnly", "1");
@@ -1330,7 +1409,7 @@ try {
               const confirmBox = frame.getByTestId("action579-archive-confirm");
               await confirmBox.waitFor();
               const dt = await confirmBox.innerText();
-              assert.match(dt, /beta-sheet-bot을 삭제할까요\?/);
+              assert.match(dt, /한결을 삭제할까요\?/);
               assert.match(dt, /대화와 기억은 남아요/);
               assert.equal(/DELETE|archived|TURN_ACTIVE|ROUTING|denied|estop/.test(dt), false, `${tag} no jargon in routed confirm`);
               assert.equal(await frame.getByTestId("inspector-toggle-bot-state").innerText(), "봇 재개", `${tag} routed preserves paused state`);
@@ -1853,6 +1932,7 @@ try {
         await p.goto(u.href);
         const f = p.frameLocator("iframe").first();
         await f.locator('[data-part="input"] textarea').waitFor();
+        await f.locator("[data-pm-body] .naraPmCenterScroll").waitFor();
         return f;
       };
       for (const theme of themes) {
@@ -1884,7 +1964,7 @@ try {
           return Boolean(r && r.bottom <= lr.bottom + 2 && r.top >= lr.top - 2);
         });
         assert.equal(sentVisible, true, `pm sent visible:${theme}`);
-        const sentTime = await f.locator(".naraPmTurn").last().locator(".naraPmTurnMeta").innerText();
+        const sentTime = await f.locator(".naraPmTurn").last().locator("time").getAttribute("datetime");
         await f.getByTestId("work-task-back-to-pm").click();
         assert.equal(await pmTa.inputValue(), "PM 초안", `pm draft restored:${theme}`);
         await f.getByTestId("pm-relay-ack-btn").click();
@@ -1925,12 +2005,37 @@ try {
           ["screen=pmWorkTasks&platform=mac&layout=b", 400, 380],
           ["screen=pmWorkTasks&platform=web&layout=b", 500, 288],
           ["screen=pmWorkTasks&platform=phone&layout=b", 390, 844],
-          ["screen=pmWorkTasks&platform=phone&layout=a", 320, 480],
+          ["screen=pmWorkTasks&platform=phone&layout=a&pmDemo=results", 320, 480],
           ["screen=pmWorkTasks&platform=phone&device=web&layout=b", 568, 320],
         ]) {
           const mf = await openPm(q, w, h, theme);
           assert.equal(await mf.locator("body").evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `pm ox ${w}x${h}:${theme}`);
           assert.equal(await mf.locator('[data-part="input"] textarea').count(), 1, `pm input ${w}x${h}:${theme}`);
+          if (q.includes("platform=phone")) {
+            const field = mf.locator(".phonewrite textarea");
+            const fits = await field.evaluate(el => {
+              const rect = el.getBoundingClientRect();
+              const ctx = document.createElement("canvas").getContext("2d");
+              ctx.font = getComputedStyle(el).font;
+              return rect.width >= 150 && rect.width >= ctx.measureText(el.placeholder).width
+                && el.scrollHeight <= el.clientHeight + 1 && el.parentNode.scrollWidth <= el.parentNode.clientWidth + 1;
+            });
+            assert.ok(fits, `pm message ${w}x${h}:${theme}`);
+            if (w === 320) {
+              const row = mf.getByTestId("pm-result-row-slice-poster");
+              const evidence = row.locator(".naraPmEvidence");
+              assert.equal(await evidence.isVisible(), false);
+              await row.getByRole("button", { name:"근거 보기" }).click();
+              await evidence.waitFor();
+              await field.fill("표지 제목을 바꿔 주세요.");
+              assert.equal(await mf.locator(".phonewrite button").count(), 2);
+              await mf.locator("[data-more=composer]").click();
+              const menu = mf.locator("[data-part=composer-tools]");
+              await menu.getByRole("button", { name:/모델.*선택/ }).waitFor();
+              await menu.getByRole("button", { name:"닫기" }).click();
+              assert.equal(await field.inputValue(), "표지 제목을 바꿔 주세요.");
+            }
+          }
           if (q.includes("platform=mac")) {
             const field = mf.locator(".compose textarea");
             const width = await field.evaluate(el => el.getBoundingClientRect().width);
@@ -1942,10 +2047,9 @@ try {
         }
         const phf = await openPm("screen=pmWorkTaskDetail&platform=phone&layout=b&pmTask=slice-poster", 390, 844, theme);
         const phTa = phf.locator(".phonewrite textarea");
-        const phAttach = phf.locator('.phonewrite button[aria-label="첨부"], .phonewrite button[title="첨부"]').first();
         const before = await phTa.evaluate(el => el.getBoundingClientRect().width);
-        await phAttach.click();
-        await phAttach.click();
+        await composerTool(phf, "첨부");
+        await composerTool(phf, "첨부");
         assert.equal(await phf.locator(".naraPmAttachChip").count(), 2);
         assert.ok(await phTa.evaluate((el, width) => el.getBoundingClientRect().width >= width - 1, before), theme);
         await phTa.fill("줄바꿈 확인");
@@ -2316,7 +2420,7 @@ try {
       url.search = new URLSearchParams({ platform: "phone", device: "web", layout: "b", screen: "threadApprovals", size: "667x200", theme: "dark", approvals: "4" }).toString();
       await index.goto(url.href);
       const frame = currentPreview(index);
-      await frame.locator("[data-part=input] button[aria-label=첨부]").click();
+      await composerTool(frame, "첨부");
       await frame.getByText("검색 결과.png").click();
       await frame.locator(".inputChip").waitFor();
       await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
@@ -2521,13 +2625,33 @@ try {
     }
     await index.getByRole("button", { name: "최신 시안", exact: true }).click();
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
-    assert.equal(sizes.length, 31);
+    const presets = await index.evaluate(() => [...new Set(["phone","web","mac"].flatMap(NaraLayout.sizesFor))]);
+    assert.deepEqual([...sizes].sort(), presets.sort());
+    for (const size of ["320x480","400x380","500x288","568x320","667x200","859x720","860x720","1179x820","1180x820"]) {
+      assert.ok(sizes.includes(size), size);
+    }
     assert.equal(new Set(sizes).size, sizes.length);
     const routes = await index.evaluate(() => [
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1785 + 544);
+    const routeSources = await index.evaluate(() => ({
+      keys:[...shots,...steps,...details].map(row=>row[3]), links:map.filter(row=>row[7]).length, labels:labels.size,
+      mismatchedSteps:steps.flatMap(step=>{
+        const id=step[3].slice(1);
+        const alias={action58:58,action916:917}[id];
+        const entry=map.find(row=>alias?row[0].endsWith(" · "+alias+"행"):row[3].includes(step[3]));
+        const number=Number(entry?.[0].match(/(\d+)행$/)?.[1]);
+        const target=screenFrom(step[4]);
+        const linked=alias?target==="answerOne":NaraScreens.featureRows[id]===number&&NaraScreens.surfaces.get(id)?.title.startsWith(number+" · ");
+        return linked&&step[2].endsWith(" · "+number+"행")?[]:[{id,number,title:step[2],target}];
+      }),
+      lost:[...NaraScreens.surfaces.keys()].filter(id=>!rowsByScreen.has(id) && !shots.some(row=>screenFrom(row[4])===id))
+    }));
+    assert.equal(routes.length, routeSources.labels + routeSources.links);
+    assert.equal(new Set(routeSources.keys).size, routeSources.keys.length);
+    assert.deepEqual(routeSources.lost, []);
+    assert.deepEqual(routeSources.mismatchedSteps, []);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -2583,11 +2707,12 @@ try {
             if (previewLink(raw) !== wanted.href) throw Error(raw + " " + preset + " " + color);
             count++;
           }
-          const links = document.querySelectorAll("#grid a, #compare");
+          const links = [...document.querySelectorAll("#grid a, #compare")].filter(link=>decodeURI(new URL(link.href).pathname).endsWith("/Nara-설정-비교.html"));
           if (links.length < 2) throw Error("시안 링크 누락");
           for (const link of links) {
             const url = new URL(link.href);
-            if (url.searchParams.get("size") !== preset || url.searchParams.get("theme") !== color) throw Error(url.href);
+            const expected = supported(url.searchParams.get("platform") || "mac",preset) ? preset : null;
+            if (url.searchParams.get("size") !== expected || url.searchParams.get("theme") !== color) throw Error(url.href);
           }
         }
       }
@@ -2616,7 +2741,9 @@ try {
         assert.equal(params.has("web"), platform === "web", variant);
         assert.equal(params.get("phone"), platform === "phone" ? device || (layout === "a" ? "android" : "ios") : null, variant);
         assert.equal(await index.locator("#size").inputValue(), initialSize);
-        const supported = new Set(await index.locator("#screen option").evaluateAll(options => options.map(o => o.value)));
+        const selectable = await index.locator("#screen option").evaluateAll(options => options.map(o => o.value));
+        const supported = new Set(selectable);
+        assert.equal(supported.size, selectable.length, variant + " 시안 주소 중복");
         assert.deepEqual([...screens].filter(id => !supported.has(id)), [], variant);
         if (screen === "answerLong") {
           const thread = body.locator(".threadDock").first();
@@ -2693,7 +2820,7 @@ try {
             if (question) {
               const card = doc.querySelector(".replyCard");
               const composer = doc.querySelector(".compose>div,.phonewrite");
-              const attach = composer.querySelector("button[aria-label=첨부]");
+              const attach = composer.querySelector("button[aria-label=첨부],button[data-more=composer]");
               const message = composer.querySelector("textarea");
               const answer = card.querySelector(".replyWrite textarea");
               const choices = card.querySelectorAll("[role=checkbox]");
@@ -2768,7 +2895,7 @@ try {
         assert.equal(new URL(index.url()).searchParams.get("recording"), "1");
         await voice.waitFor();
         await voice.getByText("취소", { exact: true }).click();
-        await body.getByRole("button", { name: "말하기", exact: true }).first().click();
+        await composerTool(body, "말하기");
         await body.getByText("마이크 사용 권한", { exact: true }).waitFor();
         assert.equal(await voice.count(), 0);
         await index.click("#reset");
@@ -2781,12 +2908,13 @@ try {
     await index.goto(new URL("index.html?at=ask_q&dev=Android&size=344x882&theme=light", catalog).href);
     await index.waitForURL(url => url.searchParams.get("screen") === "answerTask");
     assert.equal(await index.locator("#size").inputValue(), "344x882");
-    for (const [key, value] of [["platform", "mobileWeb"], ["theme", "dark"], ["screen", "answerLong"], ["size", "500x400"]]) {
+    for (const [key, value] of [["platform", "mobileWeb"], ["theme", "dark"], ["screen", "answerLong"], ["size", "568x320"]]) {
       await index.locator("#" + key).selectOption(value);
     }
     await index.reload();
     assert.deepEqual(await index.evaluate(() => [platform.value, theme.value, screenPick.value, size.value]),
-      ["mobileWeb", "dark", "answerLong", "500x400"]);
+      ["mobileWeb", "dark", "answerLong", "568x320"]);
+    assert.ok(await index.locator('#size option[value="500x400"]').evaluate(n=>n.hidden));
     assert.deepEqual(errors, []);
     dimensions = {
       routes: routes.length,
@@ -2887,10 +3015,11 @@ try {
             assert.ok(viewerBottom.scrollTop > 0 && viewerBottom.h > 0 && viewerBottom.end >= -1, `dp:${plat}:${w}x${h}:${theme} viewer bottom ${JSON.stringify(viewerBottom)}`);
             if (w === 400) {
               const body = viewer.locator(".naraPreviewBody");
-              const strip = f.locator(".naraPreviewFileStrip");
-              await strip.getByRole("button", { name: "노트북" }).click();
+              const picker = f.getByRole("combobox", { name: "결과 파일 선택" });
+              assert.equal(await f.locator(".naraPreviewFileStrip").isVisible(), false);
+              await picker.selectOption({label:"노트북"});
               assert.ok(await body.evaluate(n => n.scrollTop <= 1), `dp:${theme} changed file starts at top`);
-              await strip.getByRole("button", { name: "HTML" }).click();
+              await picker.selectOption({label:"HTML"});
               const source = viewer.getByTestId("file-viewer-mode-source");
               const find = viewer.getByTestId("file-viewer-find-input");
               await source.click();
@@ -2946,9 +3075,11 @@ try {
             assert.ok(midScroll > 0, `dp:${plat}:${w}x${h}:${theme} midScroll > 0`);
             await f.locator('.naraPreviewOutRow[data-select-format="html"]').evaluate(b => b.click());
             assert.deepEqual(await readDockState(f), { expanded: "true", dockVisible: true, chatVisible: false }, `dp:${plat}:${w}x${h}:${theme} open html`);
-            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "차트" }).click();
-            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "표" }).click();
-            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "노트북" }).click();
+            const picker = f.getByRole("combobox", { name: "결과 파일 선택" });
+            for (const label of ["차트","표","노트북"]) {
+              if (await picker.isVisible()) await picker.selectOption({label});
+              else await f.locator(".naraPreviewFileStrip").getByRole("button", { name:label }).click();
+            }
             assert.ok((await viewer.innerText()).includes("72.7%"), `dp:${plat}:${w}x${h}:${theme} nb 72.7%`);
             await f.getByTestId("nara-dock-back").click();
             await p.waitForTimeout(80);
@@ -3224,14 +3355,19 @@ try {
           iframe.style.height = "400px";
           iframe.contentWindow.dispatchEvent(new Event("resize"));
         });
-        await rf.locator(".phone").waitFor();
-        assert.equal(await rf.locator(".app").count(), 0, `dp:resizeB:${theme} phone unmounts app`);
-        const escSwallowedOnPhone = await rf.locator(".phone").evaluate(() => {
-          const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-          window.dispatchEvent(ev);
-          return ev.defaultPrevented;
-        });
-        assert.equal(escSwallowedOnPhone, false, `dp:resizeB:${theme} escape not swallowed on phone`);
+        await rf.locator(".app.tightDesk").waitFor();
+        assert.equal(await rf.locator(".phone").count(), 0, `dp:resizeB:${theme} keeps desktop preview`);
+        const smallViewer = rf.getByTestId("desktop-preview-expanded");
+        assert.equal(await smallViewer.getAttribute("data-format"), "svg");
+        assert.ok(await smallViewer.evaluate(el => {
+          const r = el.closest("dialog").getBoundingClientRect();
+          return r.left >= -1 && r.right <= innerWidth + 1 && r.top >= -1 && r.bottom <= innerHeight + 1;
+        }));
+        await p.keyboard.press("Escape");
+        await rf.locator(".previewLarge").waitFor({state:"hidden"});
+        assert.equal(await rViewer.count(), 1);
+        await rViewer.getByTestId("desktop-preview-expand").click();
+        await smallViewer.waitFor();
         await p.evaluate(() => {
           const iframe = document.querySelector("iframe");
           iframe.style.width = "1100px";
@@ -3243,13 +3379,13 @@ try {
         const focusedCloseOnRemount = await rf.locator(".app").evaluate(() =>
           document.activeElement?.hasAttribute("data-fv-close-expand")
         );
-        assert.equal(focusedCloseOnRemount, true, `dp:resizeB:${theme} remount expanded focuses close`);
+        assert.equal(focusedCloseOnRemount, true, `dp:resizeB:${theme} restored expansion focuses close`);
         await rf.getByTestId("desktop-preview-restore").click();
         await rf.locator(".previewLarge").waitFor({ state: "hidden" });
-        assert.equal(await rViewer.getAttribute("data-format"), "svg", `dp:resizeB:${theme} remount keeps svg`);
-        assert.equal(await rComposer.inputValue(), "재생성 초안 유지", `dp:resizeB:${theme} remount keeps draft`);
+        assert.equal(await rViewer.getAttribute("data-format"), "svg", `dp:resizeB:${theme} resize keeps svg`);
+        assert.equal(await rComposer.inputValue(), "재생성 초안 유지", `dp:resizeB:${theme} resize keeps draft`);
         const rScrollAfterB = await rf.locator(".historyLog").evaluate(el => el.scrollTop);
-        assert.ok(Math.abs(rScrollAfterB - rScrollB) <= 1, `dp:resizeB:${theme} remount keeps scroll ${rScrollB}->${rScrollAfterB}`);
+        assert.ok(Math.abs(rScrollAfterB - rScrollB) <= 1, `dp:resizeB:${theme} resize keeps scroll ${rScrollB}->${rScrollAfterB}`);
         await rViewer.getByRole("button", { name: "배율 확대", exact: true }).click();
         assert.ok((await rViewer.innerText()).includes("125%"), `dp:resizeB:${theme} single click zoom 125% no dup handler`);
         assert.ok(!(await rViewer.innerText()).includes("150%"), `dp:resizeB:${theme} no double zoom`);
@@ -3632,8 +3768,8 @@ try {
       requestsCount: requests.length,
       coverage: audit,
     }));
-    assert.equal(rows.length, 583);
-    assert.equal(requestsCount, 44);
+    const sourceRequestCount = readFileSync(new URL("REQUESTS.md", import.meta.url), "utf8").split("\n").filter(line => line.startsWith("| ")).slice(2).length;
+    assert.equal(requestsCount, sourceRequestCount);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -3642,7 +3778,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1785);
+    assert.deepEqual(ids, new Set(await index.evaluate(() => [...labels.keys()])));
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -3657,25 +3793,37 @@ try {
       if (section !== "9" && /^\| [^ |:-].*\|$/.test(text) && !/^\|[ :|-]+$/.test(source[i + 1])) expected.add(i + 1);
     }
     const jobs = [];
+    const noScreen = new Set(["서버", "정책", "노출 제한", "제외"]);
+    const retired = new Set([64, 457, 459, 473, 474, 576, 648, 649, 653]);
+    const linkedStates = new Set(["시안 동작 확인", "일부 확인", "시안 연결", "설계만 있음", "보완 시안", "코드 경로 확인",
+      "웹 설정 · 시안 보완", "화면 보완", "일부 연결 · 설계 보완", "시안 보완", "추가 경로 보완 시안", "정책 차이 확인",
+      "기존 설정 · 문구와 실패 시안", "속도 표시 경로 확인 · 추가 모드 시안", "현재 제한과 다음 설계", "전달 단계 시안",
+      "기존 진입과 보완 시안", "설계 보완", "웹 목록 있음 · 연결 보완", "연결 누락 보고 · 보완 시안"]);
+    assert.equal(rows.length, expected.size);
     for (const [label, title, criteria, refs, , state, result, href] of rows) {
       const line = Number(label.match(/(\d+)행$/)?.[1]);
       const section = source.slice(0, line).reverse().find(s => /^#+ [0-9]/.test(s))?.split(" ")[1];
-      assert.equal(label.split(" · ")[1], section, label);
+      assert.equal(label.split(" · ").at(-2), section, label);
       assert.ok(!seen.has(line) && /^\| [^ |:-].*\|$/.test(source[line - 1]), label);
       assert.ok(!/^\|[ :|-]+$/.test(source[line]), label);
-      if ([56, 58, 59, 65, 67, 221, 229, 579, 580, 583, 645, 691, 704, 823, 833, 894, 895, 917, 943, 950, 951, 1006, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090].includes(line)) {
+      if (retired.has(line)) {
+        assert.equal(state, "제외", label);
+        assert.equal(criteria, "신규 시안에서 제외한 조작입니다. 이전 식별자는 원본 문서에서만 관리합니다.", label);
+      } else {
         const cell = source[line - 1].split("|").at(-2).trim().replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+        assert.notEqual(state, "제외", label);
         assert.equal(criteria, cell, label);
       }
+      assert.equal(new Set(refs).size, refs.length, label);
       seen.add(line);
       assert.ok(title && result, label);
       assert.ok(refs.every(id => ids.has(id)), label);
       if (!href) {
-        assert.ok(["서버", "정책", "노출 제한", "제외"].includes(state), label);
+        assert.ok(noScreen.has(state), label);
         assert.equal(refs.length, 0, label);
         continue;
       }
-      assert.ok(refs.length > 0 && ["시안 동작 확인", "일부 확인", "시안 연결"].includes(state), label);
+      assert.ok(refs.length > 0 && linkedStates.has(state), label);
       for (const theme of themes) {
         const url = new URL(href.replace("THEME", theme), catalog);
         assert.equal(url.pathname, new URL("Nara-설정-비교.html", catalog).pathname, label);
@@ -3683,7 +3831,7 @@ try {
       }
     }
     assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
-    assert.equal(jobs.length, 544 * themes.length);
+    assert.equal(jobs.length, rows.filter(row => linkedStates.has(row[5])).length * themes.length);
     for (const prefix of composerPrefixes) {
       for (const purpose of composerPurposes) {
         const id = "+" + prefix + purpose;
@@ -4439,13 +4587,17 @@ try {
           const co = doc.querySelector(".compose>div,.phonewrite");
           const cs = getComputedStyle(co);
           const minHit = isAndroid ? 48 : 44;
-          const attach = co.querySelector('button[title="첨부"],button[aria-label="첨부"]');
+          const attach = co.querySelector('button[title="첨부"],button[aria-label="첨부"],button[data-more="composer"]');
           const mic = co.querySelector('button[title="말하기"],button[aria-label="말하기"]');
           const send = co.querySelector('button[title="메시지 보내기"],button[aria-label="메시지 보내기"]');
-          const ar = attach.getBoundingClientRect(), mr = mic.getBoundingClientRect(), sbr = send.getBoundingClientRect(), tr = ta.getBoundingClientRect(), cr = co.getBoundingClientRect();
+          const ar = attach.getBoundingClientRect(), mr = mic?.getBoundingClientRect(), sbr = send.getBoundingClientRect(), tr = ta.getBoundingClientRect(), cr = co.getBoundingClientRect();
+          const picker = co.querySelector("[data-part=model-mode]")?.getBoundingClientRect();
           const ctrlOk = phone
-            ? ar.right <= tr.left + 1 && tr.right <= mr.left + 1 && mr.right <= sbr.left + 1
-              && ar.height >= minHit && ar.width >= minHit && mr.height >= minHit && mr.width >= minHit && sbr.height >= 48 && sbr.width >= 48
+            ? ar.right <= tr.left + 1 && tr.width >= 150 && tr.right <= (picker || mr || sbr).left + 1
+              && (!picker || (picker.width >= minHit && picker.height >= minHit && picker.right <= (mr || sbr).left + 1))
+              && (mr ? mr.right <= sbr.left + 1 && mr.width >= minHit && mr.height >= minHit :
+                attach.dataset.more === "composer" && attach.getAttribute("aria-haspopup") === "dialog")
+              && ar.height >= minHit && ar.width >= minHit && sbr.height >= 48 && sbr.width >= 48
             : ar.left >= cr.left - 1 && ar.bottom <= cr.bottom + 1 && mr.bottom <= cr.bottom + 1 && sbr.bottom <= cr.bottom + 1;
           const tabs = [...doc.querySelectorAll(".phonetabs button")];
           const tabsOk = !phone || (tabs.length === 3 && tabs.every(t => {

@@ -1,0 +1,1361 @@
+.netline {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  flex: none;
+  min-width: 0;
+  background: var(--lift);
+  font-size: 13px;
+  color: var(--fg2);
+  min-height: 40px;
+  padding: 3px 16px;
+  white-space: nowrap;
+}
+.netline svg {
+  color: var(--fg3);
+}
+.netline time {
+  font-size: 12px;
+  flex: none;
+}
+.netlabel {
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.netline button {
+  min-height: 29px;
+  flex: none;
+  padding: 0 11px;
+  background: var(--sel);
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--fg);
+  margin-left: 4px;
+  border-radius: 9px;
+}
+.netline button:hover {
+  background: var(--s3);
+}
+.spin {
+  animation: spinning 1.7s linear infinite;
+}
+@keyframes spinning {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}
+.phone .netline {
+  padding: 0 12px;
+  gap: 7px;
+  min-height: var(--hit);
+}
+.phone .netline button {
+  min-height: var(--hit);
+  padding-inline: 5px;
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  margin: 0;
+}
+.phone .phonewrite input {
+  min-width: 0;
+}
+@media (max-width: 440px) {
+  .netline {
+    padding-inline: 9px;
+    gap: 6px;
+  }
+  .netline button {
+    margin: 0;
+  }
+}
+@media (max-width: 345px) {
+  .phone .netline {
+    padding-inline: 7px;
+    gap: 5px;
+  }
+  .netline time {
+    font-size: 11.5px;
+  }
+}
+@media (max-height: 400px) {
+  .phone:has(.netline) .phoneheader {
+    min-height: 48px;
+  }
+  .phone:has(.draftnote) .phonebody {
+    scrollbar-width: none;
+  }
+}
+.signin {
+  margin-top: 20px;
+}
+.authstate {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+  word-break: keep-all;
+}
+.signin strong {
+  font-weight: 500;
+  display: block;
+  margin: 6px 0 22px;
+  color: var(--fg2);
+  overflow-wrap: anywhere;
+}
+.signin p,
+.signin label {
+  font-size: 14px;
+  color: var(--fg2);
+  margin: 9px 0 17px;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.signin label span {
+  color: var(--fg3);
+}
+.signin .line {
+  margin-top: 22px;
+  flex-wrap: wrap;
+}
+.signin input {
+  min-height: 40px;
+}
+.accountrows .grow small,
+.accountrows .grow b {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 450px) {
+  .editor.signin {
+    padding: 16px;
+  }
+  .signin .line {
+    gap: 4px;
+  }
+  .signin button {
+    min-height: 40px;
+  }
+  .signin .primary {
+    padding: 0 10px;
+  }
+}
+.hubtools {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 9px;
+  border-top: 1px solid var(--line);
+  padding-top: 9px;
+}
+.hubtools button {
+  min-height: 38px;
+  padding: 0 14px;
+  gap: 13px;
+  font-size: 13.5px;
+}
+.hubtools svg,
+.hubtabs button {
+  color: var(--fg3);
+}
+.hubtabs {
+  display: flex;
+  margin: 18px 0;
+}
+.hubtabs button {
+  min-height: 29px;
+  padding: 0 16px;
+}
+.accountDetail .email {
+  margin-right: 9px;
+}
+.accountDetail h2 {
+  overflow-wrap: anywhere;
+}
+.hubhead {
+  flex-wrap: wrap;
+}
+.hubhead h2 {
+  flex: 1;
+  min-width: 110px;
+}
+.provider .grow b {
+  display: block;
+}
+.pin {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-left: -7px;
+}
+.finder {
+  margin: 16px 0;
+}
+.finder .search {
+  flex: 1;
+  min-width: 90px;
+}
+.finder button {
+  font-size: 13px;
+}
+.accountrows p {
+  font-size: 13px;
+  color: var(--fg3);
+  padding: 15px 0;
+}
+.accountDetail .rule.prefrows {
+  margin-top: 14px;
+}
+.accountDetail .editor.form {
+  margin-top: 13px;
+  padding: 16px;
+}
+.form label {
+  margin: 9px 0;
+}
+.form label:first-child {
+  margin-top: 0;
+}
+.form .select {
+  display: flex;
+  margin-top: 6px;
+  background: var(--s2);
+  max-width: 100%;
+}
+.form .between {
+  flex-wrap: wrap;
+}
+.form .line {
+  margin-top: 14px;
+}
+.form summary {
+  padding: 0;
+  margin-top: 8px;
+}
+.hues {
+  display: flex;
+  gap: 1px;
+}
+.hues button {
+  height: 28px;
+  width: 28px;
+  min-height: 28px;
+  justify-content: center;
+  padding: 0;
+  color: var(--ink);
+  background: radial-gradient(closest-side, var(--hue) 67%, transparent 70%);
+  border-radius: 99px;
+}
+.hues button[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px var(--fg3);
+}
+.deviceCode {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px 7px 16px;
+  background: var(--well);
+  border-radius: 10px;
+}
+.deviceCode code {
+  letter-spacing: 1px;
+  font-size: 16px;
+}
+.deviceCode button {
+  font-size: 13px;
+}
+.altLogin {
+  margin-right: auto;
+}
+.accountDetail .prefrows .row {
+  flex-wrap: wrap;
+}
+.prefrows .grow {
+  min-width: 112px;
+}
+.usage .filter {
+  flex-wrap: wrap;
+}
+.filter .select {
+  max-width: 190px;
+  overflow-wrap: anywhere;
+}
+.foldlist .hubtools {
+  flex-direction: row;
+  border: 0;
+  margin: 0 0 8px;
+  padding: 0;
+  justify-content: flex-end;
+}
+.foldlist .accountDetail .subtitle {
+  display: flex;
+  margin-top: 16px;
+}
+.foldlist .accountDetail > .line + .between {
+  margin-top: 14px;
+}
+.foldlist .editor.form {
+  background: var(--s2);
+}
+.foldlist .editor.form input {
+  background: var(--well);
+}
+@media (max-width: 1050px) {
+  .accountDetail .email {
+    display: block;
+  }
+  .provider {
+    gap: 9px;
+    padding-inline: 9px;
+  }
+  .signin .line {
+    gap: 4px;
+  }
+  .signin button {
+    font-size: 13px;
+  }
+}
+@media (max-width: 560px) {
+  .filter .select {
+    max-width: 135px;
+    white-space: normal;
+  }
+  .hubtools button,
+  .accountDetail button:not(.switch, .icon, .hues button) {
+    min-height: 40px;
+  }
+  .accountDetail .email {
+    display: block;
+  }
+  .signin .altLogin {
+    padding-inline: 5px;
+  }
+  .signin .line {
+    gap: 2px;
+  }
+  .hubtabs button {
+    padding-inline: 15px;
+  }
+  .accountDetail .manage {
+    flex-wrap: wrap;
+  }
+  .accountDetail .row {
+    padding-inline: 10px;
+  }
+  .accountrows {
+    padding-inline: 6px;
+  }
+  .accountDetail .rule .row {
+    flex-wrap: wrap;
+  }
+  .accountDetail .rule .grow {
+    min-width: 110px;
+  }
+}
+.scoped .row {
+  flex-wrap: wrap;
+}
+.scoped .select {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.model {
+  min-width: 0;
+}
+.model span {
+  max-width: 255px;
+}
+.accountDetail .manage button {
+  font-size: 13px;
+}
+.signin .altLogin {
+  color: var(--fg3);
+}
+.hubhead + .editor {
+  margin-top: 18px;
+}
+.usage .filter .segment button {
+  padding: 0 10px;
+}
+.usage .filter .select {
+  font-size: 13px;
+  max-width: 174px;
+}
+.dailyTable {
+  --cols: minmax(0, 2fr) repeat(4, minmax(0, 1fr));
+  font-variant-numeric: tabular-nums;
+}
+.dailyTable.money {
+  --cols: 1fr auto;
+}
+.stathead,
+.statrow {
+  width: 100%;
+  display: grid;
+  grid-template-columns: var(--cols);
+  text-align: right;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 7px;
+}
+.stathead {
+  color: var(--fg3);
+  font-size: 12px;
+  padding-block: 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.statrow {
+  font-size: 13.5px;
+  border-radius: 8px;
+}
+.statrow:hover {
+  background: var(--hov);
+}
+.stathead span:first-child,
+.statrow .line {
+  text-align: left;
+}
+.statrow .line .grow {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  overflow-wrap: anywhere;
+}
+.statrow small {
+  font-size: 12px;
+  color: var(--fg3);
+}
+.statrow b {
+  font-weight: 550;
+  color: var(--fg);
+}
+.statrow .compactstats {
+  display: none;
+}
+.quotagrid h3,
+.quotagrid .hint,
+.quotagrid b,
+.quotagrid small {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 735px) {
+  .usage .filter {
+    gap: 6px;
+    padding-bottom: 10px;
+  }
+  .usage .filter .select {
+    font-size: 12px;
+    max-width: 136px;
+    min-height: 30px;
+    padding-inline: 8px;
+    gap: 5px;
+    white-space: normal;
+  }
+  .usage .filter .segment button {
+    font-size: 12.5px;
+    padding-inline: 8px;
+  }
+  .stathead,
+  .statrow .col {
+    display: none;
+  }
+  .statrow {
+    grid-template-columns: 1fr auto;
+    padding: 10px 2px;
+    gap: 4px;
+  }
+  .statrow .compactstats {
+    display: block;
+    grid-column: 1 / -1;
+    text-align: left;
+    margin-left: 29px;
+    word-break: keep-all;
+  }
+  .statrow + .statrow {
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+  }
+}
+@media (max-width: 545px) {
+  .usage .filter .segment {
+    order: -2;
+  }
+  .usage .filter .icon {
+    order: -1;
+    margin-left: auto;
+    margin-right: 0;
+  }
+  .usage .filter .grow {
+    display: none;
+  }
+  .usage .filter {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  }
+  .usage .filter .segment {
+    grid-column: 1 / 3;
+    width: fit-content;
+  }
+  .usage .filter .select {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+    justify-content: space-between;
+    overflow-wrap: anywhere;
+    font-size: 12px;
+  }
+  .usage .filter .select:last-of-type {
+    max-width: 108px;
+  }
+  .usage .filter:has(.select:nth-of-type(3)) .select {
+    font-size: 11.5px;
+    padding-inline: 6px;
+    gap: 1px;
+  }
+  .usage .filter:has(.select:nth-of-type(3)) {
+    grid-template-columns: 1.25fr 1fr 1fr;
+  }
+}
+@media (max-height: 450px) {
+  .usage .modalhead {
+    height: 44px;
+  }
+  .usage .filter {
+    padding-bottom: 4px;
+  }
+  .phone .usage .filter .segment button {
+    min-height: 26px;
+  }
+}
+.launchtitle {
+  margin: 11px 0 6px;
+  min-height: 31px;
+  flex-wrap: wrap;
+}
+.launchtitle .select {
+  background: var(--lift);
+  max-width: 55%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.launchgroup {
+  background: var(--lift);
+  border-radius: 14px;
+  padding: 0 15px;
+}
+.foldlist .launchgroup {
+  background: var(--s2);
+}
+.launchgroup > div,
+.entry {
+  min-height: 56px;
+  padding: 9px 0;
+  display: flex;
+  align-items: center;
+  font-size: 14px;
+  gap: 12px;
+}
+.launchgroup > * + * {
+  border-top: 1px solid var(--line);
+}
+.entry span {
+  width: 86px;
+  flex: none;
+}
+.entry input,
+.envform input {
+  background: var(--well);
+  color: var(--fg);
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  font:
+    13px / 1.35 ui-monospace,
+    monospace;
+  padding: 8px 10px;
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+}
+.launch input:focus {
+  border-color: var(--fg3);
+}
+.launch input::placeholder {
+  color: var(--fg3);
+  opacity: 1;
+}
+.envline button {
+  font-size: 13px;
+  padding-inline: 10px;
+  background: var(--s2);
+}
+.launchtitle .resetprefs {
+  color: var(--fg3);
+  font-size: 13px;
+  padding: 0 2px 0 10px;
+}
+.envvalue {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.envform {
+  flex-direction: column;
+  align-items: stretch !important;
+}
+.envform .line {
+  justify-content: flex-end;
+}
+.pathhint {
+  display: block;
+  margin: 9px 2px;
+  line-height: 1.5;
+  font-size: 12.5px;
+}
+.savebar {
+  margin: 14px 0 8px;
+}
+@media (max-width: 1000px) {
+  .hubtabs button {
+    padding-inline: 11px;
+  }
+  .launch .entry span {
+    width: 72px;
+  }
+}
+@media (max-width: 480px) {
+  .entry {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .entry input {
+    flex: auto;
+  }
+  .launchgroup {
+    padding-inline: 12px;
+  }
+  .hubtabs .segment {
+    width: 100%;
+  }
+  .hubtabs .segment button {
+    flex: 1 0 auto;
+    padding-inline: 6px;
+    min-height: 35px;
+  }
+  .savebar {
+    flex-wrap: wrap;
+  }
+}
+.phone .mobileUsage {
+  --space: 18px;
+  width: 100%;
+  height: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.mobileUsage .useScroll {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.mobileUsage .usagecontent {
+  overflow: visible;
+  padding-top: 5px;
+}
+.metricSwitch,
+.usageMode {
+  margin: 4px var(--space) 10px;
+}
+.mobileUsage .metricSwitch .segment {
+  display: flex;
+  width: 100%;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--lift);
+}
+.phone .metricSwitch button {
+  flex: 1;
+  min-height: var(--hit);
+  font-size: 15px;
+  border-radius: 11px;
+}
+.mobileUsage .usageMode {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 0;
+  margin-bottom: 9px;
+  justify-content: space-between;
+}
+.mobileUsage .usageMode .segment {
+  background: transparent;
+  gap: 18px;
+  padding: 0;
+}
+.phone .usageMode .segment button {
+  padding: 0;
+  background: none;
+  border-radius: 0;
+  color: var(--fg3);
+  font-size: 15px;
+  font-weight: 500;
+  min-height: var(--hit);
+  box-shadow: none;
+}
+.phone .usageMode .segment button.on {
+  font-weight: 650;
+  color: var(--fg);
+  box-shadow: inset 0 -2px var(--fg);
+}
+.phone .usageMode > button {
+  gap: 2px;
+  min-width: 0;
+  justify-content: flex-end;
+  font-size: 13px;
+  padding: 0;
+}
+.mobileFilter {
+  margin: 0 var(--space) 12px;
+  padding: 3px 10px;
+  background: var(--lift);
+  border-radius: 14px;
+}
+.mobileFilter .row {
+  padding: 5px;
+  min-height: var(--hit);
+}
+.mobileFilter .select {
+  min-height: var(--hit);
+  max-width: 65%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.phone .mobileFilter button {
+  min-height: var(--hit);
+}
+.mobileUsage .report .headStat {
+  margin: 0;
+  flex-wrap: wrap;
+}
+.phone .mobileUsage .headStat button.icon {
+  width: var(--hit);
+  min-width: var(--hit);
+  min-height: var(--hit);
+}
+.phone .mobileUsage .headStat .line b {
+  font-size: 14px;
+}
+.phone .mobileUsage .headStat .segment button {
+  padding-inline: 7px;
+  min-width: var(--hit);
+  min-height: var(--hit);
+}
+.mobileUsage .headStat .line {
+  margin-left: -7px;
+}
+.mobileUsage .total {
+  margin: 10px 0 15px;
+}
+.mobileUsage .total strong {
+  font-size: 29px;
+}
+.mobileUsage .bars {
+  height: 135px;
+}
+.mobileUsage .bars small {
+  font-size: 11px;
+}
+.mobileUsage .parts {
+  margin: 17px 0 26px;
+}
+.phone .mobileUsage .statrow {
+  padding: 13px 1px;
+  font-size: 15px;
+  min-height: var(--hit);
+}
+.mobileUsage .statrow small {
+  font-size: 13px;
+}
+.mobileUsage .statrow .compactstats {
+  font-size: 12px;
+}
+.mobileUsage .statrow .line .grow {
+  gap: 1px 7px;
+}
+.phone .phoneheader button[aria-expanded="true"] {
+  color: var(--blue);
+}
+@media (max-width: 359px) {
+  .phone .mobileUsage {
+    --space: 14px;
+  }
+  .phone .mobileUsage .headStat .line b {
+    font-size: 12px;
+  }
+  .phone .mobileUsage .headStat button.icon {
+    min-width: 27px;
+    width: 27px;
+  }
+  .phone .mobileUsage .headStat .segment button {
+    font-size: 12px;
+    min-width: 0;
+    padding-inline: 6px;
+  }
+  .mobileUsage .total strong {
+    font-size: 25px;
+  }
+  .mobileUsage .total small {
+    font-size: 12px;
+  }
+}
+@media (max-height: 430px) {
+  .phone .mobileUsage .metricSwitch button {
+    min-height: 34px;
+  }
+  .metricSwitch {
+    margin: 0 var(--space) 4px;
+  }
+  .mobileUsage .usageMode {
+    margin-bottom: 2px;
+  }
+}
+.netline.cached {
+  background: color-mix(in srgb, var(--amb) 8%, var(--bg));
+}
+.netline.cached > svg,
+.netline.cached .netlabel {
+  color: var(--amb);
+}
+.config .netline,
+.other .netline,
+dialog.usage .netline {
+  margin: 0 var(--space) 12px;
+  border-radius: 10px;
+}
+.netline time {
+  color: var(--fg3);
+}
+.report .headStat {
+  flex-wrap: wrap;
+}
+.report .headStat .segment button {
+  padding-inline: 10px;
+}
+.phone .mobileUsage .report .headStat .segment {
+  width: 100%;
+  margin-top: 5px;
+}
+.phone .mobileUsage .report .headStat .segment button {
+  flex: 1;
+  padding: 0 3px;
+}
+.phone .mobileUsage .headStat .line {
+  width: 100%;
+  justify-content: space-between;
+  margin-left: 0;
+}
+.phone .mobileUsage .headStat .line b {
+  font-size: 15px;
+}
+.phone .mobileUsage .headStat .line .icon {
+  min-width: var(--hit);
+}
+.phone .mobileUsage .headStat .line button:not(.icon) {
+  display: none;
+}
+.phone .mobileUsage .usagecontent {
+  padding-top: 0;
+}
+.phone .mobileUsage .usageMode {
+  margin-bottom: 0;
+}
+@media (max-width: 460px) {
+  .config .netline,
+  .other .netline,
+  dialog.usage .netline {
+    margin-inline: 6px;
+    padding-inline: 4px;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .netline button {
+    font-size: 12px;
+    padding-inline: 7px;
+  }
+  .netline time {
+    font-size: 11px;
+  }
+}
+@media (max-height: 440px) {
+  .modalhead,
+  .usage .modalhead {
+    height: 44px;
+  }
+  .usage .filter {
+    padding-bottom: 4px;
+  }
+  .netline {
+    min-height: 34px;
+  }
+  .phone .netline,
+  .phone .netline button {
+    min-height: 38px;
+  }
+  .compose textarea {
+    height: 32px;
+  }
+  .compose > div {
+    padding-block: 5px;
+  }
+}
+.threadpop {
+  max-height: 100%;
+  overflow-y: auto;
+}
+.altQuota {
+  padding: 16px;
+  margin: 14px 0;
+}
+.altQuota p {
+  font-size: 14px;
+  margin: 6px 0 12px;
+}
+.altQuota .primary {
+  min-height: 36px;
+}
+.phone .altQuota .primary {
+  min-height: 48px;
+}
+.usage button[hidden] {
+  display: none;
+}
+.inboxcount {
+  margin-left: auto;
+  color: var(--blue);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  font-weight: 600;
+}
+.exView .row {
+  min-height: 61px;
+  gap: 22px;
+  border-bottom: 1px solid var(--line);
+  padding-inline: 0;
+  flex-wrap: wrap;
+}
+.exView .row .grow {
+  min-width: 88px;
+}
+.exView .row > span {
+  color: var(--fg2);
+  max-width: 70%;
+  overflow-wrap: anywhere;
+}
+.exView .row input {
+  max-width: 100%;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--s1);
+  flex: 2;
+  min-width: min(192px, 100%);
+}
+.exView .row input:focus {
+  outline: 1px solid var(--blue);
+}
+.exView > input {
+  width: 100%;
+  accent-color: var(--blue);
+}
+.exActs {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding-top: 22px;
+}
+.exActs button {
+  background: var(--s2);
+}
+.exChoice {
+  color: var(--fg3);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+.demoBars div {
+  display: grid;
+  grid-template-columns: 56px 1fr 64px;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+}
+.demoBars i {
+  height: 14px;
+  border-radius: 4px;
+  background: var(--fg4);
+}
+.demoBars div:last-child i {
+  background: var(--blue);
+}
+@media (max-width: 540px) {
+  .exView .row {
+    gap: 6px;
+    padding: 12px 0;
+  }
+  .exView .row > span {
+    max-width: 100%;
+  }
+  .exView button {
+    min-height: 44px;
+  }
+}
+.exView > input[type="range"] {
+  margin-inline: 0;
+}
+.identity {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 24px 8px 28px;
+}
+.identity .avatar {
+  width: 46px;
+  height: 46px;
+}
+.identity small {
+  display: block;
+  color: var(--fg3);
+  margin-top: 5px;
+}
+.okay {
+  color: var(--green);
+  font-size: 13px;
+}
+.pauseOne {
+  flex: none;
+}
+.planname {
+  width: min(55%, 280px);
+  background: var(--well);
+  padding: 10px;
+  border-radius: 9px;
+}
+.settingsnav .settingscroll button {
+  font-size: 13.5px;
+  letter-spacing: -0.025em;
+}
+.row > .soft {
+  white-space: nowrap;
+  flex: none;
+}
+.settingscroll .caption {
+  margin-top: 11px;
+}
+@media (max-width: 420px) {
+  .row:has(.pauseOne) {
+    flex-wrap: wrap;
+  }
+  .row:has(.pauseOne) .grow {
+    min-width: 100%;
+  }
+  .pauseOne {
+    margin-left: auto;
+  }
+}
+.queryfilters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+.unread {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--blue);
+}
+.phone .queryfilters .select {
+  min-height: 48px;
+  padding-inline: 10px;
+}
+.rail {
+  padding: 18px;
+  overflow-wrap: anywhere;
+}
+.threadpop.rail {
+  width: min(328px, 100%);
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  top: 8px;
+  right: 10px;
+  max-height: calc(100% - 16px);
+  max-width: calc(100% - 20px);
+  box-shadow: var(--sh2);
+}
+.rail .row,
+.rail .todoLine {
+  min-height: 42px;
+  font-size: 14px;
+  gap: 10px;
+  padding: 8px 0;
+}
+.rail .row > span,
+.rail small,
+.todoLine small {
+  font-size: 13px;
+  color: var(--fg3);
+}
+.rail .row .grow {
+  min-width: 0;
+}
+.rail .row > b,
+.rail .row .grow b {
+  font-weight: 480;
+}
+.rail .row svg {
+  flex: none;
+  color: var(--fg3);
+}
+.rail .row > button {
+  flex: none;
+}
+.railGroup {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.threadTop,
+.todoLine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.threadTop b {
+  font-size: 15px;
+  font-weight: 600;
+}
+.stateTag {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg2);
+}
+.stateTag.active {
+  color: var(--blue);
+}
+.stateTag:before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  margin-right: 6px;
+  vertical-align: 2px;
+}
+.machine {
+  color: var(--fg3);
+  width: 100%;
+  padding: 0;
+  font-size: 13px;
+  gap: 7px;
+}
+.machine svg:last-child {
+  margin-left: auto;
+}
+.flowCard {
+  display: block;
+  width: 100%;
+  background: var(--s2);
+  margin-top: 10px;
+  padding: 12px 14px 14px;
+  border-radius: 12px;
+}
+.flowCard b {
+  font-weight: 540;
+  color: var(--fg);
+}
+.flowCard small {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex: none;
+}
+.progressParts {
+  display: flex;
+  gap: 4px;
+  margin-top: 11px;
+}
+.progressParts i {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--edge);
+}
+.progressParts .past {
+  background: var(--green);
+}
+.progressParts .now {
+  background: var(--blue);
+}
+.rail .railBack {
+  padding: 0;
+  font-size: 15px;
+  color: var(--fg);
+  font-weight: 600;
+  margin: 0 0 10px;
+}
+.railActions {
+  margin: 4px 0 12px;
+}
+.railActions button,
+.rail .todoLine .select,
+.rail .row button,
+.railForm input {
+  background: var(--s2);
+  font-size: 13px;
+}
+.rail .todoLine {
+  padding: 13px 0;
+  border-top: 1px solid var(--line);
+}
+.todoLine b,
+.todoLine small {
+  display: block;
+  font-weight: 450;
+}
+.todoLine small {
+  margin-top: 3px;
+}
+.todoLine .select {
+  flex: none;
+}
+.rail h4 {
+  font-size: 13px;
+  color: var(--fg3);
+  margin: 18px 0 8px;
+}
+.railForm label {
+  display: block;
+  margin-bottom: 15px;
+}
+.railForm input {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  border-radius: 10px;
+  margin-top: 6px;
+  padding: 0 12px;
+}
+.railForm input:focus {
+  outline: 1px solid var(--blue);
+}
+.railForm button {
+  width: 100%;
+  justify-content: center;
+}
+.phone .rail {
+  padding: 12px 20px 24px;
+}
+.phone .rail .row,
+.phone .rail button,
+.phone .rail .select,
+.phone .rail input {
+  min-height: 48px;
+  font-size: 15px;
+}
+.phone .flowCard {
+  background: var(--card);
+}
+.phone .threadTop b {
+  font-size: 17px;
+}
+.railCTA {
+  width: 100%;
+  justify-content: center;
+  margin-top: 16px;
+  min-height: 40px;
+}
+.rail .segment {
+  margin-block: 10px;
+}
+.rail .row small:not([data-label-policy]) {
+  display: block;
+}
+.rail code {
+  white-space: normal;
+}
+.botBuilder {
+  width: 610px;
+  --space: 26px;
+}
+.botBuilder .inside {
+  max-height: min(820px, calc(100dvh - 56px));
+}
+.bbSteps,
+.bbFoot,
+.bbNote,
+.bbProfile,
+.bbChoices button,
+.bbTabs,
+.bbSteps span {
+  display: flex;
+  align-items: center;
+}
+.bbSteps,
+.bbFoot {
+  padding: 0 var(--space) 20px;
+  gap: 14px;
+  flex: none;
+}
+.bbSteps {
+  justify-content: center;
+  font-size: 13px;
+}
+.bbSteps span {
+  gap: 7px;
+  white-space: nowrap;
+  color: var(--fg3);
+}
+.bbSteps span.done {
+  color: var(--fg);
+}
+.bbSteps b,
+.bbChoices i {
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  background: var(--s2);
+  font-size: 12px;
+}
+.bbSteps i {
+  height: 1px;
+  flex: 1;
+  background: var(--line);
+}
+.bbSteps .done b,
+.bbChoices [aria-pressed="true"] i {
+  background: var(--solid);
+  color: var(--ink);
+}

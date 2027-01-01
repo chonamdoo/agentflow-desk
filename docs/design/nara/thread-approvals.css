@@ -312,5 +312,24 @@
 }
 
 .phone .naraApprovalsDock .naraApprovalCard .proofActions button {
-  min-height: var(--hit, 44px);
+  min-height: var(--hit);
+  min-width: var(--hit);
 }
+
+[data-part="ask"] .approvalTime,
+[data-part="ask"] .approvalOutcome,
+[data-part="ask"] .approvalContext {
+  display: block;
+  margin-block-start: var(--s1u);
+  font-size: var(--t2);
+  color: var(--fg2);
+  overflow-wrap: anywhere;
+}
+[data-part="ask"] .approvalContext summary {
+  cursor: pointer;
+  width: fit-content;
+  max-width: 100%;
+  padding-block: max(var(--s1u), calc((var(--control-hit, var(--sz-control-md)) - 1lh) / 2));
+}
+.teamPrompt > .between { flex-wrap:wrap; gap:var(--s1u); }
+.teamPrompt .naraApprovalMeta { color:var(--fg2); }

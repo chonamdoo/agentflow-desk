@@ -111,6 +111,15 @@ const designInputs = [
   'app/apps/web/src/styles/generated-spacing.css'
 ]
 const designFiles = [
+  'docs/design/nara/system/tokens/color.css',
+  'docs/design/nara/system/tokens/type.css',
+  'docs/design/nara/system/tokens/radius.css',
+  'docs/design/nara/system/tokens/size.css',
+  'docs/design/nara/system/tokens/motion.css',
+  'docs/design/nara/system/tokens/shadow.css',
+  'docs/design/nara/system/icons.js',
+  'docs/design/nara/system/bots.js',
+  'docs/design/nara/system/brand.js',
   'docs/design/nara/composer.css',
   'docs/design/nara/check.mjs',
   'docs/design/nara/components.html',

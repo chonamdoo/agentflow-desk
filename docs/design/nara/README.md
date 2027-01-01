@@ -1,8 +1,10 @@
 # Nara 시안
 
-2026-12-29 검토안 · [지시 목록](REQUESTS.md) · [화면과 피처맵](Nara-피처맵.html) · [동작 비교](Nara-설정-비교.html) · [코드 근거와 후속 이슈](SETTINGS-REVIEW.md). [승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/4272#issuecomment-8175943463)과 [후속 요청 #4306](https://github.com/chonamdoo/agentflow-desk/issues/4306)을 반영했습니다. 홈은 제외합니다.
+[새 세션에서 확인할 결정과 작업 순서](START.md) · [공식 시안](Nara-설정-비교.html) · [부품별 상태](design-system.html)
 
-네 앱(웹, Mac, iPhone, Android)이 따를 유일한 화면 시안 기준입니다. [#3211](https://github.com/chonamdoo/agentflow-desk/issues/3211)에서 관리합니다. 모든 화면 기준은 이 폴더(`docs/design/nara/`)를 따릅니다. `index.html`을 브라우저로 열면 오프라인에서도 봅니다.
+2027-01-01 · [지시 목록](REQUESTS.md) · [피처맵](Nara-피처맵.html) · [설정 33개 조건](SETTINGS-COVERAGE.md) · [모델별 모드](MODEL-MODES.md)
+
+웹·Mac·모바일 웹·iPhone·Android에서 [공식 시안](Nara-설정-비교.html)을 기준으로 쓴다. 기종과 상태마다 새 시안을 그리지 않는다. 색과 크기를 고칠 때는 토큰, 문구와 동작은 담당 부품, 화면의 순서와 조합은 시안에서 고친다. [승인 이력](https://github.com/chonamdoo/agentflow-desk/issues/3211) 및 [기존 승인](https://github.com/chonamdoo/agentflow-desk/issues/4272#issuecomment-8175943463)과 [후속 요청](https://github.com/chonamdoo/agentflow-desk/issues/4306)을 보존한다. 홈은 제외한다. 이후 달라진 결정은 [작업 시작점](START.md)에 남긴다.
 
 [설정의 업데이트 알림](SETTINGS-REVIEW.md#설정의-업데이트-알림)에서 기기별 화면과 확인 기준을 봅니다.
 
@@ -10,29 +12,22 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| [index.html](index.html) | 최신 시안 808개, 피처맵 575행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
-| `components.html` | 부품·시나리오 회귀 검사 전용 진입점. 아래 부품 시험과 코드 예시에서 사용한다. |
-| [PARTS.md](PARTS.md) | 공통 부품 21개의 규칙과 상태 |
-| [parts.js](parts.js), [kit.js](kit.js), [states.js](states.js) | 부품을 그리는 코드 |
-| [screens.js](screens.js)와 `screens-2.js`~`screens-4.js` | 화면 |
-| [activity.js](activity.js) | 실행 상태 캡슐(`LiveActivityPill`)과 `맨 아래로` 버튼을 묶는 `ActivityDock`, 목록과 상세를 여는 `AgentsSheet` |
-| [mirror.js](mirror.js) | 실행 화면을 앱 안에서 보고 다루기. 열린 기기 표시, 미러링 바, 기기 옵션과 기기 목록, 휴대폰의 세 화면과 전체 화면 |
-| [common-parts.js](common-parts.js), [common-parts.css](common-parts.css), [icons.js](icons.js) | 메인 시안과 `components.html`이 함께 읽는 버튼, 원형 체크박스, 단계 표시, 상태와 버튼이 있는 줄, 단계 화면, 아이콘. [쓰는 곳](PARTS.md#함께-쓰는-기본-조각) |
+| [index.html](index.html) | 최신 시안과 피처맵, 세부 동작, 후속 지시와 이슈, [동작 대조](Nara-피처맵.html#동작%20대조) |
+| [components.html](components.html) | 이전 주소에서 공식 시안과 공통 부품으로 이동한다. 별도 화면을 그리지 않는다. |
+| [디자인 시스템](design-system.html) · [부품 규칙](PARTS.md) | 부품의 상태와 예시, 공통 범위, 문구 길이와 크기를 대조한다. |
+| [조합 순서](system/index.js) · [공통 부품](system/components/) · [시안](gallery/) | 공식 화면과 부품 확인 화면이 같은 원본을 읽는다. |
+| [화면 목록](system/screens.js) · [크기와 창 분할](system/layout.js) | 피처맵과 공식 시안이 함께 읽는다. |
+| [디자인 값](system/tokens/) · [아이콘](system/icons.js) · [봇](system/bots.js) · [로고](system/brand.js) | 색·글꼴·간격·모서리·그림자·움직임·크기와 이미지를 관리한다. |
+| [common-parts.js](common-parts.js) · [common-parts.css](common-parts.css) | 온보딩의 단계·결과·원형 체크 등 공통 조각을 관리한다. |
 | [onboarding.js](onboarding.js) | 첫 실행 온보딩 전체 화면. 도구 연결, 음성과 알림(웹), 첫 프로젝트와 저장 실패. 공통 조각만 조합한다 |
 | [message-actions.js](message-actions.js), [message-actions.css](message-actions.css) | 보낸 글 복사·답변 메뉴·드래그 인용·사이드 채팅과 넓은 대화 왼쪽의 바로가기(#4275). 휴대폰에서는 기기 표시와 맨 아래로 이동을 유지한다. |
 | [pm-work-tasks.js](pm-work-tasks.js), [pm-work-tasks.css](pm-work-tasks.css) | PM 작업 세션 A안 승인 정본(`#4710` · `#2631` · `§54.7`). 기존 `.rail`, `.compose`/`.phonewrite` 재사용, [피처맵 §13.32](../../qa/desk-feature-map.md#1332-pm-작업-세션-a안-승인-정본-4710--2631--contractsmd-547) |
-| [question.js](question.js) | 질문 카드의 데이터와 기존 부품 시험. 하나·여러 개 고르기, 접기, 직접 답하기, 보내는 값 |
-| [secret.js](secret.js) | AI가 요청한 비밀 값을 받는 카드. 입력, 잠긴 카드, 끝난 뒤 한 줄 |
-| [rotate.js](rotate.js) | 구독 한도 시 자동 전환. 설정, 계정 목록, 대화의 전환 한 줄 |
-| [remote-login.js](remote-login.js) | 실행 컴퓨터를 고르고 추가하기, 그 컴퓨터에 내 구독으로 로그인하기 |
-| [model.js](model.js) | 모델, 생각하는 정도, 실행 권한을 함께 고르는 창 |
+| [대화](gallery/thread.js) · [입력창](composer.js) · [모델별 모드](system/components/model-modes.js) · [인계](system/components/model-handoff.js) | 선택한 모델의 지원 정보와 입력 중인 내용을 함께 대조한다. |
 | [account-name.js](account-name.js), [account-badge.js](account-badge.js), [account-badge.css](account-badge.css) | #4849 공통 이름 검사, 계정 추가와 모델 선택. `screen=accountBadge`에서 `acctOpen=add`로 빈 필수 입력란, `acctOpen=1`로 선택기를 연다. `acctCase=single`, `multi`, `collision`, `unknown`, `host`, `hostLegacy`, `hostSingle`로 상태를 바꾼다. `서버 기본 로그인`(`@`)은 표시에 한정하고 `계정 미확인`(`?`)과 구분한다. 기존 계정 로그인은 유지한다. 시안은 실제 계정과 연결되지 않는다. |
-| [usage.js](usage.js) | 사용량 창. 한도, 비용, 토큰과 컴퓨터·AI 거르기 |
-| [host.js](host.js) | 컴퓨터 자원 부족 알림과 실행 중인 서버. 예시 값은 계약 필드 그대로 |
-| [ux.js](ux.js) | 대기 말, 휴대폰 검색, 카드 덱, 턴 요약과 파일 묶음 |
-| [situations.js](situations.js), [scenarios.js](scenarios.js) | 그 일이 생겼을 때만 나오는 화면, 끝까지 따라가는 시나리오 |
-| [phone-lock.js](phone-lock.js) | 휴대폰에서 보기만 되는 곳 |
-| [ui.css](ui.css) | 모양 |
+| [사용량](gallery/usage.js) · [임박·소진](system/components/usage-status.js) · [업데이트](system/components/update-status.js) | 계정·기간·단위와 알림 상태를 구분한다. |
+| [설정](system/components/preferences.js) · [봇 안내](system/components/bot-guidance.js) | 설정 진입, 권한, 초점, 실패와 복귀를 다룬다. |
+
+이전 화면용 `app.js`, `kit.js`, `parts.js`, `screens*.js`, `ui.css`와 시나리오 자료는 이전 검사와 비교할 이력으로 남긴다. 새 화면에서 이 파일을 가져오지 않는다. 기존 21개 분류는 예전 부품 주소를 찾는 데 쓴다.
 
 ## 기기별 동작
 
@@ -48,7 +43,7 @@
 | 실행 컴퓨터·로그인·빠른 동작 · `sheet` | 가운데 창 | 가운데 창 | 마지막에 강조 버튼이 있고 버튼이 둘 이하면 아래에 고정 | 본문과 함께 스크롤 | 본문과 함께 스크롤 |
 | 변경 내용·파일·터미널·사이드 챗 · `dock`, `sheet` | 오른쪽 칸 | 덮는 옆 칸 | 결과 시트 | 안전 영역 안쪽에 한 줄 제목 | 사이드 챗 입력은 아래에 고정 |
 
-`node docs/design/nara/check.mjs ergonomics`로 두 테마를 검사합니다. `?bare=1`은 도구를 숨깁니다. 아래 창 크기는 논리 픽셀입니다.
+지금은 [공식 시안](Nara-설정-비교.html)의 크기와 테마를 바꿔 봅니다. 아래 창 크기는 논리 픽셀입니다.
 
 - Mac과 웹은 각각 1440×900, 1100×800, 960×720, 680×720에서 검사합니다. 터치 태블릿은 768×1024에서 검사합니다.
 - iPhone, Android, 모바일 웹은 각각 세로 390×844와 360×640, 가로 667×375와 568×320에서 검사합니다.
@@ -56,7 +51,7 @@
 
 ## 규칙
 
-- 화면은 공통 부품 21개로만 만듭니다. 기능 하나에 시안 하나입니다.
+- 화면에서는 [공통 부품](design-system.html)과 데이터만 조합합니다. 추가 예시는 해당 부품의 상태 목록에서 관리합니다.
 - 앱은 서버가 보내는 값만 그립니다. 시안의 이름과 숫자는 예시입니다.
 - AI가 대화에 그리는 카드(A2UI)도 같은 부품을 씁니다. 승인, 머지, 보내기 확인은 앱만 그립니다.
 - 휴대폰은 탭 셋(대화, 확인, 프로젝트)에서 어디든 3단계 안입니다. 하단에는 말풍선·방패·폴더 아이콘만 표시합니다. 화면 읽기 기능은 대화, 확인, 프로젝트와 선택 상태를 안내합니다. 시트 위에 시트를 올리지 않습니다.
@@ -981,7 +976,10 @@ node docs/design/nara/check-feature-links.mjs onboarding
 - 검색창을 다시 열면 이전 검색어를 비운다(`botView=searching` 첫 진입 시에만 기본 `점검` 또는 `botQuery` 표시). `⋯` 메뉴의 `봇 설정`은 기존 `action579` 설정 경로로 이동한다.
 - 검수 크기·테마: Mac `400×380`, 데스크톱 웹 `500×288`, 모바일 `360×640`·`320×480`·`568×320` 이상, 다크/라이트 양 테마, 허용 오차 `1px`.
 
-## 검사
+## 이전 검사 기록과 현재 확인 범위
+
+아래 명령과 숫자는 당시 사용한 검사다. 이전 `check.mjs`는 별도 화면의 DOM에 의존하며 `check-feature-links.mjs`는 이전 행 수와 크기 수를 고정한다. 현재 수락 근거로 사용하지 않는다. 제품 개발을 다시 시작할 때 승인 범위, 상태별 화면과 링크를 유지한 채 검사 대상을 공식 원본으로 옮긴다.
+
 
 웹 의존성과 Playwright Chromium을 설치한 뒤 저장소 루트에서 실행합니다.
 
@@ -991,7 +989,7 @@ node docs/design/nara/check.mjs
 
 한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `common`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
 
-`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 메인 시안 전용 스크립트는 `catalogFiles`에 등록합니다. 두 시안이 함께 읽는 파일은 두 목록에 모두 등록해 두 시안을 함께 검사합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
+기존 `load`는 과거 21개 분류와 별도 진입점을 검사한다. 현재 상태별 확인은 [공식 디자인 시스템](design-system.html)과 [공통 부품 목록](system/tokens/components.js)을 기준으로 한다.
 
 시나리오를 Mac, 웹, iPhone, Android, 모바일 웹에서 끝까지 누르고, 모든 화면의 다크와 라이트에서 대비 4.5:1, 누르는 곳 크기(휴대폰 44, 컴퓨터 28), 잘린 글자, 없는 화면으로 가는 버튼, 눌러도 반응이 없는 버튼과 누른 뒤에 나온 버튼, 없는 아이콘, 걸리는 곳이 없는 휴대폰 잠금 규칙, 기능 찾기의 링크, 추천 문구의 키 동작, 지난 시간의 표기, 한도의 방향과 색, 끊겼을 때의 한 줄과 멈춘 표시를 봅니다.
 
@@ -1036,20 +1034,18 @@ node docs/design/nara/check.mjs
 
 ## 폭에 따라 바뀌는 것
 
-위에서 아래로 보고 처음 맞는 줄을 씁니다. 네 앱이 같은 경계를 씁니다.
+기기 이름과 무관하게 [현재 창](system/layout.js)의 사용 가능한 너비와 높이로 정한다. 일반 창의 지원 하한은 Mac 400×380, 데스크톱 웹 500×288, 모바일 앱·웹은 세로 320×480 또는 가로 568×320이다. 화면 키보드가 열려 줄어든 작업 영역은 따로 확인한다.
 
-| 창 | 틀 | 왼쪽 목록 | 오른쪽 목록과 옆 칸 |
-| --- | --- | --- | --- |
-| 웹에서 높이 480 미만 | 휴대폰 가로. 한 단 | 왼쪽 위 버튼으로 여는 서랍 | 개요 시트와 덮는 화면 |
-| 웹에서 폭 600 미만 | 휴대폰 세로. 한 단, 아래 탭 셋, 아래에서 올라오는 시트 | 왼쪽 위 버튼으로 여는 서랍 | 개요 시트와 덮는 화면 |
-| 600부터 859 | 좁은 컴퓨터와 세로 태블릿. 한 단 | 숨김. 왼쪽 위 버튼을 누르면 서랍(304까지)으로 덮음 | 숨김. 오른쪽 위 버튼을 누르면 대화 위에 뜸 |
-| 860부터 1179 | 중간. 두 단 | 늘 보임. 1024부터 248, 그 아래는 216 | 숨김. 오른쪽 위 버튼을 누르면 대화 위에 뜸 |
-| 1180 이상 | 넓음. 세 단 | 늘 보임. 248 | 처음부터 열림. 옆 칸은 400(넓게 본 실행 화면은 560)이고 대화 옆에 자리를 차지함 |
+| 조건 | 배치 | 열고 닫기 |
+|---|---|---|
+| 높이 480 미만 또는 너비 860 미만 | 한 칸 | 목록은 서랍, 작업 패널은 덮개 또는 시트로 연다. |
+| 높이 480 이상, 너비 860~1179 | 두 칸 | 목록과 대화를 나란히 두고 필요할 때 오른쪽을 연다. |
+| 높이 480 이상, 너비 1180 이상 | 세 칸 | 왼쪽 목록, 대화, 화면 끝에 붙은 작업 패널을 함께 둔다. |
+| 좌우에 분리된 두 영역 | 각 영역이 320×480 이상이면 두 칸 | 경첩을 비우고 양쪽에 한 칸씩 놓는다. 높이나 폭이 모자라거나 상하로 나뉘면 사용 가능한 큰 영역 한 곳을 쓴다. |
 
-- iPhone과 Android 앱은 창이 600보다 넓어도 휴대폰 틀을 씁니다. 표의 600 이상은 Mac과 웹에 씁니다.
-- 컴퓨터 틀(`.desk`)은 최대 1440까지 넓어집니다. `?bare=1`에서는 창 폭을 다 씁니다.
-- 창 폭이 860부터 1179까지면 옆 칸이 대화를 덮습니다. 옆 칸의 폭은 컴퓨터 틀 전체 폭의 60%와 400(넓게 본 실행 화면은 480) 중 작은 값입니다. 860 미만에서도 옆 칸이 대화를 덮으며, 폭은 400과 틀 전체 폭에서 56을 뺀 값 중 작은 값입니다. 대화와 입력창의 폭은 바뀌지 않습니다.
-- 창을 좁혀 경계를 넘으면 열린 옆 칸과 오른쪽 목록을 접습니다. 1180 이상으로 다시 넓히면 접었던 옆 칸을 돌려놓습니다. 다른 대화로 옮기거나 옆 칸을 직접 열고 닫으면 이전 옆 칸을 돌려놓지 않습니다. 높이만 바꾸거나 휴대폰을 돌리면 옆 칸은 그대로 둡니다. 서랍은 폭 경계를 넘으면 닫습니다. 쓰던 글과 답하던 질문은 남습니다.
+- 휴대폰 한 칸의 기본 상한은 너비 859다. 가로가 넓고 높이가 낮은 창은 한 칸으로 유지한다. 본문은 590, 좁은 화면의 내용은 610, 입력창은 680까지를 기준으로 한다. 실제 값과 예외는 [크기표](design-system.html?part=sizes)에서 확인한다.
+- 왼쪽 목록은 컴퓨터 248~272, 터치 272~320을 쓴다. 오른쪽 패널은 컴퓨터 282~326, 터치 320~368을 쓴다. 경첩이 있으면 해당 영역을 우선한다.
+- 접기·펼치기·회전 전후에 선택한 대화와 모델, 입력 중인 글과 선택 범위를 보존한다. 별도 기종별 시안을 추가하지 않는다.
 - 서랍은 밖을 누르거나 `Esc`로 닫습니다. 오른쪽 목록은 같은 버튼을 다시 누르거나 `Esc`로 닫습니다. 서랍에서 대화를 고르면 서랍도 닫힙니다. 설정에서는 서랍에 설정 목록이 나옵니다.
 - 1180 미만에서 한눈에 보기는 입력창과 그 위의 질문 카드나 실행 화면을 가리지 않도록 8만큼 띄웁니다. 작은 화면을 숨겨도 입력창 위의 열린 기기 표시는 유지합니다. 자원 부족은 한눈에 보기를 닫았을 때 대화 맨 위 한 줄로 보입니다.
 - 입력창과 질문 카드는 680까지 넓어지고, 좁은 틀에서는 좌우 여백만 뺀 폭을 다 씁니다.
@@ -1057,7 +1053,7 @@ node docs/design/nara/check.mjs
 - 모바일 가상 키보드(`VisualViewport` 기반 `VirtualViewport` 높이 예산, 카카오뱅크 방식): `visualViewport.height`가 `innerHeight`보다 `120px` 넘게 줄거나, 세로 높이 `520px` 이하(`390×480`, `360×360`)·가로 높이 `260px` 이하(`667×200`)이면 `.phone.kb`를 켜고 `--vvh`를 동기화하며 아래 탭(`.tabs`)을 숨깁니다. 가로 회전(`.phone.ls`)은 폭이 `500px` 이상이고 폭이 높이보다 클 때만 쓰므로, 키보드로 높이만 줄어든 세로 휴대폰은 세로 틀을 유지합니다.
 - 키보드를 열면 승인 카드는 대화 끝으로 옮깁니다. 세로·가로 질문은 일반 입력창 위 남은 높이까지 쓰고(`max-height:none`), 펼친 질문 중에만 세로 입력창을 한 줄로 줄이되 붙이기·말하기·모델(방패 포함)·보내기 버튼과 첨부 줄을 유지합니다. 휴대폰에서 질문에 직접 답하는 칸과 일반 입력칸은 가로와 세로 모두 높이를 44px 이상으로 유지합니다. 세로에서 질문 안을 스크롤할 수 있는 영역도 최소 44px를 확보합니다. 세로 키보드 위로 440px 이하가 남고 파일을 붙였다면 질문 카드 안에서 아래로 내려 직접 입력과 다음 버튼을 씁니다. 첨부 줄과 일반 입력창은 움직이지 않습니다. 펼친 덱은 148과 높이 36% 중 작은 값까지 씁니다. 가로에서 추천 줄과 중복 연결 안내를 숨깁니다.
 - Mac 창은 한 단이 되면 창 단추를 대화 머리줄 왼쪽에 두고, 그 옆에 목록 버튼을 둡니다.
-- 주소에 `?bare=1`을 붙이면 검토 도구를 숨기고 창 전체에 시안만 그립니다. 폭을 볼 때 씁니다.
+- 시안과 피처맵에서 같은 크기를 고른다. 개별 주소의 `size`에는 지원 범위 안에서 다른 너비와 높이도 지정할 수 있다.
 
 ## 앱에서 재는 법
 

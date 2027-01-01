@@ -5,6 +5,7 @@
   if (window.__naraPmWorkTasksInit) return;
   window.__naraPmWorkTasksInit = true;
 
+  const shortWindow = matchMedia("(max-height:479px)");
   const isPhone = Boolean(params.get("phone"));
   const isAndroid = params.get("phone") === "android";
   const demo = params.get("pmDemo") || "";
@@ -12,18 +13,9 @@
   const RESULTS_STORAGE_KEY = "nara-pm-results-v1";
   const DIRECT_MSG = "일정을 금요일로 바꿔 주세요";
   const SEND_SEL = 'button.send, button[aria-label="보내기"], button[aria-label="메시지 보내기"], button[title="보내기"], button[title="메시지 보내기"]';
-  const ATTACH_SEL = 'button[title="첨부"], button[aria-label="첨부"]';
+  const ATTACH_SEL = 'button[data-more="composer"], button[title="첨부"], button[aria-label="첨부"]';
 
-  const STATUS_META = {
-    waiting: { label: "대기", tone: "neutral" },
-    running: { label: "진행 중", tone: "running" },
-    needs_review: { label: "확인 필요", tone: "needs" },
-    paused: { label: "멈춤", tone: "neutral" },
-    done: { label: "완료", tone: "done" },
-    failed: { label: "실패", tone: "failed" },
-    deferred: { label: "보류", tone: "needs" },
-    missing: { label: "누락", tone: "needs" },
-  };
+  const STATUS_META = TeamWork.status;
 
   const RESULT_BUCKET_META = {
     succeeded: { label: "성공", tone: "done" },
@@ -55,7 +47,7 @@
         channel: "MCP 요청",
       },
       reuseNote: "이전 시도의 성공을 재사용하지 않습니다.",
-      nextAction: "실패한 작업만 다시 시도",
+      nextAction: "참고 파일을 받지 못했어요. 이 작업만 다시 시도하세요.",
       updatedAt: "14:06",
     },
     "slice-poster": {
@@ -65,12 +57,13 @@
       attempt: 1,
       completionRule: "사람 선택 필요",
       completionState: "선택 대기",
-      deliveryState: "미전달 (listed)",
+      deliveryState: "미전달",
       deliveryTone: "needs",
       deliveryDetail: "목록만 제공됨",
       readLevel: "미전달",
-      submitSupport: "선택형 미지원",
-      submitSupported: false,
+      skillSupport: "선택형 미지원",
+      submitSupport: "지원함",
+      submitSupported: true,
       source: {
         origin: "목록",
         name: "visual-brief",
@@ -79,8 +72,8 @@
         reasonCode: "listed_only",
         channel: "목록 제공",
       },
-      reuseNote: "선택형 제출을 지원하지 않아 결과를 직접 확인합니다.",
-      nextAction: "선택형 미지원 · 결과 직접 확인 후 결정",
+      reuseNote: "선택형 스킬 없이도 결과를 제출할 수 있어요. 사용할 시안은 직접 골라 주세요.",
+      nextAction: "두 시안 중 사용할 시안을 골라 주세요.",
       updatedAt: "14:04",
     },
     "slice-copy": {
@@ -105,7 +98,7 @@
         channel: "본문 응답",
       },
       reuseNote: "본문 응답 확인과 실제 읽기 확인을 구분합니다.",
-      nextAction: "전달 확인됨 · 실제 읽기는 별도 확인",
+      nextAction: "사용할 문구를 승인했어요.",
       updatedAt: "14:05",
     },
     "slice-mail": {
@@ -119,6 +112,7 @@
       deliveryTone: "neutral",
       deliveryDetail: "응답 기록 없음",
       readLevel: "관측 불가",
+      skillSupport: "확인할 수 없음",
       submitSupport: "결과 제출 불가",
       submitSupported: false,
       source: {
@@ -130,7 +124,7 @@
         channel: "관측 불가",
       },
       reuseNote: "인라인 전달·자기 보고를 확인된 사용으로 올리지 않습니다.",
-      nextAction: "제출 불가 · 승인 전 발송 중단",
+      nextAction: "결과를 제출할 수 있는 담당자를 고르세요. 발송은 시작하지 않았어요.",
       updatedAt: "14:05",
     },
   });
@@ -244,7 +238,7 @@
     const evMap = makeResultsEvidenceMap();
     for (const t of tasks) {
       const saved = persisted?.entries?.[t.id];
-      t.resultEvidence = saved?.resultEvidence || evMap[t.id] || null;
+      t.resultEvidence = saved?.resultEvidence?.attempt>1 ? saved.resultEvidence : evMap[t.id] || null;
       const savedTurns = Array.isArray(saved?.turns) ? saved.turns : null;
       if (savedTurns) t.turns = savedTurns;
       if (t.id === "slice-page") {
@@ -253,7 +247,7 @@
       } else if (t.id === "slice-poster") {
         t.status = "needs_review";
         t.request = null;
-        t.staleNotice = "선택형 제출을 지원하지 않아 결과를 직접 확인한 뒤 진행합니다.";
+        t.staleNotice = "선택형 스킬을 조회할 수 없어요. 도착한 시안 중 하나를 골라 주세요.";
       } else if (t.id === "slice-copy") {
         t.status = "done";
         t.request = null;
@@ -453,7 +447,7 @@
         channel: "재시도 요청",
       },
       reuseNote: `시도 ${nextAttempt} 기록됨 · 이전 시도의 성공을 재사용하지 않습니다.`,
-      nextAction: ev.workKind === "code" ? "새 시도의 run.done 수신 대기" : "새 시도의 사람 확인 대기",
+      nextAction: ev.workKind === "code" ? "다시 시도했어요. 새 검사 결과를 기다려요." : "다시 시도했어요. 담당자의 확인을 기다려요.",
       updatedAt: at,
     };
     task.status = "running";
@@ -509,20 +503,24 @@
   };
 
   const mountIntoLog = (log, node) => {
-    if (!log) return;
-    const prevTop = log.scrollTop;
-    let article = log.querySelector("article");
-    if (!article) {
-      article = el("article");
-      log.replaceChildren(article);
+    const host = log?.querySelector("[data-pm-body]");
+    if (!host?.updateSlots) return;
+    const session = sessionKey();
+    const switched = host.dataset.session !== session;
+    const summary = node.querySelector('[data-testid="pm-results-summary-card"]');
+    const firstResults = summary && !host.dataset.session;
+    if (switched) {
+      if (host.dataset.session === "pm") state.previousTop = log.scrollTop;
+      host.dataset.session = session;
+      document.dispatchEvent(new CustomEvent("nara-pm-context", { detail:{key:session, role:activeTask()?.title || "대표 PM"} }));
     }
-    article.replaceChildren(node);
-    if (state.scrollToBottom) {
-      log.scrollTop = log.scrollHeight;
-      state.scrollToBottom = false;
-    } else if (prevTop > 0) {
-      log.scrollTop = prevTop;
-    }
+    host.follow = state.scrollToBottom && !(summary && switched);
+    host.restoreTop = switched ? (session === "pm" ? state.previousTop || 0 : 0) : log.scrollTop;
+    state.scrollToBottom = false;
+    host.replaceChildren(node);
+    fitEvidence(node);
+    if (firstResults) host.summary = summary;
+    host.updateSlots([...node.querySelectorAll(".sentSlot")].map(target => ({target,turn:target.turn})));
   };
 
   const saveCurrentDraft = () => {
@@ -607,6 +605,7 @@
       state.pmTurns.push({ role: "user", text: text || atts.join(", "), at: nextAt(), atts });
       if (waitingRelays().length) ackRelays();
     }
+    document.querySelector("[data-pm-body]")?.beforeSend?.((task?.turns || state.pmTurns).findLast(turn => turn.role === "user"));
     state.drafts[key] = "";
     state.attachments[key] = [];
     if (ta) setNativeValue(ta, "");
@@ -701,7 +700,11 @@
     for (const tr of turns) {
       const wrap = el("div", "naraPmTurn");
       wrap.dataset.role = tr.role;
-      wrap.append(el(tr.role === "user" ? "div" : "p", tr.role === "user" ? "naraPmUserBubble" : "naraPmAssistantText", tr.text));
+      if (tr.role === "user") {
+        const target = el("div", "sentSlot");
+        target.turn = tr;
+        wrap.append(target);
+      } else wrap.append(el("p","naraPmAssistantText",tr.text));
       if (tr.atts?.length) {
         const ar = el("div", "naraPmTurnMeta", `첨부: ${tr.atts.join(", ")}`);
         wrap.append(ar);
@@ -730,7 +733,7 @@
         wrap.append(ul);
       }
       const meta = el("div", "naraPmTurnMeta");
-      meta.append(el("span", null, tr.role === "assistant" && !tr.relayId ? `${speaker} · ${tr.at}` : tr.at));
+      if (tr.role !== "user") meta.append(el("span", null, `${speaker} · ${tr.at}`));
       if (tr.relayId) {
         const rel = state.relays.find(r => r.id === tr.relayId);
         if (rel) {
@@ -739,7 +742,7 @@
           meta.append(st);
         }
       }
-      wrap.append(meta);
+      if (meta.childNodes.length) wrap.append(meta);
       frag.append(wrap);
     }
     return frag;
@@ -812,11 +815,7 @@
     card.append(head);
 
     if (req.type === "send") {
-      const kv = el("dl", "naraPmKv");
-      kv.append(el("dt", null, "보내는 계정"), el("dd", null, req.account));
-      kv.append(el("dt", null, "받는 곳"), el("dd", null, req.recipients));
-      kv.append(el("dt", null, "제목"), el("dd", null, req.subject));
-      card.append(kv, el("div", "naraPmPreviewBox", req.body));
+      card.append(...TeamWork.deliveryDetails(TeamWork.node,req));
       const acts = el("div", "naraPmCardActions");
       const ok = el("button", "b p", "발송 승인");
       ok.type = "button";
@@ -948,11 +947,26 @@
     return wrap;
   };
 
+  const evidenceChoices = new Map();
+  const fitEvidence = (scope = document) => {
+    scope.querySelectorAll("[data-evidence]").forEach(card => {
+      const content = card.querySelector(".naraPmEvidence");
+      const trigger = card.querySelector("[aria-controls]");
+      const width = parseFloat(getComputedStyle(card).getPropertyValue("--sz-evidence-open"));
+      const compact = card.clientWidth < width;
+      const expanded = evidenceChoices.get(card.dataset.evidence) ?? !compact;
+      card.dataset.compact = String(compact);
+      content.hidden = !expanded;
+      trigger.textContent = expanded ? "근거 접기" : "근거 보기";
+      trigger.setAttribute("aria-expanded",String(expanded));
+    });
+  };
   const makeResultEvidenceCard = (task, { showOpen = true } = {}) => {
     const ev = task.resultEvidence;
     if (!ev) return null;
     const bm = RESULT_BUCKET_META[ev.resultBucket] || { label: "확인 필요", tone: "needs" };
     const card = el("section", "naraPmCard naraPmResultCard");
+    card.dataset.evidence = [task.id,ev.attempt,showOpen].join("-");
     card.dataset.testid = showOpen ? `pm-result-row-${task.id}` : `pm-result-detail-${task.id}`;
     const head = el("div", "naraPmCardHead");
     const titleWrap = el("div", "naraPmResultTitleGroup");
@@ -965,6 +979,7 @@
     head.append(titleWrap, badges);
     card.append(head);
 
+    card.append(el("p","naraPmNext",ev.nextAction));
     const kv = el("dl", "naraPmKv naraPmResultKv");
     kv.append(el("dt", null, "완료 기준"), el("dd", null, `${ev.completionRule} · ${ev.completionState}`));
     const delVal = el("dd", "naraPmResultToneText", `${ev.deliveryState} · ${ev.deliveryDetail}`);
@@ -972,33 +987,44 @@
     delVal.dataset.testid = `pm-result-delivery-${task.id}`;
     kv.append(el("dt", null, "전달 상태"), delVal);
     kv.append(el("dt", null, "확인 수준"), el("dd", null, ev.readLevel));
-    kv.append(el("dt", null, "제출 지원"), el("dd", null, ev.submitSupport));
-    kv.append(el("dt", null, "실행 결과"), el("dd", null, `${bm.label} (${ev.updatedAt})`));
-    kv.append(el("dt", null, "출처"), el("dd", null, `${ev.source.origin} · ${ev.source.name} · ${ev.source.version} · ${ev.source.bytes} · ${ev.source.reasonCode} · ${ev.source.channel}`));
-    kv.append(el("dt", null, "다음 조치"), el("dd", null, ev.nextAction));
-    card.append(kv);
-
-    if (ev.reuseNote) {
-      const note = el("p", "naraPmCardDesc", ev.reuseNote);
-      card.append(note);
-    }
-
-    const acts = el("div", "naraPmCardActions");
-    if (ev.resultBucket === "failed") {
-      const retry = el("button", "b p", "다시 시도");
-      retry.type = "button";
-      retry.dataset.testid = `pm-result-retry-${task.id}`;
-      retry.addEventListener("click", () => retryResultTask(task.id));
-      acts.append(retry);
-    }
+    kv.append(el("dt", null, "스킬 조회"), el("dd", null, ev.skillSupport || "지원함"));
+    kv.append(el("dt", null, "결과 제출"), el("dd", null, ev.submitSupport));
+    const details = el("div","naraPmEvidence");
+    details.id = "pm-evidence-" + task.id;
+    details.append(kv);
+    const source = ev.source;
+    const names = [source.origin,source.name,source.version,source.bytes,source.channel]
+      .filter(value => value && !["미확인","미수신","관측 불가"].includes(value));
+    const evidence = kv;
+    evidence.append(el("dt",null,"실행 결과"),el("dd",null,`${bm.label} · ${ev.updatedAt}`));
+    evidence.append(el("dt",null,"출처"),el("dd",null,names.length ? names.join(" · ") : "출처를 확인할 수 없어요."));
+    if (source.reasonCode) evidence.append(el("dt",null,"사유 코드"),el("dd",null,source.reasonCode));
+    if (ev.reuseNote) details.append(el("p","naraPmCardDesc",ev.reuseNote));
+    const acts = el("div", "textActions");
+    const toggle = el("button","textAction","근거 보기");
+    toggle.type = "button";
+    toggle.setAttribute("aria-controls",details.id);
+    toggle.addEventListener("click", () => {
+      evidenceChoices.set(card.dataset.evidence,details.hidden);
+      fitEvidence(card.parentElement);
+    });
+    acts.append(toggle);
     if (showOpen) {
-      const openBtn = el("button", "b", "상세 보기");
+      const openBtn = el("button", "textAction", "작업 열기");
       openBtn.type = "button";
       openBtn.dataset.testid = `pm-result-open-${task.id}`;
       openBtn.addEventListener("click", () => openTask(task.id, false, { type: "testid", testid: "work-task-back-to-pm" }));
       acts.append(openBtn);
     }
-    if (acts.childNodes.length > 0) card.append(acts);
+    if (ev.resultBucket === "failed") {
+      const retry = el("button", "textAction", "다시 시도");
+      retry.dataset.priority = "primary";
+      retry.type = "button";
+      retry.dataset.testid = `pm-result-retry-${task.id}`;
+      retry.addEventListener("click", () => retryResultTask(task.id));
+      acts.append(retry);
+    }
+    card.append(acts,details);
     return card;
   };
 
@@ -1039,9 +1065,9 @@
     card.append(grid);
 
     const sumText = s.sum === s.required
-      ? `합계 ${s.sum} / 필수 ${s.required} · 코드 작업은 run.done, 비개발 작업은 사람 선택·승인으로 구분합니다.`
+      ? `필수 ${s.required}건 중 ${s.succeeded}건이 끝났어요.`
       : `합계 불일치 (${s.sum} / 필수 ${s.required})`;
-    card.append(el("p", "naraPmCardDesc", `${sumText} 결과 없는 작업과 미검증 요약은 완료로 세지 않습니다.`));
+    card.append(el("p", "naraPmCardDesc", `${sumText} 확인할 결과가 없으면 완료로 세지 않아요.`));
     if (state.retriedIds.length > 0) {
       const acts = el("div", "naraPmCardActions");
       const meta = el("span", "naraPmResultPersistNote", `재시도 기록 ${state.retriedIds.length}건 · 새로고침 후 유지`);
@@ -1140,8 +1166,11 @@
 
   const buildPmBody = () => {
     const scroll = el("div", "naraPmCenterScroll");
-    scroll.append(makeTurns(state.pmTurns, "대표 PM"));
-    if (isResultsDemo) scroll.append(makeResultsSummarySection());
+    if (isResultsDemo) {
+      scroll.append(makeTurns(state.pmTurns.slice(0,2), "대표 PM"));
+      scroll.append(makeResultsSummarySection());
+      scroll.append(makeTurns(state.pmTurns.slice(2), "대표 PM"));
+    } else scroll.append(makeTurns(state.pmTurns, "대표 PM"));
     const pend = waitingRelays();
     if (pend.length > 0) {
       const line = el("div", "naraPmRelayLine");
@@ -1199,12 +1228,11 @@
     const input = getComposerInput();
     if (!input) return;
     const ta = input.querySelector("textarea");
-    const modelBtn = input.querySelector("button.model");
     const key = sessionKey();
     const task = activeTask();
     const placeholder = task ? `${task.title} 담당에게 메시지` : "대표 PM에게 메시지";
     if (ta) {
-      ta.placeholder = placeholder;
+      ta.placeholder = inPhoneView() || input.clientWidth < 480 ? "메시지 입력" : placeholder;
       ta.setAttribute("aria-label", placeholder);
       if (state.drafts[key] === undefined && !ta.dataset.naraPmSession && ta.value) {
         state.drafts[key] = ta.value;
@@ -1212,9 +1240,6 @@
       const want = state.drafts[key] || "";
       ta.dataset.naraPmSession = key;
       if (ta.value !== want) setNativeValue(ta, want);
-    }
-    if (modelBtn) {
-      modelBtn.textContent = task ? `${task.title} · ${task.provider}` : "대표 PM · claude";
     }
     document.querySelectorAll(".naraPmAttachRow").forEach(n => n.remove());
     const atts = state.attachments[key] || [];
@@ -1281,13 +1306,12 @@
         sendActiveMessage();
         return;
       }
-      const attachBtn = e.target.closest?.('[data-part="input"] button[title="첨부"], [data-part="input"] button[aria-label="첨부"]');
-      if (attachBtn) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        addDraftAttachment();
-      }
     }, true);
+    document.addEventListener("nara-attach", event => {
+      if (event.target !== getComposerInput()) return;
+      event.preventDefault();
+      addDraftAttachment();
+    });
   };
 
   const cleanupOverlays = () => {
@@ -1316,24 +1340,16 @@
         restoreOpenerFocus();
       }
     });
-    const sh = el("div", "naraPmSheet");
-    sh.setAttribute("role", "dialog");
-    sh.setAttribute("aria-modal", "true");
-    sh.setAttribute("aria-label", "작업 목록");
-    sh.append(el("div", "naraPmSheetGrab"));
-    const hd = el("div", "naraPmSheetHead");
-    const cl = el("button", "naraPmBackBtn", "닫기");
-    cl.type = "button";
-    cl.addEventListener("click", () => {
+    const sh = TeamWork.sheet(TeamWork.node, "작업 목록", buildTaskList(true, ".naraPmSheet"), () => {
       state.sheetOpen = false;
       sheetWasOpen = false;
       renderAll();
       restoreOpenerFocus();
     });
-    hd.append(el("h2", null, "작업 목록"), cl);
-    const body = el("div", "naraPmSheetScroll");
-    body.append(buildTaskList(true, ".naraPmSheet"));
-    sh.append(hd, body);
+    const cl = sh.querySelector(".naraPmBackBtn");
+    sh.setAttribute("role", "dialog");
+    sh.setAttribute("aria-modal", "true");
+    sh.setAttribute("aria-label", "작업 목록");
     bg.append(sh);
     document.body.append(bg);
     if (newlyOpened && !pendingFocus) cl.focus({ preventScroll: true });
@@ -1449,22 +1465,20 @@
         if (titleNode) titleNode.textContent = task ? task.title : "신청 페이지 준비 · PM";
         document.querySelectorAll(".naraPmBackBar, .naraPmMobileLine").forEach(n => n.remove());
         const ph = phoneMain?.querySelector(".phoneheader");
-        if (task && ph) ph.after(buildBackBar(task));
         const log = phoneMain?.querySelector(".historyLog, .scroll");
+        if (task && ph) {
+          const bar = buildBackBar(task);
+          if (shortWindow.matches && log) log.prepend(bar);
+          else ph.after(bar);
+        }
         mountIntoLog(log, task ? buildTaskBody(task) : buildPmBody());
         if (state.planApproved) {
-          const line = el("div", "naraPmMobileLine");
-          const pill = el("button", "naraPmMobilePill", `작업 ${state.tasks.length}`);
-          pill.type = "button";
-          pill.dataset.testid = "pm-work-tasks-mobile-trigger";
-          pill.setAttribute("aria-haspopup", "dialog");
-          pill.setAttribute("aria-expanded", String(state.sheetOpen));
-          pill.addEventListener("click", () => {
-            state.lastOpenerTestId = pill.dataset.testid;
+          const line = TeamWork.line(TeamWork.node, `작업 ${state.tasks.length}`, state.sheetOpen, () => {
+            state.lastOpenerTestId = "pm-work-tasks-mobile-trigger";
             state.sheetOpen = true;
             renderAll();
           });
-          line.append(pill);
+          line.querySelector("button").dataset.testid = "pm-work-tasks-mobile-trigger";
           const pw = phoneMain?.querySelector(".phonewrite");
           if (pw) pw.before(line);
           else if (phoneMain) phoneMain.append(line);
@@ -1623,12 +1637,13 @@
       attributes: true,
       attributeFilter: ["hidden", "disabled", "aria-current"],
     });
+    shortWindow.addEventListener("change", renderAll);
     window.addEventListener("resize", () => {
       scheduleReconcile();
       requestAnimationFrame(scheduleReconcile);
     });
     if (typeof ResizeObserver === "function") {
-      resizeObserver = new ResizeObserver(() => scheduleReconcile());
+      resizeObserver = new ResizeObserver(() => { fitEvidence();scheduleReconcile(); });
       const observeRoot = document.documentElement;
       if (observeRoot && observedContainer !== observeRoot) {
         observedContainer = observeRoot;

@@ -1,0 +1,145 @@
+.modePicker.model,
+.modeHint,
+.modeMark,
+.modeHeading,
+.modeCheck {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1u);
+  min-inline-size: 0;
+}
+.modePicker.model {
+  padding-inline: var(--s2u);
+  max-inline-size: min(100%,var(--sz-mode-trigger-max));
+  min-block-size: var(--sz-button-min);
+  max-block-size: var(--sz-button-max);
+  border-radius: var(--sz-control-radius);
+  white-space: nowrap;
+  line-height: 1.3;
+}
+.modePicker .modeBot { max-inline-size: 7em; }
+.modePicker :is(svg,img,.modeMark), .modeHint .modeMark { flex: none; }
+.modeMark {
+  color: var(--fg3);
+  font-size: var(--t2);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.modeMark[data-active="true"] { color: var(--blue); }
+.modePicker .modeMark[data-active="true"] {
+  background: color-mix(in srgb,var(--blue) 9%,transparent);
+  padding: 2px var(--s2u);
+  border-radius: var(--sz-control-radius);
+}
+.modePicker .modeMark[data-status="failed"] { color:var(--red); }
+.modePicker .modeMark[data-active="false"] .modeName,
+.modeList .modeCheck { display:none; }
+.modePicker .modeMark { margin-inline-start:var(--s1u); }
+.modePicker.model:is(:hover,:focus-visible) { background:var(--s2); }
+.phonewrite .modePicker.model {
+  flex: none;
+  padding: 0;
+  min-inline-size:var(--hit);
+  min-block-size:var(--hit);
+  max-block-size:var(--hit);
+  max-inline-size:var(--sz-mode-mark-max);
+  border-radius:var(--sz-composer-radius);
+  justify-content:center;
+}
+.phonewrite .modePicker .modeMark { margin:0; }
+.phonewrite .modePicker .modeMark[data-active="true"] {
+  border-radius:var(--sz-composer-radius);
+  padding:var(--s1u) var(--s2u);
+}
+.phonewrite .modeCheck { display:none; }
+.phonewrite { container-type:inline-size; }
+.phonewrite:not([data-density="full"]) .modePicker .modeName { display:none; }
+.phonewrite:not([data-density="full"]) .modePicker .modeCheck { display:inline-flex; }
+.phonewrite:not([data-density="full"]) .modePicker .modeMark[data-active="true"] { padding:var(--s1u); }
+.modeList, .modeEditor {
+  container-type:inline-size;
+  min-width:0;
+  width:100%;
+}
+.modeHeading { display:flex; gap:var(--s2u); min-height:var(--sz-control-normal); margin-block-end:var(--s2u); }
+.modeHeading > :is(button,img) { flex:none; }
+.modeList .search { margin-block-end:var(--s2u); }
+.modeHint { display:flex; flex-wrap:wrap; gap:var(--s1u) var(--s2u); color:var(--fg3); line-height:1.45; }
+.modeHint .modeMark { gap:var(--s1u); }
+.modeHint .modeMark svg { inline-size:14px; block-size:14px; }
+.modeNow { color:var(--blue); }
+.modeNote {
+  line-height:1.55;
+  font-size:var(--t3);
+  margin:var(--s3u) 0;
+  color:var(--fg2);
+  word-break:keep-all;
+  overflow-wrap:anywhere;
+}
+.modeEditor .row { padding-inline:var(--s1u); }
+.modeEditor .row small { word-break:keep-all; overflow-wrap:anywhere; }
+.modeEditor .naraActions { margin-block-start:var(--s4u); display:flex; justify-content:flex-end; }
+.modeEditor .row > .select { max-width:60%; }
+@container (width < 300px) {
+  .modeHint .modeMark svg, .modeHint .modeNow { display:none; }
+  .modeHint .modeMark[data-active="true"]::after { content:" · 켬"; }
+  .modeHint .modeMark { flex-shrink:1; white-space:normal; }
+}
+@container (width < 250px) {
+  .modeHint { column-gap:var(--s1u); }
+  .modeList .row { padding-inline:0; }
+}
+.otherbody:has(> .modeEditor) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-block: 0 var(--s3u);
+}
+.modeEditor {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  flex: 1 1 auto;
+}
+.modeEditorBody {
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-inline: var(--s1u);
+}
+.modeEditor .naraActions {
+  flex: none;
+  margin: 0;
+  padding: var(--s2u) var(--s1u) var(--s1u);
+  box-sizing:border-box;
+}
+.modeEditor .naraActions > button {
+  flex: none;
+  inline-size: auto;
+  min-inline-size: var(--sz-mode-apply-min);
+  max-inline-size: min(100%,var(--sz-action-max-width));
+  justify-content: center;
+  font-size: var(--t3);
+}
+.modeNote .textActions { justify-content: flex-end; }
+.modeEditor .modeHeading { margin-bottom: var(--s1u); }
+.modeList .modeMark { max-width: 100%; }
+@media (max-height: 640px) {
+  @container composer (width < 560px) {
+    .compose .modePicker .naraAcctTriggerLabel { display:none; }
+    .compose .modePicker.model { max-inline-size:min(38cqi,var(--sz-mode-trigger-max)); }
+    .compose textarea:placeholder-shown { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  }
+  @container composer (width < 492px) {
+    .compose .modePicker .modeName, .compose .modePicker .modeBot { display:none; }
+    .compose .modePicker .modeMark { margin:0; }
+    .compose .modePicker:not(:has(.modeMark)) .modeBot { display:block; }
+  }
+}
+@media (max-height: 400px) {
+  .other:has(.modeEditor) .inside { max-height:calc(100dvh - 2 * var(--s2u)); }
+  .other:has(.modeEditor) .modalhead { height: var(--sz-bar-compact); }
+  .otherbody:has(> .modeEditor) { padding-block-end:var(--s2u); }
+  .modeEditor .naraActions { padding-block-start:var(--s1u); }
+}

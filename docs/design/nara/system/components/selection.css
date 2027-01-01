@@ -1,0 +1,150 @@
+button.switch[data-control="switch"] {
+  --sz-switch-width: var(--sz-switch-max-width);
+  --sz-switch-height: var(--sz-switch-max-height);
+  --sz-switch-knob: var(--sz-switch-knob-max);
+  display: inline-flex;
+  align-self: center;
+  border: 0;
+  box-sizing: border-box;
+  max-width: var(--sz-switch-width);
+  height: var(--sz-button-min);
+  max-height: var(--sz-button-min);
+  min-width: var(--sz-switch-width);
+  background: transparent;
+  position: relative;
+  padding: 0;
+  width: var(--sz-switch-width);
+  min-height: var(--sz-button-min);
+  border-radius: var(--r-pill);
+  flex: none;
+}
+.switch::before,
+.switch i {
+  position: absolute;
+  top: 50%;
+  border-radius: var(--r-pill);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.switch::before {
+  content: "";
+  left: calc(50% - var(--sz-switch-width) / 2);
+  background: var(--s3);
+  width: var(--sz-switch-width);
+  height: var(--sz-switch-height);
+}
+.switch i {
+  left: calc(50% - var(--sz-switch-width) / 2 + var(--sz-switch-inset));
+  width: var(--sz-switch-knob);
+  height: var(--sz-switch-knob);
+  background: var(--switch-knob);
+  box-shadow: var(--sh1);
+  transition: transform 0.15s;
+}
+.switch[aria-checked="true"]::before {
+  background: var(--mine);
+}
+.switch[aria-checked="true"] i {
+  transform: translate(calc(var(--sz-switch-width) - var(--sz-switch-height)), -50%);
+}
+
+:is(.phone, .flowPhone, .touchSample, [data-surface="ios"], [data-surface="android"], [data-surface="web"]) button.switch[data-control="switch"] {
+  --hit: var(--sz-touch-android);
+  width: var(--hit);
+  height: var(--hit);
+  min-width: var(--hit);
+  min-height: var(--hit);
+  max-width: var(--hit);
+  max-height: var(--hit);
+  background: transparent;
+}
+:is(.phone.ios, [data-surface="ios"], [data-touch="ios"] .flowPhone, .touchSample.ios) button.switch[data-control="switch"] {
+  --hit: var(--sz-touch-ios);
+}
+.phone .row:has(> .switch) { padding-inline-end: var(--s3u); }
+.phone .row:has(> .switch) small {
+  padding-block-end: var(--s1u);
+}
+.phone .row:has(> .switch) > .grow:has(small) {
+  padding-block: var(--s2u);
+}
+@media (width < 480px) {
+  button.switch[data-control="switch"] {
+    --sz-switch-width: var(--sz-control-md);
+    --sz-switch-height: var(--s5u);
+    --sz-switch-knob: var(--s4u);
+  }
+}
+@media (width < 360px), (height < 400px) {
+  button.switch[data-control="switch"] {
+    --sz-switch-width: var(--sz-switch-min-width);
+    --sz-switch-height: var(--sz-switch-min-height);
+    --sz-switch-knob: var(--sz-switch-knob-min);
+  }
+}
+
+.phone.f button.switch[data-control="switch"] {
+  --sz-switch-width: var(--sz-control-md);
+  --sz-switch-height: var(--s5u);
+  --sz-switch-knob: var(--s4u);
+}
+.settingsRows {
+  display: grid;
+  min-width: 0;
+}
+.naraChoices {
+  --choice-face: var(--sz-control-normal);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2u);
+  min-inline-size: 0;
+}
+.naraChoices[data-variant="pill"] {
+  --choice-face: var(--s7u);
+  gap: var(--s2_5u);
+}
+.naraChoices[data-variant] > button[data-control] {
+  --control-height: clamp(var(--sz-button-min), var(--choice-face), var(--sz-button-max));
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  min-inline-size: min(100%, var(--control-hit, var(--sz-button-min)));
+  max-inline-size: min(100%, var(--sz-choice-max));
+  block-size: clamp(var(--control-height), var(--control-hit, var(--control-height)), var(--sz-button-hit-max));
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--t2);
+}
+.naraChoices > button > span {
+  display: block;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  padding-inline: var(--s3u);
+  border: var(--border-hairline) solid var(--line);
+  border-radius: var(--sz-control-radius);
+  background: var(--s2);
+  color: var(--fg);
+  line-height: calc(var(--control-height) - 2 * var(--border-hairline));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.naraChoices > button[aria-pressed="true"] > span {
+  color: var(--ink);
+  background: var(--solid);
+}
+.naraChoices[data-variant="pill"] > button > span {
+  padding-inline: var(--s2_5u);
+  border-radius: var(--r-pill);
+  background: var(--s1);
+  color: var(--fg2);
+  font-weight: 400;
+}
+.naraChoices[data-variant="pill"] > button[aria-pressed="true"] > span {
+  border-color: var(--solid);
+  background: var(--s3);
+  color: var(--fg);
+  font-weight: 600;
+}
