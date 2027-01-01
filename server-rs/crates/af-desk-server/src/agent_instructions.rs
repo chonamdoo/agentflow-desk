@@ -5579,7 +5579,26 @@ pub fn discover_agent_config_files(
         }
         if let Some(cr) = desc.config_root {
             for rel_path in cr.editable_files {
-                if crate::policy_shadow::is_forbidden_config_relative_path(Path::new(rel_path)) {
+                let rel_file_name = Path::new(rel_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let forbidden_dir = Path::new(rel_path).components().any(|comp| {
+                    matches!(comp, std::path::Component::ParentDir)
+                        || matches!(
+                            comp,
+                            std::path::Component::Normal(seg)
+                                if matches!(
+                                    seg.to_string_lossy().to_ascii_lowercase().as_str(),
+                                    ".git" | ".agent-flow" | ".ssh" | ".aws"
+                                )
+                        )
+                });
+                let forbidden_name = af_protocol::policy::is_forbidden_config_filename(rel_path)
+                    || desc
+                        .credential_file_names()
+                        .any(|name| name.eq_ignore_ascii_case(rel_file_name));
+                if forbidden_dir || forbidden_name {
                     continue;
                 }
                 let description = format!("사용자 {} 설정", desc.display_name);
