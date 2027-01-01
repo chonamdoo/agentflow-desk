@@ -270,7 +270,9 @@ impl Outline {
             let shown_len = pair_len.map_or(0, |(_, len)| len);
             out.push_str(&self.show_segment(from + shown_len, boundary.start));
             in_cookie = self.text[boundary.clone()].starts_with(';')
-                && (pair_len.is_some() || ends_in_cookie_header(segment));
+                && (pair_len.is_some()
+                    || (in_cookie && is_exact_redacted_marker(segment.trim()))
+                    || ends_in_cookie_header(segment));
             out.push_str(&self.text[boundary.clone()]);
             from = boundary.end;
         }
@@ -632,6 +634,7 @@ mod tests {
             r#"deploy --token "«x»$(rm -rf /)""#,
             r#"curl -H "X-Api-Key: $(rm -rf /)""#,
             r#"echo Cookie: «x» && rm -rf /"#,
+            r#"Cookie: $(id); csrf_token=$(id); sid=«y»; ls"#,
             r#"DB_PASSWORD='«x\»' && rm -rf / && echo 'ok'"#,
             r#"DB_PASSWORD="«x\\»" && rm -rf / && echo "ok""#,
             r#"echo "ok" Cookie: «x» && rm -rf / && echo "done""#,
