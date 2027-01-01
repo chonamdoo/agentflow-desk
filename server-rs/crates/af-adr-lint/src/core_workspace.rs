@@ -50,42 +50,35 @@ pub(crate) fn check_core_diffs(
 fn core_lint_target(repo_root: &Path, source: &DiffSource) -> Result<String, String> {
     match source {
         DiffSource::Staged => Ok("--staged".to_string()),
+        DiffSource::DiffFile(_) => Ok("HEAD".to_string()),
         DiffSource::Range(range) => {
             validate_git_ref_arg(range, "--diff")?;
-            Ok(range.clone())
+            match range.split_once("..") {
+                Some((start, end)) if !end.starts_with('.') => {
+                    let start = core_base(repo_root, start, end)?;
+                    Ok(format!("{start}..{end}"))
+                }
+                _ => Ok(range.clone()),
+            }
         }
-        DiffSource::DiffFile(_) => Ok("HEAD".to_string()),
         DiffSource::Base(base) => {
             validate_git_ref_arg(base, "--base")?;
             let merge_base = run_git(repo_root, &["merge-base", base, "HEAD"])?;
-            let merge_base = merge_base.trim();
-            if run_git(
-                repo_root,
-                &[
-                    "cat-file",
-                    "-e",
-                    &format!("{merge_base}:{CORE_LINT_SCRIPT}"),
-                ],
-            )
-            .is_ok()
-            {
-                return Ok(merge_base.to_string());
-            }
-            let range = format!("{merge_base}..HEAD");
-            let imported = run_git(
-                repo_root,
-                &[
-                    "log",
-                    "-1",
-                    "--format=%H",
-                    "--grep=^git-subtree-dir: core$",
-                    &range,
-                ],
-            )?;
-            match imported.trim() {
-                "" => Err(format!("no earlier core tree to compare with in {range}")),
-                commit => Ok(commit.to_string()),
-            }
+            core_base(repo_root, merge_base.trim(), "HEAD")
         }
+    }
+}
+
+fn core_base(repo_root: &Path, start: &str, end: &str) -> Result<String, String> {
+    let script = format!("{start}:{CORE_LINT_SCRIPT}");
+    if run_git(repo_root, &["cat-file", "-e", &script]).is_ok() {
+        return Ok(start.to_string());
+    }
+    let range = format!("{start}..{end}");
+    let import = "--grep=^git-subtree-dir: core$";
+    let commit = run_git(repo_root, &["log", "-1", "--format=%H", import, &range])?;
+    match commit.trim() {
+        "" => Err(format!("no earlier core tree to compare with in {range}")),
+        commit => Ok(commit.to_string()),
     }
 }
