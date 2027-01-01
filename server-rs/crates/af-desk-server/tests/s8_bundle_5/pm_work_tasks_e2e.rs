@@ -7762,3 +7762,769 @@ async fn paused_project_keeps_approved_af_and_session_tasks_waiting_until_resume
     });
     assert_eq!(fx.af_calls("start").len(), 2);
 }
+
+#[tokio::test]
+async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_result_holds() {
+    let mut fx = Fx::start("earlier-truncation").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+
+    let task_in = |view: &Value, batch_id: &str, name: &str| {
+        view["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|item| item["batchId"] == batch_id && item["ref"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} in batch {batch_id}: {view:#}"))
+    };
+    async fn until_in(
+        fx: &Fx,
+        desk: &Desk,
+        batch_id: &str,
+        wanted: &[(&str, &str, Option<&str>)],
+    ) -> Value {
+        fx.until(desk, &format!("{batch_id}:{wanted:?}"), |view| {
+            wanted.iter().all(|(name, status, reason)| {
+                view["tasks"].as_array().expect("tasks").iter().any(|item| {
+                    item["batchId"] == batch_id
+                        && item["ref"] == *name
+                        && item["status"] == *status
+                        && item["reason"].as_str() == *reason
+                })
+            })
+        })
+        .await
+    }
+
+    fx.rule(
+        "# other_over",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "other", "content": "OTHER_PROJECT_LEAK_MARKER" })
+        )]),
+    );
+    fx.rule(
+        "# other_filler",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "other_filler", "content": "OTHER_PROJECT_FILLER" })
+        )]),
+    );
+    let other_plan = fx
+        .plan(
+            &other,
+            json!([
+                slice(
+                    "over_ko",
+                    "claude",
+                    json!({ "title": "other_over", "completion": "human_approval" })
+                ),
+                slice(
+                    "other_filler",
+                    "claude",
+                    json!({ "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    let other_plan_id = other_plan["data"]["plan_id"]
+        .as_str()
+        .expect("other plan_id")
+        .to_string();
+    assert_eq!(fx.approve(&other, &other_plan).await.0, StatusCode::OK);
+    let other_review = until_in(
+        &fx,
+        &other,
+        &other_plan_id,
+        &[
+            ("over_ko", "needs_review", Some("result")),
+            ("other_filler", "needs_review", Some("result")),
+        ],
+    )
+    .await;
+    for name in ["over_ko", "other_filler"] {
+        assert_eq!(
+            fx.answer(
+                &task_in(&other_review, &other_plan_id, name),
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    until_in(
+        &fx,
+        &other,
+        &other_plan_id,
+        &[("over_ko", "done", None), ("other_filler", "done", None)],
+    )
+    .await;
+
+    fx.rule(
+        "# prior_over",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "prior", "content": "PRIOR_PLAN_LEAK_MARKER" })
+        )]),
+    );
+    fx.rule(
+        "# prior_filler",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "prior_filler", "content": "PRIOR_PLAN_FILLER" })
+        )]),
+    );
+    let prior_plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "over_ko",
+                    "claude",
+                    json!({ "title": "prior_over", "completion": "human_approval" })
+                ),
+                slice(
+                    "prior_filler",
+                    "claude",
+                    json!({ "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    let prior_plan_id = prior_plan["data"]["plan_id"]
+        .as_str()
+        .expect("prior plan_id")
+        .to_string();
+    assert_eq!(fx.approve(&desk, &prior_plan).await.0, StatusCode::OK);
+    let prior_review = until_in(
+        &fx,
+        &desk,
+        &prior_plan_id,
+        &[
+            ("over_ko", "needs_review", Some("result")),
+            ("prior_filler", "needs_review", Some("result")),
+        ],
+    )
+    .await;
+    for name in ["over_ko", "prior_filler"] {
+        assert_eq!(
+            fx.answer(
+                &task_in(&prior_review, &prior_plan_id, name),
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    until_in(
+        &fx,
+        &desk,
+        &prior_plan_id,
+        &[("over_ko", "done", None), ("prior_filler", "done", None)],
+    )
+    .await;
+
+    let chosen_19999 = format!("{}S", "s".repeat(19_998));
+    let unchosen_huge = format!("UNSELECTED_HUGE_SECRET{}", "x".repeat(20_500));
+    let exact_hangul_20000 = format!("{}끝", "가".repeat(19_999));
+    let over_hangul_prefix = "나".repeat(20_000);
+    let over_hangul_20001 = format!("{over_hangul_prefix}넘");
+    let over_ascii_prefix = "a".repeat(20_000);
+    let over_ascii_20001 = format!("{over_ascii_prefix}O");
+
+    fx.rule(
+        "# 시안 선택",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "선택",
+                "options": [
+                    { "title": "미선택 긴안", "content": unchosen_huge },
+                    { "title": "선택 경계안", "content": chosen_19999 }
+                ]
+            })
+        )]),
+    );
+    fx.rule(
+        "# 정확한 한글",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "한글20000", "content": exact_hangul_20000 })
+        )]),
+    );
+    fx.rule(
+        "# 초과한 한글",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "한글20001", "content": over_hangul_20001 })
+        )]),
+    );
+    fx.rule(
+        "# over_ascii",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "영문20001", "content": over_ascii_20001 })
+        )]),
+    );
+    fx.rule(
+        "# 철회된 자료",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "철회", "content": "WITHDRAWN_LEAK_MARKER" })
+        )]),
+    );
+    fx.rule(
+        "# 이전 시도 자료",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "이전시도", "content": "OLDER_ATTEMPT_LEAK_MARKER" })
+        )]),
+    );
+    fx.rule(
+        "# consumer",
+        json!([
+            { "list": "afdesk_work_items" },
+            work_tool(
+                "ask_owner",
+                json!({
+                    "question": "잘린 앞 작업 원문을 확인해 주세요",
+                    "options": ["원문 전달", "중단"]
+                })
+            )
+        ]),
+    );
+    fx.rule(
+        "# guarded_exact",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "정상 원문", "content": "원문 확인 완료" })
+        )]),
+    );
+    fx.rule(
+        "# guarded_over",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "불가", "content": "SHOULD_NOT_RUN" })
+        )]),
+    );
+    fx.rule(
+        "# guarded_withdrawn",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "불가2", "content": "SHOULD_NOT_RUN_WITHDRAWN" })
+        )]),
+    );
+
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "short_choice",
+                    "claude",
+                    json!({ "title": "시안 선택", "completion": "human_choice" })
+                ),
+                slice(
+                    "exact_ko",
+                    "claude",
+                    json!({ "title": "정확한 한글", "completion": "human_approval" })
+                ),
+                slice(
+                    "over_ko",
+                    "claude",
+                    json!({ "title": "초과한 한글", "completion": "human_approval" })
+                ),
+                slice(
+                    "over_ascii",
+                    "claude",
+                    json!({ "completion": "human_approval" })
+                ),
+                slice(
+                    "withdrawn_src",
+                    "claude",
+                    json!({ "title": "철회된 자료", "completion": "human_approval" })
+                ),
+                slice(
+                    "superseded_src",
+                    "claude",
+                    json!({ "title": "이전 시도 자료", "completion": "human_approval" })
+                ),
+                slice(
+                    "consumer",
+                    "codex",
+                    json!({
+                        "completion": "human_approval",
+                        "dependsOn": ["short_choice", "exact_ko", "over_ko", "over_ascii", "withdrawn_src", "superseded_src"]
+                    })
+                ),
+                slice(
+                    "guarded_exact",
+                    "codex",
+                    json!({
+                        "completion": "human_approval",
+                        "dependsOn": ["short_choice", "exact_ko"],
+                        "requiresFullResults": ["exact_ko"]
+                    })
+                ),
+                slice(
+                    "guarded_over",
+                    "codex",
+                    json!({
+                        "completion": "human_approval",
+                        "dependsOn": ["short_choice", "exact_ko", "over_ko"],
+                        "requiresFullResults": ["over_ko"]
+                    })
+                ),
+                slice(
+                    "guarded_withdrawn",
+                    "codex",
+                    json!({
+                        "completion": "human_approval",
+                        "dependsOn": ["withdrawn_src", "exact_ko"],
+                        "requiresFullResults": ["withdrawn_src"]
+                    })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(10),
+        "{plan}"
+    );
+    let plan_id = plan["data"]["plan_id"]
+        .as_str()
+        .expect("plan_id")
+        .to_string();
+    let detail = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches/{plan_id}", desk.project_id),
+            None,
+        )
+        .await;
+    let detail_slice = |name: &str| {
+        detail["slices"]
+            .as_array()
+            .expect("slices")
+            .iter()
+            .find(|item| item["ref"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {name} in {detail:#}"))
+    };
+    assert_eq!(
+        detail_slice("guarded_over")["requiresFullResults"],
+        json!(["over_ko"])
+    );
+    assert_eq!(
+        detail_slice("guarded_exact")["requiresFullResults"],
+        json!(["exact_ko"])
+    );
+    assert!(
+        detail_slice("consumer")
+            .get("requiresFullResults")
+            .is_none()
+    );
+
+    assert_eq!(fx.approve(&desk, &plan).await.0, StatusCode::OK);
+    let review = until_in(
+        &fx,
+        &desk,
+        &plan_id,
+        &[
+            ("short_choice", "needs_review", Some("result")),
+            ("exact_ko", "needs_review", Some("result")),
+            ("over_ko", "needs_review", Some("result")),
+            ("over_ascii", "needs_review", Some("result")),
+            ("withdrawn_src", "needs_review", Some("result")),
+            ("superseded_src", "needs_review", Some("result")),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        fx.answer(
+            &task_in(&review, &plan_id, "short_choice"),
+            json!({ "kind": "answer", "answers": { "choice": ["option-2"] } }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    for name in ["over_ko", "over_ascii", "withdrawn_src", "superseded_src"] {
+        assert_eq!(
+            fx.answer(
+                &task_in(&review, &plan_id, name),
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    until_in(
+        &fx,
+        &desk,
+        &plan_id,
+        &[
+            ("short_choice", "done", None),
+            ("over_ko", "done", None),
+            ("over_ascii", "done", None),
+            ("withdrawn_src", "done", None),
+            ("superseded_src", "done", None),
+        ],
+    )
+    .await;
+
+    let db = fx.db();
+    let withdrawn_id = task_in(&review, &plan_id, "withdrawn_src")["id"]
+        .as_str()
+        .expect("withdrawn id")
+        .to_string();
+    let exact_id = task_in(&review, &plan_id, "exact_ko")["id"]
+        .as_str()
+        .expect("exact id")
+        .to_string();
+    let plan_sha = plan["data"]["plan_sha"]
+        .as_str()
+        .expect("plan_sha")
+        .to_string();
+    let superseded_v1_req = plan_slice_request_id(&plan_id, "superseded_src", 1);
+    let latest_attempt_result = serde_json::to_string(&json!({
+        "type": "result",
+        "choice": null,
+        "title": "최신 시도",
+        "content": { "content": "LATEST_ATTEMPT_OK" }
+    }))
+    .expect("latest result json");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_slices SET state = 'withdrawn' WHERE slice_id = ?1",
+            [&withdrawn_id],
+        )?;
+        conn.execute(
+            "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
+             declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, \
+             request_id, pinned_provider, pinned_model, created_at, updated_at, executor, \
+             completion_kind, task_kind, title, depends_on_json, parent_session_id, \
+             result_json, accepted_at) \
+             VALUES ('s-superseded-v1', ?1, 'plan', 'submitted', 'user', '[]', ?2, ?3, 0, 1, \
+             ?4, 'claude', 'claude-sonnet-4-5', '2027-01-01T00:00:00.000Z', \
+             '2027-01-01T00:00:00.000Z', 'desk_session', 'human_approval', NULL, \
+             '최신 시도 자료', '[]', ?5, ?6, '2027-01-01T00:00:00.000Z')",
+            [
+                desk.project_id.as_str(),
+                plan_id.as_str(),
+                plan_sha.as_str(),
+                superseded_v1_req.as_str(),
+                desk.pm.as_str(),
+                latest_attempt_result.as_str(),
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("withdraw source and add newer attempt");
+
+    assert_eq!(
+        fx.answer(
+            &task_in(&review, &plan_id, "exact_ko"),
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let after = until_in(
+        &fx,
+        &desk,
+        &plan_id,
+        &[
+            ("consumer", "needs_review", Some("question")),
+            ("guarded_exact", "needs_review", Some("result")),
+            ("guarded_over", "waiting", Some("dependency")),
+            ("guarded_withdrawn", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+
+    let consumer_turn = fx.turn("# consumer").await;
+    let prompt = consumer_turn["prompt"].as_str().expect("consumer prompt");
+    assert!(prompt.contains(&chosen_19999), "19999 chosen missing");
+    assert!(!prompt.contains("UNSELECTED_HUGE_SECRET"));
+    assert!(
+        prompt.contains(&exact_hangul_20000),
+        "20000 hangul char missing"
+    );
+    assert!(
+        prompt.contains(&over_hangul_prefix),
+        "20000 hangul prefix missing"
+    );
+    assert!(
+        !prompt.contains("넘"),
+        "20001st hangul char must be truncated"
+    );
+    assert!(
+        prompt.contains(&over_ascii_prefix),
+        "20000 ascii prefix missing"
+    );
+    assert!(
+        !prompt.contains(&format!("{over_ascii_prefix}O")),
+        "20001st ascii char must be truncated"
+    );
+    assert!(!prompt.contains("OTHER_PROJECT_LEAK_MARKER"));
+    assert!(!prompt.contains("PRIOR_PLAN_LEAK_MARKER"));
+    assert!(!prompt.contains("WITHDRAWN_LEAK_MARKER"));
+    assert!(!prompt.contains("OLDER_ATTEMPT_LEAK_MARKER"));
+    assert!(prompt.contains("LATEST_ATTEMPT_OK"));
+
+    let (_, rest) = prompt
+        .split_once("## 앞 작업의 결과\n")
+        .expect("earlier section");
+    let (earlier_block, rules_block) = rest.split_once("\n\n## 일하는 방법").expect("rules");
+    let section_of = |heading: &str| {
+        earlier_block
+            .split("### ")
+            .find(|part| part.starts_with(heading))
+            .unwrap_or_else(|| panic!("missing section {heading}"))
+    };
+    assert!(!section_of("시안 선택").contains("[불완전한 자료]"));
+    assert!(!section_of("정확한 한글").contains("[불완전한 자료]"));
+    let over_ko_section = section_of("초과한 한글");
+    assert!(
+        over_ko_section.contains("[불완전한 자료]"),
+        "missing truncation notice on over_ko"
+    );
+    assert!(
+        over_ko_section.contains("\"초과한 한글 [over_ko]\""),
+        "missing labeled ref on over_ko"
+    );
+    assert!(
+        over_ko_section.contains("전체 20001자 중 앞 20000자만"),
+        "missing char counts on over_ko"
+    );
+    let over_ascii_section = section_of("over_ascii");
+    assert!(
+        over_ascii_section.contains("[불완전한 자료]"),
+        "missing truncation notice on over_ascii"
+    );
+    assert!(
+        over_ascii_section.contains("\"over_ascii\""),
+        "missing label on over_ascii"
+    );
+    assert!(rules_block.contains("[불완전한 자료]"));
+    assert!(rules_block.contains("desk_session_work_ask_owner"));
+
+    let consumer_tools: Vec<&str> = consumer_turn["results"][0]["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(
+        consumer_tools,
+        vec![
+            "report_harness_issue",
+            "desk_session_work_submit_result",
+            "desk_session_work_ask_owner",
+            "desk_session_work_request_send",
+        ]
+    );
+
+    let guarded_exact_turn = fx.turn("# guarded_exact").await;
+    let exact_prompt = guarded_exact_turn["prompt"].as_str().expect("exact prompt");
+    assert!(exact_prompt.contains(&exact_hangul_20000));
+    assert!(!exact_prompt.contains("[불완전한 자료]"));
+
+    let guarded_over = task_in(&after, &plan_id, "guarded_over");
+    assert!(guarded_over["sessionId"].is_null(), "{guarded_over:#}");
+    assert_eq!(guarded_over["canResume"], false, "{guarded_over:#}");
+    let over_waiting: Vec<&str> = guarded_over["waitingFor"]
+        .as_array()
+        .expect("waitingFor")
+        .iter()
+        .filter_map(|item| item["ref"].as_str())
+        .collect();
+    assert_eq!(over_waiting, vec!["over_ko"], "{guarded_over:#}");
+    let guarded_withdrawn = task_in(&after, &plan_id, "guarded_withdrawn");
+    assert!(
+        guarded_withdrawn["sessionId"].is_null(),
+        "{guarded_withdrawn:#}"
+    );
+    let withdrawn_waiting: Vec<&str> = guarded_withdrawn["waitingFor"]
+        .as_array()
+        .expect("waitingFor")
+        .iter()
+        .filter_map(|item| item["ref"].as_str())
+        .collect();
+    assert_eq!(
+        withdrawn_waiting,
+        vec!["withdrawn_src"],
+        "{guarded_withdrawn:#}"
+    );
+    assert!(
+        fx.turns()
+            .iter()
+            .all(|turn| turn["when"] != "# guarded_over" && turn["when"] != "# guarded_withdrawn")
+    );
+
+    let guarded_over_id = guarded_over["id"].as_str().expect("guarded_over id");
+    assert!(matches!(
+        db.start_pm_work_session(guarded_over_id, &[], "bypass"),
+        Err(af_desk_db::DbError::Conflict {
+            code: "task_dependency_waiting",
+            ..
+        })
+    ));
+    assert!(matches!(
+        db.check_pm_work_task_resumable(guarded_over_id),
+        Err(af_desk_db::DbError::Conflict {
+            code: "task_dependency_waiting",
+            ..
+        })
+    ));
+    assert!(matches!(
+        db.resume_pm_work_task(guarded_over_id),
+        Err(af_desk_db::DbError::Conflict {
+            code: "task_dependency_waiting",
+            ..
+        })
+    ));
+
+    let guarded_exact_task = task_in(&after, &plan_id, "guarded_exact");
+    let guarded_exact_session = guarded_exact_task["sessionId"]
+        .as_str()
+        .expect("guarded_exact session")
+        .to_string();
+    let original_exact_result: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT result_json FROM pm_swarm_slices WHERE slice_id = ?1",
+                [&exact_id],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("read exact_ko result");
+    let mut parsed: Value = serde_json::from_str(&original_exact_result).expect("result json");
+    parsed["content"]["content"] = json!(format!("{exact_hangul_20000}초"));
+    let truncated_exact_result = serde_json::to_string(&parsed).expect("serialize result");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_slices SET result_json = ?2 WHERE slice_id = ?1",
+            [&exact_id, &truncated_exact_result],
+        )?;
+        Ok(())
+    })
+    .expect("truncate exact_ko after start");
+
+    let (status, denied) = fx
+        .answer(
+            &guarded_exact_task,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(
+        denied["error"]["code"], "task_dependency_waiting",
+        "{denied}"
+    );
+    assert!(matches!(
+        db.open_pm_work_request(
+            &guarded_exact_session,
+            &af_desk_db::NewWorkRequest {
+                request_type: af_desk_db::WorkRequestType::Result,
+                title: "재제출".to_string(),
+                body: String::new(),
+                content: json!({ "content": "부분 결과" }),
+                options: Vec::new(),
+            },
+        ),
+        Err(af_desk_db::DbError::Conflict {
+            code: "task_dependency_waiting",
+            ..
+        })
+    ));
+    assert!(matches!(
+        db.open_pm_work_request(
+            &guarded_exact_session,
+            &af_desk_db::NewWorkRequest {
+                request_type: af_desk_db::WorkRequestType::Send,
+                title: "발송 요청".to_string(),
+                body: String::new(),
+                content: json!({ "body": "부분 발송" }),
+                options: Vec::new(),
+            },
+        ),
+        Err(af_desk_db::DbError::Conflict {
+            code: "task_dependency_waiting",
+            ..
+        })
+    ));
+    let (deny_status, deny_body) = fx
+        .answer(
+            &guarded_exact_task,
+            json!({ "kind": "approval", "decision": "deny" }),
+        )
+        .await;
+    assert_eq!(deny_status, StatusCode::OK, "{deny_body}");
+    fx.server.take().expect("running").shutdown().await;
+    db.open_pm_work_request(
+        &guarded_exact_session,
+        &af_desk_db::NewWorkRequest {
+            request_type: af_desk_db::WorkRequestType::Question,
+            title: "원문 확인 요청".to_string(),
+            body: String::new(),
+            content: json!({ "context": "선행 결과 확인" }),
+            options: Vec::new(),
+        },
+    )
+    .expect("ask_owner stays allowed");
+
+    let guarded_exact_id = guarded_exact_task["id"]
+        .as_str()
+        .expect("guarded_exact id")
+        .to_string();
+    let approved_send = serde_json::to_string(&json!({
+        "id": "wreq-truncation-send-check",
+        "type": "send",
+        "phase": "approved",
+        "title": "발송 확인",
+        "content": { "body": "부분 발송 본문" },
+        "options": [],
+        "createdAt": "2027-01-01T00:00:00.000Z",
+        "turnId": null,
+        "approvedEpoch": 0
+    }))
+    .expect("approved send json");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_slices SET request_json = ?2 WHERE slice_id = ?1",
+            [&guarded_exact_id, &approved_send],
+        )?;
+        Ok(())
+    })
+    .expect("set approved send");
+    assert_eq!(
+        db.begin_pm_work_send(&guarded_exact_id)
+            .expect("begin send"),
+        None
+    );
+    let stopped_send = db
+        .get_pm_work_task(&guarded_exact_id)
+        .expect("get task")
+        .expect("present");
+    assert!(stopped_send.request.is_none());
+    assert!(stopped_send.accepted_at.is_none());
+    assert!(
+        stopped_send.outbox.iter().any(|msg| {
+            msg.text
+                .contains(af_desk_db::pm_swarm::work::MISSING_FULL_RESULT_BEFORE_SEND)
+        }),
+        "{:#?}",
+        stopped_send.outbox
+    );
+}
