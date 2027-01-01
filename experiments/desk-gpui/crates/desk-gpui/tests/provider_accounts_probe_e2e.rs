@@ -853,6 +853,7 @@ async fn remote_login_unlocks_a_new_conversation_without_pasting() {
     let begin = |account: LoginAccount| {
         let (tx, rx) = async_channel::unbounded();
         let spec = LoginRunSpec {
+            first_login: Default::default(),
             client: client.clone(),
             account,
             is_remote: true,

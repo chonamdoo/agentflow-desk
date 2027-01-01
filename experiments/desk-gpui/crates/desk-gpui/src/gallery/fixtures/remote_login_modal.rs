@@ -110,6 +110,7 @@ fn modal(fx: &mut FixtureCx, host: &'static str, updates: Option<Vec<LoginUpdate
             .expect("demo config");
         modal.open(
             RemoteLoginRequest {
+                first_login: Default::default(),
                 origin: LoginOrigin::Composer,
                 host: LoginHost {
                     label: host.to_string(),
