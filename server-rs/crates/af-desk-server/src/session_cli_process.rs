@@ -9,6 +9,7 @@ use af_qa_node::process_identity::{
 };
 
 use crate::cli_turn_types::CliTurnError;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::providers::drivers::{
     CliProcessRecorder, CliProcessTrackFuture, TrackedCliProcessGuard,
@@ -22,11 +23,13 @@ const BOOT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) fn tracker(
     db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
     session_id: String,
     turn_id: String,
 ) -> crate::providers::drivers::CliProcessTracker {
     crate::providers::drivers::CliProcessTracker::new(Arc::new(SessionCliProcessRecorder {
         db,
+        realtime,
         session_id,
         turn_id,
     }))
@@ -35,6 +38,7 @@ pub(crate) fn tracker(
 #[derive(Clone)]
 struct SessionCliProcessRecorder {
     db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
     session_id: String,
     turn_id: String,
 }
@@ -59,8 +63,11 @@ impl CliProcessRecorder for SessionCliProcessRecorder {
                 d.record_unfinished_turn_answer(&recorder.session_id, &recorder.turn_id, &answer)
             })
             .await;
-            if let Err(err) = saved {
-                eprintln!("Failed to keep the answer of an unfinished turn: {err}");
+            match saved {
+                Ok(_) => sync_db_events_and_notify(&recorder.db, &recorder.realtime).await,
+                Err(err) => {
+                    eprintln!("Failed to keep the answer of an unfinished turn: {err}");
+                }
             }
         })
     }

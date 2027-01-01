@@ -5420,7 +5420,8 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   - 끝난 실행은 `result`의 `origin.runId`로 지운다. 모두 지워지면 그 `result`에서 닫는다. 남은 것이 있으면 후속 답을 3초 더 기다렸다가 닫는다. 그사이 답이 시작하면 기다림을 없애고, 다른 신호로는 늘리지 않는다. 후속 답 하나가 팀원 여럿의 결과를 함께 다룰 수 있으므로 3초가 지난 것만으로 결과가 빠졌다고 보지 않는다.
   - 팀원이 끝난 뒤에 끝난 후속 답이 하나도 없으면 결과가 빠진 것이다. 이때 `팀 결과가 빠졌을 수 있어요`로 알리는 일은 `#5062`가 맡는다.
   - 끊긴 팀을 이어 한 대화에서는 빈 `result`가 먼저 온다(`num_turns: 0`, `origin.kind: task-notification`). 답이나 닫는 신호로 쓰지 않는다.
-- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3637`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3639`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`). Claude는 그전에 받은 마지막 답을 대화와 다음 턴에 넘겨줄 기록에 남긴다. Grok은 그전에 받은 답을 이어 붙여 같은 기록에 남긴다. `resume_token`은 전처럼 지운다.
+- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3773`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3639`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`). Claude는 그전에 받은 마지막 답을 대화와 다음 턴에 넘겨줄 기록에 남긴다. Grok은 그전에 받은 답을 이어 붙여 같은 기록에 남긴다. `resume_token`은 전처럼 지운다.
+  - Claude 쉬는 팀원 조기 표시·정지 보존(`#4999`): 리더 답이 도착했고 승인·중단 대기가 없으며 `waiting_task_ids`의 쉬는 팀원만 남으면 20초(`IDLE_TEAM_ANSWER_FLUSH_DELAY`)에 턴·프로세스·입력을 닫지 않고 답을 먼저 저장·실시간 전파(`unfinished-answer:{turn_id}`)한다. 반복 `Bash`/`Monitor` 출력으로 이 시한을 늘리지 않는다. 정상 완료 시 같은 `id`의 `position`과 `created_at`을 완료 값으로 제자리 갱신해 중복 없이 후속 도구 카드 아래에 배치한다. 정지(`/interrupt`) 시에도 프로세스 종료 대기와 별도로 마지막 리더 답을 저장·전파하고 다음 턴 `prior_conversation_messages`에 유지한다. `ambient: true` 작업은 팀원으로 세지 않고 후속 이벤트에서 필드가 생략돼도 같은 ID를 제외한다.
 - 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 이어 한다(§54.7).
 - Grok의 닫는 조건은 §26.7 "언제 닫나"다(`#4946`). 결과가 빠졌을 때 알리고 완료에서 빼는 일은 `#5062`가 맡는다. 그전에는 말없이 닫으므로 `TT1`을 다 지키지 못한다.
 

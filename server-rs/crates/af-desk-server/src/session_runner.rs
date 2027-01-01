@@ -1241,8 +1241,13 @@ fn prior_conversation_messages<'a>(
             continue;
         };
         match turn["status"].as_str() {
-            Some("queued" | "interrupted" | "cancelled") => {
+            Some("queued") => {
                 excluded_turn_ids.insert(id);
+            }
+            Some("interrupted" | "cancelled") => {
+                if !answered_turn_ids.contains(id) {
+                    excluded_turn_ids.insert(id);
+                }
             }
             Some("failed") => {
                 let code = turn
@@ -1423,10 +1428,19 @@ pub(crate) fn build_resumed_unseen_activity_delta(
             }
         }
         turn_order.sort_unstable_by_key(|(_, max_pos, rank, _, _)| (*rank, *max_pos));
+        let answered_turn_ids: HashSet<&str> = items
+            .iter()
+            .filter(|record| af_desk_db::write_sessions::is_unfinished_answer(&record["item"]))
+            .filter_map(|record| record["turnId"].as_str())
+            .collect();
         let mut unseen_turn_ids = HashSet::new();
         for (tid, _, _, has_mention, is_bot_reply) in turn_order.iter().rev() {
             let status = turn_status.get(tid).copied().unwrap_or("completed");
-            if status == "failed" || (*has_mention && *is_bot_reply) {
+            if status == "failed"
+                || (matches!(status, "interrupted" | "cancelled")
+                    && answered_turn_ids.contains(tid))
+                || (*has_mention && *is_bot_reply)
+            {
                 unseen_turn_ids.insert(*tid);
             } else {
                 break;
@@ -9906,6 +9920,13 @@ async fn run_gated_session_turn_attempt(
         }
         _ => None,
     };
+    let cli_tracker = crate::session_cli_process::tracker(
+        Arc::clone(ctx.db),
+        Arc::clone(ctx.realtime),
+        ctx.session_id.to_string(),
+        ctx.turn_id.to_string(),
+    );
+    let cancel_answer_sink = cli_tracker.shared_answer_sink();
     let outcome = {
         let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
@@ -9925,11 +9946,7 @@ async fn run_gated_session_turn_attempt(
                 }),
                 subagent_control: subagent_control_rx,
                 chat_id: Some(ctx.session_id.to_string()),
-                cli_process_tracker: Some(crate::session_cli_process::tracker(
-                    Arc::clone(ctx.db),
-                    ctx.session_id.to_string(),
-                    ctx.turn_id.to_string(),
-                )),
+                cli_process_tracker: Some(cli_tracker),
                 expected_session_identity,
             },
             |signal| {
@@ -9958,6 +9975,21 @@ async fn run_gated_session_turn_attempt(
                     let _ = tx.send(());
                 }
                 let _ = tokio::time::timeout(ctx.cancel_timeout, &mut cli_fut).await;
+                if let Some(answer) = cancel_answer_sink
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                {
+                    let sid = ctx.session_id.to_string();
+                    let tid = ctx.turn_id.to_string();
+                    let saved = run_db(ctx.db, move |d| {
+                        d.record_unfinished_turn_answer(&sid, &tid, &answer)
+                    })
+                    .await;
+                    if saved.is_ok() {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    }
+                }
                 GatedSessionAttemptOutcome::Cancelled
             }
             result = &mut cli_fut => {
@@ -15889,6 +15921,21 @@ pub fn spawn_session_turn_with_provenance(
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
             drop(limit_policy_guard);
             reseed_guard.revert_now().await;
+            if let Ok(output) = &outcome {
+                let answer = output.parsed.text.trim();
+                if !answer.is_empty() {
+                    let sid_ans = session.id.clone();
+                    let tid_ans = turn_id.clone();
+                    let ans_text = answer.to_string();
+                    let saved = run_db(&db, move |d| {
+                        d.record_unfinished_turn_answer(&sid_ans, &tid_ans, &ans_text)
+                    })
+                    .await;
+                    if saved.is_ok() {
+                        sync_db_events_and_notify(&db, &realtime).await;
+                    }
+                }
+            }
             persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
                 Ok(output) => (
@@ -20376,6 +20423,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     heartbeat_interval: std::time::Duration::from_millis(50),
                     startup_timeout: None,
                     inactivity_timeout: None,
+                    idle_team_timeout: None,
                 },
                 tracker,
                 |_| {},
@@ -21076,6 +21124,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: Some(std::time::Duration::from_millis(90)),
                 inactivity_timeout: None,
+                idle_team_timeout: None,
             },
             tracker,
             |_| {},
@@ -21128,6 +21177,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: None,
                 inactivity_timeout: Some(std::time::Duration::from_millis(120)),
+                idle_team_timeout: None,
             },
             active_tracker,
             |_| {},
@@ -21160,6 +21210,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: None,
                 inactivity_timeout: Some(std::time::Duration::from_millis(90)),
+                idle_team_timeout: None,
             },
             silent_tracker,
             |_| {},
