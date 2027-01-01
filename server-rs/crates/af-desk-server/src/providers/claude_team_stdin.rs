@@ -7,10 +7,13 @@ use tokio::time::Instant;
 use super::claude::is_claude_terminal_record;
 
 const FOLLOW_UP_TURN_GRACE: Duration = Duration::from_secs(3);
+pub(super) const IDLE_TEAM_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub(super) struct ClaudeTeamStdinHold {
     live_teams: HashMap<String, Option<String>>,
+    active_team_ids: HashSet<String>,
+    known_ambient_task_ids: HashSet<String>,
     team_seen: bool,
     turn_open: bool,
     owed_follow_ups: HashSet<Option<String>>,
@@ -55,25 +58,41 @@ impl ClaudeTeamStdinHold {
         self.live_teams.is_empty() && !self.turn_open && self.release_at.is_none_or(|at| now >= at)
     }
 
+    pub(super) fn has_only_idle_teams(&self) -> bool {
+        self.team_seen
+            && !self.turn_open
+            && self.active_team_ids.is_empty()
+            && !self.live_teams.is_empty()
+    }
+
     fn replace_live_teams(&mut self, tasks: &[Value], waiting_task_ids: &Value) {
-        let running: HashMap<String, Option<String>> = tasks
-            .iter()
-            .filter(|task| {
-                matches!(
-                    task["task_type"].as_str(),
-                    Some("local_workflow" | "local_agent")
-                )
-            })
-            .filter_map(|task| {
-                let task_id = task["task_id"].as_str()?.to_string();
-                Some((task_id, task["run_id"].as_str().map(str::to_string)))
-            })
-            .collect();
+        let mut running: HashMap<String, Option<String>> = HashMap::new();
+        for task in tasks {
+            let Some(task_id) = task["task_id"].as_str() else {
+                continue;
+            };
+            if task["ambient"].as_bool() == Some(true) {
+                self.known_ambient_task_ids.insert(task_id.to_string());
+                continue;
+            }
+            self.known_ambient_task_ids.remove(task_id);
+            if matches!(
+                task["task_type"].as_str(),
+                Some("local_workflow" | "local_agent")
+            ) {
+                running.insert(
+                    task_id.to_string(),
+                    task["run_id"].as_str().map(str::to_string),
+                );
+            }
+        }
+        self.active_team_ids = running.keys().cloned().collect();
         let resting = waiting_task_ids
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .filter(|task_id| !self.known_ambient_task_ids.contains(*task_id))
             .map(|task_id| {
                 let last_run_id = self.live_teams.get(task_id).cloned().flatten();
                 (task_id.to_string(), last_run_id)
@@ -184,6 +203,13 @@ while IFS= read -r ignored; do :; done
 "#;
 
     async fn run_fake_claude(script: &str) -> CollectedChildOutput {
+        run_fake_claude_with_idle_limit(script, None).await
+    }
+
+    async fn run_fake_claude_with_idle_limit(
+        script: &str,
+        idle_team_timeout: Option<Duration>,
+    ) -> CollectedChildOutput {
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", &[EXPECT_ANSWER, script].concat()])
             .stdin(Stdio::piped())
@@ -205,6 +231,7 @@ while IFS= read -r ignored; do :; done
                 heartbeat_interval: Duration::from_millis(200),
                 startup_timeout: None,
                 inactivity_timeout: Some(Duration::from_secs(30)),
+                idle_team_timeout,
             },
             StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None),
             OneShotControlOptions {
@@ -224,6 +251,96 @@ while IFS= read -r ignored; do :; done
             ChildCollectOutcome::Completed(output) => output,
             ChildCollectOutcome::Cancelled { .. } => panic!("nothing cancels this turn"),
         }
+    }
+
+    #[tokio::test]
+    async fn idle_only_subagent_with_endless_bash_times_out_short_while_active_team_waits() {
+        const IDLE_WITH_ENDLESS_BASH: &str = r#"
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a-idle","run_id":"r-idle","task_type":"local_agent"}]}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"leader answer ready"}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b-loop","run_id":"r-bash","task_type":"local_bash","parent_task_id":"a-idle"}],"waiting_task_ids":["a-idle"]}'
+while true; do
+  printf '%s\n' '{"type":"system","subtype":"task_progress","task_id":"b-loop","task_type":"local_bash"}'
+  sleep 0.05
+done
+"#;
+        const ACTIVE_TEAM_PASSES_IDLE_WINDOW: &str = r#"
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a-work","run_id":"r-work","task_type":"local_agent"}]}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"waiting for active worker"}'
+sleep 0.35
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"active worker finished","origin":{"kind":"task-notification","runId":"r-work"}}'
+while IFS= read -r ignored; do :; done
+"#;
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", IDLE_WITH_ENDLESS_BASH])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn idle fake claude");
+        let control = ClaudeControlStdioSpec {
+            initial_user_message: r#"{"type":"user"}"#.to_string(),
+        };
+        let answer_sink = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
+        tracker.answer_sink = Some(std::sync::Arc::clone(&answer_sink));
+        let started = Instant::now();
+        let err = collect_child_output_with_limits_and_control(
+            &mut child,
+            ChildCollectConfig {
+                child_pgid: None,
+                reap_grace: Duration::from_millis(100),
+                stdout_cap: 64 * 1024,
+                stderr_cap: 64 * 1024,
+                heartbeat_interval: Duration::from_millis(50),
+                startup_timeout: None,
+                inactivity_timeout: Some(Duration::from_secs(30)),
+                idle_team_timeout: Some(Duration::from_millis(200)),
+            },
+            tracker,
+            OneShotControlOptions {
+                evidence_sink: None,
+                interactive_control: Some(&control),
+                tool_approval: None,
+                live_progress: None,
+                subagent_control: None,
+                cli_process_tracker: None,
+            },
+            None,
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("idle-only subagent with endless bash must stop at idle_team_timeout");
+        assert_eq!(err.to_string(), "cli_idle_team_timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle-only subagent must time out promptly, not wait for inactivity_timeout"
+        );
+        assert_eq!(
+            answer_sink.lock().expect("lock answer_sink").as_deref(),
+            Some("leader answer ready"),
+            "leader answer must stay preserved in answer_sink"
+        );
+
+        let active_out = run_fake_claude_with_idle_limit(
+            ACTIVE_TEAM_PASSES_IDLE_WINDOW,
+            Some(Duration::from_millis(150)),
+        )
+        .await;
+        assert_eq!(active_out.status.code(), Some(0));
+        assert_eq!(
+            active_out.claude_terminal.expect("final answer")["result"],
+            "active worker finished"
+        );
     }
 
     #[tokio::test]
@@ -292,5 +409,27 @@ while IFS= read -r ignored; do :; done
             assert!(!hold.is_released(at(seconds)), "{seconds}");
         }
         assert!(hold.is_released(at(28.10) + FOLLOW_UP_TURN_GRACE));
+
+        let mut ambient_hold = ClaudeTeamStdinHold::default();
+        let t0 = Instant::now();
+        ambient_hold.observe(&json!({"type": "system", "subtype": "init"}), t0);
+        ambient_hold.observe(
+            &tasks_changed(json!([{"task_id": "amb1", "run_id": "r-amb", "task_type": "local_agent", "ambient": true}])),
+            t0,
+        );
+        ambient_hold.observe(&json!({"type": "result", "subtype": "success", "result": "done"}), t0);
+        assert!(
+            ambient_hold.is_released(t0),
+            "ambient: true task must not be counted as a team member"
+        );
+        ambient_hold.observe(
+            &json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [], "waiting_task_ids": ["amb1"]}),
+            t0,
+        );
+        assert!(
+            ambient_hold.is_released(t0),
+            "known ambient task must stay excluded even in waiting_task_ids"
+        );
+        assert!(IDLE_TEAM_INACTIVITY_TIMEOUT <= Duration::from_secs(30));
     }
 }

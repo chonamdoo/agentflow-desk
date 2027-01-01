@@ -6432,7 +6432,14 @@ impl DeskDb {
             "id": format!("{UNFINISHED_ANSWER_ITEM_PREFIX}{turn_id}"), "kind": "assistant_message",
             "status": "completed", "text": answer,
         });
-        self.insert_item_on_turn(session_id, &thread_id, turn_id, "running", &item)
+        self.insert_item_on_turn_statuses(
+            session_id,
+            &thread_id,
+            turn_id,
+            "running",
+            "interrupted",
+            &item,
+        )
     }
 
     fn insert_item_on_turn(
@@ -6443,6 +6450,25 @@ impl DeskDb {
         turn_status: &str,
         item: &Value,
     ) -> Result<(), DbError> {
+        self.insert_item_on_turn_statuses(
+            session_id,
+            thread_id,
+            turn_id,
+            turn_status,
+            turn_status,
+            item,
+        )
+    }
+
+    fn insert_item_on_turn_statuses(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        status_a: &str,
+        status_b: &str,
+        item: &Value,
+    ) -> Result<(), DbError> {
         let now = now_iso();
         let id = item["id"].as_str().unwrap_or_default();
         self.with_conn(|conn| with_write_tx(conn, |tx| {
@@ -6451,9 +6477,9 @@ impl DeskDb {
                  (session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
                  SELECT ?1,?2,?3,?4,(SELECT COALESCE(MAX(position),0)+1 FROM items WHERE session_id=?1),
                         'assistant_message',?8,?5,?6,?6 FROM turns
-                 WHERE session_id=?1 AND id=?4 AND thread_id=?3 AND status=?7
+                 WHERE session_id=?1 AND id=?4 AND thread_id=?3 AND status IN (?7,?9)
                  AND NOT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND id=?2)",
-                params![session_id, id, thread_id, turn_id, serde_json::to_string(item)?, now, turn_status, item["status"].as_str()],
+                params![session_id, id, thread_id, turn_id, serde_json::to_string(item)?, now, status_a, item["status"].as_str(), status_b],
             )?;
             if inserted != 0 {
                 upsert_item_search_on_conn(tx, session_id, id, "assistant_message", item)?;

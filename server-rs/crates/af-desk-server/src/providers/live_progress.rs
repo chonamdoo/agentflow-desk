@@ -1529,7 +1529,9 @@ impl LiveProgressParser {
             .or_else(|| val.get("taskType"))
             .and_then(Value::as_str);
 
-        if is_explicit_non_subagent_task_type(task_type) {
+        if is_explicit_non_subagent_task_type(task_type)
+            || val.get("ambient").and_then(Value::as_bool) == Some(true)
+        {
             return;
         }
 

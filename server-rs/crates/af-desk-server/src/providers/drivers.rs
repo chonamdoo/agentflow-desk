@@ -46,7 +46,7 @@ use crate::providers::claude::{
     is_claude_leftover_team_notice, is_claude_terminal_record,
     matches_claude_session_not_found_signature, parse_claude_output,
 };
-use crate::providers::claude_team_stdin::ClaudeTeamStdinHold;
+use crate::providers::claude_team_stdin::{ClaudeTeamStdinHold, IDLE_TEAM_INACTIVITY_TIMEOUT};
 use crate::providers::codex::{
     CODEX_SESSION_NOT_FOUND_SIGNATURES, archive_codex_thread, codex_assistant_message_text,
     codex_object_has_assistant_message, ingest_codex_value, is_codex_archived_thread_error,
@@ -1185,6 +1185,7 @@ where
                 heartbeat_interval: handles.heartbeat_interval,
                 startup_timeout,
                 inactivity_timeout: Some(inactivity_timeout),
+                idle_team_timeout: None,
             },
             tracker,
             control,
@@ -1215,6 +1216,7 @@ where
             let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             pgid_guard.disarm();
             let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
+            keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
             let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
             cli_err.usage = usage
                 .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()))
@@ -1235,16 +1237,24 @@ where
                         "Codex CLI startup timed out before emitting output",
                     )
                 } else if err.kind() == ErrorKind::TimedOut
-                    && err.to_string() == "cli_inactivity_timeout"
+                    && matches!(
+                        err.to_string().as_str(),
+                        "cli_inactivity_timeout" | "cli_idle_team_timeout"
+                    )
                 {
                     keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
-                    CliTurnError::new(
-                        "turn_timeout",
+                    let msg = if err.to_string() == "cli_idle_team_timeout" {
+                        format!(
+                            "Turn stopped after {}s with only idle subagents remaining; last leader answer preserved",
+                            IDLE_TEAM_INACTIVITY_TIMEOUT.as_secs()
+                        )
+                    } else {
                         format!(
                             "Turn timed out after {}s of inactivity",
                             inactivity_timeout.as_secs()
-                        ),
-                    )
+                        )
+                    };
+                    CliTurnError::new("turn_timeout", msg)
                 } else {
                     CliTurnError::new(
                         "cli_wait_failed",
@@ -2468,7 +2478,7 @@ pub struct StreamingUsageTracker {
     pub claude_terminal: Option<Value>,
     pub stream_terminal: StreamTerminal,
     sink: Option<UsageSnapshotSink>,
-    answer_sink: Option<AnswerSink>,
+    pub(super) answer_sink: Option<AnswerSink>,
     pub file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
@@ -3178,6 +3188,7 @@ pub struct ChildCollectConfig {
     pub heartbeat_interval: Duration,
     pub startup_timeout: Option<Duration>,
     pub inactivity_timeout: Option<Duration>,
+    pub idle_team_timeout: Option<Duration>,
 }
 
 pub struct CollectedChildOutput {
@@ -3345,7 +3356,14 @@ where
         heartbeat_interval,
         startup_timeout,
         inactivity_timeout,
+        idle_team_timeout,
     } = cfg;
+    let effective_idle_team_timeout = match (idle_team_timeout, inactivity_timeout) {
+        (Some(idle), Some(inact)) => Some(idle.min(inact)),
+        (Some(idle), None) => Some(idle),
+        (None, Some(inact)) => Some(IDLE_TEAM_INACTIVITY_TIMEOUT.min(inact)),
+        (None, None) => Some(IDLE_TEAM_INACTIVITY_TIMEOUT),
+    };
     #[cfg(not(unix))]
     let _ = (child_pgid, reap_grace);
 
@@ -3394,6 +3412,7 @@ where
     let mut saw_output = false;
     let mut startup_deadline = startup_timeout.map(|d| tokio::time::Instant::now() + d);
     let mut inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
+    let mut idle_team_deadline: Option<tokio::time::Instant> = None;
 
     let child_pid = child.id();
     let mut wait_fut = std::pin::pin!(child.wait());
@@ -3416,6 +3435,21 @@ where
         if only_team_holds_stdin && team_stdin_hold.is_released(tokio::time::Instant::now()) {
             child_stdin = None;
             stdin_alive_guard.mark_dead();
+        }
+        let only_idle_teams_with_answer = tracker.claude_terminal.is_some()
+            && team_stdin_hold.has_only_idle_teams()
+            && pending_approvals.is_empty()
+            && pending_stop_requests.is_empty()
+            && exit_status.is_none()
+            && !cancelled;
+        if only_idle_teams_with_answer {
+            if idle_team_deadline.is_none()
+                && let Some(limit) = effective_idle_team_timeout
+            {
+                idle_team_deadline = Some(tokio::time::Instant::now() + limit);
+            }
+        } else {
+            idle_team_deadline = None;
         }
         let stdin_release_at = team_stdin_hold
             .release_at()
@@ -3529,7 +3563,10 @@ where
                         let bytes = &stdout_chunk[..n];
                         tracker.feed_bytes(bytes);
                         stdout_retainer.push(bytes);
-                        if child_stdin.is_some() || !pending_stop_requests.is_empty() {
+                        if child_stdin.is_some()
+                            || !pending_stop_requests.is_empty()
+                            || tracker.ingestor.captures_claude_terminal()
+                        {
                             control_line_buf.extend_from_slice(bytes);
                             if control_line_buf.len() > MAX_USAGE_LINE_BYTES {
                                 control_line_buf.clear();
@@ -3685,6 +3722,9 @@ where
             }
             _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && !cancelled => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
+            }
+            _ = sleep_until_opt(idle_team_deadline), if idle_team_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && pending_stop_requests.is_empty() && !cancelled => {
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_idle_team_timeout"));
             }
             _ = sleep_until_opt(cancel_kill_deadline), if cancel_kill_deadline.is_some() && exit_status.is_none() => {
                 if !cancel_sigkill_sent {
@@ -5178,6 +5218,107 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             .expect("sink must carry drained usage");
         assert_eq!(sink_usage.input_tokens, 7777);
         assert_eq!(sink_usage.output_tokens, 33);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_shot_cancel_after_leader_answer_keeps_unfinished_answer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct CaptureAnswerRecorder {
+            kept: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        struct NoopGuard;
+        impl TrackedCliProcessGuard for NoopGuard {
+            fn clear_if_gone(self: Box<Self>) -> CliProcessTrackFuture<bool> {
+                Box::pin(async { true })
+            }
+        }
+        impl CliProcessRecorder for CaptureAnswerRecorder {
+            fn record_spawned(
+                &self,
+                _child_pid: u32,
+            ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>>
+            {
+                Box::pin(async { Ok(Box::new(NoopGuard) as Box<dyn TrackedCliProcessGuard>) })
+            }
+            fn keep_unfinished_answer(&self, answer: String) -> CliProcessTrackFuture<()> {
+                let kept = Arc::clone(&self.kept);
+                Box::pin(async move {
+                    kept.lock().expect("lock kept").push(answer);
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("af-cancel-ans-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ready = dir.join("ready");
+        let script = dir.join("fake-claude-ans.sh");
+        let body = format!(
+            "#!/bin/sh\ntrap 'exit 0' TERM\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\"}}'\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"preserved leader answer\"}}'\ntouch \"{}\"\nwhile true; do sleep 1; done\n",
+            ready.display()
+        );
+        std::fs::write(&script, body).expect("write script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        let cli = test_cli_for_script(script, dir.clone());
+        let spec = empty_process_spec();
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tracker = CliProcessTracker::new(Arc::new(CaptureAnswerRecorder {
+            kept: Arc::clone(&kept),
+        }));
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready_poll = ready.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if ready_poll.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = cancel_tx.send(());
+        });
+
+        let res = run_one_shot_with_evidence_and_approval(
+            &cli,
+            &spec,
+            StreamDialect::ClaudeStreamJson,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: "claude",
+                disabled_providers: &[],
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                launch_gate: None,
+                cancel_rx: Some(cancel_rx),
+            },
+            OneShotControlOptions {
+                evidence_sink: None,
+                interactive_control: None,
+                tool_approval: None,
+                live_progress: None,
+                subagent_control: None,
+                cli_process_tracker: Some(tracker),
+            },
+            |_| {},
+        )
+        .await;
+        let _ = cancel_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let Err(err) = res else {
+            panic!("cancelled turn must return error");
+        };
+        assert_eq!(err.code, "turn_cancelled");
+        assert_eq!(
+            kept.lock().expect("lock kept").as_slice(),
+            &["preserved leader answer".to_string()],
+            "last successful leader answer must be kept on cancel"
+        );
     }
 
     #[cfg(unix)]

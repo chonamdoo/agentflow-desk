@@ -1240,8 +1240,13 @@ fn prior_conversation_messages<'a>(
             continue;
         };
         match turn["status"].as_str() {
-            Some("queued" | "interrupted" | "cancelled") => {
+            Some("queued") => {
                 excluded_turn_ids.insert(id);
+            }
+            Some("interrupted" | "cancelled") => {
+                if !answered_turn_ids.contains(id) {
+                    excluded_turn_ids.insert(id);
+                }
             }
             Some("failed") => {
                 let code = turn
@@ -20321,6 +20326,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     heartbeat_interval: std::time::Duration::from_millis(50),
                     startup_timeout: None,
                     inactivity_timeout: None,
+                    idle_team_timeout: None,
                 },
                 tracker,
                 |_| {},
@@ -21021,6 +21027,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: Some(std::time::Duration::from_millis(90)),
                 inactivity_timeout: None,
+                idle_team_timeout: None,
             },
             tracker,
             |_| {},
@@ -21073,6 +21080,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: None,
                 inactivity_timeout: Some(std::time::Duration::from_millis(120)),
+                idle_team_timeout: None,
             },
             active_tracker,
             |_| {},
@@ -21105,6 +21113,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: None,
                 inactivity_timeout: Some(std::time::Duration::from_millis(90)),
+                idle_team_timeout: None,
             },
             silent_tracker,
             |_| {},
