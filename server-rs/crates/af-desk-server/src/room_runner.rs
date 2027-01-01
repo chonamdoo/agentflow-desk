@@ -7060,8 +7060,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("room-usage-p1-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = af_desk_db::test_support::migrations_dir();
-        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
         db.create_bot(&json!({
             "botId": "bot-a",
             "slug": "alpha",
@@ -7846,8 +7845,7 @@ mod tests {
         );
         let dir = &guard.0;
         std::fs::create_dir_all(dir).expect("temp dir");
-        let migrations = af_desk_db::test_support::migrations_dir();
-        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
         let high_acct = db
             .create_provider_account(&json!({
                 "id": "acct-effort-1",

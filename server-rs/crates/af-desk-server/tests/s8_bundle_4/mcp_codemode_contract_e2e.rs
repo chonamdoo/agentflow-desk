@@ -1295,7 +1295,7 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
     for provider in ["claude", "codex", "agy"] {
         for off in [false, true] {
             let root = unique_temp_dir(provider);
-            let af_bin = Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+            let af_bin = crate::skill_mcp_bridge_e2e::create_v3_fake_af_bin(&root);
             fs::write(
                 root.join("Cargo.toml"),
                 "[package]\nname = \"example\"\nversion = \"1.0.0\"\n",
@@ -1321,6 +1321,7 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
                 assert!(record.get("fetchedDigest").is_none());
                 for marker in [
                     "<<<skill-mcp ",
+                    "Product skill catalog",
                     AUTO_SKILLS_SECTION_HEADER,
                     AUTO_SKILLS_REMINDER_HEADER,
                     "coding-and-review-principles@sha256:",
@@ -1329,8 +1330,8 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
                 }
             } else {
                 assert!(
-                    payload.contains("<<<skill-mcp codebase-design "),
-                    "{provider} lazy index"
+                    payload.contains("Product skill catalog (metadata-only MCP;"),
+                    "{provider} lazy catalog"
                 );
                 assert!(
                     !payload.contains("coding-and-review-principles"),

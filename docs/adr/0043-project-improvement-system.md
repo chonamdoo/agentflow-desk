@@ -5,7 +5,7 @@
 - **기준 커밋** `d4d3b7960e`
 - **구현 명세** [P0 이슈별 파일, 입출력과 수락 시험](../../design/SPEC/notes/project-improvement-p0.md)
 
-**코딩 점검은 코드 작업을 할 때만 실행한다.** 일반 프로젝트에서는 기록, 비용과 속도, 반복 실패, 문서와 교훈을 점검한다. 한 프로젝트에서 후보를 최대 3건까지 보여 준다. 독립 검토를 거쳐 소유자가 승인한 1건만 처리한다. 첫 코딩 적용 대상은 `agentflow-desk`다.
+**코딩 점검은 코드 작업을 할 때만 실행한다.** 일반 프로젝트에서는 기록, 비용과 속도, 반복 실패, 문서와 교훈을 점검한다. 한 프로젝트에서 후보를 최대 3건까지 보여 준다. 독립 검토를 거쳐 소유자가 승인한 1건만 처리한다. 기록 보관, PR·이슈 정리, 시험 정리는 전체 목록을 보여 주고 승인한 목록을 묶음으로 처리한다. 첫 코딩 적용 대상은 `agentflow-desk`다.
 
 P0 코드는 병합했지만 제품 연결이 남았다(§5). P1·P2는 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). **`P0-05`·`P0-06`의 `§26`(`/api/projects/{projectId}/self-improvement/reports`·`/{reportId}`·`/{reportId}/refute`·`/{reportId}/select` 및 오류 코드)와 `§28`(`bots.project_improvement`·`bots.project_improvement_handoff`) 확장도 소유자 `design-change` 승인(2026-12-29 07:52 KST)을 기록하고 정본(`CONTRACTS.md`)에 반영했다.** `bots.project_improvement_handoff`는 `P0-06` 구현·검증이 끝날 때까지 `disabled`로 유지한다(`CONTRACTS.md` §28). **남은 차이:** 지금 코드는 이 조건을 확인하지 않고 `selfImprovement.enabled`가 `true`이면 두 표지를 함께 연다(기본 꺼짐, `capability/bots.rs`의 `project_improvement_state`). S1~S5 전체 검증 기록은 [미확인]이다. P0-00a는 현행 계약 안에서 쓰기를 제한하므로 이 승인을 기다리지 않았다. 아래 예시와 기준값은 실측 결과가 아니다.
 
@@ -54,7 +54,7 @@ P0 코드는 병합했지만 제품 연결이 남았다(§5). P1·P2는 제안�
 기준 커밋 `d4d3b7960e`에서 확인한 문제와 처리 결과다. 실제 문서 손상 여부와 오류 발생 횟수는 [미확인]이다. 경로의 `src/`는 `server-rs/crates/af-desk-server/src/`다.
 
 1. **일반 폴더에서 쓰기 권한이 넓어졌다.** `.git`과 `.agent-flow`가 없는 프로젝트 폴더도 `BotCwdKind::Isolated`가 되어 봇이 원본을 덮어쓸 수 있었다. P0-00a(`#4107`)가 이 경로를 닫았다. 지금은 `BotCwdProvenance::Isolated`로 서버가 만든 격리 공간임을 확인한 폴더만 `Isolated`다(`src/workspace_isolation.rs`의 `classify_with_provenance`).
-2. **저장소가 필요한 점검이 먼저 실행될 수 있었다.** 일반 프로젝트에서도 `502 af_retro_failed`와 `400 arch_backtest_failed`가 나올 수 있었다. P0-00b(`#4162`)부터 일반은 `general_project`, 범위를 강제할 수 없는 혼합은 `mixed_scope_unenforceable`로 건너뛴다(`src/self_improvement/mod.rs`). 봇 실행은 P0-04(`#4178`, `#4201`)의 범위 판정이 고정 스킬 버전까지 먼저 검사한다(`src/providers/improvement_scope.rs`). 새 봇의 기본 스킬은 `codebase-gardener` `2.0.0`이다. 일반 프로젝트에서는 두 오류를 내지 않는다. `arch_backtest_failed`를 내던 경로는 [ADR-0014](0014-declarative-architecture-ci-and-self-improvement-rules.md) §3.4에 따라 제거했다.
+2. **저장소가 필요한 점검이 먼저 실행될 수 있었다.** 일반 프로젝트에서도 `502 af_retro_failed`와 `400 arch_backtest_failed`가 나올 수 있었다. P0-00b(`#4162`)부터 일반은 `general_project`, 범위를 강제할 수 없는 혼합은 `mixed_scope_unenforceable`로 건너뛴다(`src/self_improvement/mod.rs`). 봇 실행은 P0-04(`#4178`, `#4201`)의 범위 판정이 고정 스킬 버전까지 먼저 검사한다(`src/providers/improvement_scope.rs`). 새 봇의 기본 스킬은 `codebase-gardener` `3.0.0`이다. 일반 프로젝트에서는 두 오류를 내지 않는다. `arch_backtest_failed`를 내던 경로는 [ADR-0014](0014-declarative-architecture-ci-and-self-improvement-rules.md) §3.4에 따라 제거했다.
 3. **프로젝트 생성과 네 플랫폼의 판단이 달랐다.** 빈 프로젝트는 항상 Git을 초기화했고 `kind`와 `isGitRepo`로는 용도를 구분할 수 없었다. P0-00b가 `projectMode`를 서버(`#4162`)에 저장하고 웹(`#4152`), iOS(`#4154`), Android(`#4155`), Mac(`#4157`)에 반영했다. 정의는 `af-desk-db-core`의 `ProjectMode`, 생성 입력 판정은 `src/routes_batch2/empty_project.rs`의 `parse_empty_project_mode`다.
 4. **문서 작업도 코드 위임으로 보내면 막혔다.** Git이 없으면 `not_a_git_repo`로 코딩 세션 초안을 돌려준다. 이 검사는 유지한다. P0-00b(`#4175`)가 일반 문서 요청용 초안과 비코딩 승인을 서버에 더했다(`af-desk-db-bots`의 `document_drafts.rs`). 이 API를 부르는 앱은 아직 없다.
 
@@ -227,7 +227,7 @@ struct ClosePreview {
 같은 기간과 단위에서 측정한 낭비의 비중을 효과 점수로 쓴다. 효과 점수는 `ceil(5 × 대상 낭비량 / 전체 낭비량)`으로 1~5점을 준다. 분모가 없거나 효과가 0이면 순위를 보류한다. 위험 가중치는 쉽게 되돌리는 국소 변경 3, 여러 모듈에 걸친 변경 2, 보호 대상이나 복구가 어려운 변경 1이다. 조건이 겹치면 더 높은 위험을 적용한다. 우선순위는 효과 점수와 위험 가중치를 곱한 값이 큰 순이다. 동점은 위험이 낮은 순, 근거가 많은 순, ID 오름차순이다. 예상과 실측을 나누고 위험이 큰 항목은 별도로 표시한다. 순위는 권한을 바꾸지 않는다.
 
 1. 한 번에 최대 3건만 보여 준다. 소유자가 1건을 고르면 대상, 기대 효과, 위험과 되돌리는 방법을 표시한다. 변경할 때마다 앱에서 소유자가 승인한다. **결제, 인증, 데이터 이전, 데이터 삭제와 일괄 닫기**는 설정과 무관하게 건별 또는 명시한 묶음별로 소유자가 승인해야 한다. 정책상 금지한 작업은 승인으로 열 수 없다.
-2. 일괄 닫기는 목록 전체를 대조한 뒤 **20건과 댓글 초안 3개**를 먼저 보여 준다. 대상이 더 적으면 실제 건수만 보인다. 승인 범위는 보인 최대 20건으로 한정한다. 다음 묶음은 새로 승인받는다. 댓글은 초안으로만 두고 보내기는 별도로 승인받는다.
+2. 일괄 닫기는 목록 전체를 대조한 뒤 **20건과 댓글 초안 3개**를 먼저 보여 준다. 대상이 더 적으면 실제 건수만 보인다. 승인 범위는 함께 보여 준 전체 목록이다. 목록에 없던 대상은 새로 승인받는다. 댓글은 초안으로만 두고 보내기는 별도로 승인받는다.
 3. 실행 직전에 대상 ID별 갱신 시각과 최근 7일 관리자 활동, 목록 버전을 다시 확인한다. 달라지면 남은 작업을 멈추고 다시 보여 준다. 일부 처리 뒤 결과가 불명확하면 자동 재전송하지 않는다.
 4. 호스트가 승인 원문, 프로젝트 용도와 범위, 원본 버전, 대상, 근거, 판정, 정책 세대, 만료와 정지를 다시 확인한다. 승인 한 건을 한 번만 소비한다.
 5. 코딩 변경은 기존 `delegate-af`만 쓴다. 변경 한 건마다 하위 이슈, 브랜치, PR을 하나씩 둔다. 완료는 해당 작업의 `run.done`과 기존 검증 조건으로 판단한다(`CONTRACTS.md` §26.2).
