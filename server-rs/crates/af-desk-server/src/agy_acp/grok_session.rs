@@ -1939,7 +1939,7 @@ mod tests {
             FollowUp(&'static str),
             NoFollowUp { usage: Value },
             LeaderWaitedForMate,
-            UnnamedFirst { follow_up: bool },
+            UnnamedFirst { told_late: bool, follow_up: bool },
         }
         let usage = || json!({ "inputTokens": 900, "outputTokens": 9 });
         let missing = |precision| Some(("started", TeamResults::Missing(precision)));
@@ -1962,11 +1962,24 @@ mod tests {
                 Some(("started", TeamResults::Collected)),
             ),
             (
-                Case::UnnamedFirst { follow_up: true },
+                Case::UnnamedFirst {
+                    told_late: false,
+                    follow_up: true,
+                },
                 Some(("started\n\nalready told", TeamResults::Collected)),
             ),
             (
-                Case::UnnamedFirst { follow_up: false },
+                Case::UnnamedFirst {
+                    told_late: true,
+                    follow_up: true,
+                },
+                Some(("started\n\nalready told", TeamResults::Collected)),
+            ),
+            (
+                Case::UnnamedFirst {
+                    told_late: true,
+                    follow_up: false,
+                },
                 missing(UsagePrecision::Exact),
             ),
         ] {
@@ -2001,11 +2014,12 @@ mod tests {
                         "status": "in_progress",
                     });
                     grok.notify("session/update", "lead", second_call).await;
-                    for event in ["subagent_spawned", "subagent_finished"] {
-                        grok.teammate_of("mate", event, "grandchild").await;
-                    }
+                    grok.teammate_of("mate", "subagent_spawned", "grandchild")
+                        .await;
                     grok.teammate("subagent_spawned", "other").await;
                     grok.teammate("subagent_finished", "other").await;
+                    grok.teammate_of("mate", "subagent_finished", "grandchild")
+                        .await;
                     let second_done = json!({
                         "sessionUpdate": "tool_call_update",
                         "toolCallId": "call-second",
@@ -2035,8 +2049,13 @@ mod tests {
                     }
                     Case::NoFollowUp { usage } if usage.is_null() => json!({}),
                     Case::NoFollowUp { usage } => json!({ "usage": usage }),
-                    Case::UnnamedFirst { follow_up } => {
-                        grok.end_answer("first", "end_turn").await;
+                    Case::UnnamedFirst {
+                        told_late,
+                        follow_up,
+                    } => {
+                        if told_late {
+                            grok.end_answer("first", "end_turn").await;
+                        }
                         if follow_up {
                             let id = "subagent-completed-mate#1";
                             grok.in_answer(id, "agent_message_chunk", "already told")

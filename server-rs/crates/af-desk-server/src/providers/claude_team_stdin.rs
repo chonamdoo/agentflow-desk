@@ -549,7 +549,7 @@ while IFS= read -r ignored; do :; done
             "**세 파일에서 실제 버그를 찾지 못했어요.**"
         );
         assert_eq!(stopped.status.code(), Some(0));
-        let cut_newline = TWO_TEAMS_THEN_TWO_FOLLOW_UP_TURNS
+        let cut_newline = TEAM_THEN_FOLLOW_UP_TURN
             .replace("while IFS= read -r ignored; do :; done", "")
             .rsplit_once(r"printf '%s\n'")
             .map(|(before, last)| format!("{before}printf '%s'{last}"))
