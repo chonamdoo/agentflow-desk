@@ -109,12 +109,13 @@ export function SuggestionGrid({
     const liveDraft = getDraft(store, draftKey);
     const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
     store.setText(draftKey, nextText);
+    const appliedText = getDraft(useComposerStore.getState(), draftKey).text;
     const restoreAfterApply = onAfterApply?.(mode);
     if (mode === "append" || mode === "replace") {
       setUndoSnapshot({
         draftKey,
         previousText: liveDraft.text,
-        appliedText: nextText,
+        appliedText,
         appliedAttachmentIds: attachmentIdsOf(liveDraft),
         appliedIssue: getDraft(useComposerStore.getState(), draftKey).pmIssue,
         restore: typeof restoreAfterApply === "function" ? restoreAfterApply : undefined,

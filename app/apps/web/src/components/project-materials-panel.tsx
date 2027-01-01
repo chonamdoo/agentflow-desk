@@ -200,19 +200,19 @@ export function ProjectMaterialsPanel({
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
+    store.setText(draftKey, nextText);
     if (mode === "append" || mode === "replace") {
       setUndoSnapshot({
         projectId: project.id,
         draftKey,
         previousText: liveDraft.text,
-        appliedText: nextText,
+        appliedText: getDraft(useComposerStore.getState(), draftKey).text,
         appliedAttachmentIds: attachmentIdsOf(liveDraft),
         previousMaterial: selectedMaterial,
       });
     } else {
       setUndoSnapshot(null);
     }
-    store.setText(draftKey, nextText);
     onSelectMaterial(material);
     store.focus();
   };

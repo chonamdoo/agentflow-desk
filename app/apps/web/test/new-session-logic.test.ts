@@ -447,6 +447,28 @@ describe("New session draft persistence", () => {
     const store = useNewSessionStore.getState();
     store.setChoice("p1", { provider: "plain", planMode: true, serviceTier: "fast" });
     store.setWorkKey("p1", "issue:7");
+    const held = {
+      materialRef: {
+        id: "mat-1",
+        projectId: "p1",
+        sha256: "a".repeat(64),
+        kind: "document" as const,
+        relPath: "docs/plan.md",
+        title: "plan",
+      },
+      quoteRefs: [
+        {
+          sessionId: "s-past",
+          itemId: "i-past",
+          contentRevision: 1,
+          contentSha256: "b".repeat(64),
+        },
+      ],
+      excludedMemoryIds: ["mem-1"],
+    };
+    store.setMaterialRef("p1", held.materialRef);
+    for (const ref of held.quoteRefs) store.addQuoteRef("p1", ref);
+    store.setExcludedMemoryIds("p1", held.excludedMemoryIds);
     store.setFirstMessage("s1", { text: "hello" });
     expect(localStorage.getItem("codeden.new-session")).toBeNull();
     const saved = JSON.parse(sessionStorage.getItem("agentflow.session-drafts") ?? "{}");
@@ -455,6 +477,7 @@ describe("New session draft persistence", () => {
       p1: {
         choice: { ...emptyChoice, provider: "plain", planMode: true, serviceTier: "fast" },
         workKey: "issue:7",
+        ...held,
       },
     };
     expect(saved.newSessions).toEqual(drafts);

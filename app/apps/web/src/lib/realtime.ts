@@ -526,11 +526,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     useTranscriptsStore.getState().clearSubagentControls();
     useFailoverNoticesStore.getState().clear();
   };
-  const refreshPersonalAssistCapability = (refetchEpoch: number) => {
+  const refreshPersonalAssistCapability = (refetchEpoch: number, shareInFlight = false) => {
     if (stopped || restartInProgress) return;
     const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
-    clearSnapshotCoalesce(client);
+    if (!shareInFlight) clearSnapshotCoalesce(client);
     void coalesceSnapshotRequest(client, () => client.getSnapshot())
       .then((snap) => {
         if (
@@ -789,9 +789,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       resetBotChatProgressStore();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
-      refreshPersonalAssistCapability(refetchEpoch);
-      invalidateOtherQueries();
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      refreshPersonalAssistCapability(refetchEpoch, true);
+      invalidateOtherQueries();
       justReconnected = true;
     } else if (state === "open" && !stopped && !conn().hostOriginExpired) {
       refreshActiveSwarmBatches(queryClient);
