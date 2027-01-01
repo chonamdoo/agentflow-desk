@@ -118,12 +118,29 @@ export const ModelInfo = z.object({
 });
 export type ModelInfo = z.infer<typeof ModelInfo>;
 
+function dropUnreadableModels(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.filter((entry) => {
+    const parsed = ModelInfo.safeParse(entry);
+    if (!parsed.success) {
+      const id = typeof entry === "object" && entry !== null ? entry.id : undefined;
+      console.error("[contracts] unreadable model entry skipped", {
+        id,
+        issues: parsed.error.issues,
+      });
+    }
+    return parsed.success;
+  });
+}
+
+export const ModelInfoList = z.preprocess(dropUnreadableModels, z.array(ModelInfo));
+
 /** Static description of a provider adapter as loaded by a runner. */
 export const ProviderInfo = z.object({
   id: ProviderId,
   displayName: z.string(),
   capabilities: ProviderCapabilities,
-  models: z.array(ModelInfo).default([]),
+  models: ModelInfoList.default([]),
 });
 export type ProviderInfo = z.infer<typeof ProviderInfo>;
 

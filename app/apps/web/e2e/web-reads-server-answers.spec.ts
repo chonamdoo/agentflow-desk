@@ -53,6 +53,11 @@ test.beforeAll(async ({ browser }) => {
     db.prepare(
       "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, model, role, source, input_tokens, output_tokens, reported_cost_usd, ts, updated_at) VALUES ('s1', 't1', 'th', ?, 'unseen-provider', 'unseen-model', 'agent', 'user', 1000, 200, 0.5, ?, ?)",
     ).run(projectId, now, now);
+    const reasoning = db.prepare(
+      "INSERT INTO usage_ledger (session_id, turn_id, thread_id, provider, model, role, source, input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, ts, updated_at) VALUES (?, 't1', 'th', ?, 'm', 'bot', 'user', ?, ?, ?, ?, ?, ?)",
+    );
+    reasoning.run("bot:outside", "openai-responses", 10_000, 5_000, 20_000, 3_000, now, now);
+    reasoning.run("bot:inside", "codex", 4_000, 6_000, 0, 2_000, now, now);
   });
 });
 
@@ -75,4 +80,20 @@ test("dismissing notices tells how many went, and undo brings them back", async 
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect(page.getByText("Restored 2 notices", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Dismiss 2", exact: true })).toBeVisible();
+});
+
+test("token totals match the server and their parts add up with reasoning inside or outside output", async ({
+  page,
+}) => {
+  const { totals } = await api(page, "GET", "/usage/report");
+  expect(totals.totalTokens).toBe(49_200);
+  await page.goto(`${server.url}/usage`);
+  await page.getByTestId("usage-overlay").getByRole("tab", { name: "Tokens" }).click();
+  const panel = page.getByTestId("usage-tokens-panel");
+  await expect(panel.locator("strong").first()).toHaveText("49k");
+  await expect(panel.locator("dl").first().locator("dd")).toHaveText(["15k", "14k", "20k"]);
+  await page.goto(`${server.url}/reports`);
+  const tile = page.getByTestId("usage-tokens");
+  await expect(tile).toContainText("49k");
+  await expect(tile).toContainText("15k in · 14k out · 20k cached");
 });

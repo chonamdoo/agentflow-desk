@@ -18,7 +18,9 @@ import {
   localToday,
   quotaHeading,
   remainingLimit,
+  resolveOutputTokens,
   resolveProviderDisplayName,
+  resolveTotalsTokens,
   shiftDay,
 } from "@/components/usage/format";
 import { accountStatusKey } from "@/components/usage/summary-services";
@@ -969,15 +971,6 @@ export function formatCompactTokens(n: number, lang: UiLanguage = "ko"): string 
   return String(Math.round(n));
 }
 
-export function resolveTotalsTokens(totals: UsageTotals): number {
-  if (typeof totals.totalTokens === "number" && Number.isFinite(totals.totalTokens)) {
-    return totals.totalTokens;
-  }
-  return (
-    totals.inputTokens + totals.outputTokens + totals.cacheReadTokens + totals.cacheWriteTokens
-  );
-}
-
 export function isAllUsageUnpriced(totals: UsageTotals): boolean {
   if (totals.costStatus === "unknown") return true;
   return (
@@ -990,7 +983,7 @@ export function isAllUsageUnpriced(totals: UsageTotals): boolean {
 export function computeTokenBreakdown(totals: UsageTotals) {
   return {
     input: totals.inputTokens,
-    output: totals.outputTokens,
+    output: resolveOutputTokens(totals),
     cache: totals.cacheReadTokens + totals.cacheWriteTokens,
   };
 }
@@ -1110,7 +1103,7 @@ export function computeAccountReportGroups(
       unpricedTurns: bucket.totals.unpricedTurns,
       tokens,
       inputTokens: bucket.totals.inputTokens,
-      outputTokens: bucket.totals.outputTokens,
+      outputTokens: resolveOutputTokens(bucket.totals),
       cacheTokens: bucket.totals.cacheReadTokens + bucket.totals.cacheWriteTokens,
       turns: bucket.totals.turns,
       ratio: 0,

@@ -159,7 +159,6 @@ export {
   paceLabelText,
   quotaOriginLabel,
   quotaScopeLabel,
-  resolveTotalsTokens,
   type SidebarUsageAlert,
   type UsageAccountGroupView,
   type UsageAccountReportCard,
