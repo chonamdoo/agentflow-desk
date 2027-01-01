@@ -261,7 +261,7 @@ it("names the cause, and says so when no account is left", async () => {
     expect(line()).toBe(`집 계정 한도 도달 · 전환할 계정 없음 · ${hint} 초기화`);
   }
   failover({ reason: "all_exhausted", to: null, resetsAt: "2099-01-02T00:00:00.000Z" });
-  expect(line()).toMatch(/전환할 계정 없음 · 1월 \d일 \d\d:\d\d 초기화$/);
+  expect(line()).toMatch(/전환할 계정 없음 · 2099\.1\/\d \d\d:\d\d .*UTC.* 초기화$/);
 });
 
 it("names the models, not one account twice, when only the model changes", async () => {
@@ -301,6 +301,7 @@ it("goes away with the conversation or the connection, not with ordinary updates
   appears();
   act(() => useConnectionStore.setState({ hostInstanceId: "host-b" }));
   expect(line()).toBeNull();
+  await screen.findByText("질문 one");
   appears();
   act(() => show("two"));
   await screen.findByText("질문 two");

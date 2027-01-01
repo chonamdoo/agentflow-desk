@@ -25,6 +25,7 @@ import {
   localTzOffsetMinutes,
   money,
   resetCountdown,
+  resolveTotalsTokens,
 } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { probeHostHealth } from "@/lib/host-connection";
@@ -58,7 +59,6 @@ import {
   maskAccountIdHint,
   quotaOriginLabel,
   quotaScopeLabel,
-  resolveTotalsTokens,
   type UsageAccountGroupView,
   type UsageAccountReportCard,
   type UsageGroupMode,
