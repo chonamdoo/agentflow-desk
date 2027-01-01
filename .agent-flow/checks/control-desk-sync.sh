@@ -37,6 +37,7 @@ GPUI_ID_WRAPPERS = (
     "context_menu_scroll_container",
     "context_menu_item_styled",
     "render_page_button",
+    "render_modal_close_button",
 )
 GPUI_SECOND_ARG_ID_WRAPPERS = (
     "secondary_btn",

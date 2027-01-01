@@ -13,12 +13,12 @@ use gpui::{
     px, size,
 };
 
-use crate::bots_pane::LayoutProbe;
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
 use crate::setup_view::{SetupProject, SetupStep, SetupViewState, render_onboarding};
 use crate::theme::{ThemeMode, ThemePalette, space};
+use crate::ui_components::LayoutProbe;
 
 fn intersects(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
     a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()

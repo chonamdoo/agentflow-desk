@@ -18,10 +18,10 @@ use serde_json::{Value, json};
 use super::composer_real_server_journey::http_post_json;
 use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
-use crate::bots_pane::LayoutProbe;
 use crate::cli::Args;
 use crate::global_search_modal::GlobalSearchClickProbe;
 use crate::icons::DeskAssets;
+use crate::ui_components::LayoutProbe;
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
 const NAME: &str = "archive_restore_real_server_journey";
@@ -619,7 +619,10 @@ async fn a_restored_conversation_shows_in_the_list_at_once(
         let row = stage.placed(&stage.sidebar, "sidebar-shown-task");
         let region = stage.placed(&stage.sidebar, "sidebar-scroll-region");
         if let (Some(row), Some(region)) = (row, region)
+            && row.size.width > px(0.0)
             && row.size.height > px(0.0)
+            && row.left() >= region.left() - px(1.0)
+            && row.right() <= region.right() + px(1.0)
             && row.top() >= region.top() - px(1.0)
             && row.bottom() <= region.bottom() + px(1.0)
         {

@@ -3,14 +3,13 @@ use gpui::{
     div, percentage, prelude::*, px, rgb, rgba,
 };
 
-use crate::bots_pane::LayoutProbe;
 use crate::icons::{IconName, brand_logo_with_ring, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, ThemeMode, ThemePalette, border, component_size, dim, primary_action_style,
     radius, space, type_scale,
 };
 use crate::ui_components::page_text::PageText;
-use crate::ui_components::{button_frame, render_block_scroll_viewport};
+use crate::ui_components::{LayoutProbe, button_frame, render_block_scroll_viewport};
 
 const COLUMN_WIDTH: f32 = space::S9U * 8.0 - space::S1U;
 const ITEM_HEIGHT: f32 = space::S8U + space::S2U - border::HAIRLINE;

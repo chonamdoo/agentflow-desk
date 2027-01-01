@@ -3417,9 +3417,7 @@ struct RoomComposerFocus {
     caret_visible: bool,
 }
 
-pub type LayoutProbe = std::sync::Arc<
-    std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
->;
+pub use crate::ui_components::LayoutProbe;
 
 impl BotsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: BotsPaneCallbacks) -> Self {
