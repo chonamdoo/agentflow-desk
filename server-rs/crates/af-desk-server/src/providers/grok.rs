@@ -1202,7 +1202,7 @@ pub fn parse_grok_models_output(stdout: &str) -> Vec<Value> {
         let Some(id) = rest.split_whitespace().next() else {
             continue;
         };
-        if id.is_empty()
+        if !af_protocol::policy::is_valid_model_id(id)
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))

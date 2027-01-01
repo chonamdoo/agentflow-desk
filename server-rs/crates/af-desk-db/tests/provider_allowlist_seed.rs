@@ -812,3 +812,104 @@ fn server_boot_seed_enrolls_new_provider_when_allowlist_exists_and_respects_orig
     );
     let _ = fs::remove_dir_all(&dir_rb);
 }
+
+#[test]
+fn fresh_install_enrolls_discovered_models_until_owner_writes_allowlist() {
+    let dir = temp_dir("discovered-auto-owner");
+    let db = open_db(&dir);
+    db.seed_initial_provider_policy_before_clients(&dir)
+        .expect("fresh boot seed");
+    assert!(
+        !seeded_allowlist(&dir)
+            .iter()
+            .any(|e| e.provider == "grok" && e.model == "grok-4.7")
+    );
+
+    let too_long = "g".repeat(af_protocol::policy::MAX_MODEL_ID_LEN + 1);
+    let changed = db
+        .enroll_discovered_provider_models(
+            &dir,
+            "grok",
+            &[
+                "grok-4.7".into(),
+                "grok-4.6".into(),
+                "bad model".into(),
+                "bad\\model".into(),
+                "bad\x07model".into(),
+                too_long,
+            ],
+        )
+        .expect("enroll discovered grok models");
+    assert!(changed);
+    let after_enroll = seeded_allowlist(&dir);
+    assert!(after_enroll.contains(&ProviderAllowlistEntry {
+        provider: "grok".into(),
+        model: "grok-4.7".into(),
+        account: "default".into(),
+    }));
+    assert!(after_enroll.contains(&ProviderAllowlistEntry {
+        provider: "grok".into(),
+        model: "grok-4.6".into(),
+        account: "default".into(),
+    }));
+    assert!(
+        !after_enroll
+            .iter()
+            .any(|e| e.model.contains(' ') || e.model.contains('\\') || e.model.contains('\x07'))
+    );
+    assert!(
+        !db.enroll_discovered_provider_models(&dir, "grok", &["grok-4.7".into()])
+            .expect("idempotent re-enroll")
+    );
+
+    let kept: Vec<ProviderAllowlistEntry> = after_enroll
+        .into_iter()
+        .filter(|e| !(e.provider == "grok" && e.model == "grok-4.7"))
+        .collect();
+    db.patch_settings_json_for_actor(
+        &dir,
+        &json!({ "providers": { "allowlist": kept } }),
+        af_desk_db::SettingsWriter::LocalOwner,
+    )
+    .expect("owner removes grok-4.7");
+    assert!(
+        !db.enroll_discovered_provider_models(
+            &dir,
+            "grok",
+            &["grok-4.7".into(), "grok-4.8".into()]
+        )
+        .expect("owner-managed mode must not auto-enroll")
+    );
+    let after_owner = seeded_allowlist(&dir);
+    assert!(
+        !after_owner
+            .iter()
+            .any(|e| e.provider == "grok" && matches!(e.model.as_str(), "grok-4.7" | "grok-4.8"))
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    let legacy_dir = temp_dir("discovered-legacy-owner-managed");
+    write_settings(
+        &legacy_dir,
+        &json!({
+            "version": 1,
+            "providers": {
+                "allowlist": [
+                    { "provider": "grok", "model": "default", "account": "default" }
+                ]
+            }
+        }),
+    );
+    let legacy_db = open_db(&legacy_dir);
+    assert!(
+        !legacy_db
+            .enroll_discovered_provider_models(&legacy_dir, "grok", &["grok-4.7".into()])
+            .expect("legacy install without mode flag defaults to owner_managed")
+    );
+    assert!(
+        !seeded_allowlist(&legacy_dir)
+            .iter()
+            .any(|e| e.provider == "grok" && e.model == "grok-4.7")
+    );
+    let _ = fs::remove_dir_all(&legacy_dir);
+}

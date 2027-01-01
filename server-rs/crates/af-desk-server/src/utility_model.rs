@@ -35,7 +35,6 @@ use crate::session_state::SessionRuntimeState;
 
 const DEFAULT_UTILITY_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 512;
-const MAX_MODEL_ID_CHARS: usize = 160;
 const MAX_DEDUP_KEYS: usize = 4_096;
 
 pub fn digest_hex(input: &str) -> String {
@@ -323,11 +322,7 @@ pub(crate) enum UtilityRoute {
 }
 
 fn is_valid_model_id(model: &str) -> bool {
-    !model.is_empty()
-        && model.chars().count() <= MAX_MODEL_ID_CHARS
-        && !model
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    af_protocol::policy::is_valid_model_id(model)
 }
 
 pub(crate) fn is_valid_provider_token(provider: &str) -> bool {

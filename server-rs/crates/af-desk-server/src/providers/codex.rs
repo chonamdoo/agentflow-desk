@@ -2170,7 +2170,9 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
         if raw.get("hidden").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        let Some(model_id) = non_empty_str(raw.get("model")) else {
+        let Some(model_id) =
+            non_empty_str(raw.get("model")).filter(|s| af_protocol::policy::is_valid_model_id(s))
+        else {
             continue;
         };
         let label = non_empty_str(raw.get("displayName")).unwrap_or(model_id);

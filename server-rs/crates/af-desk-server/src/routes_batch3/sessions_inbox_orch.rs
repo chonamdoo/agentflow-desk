@@ -4884,10 +4884,9 @@ pub async fn handle(
                                 ),
                             ) =>
                         {
-                            Err(DbError::Conflict {
-                                code: "model_not_allowed",
-                                message: "Model is not allowed.".to_string(),
-                            })
+                            Err(crate::policy_shadow::stop_deny_db_error(
+                                af_policy::PolicyDenyReason::ModelNotAllowed,
+                            ))
                         }
                         _ => Ok(()),
                     },

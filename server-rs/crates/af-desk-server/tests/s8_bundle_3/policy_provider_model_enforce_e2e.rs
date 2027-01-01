@@ -3774,3 +3774,300 @@ async fn unavailable_chat_account_keeps_policy_account_for_bot_and_resend() {
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn fresh_install_allows_all_visible_models_and_recomputes_stale_context_window() {
+    let root = std::env::temp_dir().join(format!(
+        "af-fresh-visible-models-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let repo = root.join("repo");
+    let home = root.join("home");
+    let discovery_bin = root.join("discovery-bin");
+    for dir in [&data, &lock, &repo, &home, &discovery_bin] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+    fs::write(repo.join("README.md"), "# 5047 E2E\n").expect("write readme");
+
+    write_executable(
+        &discovery_bin.join("claude"),
+        "#!/bin/sh\nread -r _line\necho '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{\"models\":[{\"value\":\"claude-fresh-live-1\",\"displayName\":\"Claude Fresh 1\",\"supportedEffortLevels\":[\"low\",\"medium\"]},{\"value\":\"claude-opus-4-6\",\"displayName\":\"Claude Opus 4.6\",\"supportedEffortLevels\":[\"high\"]}]}}}'\n",
+    );
+    write_executable(
+        &discovery_bin.join("codex"),
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-test\"}}' ;;\n    *\"\\\"id\\\":2\"*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"codex-fresh-live-1\",\"displayName\":\"Codex Fresh 1\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"medium\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}]}}' ; break ;;\n  esac\ndone\n",
+    );
+    write_executable(
+        &discovery_bin.join("agy"),
+        "#!/bin/sh\nprintf 'gemini-4-neon\\tGemini 4 Neon\\nagy-fresh-live-1\\tAgy Fresh 1\\n'\n",
+    );
+    write_executable(
+        &discovery_bin.join("grok"),
+        "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then printf 'Available models:\\n  - default\\n  * grok-4.7 (default)\\n  - grok-4.6\\n'; fi\n",
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock,
+        data_dir: Some(data.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "5047-e2e".into(),
+        instance_id: "5047-e2e".into(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(cfg, home.clone(), discovery_bin.clone(), false)
+        .await
+        .expect("spawn server with isolated live discovery");
+    let mut fx = ProviderPolicyFx {
+        srv: Some(srv),
+        root: root.clone(),
+        repo: repo.clone(),
+        invoke_log: root.join("invocations.log"),
+    };
+
+    for provider in ["claude", "codex", "agy", "grok"] {
+        let (st, refreshed) = fx
+            .req(
+                Method::POST,
+                &format!("/api/providers/{provider}/refresh-models"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {refreshed}");
+        assert_eq!(refreshed["status"], "live", "{provider}: {refreshed}");
+    }
+
+    let (st, snap) = fx.req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    let providers = snap["runner"]["providers"].as_array().expect("providers");
+    let mut visible_by_provider: Vec<(String, Vec<String>)> = Vec::new();
+    for prov_id in ["claude", "codex", "agy", "grok"] {
+        let entry = providers
+            .iter()
+            .find(|p| p["id"] == prov_id)
+            .unwrap_or_else(|| panic!("missing provider {prov_id} in {snap}"));
+        let model_ids: Vec<String> = entry["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .map(|m| {
+                assert!(m["label"].as_str().is_some_and(|s| !s.is_empty()), "{m}");
+                m["id"].as_str().expect("model id").to_string()
+            })
+            .collect();
+        assert!(!model_ids.is_empty(), "{prov_id} models empty");
+        visible_by_provider.push((prov_id.to_string(), model_ids));
+    }
+
+    let grok_models = &visible_by_provider
+        .iter()
+        .find(|(p, _)| p == "grok")
+        .expect("grok")
+        .1;
+    assert!(
+        grok_models.iter().any(|m| m == "grok-4.7"),
+        "{grok_models:?}"
+    );
+
+    let (st, created_sess) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "grok",
+                "model": "grok-4.7",
+                "cwd": repo.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_sess}");
+    let patch_sid = created_sess["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    for (prov_id, model_ids) in &visible_by_provider {
+        for model_id in model_ids {
+            let (est, eval_ok) = fx
+                .req(
+                    Method::POST,
+                    "/api/policy/evaluate",
+                    Some(json!({
+                        "provider": prov_id,
+                        "surface": "session",
+                        "model": model_id
+                    })),
+                )
+                .await;
+            assert_eq!(est, StatusCode::OK, "{prov_id}/{model_id}: {eval_ok}");
+            assert_eq!(eval_ok["allowed"], true, "{prov_id}/{model_id}: {eval_ok}");
+
+            let (pst, patched) = fx
+                .req(
+                    Method::PATCH,
+                    &format!("/api/sessions/{patch_sid}"),
+                    Some(json!({
+                        "provider": prov_id,
+                        "model": model_id
+                    })),
+                )
+                .await;
+            assert_eq!(pst, StatusCode::OK, "{prov_id}/{model_id}: {patched}");
+        }
+
+        let (est_bad, eval_bad) = fx
+            .req(
+                Method::POST,
+                "/api/policy/evaluate",
+                Some(json!({
+                    "provider": prov_id,
+                    "surface": "session",
+                    "model": "blocked-model-uniform-check"
+                })),
+            )
+            .await;
+        assert_eq!(est_bad, StatusCode::OK, "{prov_id}: {eval_bad}");
+        assert_eq!(eval_bad["allowed"], false, "{prov_id}: {eval_bad}");
+        assert_eq!(
+            eval_bad["code"], "model_not_allowed",
+            "{prov_id}: {eval_bad}"
+        );
+        assert_eq!(
+            eval_bad["reason"], "Model is not allowed.",
+            "{prov_id}: {eval_bad}"
+        );
+
+        let (pst_bad, patch_bad) = fx
+            .req(
+                Method::PATCH,
+                &format!("/api/sessions/{patch_sid}"),
+                Some(json!({
+                    "provider": prov_id,
+                    "model": "blocked-model-uniform-check"
+                })),
+            )
+            .await;
+        assert_eq!(pst_bad, StatusCode::CONFLICT, "{prov_id}: {patch_bad}");
+        assert_eq!(
+            patch_bad["error"]["code"], "model_not_allowed",
+            "{prov_id}: {patch_bad}"
+        );
+        assert_eq!(
+            patch_bad["error"]["message"], "Model is not allowed.",
+            "{prov_id}: {patch_bad}"
+        );
+    }
+
+    let cache_path = data.join("provider-models-cache.json");
+    let mut cache_json: Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache"))
+            .expect("parse cache");
+    for prov_id in ["claude", "codex", "agy", "grok"] {
+        for model in cache_json["providers"][prov_id]["models"]
+            .as_array()
+            .expect("cached models")
+        {
+            assert!(model.get("contextWindow").is_none(), "{prov_id}: {model}");
+            assert!(model.get("family").is_none(), "{prov_id}: {model}");
+            assert!(model.get("visualDecision").is_none(), "{prov_id}: {model}");
+            assert!(model.get("orchestration").is_none(), "{prov_id}: {model}");
+        }
+    }
+
+    cache_json["providers"]["agy"]["models"][0]["contextWindow"] = json!(7);
+    fs::write(&cache_path, cache_json.to_string()).expect("write stale agy cache");
+
+    let cur_allowlist = af_desk_db::read_provider_allowlist(&af_desk_db::read_settings_json(&data))
+        .expect("allowlist");
+    let narrowed: Vec<_> = cur_allowlist
+        .into_iter()
+        .filter(|e| !(e.provider == "grok" && e.model == "grok-4.7"))
+        .collect();
+    let (st, patch_allow) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "allowlist": narrowed } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patch_allow}");
+    let (st, grok_refresh_after_owner) = fx
+        .req(
+            Method::POST,
+            "/api/providers/grok/refresh-models",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{grok_refresh_after_owner}");
+    let (st, eval_removed) = fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": "grok",
+                "surface": "session",
+                "model": "grok-4.7"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval_removed}");
+    assert_eq!(eval_removed["allowed"], false, "{eval_removed}");
+    assert_eq!(eval_removed["code"], "model_not_allowed", "{eval_removed}");
+    fx.srv.take().expect("running server").shutdown().await;
+
+    let cfg2 = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: root.join("lock"),
+        data_dir: Some(data),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "5047-e2e".into(),
+        instance_id: "5047-e2e".into(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv2 = spawn_server_with_isolated_discovery(cfg2, home, discovery_bin, false)
+        .await
+        .expect("respawn server with stale cache");
+    let mut fx2 = ProviderPolicyFx {
+        srv: Some(srv2),
+        root: root.clone(),
+        repo: repo.clone(),
+        invoke_log: PathBuf::new(),
+    };
+    let (st, snap2) = fx2.req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{snap2}");
+    let agy2 = snap2["runner"]["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .find(|p| p["id"] == "agy")
+        .unwrap_or_else(|| panic!("missing agy in snap2: {snap2}"));
+    assert_eq!(agy2["capabilities"]["discoveryStatus"], "live", "{agy2}");
+    assert_eq!(agy2["models"][0]["id"], "gemini-4-neon");
+    assert_eq!(agy2["models"][0]["contextWindow"], 1_000_000);
+    fx2.srv.take().expect("running server 2").shutdown().await;
+    drop(fx2);
+    drop(fx);
+}

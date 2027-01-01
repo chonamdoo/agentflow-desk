@@ -69,7 +69,9 @@ use crate::lsp_manager::{
     LspManager,
     routes::{LspRouteContext, try_handle_lsp_with_query},
 };
-use crate::model_discovery::{ModelDiscoveryCache, ProvidersUpdatedNotifier};
+use crate::model_discovery::{
+    ModelDiscoveryCache, ModelsDiscoveredEnroller, ProvidersUpdatedNotifier,
+};
 use crate::oncall_repro::{OncallReproContext, is_oncall_repro_disabled, try_handle_oncall_repro};
 use crate::proxy::{
     ForwardOutcome, ProxyForwardOpts, UpstreamTarget, WsTunnel, WsUpgradeOpts,
@@ -985,6 +987,13 @@ impl ServerState {
                 &batch3_state.orchestration().fleet,
             )
             .await;
+            if let Some(dir) = &data_dir {
+                model_discovery.set_on_models_discovered(Some(build_models_discovered_enroller(
+                    Arc::clone(notify_db),
+                    Arc::clone(&batch4_state),
+                    dir.clone(),
+                )));
+            }
             model_discovery.set_on_updated(Some(build_providers_updated_notifier(
                 Arc::clone(notify_db),
                 Arc::clone(&batch4_state),
@@ -1606,6 +1615,27 @@ impl ServerState {
             lock.release();
         }
     }
+}
+
+fn build_models_discovered_enroller(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    data_dir: PathBuf,
+) -> ModelsDiscoveredEnroller {
+    Arc::new(move |provider, model_ids| {
+        let db = Arc::clone(&db);
+        let realtime = Arc::clone(&realtime);
+        let data_dir = data_dir.clone();
+        Box::pin(async move {
+            let enrolled = crate::routes_batch1::run_db(&db, move |d| {
+                d.enroll_discovered_provider_models(&data_dir, &provider, &model_ids)
+            })
+            .await;
+            if let Ok(true) = enrolled {
+                sync_db_events_and_notify(&db, &realtime).await;
+            }
+        })
+    })
 }
 
 fn build_providers_updated_notifier(
