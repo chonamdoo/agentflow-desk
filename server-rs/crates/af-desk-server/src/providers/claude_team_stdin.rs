@@ -7,12 +7,33 @@ use tokio::time::Instant;
 use super::claude::is_claude_terminal_record;
 
 const FOLLOW_UP_TURN_GRACE: Duration = Duration::from_secs(3);
-pub(super) const IDLE_TEAM_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const IDLE_TEAM_ANSWER_FLUSH_DELAY: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TeamMemberState {
+    Active { run_id: Option<String> },
+    Resting { last_run_id: Option<String> },
+}
+
+impl TeamMemberState {
+    fn into_run_id(self) -> Option<String> {
+        match self {
+            Self::Active { run_id } => run_id,
+            Self::Resting { last_run_id } => last_run_id,
+        }
+    }
+
+    fn run_id_clone(&self) -> Option<String> {
+        match self {
+            Self::Active { run_id } => run_id.clone(),
+            Self::Resting { last_run_id } => last_run_id.clone(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ClaudeTeamStdinHold {
-    live_teams: HashMap<String, Option<String>>,
-    active_team_ids: HashSet<String>,
+    live_teams: HashMap<String, TeamMemberState>,
     known_ambient_task_ids: HashSet<String>,
     team_seen: bool,
     turn_open: bool,
@@ -61,12 +82,15 @@ impl ClaudeTeamStdinHold {
     pub(super) fn has_only_idle_teams(&self) -> bool {
         self.team_seen
             && !self.turn_open
-            && self.active_team_ids.is_empty()
             && !self.live_teams.is_empty()
+            && self
+                .live_teams
+                .values()
+                .all(|state| matches!(state, TeamMemberState::Resting { .. }))
     }
 
     fn replace_live_teams(&mut self, tasks: &[Value], waiting_task_ids: &Value) {
-        let mut running: HashMap<String, Option<String>> = HashMap::new();
+        let mut live_teams: HashMap<String, TeamMemberState> = HashMap::new();
         for task in tasks {
             let Some(task_id) = task["task_id"].as_str() else {
                 continue;
@@ -80,29 +104,37 @@ impl ClaudeTeamStdinHold {
                 task["task_type"].as_str(),
                 Some("local_workflow" | "local_agent")
             ) {
-                running.insert(
+                live_teams.insert(
                     task_id.to_string(),
-                    task["run_id"].as_str().map(str::to_string),
+                    TeamMemberState::Active {
+                        run_id: task["run_id"].as_str().map(str::to_string),
+                    },
                 );
             }
         }
-        self.active_team_ids = running.keys().cloned().collect();
-        let resting = waiting_task_ids
+        for task_id in waiting_task_ids
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|task_id| !self.known_ambient_task_ids.contains(*task_id))
-            .map(|task_id| {
-                let last_run_id = self.live_teams.get(task_id).cloned().flatten();
-                (task_id.to_string(), last_run_id)
-            });
-        let live_teams: HashMap<_, _> = resting.chain(running).collect();
+        {
+            if self.known_ambient_task_ids.contains(task_id) || live_teams.contains_key(task_id) {
+                continue;
+            }
+            let last_run_id = self
+                .live_teams
+                .get(task_id)
+                .and_then(TeamMemberState::run_id_clone);
+            live_teams.insert(
+                task_id.to_string(),
+                TeamMemberState::Resting { last_run_id },
+            );
+        }
         self.team_seen |= !live_teams.is_empty();
         let ended_runs = std::mem::replace(&mut self.live_teams, live_teams)
             .into_iter()
             .filter(|(task_id, _)| !self.live_teams.contains_key(task_id))
-            .map(|(_, run_id)| run_id);
+            .map(|(_, state)| state.into_run_id());
         self.owed_follow_ups.extend(ended_runs);
     }
 }
@@ -254,17 +286,54 @@ while IFS= read -r ignored; do :; done
     }
 
     #[tokio::test]
-    async fn idle_only_subagent_with_endless_bash_times_out_short_while_active_team_waits() {
-        const IDLE_WITH_ENDLESS_BASH: &str = r#"
+    async fn idle_only_subagent_with_endless_bash_flushes_early_and_keeps_turn_alive() {
+        use crate::cli_turn_types::CliTurnError;
+        use crate::providers::drivers::{
+            CliProcessRecorder, CliProcessTrackFuture, CliProcessTracker, TrackedCliProcessGuard,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureFlushRecorder {
+            flushed: Arc<Mutex<Vec<String>>>,
+        }
+        struct NoopGuard;
+        impl TrackedCliProcessGuard for NoopGuard {
+            fn clear_if_gone(self: Box<Self>) -> CliProcessTrackFuture<bool> {
+                Box::pin(async { true })
+            }
+        }
+        impl CliProcessRecorder for CaptureFlushRecorder {
+            fn record_spawned(
+                &self,
+                _child_pid: u32,
+            ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>>
+            {
+                Box::pin(async { Ok(Box::new(NoopGuard) as Box<dyn TrackedCliProcessGuard>) })
+            }
+            fn keep_unfinished_answer(&self, answer: String) -> CliProcessTrackFuture<()> {
+                let flushed = Arc::clone(&self.flushed);
+                Box::pin(async move {
+                    flushed.lock().expect("lock flushed").push(answer);
+                })
+            }
+        }
+
+        const IDLE_WITH_CHATTY_BASH_THEN_WAKE: &str = r#"
 IFS= read -r prompt
 printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
 printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a-idle","run_id":"r-idle","task_type":"local_agent"}]}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"leader answer ready"}'
 printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b-loop","run_id":"r-bash","task_type":"local_bash","parent_task_id":"a-idle"}],"waiting_task_ids":["a-idle"]}'
-while true; do
+i=0
+while [ "$i" -lt 8 ]; do
   printf '%s\n' '{"type":"system","subtype":"task_progress","task_id":"b-loop","task_type":"local_bash"}'
   sleep 0.05
+  i=$((i + 1))
 done
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a-idle","run_id":"r-wake","task_type":"local_agent"}]}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"final after waking","origin":{"kind":"task-notification","runId":"r-wake"}}'
 "#;
         const ACTIVE_TEAM_PASSES_IDLE_WINDOW: &str = r#"
 IFS= read -r prompt
@@ -279,7 +348,7 @@ while IFS= read -r ignored; do :; done
 "#;
 
         let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", IDLE_WITH_ENDLESS_BASH])
+            .args(["-c", IDLE_WITH_CHATTY_BASH_THEN_WAKE])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -289,11 +358,14 @@ while IFS= read -r ignored; do :; done
         let control = ClaudeControlStdioSpec {
             initial_user_message: r#"{"type":"user"}"#.to_string(),
         };
-        let answer_sink = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let flushed = Arc::new(Mutex::new(Vec::new()));
+        let proc_tracker = CliProcessTracker::new(Arc::new(CaptureFlushRecorder {
+            flushed: Arc::clone(&flushed),
+        }));
+        let answer_sink = proc_tracker.shared_answer_sink();
         let mut tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
-        tracker.answer_sink = Some(std::sync::Arc::clone(&answer_sink));
-        let started = Instant::now();
-        let err = collect_child_output_with_limits_and_control(
+        tracker.answer_sink = Some(Arc::clone(&answer_sink));
+        let outcome = collect_child_output_with_limits_and_control(
             &mut child,
             ChildCollectConfig {
                 child_pgid: None,
@@ -303,7 +375,7 @@ while IFS= read -r ignored; do :; done
                 heartbeat_interval: Duration::from_millis(50),
                 startup_timeout: None,
                 inactivity_timeout: Some(Duration::from_secs(30)),
-                idle_team_timeout: Some(Duration::from_millis(200)),
+                idle_team_timeout: Some(Duration::from_millis(150)),
             },
             tracker,
             OneShotControlOptions {
@@ -312,23 +384,26 @@ while IFS= read -r ignored; do :; done
                 tool_approval: None,
                 live_progress: None,
                 subagent_control: None,
-                cli_process_tracker: None,
+                cli_process_tracker: Some(proc_tracker),
             },
             None,
             |_| {},
         )
         .await
-        .err()
-        .expect("idle-only subagent with endless bash must stop at idle_team_timeout");
-        assert_eq!(err.to_string(), "cli_idle_team_timeout");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "idle-only subagent must time out promptly, not wait for inactivity_timeout"
+        .expect("idle team must stay alive and complete after waking");
+        let output = match outcome {
+            ChildCollectOutcome::Completed(output) => output,
+            ChildCollectOutcome::Cancelled { .. } => panic!("nothing cancels this turn"),
+        };
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            output.claude_terminal.expect("final answer")["result"],
+            "final after waking"
         );
         assert_eq!(
-            answer_sink.lock().expect("lock answer_sink").as_deref(),
-            Some("leader answer ready"),
-            "leader answer must stay preserved in answer_sink"
+            flushed.lock().expect("lock flushed").as_slice(),
+            &["leader answer ready".to_string()],
+            "leader answer must flush once during chatty idle bash before wake-up"
         );
 
         let active_out = run_fake_claude_with_idle_limit(
@@ -417,7 +492,10 @@ while IFS= read -r ignored; do :; done
             &tasks_changed(json!([{"task_id": "amb1", "run_id": "r-amb", "task_type": "local_agent", "ambient": true}])),
             t0,
         );
-        ambient_hold.observe(&json!({"type": "result", "subtype": "success", "result": "done"}), t0);
+        ambient_hold.observe(
+            &json!({"type": "result", "subtype": "success", "result": "done"}),
+            t0,
+        );
         assert!(
             ambient_hold.is_released(t0),
             "ambient: true task must not be counted as a team member"
@@ -430,6 +508,6 @@ while IFS= read -r ignored; do :; done
             ambient_hold.is_released(t0),
             "known ambient task must stay excluded even in waiting_task_ids"
         );
-        assert!(IDLE_TEAM_INACTIVITY_TIMEOUT <= Duration::from_secs(30));
+        assert!(IDLE_TEAM_ANSWER_FLUSH_DELAY <= Duration::from_secs(30));
     }
 }

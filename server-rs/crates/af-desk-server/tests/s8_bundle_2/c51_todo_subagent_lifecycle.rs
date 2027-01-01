@@ -1729,6 +1729,215 @@ while IFS= read -r ignored; do :; done
 
 #[cfg(unix)]
 #[tokio::test]
+async fn idle_team_flushes_answer_early_without_killing_turn_or_duplicating_final() {
+    let root = unique_temp_dir("idle-team-early-flush");
+    for dir in ["lock", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("server dir");
+    }
+    let cli = root.join("fake-claude");
+    let gate = root.join("wake-gate");
+    write_executable(
+        &cli,
+        &format!(
+            r#"#!/bin/sh
+IFS= read -r prompt
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"resting","run_id":"run-resting","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Early leader answer."}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}}],"waiting_task_ids":["resting"]}}'
+while [ ! -f "{}" ]; do
+  printf '%s\n' '{{"type":"system","subtype":"task_progress","task_id":"shell","task_type":"local_bash"}}'
+  sleep 0.05
+done
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"resting","run_id":"run-wake","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}'
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Final answer after wake.","origin":{{"kind":"task-notification","runId":"run-wake"}}}}'
+"#,
+            gate.display()
+        ),
+    );
+    let (mut server, port) = spawn_subagent_server_with_env(
+        &root,
+        &cli,
+        &[
+            ("AFDESK_IDLE_TEAM_FLUSH_MS", "200"),
+            ("AFDESK_INACTIVITY_TIMEOUT_SECS", "15"),
+        ],
+    )
+    .await;
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({"provider":"claude","autonomy":"supervised","text":"start idle flush","cwd":root})),
+    )
+    .await
+    .expect("start turn");
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("session id");
+
+    let mut saw_early_while_running = false;
+    let mut last_snap = Value::Null;
+    for _ in 0..80 {
+        let (st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await
+        .expect("poll session");
+        if st == StatusCode::OK {
+            let turn_running = snap["turns"]
+                .as_array()
+                .and_then(|turns| turns.first())
+                .and_then(|t| t["status"].as_str())
+                == Some("running");
+            let has_early = snap["items"].as_array().into_iter().flatten().any(|entry| {
+                entry["item"]["kind"] == "assistant_message"
+                    && entry["item"]["text"] == "Early leader answer."
+            });
+            last_snap = snap;
+            if turn_running && has_early {
+                saw_early_while_running = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_early_while_running,
+        "early leader answer must be visible while the turn is still running: {last_snap:#}"
+    );
+
+    fs::write(&gate, "wake").expect("release gate");
+    let final_snap = wait_for_session_idle(port, sid).await;
+    shutdown_subagent_server(&mut server).await;
+    let _ = fs::remove_dir_all(&root);
+
+    assert_eq!(final_snap["turns"][0]["status"], "completed");
+    let assistant_texts: Vec<&str> = final_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|entry| &entry["item"])
+        .filter(|item| item["kind"] == "assistant_message")
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert_eq!(
+        assistant_texts,
+        vec!["Final answer after wake."],
+        "normal completion must replace the early answer with zero duplicates"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupt_after_leader_answer_with_slow_term_preserves_answer_for_next_turn() {
+    let root = unique_temp_dir("interrupt-slow-term-answer");
+    for dir in ["lock", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("server dir");
+    }
+    let cli = root.join("fake-claude");
+    let ready = root.join("answer-emitted");
+    write_executable(
+        &cli,
+        &format!(
+            r#"#!/bin/sh
+trap 'sleep 1.5; exit 0' TERM
+IFS= read -r prompt
+printf '%s\n' "$prompt" > "$0.prompt"
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"worker","run_id":"run-w","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Preserved across slow TERM."}}'
+touch "{}"
+while true; do sleep 1; done
+"#,
+            ready.display()
+        ),
+    );
+    let (mut server, port) =
+        spawn_subagent_server_with_env(&root, &cli, &[("AFDESK_INACTIVITY_TIMEOUT_SECS", "15")])
+            .await;
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({"provider":"claude","autonomy":"supervised","text":"start slow term","cwd":root})),
+    )
+    .await
+    .expect("start turn");
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("session id");
+
+    let mut ready_seen = false;
+    for _ in 0..100 {
+        if ready.exists() {
+            ready_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        ready_seen,
+        "fake claude must emit leader answer before interrupt"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (int_st, int_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/interrupt"),
+        None,
+    )
+    .await
+    .expect("interrupt");
+    assert_eq!(int_st, StatusCode::OK, "{int_body}");
+
+    let snap = wait_for_session_idle(port, sid).await;
+    let has_preserved = snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .any(|entry| {
+            entry["item"]["kind"] == "assistant_message"
+                && entry["item"]["text"] == "Preserved across slow TERM."
+        });
+    assert!(
+        has_preserved,
+        "leader answer must survive interrupt even when TERM exceeds 600ms cancel_timeout: {snap:#}"
+    );
+
+    let (msg_st, msg_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"text": "follow up question"})),
+    )
+    .await
+    .expect("send follow-up");
+    assert_eq!(msg_st, StatusCode::OK, "{msg_body}");
+    let mut prompt_has_prev = false;
+    for _ in 0..100 {
+        if let Ok(text) = fs::read_to_string(root.join("fake-claude.prompt"))
+            && text.contains("Assistant: Preserved across slow TERM.")
+        {
+            prompt_has_prev = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    shutdown_subagent_server(&mut server).await;
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        prompt_has_prev,
+        "next turn prompt must include the preserved interrupted leader answer"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn subagent_description_and_summary_hide_boundary_values_and_keep_ellipsis() {
     let root = unique_temp_dir("subagent-boundary-hide");
     let repo_dir = root.join("repo");

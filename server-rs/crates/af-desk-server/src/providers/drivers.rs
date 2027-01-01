@@ -46,7 +46,7 @@ use crate::providers::claude::{
     is_claude_leftover_team_notice, is_claude_terminal_record,
     matches_claude_session_not_found_signature, parse_claude_output,
 };
-use crate::providers::claude_team_stdin::{ClaudeTeamStdinHold, IDLE_TEAM_INACTIVITY_TIMEOUT};
+use crate::providers::claude_team_stdin::{ClaudeTeamStdinHold, IDLE_TEAM_ANSWER_FLUSH_DELAY};
 use crate::providers::codex::{
     CODEX_SESSION_NOT_FOUND_SIGNATURES, archive_codex_thread, codex_assistant_message_text,
     codex_object_has_assistant_message, ingest_codex_value, is_codex_archived_thread_error,
@@ -642,7 +642,7 @@ pub struct LiveProgressStreamConfig {
     pub initial_todos: Vec<NormalizedTodoEntry>,
 }
 
-type AnswerSink = Arc<std::sync::Mutex<Option<String>>>;
+pub type AnswerSink = Arc<std::sync::Mutex<Option<String>>>;
 
 pub type CliProcessTrackFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
@@ -665,6 +665,7 @@ pub trait CliProcessRecorder: Send + Sync {
 pub struct CliProcessTracker {
     recorder: Arc<dyn CliProcessRecorder>,
     clear_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    last_answer: AnswerSink,
 }
 
 impl CliProcessTracker {
@@ -672,6 +673,7 @@ impl CliProcessTracker {
         Self {
             recorder,
             clear_flag: None,
+            last_answer: AnswerSink::default(),
         }
     }
 
@@ -679,7 +681,12 @@ impl CliProcessTracker {
         Self {
             recorder: Arc::clone(&self.recorder),
             clear_flag: Some(flag),
+            last_answer: Arc::clone(&self.last_answer),
         }
+    }
+
+    pub fn shared_answer_sink(&self) -> AnswerSink {
+        Arc::clone(&self.last_answer)
     }
 
     pub(crate) async fn keep_unfinished_answer(&self, answer: String) {
@@ -1101,7 +1108,7 @@ where
 {
     let evidence_sink = control.evidence_sink.take();
     let live_progress_tx = control.live_progress.take().map(|cfg| cfg.tx);
-    let cli_process_tracker = control.cli_process_tracker.take();
+    let cli_process_tracker = control.cli_process_tracker.clone();
     let (mut cmd, wrapped_by_sandbox) = cli
         .checked_command_from_spec_with_wrapper(spawn)
         .map_err(|msg| CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, msg))?;
@@ -1167,7 +1174,10 @@ where
         .usage_sink
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
     tracker.set_usage_sink(Some(Arc::clone(&usage_sink)));
-    let answer_sink = AnswerSink::default();
+    let answer_sink = cli_process_tracker
+        .as_ref()
+        .map(CliProcessTracker::shared_answer_sink)
+        .unwrap_or_default();
     tracker.answer_sink = Some(Arc::clone(&answer_sink));
     tracker.file_sink = handles.file_sink.clone();
     tracker.activity_sink = handles.activity_sink.clone();
@@ -1185,7 +1195,7 @@ where
                 heartbeat_interval: handles.heartbeat_interval,
                 startup_timeout,
                 inactivity_timeout: Some(inactivity_timeout),
-                idle_team_timeout: None,
+                idle_team_timeout: Some(idle_team_answer_flush_delay()),
             },
             tracker,
             control,
@@ -1209,14 +1219,19 @@ where
             let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
             output
         }
-        Ok(Ok(ChildCollectOutcome::Cancelled { usage })) => {
+        Ok(Ok(ChildCollectOutcome::Cancelled {
+            usage,
+            answer_flushed,
+        })) => {
             #[cfg(not(unix))]
             let _ = child.start_kill();
             let wait_limit = reap_grace + Duration::from_secs(1);
             let _ = tokio::time::timeout(wait_limit, child.wait()).await;
             pgid_guard.disarm();
             let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
-            keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
+            if !answer_flushed {
+                keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
+            }
             let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
             cli_err.usage = usage
                 .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()))
@@ -1237,24 +1252,16 @@ where
                         "Codex CLI startup timed out before emitting output",
                     )
                 } else if err.kind() == ErrorKind::TimedOut
-                    && matches!(
-                        err.to_string().as_str(),
-                        "cli_inactivity_timeout" | "cli_idle_team_timeout"
-                    )
+                    && err.to_string() == "cli_inactivity_timeout"
                 {
                     keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
-                    let msg = if err.to_string() == "cli_idle_team_timeout" {
-                        format!(
-                            "Turn stopped after {}s with only idle subagents remaining; last leader answer preserved",
-                            IDLE_TEAM_INACTIVITY_TIMEOUT.as_secs()
-                        )
-                    } else {
+                    CliTurnError::new(
+                        "turn_timeout",
                         format!(
                             "Turn timed out after {}s of inactivity",
                             inactivity_timeout.as_secs()
-                        )
-                    };
-                    CliTurnError::new("turn_timeout", msg)
+                        ),
+                    )
                 } else {
                     CliTurnError::new(
                         "cli_wait_failed",
@@ -1305,12 +1312,38 @@ where
     })
 }
 
+pub(crate) fn idle_team_answer_flush_delay() -> Duration {
+    std::env::var("AFDESK_IDLE_TEAM_FLUSH_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .map(|d| d.min(IDLE_TEAM_ANSWER_FLUSH_DELAY))
+        .unwrap_or(IDLE_TEAM_ANSWER_FLUSH_DELAY)
+}
+
 async fn keep_unfinished_answer(tracker: Option<&CliProcessTracker>, answer_sink: &AnswerSink) {
     let answer = answer_sink.lock().ok().and_then(|mut guard| guard.take());
     if let Some(tracker) = tracker
         && let Some(answer) = answer
     {
         tracker.keep_unfinished_answer(answer).await;
+    }
+}
+
+async fn flush_unfinished_answer(
+    tracker: Option<&CliProcessTracker>,
+    answer_sink: &AnswerSink,
+    last_flushed: &mut Option<String>,
+) {
+    let answer = answer_sink.lock().ok().and_then(|guard| guard.clone());
+    if let Some(answer) = answer
+        && last_flushed.as_deref() != Some(answer.as_str())
+    {
+        *last_flushed = Some(answer.clone());
+        if let Some(tracker) = tracker {
+            tracker.keep_unfinished_answer(answer).await;
+        }
     }
 }
 
@@ -3203,7 +3236,10 @@ pub struct CollectedChildOutput {
 
 pub(crate) enum ChildCollectOutcome {
     Completed(CollectedChildOutput),
-    Cancelled { usage: Option<CliUsageSnapshot> },
+    Cancelled {
+        usage: Option<CliUsageSnapshot>,
+        answer_flushed: bool,
+    },
 }
 
 async fn wait_cancel_opt_mut(cancel_rx: &mut Option<oneshot::Receiver<()>>) {
@@ -3358,12 +3394,10 @@ where
         inactivity_timeout,
         idle_team_timeout,
     } = cfg;
-    let effective_idle_team_timeout = match (idle_team_timeout, inactivity_timeout) {
-        (Some(idle), Some(inact)) => Some(idle.min(inact)),
-        (Some(idle), None) => Some(idle),
-        (None, Some(inact)) => Some(IDLE_TEAM_INACTIVITY_TIMEOUT.min(inact)),
-        (None, None) => Some(IDLE_TEAM_INACTIVITY_TIMEOUT),
-    };
+    let effective_idle_team_flush_delay = idle_team_timeout.unwrap_or(IDLE_TEAM_ANSWER_FLUSH_DELAY);
+    let cancel_answer_tracker = control.cli_process_tracker.clone();
+    let cancel_answer_sink = tracker.answer_sink.clone();
+    let mut last_flushed_answer: Option<String> = None;
     #[cfg(not(unix))]
     let _ = (child_pgid, reap_grace);
 
@@ -3442,11 +3476,16 @@ where
             && pending_stop_requests.is_empty()
             && exit_status.is_none()
             && !cancelled;
-        if only_idle_teams_with_answer {
-            if idle_team_deadline.is_none()
-                && let Some(limit) = effective_idle_team_timeout
-            {
-                idle_team_deadline = Some(tokio::time::Instant::now() + limit);
+        let current_answer_differs = only_idle_teams_with_answer
+            && tracker
+                .answer_sink
+                .as_ref()
+                .and_then(|s| s.lock().ok().and_then(|g| g.clone()))
+                .is_some_and(|ans| last_flushed_answer.as_deref() != Some(ans.as_str()));
+        if current_answer_differs {
+            if idle_team_deadline.is_none() {
+                idle_team_deadline =
+                    Some(tokio::time::Instant::now() + effective_idle_team_flush_delay);
             }
         } else {
             idle_team_deadline = None;
@@ -3467,6 +3506,15 @@ where
                 pending_stop_requests.clear();
                 startup_deadline = None;
                 inactivity_deadline = None;
+                idle_team_deadline = None;
+                if let Some(sink) = cancel_answer_sink.as_ref() {
+                    flush_unfinished_answer(
+                        cancel_answer_tracker.as_ref(),
+                        sink,
+                        &mut last_flushed_answer,
+                    )
+                    .await;
+                }
                 if !pending_approvals.is_empty() {
                     pending_approvals.clear();
                 }
@@ -3498,6 +3546,7 @@ where
                         }
                         startup_deadline = None;
                         inactivity_deadline = None;
+                        idle_team_deadline = None;
                         cancel_kill_deadline = None;
                         post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
                     }
@@ -3724,7 +3773,15 @@ where
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
             }
             _ = sleep_until_opt(idle_team_deadline), if idle_team_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && pending_stop_requests.is_empty() && !cancelled => {
-                return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_idle_team_timeout"));
+                idle_team_deadline = None;
+                if let Some(sink) = cancel_answer_sink.as_ref() {
+                    flush_unfinished_answer(
+                        cancel_answer_tracker.as_ref(),
+                        sink,
+                        &mut last_flushed_answer,
+                    )
+                    .await;
+                }
             }
             _ = sleep_until_opt(cancel_kill_deadline), if cancel_kill_deadline.is_some() && exit_status.is_none() => {
                 if !cancel_sigkill_sent {
@@ -3774,7 +3831,10 @@ where
     tracker.flush_remaining();
     if cancelled {
         let usage = tracker.finish();
-        return Ok(ChildCollectOutcome::Cancelled { usage });
+        return Ok(ChildCollectOutcome::Cancelled {
+            usage,
+            answer_flushed: last_flushed_answer.is_some(),
+        });
     }
     let claude_terminal = tracker.claude_terminal.take();
     let stream_terminal = std::mem::take(&mut tracker.stream_terminal);

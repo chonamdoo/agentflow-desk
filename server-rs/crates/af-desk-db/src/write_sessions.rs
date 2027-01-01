@@ -6227,12 +6227,19 @@ impl DeskDb {
                     "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
                     params![sid, tid, now],
                 )?;
-                let item_id = new_uuid();
-                let next_pos: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
-                    [&sid],
-                    |r| r.get(0),
-                )?;
+                let unfinished_id = format!("{UNFINISHED_ANSWER_ITEM_PREFIX}{trid}");
+                let has_unfinished: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND thread_id = ?4)",
+                        params![sid, unfinished_id, trid, tid],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    != 0;
+                let item_id = if has_unfinished {
+                    unfinished_id
+                } else {
+                    new_uuid()
+                };
                 let mut item_json = json!({
                     "id": item_id,
                     "kind": "assistant_message",
@@ -6251,11 +6258,24 @@ impl DeskDb {
                     );
                 }
                 let data_json = serde_json::to_string(&item_json)?;
-                tx.execute(
-                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7, ?7)",
-                    params![sid, item_id, tid, trid, next_pos, data_json, now],
-                )?;
+                if has_unfinished {
+                    tx.execute(
+                        "UPDATE items SET status = 'completed', data = ?5, updated_at = ?6 \
+                         WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND thread_id = ?4",
+                        params![sid, item_id, trid, tid, data_json, now],
+                    )?;
+                } else {
+                    let next_pos: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7, ?7)",
+                        params![sid, item_id, tid, trid, next_pos, data_json, now],
+                    )?;
+                }
                 upsert_item_search_on_conn(tx, &sid, &item_id, "assistant_message", &item_json)?;
                 tx.execute(
                     "UPDATE turns SET status = 'completed', completed_at = ?3, stop_reason = NULL \
@@ -6472,16 +6492,46 @@ impl DeskDb {
         let now = now_iso();
         let id = item["id"].as_str().unwrap_or_default();
         self.with_conn(|conn| with_write_tx(conn, |tx| {
-            let inserted = tx.execute(
-                "INSERT INTO items
-                 (session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
-                 SELECT ?1,?2,?3,?4,(SELECT COALESCE(MAX(position),0)+1 FROM items WHERE session_id=?1),
-                        'assistant_message',?8,?5,?6,?6 FROM turns
-                 WHERE session_id=?1 AND id=?4 AND thread_id=?3 AND status IN (?7,?9)
-                 AND NOT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND id=?2)",
-                params![session_id, id, thread_id, turn_id, serde_json::to_string(item)?, now, status_a, item["status"].as_str(), status_b],
-            )?;
-            if inserted != 0 {
+            let encoded = serde_json::to_string(item)?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT data FROM items WHERE session_id=?1 AND id=?2 AND turn_id=?3 AND thread_id=?4 LIMIT 1",
+                    params![session_id, id, turn_id, thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let changed = match existing {
+                Some(prev) if is_unfinished_answer(item) && prev != encoded => {
+                    tx.execute(
+                        "UPDATE items SET status=?5, data=?6, updated_at=?7 \
+                         WHERE session_id=?1 AND id=?2 AND turn_id=?3 AND thread_id=?4 \
+                         AND EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND id=?3 AND thread_id=?4 AND status IN (?8,?9))",
+                        params![
+                            session_id,
+                            id,
+                            turn_id,
+                            thread_id,
+                            item["status"].as_str(),
+                            encoded,
+                            now,
+                            status_a,
+                            status_b
+                        ],
+                    )? != 0
+                }
+                Some(_) => false,
+                None => {
+                    tx.execute(
+                        "INSERT INTO items
+                         (session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
+                         SELECT ?1,?2,?3,?4,(SELECT COALESCE(MAX(position),0)+1 FROM items WHERE session_id=?1),
+                                'assistant_message',?8,?5,?6,?6 FROM turns
+                         WHERE session_id=?1 AND id=?4 AND thread_id=?3 AND status IN (?7,?9)",
+                        params![session_id, id, thread_id, turn_id, encoded, now, status_a, item["status"].as_str(), status_b],
+                    )? != 0
+                }
+            };
+            if changed {
                 upsert_item_search_on_conn(tx, session_id, id, "assistant_message", item)?;
                 append_event_on_conn(
                     tx,
