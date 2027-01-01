@@ -4985,7 +4985,7 @@ try {
         }
       }
     }
-    assert.equal(features.length, 264);
+    assert.equal(features.length, 274);
     pending.unshift(...features);
     pending.push(...jobs);
     const actionChecks = Object.fromEntries(specialActions.map(key => [key, 0]));
