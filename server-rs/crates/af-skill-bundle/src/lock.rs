@@ -88,6 +88,14 @@ pub struct SkillReleaseProvenance {
     pub upstream: Option<String>,
 }
 
+pub const CORE_OWNED_SKILLS: &[&str] = &[
+    "agent-flow",
+    "code-generation-discipline",
+    "comment-authoring-discipline",
+    "ideation-partner",
+    "tdd",
+];
+
 pub fn is_lower_hex(value: &str, expected_len: usize) -> bool {
     value.len() == expected_len
         && value
@@ -571,6 +579,14 @@ pub fn verify_base_lock_immutability(
         .collect();
     for ((id, version), rel) in &current_map {
         if !base_keys.contains(&(*id, *version)) {
+            if CORE_OWNED_SKILLS.contains(id) {
+                return Err(SkillBundleError::rejected(
+                    "core_skill_readded_to_desk",
+                    format!(
+                        "Skill {id}@{version} is owned by core/assets/skills and cannot be added as a new skills/desk release"
+                    ),
+                ));
+            }
             if rel.purged {
                 return Err(SkillBundleError::rejected(
                     "release_born_purged",

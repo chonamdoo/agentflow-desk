@@ -203,6 +203,35 @@ fn base_lock_rejects_a_release_born_revoked() {
     base.skills.remove(0);
     let err = verify_base_lock_immutability(&born_revoked, &base).unwrap_err();
     assert_eq!(err.code(), "release_born_revoked");
+
+    let mut readded = current.clone();
+    let tdd_idx = readded
+        .skills
+        .iter()
+        .position(|s| s.id == "tdd")
+        .expect("tdd in lock");
+    let mut new_tdd = readded.skills[tdd_idx].releases[0].clone();
+    new_tdd.version = "9.9.9".to_string();
+    new_tdd.source.path = "skills/desk/tdd/9.9.9".to_string();
+    new_tdd.revoked = false;
+    readded.skills[tdd_idx].releases.push(new_tdd);
+    let err = verify_base_lock_immutability(&readded, &current).unwrap_err();
+    assert_eq!(err.code(), "core_skill_readded_to_desk");
+
+    let mut core_only_added = current.clone();
+    let mut core_only_entry = current.skills[0].clone();
+    core_only_entry.id = "agent-flow".to_string();
+    core_only_entry.releases[0].source.path = format!(
+        "skills/desk/agent-flow/{}",
+        core_only_entry.releases[0].version
+    );
+    core_only_entry.releases[0].revoked = false;
+    core_only_added.skills.push(core_only_entry);
+    let err = verify_base_lock_immutability(&core_only_added, &current).unwrap_err();
+    assert_eq!(err.code(), "core_skill_readded_to_desk");
+
+    verify_base_lock_immutability(&current, &current)
+        .expect("existing historical core-owned releases stay allowed");
 }
 
 #[cfg(unix)]
