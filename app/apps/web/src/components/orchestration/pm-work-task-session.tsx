@@ -987,7 +987,17 @@ export function WorkTaskSessionDock({
   return (
     <>
       {evidenceTarget ? (
-        <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-3 pb-2 sm:px-6">
+        <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] space-y-2 px-3 pb-2 sm:px-6">
+          {detailQuery.isError && !task?.request ? (
+            <QueryErrorAlert
+              testId={`pm-result-detail-error-${evidenceTarget.id}`}
+              title={workTaskReadErrorMessageKo(detailQuery.error)}
+              hint="최신 기록을 확인하지 못했어요."
+              retryLabel="다시 불러오기"
+              retrying={detailQuery.isFetching}
+              onRetry={() => void detailQuery.refetch()}
+            />
+          ) : null}
           <details
             data-testid={`pm-result-detail-${evidenceTarget.id}`}
             className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] px-2.5"
