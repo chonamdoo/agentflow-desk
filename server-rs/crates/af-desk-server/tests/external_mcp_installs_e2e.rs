@@ -1736,7 +1736,7 @@ done
 if [ "$HAS_MCP" -eq 1 ]; then
   /bin/mv -f "$MCP_TMP" "$ROOT/call-$N.mcp.json"
 fi
-if [ "${{1:-}}" = "acp" ]; then
+if [ "${{1:-}}" = "acp" ] || [ "${{1:-}}" = "--no-memory" ]; then
   while IFS= read -r line; do
     case "$line" in
       *'"id":'*)
@@ -1751,6 +1751,8 @@ if [ "${{1:-}}" = "acp" ]; then
       *'"method":"initialize"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id"
         ;;
+      *'"method":"_x.ai/hooks/list"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"result":{{"hooks":[{{"name":"plugin/desk-ask-first/","matcher":"^Bash$","disabled":false}},{{"name":"plugin/desk-ask-first/","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}}]}}}}}}\n' "$id" ;;
       *'"method":"session/new"'*|*'"method":"session/load"'*|*'"method":"session/resume"'*)
         printf '%s\n' "$line" > "$ROOT/call-$N.acp-new.json.tmp.$$"
         /bin/mv -f "$ROOT/call-$N.acp-new.json.tmp.$$" "$ROOT/call-$N.acp-new.json"

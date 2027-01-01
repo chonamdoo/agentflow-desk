@@ -339,6 +339,7 @@ impl ProviderAdapter for AgyAdapter {
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_tool_approval: true,
+            auto_edit_tool_approval: false,
             interactive_question: false,
             subagents: false,
             fork_handoff: true,
@@ -667,6 +668,7 @@ impl TurnLauncher for AgyAdapter {
         let fallback_prompt_with_attachments =
             append_attachments_prompt_block(request.prompt, available_handoff, request.attachments);
         let plan = AcpTurnPlan {
+            dialect: crate::agy_acp::AcpDialect::Antigravity,
             provider: SupportedProvider::Agy,
             private_store: false,
             prompt: frame_prompt(

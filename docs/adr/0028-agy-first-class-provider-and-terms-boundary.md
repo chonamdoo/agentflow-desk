@@ -66,6 +66,8 @@ T2에서 본인 캘린더의 빈 시간 조회(#2005)는 `server-rs/crates/af-de
 
 T2에서 개인 계정 연결은 별도로 검사한다(#2001). `server-rs/crates/af-desk-server/src/routes_batch3/personal_oauth.rs`에서만 계정 확인용 `https://openidconnect.googleapis.com/v1/userinfo`와 권한 취소용 `https://oauth2.googleapis.com/revoke`를 정확히 일치할 때 허용한다. 경로 추가, 쿼리 추가, 대소문자 변경은 거절한다. agy 모듈 안에서는 두 주소를 모두 차단한다. 기존 메일 읽기 범위와 토큰 교환 주소는 `connectors_runtime.rs`의 상수를 재사용한다.
 
+T2의 `TurnTransport::AcpSession` 구성은 `providers/agy.rs`와 `providers/grok.rs`에만 허용한다(#4946). Grok 대화도 ACP를 쓰기 때문이다. agy 실행 파일을 띄우는 곳과 하위 명령의 제한은 바꾸지 않는다. `providers/grok.rs`에서 agy를 띄우면 그대로 실패한다.
+
 ### 2.5 무인 사용 약관 확인 기록 (전제 조건, 미확인)
 
 T4 (5)의 예외를 여는 전제다. **아직 확인하지 않았다.** 아래가 모두 채워지고 판단이 "허용"일 때만 연다. "금지"나 "분명하지 않음"이면 닫아 두고 소유자에게 묻는다. §1의 2026-12-05 조회는 헤드리스 모드를 허용한다고 적었지만, 사람이 없는 자동 시작을 다뤘는지는 적지 않았다.

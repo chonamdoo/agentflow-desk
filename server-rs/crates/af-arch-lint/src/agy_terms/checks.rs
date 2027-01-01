@@ -1534,7 +1534,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         }
         match expr {
             Expr::Macro(m) => return self.visit_macro(&m.mac, false),
-            Expr::Struct(es) if self.mode == LaunchSite && self.path != PROVIDERS_AGY_PATH => {
+            Expr::Struct(es)
+                if self.mode == LaunchSite
+                    && ![PROVIDERS_AGY_PATH, PROVIDERS_GROK_PATH].contains(&self.path) =>
+            {
                 let s = segs(&es.path);
                 let imp = self.imp_chain();
                 if (s.len() >= 2

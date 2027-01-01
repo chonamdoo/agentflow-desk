@@ -19,11 +19,12 @@ const KEY_FILES: [&str; 3] = [
 const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 
 pub type DenyArgs = fn(&mut Vec<String>, &LoginDenyRun<'_>) -> bool;
+pub type WriteDirs = fn(&LoginDenyRun<'_>) -> Vec<PathBuf>;
 
 #[derive(Debug, Clone, Copy)]
 pub enum LoginDirRule {
     Argv(DenyArgs),
-    ArgvWithWrapper(DenyArgs),
+    ArgvWithWrapper(DenyArgs, WriteDirs),
     AcpSettings,
     NoFileTools,
 }
@@ -32,12 +33,19 @@ impl LoginDirRule {
     pub fn closes(self, args: &mut Vec<String>, run: &LoginDenyRun<'_>) -> bool {
         match self {
             Self::Argv(deny) => deny(args, run),
-            Self::ArgvWithWrapper(deny) => {
+            Self::ArgvWithWrapper(deny, _) => {
                 deny(args, run);
                 false
             }
             Self::AcpSettings => true,
             Self::NoFileTools => false,
+        }
+    }
+
+    pub fn write_dirs(self, run: &LoginDenyRun<'_>) -> Vec<PathBuf> {
+        match self {
+            Self::ArgvWithWrapper(_, write_dirs) => write_dirs(run),
+            Self::Argv(_) | Self::AcpSettings | Self::NoFileTools => Vec::new(),
         }
     }
 }
@@ -203,7 +211,7 @@ impl LoginDirs {
         is_closed(path) || resolve_path_for_policy_strict(path).is_none_or(|real| is_closed(&real))
     }
 
-    pub fn wrapper_command(&self) -> Option<(&'static str, Vec<String>)> {
+    pub fn wrapper_command(&self, writable: &[PathBuf]) -> Option<(&'static str, Vec<String>)> {
         if !cfg!(target_os = "macos") {
             return None;
         }
@@ -215,6 +223,13 @@ impl LoginDirs {
             params.push(format!("{name}={}", dir.display()));
             name
         };
+        if !writable.is_empty() {
+            profile.push_str("(deny file-write*)");
+        }
+        for dir in writable {
+            let name = param("WRITE", dir);
+            profile.push_str(&format!("(allow file-write* (subpath (param \"{name}\")))"));
+        }
         let mut reopened = String::new();
         for root in self.roots() {
             let name = param("DENY", root);
@@ -482,6 +497,50 @@ pub struct LoginDenyRun<'a> {
     pub env_remove: &'a [String],
     pub inherits_env: bool,
     pub cwd: &'a Path,
+}
+
+pub fn wrapped_binary(command: &std::process::Command) -> Option<PathBuf> {
+    (command.get_program() == SANDBOX_EXEC_BIN)
+        .then(|| command.get_args().skip_while(|arg| *arg != "-p").nth(2))
+        .flatten()
+        .map(PathBuf::from)
+}
+
+impl LoginDenyRun<'_> {
+    pub fn env_value(&self, key: &str) -> Option<String> {
+        self.env
+            .get(key)
+            .cloned()
+            .or_else(|| {
+                (self.inherits_env && !self.env_remove.iter().any(|removed| removed == key))
+                    .then(|| std::env::var(key).ok())
+                    .flatten()
+            })
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    pub fn workspace_write_dirs(&self, config_dir: Option<PathBuf>) -> Vec<PathBuf> {
+        let cwd = resolved(self.cwd);
+        let git_dir = cwd
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .map(|repo| {
+                super::codex_login_dirs::main_checkout(repo)
+                    .unwrap_or_else(|| repo.to_path_buf())
+                    .join(".git")
+            });
+        let temp_dir = self
+            .env_value("TMPDIR")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let shared = ["/dev", "/tmp", "/var/tmp"].map(PathBuf::from);
+        [Some(cwd), git_dir, Some(temp_dir), config_dir]
+            .into_iter()
+            .flatten()
+            .chain(shared)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| resolved(&dir))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -803,7 +862,7 @@ done
                             .any(|arg| arg.contains(&*root.to_string_lossy()))
                     })
             }
-            LoginDirRule::ArgvWithWrapper(deny) => {
+            LoginDirRule::ArgvWithWrapper(deny, _) => {
                 let mut args = args.to_vec();
                 deny(&mut args, run)
                     && run.dirs.closed().iter().all(|dir| {
@@ -870,15 +929,21 @@ done
                         assert!(closes_by_itself(rule, is_acp, &spec.args, &run), "{label}");
                         if !matches!(
                             rule,
-                            LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(_)
+                            LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(..)
                         ) {
                             assert_eq!(stage.spawned(spec).0, stage.cli.binary, "{label}");
                         }
                         for (unconnected, is_acp) in [
                             (LoginDirRule::Argv(|_, _| false), is_acp),
                             (LoginDirRule::Argv(|_, _| true), is_acp),
-                            (LoginDirRule::ArgvWithWrapper(|_, _| false), is_acp),
-                            (LoginDirRule::ArgvWithWrapper(|_, _| true), is_acp),
+                            (
+                                LoginDirRule::ArgvWithWrapper(|_, _| false, |_| Vec::new()),
+                                is_acp,
+                            ),
+                            (
+                                LoginDirRule::ArgvWithWrapper(|_, _| true, |_| Vec::new()),
+                                is_acp,
+                            ),
                             (LoginDirRule::AcpSettings, false),
                         ] {
                             assert!(
@@ -1000,7 +1065,7 @@ done
             let closed_by_the_system_only = cfg!(target_os = "macos")
                 && matches!(
                     provider.descriptor().login_dir_rule,
-                    LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(_)
+                    LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(..)
                 );
             for (policy, isolation) in [
                 (TurnPermissionPolicy::Supervised, IsolationScope::Session),
@@ -1027,13 +1092,31 @@ done
                     );
                     if matches!(
                         provider.descriptor().login_dir_rule,
-                        LoginDirRule::ArgvWithWrapper(_)
+                        LoginDirRule::ArgvWithWrapper(..)
                     ) {
-                        assert!(
-                            !spec.args.windows(2).any(|w| w == ["--sandbox", "enabled"]),
-                            "{label}: {:?}",
-                            spec.args
-                        );
+                        let (_, args) = stage.spawned(&spec);
+                        assert_eq!(after(&args, "--sandbox"), ["off"], "{label}");
+                        let temp = stage.at("tmp").display().to_string();
+                        spec.env.insert("TMPDIR".to_string(), temp);
+                        let writes = |target: &str| {
+                            let path = stage.at(target);
+                            let mut cli = stage.cli.clone();
+                            cli.binary = stage.at("write.sh");
+                            let script = format!("#!/bin/sh\necho x > '{}'\n", path.display());
+                            std::fs::write(&cli.binary, script).expect("write script");
+                            std::fs::set_permissions(
+                                &cli.binary,
+                                std::fs::Permissions::from_mode(0o755),
+                            )
+                            .expect("chmod");
+                            let mut command = cli.command_from_spec(&spec);
+                            async move {
+                                command.output().await.expect("run write");
+                                path.exists()
+                            }
+                        };
+                        assert!(writes("project/inside").await, "{label}");
+                        assert!(!writes("outside").await, "{label}");
                     }
                     let output = stage
                         .cli
@@ -1044,7 +1127,7 @@ done
                     let error = String::from_utf8_lossy(&output.stderr);
                     let expected_stdout = if matches!(
                         provider.descriptor().login_dir_rule,
-                        LoginDirRule::ArgvWithWrapper(_)
+                        LoginDirRule::ArgvWithWrapper(..)
                     ) {
                         "fake\n"
                     } else {

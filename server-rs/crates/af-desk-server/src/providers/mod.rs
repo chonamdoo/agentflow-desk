@@ -1735,6 +1735,7 @@ pub struct Capabilities {
     pub live_todo_stream: StructuredProgressSupport,
     pub live_subagent_stream: StructuredProgressSupport,
     pub live_tool_approval: bool,
+    pub auto_edit_tool_approval: bool,
     pub interactive_question: bool,
     pub subagents: bool,
     pub fork_handoff: bool,
@@ -3935,7 +3936,12 @@ impl TurnTransport {
                 }
                 spawn
             }
-            Self::AcpSession { spawn, .. } => spawn,
+            Self::AcpSession { spawn, .. } => {
+                if launch.args_supported {
+                    spawn.args.splice(0..0, launch.args.iter().cloned());
+                }
+                spawn
+            }
         };
         if launch.config_dir_supported
             && !launch.profile_dir_env.is_empty()

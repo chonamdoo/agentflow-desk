@@ -427,10 +427,16 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
         "agy-argv-allowlist",
         ARGV_SH,
         "launch-site",
-        &[(
-            "server-rs/crates/af-desk-server/src/helper.rs",
-            "pub fn run_ps() {\n    let _id = \"agy\";\n    let _pair = ('—', '\"');\n    let _ = std::process::Command::new(\"ps\").arg(\"-o\").output();\n}\npub fn inspect(t: TurnTransport) -> bool {\n    if let TurnTransport::AcpSession { .. } = t { return true; }\n    match t { TurnTransport::AcpSession { spawn, plan } => { let _ = (spawn, plan); true } _ => false }\n}\n",
-        )],
+        &[
+            (
+                "server-rs/crates/af-desk-server/src/helper.rs",
+                "pub fn run_ps() {\n    let _id = \"agy\";\n    let _pair = ('—', '\"');\n    let _ = std::process::Command::new(\"ps\").arg(\"-o\").output();\n}\npub fn inspect(t: TurnTransport) -> bool {\n    if let TurnTransport::AcpSession { .. } = t { return true; }\n    match t { TurnTransport::AcpSession { spawn, plan } => { let _ = (spawn, plan); true } _ => false }\n}\n",
+            ),
+            (
+                "server-rs/crates/af-desk-server/src/providers/grok.rs",
+                "pub fn f() -> TurnTransport { TurnTransport::AcpSession { spawn, plan } }\n",
+            ),
+        ],
     );
     assert_clean(
         "subcmd-clean-patterns",

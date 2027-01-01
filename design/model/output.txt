@@ -298,6 +298,26 @@ agy 취소 대기 승인 #4187  경로 588  반례 0
   ExpireBlocksWaiterDrain -> publish_lock_deadlock
 agy 취소 대기 승인 변이 검출: 14 / 14
 
+Grok ACP 취소 #4946  경로 4065  반례 0
+  LeaveApprovalRowPending -> approval_row_pending
+  AnswerApprovalBeforeCancel -> approval_answered_before_cancel
+  SkipPendingApprovalReply -> waiting_approval_not_answered
+  SendAllowAfterCancel -> allow_after_cancel
+  AnswerStartedApprovalAgain -> duplicate_reply
+  AnswerOnlyFirstApproval -> waiting_approval_not_answered
+  AnswerEveryApprovalWithFirstId -> duplicate_reply
+  ReviveConsumedApproval -> consumed_approval_revived
+  KillGroupBeforeEof -> process_left
+  ReapOnlyAgentGroup -> process_left
+  ReapGroupsOneByOne -> deadline_exceeded
+  KillGroupWithoutOwnerCheck -> foreign_group_signaled
+  TrustAgentExitForShells -> process_left
+  LeaveChildRowOpen -> child_row_open
+  FinishTurnBeforeExit -> finished_while_agent_alive
+  WaitForReplyWithoutDeadline -> deadline_exceeded
+  WaitForReplyWithoutRunningPrompt -> waited_for_finished_prompt
+  ReportCancelAsSuccess -> cancel_reported_as_success
+Grok ACP 취소 변이 검출: 18 / 18
 == 대화 정지 #4952: 정지 저장 순서와 재시작 뒤 자동 이어 하기 ==
 설계(정지를 먼저 저장)                                상태     4027  전이     14797  반례 0
     성질별 반례 수:   순환=0

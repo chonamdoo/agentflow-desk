@@ -134,7 +134,7 @@ fn absolute_root(root: &str, config_dir: &Path, home: Option<&Path>) -> Option<S
     path.is_absolute().then(|| path.display().to_string())
 }
 
-fn main_checkout(repo: &Path) -> Option<PathBuf> {
+pub(super) fn main_checkout(repo: &Path) -> Option<PathBuf> {
     let link = std::fs::read_to_string(repo.join(".git")).ok()?;
     let git_dir = Path::new(link.trim().strip_prefix("gitdir:")?.trim());
     let worktrees = git_dir.parent()?;
@@ -204,19 +204,9 @@ impl UserSandbox {
         if options.iter().any(|arg| arg == "--ignore-user-config") {
             return Self::default();
         }
-        let lookup = |key: &str| {
-            run.env
-                .get(key)
-                .cloned()
-                .or_else(|| {
-                    (run.inherits_env && !run.env_remove.iter().any(|removed| removed == key))
-                        .then(|| std::env::var(key).ok())
-                        .flatten()
-                })
-                .filter(|value| !value.trim().is_empty())
-        };
-        let home = lookup("HOME").map(PathBuf::from);
-        let Some(config_dir) = lookup("CODEX_HOME")
+        let home = run.env_value("HOME").map(PathBuf::from);
+        let Some(config_dir) = run
+            .env_value("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|home| home.join(".codex")))
         else {
