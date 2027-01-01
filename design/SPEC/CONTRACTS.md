@@ -3170,11 +3170,11 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    | `claude` | `true` (설명자 값) | `true` | `true` |
    | `codex` | `true` (설명자 값) | `true` | `true` |
    | `agy` | `false` (설명자 값) | `true` | `true` |
-   | `grok` | `true` (설명자 값) | `false` | `true` |
+   | `grok` | `true` (설명자 값) | `true` | `true` |
 
    - 두 필드는 "해당 프로바이더 어댑터가 구조화된 TODO·자식 이벤트를 실시간 스트림·재생·스냅샷 계약(`todo_list`·`subagent` 항목)으로 연결하는가"만 선언한다.
    - `read_only` 세션에서 도구가 거절되거나 모델이 도구를 호출하지 않아도 스트림 지원(`true`)과 실제 실행 0건은 충돌하지 않는다.
-   - ACP로 연결한 프로바이더는 표준 `plan`과 `update_steps` 도구 호출을 신호의 모양으로 읽어 `todo_list`로 보낸다. `skipped` 단계는 목록에서 빼고 `failed` 단계는 `pending`으로 보낸다.
+   - ACP로 연결한 프로바이더는 표준 `plan`과 `update_steps` 도구 호출(Class A), 그리고 `AFDESK_B_OFF=1`이 아닐 때 `todo_write` 도구 호출(`merge: true` 부분 패치 제외, 빈 목록 `[]`는 지움, Class B 보완)을 신호의 모양으로 읽어 `todo_list`로 보낸다. `skipped` 단계는 목록에서 빼고 `failed` 단계는 `pending`으로 보낸다.
 3. **외부 클라이언트 판정표 (`GET /api/snapshot` + `GET /api/sessions/:id/snapshot`).**
 
    | `capabilities.liveTodoStream` / `liveSubagentStream` | 세션 스냅샷 `items` (`todo_list` / `subagent`) | 외부 클라이언트 판정 |
@@ -3182,10 +3182,10 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    | 필드 부재(`undefined` / `None` / `null`, 구버전 서버) | 무관 | **구버전 미확인 (`unknown`)** |
    | `false` / `false` (두 신호를 모두 잇지 않은 프로바이더) | `todo_list` 0건, `subagent` 0건 | **미지원 (`unsupported`)** |
    | `true` / `false` (팀 읽기를 끈 `AFDESK_B_OFF=1`) | `subagent` 0건 | 할 일은 **지원**(0건이면 미발행), 자식 작업은 **미지원** |
-   | `false` / `true` (`grok`) | `todo_list` 0건 | 할 일은 **미지원**(실제 확인과 여는 일은 `#5002`), 자식 작업은 **지원**(0건이면 미발행) |
-   | `true` / `true` (`claude`·`codex`·`agy`) | `todo_list` 0건, `subagent` 0건 | **지원 · 미발행/실제 0건 (`supported`, 0 observed)** |
-   | `true` / `true` (`claude`·`codex`·`agy`) | `todo_list` 1건(`todos: []`), `subagent` 0건 | **지원 · 명시적 빈 목록 (`supported`, explicit 0)** |
-   | `true` / `true` (`claude`·`codex`·`agy`) | 관측된 항목 1건 이상 | **지원 · 관측 상태 반영** |
+   | `false` / `true` | `todo_list` 0건 | 할 일은 **미지원**, 자식 작업은 **지원**(0건이면 미발행) |
+   | `true` / `true` (`claude`·`codex`·`agy`·`grok`) | `todo_list` 0건, `subagent` 0건 | **지원 · 미발행/실제 0건 (`supported`, 0 observed)** |
+   | `true` / `true` (`claude`·`codex`·`agy`·`grok`) | `todo_list` 1건(`todos: []`), `subagent` 0건 | **지원 · 명시적 빈 목록 (`supported`, explicit 0)** |
+   | `true` / `true` (`claude`·`codex`·`agy`·`grok`) | 관측된 항목 1건 이상 | **지원 · 관측 상태 반영** |
 
 4. **하위 호환 및 층.** Web(non-strict `z.object`), GPUI(`desk-protocol` `Option<bool>` + `#[serde(default)]`), Android·iOS(nullable 불리언·모르는 JSON 키 무시) 모두 신규 필드로 깨지지 않으며 구버전 서버에서는 `undefined`/`None`/`null`로 폴백한다. 읽기 전용 능력 표기이므로 `af` 원장·중단·게이트·`effective_policy`를 바꾸지 않는다.
 5. **자율 위임 권한 비부여 (D22 Option A, `ADR-0041`).** `liveSubagentStream`은 관찰 신호일 뿐 PM 자율 위임 권한이나 `orchestration.mode` 판정 근거로 쓰지 않는다.

@@ -289,7 +289,8 @@ export function applyAgentEvent(
     let replacedUnfinished = false;
     let reorderedItemIds: string[] | undefined;
     let nextCreatedAt = existing?.createdAt ?? ts;
-    if (isUnfinishedAnswerCompleted && (!existing || existing.item.kind === "assistant_message")) {
+    const previousItem = existing?.item;
+    if (isUnfinishedAnswerCompleted && (!previousItem || previousItem.kind === "assistant_message")) {
       const withoutItem = owner ? owner.itemIds.filter((id) => id !== item.id) : [];
       const currentIdx = owner ? owner.itemIds.indexOf(item.id) : -1;
       let lastSameTurnIdx = -1;
@@ -305,9 +306,9 @@ export function applyAgentEvent(
           : currentIdx >= 0
             ? currentIdx
             : withoutItem.length;
-      const shouldPlace = !existing
+      const shouldPlace = !previousItem
         ? targetIdx < withoutItem.length
-        : item.text !== existing.item.text || (owner !== undefined && currentIdx !== targetIdx);
+        : item.text !== previousItem.text || (owner !== undefined && currentIdx !== targetIdx);
       if (shouldPlace) {
         replacedUnfinished = Boolean(existing);
         const nextOtherTurnId = withoutItem[targetIdx];

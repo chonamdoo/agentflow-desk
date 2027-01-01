@@ -1,14 +1,16 @@
 #!/bin/sh
 set -eu
 export LC_ALL=C
-exec python3 -I - "$@" <<'PYEOF'
+exec python3 -I - "$0" "$@" <<'PYEOF'
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
+CHECK_SCRIPT = Path(sys.argv.pop(1)).resolve()
 ALL_KINDS = ("testid", "gpui-id", "ios-id", "android-tag", "api")
 REQUIRED_NON_EMPTY_KINDS = ("testid", "gpui-id", "ios-id", "api")
 IDENT_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
@@ -576,21 +578,47 @@ def extract_second_quoted_arg_after_ident(text: str, fn_name: str, allowed: set)
     return out
 
 
+def modal_close_ids(sources: dict) -> set:
+    if not sources:
+        return set()
+    binary = os.environ.get("AF_ARCH_LINT_BIN")
+    repo = Path(os.environ.get("AF_ARCH_REPO_ROOT") or CHECK_SCRIPT.parents[2])
+    cmd = [binary] if binary else [
+        "cargo", "run", "--quiet", "--locked", "--manifest-path",
+        str(repo / "server-rs/Cargo.toml"),
+        "-p", "af-arch-lint", "--bin", "af-arch-lint", "--",
+    ]
+    output = subprocess.check_output(cmd + ["gpui-modal-ids"], input=json.dumps(sources).encode())
+    ids = json.loads(output)
+    if not isinstance(ids, list) or not all(isinstance(s, str) for s in ids):
+        raise ValueError("invalid gpui-modal-ids result")
+    return {s for s in ids if s and all(ch in SELECTOR_CH for ch in s)}
+
+
 def collect_gpui_ids(root: Path) -> set:
     crates_root = root / "experiments/desk-gpui/crates"
     found = set()
     for crate_name in GPUI_SOURCE_CRATES:
+        modal_sources = {}
+        uses_helper = False
         base = crates_root / crate_name / "src"
         for p in walk_ext(base, "rs"):
             rel = p.relative_to(base).as_posix()
             if is_rust_test_file(rel):
                 continue
-            prod = strip_rust_cfg_test(p.read_text(encoding="utf-8", errors="replace"))
+            source = p.read_text(encoding="utf-8", errors="replace")
+            has_call = "render_modal_close_button" in source
+            uses_helper |= has_call
+            if has_call or rel in ("main.rs", "lib.rs") or rel.startswith("bin/") or re.search(r"\bmod\b", source):
+                modal_sources[rel] = source
+            prod = strip_rust_cfg_test(source)
             found.update(extract_quoted_after(prod, ".id(", False, ")", False, SELECTOR_CH))
             for wrapper in GPUI_ID_WRAPPERS:
                 found.update(extract_first_quoted_arg(prod, wrapper, SELECTOR_CH))
             for wrapper in GPUI_SECOND_ARG_ID_WRAPPERS:
                 found.update(extract_second_quoted_arg_after_ident(prod, wrapper, SELECTOR_CH))
+        if uses_helper:
+            found.update(modal_close_ids(modal_sources))
     return found
 
 
