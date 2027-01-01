@@ -442,6 +442,15 @@ pub fn usage_token_overlap(raw: &str) -> UsageTokenOverlap {
         return provider.registration().usage_tokens;
     }
     let key = raw.trim();
+    if DIRECT_API_REASONING_OUTSIDE_OUTPUT
+        .iter()
+        .any(|runtime| runtime.eq_ignore_ascii_case(key))
+    {
+        return UsageTokenOverlap {
+            input_includes_cache_writes: false,
+            reasoning_outside_output: true,
+        };
+    }
     RETIRED_PROVIDERS
         .iter()
         .find(|retired| retired.id.eq_ignore_ascii_case(key))
@@ -530,6 +539,9 @@ struct RetiredProvider {
     transit: bool,
     usage_tokens: UsageTokenOverlap,
 }
+
+const DIRECT_API_REASONING_OUTSIDE_OUTPUT: &[&str] =
+    &["google-generate-content", "openai-responses"];
 
 const RETIRED_PROVIDERS: &[RetiredProvider] = &[
     RetiredProvider {
@@ -922,8 +934,22 @@ mod tests {
             provider_window_model_scope("claude", "seven_day_haiku"),
             Some("haiku")
         );
-        assert_eq!(usage_token_overlap("newcli"), UsageTokenOverlap::NONE);
-        assert!(usage_token_overlap("gemini").reasoning_outside_output);
+        for (id, reasoning_outside_output) in [
+            ("newcli", false),
+            ("gemini", true),
+            ("anthropic-messages", false),
+            ("google-generate-content", true),
+            ("openai-responses", true),
+        ] {
+            assert_eq!(
+                usage_token_overlap(id),
+                UsageTokenOverlap {
+                    input_includes_cache_writes: false,
+                    reasoning_outside_output,
+                },
+                "{id}"
+            );
+        }
     }
 
     #[test]
