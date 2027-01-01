@@ -49,7 +49,9 @@ pub fn finalize_aborted_subagents_on_conn(
     conn: &Connection,
     session_id: Option<&str>,
     now: &str,
+    get_inbox: fn(&Connection, &str) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
 ) -> Result<(), DbError> {
+    crate::pm_swarm::work::withdraw_requests_of_cut_teams_on_conn(conn, session_id, get_inbox)?;
     let mut statement = conn.prepare(&finalize_aborted_subagents_sql(session_id.is_some()))?;
     let mut rows = statement.query(rusqlite::params_from_iter(
         std::iter::once(now).chain(session_id),

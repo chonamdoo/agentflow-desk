@@ -212,7 +212,8 @@
 | 모델 | 하위 모듈 | 규모 | 기준 설계 | 도달 | 변이 |
 |---|---|---|---|---|---|
 | `abort_model` | `abort_model/team_stop.rs` | 상태 `12,595`, 전이 `33,734` | 반례 `0`, 순환 `0` | `7 / 7` | `11 / 11` (`TS1`–`TS5`, `L_TS`) |
-| `pm_work_tasks_model` | `pm_work_tasks_model/team_turn.rs` 팀 턴 | 상태 `904,444`, 전이 `1,623,466` | 반례 `0`, 순환 `0` | `15 / 15` | `26 / 26` (`TT1`–`TT17`, `L_TT`) |
+| `pm_work_tasks_model` | `pm_work_tasks_model/team_turn.rs` 팀 턴 | 상태 `1,883,544`, 전이 `4,130,320` | 반례 `0`, 순환 `0` | `16 / 16` | `28 / 28` (`TT1`–`TT19`, `L_TT`) |
+| `pm_work_tasks_model` | `pm_work_tasks_model/team_turn.rs` 결과 요청 | 상태 `135`, 전이 `214` | 반례 `0`, 순환 `0` | `3 / 3` | `5 / 5` (`RQ1`–`RQ3`, `L_RQ`) |
 | `pm_work_tasks_model` | 같은 파일 깨우기 | 상태 `7,120`, 전이 `27,792` | 반례 `0`, 순환 `0` | `3 / 3` | `8 / 8` (`WK1`–`WK5`, `L_WK`) |
 | `pm_work_tasks_model` | `pm_work_tasks_model/restart_resume.rs` 이어 하기 | 상태 `460,290`, 전이 `1,249,488` | 반례 `0`, 순환 `0` | `15 / 15` | `22 / 22` (`RR1`–`RR10`, `L_RR`) |
 | `pm_work_tasks_model` | `pm_work_tasks_model/restart_family.rs` PM과 작업 이어 하기 | 상태 `105,568`, 전이 `475,470` | 반례 `0`, 순환 `0` | `8 / 8` | `10 / 10` (`RF1`–`RF5`, `L_RF`) |

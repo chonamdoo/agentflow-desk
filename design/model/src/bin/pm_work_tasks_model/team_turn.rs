@@ -37,6 +37,12 @@ enum Item {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Tool {
+    Idle,
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Message {
     None,
     Queued,
@@ -61,6 +67,7 @@ struct State {
     input_open: bool,
     by_user: bool,
     leader: Leader,
+    tool: Tool,
     follow_up: bool,
     covered: bool,
     missing_told: bool,
@@ -89,6 +96,8 @@ enum Mutation {
     CloseOnStaleAnswer,
     CloseWithoutNotice,
     CloseWhileAnswering,
+    CloseWhileToolRuns,
+    AcceptMissingResult,
     TellWhenCovered,
     CloseInputEarly,
     LeaveItemsOnNormalClose,
@@ -113,7 +122,7 @@ enum Mutation {
     WaitForUnreadable,
 }
 
-const MUTATIONS: [(Mutation, &str); 26] = [
+const MUTATIONS: [(Mutation, &str); 28] = [
     (Mutation::CloseOnFirstAnswer, "TT1"),
     (Mutation::CloseOnStaleAnswer, "TT1"),
     (Mutation::CloseWithoutNotice, "TT1"),
@@ -139,6 +148,8 @@ const MUTATIONS: [(Mutation, &str); 26] = [
     (Mutation::MarkDeliveredBeforeAck, "TT15"),
     (Mutation::ResendUnsureMessage, "TT16"),
     (Mutation::TellWhenCovered, "TT17"),
+    (Mutation::CloseWhileToolRuns, "TT18"),
+    (Mutation::AcceptMissingResult, "TT19"),
     (Mutation::WaitForUnreadable, "L_TT"),
 ];
 
@@ -149,6 +160,7 @@ fn init(by_user: bool) -> State {
         input_open: true,
         by_user,
         leader: Leader::Answering { fresh: false },
+        tool: Tool::Idle,
         follow_up: false,
         covered: false,
         missing_told: false,
@@ -204,6 +216,12 @@ fn violation(prev: &State, next: &State, label: &str) -> Option<&'static str> {
     }
     if next.missing_told && !prev.missing_told && prev.covered {
         return Some("TT17 결과를 다룬 답이 있는데 빠졌다고 알림");
+    }
+    if next.turn == Turn::Completed && prev.turn == Turn::Open && prev.tool == Tool::Running {
+        return Some("TT18 리더가 시작한 도구가 도는데 턴을 닫음");
+    }
+    if next.card_done && !prev.card_done && prev.missing_told {
+        return Some("TT19 팀 결과가 빠진 턴을 완료로 셈");
     }
     if next.members.contains(&Member::AskingApproval) && !next.input_open {
         return Some("TT2 팀원이 승인을 묻는데 입력이 닫힘");
@@ -324,6 +342,7 @@ fn next_turn(s: &State, by_user: bool) -> State {
     next.by_user = by_user;
     next.starts_allowed = by_user;
     next.leader = Leader::Answering { fresh: false };
+    next.tool = Tool::Idle;
     next.follow_up = false;
     next.covered = false;
     next.missing_told = false;
@@ -434,6 +453,28 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             );
         }
 
+        if s.tool == Tool::Running {
+            let mut next = *s;
+            next.tool = Tool::Idle;
+            push(
+                &mut out,
+                s,
+                "prog:리더의 도구 끝".to_string(),
+                StepKind::Prog,
+                next,
+            );
+        } else if matches!(s.leader, Leader::Answering { .. }) && s.members != [Member::Absent; 2] {
+            let mut next = *s;
+            next.tool = Tool::Running;
+            push(
+                &mut out,
+                s,
+                "env:리더의 도구 시작".to_string(),
+                StepKind::Env,
+                next,
+            );
+        }
+
         match s.leader {
             Leader::Answering { fresh } => {
                 let mut next = *s;
@@ -483,7 +524,8 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             || (m == Mutation::CloseOnFirstAnswer && first_answer)
             || (m == Mutation::CloseOnStaleAnswer && quiet && first_answer);
         let read_ok = s.readable || m != Mutation::WaitForUnreadable;
-        if may_close && answered_message && read_ok {
+        let tool_ended = s.tool == Tool::Idle || m == Mutation::CloseWhileToolRuns;
+        if may_close && answered_message && read_ok && tool_ended {
             let mut next = *s;
             next.turn = Turn::Completed;
             next.input_open = false;
@@ -515,6 +557,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             && s.members.contains(&Member::Reported)
             && !final_answer
             && s.message != Message::Injected
+            && tool_ended
             && (!answering || m == Mutation::CloseWhileAnswering)
         {
             let mut next = *s;
@@ -740,6 +783,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         if !moving {
             let mut next = *s;
             next.turn = Turn::Stopped;
+            next.tool = Tool::Idle;
             next.input_open = false;
             match s.message {
                 Message::Injected => next.message = Message::Handled,
@@ -793,7 +837,10 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 );
             }
         }
-        if s.budget_stop && !s.second && (s.message != Message::Queued || s.from_server) {
+        if (s.budget_stop || s.missing_told)
+            && !s.second
+            && (s.message != Message::Queued || s.from_server)
+        {
             push(
                 &mut out,
                 s,
@@ -811,7 +858,10 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 );
             }
         }
-        if s.turn == Turn::Completed && !s.card_done {
+        if s.turn == Turn::Completed
+            && !s.card_done
+            && (!s.missing_told || m == Mutation::AcceptMissingResult)
+        {
             let mut next = *s;
             next.card_done = true;
             next.approved_by_person = true;
@@ -1073,6 +1123,192 @@ fn run_wake(mutation: WakeMutation) -> ExploreResult<WakeState> {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AskTurn {
+    Lined,
+    Working,
+    Collected,
+    Missing,
+    Cut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Ask {
+    turns: [AskTurn; 2],
+    teams: [bool; 2],
+    request: Option<usize>,
+    done: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AskMutation {
+    None,
+    KeepMissing,
+    KeepCut,
+    WithdrawAnyTurn,
+    AcceptWhileTeamWorks,
+    BlockOnAnyTeam,
+}
+
+const ASK_MUTATIONS: [(AskMutation, &str); 5] = [
+    (AskMutation::KeepMissing, "RQ1"),
+    (AskMutation::KeepCut, "RQ1"),
+    (AskMutation::WithdrawAnyTurn, "RQ2"),
+    (AskMutation::AcceptWhileTeamWorks, "RQ3"),
+    (AskMutation::BlockOnAnyTeam, "L_RQ"),
+];
+
+fn lost_team(s: &Ask, turn: usize) -> bool {
+    s.teams[turn] && matches!(s.turns[turn], AskTurn::Missing | AskTurn::Cut)
+}
+
+fn team_works(s: &Ask, turn: usize) -> bool {
+    s.teams[turn] && s.turns[turn] == AskTurn::Working
+}
+
+fn ask_steps(s: &Ask, m: &AskMutation) -> Vec<Step<Ask>> {
+    let m = *m;
+    let mut out = Vec::new();
+    let mut add = |label: String, kind: StepKind, next: Ask, viol: Option<&'static str>| {
+        out.push(Step {
+            label,
+            kind,
+            target: viol.map_or(Outcome::State(next), Outcome::Viol),
+        });
+    };
+    for turn in 0..2 {
+        let earlier_closed = turn == 0 || !matches!(s.turns[0], AskTurn::Lined | AskTurn::Working);
+        if s.turns[turn] == AskTurn::Lined && earlier_closed {
+            let mut next = *s;
+            next.turns[turn] = AskTurn::Working;
+            add(format!("env:턴 {turn} 시작"), StepKind::Env, next, None);
+        }
+        if s.turns[turn] != AskTurn::Working {
+            continue;
+        }
+        if !s.teams[turn] {
+            let mut next = *s;
+            next.teams[turn] = true;
+            add(format!("env:턴 {turn} 팀 시작"), StepKind::Env, next, None);
+        }
+        if !s.done {
+            let mut next = *s;
+            next.request = Some(turn);
+            add(format!("env:턴 {turn} 결과 냄"), StepKind::Env, next, None);
+        }
+        for end in [AskTurn::Collected, AskTurn::Missing, AskTurn::Cut] {
+            if end == AskTurn::Missing && !s.teams[turn] {
+                continue;
+            }
+            let mut next = *s;
+            next.turns[turn] = end;
+            let kept = match end {
+                AskTurn::Missing => m == AskMutation::KeepMissing,
+                AskTurn::Cut => m == AskMutation::KeepCut,
+                _ => false,
+            };
+            let reaches = s.request == Some(turn) || m == AskMutation::WithdrawAnyTurn;
+            if lost_team(&next, turn) && !kept && reaches {
+                next.request = None;
+            }
+            let viol = (next.request != s.request && s.request != Some(turn))
+                .then_some("RQ2 다른 턴에서 연 요청을 거둠");
+            add(format!("env:턴 {turn} {end:?}"), StepKind::Env, next, viol);
+        }
+    }
+    if let Some(turn) = s.request {
+        let blocked = match m {
+            AskMutation::AcceptWhileTeamWorks => false,
+            AskMutation::BlockOnAnyTeam => team_works(s, 0) || team_works(s, 1),
+            _ => team_works(s, turn),
+        };
+        if !blocked {
+            let mut next = *s;
+            next.request = None;
+            next.done = true;
+            let viol = if lost_team(s, turn) {
+                Some("RQ1 팀 결과가 빠지거나 팀이 끊긴 턴의 요청을 완료로 셈")
+            } else if team_works(s, turn) {
+                Some("RQ3 팀이 도는 턴의 요청을 승인함")
+            } else {
+                None
+            };
+            add(
+                "prog:사람이 결과 승인".to_string(),
+                StepKind::Prog,
+                next,
+                viol,
+            );
+        }
+    }
+    out
+}
+
+fn ask_sinks(s: &Ask) -> Vec<&'static str> {
+    match s.request {
+        Some(turn) if s.turns[turn] == AskTurn::Collected => vec!["L_RQ"],
+        _ => Vec::new(),
+    }
+}
+
+fn run_ask(mutation: AskMutation) -> ExploreResult<Ask> {
+    let no_class: Option<fn(&Ask) -> &'static str> = None;
+    let no_terminal: Option<fn(&Ask) -> bool> = None;
+    explore(
+        Ask {
+            turns: [AskTurn::Working, AskTurn::Lined],
+            teams: [false; 2],
+            request: None,
+            done: false,
+        },
+        &mutation,
+        false,
+        ask_steps,
+        ask_sinks,
+        no_class,
+        no_terminal,
+    )
+}
+
+fn check_requests(show_trace: bool) {
+    let ask = run_ask(AskMutation::None);
+    assert_clean("work request", &ask);
+    println!(
+        "결과 요청 모델  상태 {}  전이 {}  반례 0  순환 0",
+        ask.states, ask.transitions
+    );
+    let goals: [(&str, fn(&Ask) -> bool); 3] = [
+        ("earlier_result_accepted_while_next_team_works", |s| {
+            s.done && team_works(s, 1)
+        }),
+        ("earlier_result_outlives_a_lost_later_team", |s| {
+            s.request == Some(0) && lost_team(s, 1)
+        }),
+        ("lost_result_handed_in_again_and_accepted", |s| {
+            s.done && lost_team(s, 0) && s.turns[1] == AskTurn::Collected
+        }),
+    ];
+    for (name, pred) in goals {
+        assert!(ask.state_table.iter().any(pred), "unreachable: {name}");
+        println!("  도달 {name}");
+    }
+    println!("결과 요청 도달 가능성: {} / {}", goals.len(), goals.len());
+    let mut missed = 0;
+    for (mutation, expected) in ASK_MUTATIONS {
+        println!("  {mutation:?} -> {expected}");
+        if !show_found(&run_ask(mutation), expected, show_trace) {
+            println!("  놓침 {mutation:?} -> {expected}");
+            missed += 1;
+        }
+    }
+    assert_eq!(missed, 0, "missed work request mutation");
+    println!(
+        "결과 요청 변이 검출: {} / {}",
+        ASK_MUTATIONS.len(),
+        ASK_MUTATIONS.len()
+    );
+}
+
 pub(super) fn check(show_trace: bool) {
     println!("== #4835: 팀이 끝날 때까지 여는 턴 모델 ==");
     let bases = [true, false].map(|by_user| run_one(Mutation::None, by_user));
@@ -1086,7 +1322,7 @@ pub(super) fn check(show_trace: bool) {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 15] = [
+    let goals: [Goal; 16] = [
         ("team_answer_collected", |s| {
             s.turn == Turn::Completed && s.items[0] == [Item::Completed; 2]
         }),
@@ -1136,6 +1372,9 @@ pub(super) fn check(show_trace: bool) {
             s.budget_stop && s.turn == Turn::Stopped && s.from_server && !s.second
         }),
         ("person_accepts_result", |s| s.card_done),
+        ("missing_result_continued_then_accepted", |s| {
+            s.second && !s.budget_stop && s.message == Message::None && s.card_done
+        }),
     ];
     for (name, pred) in goals {
         assert!(
@@ -1159,6 +1398,8 @@ pub(super) fn check(show_trace: bool) {
     }
     assert_eq!(missed, 0, "missed team turn mutation");
     println!("팀 턴 변이 검출: {} / {}", MUTATIONS.len(), MUTATIONS.len());
+
+    check_requests(show_trace);
 
     let wake = run_wake(WakeMutation::None);
     assert_clean("wake", &wake);
