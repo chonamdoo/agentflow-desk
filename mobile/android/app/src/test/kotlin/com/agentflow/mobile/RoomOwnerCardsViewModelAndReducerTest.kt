@@ -1461,7 +1461,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         )
         val latestRead = RoomThreadReducer.finishMemberRead(reconnect, 12, sameTurn)
         assertEquals(sameTurn, latestRead.memberRead?.source)
-        val slowPage = RoomThreadReducer.displayDetail(latestRead, room1, preserveMembers = true)
+        val slowPage = RoomThreadReducer.displayDetail(latestRead, room1)
         assertFalse(requireNotNull(slowPage.memberRead).changed)
         assertEquals(sameTurn.members, slowPage.room?.members)
         val lateCard = RoomThreadReducer.cardCommitSucceeded(
@@ -1485,10 +1485,43 @@ class RoomOwnerCardsViewModelAndReducerTest {
         )
         val freshEdit = edit.copy(source = sameTurn.editSource(), request = 12)
         assertTrue(staleCard.canReplaceMembers(freshEdit, sameTurn))
+        val returned = RoomThreadReducer.switchRoom(movedAway, room1.roomId)
+        val afterCard = RoomThreadReducer.cardCommitSucceeded(
+            returned, "approval", RoomCardCommitResult(room1), detailObserved = true,
+        )
+        assertTrue(afterCard.canReplaceMembers(freshEdit, sameTurn))
+        val afterSend = RoomThreadReducer.sendSucceeded(afterCard, room1, null, detailObserved = true)
+        assertTrue(afterSend.canReplaceMembers(freshEdit, sameTurn))
+        assertEquals(sameTurn.members, afterSend.room?.members)
+        val failedRead = RoomThreadReducer.finishMemberRead(
+            RoomThreadReducer.startMemberRead(vm.state.value, 13), 13, null,
+        )
+        val gotMembers = RoomThreadReducer.receiveDetail(failedRead, sameTurn)
+        val afterFailedRead = RoomThreadReducer.sendSucceeded(gotMembers, sameTurn, null, detailObserved = true)
+        assertEquals(sameTurn.members, afterFailedRead.room?.members)
+        assertTrue(requireNotNull(afterFailedRead.memberRead).failed)
+        val pending = RoomOwnerCard(cardId = "approval", roomId = room1.roomId)
+        val completed = newer.copy(ownerCards = listOf(pending))
+        val lateSuccess = RoomThreadReducer.cardCommitSucceeded(
+            RoomThreadReducer.loaded(afterFailedRead, completed),
+            pending.cardId,
+            RoomCardCommitResult(room1.copy(ownerCards = listOf(pending.copy(status = RoomOwnerCardStatus.COMMITTED)))),
+        )
+        assertEquals(completed.turnSeq, lateSuccess.room?.turnSeq)
+        assertEquals(RoomOwnerCardStatus.COMMITTED, lateSuccess.room?.ownerCards?.single()?.status)
+        val latePost = RoomThreadReducer.sendSucceeded(lateSuccess, completed, null, detailObserved = true)
+        assertEquals(RoomOwnerCardStatus.COMMITTED, latePost.room?.ownerCards?.single()?.status)
+        val nextCard = pending.copy(cardId = "next")
+        val laterRead = RoomThreadReducer.loaded(lateSuccess, completed.copy(ownerCards = listOf(nextCard)))
+        val oldDelivery = RoomThreadReducer.sendSucceeded(laterRead, completed, null, detailObserved = true)
+        assertEquals(listOf(nextCard), oldDelivery.room?.ownerCards)
         val listedDuringRead = RoomThreadReducer.observeRoomList(reopened, listOf(newer))
         assertNull(RoomThreadReducer.finishMemberRead(listedDuringRead, 12, saved).memberRead?.source)
         assertEquals(newer, RoomThreadReducer.finishMemberRead(listedDuringRead, 12, newer).memberRead?.source)
-        val back = RoomThreadReducer.switchRoom(away, room1.roomId, room1.copy(members = room1.members + "bot-c", memberCount = 3))
+        val fromCache = RoomThreadReducer.switchRoom(movedAway, room1.roomId, room1)
+        assertTrue(fromCache.canReplaceMembers(freshEdit, sameTurn))
+        assertEquals(sameTurn.members, fromCache.room?.members)
+        val back = RoomThreadReducer.switchRoom(listed, room1.roomId, sameTurn)
         val awayAgain = RoomThreadReducer.switchRoom(back, "room-2")
         assertFalse(awayAgain.canReplaceMembers(edit, room1))
         val moved = RoomThreadReducer.loaded(reopened, otherDevice)

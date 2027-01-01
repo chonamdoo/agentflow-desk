@@ -74,7 +74,6 @@ class RoomThreadViewModel @Inject constructor(
     private val owners = mutableMapOf<String, RoomDeliveryContext>()
     private var connection = 0L
     private var deliveryRevision = 0L
-    private var memberRevision = 0L
 
     fun resetConnection() {
         connection++
@@ -106,7 +105,6 @@ class RoomThreadViewModel @Inject constructor(
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
             val revision = deliveryRevision
-            val initialMembers = memberRevision
             val (roomResult, pageResult) = coroutineScope {
                 val observer = detailObserver(roomId)
                 val roomDeferred = async(observer) {
@@ -160,7 +158,6 @@ class RoomThreadViewModel @Inject constructor(
                             heldExecutions = if (clean.delivery == context) clean.heldExecutions else kotlinx.collections.immutable.persistentMapOf(),
                         ),
                         room = thread.room,
-                        preserveMembers = initialMembers != memberRevision,
                         initialPage = pageResult.getOrNull(),
                         pageLoadFailed = transientPageFailure,
                     ).let { next ->
@@ -600,11 +597,10 @@ class RoomThreadViewModel @Inject constructor(
                         )
                         if (mutableState.value.roomId == roomId) {
                             messageChannel.trySend(error.message)
-                            val initialMembers = memberRevision
                             readRoom(roomId).onSuccess { refreshed ->
                                 if (epoch == connection) {
                                     mutableState.value = RoomThreadReducer.displayDetail(
-                                        mutableState.value, refreshed, preserveMembers = initialMembers != memberRevision,
+                                        mutableState.value, refreshed,
                                     )
                                 }
                             }
@@ -639,7 +635,7 @@ class RoomThreadViewModel @Inject constructor(
         val epoch = connection
         return RoomDetailObserver { incoming ->
             if (connection == epoch && incoming.roomId == roomId) {
-                observeRoomList(listOf(incoming))
+                mutableState.value = RoomThreadReducer.receiveDetail(mutableState.value, incoming)
             }
         }
     }
@@ -673,8 +669,7 @@ class RoomThreadViewModel @Inject constructor(
             val active = mutableState.value
             if (active.memberRead?.request != request || active.roomId != roomId) return@launch
             val error = result.exceptionOrNull()
-            val next = RoomThreadReducer.finishMemberRead(active, request, result.getOrNull())
-            if (next.memberRead?.source != null) memberRevision++
+            val next = RoomThreadReducer.finishMemberRead(active, request, result.getOrNull(), detailObserved = true)
             mutableState.value = if (error is AccessForbiddenException || error is SecurityException) {
                 next.copy(isAccessForbidden = true)
             } else {

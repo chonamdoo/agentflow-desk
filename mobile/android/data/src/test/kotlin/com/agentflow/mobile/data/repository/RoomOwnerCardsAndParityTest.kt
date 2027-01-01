@@ -21,6 +21,8 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.RoomDetailObserver
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -294,6 +296,15 @@ class RoomOwnerCardsAndParityTest {
         assertTrue(sentMessages[0].clientMessageId != sentMessages[1].clientMessageId)
         assertEquals(null, sentMessages[0].resume)
         assertEquals(true, sentMessages[1].resume)
+        val abandoned = launch {
+            val owner = coroutineContext.job
+            kotlinx.coroutines.withContext(RoomDetailObserver { owner.cancel() }) {
+                repo.submit(delivery, RoomSubmission("성공 직후 닫기", 2)).getOrThrow()
+            }
+        }
+        abandoned.join()
+        assertTrue(abandoned.isCancelled)
+        assertNull(repo.openThread("room-1").getOrThrow().pending)
 
         repo.stopRoom(roomId = "room-1", reason = "owner_stop", botId = "bot-a").getOrThrow()
         assertEquals("bot-a", haltedReq?.botId)

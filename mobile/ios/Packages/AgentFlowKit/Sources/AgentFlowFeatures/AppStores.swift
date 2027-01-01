@@ -126,11 +126,6 @@ final class RoomReadOrder {
     weak var store: RoomDetailStore?
     private var current = Ticket()
     private var receivedUsage: Ticket?
-    private var membersReceivedDuringDetail: Int?
-
-    func recordMembers() {
-        membersReceivedDuringDetail = current.detail
-    }
 
     func start(_ effect: RoomDetailEffect) -> Ticket {
         switch effect {
@@ -151,24 +146,24 @@ final class RoomReadOrder {
     }
 
     func observe(_ incoming: RoomSummary) {
-        guard let store, store.state.memberRead != nil || store.state.memberSaves[incoming.id] != nil else { return }
-        store.send(.observedRooms([incoming]))
+        store?.send(.observedDetail(incoming))
     }
 
     func listAfterDetail(_ incoming: RoomSummary, atReceipt: RoomSummary?, current: RoomSummary?) -> RoomSummary? {
         if let current {
             if current.turnSeq > incoming.turnSeq { return nil }
             if current.turnSeq == incoming.turnSeq, atReceipt?.matchesMemberEdit(current) != true {
-                return incoming.preservingMembers(from: current)
+                let live = store?.state.room
+                let firstList = atReceipt == nil && live?.matchesMemberEdit(incoming) == true &&
+                    Set(current.editableMemberIds).isSubset(of: incoming.editableMemberIds)
+                if !firstList { return incoming.preservingMembers(from: current) }
             }
         } else if atReceipt != nil {
             return nil
         }
-        if let live = store?.state.room, live.id == incoming.id {
-            if live.turnSeq > incoming.turnSeq { return nil }
-            if live.turnSeq == incoming.turnSeq { return incoming.preservingMembers(from: live) }
-        }
-        return incoming
+        let projected = store?.state.displayedResult(incoming) ?? incoming
+        guard projected.turnSeq == incoming.turnSeq else { return nil }
+        return projected
     }
 
     func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
@@ -183,12 +178,9 @@ final class RoomReadOrder {
             ) else { return nil }
             resolved = completed
         }
-        if let live, live.id == incoming.id, !live.matchesMemberEdit(incoming),
-           live.turnSeq > incoming.turnSeq || (membersReceivedDuringDetail == ticket.detail && live.turnSeq == incoming.turnSeq) {
-            if resolved.turnSeq < live.turnSeq { return live }
-            return resolved.preservingMembers(from: live)
-        }
-        return resolved
+        let projected = store?.state.displayedResult(resolved) ?? resolved
+        if let live, live.turnSeq > incoming.turnSeq, live.turnSeq == projected.turnSeq { return live }
+        return projected
     }
 }
 
@@ -1018,7 +1010,7 @@ public final class AppStores {
                 roomReads.observe(incoming)
             }
             @MainActor func updateActionRoom(_ room: RoomSummary) {
-                guard receivedDetail?.matchesMemberEdit(room) == true else {
+                guard receivedDetail?.id == room.id else {
                     updateRoomList(room)
                     return
                 }
@@ -1100,11 +1092,11 @@ public final class AppStores {
                         let incoming = try await roomRepo.loadRoom(roomId: roomId, onDetail: observeDetail).room
                         guard scope.isCurrent, connection == selfRoomConnection.current else { return }
                         guard roomReads.store?.state.memberRead?.id == request else { return }
-                        dispatch(.receivedMembers(request: request, room: incoming))
-                        if roomReads.store?.state.memberRead?.source != nil {
-                            roomReads.recordMembers()
-                            updateRoomList(incoming)
-                        }
+                        dispatch(.receivedMembers(
+                            request: request, room: incoming,
+                            detailObserved: receivedDetail?.matchesMemberEdit(incoming) == true
+                        ))
+                        if roomReads.store?.state.memberRead?.source != nil { updateActionRoom(incoming) }
                     } catch {
                         guard scope.isCurrent, connection == selfRoomConnection.current,
                               roomReads.store?.state.memberRead?.id == request else { return }
@@ -1135,12 +1127,11 @@ public final class AppStores {
                             return
                         }
                         if let page {
-                            dispatch(.loadedPage(room: room, page: page))
-                            let bounded = room.withMessages(page.messages)
-                            updateRoomList(bounded)
+                            dispatch(.loadedPage(room: room, page: page, detailObserved: receivedDetail != nil))
+                            updateActionRoom(room.withMessages(page.messages))
                         } else {
-                            dispatch(.loaded(room))
-                            updateRoomList(room)
+                            dispatch(.loaded(room, detailObserved: receivedDetail != nil))
+                            updateActionRoom(room)
                         }
                         dispatch(.deliveryLoaded(roomId: roomId, context: context, pending: pending))
                     } catch {

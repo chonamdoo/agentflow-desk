@@ -48,6 +48,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
@@ -561,8 +562,10 @@ class RoomRepositoryImpl @Inject constructor(
             val result = post(context, body)
             val room = result.room
             if (room != null && observer != null) {
-                withContext(caller.minusKey(Job)) {
-                    if (isCurrentDelivery(context)) observer.receive(room)
+                withContext(NonCancellable) {
+                    withContext(caller.minusKey(Job)) {
+                        if (isCurrentDelivery(context)) observer.receive(room)
+                    }
                 }
             }
             result

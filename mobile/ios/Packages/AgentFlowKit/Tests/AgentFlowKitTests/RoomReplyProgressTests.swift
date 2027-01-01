@@ -54,7 +54,6 @@ final class RoomReplyProgressTests: XCTestCase {
         let request = UUID()
         store.send(.readMembers(roomId: "r", request: request))
         store.send(.receivedMembers(request: request, room: base))
-        order.recordMembers()
         store.send(.updateMembers(name: base.name, botIds: ["a", "b", "d"], mode: base.mode, request: request))
         XCTAssertTrue(store.state.canReplaceMembers(request: request, snapshot: base))
         _ = order.start(.fetchCompletedUsage(roomId: "r"))
@@ -77,7 +76,6 @@ final class RoomReplyProgressTests: XCTestCase {
         store.send(.refresh)
         store.send(.receivedMembers(request: fresh, room: extra))
         XCTAssertEqual(store.state.memberRead?.source, extra)
-        order.recordMembers()
         let late = try XCTUnwrap(order.resolve(base, for: slow))
         store.send(.loaded(late))
         XCTAssertEqual(store.state.room?.members, extra.members)
@@ -94,8 +92,58 @@ final class RoomReplyProgressTests: XCTestCase {
         XCTAssertTrue(store.state.canReplaceMembers(request: fresh, snapshot: extra))
         XCTAssertEqual(order.listAfterDetail(base, atReceipt: base, current: extra)?.members, extra.members)
         XCTAssertNil(order.listAfterDetail(base, atReceipt: base, current: nil))
+        store.send(.open(roomId: base.id))
+        store.send(.ownerCardCommitted(cardId: "approval", result: card, detailObserved: true))
+        store.send(.messageSent(base, roomId: base.id, detailObserved: true))
+        order.observe(extra)
+        XCTAssertTrue(store.state.canReplaceMembers(request: fresh, snapshot: extra))
+        XCTAssertEqual(store.state.room?.members, extra.members)
         store.send(.ownerCardCommitted(cardId: "direct", result: card))
         XCTAssertFalse(store.state.canReplaceMembers(request: fresh, snapshot: extra))
+    }
+
+    @MainActor
+    func testActionReceiptKeepsMembershipAndSettlementAfterInterveningRead() {
+        let base = RoomSummary(
+            id: "r", name: "방", mode: "normal", state: "IDLE", memberCount: 2, maxHops: 8,
+            turnSeq: 7, members: ["a", "b"],
+            ownerCards: [RoomOwnerCard(cardId: "approval", roomId: "r")]
+        )
+        let store = RoomDetailStore(initialState: RoomDetailState(roomId: "r", room: base), reducer: RoomDetailReducer()) { _, _ in }
+        let order = RoomReadOrder()
+        order.store = store
+        let request = UUID()
+        store.send(.readMembers(roomId: "r", request: request))
+        store.send(.receivedMembers(request: request, room: nil))
+        let extra = base.applying(RoomSummaryPatch(roomId: "r", members: ["a", "b", "c"]))
+        order.observe(extra)
+        store.send(.messageSent(extra, roomId: "r", detailObserved: true))
+        XCTAssertEqual(store.state.room?.members, extra.members)
+        XCTAssertEqual(store.state.memberRead?.failed, true)
+        XCTAssertEqual(order.listAfterDetail(extra, atReceipt: nil, current: base)?.members, extra.members)
+        XCTAssertEqual(order.listAfterDetail(base, atReceipt: nil, current: extra)?.members, extra.members)
+        store.send(.closeMembers(request: request))
+        let newer = extra.applying(RoomSummaryPatch(roomId: "r", turnSeq: 8))
+        store.send(.loaded(newer))
+        let sent = RoomMessage(messageId: "sent", roomId: "r", senderRole: .user, content: "보냈어요")
+        store.send(.messageSent(base.withMessages([sent]), roomId: "r"))
+        XCTAssertEqual(store.state.room?.messages.map(\.messageId), ["sent"])
+        store.send(.ownerCardCommitted(cardId: "approval", result: RoomCardCommitResult(room: base)))
+        XCTAssertFalse(store.state.room?.ownerCards.contains { $0.cardId == "approval" && $0.status == .pending } == true)
+        XCTAssertEqual(store.state.room?.members, extra.members)
+        XCTAssertEqual(store.state.room?.turnSeq, 8)
+        store.send(.messageSent(newer, roomId: "r", detailObserved: true))
+        XCTAssertTrue(store.state.room?.ownerCards.isEmpty == true)
+        let other = RoomOwnerCard(cardId: "next", roomId: "r")
+        let prior = RoomSummary(
+            id: "r", name: "방", mode: "normal", state: "IDLE", memberCount: 3, maxHops: 8,
+            turnSeq: 8, members: extra.members, ownerCards: [other]
+        )
+        store.send(.loaded(prior))
+        store.send(.messageSent(newer, roomId: "r", detailObserved: true))
+        XCTAssertEqual(store.state.room?.ownerCards.map(\.cardId), ["next"])
+        store.send(.resetForConnectionChange)
+        XCTAssertEqual(store.state.displayedResult(base).members, base.members)
     }
 
     @MainActor

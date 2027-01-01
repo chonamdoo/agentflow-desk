@@ -2032,7 +2032,46 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         return copying(messages: messages, membership: source)
     }
 
-    private func copying(messages nextMessages: [RoomMessage], membership: RoomSummary) -> RoomSummary {
+    func preservingDetail(from latest: RoomSummary) -> RoomSummary {
+        guard id == latest.id, turnSeq == latest.turnSeq else { return self }
+        return copying(messages: messages, membership: latest, cards: latest.ownerCards)
+    }
+
+    func settling(cardId: String, status settledStatus: RoomOwnerCardStatus) -> RoomSummary {
+        let updatedCards = ownerCards.map { card in
+            guard card.cardId == cardId else { return card }
+            return RoomOwnerCard(
+                cardId: card.cardId,
+                kind: card.kind,
+                roomId: card.roomId,
+                chainId: card.chainId,
+                reason: card.reason,
+                botId: card.botId,
+                prompt: card.prompt,
+                status: settledStatus,
+                optionsJson: card.optionsJson,
+                options: card.options,
+                evidenceJson: card.evidenceJson,
+                decisionEvidence: card.decisionEvidence,
+                evidenceState: card.evidenceState,
+                expiresAt: card.expiresAt,
+                committedAction: card.committedAction,
+                committedRef: card.committedRef,
+                createdAt: card.createdAt,
+                seqOrder: card.seqOrder
+            )
+        }
+        return copying(messages: messages, membership: self, cards: updatedCards)
+    }
+
+    func settling(cardId: String, from response: RoomSummary) -> RoomSummary {
+        guard id == response.id, ownerCards.contains(where: { $0.cardId == cardId && !$0.status.isSettled }) else { return self }
+        let settled = response.ownerCards.first { $0.cardId == cardId && $0.status.isSettled }
+        let cards = ownerCards.compactMap { $0.cardId == cardId ? settled : $0 }
+        return copying(messages: messages, membership: self, cards: cards)
+    }
+
+    private func copying(messages nextMessages: [RoomMessage], membership: RoomSummary, cards: [RoomOwnerCard]? = nil) -> RoomSummary {
         var updated = RoomSummary(
             id: id,
             name: membership.name,
@@ -2057,7 +2096,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             messages: nextMessages,
             activeChainTokensUsed: activeChainTokensUsed,
             activeChainTokenBudget: activeChainTokenBudget,
-            ownerCards: ownerCards,
+            ownerCards: cards ?? ownerCards,
             workspacePath: workspacePath,
             workspaceLabel: workspaceLabel
         )
