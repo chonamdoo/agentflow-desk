@@ -17583,6 +17583,17 @@ impl Render for ThreadPane {
                                 .child(notice),
                         );
                     }
+                    if is_tool_approval_item(&item.id) && card_state.truncated_chars > 0 {
+                        ask_body = ask_body.child(
+                            div()
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(session_tool_approvals::TRUNCATED_NOTICE),
+                        );
+                    }
                     if !item.body.trim().is_empty() {
                         let is_tool = is_tool_approval_item(&item.id);
                         let body_text = if is_tool {
@@ -17616,9 +17627,11 @@ impl Render for ThreadPane {
                                     )
                                     .flex_shrink_0()
                                     .text_size(px(type_scale::XS2))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_tool_approval_expanded(&toggle_id, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_tool_approval_expanded(&toggle_id, cx);
+                                        },
+                                    )),
                                 ),
                             );
                         }

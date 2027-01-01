@@ -343,7 +343,7 @@ impl ToolApprovals {
                     | ToolApprovalStatus::Consumed
                     | ToolApprovalStatus::Denied => FoldedApprovalRecord::from_inline_decision(
                         item_id_of(id),
-                        title_of(approval),
+                        title_of(&saved, true),
                         approved,
                     ),
                     _ => settled_without_answer(approval, Some(&saved), true),
@@ -408,14 +408,12 @@ impl ToolApprovals {
                     .then_some(OUTCOME_UNKNOWN);
                 let expanded = self.expanded.contains(&record.approval_id);
                 let (item, truncated_chars) = view_of(record, read_only, expanded);
-                let truncated = (truncated_chars > 0).then_some(TRUNCATED_NOTICE);
                 ToolApprovalCard {
                     item,
                     can_approve: blocked.is_none() && stop_reason.is_none() && truncated_chars == 0,
                     can_reject: blocked.is_none(),
                     notice: blocked
                         .or(stop_reason)
-                        .or(truncated)
                         .or_else(|| self.notices.get(&record.approval_id).copied())
                         .or(unconfirmed),
                     truncated_chars,
@@ -499,7 +497,7 @@ fn settled_without_answer(
     sent_here: bool,
 ) -> FoldedApprovalRecord {
     let item_id = item_id_of(&old.approval_id);
-    let title = title_of(old);
+    let title = title_of(now.unwrap_or(old), true);
     let handled = if sent_here {
         title.clone()
     } else {
@@ -547,10 +545,18 @@ fn settled_without_answer(
     }
 }
 
-fn title_of(record: &SessionToolApprovalRecord) -> String {
+pub(crate) fn displayed_tool_name(record: &SessionToolApprovalRecord, read_only: bool) -> String {
+    if should_show_server_text(record, read_only) {
+        record.tool_name.clone()
+    } else {
+        mask_secrets(&record.tool_name)
+    }
+}
+
+fn title_of(record: &SessionToolApprovalRecord, read_only: bool) -> String {
     format!(
         "{} · 위험도 {}",
-        record.tool_name,
+        displayed_tool_name(record, read_only),
         record.risk_level.label_ko()
     )
 }
@@ -566,7 +572,7 @@ fn view_of(
         kind: "approval".to_string(),
         status: "open".to_string(),
         priority: record.risk_level.as_str().to_string(),
-        title: title_of(record),
+        title: title_of(record, read_only),
         body,
         project_id: record.project_id.clone(),
         session_id: Some(record.session_id.clone()),
@@ -644,23 +650,11 @@ fn should_show_server_text(record: &SessionToolApprovalRecord, read_only: bool) 
     record.status == ToolApprovalStatus::Pending && !read_only
 }
 
-pub(crate) fn format_pending_tool_input_preview(
+pub(crate) fn body_of(
     record: &SessionToolApprovalRecord,
     read_only: bool,
     expanded: bool,
 ) -> (String, usize) {
-    let masked;
-    let input = if should_show_server_text(record, read_only) {
-        &record.tool_input
-    } else {
-        masked = mask_tool_input_value(&record.tool_input);
-        &masked
-    };
-    let raw = serde_json::to_string(input).unwrap_or_default();
-    preview_with_limit(&raw, expanded)
-}
-
-fn body_of(record: &SessionToolApprovalRecord, read_only: bool, expanded: bool) -> (String, usize) {
     let mut lines = Vec::new();
     let masked;
     let input = if should_show_server_text(record, read_only) {

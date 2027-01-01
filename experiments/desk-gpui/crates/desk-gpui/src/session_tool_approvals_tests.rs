@@ -179,29 +179,19 @@ fn tool_input_shows_server_text_on_pending_cards_and_masks_otherwise() {
         }
     });
     let (pending_body, pending_hidden) = body_of(&rec, false, false);
-    let (pending_preview, pending_preview_hidden) =
-        format_pending_tool_input_preview(&rec, false, false);
     assert_eq!(pending_hidden, 0);
-    assert_eq!(pending_preview_hidden, 0);
     assert!(
         pending_body.contains(raw_cmd),
         "pending card hid command: {pending_body}"
     );
-    let parsed_preview: Value =
-        serde_json::from_str(&pending_preview).expect("pending preview json");
-    assert_eq!(parsed_preview["command"], raw_cmd);
-    for text in [&pending_body, &pending_preview] {
-        assert!(text.contains("my-api-key-value"));
-        assert!(!text.contains(SECRET_MASK));
-    }
+    assert!(pending_body.contains("my-api-key-value"));
+    assert!(!pending_body.contains(SECRET_MASK));
 
     let mut settled = rec.clone();
     settled.status = ToolApprovalStatus::Approved;
     let masked_cases = [
         body_of(&rec, true, false).0,
         body_of(&settled, false, false).0,
-        format_pending_tool_input_preview(&rec, true, false).0,
-        format_pending_tool_input_preview(&settled, false, false).0,
         format_tool_input_preview(&rec.tool_input),
     ];
     for text in &masked_cases {
@@ -531,8 +521,15 @@ fn a_long_request_says_how_much_is_hidden_and_requires_expand_before_approve() {
     assert!(collapsed.truncated_chars > 0);
     assert!(!collapsed.expanded);
     assert!(!collapsed.can_approve && collapsed.can_reject);
-    assert_eq!(collapsed.notice, Some(TRUNCATED_NOTICE));
+    assert_eq!(collapsed.notice, None);
     assert!(approvals.begin(&item("a"), true).is_none());
+
+    let sent_reject = approvals.begin(&item("a"), false).expect("reject allowed");
+    let (_, reload) = approvals.decided(&sent_reject, Err(ToolApprovalFailure::Rejected));
+    approvals.loaded(&reload.expect("reload"), Ok(vec![long]));
+    let failed_card = only_card(&approvals);
+    assert!(failed_card.truncated_chars > 0);
+    assert_eq!(failed_card.notice, Some(DECIDE_FAILED));
 
     assert!(approvals.toggle_expanded(&item("a")));
     let expanded = only_card(&approvals);
@@ -540,16 +537,74 @@ fn a_long_request_says_how_much_is_hidden_and_requires_expand_before_approve() {
     assert_eq!(expanded.truncated_chars, 0);
     assert!(expanded.expanded);
     assert!(expanded.can_approve && expanded.can_reject);
+    assert_eq!(expanded.notice, Some(DECIDE_FAILED));
     assert!(approvals.begin(&item("a"), true).is_some());
+}
 
-    let (preview_collapsed, preview_hidden) =
-        format_pending_tool_input_preview(&long, false, false);
-    assert!(preview_hidden > 0);
-    assert!(preview_collapsed.contains("… 줄인 "));
-    let (preview_expanded, preview_expanded_hidden) =
-        format_pending_tool_input_preview(&long, false, true);
-    assert_eq!(preview_expanded_hidden, 0);
-    assert!(preview_expanded.contains("END_SENTINEL"));
+#[test]
+fn non_pending_and_read_only_titles_hide_secret_tool_names() {
+    let secret = "sk-title-secret-value-1234567890";
+    let mut pending = record("title-1", "pending");
+    pending.tool_name = format!("run Bearer {secret}");
+    let mut masked_saved = pending.clone();
+    masked_saved.status = ToolApprovalStatus::Denied;
+    masked_saved.tool_name = "run Bearer [REDACTED sha256:0123456789ab]".to_string();
+
+    let mut approvals = opened(vec![pending.clone()]);
+    assert!(only_card(&approvals).item.title.contains(secret));
+
+    approvals.sync(
+        Some(SID),
+        1,
+        ToolApprovalGate {
+            read_only: true,
+            ..online()
+        },
+    );
+    let ro_title = only_card(&approvals).item.title;
+    assert!(
+        !ro_title.contains(secret),
+        "read-only title leaked: {ro_title}"
+    );
+    assert!(ro_title.contains(SECRET_MASK));
+
+    let mut archived = opened(vec![pending.clone()]);
+    archived.sync(
+        Some(SID),
+        1,
+        ToolApprovalGate {
+            archived: true,
+            ..online()
+        },
+    );
+    let archived_title = only_card(&archived).item.title;
+    assert!(
+        !archived_title.contains(secret),
+        "archived title leaked: {archived_title}"
+    );
+    assert!(archived_title.contains(SECRET_MASK));
+
+    let mut deciding = opened(vec![pending.clone()]);
+    let sent = deciding.begin(&item("title-1"), false).expect("begin");
+    let (folded, _) = deciding.decided(&sent, Ok(masked_saved.clone()));
+    let decided_title = folded.expect("folded").title;
+    assert!(
+        !decided_title.contains(secret),
+        "decided title leaked: {decided_title}"
+    );
+    assert!(decided_title.contains("[REDACTED sha256:0123456789ab]"));
+
+    let mut settled = opened(vec![pending.clone()]);
+    let reload = settled.reload_for(SID).expect("reload");
+    let folded_list = settled.loaded(&reload, Ok(vec![masked_saved]));
+    assert!(folded_list[0].title.contains("[REDACTED sha256:0123456789ab]"));
+    assert!(!folded_list[0].title.contains(secret));
+
+    let mut vanished = opened(vec![pending]);
+    let reload = vanished.reload_for(SID).expect("reload");
+    let vanished_list = vanished.loaded(&reload, Ok(Vec::new()));
+    assert!(!vanished_list[0].title.contains(secret));
+    assert!(vanished_list[0].title.contains(SECRET_MASK));
 }
 
 #[test]
