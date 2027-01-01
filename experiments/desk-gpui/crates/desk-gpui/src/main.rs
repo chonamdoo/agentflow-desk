@@ -22114,6 +22114,9 @@ impl DeskApp {
                     is_latest,
                     res.is_ok(),
                 );
+                if self.provider_accounts_state.finish_impact(request, &res) {
+                    cx.notify();
+                }
                 if res.is_ok() {
                     if let Some(account_id) = recheck_account {
                         self.provider_accounts_state
@@ -22123,7 +22126,6 @@ impl DeskApp {
                             self.setup_state.loading = true;
                         }
                     }
-                    self.provider_accounts_state.pending_impact = None;
                     if is_latest
                         && self.show_add_account_modal
                         && self.add_account_modal.read(cx).state.is_rename_mode()
@@ -22221,6 +22223,7 @@ impl DeskApp {
                 }
                 self.provider_accounts_state.pending_impact =
                     Some(crate::provider_accounts_view::AccountImpactDialogState {
+                        request,
                         account_id,
                         mode,
                         loading: true,
@@ -22231,23 +22234,29 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ProviderAccountImpactSubmitting(_, request, account_id, mode) => {
-                if !self.backend.latest_account_action(request) {
-                    return;
-                }
                 if let Some(dialog) = &mut self.provider_accounts_state.pending_impact
                     && dialog.account_id == account_id
                     && dialog.mode == mode
+                    && request > dialog.request
                 {
+                    dialog.request = request;
                     dialog.submitting = true;
+                    cx.notify();
                 }
-                cx.notify();
             }
             BackendMsg::ProviderAccountImpactLoaded(_, request, account_id, mode, res) => {
-                if !self.backend.latest_account_action(request) {
+                let Some(dialog) = &self.provider_accounts_state.pending_impact else {
+                    return;
+                };
+                if dialog.request != request
+                    || dialog.account_id != account_id
+                    || dialog.mode != mode
+                {
                     return;
                 }
                 self.provider_accounts_state.pending_impact =
                     Some(crate::provider_accounts_view::AccountImpactDialogState {
+                        request,
                         account_id,
                         mode,
                         loading: false,

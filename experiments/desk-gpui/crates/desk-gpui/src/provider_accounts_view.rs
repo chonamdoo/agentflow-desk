@@ -154,6 +154,7 @@ pub enum AccountImpactActionMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountImpactDialogState {
+    pub request: u64,
     pub account_id: String,
     pub mode: AccountImpactActionMode,
     pub loading: bool,
@@ -1170,6 +1171,23 @@ pub fn format_isolated_login_command(cmd: &AccountLoginCommandResponse) -> Strin
 }
 
 impl ProviderAccountsViewState {
+    pub(crate) fn finish_impact(&mut self, request: u64, result: &Result<(), String>) -> bool {
+        let Some(dialog) = &mut self.pending_impact else {
+            return false;
+        };
+        if dialog.request != request || !dialog.submitting {
+            return false;
+        }
+        match result {
+            Ok(()) => self.pending_impact = None,
+            Err(message) => {
+                dialog.submitting = false;
+                dialog.error = Some(message.clone());
+            }
+        }
+        true
+    }
+
     pub fn show_accounts(&self) -> bool {
         !self.accounts_collapsed || self.account_feedback_visible()
     }
@@ -6509,6 +6527,29 @@ exit 1
                 name: "Next".to_string(),
             });
         assert!(impact_snapshot_changed(&base, &with_extra_project));
+
+        let mut state = ProviderAccountsViewState {
+            pending_impact: Some(AccountImpactDialogState {
+                request: 2,
+                account_id: base.account_id.clone(),
+                mode: AccountImpactActionMode::Disconnect,
+                loading: false,
+                submitting: true,
+                impact: Some(base),
+                error: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!state.finish_impact(1, &Ok(())));
+        assert!(state.finish_impact(2, &Err("connection lost".into())));
+        assert!(!state.finish_impact(1, &Ok(())));
+        let dialog = state.pending_impact.as_mut().unwrap();
+        assert_eq!(dialog.error.as_deref(), Some("connection lost"));
+        assert!(!dialog.submitting);
+        dialog.request = 3;
+        dialog.submitting = true;
+        assert!(state.finish_impact(3, &Ok(())));
+        assert!(state.pending_impact.is_none());
     }
 
     #[test]

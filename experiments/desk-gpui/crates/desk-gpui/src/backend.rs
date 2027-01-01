@@ -19473,6 +19473,12 @@ mod tests {
                 let (fresh, _) = server
                     .request("GET", "/api/provider-accounts/selected/impact")
                     .await;
+                let pending = backend.first_login_checks(gen_id);
+                tokio::select! {
+                    biased;
+                    _ = pending.begin_disconnect() => panic!("impact recheck must hold the account history until disconnect"),
+                    _ = std::future::ready(()) => {}
+                }
                 let mut changed = impact.clone();
                 changed["blockingWork"] = serde_json::json!({"pendingApprovals": 1});
                 respond(fresh, "200 OK", &changed.to_string()).await;
