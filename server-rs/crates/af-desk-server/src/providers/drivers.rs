@@ -221,6 +221,17 @@ pub const AFDESK_TEST_ENV_VAR: &str = "AFDESK_TEST";
 pub const AFDESK_ISOLATED_BIN_DIR_ENV_VAR: &str = "AFDESK_ISOLATED_BIN_DIR";
 const ISOLATED_PASSTHROUGH_KEYS: &str = "HOME AFDESK_DATA_DIR XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME NO_PROXY no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy TMPDIR LANG LC_ALL";
 
+const PARENT_SESSION_ENV_KEYS: [&str; 8] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CODEX_THREAD_ID",
+];
+
 fn is_isolated_passthrough_env_key(key: &str) -> bool {
     ISOLATED_PASSTHROUGH_KEYS
         .split_ascii_whitespace()
@@ -528,6 +539,9 @@ impl ProviderCli {
             apply_isolated_env_clear(&mut cmd);
         }
         cmd.env("PATH", &self.path);
+        for key in PARENT_SESSION_ENV_KEYS {
+            cmd.env_remove(key);
+        }
         for key in &spec.env_remove {
             cmd.env_remove(key);
         }
@@ -4838,6 +4852,102 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         assert_eq!(String::from_utf8_lossy(&out.stdout), "__UNSET__");
         assert!(!stripped.project_ci_env);
         assert!(stripped.strip_ci_env);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_session_env_is_stripped_without_dropping_config_or_explicit_spec_env() {
+        const PROBE: &str = "AF_PARENT_SESSION_ENV_PROBE";
+        const NAME: &str = "providers::drivers::stream_terminal_tests::parent_session_env_is_stripped_without_dropping_config_or_explicit_spec_env";
+        const STRIPPED: [&str; 8] = [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_PID",
+            "CLAUDE_EFFORT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CODEX_THREAD_ID",
+        ];
+        if std::env::var_os(PROBE).is_none() {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            child
+                .args(["--exact", NAME])
+                .env(PROBE, "1")
+                .env("CLAUDE_CONFIG_DIR", "/tmp/af-keep-config")
+                .env("ANTHROPIC_BASE_URL", "https://example.invalid");
+            for key in STRIPPED {
+                child.env(key, format!("leaked-{key}"));
+            }
+            let out = child.output().expect("respawn test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("af-parent-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("env-probe");
+        let mut body = String::from("#!/bin/sh\n");
+        for key in STRIPPED
+            .into_iter()
+            .chain(["CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL"])
+        {
+            body.push_str(&format!(
+                "printf '%s=%s\\n' \"{key}\" \"${{{key}-__UNSET__}}\"\n"
+            ));
+        }
+        std::fs::write(&script, body).expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let cli = test_cli_for_script(script, dir.clone());
+        let out = cli
+            .command_from_spec(&empty_process_spec())
+            .output()
+            .await
+            .expect("run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for key in STRIPPED {
+            assert!(
+                stdout.contains(&format!("{key}=__UNSET__\n")),
+                "{key} leaked: {stdout}"
+            );
+        }
+        assert!(
+            stdout.contains("CLAUDE_CONFIG_DIR=/tmp/af-keep-config\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("ANTHROPIC_BASE_URL=https://example.invalid\n"),
+            "{stdout}"
+        );
+        let mut explicit = empty_process_spec();
+        explicit.env.insert(
+            "CLAUDE_CODE_SESSION_ID".to_string(),
+            "explicit-sid".to_string(),
+        );
+        explicit.env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/tmp/af-explicit-config".to_string(),
+        );
+        let out = cli
+            .command_from_spec(&explicit)
+            .output()
+            .await
+            .expect("run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("CLAUDE_CODE_SESSION_ID=explicit-sid\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("CLAUDE_CONFIG_DIR=/tmp/af-explicit-config\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("CLAUDECODE=__UNSET__\n"), "{stdout}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

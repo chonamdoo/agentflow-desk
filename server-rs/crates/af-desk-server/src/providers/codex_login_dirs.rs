@@ -92,6 +92,7 @@ fn unquoted(raw: &str) -> Option<String> {
 }
 
 fn config_values(raw: &str) -> BTreeMap<String, String> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut values = BTreeMap::new();
     let mut section = String::new();
     for statement in split_top_level(raw, &['\n']) {
@@ -411,6 +412,44 @@ network_access = true
         ] {
             assert!(trusted_project_dirs(&untrusted, &nested).is_empty());
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deny_login_dirs_ignores_leading_utf8_bom_in_config_toml() {
+        let root = std::env::temp_dir().join(format!("af-codex-bom-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let codex_home = data_dir.join("profiles").join("acc-a");
+        let cwd = root.join("project");
+        for dir in [&codex_home, &cwd] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let body = "[sandbox_workspace_write]\nexclude_slash_tmp = true\n";
+        let env = BTreeMap::from([("CODEX_HOME".to_string(), codex_home.display().to_string())]);
+        let dirs = super::super::login_dirs::LoginDirs::for_turn(&data_dir, &env);
+        let run = LoginDenyRun {
+            dirs: &dirs,
+            settings_at: None,
+            env: &env,
+            env_remove: &[],
+            inherits_env: false,
+            cwd: &cwd,
+        };
+        let build_args = |content: &str| {
+            std::fs::write(codex_home.join("config.toml"), content).expect("write config");
+            let mut args = vec!["-c".to_string(), WORKSPACE_WRITE_MODE.to_string()];
+            assert!(deny_login_dirs(&mut args, &run));
+            args
+        };
+        let plain_args = build_args(body);
+        let bom_args = build_args(&format!("\u{feff}{body}"));
+        assert!(
+            plain_args
+                .iter()
+                .any(|arg| arg.contains("\":slash_tmp\"=\"read\"")),
+            "{plain_args:?}"
+        );
+        assert_eq!(bom_args, plain_args);
         let _ = std::fs::remove_dir_all(root);
     }
 }
