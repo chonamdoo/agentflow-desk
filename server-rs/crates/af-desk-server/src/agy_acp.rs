@@ -2091,6 +2091,12 @@ struct SettledApproval {
     verdict: ToolApprovalVerdict,
 }
 
+struct WaitingToolCall {
+    request_id: Value,
+    tool_call_id: String,
+    gave_up: oneshot::Sender<()>,
+}
+
 type ApprovalWait = Pin<Box<dyn Future<Output = SettledApproval> + Send>>;
 
 fn wait_for_approval(
@@ -2157,7 +2163,7 @@ struct TurnState<F> {
     last_permission_denied_by_user: bool,
     permission_rpcs: Vec<(Value, PermissionRpcState)>,
     waiting_approvals: FuturesUnordered<ApprovalWait>,
-    waiting_tool_calls: HashMap<String, oneshot::Sender<()>>,
+    waiting_tool_calls: Vec<WaitingToolCall>,
     approval_stop: watch::Sender<bool>,
     skill_mcp: Option<SkillMcpAttachment>,
     external_mcp: Option<ExternalMcpAttachment>,
@@ -2229,7 +2235,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             last_permission_denied_by_user: false,
             permission_rpcs: Vec::new(),
             waiting_approvals: FuturesUnordered::new(),
-            waiting_tool_calls: HashMap::new(),
+            waiting_tool_calls: Vec::new(),
             approval_stop: watch::Sender::new(false),
             skill_mcp: None,
             external_mcp: None,
@@ -2926,8 +2932,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     .and_then(SupportedProvider::teammate_approval_limit)
                     .filter(|_| is_teammate_tool_call(tool_call_id));
                 let (gave_up_tx, gave_up) = oneshot::channel();
-                self.waiting_tool_calls
-                    .insert(tool_call_id.to_string(), gave_up_tx);
+                self.waiting_tool_calls.push(WaitingToolCall {
+                    request_id: request_id.clone(),
+                    tool_call_id: tool_call_id.to_string(),
+                    gave_up: gave_up_tx,
+                });
                 self.waiting_approvals.push(wait_for_approval(
                     ctx.clone(),
                     request_id.clone(),
@@ -2947,7 +2956,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     fn settle_approval(&mut self, settled: &SettledApproval) -> String {
         let params = &settled.params;
         self.waiting_tool_calls
-            .remove(approval_tool_call_id(params));
+            .retain(|waiting| waiting.request_id != settled.request_id);
         let outcome = match settled.verdict {
             ToolApprovalVerdict::Allow => select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE),
             ToolApprovalVerdict::DeniedByUser { .. } | ToolApprovalVerdict::Deny { .. } => {
@@ -3092,10 +3101,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let text = |key: &str| update.get(key).and_then(Value::as_str);
         if text("sessionUpdate") == Some("tool_call_update")
             && matches!(text("status"), Some("completed" | "failed"))
-            && let Some(gave_up) = text("toolCallId")
-                .and_then(|tool_call_id| self.waiting_tool_calls.remove(tool_call_id))
+            && let Some(tool_call_id) = text("toolCallId")
         {
-            let _ = gave_up.send(());
+            for ended in self
+                .waiting_tool_calls
+                .extract_if(.., |waiting| waiting.tool_call_id == tool_call_id)
+            {
+                let _ = ended.gave_up.send(());
+            }
         }
     }
 

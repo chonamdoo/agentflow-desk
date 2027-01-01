@@ -192,6 +192,7 @@ function InboxApprovalInspectorDetail({
       approvalItem={approvalItem}
       approvalId={matchedToolApproval?.approvalId ?? null}
       actionHash={matchedToolApproval?.actionHash ?? null}
+      expiresAt={matchedToolApproval?.expiresAt}
       onDecide={handleDecide}
       sessions={sessions}
       disconnected={disconnected}

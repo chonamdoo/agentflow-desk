@@ -82,6 +82,7 @@ function MirroredToolApproval({
       <ApprovalCard
         item={toApprovalRequestItem(matched)}
         sessionId={matched.sessionId}
+        expiresAt={matched.expiresAt}
         approvalId={matched.approvalId}
         actionHash={matched.actionHash}
         compact

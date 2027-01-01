@@ -1136,7 +1136,9 @@ for raw in sys.stdin:
     elif method == "session/prompt":
         prompt_id = rid
         if "teammate gives up" in json.dumps(msg["params"]["prompt"]):
+            waiting.add("turn")
             ask(201, TEAMMATE_CALL)
+            ask(202, TEAMMATE_CALL)
             threading.Timer(1, update, [{"sessionUpdate": "tool_call_update", "toolCallId": TEAMMATE_CALL, "status": "failed"}]).start()
             continue
         ask(201)
@@ -1294,12 +1296,26 @@ async fn agy_acp_closes_the_card_when_the_cli_gives_up_while_the_turn_keeps_runn
     let sid = fx.create_supervised_session("agy").await;
     fx.send_message(&sid, "teammate gives up").await;
     let card = fx.wait_pending_approval(&sid, "Edit 201").await;
+    let same_tool_card = fx.wait_pending_approval(&sid, "Edit 202").await;
     let at = |key: &str| {
         chrono::DateTime::parse_from_rfc3339(card[key].as_str().expect(key)).expect("timestamp")
     };
     assert_eq!((at("expiresAt") - at("createdAt")).num_seconds(), 60);
 
-    wait_acp_replies(&stage, &["201:reject-201"]).await;
+    let both_rejected = || {
+        let log = fs::read_to_string(stage.join("agy.replies")).unwrap_or_default();
+        let mut lines: Vec<&str> = log.lines().collect();
+        lines.sort_unstable();
+        lines == ["201:reject-201", "202:reject-202"]
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !both_rejected() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both requests of the failed tool must be answered"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let (_, list) = send_json(
         fx.port,
         "GET",
@@ -1309,11 +1325,15 @@ async fn agy_acp_closes_the_card_when_the_cli_gives_up_while_the_turn_keeps_runn
         None,
     )
     .await;
-    assert_eq!(list["approvals"][0]["status"], "expired", "{list}");
-    assert_eq!(list["approvals"][0]["decisionReason"], "provider_timeout");
-    let (st, body) = decide_card(&fx, &sid, &card, "approve").await;
-    assert_eq!(st, StatusCode::CONFLICT, "{body}");
-    wait_acp_replies(&stage, &["201:reject-201"]).await;
+    for (row, card) in [&same_tool_card, &card].into_iter().enumerate() {
+        let closed = &list["approvals"][row];
+        assert_eq!(closed["status"], "expired", "{list}");
+        assert_eq!(closed["decisionReason"], "tool_ended", "{list}");
+        assert_eq!(closed["decidedBy"], "system:provider", "{list}");
+        let (st, body) = decide_card(&fx, &sid, card, "approve").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    }
+    assert!(both_rejected(), "a late approval must not reach the CLI");
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);

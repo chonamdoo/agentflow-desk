@@ -27,6 +27,7 @@ export function ApprovalReviewDetail({
   approvalItem,
   approvalId,
   actionHash,
+  expiresAt,
   onDecide,
   confirmedFileVersion = null,
   sessions = [],
@@ -38,6 +39,7 @@ export function ApprovalReviewDetail({
   readonly approvalItem?: ItemOf<"approval_request"> | null;
   readonly approvalId?: string | null;
   readonly actionHash?: string | null;
+  readonly expiresAt?: string;
   readonly onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
   readonly confirmedFileVersion?: string | number | null;
   readonly sessions?: readonly { id: string; projectId: string | null }[];
@@ -105,6 +107,7 @@ export function ApprovalReviewDetail({
         sessionId={safeTarget.sessionId}
         approvalId={approvalId ?? undefined}
         actionHash={actionHash ?? undefined}
+        expiresAt={expiresAt}
         onDecide={onDecide}
         scopeRevision={inboxItem?.updatedAt ?? null}
         confirmedFileVersion={confirmedFileVersion}

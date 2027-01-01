@@ -371,7 +371,13 @@ fn render_tool_approval_inbox_card(
     let busy = pane.is_tool_approval_busy(&approval.approval_id) || pane.tool_actions_blocked();
     let (approve_bg, approve_fg) = primary_action_style(palette, !busy);
     let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
-    let risk_label = format!("위험 {}", approval.risk_level.label_ko());
+    let mut risk_label = format!("위험 {}", approval.risk_level.label_ko());
+    if let Some(left) = crate::thread_pane::session_tool_approvals::time_left_ko(
+        &approval.expires_at,
+        chrono::Utc::now().timestamp_millis(),
+    ) {
+        risk_label = format!("{risk_label} · {left}");
+    }
     let input_preview =
         crate::thread_pane::session_tool_approvals::format_tool_input_preview(&approval.tool_input);
     let deny_record = approval.clone();

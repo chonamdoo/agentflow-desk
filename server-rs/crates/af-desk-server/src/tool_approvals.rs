@@ -38,6 +38,10 @@ pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 900_000;
 pub const TOOL_APPROVAL_TTL_ENV_VAR: &str = "AFDESK_TOOL_APPROVAL_TTL_MS";
 const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const PROVIDER_TIMEOUT_REASON: &str = "provider_timeout";
+const TOOL_ENDED_REASON: &str = "tool_ended";
+const DECIDED_BY_TIMEOUT: &str = "system:timeout";
+const DECIDED_BY_STOP: &str = "system:stop";
+const DECIDED_BY_PROVIDER: &str = "system:provider";
 
 const MAX_USER_QUESTIONS: usize = 16;
 const MAX_USER_QUESTION_OPTIONS: usize = 24;
@@ -367,7 +371,7 @@ impl TurnToolApprovalContext {
         &self,
         input: LiveToolApprovalInput<'_>,
         cancel_rx: Option<watch::Receiver<bool>>,
-        patience: Option<CliPatience>,
+        mut patience: Option<CliPatience>,
     ) -> ToolApprovalVerdict {
         if cancel_rx.as_ref().is_some_and(|stop| *stop.borrow()) {
             return ToolApprovalVerdict::Cancelled;
@@ -478,7 +482,7 @@ impl TurnToolApprovalContext {
         let wait_outcome = tokio::select! {
             biased;
             _ = wait_opt_cancel(cancel_rx) => WaitOutcome::Cancelled,
-            () = wait_cli_gave_up(patience) => WaitOutcome::CliGaveUp,
+            () = wait_cli_gave_up(patience.as_mut()) => WaitOutcome::CliGaveUp,
             _ = waiter_rx => WaitOutcome::Signalled,
             () = wait_until(expires_at) => WaitOutcome::TimedOut,
         };
@@ -492,18 +496,20 @@ impl TurnToolApprovalContext {
                 return ToolApprovalVerdict::Cancelled;
             }
             WaitOutcome::TimedOut => {
-                self.expire_and_notify(&created.approval_id, timeout_reason)
-                    .await;
+                self.expire_unconsumed_and_notify(
+                    &created.approval_id,
+                    timeout_reason,
+                    DECIDED_BY_TIMEOUT,
+                )
+                .await;
                 return ToolApprovalVerdict::Deny {
                     message: "Tool approval request expired without a response".to_string(),
                 };
             }
             WaitOutcome::CliGaveUp => {
-                self.expire_unconsumed_and_notify(&created.approval_id, PROVIDER_TIMEOUT_REASON)
+                return self
+                    .close_after_cli_gave_up(&created.approval_id, cli_limit, expires_at)
                     .await;
-                return ToolApprovalVerdict::Deny {
-                    message: "The CLI stopped waiting for this approval".to_string(),
-                };
             }
             WaitOutcome::Signalled => {}
         }
@@ -529,9 +535,18 @@ impl TurnToolApprovalContext {
         .await
         .unwrap_or(true);
         if estop_blocked {
-            self.expire_unconsumed_and_notify(&created.approval_id, "estop_active")
-                .await;
+            self.expire_unconsumed_and_notify(
+                &created.approval_id,
+                "estop_active",
+                DECIDED_BY_STOP,
+            )
+            .await;
             return ToolApprovalVerdict::Cancelled;
+        }
+        if patience.is_some_and(|mut patience| patience.gave_up.try_recv().is_ok()) {
+            return self
+                .close_after_cli_gave_up(&created.approval_id, cli_limit, expires_at)
+                .await;
         }
         match run_db(&self.db, move |d| {
             d.consume_approved_session_tool_action(&ConsumeSessionToolApprovalInput {
@@ -547,7 +562,15 @@ impl TurnToolApprovalContext {
         .await
         {
             Ok(true) => ToolApprovalVerdict::Allow,
-            Ok(false) => self.lookup_denial(&created.approval_id).await,
+            Ok(false) => {
+                self.expire_unconsumed_and_notify(
+                    &created.approval_id,
+                    timeout_reason,
+                    DECIDED_BY_TIMEOUT,
+                )
+                .await;
+                self.lookup_denial(&created.approval_id).await
+            }
             Err(_) => ToolApprovalVerdict::Deny {
                 message: "Tool approval verification failed".to_string(),
             },
@@ -868,13 +891,42 @@ impl TurnToolApprovalContext {
         }
     }
 
-    async fn expire_unconsumed_and_notify(&self, approval_id: &str, reason: &str) {
+    async fn close_after_cli_gave_up(
+        &self,
+        approval_id: &str,
+        cli_limit: Option<Duration>,
+        expires_at: DateTime<Utc>,
+    ) -> ToolApprovalVerdict {
+        let near_limit = cli_limit.is_some_and(|limit| Utc::now() + limit / 10 >= expires_at);
+        let (reason, decided_by) = if near_limit {
+            (PROVIDER_TIMEOUT_REASON, DECIDED_BY_TIMEOUT)
+        } else {
+            (TOOL_ENDED_REASON, DECIDED_BY_PROVIDER)
+        };
+        self.expire_unconsumed_and_notify(approval_id, reason, decided_by)
+            .await;
+        ToolApprovalVerdict::Deny {
+            message: "The CLI stopped waiting for this approval".to_string(),
+        }
+    }
+
+    async fn expire_unconsumed_and_notify(
+        &self,
+        approval_id: &str,
+        reason: &str,
+        decided_by: &'static str,
+    ) {
         let aid = approval_id.to_string();
         let reason_owned = reason.to_string();
         let sid = self.session_id.clone();
         let now_rfc = Utc::now().to_rfc3339();
         let expired = run_db(&self.db, move |d| {
-            let rec = d.expire_unconsumed_session_tool_approval(&aid, &reason_owned, &now_rfc)?;
+            let rec = d.expire_unconsumed_session_tool_approval(
+                &aid,
+                &reason_owned,
+                decided_by,
+                &now_rfc,
+            )?;
             if let Some(ref updated) = rec {
                 let payload = approval_resolved_event_payload(updated);
                 d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;
@@ -921,9 +973,9 @@ async fn wait_until(deadline: DateTime<Utc>) {
     }
 }
 
-async fn wait_cli_gave_up(patience: Option<CliPatience>) {
+async fn wait_cli_gave_up(patience: Option<&mut CliPatience>) {
     if let Some(patience) = patience
-        && patience.gave_up.await.is_ok()
+        && (&mut patience.gave_up).await.is_ok()
     {
         return;
     }
@@ -2501,6 +2553,94 @@ mod tests {
             assert!(
                 matches!(verdict, ToolApprovalVerdict::Deny { .. }),
                 "{verdict:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_cli_never_got_is_stored_as_a_provider_timeout() {
+        const LIMIT: Duration = Duration::from_secs(3);
+        let mut waiting = Vec::new();
+        for ending in ["deadline", "late signal", "cli gave up", "listed first"] {
+            let ctx = running_turn_ctx(&std::env::temp_dir(), Duration::from_secs(60));
+            let (gave_up_tx, gave_up) = oneshot::channel();
+            let asking = tokio::spawn({
+                let ctx = ctx.clone();
+                async move {
+                    ctx.request_approval_while_cli_waits(
+                        LiveToolApprovalInput {
+                            request_id: "req-a",
+                            tool_name: "Bash",
+                            acp_kind: None,
+                            tool_input: &json!({ "command": "echo hi" }),
+                        },
+                        None,
+                        Some(CliPatience {
+                            limit: Some(LIMIT),
+                            gave_up,
+                        }),
+                    )
+                    .await
+                }
+            });
+            wait_until_asked(&ctx).await;
+            let card = ctx
+                .db
+                .list_session_tool_approvals(None, None, &Utc::now().to_rfc3339())
+                .expect("list")
+                .remove(0);
+            if ending != "listed first" {
+                ctx.db
+                    .decide_session_tool_approval(&DecideSessionToolApprovalInput {
+                        approval_id: &card.approval_id,
+                        expected_session_id: None,
+                        decision: "approve",
+                        decision_reason: None,
+                        decided_by: "user",
+                        action_hash: &card.action_hash,
+                        now_rfc3339: &Utc::now().to_rfc3339(),
+                    })
+                    .expect("approve in time");
+            }
+            waiting.push((ending, ctx, card.approval_id, gave_up_tx, asking));
+        }
+        std::thread::sleep(LIMIT);
+        let mut settling = Vec::new();
+        for (ending, ctx, approval_id, gave_up_tx, asking) in waiting {
+            match ending {
+                "late signal" => ctx.broker.notify_decided(&approval_id),
+                "cli gave up" => {
+                    ctx.broker.notify_decided(&approval_id);
+                    gave_up_tx.send(()).expect("still waiting");
+                }
+                "listed first" => {
+                    ctx.db
+                        .list_session_tool_approvals(None, None, &Utc::now().to_rfc3339())
+                        .expect("list after the deadline");
+                }
+                _ => {}
+            }
+            settling.push((ending, ctx, approval_id, asking));
+        }
+        for (ending, ctx, approval_id, asking) in settling {
+            let verdict = asking.await.expect("asking turn");
+            assert!(
+                matches!(verdict, ToolApprovalVerdict::Deny { .. }),
+                "{ending}: {verdict:?}"
+            );
+            let row = ctx
+                .db
+                .get_session_tool_approval(&approval_id)
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                (
+                    row.status.as_str(),
+                    row.decision_reason.as_deref(),
+                    row.decided_by.as_deref()
+                ),
+                ("expired", Some("provider_timeout"), Some("system:timeout")),
+                "{ending}"
             );
         }
     }

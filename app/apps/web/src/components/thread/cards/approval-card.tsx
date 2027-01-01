@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { useNow } from "@/components/factory-view/hooks";
 import {
   ApprovalFileEvidenceList,
   type ApprovalLifecyclePhase,
@@ -52,6 +53,22 @@ const actionLabel: Record<ItemOf<"approval_request">["action"], string> = {
 
 const revisionDraftsByScope = new Map<string, string>();
 
+function ApprovalTimeLeft({ expiresAt }: { readonly expiresAt: string }) {
+  const { t } = useI18n();
+  const seconds = Math.ceil((Date.parse(expiresAt) - useNow(1_000)) / 1_000);
+  if (!(seconds > 0)) return null;
+  return (
+    <span
+      data-testid="approval-time-left"
+      className="text-3xs font-medium text-[var(--fg3)] tabular-nums"
+    >
+      {seconds < 60
+        ? t("approval.secondsLeft", { seconds })
+        : t("approval.minutesLeft", { minutes: Math.floor(seconds / 60) })}
+    </span>
+  );
+}
+
 export function ApprovalCard({
   item,
   sessionId,
@@ -61,6 +78,7 @@ export function ApprovalCard({
   confirmedFileVersion,
   approvalId,
   actionHash,
+  expiresAt,
   disconnected,
   requireConfirmDialog = false,
   onOpenDetail,
@@ -75,6 +93,7 @@ export function ApprovalCard({
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
+  expiresAt?: string;
   disconnected?: boolean;
   requireConfirmDialog?: boolean;
   onOpenDetail?: () => void;
@@ -101,6 +120,7 @@ export function ApprovalCard({
       confirmedFileVersion={confirmedFileVersion}
       approvalId={approvalId}
       actionHash={actionHash}
+      expiresAt={expiresAt}
       disconnected={disconnected}
       requireConfirmDialog={requireConfirmDialog}
       onOpenDetail={onOpenDetail}
@@ -118,6 +138,7 @@ function ActionApprovalCard({
   confirmedFileVersion,
   approvalId,
   actionHash,
+  expiresAt,
   disconnected: disconnectedProp,
   requireConfirmDialog,
   onOpenDetail,
@@ -131,6 +152,7 @@ function ActionApprovalCard({
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
+  expiresAt?: string;
   disconnected?: boolean;
   requireConfirmDialog: boolean;
   onOpenDetail?: () => void;
@@ -272,6 +294,7 @@ function ActionApprovalCard({
 
   if (!pending) {
     const denied = item.decision === "deny" || item.status === "declined";
+    const closedReason = item.status === "declined" ? undefined : item.reason;
     const Icon = denied ? ShieldX : ShieldCheck;
     return (
       <div
@@ -293,11 +316,13 @@ function ActionApprovalCard({
             ? t("approval.approvedOnce")
             : item.decision === "allow_session"
               ? t("approval.alwaysAllowedSession")
-              : item.reason === "provider_timeout"
+              : closedReason === "provider_timeout"
                 ? t("approval.providerTimedOut", { provider: session?.provider ?? "CLI" })
-                : item.decision === "deny"
-                  ? t("approval.denied")
-                  : t("approval.cancelled")}
+                : closedReason === "tool_ended"
+                  ? t("approval.toolEnded")
+                  : item.decision === "deny"
+                    ? t("approval.denied")
+                    : t("approval.cancelled")}
           {item.decidedBy && item.decidedBy !== "user"
             ? ` ${t("approval.decidedBy", { actor: item.decidedBy })}`
             : ""}
@@ -332,6 +357,7 @@ function ActionApprovalCard({
         <span className="ml-auto rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs)]">
           {actionLabel[item.action]}
         </span>
+        {expiresAt ? <ApprovalTimeLeft expiresAt={expiresAt} /> : null}
       </AskCardHeader>
 
       <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s3_5u)] wrap-break-word">

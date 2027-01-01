@@ -58,6 +58,20 @@ fn a_pending_request_is_a_card_that_can_be_answered_once() {
     let card = only_card(&approvals);
     assert!(card.can_approve && card.can_reject);
     assert_eq!(card.item.title, "local_tool · 위험도 보통");
+    let expires_at = card.expires_at.as_deref().expect("deadline");
+    let deadline = crate::usage_overlay::parse_rfc3339_ms(expires_at).expect("time");
+    for (left_ms, wanted) in [
+        (119_001, Some("2분 남음")),
+        (59_001, Some("1분 남음")),
+        (59_000, Some("59초 남음")),
+        (1, Some("1초 남음")),
+        (0, None),
+    ] {
+        assert_eq!(
+            time_left_ko(expires_at, deadline - left_ms).as_deref(),
+            wanted
+        );
+    }
     assert_eq!(card.item.body, "$ make check\ntimeout: 5\n실행 폴더: /work");
     assert!(approvals.begin(&item("a"), true).is_some());
     assert!(approvals.begin(&item("a"), true).is_none());
@@ -350,6 +364,12 @@ fn a_request_that_ended_without_us_says_why() {
         ("expired", Some("estop_active"), "전체 정지"),
         ("expired", Some("server_restarted"), "서버 다시 시작"),
         ("expired", Some("process_exited"), "실행이 먼저 끝남"),
+        (
+            "expired",
+            Some("provider_timeout"),
+            "시간이 지나 CLI가 취소",
+        ),
+        ("expired", Some("tool_ended"), "도구가 먼저 끝남"),
     ];
     for (status, reason, wanted) in cases {
         let mut approvals = opened(vec![record("a", "pending")]);
