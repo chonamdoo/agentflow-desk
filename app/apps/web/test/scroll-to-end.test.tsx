@@ -155,39 +155,46 @@ describe("scroll-to-end", () => {
     stop();
   });
 
-  it("keeps the button when its own row shrinks a short conversation below the minimum height", () => {
-    document.documentElement.style.fontSize = "16px";
-    const scroller = document.createElement("div");
-    const content = document.createElement("div");
-    scroller.appendChild(content);
-    let roomWithoutButton = 170;
-    let shown = false;
-    Object.defineProperty(scroller, "clientHeight", {
-      configurable: true,
-      get: () => roomWithoutButton - (shown ? 52 : 0),
-    });
-    const changes: boolean[] = [];
-    const stop = observeScrollEnd({
-      scroller,
-      content,
-      distanceToEnd: () => 400,
-      isFollowing: () => false,
-      onChange: (v) => {
-        shown = v;
-        changes.push(v);
-      },
-    });
-    scroller.dispatchEvent(new Event("scroll"));
-    scroller.dispatchEvent(new Event("scroll"));
-    expect(changes).toEqual([true]);
+  it.each([
+    { font: "16px", row: 52, room: 170, tooLow: 150 },
+    { font: "", row: 52, room: 170, tooLow: 150 },
+    { font: "64px", row: 224, room: 280, tooLow: 260 },
+  ])(
+    "keeps the button when its own row shrinks a short conversation ($font)",
+    ({ font, row, room, tooLow }) => {
+      document.documentElement.style.fontSize = font;
+      const scroller = document.createElement("div");
+      const content = document.createElement("div");
+      scroller.appendChild(content);
+      let roomWithoutButton = room;
+      let shown = false;
+      Object.defineProperty(scroller, "clientHeight", {
+        configurable: true,
+        get: () => roomWithoutButton - (shown ? row : 0),
+      });
+      const changes: boolean[] = [];
+      const stop = observeScrollEnd({
+        scroller,
+        content,
+        distanceToEnd: () => 400,
+        isFollowing: () => false,
+        onChange: (v) => {
+          shown = v;
+          changes.push(v);
+        },
+      });
+      scroller.dispatchEvent(new Event("scroll"));
+      scroller.dispatchEvent(new Event("scroll"));
+      expect(changes).toEqual([true]);
 
-    roomWithoutButton = 150;
-    scroller.dispatchEvent(new Event("scroll"));
-    scroller.dispatchEvent(new Event("scroll"));
-    expect(changes).toEqual([true, false]);
-    stop();
-    document.documentElement.style.fontSize = "";
-  });
+      roomWithoutButton = tooLow;
+      scroller.dispatchEvent(new Event("scroll"));
+      scroller.dispatchEvent(new Event("scroll"));
+      expect(changes).toEqual([true, false]);
+      stop();
+      document.documentElement.style.fontSize = "";
+    },
+  );
 
   it("hides the pill while a waiting ask card intersects and reveals it when resolved", async () => {
     const ioRef: { cb: IntersectionObserverCallback | null } = { cb: null };

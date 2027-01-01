@@ -2,6 +2,7 @@ const SHOW_DISTANCE_PX = 160;
 const HIDE_DISTANCE_PX = 48;
 const MIN_VIEWPORT_PX = 160;
 const BUTTON_ROW_REM = 3.5;
+const DEFAULT_ROOT_FONT_PX = 16;
 const WAITING_CARD = '[data-part="ask"][data-state="waiting"]';
 
 export function jumpToEnd(scroller: HTMLElement, scroll: (behavior: ScrollBehavior) => void) {
@@ -44,7 +45,8 @@ export function jumpToEnd(scroller: HTMLElement, scroll: (behavior: ScrollBehavi
 }
 
 function buttonRowHeight(): number {
-  return BUTTON_ROW_REM * Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  const rootFont = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  return BUTTON_ROW_REM * (rootFont || DEFAULT_ROOT_FONT_PX);
 }
 
 export function observeScrollEnd({
@@ -78,7 +80,9 @@ export function observeScrollEnd({
     }
     const far =
       visible || hasNew ? distance > HIDE_DISTANCE_PX : distance >= SHOW_DISTANCE_PX;
-    const minHeight = visible ? MIN_VIEWPORT_PX - buttonRowHeight() : MIN_VIEWPORT_PX;
+    const buttonRow = buttonRowHeight();
+    const roomToShow = Math.max(MIN_VIEWPORT_PX, buttonRow + HIDE_DISTANCE_PX);
+    const minHeight = visible ? roomToShow - buttonRow : roomToShow;
     const next =
       far &&
       (allowFollowingWhileFar || !following) &&

@@ -3,7 +3,7 @@ import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { expectComposerValue } from "./support/composer";
 import { makeTempRepo, startE2eServer } from "./support/server";
-import { openSidebarActions } from "./support/sidebar-actions";
+import { closeSidebarActions, openSidebarActions } from "./support/sidebar-actions";
 
 function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   mkdirSync(binDir, { recursive: true });
@@ -138,6 +138,7 @@ async function switchProductTheme(
       .first();
     await expect(toggleBtn).toBeVisible({ timeout: 10_000 });
     await toggleBtn.click();
+    await closeSidebarActions(widePage);
   }
   await expect
     .poll(() => widePage.evaluate(() => document.documentElement.classList.contains("dark")), {

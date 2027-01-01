@@ -613,7 +613,9 @@ function segmentsSignature(
 
 function lineBreakInput(event: InputEvent): string | null {
   if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") return "\n";
-  if (event.inputType === "insertText" && event.data?.includes("\n")) return event.data;
+  if (event.inputType === "insertText" && event.data && /[\r\n]/.test(event.data)) {
+    return event.data.replace(/\r\n?/g, "\n");
+  }
   return null;
 }
 
