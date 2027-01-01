@@ -346,6 +346,7 @@ impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = true;
+    const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
         OrchestrationTransport::AppServerJsonRpc;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
@@ -461,7 +462,7 @@ impl ProviderAdapter for CodexAdapter {
             auto_fallback: true,
             auto_fallback_priority: Some(1),
             af_coding_delegation: true,
-            text_only_one_shot: false,
+            text_only_one_shot: true,
             supports_isolated_bot_resume: REGISTRATION.supports_isolated_bot_resume,
             supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Native,
