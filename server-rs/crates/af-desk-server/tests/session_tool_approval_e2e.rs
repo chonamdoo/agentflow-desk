@@ -53,14 +53,14 @@ fn write_executable(path: &Path, script: &str) {
     fs::set_permissions(path, perms).expect("chmod");
 }
 
-async fn send_json(
+async fn send_json_with_headers(
     port: u16,
     method: &str,
     path: &str,
     host_header: Option<&str>,
     bearer: Option<&str>,
     body: Option<&Value>,
-) -> (StatusCode, Value) {
+) -> (StatusCode, http::HeaderMap, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect server");
@@ -87,6 +87,7 @@ async fn send_json(
     let req = builder.body(Full::new(payload)).expect("build request");
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let raw = resp
         .into_body()
         .collect()
@@ -94,6 +95,19 @@ async fn send_json(
         .expect("collect body")
         .to_bytes();
     let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, headers, parsed)
+}
+
+async fn send_json(
+    port: u16,
+    method: &str,
+    path: &str,
+    host_header: Option<&str>,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let (status, _, parsed) =
+        send_json_with_headers(port, method, path, host_header, bearer, body).await;
     (status, parsed)
 }
 
@@ -1832,8 +1846,16 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     let bash_desktop_marker = markers.join("desktop_bash_approved.marker");
     let argv_log = stage.join("mobile_argv.json");
     let fake_secret = "ghp_fixture4951fixture4951fixture4951fix";
+    let fake_flag_secret = ["flag", "Val", "4963", "notReal", "99"].concat();
+    let fake_ya29 = format!("ya29.{}", "y1".repeat(8));
+    let fake_xapp = format!("xapp-{}", "x1".repeat(6));
+    let fake_lin = format!("lin_api_{}", "l1".repeat(8));
+    let fake_spaced_secret = format!("spaced {fake_xapp}");
+    let secret_tool_name = format!("Bash {fake_ya29}");
     let secret_input = json!({
-        "command": format!("TOKEN={fake_secret} deploy --key {TEST_TOKEN}; ./after.sh"),
+        "command": format!(
+            "TOKEN={fake_secret} API_KEY='{fake_spaced_secret}' deploy --token {fake_flag_secret} --key {TEST_TOKEN} -H 'Authorization: {fake_lin}'; ./after.sh"
+        ),
     });
     let fake_claude = stage.join("bin/claude");
 
@@ -1859,7 +1881,7 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
             },
             {
                 "request_id": "req-m-bash-2",
-                "tool_name": "Bash",
+                "tool_name": secret_tool_name,
                 "input": secret_input,
                 "marker_file": bash_desktop_marker.to_str().unwrap(),
             }
@@ -2008,21 +2030,29 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     .await;
     assert_eq!(st_m_deny, StatusCode::OK, "{m_deny_body}");
 
-    let bash2 = fx.wait_pending_approval(&sid, "Bash").await;
+    let bash2 = fx.wait_pending_approval(&sid, &secret_tool_name).await;
     assert!(
         !bash_denied_marker.exists(),
         "mobile-denied Bash must NOT execute"
     );
     let bash2_aid = bash2["approvalId"].as_str().unwrap();
     let bash2_hash = bash2["actionHash"].as_str().unwrap();
+    let secret_needles = [
+        fake_secret,
+        TEST_TOKEN,
+        fake_flag_secret.as_str(),
+        fake_ya29.as_str(),
+        fake_xapp.as_str(),
+        fake_lin.as_str(),
+    ];
     let holds_secret = |value: &Value| {
         let text = value.to_string();
-        text.contains(fake_secret) || text.contains(TEST_TOKEN)
+        secret_needles.iter().any(|secret| text.contains(secret))
     };
     let state = fx.server.state();
     let db = state.db.as_ref().unwrap();
     let recorded_secrets = || -> i64 {
-        [fake_secret, TEST_TOKEN]
+        secret_needles
             .iter()
             .map(|secret| -> i64 {
                 db.handle()
@@ -2031,7 +2061,9 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
                             "SELECT (SELECT COUNT(*) FROM session_tool_approvals \
                               WHERE session_id = ?1 AND instr(tool_name || tool_input_json, ?2) > 0) \
                              + (SELECT COUNT(*) FROM events \
-                              WHERE session_id = ?1 AND instr(payload, ?2) > 0)",
+                              WHERE session_id = ?1 AND instr(payload, ?2) > 0) \
+                             + (SELECT COUNT(*) FROM items \
+                              WHERE session_id = ?1 AND instr(data, ?2) > 0)",
                             [&sid, *secret],
                             |row| row.get(0),
                         )?)
@@ -2041,16 +2073,35 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
             .sum()
     };
     assert_eq!(recorded_secrets(), 0, "rows and events that hold a secret");
+    assert_eq!(bash2["toolName"], secret_tool_name);
     assert_eq!(bash2["toolInput"], secret_input);
     for (token, sees_original) in [(&mobile_std, true), (&mobile_ro, false)] {
         for path in [
             "/api/tool-approvals".to_string(),
             format!("/api/sessions/{sid}/tool-approvals?status=pending"),
         ] {
-            let (status, list) =
-                send_json(ingress_port, "GET", &path, Some(TS_HOST), Some(token), None).await;
+            let (status, headers, list) = send_json_with_headers(
+                ingress_port,
+                "GET",
+                &path,
+                Some(TS_HOST),
+                Some(token),
+                None,
+            )
+            .await;
             assert_eq!(status, StatusCode::OK, "{list}");
+            assert_eq!(
+                headers
+                    .get(http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{path} must send Cache-Control: no-store"
+            );
             assert_eq!(list["approvals"][0]["approvalId"], bash2_aid);
+            assert_eq!(
+                list["approvals"][0]["toolName"] == secret_tool_name,
+                sees_original
+            );
             assert_eq!(
                 list["approvals"][0]["toolInput"] == secret_input,
                 sees_original

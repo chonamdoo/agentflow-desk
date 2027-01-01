@@ -115,6 +115,61 @@ pub const KNOWN_PLAINTEXT_SECRET_PREFIX_RULES: &[PlaintextSecretPrefixRule] = &[
         runtime_value: true,
         hyphen_min_tail: 6,
     },
+    PlaintextSecretPrefixRule {
+        prefix: "ya29.",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "xapp-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "lin_api_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "ntn_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "sb_secret_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-auth-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-api-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-client-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-scim-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-webhook-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "ops_eyJ",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
 ];
 
 pub const RUNTIME_EXTRA_SECRET_VALUE_PREFIXES: &[&str] = &["-----begin ", "bearer ", "xai-"];
@@ -2701,7 +2756,10 @@ fn inspect_json_value(val: &Value, depth: usize) -> SecretVerdict {
                                 && !is_exact_redacted_marker(trimmed)
                                 && is_sensitive_key_value(k, trimmed)
                         }
-                        Value::Number(_) => true,
+                        Value::Number(n) => {
+                            !(n.is_u64()
+                                && spans::is_numeric_token_count_key_value(k, &n.to_string()))
+                        }
                         Value::Array(arr) => !arr.is_empty(),
                         Value::Object(obj) => !obj.is_empty(),
                     };
@@ -4123,12 +4181,16 @@ mod tests {
             "sk-proj-canary1234567890abcdef",
             "x-api-key: CANARY_HDR_END",
             "\"secret\": \"CANARY_QUOTED_END\"",
+            "deploy --token CANARY_FLAG_END",
+            "ya29.a1b2c3d4e5f6g7h8",
         ] {
             let small_input = format!("{}{tail_canary}", unit.repeat(1_024));
+            let mid_input = format!("{}{tail_canary}", unit.repeat(8_192));
             let large_input = format!("{padding}{tail_canary}");
             let mut small_min = Duration::MAX;
+            let mut mid_min = Duration::MAX;
             let mut large_min = Duration::MAX;
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let small_start = Instant::now();
                 let small_verdict =
                     std::hint::black_box(inspect_text_for_persistence(&small_input));
@@ -4136,6 +4198,14 @@ mod tests {
                 assert!(
                     matches!(small_verdict, SecretVerdict::Sensitive { .. }),
                     "missed tail canary '{tail_canary}': got {small_verdict:?}"
+                );
+
+                let mid_start = Instant::now();
+                let mid_verdict = std::hint::black_box(inspect_text_for_persistence(&mid_input));
+                mid_min = mid_min.min(mid_start.elapsed());
+                assert!(
+                    matches!(mid_verdict, SecretVerdict::Sensitive { .. }),
+                    "missed tail canary '{tail_canary}': got {mid_verdict:?}"
                 );
 
                 let large_start = Instant::now();
@@ -4147,6 +4217,14 @@ mod tests {
                     "missed tail canary '{tail_canary}': got {large_verdict:?}"
                 );
             }
+            let ratio_2x = large_min.as_secs_f64() / mid_min.as_secs_f64().max(1e-9);
+            eprintln!(
+                "linear_check canary={tail_canary:?} 32K={small_min:?} 256K={mid_min:?} 512K={large_min:?} ratio_2x={ratio_2x:.2}"
+            );
+            assert!(
+                ratio_2x < 3.5,
+                "non-linear 2x scaling for '{tail_canary}': 256K={mid_min:?}, 512K={large_min:?}, ratio_2x={ratio_2x:.2}"
+            );
             assert!(
                 large_min < Duration::from_secs(5),
                 "absolute latency bound exceeded for '{tail_canary}': took {large_min:?}"
@@ -4156,6 +4234,131 @@ mod tests {
                 "expected linear scaling for '{tail_canary}': small={small_min:?}, large={large_min:?}"
             );
         }
+
+        for (label, piece, mid_reps, large_reps, expected_clean) in [
+            ("quoted_env_flag", "--token \"$A\" ", 4_096, 8_192, true),
+            ("xai_dot_repeat", "xai-a.", 8_192, 16_384, true),
+            ("flag_zwsp_repeat", "--a\u{200B}", 8_192, 16_384, true),
+            ("flag_eq_paren_num", "--a=1(", 8_192, 16_384, false),
+            ("flag_eq_paren", "--a=(", 8_192, 16_384, false),
+            ("token_eq_comma", "--token=a,", 4_096, 8_192, false),
+            ("unclosed_cmd_sub", "--token $(a ", 4_096, 8_192, false),
+            ("flag_eq_squote", "--a=1'", 8_192, 16_384, false),
+            ("flag_eq_dquote", "--a=1\"", 8_192, 16_384, true),
+            ("token_eq_dash_comma", "--token=-,", 4_096, 8_192, false),
+            (
+                "token_eq_dquote_comma",
+                "--token=\"a\",",
+                4_096,
+                8_192,
+                false,
+            ),
+            ("token_eq_squote_comma", "--token='a',", 4_096, 8_192, false),
+            ("secret_eq_id_comma", "--secret=id=,", 4_096, 8_192, false),
+            (
+                "json_colon_line",
+                "\"t\":\"2027-01-01T12:00:00Z\",\"u\":\"https://x.invalid/a\",",
+                4_096,
+                8_192,
+                true,
+            ),
+            ("token_colon_comma", "token:a,", 4_096, 8_192, false),
+        ] {
+            let mid_in = piece.repeat(mid_reps);
+            let large_in = piece.repeat(large_reps);
+            let mut mid_min = Duration::MAX;
+            let mut large_min = Duration::MAX;
+            for _ in 0..5 {
+                let t_mid = Instant::now();
+                let v_mid = std::hint::black_box(inspect_text_for_persistence(&mid_in));
+                mid_min = mid_min.min(t_mid.elapsed());
+                assert_eq!(
+                    v_mid == SecretVerdict::Clean,
+                    expected_clean,
+                    "{label}: got {v_mid:?}"
+                );
+
+                let t_large = Instant::now();
+                let v_large = std::hint::black_box(inspect_text_for_persistence(&large_in));
+                large_min = large_min.min(t_large.elapsed());
+                assert_eq!(
+                    v_large == SecretVerdict::Clean,
+                    expected_clean,
+                    "{label}: got {v_large:?}"
+                );
+            }
+            let ratio_2x = large_min.as_secs_f64() / mid_min.as_secs_f64().max(1e-9);
+            eprintln!(
+                "linear_check adversarial={label} mid={mid_min:?} large={large_min:?} ratio_2x={ratio_2x:.2}"
+            );
+            assert!(
+                ratio_2x < 3.5,
+                "non-linear 2x scaling for adversarial '{label}': mid={mid_min:?}, large={large_min:?}, ratio_2x={ratio_2x:.2}"
+            );
+        }
+
+        for (label, open, mid_body, close, mid_reps, large_reps) in [
+            ("nested_flag_cmd_sub", "--a $( ", "", ")", 4_096, 8_192),
+            ("nested_token_cmd_sub", "--token $( ", "", ")", 4_096, 8_192),
+            (
+                "nested_output_cmd_sub",
+                "--output $(",
+                "a",
+                ")$(x)",
+                4_096,
+                8_192,
+            ),
+        ] {
+            let mid_in = format!(
+                "{}{}{}",
+                open.repeat(mid_reps),
+                mid_body,
+                close.repeat(mid_reps)
+            );
+            let large_in = format!(
+                "{}{}{}",
+                open.repeat(large_reps),
+                mid_body,
+                close.repeat(large_reps)
+            );
+            let mut mid_min = Duration::MAX;
+            let mut large_min = Duration::MAX;
+            for _ in 0..5 {
+                let t_mid = Instant::now();
+                let _ = std::hint::black_box(inspect_text_for_persistence(&mid_in));
+                mid_min = mid_min.min(t_mid.elapsed());
+                let t_large = Instant::now();
+                let _ = std::hint::black_box(inspect_text_for_persistence(&large_in));
+                large_min = large_min.min(t_large.elapsed());
+            }
+            let ratio_2x = large_min.as_secs_f64() / mid_min.as_secs_f64().max(1e-9);
+            eprintln!(
+                "linear_check adversarial={label} mid={mid_min:?} large={large_min:?} ratio_2x={ratio_2x:.2}"
+            );
+            assert!(
+                ratio_2x < 3.5,
+                "non-linear 2x scaling for adversarial '{label}': mid={mid_min:?}, large={large_min:?}, ratio_2x={ratio_2x:.2}"
+            );
+        }
+
+        let xai_small = "xai-".repeat(4_096);
+        let xai_large = "xai-".repeat(8_192);
+        let mut d1 = Duration::MAX;
+        let mut d2 = Duration::MAX;
+        for _ in 0..5 {
+            let t1 = Instant::now();
+            assert!(!core_token_pattern(&xai_small));
+            d1 = d1.min(t1.elapsed());
+            let t2 = Instant::now();
+            assert!(!core_token_pattern(&xai_large));
+            d2 = d2.min(t2.elapsed());
+        }
+        let xai_ratio = d2.as_secs_f64() / d1.as_secs_f64().max(1e-9);
+        eprintln!("linear_check core_token_xai 16K={d1:?} 32K={d2:?} ratio_2x={xai_ratio:.2}");
+        assert!(
+            xai_ratio < 3.5,
+            "non-linear 2x scaling for core_token_xai: 16K={d1:?}, 32K={d2:?}, ratio_2x={xai_ratio:.2}"
+        );
 
         let oversized = "a".repeat(MAX_PERSISTENCE_INSPECT_BYTES + 1);
         assert_eq!(
@@ -4210,6 +4413,9 @@ mod tests {
             );
         }
 
+        let sntrys_sample = format!("sntrys_{}_{}", "a".repeat(12), "B".repeat(43));
+        let dp_pt_sample = format!("dp.pt.{}", "a1".repeat(20));
+        let dp_st_sample = format!("dp.st.prd.{}", "a1".repeat(20));
         for plain_secret in [
             "Bearer abcdef123456",
             "Authorization: Basic dXNlcjpwYXNz",
@@ -4219,6 +4425,30 @@ mod tests {
             "codeden_token_live_xyz",
             "xoxb-1234567890-abcdefghij",
             "password: hunter2",
+            "ya29.a1a1a1a1a1a1a1a1",
+            "xapp-1234567890",
+            "lin_api_a1a1a1a1a1a1a1a1",
+            "xai-a1a1a1a1a1a1a1a1",
+            "ntn_a1a1a1a1a1a1a1a1",
+            "sb_secret_a1a1a1a1a1a1a1a1",
+            "tskey-auth-1234567890",
+            "ops_eyJa1a1a1a1a1a1a1a1a1a1",
+            "curl -H 'Authorization: ya29.a1a1a1a1a1a1a1a1' https://example.com",
+            "deploy --token myfakevalue123",
+            "deploy --app AbCdEf1234567890",
+            "deploy --pass=mySecretPass123",
+            "deploy --app=AbCdEf1234567890",
+            r#"deploy --token=\"mySecret123\""#,
+            "deploy --password '$uperSecret99'",
+            "deploy --token \"$USER:realSecretValue1\"",
+            "deploy --token '${X:-realSecret}'",
+            "deploy --password \"abc$(id)realSecret\"",
+            "deploy --password Ab1,restOfSecret",
+            "deploy --token 'abc\\' --api-key 'REAL_SECRET_2'",
+            "API_KEY='fake value with space'",
+            sntrys_sample.as_str(),
+            dp_pt_sample.as_str(),
+            dp_st_sample.as_str(),
         ] {
             assert!(
                 matches!(
@@ -4314,6 +4544,17 @@ mod tests {
         let clean_input = "Normal architectural decision summary with no credentials.";
         let clean = RedactedText::try_from_clean(clean_input).expect("clean text accepted");
         assert_eq!(clean.as_str(), clean_input);
+
+        let token_budget_json =
+            r#"{"command": "deploy --app AbCdEf1234567890", "max_output_tokens": 4096}"#;
+        let redacted_budget = RedactedText::redact(token_budget_json);
+        assert!(!redacted_budget.as_str().contains("AbCdEf1234567890"));
+        assert!(redacted_budget.as_str().contains("4096"));
+        assert!(inspect_text_clean(redacted_budget.as_str()).is_ok());
+        assert_eq!(
+            inspect_json_for_persistence(redacted_budget.as_str()),
+            SecretVerdict::Clean
+        );
     }
 
     #[test]
