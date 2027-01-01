@@ -123,7 +123,11 @@ function dropUnreadableModels(raw: unknown): unknown {
   return raw.filter((entry) => {
     const parsed = ModelInfo.safeParse(entry);
     if (!parsed.success) {
-      console.error("[contracts] unreadable model entry skipped", parsed.error.issues);
+      const id = typeof entry === "object" && entry !== null ? entry.id : undefined;
+      console.error("[contracts] unreadable model entry skipped", {
+        id,
+        issues: parsed.error.issues,
+      });
     }
     return parsed.success;
   });

@@ -37,6 +37,7 @@ describe("provider descriptors sent by the server", () => {
     });
     expect(parsed.models).toEqual([{ id: "m", label: "M", efforts: [] }]);
     expect(logged).toHaveBeenCalledTimes(2);
+    expect(logged.mock.calls[0]?.[1]).toMatchObject({ id: "no-label" });
     logged.mockRestore();
   });
 });

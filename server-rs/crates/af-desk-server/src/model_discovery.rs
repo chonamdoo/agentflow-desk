@@ -1862,7 +1862,7 @@ async fn run_discovery_and_build_entry(
             status: "live".to_string(),
             error: None,
             fetched_at: Some(fetched_at),
-            models,
+            models: with_model_traits(provider, models),
         },
         Err(err) => CachedProviderModels {
             provider: provider_id,
@@ -2396,6 +2396,14 @@ mod tests {
         let manual_agy = reloaded.refresh_provider(&data_dir, "agy", &[]).await;
         assert_eq!(manual_agy.status, "live");
         assert_eq!(manual_agy.models[0]["id"], "agy-live-1");
+
+        write_exec(
+            &bin_dir.join("grok"),
+            "#!/bin/sh\n[ \"$1\" = models ] && printf '* grok-live-2 (default)\\n- grok-live-1\\n'\n",
+        );
+        let manual_grok = reloaded.refresh_provider(&data_dir, "grok", &[]).await;
+        let grok_labels: Vec<&Value> = manual_grok.models.iter().map(|m| &m["label"]).collect();
+        assert_eq!(grok_labels, ["grok-live-2", "grok-live-1"]);
 
         let snap_after_manual = reloaded.snapshot_providers(&data_dir, &[]);
         let agy_live = snap_after_manual
