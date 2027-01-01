@@ -233,9 +233,14 @@ pub fn resolve_and_verify_workflow_skills(
             instructions_md.as_bytes(),
             &extract_skill_body(instructions_md.as_bytes(), &instructions_md),
         ) {
+            let message =
+                af_skill_bundle::withdrawn_skills::format_withdrawn_skill_error("Skill", &skill_id)
+                    .unwrap_or_else(|| {
+                        format!("Skill '{skill_id}' is revoked and cannot be used in a workflow")
+                    });
             return Err(DbError::Forbidden {
                 code: "workflow_skill_revoked",
-                message: format!("Skill '{skill_id}' is revoked and cannot be used in a workflow"),
+                message,
             });
         }
         let instructions_bytes = instructions_md.len();

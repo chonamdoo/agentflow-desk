@@ -21,8 +21,7 @@ pub(super) fn print_lines(frames: &[Value]) -> String {
     frames
         .iter()
         .map(|frame| {
-            let line = frame.to_string();
-            assert!(!line.contains('\''), "shell quoting: {line}");
+            let line = frame.to_string().replace('\'', "\\u0027");
             format!("printf '%s\\n' '{line}'\n")
         })
         .collect()

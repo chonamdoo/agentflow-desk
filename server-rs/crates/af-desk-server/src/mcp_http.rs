@@ -79,17 +79,27 @@ impl TempMcpConfigFile {
         url: &str,
         token: &str,
     ) -> std::io::Result<Self> {
-        let payload = json!({
-            "mcpServers": {
-                server_name: {
-                    "type": "http",
-                    "url": url,
-                    "headers": {
-                        "Authorization": format!("Bearer {token}"),
-                    },
-                },
+        Self::create_with_call_limit(dir, file_prefix, server_name, (url, token), None)
+    }
+
+    pub fn create_with_call_limit(
+        dir: &Path,
+        file_prefix: &str,
+        server_name: &str,
+        (url, token): (&str, &str),
+        call_limit: Option<Duration>,
+    ) -> std::io::Result<Self> {
+        let mut server = json!({
+            "type": "http",
+            "url": url,
+            "headers": {
+                "Authorization": format!("Bearer {token}"),
             },
         });
+        if let Some(limit) = call_limit {
+            server["timeout"] = json!(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
+        }
+        let payload = json!({ "mcpServers": { server_name: server } });
         Self::create_json_with_prefix(dir, file_prefix, &payload)
     }
 
