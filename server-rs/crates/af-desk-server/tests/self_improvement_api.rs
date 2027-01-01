@@ -1535,6 +1535,7 @@ async fn c27_duplicate_reports_failure_rates_approver_cancellation_and_lifecycle
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&lock_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
+    init_test_git_repo_with_commit(&repo_dir, "README.md", "# c27\n");
     fs::create_dir_all(repo_dir.join(".agent-flow")).unwrap();
 
     let agents_md_orig = "# Protected Agents Contract\nDo not auto-edit.\n";
@@ -2565,6 +2566,7 @@ async fn r3_legacy_unknown_author_conflicting_pr_and_approval_refresh_e2e() {
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&lock_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
+    init_test_git_repo_with_commit(&repo_dir, "README.md", "# r3\n");
     fs::create_dir_all(repo_dir.join(".agent-flow")).unwrap();
 
     fs::write(
@@ -2948,6 +2950,7 @@ async fn rd837_legacy_author_promotion_rollback_lower_bound_and_projection_parit
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&lock_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
+    init_test_git_repo_with_commit(&repo_dir, "README.md", "# rd837\n");
     fs::create_dir_all(repo_dir.join(".agent-flow")).unwrap();
 
     fs::write(
@@ -3286,6 +3289,7 @@ async fn r2_patch_invalidates_approval_non_approval_clears_approver_and_replay_c
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&lock_dir).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
+    init_test_git_repo_with_commit(&repo_dir, "README.md", "# r2\n");
     fs::create_dir_all(repo_dir.join(".agent-flow")).unwrap();
 
     fs::write(
@@ -4452,6 +4456,29 @@ async fn run_improvement_refutation_scenario(expect_class_b_off: bool) {
     assert_eq!(cands[2]["verdict"], "needs_check");
     assert_eq!(cands[2]["reasonCode"], "evidence_unverified");
 
+    let (st_select_closed, select_closed) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-sel-closed"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_select_closed,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{select_closed}"
+    );
+    assert_eq!(
+        select_closed["error"]["capability"],
+        "bots.project_improvement_handoff"
+    );
+    handle.set_test_project_improvement_handoff_state(Some(
+        af_desk_server::capability::State::Available,
+    ));
     let (st_select_unrefuted, select_unrefuted) = http_req(
         port,
         Method::POST,
@@ -4469,6 +4496,7 @@ async fn run_improvement_refutation_scenario(expect_class_b_off: bool) {
         "{select_unrefuted}"
     );
     assert_eq!(select_unrefuted["error"]["code"], "refutation_required");
+    handle.set_test_project_improvement_handoff_state(None);
 
     let (st_stale, stale) = http_req(
         port,
@@ -10503,6 +10531,9 @@ async fn improvement_r2_general_actions_and_guards_e2e() {
         ),
     });
     handle.set_test_improvement_reviewer_runner(Some(reviewer.clone()));
+    handle.set_test_project_improvement_handoff_state(Some(
+        af_desk_server::capability::State::Available,
+    ));
 
     let hist_report = json!({
         "schema": "improvement-report/1",
