@@ -76,6 +76,7 @@ pub const GENERAL_DOC_REFERENCES: &[&str] = &[
 
 pub const CODING_REFERENCES: &[&str] = &[
     "references/coding.md",
+    "references/general.md",
     "references/theo-10.md",
     "references/measurements.md",
     "references/refutation.md",
