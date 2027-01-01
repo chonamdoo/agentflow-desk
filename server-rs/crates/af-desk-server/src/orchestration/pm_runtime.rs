@@ -27,6 +27,7 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, WORKER_DIGEST_LABEL,
     start_pm_mcp_server,
 };
+use super::pm_spec;
 use super::pm_work_block::PlanWarnings;
 use super::pm_work_plan::{
     PmWorkFields, check_dependencies, check_task_count, new_work_task, stored_slice_json,
@@ -736,7 +737,12 @@ fn invoke_failure(error: AfInvokeError) -> StartFailure {
 
 fn start_exit_certainty(code: Option<i32>, stdout: &str) -> StartCertainty {
     const REFUSED_EXIT: i32 = 2;
-    let stated: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+    let stated = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|line| line["refused"].is_string())
+        .unwrap_or_default();
     match stated["refused"].as_str() {
         Some(refused) if code == Some(REFUSED_EXIT) => StartCertainty::Refused {
             code: refused.to_string(),
@@ -3027,11 +3033,14 @@ impl DeskPmBackend {
         ensure_pm_turn_open(turn_closed)?;
         let project_root = self.project_root().await?;
         let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
+        let request_id = af_request_id_for_slice(slice);
+        let spec = pm_spec::start_spec(&self.data_dir, &cwd, request_id, prompt).await?;
         let mut body = json!({
-            "requestId": af_request_id_for_slice(slice),
+            "requestId": request_id,
             "origin": format!("card:{}", slice.slice_id),
             "provider": slice.pinned_provider,
             "task": prompt,
+            "spec": spec,
             "model": slice.pinned_model,
             "effort": slice.pinned_effort,
         });

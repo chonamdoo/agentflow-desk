@@ -19,8 +19,8 @@ fn slice(name: &str, workflow: Option<&str>) -> Value {
     slice
 }
 
-fn expected_plan_start(slice_id: &str, name: &str, workflow: Option<&str>) -> String {
-    expected_start(slice_id, workflow)
+fn expected_plan_start(fx: &Fx, slice_id: &str, name: &str, workflow: Option<&str>) -> String {
+    expected_start(fx, slice_id, workflow)
         .replace(FIXED_REQUEST, slice_id)
         .replace("implement the change", &format!("Update module {name}"))
 }
@@ -189,7 +189,7 @@ async fn check_planned_workflows_reach_the_start(provider: &str) {
     let own_start = start_of("a");
     assert_eq!(
         *own_start,
-        expected_plan_start(&id_in(own_start), "a", Some(AD_FLOW))
+        expected_plan_start(&fx, &id_in(own_start), "a", Some(AD_FLOW))
     );
     let built_in_start = start_of("b");
     assert!(
@@ -199,7 +199,7 @@ async fn check_planned_workflows_reach_the_start(provider: &str) {
     let core_start = start_of("c");
     assert_eq!(
         *core_start,
-        expected_plan_start(&id_in(core_start), "c", Some("core-stage1"))
+        expected_plan_start(&fx, &id_in(core_start), "c", Some("core-stage1"))
     );
 }
 
@@ -509,5 +509,8 @@ async fn workflow_changed_between_two_starts_stops_the_second_and_its_retry() {
     let starts = fx.af_start_lines();
     assert_eq!(starts.len(), 2, "{starts:?}");
     let slice_id = retried["retried"][0]["sliceId"].as_str().expect("slice id");
-    assert_eq!(starts[1], expected_plan_start(slice_id, "b", Some(AD_FLOW)));
+    assert_eq!(
+        starts[1],
+        expected_plan_start(&fx, slice_id, "b", Some(AD_FLOW))
+    );
 }

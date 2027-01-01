@@ -2880,7 +2880,12 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
     let refusal = json!({ "refused": "dirty_base", "message": "commit your changes first" });
-    fs::write(fx.root.join("refusal.json"), refusal.to_string()).expect("refusal");
+    let requested = json!({ "requested": "r", "origin": "card:app", "run": null });
+    fs::write(
+        fx.root.join("refusal.json"),
+        format!("{requested}\n{refusal}\n"),
+    )
+    .expect("refusal");
     let mut with_next = one_run(json!({}));
     with_next
         .as_array_mut()

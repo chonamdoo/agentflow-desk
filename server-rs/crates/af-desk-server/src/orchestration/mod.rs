@@ -9,6 +9,7 @@ pub mod fleet_runtime;
 pub mod home_binding;
 pub mod pm_mcp;
 pub mod pm_runtime;
+mod pm_spec;
 pub mod pm_work;
 pub mod pm_work_block;
 pub mod pm_work_plan;

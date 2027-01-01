@@ -88,6 +88,9 @@ run_json() {
       extra=$(printf '%s,"waiting":{"kind":"%s"}' "$extra" "$wk")
     fi
   fi
+  if [ -f "$d/worker_path" ]; then
+    extra=$(printf '%s,"worker":{"path":"%s"}' "$extra" "$(cat "$d/worker_path")")
+  fi
   printf '{"run":"%s","origin":"%s","host":%s,"provider":"%s","desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
     "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$provider" "$desired" "$(card_state_of "$1")" \
     "$(read_file "$d/attempt_n" 1)" "$(read_file "$d/turns" 0)" "$(cat "$d/worktree")" "$1" \
