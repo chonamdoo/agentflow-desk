@@ -631,7 +631,7 @@ impl TextOnlyModelExecutor for ScriptedExecutor {
 #[tokio::test]
 async fn r1_r2_r5_and_x9_x10_text_only_one_shot_and_deterministic_render() {
     assert!(provider_capabilities_for_harness("claude-code").text_only_one_shot);
-    assert!(!provider_capabilities_for_harness("codex").text_only_one_shot);
+    assert!(provider_capabilities_for_harness("codex").text_only_one_shot);
     assert!(!provider_capabilities_for_harness("agy").text_only_one_shot);
 
     let req = ModelOneShotRequest {
