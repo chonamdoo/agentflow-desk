@@ -164,6 +164,14 @@ export function VisualDecisionPanel({
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
       if (game) {
+        if (reason === "invalid_visual_decision") {
+          setStatus(
+            ko
+              ? "응답 형식이 맞지 않거나 화면을 볼 수 없습니다 · 다시 부르지 않았습니다. 직접 선택하거나 그림을 볼 수 있는 모델을 고르세요."
+              : "Invalid reply format or model cannot view images · not retried. Choose manually or pick a vision-capable model.",
+          );
+          return;
+        }
         if (reason === "video_unavailable") {
           setStatus(ko ? "새 영상 프레임을 확인할 수 없습니다" : "Fresh video frames unavailable");
           return;

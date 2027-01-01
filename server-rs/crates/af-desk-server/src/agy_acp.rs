@@ -246,6 +246,7 @@ enum AcpFailure {
     Exited,
     Silent(String),
     Protocol(String),
+    InvalidVisualDecision(String),
     Io(std::io::Error),
 }
 
@@ -290,7 +291,9 @@ impl AcpFailure {
                     format!("agy acp 프로세스가 응답 전에 종료되었습니다: {tail}")
                 }
             }
-            Self::Silent(message) | Self::Protocol(message) => message.clone(),
+            Self::Silent(message)
+            | Self::Protocol(message)
+            | Self::InvalidVisualDecision(message) => message.clone(),
             Self::Io(err) => format!("agy acp 통신 오류: {err}"),
         }
     }
@@ -4822,18 +4825,28 @@ async fn build_verified_acp_prompt_blocks(
     can_image_prompt: bool,
     allowed_roots: &[PathBuf],
 ) -> Result<Vec<Value>, AcpFailure> {
-    let requires_image =
-        plan.require_inline_image || matches!(plan.routing, Some(RoutingToolset::Boxing));
+    let is_boxing = matches!(plan.routing, Some(RoutingToolset::Boxing));
+    let requires_image = plan.require_inline_image || is_boxing;
     if requires_image && !can_image_prompt {
-        return Err(AcpFailure::Protocol(format!(
+        return Err(AcpFailure::InvalidVisualDecision(format!(
             "이 모델은 그림을 볼 수 없어 화면 판단을 실행하지 않았습니다. {}",
-            crate::providers::feature_flags::visual_decision_model_guidance()
+            crate::providers::feature_flags::visual_decision_model_guidance_for(
+                is_boxing,
+                Some(plan.provider),
+            )
         )));
     }
     let prompt_blocks =
-        build_acp_prompt_blocks(prompt, &plan.attachments, can_image_prompt, allowed_roots).await?;
+        build_acp_prompt_blocks(prompt, &plan.attachments, can_image_prompt, allowed_roots)
+            .await
+            .map_err(|err| match err {
+                AcpFailure::Protocol(msg) if requires_image => {
+                    AcpFailure::InvalidVisualDecision(msg)
+                }
+                other => other,
+            })?;
     if requires_image && !has_one_inline_image(&prompt_blocks) {
-        return Err(AcpFailure::Protocol(
+        return Err(AcpFailure::InvalidVisualDecision(
             "Visual decision requires one verified inline image".to_owned(),
         ));
     }
@@ -6519,6 +6532,14 @@ where
                 reason.error_code(),
                 reason.user_message(),
             )))
+        }
+        Err(TurnInterrupt::Failure(AcpFailure::InvalidVisualDecision(message))) => {
+            settle_child(&mut child, child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
+            state.end_team(TeamEnd::TurnStopped);
+            let _ = collect_stderr(stderr_task).await;
+            Err(state.attach_usage(CliTurnError::new("invalid_visual_decision", message)))
         }
         Err(TurnInterrupt::Failure(failure)) => {
             settle_child(&mut child, child_pgid, reap_grace).await;
@@ -12448,7 +12469,8 @@ done
         .await
         .expect_err("non-vision model must fail before prompt");
         assert!(
-            matches!(no_vision, AcpFailure::Protocol(msg) if msg.contains("그림을 볼 수 있는 모델"))
+            matches!(no_vision, AcpFailure::InvalidVisualDecision(ref msg) if msg.contains("그림을 볼 수 있는 모델") && !msg.contains("Antigravity")),
+            "expected InvalidVisualDecision excluding failed provider: {no_vision:?}"
         );
         let outside = build_verified_acp_prompt_blocks(
             &required_plan.prompt,
@@ -12458,7 +12480,7 @@ done
         )
         .await
         .expect_err("outside allowed root must be rejected");
-        assert!(matches!(outside, AcpFailure::Protocol(_)));
+        assert!(matches!(outside, AcpFailure::InvalidVisualDecision(_)));
         #[cfg(unix)]
         {
             let link_path = att_dir.join("link.png");
@@ -12473,7 +12495,7 @@ done
             )
             .await
             .expect_err("symlink image must be rejected");
-            assert!(matches!(symlink_err, AcpFailure::Protocol(_)));
+            assert!(matches!(symlink_err, AcpFailure::InvalidVisualDecision(_)));
         }
 
         let _ = std::fs::remove_dir_all(&root);

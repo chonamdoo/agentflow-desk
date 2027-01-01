@@ -6802,10 +6802,19 @@ async fn handle_bot_subroute(
                     ));
                 }
                 if !supported {
+                    let mode_for_msg = parsed_mode.unwrap_or(
+                        crate::bot_chat_runner::visual_decision::VisualDecisionMode::Horizontal,
+                    );
+                    let excluded = selection.as_ref().and_then(|sel| {
+                        crate::providers::SupportedProvider::from_id(&sel.provider).ok()
+                    });
                     return Some(ctx.err(
                         StatusCode::BAD_REQUEST,
                         "invalid_visual_decision",
-                        &crate::bot_chat_runner::visual_decision::unsupported_model_message(),
+                        &crate::bot_chat_runner::visual_decision::unsupported_model_message_for(
+                            mode_for_msg,
+                            excluded,
+                        ),
                     ));
                 }
             }

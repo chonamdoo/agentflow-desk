@@ -133,13 +133,7 @@ pub fn supports_subagent_stop(raw: &str) -> bool {
     capabilities_of(raw).is_some_and(|capabilities| capabilities.subagent_stop)
 }
 
-pub fn chooses_screen_action_by_move_calls(raw: &str) -> bool {
-    SupportedProvider::from_id(raw).is_ok_and(|provider| {
-        provider.descriptor().models.boxing_decision != super::VisualDecisionSupport::Unsupported
-    })
-}
-
-pub const UNSHIP_TRIGGER: &str = "Remove is_acp_visual_text_validation_disabled() and the TurnOutput::AcpEvents branch in DecisionFormat::for_output/configure once every ACP provider enforces JSON Schema structured output natively on session/prompt (ADR-0002 §2.3). After removal, bind the native ACP schema parameter directly.";
+pub const UNSHIP_TRIGGER: &str = "Remove UNSHIP_TRIGGER, is_acp_visual_text_validation_disabled(), supports_horizontal_visual_decision(), the wrapper functions in bot_chat_runner/visual_decision.rs (is_acp_text_validation_disabled, supports_horizontal), and the TurnOutput::AcpEvents branch in DecisionFormat::for_output/configure once every ACP provider enforces JSON Schema structured output natively on session/prompt (ADR-0002 §2.3). After removal, bind the native ACP schema parameter directly.";
 
 pub fn is_acp_visual_text_validation_disabled() -> bool {
     std::env::var("AFDESK_B_OFF").ok().as_deref() == Some("1")
@@ -147,10 +141,11 @@ pub fn is_acp_visual_text_validation_disabled() -> bool {
 }
 
 pub fn supports_horizontal_visual_decision(provider: SupportedProvider, model: &str) -> bool {
-    if !provider.supports_visual_decision(model) {
+    let desc = provider.descriptor();
+    if !desc.capabilities.images || !desc.models.visual_decision.supports(model) {
         return false;
     }
-    match provider.descriptor().turn.output {
+    match desc.turn.output {
         super::TurnOutput::Stream(_) => true,
         super::TurnOutput::AcpEvents => !is_acp_visual_text_validation_disabled(),
     }
@@ -160,18 +155,30 @@ pub fn supports_boxing_visual_decision(provider: SupportedProvider, model: &str)
     provider.supports_boxing_decision(model)
 }
 
-pub fn visual_decision_model_guidance() -> String {
+pub fn visual_decision_model_guidance_for(
+    boxing: bool,
+    excluded: Option<SupportedProvider>,
+) -> String {
+    let acp_off = is_acp_visual_text_validation_disabled();
     let names: Vec<&str> = SupportedProvider::ALL
         .into_iter()
-        .map(SupportedProvider::descriptor)
-        .filter(|descriptor| {
-            descriptor.capabilities.images
-                && descriptor.models.visual_decision != super::VisualDecisionSupport::Unsupported
+        .filter(|provider| Some(*provider) != excluded)
+        .filter_map(|provider| {
+            let desc = provider.descriptor();
+            if !desc.capabilities.images {
+                return None;
+            }
+            let supported = if boxing {
+                desc.models.boxing_decision != super::VisualDecisionSupport::Unsupported
+            } else {
+                desc.models.visual_decision != super::VisualDecisionSupport::Unsupported
+                    && (matches!(desc.turn.output, super::TurnOutput::Stream(_)) || !acp_off)
+            };
+            supported.then_some(desc.display_name)
         })
-        .map(|descriptor| descriptor.display_name)
         .collect();
     if names.is_empty() {
-        "그림을 볼 수 있는 모델을 선택해 주세요.".to_string()
+        "그림을 볼 수 있는 다른 모델을 선택해 주세요.".to_string()
     } else {
         format!(
             "그림을 볼 수 있는 모델({})을 선택해 주세요.",
@@ -407,7 +414,6 @@ mod tests {
         }
         assert!(capabilities_of("newcli").is_none());
         assert!(!supports_subagent_stop("newcli"));
-        assert!(!chooses_screen_action_by_move_calls("newcli"));
         assert!(!reads_project_skill_dir("newcli", ".agents/skills"));
         assert_eq!(sole_reader_of_project_skill_dir(".agents/skills"), None);
         assert_eq!(

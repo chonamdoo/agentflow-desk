@@ -1368,6 +1368,9 @@ fn classify(
         AcpFailure::Silent(message) | AcpFailure::Protocol(message) => {
             CliTurnError::new("cli_failed", message.clone())
         }
+        AcpFailure::InvalidVisualDecision(message) => {
+            CliTurnError::new("invalid_visual_decision", message.clone())
+        }
         AcpFailure::Io(err) => CliTurnError::new(
             "cli_failed",
             format!("{LABEL} CLI 출력을 읽지 못했습니다: {err}"),

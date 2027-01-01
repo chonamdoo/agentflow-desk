@@ -45,11 +45,21 @@ pub fn supports_mode_for_subscription(model: &ChatTurnModel, mode: VisualDecisio
         })
 }
 
-pub fn unsupported_model_message() -> String {
+pub fn unsupported_model_message_for(
+    mode: VisualDecisionMode,
+    excluded: Option<SupportedProvider>,
+) -> String {
     format!(
         "이 모델은 화면 판단을 사용할 수 없습니다. {}",
-        crate::providers::feature_flags::visual_decision_model_guidance()
+        crate::providers::feature_flags::visual_decision_model_guidance_for(
+            mode == VisualDecisionMode::Boxing,
+            excluded,
+        )
     )
+}
+
+pub fn unsupported_model_message() -> String {
+    unsupported_model_message_for(VisualDecisionMode::Horizontal, None)
 }
 
 fn canonical_answer(raw: &str) -> Result<String, CliTurnError> {
@@ -129,7 +139,10 @@ impl DecisionFormat {
                     && plan.skill_mcp.is_none()
                     && plan.readonly_mcp.is_none()
                     && plan.session_work_items_mcp.is_none()
-                    && plan.lsp_bridge_mcp.is_none() =>
+                    && plan.lsp_bridge_mcp.is_none()
+                    && plan.inline_report_mcp.is_none()
+                    && plan.fallback_todo_mcp.is_none()
+                    && plan.secret_request_mcp.is_none() =>
             {
                 plan.web_url = false;
                 plan.require_inline_image = true;
@@ -145,7 +158,10 @@ impl DecisionFormat {
                     && plan.skill_mcp.is_none()
                     && plan.readonly_mcp.is_none()
                     && plan.session_work_items_mcp.is_none()
-                    && plan.lsp_bridge_mcp.is_none() =>
+                    && plan.lsp_bridge_mcp.is_none()
+                    && plan.inline_report_mcp.is_none()
+                    && plan.fallback_todo_mcp.is_none()
+                    && plan.secret_request_mcp.is_none() =>
             {
                 plan.web_url = false;
                 plan.require_inline_image = true;
@@ -206,7 +222,16 @@ pub(super) async fn run(
         .model_selection
         .as_ref()
         .filter(|s| supports_mode_for_subscription(s, mode))
-        .ok_or_else(unsupported_model)?;
+        .ok_or_else(|| {
+            let excluded = turn
+                .model_selection
+                .as_ref()
+                .and_then(|s| SupportedProvider::from_id(&s.provider).ok());
+            CliTurnError::new(
+                "invalid_visual_decision",
+                unsupported_model_message_for(mode, excluded),
+            )
+        })?;
     let mut cli = BotCliTurn::resolve_without_context(runtime, turn).await?;
     if cli.cwd_kind != BotCwdKind::Isolated
         || cli.provider != selection.provider

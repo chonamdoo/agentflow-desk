@@ -2762,15 +2762,17 @@ mod tests {
         assert_eq!(agy.provider_label, "Antigravity");
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
+        let expected_acp_horizontal =
+            !crate::providers::feature_flags::is_acp_visual_text_validation_disabled();
         assert!(!agy.supports_boxing);
-        assert!(agy.supports_horizontal);
+        assert_eq!(agy.supports_horizontal, expected_acp_horizontal);
 
         let agy_neon = models
             .iter()
             .find(|m| m.provider == "agy" && m.model == "gemini-4-neon")
             .expect("agy neon model");
         assert!(agy_neon.supports_boxing);
-        assert!(agy_neon.supports_horizontal);
+        assert_eq!(agy_neon.supports_horizontal, expected_acp_horizontal);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2858,7 +2860,7 @@ mod tests {
 
     #[test]
     fn model_traits_are_sent_when_known_and_omitted_when_unknown_for_every_provider() {
-        use crate::providers::{SupportedProvider, VisualDecisionSupport};
+        use crate::providers::SupportedProvider;
 
         for provider in SupportedProvider::ALL {
             let models = super::with_model_traits(
@@ -2891,11 +2893,10 @@ mod tests {
                 .iter()
                 .map(|model| model["visualDecision"].as_bool().expect("visualDecision"))
                 .collect();
-            let expected = match provider.descriptor().models.visual_decision {
-                VisualDecisionSupport::EveryModel => vec![true; 5],
-                VisualDecisionSupport::ListedModels => vec![false, true, false, false, false],
-                VisualDecisionSupport::Unsupported => vec![false; 5],
-            };
+            let expected: Vec<bool> = ["alias", "gemini-4-neon", "never-seen", "Named", "Labelled"]
+                .into_iter()
+                .map(|id| provider.supports_visual_decision(id))
+                .collect();
             assert_eq!(visual, expected, "{}", provider.id());
         }
     }

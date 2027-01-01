@@ -9424,7 +9424,7 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     let mut awake_guard = None;
     let mut result: Result<BotTurnOutcome, CliTurnError> = async {
         if matches!(turn.origin, BotChatOrigin::Direct) {
-            let unsupported = turn.visual_decision
+            let unsupported = turn.visual_decision.is_some()
                 || turn.delegation.is_some()
                 || turn.improvement_phase.is_some()
                 || turn.pinned_skill.is_some()
@@ -9798,7 +9798,7 @@ pub fn claim_and_prepare_resumed_bot_message_turn(
         claimed.user_prompt
     );
     Ok(BotChatTurn {
-        visual_decision: false,
+        visual_decision: None,
         model_selection,
         subscription_only: true,
         effort_override,

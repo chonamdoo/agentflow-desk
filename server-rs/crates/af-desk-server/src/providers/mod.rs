@@ -4110,8 +4110,8 @@ impl SupportedProvider {
 
     /// Returns `true` when `model` may choose the next action from a screenshot.
     pub fn supports_visual_decision(self, model: &str) -> bool {
-        self.descriptor().capabilities.images
-            && self.descriptor().models.visual_decision.supports(model)
+        feature_flags::supports_horizontal_visual_decision(self, model)
+            || self.supports_boxing_decision(model)
     }
 
     /// Returns `true` when `model` may submit boxing moves over a routing tool.
