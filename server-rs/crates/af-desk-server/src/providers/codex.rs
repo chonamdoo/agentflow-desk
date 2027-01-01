@@ -1124,6 +1124,93 @@ fn is_safe_codex_bare_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn is_safe_shell_var_name(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn append_codex_external_stdio_mcp_server(
+    args: &mut Vec<String>,
+    env: &mut std::collections::BTreeMap<String, String>,
+    idx: usize,
+    srv: &crate::providers::ExternalMcpServer,
+) -> bool {
+    let crate::providers::ExternalMcpTransport::Stdio {
+        command,
+        args: srv_args,
+        env: srv_env,
+        secret_env_keys,
+        ..
+    } = &srv.transport
+    else {
+        return false;
+    };
+    let server_name = &srv.server_name;
+    let mut forwarded = Vec::new();
+    let mut inline_env = Vec::new();
+    for (k, v) in srv_env {
+        let is_secret = secret_env_keys.iter().any(|sk| sk == k) || af_redact::is_sensitive_key(k);
+        if is_secret || !is_safe_codex_bare_key(k) {
+            if !is_safe_shell_var_name(k) {
+                eprintln!(
+                    "MCP server {} left out of the turn: environment variable name is not safe for shell export",
+                    srv.install_id
+                );
+                return false;
+            }
+            forwarded.push((k.as_str(), v.as_str()));
+        } else {
+            inline_env.push((k.as_str(), v.as_str()));
+        }
+    }
+    if forwarded.is_empty() {
+        let quoted_cmd = serde_json::to_string(command).unwrap_or_else(|_| "\"\"".to_string());
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{server_name}.command={quoted_cmd}"));
+        let args_toml = serde_json::to_string(srv_args).unwrap_or_else(|_| "[]".to_string());
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{server_name}.args={args_toml}"));
+    } else {
+        let mut script = String::new();
+        let mut env_vars_to_forward = Vec::with_capacity(forwarded.len());
+        for (env_idx, (k, v)) in forwarded.into_iter().enumerate() {
+            let alias = format!(
+                "AFDESK_EXT_MCP_ENV_{idx}_{env_idx}_{}",
+                sanitize_codex_env_suffix(k)
+            );
+            script.push_str(&format!("{k}=${{{alias}?}}; export {k}; unset {alias}; "));
+            env.insert(alias.clone(), v.to_string());
+            env_vars_to_forward.push(alias);
+        }
+        script.push_str("exec \"$@\"");
+        let mut wrapper_args = Vec::with_capacity(srv_args.len() + 4);
+        wrapper_args.push("-c".to_string());
+        wrapper_args.push(script);
+        wrapper_args.push("sh".to_string());
+        wrapper_args.push(command.clone());
+        wrapper_args.extend(srv_args.iter().cloned());
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{server_name}.command=\"/bin/sh\""));
+        let args_toml = serde_json::to_string(&wrapper_args).unwrap_or_else(|_| "[]".to_string());
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{server_name}.args={args_toml}"));
+        let vars_toml =
+            serde_json::to_string(&env_vars_to_forward).unwrap_or_else(|_| "[]".to_string());
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{server_name}.env_vars={vars_toml}"));
+    }
+    for (k, v) in inline_env {
+        let quoted_v = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{server_name}.env.{k}={quoted_v}"));
+    }
+    true
+}
+
 fn append_codex_external_mcp_servers(
     args: &mut Vec<String>,
     env: &mut std::collections::BTreeMap<String, String>,
@@ -1135,43 +1222,9 @@ fn append_codex_external_mcp_servers(
             continue;
         }
         match &srv.transport {
-            crate::providers::ExternalMcpTransport::Stdio {
-                command,
-                args: srv_args,
-                env: srv_env,
-                secret_env_keys,
-                ..
-            } => {
-                let quoted_cmd =
-                    serde_json::to_string(command).unwrap_or_else(|_| "\"\"".to_string());
-                args.push("-c".to_string());
-                args.push(format!("mcp_servers.{server_name}.command={quoted_cmd}"));
-                let args_toml =
-                    serde_json::to_string(srv_args).unwrap_or_else(|_| "[]".to_string());
-                args.push("-c".to_string());
-                args.push(format!("mcp_servers.{server_name}.args={args_toml}"));
-                let mut env_vars_to_forward = Vec::new();
-                for (k, v) in srv_env {
-                    let is_secret =
-                        secret_env_keys.iter().any(|sk| sk == k) || af_redact::is_sensitive_key(k);
-                    if is_secret {
-                        env.insert(k.clone(), v.clone());
-                        env_vars_to_forward.push(k.clone());
-                    } else if is_safe_codex_bare_key(k) {
-                        let quoted_v =
-                            serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
-                        args.push("-c".to_string());
-                        args.push(format!("mcp_servers.{server_name}.env.{k}={quoted_v}"));
-                    } else {
-                        env.insert(k.clone(), v.clone());
-                        env_vars_to_forward.push(k.clone());
-                    }
-                }
-                if !env_vars_to_forward.is_empty() {
-                    let vars_toml = serde_json::to_string(&env_vars_to_forward)
-                        .unwrap_or_else(|_| "[]".to_string());
-                    args.push("-c".to_string());
-                    args.push(format!("mcp_servers.{server_name}.env_vars={vars_toml}"));
+            crate::providers::ExternalMcpTransport::Stdio { .. } => {
+                if !append_codex_external_stdio_mcp_server(args, env, idx, srv) {
+                    continue;
                 }
             }
             crate::providers::ExternalMcpTransport::Http {

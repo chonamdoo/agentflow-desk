@@ -493,15 +493,41 @@ done
         .position(|a| a == "mcp_servers.ext-bot-http.url=\"https://mcp.example.com/bot-a\"")
         .expect("ext-bot-http url");
     assert!(http_url_pos < sep_pos);
+    let global_env_vars_arg = codex_spec
+        .args
+        .iter()
+        .find(|a| a.starts_with("mcp_servers.ext-global.env_vars="))
+        .expect("ext-global env_vars");
+    let global_aliases: Vec<String> = serde_json::from_str(
+        global_env_vars_arg
+            .strip_prefix("mcp_servers.ext-global.env_vars=")
+            .expect("prefix"),
+    )
+    .expect("env_vars json");
+    assert_eq!(global_aliases.len(), 1);
+    let global_alias = &global_aliases[0];
+    assert!(
+        global_alias.starts_with("AFDESK_EXT_MCP_ENV_")
+            && global_alias.ends_with("_GLOBAL_MCP_TOKEN"),
+        "unexpected alias: {global_alias}"
+    );
+    assert_eq!(
+        codex_spec.env.get(global_alias).map(String::as_str),
+        Some("secret-global-token-001")
+    );
+    assert!(!codex_spec.env.contains_key("GLOBAL_MCP_TOKEN"));
     assert!(
         codex_spec
             .args
             .iter()
-            .any(|a| a == "mcp_servers.ext-global.env_vars=[\"GLOBAL_MCP_TOKEN\"]")
+            .any(|a| a == "mcp_servers.ext-global.command=\"/bin/sh\"")
     );
-    assert_eq!(
-        codex_spec.env.get("GLOBAL_MCP_TOKEN").map(String::as_str),
-        Some("secret-global-token-001")
+    assert!(
+        codex_spec.args.iter().any(|a| {
+            a.starts_with("mcp_servers.ext-global.args=")
+                && a.contains(&format!("GLOBAL_MCP_TOKEN=${{{global_alias}?}}; export GLOBAL_MCP_TOKEN; unset {global_alias};"))
+                && a.contains("exec \\\"$@\\\"")
+        })
     );
     assert!(
         !codex_spec
@@ -1141,7 +1167,7 @@ set -eu
 for a in "$@"; do
   printf '%s\n' "$a" >> "{}"
 done
-printf '%s\n' "${{E2E_TOKEN:-}}" > "{}"
+/usr/bin/env > "{}"
 printf '%s\n' '{{"type":"thread.started","thread_id":"cx-e2e-1"}}'
 printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"codex ok"}}}}'
 "#,
@@ -1190,14 +1216,33 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let codex_argv = fs::read_to_string(&codex_argv_log).expect("codex argv");
-    assert!(codex_argv.contains("mcp_servers.ext-e2e.command=\"echo\""));
-    assert!(codex_argv.contains("mcp_servers.ext-e2e.env_vars=[\"E2E_TOKEN\"]"));
+    let codex_env_raw = fs::read_to_string(&codex_env_log).expect("codex env");
+    let e2e_env_vars_line = codex_argv
+        .lines()
+        .find(|l| l.starts_with("mcp_servers.ext-e2e.env_vars="))
+        .expect("ext-e2e env_vars");
+    let e2e_aliases: Vec<String> = serde_json::from_str(
+        e2e_env_vars_line
+            .strip_prefix("mcp_servers.ext-e2e.env_vars=")
+            .expect("prefix"),
+    )
+    .expect("aliases json");
+    assert_eq!(e2e_aliases.len(), 1);
+    let e2e_alias = &e2e_aliases[0];
+    assert!(
+        e2e_alias.starts_with("AFDESK_EXT_MCP_ENV_") && e2e_alias.ends_with("_E2E_TOKEN"),
+        "unexpected alias: {e2e_alias}"
+    );
+    assert!(codex_argv.contains("mcp_servers.ext-e2e.command=\"/bin/sh\""));
+    assert!(codex_argv.contains(&format!(
+        "E2E_TOKEN=${{{e2e_alias}?}}; export E2E_TOKEN; unset {e2e_alias};"
+    )));
     assert!(!codex_argv.contains("live-turn-vault-secret-999"));
-    assert_eq!(
-        fs::read_to_string(&codex_env_log)
-            .expect("codex env")
-            .trim(),
-        "live-turn-vault-secret-999"
+    assert!(!codex_env_raw.lines().any(|l| l.starts_with("E2E_TOKEN=")));
+    assert!(
+        codex_env_raw
+            .lines()
+            .any(|l| l == format!("{e2e_alias}=live-turn-vault-secret-999"))
     );
 
     drop(db);
@@ -4266,6 +4311,404 @@ async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_re
     }
 
     srv.shutdown();
+}
+
+#[tokio::test]
+async fn codex_stdio_secret_env_is_isolated_per_server_and_rejects_unsafe_names() {
+    use af_desk_server::providers::{EffectiveInstructions, ExternalMcpAttachment, TurnLauncher};
+    use std::collections::BTreeMap;
+
+    fn parse_codex_server_cfg(
+        argv_lines: &[String],
+        server_name: &str,
+    ) -> (String, Vec<String>, Vec<String>) {
+        let prefix = format!("mcp_servers.{server_name}.");
+        let mut command = None;
+        let mut args = None;
+        let mut env_vars = Vec::new();
+        for line in argv_lines {
+            let Some(rest) = line.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let Some(raw) = rest.strip_prefix("command=") {
+                command = Some(serde_json::from_str::<String>(raw).expect("cmd json"));
+            } else if let Some(raw) = rest.strip_prefix("args=") {
+                args = Some(serde_json::from_str::<Vec<String>>(raw).expect("args json"));
+            } else if let Some(raw) = rest.strip_prefix("env_vars=") {
+                env_vars = serde_json::from_str::<Vec<String>>(raw).expect("env_vars json");
+            }
+        }
+        (command.expect("command"), args.expect("args"), env_vars)
+    }
+
+    fn parse_env_dump(raw: &str) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+        map
+    }
+
+    async fn run_order(label: &str, order: &[(&str, &str, &str)]) {
+        let dir = temp_dir(label);
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
+        );
+        let state = Arc::new(af_desk_server::routes_batch3::Batch3State::default());
+        let vault = Arc::new(af_desk_server::vault::ServerVault::new_for_runtime(Some(
+            dir.clone(),
+        )));
+        let dump_env_script =
+            write_executable_script(&dir, "dump-mcp-env", "#!/bin/sh\n/usr/bin/env\n");
+
+        for (idx, (install_id, env_key, env_val)) in order.iter().enumerate() {
+            let mut refs = serde_json::Map::new();
+            if !env_key.is_empty() {
+                let tok_key = format!(
+                    "mcp.{install_id}.env.0123456789abcdef.{}",
+                    &af_desk_db::write::sha256_lower_hex(env_key.as_bytes())[..24]
+                );
+                vault
+                    .set_secret(
+                        &tok_key,
+                        env_val,
+                        af_desk_server::vault::PersistenceMode::MemoryOnly,
+                    )
+                    .expect("set secret");
+                refs.insert(
+                    (*env_key).to_string(),
+                    Value::String(format!("vault:{tok_key}")),
+                );
+            }
+            db.upsert_mcp_install(&json!({
+                "installId": install_id,
+                "catalogId": "custom",
+                "name": install_id,
+                "publisher": "test",
+                "trustTier": "community_pinned",
+                "category": "dev_code",
+                "transport": "stdio",
+                "riskTier": "read_only",
+                "pinnedVersion": "1.0.0",
+                "enabled": true,
+                "ownerConfirmed": true,
+                "specWithoutSecrets": {
+                    "type": "stdio",
+                    "command": dump_env_script.display().to_string(),
+                    "args": [install_id]
+                },
+                "vaultRefs": Value::Object(refs),
+                "targetProviders": ["codex"],
+                "targetBotIds": []
+            }))
+            .expect("upsert");
+            db.with_conn(|conn| {
+                let ts = 1_700_000_000_000i64 + (idx as i64) * 1000;
+                conn.execute(
+                    "UPDATE mcp_marketplace_installs SET installed_at = ?1 WHERE install_id = ?2",
+                    af_desk_db::rusqlite::params![ts, install_id],
+                )
+                .expect("update installed_at");
+                Ok(())
+            })
+            .expect("conn");
+            let (_, cas) = db
+                .get_mcp_install_with_snapshot(install_id)
+                .expect("cas snapshot");
+            db.record_mcp_install_test_result(
+                install_id,
+                true,
+                None,
+                Some(&"e".repeat(64)),
+                &[json!({ "name": format!("tool_{idx}"), "description": "Tool" })],
+                &cas,
+            )
+            .expect("mark tested")
+            .expect("cas match");
+        }
+
+        state.set_vault(Some(vault));
+        let realtime = Arc::new(af_desk_server::event_hub::Batch4State::default());
+        let codex_argv_log = dir.join("codex-argv.log");
+        let codex_env_log = dir.join("codex-env.log");
+        let codex_cli = write_executable_script(
+            &dir,
+            "fake-codex",
+            &format!(
+                r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+set -eu
+for a in "$@"; do
+  printf '%s\n' "$a" >> "{}"
+done
+/usr/bin/env > "{}"
+printf '%s\n' '{{"type":"thread.started","thread_id":"cx-5205"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"codex ok"}}}}'
+"#,
+                codex_argv_log.display(),
+                codex_env_log.display()
+            ),
+        );
+        *state.env.test_provider_bin.lock().expect("lock") = Some(codex_cli);
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "autonomy": "auto",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create codex session");
+        let turn = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "hello" }),
+                TurnOrigin::Host,
+            )
+            .expect("append turn");
+        spawn_session_turn(SpawnTurnParams {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state.session),
+            realtime: Arc::clone(&realtime),
+            data_dir: dir.clone(),
+            session: sess.clone(),
+            thread_id: turn["threadId"].as_str().expect("tid").to_string(),
+            turn_id: turn["turnId"].as_str().expect("trid").to_string(),
+            prompt: "hello".to_string(),
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+            turn_wake: None,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while db.get_session(&sess.id).expect("sess").status != "idle" {
+            assert!(tokio::time::Instant::now() < deadline, "codex turn timeout");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let argv_raw = fs::read_to_string(&codex_argv_log).expect("argv");
+        let argv_lines: Vec<String> = argv_raw.lines().map(ToString::to_string).collect();
+        let codex_env = parse_env_dump(&fs::read_to_string(&codex_env_log).expect("env"));
+
+        assert!(
+            !codex_env.contains_key("API_KEY"),
+            "{label}: API_KEY leaked to codex env"
+        );
+        assert!(
+            !codex_env.contains_key("OPENAI_API_KEY"),
+            "{label}: OPENAI_API_KEY leaked to codex env"
+        );
+        for secret in ["MARK_ALPHA_111", "MARK_BETA_222", "MARK_OPENAI_333"] {
+            assert!(
+                !argv_raw.contains(secret),
+                "{label}: secret {secret} leaked in argv"
+            );
+        }
+
+        for (install_id, env_key, env_val) in order {
+            let (cmd, args, env_vars) = parse_codex_server_cfg(&argv_lines, install_id);
+            if env_key.is_empty() {
+                assert_eq!(
+                    cmd,
+                    dump_env_script.display().to_string(),
+                    "{label}: {install_id}"
+                );
+                assert_eq!(
+                    args,
+                    vec![(*install_id).to_string()],
+                    "{label}: {install_id}"
+                );
+                assert!(env_vars.is_empty(), "{label}: {install_id}");
+                continue;
+            }
+            assert_eq!(cmd, "/bin/sh", "{label}: {install_id}");
+            assert!(!env_vars.is_empty(), "{label}: {install_id}");
+            let mut child_cmd = std::process::Command::new(&cmd);
+            child_cmd.args(&args).env_clear();
+            for var in &env_vars {
+                let val = codex_env
+                    .get(var)
+                    .unwrap_or_else(|| panic!("{label}: missing alias {var}"));
+                child_cmd.env(var, val);
+            }
+            let out = child_cmd.output().expect("run wrapper");
+            assert!(
+                out.status.success(),
+                "{label}: {install_id} wrapper failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let child_env = parse_env_dump(&String::from_utf8_lossy(&out.stdout));
+            assert_eq!(
+                child_env.get(*env_key).map(String::as_str),
+                Some(*env_val),
+                "{label}: {install_id} got wrong {env_key}: {child_env:?}"
+            );
+            assert!(
+                !child_env
+                    .keys()
+                    .any(|k| k.starts_with("AFDESK_EXT_MCP_ENV_")),
+                "{label}: {install_id} leaked alias to child: {child_env:?}"
+            );
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    run_order(
+        "5205-alpha-first",
+        &[
+            ("srv-plain", "", ""),
+            ("srv-beta", "API_KEY", "MARK_BETA_222"),
+            ("srv-alpha", "API_KEY", "MARK_ALPHA_111"),
+            ("srv-openai", "OPENAI_API_KEY", "MARK_OPENAI_333"),
+        ],
+    )
+    .await;
+    run_order(
+        "5205-beta-first",
+        &[
+            ("srv-plain", "", ""),
+            ("srv-alpha", "API_KEY", "MARK_ALPHA_111"),
+            ("srv-beta", "API_KEY", "MARK_BETA_222"),
+            ("srv-openai", "OPENAI_API_KEY", "MARK_OPENAI_333"),
+        ],
+    )
+    .await;
+
+    let inj_dir = temp_dir("5205-inject");
+    let sentinel = inj_dir.join("pwned");
+    let unsafe_key = format!("X;touch {}", sentinel.display());
+    let mut bad_env = BTreeMap::new();
+    bad_env.insert(unsafe_key.clone(), "SECRET_INJECT_1".to_string());
+    let mut hyphen_env = BTreeMap::new();
+    hyphen_env.insert("MY-KEY".to_string(), "SECRET_HYPHEN_2".to_string());
+    let mut ok_env = BTreeMap::new();
+    ok_env.insert("API_KEY".to_string(), "MARK_OK_999".to_string());
+    let attachment = ExternalMcpAttachment {
+        servers: vec![
+            ExternalMcpServer {
+                install_id: "srv-inject".to_string(),
+                server_name: "srv-inject".to_string(),
+                display_name: "Inject".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["bad_tool".to_string()],
+                transport: ExternalMcpTransport::Stdio {
+                    command: "/usr/bin/true".to_string(),
+                    args: vec![],
+                    env: bad_env,
+                    secret_env_keys: vec![unsafe_key],
+                    cwd: None,
+                },
+            },
+            ExternalMcpServer {
+                install_id: "srv-hyphen".to_string(),
+                server_name: "srv-hyphen".to_string(),
+                display_name: "Hyphen".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["hyphen_tool".to_string()],
+                transport: ExternalMcpTransport::Stdio {
+                    command: "/usr/bin/true".to_string(),
+                    args: vec![],
+                    env: hyphen_env,
+                    secret_env_keys: vec!["MY-KEY".to_string()],
+                    cwd: None,
+                },
+            },
+            ExternalMcpServer {
+                install_id: "srv-ok".to_string(),
+                server_name: "srv-ok".to_string(),
+                display_name: "Ok".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["ok_tool".to_string()],
+                transport: ExternalMcpTransport::Stdio {
+                    command: "/usr/bin/env".to_string(),
+                    args: vec![],
+                    env: ok_env,
+                    secret_env_keys: vec!["API_KEY".to_string()],
+                    cwd: None,
+                },
+            },
+        ],
+        mcp_config_path: None,
+    };
+    let instructions = TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+    let account_env = AccountRuntimeEnv::default();
+    let launch = af_desk_server::providers::CodexAdapter.launch(&TurnRequest {
+        prompt: "check",
+        resume_token: None,
+        model: None,
+        effort: None,
+        service_tier: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::FullBypass,
+            false,
+        ),
+        isolation: IsolationScope::Session,
+        account_env: &account_env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
+        inline_report_mcp: None,
+        fallback_todo_mcp: None,
+        secret_request_mcp: None,
+        skill_mcp: None,
+        external_mcp: Some(attachment),
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    let spec = launch.spawn_spec();
+    assert!(
+        !spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.srv-inject.")),
+        "srv-inject must be omitted: {:?}",
+        spec.args
+    );
+    assert!(
+        !spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.srv-hyphen.")),
+        "srv-hyphen must be omitted: {:?}",
+        spec.args
+    );
+    assert!(
+        !spec
+            .env
+            .values()
+            .any(|v| v == "SECRET_INJECT_1" || v == "SECRET_HYPHEN_2")
+    );
+    assert!(!sentinel.exists(), "injection sentinel must not exist");
+    let (ok_cmd, ok_args, ok_vars) = parse_codex_server_cfg(&spec.args, "srv-ok");
+    let mut ok_child = std::process::Command::new(&ok_cmd);
+    ok_child.args(&ok_args).env_clear();
+    for var in &ok_vars {
+        ok_child.env(var, spec.env.get(var).expect("ok alias"));
+    }
+    let ok_out = ok_child.output().expect("run srv-ok wrapper");
+    assert!(ok_out.status.success());
+    let ok_child_env = parse_env_dump(&String::from_utf8_lossy(&ok_out.stdout));
+    assert_eq!(
+        ok_child_env.get("API_KEY").map(String::as_str),
+        Some("MARK_OK_999")
+    );
+    assert!(
+        !ok_child_env
+            .keys()
+            .any(|k| k.starts_with("AFDESK_EXT_MCP_ENV_"))
+    );
+    let _ = fs::remove_dir_all(&inj_dir);
 }
 
 #[tokio::test]
