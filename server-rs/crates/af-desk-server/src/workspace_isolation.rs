@@ -1313,7 +1313,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn workspace_write_lease_serializes_same_canonical_cwd() {
         let base =
             std::env::temp_dir().join(format!("af-ws-lease-{}", af_desk_db::write::new_uuid()));
@@ -1329,6 +1329,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(!acquired.load(std::sync::atomic::Ordering::SeqCst));
         drop(lease1);
+        tokio::task::yield_now().await;
         waiter.await.expect("waiter");
         assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
 
@@ -1382,7 +1383,7 @@ mod tests {
                 .await
             }
         });
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         {
             let recorded = states.lock().expect("states");
             assert_eq!(

@@ -3800,7 +3800,7 @@ impl BotCliTurn {
                             None,
                             json!({
                                 "botId": self.bot_id,
-                                "conversationId": thread_id,
+                                "conversationId": cancel_ctx.conversation_id,
                                 "messageId": cancel_ctx.progress_message_id,
                                 "phase": "waiting_workspace",
                                 "label": wait_update.label(),

@@ -2031,7 +2031,143 @@ async fn g6a_e2e_http_and_ws_never_expose_resume_token_hash_or_epoch() {
         assert_no_resume_leak(frame, sentinel);
     }
 
+    let snf_ready = logs.join("snf-ready");
+    let snf_release = logs.join("snf-release");
+    let snf_script = mock_acp_script(&logs, "snf_clean_then_ok", sentinel, None, &[]).replace(
+        r#"emit({"jsonrpc":"2.0","id":mid,"error":{"code":-32002,"message":"session not found"}})"#,
+        &format!(
+            "open({:?}, 'w').write('1')\n            while not os.path.exists({:?}): time.sleep(0.005)\n            emit({{\"jsonrpc\":\"2.0\",\"id\":mid,\"error\":{{\"code\":-32002,\"message\":\"session not found\"}}}})",
+            snf_ready.to_string_lossy(),
+            snf_release.to_string_lossy()
+        ),
+    );
+    let snf_cli = root.join("fake-snf-provider.py");
+    write_executable(&snf_cli, &snf_script);
+    fixture.server.set_test_provider_bin(Some(snf_cli));
+
+    let wait_cwd = af_desk_server::workspace_isolation::ensure_bot_workspace_dir(
+        &fixture.root.join("data"),
+        "bot-g6a-e2e",
+    )
+    .expect("ensure bot workspace");
+    let (st_reseed, reseed_sent, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/bot-g6a-e2e/messages",
+            json!({ "conversationId": "conv-g6a", "content": "hello 3 reseed wait" }),
+        )
+        .await;
+    assert_eq!(st_reseed, StatusCode::CREATED, "{reseed_sent}");
+    let reseed_assistant_id = reseed_sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("reseed assistant id")
+        .to_string();
+
+    let ready_deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !snf_ready.exists() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "session/resume gate was not reached"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (lease_tx, lease_rx) = oneshot::channel();
+    let grabber_cwd = wait_cwd.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Some(lease) =
+                af_desk_server::workspace_isolation::try_acquire_workspace_write_lease(&grabber_cwd)
+            {
+                let _ = lease_tx.send(lease);
+                break;
+            }
+            tokio::time::sleep(Duration::from_micros(500)).await;
+        }
+    });
+    fs::write(&snf_release, "1").expect("release snf gate");
+    let held_lease = tokio::time::timeout(TIMEOUT, lease_rx)
+        .await
+        .expect("lease grab timed out")
+        .expect("lease grab channel closed");
+
+    let mut wait_event: Option<(Option<String>, Option<String>)> = None;
+    let wait_deadline = tokio::time::Instant::now() + TIMEOUT;
+    while tokio::time::Instant::now() < wait_deadline && wait_event.is_none() {
+        let remaining = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(remaining, ws.next()).await
+        else {
+            break;
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let events: Vec<&Value> = if frame["type"] == "events" {
+            frame["events"]
+                .as_array()
+                .map(|a| a.iter().collect())
+                .unwrap_or_default()
+        } else {
+            vec![&frame]
+        };
+        for ev in events {
+            let payload = if ev.get("payload").is_some() {
+                &ev["payload"]
+            } else {
+                ev
+            };
+            if payload["botId"].as_str() == Some("bot-g6a-e2e")
+                && payload["phase"].as_str() == Some("waiting_workspace")
+            {
+                wait_event = Some((
+                    payload["messageId"].as_str().map(str::to_string),
+                    payload["conversationId"].as_str().map(str::to_string),
+                ));
+            }
+        }
+    }
+    drop(held_lease);
+    let wait_event = wait_event.expect("must emit waiting_workspace event on :reseed");
+    let mut reseed_done = false;
+    let done_deadline = tokio::time::Instant::now() + TIMEOUT;
+    while tokio::time::Instant::now() < done_deadline && !reseed_done {
+        let remaining = done_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(remaining, ws.next()).await
+        else {
+            break;
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let events: Vec<&Value> = if frame["type"] == "events" {
+            frame["events"]
+                .as_array()
+                .map(|a| a.iter().collect())
+                .unwrap_or_default()
+        } else {
+            vec![&frame]
+        };
+        for ev in events {
+            let payload = if ev.get("payload").is_some() {
+                &ev["payload"]
+            } else {
+                ev
+            };
+            if payload["messageId"].as_str() == Some(reseed_assistant_id.as_str())
+                && payload["phase"].as_str() == Some("done")
+            {
+                reseed_done = true;
+            }
+        }
+    }
     fixture.finish().await;
+    assert_eq!(
+        wait_event,
+        (
+            Some(reseed_assistant_id.clone()),
+            Some("conv-g6a".to_string())
+        )
+    );
+    assert!(reseed_done, "reseed turn must finish with done over WS");
 }
 
 fn assert_no_resume_leak(surface: &str, sentinel: &str) {
