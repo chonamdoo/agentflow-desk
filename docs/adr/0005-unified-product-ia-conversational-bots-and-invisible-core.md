@@ -6,7 +6,7 @@ scope: agentflow-desk, design/SPEC, docs/adr
 
 # ADR-0005: 단일 제품 IA, 지속 대화형 봇, 프로젝트 경계 없는 봇·스킬 및 비가시 코어 경계
 
-> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 봇 라우트 `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`, 봇·룸 실행 `bot_chat_runner.rs`·`room_runner.rs`, 행동 단위 승인 분류 `af-desk-db/src/bot_policy.rs`, 오케스트레이션 라우트 `routes_batch3/sessions_inbox_orch.rs`(`handle_orchestration`), 코딩 위임 `features/af_cli/delegation.rs`다. `schema-p4.ts`의 표는 SQL 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261124185815_p4_p45_bot_platform/`이 정의한다. `prompts.ts`·`http-text-executor.ts`·`af-projects.ts`와 `app/apps/server/test/**` 시험의 Rust 대응은 [미확인]. `app/apps/runner` 경로는 이후 삭제되어 `app/apps/web`만 남아 있다. 아래 본문의 경로는 결정 당시 근거로 둔다.
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 봇 라우트 `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`, 봇·룸 실행 `bot_chat_runner.rs`·`room_runner.rs`, 행동 단위 승인 분류 `af-desk-db-bots/src/bot_policy.rs`(`decide`), 오케스트레이션 라우트 `routes_batch3/sessions_inbox_orch.rs`(`handle_orchestration`), 코딩 위임 `features/af_cli/delegation.rs`다. `schema-p4.ts`의 표는 SQL 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261124185815_p4_p45_bot_platform/`이 정의한다. 역할 프롬프트는 `session_runner.rs`(`build_pm_role_prompt`, `build_orchestrator_role_prompt`), 프로젝트 도구 3종(`list_registered_projects`, `inspect_project_status`, `read_project_file`)의 입력 형식은 `af-desk-db-bots/src/tool_schema.rs`, 등록 프로젝트 읽기는 `af-desk-db-base/src/projection.rs`(`registered_projects`)에 있다. `app/apps/server/test/**` 시험은 삭제됐고 시험별 대응은 [미확인]. `app/apps/runner` 경로는 이후 삭제되어 `app/apps/web`만 남아 있다. 아래 본문의 경로는 결정 당시 근거로 둔다.
 
 4-모델 적대적 리뷰(최종 중재자 GPT-6.2-Astra High, 로컬 CLI 기반 Claude Opus High, Gemini 4 Carbon High, Gemini 4 Neon XHigh)를 거쳐 확정한 AgentFlow Desk의 단일 제품 정보구조(IA), 지속 대화형 봇 런타임, 프로젝트 경계 없는 봇·스킬 운용, 행동 단위 승인 UX 및 내부 코어 용어 격리 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 삭제 가능한 하네스·순수 Rust 코어(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`), UI 문구·명칭 기준(`docs/adr/0003-ui-copy-and-naming.md`), 봇 팩·라우팅·코딩 위임 경화(`docs/adr/0004-bot-templates-routing-coding-delegation-and-channels.md`), 코딩 계약(`design/SPEC/CONTRACTS.md` §18·§20·§21·§25·§26), 비코딩 봇 불변식(`design/SPEC/P4-BOT-PLATFORM.md`), 다중 프로젝트 계약(`design/SPEC/M3.md`)과 함께 적용한다.
 
@@ -197,10 +197,10 @@ scope: agentflow-desk, design/SPEC, docs/adr
 
 ### 5.2 보존할 불변식
 
-1. **코딩 단일 코어 정본 (`CONTRACTS.md:553,1134`, `AGENTS.md` §3):** `af` 호출기는 `app/apps/server/src/af/invoke.ts` 단일 파일뿐이다. 사람의 보드 조작은 `af-board/1`의 `actions[].argv`를 그대로 사용하고 `AF_HUMAN_SURFACE=1`은 실제 사람 조작에만 붙인다. 코딩 완료는 `run.done`, 머지 가능 여부는 현재 보드 상태, 실제 머지는 기대 SHA(`--match-head-commit`)에 결속한다. 채팅 답변·프로세스 종료·비코딩 `deliverable.sealed`가 코딩 완료를 만들 수 없다.
+1. **코딩 단일 코어 정본 (`CONTRACTS.md:553,1134`, `AGENTS.md` §3):** `af` 호출기는 `server-rs/crates/af-desk-server/src/af_exec.rs` 하나다. 사람의 보드 조작은 `af-board/1`의 `actions[].argv`를 그대로 사용하고 `AF_HUMAN_SURFACE=1`은 실제 사람 조작에만 붙인다. 코딩 완료는 `run.done`, 머지 가능 여부는 현재 보드 상태, 실제 머지는 기대 SHA(`--match-head-commit`)에 결속한다. 채팅 답변·프로세스 종료·비코딩 `deliverable.sealed`가 코딩 완료를 만들 수 없다.
 2. **역할과 코딩 위임 (`CONTRACTS.md:1145`, `pm/propose.ts:14`, `pm/sessions.ts:107`):** 프로젝트의 `propose_code`는 `user` 출처 전용 영구 읽기 전용(`readOnly: true`, `af` 호출 0회)이며, 프로젝트 코딩 시작은 기존 `start_session` 경로를 유지한다. 봇의 코드 변경은 `bots/af-delegation`으로만 위임하며 `[repoId, rawTask, rawAcceptance]` 원문 해시, `(runId, stepId)` 결속, 전역 고유 `stepId`, 결정적 UUIDv5 `requestId`, 1회용 승인 CAS 소비, 새 board·summary·watch 검증, `test-tamper-gate` 및 8필드 `AfRunReceipt`를 보존한다.
 3. **정지와 복원 (`CONTRACTS.md:1018,1157`):** Desk 봇 비상 정지(`estop`)는 진행 중인 코딩 `af` run에 `af abort`를 보내지 않는다(`M-07`). 사람의 코딩 중단·보류는 대화 큐를 거치지 않고 §7.2 직접 호출을 유지한다. 단일 Drizzle DB(`<home>/agentflow.db`) 및 복원 시 5항목 원자적 정화(`policy_epoch` 상향, 미결 승인/티켓 `void`, 불확실 부작용 `uncertain`+`NEEDS_YOU`, 루틴 `paused`, `estop` 보존)를 유지한다. 등급 C·D(macOS 등) 환경에서는 §21의 취소 보장 한계 안내 문구와 `M4` 보장 등급 배지를 기본 화면에 그대로 표시한다.
-4. **린트와 용어 경계 (`app/scripts/lint-single-core.mjs:32`, `app/scripts/lint-anti-slop.mjs:78`):** `lint-single-core` 5개 규칙과 `lint-anti-slop` 기존 9개 규칙을 유지한다. 기본 화면 금지어 검사를 셸·프로젝트·봇·확인·번역·서버 표시 문구·런타임 응답 지침으로 확장하고 `LEGACY_P4_UI_ALLOWLIST` 8개 파일 면제를 제거한다. `NEEDS_YOU`는 사람이 할 일로, 비코딩 파일은 `보고서 열기`로, 코딩 증거 부족은 `변경 검증 대기`로 표시하되 명시적으로 연 `진단`, 프로토콜 원문, 사용자 입력·코드 인용은 원문을 보존한다. 외부 영감 제품명 금지(`L13`)도 유지한다.
+4. **린트와 용어 경계:** 단일 코어 경계는 `af-adr-lint`의 저장소 검사(`--check-repo-guards`)가 지킨다. 결정 당시의 `lint-single-core.mjs`와 `lint-anti-slop.mjs`는 삭제됐다. 기본 화면 금지어 규칙은 셸·프로젝트·봇·확인·번역·서버 표시 문구·런타임 응답 지침에 모두 적용한다. `NEEDS_YOU`는 사람이 할 일로, 비코딩 파일은 `보고서 열기`로, 코딩 증거 부족은 `변경 검증 대기`로 표시하되 명시적으로 연 `진단`, 프로토콜 원문, 사용자 입력·코드 인용은 원문을 보존한다. 외부 영감 제품명 금지(`L13`)도 유지한다.
 
 ---
 
@@ -214,10 +214,10 @@ scope: agentflow-desk, design/SPEC, docs/adr
 
 ### 결과 및 검증 규율 (Consequences)
 
-- **계약 선행 및 모델 불변:** `DC1`–`DC5`는 구현 전 `IMPLEMENTER-GUIDE.md` §8 절차로 반영한다. 본 ADR은 `af` 중단·게이트 절차를 변경하지 않으므로 `design/model/abort_model.py` 및 `design/model/gates_model.py`는 반례 0건·변경 0을 유지한다.
+- **계약 선행 및 모델 불변:** `DC1`–`DC5`는 구현 전 `IMPLEMENTER-GUIDE.md` §8 절차로 반영한다. 본 ADR은 `af` 중단·게이트 절차를 변경하지 않으므로 `design/model/src/bin/abort_model.rs`와 `gates_model.rs`는 반례 0건·변경 0을 유지한다.
 - **패키지별 게이트 순서:** 각 구현 패키지는 독립 리뷰어 승인 후 `BUILD → TYPECHECK → LINT`와 해당 부정 시험(장치를 끄면 실패)을 모두 통과해야 한다.
 - **`verifiedScope` / `unverifiedScope` 분리:** 모든 구현 PR·QA 보고서는 `ADR-0002` §2.5에 따라 실제 실행한 명령·커밋 SHA·관측 수치(`verifiedScope`)와 미실행 항목(`unverifiedScope`)을 분리 기록한다.
-- **GitHub CI 사용 기준:** CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다.
+- **GitHub CI 사용 기준:** 2027-01-01 기준 저장소의 GitHub Actions는 꺼져 있다(저장소 설정 `enabled: false`). 같은 검사를 로컬에서 `tools/check-adr-ci.sh`로 돌리고 결과를 PR에 적는다. Actions를 다시 켜도 유료 모델을 부르거나 비밀을 쓰는 워크플로는 금지한다.
 
 ---
 

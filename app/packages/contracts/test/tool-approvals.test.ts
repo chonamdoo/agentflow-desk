@@ -21,7 +21,12 @@ it("keeps live target fields optional on reads and out of decision requests", ()
     createdAt: "2026-12-15T12:00:00Z",
     expiresAt: "2026-12-15T12:02:00Z",
   };
-  const liveRow = { ...oldRow, projectId: "p".repeat(201), executionCwd: "/tmp/work" };
+  const liveRow = {
+    ...oldRow,
+    projectId: "p".repeat(201),
+    executionCwd: "/tmp/work",
+    targetCell: { status: "read", cellType: "code", source: "print(1)" },
+  };
   const parse = (row: typeof oldRow) =>
     SessionToolApprovalsListResponseSchema.parse({ approvals: [row] }).approvals[0];
   expect(parse(oldRow)).toEqual(oldRow);
@@ -29,6 +34,7 @@ it("keeps live target fields optional on reads and out of decision requests", ()
   const previousReader = SessionToolApprovalRecordSchema.omit({
     projectId: true,
     executionCwd: true,
+    targetCell: true,
   });
   expect(previousReader.parse(liveRow)).toEqual(oldRow);
   const decision = { decision: "deny", actionHash: oldRow.actionHash };
@@ -37,6 +43,7 @@ it("keeps live target fields optional on reads and out of decision requests", ()
       ...decision,
       projectId: "other",
       executionCwd: "/other",
+      targetCell: liveRow.targetCell,
     }),
   ).toEqual(decision);
 });

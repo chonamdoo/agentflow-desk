@@ -1,6 +1,12 @@
-import type { InboxItem, ItemOf } from "@codeden/contracts";
+import type { InboxItem, ItemOf, ToolApprovalTargetCell } from "@codeden/contracts";
 import { ChevronDown, ChevronRight, FileText } from "lucide-react";
 import { useState } from "react";
+import {
+  type ApprovalFileChange,
+  isToolInput,
+  readToolFileChanges,
+  type ToolFileChanges,
+} from "@/lib/approval-tool-changes";
 
 export type ApprovalLifecyclePhase =
   | "received"
@@ -12,9 +18,7 @@ export type ApprovalLifecyclePhase =
 
 export interface ApprovalFileEvidence {
   readonly path: string;
-  readonly beforeExcerpt: string | null;
-  readonly afterExcerpt: string | null;
-  readonly diffExcerpt: string | null;
+  readonly changes: readonly ApprovalFileChange[];
 }
 
 export interface ApprovalEvidenceSummary {
@@ -26,6 +30,7 @@ export interface ApprovalEvidenceSummary {
   readonly requiresStrictEvidenceGate: boolean;
   readonly hasVerifiableEvidence: boolean;
   readonly hasConfirmedFileVersion: boolean;
+  readonly hasUnusedArguments: boolean;
   readonly actionHash: string | null;
   readonly approvalBlockedReason: string | null;
 }
@@ -50,6 +55,25 @@ export type SafeApprovalNavigationTarget =
       readonly kind: "fallback_list";
       readonly reason: string;
     };
+
+const CELL_BLOCKED_REASON: Readonly<
+  Record<Extract<ToolApprovalTargetCell, { status: "unavailable" }>["reason"], string>
+> = {
+  outside_workspace:
+    "노트북 파일이 작업 폴더 밖에 있어 지워질 셀을 읽지 않았습니다. 내용을 확인할 수 없어 승인을 진행할 수 없습니다.",
+  file_unreadable:
+    "노트북 파일이 없거나 읽을 수 없어 지워질 셀을 확인할 수 없습니다. 승인을 진행할 수 없습니다.",
+  cell_not_found:
+    "노트북에서 이 셀을 찾지 못해 지워질 내용을 확인할 수 없습니다. 승인을 진행할 수 없습니다.",
+  cell_too_large:
+    "셀이 너무 커서 지워질 내용을 모두 보여 줄 수 없습니다. 승인을 진행할 수 없습니다.",
+};
+
+const CELL_TYPE_NAMES: ReadonlyMap<string, string> = new Map([
+  ["code", "코드"],
+  ["markdown", "마크다운"],
+  ["raw", "원문"],
+]);
 
 const DOC_PATH_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
 const UI_OR_CODE_PATH_RE = /\.(?:tsx|ts|jsx|js|css|scss|rs|kt|swift|html)$/i;
@@ -143,7 +167,7 @@ export function shouldDeferSuggestionsForDraft(
 }
 
 function readOptionalString(
-  record: Record<string, unknown>,
+  record: Readonly<Record<string, unknown>>,
   keys: readonly string[],
 ): string | null {
   for (const key of keys) {
@@ -155,22 +179,26 @@ function readOptionalString(
   return null;
 }
 
-function extractToolInputExcerpts(toolInput: unknown): {
-  beforeExcerpt: string | null;
-  afterExcerpt: string | null;
-  diffExcerpt: string | null;
-} {
-  if (typeof toolInput !== "object" || toolInput === null || Array.isArray(toolInput)) {
-    return { beforeExcerpt: null, afterExcerpt: null, diffExcerpt: null };
-  }
-  const rec = toolInput as Record<string, unknown>;
-  const beforeExcerpt = readOptionalString(rec, ["before", "old_string", "oldText", "original"]);
-  const afterExcerpt = readOptionalString(rec, ["after", "new_string", "newText", "content"]);
-  const diffExcerpt = readOptionalString(rec, ["diff", "patch"]);
-  return { beforeExcerpt, afterExcerpt, diffExcerpt };
+function readGenericChanges(toolInput: unknown): readonly ApprovalFileChange[] {
+  if (!isToolInput(toolInput)) return [];
+  const before = readOptionalString(toolInput, ["before", "old_string", "oldText", "original"]);
+  const after = readOptionalString(toolInput, ["after", "new_string", "newText", "content"]);
+  const diff = readOptionalString(toolInput, ["diff", "patch"]);
+  if (!before && !after && !diff) return [];
+  return [{ position: 1, before, after, diff, outcome: null, replacesAll: false }];
+}
+
+function listChangedFiles(
+  toolChanges: ToolFileChanges | null,
+  paths: readonly string[],
+  genericChanges: readonly ApprovalFileChange[],
+): readonly ApprovalFileEvidence[] {
+  if (!toolChanges) return paths.map((path) => ({ path, changes: genericChanges }));
+  return toolChanges.path ? [{ path: toolChanges.path, changes: toolChanges.changes }] : [];
 }
 
 const ACTION_HASH_RE = /^(?:sha256:)?[0-9a-f]{64}$/i;
+const LIVE_ACTION_HASH_RE = /^[0-9a-f]{64}$/i;
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i;
 
 export function isDistinctFileVersion(
@@ -186,6 +214,13 @@ export function isDistinctFileVersion(
   return true;
 }
 
+function isLiveToolApproval(
+  requestId: string,
+  serverActionHash: string | null | undefined,
+): boolean {
+  return requestId.trim().length > 0 && LIVE_ACTION_HASH_RE.test(serverActionHash ?? "");
+}
+
 export function extractApprovalEvidence(
   item: ItemOf<"approval_request">,
   opts: {
@@ -197,25 +232,18 @@ export function extractApprovalEvidence(
     readonly projectName?: string | null;
     readonly confirmedFileVersion?: string | number | null;
     readonly actionHash?: string | null;
+    readonly targetCell?: ToolApprovalTargetCell;
     readonly disconnected?: boolean;
     readonly requireStrictEvidence?: boolean;
   } = {},
 ): ApprovalEvidenceSummary {
   const paths = (item.paths ?? []).map((p) => p.trim()).filter((p) => p.length > 0);
-  const excerpts = extractToolInputExcerpts(item.toolInput);
-  const toolInputRec =
-    typeof item.toolInput === "object" && item.toolInput !== null && !Array.isArray(item.toolInput)
-      ? (item.toolInput as Record<string, unknown>)
-      : null;
+  const live = isLiveToolApproval(item.requestId, opts.actionHash);
   const actionHash =
     opts.actionHash?.trim() ||
-    (toolInputRec ? readOptionalString(toolInputRec, ["actionHash", "action_hash"]) : null);
-  const files: ApprovalFileEvidence[] = paths.map((path) => ({
-    path,
-    beforeExcerpt: excerpts.beforeExcerpt,
-    afterExcerpt: excerpts.afterExcerpt,
-    diffExcerpt: excerpts.diffExcerpt,
-  }));
+    (isToolInput(item.toolInput)
+      ? readOptionalString(item.toolInput, ["actionHash", "action_hash"])
+      : null);
 
   const hasDocPath = paths.some((p) => DOC_PATH_RE.test(p));
   const hasCodeOrUiPath = paths.some((p) => UI_OR_CODE_PATH_RE.test(p));
@@ -231,14 +259,14 @@ export function extractApprovalEvidence(
     item.action === "file_change" ||
     item.action === "outside_worktree";
 
-  const hasDiffOrVerbatim = Boolean(
-    excerpts.beforeExcerpt ||
-      excerpts.afterExcerpt ||
-      excerpts.diffExcerpt ||
-      (item.command && item.command.trim().length > 0),
-  );
+  const toolChanges = readToolFileChanges(item.toolName, item.toolInput, opts.targetCell);
+  const genericChanges =
+    live && requiresStrictEvidenceGate ? [] : readGenericChanges(item.toolInput);
+  const files = listChangedFiles(toolChanges, paths, genericChanges);
+  const hasCommand = Boolean(item.command?.trim());
+  const hasDiffOrVerbatim = toolChanges?.complete ?? (genericChanges.length > 0 || hasCommand);
   const hasVerifiableEvidence = requiresStrictEvidenceGate
-    ? paths.length > 0 && hasDiffOrVerbatim
+    ? files.length > 0 && hasDiffOrVerbatim
     : Boolean(
         paths.length > 0 ||
           hasDiffOrVerbatim ||
@@ -257,8 +285,10 @@ export function extractApprovalEvidence(
       "서버 연결이 끊겨 최신 상태를 확인할 수 없습니다. 재연결 후 다시 확인하세요.";
   } else if (requiresStrictEvidenceGate && !hasVerifiableEvidence) {
     approvalBlockedReason =
-      "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
-  } else if (requiresStrictEvidenceGate && !hasConfirmedFileVersion) {
+      toolChanges && opts.targetCell?.status === "unavailable"
+        ? CELL_BLOCKED_REASON[opts.targetCell.reason]
+        : "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
+  } else if (requiresStrictEvidenceGate && !hasConfirmedFileVersion && !live) {
     approvalBlockedReason =
       "최신 파일·요청 버전을 확인할 수 없어 승인을 차단했습니다 (actionHash는 파일 버전이 아닙니다).";
   }
@@ -272,6 +302,7 @@ export function extractApprovalEvidence(
     requiresStrictEvidenceGate,
     hasVerifiableEvidence,
     hasConfirmedFileVersion,
+    hasUnusedArguments: toolChanges?.hasUnusedFields ?? false,
     actionHash,
     approvalBlockedReason,
   };
@@ -294,12 +325,83 @@ export function approvalPhaseLabel(phase: ApprovalLifecyclePhase): string {
   }
 }
 
+function ChangeExcerpt({ label, text }: { readonly label: string; readonly text: string }) {
+  return (
+    <div>
+      <div className="mb-[var(--s1u)] font-semibold text-[var(--fg3,var(--muted-foreground))]">
+        {label}
+      </div>
+      <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s2u)] font-mono text-2xs">
+        {text}
+      </pre>
+    </div>
+  );
+}
+
+function removedNotice(before: string | null): string {
+  if (before === null) return "지움 · 지워질 글을 확인하지 못했습니다.";
+  return before === "" ? "지움 · 비어 있는 셀입니다." : "지움";
+}
+
+function cellNotice(change: ApprovalFileChange): string | null {
+  if (change.cell?.status === "read") {
+    return `지금 셀 종류: ${CELL_TYPE_NAMES.get(change.cell.cellType) ?? change.cell.cellType}`;
+  }
+  return change.cell && change.outcome === null
+    ? "지금 셀을 확인하지 못해 바뀌기 전 글은 보여 줄 수 없습니다."
+    : null;
+}
+
+function FileChangeView({
+  change,
+  total,
+}: {
+  readonly change: ApprovalFileChange;
+  readonly total: number;
+}) {
+  const removed = change.outcome === "removed";
+  const notice = cellNotice(change);
+  return (
+    <div data-testid="approval-file-change" className="flex flex-col gap-[var(--s2u)]">
+      {total > 1 ? (
+        <div className="font-semibold">
+          {change.position} / {total}
+        </div>
+      ) : null}
+      {change.replacesAll ? <p>파일 안의 같은 글을 모두 바꿉니다.</p> : null}
+      {removed ? (
+        <p
+          data-testid="approval-file-change-removed"
+          className="font-semibold text-[var(--failed,var(--status-failed))]"
+        >
+          {removedNotice(change.before)}
+        </p>
+      ) : null}
+      {notice ? <p data-testid="approval-cell-notice">{notice}</p> : null}
+      {change.before ? (
+        <ChangeExcerpt label={removed ? "지워질 글" : "변경 전 원문"} text={change.before} />
+      ) : null}
+      {change.after ? (
+        <ChangeExcerpt
+          label={change.outcome === "blank" ? "변경 후 원문 (공백만 남음)" : "변경 후 원문"}
+          text={change.after}
+        />
+      ) : null}
+      {change.diff ? <ChangeExcerpt label="확인된 변경 diff" text={change.diff} /> : null}
+    </div>
+  );
+}
+
 export function ApprovalFileEvidenceList({
   files,
+  initiallyExpanded = false,
 }: {
   readonly files: readonly ApprovalFileEvidence[];
+  readonly initiallyExpanded?: boolean;
 }) {
-  const [expandedPaths, setExpandedPaths] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedPaths, setExpandedPaths] = useState<ReadonlySet<string>>(
+    () => new Set(initiallyExpanded ? files.map((file) => file.path) : []),
+  );
 
   if (files.length === 0) return null;
 
@@ -316,7 +418,6 @@ export function ApprovalFileEvidenceList({
     <div data-testid="approval-file-evidence-list" className="flex flex-col gap-[var(--s1_5u)]">
       {files.map((file) => {
         const expanded = expandedPaths.has(file.path);
-        const hasVerbatim = Boolean(file.beforeExcerpt || file.afterExcerpt || file.diffExcerpt);
         return (
           <div
             key={file.path}
@@ -348,38 +449,15 @@ export function ApprovalFileEvidenceList({
                 data-testid={`approval-file-body-${file.path}`}
                 className="border-t border-[var(--line,var(--border))] px-[var(--s3u)] py-[var(--s2u)] text-2xs"
               >
-                {hasVerbatim ? (
-                  <div className="flex flex-col gap-[var(--s2u)]">
-                    {file.beforeExcerpt ? (
-                      <div>
-                        <div className="mb-[var(--s1u)] font-semibold text-[var(--fg3,var(--muted-foreground))]">
-                          변경 전 원문
-                        </div>
-                        <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s2u)] font-mono text-2xs">
-                          {file.beforeExcerpt}
-                        </pre>
-                      </div>
-                    ) : null}
-                    {file.afterExcerpt ? (
-                      <div>
-                        <div className="mb-[var(--s1u)] font-semibold text-[var(--fg3,var(--muted-foreground))]">
-                          변경 후 원문
-                        </div>
-                        <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s2u)] font-mono text-2xs">
-                          {file.afterExcerpt}
-                        </pre>
-                      </div>
-                    ) : null}
-                    {file.diffExcerpt ? (
-                      <div>
-                        <div className="mb-[var(--s1u)] font-semibold text-[var(--fg3,var(--muted-foreground))]">
-                          확인된 변경 diff
-                        </div>
-                        <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s2u)] font-mono text-2xs">
-                          {file.diffExcerpt}
-                        </pre>
-                      </div>
-                    ) : null}
+                {file.changes.length > 0 ? (
+                  <div className="flex flex-col gap-[var(--s3u)]">
+                    {file.changes.map((change) => (
+                      <FileChangeView
+                        key={change.position}
+                        change={change}
+                        total={file.changes.length}
+                      />
+                    ))}
                   </div>
                 ) : (
                   <p className="text-[var(--fg3,var(--muted-foreground))]">

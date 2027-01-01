@@ -35,6 +35,7 @@ import { invalidateGithubQueries } from "@/lib/github-checks";
 import {
   clearPmWorkTasksClientState,
   pmWorkTasksKeys,
+  type WorkTaskDetailResponse,
   type WorkTaskListResponse,
 } from "@/lib/pm-work-tasks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
@@ -526,11 +527,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     useTranscriptsStore.getState().clearSubagentControls();
     useFailoverNoticesStore.getState().clear();
   };
-  const refreshPersonalAssistCapability = (refetchEpoch: number) => {
+  const refreshPersonalAssistCapability = (refetchEpoch: number, shareInFlight = false) => {
     if (stopped || restartInProgress) return;
     const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
-    clearSnapshotCoalesce(client);
+    if (!shareInFlight) clearSnapshotCoalesce(client);
     void coalesceSnapshotRequest(client, () => client.getSnapshot())
       .then((snap) => {
         if (
@@ -589,6 +590,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
   });
   const clearHostQueries = () => {
+    clearMissedTranscriptState();
     setSnapshotHost(queryClient, null);
     clearPmWorkTasksClientState();
     clearPolicyScopeQueries();
@@ -789,9 +791,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       resetBotChatProgressStore();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
-      refreshPersonalAssistCapability(refetchEpoch);
-      invalidateOtherQueries();
+      clearSnapshotCoalesce(client);
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      refreshPersonalAssistCapability(refetchEpoch, true);
+      invalidateOtherQueries();
       justReconnected = true;
     } else if (state === "open" && !stopped && !conn().hostOriginExpired) {
       refreshActiveSwarmBatches(queryClient);
@@ -936,6 +939,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
       return;
     }
+    if (raw.type === "provider.model_telemetry") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
+      const taskSessionId = raw.sessionId;
+      if (taskSessionId) {
+        const predicate = (query: { queryKey: QueryKey; state: { data: unknown } }) => {
+          if (query.queryKey[2] !== "detail") return false;
+          const data = query.state.data as WorkTaskDetailResponse | undefined;
+          return data === undefined || data.task.sessionId === taskSessionId;
+        };
+        void queryClient
+          .cancelQueries({ queryKey: ["pm-work-tasks"], predicate })
+          .then(() => queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"], predicate }));
+      }
+      return;
+    }
     if (raw.type === "github.updated") {
       if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
       void queryClient.invalidateQueries({ queryKey: ["github"] });
@@ -965,25 +983,18 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const knownSession = queryClient
         .getQueryData<Snapshot>(snapshotKey)
         ?.sessions.find((s) => s.id === env.sessionId);
-      const hasTranscript = Boolean(useTranscriptsStore.getState().byId[env.sessionId]);
-      useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts, {
-        hostInstanceId: conn().hostInstanceId,
-        ...(knownSession !== undefined ? { projectId: knownSession.projectId ?? null } : {}),
-      });
+      const isApplied = useTranscriptsStore
+        .getState()
+        .apply(env.sessionId, env.payload, env.seq, env.ts, {
+          hostInstanceId: conn().hostInstanceId,
+          ...(knownSession !== undefined ? { projectId: knownSession.projectId ?? null } : {}),
+        });
+      if (!isApplied) markTranscriptMissed(env.sessionId, env.seq);
       if (env.payload.type === "turn.failed" && env.payload.error.code === "usage_limit_reached") {
         limitedTurns.set(env.sessionId, env.payload.turnId);
       }
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
-      }
-      if (
-        !hasTranscript &&
-        (env.payload.type === "turn.started" ||
-          env.payload.type === "turn.completed" ||
-          env.payload.type === "turn.failed" ||
-          env.payload.type === "turn.interrupted")
-      ) {
-        void queryClient.invalidateQueries({ queryKey: ["session", env.sessionId] });
       }
       if (
         env.payload.type === "turn.completed" ||
@@ -1041,6 +1052,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         });
       }
       if (env.type === "session.deleted") {
+        deleteMissedTranscriptSession(env.payload.sessionId);
         useTranscriptsStore.getState().removeSession(env.payload.sessionId);
         useTurnBookmarksStore.getState().deleteSession(env.payload.sessionId);
         forgetSecretRequests(queryClient, env.payload.sessionId);
@@ -1107,12 +1119,154 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   const invalidateOtherQueries = () => {
     resetLockedSecretRequests(queryClient);
+    markAllCachedTranscriptsMissed();
     void queryClient.invalidateQueries({
       predicate: (q) => q.queryKey[0] !== "snapshot" && q.queryKey[0] !== "swarm-batches",
     });
     refreshActiveSwarmBatches(queryClient);
     rereadFromStart(mobileAccessKey);
   };
+
+  let transcriptGen = 0;
+  const missedByQueryHash = new Map<
+    string,
+    { sessionId: string; gen: number; seq: number | null }
+  >();
+  const fetchStartByQueryHash = new Map<string, number>();
+  const isSessionTranscriptQuery = (query: { queryKey: QueryKey }) =>
+    query.queryKey[0] === "session" &&
+    typeof query.queryKey[1] === "string" &&
+    (query.queryKey.length === 2 || typeof query.queryKey[2] === "number");
+  const clearMissedTranscriptState = () => {
+    missedByQueryHash.clear();
+    fetchStartByQueryHash.clear();
+  };
+  const deleteMissedTranscriptSession = (sessionId: string) => {
+    for (const [hash, entry] of missedByQueryHash) {
+      if (entry.sessionId === sessionId) {
+        missedByQueryHash.delete(hash);
+        fetchStartByQueryHash.delete(hash);
+      }
+    }
+  };
+  const markTranscriptQueryMissed = (
+    query: {
+      queryKey: QueryKey;
+      queryHash: string;
+      state: { fetchStatus: string };
+      getObserversCount: () => number;
+    },
+    sessionId: string,
+    gen: number,
+    seq: number | null,
+    invalidateActiveIdle: boolean,
+  ) => {
+    const prev = missedByQueryHash.get(query.queryHash);
+    const nextSeq =
+      seq === null || prev?.seq === null
+        ? null
+        : prev !== undefined
+          ? Math.max(prev.seq, seq)
+          : seq;
+    missedByQueryHash.set(query.queryHash, { sessionId, gen, seq: nextSeq });
+    if (query.getObserversCount() === 0) {
+      if (query.state.fetchStatus === "fetching") {
+        void queryClient.cancelQueries({ queryKey: query.queryKey, exact: true });
+      }
+      if (invalidateActiveIdle) {
+        void queryClient.invalidateQueries({
+          queryKey: query.queryKey,
+          exact: true,
+          refetchType: "none",
+        });
+      }
+    } else if (invalidateActiveIdle && query.state.fetchStatus === "idle") {
+      void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+    }
+  };
+  const markTranscriptMissed = (sessionId: string, seq: number | null) => {
+    if (stopped) return;
+    const queries = queryClient
+      .getQueryCache()
+      .findAll({ queryKey: ["session", sessionId] })
+      .filter(isSessionTranscriptQuery);
+    if (queries.length === 0) return;
+    const gen = ++transcriptGen;
+    for (const query of queries) {
+      markTranscriptQueryMissed(query, sessionId, gen, seq, true);
+    }
+  };
+  const markAllCachedTranscriptsMissed = () => {
+    if (stopped) return;
+    const queries = queryClient
+      .getQueryCache()
+      .findAll({ queryKey: ["session"] })
+      .filter(isSessionTranscriptQuery);
+    if (queries.length === 0) return;
+    const gen = ++transcriptGen;
+    for (const query of queries) {
+      const sessionId = query.queryKey[1];
+      if (typeof sessionId === "string") {
+        markTranscriptQueryMissed(query, sessionId, gen, null, false);
+      }
+    }
+  };
+  const unsubscribeTranscriptCache = queryClient.getQueryCache().subscribe((event) => {
+    if (stopped) return;
+    const query = event.query;
+    if (!isSessionTranscriptQuery(query)) return;
+    if (event.type === "removed") {
+      missedByQueryHash.delete(query.queryHash);
+      fetchStartByQueryHash.delete(query.queryHash);
+      return;
+    }
+    if (event.type === "updated" && event.action.type === "fetch") {
+      fetchStartByQueryHash.set(query.queryHash, ++transcriptGen);
+      return;
+    }
+    if (event.type === "updated" && event.action.type === "success") {
+      if (event.action.manual) return;
+      const missed = missedByQueryHash.get(query.queryHash);
+      if (!missed) return;
+      const started = fetchStartByQueryHash.get(query.queryHash) ?? 0;
+      const dataSeq = (query.state.data as { seq?: unknown } | undefined)?.seq;
+      const coveredBySeq =
+        missed.seq !== null && typeof dataSeq === "number" && dataSeq >= missed.seq;
+      if (started > missed.gen || coveredBySeq) {
+        missedByQueryHash.delete(query.queryHash);
+      } else if (query.getObserversCount() > 0) {
+        void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+      } else {
+        void queryClient.invalidateQueries({
+          queryKey: query.queryKey,
+          exact: true,
+          refetchType: "none",
+        });
+      }
+      return;
+    }
+    if (event.type === "observerAdded") {
+      const missed = missedByQueryHash.get(query.queryHash);
+      if (!missed) return;
+      if (query.state.fetchStatus === "idle") {
+        void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+      }
+      return;
+    }
+    if (
+      event.type === "observerRemoved" &&
+      query.getObserversCount() === 0 &&
+      query.state.fetchStatus === "fetching" &&
+      missedByQueryHash.has(query.queryHash)
+    ) {
+      void queryClient.cancelQueries({ queryKey: query.queryKey, exact: true });
+      void queryClient.invalidateQueries({
+        queryKey: query.queryKey,
+        exact: true,
+        refetchType: "none",
+      });
+    }
+  });
 
   const rereadFromStart = (queryKey: QueryKey) => {
     void queryClient
@@ -1397,6 +1551,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           lastHelloConnectionId = nextConnectionId;
           justReconnected = false;
           if (shouldRefetch) {
+            markAllCachedTranscriptsMissed();
             void queryClient.invalidateQueries({ queryKey: ["session"] });
             void queryClient.invalidateQueries({ queryKey: ["host", "status"] });
             void queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"] });
@@ -1513,6 +1668,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   return () => {
     stopped = true;
+    unsubscribeTranscriptCache();
+    clearMissedTranscriptState();
     identityRequest?.abort();
     offIdentity();
     offSuggestionAuthEpoch();

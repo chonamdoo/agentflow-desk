@@ -601,14 +601,6 @@ export function applySuggestionDraftText(
   return prompt;
 }
 
-export function applyStarterDraftText(
-  currentText: string,
-  prompt: string,
-  mode: "fill" | "append" | "replace",
-): string {
-  return applySuggestionDraftText(currentText, prompt, mode);
-}
-
 export function attachmentIdsOf(draft: Draft): string[] {
   return draft.attachments.map((item) => item.id);
 }
