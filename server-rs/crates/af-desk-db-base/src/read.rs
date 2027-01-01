@@ -333,6 +333,7 @@ pub struct LedgerReportRow {
     pub cache_write_5m_tokens: i64,
     pub cache_write_1h_tokens: i64,
     pub initiator_kind: String,
+    pub tokens_observed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -401,6 +402,7 @@ pub struct SeriesAccumulator {
     has_estimated: bool,
     unpriced_turns: i64,
     tokens: i64,
+    unknown_token_turns: i64,
     turns: i64,
     sessions: HashSet<String>,
     daily_cost_usd: Vec<f64>,
@@ -415,6 +417,7 @@ pub struct SeriesSampleInput<'a> {
     pub unpriced: bool,
     pub cost_source: &'static str,
     pub tokens: i64,
+    pub tokens_observed: bool,
     pub session_id: &'a str,
     pub day_idx: Option<usize>,
     pub day_len: usize,
@@ -432,6 +435,7 @@ pub struct SessionRowAccumulator {
     pub has_reported: bool,
     pub unpriced_turns: i64,
     pub tokens: i64,
+    pub unknown_token_turns: i64,
     pub turns: i64,
     pub last_at: DateTime<Utc>,
 }
@@ -448,7 +452,9 @@ pub fn empty_totals() -> TokenCountsSummary {
         cache_read_tokens: 0,
         cache_write_tokens: 0,
         reasoning_tokens: 0,
+        display_output_tokens: 0,
         total_tokens: 0,
+        unknown_token_turns: 0,
         cost_usd: 0.0,
         resolved_cost_usd: None,
         cost_status: "no_data".to_string(),
@@ -484,17 +490,23 @@ pub struct UsageSample<'a> {
     pub cr: i64,
     pub cw: i64,
     pub reas: i64,
+    pub tokens_observed: bool,
     pub cost: Option<f64>,
     pub cost_source: &'static str,
+}
+
+pub fn sample_display_output_tokens(sample: &UsageSample<'_>) -> i64 {
+    sample
+        .outp
+        .saturating_add(additive_reasoning_tokens(sample.provider, sample.reas))
 }
 
 pub fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
     sample
         .inp
-        .saturating_add(sample.outp)
         .saturating_add(sample.cr)
         .saturating_add(sample.cw)
-        .saturating_add(additive_reasoning_tokens(sample.provider, sample.reas))
+        .saturating_add(sample_display_output_tokens(sample))
 }
 
 pub fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
@@ -503,7 +515,9 @@ pub fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
     target.cache_read_tokens += sample.cr;
     target.cache_write_tokens += sample.cw;
     target.reasoning_tokens += sample.reas;
+    target.display_output_tokens += sample_display_output_tokens(sample);
     target.total_tokens += sample_total_tokens(sample);
+    target.unknown_token_turns += i64::from(!sample.tokens_observed);
     match sample.cost {
         Some(cost) => {
             target.cost_usd += cost;
@@ -832,6 +846,7 @@ pub fn record_series_sample_with_meta(
             has_estimated: false,
             unpriced_turns: 0,
             tokens: 0,
+            unknown_token_turns: 0,
             turns: 0,
             sessions: HashSet::new(),
             daily_cost_usd: vec![0.0; sample.day_len],
@@ -847,6 +862,7 @@ pub fn record_series_sample_with_meta(
         entry.has_estimated = true;
     }
     entry.tokens += sample.tokens;
+    entry.unknown_token_turns += i64::from(!sample.tokens_observed);
     entry.turns += 1;
     entry.sessions.insert(sample.session_id.to_string());
     if let Some(idx) = sample.day_idx
@@ -897,6 +913,7 @@ pub fn finalize_series(map: HashMap<String, SeriesAccumulator>) -> Vec<UsageSeri
                 estimated_cost_usd: round_usd(acc.estimated_cost_usd),
                 unpriced_turns: acc.unpriced_turns,
                 tokens: acc.tokens.max(0),
+                unknown_token_turns: acc.unknown_token_turns,
                 turns: acc.turns.max(0),
                 sessions: acc.sessions.len() as i64,
                 daily_cost_usd: acc.daily_cost_usd.into_iter().map(round_usd).collect(),
@@ -981,7 +998,7 @@ pub fn load_ledger_report_rows(
     let (where_sql, args) =
         build_usage_where(range, filters.project_id, filters.allowed_project_ids);
     let sql = format!(
-        "SELECT session_id, provider, COALESCE(account_id, ''), model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, initiator_kind
+        "SELECT session_id, provider, COALESCE(account_id, ''), model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, initiator_kind, COALESCE(tokens_observed, 1)
          FROM usage_ledger{where_sql} ORDER BY ts ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1005,6 +1022,7 @@ pub fn load_ledger_report_rows(
             cache_write_5m_tokens: r.get(15)?,
             cache_write_1h_tokens: r.get(16)?,
             initiator_kind: r.get(17)?,
+            tokens_observed: r.get::<_, i64>(18)? != 0,
         })
     })?;
     let mut out = Vec::new();
@@ -1072,6 +1090,7 @@ pub fn compute_previous_totals(
                 cr: row.cache_read_tokens,
                 cw: row.cache_write_tokens,
                 reas: row.reasoning_tokens,
+                tokens_observed: row.tokens_observed,
                 cost: cost_val,
                 cost_source,
             },

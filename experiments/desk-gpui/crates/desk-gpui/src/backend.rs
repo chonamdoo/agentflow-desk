@@ -23035,6 +23035,14 @@ Idle: 2
         wait_healthy(no_af_srv.port);
         let no_af_repo = no_af_root.join("repo");
         fs::create_dir_all(&no_af_repo).expect("no-af repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&no_af_repo)
+                .status()
+                .expect("git init no-af repo")
+                .success()
+        );
         let pid_no_af = create_project(no_af_srv.port, "GPUI No AF", &no_af_repo);
         let (tx, rx) = async_channel::bounded(8);
         let backend = BackendController::new(rt.clone(), tx);
@@ -23151,6 +23159,14 @@ Idle: 2
         wait_healthy(af_srv.port);
         let af_repo = af_root.join("repo");
         fs::create_dir_all(&af_repo).expect("af repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&af_repo)
+                .status()
+                .expect("git init af repo")
+                .success()
+        );
         let pid_af = create_project(af_srv.port, "GPUI AF Retro", &af_repo);
 
         let cfg_af = DeskConfig::new(format!("http://127.0.0.1:{}", af_srv.port), TEST_TOKEN)

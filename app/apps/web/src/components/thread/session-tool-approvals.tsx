@@ -55,6 +55,7 @@ export function SessionToolApprovalsList({
           sessionId={sessionId}
           approvalId={rec.approvalId}
           actionHash={rec.actionHash}
+          toolApproval={rec}
           onDecide={async (decision) => {
             const mapped = decision === "deny" ? "deny" : "approve";
             try {

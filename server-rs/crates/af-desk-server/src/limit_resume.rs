@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,12 @@ pub const RESUME_PROMPT: &str =
     "Previous turn stopped (usage limit reached); continue where you left off.";
 const START_GAP: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(60);
+const RESTART_WAITS: [Duration; 4] = [
+    START_GAP,
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    MAX_WAIT,
+];
 
 #[derive(Clone)]
 pub struct LimitResumeRuntime {
@@ -51,7 +59,25 @@ enum Attempt {
     Full,
 }
 
-enum WorkPlace {
+pub enum RestartStep {
+    Nothing,
+    Started,
+    Settled,
+    HandedOver(String, String),
+    Later(String, String),
+}
+
+pub type RestartStepFuture<'a> = Pin<Box<dyn Future<Output = RestartStep> + Send + 'a>>;
+
+pub trait RestartLine: Send + Sync {
+    fn continue_next<'a>(
+        &'a self,
+        runtime: &'a LimitResumeRuntime,
+        skipped: Vec<(String, String)>,
+    ) -> RestartStepFuture<'a>;
+}
+
+pub enum WorkPlace {
     Chat,
     Stopped,
     Full,
@@ -77,9 +103,16 @@ impl Pause {
     }
 }
 
-pub fn spawn_limit_resume_loop(runtime: LimitResumeRuntime, mut shutdown: watch::Receiver<bool>) {
+pub fn spawn_limit_resume_loop(
+    runtime: LimitResumeRuntime,
+    restart_line: Arc<dyn RestartLine>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     tokio::spawn(async move {
-        let mut queue = LimitResumeQueue::default();
+        let mut queue = LimitResumeQueue {
+            restart_line: Some(restart_line),
+            ..LimitResumeQueue::default()
+        };
         while !*shutdown.borrow() {
             let pause = queue.run_next(&runtime).await;
             tokio::select! {
@@ -98,6 +131,8 @@ pub fn spawn_limit_resume_loop(runtime: LimitResumeRuntime, mut shutdown: watch:
 #[derive(Default)]
 pub struct LimitResumeQueue {
     waiting_for_slot: HashMap<(String, String), Instant>,
+    restart_checks: HashMap<(String, String), usize>,
+    restart_line: Option<Arc<dyn RestartLine>>,
 }
 
 impl LimitResumeQueue {
@@ -110,6 +145,41 @@ impl LimitResumeQueue {
             .values()
             .map(|retry_at| retry_at.duration_since(now))
             .fold(MAX_WAIT, Duration::min);
+        if let Some(line) = self.restart_line.clone() {
+            match line.continue_next(runtime, skipped.clone()).await {
+                RestartStep::Nothing => {
+                    if skipped.is_empty() {
+                        self.restart_checks.clear();
+                    }
+                }
+                RestartStep::Started => {
+                    return Pause {
+                        wait: gap_or(runtime, START_GAP),
+                        ends_on_notify: false,
+                    };
+                }
+                RestartStep::Settled => return Pause::at_most(Duration::ZERO),
+                RestartStep::HandedOver(session_id, turn_id) => {
+                    self.waiting_for_slot.insert(
+                        (session_id, turn_id),
+                        Instant::now() + gap_or(runtime, MAX_WAIT),
+                    );
+                    return Pause {
+                        wait: gap_or(runtime, START_GAP),
+                        ends_on_notify: false,
+                    };
+                }
+                RestartStep::Later(session_id, turn_id) => {
+                    let cut = (session_id, turn_id);
+                    let checks = self.restart_checks.entry(cut.clone()).or_default();
+                    let wait = RESTART_WAITS[(*checks).min(RESTART_WAITS.len() - 1)];
+                    *checks += 1;
+                    self.waiting_for_slot
+                        .insert(cut, Instant::now() + gap_or(runtime, wait));
+                    return Pause::at_most(Duration::ZERO);
+                }
+            }
+        }
         let Ok(next_item) = run_db(&runtime.db, move |db| {
             let next_res = db.next_limit_resume_except(&skipped)?;
             let next_notif = db.next_limit_notification_except(&[])?;
@@ -176,7 +246,7 @@ fn gap_or(runtime: &LimitResumeRuntime, default: Duration) -> Duration {
         .unwrap_or(default)
 }
 
-async fn find_work_place(
+pub async fn find_work_place(
     runtime: &LimitResumeRuntime,
     session_id: &str,
     pm_enabled: bool,

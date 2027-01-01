@@ -2547,7 +2547,8 @@ pub async fn handle(
                 let subagent_format = supported
                     .map(|p| p.descriptor().skills.subagent_format)
                     .unwrap_or(crate::providers::SubagentFormat::None);
-                let mcp_sse = supported.is_some_and(|p| p.descriptor().capabilities.mcp_sse);
+                let mcp_sse =
+                    supported.is_some_and(|p| p.descriptor().capabilities.mcp_sse.is_native());
                 let models = cached_snapshots
                     .as_ref()
                     .and_then(|items| items.iter().find(|entry| entry["id"].as_str() == Some(id)))

@@ -1454,6 +1454,10 @@ pub fn apply_manual_session_switch_on_db(
                 Value::String(target_account_id.clone()),
             ),
             ("cwd".to_string(), Value::String(current.cwd.clone())),
+            (
+                "purpose".to_string(),
+                Value::String(current.purpose.clone()),
+            ),
         ]);
         if let Some(ref pid) = current.project_id {
             create_body.insert("projectId".to_string(), Value::String(pid.clone()));

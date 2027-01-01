@@ -5716,6 +5716,16 @@ impl ThreadPane {
         }
     }
 
+    pub fn keep_resumable_session(
+        &mut self,
+        entry: ResumableSessionEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recovery.keep_for_open_chat(entry) {
+            cx.notify();
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn resumable_session_id(&self) -> Option<&str> {
         self.recovery
@@ -5779,6 +5789,12 @@ impl ThreadPane {
 
     pub fn retry_tool_approvals(&mut self) -> Option<ToolApprovalLoad> {
         self.tool_approvals.retry_failed_load()
+    }
+
+    pub fn toggle_tool_approval_expanded(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if self.tool_approvals.toggle_expanded(item_id) {
+            cx.notify();
+        }
     }
 
     pub fn tool_approvals_loaded(
@@ -17548,6 +17564,7 @@ impl Render for ThreadPane {
             if !approval_cards.is_empty() && !pending_collapsed {
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
                 let pending_total = approval_cards.len();
+                let now_ms = chrono::Utc::now().timestamp_millis();
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S3U));
                 for (ix, card_state) in approval_cards.into_iter().enumerate() {
                     let item = card_state.item.clone();
@@ -17577,7 +17594,24 @@ impl Render for ThreadPane {
                                 .child(notice),
                         );
                     }
+                    if is_tool_approval_item(&item.id) && card_state.show_truncated_notice {
+                        ask_body = ask_body.child(
+                            div()
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(session_tool_approvals::TRUNCATED_NOTICE),
+                        );
+                    }
                     if !item.body.trim().is_empty() {
+                        let is_tool = is_tool_approval_item(&item.id);
+                        let body_text = if is_tool {
+                            item.body.clone()
+                        } else {
+                            humanize_approval_reason_ko(&item.body)
+                        };
                         ask_body = ask_body.child(
                             div()
                                 .w_full()
@@ -17586,8 +17620,28 @@ impl Render for ThreadPane {
                                 .text_size(px(type_scale::legacy::T12))
                                 .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
-                                .child(humanize_approval_reason_ko(&item.body)),
+                                .child(body_text),
                         );
+                        if is_tool && card_state.preview_state.shows_toggle() {
+                            let toggle_id = item.id.clone();
+                            let label = card_state.preview_state.toggle_label();
+                            ask_body = ask_body.child(
+                                div().w_full().flex_shrink_0().flex().justify_start().child(
+                                    crate::ui_components::render_secondary_button(
+                                        ("thread-inline-approval-expand", ix),
+                                        label,
+                                        palette,
+                                    )
+                                    .flex_shrink_0()
+                                    .text_size(px(type_scale::XS2))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_tool_approval_expanded(&toggle_id, cx);
+                                        },
+                                    )),
+                                ),
+                            );
+                        }
                     }
                     let ask_actions = div()
                         .w_full()
@@ -17653,8 +17707,15 @@ impl Render for ThreadPane {
                         crate::ui_components::nara::NaraAskCard {
                             question: format!("승인 필요 · {}", item.title),
                             body: String::new(),
-                            progress: (pending_total > 1)
-                                .then(|| format!("{}/{pending_total}", ix + 1)),
+                            progress: [
+                                card_state.expires_at.as_deref().and_then(|at| {
+                                    session_tool_approvals::time_left_ko(at, now_ms)
+                                }),
+                                (pending_total > 1).then(|| format!("{}/{pending_total}", ix + 1)),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|left, order| format!("{left} · {order}")),
                             primary_label: String::new(),
                             secondary_label: String::new(),
                             state: if can_approve || can_reject {
@@ -23144,7 +23205,17 @@ fn apply_progress_to_working_card(
     card: &mut WorkingCardData,
     progress: &ThreadTurnProgressTracker,
 ) {
-    if card.visual_state != WorkingVisualState::Active {
+    if progress.is_waiting_workspace()
+        && matches!(
+            card.visual_state,
+            WorkingVisualState::Active | WorkingVisualState::Late
+        )
+    {
+        card.visual_state = WorkingVisualState::Active;
+        card.stage = WorkingStage::Waiting;
+        card.note = None;
+        card.phase_label = progress.phase_label.clone().or(card.phase_label.take());
+    } else if card.visual_state != WorkingVisualState::Active {
         return;
     }
     card.phase_label = card
@@ -23157,7 +23228,10 @@ fn apply_progress_to_working_card(
         let (inferred_stage, _) = classify_progress_step(label, progress.progress_phase.as_deref());
         card.stage = inferred_stage;
     }
-    if card.steps.is_empty() && !progress.recent_steps.is_empty() {
+    if card.steps.is_empty()
+        && !progress.is_waiting_workspace()
+        && !progress.recent_steps.is_empty()
+    {
         let last_ix = progress.recent_steps.len().saturating_sub(1);
         for (ix, (kind, step_label)) in progress.recent_steps.iter().enumerate() {
             let step = if ix == last_ix {
@@ -23171,6 +23245,12 @@ fn apply_progress_to_working_card(
 }
 
 impl ThreadTurnProgressTracker {
+    pub(crate) fn is_waiting_workspace(&self) -> bool {
+        self.progress_phase
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("waiting_workspace"))
+    }
+
     pub(crate) fn has_active_progress(&self) -> bool {
         self.active_turn_id.is_some()
             || self.phase_label.is_some()
@@ -23232,9 +23312,7 @@ impl ThreadTurnProgressTracker {
             }
             self.active_turn_id = Some(turn_key.to_string());
         }
-        if !heartbeat {
-            *working_last_activity_at = Some(now);
-        }
+        let was_waiting_workspace = self.is_waiting_workspace();
         let clean_phase = phase
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -23242,10 +23320,20 @@ impl ThreadTurnProgressTracker {
         if clean_phase.is_some() {
             self.progress_phase = clean_phase;
         }
+        let left_waiting_workspace = was_waiting_workspace && !self.is_waiting_workspace();
+        if left_waiting_workspace {
+            self.recent_steps.clear();
+        }
+        if !heartbeat || left_waiting_workspace {
+            *working_last_activity_at = Some(now);
+        }
         let trimmed_label = label.trim();
         if !trimmed_label.is_empty() {
             self.phase_label = Some(trimmed_label.to_string());
-            if !heartbeat && trimmed_label != "응답 생성 중…" {
+            if !heartbeat
+                && trimmed_label != "응답 생성 중…"
+                && !self.is_waiting_workspace()
+            {
                 let (_, step_kind) =
                     classify_progress_step(trimmed_label, self.progress_phase.as_deref());
                 let should_push = self
@@ -23276,9 +23364,30 @@ struct ThreadRecoveryState {
     resuming: bool,
     timer: Option<HoverPausableTimer>,
     dismissed: std::collections::VecDeque<(String, String)>,
+    timed_out: std::collections::VecDeque<(String, String)>,
 }
 
 impl ThreadRecoveryState {
+    fn keep_for_open_chat(&mut self, entry: ResumableSessionEntry) -> bool {
+        if is_recovery_session_dismissed(&self.dismissed, &entry.id, &entry.updated_at) {
+            return self.clear_active();
+        }
+        self.timer = None;
+        if self.resumable_session.as_ref() == Some(&entry) {
+            return false;
+        }
+        self.resuming = false;
+        self.resumable_session = Some(entry);
+        true
+    }
+
+    fn time_out(&mut self) {
+        if let Some(entry) = self.resumable_session.take() {
+            record_dismissed_recovery_session(&mut self.timed_out, entry.id, entry.updated_at);
+        }
+        self.clear_active();
+    }
+
     fn clear_active(&mut self) -> bool {
         let changed = self.resumable_session.is_some() || self.timer.is_some() || self.resuming;
         self.resumable_session = None;
@@ -23305,7 +23414,10 @@ impl ThreadRecoveryState {
             return self.clear_active();
         };
 
-        if is_recovery_session_dismissed(&self.dismissed, &incoming.id, &incoming.updated_at) {
+        if [&self.dismissed, &self.timed_out]
+            .into_iter()
+            .any(|hidden| is_recovery_session_dismissed(hidden, &incoming.id, &incoming.updated_at))
+        {
             return self.clear_active();
         }
 
@@ -23314,7 +23426,7 @@ impl ThreadRecoveryState {
             && current.updated_at == incoming.updated_at
         {
             if self.timer.as_ref().is_some_and(|t| t.is_expired(now_ms)) {
-                self.dismiss();
+                self.time_out();
                 return true;
             }
             if self.timer.is_none() {
@@ -23347,7 +23459,7 @@ impl ThreadRecoveryState {
         };
         timer.advance(now_ms);
         if timer.is_expired(now_ms) {
-            self.dismiss();
+            self.time_out();
             return true;
         }
         false
@@ -27885,6 +27997,54 @@ mod tests {
         assert_eq!(late_card.visual_state, WorkingVisualState::Late);
         assert_eq!(late_card.header_status_label(), "응답이 늦습니다");
 
+        let mut wait_tracker = ThreadTurnProgressTracker::default();
+        let mut wait_last = Some(base);
+        assert!(wait_tracker.apply_progress(
+            Some("sess-wait"),
+            true,
+            "sess-wait",
+            "turn-w",
+            "앞 대화의 승인을 기다려요",
+            Some("waiting_workspace"),
+            false,
+            &mut wait_last,
+            base,
+        ));
+        let mut wait_card = build_thread_working_card_data(
+            "sess-wait",
+            "running",
+            false,
+            &[],
+            None,
+            Some(base),
+            wait_last,
+            None,
+            false,
+            false,
+            at_25s,
+        )
+        .expect("waiting card");
+        assert_eq!(wait_card.visual_state, WorkingVisualState::Late);
+        apply_progress_to_working_card(&mut wait_card, &wait_tracker);
+        assert_eq!(wait_card.visual_state, WorkingVisualState::Active);
+        assert_eq!(wait_card.stage, WorkingStage::Waiting);
+        assert!(wait_card.note.is_none());
+        assert_eq!(wait_card.header_status_label(), "앞 대화의 승인을 기다려요");
+        let at_26s = base + Duration::from_secs(26);
+        assert!(wait_tracker.apply_progress(
+            Some("sess-wait"),
+            true,
+            "sess-wait",
+            "turn-w",
+            "응답 생성 중…",
+            Some("running"),
+            true,
+            &mut wait_last,
+            at_26s,
+        ));
+        assert_eq!(wait_last, Some(at_26s));
+        assert!(wait_tracker.recent_steps.is_empty());
+
         let at_28s = base + Duration::from_secs(28);
         assert!(tracker.apply_progress(
             Some("sess-1"),
@@ -28172,9 +28332,12 @@ mod tests {
         assert!(state.resumable_session.is_none());
         assert!(!state.resuming);
 
-        assert!(!state.set_resumable_session(Some(s1_t1), 22_000));
+        assert!(!state.set_resumable_session(Some(s1_t1.clone()), 22_000));
         assert!(state.resumable_session.is_none());
-        assert!(state.set_resumable_session(Some(s1_t2.clone()), 23_000));
+        assert!(state.keep_for_open_chat(s1_t1.clone()));
+        assert!(!state.tick_timer(99_000));
+        assert_eq!(state.resumable_session.as_ref(), Some(&s1_t1));
+        assert!(state.set_resumable_session(Some(s1_t2.clone()), 100_000));
         assert_eq!(state.resumable_session.as_ref(), Some(&s1_t2));
     }
 

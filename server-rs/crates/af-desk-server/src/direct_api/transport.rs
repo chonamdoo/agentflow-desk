@@ -80,7 +80,7 @@ impl fmt::Display for DisallowedDnsAddress {
 
 impl std::error::Error for DisallowedDnsAddress {}
 
-struct PublicDnsResolver;
+pub(crate) struct PublicDnsResolver;
 
 impl Resolve for PublicDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {

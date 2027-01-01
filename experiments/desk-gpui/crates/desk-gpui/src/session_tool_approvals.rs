@@ -27,6 +27,8 @@ const LOAD_FAILED: &str = "승인 요청을 불러오지 못했어요. 잠시 �
 const OUTCOME_UNKNOWN: &str = "답이 저장됐는지 확인하지 못했어요. 다시 보내지 않았어요.";
 const MOBILE_RISK: &str = "이 기기에서는 위험한 요청을 승인할 수 없어요.";
 const DECIDE_FAILED: &str = "답을 저장하지 못했어요. 상태를 확인한 뒤 다시 눌러 주세요.";
+pub(crate) const TRUNCATED_NOTICE: &str =
+    "내용이 길어 일부를 줄였어요. 전체 보기를 눌러 끝까지 확인한 뒤 승인할 수 있어요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ToolApprovalGate {
@@ -108,6 +110,7 @@ pub struct ToolApprovals {
     shared_deciding: Arc<Mutex<HashSet<String>>>,
     answered: HashSet<String>,
     unconfirmed: HashSet<String>,
+    expanded: HashSet<String>,
     notices: HashMap<String, &'static str>,
     load_notice: Option<&'static str>,
     latest_request: u64,
@@ -190,6 +193,7 @@ impl ToolApprovals {
             }
         }
         self.deciding.clear();
+        self.expanded.clear();
         self.notices.clear();
         self.load_notice = None;
         self.verified = false;
@@ -260,10 +264,27 @@ impl ToolApprovals {
                 settled_without_answer(old, now, self.unconfirmed.contains(&old.approval_id))
             })
             .collect();
+        self.expanded
+            .retain(|id| next.iter().any(|record| &record.approval_id == id));
         self.notices
             .retain(|id, _| next.iter().any(|record| &record.approval_id == id));
         self.pending = next;
         settled
+    }
+
+    pub fn toggle_expanded(&mut self, item_id: &str) -> bool {
+        let Some(approval_id) = self
+            .pending
+            .iter()
+            .find(|record| item_id_of(&record.approval_id) == item_id)
+            .map(|record| record.approval_id.clone())
+        else {
+            return false;
+        };
+        if !self.expanded.insert(approval_id.clone()) {
+            self.expanded.remove(&approval_id);
+        }
+        true
     }
 
     pub fn begin(&mut self, item_id: &str, approve: bool) -> Option<SessionToolApprovalRecord> {
@@ -273,8 +294,11 @@ impl ToolApprovals {
         let record = self
             .pending
             .iter()
-            .find(|record| item_id_of(&record.approval_id) == item_id)?
-            .clone();
+            .find(|record| item_id_of(&record.approval_id) == item_id)?;
+        if approve && self.is_body_truncated(record) {
+            return None;
+        }
+        let record = record.clone();
         if let Ok(mut shared) = self.shared_deciding.lock() {
             if shared.contains(&record.approval_id)
                 || !self.deciding.insert(record.approval_id.clone())
@@ -319,7 +343,7 @@ impl ToolApprovals {
                     | ToolApprovalStatus::Consumed
                     | ToolApprovalStatus::Denied => FoldedApprovalRecord::from_inline_decision(
                         item_id_of(id),
-                        title_of(approval),
+                        title_of(&saved, true),
                         approved,
                     ),
                     _ => settled_without_answer(approval, Some(&saved), true),
@@ -367,6 +391,7 @@ impl ToolApprovals {
     pub fn cards(&self) -> Vec<ToolApprovalCard> {
         let gate_reason = self.gate_reason();
         let stop_reason = self.stop_reason();
+        let read_only = self.is_read_only_view();
         let shared = self.shared_deciding.lock().ok();
         self.pending
             .iter()
@@ -381,17 +406,37 @@ impl ToolApprovals {
                     .unconfirmed
                     .contains(&record.approval_id)
                     .then_some(OUTCOME_UNKNOWN);
+                let expanded = self.expanded.contains(&record.approval_id);
+                let (item, preview_state) = view_of(record, read_only, expanded);
+                let unblocked = blocked.is_none() && stop_reason.is_none();
                 ToolApprovalCard {
-                    item: view_of(record),
-                    can_approve: blocked.is_none() && stop_reason.is_none(),
+                    item,
+                    expires_at: Some(record.expires_at.clone()),
+                    can_approve: unblocked && !preview_state.is_truncated(),
                     can_reject: blocked.is_none(),
                     notice: blocked
                         .or(stop_reason)
                         .or_else(|| self.notices.get(&record.approval_id).copied())
                         .or(unconfirmed),
+                    preview_state,
+                    show_truncated_notice: unblocked && preview_state.is_truncated(),
                 }
             })
             .collect()
+    }
+
+    fn is_read_only_view(&self) -> bool {
+        self.read_only || self.gate.read_only || self.gate.archived
+    }
+
+    fn is_body_truncated(&self, record: &SessionToolApprovalRecord) -> bool {
+        body_of(
+            record,
+            self.is_read_only_view(),
+            self.expanded.contains(&record.approval_id),
+        )
+        .1
+        .is_truncated()
     }
 
     fn gate_reason(&self) -> Option<&'static str> {
@@ -422,23 +467,83 @@ impl ToolApprovals {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyPreviewState {
+    Full,
+    Truncated { hidden_chars: usize },
+    Expanded,
+}
+
+impl BodyPreviewState {
+    pub const fn is_truncated(self) -> bool {
+        matches!(self, Self::Truncated { .. })
+    }
+
+    pub const fn shows_toggle(self) -> bool {
+        !matches!(self, Self::Full)
+    }
+
+    pub const fn toggle_label(self) -> &'static str {
+        match self {
+            Self::Expanded => "줄여 보기",
+            Self::Full | Self::Truncated { .. } => "전체 보기",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolApprovalCard {
     pub item: InboxItemView,
+    pub expires_at: Option<String>,
     pub can_approve: bool,
     pub can_reject: bool,
     pub notice: Option<&'static str>,
+    pub preview_state: BodyPreviewState,
+    pub show_truncated_notice: bool,
 }
 
 impl ToolApprovalCard {
     pub fn from_inbox(item: InboxItemView, notice: Option<&'static str>) -> Self {
         Self {
             item,
+            expires_at: None,
             can_approve: notice.is_none(),
             can_reject: notice.is_none(),
             notice,
+            preview_state: BodyPreviewState::Full,
+            show_truncated_notice: false,
         }
     }
+}
+
+pub(crate) fn time_left_ko(expires_at: &str, now_ms: i64) -> Option<String> {
+    let left_ms = crate::usage_overlay::parse_rfc3339_ms(expires_at)? - now_ms;
+    match (left_ms + 999).div_euclid(1_000) {
+        ..=0 => None,
+        seconds @ 1..60 => Some(format!("{seconds}초 남음")),
+        seconds => Some(format!("{}분 남음", seconds / 60)),
+    }
+}
+
+pub(crate) fn can_begin_inbox_tool_approval(
+    records: &[SessionToolApprovalRecord],
+    expanded_ids: &HashSet<String>,
+    approval_id: &str,
+    read_only: bool,
+    approve: bool,
+) -> bool {
+    let Some(record) = records
+        .iter()
+        .find(|record| record.approval_id == approval_id)
+    else {
+        return false;
+    };
+    if !approve {
+        return true;
+    }
+    !body_of(record, read_only, expanded_ids.contains(approval_id))
+        .1
+        .is_truncated()
 }
 
 pub fn is_tool_approval_item(item_id: &str) -> bool {
@@ -455,7 +560,7 @@ fn settled_without_answer(
     sent_here: bool,
 ) -> FoldedApprovalRecord {
     let item_id = item_id_of(&old.approval_id);
-    let title = title_of(old);
+    let title = title_of(now.unwrap_or(old), true);
     let handled = if sent_here {
         title.clone()
     } else {
@@ -479,6 +584,8 @@ fn settled_without_answer(
         ToolApprovalStatus::Expired => {
             let reason = match now.decision_reason.as_deref() {
                 Some("expired") => Some("승인 시간 지남"),
+                Some("provider_timeout") => Some("시간이 지나 CLI가 취소"),
+                Some("tool_ended") => Some("도구가 먼저 끝남"),
                 Some("estop_active") => Some("전체 정지"),
                 Some("turn_cancelled") => Some("대화 멈춤"),
                 Some("server_restarted") => Some("서버 다시 시작"),
@@ -503,27 +610,41 @@ fn settled_without_answer(
     }
 }
 
-fn title_of(record: &SessionToolApprovalRecord) -> String {
+pub(crate) fn displayed_tool_name(record: &SessionToolApprovalRecord, read_only: bool) -> String {
+    if should_show_server_text(record, read_only) {
+        record.tool_name.clone()
+    } else {
+        mask_secrets(&record.tool_name)
+    }
+}
+
+fn title_of(record: &SessionToolApprovalRecord, read_only: bool) -> String {
     format!(
         "{} · 위험도 {}",
-        record.tool_name,
+        displayed_tool_name(record, read_only),
         record.risk_level.label_ko()
     )
 }
 
-fn view_of(record: &SessionToolApprovalRecord) -> InboxItemView {
-    InboxItemView {
+fn view_of(
+    record: &SessionToolApprovalRecord,
+    read_only: bool,
+    expanded: bool,
+) -> (InboxItemView, BodyPreviewState) {
+    let (body, preview_state) = body_of(record, read_only, expanded);
+    let view = InboxItemView {
         id: item_id_of(&record.approval_id),
         kind: "approval".to_string(),
         status: "open".to_string(),
         priority: record.risk_level.as_str().to_string(),
-        title: title_of(record),
-        body: body_of(record),
+        title: title_of(record, read_only),
+        body,
         project_id: record.project_id.clone(),
         session_id: Some(record.session_id.clone()),
         request_id: Some(record.request_id.clone()),
         is_factory_paused: false,
-    }
+    };
+    (view, preview_state)
 }
 
 pub(crate) fn mask_tool_input_value(value: &Value) -> Value {
@@ -567,25 +688,52 @@ pub(crate) fn mask_tool_input_value(value: &Value) -> Value {
     }
 }
 
-pub(crate) fn truncate_preview(text: &str) -> String {
+pub(crate) fn preview_with_limit(text: &str, expanded: bool) -> (String, BodyPreviewState) {
     let total = text.chars().count();
     if total <= BODY_CHAR_LIMIT {
-        return text.to_string();
+        return (text.to_string(), BodyPreviewState::Full);
     }
+    if expanded {
+        return (text.to_string(), BodyPreviewState::Expanded);
+    }
+    let hidden_chars = total - BODY_CHAR_LIMIT;
     let head: String = text.chars().take(BODY_CHAR_LIMIT).collect();
-    format!("{head}\n… 가려진 {}자", total - BODY_CHAR_LIMIT)
+    (
+        format!("{head}\n… 줄인 {hidden_chars}자"),
+        BodyPreviewState::Truncated { hidden_chars },
+    )
 }
 
+#[cfg(test)]
+pub(crate) fn truncate_preview(text: &str) -> String {
+    preview_with_limit(text, false).0
+}
+
+#[cfg(test)]
 pub(crate) fn format_tool_input_preview(value: &Value) -> String {
     let masked = mask_tool_input_value(value);
     let raw = serde_json::to_string(&masked).unwrap_or_default();
     truncate_preview(&raw)
 }
 
-fn body_of(record: &SessionToolApprovalRecord) -> String {
-    let mut lines = Vec::new();
-    let masked_input = mask_tool_input_value(&record.tool_input);
-    match &masked_input {
+fn should_show_server_text(record: &SessionToolApprovalRecord, read_only: bool) -> bool {
+    record.status == ToolApprovalStatus::Pending && !read_only
+}
+
+pub(crate) fn body_of(
+    record: &SessionToolApprovalRecord,
+    read_only: bool,
+    expanded: bool,
+) -> (String, BodyPreviewState) {
+    let mut lines: Vec<String> = record.notice.iter().cloned().collect();
+    let masked;
+    let input = if should_show_server_text(record, read_only) {
+        &record.tool_input
+    } else {
+        masked = mask_tool_input_value(&record.tool_input);
+        &masked
+    };
+    match input {
         Value::Object(fields) => {
             let text = |key: &&str| fields.get(*key).and_then(Value::as_str);
             lines.extend(
@@ -618,7 +766,7 @@ fn body_of(record: &SessionToolApprovalRecord) -> String {
     if let Some(cwd) = record.execution_cwd.as_deref() {
         lines.push(format!("실행 폴더: {}", mask_secrets(cwd)));
     }
-    truncate_preview(&lines.join("\n"))
+    preview_with_limit(&lines.join("\n"), expanded)
 }
 
 #[cfg(test)]

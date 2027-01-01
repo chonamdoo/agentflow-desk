@@ -1064,7 +1064,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     const warning = await screen.findByTestId("settings-utility-incapable-warning");
     expect(warning.getAttribute("role")).toBe("alert");
     expect(warning.className).toContain("text-status-waiting");
-    expect(warning.textContent).toContain("Future B 프로바이더는 단발 글 호출을 지원하지 않아");
+    expect(warning.textContent).toContain("Future B 프로바이더는 지금 단발 글 호출을 쓸 수 없어");
     const prRow = await screen.findByTestId("settings-pr-feedback-row");
     expect(prRow.textContent).toContain("확인 탭");
     expect(prRow.textContent).toContain("세션의 PR에 수정이 필요할 때");
@@ -1102,7 +1102,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     });
     const description = (toastErrorSpy.mock.calls[0]?.[1] as { description?: string } | undefined)
       ?.description;
-    expect(description).toContain("단발 글 호출을 지원하지 않아");
+    expect(description).toContain("단발 글 호출을 쓸 수 없어");
     expect(description).not.toContain("display_text");
     toastErrorSpy.mockRestore();
   });

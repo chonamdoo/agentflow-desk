@@ -335,10 +335,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let mut public_id = project.id.clone();
                 aliases.public_id(&mut public_id);
                 let sessions = db.list_sessions(Some(&storage_id), None, None, false)?;
-                Ok((public_id, project, sessions))
+                let session_ids: Vec<String> =
+                    sessions.iter().map(|session| session.id.clone()).collect();
+                let edited = db.recorded_edit_paths(&session_ids)?;
+                Ok((public_id, project, sessions, edited))
             })
             .await;
-            let (public_id, project, sessions) = match loaded {
+            let (public_id, project, sessions, edited) = match loaded {
                 Ok(data) => data,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
@@ -353,6 +356,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     &project_root,
                     default_branch.as_deref(),
                     &sessions,
+                    &edited,
                     include_worktree_paths,
                 )
             })
@@ -920,11 +924,8 @@ fn has_symlinked_provider_root(base: &Path, rel_dir: &str) -> bool {
     for provider in SupportedProvider::ALL {
         for root_dir in provider.descriptor().settings_dirs() {
             if let Ok(rest) = rel.strip_prefix(root_dir) {
-                let mut current = base.join(root_dir);
-                if is_missing_or_symlink_dir(&current) {
-                    return true;
-                }
-                for component in rest.components() {
+                let mut current = base.to_path_buf();
+                for component in Path::new(root_dir).components().chain(rest.components()) {
                     current.push(component);
                     if is_missing_or_symlink_dir(&current) {
                         return true;

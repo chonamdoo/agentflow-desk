@@ -2466,6 +2466,86 @@ async fn an_answer_is_not_stored_for_an_isolated_agy_account_bot() {
 }
 
 #[tokio::test]
+async fn an_answer_is_not_stored_when_agy_bot_has_no_account_id_and_active_isolated_account_exists()
+{
+    let fx = InsertFx::start("device-insert-agy-iso-auto", "agy").await;
+    let db = fx.server.state().db.clone().unwrap();
+    let profile_dir = fx.root.join("data").join("profiles").join("acc-agy-auto");
+    fs::create_dir_all(profile_dir.join(".gemini").join("antigravity-cli")).unwrap();
+    fs::write(
+        profile_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json"),
+        "{}",
+    )
+    .unwrap();
+    db.create_provider_account(&json!({
+        "id": "acc-agy-auto",
+        "providerKind": "agy",
+        "label": "AGY Isolated Auto",
+        "authMode": "subscription_cli",
+        "profileIsolation": "isolated_dir",
+        "profileDir": "profiles/acc-agy-auto",
+        "enabled": true,
+    }))
+    .unwrap();
+    let answer = fx.ask_calendar("req-agy-iso-auto").await;
+    fx.expect_refused(
+        &answer,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "capability_unavailable",
+    )
+    .await;
+    assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
+    assert_eq!(fx.calls(), Vec::<Value>::new());
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_is_not_stored_for_a_disabled_or_limited_isolated_agy_account_bot() {
+    let mut fx = InsertFx::start("device-insert-agy-iso-off", "agy").await;
+    let db = fx.server.state().db.clone().unwrap();
+    let profile_dir = fx.root.join("data").join("profiles").join("acc-agy-off");
+    fs::create_dir_all(profile_dir.join(".gemini").join("antigravity-cli")).unwrap();
+    fs::write(
+        profile_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json"),
+        "{}",
+    )
+    .unwrap();
+    db.create_provider_account(&json!({
+        "id": "acc-agy-off",
+        "providerKind": "agy",
+        "label": "AGY Isolated Disabled",
+        "authMode": "subscription_cli",
+        "profileIsolation": "isolated_dir",
+        "profileDir": "profiles/acc-agy-off",
+        "enabled": false,
+        "availability": "usage_limit_reached",
+    }))
+    .unwrap();
+    db.update_bot(BOT_ID, &json!({ "accountId": "acc-agy-off" }))
+        .unwrap();
+    let (st, allowed) =
+        set_permission(&fx.server, &fx.phone.id, CONV_ID, "calendar_busy", true).await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+    fx.version = allowed["permissionVersion"].as_i64().unwrap();
+    let answer = fx.ask_calendar("req-agy-iso-off").await;
+    fx.expect_refused(
+        &answer,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "capability_unavailable",
+    )
+    .await;
+    assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
+    assert_eq!(fx.calls(), Vec::<Value>::new());
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn an_answer_waits_until_its_bot_can_run_and_no_message_can_pose_as_one() {
     let fx = InsertFx::start("device-insert-waits", "codex").await;
     let answer = fx.ask_calendar("req-waits").await;

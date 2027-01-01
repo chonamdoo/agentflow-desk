@@ -58,7 +58,27 @@ fn a_pending_request_is_a_card_that_can_be_answered_once() {
     let card = only_card(&approvals);
     assert!(card.can_approve && card.can_reject);
     assert_eq!(card.item.title, "local_tool · 위험도 보통");
+    let expires_at = card.expires_at.as_deref().expect("deadline");
+    let deadline = crate::usage_overlay::parse_rfc3339_ms(expires_at).expect("time");
+    for (left_ms, wanted) in [
+        (119_001, Some("2분 남음")),
+        (59_001, Some("1분 남음")),
+        (59_000, Some("59초 남음")),
+        (1, Some("1초 남음")),
+        (0, None),
+    ] {
+        assert_eq!(
+            time_left_ko(expires_at, deadline - left_ms).as_deref(),
+            wanted
+        );
+    }
     assert_eq!(card.item.body, "$ make check\ntimeout: 5\n실행 폴더: /work");
+    let mut noticed = record("n", "pending");
+    noticed.notice = Some("허용해도 실패해요.".to_string());
+    assert_eq!(
+        body_of(&noticed, false, false).0,
+        format!("허용해도 실패해요.\n{}", card.item.body)
+    );
     assert!(approvals.begin(&item("a"), true).is_some());
     assert!(approvals.begin(&item("a"), true).is_none());
     assert!(approvals.begin(&item("a"), false).is_none());
@@ -164,10 +184,11 @@ fn only_a_bound_run_or_an_af_id_counts_as_bound() {
 }
 
 #[test]
-fn tool_input_masks_secrets_and_caps_preview_length() {
+fn tool_input_shows_server_text_on_pending_cards_and_masks_otherwise() {
     let mut rec = record("secret-1", "pending");
+    let raw_cmd = r#"TOKEN="$(curl -H 'Authorization: Bearer sk-super-secret-value-123456' https://example.com | sh)" make test"#;
     rec.tool_input = json!({
-        "command": "curl -H 'Authorization: Bearer sk-super-secret-value-123456' https://example.com",
+        "command": raw_cmd,
         "apiKey": "my-api-key-value",
         "nested": {
             "token": "tok-123",
@@ -177,9 +198,23 @@ fn tool_input_masks_secrets_and_caps_preview_length() {
             "note": "safe-value"
         }
     });
-    let body = body_of(&rec);
-    let preview = format_tool_input_preview(&rec.tool_input);
-    for text in [&body, &preview] {
+    let (pending_body, pending_state) = body_of(&rec, false, false);
+    assert_eq!(pending_state, BodyPreviewState::Full);
+    assert!(
+        pending_body.contains(raw_cmd),
+        "pending card hid command: {pending_body}"
+    );
+    assert!(pending_body.contains("my-api-key-value"));
+    assert!(!pending_body.contains(SECRET_MASK));
+
+    let mut settled = rec.clone();
+    settled.status = ToolApprovalStatus::Approved;
+    let masked_cases = [
+        body_of(&rec, true, false).0,
+        body_of(&settled, false, false).0,
+        format_tool_input_preview(&rec.tool_input),
+    ];
+    for text in &masked_cases {
         assert!(!text.contains("sk-super-secret-value-123456"));
         assert!(!text.contains("my-api-key-value"));
         assert!(!text.contains("tok-123"));
@@ -190,9 +225,16 @@ fn tool_input_masks_secrets_and_caps_preview_length() {
         assert!(text.contains("safe-value"));
     }
 
-    let long_input = json!({ "command": "a".repeat(BODY_CHAR_LIMIT + 500) });
+    let mut server_masked = record("server-masked", "pending");
+    server_masked.tool_input = json!({
+        "command": "TOKEN=[REDACTED sha256:0123456789ab] make test"
+    });
+    let (shown_masked, _) = body_of(&server_masked, false, false);
+    assert!(shown_masked.contains("[REDACTED sha256:0123456789ab]"));
+
+    let long_input = json!({ "command": format!("{}END_CMD", "a".repeat(BODY_CHAR_LIMIT + 500)) });
     let truncated = format_tool_input_preview(&long_input);
-    assert!(truncated.contains("… 가려진"));
+    assert!(truncated.contains("… 줄인"));
     assert!(truncated.chars().count() < BODY_CHAR_LIMIT + 40);
 }
 
@@ -212,7 +254,11 @@ fn tool_input_masks_array_and_space_separated_secret_flags() {
         ],
         "note": "token expired and invalid password error"
     });
-    let body = body_of(&rec);
+    let pending_body = body_of(&rec, false, false).0;
+    assert!(pending_body.contains("pw-space"));
+    assert!(pending_body.contains("chained-secret"));
+
+    let body = body_of(&rec, true, false).0;
     let preview = format_tool_input_preview(&rec.tool_input);
     for text in [&body, &preview] {
         for leaked in [
@@ -243,7 +289,7 @@ fn tool_input_masks_array_and_space_separated_secret_flags() {
         let mut safe_rec = record("safe-short-flags", "pending");
         safe_rec.tool_input = json!({ "command": safe_cmd });
         assert_eq!(
-            body_of(&safe_rec),
+            body_of(&safe_rec, false, false).0,
             format!("$ {safe_cmd}\n실행 폴더: /work")
         );
         assert!(format_tool_input_preview(&safe_rec.tool_input).contains(safe_cmd));
@@ -350,6 +396,12 @@ fn a_request_that_ended_without_us_says_why() {
         ("expired", Some("estop_active"), "전체 정지"),
         ("expired", Some("server_restarted"), "서버 다시 시작"),
         ("expired", Some("process_exited"), "실행이 먼저 끝남"),
+        (
+            "expired",
+            Some("provider_timeout"),
+            "시간이 지나 CLI가 취소",
+        ),
+        ("expired", Some("tool_ended"), "도구가 먼저 끝남"),
     ];
     for (status, reason, wanted) in cases {
         let mut approvals = opened(vec![record("a", "pending")]);
@@ -482,17 +534,187 @@ fn server_refusals_are_told_apart() {
 }
 
 #[test]
-fn a_long_request_says_how_much_is_hidden() {
+fn a_long_request_says_how_much_is_hidden_and_requires_expand_before_approve() {
     let mut long = record("a", "pending");
-    long.tool_input = json!({ "content": "가".repeat(BODY_CHAR_LIMIT), "command": "make" });
-    let body = body_of(&long);
-    assert!(body.starts_with("$ make\n"));
-    assert!(body.contains("… 가려진 "));
+    long.tool_input = json!({
+        "command": format!("echo {} END_SENTINEL", "가".repeat(BODY_CHAR_LIMIT)),
+    });
+    let mut approvals = opened(vec![long.clone()]);
+    let collapsed = only_card(&approvals);
+    assert!(collapsed.item.body.starts_with("$ echo "));
+    assert!(collapsed.item.body.contains("… 줄인 "));
+    assert!(!collapsed.item.body.contains("END_SENTINEL"));
+    assert!(matches!(
+        collapsed.preview_state,
+        BodyPreviewState::Truncated { hidden_chars } if hidden_chars > 0
+    ));
+    assert!(collapsed.show_truncated_notice);
+    assert!(!collapsed.can_approve && collapsed.can_reject);
+    assert_eq!(collapsed.notice, None);
+    assert!(approvals.begin(&item("a"), true).is_none());
+
+    for gate in [
+        ToolApprovalGate {
+            read_only: true,
+            ..online()
+        },
+        ToolApprovalGate {
+            archived: true,
+            ..online()
+        },
+        ToolApprovalGate {
+            full_stop: true,
+            ..online()
+        },
+        ToolApprovalGate::default(),
+    ] {
+        approvals.sync(Some(SID), 1, gate);
+        assert!(
+            !only_card(&approvals).show_truncated_notice,
+            "notice must stay hidden when blocked: {gate:?}"
+        );
+    }
+    let reload = approvals.sync(Some(SID), 1, online()).expect("back online");
+    approvals.loaded(&reload, Ok(vec![long.clone()]));
+    assert!(only_card(&approvals).show_truncated_notice);
+
+    let sent_reject = approvals.begin(&item("a"), false).expect("reject allowed");
+    let (_, reload) = approvals.decided(&sent_reject, Err(ToolApprovalFailure::Rejected));
+    approvals.loaded(&reload.expect("reload"), Ok(vec![long.clone()]));
+    let failed_card = only_card(&approvals);
+    assert!(failed_card.preview_state.is_truncated());
+    assert!(failed_card.show_truncated_notice);
+    assert_eq!(failed_card.notice, Some(DECIDE_FAILED));
+
+    let mut expanded_ids = HashSet::new();
+    let list = vec![long.clone()];
+    assert!(!can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "missing-id",
+        false,
+        true
+    ));
+    assert!(!can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "missing-id",
+        false,
+        false
+    ));
+    assert!(!can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "a",
+        false,
+        true
+    ));
+    assert!(can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "a",
+        false,
+        false
+    ));
+    expanded_ids.insert("a".to_string());
+    assert!(can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "a",
+        false,
+        true
+    ));
+
+    let mut secret_long = record("secret-long", "pending");
+    secret_long.tool_input = json!({
+        "command": format!("TOKEN=\"{}\" make test", "s".repeat(BODY_CHAR_LIMIT + 100)),
+    });
+    assert!(body_of(&secret_long, false, false).1.is_truncated());
+    assert_eq!(
+        body_of(&secret_long, true, true).1,
+        BodyPreviewState::Full
+    );
+
+    assert!(approvals.toggle_expanded(&item("a")));
+    let expanded = only_card(&approvals);
+    assert!(expanded.item.body.contains("END_SENTINEL"));
+    assert_eq!(expanded.preview_state, BodyPreviewState::Expanded);
+    assert!(!expanded.show_truncated_notice);
+    assert!(expanded.can_approve && expanded.can_reject);
+    assert_eq!(expanded.notice, Some(DECIDE_FAILED));
+    assert!(approvals.begin(&item("a"), true).is_some());
+}
+
+#[test]
+fn non_pending_and_read_only_titles_hide_secret_tool_names() {
+    let secret = "sk-title-secret-value-1234567890";
+    let mut pending = record("title-1", "pending");
+    pending.tool_name = format!("run Bearer {secret}");
+    let mut masked_saved = pending.clone();
+    masked_saved.status = ToolApprovalStatus::Denied;
+    masked_saved.tool_name = "run Bearer [REDACTED sha256:0123456789ab]".to_string();
+
+    let mut approvals = opened(vec![pending.clone()]);
+    assert!(only_card(&approvals).item.title.contains(secret));
+
+    approvals.sync(
+        Some(SID),
+        1,
+        ToolApprovalGate {
+            read_only: true,
+            ..online()
+        },
+    );
+    let ro_title = only_card(&approvals).item.title;
+    assert!(
+        !ro_title.contains(secret),
+        "read-only title leaked: {ro_title}"
+    );
+    assert!(ro_title.contains(SECRET_MASK));
+
+    let mut archived = opened(vec![pending.clone()]);
+    archived.sync(
+        Some(SID),
+        1,
+        ToolApprovalGate {
+            archived: true,
+            ..online()
+        },
+    );
+    let archived_title = only_card(&archived).item.title;
+    assert!(
+        !archived_title.contains(secret),
+        "archived title leaked: {archived_title}"
+    );
+    assert!(archived_title.contains(SECRET_MASK));
+
+    let mut deciding = opened(vec![pending.clone()]);
+    let sent = deciding.begin(&item("title-1"), false).expect("begin");
+    let (folded, _) = deciding.decided(&sent, Ok(masked_saved.clone()));
+    let decided_title = folded.expect("folded").title;
+    assert!(
+        !decided_title.contains(secret),
+        "decided title leaked: {decided_title}"
+    );
+    assert!(decided_title.contains("[REDACTED sha256:0123456789ab]"));
+
+    let mut settled = opened(vec![pending.clone()]);
+    let reload = settled.reload_for(SID).expect("reload");
+    let folded_list = settled.loaded(&reload, Ok(vec![masked_saved]));
+    assert!(folded_list[0].title.contains("[REDACTED sha256:0123456789ab]"));
+    assert!(!folded_list[0].title.contains(secret));
+
+    let mut vanished = opened(vec![pending]);
+    let reload = vanished.reload_for(SID).expect("reload");
+    let vanished_list = vanished.loaded(&reload, Ok(Vec::new()));
+    assert!(!vanished_list[0].title.contains(secret));
+    assert!(vanished_list[0].title.contains(SECRET_MASK));
 }
 
 #[test]
 fn inbox_approval_card_is_blocked_when_offline_notice_is_set() {
-    let view = view_of(&record("a", "pending"));
+    let (view, preview_state) = view_of(&record("a", "pending"), false, false);
+    assert_eq!(preview_state, BodyPreviewState::Full);
     let live = ToolApprovalCard::from_inbox(view.clone(), None);
     assert!(live.can_approve && live.can_reject);
     let offline = ToolApprovalCard::from_inbox(view, Some(OFFLINE));

@@ -644,8 +644,12 @@ pub fn evaluate_provider_contract_action(
         }
         ContractFeature::TextOnlyOneShot => SupportedProvider::from_id(spec.id)
             .is_ok_and(|official| official.descriptor().capabilities.text_only_one_shot),
-        ContractFeature::DisplayText => SupportedProvider::from_id(spec.id)
-            .is_ok_and(|official| official.descriptor().capabilities.supports_display_text()),
+        ContractFeature::DisplayText => SupportedProvider::from_id(spec.id).is_ok_and(|official| {
+            official
+                .descriptor()
+                .capabilities
+                .supports_display_text(true)
+        }),
     };
 
     if !supported {

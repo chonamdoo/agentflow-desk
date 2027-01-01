@@ -23,6 +23,8 @@ use crate::routes_wave0::json_response_opts;
 
 #[path = "work_task_attempts.rs"]
 mod attempts;
+#[path = "work_task_skill_evidence.rs"]
+mod skill_evidence;
 
 type Reply = Response<Full<Bytes>>;
 
@@ -227,7 +229,16 @@ async fn task_detail(ctx: &Batch3Context<'_>, snapshot: &WorkSnapshot, task: &Pm
         Ok(attempts) => attempts,
         Err(err) => return db_error_response(err, &ctx.as_batch1()),
     };
-    let view = snapshot.one_task_json(&task.slice.slice_id, now);
+    let mut view = snapshot.one_task_json(&task.slice.slice_id, now);
+    if let Some(view_obj) = view.as_mut().and_then(Value::as_object_mut) {
+        match skill_evidence::load_skill_evidence(ctx, snapshot, task, true).await {
+            Ok(Some(evidence)) => {
+                view_obj.insert("skillEvidence".to_string(), evidence);
+            }
+            Ok(None) => {}
+            Err(err) => return db_error_response(err, &ctx.as_batch1()),
+        }
+    }
     let mut request = view
         .as_ref()
         .map(|view| view["request"].clone())
@@ -575,6 +586,7 @@ where
         Err(err) => return db_reply(err),
     };
     let mut snapshots = Vec::new();
+    let mut parents = Vec::new();
     for session_id in &leaving.parents {
         let id = session_id.clone();
         match run_db(ctx.db, move |db| db.get_session(&id)).await {
@@ -583,7 +595,7 @@ where
             Err(err) => return db_reply(err),
         }
         match may_see(ctx, session_id).await {
-            Ok(true) => {}
+            Ok(true) => parents.push(session_id.clone()),
             Ok(false) => return Some(unseen),
             Err(reply) => return Some(*reply),
         }
@@ -612,19 +624,48 @@ where
         })
         .filter(|task| only_task.is_none_or(|only| only == task.slice.slice_id))
         .collect();
-    if open.is_empty() {
+    if !may_answer(ctx.actor) {
+        return (!open.is_empty()).then(|| owner_required(ctx));
+    }
+    let stopped_parents = if only_task.is_some() {
+        Vec::new()
+    } else {
+        parents
+    };
+    let stopped_tasks: Vec<String> = open
+        .iter()
+        .map(|task| task.slice.slice_id.clone())
+        .collect();
+    if stopped_parents.is_empty() && stopped_tasks.is_empty() {
         return None;
     }
-    if !may_answer(ctx.actor) {
-        return Some(owner_required(ctx));
-    }
+    let parent_turns = match run_db(ctx.db, move |db| {
+        db.record_pm_work_stop(&stopped_parents, &stopped_tasks)
+    })
+    .await
+    {
+        Ok(turns) => turns,
+        Err(err) => return db_reply(err),
+    };
     let mut still_open = 0;
+    let mut failed = None;
     for task in open {
         match change_pause(ctx, task, true).await {
             Ok(()) => {}
             Err(DbError::Conflict { .. }) => still_open += 1,
-            Err(err) => return db_reply(err),
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
         }
+    }
+    if (still_open > 0 || failed.is_some())
+        && let Err(err) = run_db(ctx.db, move |db| db.take_back_pm_stop(&parent_turns)).await
+    {
+        return db_reply(err);
+    }
+    if let Some(err) = failed {
+        return db_reply(err);
     }
     ctx.state.work_tasks().nudge();
     (still_open > 0).then(|| tasks_not_stopped(ctx, still_open))
@@ -975,10 +1016,33 @@ mod tests {
             .expect("recover");
         assert_eq!(cut_off[0].state, SliceState::Unknown);
         bench.start("b-copy");
+        bench
+            .db
+            .append_session_turn_message(
+                &bench.pm,
+                "messages",
+                &json!({ "text": "go" }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("the PM is answering");
         let archive = format!("/api/sessions/{}/archive", bench.pm);
         let stop = json!({ "workTasks": "stop" });
         for _ in 0..2 {
             let (status, left) = bench.call(OWNER, Method::POST, &archive, Some(&stop)).await;
+            let pm_goes_on: bool = bench
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT stop_reason IS NULL FROM turns WHERE session_id = ?1",
+                        [&bench.pm],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("PM turn");
+            assert!(
+                pm_goes_on,
+                "a stop that was refused leaves the PM as it was"
+            );
             assert_eq!(status, StatusCode::CONFLICT, "{left}");
             assert_eq!(left["error"]["code"], "work_tasks_not_stopped", "{left}");
             assert_eq!(left["openCount"], 1, "{left}");

@@ -3,12 +3,12 @@ import { ArrowDownRight, ArrowUpRight } from "lucide-react";
 import { NaraNum } from "@/components/nara";
 import { cn } from "@/lib/utils";
 import {
+  areTokensUnknown,
   isApiEquivalent,
   money,
   percent,
-  resolveOutputTokens,
-  resolveTotalsTokens,
   tokens,
+  tokensOrUnknown,
   trend,
 } from "./format";
 
@@ -70,6 +70,7 @@ export function UsageTotals({ report }: { report: UsageReport }) {
   const estimated = t.estimatedCostUsd > 0;
   const apiEquivalent = isApiEquivalent(report.billing);
   const perDay = t.costUsd / Math.max(1, report.days.length);
+  const tokensUnknown = areTokensUnknown(t.totalTokens, t.unknownTokenTurns);
   return (
     <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
       <Tile
@@ -95,14 +96,22 @@ export function UsageTotals({ report }: { report: UsageReport }) {
       <Tile
         testId="usage-tokens"
         label="Tokens"
-        value={tokens(resolveTotalsTokens(t))}
-        delta={trend(resolveTotalsTokens(t), resolveTotalsTokens(p))}
-        sub={`${tokens(t.inputTokens)} in · ${tokens(resolveOutputTokens(t))} out · ${tokens(t.cacheReadTokens)} cached`}
+        value={tokensOrUnknown(t.totalTokens, t.unknownTokenTurns)}
+        delta={tokensUnknown ? null : trend(t.totalTokens, p.totalTokens)}
+        sub={
+          tokensUnknown
+            ? "Token counts not reported"
+            : `${tokens(t.inputTokens)} in · ${tokens(t.displayOutputTokens)} out · ${tokens(t.cacheReadTokens)} cached`
+        }
       />
       <Tile
         label="Cache hit rate"
         value={percent(t.cacheHitRate)}
-        sub={`${tokens(t.cacheWriteTokens)} written to cache`}
+        sub={
+          tokensUnknown
+            ? "Token counts not reported"
+            : `${tokens(t.cacheWriteTokens)} written to cache`
+        }
       />
       <Tile
         label="Per session"

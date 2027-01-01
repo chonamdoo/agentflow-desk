@@ -1296,6 +1296,7 @@ impl ProviderAdapter for ClaudeAdapter {
             dir: ".claude",
             write_root: ConfigWriteRoot::Claude,
             blocked_files: &[".credentials.json"],
+            editable_files: &[],
         }),
         login_store: None,
         login_dir_rule: LoginDirRule::Argv(|args, run| {
@@ -1343,8 +1344,9 @@ impl ProviderAdapter for ClaudeAdapter {
             history_hide: false,
             hooks: true,
             skill_switches: true,
-            mcp_sse: true,
+            mcp_sse: super::McpSseSupport::Native,
             forbids_supervised_mutating_mcp: false,
+            config_dir_override: true,
             cli_memory: crate::providers::CliMemory::AutoSaves {
                 turn_off: turn_off_claude_auto_memory,
                 drops_resume: false,

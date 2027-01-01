@@ -379,8 +379,10 @@ export function SelfImprovementSection({
   const skippedMessage = isSkipped
     ? isKnownSkipReason(skippedReasonCode ?? undefined)
       ? t(SKIP_REASONS[skippedReasonCode as SelfImprovementSkipReason])
-      : (refreshSkipped ? refresh.data?.message : data?.message)?.trim() ||
-        t("improve.skipped.generic")
+      : (refreshSkipped
+          ? (refresh.data?.notice ?? refresh.data?.message)
+          : (data?.notice ?? data?.message)
+        )?.trim() || t("improve.skipped.generic")
     : null;
   const trimmedLesson = lessonDraft.trim();
   const lessonCharCount = Array.from(trimmedLesson).length;

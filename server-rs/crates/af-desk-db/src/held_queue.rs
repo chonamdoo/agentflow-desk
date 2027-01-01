@@ -1389,6 +1389,9 @@ impl DeskDb {
                 if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)? {
                     return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                 }
+                if !crate::restart_continue::lets_line_start_on_conn(tx, session_id)? {
+                    return Ok((PreStartTurnOutcome::BlockedByHeld, false));
+                }
                 if !allow_held {
                     if held_state.as_deref() == Some(HELD_STATE_HELD) {
                         return Ok((PreStartTurnOutcome::Held, false));

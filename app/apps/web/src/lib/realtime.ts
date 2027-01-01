@@ -35,6 +35,7 @@ import { invalidateGithubQueries } from "@/lib/github-checks";
 import {
   clearPmWorkTasksClientState,
   pmWorkTasksKeys,
+  type WorkTaskDetailResponse,
   type WorkTaskListResponse,
 } from "@/lib/pm-work-tasks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
@@ -825,7 +826,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     const turnProgress = TurnProgressEnvelopeSchema.safeParse(raw);
     if (turnProgress.success) {
-      recordTurnProgress(turnProgress.data.payload.sessionId, turnProgress.data.payload.turnId);
+      recordTurnProgress(
+        turnProgress.data.payload.sessionId,
+        turnProgress.data.payload.turnId,
+        turnProgress.data.payload.phase,
+        turnProgress.data.payload.label,
+      );
       return;
     }
     const botChatProgress = BotChatProgressEnvelopeSchema.safeParse(raw);
@@ -936,6 +942,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
       for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
       for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
+      return;
+    }
+    if (raw.type === "provider.model_telemetry") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
+      const taskSessionId = raw.sessionId;
+      if (taskSessionId) {
+        const predicate = (query: { queryKey: QueryKey; state: { data: unknown } }) => {
+          if (query.queryKey[2] !== "detail") return false;
+          const data = query.state.data as WorkTaskDetailResponse | undefined;
+          return data === undefined || data.task.sessionId === taskSessionId;
+        };
+        void queryClient
+          .cancelQueries({ queryKey: ["pm-work-tasks"], predicate })
+          .then(() => queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"], predicate }));
+      }
       return;
     }
     if (raw.type === "github.updated") {

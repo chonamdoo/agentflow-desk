@@ -51,7 +51,7 @@ process.exit(0);
 test("a held work key blocks a duplicate, skips inline and forces once from inbox", async ({
   page,
 }) => {
-  test.setTimeout(65_000);
+  test.setTimeout(95_000);
   const waitingWorkspaceSignals: number[] = [];
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {
@@ -200,6 +200,13 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     };
     await expect.poll(() => waitingWorkspaceSignals.length).toBeGreaterThan(0);
     await expect.poll(async () => statuses(forcedId)).toEqual(["running"]);
+    const waitingCard = page.locator('[data-status="waiting"]');
+    await expect(waitingCard).toContainText("앞 대화의 승인을 기다려요");
+    await page.waitForTimeout(21_000);
+    await expect(waitingCard).toContainText("앞 대화의 승인을 기다려요");
+    await expect(waitingCard).toHaveAttribute("data-status", "waiting");
+    await expect(waitingCard.locator(".el")).not.toHaveText("0초");
+    await expect(page.getByText("20초째 아무 소식이 없습니다.")).toHaveCount(0);
     expect(await pending()).toBe(1);
     expect(launches()).toBe(0);
     expect(markers()).toEqual(["hold"]);
@@ -215,6 +222,8 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     await expect.poll(async () => statuses(forcedId)).toEqual(["completed"]);
     expect(markers()).toEqual(["hold", "decision:allow", "duplicate"]);
     await page.goto(`${server.url}/sessions/${forcedId}`);
+    await expect(page.locator('[data-status="waiting"]')).toHaveCount(0);
+    await expect(page.getByText("앞 대화의 승인을 기다려요")).toHaveCount(0);
     await expect(page.getByText("fixture done", { exact: true }).first()).toBeVisible();
     await expect
       .poll(async () => (await api(`/sessions/${forcedId}/snapshot`)).text())

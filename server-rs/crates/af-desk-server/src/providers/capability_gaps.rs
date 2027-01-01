@@ -6,8 +6,9 @@ use af_protocol::ProviderAccountCapabilities;
 use af_protocol::session_todos::TodoTrackingCapability;
 
 use super::{
-    BotRouting, Capabilities, CliMemory, InstructionPolicy, ModelPolicy, ProviderDescriptor,
-    QuotaRefreshPolicy, SkillSpec, SkillTransport, SupportedProvider, VisualDecisionSupport,
+    BotRouting, Capabilities, CliMemory, InstructionPolicy, McpSseSupport, ModelPolicy,
+    ProviderDescriptor, QuotaRefreshPolicy, SkillSpec, SkillTransport, SupportedProvider,
+    VisualDecisionSupport,
 };
 
 pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
@@ -78,6 +79,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         skill_switches,
         mcp_sse,
         forbids_supervised_mutating_mcp,
+        config_dir_override,
         cli_memory,
         bot_routing: _,
         auto_fallback_priority: _,
@@ -108,6 +110,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         ("auto_fallback", auto_fallback),
         ("af_coding_delegation", af_coding_delegation),
         ("text_only_one_shot", text_only_one_shot),
+        ("display_text", capabilities.supports_display_text(true)),
         (
             "supports_session_continuation",
             supports_session_continuation,
@@ -124,11 +127,12 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         ("history_hide", history_hide),
         ("hooks", hooks),
         ("skill_switches", skill_switches),
-        ("mcp_sse", mcp_sse),
+        ("mcp_sse", mcp_sse != McpSseSupport::Unsupported),
         (
             "forbids_supervised_mutating_mcp",
             !forbids_supervised_mutating_mcp,
         ),
+        ("config_dir_override", config_dir_override),
         ("cli_memory", !matches!(cli_memory, CliMemory::Unknown)),
         ("official_login", official_login),
         ("identity_verification", identity_verification),

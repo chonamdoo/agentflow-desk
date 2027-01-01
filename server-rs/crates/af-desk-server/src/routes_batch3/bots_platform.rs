@@ -5929,6 +5929,22 @@ fn memory_patch_field<'v, 'k, T>(
     }
 }
 
+async fn resolve_project_for_bot_request(
+    ctx: &Batch3Context<'_>,
+    pid: String,
+) -> Result<(af_desk_db::models::ProjectRecord, String), af_desk_db::migrate::DbError> {
+    run_db(ctx.db, move |db| {
+        let aliases = Registry::aliases(db)?;
+        let mut storage_id = pid;
+        aliases.storage_id(&mut storage_id);
+        let project = db.get_project(&storage_id)?;
+        let mut public_id = project.id.clone();
+        aliases.public_id(&mut public_id);
+        Ok((project, public_id))
+    })
+    .await
+}
+
 async fn handle_bot_subroute(
     method: &Method,
     bot_id: String,
@@ -6390,17 +6406,7 @@ async fn handle_bot_subroute(
             .map(ToString::to_string);
         let (resolved_project, public_project_id) =
             if let Some(pid) = explicit_project_id.or(bound_project_id) {
-                match run_db(ctx.db, move |db| {
-                    let aliases = Registry::aliases(db)?;
-                    let mut storage_id = pid;
-                    aliases.storage_id(&mut storage_id);
-                    let project = db.get_project(&storage_id)?;
-                    let mut public_id = project.id.clone();
-                    aliases.public_id(&mut public_id);
-                    Ok((project, public_id))
-                })
-                .await
-                {
+                match resolve_project_for_bot_request(ctx, pid).await {
                     Ok((project, public_id)) => (Some(project), Some(public_id)),
                     Err(err) => return Some(db_error_response(err, &b1)),
                 }
@@ -6627,6 +6633,22 @@ async fn handle_bot_subroute(
             }
             if let Err(e) = crate::personal_connections::chat::interrupt(ctx).await {
                 return Some(db_error_response(e, &b1));
+            }
+            let explicit_project_id = raw_body
+                .get("projectId")
+                .or_else(|| raw_body.get("linkedProjectId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(pid) = explicit_project_id {
+                let (project, _) = match resolve_project_for_bot_request(ctx, pid).await {
+                    Ok(pair) => pair,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                if let Some(obj) = raw_body.as_object_mut() {
+                    obj.insert("projectId".to_string(), json!(project.id));
+                }
             }
             let guard_ctx = ctx.as_material_guard();
             let body_project_id = raw_body

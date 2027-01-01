@@ -2575,6 +2575,7 @@ impl DeskDb {
                     cr: row.cache_read_tokens,
                     cw: row.cache_write_tokens,
                     reas: row.reasoning_tokens,
+                    tokens_observed: row.tokens_observed,
                     cost: turn_cost,
                     cost_source,
                 };
@@ -2661,6 +2662,7 @@ impl DeskDb {
                     unpriced: turn_cost.is_none(),
                     cost_source,
                     tokens: row_tokens,
+                    tokens_observed: row.tokens_observed,
                     session_id: &row.session_id,
                     day_idx: d_idx,
                     day_len,
@@ -2733,6 +2735,7 @@ impl DeskDb {
                         has_reported: false,
                         unpriced_turns: 0,
                         tokens: 0,
+                        unknown_token_turns: 0,
                         turns: 0,
                         last_at: dt_utc,
                     });
@@ -2745,6 +2748,7 @@ impl DeskDb {
                     sess.has_reported = true;
                 }
                 sess.tokens += row_tokens;
+                sess.unknown_token_turns += i64::from(!row.tokens_observed);
                 sess.turns += 1;
                 if dt_utc >= sess.last_at {
                     sess.last_at = dt_utc;
@@ -2876,6 +2880,7 @@ impl DeskDb {
                         unpriced_turns: acc.unpriced_turns,
                         estimated: acc.has_estimated && !acc.has_reported,
                         tokens: acc.tokens.max(0),
+                        unknown_token_turns: acc.unknown_token_turns,
                         turns: acc.turns.max(0),
                         last_at: acc
                             .last_at
@@ -3035,6 +3040,7 @@ impl DeskDb {
             cache_write_1h_tokens: i64,
             af_run: String,
             af_task: Option<String>,
+            tokens_observed: bool,
         }
         struct AfRunAcc {
             totals: TokenCountsSummary,
@@ -3090,7 +3096,7 @@ impl DeskDb {
                     effective_filters.allowed_project_ids,
                 );
             let sql = format!(
-                "SELECT u.session_id, u.provider, COALESCE(u.account_id, ''), u.model, COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')), u.role, u.source, u.automation_id, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.ts, u.cache_write_5m_tokens, u.cache_write_1h_tokens, {AF_RUN_SQL_EXPR}, {AF_TASK_SQL_EXPR}
+                "SELECT u.session_id, u.provider, COALESCE(u.account_id, ''), u.model, COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')), u.role, u.source, u.automation_id, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.ts, u.cache_write_5m_tokens, u.cache_write_1h_tokens, {AF_RUN_SQL_EXPR}, {AF_TASK_SQL_EXPR}, COALESCE(u.tokens_observed, 1)
                  FROM usage_ledger u
                  INNER JOIN sessions s ON s.id = u.session_id
                  {where_sql}
@@ -3118,6 +3124,7 @@ impl DeskDb {
                     cache_write_1h_tokens: r.get(16)?,
                     af_run: r.get(17)?,
                     af_task: r.get(18)?,
+                    tokens_observed: r.get::<_, i64>(19)? != 0,
                 })
             })?;
 
@@ -3172,6 +3179,7 @@ impl DeskDb {
                     cr: row.cache_read_tokens,
                     cw: row.cache_write_tokens,
                     reas: row.reasoning_tokens,
+                    tokens_observed: row.tokens_observed,
                     cost: turn_cost,
                     cost_source,
                 };
@@ -3236,6 +3244,7 @@ impl DeskDb {
                         cache_write_tokens: acc.totals.cache_write_tokens,
                         reasoning_tokens: acc.totals.reasoning_tokens,
                         total_tokens: acc.totals.total_tokens,
+                        unknown_token_turns: acc.totals.unknown_token_turns,
                         cost_usd,
                         known_cost_usd,
                         cost_status: acc.totals.cost_status,
@@ -3292,6 +3301,7 @@ impl DeskDb {
                         cache_write_tokens: acc.totals.cache_write_tokens,
                         reasoning_tokens: acc.totals.reasoning_tokens,
                         total_tokens: acc.totals.total_tokens,
+                        unknown_token_turns: acc.totals.unknown_token_turns,
                         cost_usd,
                         known_cost_usd,
                         cost_status: acc.totals.cost_status,
@@ -3346,6 +3356,7 @@ impl DeskDb {
                     total_tasks,
                     completed_tasks,
                     total_tokens: summary_totals.total_tokens,
+                    unknown_token_turns: summary_totals.unknown_token_turns,
                     completed_run_tokens,
                     completed_task_tokens,
                     tokens_per_completed_run,
@@ -3839,6 +3850,7 @@ impl DeskDb {
                         cr: row.cr,
                         cw: row.cw,
                         reas: row.reas,
+                        tokens_observed: row.tokens_observed,
                         cost: cost_val,
                         cost_source,
                     },
@@ -4171,7 +4183,7 @@ impl DeskDb {
             let mut totals = empty_totals();
             let mut sessions = HashSet::new();
             let mut stmt = conn.prepare(
-                "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
+                "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(tokens_observed, 1)
                  FROM usage_ledger WHERE project_id IN (SELECT value FROM json_each(?1))",
             )?;
             let rows = stmt.query_map([ledger_project_ids], |r| {
@@ -4187,10 +4199,24 @@ impl DeskDb {
                     r.get::<_, Option<f64>>(8)?,
                     r.get::<_, i64>(9)?,
                     r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(11)? != 0,
                 ))
             })?;
             for row in rows {
-                let (sid, provider, model, inp, outp, cr, cw, reas, cost, cw5m, cw1h) = row?;
+                let (
+                    sid,
+                    provider,
+                    model,
+                    inp,
+                    outp,
+                    cr,
+                    cw,
+                    reas,
+                    cost,
+                    cw5m,
+                    cw1h,
+                    tokens_observed,
+                ) = row?;
                 let inp = uncached_ledger_input(&provider, inp, cw);
                 let (cost_val, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
@@ -4216,6 +4242,7 @@ impl DeskDb {
                         cr,
                         cw,
                         reas,
+                        tokens_observed,
                         cost: cost_val,
                         cost_source,
                     },

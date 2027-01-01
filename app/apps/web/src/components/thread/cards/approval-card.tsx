@@ -1,4 +1,9 @@
-import type { ApprovalDecision, ItemOf, Snapshot } from "@codeden/contracts";
+import type {
+  ApprovalDecision,
+  ItemOf,
+  SessionToolApprovalRecord,
+  Snapshot,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import {
@@ -11,6 +16,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { useNow } from "@/components/factory-view/hooks";
 import {
   ApprovalFileEvidenceList,
   type ApprovalLifecyclePhase,
@@ -30,8 +36,9 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
+import { isUnknownTool } from "@/lib/tool-approvals";
 import { cn } from "@/lib/utils";
 import { useWriteBlockedReason } from "@/lib/view-only";
 import { useComposerStore } from "@/stores/composer";
@@ -50,7 +57,30 @@ const actionLabel: Record<ItemOf<"approval_request">["action"], string> = {
   other: "Action",
 };
 
+const CLOSED_LABELS: ReadonlyMap<string, MessageKey> = new Map([
+  ["expired", "approval.expired"],
+  ["target_changed", "approval.targetChanged"],
+  ["provider_timeout", "approval.providerTimedOut"],
+  ["tool_ended", "approval.toolEnded"],
+]);
+
 const revisionDraftsByScope = new Map<string, string>();
+
+function ApprovalTimeLeft({ expiresAt }: { readonly expiresAt: string }) {
+  const { t } = useI18n();
+  const seconds = Math.ceil((Date.parse(expiresAt) - useNow(1_000)) / 1_000);
+  if (!(seconds > 0)) return null;
+  return (
+    <span
+      data-testid="approval-time-left"
+      className="text-3xs font-medium text-[var(--fg3)] tabular-nums"
+    >
+      {seconds < 60
+        ? t("approval.secondsLeft", { seconds })
+        : t("approval.minutesLeft", { minutes: Math.floor(seconds / 60) })}
+    </span>
+  );
+}
 
 export function ApprovalCard({
   item,
@@ -61,6 +91,7 @@ export function ApprovalCard({
   confirmedFileVersion,
   approvalId,
   actionHash,
+  toolApproval,
   disconnected,
   requireConfirmDialog = false,
   onOpenDetail,
@@ -75,6 +106,7 @@ export function ApprovalCard({
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
+  toolApproval?: SessionToolApprovalRecord;
   disconnected?: boolean;
   requireConfirmDialog?: boolean;
   onOpenDetail?: () => void;
@@ -101,6 +133,7 @@ export function ApprovalCard({
       confirmedFileVersion={confirmedFileVersion}
       approvalId={approvalId}
       actionHash={actionHash}
+      toolApproval={toolApproval}
       disconnected={disconnected}
       requireConfirmDialog={requireConfirmDialog}
       onOpenDetail={onOpenDetail}
@@ -118,6 +151,7 @@ function ActionApprovalCard({
   confirmedFileVersion,
   approvalId,
   actionHash,
+  toolApproval,
   disconnected: disconnectedProp,
   requireConfirmDialog,
   onOpenDetail,
@@ -131,6 +165,7 @@ function ActionApprovalCard({
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
+  toolApproval?: SessionToolApprovalRecord;
   disconnected?: boolean;
   requireConfirmDialog: boolean;
   onOpenDetail?: () => void;
@@ -182,10 +217,14 @@ function ActionApprovalCard({
     projectName: project?.name ?? null,
     confirmedFileVersion,
     actionHash,
+    toolApproval,
     disconnected,
   });
   const needsConfirmDialog =
-    requireConfirmDialog || item.action === "file_change" || item.action === "outside_worktree";
+    requireConfirmDialog ||
+    item.action === "file_change" ||
+    item.action === "outside_worktree" ||
+    (toolApproval !== undefined && isUnknownTool(toolApproval));
 
   const decide = useMutation({
     mutationFn: (vars: {
@@ -272,7 +311,10 @@ function ActionApprovalCard({
 
   if (!pending) {
     const denied = item.decision === "deny" || item.status === "declined";
-    const Icon = denied ? ShieldX : ShieldCheck;
+    const allowed = item.decision === "allow_once" || item.decision === "allow_session";
+    const closedLabel =
+      item.status === "declined" ? undefined : CLOSED_LABELS.get(item.reason ?? "");
+    const Icon = allowed ? ShieldCheck : ShieldX;
     return (
       <div
         data-testid={`approval-card-settled-${item.requestId}`}
@@ -284,7 +326,9 @@ function ActionApprovalCard({
             "size-4 shrink-0",
             denied
               ? "text-[var(--failed,var(--status-failed))]"
-              : "text-[var(--done,var(--status-done))]",
+              : allowed
+                ? "text-[var(--done,var(--status-done))]"
+                : "text-[var(--fg3,var(--muted-foreground))]",
           )}
         />
         <span className="min-w-0 truncate">{item.title}</span>
@@ -293,9 +337,11 @@ function ActionApprovalCard({
             ? t("approval.approvedOnce")
             : item.decision === "allow_session"
               ? t("approval.alwaysAllowedSession")
-              : item.decision === "deny"
-                ? t("approval.denied")
-                : t("approval.cancelled")}
+              : closedLabel
+                ? t(closedLabel, { provider: session?.provider ?? "CLI" })
+                : item.decision === "deny"
+                  ? t("approval.denied")
+                  : t("approval.cancelled")}
           {item.decidedBy && item.decidedBy !== "user"
             ? ` ${t("approval.decidedBy", { actor: item.decidedBy })}`
             : ""}
@@ -330,6 +376,7 @@ function ActionApprovalCard({
         <span className="ml-auto rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs)]">
           {actionLabel[item.action]}
         </span>
+        {toolApproval ? <ApprovalTimeLeft expiresAt={toolApproval.expiresAt} /> : null}
       </AskCardHeader>
 
       <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s3_5u)] wrap-break-word">
@@ -347,7 +394,12 @@ function ActionApprovalCard({
                 <dt className="font-semibold text-[var(--fg3,var(--muted-foreground))]">
                   원래 요청
                 </dt>
-                <dd className="min-w-0 break-words">{evidence.originalRequest}</dd>
+                <dd
+                  data-testid="approval-original-request"
+                  className="scroll-thin max-h-24 min-w-0 overflow-auto whitespace-pre-wrap break-words"
+                >
+                  {evidence.originalRequest}
+                </dd>
               </div>
             ) : null}
             <div className="flex min-w-0 flex-wrap gap-x-[var(--s3u)] gap-y-[var(--s1_5u)]">
@@ -414,6 +466,7 @@ function ActionApprovalCard({
         <ToolApprovalArguments
           args={toolArgs}
           expanded={evidence.hasUnusedArguments}
+          hasUnused={evidence.hasUnusedArguments}
           sessionId={sessionId}
           hasRouter={Boolean(router)}
           onOpenDetail={onOpenDetail}
@@ -568,7 +621,8 @@ function ActionApprovalCard({
             ) : null}
             <ToolApprovalArguments
               args={toolArgs}
-              expanded={evidence.hasUnusedArguments}
+              expanded={evidence.hasUnusedArguments || evidence.needsAllArguments}
+              hasUnused={evidence.hasUnusedArguments}
               sessionId={sessionId}
               hasRouter={Boolean(router)}
               onOpenDetail={onOpenDetail}
@@ -619,6 +673,7 @@ type ToolArgumentsInspection =
       readonly summary: ReadonlyArray<{ readonly key: string; readonly value: string }>;
       readonly formattedJson: string;
       readonly previewText: string;
+      readonly hidden: string | null;
       readonly collapsible: boolean;
     };
 
@@ -649,6 +704,7 @@ const CORE_ARG_KEYS = new Set([
   "target_path",
   "notebook_path",
   "cell_id",
+  "cell_type",
   "edit_mode",
   "replace_all",
   "cwd",
@@ -696,6 +752,10 @@ function inspectToolArguments(item: ItemOf<"approval_request">): ToolArgumentsIn
       summary,
       formattedJson,
       previewText: formattedJson.slice(0, 240),
+      hidden: entries
+        .filter((entry) => !picked.includes(entry))
+        .map(([key]) => key)
+        .join(", "),
       collapsible,
     };
   }
@@ -705,6 +765,7 @@ function inspectToolArguments(item: ItemOf<"approval_request">): ToolArgumentsIn
     summary: [],
     formattedJson,
     previewText: formattedJson.slice(0, 240),
+    hidden: null,
     collapsible,
   };
 }
@@ -712,6 +773,7 @@ function inspectToolArguments(item: ItemOf<"approval_request">): ToolArgumentsIn
 function ToolApprovalArguments({
   args,
   expanded,
+  hasUnused,
   sessionId,
   hasRouter,
   onOpenDetail,
@@ -719,6 +781,7 @@ function ToolApprovalArguments({
 }: {
   readonly args: ToolArgumentsInspection;
   readonly expanded: boolean;
+  readonly hasUnused: boolean;
   readonly sessionId: string;
   readonly hasRouter: boolean;
   readonly onOpenDetail?: () => void;
@@ -784,7 +847,7 @@ function ToolApprovalArguments({
       <div className="text-3xs font-semibold text-[var(--fg3,var(--muted-foreground))]">
         {t("approval.argsLabel")}
       </div>
-      {expanded ? (
+      {hasUnused ? (
         <p data-testid="approval-args-unused-notice" className="text-2xs text-[var(--needs)]">
           {t("approval.argsUnusedNotice")}
         </p>
@@ -809,6 +872,13 @@ function ToolApprovalArguments({
         <pre className="min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
           {args.previewText}…
         </pre>
+      ) : null}
+      {args.collapsible && !expanded && args.hidden !== "" ? (
+        <p data-testid="approval-args-hidden-notice" className="text-2xs text-[var(--needs)]">
+          {args.hidden === null
+            ? t("approval.argsCut")
+            : t("approval.argsHidden", { names: args.hidden })}
+        </p>
       ) : null}
       {args.collapsible ? (
         <details open={expanded} className="min-w-0 max-w-full">

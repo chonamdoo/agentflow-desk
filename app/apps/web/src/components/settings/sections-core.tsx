@@ -325,6 +325,20 @@ export function GeneralSettings() {
             </SettingRow>
           </div>
         )}
+        {settings.sessions.continueAfterRestart !== undefined && (
+          <div data-testid="settings-continue-after-restart-row">
+            <SettingRow
+              label={t("settings.general.continueAfterRestart")}
+              help={t("settings.general.continueAfterRestartHelp")}
+            >
+              <Switch
+                aria-label={t("settings.general.continueAfterRestart")}
+                checked={settings.sessions.continueAfterRestart}
+                onCheckedChange={(v) => update({ sessions: { continueAfterRestart: v } })}
+              />
+            </SettingRow>
+          </div>
+        )}
         <LimitResumeSettings />
         <CompactionSettings />
       </SettingsSection>

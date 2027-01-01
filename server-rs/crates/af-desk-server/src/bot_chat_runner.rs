@@ -1208,19 +1208,27 @@ pub fn device_answer_rejection(
     }
     let drops_resume = SupportedProvider::from_id(&provider)
         .is_ok_and(|p| p.descriptor().capabilities.cli_memory.drops_resume());
-    if drops_resume
-        && let Some(aid) = account_id
+    if drops_resume {
+        let matched = match account_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
-        let isolated =
-            crate::bot_account_gate::load_usable_account_on_db(db, db.data_dir(), aid, &provider)
-                .ok()
-                .is_some_and(|acc| {
-                    acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
-                });
-        if isolated {
+        {
+            Some(aid) => match db.get_provider_account(aid) {
+                Ok(acc) => Some(acc),
+                Err(DbError::NotFound { .. }) => None,
+                Err(err) => return Err(err),
+            },
+            None => {
+                let accounts = db.list_provider_accounts()?;
+                crate::account_selection::select_active_account_for_provider(
+                    &accounts, &provider, None,
+                )
+            }
+        };
+        if matched.as_ref().is_some_and(|acc| {
+            acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
+        }) {
             return Ok(Some(crate::providers::cli_memory_not_off()));
         }
     }
@@ -3586,7 +3594,7 @@ impl BotCliTurn {
         tool_profile: ToolProfile,
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
         (model_override, context_override): (Option<Option<&str>>, Option<&str>),
-        on_progress: impl FnMut(CliProgressSignal),
+        mut on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<BotPassOutput, Box<(CliTurnError, TurnExecutionEvidence)>> {
         let effective_model = model_override.unwrap_or(self.model.as_deref());
         let effective_context = context_override.or(self.context.as_deref());
@@ -3777,12 +3785,15 @@ impl BotCliTurn {
             Finished(Box<Result<ProviderCliOutput, CliTurnError>>),
         }
         let _write_lease = if effective_permission.is_workspace_writable() {
+            let mut waited_for_lease = false;
             let lease_outcome =
-                crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+                crate::workspace_isolation::acquire_workspace_write_lease_with_state(
                     &self.cli.cwd,
                     cancel_rx.as_deref_mut(),
                     crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-                    || {
+                    Some(cancel_ctx.runtime.state.progress_heartbeat_interval()),
+                    |wait_update| {
+                        waited_for_lease = true;
                         cancel_ctx.runtime.realtime.publish_ephemeral_event(
                             "bot.chat.progress",
                             Some(self.bot_id.clone()),
@@ -3792,8 +3803,8 @@ impl BotCliTurn {
                                 "conversationId": thread_id,
                                 "messageId": turn_id,
                                 "phase": "waiting_workspace",
-                                "label": "작업 폴더 대기 중…",
-                                "heartbeat": false,
+                                "label": wait_update.label(),
+                                "heartbeat": wait_update.heartbeat,
                                 "hasOutput": false,
                             }),
                         );
@@ -3801,7 +3812,12 @@ impl BotCliTurn {
                 )
                 .await;
             match lease_outcome {
-                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => {
+                    if waited_for_lease {
+                        on_progress(CliProgressSignal::PHASE_START);
+                    }
+                    Some(lease)
+                }
                 crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
                     if let Ok(mut guard) = self.pending_usage.lock() {
                         *guard = None;
