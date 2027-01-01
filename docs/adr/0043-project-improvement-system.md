@@ -270,12 +270,11 @@ struct EvalCase {
 
 ## 5. 구현 순서와 첫 적용
 
-**P0은 원본 보호를 먼저 적용한 뒤 읽기 전용 조사와 소유자가 승인한 한 건까지 연다.** P0-01~03은 로컬 파일만 읽는다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md)에 이슈별 수정 경로와 S1~S5 수락 기준을 적었다. **P0 이슈 8개의 코드는 모두 병합했다. 제품 연결은 네 가지가 남았다.**
+**P0은 원본 보호를 먼저 적용한 뒤 읽기 전용 조사와 소유자가 승인한 한 건까지 연다.** P0-01~03은 로컬 파일만 읽는다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md)에 이슈별 수정 경로와 S1~S5 수락 기준을 적었다. **P0 이슈 8개의 코드는 모두 병합했다. 제품 연결은 세 가지가 남았다.**
 
 1. 문서 초안 API를 부르는 앱이 없다.
 2. 점검 수집기는 `af-desk-tools collect-improvement-signals` 명령에서만 쓴다. 서버와 앱은 부르지 않는다.
 3. 개선 보고서 화면은 웹에만 있다.
-4. Git이 없는 코딩 프로젝트에서 `self_improvement/mod.rs`의 두 경로(`handle_af_retro_proposals_get`, `handle_project_refresh`)는 `projectMode`만 보고 §1.1의 안내를 내지 않는다. 봇 실행 경로는 안내를 낸다.
 
 | 이슈 (병합 PR) | 작업 단위 | 다음 단계로 넘어가는 조건 |
 |---|---|---|

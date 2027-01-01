@@ -152,7 +152,11 @@ import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
-import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import {
+  BOT_SELECTED_PROJECT_STORAGE_KEY,
+  draftsLocked,
+  useConnectionStore,
+} from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useUiStore } from "@/stores/ui";
 import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
@@ -309,7 +313,6 @@ interface ChecklistServerState {
 }
 
 const BOT_ONBOARDING_DISMISSED_STORAGE_KEY = "afdesk.bot-onboarding-dismissed";
-const BOT_SELECTED_PROJECT_STORAGE_KEY = "afdesk.bot-selected-project";
 const BOT_PROJECT_NONE_VALUE = "__none__";
 const EMPTY_BOT_PROJECTS: readonly Project[] = [];
 
@@ -2719,6 +2722,7 @@ export function BotWorkspace({
   activeBotModelScopeKeyRef.current = activeBotModelScopeKey;
   const draftScope = useConnectionStore((s) => s.draftScope);
   const accountScope = useConnectionStore((s) => s.accountScope);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
   const snapshotProjects = useOptionalSnapshotData((s) => s.projects, EMPTY_BOT_PROJECTS);
   const selectableBotProjects = useMemo(() => {
     const active = snapshotProjects.filter((project) => !project.archivedAt);
@@ -2727,29 +2731,42 @@ export function BotWorkspace({
     }
     return afProjects.map((project) => ({ id: project.id, name: project.name }));
   }, [snapshotProjects, afProjects]);
-  const [selectedProjectIdByBotKey, setSelectedProjectIdByBotKey] = useState<
+  const [selectedProjectIdByMemoryKey, setSelectedProjectIdByMemoryKey] = useState<
     Readonly<Record<string, string>>
-  >(() => readSelectedBotProjectIds());
+  >({});
+  useLayoutEffect(() => {
+    void authEpoch;
+    void draftEpoch;
+    void accountScopeKey;
+    void connectionPeriod;
+    setSelectedProjectIdByMemoryKey((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, [authEpoch, draftEpoch, accountScopeKey, connectionPeriod]);
   const boundBotProjectId = activeBot?.projectId?.trim() || "";
   const attachedMaterialProjectId = botMaterialRef?.projectId?.trim() || "";
-  const activeBotProjectScopeKey =
+  const activeBotProjectMemoryKey =
+    selectedView === "bot" && activeBotId ? `${activeBotId}:${draftEpoch}:${authEpoch}` : null;
+  const activeBotProjectPersistKey =
     selectedView === "bot" && activeBotId && draftScope
       ? `${draftScope.origin}::${draftScope.hostEnvironmentId}::${accountScope ?? draftScope.accountScope ?? ""}::${activeBotId}`
       : null;
   const activeBotProjectId = useMemo(() => {
     if (selectedView !== "bot" || !activeBotId) return "";
     if (attachedMaterialProjectId) return attachedMaterialProjectId;
-    const hasOverride =
-      activeBotProjectScopeKey !== null &&
-      Object.hasOwn(selectedProjectIdByBotKey, activeBotProjectScopeKey);
+    const hasMemoryOverride =
+      activeBotProjectMemoryKey !== null &&
+      Object.hasOwn(selectedProjectIdByMemoryKey, activeBotProjectMemoryKey);
+    const persistedMap = activeBotProjectPersistKey ? readSelectedBotProjectIds() : null;
+    const hasPersistedOverride =
+      activeBotProjectPersistKey !== null &&
+      persistedMap !== null &&
+      Object.hasOwn(persistedMap, activeBotProjectPersistKey);
     const override =
-      activeBotProjectScopeKey && hasOverride
-        ? (selectedProjectIdByBotKey[activeBotProjectScopeKey] ?? "")
-        : null;
-    const raw =
-      boundBotProjectId
-        ? override || boundBotProjectId
-        : (override ?? "");
+      activeBotProjectMemoryKey && hasMemoryOverride
+        ? (selectedProjectIdByMemoryKey[activeBotProjectMemoryKey] ?? "")
+        : activeBotProjectPersistKey && hasPersistedOverride
+          ? (persistedMap?.[activeBotProjectPersistKey] ?? "")
+          : null;
+    const raw = boundBotProjectId ? override || boundBotProjectId : (override ?? "");
     if (!raw) return "";
     if (
       selectableBotProjects.length > 0 &&
@@ -2763,25 +2780,37 @@ export function BotWorkspace({
     return raw;
   }, [
     activeBotId,
-    activeBotProjectScopeKey,
+    activeBotProjectMemoryKey,
+    activeBotProjectPersistKey,
     attachedMaterialProjectId,
     boundBotProjectId,
     selectableBotProjects,
-    selectedProjectIdByBotKey,
+    selectedProjectIdByMemoryKey,
     selectedView,
   ]);
   const handleSelectBotProject = useCallback(
     (nextValue: string) => {
-      if (!activeBotProjectScopeKey || attachedMaterialProjectId) return;
+      if (!activeBotProjectMemoryKey || attachedMaterialProjectId) return;
       if (boundBotProjectId && nextValue === BOT_PROJECT_NONE_VALUE) return;
       const nextProjectId = nextValue === BOT_PROJECT_NONE_VALUE ? "" : nextValue;
-      setSelectedProjectIdByBotKey((prev) => {
-        const next = { ...prev, [activeBotProjectScopeKey]: nextProjectId };
-        writeSelectedBotProjectIds(next);
-        return next;
-      });
+      setSelectedProjectIdByMemoryKey((prev) => ({
+        ...prev,
+        [activeBotProjectMemoryKey]: nextProjectId,
+      }));
+      if (activeBotProjectPersistKey) {
+        const persisted = readSelectedBotProjectIds();
+        writeSelectedBotProjectIds({
+          ...persisted,
+          [activeBotProjectPersistKey]: nextProjectId,
+        });
+      }
     },
-    [activeBotProjectScopeKey, attachedMaterialProjectId, boundBotProjectId],
+    [
+      activeBotProjectMemoryKey,
+      activeBotProjectPersistKey,
+      attachedMaterialProjectId,
+      boundBotProjectId,
+    ],
   );
   const botModelPickerBaseDisabled = directSendDisabled || runPromptInputDisabled || !activeHandle;
   const botModelChangeBlockedRef = useRef(botModelPickerBaseDisabled);

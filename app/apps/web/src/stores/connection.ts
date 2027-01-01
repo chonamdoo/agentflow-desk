@@ -58,6 +58,8 @@ interface ConnectionState {
   resetHostConnection: () => void;
 }
 
+export const BOT_SELECTED_PROJECT_STORAGE_KEY = "afdesk.bot-selected-project";
+
 export function draftsLocked(state: ConnectionState): boolean {
   return state.auth === "unauthorized" || state.checkingDrafts;
 }
@@ -104,7 +106,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
     set((state) => {
       if (auth === "unauthorized") {
         try {
-          globalThis.sessionStorage?.removeItem("afdesk.bot-selected-project");
+          globalThis.sessionStorage?.removeItem(BOT_SELECTED_PROJECT_STORAGE_KEY);
         } catch {}
       }
       return {
@@ -195,7 +197,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   resetHostConnection: () =>
     set((state) => {
       try {
-        globalThis.sessionStorage?.removeItem("afdesk.bot-selected-project");
+        globalThis.sessionStorage?.removeItem(BOT_SELECTED_PROJECT_STORAGE_KEY);
       } catch {}
       return {
         disconnected: false,

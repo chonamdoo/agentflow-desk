@@ -9555,6 +9555,18 @@ async fn improvement_select_once_and_handoff_e2e() {
         "expectedPolicyEpoch": g_policy_epoch
     });
     let g_exec_path = format!("/api/bots/bot-prop-g/approvals/{g_approval_id}/execute");
+    handle.set_test_project_improvement_handoff_state(None);
+    let (st_exec_off, exec_off) =
+        http_req(port, Method::POST, &g_exec_path, Some(exec_body.clone())).await;
+    assert_eq!(st_exec_off, StatusCode::SERVICE_UNAVAILABLE, "{exec_off}");
+    assert_eq!(exec_off["error"]["code"], "capability_unavailable");
+    assert_eq!(
+        exec_off["error"]["capability"],
+        "bots.project_improvement_handoff"
+    );
+    handle.set_test_project_improvement_handoff_state(Some(
+        af_desk_server::capability::State::Available,
+    ));
     let ((st_e1, e1), (st_e2, e2)) = tokio::join!(
         http_req(port, Method::POST, &g_exec_path, Some(exec_body.clone()),),
         http_req(port, Method::POST, &g_exec_path, Some(exec_body.clone()),),
