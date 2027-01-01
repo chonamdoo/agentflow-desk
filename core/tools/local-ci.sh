@@ -166,9 +166,10 @@ build_compat_writer() (
     source="$work/source-$revision"
     archive="$work/source-$revision.tar"
     fixture_target="$work/compat-target-$revision"
+    archive_root="$root"
+    [ -e "$root/.git" ] || archive_root="$root/.."
     if ! { mkdir "$source" &&
-        top=$(git rev-parse --show-toplevel) &&
-        (cd "$top" && GIT_NO_LAZY_FETCH=1 git --no-replace-objects archive --format=tar --output="$archive" "$revision") &&
+        (cd "$archive_root" && GIT_NO_LAZY_FETCH=1 git --no-replace-objects archive --format=tar --output="$archive" "$revision") &&
         tar -xmf "$archive" -C "$source" &&
         cd "$source"; }; then
         echo "compat writer $revision: source preparation failed" >&2

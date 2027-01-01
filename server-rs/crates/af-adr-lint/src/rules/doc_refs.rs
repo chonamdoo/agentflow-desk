@@ -4,9 +4,9 @@ use std::path::{Component, Path};
 use std::process::Command;
 use std::sync::RwLock;
 
-use crate::{CORE_WORKSPACE_DIR, Violation};
 use crate::diff::{FileDiff, FileStatus};
 use crate::text::parallel_flat_map;
+use crate::{CORE_WORKSPACE_DIR, Violation};
 
 pub const DOC_REFS_RULE: &str = "doc-ref-shrink-only";
 pub const DOC_REFS_LIST: &str = "tools/doc-ref-pending.txt";

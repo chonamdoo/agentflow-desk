@@ -412,7 +412,7 @@ def test_local_ci_rejects_failed_legacy_registry_writer(repo: Path, tmp_path: Pa
     bindir = tmp_path / "bin"
     bindir.mkdir()
     real_git = shlex.quote(shutil.which("git", path="/usr/bin:/bin"))
-    archive_repo = shlex.quote(str(repo))
+    archive_repo = shlex.quote(str(repo.parent))
     scripts = {
         "git": f'''if [ "$1" = --no-replace-objects ]; then
             [ "$5" = {revision} ] || exit 44
