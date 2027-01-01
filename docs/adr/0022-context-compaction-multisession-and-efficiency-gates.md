@@ -1,6 +1,6 @@
 # ADR-0022: 컨텍스트 압축, 멀티 세션 경계, 런타임 효율화 및 선결 검증 게이트 정책
 
-> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. G7 행이 인용한 TS CLI `bots-commands.ts`와 `backup-sqlite-sanitize-p45.ts`도 함께 지워졌다. 현재 위치는 같은 행이 인용한 Rust 쓰기 경로 `af-desk-db/src/write_bots.rs`(`set_estop`, 현재 `:1726`), `routes_batch3/bots_platform.rs`, `features/realtime/mcp_endpoint.rs`, `host_adopt.rs`다. 오프라인 백업 정제의 Rust 대응은 [미확인]. 아래 본문의 경로는 결정 당시 근거로 둔다.
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. G7 행이 인용한 TS CLI `bots-commands.ts`와 `backup-sqlite-sanitize-p45.ts`도 함께 지워졌다. 현재 위치는 같은 행이 인용한 Rust 쓰기 경로 `af-desk-db-bots/src/write_bots.rs`(`set_estop`), `routes_batch3/bots_platform.rs`, `features/realtime/mcp_endpoint.rs`, `host_adopt.rs`다. 오프라인 백업 정제의 Rust 대응은 [미확인]. 아래 본문의 경로는 결정 당시 근거로 둔다.
 
 - **상태**: 채택 (Accepted)
 - **날짜**: 2026-12-04
@@ -9,6 +9,19 @@
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0012`](0012-unified-agent-instructions-and-workspace-permission-defaults.md), [`ADR-0015`](0015-prompt-cache-and-context.md), [`ADR-0016`](0016-pm-readonly-briefing-mcp-and-codemode-experiments.md), [`ADR-0017`](0017-ops-hardening-cache-hygiene-and-eval-boundaries.md), [`ADR-0020`](0020-production-runtime-stability-and-release-verification.md), [`ADR-0021`](0021-bot-and-room-deep-drill-policy.md)
 
 **결정 한 줄:** `main@7476533df` 4대 영역 감사·적대적 교차 검토·선결 게이트(G1–G9) 실측을 바탕으로, **Class A 영구 코어**(정직한 단일 턴 컨텍스트 텔레메트리, `/compact` 중단 턴 상태 정확성, 그룹방 예산 강제, `/side-chat`·`/review` fail-closed 안전 경계)와 **Class B 삭제 가능한 하네스**(엄격한 Claude `auto` 거절 단기 캐시, `[Turn Context]` 동일 일자 중복 생략)만 즉시 실행하고, 미검증 전송·격리·원장 의미 전환 항목은 G1–G9 재개 조건 하에 보류하며, 공유 워크트리 다중 쓰기 탭과 `estop` 폴링 전면 교체는 비권장(기각)으로 고정한다.
+
+### 지금 상태 (2027-01-01에 코드와 대조)
+
+아래 줄은 본문보다 우선한다. §1의 "관측 원인", §4.1, §5.2는 결정 당시의 측정 기록이다.
+
+| 항목 | 지금 |
+|---|---|
+| `R2-1 단계 0` (§1.2) | 임시 `501` 스텁은 삭제 조건을 채워 지웠다. `/side-chat`, `/review`, `/handoff`, `/promote`는 새 세션을 만드는 경로로 바뀌었다(`routes_batch3/derived_sessions.rs`, `handle_session_side_chat`). 부모 세션에 쓰기 턴을 넣지 않는 규칙은 그대로다 |
+| `R2-1 본체` (§2) | 서버는 구현됐다. 사이드 챗과 리뷰는 읽기 전용 대화다(`is_read_only_chat`) |
+| `R3-4` (§1.6) | 지웠다(#754). `[Turn Context]`는 다시 매 턴 그대로 보낸다 |
+| `R3-6(a)` (§1.5) | 남아 있다. `providers/claude.rs`의 `ClaudeAutoFallbackSession`이다 |
+| `G8` (§1.4) | 취소와 정지로 끝난 턴도 쓴 토큰을 정산한다(`settle_or_accumulate_pass_tokens`) |
+| 선제 스킬 덤프 (§5.1) | 지웠다. 까닭은 [`ADR-0031`](0031-core-skill-mcp-desk-integration.md) §6에 있다 |
 
 ---
 
@@ -26,7 +39,7 @@
 | 계층 | 정의 및 수명 원칙 | 본 ADR 적용 항목 |
 |---|---|---|
 | **Class A 영구 코어 (Permanent Core)** | 모델·CLI 역량이 아무리 높아져도 유지해야 하는 진실한 관측, 상태 기계 정확성, 예산 강제, fail-closed 안전·격리 불변식 | `R1-A + R3-1`(텔레메트리 정상화·Codex 분리 추출), `R2-1 단계 0`의 부모 쓰기 주입 금지 불변식, `S6+`(`/compact` `'interrupted'` 기록), `G8`(그룹방 예산 정산·차단), `Session Work-Item Ledger` 영속 원장·복합키·권한/증거 경계·REST/MCP/UI, `R3-6(b)`(원장 의미 버전 정합, 보류) |
-| **Class B 삭제 가능한 하네스 (Deletable Harness)** | 현재 업스트림 CLI 제약이나 프롬프트 비용을 보완하는 임시 어댑터·캐시·중복 제거·전환 스텁. 코어 상태 기계와 비결합된 단일 응집 경계 뒤에 격리하고, 업스트림·본체 충족 시 단일 diff로 제거(Unship) | `R3-6(a)`(Claude `auto` 거절 단기 TTL 캐시), `R3-4`(`[Turn Context]` 동일 UTC 일자 중복 생략), `Session Work-Item Ledger` 컴팩션 감지·다이제스트 게이트 `[Open Work Items]` 재주입(`AFDESK_B_OFF=1`), `R2-1 단계 0`의 임시 `501` 스텁 분기, `R1-C` 호스트 측 reseed·압축 스캐폴딩(보류) |
+| **Class B 삭제 가능한 하네스 (Deletable Harness)** | 현재 업스트림 CLI 제약이나 프롬프트 비용을 보완하는 임시 어댑터·캐시·중복 제거·전환 스텁. 코어 상태 기계와 비결합된 단일 응집 경계 뒤에 격리하고, 업스트림·본체 충족 시 단일 diff로 제거(Unship) | `R3-6(a)`(Claude `auto` 거절 단기 TTL 캐시), `R3-4`(`[Turn Context]` 동일 UTC 일자 중복 생략, 지움), `Session Work-Item Ledger` 컴팩션 감지·다이제스트 게이트 `[Open Work Items]` 재주입(`AFDESK_B_OFF=1`), `R2-1 단계 0`의 임시 `501` 스텁 분기(지움), `R1-C` 호스트 측 reseed·압축 스캐폴딩(보류) |
 
 ---
 
@@ -48,6 +61,8 @@
   4. `thread_pane.rs`의 장기 컨텍스트 배너 문구를 `"현재 누적 ..."`에서 실제 지표 의미에 맞는 `"현재 컨텍스트 ..."`로 교정한다.
 
 ### 1.2 `R2-1 단계 0`: `/side-chat`·`/review`·`/handoff`·`/promote` 부모 세션 쓰기 턴 주입 fail-closed 차단 `[Class A 안전 불변식 + Class B 전환 스텁]`
+
+> 스텁은 지웠고 네 경로는 구현됐다. 아래 결정 가운데 지금도 지키는 것은 "부모 세션에 쓰기 턴을 넣지 않고 대기 턴을 끊지 않는다"와 2항이다.
 
 - **대상 경로**: `server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs`, `server-rs/crates/af-desk-db/src/write_sessions.rs`
 - **관측 원인 (G5·S7)**:
@@ -87,6 +102,8 @@
   - **삭제/Unship 트리거**: 업스트림 Claude CLI가 대상 플랜 전반에서 `--permission-mode auto`를 정식 지원하거나 구조화된 capability 메타데이터로 사전 판별을 제공하고, 정상 노출 하에 연속 관찰 기간 동안 거절 폴백 발동이 0건으로 수렴하면 해당 모듈과 호출 훅을 단일 diff로 삭제한다.
 
 ### 1.6 `R3-4` (재구성): `[Turn Context]` 동일 UTC 일자 연속 재개 턴 중복 생략 `[Class B 삭제 가능한 하네스]`
+
+> 지웠다(#754). 한 턴에 아끼는 양이 `20 B`뿐이어서 삭제 조건을 채웠다(`ADR-0023` §1.1). 3항과 4항, 격리 경계는 지금 코드에 없다. 5항은 그대로 지킨다.
 
 - **대상 경로**: `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs`
 - **재구성 근거**: Coding과 CodeReview는 중복 주입이 아니라 서로 다른 스킬 번들이며, `[Active Stack Skills Reminder]`를 제거하면 압축 직후 스킬 재주입 경로(`session_runner.rs:2606-2633`)와 정면 충돌한다.
@@ -135,7 +152,7 @@
 |---|---|---|---|---|
 | **R1-B** (프로바이더 네이티브 압축 연동) | Class B / 어댑터 | 상주 스트림·RPC 기반 패턴과 달리 Desk는 one-shot CLI(`claude -p --resume`, `codex exec`) 호출 구조. G6에서 one-shot 온디맨드 압축 미지원 확인. 호스트 DC1·비밀 마스킹·스킬 재주입 보장 불가 | **G6**, **G2**, **S6+** | ① 업스트림 CLI의 one-shot 압축 공식 지원 또는 상주 스트림/app-server RPC 전환 결정 ② G2·R3-6(b) 원장 정합 완료 ③ 압축 직후 핀 스킬 재주입 회귀 시험 통과 |
 | **R1-C** (보조 LLM 요약 및 쓰기 세션 자동 reseed) | Class B 하네스 | 진행 중 쓰기 코딩 세션을 4 KiB 체크포인트+최근 6턴으로 끊으면 파일·도구 상태 유실 위험. 보조 LLM 요약은 비용·지연·오프라인 시험 부담 큼. G4 세분화 표본 부족(`N=8<20`) | **G4**, **G1/G3**, **S5** | ① R1-A+R3-1 완료로 전 프로바이더 단일 턴 점유량 안정 계측 ② G4 `(provider, source)`별 `N >= 20` 및 TTL 분포 확정 ③ 수동 `"요약 이어서 새 작업"` 버튼 또는 유휴+TTL 만료 한정 자동 reseed로 범위 축소 ④ 결정적 `af-checkpoint/2` 한계 실증 후 보조 LLM 재검토. **일부만 소유자 결정으로 예외(2026-12-23 승인, §6):** `쉬는 대화 미리 압축`만 진행한다. ②와 ④는 채워지지 않았고 ①은 확인하지 않았다. 나머지 R1-C는 계속 보류한다 |
-| **R2-1 본체** (실제 read-only `side-chat`·`review` 우측 패널) | Class A 격리 + UI | `sessions_inbox_orch.rs:140`은 세션 단위 락(`session_lock(&sid)`)뿐이며 spawn 시점 canonical worktree 1-writer 강제와 프로바이더 3종 read-only 강제 검증이 선결 필요 | **G5**, **R1-A**, **R3-3 결합** | ① R2-1 단계 0 및 R1-A+R3-1 완료 ② spawn 시점 canonical worktree 1-writer 락 구현 ③ Claude·Codex·Agy read-only 쓰기 차단 부정 시험 통과 ④ `ADR-0008` SSOT 기반 GPUI 우측 패널 슬롯·다크/라이트·실측 검증 ⑤ R3-3과 워크트리 비공유 보장 |
+| **R2-1 본체** (실제 read-only `side-chat`·`review` 우측 패널, 서버 구현됨) | Class A 격리 + UI | `sessions_inbox_orch.rs:140`은 세션 단위 락(`session_lock(&sid)`)뿐이며 spawn 시점 canonical worktree 1-writer 강제와 프로바이더 3종 read-only 강제 검증이 선결 필요 | **G5**, **R1-A**, **R3-3 결합** | ① R2-1 단계 0 및 R1-A+R3-1 완료 ② spawn 시점 canonical worktree 1-writer 락 구현 ③ Claude·Codex·Agy read-only 쓰기 차단 부정 시험 통과 ④ `ADR-0008` SSOT 기반 GPUI 우측 패널 슬롯·다크/라이트·실측 검증 ⑤ R3-3과 워크트리 비공유 보장 |
 | **R2-3** (격리 세션 2분할 뷰 + 자동 워크트리) | UI + 워크트리 정책 | 병렬 분할 터미널 워크스페이스 가시성을 안전하게 얻으려면 격리 워크트리 1:1 패턴이 필수이나, `+ 새 작업` 자동 워크트리 생성(디스크·빌드 캐시·merge-back) 정책과 2-slot `ThreadPane` 구독 2배 부하 설계가 선결 과제 | **R2-1 본체** | ① R2-1 본체 출하 후 병렬 모니터링 마찰 재측정 ② `+ 새 작업` 자동 워크트리 생성·캐시·merge-back 정책의 별도 ADR 승인 ③ 2-slot `ThreadPane`의 realtime/usage 구독 공유(중복 제거) 설계 |
 | **R3-2** (Claude·Codex 봇 및 룸 영구 `resume`) | 격리 정책 (소유자 게이트) | G9 확인 결과 `ADR-0015`(C1, §2.5, §3.2)가 저장소 경계(`CLAUDE_CONFIG_DIR` 외부 잔존·백업 제외·비밀 비잔존), B-2 결속, 미확보 오류 시그니처, 미측정 구독 가중치를 이유로 명시적 비활성 유지. G4 표본 부족(`N=8`) 및 대부분 `idle_gap >= 1h` | **G9**, **G4**, **G1/G3**, **D3** | ① `ADR-0015 §2.5` 요건(최소 2주 계측 + G4 `N >= 20` 및 TTL 이내 재호출 실익 입증) ② 외부 트랜스크립트 격리·파기·비밀 마스킹 설계(R2-1 child 격리와 통합 검토) ③ `CLAUDE_SESSION_NOT_FOUND_SIGNATURES` 및 Codex reseed 경로 검증 ④ 소유자 명시 승인 |
 | **R3-3** (QA/버그 봇 테스트 실행 티어) | 권한·샌드박스 (소유자 게이트) | `"읽기 전용 테스트"`는 모순(`cargo test`·`npm test` 등은 임의 코드 실행·디스크 쓰기 수반). 동일 워크트리 사용 시 R2-1 1-writer 붕괴. `ADR-0012`·`ADR-0016`의 `IsolationScope::Bot` 상한(`ReadOnlyExplorer`/`NoTools`)과 충돌 | **G9**, **R2-1 결합** | ① `"read-only test"` 개념 폐기 및 전용 격리 테스트 티어 재정의 ② 전용 `bot_worktrees` + 네트워크 차단 샌드박스 + `action_ticket`/소유자 승인 경계 설계 ③ `IMPLEMENTER-GUIDE §5` 멈추고 묻는 조건에 따른 소유자 사전 승인 |
@@ -213,10 +230,10 @@
 
 | 분류 | 정책 원칙 | 적용 대상 (근거) |
 |---|---|---|
-| **(a) 이미 일치 · Class A 유지** | 원전 권고 수준을 충족하거나 더 강한 보안·격리 불변식으로 영구 유지 | 10단계 결정론적 CI(`tools/check-adr-ci.sh`, `af-arch-lint`), 3라운드 리뷰 수렴 상한(`REVIEW.md`), Ed25519 서명 불변 스킬 배포(`ADR-0010`), 권한·세션 격리 결속 인자(`providers/mod.rs:898-921`, `ADR-0012`·`ADR-0016`), `Session Work-Item Ledger` 액터 분리(`§1.7`), `AFDESK_B_OFF=1` Class A/B 경계(`ADR-0002 §2.3`) |
+| **(a) 이미 일치 · Class A 유지** | 원전 권고 수준을 충족하거나 더 강한 보안·격리 불변식으로 영구 유지 | 12단계 결정론적 CI(`tools/check-adr-ci.sh`, `af-arch-lint`), 3라운드 리뷰 수렴 상한(`REVIEW.md`), Ed25519 서명 불변 스킬 배포(`ADR-0010`), 권한·세션 격리 결속 인자(`providers/mod.rs:898-921`, `ADR-0012`·`ADR-0016`), `Session Work-Item Ledger` 액터 분리(`§1.7`), `AFDESK_B_OFF=1` Class A/B 경계(`ADR-0002 §2.3`) |
 | **(b) CLI 네이티브 · 저장소 설정 위임 (호스트 미구현)** | 프로바이더 CLI 또는 대상 저장소가 담당할 영역을 Desk 호스트가 중복 구현하지 않음 | 하위 디렉터리 `CLAUDE.md`/`AGENTS.md` 계층 탐색, 런타임 훅 실행기, 범용 독자 플러그인 마켓플레이스, 다국어 LSP 데몬 내장(`ADR-0014 §1.2`), `.ignore`·`.claude/settings.json` `permissions.deny`·루트 코드베이스 맵, 세션 내부 탐색 서브에이전트, 다인 엔터프라이즈 정책 게이트웨이 |
 | **(c) 채택·즉시 반영 (`dd4b7fbbf`, `0519dae3a` 및 R1 보강)** | 오프라인 실측으로 입증된 이중 주입·예산 불일치·루트 오염·UI 정직성·은퇴 하네스를 즉시 해소 | ① `ADR-0015 §2.2` PR-5 완수(Claude 정적 `StaticSystemPrompt` 유지 + system 층 중복 auto-skills 제거, `prompt_dispatched` 후 영수증 기록, `compact_boundary_seen`/`/compact` 시 영수증 reset 및 `channel: "user_message"` 구형 호환)<br>② Desk 프롬프트 24 KiB 선택·포맷 예산 정합(`agent_instructions.rs`, `af-skill-bundle` 64 KiB `verify.rs` 보존) 및 본문 절단 시 `truncated_by_budget = true` 정직 보고<br>③ 스킬 스캔 루트(`skill_scan_dir`)와 프로젝트 지침 루트(`instructions_dir`) 분리(Claude·Codex·AGY 3종 공통, 심볼릭·경계 이탈 차단)<br>④ `에이전트 구성` UI 정직성 배너(`MCP 서버` 보안 격리 안내 + `/sync-cli` 기본 프로필 중복 안내, SSOT·5해상도 실측)<br>⑤ 은퇴 확정 `LegacySubagentHarness::Gemini` Unship(`bot_chat_runner.rs`, 활성 `Cursor`·1급 `SupportedProvider::Agy` 유지) |
-| **(d) 보류 및 3~6개월 주기 Unship 재평가** | 원전 패턴 2(모델·CLI 진화에 맞춘 설정 리뷰) 및 `ADR-0002 §2.3`에 따라 측정 근거로 축소·삭제 또는 소유자 게이트로 관리 | ① 호스트 24 KiB 선제 스킬 덤프·75개 정적 `AFFINITIES` 축소(`auto_resolve.rs`)<br>② 기본 프로필 중복 유발 `/sync-cli` 쓰기 경로(`agent_instructions.rs`, `ADR-0012 §1 결정 3항` 개정 필요)<br>③ `turn_context_dedup`(PM 턴당 `20 B` 실측, 다수 프로젝트 Orchestrator 실측 후 판정) 및 `auto_mode_fallback`(3~6개월 뒤 Unship 평가)<br>④ GPUI/워크트리 하위 `cwd`(`StartSessionRequest` 상대 `subdir`) 확장(보류)<br>⑤ 외부 MCP 허용목록 패스스루(`ADR-0010`·`ADR-0016`·`session_runner.rs` 부정 시험 개정 및 소유자 사전 승인 필수) |
+| **(d) 보류 및 3~6개월 주기 Unship 재평가** | 원전 패턴 2(모델·CLI 진화에 맞춘 설정 리뷰) 및 `ADR-0002 §2.3`에 따라 측정 근거로 축소·삭제 또는 소유자 게이트로 관리 | ① 호스트 24 KiB 선제 스킬 덤프(지움, `ADR-0031` §6)<br>② 기본 프로필 중복 유발 `/sync-cli` 쓰기 경로(`agent_instructions.rs`, `ADR-0012 §1 결정 3항` 개정 필요)<br>③ `turn_context_dedup`(지움, #754) 및 `auto_mode_fallback`(3~6개월 뒤 Unship 평가)<br>④ GPUI/워크트리 하위 `cwd`(`StartSessionRequest` 상대 `subdir`) 확장(보류)<br>⑤ 외부 MCP 허용목록 패스스루(`ADR-0010`·`ADR-0016`·`session_runner.rs` 부정 시험 개정 및 소유자 사전 승인 필수) |
 
 ### 5.2 오프라인 바이트 실측 근거 (유료 LLM 0회)
 
@@ -227,7 +244,7 @@
 
 ### 5.3 주기적 하네스 정리 규율 (원전 패턴 2 ↔ `ADR-0002 §2.3`)
 
-1. **정기 리뷰 주기**: 메이저 프로바이더 모델·CLI 출시 시 또는 최소 **3~6개월 주기**로 `ADR-0002`/`ADR-0022`에 등록된 모든 Class B 하네스(`auto_mode_fallback`, `turn_context_dedup`, `work_items` 컴팩션 재주입, 선제 스킬 덤프 정책)의 실측 발동률과 절감 바이트를 재평가한다.
+1. **정기 리뷰 주기**: 메이저 프로바이더 모델·CLI 출시 시 또는 최소 **3~6개월 주기**로 `ADR-0002`/`ADR-0022`에 등록된 모든 Class B 하네스(`auto_mode_fallback`, `work_items` 컴팩션 재주입)의 실측 발동률과 절감 바이트를 재평가한다.
 2. **삭제 우선 원칙**: 업스트림 CLI·모델이 네이티브로 해결해 실익이 없거나 신모델 성능을 제약하는 규칙·하네스는 유지하지 않고 단일 diff로 삭제(Unship)하며, Class A 불변식(권한·격리·예산·증거 기반 원장·결정론적 CI)만 영구 코어로 남긴다.
 
 ---

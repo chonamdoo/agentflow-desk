@@ -161,6 +161,7 @@ python3 tools/dev-check.py --parallel --wait 60 web test/browser-viewport.test.t
 python3 tools/dev-check.py --parallel --wait 60 android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py --parallel --wait 60 ios
 python3 tools/dev-check.py --parallel --wait 60 core -p af-git --lib
+python3 tools/dev-check.py --parallel --wait 60 build --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server
 python3 tools/dev-check.py core-build
 python3 tools/dev-check.py server --workspace
 python3 tools/dev-check.py changed
@@ -170,7 +171,8 @@ python3 tools/dev-check.py changed-full main
 ```
 
 - 기기 없는 Android·iOS 선별 검사에 `--parallel`을 빼면 단독 실행으로 입장합니다. 실측(Rust `1.101.0`)에서 이 경우 병렬 GPUI·서버 선별이 120초 이상 대기했고, 단독 전체 시험 입장도 60초에 `admission` 만료됐습니다.
-- `--parallel --wait 60`은 기기·공유 자원을 쓰지 않는 독립 선별 검사에만 붙입니다(`server`/`gpui`의 `--lib`·글로브 없는 `--test`, `server-check`의 명시적 `-p`/`--package`, `web`/`web-shared`, 기기·설치·`cAT` 인수가 없는 `android`, `swift test` 패키지 시험인 `ios`).
+- `--parallel --wait 60`은 기기·공유 자원을 쓰지 않는 독립 선별 검사에만 붙입니다(`server`/`gpui`의 `--lib`·글로브 없는 `--test`, `server-check`의 명시적 `-p`/`--package`, `web`/`web-shared`, 기기·설치·`cAT` 인수가 없는 `android`, `swift test` 패키지 시험인 `ios`, 아래 조건의 `build`).
+- `build`는 글로브 없는 `-p`/`--package`와 `--bin <이름>` 또는 `--lib`를 모두 적은 개발 프로필 빌드만 `--parallel`을 받습니다. 병렬 시험과 같은 Rust 슬롯 1개를 씁니다. `--workspace`·`--all`·`--all-targets`·`--bins`·`--release`·`dev`가 아닌 `--profile`·`--config`·`-j`처럼 허용 목록(`BUILD_SWITCHES`·`BUILD_VALUE_FLAGS`)에 없는 인수가 있으면 거절하므로 `--parallel` 없이 단독으로 실행합니다. `build`의 `target` 잠금은 `--manifest-path`(없으면 현재 폴더)가 속한 작업 공간을 따르므로, 같은 `target`을 쓰는 시험과 차례로 실행합니다. GPUI 실제 서버 시험은 `server-rs/target`의 서버 실행 파일을 읽지만 그 `target`을 잠그지 않으므로, 같은 작업 트리에서 서버 빌드와 함께 실행하지 않습니다.
 - 기존 슬롯(Rust 최대 4건·별도 `client` 최대 2건), 메모리 압력(`pressure() == 1`일 때만 공유 입장), 경로 경합(`CARGO_TARGET_DIR`·작업 폴더별 플랫폼 잠금, `ios`는 작업 폴더가 달라도 전체 1건 직렬화) 규칙은 그대로 유지합니다.
 - 기기·에뮬레이터(`connected`·`deviceCheck`·`allDevicesCheck`·`install`·`uninstall`·`cAT`), 외부 포트·서버·공유 캐시, 전체 서버 시험(`server --workspace`, `changed-full`, `bash tools/server-tests.sh`)은 단독 실행합니다.
 
@@ -386,7 +388,7 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 | **설치형 구독 CLI 4종** | Claude, Codex, Antigravity, Grok Build를 계정별로 연결합니다. |
 | **미지원 모델 자동 폴백 · `@봇`/`다시 하기` 맥락 보존** | 구버전·미지원 모델(예: Codex 미지원 모델)을 사전 검증해 자동 폴백하고 `unsupported_model` 응답 시 1회 무부작용 복구를 실행합니다. `@봇 멘션`·`다시 하기` 실행 시 입력창 선택 모델과 PNG/파일 첨부 원형을 그대로 보존하며, 실패·`@봇` 턴 이후 모델을 전환해도 직전 대화·첨부 맥락을 이어받습니다. |
 | **응답 말투와 공통 지침** | 응답 말투는 `쉬운 설명 · 간결체`(기본값), `실용 · 핵심형`, `친근 · 협업형`, `직접 입력`, `사용 안 함` 가운데 고릅니다. `INSTRUCTIONS.md`는 비어 있는 상태로 시작합니다. 여기에 적은 지침은 응답 말투와 함께 Claude, Codex, Antigravity에 적용됩니다. |
-| **프로젝트 규칙과 번들 스킬** | 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에 실패 조건과 기대 동작을 짧게 적습니다. 예를 들어 “전송 함수가 실패를 반환하거나 예외를 던지면 완료 기록을 남기지 않는다”라고 적습니다. Nara 세션에서 일반 원칙 8개와 점검 10개가 필요하면 메시지 맨 앞에 `/skill:coding-and-review-principles`를 쓰거나 `startMeta.pinnedSkills`에 `coding-and-review-principles`를 지정합니다. 서버는 요청 문장으로 선택형 스킬을 자동 주입하지 않으며(`ADR-0032` §5), 직접 지정한 스킬만 전달합니다. `database-design` 같은 선택형 스킬은 허용된 목록이 연결된 세션에서 작업자가 필요할 때 0개 이상을 골라 본문을 요청합니다. 로컬과 나라에서 개발할 때 같은 안내를 선택하면 같은 기준을 따릅니다. |
+| **프로젝트 규칙과 번들 스킬** | 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에 실패 조건과 기대 동작을 짧게 적습니다. 예를 들어 “전송 함수가 실패를 반환하거나 예외를 던지면 완료 기록을 남기지 않는다”라고 적습니다. Nara 세션에서 일반 원칙 8개와 점검 10개가 필요하면 메시지 맨 앞에 `/skill:coding-and-review-principles`를 쓰거나 `startMeta.pinnedSkills`에 `coding-and-review-principles`를 지정합니다. 서버는 요청 문장으로 선택형 스킬을 자동 주입하지 않으며(`ADR-0031` §5), 직접 지정한 스킬만 전달합니다. `database-design` 같은 선택형 스킬은 허용된 목록이 연결된 세션에서 작업자가 필요할 때 0개 이상을 골라 본문을 요청합니다. 로컬과 나라에서 개발할 때 같은 안내를 선택하면 같은 기준을 따릅니다. |
 | **`운영 점검` (봇·스킬 관리)** | `봇·스킬 상태`, `문제 재현`, `스킬 자동 개선` 3개 탭으로 봇 실행 상태, 장애 재현 절차, 스킬 개선 이력을 한 화면에서 점검합니다. macOS GPUI, Android, iOS에 동일한 한국어 용어를 적용했습니다. |
 | **대화 압축과 할 일** | `할 일`은 대화마다 SQLite(`session_work_items`)에 저장합니다. 대화를 압축한 뒤에도 끝나지 않은 일과 원래 조건을 되살립니다. Claude, Codex, Antigravity 대화에는 전용 MCP(`afdesk_work_items`)를 연결합니다. 완료 확정(`verified_done`)은 검증 근거(`evidence_ref`)와 사용자 경로에서만 허용합니다. |
 | **봇과 그룹 대화** | 봇은 `템플릿`, `직접 작성`, `내 봇 복제`, `가져오기`로 만듭니다. 봇마다 역할, 지시문, 기본 모델, 승인 수준을 정합니다. 그룹 대화는 `이어달리기`(순서대로 이어받기), `현황 모으기`(차례대로 보고), `조정`(조정자가 나누기) 가운데 고릅니다. |

@@ -12,6 +12,19 @@ baseline: main@4dd916d2
 
 표기: **[사실]** 코드(`main@4dd916d2`) 또는 공식 문서로 확인, **[추론]** 그로부터 이끈 판단, **미측정** 데이터 없음. 비용은 전부 구독 사용량(플랜 한도 소모) 기준이고 API 달러는 근거로 쓰지 않는다.
 
+**지금 코드와 다른 설계 (2027-01-01 확인):** 아래 본문은 결정 당시 설계다. #210은 닫혔고 일부는 다른 모양으로 들어갔다. 다음 표가 본문보다 우선한다.
+
+| 본문의 설계 | 지금 코드 |
+| --- | --- |
+| 새 표 `usage_turn_detail` (§2.3.2) | 만들지 않았다. `usage_ledger`에 `turn_kind`, `api_request_count`, `last_context_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `idle_gap_ms`, `prefix_sha256`, `peak_context_tokens`를 더했다 |
+| 모름은 `NULL`, 0은 보고된 0 (§2.3.3) | `last_context_tokens` 등은 `NOT NULL DEFAULT 0`이라 모름과 0을 구분하지 못한다. 재시드 판정은 이 값이 0이면 입력·캐시 읽기·캐시 쓰기의 합을 쓴다 |
+| `?detail=1`에서만 상세 열 (§2.3.4) | 옵션이 없다. `/api/usage/export.csv`가 추가 열을 늘 내보낸다 |
+| 토큰에 묶인 `resume_context_tokens`로 판정 (§2.4.1) | 열이 없다. `latest_bot_conversation_input_tokens`가 그 대화의 최신 `usage_ledger` 한 행을 읽는다. 3행 최댓값은 쓰지 않는다 |
+| `TurnContext` 타입, `StaticSystemPrompt` 이름, `[Instructions Update]` 구간 (§2.1.3, §2.1.4, §3.2) | 없다. 봇은 `format_bot_turn_prompt_for_date`가 `[Turn Context]` 문자열을 만들고, 채널 이름은 `InstructionChannel::SystemPromptEveryTurn`이다. 룸의 남은 홉은 `[Room Turn Budget]` 구간으로 사용자 메시지에 붙는다 |
+| 측정 스크립트 `tools/measure/*`와 결과 문서 (§5.5) | 저장소에 없다. X1–X4 결과는 [미확인] |
+
+그대로 들어간 것은 날짜·roster·프로젝트 목록·홉을 정적 층에서 뺀 것, 결속 해시 `af-resume-binding/2`, 프롬프트를 넘긴 뒤에만 쓰는 스킬 영수증, 구조화 체크포인트 `af-checkpoint/2`(§10), Claude 1:1 봇 resume 끔(§2.5)이다.
+
 ## 1. 맥락
 
 ### 1.1 실제로 도달하는 경로만 추린 사실
@@ -27,8 +40,8 @@ baseline: main@4dd916d2
 | C7 | [사실] Codex·agy 세션은 재개 턴에 역할 프롬프트를 다시 보내지 않는다(ADR-0009). 날짜·프로젝트 목록·지침 변경은 지금도 재개된 Codex·agy 세션에 닿지 않는다. 스킬만 user 메시지로 재주입한다(전체 또는 512 B 이하 reminder). | `InstructionChannel::needs_role_prompt`, `format_resumed_turn_prompt_with_auto_skills`, `format_resumed_turn_skill_reminder` |
 | C8 | [사실] Claude 사용량 파싱은 최상위 `result.usage`만 읽는다. 요청 수, 첫 요청의 cache read/write, 마지막 요청의 점유, 5m/1h 쓰기 구분이 없다. | `providers/claude.rs` `apply_claude_result_object`, `ingest_claude_value` |
 | C9 | [사실] agy 결속 해시의 `instructions_sha256` 입력에는 UTC 날짜 줄과, 한도 상태로 걸러진 roster가 들어 있다. agy 1:1은 UTC 자정마다, 그리고 한도 상태가 바뀔 때마다 resume을 버린다. | `bot_chat_runner.rs` `build_binding_hash_for_cli`, `effective_pass_instructions`, `build_bot_identity_prompt_for_date`, `collect_eligible_accounts`의 `is_account_rate_limited` |
-| C10 | [사실] 재시드 판정 입력은 `usage_ledger` 최근 3행의 `input+cache_read+cache_write` 중 최댓값이다. [추론] 재시드 직후 2턴도 같은 3행 안의 큰 값 때문에 다시 재시드된다. `b06` e2e는 3턴에서 끝나 이 경우를 보지 않는다. | `af-desk-db/src/history_paging.rs` `latest_bot_conversation_input_tokens`, `tests/bot_resume_reseed_e2e.rs` |
-| C11 | [사실] 체크포인트는 승인·실행에 연결된 메시지(`linked_approval_id`, `linked_run_id`)를 요약에서 **빼기만** 한다(DC1). 20건 밖으로 밀린 승인·위임의 존재와 상태, 실패한 도구 결과가 handoff에서 사라진다. | `history_paging.rs`(당시 `list_dc1_safe_bot_messages_for_compaction`, `#2466`에서 제거됨), `prompt_compaction.rs` `compact_bot_conversation_checkpoint_structured`, `bot_chat_runner.rs` `compact_bot_conversation_checkpoint` |
+| C10 | [사실] 재시드 판정 입력은 `usage_ledger` 최근 3행의 `input+cache_read+cache_write` 중 최댓값이다. [추론] 재시드 직후 2턴도 같은 3행 안의 큰 값 때문에 다시 재시드된다. `b06` e2e는 3턴에서 끝나 이 경우를 보지 않는다. | `af-desk-db/src/history_paging.rs` `latest_bot_conversation_input_tokens`, `server-rs/crates/af-desk-server/tests/s8_bundle_4/bot_resume_reseed_e2e.rs` |
+| C11 | [사실] 체크포인트는 승인·실행에 연결된 메시지(`linked_approval_id`, `linked_run_id`)를 요약에서 **빼기만** 한다(DC1). 20건 밖으로 밀린 승인·위임의 존재와 상태, 실패한 도구 결과가 handoff에서 사라진다. | `server-rs/crates/af-desk-db/src/history_paging.rs`(당시 `list_dc1_safe_bot_messages_for_compaction`, `#2466`에서 제거됨), `prompt_compaction.rs` `compact_bot_conversation_checkpoint_structured`, `bot_chat_runner.rs` `compact_bot_conversation_checkpoint` |
 | C12 | [사실: CC 캐시 문서] 구독 계정은 플랜 포함 사용량 안에서 main conversation(`-p` 포함)의 TTL이 이미 1시간이다. cache read·write가 구독 한도에 어떤 가중치로 반영되는지는 문서에 없다(**미측정**). Desk는 Claude 한도를 조회하지 않는다(`QuotaRefreshPolicy::NotTracked`). | code.claude.com prompt-caching |
 | C13 | [사실] 캐시는 접두 일치이고 렌더 순서는 `tools → system → messages`다. 읽기는 이전 요청이 breakpoint를 둔 위치에서만 일어나고, 최소 캐시 길이는 모델마다 다르다(512–4096 토큰). Desk는 CLI를 통하므로 breakpoint 위치를 정할 수 없다. | platform.claude.com prompt-caching |
 
@@ -499,7 +512,7 @@ PR-3·PR-5·PR-7은 캐시 측정 결과와 무관하게 진행한다(정합성 
 5. LLM 생성 체크포인트는 허용하지 않는다(DC1).
 6. `?detail=1`에 정적 층 해시를 노출하되, 짧은 지침은 해시로 추측 가능하다는 경고를 붙인다.
 7. 번호는 0015다.
-8. GitHub CI는 이제 돌린다. 이 ADR의 PR은 CI 결과를 수락 근거에 포함한다.
+8. 결정 당시에는 GitHub CI를 돌리기로 했다. 2027-01-01 기준 저장소의 GitHub Actions는 꺼져 있어 로컬 `tools/check-adr-ci.sh` 결과를 수락 근거로 쓴다.
 
 ## 10. P2 구현 결정: 결정적 구조화 컴팩션과 오프라인 5축 루브릭 (2026-12-03)
 

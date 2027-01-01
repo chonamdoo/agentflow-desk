@@ -1,12 +1,12 @@
 ---
 status: accepted
 date: 2026-11-26
-scope: agentflow-desk, crates/af-provider-exec
+scope: agentflow-desk
 ---
 
 # ADR-0004: 봇 템플릿·모델 라우팅·코딩 위임 단일 코어 경화·채널 보안 및 업스트림 동기화 결정
 
-> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 봇 라우트 `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`, 채널·웹훅·인바운드 이메일·커넥터 라우트 `routes_batch3/channels_connectors.rs`, `af` 호출기 `features/af_cli/cli.rs`, 코딩 위임 `features/af_cli/delegation.rs`(`start_af_delegation`)와 `af-desk-db/src/af_delegations.rs`다. 템플릿·역할 팩 목록(`GET /api/bots/templates`, `/api/bots/role-packs`)은 Rust에서 빈 목록을 돌려준다(`bots_platform.rs:2243`). `builtin-packs.ts`·`builtin-template-catalog.ts`·`run-fsm.ts`·`prices.ts`·`wake-provenance.ts`·`containment.ts`의 Rust 대응은 [미확인]. `app/apps/web` 경로는 그대로 있다. 아래 본문의 경로는 결정 당시 근거로 둔다.
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 봇 라우트 `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`, 채널·웹훅·인바운드 이메일·커넥터 라우트 `routes_batch3/channels_connectors.rs`, `af` 호출기 `af_exec.rs`, 코딩 위임 `features/af_cli/delegation.rs`(`start_af_delegation`)와 `af-desk-db/src/af_delegations.rs`다. 템플릿·역할 팩 목록(`GET /api/bots/templates`, `/api/bots/role-packs`)은 `routes_batch3/bot_templates.rs`가 `bot_templates_catalog.json`에서 읽어 돌려준다. 지금 목록은 템플릿 37종, 분류 7개, 역할 팩 6종, 추천 팩 8종이다. 아래의 25종·6개 분류는 결정 당시 수다. 내장 스킬 자동 핀은 `af-desk-db-bots/src/bot_home_skills.rs`, 행동 정책은 `af-desk-db-bots/src/bot_policy.rs`(`decide`), 모델 단가는 `af-desk-db-base/src/read.rs`(`PRICE_CATALOGS`), 메신저 송신 검사는 `routes_batch3/connectors_runtime.rs`(`guarded_connector_request`)에 있다. `wake-provenance.ts`의 Rust 대응은 [미확인]. `crates/af-provider-exec`는 삭제됐다(ADR-0002). `app/apps/web` 경로는 그대로 있다. 아래 본문의 경로는 결정 당시 근거로 둔다.
 
 3-모델 적대적 리뷰(GPT-6.2-Astra High, Opus 5.5 High, 소유자·장기 유지보수자 관점 Fable 5.2 High)에서 확정한 봇 팩·템플릿, 역할별 모델 라우팅, 코딩 위임 단일 코어 경화, 채널·커넥터 보안, CodeDen 업스트림 동기화 및 순수 Rust 핫패스 적용 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 삭제 가능한 하네스·순수 Rust 코어(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`), UI 문구·명칭 기준(`docs/adr/0003-ui-copy-and-naming.md`), 코딩 계약(`design/SPEC/CONTRACTS.md` §3.4·§26), 비코딩 봇 불변식(`design/SPEC/P4-BOT-PLATFORM.md` §0–§2.1)과 함께 적용한다.
 
@@ -53,7 +53,7 @@ scope: agentflow-desk, crates/af-provider-exec
   - `AfDelegationRequest`, `ControlBridgePort.submitRun`, `adapters.ts`가 `app/apps/server/src/af/invoke.ts` 단일 진입점을 통해 `--composition`(미지정 시 기본 `core-stage1@1`), `--provider`, `--model worker=<model>`, `--effort worker=<level>`, `--managed`를 전달한다.
   - `ADR-0002 C-2`를 엄격히 준수해 `workerProvider`는 **`claude | codex` 2종만** 허용하며 `unscoped` 프로바이더를 거부한다. `agentFlow/crates/af-cli/src/start.rs` 규칙에 맞춰 `--effort worker=...`는 `--model worker=...`가 있을 때만 전달하고, `orchestrate@1` 또는 `--model worker=...`에는 `--managed`를 강제한다.
   - `app/apps/server/src/bots/af-delegation/delegation-capabilities.ts`를 신설하고 `app/apps/server/src/routes/bots.ts`의 읽기 전용 `GET /api/bots/delegation/capabilities` 및 `app/apps/server/src/af/containment.ts`(`landlockAbi` 보존)와 연결해, 호스트의 Linux Landlock ABI `>= 6` 기반 `managed` 가용성(`managed.rs:879`)과 Linux Landlock / macOS Seatbelt 기반 공식 `reviewer` 가용성(`doctor.rs:653`)을 분리 판정한다. 웹 UI가 OS 이름만으로 기능을 추정하지 않는다.
-  - 계약 보완: `design/SPEC/CONTRACTS.md` §3.4·§26.2에 `--composition`·`--model`·`--effort`·`--managed` 인자 규약을 보완하되 3-튜플 원문 승인 해시 `JSON.stringify([repoId, rawTask, rawAcceptance])`는 그대로 유지한다. `design/SPEC/P4-BOT-PLATFORM.md` §2.1에 크래시 복구 시 비-null `af_run_id` 위임의 `WAITING_DELEGATION` 보존 규칙을 보완한다. `design/model/abort_model.py`와 `gates_model.py`는 변경하지 않는다.
+  - 계약 보완: `design/SPEC/CONTRACTS.md` §3.4·§26.2에 `--composition`·`--model`·`--effort`·`--managed` 인자 규약을 보완하되 3-튜플 원문 승인 해시 `JSON.stringify([repoId, rawTask, rawAcceptance])`는 그대로 유지한다. `design/SPEC/P4-BOT-PLATFORM.md` §2.1에 크래시 복구 시 비-null `af_run_id` 위임의 `WAITING_DELEGATION` 보존 규칙을 보완한다. 중단·게이트 모델(지금 `design/model/src/bin/abort_model.rs`, `gates_model.rs`)은 변경하지 않는다.
 - **영구 거부 (`D4-B`):** Desk가 자체 판단으로 코딩 `DONE`을 선언하는 안(`AGENTS.md` §3·`I1` 위반: 코딩 완료는 `af` `run.done`뿐)과 동일 프로바이더에 독립 리뷰어 2표를 부여하는 안(`CONTRACTS.md` 교차 프로바이더 리뷰어 독립성 위반; Fable 5.2가 단일 코어 소유권과 `claude | codex` 엄격 분리를 최종 확정)은 영구 폐기한다.
 
 ### 2.4 D5: 채널·커넥터 보안 경화 및 확장
@@ -72,6 +72,8 @@ scope: agentflow-desk, crates/af-provider-exec
 - **거부:** `T9` 정책상 비활성화된 Factory 관련 항목(`#672`, `#674`/`#673`)과 프로젝트 상태 격리(`S-1`–`S-4`)를 깨는 프로젝트 간 공유 상태(`#596`)는 유입하지 않는다.
 
 ### 2.6 순수 Rust 핫패스·속도·크기 게이트 (`ADR-0002 §2.6` 연계 재확인)
+
+> 이 절의 `af-provider-exec`와 TS 쌍둥이, `*.hot.ts`는 모두 삭제됐다. 지금 크기 검사는 `tools/check-adr-ci.sh` Stage 6(Gate G1)이 맡는다. 남는 규칙은 하나다. 같은 검증 로직을 두 언어로 나눠 쓰지 않는다.
 
 - **단일 크레이트·무의존성·크기 상한 재확인:** `crates/af-provider-exec`는 `#![forbid(unsafe_code)]`, 외부 크레이트 0개(`std` 전용), `[profile.release]` 크기 최적화 설정을 유지한다. 릴리스 바이너리 크기는 절대 상한 **`< 1 MiB` (`< 1,048,576` B)**, 목표 **`<= 512 KiB`**(기준선 `471,056` B / `460.0 KiB`)를 게이트로 집행한다.
 - **속도 게이트 (`af-provider-exec-bench --iterations 1000`):** `./target/release/af-provider-exec-bench --iterations 1000`은 결정적 핫패스 프리미티브 전반에서 `bun`과 `node`/TSRS 양쪽보다 엄격히 빨라야 하며 성능 회귀 0건을 유지한다.
@@ -93,8 +95,8 @@ scope: agentflow-desk, crates/af-provider-exec
 
 ## 4. 결과 및 검증 기준 (Consequences)
 
-- **계약·모델 무결성:** `design/SPEC/CONTRACTS.md` §3.4·§26.2와 `design/SPEC/P4-BOT-PLATFORM.md` §2.1 보완은 본 ADR 및 후속 `docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`(`DC2`·`DC5`, 팩 설치 fail-closed 불변식 보존)와 동기화하며, `design/model/abort_model.py`와 `design/model/gates_model.py`는 반례 0건·변경 0을 유지한다.
-- **정적·경계·안티슬롭 게이트:** 모든 변경은 `cd app && pnpm typecheck && pnpm lint`를 통과해야 한다(`biome check`, `lint-af-boundaries.mjs`, `lint-electron-boundaries.mjs`, `lint-renderer-memory.mjs`, `lint-single-core.mjs`, `lint-bot-walls.mjs`, `lint-anti-slop.mjs` 0건; 외부 영감 프로젝트 명칭 0건).
+- **계약·모델 무결성:** `design/SPEC/CONTRACTS.md` §3.4·§26.2와 `design/SPEC/P4-BOT-PLATFORM.md` §2.1 보완은 본 ADR 및 후속 `docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`(`DC2`·`DC5`, 팩 설치 fail-closed 불변식 보존)와 동기화하며, `design/model/src/bin/abort_model.rs`와 `gates_model.rs`는 반례 0건·변경 0을 유지한다.
+- **정적·경계·안티슬롭 게이트:** 웹 변경은 `cd app && pnpm typecheck && pnpm lint`를 통과해야 한다(`biome check`, `lint-electron-boundaries.mjs`, `lint-renderer-memory.mjs`, `lint-e2e-route-mocking.mjs`). 단일 코어와 `af` 경계는 `sh tools/lint-diff.sh --check-repo-guards`, 외부 영감 프로젝트 명칭 0건은 `sh tools/lint-diff.sh --staged`가 막는다.
 - **부정·가드 해제 회귀 시험:** 스킬 변조 거부, `(runId, stepId)` 승인 오용 차단, `C-2` 비스코프 프로바이더 거부, DNS 리바인딩·3xx 리다이렉트 차단, 이메일 `403` 승인 거부는 가드를 끄면 반드시 실패하는 부정 시험으로 검증한다.
 - **`verifiedScope` / `unverifiedScope` 분리 보고:** 모든 QA 보고서, 봇 산출물, PR 검증 기록은 `ADR-0002` §2.5에 따라 실제 실행한 명령·커밋 SHA·관측 수치를 담은 `verifiedScope`와 미실행·미관측 범위를 담은 `unverifiedScope`를 반드시 분리 표기한다.
-- **GitHub CI 사용 기준:** CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다.
+- **GitHub CI 사용 기준:** 2027-01-01 기준 저장소의 GitHub Actions는 꺼져 있다(저장소 설정 `enabled: false`). 같은 검사를 로컬에서 `tools/check-adr-ci.sh`로 돌리고 결과를 PR에 적는다. Actions를 다시 켜도 유료 모델을 부르거나 비밀을 쓰는 워크플로는 금지한다.
