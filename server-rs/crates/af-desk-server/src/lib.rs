@@ -116,6 +116,7 @@ pub use af_desk_routes::root_instruction_fallback;
 pub mod remote_work;
 pub mod routes_batch1;
 pub mod routes_batch2;
+pub mod scrub_approval_secrets;
 pub use af_desk_routes::routes_batch3;
 pub mod routes_batch4;
 pub use af_desk_routes::routes_personal_assist;
