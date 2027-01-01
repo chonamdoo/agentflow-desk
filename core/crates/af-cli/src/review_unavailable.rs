@@ -1,5 +1,7 @@
 use af_core::ledger::Record;
 use af_core::record::{Payload, ReviewVerdict};
+use af_core::taxonomy::ProviderCategory;
+use af_host::collect::ProviderObservation;
 use af_review::launch;
 use af_sandbox::Outcome;
 use serde::{Deserialize, Serialize};
@@ -57,9 +59,31 @@ pub struct Diagnosis {
     pub evidence: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Login {
+    Missing,
+    Reached,
+    Unclear,
+}
+
+impl Login {
+    pub fn of(outage: Option<&ProviderObservation>) -> Self {
+        match outage {
+            Some(seen) if !seen.observed_from.provider_reported() => Self::Unclear,
+            Some(seen) => match seen.category {
+                ProviderCategory::Auth => Self::Missing,
+                ProviderCategory::Unknown => Self::Unclear,
+                _ => Self::Reached,
+            },
+            None => Self::Unclear,
+        }
+    }
+}
+
 pub struct Observed<'a> {
     pub outcome: Option<&'a Outcome>,
     pub refusal: Option<&'static str>,
+    pub login: Login,
     pub leaked: bool,
     pub secrets: &'a [String],
 }
@@ -121,7 +145,12 @@ pub fn diagnose(reviewer: &str, observed: &Observed<'_>) -> Diagnosis {
         return of(Cause::LaunchRefused, observed.refusal.map(str::to_owned));
     };
     let clean = ended_cleanly(o);
-    if !clean && launch::unauthenticated(reviewer, &o.stdout, &o.stderr) {
+    let not_authenticated = match observed.login {
+        Login::Missing => true,
+        Login::Reached => false,
+        Login::Unclear => !clean && launch::unauthenticated(reviewer, &o.stdout, &o.stderr),
+    };
+    if not_authenticated {
         return of(Cause::NotAuthenticated, None);
     }
     if observed.leaked {
@@ -239,6 +268,7 @@ mod tests {
             &Observed {
                 outcome: Some(outcome),
                 refusal: None,
+                login: Login::Unclear,
                 leaked: false,
                 secrets,
             },
