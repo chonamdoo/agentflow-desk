@@ -396,6 +396,39 @@ describe("issue 3309 web network optimizations", () => {
     }
   });
 
+  it("W2 asks once more on reconnect instead of waiting on a request from the outage", async () => {
+    const { base, snap } = await createFixture();
+    vi.useFakeTimers();
+    let emit: (state: "connecting" | "open" | "closed") => void = () => {};
+    const getSnapshot = vi.fn(() => new Promise<typeof snap>(() => {}));
+    const client: CodeDenClient = {
+      ...base,
+      getSnapshot,
+      onConnectionChange: (listener) => {
+        emit = listener;
+        listener("open");
+        return () => {};
+      },
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stop = startRealtime(client, queryClient);
+    try {
+      useConnectionStore.getState().setAuth("ok");
+      for (let outage = 0; outage < 2; outage += 1) {
+        emit("closed");
+        useConnectionStore.getState().markDisconnected(Date.now());
+        useConnectionStore.getState().markHealthy(Date.now());
+        await vi.advanceTimersByTimeAsync(10);
+        const startedDuringOutage = getSnapshot.mock.calls.length;
+        emit("open");
+        await vi.advanceTimersByTimeAsync(10);
+        expect(getSnapshot).toHaveBeenCalledTimes(startedDuringOutage + 1);
+      }
+    } finally {
+      stop();
+    }
+  });
+
   it("W3 clamps jittered backoff caps, reschedules visible->hidden, resets delay on visible, and cleans up listeners", async () => {
     vi.useFakeTimers();
     const visibilitySpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");

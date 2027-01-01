@@ -35,6 +35,7 @@ import { invalidateGithubQueries } from "@/lib/github-checks";
 import {
   clearPmWorkTasksClientState,
   pmWorkTasksKeys,
+  type WorkTaskDetailResponse,
   type WorkTaskListResponse,
 } from "@/lib/pm-work-tasks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
@@ -526,11 +527,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     useTranscriptsStore.getState().clearSubagentControls();
     useFailoverNoticesStore.getState().clear();
   };
-  const refreshPersonalAssistCapability = (refetchEpoch: number) => {
+  const refreshPersonalAssistCapability = (refetchEpoch: number, shareInFlight = false) => {
     if (stopped || restartInProgress) return;
     const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
-    clearSnapshotCoalesce(client);
+    if (!shareInFlight) clearSnapshotCoalesce(client);
     void coalesceSnapshotRequest(client, () => client.getSnapshot())
       .then((snap) => {
         if (
@@ -790,9 +791,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       resetBotChatProgressStore();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
-      refreshPersonalAssistCapability(refetchEpoch);
-      invalidateOtherQueries();
+      clearSnapshotCoalesce(client);
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      refreshPersonalAssistCapability(refetchEpoch, true);
+      invalidateOtherQueries();
       justReconnected = true;
     } else if (state === "open" && !stopped && !conn().hostOriginExpired) {
       refreshActiveSwarmBatches(queryClient);
@@ -935,6 +937,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
       for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
       for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
+      return;
+    }
+    if (raw.type === "provider.model_telemetry") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
+      const taskSessionId = raw.sessionId;
+      if (taskSessionId) {
+        const predicate = (query: { queryKey: QueryKey; state: { data: unknown } }) => {
+          if (query.queryKey[2] !== "detail") return false;
+          const data = query.state.data as WorkTaskDetailResponse | undefined;
+          return data === undefined || data.task.sessionId === taskSessionId;
+        };
+        void queryClient
+          .cancelQueries({ queryKey: ["pm-work-tasks"], predicate })
+          .then(() => queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"], predicate }));
+      }
       return;
     }
     if (raw.type === "github.updated") {
