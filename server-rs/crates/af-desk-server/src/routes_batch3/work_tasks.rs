@@ -8,6 +8,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
 use super::Batch3Context;
 use super::sessions_inbox_orch::interrupt_work_session;
@@ -24,6 +25,8 @@ use crate::routes_wave0::json_response_opts;
 mod attempts;
 
 type Reply = Response<Full<Bytes>>;
+
+const RESUME_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 pub(crate) fn may_answer(actor: &str) -> bool {
     is_owner_approval_actor(actor) || actor == SCOPE_MOBILE_STANDARD
@@ -78,6 +81,24 @@ fn no_project(ctx: &Batch3Context<'_>, id: &str) -> Reply {
     not_found(ctx, "project_not_found", &format!("No project {id}"))
 }
 
+fn not_resumable(ctx: &Batch3Context<'_>) -> Reply {
+    ctx.err(
+        StatusCode::CONFLICT,
+        "work_task_not_resumable",
+        "This work task cannot be resumed",
+    )
+}
+
+async fn lock_for_resume(
+    ctx: &Batch3Context<'_>,
+    task_id: &str,
+) -> Result<OwnedMutexGuard<()>, Box<Reply>> {
+    let task_lock = ctx.state.work_tasks().pause_lock(task_id);
+    tokio::time::timeout(RESUME_LOCK_WAIT, task_lock.lock_owned())
+        .await
+        .map_err(|_| Box::new(not_resumable(ctx)))
+}
+
 pub(crate) async fn handle_work_tasks(
     method: &Method,
     session_id: &str,
@@ -98,6 +119,15 @@ pub(crate) async fn handle_work_tasks(
         Ok(false) => return Some(no_session(ctx, session_id)),
         Err(reply) => return Some(*reply),
     }
+    let resume_guard = match task_action {
+        Some((task_id, Some(false))) if may_answer(ctx.actor) => {
+            match lock_for_resume(ctx, task_id).await {
+                Ok(guard) => Some(guard),
+                Err(reply) => return Some(*reply),
+            }
+        }
+        _ => None,
+    };
     let max_age = if *method == Method::GET {
         READ_BOARD_MAX_AGE
     } else {
@@ -167,14 +197,14 @@ pub(crate) async fn handle_work_tasks(
                     "Emergency stop is active",
                 ));
             }
-            return Some(ctx.err(
-                StatusCode::CONFLICT,
-                "work_task_not_resumable",
-                "This work task cannot be resumed",
-            ));
+            return Some(not_resumable(ctx));
         }
     }
-    if let Err(err) = change_pause(ctx, task, pause).await {
+    let changed = match resume_guard {
+        Some(_guard) => change_locked_pause(ctx, task, pause).await,
+        None => change_pause(ctx, task, pause).await,
+    };
+    if let Err(err) = changed {
         return Some(db_error_response(err, &ctx.as_batch1()));
     }
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
@@ -261,7 +291,14 @@ pub(crate) async fn change_pause(
 ) -> Result<(), DbError> {
     let task_lock = ctx.state.work_tasks().pause_lock(&task.slice.slice_id);
     let _task_guard = task_lock.lock().await;
+    change_locked_pause(ctx, task, pause).await
+}
 
+async fn change_locked_pause(
+    ctx: &Batch3Context<'_>,
+    task: &PmWorkTask,
+    pause: bool,
+) -> Result<(), DbError> {
     let task_id = task.slice.slice_id.clone();
     if ctx.state.work_tasks().is_run_done(&task_id) {
         return Err(DbError::Conflict {
@@ -847,6 +884,18 @@ mod tests {
             let body = json!({ "requestId": request["id"], "response": response });
             let (status, reply) = self.call(OWNER, Method::POST, &path, Some(&body)).await;
             assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        }
+
+        async fn wait_for_pause_lock_queue(&self, task_id: &str, requests: usize) {
+            let task_lock = self.b3.work_tasks().pause_lock(task_id);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&task_lock) <= requests {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {requests} requests on the pause lock"
+                );
+                tokio::task::yield_now().await;
+            }
         }
 
         fn finish_send(&self, name: &str, outcome: &WorkSendOutcome) {
@@ -1451,6 +1500,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_pause_sent_after_a_waiting_resume_keeps_the_task_paused() {
+        let bench = Arc::new(Bench::new(vec![planned("copy"), planned("post")]));
+        let held = bench
+            .b3
+            .work_tasks()
+            .pause_lock("slice-copy")
+            .lock_owned()
+            .await;
+        let mut requests = Vec::new();
+        for (earlier, action) in ["pause", "resume", "pause"].into_iter().enumerate() {
+            let sender = Arc::clone(&bench);
+            let path = format!("/api/sessions/{}/work-tasks/slice-copy/{action}", bench.pm);
+            requests.push(tokio::spawn(async move {
+                sender.call(OWNER, Method::POST, &path, None).await
+            }));
+            bench
+                .wait_for_pause_lock_queue("slice-copy", earlier + 2)
+                .await;
+        }
+        drop(held);
+        for request in requests {
+            let (status, reply) = request.await.expect("join request");
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        }
+        let task = bench
+            .db
+            .get_pm_work_task("slice-copy")
+            .expect("get task")
+            .expect("task exists");
+        assert!(task.is_paused_by_user());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn checks_pause_resume_serializes_rolls_back_and_reconciles_drift() {
@@ -1471,7 +1553,6 @@ mod tests {
         let desired_file = bench.dir.join("af.desired");
         let ops_log = bench.dir.join("af.ops.log");
         let human_log = bench.dir.join("af.human.log");
-        let status_log = bench.dir.join("af.status.log");
         let hold_pause = bench.dir.join("hold.pause");
         let pause_entered = bench.dir.join("pause.entered");
         let pause_release = bench.dir.join("pause.release");
@@ -1496,7 +1577,6 @@ mod tests {
                  exit 0\n\
                  ;;\n\
                status)\n\
-                 printf 'status\\n' >> '{}'\n\
                  d=$(cat '{}')\n\
                  if [ \"$d\" = \"paused\" ]; then cs=\"PAUSED\"; else cs=\"WORKING\"; fi\n\
                  printf '{{\"schema\":\"af-board/1\",\"projects\":[{{\"id\":\"{}\",\"board\":{{\"runs\":[{{\"run\":\"run-checks-1\",\"origin\":\"card:slice-checks\",\"desired\":\"%s\",\"card_state\":\"%s\"}}],\"cards\":[]}}}}],\"global\":{{}}}}\\n' \"$d\" \"$cs\"\n\
@@ -1527,7 +1607,6 @@ mod tests {
              esac\n\
              exit 1\n",
             bench.dir.join("state-root").display(),
-            status_log.display(),
             desired_file.display(),
             bench.project_id,
             hold_pause.display(),
@@ -1576,23 +1655,7 @@ mod tests {
         let r_path = resume_path.clone();
         let resume_task =
             tokio::spawn(async move { b2.call(OWNER, Method::POST, &r_path, None).await });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while std::fs::read_to_string(&status_log)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            < 2
-        {
-            assert!(!resume_task.is_finished(), "resume finished before pause");
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for resume board load"
-            );
-            tokio::task::yield_now().await;
-        }
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        bench.wait_for_pause_lock_queue("slice-checks", 2).await;
         assert!(
             !ops_log.exists(),
             "resume must wait on per-task lock before invoking af"

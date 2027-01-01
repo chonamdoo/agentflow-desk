@@ -43,6 +43,7 @@ use tokio::sync::oneshot;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::read_api::registry::Registry;
+use crate::git_checkpoint::{git_top_level, snapshot_tree};
 use crate::git_env::git_tokio_command;
 use crate::http_primitives::{is_owner_approval_actor, run_db, with_no_store};
 use crate::policy_shadow::{
@@ -57,7 +58,7 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_state::SessionRuntimeState;
 
 pub use crate::mcp_schema_compat::{CLASS_B_OFF_ENV, is_class_b_off, is_class_b_off_value};
-pub const UNSHIP_TRIGGER: &str = "Remove completion_checks.rs and its export in lib.rs, its call sites in server.rs, session_runner.rs, policy_shadow.rs, host_adopt.rs, factory/mod.rs, capability/mod.rs (Verb::GetPut and completion_checks_override), capability/sessions.rs, routes_batch2 and routes_batch3, reap_held_process_group in providers/drivers.rs, supports_session_continuation in every provider descriptor, the af-qa-node dependency of af-desk-server, the sessions.completion_checks id in af-protocol capabilities.rs and both capabilities.ts lists, af-desk-db completion_checks.rs with its stop hooks in factory.rs, settings.rs, write.rs, write_bots.rs and write_sessions.rs, the untilChecksPass and checkRounds inputs that fill sessions.checks, the completionChecks field in read.rs and models.rs, the projects.<id>.completionChecks setting, and add a migration that drops completion_check_chains, when every provider descriptor offers a native end-of-turn check that returns failures, or when the owner retires the feature after three to six months of low use or repeated cost regressions (ADR-0038 §4.2). After removal the behavior must equal AFDESK_B_OFF=1.";
+pub const UNSHIP_TRIGGER: &str = "Remove completion_checks.rs and its export in lib.rs, its call sites in server.rs, session_runner.rs, policy_shadow.rs, host_adopt.rs, factory/mod.rs, capability/mod.rs (Verb::GetPut and completion_checks_override), capability/sessions.rs, routes_batch2 and routes_batch3, reap_held_process_group in providers/drivers.rs, supports_session_continuation in every provider descriptor, the af-qa-node dependency of af-desk-server, the sessions.completion_checks id in af-protocol capabilities.rs and both capabilities.ts lists, af-desk-db completion_checks.rs with its stop hooks in factory.rs, settings.rs, write.rs, write_bots.rs and write_sessions.rs and its track_current_code_on_conn and refresh_behavior_on_conn calls, current_code_state input and is_code_confirmed_by_human_on_conn query in human_checks.rs, the untilChecksPass and checkRounds inputs that fill sessions.checks, the completionChecks field in read.rs and models.rs, the projects.<id>.completionChecks setting, and add a migration that drops completion_check_chains, when every provider descriptor offers a native end-of-turn check that returns failures, or when the owner retires the feature after three to six months of low use or repeated cost regressions (ADR-0038 §4.2). After removal the behavior must equal AFDESK_B_OFF=1.";
 pub const MAX_FAILURE_LOG_TAIL_BYTES: usize = 8192;
 const REAP_GRACE_DURATION: Duration = Duration::from_secs(2);
 const ENDED_CHECK_WAIT: Duration = Duration::from_millis(200);
@@ -1424,42 +1425,75 @@ struct AutoTurnRun {
     start_fingerprint: Option<String>,
 }
 
-pub struct AutoTurnEndGuard(Option<AutoTurnRun>);
+pub struct TurnEndGuard {
+    env: CheckEnv,
+    session_id: String,
+    cwd: Option<PathBuf>,
+    auto_turn: Option<AutoTurnRun>,
+}
 
-impl AutoTurnEndGuard {
+impl TurnEndGuard {
     pub fn for_turn(env: CheckEnv, session_id: &str, thread_id: &str, turn_id: &str) -> Self {
         let is_auto_turn = env
             .db
             .is_completion_check_turn(session_id, turn_id)
             .unwrap_or(false);
-        Self(is_auto_turn.then(|| AutoTurnRun {
-            env,
+        let auto_turn = is_auto_turn.then(|| AutoTurnRun {
+            env: env.clone(),
             session_id: session_id.to_string(),
             thread_id: thread_id.to_string(),
             turn_id: turn_id.to_string(),
             cwd: None,
             start_fingerprint: None,
-        }))
+        });
+        Self {
+            env,
+            session_id: session_id.to_string(),
+            cwd: None,
+            auto_turn,
+        }
     }
 
     pub fn is_auto_turn(&self) -> bool {
-        self.0.is_some()
+        self.auto_turn.is_some()
     }
 
     pub fn record_start(&mut self, cwd: &Path, fingerprint: Option<&Result<String, String>>) {
-        if let Some(run) = self.0.as_mut() {
+        self.cwd = Some(cwd.to_path_buf());
+        if let Some(run) = self.auto_turn.as_mut() {
             run.cwd = Some(cwd.to_path_buf());
             run.start_fingerprint = fingerprint.and_then(|fp| fp.as_ref().ok()).cloned();
         }
     }
 }
 
-impl Drop for AutoTurnEndGuard {
+impl Drop for TurnEndGuard {
     fn drop(&mut self) {
-        if let Some(run) = self.0.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if let Some(cwd) = self.cwd.take() {
+            let (env, session_id) = (self.env.clone(), std::mem::take(&mut self.session_id));
+            handle.spawn(lower_outdated_code(env, session_id, cwd));
+        }
+        if let Some(run) = self.auto_turn.take() {
             handle.spawn(settle_auto_turn(run));
+        }
+    }
+}
+
+async fn lower_outdated_code(env: CheckEnv, session_id: String, cwd: PathBuf) {
+    if !env.db.has_current_checked_code(&session_id).unwrap_or(true) {
+        return;
+    }
+    let fingerprint = compute_code_fingerprint(&cwd).await.ok();
+    match env
+        .db
+        .lower_outdated_checked_code(&session_id, fingerprint.as_deref())
+    {
+        Ok(()) => env.publish().await,
+        Err(err) => {
+            eprintln!("completion_checks lower outdated code failed for {session_id}: {err}")
         }
     }
 }
@@ -1901,6 +1935,42 @@ async fn run_check_chain(env: CheckEnv, chain_id: String, cwd: PathBuf) {
     }
 }
 
+#[derive(Default)]
+struct CheckedCode {
+    fingerprint: Option<String>,
+    code_state: Option<String>,
+}
+
+impl CheckedCode {
+    async fn read(cwd: &Path, session_id: &str) -> Self {
+        let Ok(fingerprint) = compute_code_fingerprint(cwd).await else {
+            return Self::default();
+        };
+        let code_state = match git_top_level(cwd).await {
+            Ok(top) => snapshot_tree(&top, session_id).await.ok(),
+            Err(_) => None,
+        };
+        Self {
+            fingerprint: Some(fingerprint),
+            code_state,
+        }
+    }
+
+    fn keep_if_unchanged(self, fingerprint_after: Option<&str>) -> Self {
+        if self.fingerprint.is_some() && self.fingerprint.as_deref() == fingerprint_after {
+            self
+        } else {
+            Self::default()
+        }
+    }
+
+    fn attach_to<'a>(&'a self, close: CompletionCheckClose<'a>) -> CompletionCheckClose<'a> {
+        close
+            .with_code_fingerprint(self.fingerprint.as_deref())
+            .with_code_state(self.code_state.as_deref())
+    }
+}
+
 async fn run_started_check(
     env: &CheckEnv,
     chain: &CompletionCheckChainRecord,
@@ -1917,29 +1987,24 @@ async fn run_started_check(
     if !checks.register_active_check(&chain.id, cancel_tx, done_rx) {
         return;
     }
-    let before_fp = compute_code_fingerprint(cwd).await.ok();
+    let code_before = CheckedCode::read(cwd, &chain.session_id).await;
     let end = execute_checks(env, chain, project, cwd, &mut signals).await;
-    let after_fp = compute_code_fingerprint(cwd).await.ok();
-    let stable_fp = match (before_fp, after_fp) {
-        (Some(before), Some(after)) if before == after => Some(before),
-        _ => None,
-    };
+    let fingerprint_after = compute_code_fingerprint(cwd).await.ok();
+    let checked_code = code_before.keep_if_unchanged(fingerprint_after.as_deref());
     if !checks.is_shutting_down() {
         match end {
             ChecksEnd::Close(close) => {
-                let close = if matches!(
-                    close.status,
-                    af_desk_db::completion_checks::STATUS_PASSED
-                        | af_desk_db::completion_checks::STATUS_FAILED
-                ) {
-                    close.with_code_fingerprint(stable_fp.as_deref())
-                } else {
-                    close
+                let close = match close.status {
+                    af_desk_db::completion_checks::STATUS_PASSED => checked_code.attach_to(close),
+                    af_desk_db::completion_checks::STATUS_FAILED => {
+                        close.with_code_fingerprint(checked_code.fingerprint.as_deref())
+                    }
+                    _ => close,
                 };
                 close_check(env, chain, close);
             }
             ChecksEnd::Failed(failures) => {
-                return_failures(env, chain, &failures, stable_fp.as_deref());
+                return_failures(env, chain, &failures, &checked_code);
             }
         }
         env.publish().await;
@@ -2053,7 +2118,7 @@ fn return_failures(
     env: &CheckEnv,
     chain: &CompletionCheckChainRecord,
     failures: &[CheckFailure],
-    stable_fp: Option<&str>,
+    checked_code: &CheckedCode,
 ) {
     let summaries: Vec<CompletionCheckFailureSummary> = failures
         .iter()
@@ -2063,7 +2128,7 @@ fn return_failures(
         close_check(
             env,
             chain,
-            CompletionCheckClose::failed(reason, &summaries).with_code_fingerprint(stable_fp),
+            checked_code.attach_to(CompletionCheckClose::failed(reason, &summaries)),
         );
     };
     let failure_signature = compute_failure_signature(&summaries);
@@ -2096,8 +2161,10 @@ fn return_failures(
             chain,
             CompletionCheckClose {
                 stop_detail: Some(detail),
-                ..CompletionCheckClose::failed(REASON_RETRY_UNAVAILABLE, &summaries)
-                    .with_code_fingerprint(stable_fp)
+                ..checked_code.attach_to(CompletionCheckClose::failed(
+                    REASON_RETRY_UNAVAILABLE,
+                    &summaries,
+                ))
             },
         );
     };
@@ -2134,8 +2201,7 @@ fn return_failures(
             CompletionCheckClose {
                 stopped_by: Some(stopped_by),
                 stop_detail: Some(detail),
-                ..CompletionCheckClose::failed(REASON_STOPPED, &summaries)
-                    .with_code_fingerprint(stable_fp)
+                ..checked_code.attach_to(CompletionCheckClose::failed(REASON_STOPPED, &summaries))
             },
         );
         return;
@@ -2147,7 +2213,7 @@ fn return_failures(
             chain_id: &chain.id,
             expected_returned_count: chain.returned_count,
             code_fingerprint,
-            stable_code_fingerprint: stable_fp,
+            stable_code_fingerprint: checked_code.fingerprint.as_deref(),
             failure_signature: &failure_signature,
             failures: &summaries,
             prompt: &prompt,
@@ -2376,6 +2442,10 @@ mod tests {
             CreateCompletionCheckChainInput, STATE_REPORTED, STATUS_FAILED, STATUS_PASSED,
             TryStartCheckOutcome, parse_last_result,
         };
+        use af_desk_db::human_checks::{
+            AppendHumanCheckResultInput, HumanCheckApprovedByKind, HumanCheckVerdict,
+            NewHumanCheckItem, ReserveHumanCheckListOutcome, StoreHumanCheckListOutcome,
+        };
         use af_desk_db::project_config::ProjectCheckConfig;
         use af_desk_db::write_sessions::TurnOrigin;
         use af_desk_db::{DeskDb, UsageInitiatorKind};
@@ -2496,6 +2566,81 @@ mod tests {
             parse_last_result(&saved_pass).code_fingerprint.as_deref(),
             Some(expected_fp.as_str())
         );
+        let checked_tree = parse_last_result(&saved_pass)
+            .code_state
+            .expect("checked tree");
+        let shown_behavior = || {
+            db.get_item(&session.id, &chain_pass.id)
+                .expect("check item")
+                .item["behaviorCheck"]
+                .clone()
+        };
+        assert_eq!(shown_behavior(), "unconfirmed");
+        let ReserveHumanCheckListOutcome::Reserved(request) = db
+            .reserve_human_check_list_request(&session.id, "ask-person")
+            .expect("reserve list")
+        else {
+            panic!("expected a new list request");
+        };
+        let StoreHumanCheckListOutcome::Stored { list, .. } = db
+            .store_human_check_list(
+                &session.id,
+                &request.id,
+                &[NewHumanCheckItem {
+                    question: "저장되나요?".to_string(),
+                    how: None,
+                    device: None,
+                }],
+            )
+            .expect("store list")
+        else {
+            panic!("expected a stored list");
+        };
+        let (tree, other) = (Some(checked_tree.as_str()), Some("another-tree"));
+        for (result, seen_tree, current_tree, expected) in [
+            (HumanCheckVerdict::Matches, other, other, "unconfirmed"),
+            (HumanCheckVerdict::Matches, tree, other, "unconfirmed"),
+            (HumanCheckVerdict::Matches, tree, tree, "confirmed"),
+            (HumanCheckVerdict::Differs, tree, tree, "unconfirmed"),
+            (HumanCheckVerdict::Matches, tree, tree, "confirmed"),
+            (HumanCheckVerdict::Differs, None, tree, "unconfirmed"),
+            (HumanCheckVerdict::Matches, tree, tree, "confirmed"),
+        ] {
+            db.append_human_check_result_with_artifacts(
+                &AppendHumanCheckResultInput {
+                    session_id: &session.id,
+                    check_id: &list.items[0].item.id,
+                    result,
+                    note: None,
+                    attachment_ids: &[],
+                    commit_sha: None,
+                    code_state: seen_tree,
+                    current_code_state: current_tree,
+                    approved_by: "desktop_owner:test",
+                    approved_by_kind: HumanCheckApprovedByKind::DesktopOwner,
+                },
+                &[],
+            )
+            .expect("save human result");
+            assert_eq!(shown_behavior(), expected);
+        }
+        let ReserveHumanCheckListOutcome::Reserved(next_request) = db
+            .reserve_human_check_list_request(&session.id, "ask-again")
+            .expect("reserve next list")
+        else {
+            panic!("expected a new list request");
+        };
+        db.store_human_check_list(
+            &session.id,
+            &next_request.id,
+            &[NewHumanCheckItem {
+                question: "지워지나요?".to_string(),
+                how: None,
+                device: None,
+            }],
+        )
+        .expect("store next list");
+        assert_eq!(shown_behavior(), "unconfirmed");
 
         let mutate_cmd = "echo dirty >> README.md";
         std::fs::write(
