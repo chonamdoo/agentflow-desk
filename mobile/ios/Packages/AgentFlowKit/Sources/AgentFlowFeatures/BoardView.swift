@@ -57,6 +57,7 @@ public struct BoardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.naraLayoutTier) private var layoutTier
     private let board: BoardStore
+    private let bots: BotsStore?
     private let connection: ConnectionStore
     private let unreadCount: Int
     private let estopActive: Bool
@@ -72,6 +73,7 @@ public struct BoardView: View {
 
     public init(
         board: BoardStore,
+        bots: BotsStore? = nil,
         connection: ConnectionStore,
         unreadCount: Int,
         estopActive: Bool,
@@ -84,6 +86,7 @@ public struct BoardView: View {
         onOpenDrawer: (() -> Void)? = nil
     ) {
         self.board = board
+        self.bots = bots
         self.connection = connection
         self.unreadCount = unreadCount
         self.estopActive = estopActive
@@ -344,12 +347,14 @@ public struct BoardView: View {
             card.waitingKind == .providerBackoff ? card.retryAt.map { "재시도 \(BoardCard.clock($0))" } : nil
         ].compactMap { $0 }
         let subtitle = subtitleParts.joined(separator: " · ")
+        let botsById = Dictionary(uniqueKeysWithValues: (bots?.state.bots ?? []).map { ($0.id, $0) })
         return Button {
             onOpenCard(card)
         } label: {
             HStack(alignment: .center, spacing: AgentFlowSpace.u3) {
                 BotCharacterView(
                     seed: card.characterSeed,
+                    preset: botsById[card.characterSeed]?.resolvedAvatarPreset,
                     state: estopActive ? .estopped : card.botCharacterState,
                     size: AgentFlowComponentSize.iconLg,
                     groundColor: palette.bg,

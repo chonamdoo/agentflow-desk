@@ -15,6 +15,7 @@ public struct ApprovalDetailView: View {
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let linkedApprovalId: String
     private let inbox: InboxStore
+    private let bots: BotsStore?
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
@@ -71,6 +72,7 @@ public struct ApprovalDetailView: View {
     public init(
         approvalId: String,
         inbox: InboxStore,
+        bots: BotsStore? = nil,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
@@ -78,10 +80,16 @@ public struct ApprovalDetailView: View {
     ) {
         self.linkedApprovalId = approvalId
         self.inbox = inbox
+        self.bots = bots
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.onOpenApproval = onOpenApproval
+    }
+
+    private func botPreset(for botId: String) -> BotProfilePreset {
+        bots?.state.bots.first { $0.id == botId }?.resolvedAvatarPreset
+            ?? BotProfilePreset.resolve(avatarSeed: nil, fallbackKey: botId)
     }
 
     private var approvalId: String { inbox.state.canonicalApprovalId(linkedApprovalId) }
@@ -96,6 +104,7 @@ public struct ApprovalDetailView: View {
                 if let approval = current, approval.source == .stoppedRun {
                     StoppedRunCard(
                         approval: approval,
+                        botPreset: botPreset(for: approval.botId),
                         phase: Self.phase(for: approval, state: state),
                         refusal: state.refusals[approval.id],
                         viewOnly: sessionScope == .readonly,
@@ -196,7 +205,13 @@ public struct ApprovalDetailView: View {
                 if !send.isFinished { CardStateBadge(state: .needsYou) }
             }
             HStack(spacing: AgentFlowSpace.u3) {
-                BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.s1)
+                BotCharacterView(
+                    seed: approval.botId,
+                    preset: botPreset(for: approval.botId),
+                    state: .needsYou,
+                    size: 38,
+                    groundColor: palette.s1
+                )
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(approval.requesterName(providers: providers))
                         .font(AgentFlowFont.ui.weight(.semibold))

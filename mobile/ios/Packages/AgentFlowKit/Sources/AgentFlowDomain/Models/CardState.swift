@@ -180,13 +180,8 @@ public struct BotVisualIdentity: Sendable, Equatable, Hashable {
     }
 
     public static func derived(from seed: String) -> BotVisualIdentity {
-        var hash: UInt32 = 2_166_136_261
-        for byte in seed.utf8 {
-            hash ^= UInt32(byte)
-            hash = hash &* 16_777_619
-        }
         let all = BotSilhouette.allCases
-        let index = Int(hash % UInt32(all.count))
+        let index = BotProfilePreset.resolve(avatarSeed: seed, fallbackKey: seed, paletteLength: all.count).rawValue % all.count
         return BotVisualIdentity(silhouette: all[index], hueIndex: index + 1)
     }
 }

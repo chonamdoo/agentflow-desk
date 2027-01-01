@@ -89,8 +89,8 @@ public struct BotCatalogView: View {
                                     ) {
                                         NaraRemoteBotFace(
                                             url: bot.avatarURL,
-                                            seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
-                                            preset: bot.avatarPreset,
+                                            seed: bot.id,
+                                            preset: bot.resolvedAvatarPreset,
                                             state: bot.state,
                                             size: AgentFlowComponentSize.avatarMd,
                                             groundColor: palette.s1

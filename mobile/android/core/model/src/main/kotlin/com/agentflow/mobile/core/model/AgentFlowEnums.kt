@@ -185,19 +185,53 @@ enum class AgentHueSlot {
 
 enum class BotSilhouette { CIRCLE, HEX, DROP, TRI, CLOUD, SHIELD, EGG }
 
-/** Same FNV-1a derivation as the desktop `botIdentity(seed)`, so one bot looks the same everywhere. */
-data class BotIdentity(val silhouette: BotSilhouette, val hue: AgentHueSlot, val preset: Int? = null) {
+data class BotIdentity(val silhouette: BotSilhouette, val hue: AgentHueSlot, val preset: Int = 0) {
     companion object {
-        private val presets = (0..15).associateBy { "preset:$it" }
+        const val PRESET_COUNT = 16
+        const val FALLBACK_PALETTE_LEN = 7
+        private const val FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325UL
+        private const val FNV1A_64_PRIME = 0x100000001b3UL
+        private const val PRESET_SEED_PREFIX = "preset:"
+
+        fun fnv1a64(value: String): ULong {
+            var hash = FNV1A_64_OFFSET_BASIS
+            for (byte in value.encodeToByteArray()) {
+                hash = hash xor (byte.toUByte().toULong())
+                hash *= FNV1A_64_PRIME
+            }
+            return hash
+        }
+
+        fun fallbackPresetIndex(fallbackKey: String, paletteLen: Int = FALLBACK_PALETTE_LEN): Int {
+            val len = paletteLen.coerceAtLeast(1)
+            return (fnv1a64(fallbackKey) % len.toULong()).toInt()
+        }
+
+        private fun parsePresetIndex(avatarSeed: String?, paletteLen: Int): Int? {
+            val trimmed = avatarSeed?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (!trimmed.startsWith(PRESET_SEED_PREFIX)) return null
+            val raw = trimmed.removePrefix(PRESET_SEED_PREFIX).trim()
+            if (raw.isEmpty() || !raw.all { it in '0'..'9' }) return null
+            val index = raw.toULongOrNull() ?: return null
+            val len = paletteLen.coerceAtLeast(1).toULong()
+            return if (index < PRESET_COUNT.toULong()) index.toInt() else (index % len).toInt()
+        }
+
+        fun resolvePreset(
+            avatarSeed: String?,
+            fallbackKey: String,
+            paletteLen: Int = FALLBACK_PALETTE_LEN,
+        ): Int = parsePresetIndex(avatarSeed, paletteLen) ?: fallbackPresetIndex(fallbackKey, paletteLen)
+
+        fun resolveSeed(avatarSeed: String?, fallbackKey: String): String {
+            val trimmed = avatarSeed?.trim()?.takeIf { it.isNotEmpty() }
+            return if (parsePresetIndex(trimmed, FALLBACK_PALETTE_LEN) != null) trimmed!! else fallbackKey
+        }
 
         fun of(seed: String): BotIdentity {
-            var hash = -2128831035 // 2166136261 as Int
-            for (ch in seed) {
-                hash = hash xor ch.code
-                hash *= 16777619
-            }
-            val index = (kotlin.math.abs(hash.toLong()) % BotSilhouette.entries.size).toInt()
-            return BotIdentity(BotSilhouette.entries[index], AgentHueSlot.entries[index], presets[seed])
+            val preset = resolvePreset(seed, seed, FALLBACK_PALETTE_LEN)
+            val index = preset % BotSilhouette.entries.size
+            return BotIdentity(BotSilhouette.entries[index], AgentHueSlot.entries[index], preset)
         }
     }
 }

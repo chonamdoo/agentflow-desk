@@ -53,7 +53,6 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotIdentity
-import com.agentflow.mobile.core.model.BotSilhouette
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -89,8 +88,6 @@ import com.agentflow.mobile.ui.screens.ProjectTab
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
-import com.agentflow.mobile.ui.screens.naraBotHueSlot
-import com.agentflow.mobile.ui.screens.naraBotSilhouette
 import com.agentflow.mobile.ui.screens.projectWorkspaceSessions
 import com.agentflow.mobile.ui.screens.resolveProjectTabAccess
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
@@ -420,34 +417,20 @@ class NaraProjectsAndBotsTest {
     }
 
     @Test
-    fun botFacesMapSharedBotIdentityIntoOnlyFourNaraSilhouettesAndHues() {
-        val allowedSilhouettes = setOf(
-            BotSilhouette.CIRCLE,
-            BotSilhouette.DROP,
-            BotSilhouette.TRI,
-            BotSilhouette.CLOUD,
-        )
-        val allowedHues = setOf(
-            AgentHueSlot.SLOT_1,
-            AgentHueSlot.SLOT_3,
-            AgentHueSlot.SLOT_4,
-            AgentHueSlot.SLOT_5,
-        )
-        val seeds = (0..64).map { "nara-bot-seed-$it" }
-        val seenSilhouettes = seeds.map(::naraBotSilhouette).toSet()
-        val seenHues = seeds.map(::naraBotHueSlot).toSet()
-        assertEquals(allowedSilhouettes, seenSilhouettes)
-        assertTrue(allowedHues.containsAll(seenHues))
-        seeds.forEach { seed ->
-            val expectedBase = BotIdentity.of(seed).silhouette
-            val actual = naraBotSilhouette(seed)
-            when (expectedBase) {
-                BotSilhouette.CIRCLE, BotSilhouette.HEX -> assertEquals(BotSilhouette.CIRCLE, actual)
-                BotSilhouette.DROP, BotSilhouette.EGG -> assertEquals(BotSilhouette.DROP, actual)
-                BotSilhouette.TRI, BotSilhouette.SHIELD -> assertEquals(BotSilhouette.TRI, actual)
-                BotSilhouette.CLOUD -> assertEquals(BotSilhouette.CLOUD, actual)
-            }
+    fun botFacesResolvePresetsAndFallbackHashLikeMac() {
+        assertEquals(4, BotIdentity.resolvePreset("preset:4", "bot-1role"))
+        for (i in 0..15) {
+            assertEquals(i, BotIdentity.resolvePreset("preset:$i", "bot-1role"))
         }
+        assertEquals(2, BotIdentity.resolvePreset("preset:16", "bot-1role"))
+        val fallback = BotIdentity.resolvePreset(null, "bot-alpha")
+        assertEquals(fallback, BotIdentity.resolvePreset("img:../etc/passwd.png", "bot-alpha"))
+        assertEquals(fallback, BotIdentity.resolvePreset("preset:not-a-number", "bot-alpha"))
+        assertEquals(fallback, BotIdentity.resolvePreset("  ", "bot-alpha"))
+        assertTrue(fallback in 0 until BotIdentity.FALLBACK_PALETTE_LEN)
+        assertEquals("preset:4", BotIdentity.resolveSeed(" preset:4 ", "bot-alpha"))
+        assertEquals("bot-alpha", BotIdentity.resolveSeed("img:custom.png", "bot-alpha"))
+        assertEquals("bot-alpha", BotIdentity.resolveSeed(null, "bot-alpha"))
     }
 
     @Test

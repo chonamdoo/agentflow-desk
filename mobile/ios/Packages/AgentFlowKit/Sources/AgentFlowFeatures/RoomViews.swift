@@ -162,8 +162,8 @@ public struct CreateRoomSheetView: View {
                                 ) {
                                     NaraRemoteBotFace(
                                         url: bot.avatarURL,
-                                        seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
-                                        preset: bot.avatarPreset,
+                                        seed: bot.id,
+                                        preset: bot.resolvedAvatarPreset,
                                         state: bot.state,
                                         size: AgentFlowComponentSize.avatarMd,
                                         groundColor: isSelected ? palette.sel : palette.sheetBg
@@ -375,8 +375,8 @@ public struct EditRoomMembersSheetView: View {
                             ) {
                                 NaraRemoteBotFace(
                                     url: bot.avatarURL,
-                                    seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
-                                    preset: bot.avatarPreset,
+                                    seed: bot.id,
+                                    preset: bot.resolvedAvatarPreset,
                                     state: bot.state,
                                     size: AgentFlowComponentSize.avatarMd,
                                     groundColor: isSelected ? palette.sel : palette.sheetBg
@@ -812,6 +812,7 @@ public struct RoomDetailView: View {
                         WorkingCardView(
                             model: roomWorkingCardModel(
                                 progress: progress,
+                                room: room,
                                 elapsedSeconds: elapsed,
                                 silenceSeconds: silence
                             ),
@@ -1077,11 +1078,9 @@ public struct RoomDetailView: View {
                         let isSpeaking = room.isActive && room.turnOwner == member.botId
                         HStack(spacing: AgentFlowLegacySpace.v5) {
                             NaraBotFace(
-                                seed: NaraBotFaceMapper.canonicalSeed(
-                                    slug: member.slug ?? botById[member.botId]?.slug ?? "",
-                                    id: member.botId
-                                ),
-                                preset: botById[member.botId]?.avatarPreset,
+                                seed: member.botId,
+                                preset: botById[member.botId]?.resolvedAvatarPreset
+                                    ?? BotProfilePreset.resolve(avatarSeed: member.avatarSeed, fallbackKey: member.botId),
                                 state: memberCharacterState(for: member, in: room),
                                 size: AgentFlowComponentSize.avatarSm,
                                 groundColor: palette.s2
@@ -1186,11 +1185,9 @@ public struct RoomDetailView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     NaraBotFace(
-                        seed: NaraBotFaceMapper.canonicalSeed(
-                            slug: memberDetail?.slug ?? matchedBot?.slug ?? "",
-                            id: botId
-                        ),
-                        preset: matchedBot?.avatarPreset,
+                        seed: botId,
+                        preset: matchedBot?.resolvedAvatarPreset
+                            ?? BotProfilePreset.resolve(avatarSeed: memberDetail?.avatarSeed, fallbackKey: botId),
                         state: message.isFailed ? .blocked : .idle,
                         size: AgentFlowComponentSize.avatarSm,
                         groundColor: palette.s1
@@ -2071,6 +2068,7 @@ public struct RoomDetailView: View {
 
     private func roomWorkingCardModel(
         progress: RoomProgressEvent,
+        room: RoomSummary?,
         elapsedSeconds: Double,
         silenceSeconds: Double
     ) -> WorkingCardModel {
@@ -2078,6 +2076,9 @@ public struct RoomDetailView: View {
         let cardState: WorkingCardState = isLate ? .late : .running
         let stage = WorkingCardMapper.stage(forProgressPhase: progress.phase)
         let botName = progress.displayName ?? botById[progress.botId]?.displayName ?? progress.botId
+        let memberSeed = room?.memberDetails.first { $0.botId == progress.botId }?.avatarSeed
+        let resolvedPreset = botById[progress.botId]?.resolvedAvatarPreset
+            ?? BotProfilePreset.resolve(avatarSeed: memberSeed, fallbackKey: progress.botId)
         let detailText = [progress.provider.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) }, progress.model]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -2089,13 +2090,8 @@ public struct RoomDetailView: View {
             id: "\(progress.roomId)-\(progress.botId)",
             isPlain: false,
             botName: botName,
-            botIdentity: NaraBotFaceMapper.identity(
-                for: NaraBotFaceMapper.canonicalSeed(
-                    slug: botById[progress.botId]?.slug ?? "",
-                    id: progress.botId
-                ),
-                preset: botById[progress.botId]?.avatarPreset
-            ),
+            botIdentity: NaraBotFaceMapper.identity(for: progress.botId, preset: resolvedPreset),
+            botPreset: resolvedPreset,
             stage: stage,
             state: cardState,
             elapsedSeconds: elapsedSeconds,

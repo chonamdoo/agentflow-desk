@@ -22,6 +22,7 @@ struct StoppedRunCopy {
 struct StoppedRunCard: View {
     @Environment(\.colorScheme) private var colorScheme
     let approval: ApprovalRequest
+    var botPreset: BotProfilePreset? = nil
     let phase: ResultButtonPhase
     let refusal: ApprovalRefusal?
     let viewOnly: Bool
@@ -47,7 +48,7 @@ struct StoppedRunCard: View {
         let copy = StoppedRunCopy(english: english)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(spacing: AgentFlowSpace.u3) {
-                BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.s1)
+                BotCharacterView(seed: approval.botId, preset: botPreset, state: .needsYou, size: 38, groundColor: palette.s1)
                 Text(approval.botName)
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
