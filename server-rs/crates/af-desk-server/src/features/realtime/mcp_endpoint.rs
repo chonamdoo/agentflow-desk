@@ -1853,8 +1853,12 @@ async fn handle_tool_call(
                     .unwrap_or_else(|| format!("mcp-turn-{}", uuid::Uuid::new_v4().simple()));
                 let broker = &ctx.batch3.session.secret_requests;
                 let call = broker.track_call(session_id, &id);
-                let deadline =
-                    crate::secret_requests::session_call_deadline(ctx.db, session_id).await;
+                let deadline = crate::secret_requests::session_call_deadline(
+                    ctx.db,
+                    session_id,
+                    crate::providers::mcp_call_deadline::CallDeadlineFitting::from_env(),
+                )
+                .await;
                 let wait = crate::secret_requests::execute_request_secret_mcp_tool(
                     crate::secret_requests::CreateAndWaitSecretRequestParams {
                         db: ctx.db,

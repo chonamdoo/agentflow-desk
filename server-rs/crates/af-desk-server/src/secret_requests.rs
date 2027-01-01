@@ -32,7 +32,7 @@ use crate::mcp_contract::{
     MCP_TOOL_MATERIALIZE_SECRET_REF, MCP_TOOL_REQUEST_SECRET, SECRET_REQUEST_SCHEMA_ID,
     ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
 };
-use crate::providers::mcp_call_deadline::active_mcp_call_deadline;
+use crate::providers::mcp_call_deadline::CallDeadlineFitting;
 use crate::providers::{McpCallDeadline, SupportedProvider};
 use crate::recall_scope::RecallProjectScope;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -1421,16 +1421,20 @@ pub struct CreateAndWaitSecretRequestParams<'a> {
     pub args: &'a Value,
 }
 
-pub async fn session_call_deadline(db: &Arc<DeskDb>, session_id: &str) -> Option<McpCallDeadline> {
+pub async fn session_call_deadline(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    fitting: CallDeadlineFitting,
+) -> Option<McpCallDeadline> {
     let sid = session_id.to_string();
-    let provider = run_db(db, move |d| Ok(d.get_session(&sid)?.provider))
+    fitting
+        .resolve(async {
+            run_db(db, move |d| Ok(d.get_session(&sid)?.provider))
+                .await
+                .ok()
+                .and_then(|raw| SupportedProvider::from_id(&raw).ok())
+        })
         .await
-        .ok()
-        .and_then(|raw| SupportedProvider::from_id(&raw).ok());
-    match provider {
-        Some(provider) => active_mcp_call_deadline(provider),
-        None => Some(McpCallDeadline::Unverified),
-    }
 }
 
 fn card_lifetime_ms(requested_ms: u64, deadline: Option<McpCallDeadline>) -> u64 {

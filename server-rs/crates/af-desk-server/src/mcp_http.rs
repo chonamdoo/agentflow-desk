@@ -97,7 +97,7 @@ impl TempMcpConfigFile {
             },
         });
         if let Some(limit) = call_limit {
-            server["timeout"] = json!(limit.as_secs().saturating_mul(1_000));
+            server["timeout"] = json!(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
         }
         let payload = json!({ "mcpServers": { server_name: server } });
         Self::create_json_with_prefix(dir, file_prefix, &payload)

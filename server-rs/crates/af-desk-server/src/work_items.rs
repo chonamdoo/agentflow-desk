@@ -26,10 +26,8 @@ use crate::http_primitives::run_db;
 use crate::mcp_caller::McpCaller;
 use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
-use crate::providers::mcp_call_deadline::active_mcp_call_deadline;
-use crate::providers::{
-    McpCallDeadline, SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider,
-};
+use crate::providers::mcp_call_deadline::configured_mcp_call_limit;
+use crate::providers::{SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::CliUsageSnapshot;
@@ -392,9 +390,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
         SkillTransport::StdioConfig => {
             let tmp_dir = data_dir.join("tmp");
             let call_limit = match scope {
-                SessionMcpScope::SecretRequest => {
-                    active_mcp_call_deadline(provider).and_then(McpCallDeadline::configured_limit)
-                }
+                SessionMcpScope::SecretRequest => configured_mcp_call_limit(provider),
                 SessionMcpScope::WorkItems
                 | SessionMcpScope::Report
                 | SessionMcpScope::WorkItemsAndReport

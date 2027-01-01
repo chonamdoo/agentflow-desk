@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::time::Duration;
 
 use super::SupportedProvider;
@@ -33,6 +34,38 @@ impl McpCallDeadline {
     }
 }
 
-pub fn active_mcp_call_deadline(provider: SupportedProvider) -> Option<McpCallDeadline> {
-    (!crate::mcp_schema_compat::is_class_b_off()).then(|| provider.mcp_call_deadline())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallDeadlineFitting {
+    Active,
+    Off,
+}
+
+impl CallDeadlineFitting {
+    pub fn from_env() -> Self {
+        if crate::mcp_schema_compat::is_class_b_off() {
+            Self::Off
+        } else {
+            Self::Active
+        }
+    }
+
+    pub async fn resolve(
+        self,
+        provider: impl Future<Output = Option<SupportedProvider>>,
+    ) -> Option<McpCallDeadline> {
+        match self {
+            Self::Active => Some(provider.await.map_or(
+                McpCallDeadline::Unverified,
+                SupportedProvider::mcp_call_deadline,
+            )),
+            Self::Off => None,
+        }
+    }
+}
+
+pub fn configured_mcp_call_limit(provider: SupportedProvider) -> Option<Duration> {
+    match CallDeadlineFitting::from_env() {
+        CallDeadlineFitting::Active => provider.mcp_call_deadline().configured_limit(),
+        CallDeadlineFitting::Off => None,
+    }
 }

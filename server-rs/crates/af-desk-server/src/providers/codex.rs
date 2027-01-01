@@ -1046,9 +1046,9 @@ pub fn append_codex_mcp_server_args(
 fn append_codex_mcp_call_limit_args(
     args: &mut Vec<String>,
     server_name: &str,
-    deadline: Option<super::McpCallDeadline>,
+    call_limit: Option<std::time::Duration>,
 ) {
-    if let Some(limit) = deadline.and_then(super::McpCallDeadline::configured_limit) {
+    if let Some(limit) = call_limit {
         args.push("-c".to_string());
         args.push(format!(
             "mcp_servers.{server_name}.tool_timeout_sec={}",
@@ -1406,7 +1406,7 @@ impl TurnLauncher for CodexAdapter {
                     append_codex_mcp_call_limit_args(
                         &mut args,
                         &sr.server_name,
-                        super::mcp_call_deadline::active_mcp_call_deadline(
+                        super::mcp_call_deadline::configured_mcp_call_limit(
                             SupportedProvider::Codex,
                         ),
                     );
