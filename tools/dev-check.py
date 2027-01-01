@@ -112,6 +112,7 @@ LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
 LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 NIGHTLY_TASKS = ("server", "server-check", "gpui")
 CORE_TASKS = ("core", "core-build")
+CORE_EMBEDDED_ASSETS = "core/assets"
 COUNTED_TASKS = ("server", "gpui", "core")
 ISOLATED_TASKS = (*NIGHTLY_TASKS, "core")
 NIGHTLY_THREADS_CAP = 8
@@ -1500,7 +1501,7 @@ def select_server_steps(files):
 
 
 def is_doc_file(path):
-    return path.endswith(".md") and not any(covers(prefix, path) for prefix in (".agent-flow", ".github"))
+    return path.endswith(".md") and not any(covers(prefix, path) for prefix in (".agent-flow", ".github", CORE_EMBEDDED_ASSETS))
 
 
 def paired_tool_tests(files):
@@ -1524,15 +1525,34 @@ def paired_tool_tests(files):
     return sorted(found)
 
 
+def core_workspace():
+    crates = {}
+    for path in sorted((ROOT / "core" / "crates").glob("*/Cargo.toml")):
+        data = tomllib.loads(path.read_text())
+        name = data.get("package", {}).get("name")
+        if name:
+            crates[name] = {"dir": path.parent.name, "data": data, "rev_deps": set()}
+    for name, info in crates.items():
+        tables = [info["data"], *info["data"].get("target", {}).values()]
+        for dep in {dep for table in tables for key in ("dependencies", "dev-dependencies", "build-dependencies")
+                    for dep in table.get(key, {})}:
+            if dep in crates:
+                crates[dep]["rev_deps"].add(name)
+    return crates
+
+
 def changed_core_packages(files):
-    found = set()
+    crates = core_workspace()
+    by_dir = {info["dir"]: name for name, info in crates.items()}
+    if any(covers(CORE_EMBEDDED_ASSETS, path) for path in files):
+        found = {"af-install"} & set(crates)
+    else:
+        found = set()
     for path in files:
         parts = Path(path).parts
-        if len(parts) > 3 and parts[:2] == ("core", "crates"):
-            name = manifest_package(ROOT / "core" / "crates" / parts[2] / "Cargo.toml")
-            if name:
-                found.add(name)
-    return sorted(found)
+        if len(parts) > 3 and parts[:2] == ("core", "crates") and parts[2] in by_dir:
+            found.add(by_dir[parts[2]])
+    return sorted(reverse_dependents(crates, found))
 
 
 def select_changed(files):

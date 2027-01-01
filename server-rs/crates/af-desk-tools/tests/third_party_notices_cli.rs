@@ -95,7 +95,7 @@ fn run_notices_bin(
 #[cfg(unix)]
 fn setup_fixture_workspace(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let app_dir = root.join("desk").join("app");
-    let core_dir = root.join("agentFlow");
+    let core_dir = root.join("desk").join("core");
     let stub_bin = root.join("stub-bin");
     fs::create_dir_all(&app_dir).expect("mkdir app");
     fs::create_dir_all(&core_dir).expect("mkdir core");
@@ -282,14 +282,12 @@ fn cli_generates_exact_legacy_format_checks_drift_and_supports_auto_discovery() 
 
 #[cfg(unix)]
 #[test]
-fn cli_discovers_agentflow_via_git_common_dir_in_worktree() {
+fn cli_discovers_core_next_to_the_app_folder() {
     let tmp = TempDir::new("worktree-discovery");
     let worktree_app = tmp.path().join("isolated-wt").join("app");
-    let main_git_dir = tmp.path().join("workspace").join("desk").join(".git");
-    let core_dir = tmp.path().join("workspace").join("agentFlow");
+    let core_dir = tmp.path().join("isolated-wt").join("core");
     let stub_bin = tmp.path().join("stub-bin");
     fs::create_dir_all(&worktree_app).expect("mkdir worktree_app");
-    fs::create_dir_all(&main_git_dir).expect("mkdir main_git_dir");
     fs::create_dir_all(&core_dir).expect("mkdir core_dir");
     fs::create_dir_all(&stub_bin).expect("mkdir stub_bin");
 
@@ -302,10 +300,6 @@ fn cli_discovers_agentflow_via_git_common_dir_in_worktree() {
         .expect("write core LICENSE");
     fs::write(core_dir.join("Cargo.toml"), "[workspace]\n").expect("write Cargo.toml");
 
-    write_executable(
-        &stub_bin.join("git"),
-        &format!("#!/bin/sh\necho \"{}\"\n", main_git_dir.display()),
-    );
     write_executable(&stub_bin.join("pnpm"), "#!/bin/sh\necho '{}'\n");
     write_executable(
         &stub_bin.join("cargo"),
@@ -656,7 +650,7 @@ fn app_fixture(label: &str) -> AppFixture {
         &["server-rs/crates/af-desk-server/src/main.rs"],
     );
 
-    let core = tmp.path().join("agentFlow");
+    let core = repo.join("core");
     write_file(
         &core.join("LICENSE"),
         "MIT License\n\nCopyright (c) 2026 조남두\n",
@@ -735,7 +729,7 @@ fn app_fixture(label: &str) -> AppFixture {
     write_executable(
         &stub_bin.join("cargo"),
         &format!(
-            "#!/bin/sh\ncase \"$7\" in\n  */desk-gpui/Cargo.toml) cat \"{0}/gpui.json\" ;;\n  */server-rs/Cargo.toml) cat \"{0}/server.json\" ;;\n  */agentFlow/Cargo.toml) cat \"{0}/core.json\" ;;\n  *) echo \"unexpected manifest: $7\" >&2; exit 19 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$7\" in\n  */desk-gpui/Cargo.toml) cat \"{0}/gpui.json\" ;;\n  */server-rs/Cargo.toml) cat \"{0}/server.json\" ;;\n  */core/Cargo.toml) cat \"{0}/core.json\" ;;\n  *) echo \"unexpected manifest: $7\" >&2; exit 19 ;;\nesac\n",
             tmp.path().display()
         ),
     );
@@ -977,7 +971,7 @@ fn mac_app_notices_fail_when_a_shipped_part_has_no_source_on_disk() {
 #[test]
 fn mac_app_notices_fail_when_bundled_af_has_no_source_to_read() {
     let fixture = app_fixture("app-notices-no-core");
-    fs::remove_dir_all(fixture.tmp.path().join("agentFlow")).expect("remove agentFlow");
+    fs::remove_dir_all(fixture.repo.join("core")).expect("remove core");
     assert_refused(&fixture, &["cannot bundle: af"]);
 }
 
@@ -988,7 +982,7 @@ fn mac_app_without_web_or_af_lists_only_what_it_ships() {
     fs::remove_dir_all(fixture.app.join("Contents/Resources/web")).expect("remove web");
     fs::remove_file(fixture.app.join("Contents/Resources/bin/afx")).expect("remove afx");
     fs::remove_file(fixture.app.join("Contents/Resources/bin/af")).expect("remove af");
-    fs::remove_dir_all(fixture.tmp.path().join("agentFlow")).expect("remove agentFlow");
+    fs::remove_dir_all(fixture.repo.join("core")).expect("remove core");
     write_executable(&fixture.stub_bin.join("pnpm"), "#!/bin/sh\nexit 1\n");
 
     let notices = bundled_notices(&fixture);

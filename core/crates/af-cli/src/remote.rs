@@ -298,9 +298,7 @@ pub(crate) fn validate_ssh_dest(dest: &str) -> Result<(), String> {
             .chars()
             .any(|ch| ch.is_ascii_whitespace() || ch.is_control())
     {
-        return Err(format!(
-            "invalid_args: invalid ssh destination {dest:?}"
-        ));
+        return Err(format!("invalid_args: invalid ssh destination {dest:?}"));
     }
     Ok(())
 }
@@ -481,7 +479,8 @@ fn spawn_ssh(dest: &str, remote_cmd: &str, use_pty: bool) -> ExitCode {
 
 fn config_path() -> Result<PathBuf, (String, u8)> {
     let env = af_install::state_root::Env::unpinned_from_process();
-    let home = af_install::state_root::home(&env).map_err(|e| (format!("remote config: {e}"), 2))?;
+    let home =
+        af_install::state_root::home(&env).map_err(|e| (format!("remote config: {e}"), 2))?;
     Ok(home.join(".config").join("af").join("remotes.json"))
 }
 
@@ -496,12 +495,8 @@ fn read_config(path: &Path) -> Result<Option<RemotesFile>, (String, u8)> {
             ));
         }
     };
-    let parsed: RemotesFile = serde_json::from_slice(&bytes).map_err(|e| {
-        (
-            format!("remote_config_corrupt: {}: {e}", path.display()),
-            2,
-        )
-    })?;
+    let parsed: RemotesFile = serde_json::from_slice(&bytes)
+        .map_err(|e| (format!("remote_config_corrupt: {}: {e}", path.display()), 2))?;
     if parsed.schema != CONFIG_SCHEMA {
         return Err((
             format!(
@@ -574,7 +569,11 @@ fn acquire_config_lock(path: &Path) -> Result<File, (String, u8)> {
     )
     .map_err(|e| {
         (
-            format!("cannot open {}: {}", lock_path.display(), io::Error::from(e)),
+            format!(
+                "cannot open {}: {}",
+                lock_path.display(),
+                io::Error::from(e)
+            ),
             1,
         )
     })?;
@@ -594,7 +593,11 @@ fn acquire_config_lock(path: &Path) -> Result<File, (String, u8)> {
             }
             Err(e) => {
                 return Err((
-                    format!("cannot lock {}: {}", lock_path.display(), io::Error::from(e)),
+                    format!(
+                        "cannot lock {}: {}",
+                        lock_path.display(),
+                        io::Error::from(e)
+                    ),
                     1,
                 ));
             }
@@ -602,7 +605,12 @@ fn acquire_config_lock(path: &Path) -> Result<File, (String, u8)> {
     }
 }
 
-fn add_remote_at(path: &Path, alias: &str, ssh: &str, af: Option<&str>) -> Result<String, (String, u8)> {
+fn add_remote_at(
+    path: &Path,
+    alias: &str,
+    ssh: &str,
+    af: Option<&str>,
+) -> Result<String, (String, u8)> {
     let _lock = acquire_config_lock(path)?;
     let mut cfg = read_config(path)?.unwrap_or_default();
     let entry = RemoteEntry {
@@ -773,9 +781,7 @@ mod tests {
         assert_eq!(worker_err.1, 2);
         assert!(worker_err.0.contains("remote_from_scope"));
 
-        assert!(
-            !decide_remote_pty(ScopeClass::Outside, false, Principal::Ci, true, true).unwrap()
-        );
+        assert!(!decide_remote_pty(ScopeClass::Outside, false, Principal::Ci, true, true).unwrap());
         assert!(
             decide_remote_pty(ScopeClass::Outside, false, Principal::Human, true, true).unwrap()
         );
@@ -798,7 +804,15 @@ mod tests {
                 RemoteExit::Passthrough(code as u8)
             );
         }
-        for unreachable in [Some(5), Some(75), Some(127), Some(130), Some(137), Some(255), None] {
+        for unreachable in [
+            Some(5),
+            Some(75),
+            Some(127),
+            Some(130),
+            Some(137),
+            Some(255),
+            None,
+        ] {
             assert_eq!(map_remote_exit(unreachable), RemoteExit::Unreachable);
         }
     }
@@ -821,10 +835,7 @@ mod tests {
                 af: Some("/usr/local/bin/af".to_owned()),
             }
         );
-        assert_eq!(
-            parse_mgmt(&["list".to_owned()]).unwrap(),
-            MgmtCommand::List
-        );
+        assert_eq!(parse_mgmt(&["list".to_owned()]).unwrap(), MgmtCommand::List);
         assert_eq!(
             parse_mgmt(&["remove".to_owned(), "vm".to_owned()]).unwrap(),
             MgmtCommand::Remove {
