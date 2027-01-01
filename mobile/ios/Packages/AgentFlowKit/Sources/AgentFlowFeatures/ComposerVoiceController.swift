@@ -16,6 +16,17 @@ public enum VoiceAuthorizationStatus: Equatable, Sendable {
 }
 
 public enum VoiceProcessingLocationNotice {
+    static func alert(for locale: Locale) -> NaraAlertModel {
+        let english = isEnglish(locale: locale)
+        return NaraAlertModel(
+            id: "composer-voice-first-use",
+            title: english ? "Voice input" : "음성 입력",
+            message: text(for: locale),
+            primaryLabel: english ? "Start" : "시작",
+            secondaryLabel: english ? "Cancel" : "취소"
+        )
+    }
+
     public static func text(for locale: Locale = .autoupdatingCurrent) -> String {
         if isEnglish(locale: locale) {
             return "Processing location: iOS speech recognition (on-device-only mode is not set; audio may leave this device)."
