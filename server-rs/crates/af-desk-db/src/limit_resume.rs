@@ -805,6 +805,13 @@ pub(crate) fn close_limit_resume_on_conn(
     session_id: &str,
     reason: LimitResumeReason,
 ) -> Result<bool, DbError> {
+    if reason == LimitResumeReason::Stopped {
+        crate::restart_continue::close_restart_continue_on_conn(
+            conn,
+            session_id,
+            crate::restart_continue::RestartContinueReason::Stopped,
+        )?;
+    }
     let closed_resume = close_limit_resume_only_on_conn(conn, session_id, reason)?;
     let closed_notification =
         close_limit_notification_only_on_conn(conn, session_id, reason.to_notification_reason())?;

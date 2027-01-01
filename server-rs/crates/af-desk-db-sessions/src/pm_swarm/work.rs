@@ -388,6 +388,13 @@ fn attach_session_facts(conn: &Connection, task: &mut PmWorkTask) -> Result<(), 
     Ok(())
 }
 
+pub fn pm_work_task_for_session_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<PmWorkTask>, DbError> {
+    load_work_task(conn, "session_id", session_id)
+}
+
 fn load_work_task(
     conn: &Connection,
     column: &str,

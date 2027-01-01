@@ -256,12 +256,28 @@ pub async fn try_refresh_unverified_for_session(
     db: &Arc<DeskDb>,
     session_id: &str,
 ) -> Result<bool, DbError> {
+    settle_unverified_for_session(db, session_id, false).await
+}
+
+pub async fn end_unverified_for_session(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    settle_unverified_for_session(db, session_id, true).await
+}
+
+async fn settle_unverified_for_session(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    allow_signal: bool,
+) -> Result<bool, DbError> {
     let sid = session_id.to_string();
     let rows = run_db(db, move |d| d.list_session_cli_processes(Some(&sid))).await?;
     let mut clear = true;
     for row in &rows {
         if row.unverified_at.is_some()
-            && reconcile_single_record(db, row, false).await == RestartReapOutcome::UnprovableAlive
+            && reconcile_single_record(db, row, allow_signal).await
+                == RestartReapOutcome::UnprovableAlive
         {
             clear = false;
         }

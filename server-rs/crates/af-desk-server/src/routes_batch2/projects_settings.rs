@@ -945,6 +945,8 @@ pub async fn handle(
         .await;
         return Some(match res {
             Ok(mut settings) => {
+                let continues_after_restart =
+                    af_desk_db::settings::read_continue_after_restart(&settings);
                 ctx.state
                     .provider_update
                     .sync_auto_update_consent_from_settings(&data_dir, &settings, "owner");
@@ -968,6 +970,16 @@ pub async fn handle(
                 }
                 if saves_usage {
                     crate::budget_alerts::check(ctx.db).await;
+                }
+                if !continues_after_restart
+                    && let Err(err) = run_db(ctx.db, |db| {
+                        db.close_all_restart_continues(
+                            af_desk_db::restart_continue::RestartContinueReason::SettingOff,
+                        )
+                    })
+                    .await
+                {
+                    return Some(db_error_response(err, &b1));
                 }
                 if let Some(ref srv) = ctx.server_state {
                     srv.batch3_state.limit_resume_notify.notify_one();

@@ -70,6 +70,7 @@ pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
 pub mod remote_trust;
+pub mod restart_continue;
 mod restart_cut;
 mod role_sessions;
 pub mod room_summary;

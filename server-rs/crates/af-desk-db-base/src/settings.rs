@@ -737,6 +737,7 @@ pub(crate) const SESSIONS_BOOL_KEYS: &[&str] = &[
     "conversationQuote",
     "approvedRecall",
     "pmWorkTasks",
+    "continueAfterRestart",
 ];
 pub(crate) const BOTS_OPT_IN_BOOL_KEYS: &[&str] = &["memoryRestoreReview"];
 pub(crate) const PROVIDERS_OPT_IN_BOOL_KEYS: &[&str] =
@@ -759,6 +760,7 @@ pub struct OptInSettingsPatchTouch {
     pub(crate) sessions_conversation_quote: bool,
     pub(crate) sessions_approved_recall: bool,
     pub(crate) sessions_pm_work_tasks: bool,
+    pub(crate) sessions_continue_after_restart: bool,
     pub(crate) sessions_limit_resume_auto_resume: bool,
     pub(crate) project_skill_approvals: bool,
     pub(crate) bots_section_invalid: bool,
@@ -784,6 +786,7 @@ impl OptInSettingsPatchTouch {
             || self.sessions_conversation_quote
             || self.sessions_approved_recall
             || self.sessions_pm_work_tasks
+            || self.sessions_continue_after_restart
             || self.sessions_limit_resume_auto_resume
             || self.project_skill_approvals
             || self.providers_section_invalid
@@ -1163,6 +1166,7 @@ pub fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatchTouch {
             out.sessions_conversation_quote = obj.contains_key("conversationQuote");
             out.sessions_approved_recall = obj.contains_key("approvedRecall");
             out.sessions_pm_work_tasks = obj.contains_key("pmWorkTasks");
+            out.sessions_continue_after_restart = obj.contains_key("continueAfterRestart");
             out.sessions_limit_resume_auto_resume =
                 obj.get("limitResumeMode").and_then(Value::as_str)
                     == Some(LimitResumeMode::AutoResume.as_str());
@@ -2530,6 +2534,17 @@ pub fn project_settings_for_read_with_reply_style_and_limit_resume_policy(
     let mut view = project_settings_for_read_with_reply_style(raw, reply_style_enabled);
     apply_projected_sessions_limit_policy(&mut view, policy);
     view
+}
+
+pub fn read_continue_after_restart(settings: &Value) -> bool {
+    match settings.get("sessions") {
+        None => true,
+        Some(Value::Object(sessions)) => match sessions.get("continueAfterRestart") {
+            None => true,
+            Some(chosen) => chosen.as_bool().unwrap_or(false),
+        },
+        Some(_) => false,
+    }
 }
 
 pub fn read_desktop_keep_awake(settings: &Value) -> bool {

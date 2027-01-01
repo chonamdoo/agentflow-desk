@@ -1,6 +1,7 @@
 mod archived_turns;
 mod conflicts;
 mod pr_feedback_fix;
+pub(crate) mod resume_recovery;
 
 use af_desk_db::write_sessions::conflicts::CheckedStart;
 use std::path::{Path, PathBuf};
@@ -2118,8 +2119,12 @@ async fn dispatch_session_turn_action_locked_inner(
         }
     })
     .await;
+    let mut is_stopping = false;
     if is_stop {
         cancel_active_turn(env.state, &sid);
+        is_stopping = !crate::session_cli_process::end_unverified_for_session(env.db, &sid)
+            .await
+            .unwrap_or(false);
         let _ = env
             .state
             .secret_requests
@@ -2221,12 +2226,35 @@ async fn dispatch_session_turn_action_locked_inner(
             turn_provenance,
         );
     }
+    if is_stopping {
+        val["stopping"] = Value::Bool(true);
+    }
     if action == "compact"
         && let Some(obj) = val.as_object_mut()
     {
         obj.remove("duplicate");
     }
     Ok((val, claimed_queued))
+}
+
+async fn handle_stop_check(
+    ctx: &Batch3Context<'_>,
+    sid: &str,
+    b1: &crate::batch1_context::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    let lookup = sid.to_string();
+    if let Err(err) = run_db(ctx.db, move |db| db.get_session(&lookup).map(|_| ())).await {
+        return db_error_response(err, b1);
+    }
+    match crate::session_cli_process::try_refresh_unverified_for_session(ctx.db, sid).await {
+        Ok(is_clear) => json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true, "sessionId": sid, "stopping": !is_clear }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => db_error_response(err, b1),
+    }
 }
 
 fn action_interrupts_queued_turns(action: &str, body: &Value) -> bool {
@@ -4949,226 +4977,24 @@ pub async fn handle(
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
                 crate::session_cli_process::refresh_unverified_for_session(ctx.db, &sid).await;
-                let has_live_runner = ctx
-                    .state
-                    .session
-                    .active_turns
-                    .lock()
-                    .ok()
-                    .is_some_and(|guard| guard.contains_key(&sid));
-                let sid_c = sid.clone();
-                let data_dir_for_rec = ctx.data_dir.to_path_buf();
-                let host_mode_rec = ctx.host_state.current_mode();
-                let rec_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
-                let provider_update_rec = Arc::clone(&ctx.state.env.provider_update);
-                let res = run_db(ctx.db, move |db| {
-                    let current = db.get_session(&sid_c)?;
-                    current.validate_wire_role()?;
-                    super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
-                    let settings = af_desk_db::read_settings_json(&data_dir_for_rec);
-                    let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
-                        db, &settings, &current,
-                    );
-                    let (fallback_prompt, fallback_turn_id) =
-                        find_last_user_prompt(db, &sid_c, &data_dir_for_rec)?;
-                    let ((last_prompt, last_attachments, last_sender), recovery_source) =
-                        crate::restart_resume::input_after_restart(
-                            db,
-                            &sid_c,
-                            &data_dir_for_rec,
-                            fallback_prompt,
-                            extract_prompt_text,
-                        )?;
-                    let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
-                        db.next_queued_session_turn_with_attachments(&sid_c)?
-                    {
-                        crate::policy_shadow::peek_queued_turn_provenance_db(db, &sid_c, q_tid)
-                            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest)
-                    } else {
-                        last_sender
-                    };
-                    let preview_eff_prov = crate::policy_shadow::narrow_turn_provenance(
-                        preview_stored_prov,
-                        rec_provenance,
-                    );
-                    let autonomy = crate::policy_shadow::build_session_autonomy_input(
-                        db,
-                        &settings,
-                        &current,
-                        &raw,
-                        current.model.as_deref(),
-                        Some(preview_eff_prov),
-                    );
-                    let write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
-                        db, &current, &autonomy,
-                    );
-                    let rec_policy_account = crate::policy_shadow::precheck_account(
-                        db,
-                        &current.provider,
-                        current.account_id.as_deref(),
-                    );
-                    if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
-                        crate::policy_shadow::ProviderPolicyParams {
-                            db,
-                            data_dir: &data_dir_for_rec,
-                            host_mode: host_mode_rec,
-                            scope_paused: false,
-                            project_paused: false,
-                            requested_provider: &current.provider,
-                            requested_model: current.model.as_deref(),
-                            requested_account: rec_policy_account,
-                            account_ready: true,
-                            backup_accounts: Vec::new(),
-                            write_targets,
-                            autonomy,
-                        },
-                    ) {
-                        if reason.is_provider_contract_reason()
-                            && !has_live_runner
-                            && current.archived_at.is_none()
-                            && current.status != "archived"
-                            && let Some((q_thread, q_turn, _, _)) =
-                                db.next_queued_session_turn_with_attachments(&sid_c)?
-                            && db.turn_subscription_model(&sid_c, &q_turn)?.is_none()
-                        {
-                            let failed = db.fail_session_turn(
-                                &sid_c,
-                                &q_thread,
-                                &q_turn,
-                                reason.as_str(),
-                                crate::policy_shadow::stop_deny_message(reason),
-                                None,
-                            )?;
-                            if failed.get("ok").and_then(Value::as_bool) == Some(true) {
-                                crate::policy_shadow::take_queued_turn_provenance_db(
-                                    db, &sid_c, &q_turn,
-                                );
-                            }
-                        }
-                        return Err(crate::policy_shadow::stop_deny_db_error_for_account(
-                            db,
-                            &current.provider,
-                            rec_policy_account,
-                            reason,
-                        ));
-                    }
-                    if !current.is_af_bound()
-                        && provider_update_rec.is_provider_id_updating(&current.provider)
-                    {
-                        return Err(crate::provider_update::provider_update_in_progress_db_error());
-                    }
-                    if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
-                        return Err(agy_ro_conflict_err());
-                    }
-                    authorize_session_turn_with_host_mode(
-                        db,
-                        host_mode_rec,
-                        &current.role,
-                        current.project_id.as_deref(),
-                    )?;
-                    let val = match recovery_source {
-                        crate::restart_resume::RecoverySource::Unchanged => db
-                            .resume_session_recovery_for_turn(
-                                &sid_c,
-                                fallback_turn_id.as_deref(),
-                            )?,
-                        crate::restart_resume::RecoverySource::Turn(source_turn_id) => {
-                            db.resume_session_recovery_for_turn(&sid_c, source_turn_id.as_deref())?
-                        }
-                    };
-                    if has_live_runner {
-                        return Ok((val, None));
-                    }
-                    if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false) {
-                        let eff_prov = crate::policy_shadow::narrow_turn_provenance(
-                            last_sender,
-                            rec_provenance,
-                        );
-                        let session = db.get_session(&sid_c)?;
-                        let thread_id = val
-                            .get("threadId")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .or_else(|| session.root_thread_id.clone())
-                            .unwrap_or_else(|| session.id.clone());
-                        let turn_id = val
-                            .get("turnId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        Ok((
-                            val,
-                            Some((
-                                session,
-                                thread_id,
-                                turn_id,
-                                last_prompt,
-                                last_attachments,
-                                eff_prov,
-                            )),
-                        ))
-                    } else if let Some((thread_id, turn_id, prompt, raw_attachments)) =
-                        db.next_queued_session_turn_with_attachments(&sid_c)?
-                    {
-                        let stored_queued = crate::policy_shadow::peek_queued_turn_provenance_db(
-                            db, &sid_c, &turn_id,
-                        )
-                        .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
-                        let eff_prov = crate::policy_shadow::narrow_turn_provenance(
-                            stored_queued,
-                            rec_provenance,
-                        );
-                        crate::policy_shadow::record_last_turn_provenance_db(db, &sid_c, eff_prov)?;
-                        let session = db.get_session(&sid_c)?;
-                        let attachments = rehydrate_saved_attachments_checked(
-                            &raw_attachments,
-                            &data_dir_for_rec,
-                            Some(db),
-                        )
-                        .map_err(|err| DbError::Conflict {
-                            code: err.code,
-                            message: err.message,
-                        })?;
-                        db.with_write_tx(|tx| {
-                            af_desk_db::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
-                                tx, &sid_c,
-                            )?;
-                            af_desk_db::pm_swarm::work::clear_auto_pause_for_session_on_conn(
-                                tx, &sid_c,
-                            )?;
-                            Ok(())
-                        })?;
-                        Ok((
-                            val,
-                            Some((session, thread_id, turn_id, prompt, attachments, eff_prov)),
-                        ))
-                    } else {
-                        Ok((val, None))
-                    }
-                })
+                let res = resume_recovery::resume_session(
+                    resume_recovery::ResumeHost {
+                        db: ctx.db,
+                        state: &ctx.state.session,
+                        data_dir: ctx.data_dir,
+                        host_mode: ctx.host_state.current_mode(),
+                    },
+                    &sid,
+                    resume_recovery::ResumeStarter::Person(
+                        crate::policy_shadow::TurnProvenance::for_actor(ctx.actor),
+                    ),
+                )
                 .await;
                 return Some(match res {
-                    Ok((val, spawn_info)) => {
+                    Ok((val, turn)) => {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                        if let Some((session, thread_id, turn_id, prompt, attachments, eff_prov)) =
-                            spawn_info
-                        {
-                            crate::session_runner::spawn_session_turn_with_provenance(
-                                SpawnTurnParams {
-                                    db: Arc::clone(ctx.db),
-                                    state: Arc::clone(&ctx.state.session),
-                                    realtime: Arc::clone(ctx.realtime),
-                                    data_dir: ctx.data_dir.to_path_buf(),
-                                    session,
-                                    thread_id,
-                                    turn_id,
-                                    prompt,
-                                    attachments,
-                                    is_queued_recovery: true,
-                                    turn_wake: None,
-                                },
-                                eff_prov,
-                            );
+                        if let Some(turn) = turn {
+                            turn.spawn(ctx.db, &ctx.state.session, ctx.realtime, ctx.data_dir);
                         }
                         json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
                     }
@@ -5207,6 +5033,9 @@ pub async fn handle(
                     af_desk_db::write_sessions::reject_reserved_client_message_id(&body)
                 {
                     return Some(db_error_response(err, &b1));
+                }
+                if action == "interrupt" && body.get("checkOnly") == Some(&Value::Bool(true)) {
+                    return Some(handle_stop_check(ctx, &sid, &b1).await);
                 }
                 if matches!(action, "messages" | "steer") {
                     if let Err(resp) = accept_session_material(ctx, &mut body, &sid).await {
