@@ -1,0 +1,70 @@
+.mine:has(+ .naraMineCopyRow) {
+  margin-bottom: 0;
+}
+
+.naraMineCopyRow {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  width: 100%;
+  margin: calc(-1 * var(--s0_5u)) 0 var(--s3u);
+}
+
+.naraMineCopyRow:last-child {
+  margin-bottom: 0;
+}
+
+.naraMineCopyBtn {
+  --sent-action-size: var(--hit, var(--sz-control-sm));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sent-action-size);
+  height: var(--sent-action-size);
+  min-width: var(--sent-action-size);
+  min-height: var(--sent-action-size);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--fg3);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.phone.android .naraMineCopyBtn,
+.phone.and .naraMineCopyBtn {
+  width: var(--hit);
+  height: var(--hit);
+  min-width: var(--hit);
+  min-height: var(--hit);
+}
+
+.naraMineCopyBtn:hover,
+.naraMineCopyBtn:active,
+.naraMineCopyBtn:focus,
+.naraMineCopyBtn[data-copied="true"],
+.naraMineCopyBtn[data-copied="true"]:hover,
+.naraMineCopyBtn[data-copied="true"]:active {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--fg3);
+}
+
+.naraMineCopyBtn:focus-visible {
+  outline: 1.5px solid var(--fg3);
+  outline-offset: -8px;
+  border-radius: var(--r1);
+}
+
+.naraMineCopyRow time {
+  color: var(--fg3);
+  font-size: var(--t2);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.naraMineCopyRow[data-state="copied"] button { color: var(--green); }
+.naraMineCopyRow[data-state="failed"] button { color: var(--red); }

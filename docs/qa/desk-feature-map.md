@@ -55,7 +55,6 @@
 |---|---|---|---|
 | Web (셸·공용 시트) | `testid:ambient-connection-menu`, `testid:statusbar-today`, `testid:sidebar-filter-input`, `testid:action-sheet-close-btn`, `testid:mobile-nav-close`, `testid:settings-shell`, `testid:settings-scrim` | 인증된 데스크톱·모바일 세션 (`ambient-bar.tsx`, `sidebar.tsx`, `action-sheet-dialog.tsx`) | E-Stop 해제 상태에서 `testid:ambient-connection-menu`를 클릭해 연결 상태 팝오버와 네트워크·채널 설정 링크를 연다. 하단 상태 바 `testid:statusbar-today`로 `/reports` 화면으로 이동한다. `testid:sidebar-filter-input`에 검색어를 입력해 사이드바 프로젝트 목록을 실시간 필터링한다. 공용 액션 시트 상단 `testid:action-sheet-close-btn`으로 시트를 닫고 호출 트리거로 포커스를 복원한다. 휴대폰은 왼쪽 메뉴의 상단과 설정만 고정하고 사이만 스크롤한다. 메뉴를 닫고 설정을 열어 배경으로 닫은 뒤 대화로 돌아온다. |
 | Web (사용량 오버레이) | `testid:sidebar-usage-btn`, `testid:sidebar-rail-usage-btn`, `testid:usage-overlay`, `testid:usage-tab-limits`, `testid:usage-tab-cost`, `testid:usage-tab-tokens`, `testid:usage-group-provider`, `testid:usage-group-account`, `testid:usage-limit-account-card`, `testid:usage-report-account-card`, `testid:usage-account-detail-btn`, `testid:usage-account-detail-back`, `testid:usage-account-detail-retry-btn`, `testid:usage-account-detail-settings`, `testid:usage-filter-host`, `testid:usage-filter-provider`, `testid:usage-mobile-filter-toggle`, `testid:usage-account-accordion-toggle`, `testid:usage-stale-banner`, `testid:usage-stale-retry-btn`, `testid:usage-report-retry-btn`, `testid:usage-connection-retry`, `testid:usage-refresh-btn`, `testid:usage-overlay-close` | 데스크톱·모바일 셸 (`nara-usage-overlay.tsx`, `sidebar.tsx`, `sidebar-footer.tsx`, `/usage`) | 사이드바 `사용량`(`testid:sidebar-usage-btn`) 또는 축소 레일 아이콘(`testid:sidebar-rail-usage-btn`)을 누르면 현재 대화 위에 `testid:usage-overlay`를 연다(데스크톱은 가운데 창, 모바일은 하단 탭을 덮는 전체 화면(상단 뒤로 버튼)). `testid:usage-tab-limits`, `testid:usage-tab-cost`, `testid:usage-tab-tokens` 탭과 프로바이더·계정 기준(`testid:usage-group-provider`, `testid:usage-group-account`), 컴퓨터·AI 필터(`testid:usage-filter-host`, `testid:usage-filter-provider`, 모바일은 `testid:usage-mobile-filter-toggle`)를 공유한다. 한도·리포트 계정 카드(`testid:usage-limit-account-card`, `testid:usage-report-account-card`, `testid:usage-account-detail-btn`)로 계정 상세를 열고 `testid:usage-account-detail-back`, `testid:usage-account-detail-retry-btn`, `testid:usage-account-detail-settings`를 사용한다. 프로바이더별 복수 계정은 첫 계정만 펼치고 추가 계정은 `testid:usage-account-accordion-toggle`로 펼친다. 새로고침 실패·오래된 한도는 `testid:usage-stale-banner`와 `testid:usage-stale-retry-btn`, 리포트 조회 실패는 `testid:usage-report-retry-btn`, 연결 끊김 재시도는 `testid:usage-connection-retry`로 처리한다. `testid:usage-refresh-btn`으로 다시 재고 `testid:usage-overlay-close` 또는 `Esc`로 닫는다. |
-| Web (사용량 기간 선택) | `testid:usage-range-day`, `testid:usage-range-week`, `testid:usage-range-month` | 사용량 오버레이(`nara-usage-overlay.tsx`)의 기간 버튼 묶음 | 일·주·월 중 하나를 누르면 `aria-pressed`가 선택된 항목으로 옮겨 가고 `onRangeChange`로 해당 기간 데이터를 다시 그린다. |
 | Web (도킹 질문 카드) | `testid:nara-question-dock`, `testid:nara-question-card`, `testid:question-dock-header`, `testid:question-dock-toggle`, `testid:question-dock-prev`, `testid:question-dock-input`, `testid:question-dock-submit`, `testid:question-dock-cancel`, `testid:question-dock-stop`, `testid:question-dock-closed`, `testid:question-waiting-row` | 세션 대화의 `user_question` 또는 평면 `version: "1.0"` A2UI Express 질문 카드(`nara-question-dock.tsx`, `question-dock-model.ts`, `thread-view.tsx`, `question-card.tsx`) | #4397 최신 시안에서 질문 번호와 선택 방식을 표시한다. 휴대폰은 가로와 세로 모두 질문과 일반 입력칸 높이를 44px 이상 유지한다. 세로에서 질문을 스크롤하는 영역도 최소 44px를 확보한다. 세로 키보드 위 높이가 440px 이하인 시안에서 파일을 붙이면 질문 카드 안만 스크롤해 직접 입력과 다음 버튼에 닿는다. 연결이 끊겨도 첨부 줄과 일반 입력창은 유지한다. 직접 입력을 허용하면 빈칸 안에만 ‘기타 답변’을 표시한다. 여러 줄을 입력하면 높이가 늘고 상한부터 입력칸 안에서 스크롤한다. 이전·다음·보내기는 카드 안에 유지하며, #4399부터 다음 단계 이동과 마지막 전송을 `testid:question-dock-submit` 하나로 처리한다(`question-dock-next` 통합 제거). 단일은 직접 쓴 답이 우선이고 지우면 선택이 복원된다. 복수는 중복 없이 추가한다. 처음에는 이전을 숨긴다. 마지막에 ‘답변 보내기’로 한 번만 답한다. 카드 아래 일반 입력창에서 추가 질문을 보내도 선택과 답변은 유지한다. 지원하지 않으면 이유를 알리고 글을 보존한다. 접기와 이전은 전송하지 않는다. 데스크톱 미세 포인터(600px 이상)에서만 입력 칸 밖 숫자 1–9를 사용한다. 409 request_already_settled·turn_not_active는 닫힘을 알린다. 낮은 가로 창에서는 질문과 답변을 좌우로 나누고 대화 입력창을 아래에 유지한다. 접거나 창 크기를 바꿔도 두 초안을 섞지 않는다. 모바일 시안은 다음 배경 높이 40, 전송 배경 지름 44를 기준으로 삼고 글자와 터치 영역은 유지한다. [#4406](https://github.com/chonamdoo/agentflow-desk/issues/4406) 좁은 창에서는 질문 본문을 스크롤해 첫 선택지와 마지막 선택지를 모두 고를 수 있어야 한다. 답변과 일반 메시지 입력칸을 구분하고 첨부 버튼을 왼쪽에 둔다. [#4425](https://github.com/chonamdoo/agentflow-desk/issues/4425) 구 단독 시안(`components.html`·`question.js`)도 상단 화살표를 빼고 번호·선택 방식·‘기타 답변’ 힌트·카드 하단 ‘이전’/‘다음’/‘답변 보내기’·아래 일반 입력창(`qstop` 유지)으로 맞췄다. `#4316` 결과 불확실 잠금과 선조회는 웹에만 구현돼 있고 Mac·iOS·Android는 미구현이다. |
 | Web (모바일 하단 탭) | `testid:mobile-tab-conversations`, `testid:mobile-tab-inbox`, `testid:mobile-tab-projects` | 휴대폰과 터치 태블릿(`useViewport`, `mobile-nav.tsx`) | 휴대폰과 태블릿 모두 대화(`/`), 확인(`/inbox`), 프로젝트(`/projects/$projectId`, 활성 프로젝트가 없으면 서랍 열기) 3개를 이 순서로 표시한다. 봇은 모바일 서랍 메뉴에서 연다. 홈 화면은 없으며 `/home` 주소는 `/`로 이동한다. 현재 탭에는 `data-active="true"`와 `aria-current="page"`를 반영한다. 모바일 시안에서 하단 탭 아이콘은 20으로 맞추고 선택 배경을 줄여도 누르는 범위를 유지한다. [#4406](https://github.com/chonamdoo/agentflow-desk/issues/4406) |
 | Web (프로젝트 없는 새 대화) | `testid:first-project-new-chat`, `testid:new-session-projectless` | 첫 프로젝트 추가 빈 화면(`/`) 또는 프로젝트 새 대화 화면(`/projects/$projectId/new`) | `testid:first-project-new-chat`(`프로젝트 없이 시작`) 또는 `testid:new-session-projectless`(`프로젝트 없이`)를 누르면 `/new` 오케스트레이터 새 대화 화면으로 이동한다. 사이드바 `새 대화` 메뉴에서도 언제든 `/new`를 열 수 있다. |
@@ -135,7 +134,6 @@
 | iOS | `ios-id:deny-open`, `ios-id:deny-reason-field`, `ios-id:deny-send`, `ios-id:outbound-send-preview-card`, `ios-id:outbound-send-gate-notice`, `ios-id:halt-recheck`, `ios-id:halt-release-cancel`, `ios-id:host-boot-hold-resume-button`, `ios-id:host-boot-hold-detail-button`, `ios-id:host-remote-alive-banner` | 페어링된 iOS 세션(`mobile:standard` 권한) | 승인 상세에서 외부 전송 미리보기(`ios-id:outbound-send-preview-card`) 확인, 거절 시 `ios-id:deny-open` → `ios-id:deny-reason-field` → `ios-id:deny-send` → 전체 정지 시 `ios-id:halt-recheck` 표시, 해제 1단계 뒤 `ios-id:halt-release-cancel`로 취소하면 정지가 유지됨, 승인 알림을 누르거나 `agentflow://approval` 링크를 열면 그 승인 화면이 열림, `boot-hold` 시 `ios-id:host-boot-hold-resume-button`과 `ios-id:host-boot-hold-detail-button` 표시 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 인박스 승인·거절·전체 정지 배너 상태를 Android UI 계층에서 확인(읽기 전용 권한에서는 승인 버튼 비활성/차단 확인). 알림함에서 승인·세션·봇·검토로 갈 곳이 있는 항목만 눌리고, 없는 항목은 누름 동작이 없음 |
 | Server API | `api:/api/inbox`, `api:/api/inbox/counts`, `api:/api/bots/estop`, `api:/api/host/resume` | 인증된 소유자 세션 | 인박스 집계·승인, E-Stop 래치 토글, `boot-hold` 해제 처리 |
-| Web (자동 작업 잠김 해제) | `testid:af-global-hold-clear`, `testid:af-hold-clear` | 자동 작업 잠김 배너가 보이는 상태(`af-hold-banner.tsx`). 전역 잠김이거나 프로젝트 잠김이 있는 경우에만 버튼이 나온다. | 전역 잠김이면 ‘전체 잠김 해제’(`testid:af-global-hold-clear`), 프로젝트 잠김이면 ‘잠김 해제’(`testid:af-hold-clear`)를 누른다. 처리 중이나 변경이 잠긴 상태에서는 비활성이고, 응답이 오면 스냅샷을 다시 읽어 안내 토스트를 띄운다. |
 
 ### 4.1 승인 검토 카드·확인 대화창·수정 제안 초안·모호 식별자 복귀 (#1299)
 
@@ -180,7 +178,6 @@
 | 이전 지시 검색 | `testid:recall-owner-toggle` | 발화자가 다른 검색 결과 | 사용자만 보기 전후에 결과의 발화자를 대조한다. |
 | 룸 전달 | `testid:room-delivery-confirm` | 전달 보류 | 해당 룸의 전달 상태를 다시 확인한다. 다른 룸의 상태와 구분한다. |
 | 일괄 승인 | `testid:swarm-batch-refresh`, `testid:swarm-batch-retry-failed` | 성공과 실패가 섞인 시험 요청 | 새로고침 후 실패만 재시도한다. 성공 항목의 처리 횟수가 그대로인지 확인한다. |
-| 일괄 승인 결정 | `testid:swarm-batch-approve`, `testid:swarm-batch-reject` | 제안된 병렬 작업 묶음(`swarm-approval.tsx`)에서 계획 수정을 열지 않은 상태. 작업 설명(`task`)이 비어 있는 조각이 있으면 승인 버튼은 비활성이다. | 승인(`testid:swarm-batch-approve`)이나 거절(`testid:swarm-batch-reject`)을 누르면 `handleDecide`가 결정을 요청한다. 처리 중이나 동작이 잠긴 상태에서는 둘 다 비활성이다. |
 | 분기 세션 | `testid:thread-header-fork-chip` | 원본이 있는 분기 | 링크로 이동한 뒤 원본 세션 ID를 대조한다. |
 
 ## 6. 설정·Tailscale·모바일 기기 연결 (Settings / Pairing)
@@ -557,7 +554,6 @@
 | 허용 여부 확인 | `testid:inbound-test-sender`, `testid:inbound-test-channel`, `testid:inbound-test-text`, `testid:inbound-test-run-btn` | 메신저 채널 선택, 기본값 operator·chat-1·빈 메시지 | 빈 칸이 있으면 "허용 여부 확인"이 비활성화된다. 테스트 문구를 넣고 누르면 처리 중 칸이 잠기고 "허용", "차단" 또는 확인 실패 문구가 보인다. 칸을 고치면 결과가 지워진다. |
 | API 키 입력 검사 | `testid:provider-secret-slug-input`, `testid:provider-secret-value-input` | 설정 "프로바이더 API 키" 섹션, 가짜 키 | 규칙에 맞지 않는 슬러그로 "키 저장"을 누르면 슬러그 형식 오류 문구가 보인다. 키 값을 비우면 "저장할 API 키 값을 입력하세요." 문구가 보인다. 키 칸은 글자가 가려진다. |
 | API 키 저장 | `testid:provider-secret-save-btn` | 올바른 슬러그와 가짜 키 값 | "키 저장"을 누른다. 키 칸이 바로 비워지고 저장 중 세 컨트롤이 비활성화된다. 응답에 따라 "provider.슬러그.apiKey 저장됨" 문구와 알림, 또는 저장 실패 문구와 알림이 보인다. |
-| 채널 연결 해제 | `testid:unified-disconnect-btn-*`, `testid:connector-disconnect-btn-*` | 채널 연결 목록(`disconnect-button.tsx`). 외부 커넥터는 `unified-disconnect-btn-<kind>`, 일반 커넥터는 `connector-disconnect-btn-<provider>`다. | 버튼을 누르면 연결 해제 확인 창이 열린다. 비활성·권한 없음·오프라인·식별자 없음 상태에서는 눌리지 않는다. |
 
 ### 13.4 봇 만들기, 봇 대화, 브라우저 확인, 그룹 대화, 봇 설정
 
@@ -641,7 +637,7 @@
 | 설정 "연결 계정" 섹션, 계정 관리 행 | `testid:add-provider-account-btn`, `testid:add-account-contracts-retry` | 연결 계정 섹션 열림 (`add-account-dialog.tsx`) | "계정 추가"를 누른다. "계정 추가" 창이 열리고 "서비스" 선택 칸이 보인다. 지원 인증 방식 조회가 실패하면 `testid:add-account-contracts-retry`로 다시 시도한다. 실제 계정 로그인은 진행하지 않는다. |
 | 설정 "백업" 섹션 | `testid:backup-restore-command` | 서버가 백업을 지원할 때만 섹션이 나온다. 손상된 백업에는 복원 버튼이 없다. | "지금 백업"을 누른다. 목록에 파일이 생긴다. "복원…"을 누르고 확인 창에서 확인한다. 서버가 파일을 검사한 뒤 서버를 끄고 실행할 명령이 보인다. 이 화면은 데이터를 바꾸지 않는다. |
 | 설정 "이미지 생성" 섹션 | `testid:image-engines`, `testid:image-test` | 엔진 목록은 서버가 보낸 이름으로 나온다. 확인에 실패하면 오류와 "다시 시도"가 나온다. | 엔진을 "끄기"로 바꾼다. 설정 변경을 요청한다. 시험 이미지는 실제 요금이 들 수 있으므로 엔진을 끈 상태에서만 눌러 거절 문구를 확인한다. |
-| 프로젝트 설정 "자기 개선" 섹션 | `testid:self-improvement-refresh` | 프로젝트 화면의 설정 탭. 꺼져 있으면 스위치만 나온다. | "제안 모으기"를 켜고 "다시 모으기"를 누른다. 제안의 "검토"에서 부분 종류와 판단을 둘 다 골라야 저장 버튼이 켜진다. 저장하면 판단이 남는다. 저장소 파일은 바뀌지 않는다. 서버에 `af` 도구가 없으면 다시 모을 수 없는 이유와 `af tools resolve` 안내가 나온다. |
+| 프로젝트 설정 · 제안과 배운 것 (이전 이름 "자기 개선") | `testid:self-improvement-refresh` | 프로젝트 화면의 설정 탭. 꺼져 있으면 스위치만 나온다. | "제안 모으기"를 켜고 "다시 모으기"를 누른다. 제안의 "검토"에서 부분 종류와 판단을 둘 다 골라야 저장 버튼이 켜진다. 저장하면 판단이 남는다. 저장소 파일은 바뀌지 않는다. 서버에 `af` 도구가 없으면 다시 모을 수 없는 이유와 `af tools resolve` 안내가 나온다. |
 | 프로젝트 원격 저장소 안내 | `testid:check-remote` | 로컬 전용 프로젝트의 저장소 화면과 패널, 자율 모드 창, 원격 누락 경고 띠 | "Check again"을 누른다. 확인 중에는 아이콘이 돌고 비활성이다. 결과 문구가 옆에 뜬다. 새로 연결되면 성공 알림도 뜬다. 실패하면 붉은 "Couldn't check" 문구가 보인다. |
 | 프로젝트 머리말, 팩토리 패널 | `testid:open-factory-view` | 팩토리 모드 프로젝트 | "Factory view"를 누른다. 그 프로젝트의 전체 화면 팩토리 보기로 이동한다. 이동 링크이므로 상태를 바꾸지 않는다. |
 
@@ -655,7 +651,6 @@
 | 전체 봇 멈춤 해제, 첫 확인 | `testid:ambient-estop-step1` | 기존 비상 정지가 켜진 경우에만 상단 메뉴에서 해제 창을 연다. 봇 목록의 복구 단추는 직접 해제를 요청한다. 평소에는 새로 전체 정지를 시작하는 단추가 없다. | "전체 봇 다시 켜기"를 누른다. 기다리던 작업이 시작될 수 있다는 안내와 "다시 켜기"가 보인다. 초점은 "취소"로 간다. |
 | 전체 봇 멈춤 해제, 마지막 확인 | `testid:ambient-estop-step2` | 첫 확인을 누른 뒤에만 나온다. 요청 처리 중에는 비활성이다. | "다시 켜기"를 누른다. 성공하면 창이 닫히고 "전체 봇을 다시 켰어요" 알림이 뜬다. 실패하면 창이 남고 창 안에 오류 문구가 보인다. |
 | 상태 바 한도 표시 전환 | `testid:statusbar-quota-mode` | 하단 상태 바는 md 이상 너비에서 나오고 설정·PM 화면에는 없다. 세션 화면이거나 알릴 상태가 있을 때만 보인다. 제공자 한도 정보가 있어야 한다. | "잔여"나 "사용됨"을 누른다. 문구와 한도 막대 퍼센트가 잔여와 사용 사이에서 바뀐다. |
-| 상태 바 계정 한도 | `testid:statusbar-quota-*`, `testid:statusbar-quota-account-*` | 하단 상태 바(`ambient-bar.tsx`)에 제공자 한도 정보가 있을 때. 제공자별 첫 계정은 `statusbar-quota-<provider>`, 추가 계정은 `statusbar-quota-account-<accountKey>`다. | 한도 항목을 누르면 팝오버가 열려 계정 이름·상세 안내와 사용량 리포트(`/reports`), 계정·전환 설정(`/settings`) 링크를 보여 준다. |
 | 상태 바 계정 전환 알약 | `testid:statusbar-failover-pill` | 한도 정보가 있고, 앱을 연 뒤 계정 전환 이벤트를 받았을 때만 나온다. | "전환됨: A → B"를 누른다. 설정 화면으로 이동한다. |
 | 상태 바 확인 링크 | `testid:statusbar-needs-you` | 상태 바 표시 중이면 항상 있다. | "확인 N"을 누른다. 받은편지함으로 이동한다. 개수가 0이면 흐린 색이다. |
 | 상태 바 전체 작업 멈춤 메뉴 | `testid:statusbar-stop-trigger` | 범위는 등록된 모든 저장소의 자동 작업이다. 요청 처리 중에는 버튼이 비활성이다. | 오른쪽 끝 일시정지 아이콘을 누른다. 실행과 잠금이 없으면 "Nothing running to stop" 안내만 있다. 실행 중이면 "Pause new work only"와 "Stop active runs too"가 있다. 잠금 중이면 "Resume all work"가 있고, 멈춤 잠금이면 "Stop active runs too"도 있다. 자동 작업 상태가 없으면 세션 수 안내만 있다. "Stop active runs too"는 확인 창을 먼저 띄우고 "닫기"는 요청하지 않는다. |
@@ -668,7 +663,6 @@
 | 용어 도움말 | `testid:info-hint` | 팩토리 칩과 도식, 예약 달력, 자동화 양식 등의 "?" 아이콘이나 점선 밑줄 용어다. | 마우스를 올리거나 포커스하거나 누른다. 설명 툴팁이 뜬다. 터치에서 다시 누르거나, Escape나 다른 곳을 누르면 닫힌다. |
 | 파이프라인 칩 | `testid:pipeline-chip` | 팩토리 패널 도식의 단계마다 작업 항목 칩이 최대 4개 나온다. | 칩을 누른다. 대기 중이 아니고 에이전트 세션이 있으면 세션 화면으로, 아니면 항목 상세 화면으로 이동한다. |
 | 최근 병합 항목 | `testid:factory-item-link` | "Recent merges & reverts" 열의 행이다. 중지된 항목은 링크 옆에 재시도 버튼이 따로 있다. | 행 링크를 누른다. 항목 상세 화면으로 이동한다. |
-| 팩토리 재시도·재빌드 | `testid:factory-retry`, `testid:factory-rebuild` | 중지된 팩토리 항목(`retry-button.tsx`). `mode="rebuild"`이면 `factory-rebuild`, 그 외는 `factory-retry`다. | 누르면 카드 링크 이동을 막고 재시도 요청을 보낸다. 열린 PR이 있는 기본 재시도는 새 검토로 돌리고, PR이 없거나 재빌드면 첫 단계부터 다시 실행한다. 처리 중에는 비활성이다. |
 | 보류 후속 목록 | `testid:held-follow-ups` | 다크 팩토리 정찰 노드나 정찰 카드에 보류된 리뷰 후속이 1개 이상일 때만 나온다. | "N held follow-ups"를 누른다. "Held review follow-ups" 팝오버가 열린다. 안의 "File now"는 이슈 생성을, "Dismiss"는 항목 버림을 요청한다. |
 | 스팟 체크 카드 | `testid:factory-spot-checks` | 스팟 체크가 꺼져 있고 보여 줄 기록도 없으면 숨는다. 확인할 병합이 있으면 처음부터 펼쳐져 있다. | "Spot-checks" 요약 줄을 누른다. 카드가 펼쳐지고 접힌다. 확인할 병합이 있으면 "N to check"가 강조된다. |
 | 스코어카드 | `testid:factory-scorecard` | 팩토리 패널에서 처음에는 접혀 있고, 펼칠 때만 데이터를 불러온다. | "Scorecard" 요약 줄을 누른다. 불러오는 중에는 자리 표시가 보인다. 데이터가 없으면 "No finished factory work in the last N days.", 실패하면 "Couldn't load the scorecard:" 문구가 보인다. |
@@ -700,7 +694,6 @@
 | 지금 압축 | `testid:compact-now`, `testid:compaction-status-retry`, `testid:compaction-status-explain-toggle` | 세션 옵션 메뉴나 세부 정보 패널의 문맥 영역에서, 압축을 지원하는 세션만 나온다. 막힌 이유가 있으면 비활성이고 아래에 이유가 보인다. | "지금 압축"을 누른다. "이 대화의 문맥을 압축할까요?" 창이 뜬다. "취소"는 닫기만 한다. "지금 압축"은 창을 닫고 요청하며 버튼이 "압축 요청 중…"이 된다. 실행 중에는 대화에 압축 상태를 한 번만 나타낸다. `showRetry`(`isFailed`·`isInterrupted`)이면 펼치지 않아도 `compaction-status-error`에 이유가 표시되고 `testid:compaction-status-retry`만 보인다. 그 외(`busy`·`done`)일 때만 `testid:compaction-status-explain-toggle`로 설명을 펼친다. #4379 |
 | 압축 설정 열기 | `testid:open-compaction-settings` | 대화의 사용량 창과 세부 정보 패널. 이 대화의 압축 기준은 그 아래에 바로 보인다. 바꾸는 칸은 `이 대화만 다르게`를 눌러야 보인다. | 누르면 설정 일반의 `에이전트 세션` 안에 있는 압축 칸으로 간다. |
 | 모델 선택기 제공자 연결 | `testid:model-picker-connect-shortcut` | 연결된 제공자가 없으면 선택기 안에 "프로바이더 연결"로 나온다. 제공자 탭 연결 안내에서는 대상이 제공자 설정인 버튼이다. | "프로바이더 연결"을 누른다. 선택기가 닫히고 설정 마법사로 이동한다. 연결 안내 버튼은 설정의 제공자 섹션으로 이동한다. |
-| 모델 선택기 설정 이동 | `testid:model-picker-setup-shortcut` | 모델 선택기의 연결 안내(`model-list.tsx`)에서 주 버튼이나 보조 버튼의 대상이 `providers`가 아닐 때 | 버튼을 누르면 선택기를 닫고 `/setup`으로 이동한다. |
 | 모델 선택기 옵션 (`model-picker/option-rows.tsx`) | `testid:model-picker-options`, `testid:permissions-menu`, `testid:permissions-cap` | 새 대화나 에이전트 대화의 입력창에서 모델 버튼을 눌러 선택기를 연다. `testid:permissions-cap`은 소유자 상한이 "전체 허용"보다 낮을 때만 보인다. | 데스크톱은 선택기 아래 줄, 640px 미만은 아래 옵션 묶음에서 "실행 권한"을 눌러 `testid:permissions-menu`를 연다. 네 단계 중 하나를 고르면 저장한다. 읽기 전용 대화는 더 높은 단계를 고를 수 없고 이유를 보여 준다. 640px 미만에서는 "생각하는 정도"도 같은 묶음에 있다. 전체 허용이면 모델 버튼에 방패 표시가 붙는다. [#4849 시안 연결](../design/nara/Nara-설정-비교.html?screen=accountBadge&platform=mac&layout=b&acctCase=multi) (시안 전용, 제품 반영 전): 복수 계정 배지·충돌 구분·서버 기본 로그인(`@`)·계정 미확인(`?`)·임시 탐색/적용/취소 규격은 §13.36 참조. |
 | 봇 설정 패널 | `testid:toggle-inspector-btn` | 봇 대화 머리의 버튼이다. | "설정"을 누른다. 설정 패널이 열리고 문구가 "설정 닫기"로 바뀐다. |
 | 봇 첫 대화 제안 수락 | `testid:first-chat-accept-btn` | 받지 않은 첫 대화 제안 카드가 있을 때만 나온다. 전체 봇 멈춤 중이거나 보기 전용 연결이면 비활성이다. | "멈춤 상태로 예약 추가"를 누른다. 제안 예약을 멈춤 상태로 추가하도록 요청한다. 실패하면 오류 문구가 뜬다. |
@@ -709,13 +702,13 @@
 | 공유 산출물 | `testid:shared-artifact` | 에이전트가 대화로 공유한 알림이다. PNG, JPEG, GIF, WebP는 그림으로, 그 밖은 내려받기 카드로 나온다. | 그림 안의 썸네일을 누르거나 Enter, Space를 누른다. 이미지 뷰어가 열린다. 파일 카드를 누르면 그 파일 내려받기가 시작된다. |
 | 이미지 뷰어 | `testid:media-lightbox`, `testid:attachment-retry-button` | 썸네일로 연 전체 화면 대화상자다. 한 장짜리 공유 산출물에는 넘기기 버튼이 없다. | 열리면 닫기 버튼에 포커스가 있다. 빈 배경, Escape, 닫기로 닫으면 썸네일로 포커스가 돌아온다. 여러 장이면 좌우 화살표 키와 버튼으로 넘긴다. |
 | 세션 브라우저 캔버스 | `testid:browser-canvas` | 세션 브라우저를 열면 패널에 나온다. 로컬 테스트 페이지만 쓴다. | 첫 화면 전에는 "Waiting for the first frame…"이 보이고 입력을 보내지 않는다. 화면이 온 뒤 누르고 키 입력, 휠, 붙여넣기를 한다. 입력을 페이지로 보내고 오른쪽 클릭 메뉴는 뜨지 않는다. |
-| 설정 스킬 자동 넣기 | `testid:settings-skills-auto-load` | 설정 일반의 "스킬" 칸. 저장 중이면 비활성. 저장한 값이 없으면 켜짐 | "맞는 스킬 자동으로 넣기" 스위치를 누른다. 스위치 상태가 바뀌고 설정 변경을 요청한다. |
+| 스킬 선택 설정 | `testid:settings-skills-auto-load` | 웹 설정 일반의 스킬. 저장 전 기본 켜짐. 제품 문구는 “맞는 스킬 자동으로 넣기” | ‘작업자가 스킬 선택’을 바꾼다. 필수와 직접 지정은 유지하고 저장 실패 시 원래 값과 재시도를 표시한다. §13.50에서 설정과 실제 전달을 따로 확인한다. |
 | 위쪽 제목 프로젝트 바꾸기 | `testid:project-title-menu` | 프로젝트를 보는 화면의 위쪽 줄. 보관한 프로젝트는 지금 프로젝트일 때만 목록에 나온다 | 제목을 눌러 "프로젝트 바꾸기" 목록을 연다. 다른 프로젝트를 고르면 그 프로젝트로 이동한다. 새 대화 화면에서는 고른 프로젝트의 새 대화 화면으로 이동한다. 지금 프로젝트에는 체크 표시가 있다. |
 | 설정 업데이트 방식 | `testid:update-mode` | 설정의 업데이트 화면에서만 값을 편집한다. | 끄기·알림 받기·버전 확인을 각각 고른 뒤 다른 설정 화면으로 이동해 현재 값을 확인한다. 업데이트 화면으로 돌아와도 값이 그대로다. · [최신 시안 #4388](../design/nara/Nara-설정-비교.html?screen=updates&platform=mac&layout=b)에서는 알림 수신과 자동 설치는 별개다. 앱은 Mac에서 사용자 확인 후 설치하고, 웹은 새로고침 전 초안을 보호한다. 휴대폰은 해당 스토어로 이동한다. `#4727`의 승인 시안에 따라 일반·서버·작업 흐름 등 다른 위치는 현재 값과 업데이트 화면 이동 링크만 두고, 3값(`끄기`·`알림 받기`·`버전 확인`) 편집은 업데이트 화면 한 곳으로 모은다. |
 | 응답 스타일 직접 입력 | `testid:response-style-custom-textarea`, `testid:response-style-save-button` | 프리셋 "직접 입력"을 골라야 나온다. 저장된 글이 있으면 고르는 즉시 프리셋 변경을 요청하고, 없으면 편집기만 열린다. 저장 버튼은 글이 비었거나, 한도를 넘었거나, 저장 중이거나, 저장된 글과 같으면 비활성이다. | 글을 쓴다. 글자 수 표시가 바뀌고 한도를 넘으면 빨간 초과 문구가 된다. "말투 적용"을 누른다. 프리셋과 글 저장을 요청하고 처리 중에는 "저장 중..."이 된다. |
 | 단축키 OS 미리보기 | `testid:shortcuts-os-mac`, `testid:shortcuts-os-other` | 설정 단축키 화면이다. 이 전환은 표시만 바꾸고 실제 단축키는 바꾸지 않는다. | Mac이나 다른 OS 버튼을 누른다. 눌린 버튼이 강조되고 표의 키 표시가 그 OS 형식으로 바뀐다. 감지된 OS와 다르면 미리보기 안내가 나온다. |
 | 사용량 일별 차트 | `testid:chart-bar-segment` | 사용량 리포트 일별 차트에서 값이 0보다 큰 날짜와 항목만 나온다. | 조각에 마우스를 올리거나 포커스한다. 차트 아래에 날짜와 하루 합계가 보인다. 누르면 그 날짜와 항목 뒤의 세션 표 카드가 열린다. |
-| 공통 페이지 머리글 뒤로 | `testid:page-header-back` | 화면이 뒤로 동작을 넘길 때만 나온다. 지금은 넘기는 화면이 없다. | 페이지 머리글에 뒤로 버튼이 없는지만 확인한다. |
+| 공통 페이지 머리글 뒤로 | `testid:page-header-back` | 화면이 뒤로 동작을 넘길 때만 나온다. 지금은 넘기는 화면이 없다. | 페이지 머리글에 뒤로 버튼이 없는지만 확인한다. 시안은 기본 탭에 뒤로 버튼을 두지 않는다. 메뉴에서 연 상세 화면은 기본 탭을 덮고 닫으면 원래 탭으로 돌아온다. |
 
 ### 13.7 봇 대시보드 · 메모리 · 워크플로우 조건 분기와 코딩 위임
 
@@ -834,7 +827,6 @@
 | 봇 개요 작업판 이동 줄 (`bot-list-overview.tsx`) | `testid:bots-overview-board-row` | `/bots` 목록 화면(`activeView === "list"`, `bots.tsx:2569-2612`)의 `bots-overview-summary`("한눈에") 안에서 `boardSnapshot`이 있을 때 보인다. | `하는 중 N · 확인 필요 N` 요약을 표시하며 누르면 `onOpenBoard`로 봇 작업판을 연다. |
 | 봇 개요 자료 이동 줄 (`bot-list-overview.tsx`) | `testid:bots-overview-library-row` | `/bots` 목록 화면(`activeView === "list"`, `bots.tsx:2569-2612`)의 `bots-overview-summary`("한눈에") 안에서 `libraryCount > 0 && onScrollToLibrary`일 때 보인다. | 자료 개수를 표시하며 누르면 `onScrollToLibrary`로 자료 목록으로 이동한다. |
 | 봇 목록 다시 시도 버튼 (`bot-list-overview.tsx`, `bot-workspace.tsx`) | `testid:bots-retry-btn` | 봇 목록 조회 실패(`loadError`) 알림(`bots-load-error`)이 표시된다. `bot-workspace.tsx` 쪽 버튼은 봇이 0개인 빈 화면 분기(`selectedView === "empty"`)에서 `onRetryLoad`가 있을 때만 보인다. `retrying` 중에는 비활성·대기 상태다. | 누르면 알림과 버튼이 사라지고 목록을 다시 불러온다(`bots.tsx:1036-1041`). 봇이 0개면 `bots-loading-state`가 보인다. 다시 실패하면 알림과 버튼이 돌아온다. |
-| 봇 머리줄 연결 상태 (`bots-unified-header.tsx`) | `testid:bot-header-offline-btn`, `testid:bot-header-connection-status` | 봇 머리줄에서 전체 정지(`estopActive`)가 아니고 소켓이 `closed`·`connecting`이거나 러너 상태가 실패(`tone === "failed"`)·`starting`·`disconnected`일 때. 소켓이 `closed`면 `bot-header-offline-btn`, 그 외는 `bot-header-connection-status`다. | 상태 버튼을 누르면 연결 상태 팝오버가 열리고, 오프라인·연결 중·러너 상태 문구와 상태 점을 표시한다. |
 | 봇 작업판 필터 (`work-board-panel.tsx`) | `testid:work-board-filter-review-draft`, `testid:work-board-bot-all` | `/bots` 작업판 화면이 열려 있다. `work-board-bot-all`은 봇 선택지가 1개 이상일 때 보인다. | `testid:work-board-filter-review-draft`로 검토 초안 집중 필터를 켜고 끄며, `testid:work-board-bot-all`로 선택된 봇 필터를 해제해 전체 봇 항목을 본다. |
 
 ### 13.14 인라인 시각 보고서 (`report.v1`, D17 W1–W3)
@@ -950,13 +942,13 @@
 | 자료 목록 | `testid:gallery-grid-tile`, `testid:gallery-list-row` | 산출물 있음 | 격자와 목록에서 같은 자료를 연다. |
 | 실행 컴퓨터 | `testid:host-switcher-current`, `testid:host-switcher-manage` | 컴퓨터 목록 | 현재 컴퓨터를 구분하고 관리 화면을 연다. |
 | 확인 필터 | `testid:inbox-mobile-filter-btn` | 좁은 창의 확인 목록 | 필터를 열고 표시할 항목을 고른다. |
-| 프로젝트 개선 | `testid:inspector-disclosure-project-improvement` | 프로젝트 설정 | 개선 항목의 세부 설정을 펼친다. |
+| 프로젝트 개선 | `testid:inspector-disclosure-project-improvement` | 프로젝트 설정 | 개선 항목의 세부 설정을 펼친다. 실제 설정과 연결되지 않은 고정 수집 시간과 한도는 표시하지 않는다. |
 | 미디어 뷰어 | `testid:lightbox-close`, `testid:lightbox-download`, `testid:lightbox-next`, `testid:lightbox-prev`, `testid:lightbox-share`, `testid:lightbox-zoom-in`, `testid:lightbox-zoom-out`, `testid:lightbox-zoom-reset`, `testid:media-lightbox`, `testid:media-lightbox-stage` | 여러 이미지 | 이전과 다음, 확대, 축소, 원래 크기, 공유, 다운로드, 닫기를 확인한다. |
 | 실행 화면 전환 | `testid:live-surface-recents`, `testid:live-surface-power-off`, `testid:live-surface-power-off-cancel`, `testid:live-surface-power-off-confirm-btn`, `testid:live-surface-reload`, `testid:live-surface-rotate`, `testid:live-surface-switch-back`, `testid:live-surface-switch-trigger` | 기기 또는 브라우저 열림 | 대상을 바꾸고 돌아온다. 기기별로 회전, 최근 앱, 뒤로, 종료나 새로고침을 구분한다. Android 가상 기기는 명시적으로 선택했을 때만 별도 창 없이 부팅한다. 지원하는 조작만 표시한다. 전원 끄기는 기기 메뉴에서 확인하거나 취소한다. `#4395`에서 뒤로는 하단 `testid:live-surface-key-back`(기존 `live-surface-menu-back` 제거)으로, 확대 전환은 `testid:live-surface-expand`(13.20 하단 툴바 행)로 옮겼고 최근 앱은 `testid:live-surface-recents`로 제공한다. #4377 |
 | 대화 검색 | `testid:mobile-search-back`, `testid:mobile-search-filter-btn`, `testid:search-filter-provider`, `testid:search-filter-status` | 검색 결과 | 프로바이더와 상태로 거른다. 좁은 창에서 필터를 열고 이전 화면으로 돌아간다. |
 | 작업 패널 | `testid:nara-dock-back` | 좁은 창 | 뒤로 가면 이전 화면으로 돌아간다. |
 | 코드 범위 | `testid:project-code-scope-input`, `testid:project-code-scope-save` | 프로젝트 설정 | 작업할 경로를 수정하고 저장한다. |
-| 프로젝트 추가 | `testid:projects-list-add-btn`, `testid:projects-list-empty-add`, `testid:sidebar-add-project-btn` | 빈 상태 또는 목록 | 첫 프로젝트와 추가 프로젝트의 진입점을 확인한다. |
+| 프로젝트 추가 | `testid:projects-list-add-btn`, `testid:projects-list-empty-add`, `testid:sidebar-add-project-btn` | 빈 상태 또는 목록 | 첫 프로젝트와 추가 프로젝트의 진입점을 확인한다. 시안에서 프로젝트가 없으면 왼쪽에는 제목과 추가 버튼만 둔다. 가운데 ‘첫 프로젝트를 추가하세요’에서 ‘프로젝트 추가’와 ‘프로젝트 없이 시작’을 각각 확인한다. |
 | 사이드바 | `testid:sidebar-collapse-btn`, `testid:sidebar-tools-btn` | 왼쪽 메뉴 | 사이드바를 접고 도구를 연다. 알림은 `확인`, 목록 필터는 단축키(`mod+1`)와 `검색`으로 연다. |
 | 대화 고정 | `testid:thread-pin-session` | 스레드 정보 | 대화를 고정하거나 고정을 해제한다. |
 | 대화 턴 바로가기 | `testid:turn-rail-back-btn`, `testid:turn-rail-bookmark-btn`, `testid:turn-rail-filter-bookmarked`, `testid:turn-rail-preview-card`, `testid:turn-rail-slider` | 긴 대화(질문 2개 이상) · 넓은 Mac·웹 `W ≥ 792px`(`G ≥ 56px`, `H ≥ 122px`) · 봇·그룹·세션 동일 | `#4275` A안 승인(2026-12-31, 구 규격 대체): 넓은 Mac·웹(`W ≥ 792px`, `H ≥ 122px`, 질문 2개 이상)에서만 본문 왼쪽에 눈금 레일과 미리보기 카드·북마크 필터를 표시하고 봇·그룹·세션에 동일하게 적용한다. 좁은 Mac·웹(`W < 792px` 또는 `H < 122px`), 질문 0·1개, 빈 대화, 검색 전용, 터치 전용(`(hover: none) and (pointer: coarse)`), iOS·Android 전체에서는 눈금/목록/버튼/시트/빈 공간을 모두 숨긴다. `맨 아래로`·기기·작업·북마크 데이터는 보존한다. |
@@ -994,7 +986,6 @@
 | 설정 모델 표시 | `testid:model-visibility-search` | `/settings/providers` 모델 표시 섹션(`providers.length > 0`, `sections-core.tsx:442`, `model-visibility.tsx:51`) | `testid:model-visibility-search`로 표시할 모델을 검색한다. (코드 정적 대조만 완료 · 실행 미검증) |
 | 설정 개인정보·기기 권한 | `testid:privacy-diagnostics-preview-toggle`, `testid:privacy-diagnostics-copy-btn`, `testid:privacy-permissions-toggle`, `testid:privacy-perm-request-notifications` | `/settings/privacy`(`personal` 그룹, `settings.tsx:285-292`, `privacy-settings.tsx:325, 347, 410, 438`) | `testid:privacy-diagnostics-preview-toggle`로 진단 자료 미리보기를 펼치고 `testid:privacy-diagnostics-copy-btn`으로 복사한다. `testid:privacy-permissions-toggle`로 기기 권한을 펼치고 `testid:privacy-perm-request-notifications`로 알림 권한을 요청한다. (코드 정적 대조만 완료 · 실행 미검증) |
 | HTML 결과 카드 확대 보기 (`HtmlResultCard.tsx`) | `testid:html-result-dialog` | 세션 귀속 HTML 산출물(`transcript.tsx:113` → `session-html-artifacts.tsx:311`) 또는 봇 페이지(`BotPagesViewer.tsx:583`, `StoredPage.tsx:117`)의 `HtmlResultCard`가 있을 때 | 카드의 확대 보기를 누르면 `testid:html-result-dialog`가 열리고 닫기/`Esc`로 트리거에 초점이 돌아온다. `genuiBlocks[]`의 `report.*` 인라인 보고서(832행)와는 별도 경로이며, 대화에서 이미 바로 보여 주는 인라인 HTML 응답(`screen=rendered`)은 그대로 대화 안에 유지한다. 명시적으로 결과 파일을 눌러 열 때의 데스크톱 웹·Mac 승인 A안(#4378·#4477 · `screen=desktopPreview`)은 넓은 창 기존 오른쪽 패널·좁은 창 한 화면씩 `←` 복귀로 구분한다. (제품 `html-result-dialog`는 코드 정적 대조만 완료 · 실행 미검증) |
-| HTML 결과 카드 보기 전환·확대 (`HtmlResultCard.tsx`) | `testid:html-result-mode-preview`, `testid:html-result-mode-raw`, `testid:html-result-expand-btn`, `testid:html-result-expanded-preview`, `testid:html-result-expanded-raw`, `testid:html-result-expanded-close` | `HtmlResultCard`가 표시될 때. 기본 카드와 확대 창(`html-result-dialog`)에서 각각 다른 식별자를 쓴다. | 미리 보기·원문 버튼은 `showRaw` 상태를 전환하며 `aria-pressed`를 바꾼다. 기본 카드의 확대 버튼은 확대 창을 열고, 확대 창의 닫기 버튼은 창을 닫은 뒤 확대 버튼으로 초점을 되돌린다. |
 
 ### 13.27 첫 실행 온보딩 (First-run Onboarding)
 
@@ -1064,7 +1055,7 @@
 | --- | --- | --- | --- |
 | PM 작업 목록 · 계획 승인 | `pmWorkTasks` (진입: `docs/design/nara/index.html?screen=pmWorkTasks&platform=mac\|web\|phone&layout=b\|a`, 시안 전용 ID: `pm-work-tasks-panel`, `pm-work-task-row-*`, `pm-plan-approval-card`, `pm-plan-approve-btn`, `pm-plan-reject-btn`, `pm-work-tasks-toggle`, `pm-msg-link-*`) | 공통 4개 작업(`앱 수정`, `포스터 시안`, `광고 문구`, `게시 준비`). 계획 승인 카드는 `&pmDemo=plan`에서 확인한다. | 데스크톱 오른쪽 기존 `.rail`에 한 줄 머리(`작업 목록 4`), 단일 필터(`전체 4`·`확인 필요`·`진행 중`), 얇은 구분선과 클릭 행(제목/단일 상태, `공급자 · 할 일 n/3 · 경과`)을 표시한다. 좁은 웹 화면에서는 `testid:pm-work-tasks-mobile-trigger`를 누르면 작업 목록이 열린다. 휴대폰 시안은 `.phonewrite` 위 한 줄(`작업 4`)을 눌러 같은 목록 시트를 연다. 왼쪽 대화 목록에는 작업 세션 0건을 유지한다. |
 | PM 작업 세션 전환 · 결과·발송 승인 | `pmWorkTaskDetail` (진입: `docs/design/nara/index.html?screen=pmWorkTaskDetail&platform=mac\|web\|phone&layout=b\|a&pmTask=slice-poster\|slice-copy\|slice-mail\|slice-page&pmDemo=relay\|acked`, 시안 전용 ID: `work-task-back-to-pm`, `work-task-back-to-pm-count`, `pm-task-more-*`, `pm-relay-status-*`, `pm-relay-pending-line`, `pm-relay-ack-btn`, `pm-task-decision-*`, `pm-send-approve-*`, `pm-send-deny-*`, `pm-draft-attachments`) | `pmWorkTasks` 행이나 PM 메시지 링크 클릭, 또는 직접 URL 진입. | 가운데 대화만 전환하고 상단 `PM 대화`(실제 새 PM 답이 있을 때만 `+N`) 복귀 버튼·`⋯`(`멈추기`/`이어 가기`, `§54.7`)·할 일(`완료`/`진행`/`대기`)·직전 대화·기존 `.compose`/`.phonewrite` 입력창(추가·모델·마이크·원형 전송)을 표시한다. 직접 요청은 `PM에게 전달 대기`(허위 `읽음` 0건)로 남기고 이전 승인 카드를 숨긴다. 시안의 `다음 PM 응답 보기`는 예시 답변을 추가한다. `PM 응답에 포함`은 해당 지시가 포함된 예시에서만 보인다. 실제 수신·반영을 추측하지 않는다. 할 일은 담당 세션에 구조화된 목록이 있을 때만 세며 작업 완료와 구분한다. 발송 승인/거절은 계정·받는 곳·제목·본문 원문을 확인한 뒤 매건 별도로 처리한다. 한글 IME 조합 중 전송 금지, 휴대폰 `Enter` 줄바꿈, PM·작업별 초안과 첨부 분리를 유지한다. |
-| PM 작업 결과와 근거 확인 (`#4782` · `#4781`) | `pmWorkTasks` / `pmWorkTaskDetail` (`pmDemo=results`, 진입: `docs/design/nara/Nara-설정-비교.html?screen=pmWorkTasks&platform=mac\|web\|phone&layout=b\|a&pmDemo=results`, 시안 전용 ID: `pm-results-overview`, `pm-results-summary-card`, `pm-results-overall-gate`, `pm-results-totals`, `pm-results-total-*`, `pm-results-task-list`, `pm-result-row-*`, `pm-result-detail-*`, `pm-result-outcome-*`, `pm-result-delivery-*`, `pm-result-retry-*`, `pm-result-open-*`, `pm-result-reset-btn`) | 승인된 계획 4개 필수 작업(`앱 수정`, `포스터 시안`, `광고 문구`, `게시 준비`). 초기값은 `필수 4 = 성공 1 + 실패 1 + 보류 1 + 누락 1`이며 `pmReset=1`로 초기화한다. | 기존 `.rail`·`.naraPmCard`·`.compose`/`.phonewrite`를 재사용하고 새 모달 구분선과 `X` 닫기를 두지 않는다(`#4805`). 전달 상태(`미전달 (listed)`·`전달 성공`·`실패`·`관측 불가`), 확인 수준(`미전달`·`읽기 미확인`·`관측 불가`), 제출 지원(`지원함`·`선택형 미지원`·`결과 제출 불가`), 실행 결과를 분리해 표시한다. 코드 작업은 `run.done`, 비개발 작업은 사람 선택·승인으로 구분하고 결과 없음·미검증 요약은 전체 완료로 세지 않는다. 작업별 출처·버전·바이트 수·사유 코드·방식과 다음 조치만 남기며 민감한 경로·원문·추론은 노출하지 않는다. 실패 1건(`앱 수정`)만 `다시 시도`로 시도 번호를 올리고 이전 시도 성공을 재사용하지 않으며 `sessionStorage`로 새로고침 뒤 최신 기록(`필수 4 = 성공 1 + 실패 0 + 보류 2 + 누락 1`)을 유지한다. |
+| PM 작업 결과와 근거 확인 (`#4782` · `#4781`) | `pmWorkTasks` / `pmWorkTaskDetail` (`pmDemo=results`, 진입: `docs/design/nara/Nara-설정-비교.html?screen=pmWorkTasks&platform=mac\|web\|phone&layout=b\|a&pmDemo=results`, 시안 전용 ID: `pm-results-overview`, `pm-results-summary-card`, `pm-results-overall-gate`, `pm-results-totals`, `pm-results-total-*`, `pm-results-task-list`, `pm-result-row-*`, `pm-result-detail-*`, `pm-result-outcome-*`, `pm-result-delivery-*`, `pm-result-retry-*`, `pm-result-open-*`, `pm-result-reset-btn`) | 승인된 계획 4개 필수 작업(`앱 수정`, `포스터 시안`, `광고 문구`, `게시 준비`). 초기값은 `필수 4 = 성공 1 + 실패 1 + 보류 1 + 누락 1`이며 `pmReset=1`로 초기화한다. | 기존 `.rail`·`.naraPmCard`·`.compose`/`.phonewrite`를 재사용하고 새 모달 구분선과 `X` 닫기를 두지 않는다(`#4805`). 전달 상태(`미전달`·`전달 성공`·`실패`·`관측 불가`), 확인 수준(`미전달`·`읽기 미확인`·`관측 불가`), 스킬 조회(지원함·선택형 미지원·확인 불가)와 결과 제출(지원함·결과 제출 불가), 실행 결과를 분리해 표시한다. 코드 작업은 `run.done`, 비개발 작업은 사람 선택·승인으로 구분하고 결과 없음·미검증 요약은 전체 완료로 세지 않는다. 다음 조치는 바로 표시한다. 폭 448 미만은 ‘근거 보기’를 누르면 펼친다. 열린 기록에는 받은 출처·버전·바이트 수·사유 코드·방식을 보여 준다. 민감한 경로·원문·추론은 노출하지 않는다. 실패 1건(`앱 수정`)만 `다시 시도`로 시도 번호를 올리고 이전 시도 성공을 재사용하지 않으며 `sessionStorage`로 새로고침 뒤 최신 기록(`필수 4 = 성공 1 + 실패 0 + 보류 2 + 누락 1`)을 유지한다. |
 
 ### 13.33 메시지 복사·답변 메뉴·선택 구절 인용 및 사이드 채팅 (`#4275` A안 승인, 2026-12-31)
 
@@ -1077,7 +1068,7 @@
 | 모바일 보낸 메시지 복사 | 시안 전용 ID: `sent-msg-copy-btn`, `nara-msg-attachments`, `nara-toast` (제품 셀렉터 미부여) | iOS·Android·모바일 웹의 보낸 메시지(첨부+본문 예시 포함: `&attachDemo=1`) | 보낸 메시지 말풍선 바로 밑 오른쪽에 작은 회색 윤곽 문서 겹침 아이콘(`NaraIcons.icon("copy", 14)`)을 둔다. 두 상태 모두 배경색·테두리·그림자·원형·클릭 잔상이 없고 터치 영역은 iOS·웹 44×44px / Android 48×48px이며 키보드 `:focus-visible`만 유지한다. 첨부+본문 메시지는 고른 메시지 **본문만** 복사한다. `navigator.clipboard.writeText`가 실제 성공할 때만 같은 자리가 회색 윤곽 체크(`ok`, 14px)와 입력창 위 `복사했어요.` 토스트로 바뀐다. 권한 거절·미지원 시 체크 없이 오류 토스트(`role="alert"`)를 보인다. 원문 전역 변수는 두지 않는다. |
 | 답변 중복 줄 제거·공통 메뉴 보존 | 시안 전용 ID: `answer-context-menu` (공용 `.naraPopupMenu` 재사용, 제품 셀렉터 미부여) | 웹·Mac·iOS·Android 대화의 어시스턴트 답변 | 답변마다 어시스턴트 옆 복사·더 보기(`.mm`) 중복 줄을 제거한다. 메뉴는 `이어서 하기`(이어 묻기·사이드 채팅에서 질문·새 작업)와 `복사하기`(선택 영역 복사·답변 복사·Markdown·JSON)로 중복 없이 구성하며 `봇` 묶음은 봇 대화(`botContext=1`)에서만 노출한다. 길게 누르기(450ms)·우클릭·화면 읽기(`aria-haspopup="menu"`, `aria-label`)·키보드(`Shift+F10`/`ContextMenu`)로 열고 `Esc`/배경 클릭 시 연 답변으로 초점이 돌아온다. |
 | 선택 구절 팝오버 `[인용 \| 사이드 채팅에서 질문]` | 시안 전용 ID: `nara-selection-popover`, `nara-sel-quote`, `nara-sel-side-chat`, `nara-composer-quote`, `nara-side-chat-panel`, `nara-side-chat-quote`, `nara-side-chat-input` (제품 셀렉터 미부여) | 웹·Mac 답변 글자를 드래그해 선택(모바일은 OS 선택 후 같은 동작; 시안 재현: `&quotePopover=1&attachDemo=1`) | 선택 구절 가까이 작은 공통 팝오버 `[인용 \| 사이드 채팅에서 질문]`을 표시하고 열려 있던 질문 눈금 미리보기(`.questionPeek`)를 닫는다. `인용`은 선택한 구절만 주 대화 입력창에 인용 칩으로 넣고, `사이드 채팅에서 질문`은 공용 대화 입력(`[data-part="input"]`)을 쓰는 사이드 채팅에 선택 구절만 담는다(시안은 네트워크 전송 금지). 주 대화의 기존 초안과 첨부 파일(`기존_첨부.md`)을 보존하고 닫으면 초점을 복원한다. |
-| 대화 바로가기 숨김·유지 경계 | 시안 경로: `screen=jump&platform=phone`, `screen=action949&platform=mac&size=1280x820`, `screen=action949&platform=mac&size=1440x900&touchOnly=1`, `screen=action949&platform=mac&size=1440x900&turns=1` | 모바일 전체, 터치 전용, 좁은 Mac·웹(`W < 792px` 또는 `H < 122px`), 질문 0~1개 vs 넓은 Mac·웹(`W ≥ 792px`, `H ≥ 122px`, 질문 2개 이상) | 모바일·터치 전용·좁은 Mac·웹·질문 0~1개는 눈금/목록/버튼/시트/상단 빈 공간이 모두 0px이다(`맨 아래로`·기기·작업·북마크 데이터 보존). 넓은 Mac·웹은 본문 왼쪽에만 눈금 레일을 표시하며 봇·그룹(`room=1`)·세션이 동일하게 동작한다. |
+| 대화 바로가기 숨김·유지 경계 | 시안 경로: `screen=jump&platform=phone`, `screen=action949&platform=mac&size=1280x820`, `screen=action949&platform=mac&size=1440x900&touchOnly=1`, `screen=action949&platform=mac&size=1440x900&turns=1` | 모바일 전체, 터치 전용, 좁은 Mac·웹(`W < 792px` 또는 `H < 122px`), 질문 0~1개 vs 넓은 Mac·웹(`W ≥ 792px`, `H ≥ 122px`, 질문 2개 이상) | 모바일·터치 전용·좁은 Mac·웹·질문 0~1개는 눈금/목록/버튼/시트/상단 빈 공간이 모두 0px이다(`맨 아래로`·기기·작업·북마크 데이터 보존). 넓은 Mac·웹은 본문 왼쪽에만 눈금 레일을 표시하며 봇·그룹(`room=1`)·세션이 동일하게 동작한다. 시안은 대화 본문 크기로 판단한다. 터치 전용 환경을 제외하고 본문 너비 792px 이상, 높이 122px 이상, 질문 두 개 이상일 때만 보인다. 숨긴 눈금은 키보드 초점과 클릭 대상에서 빠진다. |
 
 ### 13.34 설정 4개 화면 승인 시안 (2026-12-31 04:18 KST, `#4725` · `#4726` · `#4727` · `#4729` · `#4730` · `#4743`)
 
@@ -1127,7 +1118,7 @@
 | 화면·시나리오 | 시안 전용 경로 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
 | Mac 기기 내 도우미와 서버 설정 분리 (#4731) | `screen=voiceSettings&platform=mac&layout=b` | Mac 설정의 `말하기` 화면을 연다. | 상단 `이 Mac 받아쓰기 (기기 내 도우미)`(`Dictation.swift` · `SFSpeechRecognizer(locale: .current)` · `requiresOnDeviceRecognition = true`)는 이 Mac 안에서만 처리하고 시스템 언어를 따른다. 하단 `웹 · 서버에 저장되는 받아쓰기 설정`은 연결한 서버에 저장되는 값으로 구분한다. |
-| 녹음 전 처리 위치 4종과 한국어+`base.en` 경고 (#4731) | `screen=voiceSettings&platform=web&layout=b&size=1100x800&state=edge` · `screen=listen&platform=web&layout=b` | 연결 서버의 기본 모델이 `base.en`(영어 전용)이고 언어가 `한국어 (ko)`다. | `voiceSettings`는 웹 기본 엔진 `browser`를 유지하고, 마이크를 켜기 전에 이 Mac·브라우저 음성 기능(기기 내 전용 미보장)·연결한 서버(로컬 Whisper)·외부 제공자(OpenAI·ElevenLabs)를 구분한다. `listen` 권한 화면은 Mac(기기 내 도우미)·웹(선택 엔진 기준, 기본 `browser`)·Android(기기 또는 연결 음성 서비스)·iOS(기기 내 전용 미설정)를 구분한다. 한국어+`base.en` 조합에서는 녹음 전 경고 배너를 보이고, 설치된 다국어 모델(`base`)을 수동 선택으로만 안내한다(자동 교체·자동 다운로드·유료 호출 0건). 기본 언어 `자동(auto)`과 기존 설치를 보존한다. |
+| 녹음 전 처리 위치 4종과 한국어+`base.en` 경고 (#4731) | `screen=voiceSettings&platform=web&layout=b&size=1100x800&state=edge` · `screen=listen&platform=web&layout=b` | 연결 서버의 기본 모델이 `base.en`(영어 전용)이고 언어가 `한국어 (ko)`다. | `voiceSettings`는 웹 기본 엔진 `browser`를 유지하고, 마이크를 켜기 전에 이 Mac·브라우저 음성 기능(기기 내 전용 미보장)·연결한 서버(로컬 Whisper)·외부 제공자(OpenAI·ElevenLabs)를 구분한다. `listen` 권한 화면은 Mac(기기 내 도우미)·웹(선택 엔진 기준, 기본 `browser`)·Android(기기 또는 연결 음성 서비스)·iOS(기기 내 전용 미설정)를 구분한다. 평소에는 입력창 아래에 처리 위치나 빈 줄을 두지 않는다. Android와 iOS는 마이크와 ＋ 메뉴에서 처음 녹음하기 전에만 같은 확인창을 연다. 취소하면 다시 묻고 시작을 고르면 다음부터 바로 권한을 확인한다. ＋ 메뉴와 설정에 처리 위치를 남긴다. 한국어+`base.en` 조합에서는 녹음 전 경고 배너를 보이고, 설치된 다국어 모델(`base`)을 수동 선택으로만 안내한다(자동 교체·자동 다운로드·유료 호출 0건). 기본 언어 `자동(auto)`과 기존 설치를 보존한다. |
 | 호스트 전환·보존·늦은 인식문 폐기 (#4731) | `screen=voiceSettings&platform=web&layout=b&size=1100x800` | `이 Mac 서버`와 `원격 작업 서버`를 전환하거나 예외 확인 버튼을 누른다. | 서버를 바꾸면 처리 대상·설치 모델·사용 가능 상태를 새로 표시한다. 미설치 로컬 모델을 고르면 `모델 미설치 · 사용 불가`로 표시한다. 사용 불가·권한 거부·다운로드 취소에도 기존 모델을 보존하고 외부 제공자로 전환하지 않는다. 대화 이동·계정 철회 뒤 도착한 늦은 인식문은 이전 대화나 새 초안에 넣지 않는다. 실제 한국어 정확도는 별도 미확인으로 구분한다. |
 | `전체`·`확인 필요`·`직접 선택` 파생 요약과 바꾼 키만 저장 (#4742) | `screen=noti&platform=web&layout=b&size=1100x800` · `screen=noti&platform=mac&layout=b` | `알림 받을 항목`의 요약 선택과 세부 분류 스위치를 조작한다. | 요약 선택은 실제 분류 불리언에서 파생하며 별도 요약 키를 저장하지 않는다. 세부 분류가 하나라도 달라지면 즉시 `직접 선택`으로 바뀌고 다시 열어도 같다. Mac과 웹은 바꾼 키만 `PATCH /api/settings`로 보내 다른 화면의 수정을 보존한다. 예외로 5분류 서버에서 요약 선택으로 `needs_you`가 바뀌고 `needs_you`와 `turn_completed`의 목표값이 다르면, 서버의 `needs_you` 폴백으로 일반 완료 알림이 따라 켜지지 않도록 목표 `turn_completed` 값을 함께 보낸다. 저장 거절(`?state=edge`) 시 마지막 확정값을 유지한다. |
 | 신규 서버(5분류)·구형 서버(4분류)와 설치 기준 (#4742) | `screen=noti&platform=web&layout=b&size=1100x800` | 서버 지원 범위(`신규 서버 (5분류)` / `구형 서버 (4분류)`)를 전환한다. | `capabilities.items["notifications.turn_completed_category"]`가 켜진 신규 서버만 `일반 대화 완료`(`turn_completed`)를 표시한다. 구형 서버에는 지원하는 4분류만 보여 준다. 신규 설치는 `turn_completed` 끔·웹 앱 안 알림만 켬(`toasts=true`, `browser=false`, `sound=false`)이고, 기존·불명 설치에는 신규 기본을 적용하지 않는다. |
@@ -1161,7 +1152,7 @@
 | 알림 · 저장 다시 시도 | `testid:notifications-retry-btn` | 알림 분류 저장이 실패했고 다시 보낼 변경이 남아 있는 상태(`sections-media.tsx`) | ‘다시 시도’를 누르면 실패한 변경만 다시 저장한다. 저장 중에는 비활성이다. |
 | 사용 한도 카드 · 예약 | `testid:usage-limit-cancel-reservation`, `testid:usage-limit-change-reservation` | 한도로 멈춘 대화에 자동 이어 하기나 알림이 예약된 상태(`usage-limit-reservation.tsx`). 서버가 지원하는 동작만 보인다. | ‘이번 예약만 취소’나 ‘이번 알림만 취소’는 이 대화의 예약만 없앤다. 바꾸기는 자동 실행과 알림만 사이를 오간다. 연결이 끊겼거나 처리 중이면 비활성이다. |
 | 사용 한도 카드 · 예외 | `testid:usage-limit-stop-turn`, `testid:usage-limit-recheck`, `testid:usage-limit-open-inbox` | 예약한 실행이 이미 시작됐거나, 요청이 실패했거나, 브라우저 알림이 거부된 상태 | ‘실행 중단’은 지금 도는 턴을 멈춘다. ‘상태 다시 확인’은 대화 상태를 다시 읽고 예약은 바꾸지 않는다. ‘확인함 보기’는 `/inbox`로 이동한다. |
-| 모델 선택기 · 계정 적용 | `testid:model-picker-account-apply`, `testid:model-picker-account-cancel` | 모델 선택기에서 다른 계정을 골라 둔 상태(`model-picker.tsx`) | ‘적용’을 눌러야 계정과 고른 모델이 바뀐다. 계정이 끊겼거나 바뀐 내용이 없으면 비활성이다. ‘취소’는 선택기를 닫고 현재 계정을 유지한다. |
+| 모델 선택기 · 계정 적용 | `testid:model-picker-account-apply`, `testid:model-picker-account-cancel` | 모델 선택기에서 다른 계정을 골라 둔 상태(`model-picker.tsx`) | ‘적용’을 눌러야 계정과 고른 모델이 바뀐다. 계정이 끊겼거나 바뀐 내용이 없으면 비활성이다. ‘취소’는 선택기를 닫고 현재 계정과 초안을 유지한다. 시안은 좁은 입력창에서 ＋로 연다. `acctOpen=1`에서 끊김(disconnected), 삭제(removed), 중지(paused), 다른 곳에서 변경(changed), 작업 중 잠금(busy), 오프라인(offline)을 구분한다. 이유와 다음 행동을 같이 보여 준다. 선택을 취소하면 원래 계정을 유지한다. |
 | 대화 갈라내기 | `testid:fork-confirm-btn`, `testid:fork-cancel-btn`, `testid:fork-recheck-btn` | 갈라내기 확인 창(`fork-confirm-dialog.tsx`) | 미리보기가 준비되면 ‘새 대화로 갈라내기’를 누를 수 있다. 확인 전에는 새 대화가 생기지 않는다. 확인할 수 있는 실패면 그 자리에 ‘다시 확인’이 보이고 미리보기를 새로 읽는다. 취소는 처리 중에만 비활성이다. |
 | 답변 소리 내어 읽기 | `testid:answer-read-aloud-stop` | 답변 읽기를 준비 중이거나 재생 중인 상태(`answer-read-aloud-menu.tsx`) | ‘읽기 정지’를 누르면 준비나 재생이 멈추고 버튼이 사라진다. |
 | 산출물 목록으로 | `testid:artifacts-back-to-list` | 산출물 패널에서 파일 하나를 연 상태(`artifacts-panel.tsx`) | 버튼을 누르면 확대 보기를 닫고 산출물 목록으로 돌아간다. |
@@ -1171,4 +1162,251 @@
 | 봇 화면 스크롤 영역 | `testid:bots-content-scroll` | `/bots`에서 목록이나 대화를 연 상태(`bots.tsx`) | 목록이나 대화를 위아래로 넘긴다. 봇 대화에서 찾기를 닫을 때 이 영역의 위치를 되돌린다. |
 | 파일 크게 보기 | `testid:file-viewer-expand`, `testid:file-viewer-restore`, `testid:file-viewer-expand-dialog` | 크게 볼 수 있는 파일을 연 상태(`file-viewer.tsx`) | 크게 보기를 누르면 같은 파일이 큰 창에 열린다. 되돌리기, `Esc`, 창 바깥 누르기로 닫으면 초점이 크게 보기 버튼으로 돌아간다. |
 | SVG 확대와 축소 | `testid:file-viewer-svg-zoom-in`, `testid:file-viewer-svg-zoom-out`, `testid:file-viewer-svg-zoom-reset` | SVG 파일의 미리보기 | 한 단계씩 키우거나 줄인다. 가장 크거나 작으면 그 버튼이 비활성이다. 가운데 버튼은 100%로 되돌린다. |
-| 파일 보기 복사·확대 창 조작 | `testid:file-viewer-copy`, `testid:file-viewer-expanded-copy`, `testid:file-viewer-expanded-download`, `testid:file-viewer-expanded-mode-preview`, `testid:file-viewer-expanded-mode-source` | 파일 보기(`file-viewer.tsx`)의 기본 머리줄과 크게 보기 창. 복사 버튼은 복사 가능한 텍스트가 있을 때, 모드 전환은 `canToggle`, 내려받기는 `allowDownload`·`onDownload`가 있고 실행 파일 확인 단계가 아닐 때만 보인다. | 복사는 원문 텍스트를 클립보드에 복사하고 문구를 ‘복사됨’으로 잠시 바꾼다. 크게 보기 창의 미리 보기·원문 버튼은 `mode`를 전환하고 `aria-pressed`를 갱신한다. 크게 보기 창의 내려받기 버튼은 `onDownload`를 호출한다. |
+
+추가 조작은 [§13.47](#1347-웹의-추가-조작과-작업-승인)을 함께 본다.
+### 13.39 대화와 공통 부품의 상태·크기
+
+경로가 있다는 사실과 동작 성공을 구분한다. 아래 결과는 검증할 조건이다. 실제 실행 여부는 [대조 기록](../design/nara/START.md)에서 확인한다.
+
+| 확인할 일 | 식별자 또는 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 대화 안에서 모델 변경 인계 (#4314) | `screen=modelHandoff` | 이미 메시지를 보낸 대화에서 다른 제공자를 선택한다. | 대기 중 변경 취소, 전달 중 중복 차단, 완료 후 모델명, 실패 시 이전 모델과 오른쪽 글자형 다시 시도를 확인한다. 같은 제공자와 빈 대화는 인계를 생략한다. |
+| 보낸 지시 시각과 복사 (#4275) | `screen=modelHandoff&handoff=ready` | 보낸 메시지와 아직 보내지 않은 초안이 있다. | 보낸 시각은 복사 아이콘 왼쪽에 시·분으로 표시한다. 복사 결과는 본문만 포함한다. 화면 폭과 모델이 바뀌어도 시각이 달라지지 않는다. |
+| 사용량 임박과 소진 (#4314) | `screen=sidebarStatus&usageState=several` | 두 계정의 남은 양과 경고 기준을 바꾼다. | 정상·한 계정 임박·여러 계정 임박·소진·혼합·값 없음·알림 끔을 구분한다. 미확인 계정은 정상 수치로 세지 않는다. |
+| 앱 업데이트와 CLI 업데이트 (#4727) | `screen=sidebarStatus&updateState=both` | 앱만, 도구만, 둘 다 또는 확인 실패를 재현한다. | 확인된 업데이트 점을 한 곳에만 표시한다. 설정 안에서는 업데이트 행으로 옮긴다. 제품별 버전·미루기와 휴대폰의 읽기 권한을 유지한다. |
+| 반응형 창과 접히는 화면 (#4314) | `screen=modelHandoff&size=1180x820` | 초안과 선택이 있는 대화를 좁혔다가 펼친다. | 최소 Mac 400×380, 웹 500×288, 휴대폰 세로 320×480·가로 568×320부터 확인한다. 폭과 경첩에 따라 메뉴와 스레드를 접는다. 기기별 중복 화면을 만들지 않는다. |
+
+### 13.40 시안 목록에만 있던 기능의 진입과 복귀
+
+경로가 있다는 사실과 동작 성공을 구분한다. 아래 결과는 검증할 조건이다. 실제 실행 여부는 [대조 기록](../design/nara/START.md)에서 확인한다.
+
+| 확인할 일 | 식별자 또는 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 사용량 조회 단위와 한도 임박 (#4750) | `screen=accountDaily` · `screen=byProvider` · `screen=cost` · `screen=warning` | 계정 하나와 제공자 전체의 사용량을 볼 수 있다. | 표시 범위를 바꿔도 같은 계정의 수치가 섞이지 않는다. 토큰 수와 비용, 남은 한도는 단위와 기준 시각을 따로 표시한다. |
+| 같은 제공자의 여러 계정 (#4280) | `screen=agyMulti` · `screen=grokMulti` · `screen=customMulti` · `screen=duplicate` | 같은 제공자에 두 계정을 추가하고 이미 연결한 계정을 다시 고른다. | 새 계정과 중복 연결을 구분한다. 이전 선택을 유지한다. 전환 전후 사용량과 응답이 다른 계정에 붙지 않아야 한다. |
+| 제공자 등록과 로그인 (#4282) | `screen=manualProvider` · `screen=providerCreated` · `screen=envDemo` · `screen=terminalLogin` | 제공자를 직접 추가하고 필요한 환경과 인증 방식을 확인한다. | 등록 완료와 로그인 완료가 구별된다. 비밀 값이 목록과 기록에 보이지 않는다. 공급자가 지원하는 로그인만 연다. |
+| 휴대폰 메뉴와 설정 (#4285) | `screen=drawerEnd` · `screen=prefs` | 모바일 앱이나 모바일 웹에서 메뉴 끝으로 이동한다. | 사용량과 설정을 찾고 설정 하위 메뉴에서 뒤로 돌아온다. 네트워크와 기기 권한에 따라 가능한 항목만 조작한다. |
+| 프로젝트와 확인함 (#4306) | `screen=project` · `screen=confirm` | 대화에서 하단 탭을 누른다. | 프로젝트와 확인함으로 이동한 뒤 대화로 돌아가면 처음 보던 대화와 초안이 유지된다. |
+| 휴대폰의 연결 끊김 (#4276) | `screen=dropDrawer` · `screen=dropConfirm` · `screen=dropProject` · `screen=dropCatalog` | 메뉴·확인함·프로젝트·내 봇 중 하나를 열어 둔 상태에서 연결이 끊긴다. | 연결 안내는 한 곳에만 보인다. 마지막으로 본 내용과 초안을 유지하고 재연결 전에는 변경을 막는다. |
+| 데스크톱 연결 끊김 (#4276) | `screen=dropLogin` · `screen=dropPanel` | 로그인 또는 작업 패널을 열어 둔 상태에서 연결이 끊긴다. | 인증 결과와 작업 상태를 추측하지 않는다. 연결 복구 뒤 같은 대상인지 확인하고 다시 시도한다. |
+| 고정 대화와 설치된 봇 (#4275) | `screen=pinned` · `screen=botInstalled` | 고정 목록이나 내 봇에서 항목을 연다. | 프로젝트와 봇을 구별해 선택한 대화로 들어간다. 돌아와도 이전 선택과 같은 캐릭터를 표시한다. |
+| 작업 파일과 결과 미리 보기 (#4275) | `screen=file` · `screen=reportView` | 대화의 스레드에서 파일 또는 결과를 선택한다. | 현재 작업의 자료와 출처가 보인다. 미리 보기를 닫으면 같은 작업의 목록으로 돌아온다. |
+| 실행 상태와 리뷰 요청 (#4346) | `screen=mirrorAgents` · `screen=prView` | 진행 중인 작업의 미러 또는 리뷰 요청을 연다. | 같은 작업의 진행 상태와 리뷰 대상을 확인한다. 창을 좁혔다가 돌아와도 대화와 요청이 뒤섞이지 않는다. |
+| 코드 리뷰 설정 (#4287) | `screen=review` | 설정에서 코드 리뷰를 연다. | 리뷰어와 최대 횟수 등 실제로 선택할 수 있는 항목을 확인한다. 읽기 전용인 계정에서는 승인이나 작성 동작을 허용하지 않는다. |
+| 대화칸 승인 목록의 최대 높이 (#4275) | `screen=threadApprovals` · `approvals=1` · `approvals=4` · `readOnly=1` | 여러 승인 요청이 쌓인 채로 입력창을 연다. | 승인 영역은 대화칸 높이의 45%를 넘지 않는다. 목록만 스크롤하고 입력창과 처리 중인 요청을 유지한다. 보기 전용에는 상세 입력과 승인·거절 동작을 표시하지 않는다. |
+
+### 13.41 입력창과 모델별 모드
+
+[선택 기준·플랫폼별 근거](../design/nara/MODEL-MODES.md) · [모든 상태](../design/nara/design-system.html?part=modelModes) · 앱 실행 여부와 시안 확인 결과를 구분한다. 기존 모델 선택기의 실행 권한과 추론 강도는 §13.6에 유지한다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 입력창의 모델과 모드 | `screen=modelModes&modeCase=fast` · `screen=modelModes&modeCase=ultra` · `screen=modelModes&modeCase=fastOff` · `screen=modelModes&modeCase=ultraOff` | 대화에서 현재 모델을 확인한다. | 공식 입력창에서 사용 가능한 모드와 선택한 모드를 구분한다. 모바일 크기는 Ultracode를 보이지 않는다. 입력 폭이 부족하면 말하기부터, 다음은 계정 표시를 포함한 모델 선택을 ＋로 옮긴다. 지원하는 Fast는 모델 선택에서 확인한다. |
+| 모델 검색과 지원 모드 | `screen=modelModes&modeCase=list` · `screen=modelModes&modeCase=basic` | 입력창에서 모델 선택을 연다. | 모델·제공자·모드 이름으로 찾는다. 현재 계정에서 선택할 수 있는 모드만 보여 준다. 빈 검색 결과와 지원하지 않는 모델을 구분한다. |
+| 응답 속도와 이용 한도 | `screen=modelModes&modeCase=speed` · `screen=modelModes&modeCase=fastOff` | 추가 속도를 지원하는 모델에서 계정을 고른다. | 기본과 지원하는 속도 등급 중 하나만 고른다. 사용량이 늘 수 있다는 안내를 표시한다. 기본을 선택하면 이전 속도를 남기지 않는다. |
+| Ultracode와 자동 작업 분담 | `screen=modelModes&modeCase=workflow` · `screen=modelModes&modeCase=multiple` | 자동 작업 분담을 지원하는 환경에서 모델 설정을 연다. | 데스크톱 배치에서 지원이 확인된 경우에만 작업 분담을 표시한다. 휴대폰과 모바일 웹의 한 칸 배치에서는 표시·검색·스위치·읽기 이름에서 제외한다. 접고 펼쳐도 기존 모드와 초안이 유지된다. |
+| 모드 확인 실패와 제한 | `screen=modelModes&modeCase=checking` · `screen=modelModes&modeCase=failed` · `screen=modelModes&modeCase=denied` · `screen=modelModes&modeCase=disabled` | 계정 권한 또는 연결 정보가 바뀐 대화에서 모델을 연다. | 확인 중에는 적용을 막는다. 실패하면 다시 시도 또는 기본을 고를 수 있다. 권한 없음과 이전 모드 사용 중단을 구분하고 같은 작업을 다시 보내지 않는다. |
+| 모델 변경과 모드 복원 | `screen=modelModes&modeCase=changing` · `screen=modelModes&modeCase=list` | 모드를 켠 대화에 초안을 작성한 뒤 모델이나 계정을 바꾼다. | 새 대상에는 이전 옵션을 자동으로 켜지 않는다. 적용 전에는 원래 값을 보존한다. 인계 취소 시 이전 모델·계정·모드·초안을 복원한다. |
+
+### 13.42 기기별 권한과 진단 자료
+
+[설정 부품](../design/nara/design-system.html?part=settings&platform=mac) · [권한별 확인 범위](../design/nara/SETTINGS-COVERAGE.md#권한과-진단-자료-재대조) · 983행·1146행을 보완한다. 시안에서 실제 권한 요청, 초기화와 클립보드 변경은 수행하지 않는다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 서버와 도우미 권한 | `screen=server&controlCase=missing` | 이 Mac에 연결하고 서버와 기기를 연다. | 손쉬운 사용과 화면 기록을 따로 확인한다. 설정을 연 뒤 권한을 다시 읽는다. 설정을 연 것만으로 허용으로 표시하지 않는다. |
+| 다른 기기와 미확인 상태 | `screen=server&controlCase=remote` | 원격 Mac과 연결 중인 기기, 지원하지 않는 기기를 바꿔 본다. | 읽을 수 있는 상태만 보여 준다. 기기 확인 전이나 연결이 바뀐 뒤에는 설정 열기와 초기화를 제공하지 않는다. 웹에서 기기 권한을 바꿀 수 없다. |
+| 두 권한 초기화 전 확인 | `screen=server&controlCase=confirm` | 이 Mac에 연결한 뒤 도우미 권한 초기화를 선택한다. | 취소하면 권한을 유지한다. 확인 중에 연결이 바뀌면 실행하지 않는다. 두 권한을 다시 읽기 전에는 성공을 단정하지 않는다. |
+| 사이트 권한별 요청 가능 여부 | `screen=permissions&browserCase=prompt` | 웹의 개인정보에서 사이트 권한을 펼친다. | 요청 전인 알림에만 권한 요청을 표시한다. 거절·알 수 없음·미지원을 구분한다. 녹음과 촬영을 여기서 시작하지 않는다. |
+| 진단 자료와 검색 범위 | `screen=privacy&diagnosticCase=confirm` | 웹 또는 Mac에서 진단 자료를 펼치고 복사를 누른다. | 취소 뒤에는 복사되지 않는다. 확인한 내용만 복사한다. 실패·미지원이면 직접 선택할 수 있다. 외부 통계 전송과 기기별 검색 토글은 표시하지 않는다. |
+
+### 13.43 PM의 팀 작업과 결과 확인
+
+[설계와 판단 기준](../design/nara/TEAM-WORK.md) · [공통 부품과 상태 선택](../design/nara/design-system.html?part=orchestration) · [입력창 위 한 줄](../design/nara/Nara-설정-비교.html?platform=phone&layout=a&screen=teamWork&teamCase=mixed&teamView=chat) · §13.32의 기존 대화와 작업 전환을 유지한다. 같은 행에 적은 다른 값은 `teamCase`로 선택한다. 아래 예시는 실제 작업·발송·유료 모델을 실행하지 않는다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 혼합 업무의 계획과 승인 | `screen=teamWork` · `teamCase=plan` · `revise` · `reviewing` · `declined` · `mixed` | 예정한 작업과 각각의 시작 조건을 읽는다. | 문안과 시안은 함께 준비한다. 선택한 시안을 받을 작업과 발송 조건을 함께 보인다. 승인 전에는 시작하지 않는다. 수정 요청과 거절을 나눈다. |
+| 시안 선택과 개발 작업 전달 | `screen=teamWork` · `teamCase=choice` · `designRedo` · `designPending` · `selected` · `changed` | 시안 두 개 중 하나를 고른다. | 확정 전에는 전달하지 않는다. 선택한 버전만 지정한 작업에 보낸다. 수정을 요청하거나 자료가 바뀌면 다시 확인한다. |
+| 표시 누락과 자료 열람 중단 | `screen=teamWork` · `teamCase=legacy` · `private` · `sourceLimit` · `revoked` · `oldResult` · `scopeChanged` | 이전 앱, 민감한 자료, 20,001자, 선택 철회와 작업 구성 변경을 차례로 연다. | 표시 확인이 없으면 승인을 허용하지 않는다. 자료가 무효면 해당 열람을 막고 중단을 요청한다. 뒤늦은 결과는 지난 기록에만 남긴다. |
+| 개발 작업의 실행과 완료 | `screen=teamWork` · `teamCase=dev` · `busy` · `conflict` · `reported` · `failed` · `retry` · `devDone` | 범위와 자리가 다른 두 작업을 확인한다. | 같은 범위를 동시에 고치지 않는다. 자기 보고와 실행 완료를 구분한다. 실패한 작업만 다시 시도하며 완료한 작업과 지난 기록은 보존한다. |
+| 멈춤, 이어 가기와 연결 복구 | `screen=teamWork` · `teamCase=pausing` · `paused` · `resuming` · `lost` · `reconnecting` · `noResume` · `stopOne` · `stoppingOne` · `restarted` · `resumeCopy` · `unknownRequest` | 작업 한 건을 멈추고 연결과 서버 상태를 바꿔 본다. | 진행 중인 요청을 반복하지 않는다. 다시 확인과 재시도를 나눈다. 재개 불가, 중단 확인 중, 새로 시작한 서버와 모르는 상태를 구분한다. |
+| 보관과 직접 지시 | `screen=teamWork` · `teamCase=interrupted` · `holdArchive` · `archived` · `archivedTask` · `ownerNote` · `confirmOwner` · `ownerConfirmed` · `answered` · `deniedOwner` | 작업을 유지하거나 멈춘 뒤 보관하고 다른 기기에서 답한다. | 중단 실패를 숨기지 않는다. 부모와 작업의 보관을 구분한다. 직접 받은 지시가 불완전하면 조건을 확인한다. 같은 답을 중복 처리하지 않는다. |
+| 비개발 결과 검토와 선택 | `screen=teamWork` · `teamCase=office` · `officeRedo` · `officePending` · `officeChoice` · `copyRedo` · `copyPending` · `officeDone` | 설문 요약을 검토하고 소식지 문구를 고른다. | 내용 승인은 문구 선택과 분리한다. 각각 수정 요청이 가능하다. 승인하거나 한 가지를 골라도 외부로 보내지 않는다. |
+| 선행 자료와 제출 경로 | `screen=teamWork` · `teamCase=fullAllowed` · `truncated` · `fullBlocked` · `noBridge` | 원문이 필수인 작업에 20,000자와 그보다 긴 요약을 넘긴다. | 20,000자는 끝까지 보인다. 초과하면 전체가 필수인 작업은 기다리고, 일부 허용이면 불완전한 자료임을 알린다. 제출과 격리 확인 전에는 실행하지 않는다. |
+| 문안 확정과 발송 승인 | `screen=teamWork` · `teamCase=review` · `letterRedo` · `letterPending` · `send` · `noSend` · `sending` · `sent` | 내용과 수신자를 확인한다. | 문안 승인과 발송 승인은 다른 작업이다. 보내는 계정·주소·제목·본문 전체를 확인한다. 승인한 내용은 한 번만 보내고 결과를 기다린다. |
+| 발송 결과와 실패 복구 | `screen=teamWork` · `teamCase=uncertain` · `sentConfirm` · `rejectedAnswer` · `noSent` · `sendFailed` · `sendStopped` · `invalidMail` | 발송 여부를 모를 때 보낸 편지함을 대조한다. | 보냄과 안 보냄을 사람이 답할 때까지 다시 보내지 않는다. 연결 오류, 승인 뒤 정지, 수신자 초과를 구분한다. 재발송에는 새 승인이 필요하다. |
+| PM의 직접 조사와 팀 실행 | `screen=teamWork` · `teamCase=native` · `host` · `basic` · `denied` · `cannotTrack` | 읽기 전용 조사에서 실행 조건을 확인한다. | 한 번에 한 주체만 조사한다. 실행 조건 미확인과 정책 거절을 구분한다. 이미 시작한 팀을 볼 수 없더라도 중복 배정하지 않는다. |
+| 팀원별 승인, 중단과 근거 | `screen=teamWork` · `teamCase=nativeApproval` · `nativeDenied` · `nativeFailure` · `ambiguous` · `missing` · `stopping` · `stopped` · `results` | 팀원이 답을 기다리거나 실행 종료를 알린다. | 요청자와 범위를 확인하고 한 번만 허용한다. 종료 주체가 없거나 결과가 비어 있으면 완료로 보이지 않는다. 중단 요청과 확인도 나눈다. |
+| 팀 전체 사용량과 실행 한도 | `screen=teamWork` · `teamCase=near` · `cap` · `extra` · `usage` · `memory` · `outOfSlots` · `teamSlot` · `lateTeam` | 팀 사용량을 펼치고 전체 한도와 확인 범위를 읽는다. | 확인된 합계와 미확인을 분리한다. 80%에 한 번 알리고 100%에 같은 팀을 멈춘다. 메모리·동시 실행 한도는 새 작업만 대기시킨다. 진행 중 생긴 팀도 수에 넣는다. |
+
+### 13.44 제공자 팀, 대기 글과 사용량 상한
+
+최신 [ADR-0041 §7](../adr/0041-representative-pm-autonomous-orchestration.md)과 `docs/pm-provider-parity`의 계약 §7.4, §18.4, §33.3, §54.7–10을 기준으로 한다. [구현 전 결정과 코드 확인 범위](../design/nara/TEAM-WORK.md)를 함께 본다. §13.43과 같은 `teamCase`로 연다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 팀 명령으로 작업 하나 열기 | `screen=teamWork` · `teamCase=spinUp` · `teamRequested` · `teamRejected` · `workflow` · `unsupportedCommand` · `none` · `normalLanguage` · `observed` · `commandDenied` | PM 대화에서 지원하는 팀 명령을 첫 낱말로 보낸다. | 원문과 모델·계정을 유지한다. 권한에 따라 바로 시작하거나 승인을 기다린다. 지원하지 않는 명령은 일반 대화로 남긴다. 팀원을 본 때만 팀으로 센다. 팀원이 없거나 명령 거절 뒤 최종 답이 없으면 성공 처리하지 않는다. |
+| 제공자 팀의 하위 항목 | `screen=teamWork` · `teamCase=waitingTurn` · `limitWait` · `failedLimit` · `childCancelled` · `missed` · `noEvidence` · `waitAfterReply` · `supportRoles` · `childResult` · `noOutput` · `privateOutput` | 팀원 행을 펼쳐 역할, 모델, 시간, 사용량, 마지막 글을 대조한다. | 팀원과 관찰·기록 역할을 나눈다. 대기, 취소, 읽지 못함, 정상 종료를 구분한다. 요약과 위치를 확인하고, 원문은 권한과 기록 유무에 따라 보여 준다. |
+| PM 대화에서 팀 보기와 알림 | `screen=teamWork` · `teamCase=pmChildren` · `pmLimit` · `pmSummary` · `pmNotification` · `pmActiveAndPrevious` · `pmNone` · `pmNotObserved` · `pmOlder` · `pmCountRefresh` · `taskChildren` · `taskIncomplete` · `pmWakeOnce` · `pmWakeSkip` · `pmWakeFailed` · `pmWakeRestore` · `pmWakeResume` · `pmWakeStopped` · `pmWakeApproval` | PM 대화의 작업 목록·요약·알림을 같은 기록으로 읽고, 재시작과 권한 변경을 확인한다. | 작업 0건이어도 팀원이 보인다. 한 작업 안의 팀원도 별도로 센다. 확인한 양만 있으면 ‘일부’로 표시한다. 기록과 관찰 역할을 팀원 수에서 뺀다. 이전 서버, 0명, 확인할 수 없음을 나눈다. 여섯 번 뒤엔 호출하지 않고 변경 건수만 표시한다. |
+| 리더의 마지막 답과 사람 확인 | `screen=teamWork` · `teamCase=teamReview` · `reviewNotes` · `teamRevise` · `teamReviseWait` · `teamDone` · `blockedPlan` | 모든 팀원이 끝난 뒤 리더의 최종 답을 받는다. | 결과 확인에서 빠진 근거를 본다. 수정하거나 승인한다. 계획 중 한 건이라도 시작 불가라면 이유를 보이고 승인하지 않는다. |
+| 팀 중단과 실행 잔여 수 | `screen=teamWork` · `teamCase=stopTeam` · `remaining` · `stopTimeout` · `restartedTeam` · `unverifiedStop` · `retryStop` · `checkStop` · `pmUnverifiedPid` · `pmAllStopped` | 사용자 중단과 시간 초과, 서버 복구를 바꿔 본다. | 다시 멈추기는 중단을 재요청하고 다시 확인하기는 상태만 읽는다. 남은 실행이 0개일 때만 중단을 확정한다. 서버가 다시 켜지면 대상 리더만 이어 간다. 신원을 대조할 수 없으면 실행 번호와 확인 방법을 표시한다. 상태 재확인은 종료 요청을 보내지 않는다. |
+| 팀 사용량 한도와 다음 선택 | `screen=teamWork` · `teamCase=budgetStopped` · `planCarried` · `extendBudget` · `estimated` · `precise` · `usageUnconfirmed` · `budgetQueued` · `cumCarry` · `cumTwice` · `cumNew` · `cumReset` · `cumLost` · `cumOmitted` · `cumAbsent` · `cumMissing` · `cumLimit` · `cumRepeated` · `planCombined` · `planContinue` · `pmAtLimit` · `pmFresh` | 팀 사용량, 중단 뒤 재개, 기준이 없는 옛 대화와 한도 도달을 확인한다. | 같은 작업의 임시값과 확정값을 더하지 않는다. 같은 계획은 합산한다. 옛 대화의 기준이 없으면 ‘약’과 과다 집계 가능성을 표시한다. 100만 소진 후 중단을 확인하면 ‘이어 하기’ 하나와 ‘100만을 더 쓸 수 있어요’를 보인다. 사람이 누르거나 새 말을 보내기 전까지 PM의 대기 글은 보내지 않는다. 같은 계획 안에서 두 작업이 각각 50만을 쓰면 둘 다 멈춘다. 사람의 재개로 0부터 다시 센다. |
+| 대기 글과 지금 전하기 | `screen=teamWork` · `teamCase=queue` · `noSteer` · `steering` · `steered` · `steerDenied` · `steerLost` · `steerFailed` · `steerUnknown` · `steerDeleted` · `steerResend` | 팀원이 일하는 동안 직접 보낼 말을 대기 목록에 둔다. | 지금 전하기는 해당 모델과 버전이 지원할 때만 보인다. 응답 전에는 전달됨으로 표시하지 않는다. 권한 제한, 기기 분리, 실패와 미확인을 나눈다. |
+| 지금 보내기와 팀 정지 | `screen=teamWork` · `teamCase=sendNow` · `queueStopping` · `queueStarted` · `keepWaiting` | 대기 중인 말에서 지금 보내기를 고른다. | 정지할 팀원 수를 확인한다. 취소하면 그대로 기다린다. 남은 실행을 확인한 뒤 다음 차례에 보낸다. |
+| 팀원별로 승인 여러 건 처리 | `screen=teamWork` · `teamCase=approvalPair` · `approvalExpired` · `approvalStopped` · `approvalFull` · `serverDenied` | 승인 두 개를 열고 두 번째 요청부터 처리한다. | 결정 권한이 있는 사람이 대기 중인 요청에 한해 도구와 실제 입력을 확인한다. 처리 후에는 가린 내용만 보인다. 기한 만료와 사용자 거절, 중단, 정책 거절을 구분한다. 한 턴 32건이 대기하면 다음 요청은 추가하지 않는다. |
+
+### 13.45 서버 재시작 뒤 이어 하기와 팀 수
+
+[설계와 복구 조건](../design/nara/RECOVERY.md) · [작업 설정](../design/nara/Nara-설정-비교.html?screen=recovery&recoveryCase=settings&platform=web) · §30.9·§50.1·§54.7에 따른 설계다. 자동 시작·종료·모델 호출은 하지 않는다. 같은 행의 나머지 사례도 `recoveryCase`로 연다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 자동 이어 하기와 팀 수 설정 | `screen=recovery` · `recoveryCase=settings` · `off` · `small` · `large` · `closeQueue` | 설정에서 작업을 열어 자동 이어 하기를 끄고 다시 켠다. 동시에 실행할 팀 수를 바꾼다. | 기본은 켜짐과 4개다. 1~8개 정수만 허용한다. 끌 때 대기 중인 자동 시작을 닫고 다시 켜도 되살리지 않는다. |
+| 설정 권한과 이전 서버 | `screen=recovery` · `recoveryCase=readonly` · `denied` · `legacy` · `invalid` · `pending` · `turnOnly` · `resumeOnly` · `saving` · `offline` · `badLimit` | 저장 권한·서버 지원 여부·응답을 바꾼다. | 지원하지 않는 설정은 숨긴다. 읽는 동안 실행하지 않는다. 거절과 잘못된 형식은 기존 값과 구분한다. |
+| 대화·PM·팀의 자동 이어 하기 | `screen=recovery` · `recoveryCase=continued` · `pm` · `worker` · `team` · `attached` | 작업 중에 서버가 다시 켜졌다. | 대화에 자동 이어 하기 한 줄을 남긴다. PM의 답만 멈췄다면 승인한 작업은 계속한다. 팀은 리더만, 개발 작업은 실행 중인 일에 다시 연결한다. |
+| 봇·예약·자동화 복구 | `screen=recovery` · `recoveryCase=bot` · `schedule` · `missed` · `routine` | 봇 답변이나 예약 실행 도중 서버가 꺼졌다. | 끊긴 요청만 한 번 이어 간다. 지난 예약을 새로 실행하지 않는다. |
+| 봇의 외부 작업과 재시작 제한 | `screen=recovery` · `recoveryCase=botStop` · `botWaiting` · `botEffect` · `botUncertain` · `routineEffect` · `botSettled` · `botReleased` · `botTurnKey` · `botReserved` · `routineSent` | 기존 실행과 외부 요청 기록을 대조한다. | 사용자 중단과 대화 답변에만 남은 발송 시도도 확인한다. 외부 변경을 시도했거나 직접 요청을 보내지 않았음을 확인할 수 없을 때, 변경 도구를 연결했을 때는 자동 재실행하지 않는다. 전송 전 취소가 확인돼도 나머지 조건이 맞아야 이어 간다. |
+| 시작 전 확인과 중복 방지 | `screen=recovery` · `recoveryCase=waiting` · `reading` · `checking` · `remaining` · `retryStop` · `checkOnly` | 빈자리·설정·이전 프로세스를 확인 중이다. | 종료 확인 전까지 시작하지 않는다. 다시 멈추기는 중단 요청을 보내고 다시 확인하기는 조회만 한다. |
+| 직접 멈췄거나 정지 중 | `screen=recovery` · `recoveryCase=owner` · `stoppedTeam` · `emergency` · `project` · `archived` · `cleared` · `expiry` | 멈춘 범위와 해제 여부를 본다. | 팀 정지, 비상 정지, 프로젝트 멈춤, 보관과 시간 초과 뒤에는 자동 실행하지 않는다. 해제 뒤 직접 이어 한다. |
+| 질문·승인·발송 대기 | `screen=recovery` · `recoveryCase=waitingAnswer` · `reply` · `received` · `previousWeek` · `approval` · `teamApproval` · `secret` · `sendCheck` · `delivered` · `noSend` | 사람의 답이나 승인을 기다리는 중 끊겼다. | 지속 질문은 다시 보여 준다. 도구 승인은 만료된다. 발송 여부를 확인해도 재발송 권한이 생기지 않는다. |
+| 자동 시작을 닫고 직접 재개 | `screen=recovery` · `recoveryCase=manual` · `presses` · `cost` · `old` · `starting` · `renewed` | 꺼진 설정과 이전 기록, 반복 실패, 사용량 한도를 바꾼다. | 5분에 세 번 이어 한 작업이 또 끊기면 직접 이어 한다. 한도 카드는 100만 추가 안내를 한 번만 표시한다. |
+| 다른 말·권한·자료 변경 | `screen=recovery` · `recoveryCase=replaced` · `queued` · `removed` · `provider` · `account` · `blocked` · `missing` · `refused` · `unavailable` | 새 말·계정·기기·실행 권한·첨부를 바꾼다. | 새 말이 시작되면 이전 재개 단추를 없앤다. 현재 권한과 기존 권한 중 좁은 범위를 적용한다. 자료와 권한이 없으면 거절을 표시한다. |
+
+### 13.46 검사 명령과 실제 동작 확인
+
+[검사와 사람의 확인 설계](../design/nara/VERIFICATION.md) · [상태를 바꾸는 공통 부품](../design/nara/design-system.html?part=verification) · §13.16의 설정과 결과 카드를 같은 부품으로 대조한다. 프로젝트 실행·실제 사진 업로드·모델 요청은 하지 않는다. `proofCase`를 바꿔 본다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 프로젝트별 명령 승인 | `screen=verification` · `proofCase=setup` · `duplicate` · `enabled` · `disabled` · `member` · `viewer` · `projectHidden` · `remoteProject` · `remoteEnabled` · `unsupported` · `loadingConfig` · `configOffline` | 웹 프로젝트 설정에서 소유자와 명령을 확인한다. | 처음은 꺼짐이다. 웹 소유자만 명령을 확인하고 켠다. 원격은 이전 승인만 취소한다. 다른 앱에서는 관리 위치를 안내한다. 서버에서 꺼 두면 이 섹션을 숨긴다. |
+| 명령 변경과 승인 거절 | `screen=verification` · `proofCase=configChanged` · `configEmpty` · `configInvalid` · `configDenied` · `changed` · `empty` · `invalid` · `ownerOnly` · `revoked` · `configSaveFailed` · `removalFailed` · `configDeleted` · `configSessionExpired` · `configDisabled` | 승인 시점에 명령이나 사용자 권한을 바꾼다. | 서버가 다시 읽은 명령과 사유를 표시한다. 이전 확인란은 비운다. 사용할 명령이 없거나 권한을 잃으면 켜지지 않는다. 연결 만료, 프로젝트 없음, 쓰기 실패와 기능 꺼짐을 따로 보인다. |
+| 명령 실행과 자동 재시도 | `screen=verification` · `testid:checks-menu` · `proofCase=pending` · `running` · `queued` · `retry` · `runningAgain` · `deliveryUpdate` · `automatic` · `automaticOff` · `automaticOne` · `automaticInvalid` · `automaticFailed` · `automaticLate` · `automaticBranch` · `automaticReadOnly` · `automaticHidden` | 대화별 검사 설정과 한 검사의 대기·실행·수정·보고를 차례로 본다. | 같은 검사는 한 장만 갱신한다. 자동 반환과 자동 턴을 나눈다. 승인된 프로젝트에서 기본은 켬·3회다. 웹의 5·10회 선택은 서버 상한 3회와 다르다. 진행 중 설정 변경은 다음 검사부터 적용한다. |
+| 검사와 동작의 두 결과 | `screen=verification` · `proofCase=passed` · `confirmed` · `failed` · `failedButConfirmed` · `notRun` · `unknown` · `unknownBehavior` · `oldServer` · `hidden` · `behaviorHidden` · `unknownState` · `unknownReason` | 종료 코드, 사람의 확인 여부와 이전 응답을 바꾼다. | 검사 명령 통과와 동작 확인을 구분한다. 명령이 실패해도 사람이 확인한 항목은 구분해 보인다. 생소한 상태는 실행하지 못함, 확인 값이 빠지면 동작 확인 안 됨이다. 검사와 직접 확인은 각각 지원 여부를 확인한다. [제품 차이](../design/nara/VERIFICATION.md) · Android·iPhone 기존 카드에 확인 줄이 없다. |
+| 상한·중단·실행 불가 | `screen=verification` · `proofCase=limit` · `noProgress` · `cannotRetry` · `interrupted` · `needApproval` · `remote` · `error` · `userMessage` · `cancelled` · `emergency` · `paused` · `providerOff` · `usageLimit` · `policy` · `changedApproval` · `featureOff` · `stopUnknown` · `manualRetryOff` · `lowerLimit` | 결과 카드의 중단 사유를 읽는다. | 상한, 동일 실패, 재시도 불가, 재시작, 승인·원격·명령 오류와 정지 주체를 나눈다. 정지 뒤 자동 턴을 시작하지 않는다. 이미 보낸 요청의 횟수는 상한을 낮춰도 줄이지 않는다. |
+| 자동 턴 사용량 | `screen=verification` · `proofCase=usageKnown` · `usagePartial` · `usageUnknown` · `noAutomatic` | 사용량을 펼치고 실패 명령과 캐시를 확인한다. | 전체 대화 자동 턴과 이번 연쇄의 횟수를 구분한다. 일부만 알면 확인한 양과 모르는 턴 수를 함께 보인다. 모두 모르면 0 대신 모름이다. |
+| 같은 코드와 최신 확인 목록 | `screen=verification` · `proofCase=stale` · `commitOnly` · `fingerprintMissing` · `staleAnswer` · `allPrevious` · `newerConflict` · `unboundDifference` · `noTree` · `otherSession` · `nestedProject` · `latestSkip` | 확인에 쓴 코드 또는 최신 목록이 바뀌었다. | 코드가 바뀌었거나 기록이 없으면 확인됨을 유지하지 않는다. 새 목록 이전의 성공을 물려받지 않는다. 나중에 남긴 다름도 무시하지 않는다. 다른 대화의 수정, 하위 저장소와 코드 기록 없는 건너뜀도 구분한다. |
+| 직접 확인 요청과 응답 | `screen=verification` · `proofCase=ask` · `waiting` · `invalidList` · `ready` · `firstMatch` · `skipped` · `differs` · `matched` · `noAccess` · `previousList` · `manualOnly` · `missingVersion` · `oneQuestion` · `tenQuestions` | 확인할 목록을 요청하고 한 건씩 답을 저장한다. | 맞아요, 달라요, 건너뜀과 아직 확인하지 않음을 구분한다. 가장 최근 답이 현재 값이다. 저장만으로 수정 요청을 보내지 않는다. 명령 검사가 꺼져도 직접 확인을 쓸 수 있다. 버전이 없으면 확인 표시를 올리지 않는다. |
+| 확인 내용·사진·다시 요청 | `screen=verification` · `proofCase=photo` · `noteTooLong` · `invalidPhoto` · `saveFailed` · `requestFix` · `fixQueued` · `fixChanged` | 사진과 한 줄 의견을 붙이고 최신 결과가 다른 항목에서만 다시 시킨다. | 한 줄 400자, 사진 4장·각 8MiB·합계 12MiB다. 거절해도 입력을 유지한다. 같은 요청을 두 번 보내지 않는다. |
+
+### 13.47 웹의 추가 조작과 작업 승인
+
+§13.38은 main의 #4960에서 보강한 기존 조작이다. 아래는 그 표에 포함되지 않았던 동작이다. 시안과 수락 조건을 대조하며 실제 실행 근거는 [시작점](../design/nara/START.md)에서 확인한다.
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 봇 연결과 복귀 (#4275) | `testid:bot-header-offline-btn`, `testid:bot-header-connection-status` | 연결이 끊긴 봇을 열고 다시 연결한다. | 확인한 연결 상태를 보여 준다. 다시 연결해도 초안을 자동으로 보내지 않는다. |
+| 계정이 없을 때 설정 열기 (#4849) | `testid:model-picker-setup-shortcut` | 처음 모델을 연결하거나 로그인 만료 상태로 연다. | 미설정 상태에서는 설정을 연다. 서버를 바꾸면 늦게 도착한 이전 서버 응답을 적용하지 않는다. |
+| 확대 창에서 파일 복사·저장·원문 보기 (#4287) | `testid:file-viewer-copy`, `testid:file-viewer-expanded-mode-preview`, `testid:file-viewer-expanded-mode-source`, `testid:file-viewer-expanded-copy`, `testid:file-viewer-expanded-download` | 같은 파일을 작게 연 뒤 큰 창으로 전환한다. | 복사는 선택한 파일의 원문이고 내려받기도 같은 파일이다. 큰 창에서 미리 보기와 원문을 바꾸고 다시 닫는다. |
+| HTML 결과 보기와 닫기 (#4287) | `testid:html-result-mode-preview`, `testid:html-result-mode-raw`, `testid:html-result-expand-btn`, `testid:html-result-expanded-preview`, `testid:html-result-expanded-raw`, `testid:html-result-expanded-close` | 대화에 HTML 결과가 있다. | 카드와 확대 창에서 미리 보기와 원문을 모두 바꾼다. 닫으면 처음 연 카드에 초점이 돌아온다. |
+| 잠금 해제의 대상 (#4287) | `testid:af-global-hold-clear`, `testid:af-hold-clear` | 전체 잠금과 프로젝트 잠금을 각각 건다. | 해제 대상이 전체인지 현재 프로젝트인지 보인다. 권한 부족과 처리 중에는 중복 실행을 막는다. |
+| 실패 후 다시 하기와 다시 빌드 (#4287) | `testid:factory-rebuild`, `testid:factory-retry` | 실패한 작업의 복구 조건을 확인한다. | 처음부터 다시 빌드하는 경우와 실패한 단계만 다시 시도하는 경우를 나눈다. 대기 중 같은 요청을 다시 보내지 않는다. |
+| Swarm 계획 승인과 거절 (#4710) | `testid:swarm-batch-approve`, `testid:swarm-batch-reject` | 승인을 기다리는 작업 묶음을 연다. | 대상과 의존 관계를 검토한다. 거절한 묶음은 시작하지 않는다. 승인 뒤에도 외부 발송과 권한 확대는 각각 별도 승인을 받는다. |
+
+### 13.48 프로젝트 개선의 제안 검토와 교훈
+
+[제안과 배운 것](../design/nara/design-system.html?part=projectProposals)을 대화와 프로젝트 설정에서 공유한다. 서버의 이전 검사 규칙 제안을 다시 그리지 않는다. 이 표는 시안 수락 조건이다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 제안 모으기와 기록 설정 | `screen=projectProposals` · `improveCase=closed` · `collectOff` · `captureOff` · `noProposals` · `collecting` · `refreshing` · `loadError` · `settingError` | 프로젝트 설정에서 프로젝트 개선을 펼친다. | 서버 전체에 적용되는 두 스위치를 나눈다. 꺼진 항목, 처리 중, 빈 목록과 저장 실패를 구분한다. 임의의 주기와 주간 한도를 만들지 않는다. |
+| 다시 모으기와 건너뜀 | `screen=projectProposals` · `improveCase=noTool` · `legacy` · `notCoding` · `unclearScope` · `noGit` · `outside` · `unknownSkip` | 저장소 유형·저장 위치·도구 준비 상태를 확인한다. | 일반, 혼합 범위 미확인, 저장소 없음, 범위 밖을 나눈다. 도구가 없으면 서버에서 af tools resolve를 실행하도록 안내한다. 예전 검사 규칙 제안을 복구하지 않는다. |
+| 제안 근거와 판단 저장 | `screen=projectProposals` · `improveCase=reviewList` · `reviewOpen` · `reviewReady` · `reviewSaving` · `reviewFailed` · `reviewed` · `evidenceMore` · `defect` · `hiddenSuggestion` · `copyFailed` | 작업 기록에서 모은 제안의 근거와 조건을 확인한다. | 부분 종류와 판단을 골라야 저장한다. 근거 요청·결함·초안·거절을 나눈다. 복사하거나 판단을 남겨도 저장소 파일은 바뀌지 않는다. |
+| 독립 검토와 제안 차단 | `screen=projectProposals` · `improveCase=ownProposal` · `unknownAuthor` · `unverified` · `missingModel` · `wrongPart` · `coreDraft` · `unknownPart` · `proposalGone` | 작성자와 기록한 모델, 실제 변경 부분을 대조한다. | 본인 검토와 작성자를 모르는 검토를 막는다. 부분 종류가 다르면 다시 확인한다. 핵심 또는 모르는 부분은 초안으로 인정할 수 없다. |
+| 배운 것 추가와 삭제 | `screen=projectProposals` · `improveCase=lessonList` · `lessonEmpty` · `lessonAdd` · `lessonLimit` · `lessonTooLong` · `lessonForgotten` · `lessonSaving` · `lessonFailed` · `lessonChanged` · `lessonSaved` · `lessonForget` · `lessonLowerBound` | 프로젝트 설정, 대화의 배운 것에서 같은 입력을 연다. | 공백과 300자 초과를 막는다. 잊은 내용, 중복, 전환 뒤 늦게 온 응답, 횟수의 하한을 구분한다. 저장한 문구가 규칙으로 자동 적용되지 않는다. |
+| 교훈을 추가할 수 없는 경로 | `screen=projectProposals` · `improveCase=readOnly` · `archived` · `captureDisabled` | 권한·보관 상태와 기록 허용 여부를 확인한다. | 기존 기록을 보존한다. 읽기 전용·보관·교훈 저장 중지 사유를 보이고 변경을 유도하지 않는다. |
+
+### 13.49 프로젝트 개선의 점검과 승인
+
+[점검과 승인](../design/nara/design-system.html?part=projectStudy)에서 보는 예시다. 서버에서 모은 제안의 검토는 §13.48에 있다. P1·P2는 미정인 추가 설계다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 프로젝트와 읽기 권한 | `screen=projectStudy` · `studyCase=ask` · `automatic` · `mentioned` · `missingTarget` · `chooseTarget` · `unknownScope` · `mixed` · `mixedMissing` · `mixedOutside` · `gitMissing` · `accessDenied` · `unsafe` · `oldSkill` · `userName` | 사용자가 점검 봇을 골라 프로젝트와 원본 보호 여부를 확인한다. | 이름 언급만으로 시작하지 않는다. 코딩에서는 한 가지를 골라 진행한다. 혼합의 문서와 허용한 코드 폴더를 분리한다. 범위를 모르거나 보호할 수 없으면 멈춘다. |
+| 점검 결과를 볼 수 있는 사람 | `screen=projectStudy` · `studyCase=disabled` · `viewer` · `ownerOnly` · `availableReportOnly` | 보고서와 전달 기능 상태를 각각 확인한다. | 닫힌 기능은 숨긴다. 읽기 전용과 다른 기기에서 결과를 읽되 소유자가 연결한 웹에서 한 건을 선택한다. 보고서만 지원하면 선택과 실행을 열지 않는다. |
+| 코딩 프로젝트의 열 가지 점검 | `screen=projectStudy` · `studyCase=job1` · `job2` · `job3` · `job4` · `job5` · `job6` · `job7` · `job8` · `job9` · `job10` | 저장소와 권한이 확인된 코드 프로젝트에서 한 가지를 요청한다. | 항목마다 입력·결과·미확인 범위를 대조한다. 기록, 미사용 코드, 시험과 CI에서 현재 자료와 실행 계획을 가른다. 미사용 코드 조사는 삭제 없이 끝낸다. |
+| 일반 프로젝트의 네 가지 점검 | `screen=projectStudy` · `studyCase=general` · `general1` · `general2` · `general3` · `general4` · `generalEmpty` · `generalPartial` · `generalReadOnly` · `generalResults` | 기록과 문서를 요청하거나 항목을 직접 지정한다. | 별도 지정이 없으면 네 항목 모두 확인한다. 미확인, 문제 없음, 제안 없음을 구분한다. 제안은 합쳐 세 건까지다. 한 건을 고르기 전 초안을 쓰지 않는다. |
+| 보고서 등록과 조회 | `screen=projectStudy` · `studyCase=source` · `structured` · `invalid` · `plainMessage` · `importing` · `reportLoading` · `loadFailed` · `saveFailed` · `reportEmpty` · `noCandidates` · `report` | 소유자가 이 대화의 점검 결과 또는 측정 파일을 고른다. | 일반 메시지는 거절한다. 프로젝트·봇·출처·형식을 확인한다. 등록과 조회 실패·대기·빈 결과를 구분한다. 제안에는 근거, 예상 효과, 위험과 복구 방법을 포함한다. |
+| 검토자와 원자료 대조 | `screen=projectStudy` · `studyCase=proposed` · `reviewing` · `reviewError` · `proceed` · `keep` · `uncertain` · `unverified` · `timeout` · `missingEvidence` · `changed` · `unknown` · `rankMissing` | 제안자와 다른 검토자가 원자료와 변경이 위험한 이유를 찾는다. | 검토가 끝나고 필수 근거가 있는 통과만 선택할 수 있다. 유지나 확인 필요는 승인하지 않는다. 자료가 바뀌면 새로 검토한다. |
+| 보고서 한 건 선택과 승인 | `screen=projectStudy` · `studyCase=pick` · `selected` · `pending` · `denied` · `stale` · `expired` · `stopped` · `policyChanged` · `alreadySelected` · `consumed` · `conflict` · `shared` | 소유자가 후보 하나의 변경 원문과 범위를 확인한다. | 선택과 승인을 분리한다. 대화와 확인에서 같은 승인 한 건을 쓴다. 버전·권한·원본·정지·만료를 다시 확인한다. 공유 지침은 영향 범위를 분리하기 전까지 제안으로 둔다. |
+| 개선 결과와 실측 | `screen=projectStudy` · `studyCase=submitted` · `working` · `codeDone` · `codeFailed` · `draft` · `lesson` · `instruction` · `sendRequired` · `unknownResult` · `measured` · `incomparable` · `noChange` | 코드 위임 또는 일반 변경을 승인하고 결과를 읽는다. | 제출, 코드 완료, 별도 문서 초안, 주의 사항과 지침 버전을 구분한다. 외부 전송은 별도 승인한다. 같은 조건에서 잰 값으로만 개선을 판단한다. |
+| 예약과 내 작업 우선 | `screen=projectStudy` · `studyCase=plan` · `scheduled` · `quota` · `reserveAll` · `quotaMissing` · `busy` · `resume` · `idleOnce` · `idleTwice` · `paused` | 향후 설정과 대화에서 점검 시각, 보존할 구독량, 조사의 재개 여부를 확인한다. | 예약은 기본 끔이다. 사용량이 부족하거나 알 수 없으면 보류한다. 새 후보가 두 번 연속 없을 때 조사만 끝낸다. 사용자가 멈추면 재개하지 않는다. |
+| 여러 건 정리와 확인 사례 | `screen=projectStudy` · `studyCase=batch` · `batchMissing` · `batchChanged` · `partial` · `batchDenied` · `evaluate` · `baselinePassed` · `afterEdit` · `regression` | 향후 묶음 정리와 반복 실수의 재현 조건을 검토한다. | 전체 목록과 사유 예시 20건, 댓글 초안 3건을 먼저 본다. 새 활동·누락·처리 불명은 멈춘다. 편집한 예시는 과거 점수를 쓰지 않는다. |
+
+### 13.50 작업자가 고르는 스킬과 프로젝트 승인
+
+[스킬 설계](../design/nara/SKILLS.md)와 [공통 부품](../design/nara/design-system.html?part=agentSkills)에서 확인한다. 승인·직접 지정·본문 전달·실제 읽기·결과 적용은 서로 다르다. 현재 서버 제한과 다음 설계의 차이를 남긴다. 제품의 기존 진입은 91·265·277·702·1054행에서 대조한다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 작업자가 고르는 스킬 | `screen=agentSkills` · `skillCase=auto` · `autoOff` · `autoPending` · `autoFailed` · `autoRetry` · `autoLocked` · `autoOld` · `autoSwitch` · `autoRevoked` | 설정 일반의 스킬을 켜고 끈다. 저장 중·실패·이전 서버와 권한 변경을 확인한다. | 필수와 직접 지정은 유지한다. 선택형은 작업자가 설명을 읽고 고른다. 설정을 저장하지 못하면 원래 값과 이유를 보인다. |
+| 프로젝트의 스킬 승인과 철회 | `screen=agentSkills` · `skillCase=project` · `projectNone` · `candidates` · `approve` · `approvalSave` · `approved` · `approvalChanged` · `reviewFile` · `approvalRemoved` · `revoke` · `revoked` · `approvalsEmpty` · `approvalClosed` · `restoreArchived` | 프로젝트 설정에서 항목의 설명·출처·검토 범위를 확인하고 한 항목만 허용하거나 철회한다. | 소유자의 허용 전에는 프로젝트 자료를 노출하지 않는다. 파일 변경·삭제를 분리한다. 보관한 프로젝트는 전체 철회만 가능하다. |
+| 승인 저장과 충돌 복구 | `screen=agentSkills` · `skillCase=trustLoading` · `trustFailed` · `trustDenied` · `trustReadonly` · `trustLegacy` · `trustInvalid` · `trustStale` · `trustRefresh` · `trustFailedSave` · `trustReconnect` · `trustSwitch` · `trustFull` · `trustTooMany` · `trustReject` · `trustOverflow` | 같은 프로젝트를 두 곳에서 열고 한쪽에서 철회한다. 다른 창에서 저장·연결 복구·프로젝트 전환을 확인한다. | 이전 승인으로 덮어쓰지 않는다. 충돌한 요청 전체를 거절한다. 최신 목록을 다시 확인한 뒤에만 저장한다. 이전 서버는 조회만 유지한다. |
+| 같은 이름과 승인 제외 | `screen=agentSkills` · `skillCase=nameConflict` · `reserved` · `sourceMissing` · `tooMany` · `tooLarge` · `hiddenSource` · `invalidHeader` · `deletedSource` · `sameDisplay` · `optionalReplace` · `replaceReview` · `replaced` · `returnProduct` · `replaceExpired` · `lockedProduct` · `deviceOnly` · `overlap` | 저장한 출처가 사라지거나 같은 이름이 둘일 때 소유자가 기준을 확인한다. | 현재 계약은 예약 이름과 충돌을 제외한다. 대체는 지원을 확인한 경우만 소유자가 직접 선택한다. 실패·철회 뒤에는 다른 출처로 바꾸지 않는다. |
+| 한 요청에 스킬 두 개 지정 | `screen=agentSkills` · `skillCase=draft` · `pick` · `pickOne` · `pickPair` · `pair` · `reversePair` · `noneSelected` · `slash` · `slashTwo` · `invalidCommand` · `emptyCommand` · `pickedDuplicate` · `pickSearch` · `pickedAll` · `noMatch` · `pickNext` · `longName` · `directlyOnly` | 입력창에서 스킬을 열어 두 출처를 순서대로 고른다. 지웠다가 다시 추가하고 취소와 전송을 확인한다. | 선택한 순서로 각 항목을 한 번만 보낸다. 두 번째 슬래시 명령을 고정한 것으로 표시하지 않는다. 첫 항목이 목록을 가리지 않는다. 첫 명령을 지우면 그 명령으로만 지정한 항목도 빠진다. 빈 이름과 확인할 수 없는 이름은 본문을 보존하고 전송을 막는다. |
+| 선택 만료와 잘못된 전송 방지 | `screen=agentSkills` · `skillCase=pickCancel` · `pickFailed` · `pickRemoved` · `pickStale` · `pickMoved` · `pickProvider` · `pickSwitch` · `pickReadonly` · `pickOffline` · `pickUnavailable` · `pickLegacy` · `pickRequired` · `pickSent` · `pickMissing` · `partialSent` | 프로젝트·대화·계정·제공자를 바꾼다. 선택 뒤 권한을 철회하거나 연결을 끊고 다시 보낸다. | 다른 프로젝트에 선택이 붙지 않는다. 같은 범위에서 실패하면 초안은 남긴다. 지원하지 않는 클라이언트는 원래 입력을 유지한다. 지정과 실제 응답을 따로 기록한다. |
+| 이름과 설명부터 확인 | `screen=agentSkills` · `skillCase=catalog` · `pageNext` · `noSelection` · `asked` · `body` · `reference` · `responseEmpty` · `responseCut` · `inline` · `responseLost` · `hostRead` · `requestFailed` · `referenceDenied` · `fileChanged` · `listedOnly` · `mixedSources` · `separateSource` · `fallbackDenied` | 허용 목록, 다음 쪽, 본문 요청, 본문 응답, 참고 파일 한 개를 차례로 확인한다. | 선택 전 선택형 자료 전송과 사본은 0건이다. 목록, 파일별 응답, 전송, 실제 읽기, 적용과 완료를 구분한다. 출처·버전·크기 외의 민감한 값은 표시하지 않는다. |
+| 조회와 실행 제한 | `screen=agentSkills` · `skillCase=disabled` · `noTools` · `unattended` · `budgetDenied` · `versionDenied` · `integrityDenied` · `cancelled` · `responseRevoked` · `unfixedFolder` · `changedScope` · `policyUpdate` · `resume` · `compressed` · `retryFailed` · `retryLatest` · `noRoute` · `toolsSeparated` · `contentMismatch` · `permissionDowngraded` | 설정·격리·무결성·권한·남은 양이 바뀔 때와 재개·압축·취소 뒤의 기록을 확인한다. | 거절한 자료는 전달하지 않는다. 이전 성공을 다음 시도로 넘기지 않는다. 선택형 미지원만으로 일반 대화를 막지 않는다. 본문 일치 확인 전 새 경로로 바꾸지 않는다. |
+| 봇 고정과 스크립트 승인 | `screen=agentSkills` · `skillCase=botPinned` · `botProject` · `botRevoked` · `botOutOfScope` · `everyday` · `scheduled` · `scheduledBlocked` · `botArchived` · `scriptReview` · `scriptRejected` · `scriptEnabled` · `scriptChanged` · `scriptExpired` · `scriptReadonly` · `scriptLimited` | 봇이 쓸 수 있는 사본과 연결한 프로젝트를 비교한다. 실행 파일이 든 스킬은 허용 범위를 읽고 승인·거절한다. | 등록한 사본만 사용한다. 승인한 파일 내용이나 정책이 달라지면 다시 확인한다. 보관·읽기 전용·허용 프로젝트 밖에서 실행할 수 없다. 활성화로 모델 호출을 시작하지 않는다. |
+| PM과 작업자별 선택 근거 | `screen=agentSkills` · `skillCase=swarm` · `directTask` · `codingTask` · `designTask` · `writingTask` · `publishWait` · `workerRetry` · `mandatoryMissing` · `noSubmit` · `optionalMissing` · `bothMissing` · `noResult` · `declined` · `deliveryReview` | 개발과 문서 작업을 나눠 작업자의 허용 범위와 승인 전 대기, 결과 제출 지원을 확인한다. | PM의 권한·스킬을 복사하지 않는다. 필수 제출이 불가능하면 시작 전 멈춘다. 선택형 미지원은 따로 표시한다. 직접 지시·오류·결과 누락을 구분한다. |
+| 선택 평가와 재검토 | `screen=agentSkills` · `skillCase=evaluation` · `evaluationSet` · `evaluationFailed` · `evaluationBlind` · `evaluationBadAccess` · `evaluationNoProof` · `evaluationRetest` · `evaluationChanged` · `evaluationBlocked` · `evaluationRole` | 같은 요청과 권한으로 원본과 변경안을 비교한다. 취소와 확인 불가, 작업자 실패, 잘못된 권한을 포함한다. | 선택 누락과 불필요 선택, 전송 크기, 위반과 관찰 불가를 분리한다. 합성 점수로 모델 품질이나 자동 적용을 확정하지 않는다. |
+| 프로젝트별 자동 평가 설정 | `screen=agentSkills` · `skillCase=evalOff` · `evalOn` · `evalDraft` · `evalInvalid` · `evalPending` · `evalFailed` · `evalConflict` · `evalRestore` · `evalRestored` · `evalNoProject` · `evalLoading` · `evalLookupFailed` · `evalAccess` · `evalProviderGone` · `evalSaved` · `evalStopped` · 제품 `testid:skill-evaluation` | 설정의 권한과 안전에서 프로젝트·서비스·평가 시점, 유휴 시간과 월 한도를 정한다. | 프로젝트별 기본은 꺼짐이다. 유휴 1~120분, 월 1~100회다. 저장 중에는 잠그고 실패한 값은 유지한다. 복원과 끄기의 영향을 미리 보여 준다. |
+| 실측 승인과 결과 가져오기 | `screen=agentSkills` · `skillCase=evalQueued` · `evalLimit` · `evalReserved` · `evalApprove` · `evalCliApprove` · `evalPlan` · `evalCliPlan` · `evalImportSize` · `evalImportFormat` · `evalExpired` · `evalImportDifferent` · `evalImportQA` · `evalImportPartial` · `evalImportProfile` · `evalImportSuccess` | 직접 재평가와 실측 계획을 구분한다. 두 종류의 계획을 확인한 후 실행 조건이 같은 결과를 가져온다. | 구독 호출 전 계획 승인만 한다. 24시간과 64 KiB, 종류·프로젝트·검사 기준·서비스별 4개 행을 확인한다. 마지막 1회는 가져오기에 쓴다. |
+| 근거 수준과 유지 판단 | `screen=agentSkills` · `skillCase=evalHistory` · `evalNotEnough` · `evalKeep` · `evalWorse` · `evalConsider` · `evalCliConsider` | 프로젝트별 최근 결과와 이전 기록을 열고 변경 전후의 조건을 확인한다. | 근거가 부족하거나 악화되면 유지한다. 후보여도 자동으로 모드나 필수 검사를 바꾸지 않는다. |
+
+### 13.51 실행 도구 설정과 스킬 출처
+
+허용 범위, 파일 상태와 바꿀 수 있는 위치를 도구에서 받은 값으로 확인한다. 모든 도구에서 같은 상태를 표시하고 실제로 열리지 않은 기능은 이유를 알린다. 아래는 시안의 예시다. 파일 읽기·저장과 명령 실행은 발생하지 않는다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 실행 도구 설정과 출처 | `screen=providerSetup` · `configCase=index` · `providers` · `unlinked` · `future` · `readOnly` · `setupLoading` · `setupFailed` | 에이전트 설정에서 현재 도구의 설정과 다른 도구를 연다. | 같은 목록에서 자동 실행 규칙, 스킬, 파일을 찾는다. 확인하지 못한 기능은 이유와 다음 행동이 보인다. 확인을 위해 모델을 호출하지 않는다. |
+| 자동 실행 규칙 모아 보기 | `screen=providerSetup` · `configCase=hooks` · `hookFirst` · `hookSecond` · `hookThird` · `hookFourth` · `hookDisabled` · `hookMissing` · `hookError` · `hookPlain` · `hookEmpty` · `hookUnsupported` · `hookWaiting` · `hookSimulation` · 제품 `testid:hooks-list` | 설정에서 자동 실행 규칙을 한 번 연다. 연결한 네 도구의 출처를 각각 누른다. | 도구·범위·설정 파일·시점과 활성 상태를 확인한다. 한 파일을 읽지 못해도 다른 출처가 남는다. 예시에서는 명령이 실행되지 않는다. |
+| 스킬 표시와 사용 범위 | `screen=providerSetup` · `configCase=switches` · `hostOn` · `hostOff` · `cliOn` · `cliOff` · `nativeOn` · `nativeOff` · `switchLocked` · `switchSaving` · `switchFailed` · `switchUnavailable` | 스킬을 켜거나 끄고 이번 범위에서 바뀐 목록을 확인한다. | 앱 목록·조회만 바뀌는 경우와 도구 설정까지 바뀌는 경우를 구분한다. 직접 파일 읽기를 막지 못하는 한계가 남는다. 저장 실패는 마지막 저장값으로 돌아간다. |
+| 허용 전 목록·본문·직접 호출 | `screen=providerSetup` · `configCase=untrusted` · `trustReview` · `trusted` · `trustChanged` · `trustExpired` · `trustRevoked` · `trustLegacy` · `extraProvider` | 프로젝트를 처음 열고 출처의 상태를 확인한다. 허용 후, 파일이 바뀐 후와 철회한 뒤 다시 본다. | 허용 전에는 작업자에게 프로젝트 스킬의 목록, 본문, 명령 후보를 제공하지 않는다. 직접 입력도 승인 확인을 지난다. 새 제공자도 확인 전에는 같은 상태다. |
+| 같은 이름의 스킬 출처 선택 | `screen=providerSetup` · `configCase=product` · `device` · `project` · `self` · `deviceConfirm` · `projectConfirm` · `selfConfirm` · `deviceUse` · `projectUse` · `selfUse` · `undo` · `undoDone` · `sourceChanged` · `sourceLocked` · `sourceBlocked` · `sourceError` | 제품 기본값, 기기, 현재 프로젝트, 제품 자체를 고치는 저장소에서 같은 이름을 확인한다. | 소유자가 ‘제품 스킬 대신 쓰기’를 직접 확인한 범위에서만 바꾼다. 취소·복원·변경 뒤 재확인과 필수 스킬 보호를 구분한다. |
+| 스킬과 하위 에이전트 추가 | `screen=providerSetup` · `configCase=create` · `newSkill` · `newAgent` · `invalidName` · `duplicate` · `noFolder` · `createFailed` · `created` · `readBack` · `readUnknown` | 종류와 저장 범위를 고른 뒤 파일을 저장하고 실제 도구가 읽은 목록과 대조한다. | 실제 폴더와 형식을 확인할 수 없으면 만들 수 없다. 저장과 다시 읽음을 별개로 표시한다. 실패할 때 입력을 보관한다. |
+| 도구 설정 파일과 보호 범위 | `screen=providerSetup` · `configCase=files` · `unavailable` · `blocked` · `view` · `edit` · `fileInvalid` · `fileConflict` · `fileFailed` · `fileSaved` · `fileMissing` · `fileOffline` | 공개 가능한 설정 목록을 연다. 직접 고친 뒤 저장하거나 취소한다. | 민감한 파일의 이름·내용을 목록과 상세에 공개하지 않는다. 위치 미확인, 파일 없음, 형식 오류, 저장 충돌과 연결 끊김을 구분한다. |
+
+### 13.52 PM 작업 시작, 승인과 팀 결과 보완
+
+[PM과 Swarm](../design/nara/TEAM-WORK.md)의 같은 대화·목록·작업판에서 본다. 제품에서 실패가 보고된 조건과 시안의 목표 동작을 나눴다. 대기 카드의 원문은 가상의 입력이다. 화면에서는 실제 명령을 실행하지 않는다.
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 개발 한 건과 PM 진입 두 곳 | `screen=teamWork` · `teamCase=soloPlan` · `soloChat` · `soloRejected` · `soloRunning` · `soloDone` | 프로젝트와 대화에서 같은 한 건짜리 계획을 연다. | 양쪽에 같은 계획과 승인·거절 동작을 보인다. 승인 뒤 작업자 연결을 확인한다. 완료는 run.done 근거가 있어야 한다. |
+| 진행 방식, 권한, 리뷰어 준비 | `screen=teamWork` · `teamCase=needFlow` · `flowOptions` · `flowUnavailable` · `noPermission` · `permissionInfo` · `noReviewer` | 계획에 진행 방식이 없거나 권한과 리뷰어가 준비되지 않았다. | 승인 전 이유를 보인다. 가능한 방식만 직접 고른다. 권한을 자동으로 높이지 않는다. 조건을 갖춘 다음 다시 확인한다. |
+| 시작 거절, 결과 유실, 작업자 미연결 | `screen=teamWork` · `teamCase=startRefused` · `startUnknown` · `startFound` · `startAbsent` · `orphan` · `orphanInfo` | 시작 이후 실행이 없거나 아직 작업자가 붙지 않았다. | 시작 거절이 확실하면 파일 잠금을 푼다. 실행 여부를 모르면 보류한다. 작업자가 없으면 막힘과 다음 행동 한 개를 보인다. 다시 확인하면 같은 실행으로 돌아온다. |
+| 같은 폴더의 다른 대화 | `screen=teamWork` · `teamCase=folderWaiting` · `folderPrior` · `folderReading` · `folderFree` · `folderChanged` | 다른 대화가 같은 폴더에 대한 승인을 기다린다. | 같은 파일에 쓸 위험이 있으면 대기 이유를 알린다. 쓰기 격리가 확인된 읽기 작업만 계속한다. 변경 기록이 있어야 충돌을 알린다. |
+| PM 결과 제출과 빈 답변 | `screen=teamWork` · `teamCase=submitUnavailable` · `submitMissing` · `submitReceived` · `noFinalText` | 제출 도구가 없거나 최종 응답이 비어 있다. | 도구 연결 실패, 결과 유실, 결과만 있고 별도 답변 없음, 둘 다 없음을 나눈다. 받은 결과는 남기고 오류는 실제 도구 이름을 쓴다. |
+| 도구 승인 원문과 처리 기록 | `screen=teamWork` · `teamCase=requestNow` · `requestReadonly` · `requestSent` · `requestLost` · `requestAllowed` · `requestDenied` · `requestRestarted` · `requestChanged` | 같은 요청을 결정 권한이 있는 기기와 보기 전용 기기에서 연다. | 결정 가능한 대기 요청만 입력 원문과 해당 턴의 요청을 보여 준다. 요청을 처리하거나 서버가 재시작한 뒤에는 가린 내용만 표시한다. 전송이 불확실하면 조회만 한다. |
+| 요청별 기한, 중복 번호와 편집 권한 | `screen=teamWork` · `teamCase=requestShort` · `requestToolEnded` · `requestLate` · `requestCollision` · `requestWrite` · `requestVersion` | 실행 도구가 먼저 요청을 닫거나 두 프로세스에서 같은 번호를 보낸다. | 실행 도구가 알린 기한을 표시한다. 취소·늦은 응답·기한 만료·사용자 거절을 구분한다. 결정은 해당 요청에만 적용한다. 파일 버전이 바뀐 승인에는 다시 묻는다. |
+| 팀 결과가 빠진 답과 묶은 답 | `screen=teamWork` · `teamCase=replyGap` · `replyOther` · `combinedReply` · `inputWaiting` · `inputSilent` | 먼저 온 답 뒤에 팀 결과 또는 사용자 응답을 기다린다. | 받은 답은 남긴다. 결과 없이 닫히면 ‘팀 결과가 빠졌을 수 있어요’를 보이고 완료로 세지 않는다. 한 답이 여러 결과를 포함할 수 있다. 600초 무응답에서 사용자 대기 시간은 뺀다. |
+| 이어 하기와 팀원의 마지막 답 | `screen=teamWork` · `teamCase=resumedEmpty` · `childRecord` · `childPending` | 복구 첫 신호가 비어 있거나 팀원 상태와 마지막 답이 다르다. | 빈 신호는 답·사용량 0·입력 종료로 쓰지 않는다. 팀원 마지막 답과 PM의 결과 확정을 나눈다. 실행 상태를 확정할 수 없으면 미확인이다. |
+| 한 명 중단과 개발 서버 | `screen=teamWork` · `teamCase=stopChild` · `stopAborted` · `stoppingChild` · `stoppedChild` · `stopUnavailable` · `devServerStop` · `devServerKeep` | 다른 팀원과 리더가 일하는 중 한 명만 멈춘다. | 개별 중단을 지원할 때만 한 명을 선택한다. 실행 중인 명령까지 끝난 뒤 취소로 표시한다. 대화 중단이면 그 대화의 개발 서버도 확인한다. 정상 완료면 유지한다. |
+| 중단 구간의 토큰과 최종 집계 | `screen=teamWork` · `teamCase=resumePartial` · `recoveredLog` · `noLog` · `cumRecovered` · `cumCommand` · `cumRepeatedLoss` · `incompleteFinal` | 중단 전 사용량을 되찾아 다음 턴과 상한에 반영한다. | 임시값을 같은 구간의 기록으로 교체한다. 누적값은 변화량만 더한다. 팀원이 이미 포함됐거나 구분할 수 없으면 더하지 않는다. 불완전한 값은 ‘약’으로 남긴다. |
+
+### 13.53 봇의 작업, 멈춤과 확인
+
+사용자가 확인할 근거와 행동만 대화에 보인다. 실행 한도는 경로별로 적용한다. [판단 근거와 적용 순서](../design/nara/BOT-LOOP.md) · [공통 부품](../design/nara/design-system.html?part=botLoop)
+
+| 확인할 일 | 시안 경로 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 목표와 확인한 자료 | `screen=botLoop` · `loopCase=inspect` · `chooseScope` · `month` · `answer` · `evidence` · `mismatch` | 사용자가 의견 정리를 부탁한다. 범위가 빠지거나 근거가 다른 경우도 있다. | 자료 범위를 먼저 확인한다. 답변에는 확인한 수와 출처만 남긴다. 기간이 다르면 합치지 않는다. |
+| 일부 확인과 스킬 사용 의사 | `screen=botLoop` · `loopCase=partial` · `partAnswer` · `unavailable` · `choiceKept` · `optional` | 자료 일부가 없거나 사용자가 스킬 사용을 정한다. | 확인한 부분과 남은 자료를 나눈다. 거부 의사를 다시 쓴 요청에도 유지한다. 선택한 본문만 읽는다. |
+| 같은 실패와 새 자료 | `screen=botLoop` · `loopCase=retry` · `repeated` · `changed` · `noTool` | 조회가 실패하거나 확인할 자료가 추가된다. | 읽지 못한 범위만 다시 확인한다. 같은 실패가 반복되면 자동 재시도를 멈춘다. 새 자료는 먼저 중복을 확인한다. |
+| 봇의 도구 요청과 권한 | `screen=botLoop` · `loopCase=safeRead` · `noAccess` · `approvedRead` · `denied` · `safeDenied` | 대화 중 자료 한 묶음의 읽기를 요청한다. | 승인 권한과 범위, 보기 전용, 거절과 정책 차단을 구분한다. 허용 범위를 넓히지 않는다. |
+| 중복과 중단, 실행 한도 | `screen=botLoop` · `loopCase=duplicate` · `stopping` · `stopped` · `stopUnconfirmed` · `unknown` · `sharedStopped` · `cost` | 같은 조사, 사용자 중단, 중단 확인 지연 또는 사용 한도가 있다. | 중복을 시작하지 않는다. 중단 요청과 확인, 미확인과 비상 정지, 비용 한도를 나눈다. |
+| 직접 API 한도와 권한 | `screen=botLoop` · `loopCase=rounds` · `tools` · `time` · `directAsk` · `directChanged` | 직접 API 실행이 한도에 닿거나 권한이 달라진다. | 모델 호출 8회, 도구 16회, 120초의 상한을 구분한다. 비대화형 외부 도구가 승인을 요구하면 실행과 승인 생성을 막는다. |
+| 이미 허용한 검사 알림 | `screen=botLoop` · `loopCase=duplicateEvent` · `resolved` · `alert` · `ignored` · `observed` · `noWatch` | 허용한 프로젝트에서 검사가 실패했다. | 중복과 해결된 일은 기록에서만 확인한다. 새 문제만 사용자에게 제안한다. 사용자가 닫아도 작업을 배정하지 않는다. |
+| 문서 초안과 확정 | `screen=botLoop` · `loopCase=invalidDraft` · `draft` · `rejected` · `expired` · `revised` · `nextDraft` · `rejectedNext` · `waitSeal` · `sealed` · `resealed` | 고객 안내 초안을 만들고 소유자가 검토한다. | 검증, 거절, 만료, 원본 변경, 새 승인, 확정 기록을 나눈다. 버전을 바꿔도 원본과 외부 발송에 영향을 주지 않는다. |
+| 메일 발송과 응답 유실 | `screen=botLoop` · `loopCase=askSend` · `notSent` · `mailChanged` · `pendingSend` · `noReceipt` · `sent` | 확정한 안내를 외부에 보낼 때다. | 발신 계정과 받는 곳, 본문을 확인한다. 대상이 바뀌면 다시 확인한다. 발송 증거가 없으면 재전송하지 않는다. |
+| 코드 작업과 실제 동작 | `screen=botLoop` · `loopCase=askCoding` · `codingDenied` · `coding` · `claimsDone` · `verifyFailed` · `issueDetail` · `done` · `disconnected` | 파일 변경이나 UI 확인이 필요한 개발 요청이다. | 승인 전에는 실행하지 않는다. 보고, 명령 통과, 실제 동작, run.done을 나누고 연결이 끊기면 기존 실행을 조회한다. |
+
+### 13.54 웹 사용량과 채널 연결 관리
+
+| 확인할 일 | 선택자 | 진입 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| Web (사용량 기간 선택) | `testid:usage-range-day`, `testid:usage-range-week`, `testid:usage-range-month` | 사용량 오버레이(`nara-usage-overlay.tsx`)의 기간 버튼 묶음 | 일·주·월 중 하나를 누르면 `aria-pressed`가 선택된 항목으로 옮겨 가고 `onRangeChange`로 해당 기간 데이터를 다시 그린다. |
+| 채널 연결 해제 | `testid:unified-disconnect-btn-*`, `testid:connector-disconnect-btn-*` | 채널 연결 목록(`disconnect-button.tsx`). 외부 커넥터는 `unified-disconnect-btn-<kind>`, 일반 커넥터는 `connector-disconnect-btn-<provider>`다. | 버튼을 누르면 연결 해제 확인 창이 열린다. 비활성·권한 없음·오프라인·식별자 없음 상태에서는 눌리지 않는다. |
+| 상태 바 계정 한도 | `testid:statusbar-quota-*`, `testid:statusbar-quota-account-*` | 하단 상태 바(`ambient-bar.tsx`)에 제공자 한도 정보가 있을 때. 제공자별 첫 계정은 `statusbar-quota-<provider>`, 추가 계정은 `statusbar-quota-account-<accountKey>`다. | 한도 항목을 누르면 팝오버가 열려 계정 이름·상세 안내와 사용량 리포트(`/reports`), 계정·전환 설정(`/settings`) 링크를 보여 준다. |

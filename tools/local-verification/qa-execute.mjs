@@ -107,10 +107,26 @@ const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
 const designInputs = [
+  ...catalogFiles,
+  'docs/design/nara/README.md',
+  'docs/design/nara/REQUESTS.md',
+  'docs/qa/desk-feature-map.md',
+  'design/tokens/colors.json',
+  'design/tokens/shared-parts.json',
   'app/apps/web/src/styles/generated-tokens.css',
   'app/apps/web/src/styles/generated-spacing.css'
 ]
 const designFiles = [
+  'docs/design/nara/gallery/phone-shell.js',
+  'docs/design/nara/system/tokens/color.css',
+  'docs/design/nara/system/tokens/type.css',
+  'docs/design/nara/system/tokens/radius.css',
+  'docs/design/nara/system/tokens/size.css',
+  'docs/design/nara/system/tokens/motion.css',
+  'docs/design/nara/system/tokens/shadow.css',
+  'docs/design/nara/system/icons.js',
+  'docs/design/nara/system/bots.js',
+  'docs/design/nara/system/brand.js',
   'docs/design/nara/composer.css',
   'docs/design/nara/check.mjs',
   'docs/design/nara/components.html',

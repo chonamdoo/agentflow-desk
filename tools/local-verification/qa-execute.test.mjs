@@ -15,7 +15,7 @@ const digest=value=>createHash('sha256').update(value).digest('hex')
 
 function setup(t) {
   const home=realpathSync(mkdtempSync(join(tmpdir(),'af-qa-execute-')))
-  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  t.after(()=>rmSync(home,{recursive:true,force:true,maxRetries:3}))
   const cwd=join(home,'repo'), evidence=join(home,'evidence')
   for (const path of [cwd,evidence]) mkdirSync(path)
   const env={HOME:home,PATH:process.env.PATH,TMPDIR:home}
@@ -264,23 +264,24 @@ exports.chromium = {
               on(event, fn) { if (event === 'pageerror') listeners.push(fn) },
               async goto(url) {
                 html = fs.readFileSync(fileURLToPath(url.split('?')[0]), 'utf8')
-                offline = url.includes('cd=off')
+                offline = url.includes('screen=reconnect')
                 messageCount = 0
                 draft = ''
                 if (/\\bPAGE_ERROR\\b/.test(html)) for (const fn of listeners) fn(new Error('page_boom'))
               },
               async close() {},
+              frameLocator(sel) { if (sel !== '#stage iframe') throw new Error('frame'); return page },
               locator(sel) {
-                if (sel === '#tools') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
-                if (sel === '#stage .f') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
-                if (sel === '#stage h1') return { first() { return { async textContent() { return html.includes('RENDER_BROKEN') ? '' : '홈' } } } }
-                if (sel === '#tools [data-t^="tab:"]') return { async count() { return html.includes('RENDER_BROKEN') ? 0 : 7 } }
-                if (sel === '#tools [data-t="tab:fn"]' || sel === '[data-t="tab:fn"]') return {
+                if (sel === 'header') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
+                if (sel === '#root > *') return { first() { return { async waitFor() { if (html.includes('RENDER_BROKEN')) throw timeoutError('render') } } } }
+                if (sel === '#screen option:checked') return { first() { return { async textContent() { return html.includes('RENDER_BROKEN') ? '' : '홈' } } } }
+                if (sel === '#screen option') return { async count() { return html.includes('RENDER_BROKEN') ? 0 : 7 } }
+                if (sel === '#featureMap') return {
                   async waitFor() {},
                   async click() {}
                 }
-                if (sel === '#stage [data-shape="끊김 한 줄"][role="status"]') return { async waitFor() { if (!offline) throw timeoutError('offline') } }
-                if (sel === '#stage [data-a="send"]') return {
+                if (sel === '.netline[role="status"]') return { async waitFor() { if (!offline) throw timeoutError('offline') } }
+                if (sel === '[data-part="input"] button[aria-label="보내기"]') return {
                   async waitFor() {},
                   async isDisabled() { return offline && !html.includes('OFFLINE_GUARD_BROKEN') },
                   async isEnabled() { return !offline || html.includes('OFFLINE_GUARD_BROKEN') },
@@ -291,11 +292,11 @@ exports.chromium = {
                     draft = ''
                   }
                 }
-                if (sel === '#tools [data-t="cd:"]') return {
+                if (sel === '.netline button') return {
                   async waitFor() { if (!offline) throw timeoutError('reconnect') },
                   async click() { if (!offline) throw timeoutError('reconnect'); offline = false }
                 }
-                if (sel === '#msg') return {
+                if (sel === '[data-part="input"] textarea') return {
                   async waitFor() {},
                   async fill(v) { draft = v },
                   async inputValue() { return draft },
@@ -310,8 +311,8 @@ exports.chromium = {
                     }
                   }
                 }
-                if (sel === '#log p.me') return { async count() { return messageCount } }
-                if (sel === '#fq') return {
+                if (sel === '[data-part="sent-message"]') return { async count() { return messageCount } }
+                if (sel === '#q') return {
                   async waitFor() {},
                   async fill(v) {
                     const prev = searchVal
@@ -325,19 +326,19 @@ exports.chromium = {
                   },
                   async inputValue() { return searchVal }
                 }
-                if (sel === '#fnd button.lk') return {
+                if (sel === '#grid article a.btn') return {
                   async count() {
                     if (searchVal === '__qa_nonexistent_screen_2257__') return html.includes('SEARCH_NEGATIVE_BROKEN') ? 1 : 0
                     return 3
                   }
                 }
-                if (sel === '#fnd b.num') return {
+                if (sel === '#count') return {
                   async textContent() {
-                    if (searchVal === '__qa_nonexistent_screen_2257__' && !html.includes('SEARCH_NEGATIVE_BROKEN')) return '0개'
-                    return '3개'
+                    if (searchVal === '__qa_nonexistent_screen_2257__' && !html.includes('SEARCH_NEGATIVE_BROKEN')) return '0개 중 0–0'
+                    return '3개 중 1–3'
                   }
                 }
-                if (sel === '#fnd tr') return {
+                if (sel === '#grid article') return {
                   filter({ hasText }) {
                     return {
                       locator() {
@@ -543,6 +544,25 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
   return { vitestLog, playwrightLog, viteLog }
 }
 
+test('official design assets select the catalog and require the feature and its pair',async()=>{
+  const {catalogFiles,planQa}=await import('./qa-scope.mjs')
+  const dir='docs/design/nara/'
+  const sources=['system/index.js','system/brand.js','design-system.html','Nara-피처맵.html','Nara-설정-비교.html','index.html']
+  const assets=new Set(sources)
+  for (const file of sources) {
+    const text=readFileSync(join(source,dir,file),'utf8')
+    for (const [,path] of text.matchAll(/["']((?:[\w-]+\/)*[\w-]+\.(?:js|css|svg|webp|png))["']/g)) assets.add(path)
+  }
+  const missing=[]
+  for (const file of assets) {
+    const path=dir+file
+    const plan=planQa({changes:[{path,status:'M',oldMode:'100644',newMode:'100644'}]})
+    if (!catalogFiles.includes(path)||plan.blocked||!plan.extra.includes('focused')||!plan.extra.includes('pair')) missing.push(path)
+    assert.ok(existsSync(join(source,path)),path)
+  }
+  assert.deepEqual(missing,[])
+})
+
 test('catalog changes run the current screens and hold a broken prototype independently of components',async t=>{
   const {cwd,commit,run}=setup(t)
   const dir='docs/design/nara/'
@@ -604,8 +624,22 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   assert.deepEqual([composerRun.result.state,composerRun.result.targets],['passed',['design-catalog']])
   assert.deepEqual(actions(),[['focused','attach']])
   resetCalls()
+  const control=commit(dir+'system/components/selection.css','.switch { width: 32px }\n')
+  const absent=run(control,{base:script})
+  assert.equal(absent.result.state,'held')
+  assert.deepEqual(actions(),[])
+  const targeted=run(control,{base:script,screens:'updates'})
+  assert.deepEqual([targeted.result.state,targeted.result.targets],['passed',['design-catalog']])
+  assert.deepEqual(actions(),[['focused','updates']])
+  assert.ok(readCalls().some(([mode,query])=>mode==='pair'&&query==='updates'))
+  resetCalls()
+  const shell=commit(dir+'gallery/phone-shell.js','const shell = true\n')
+  const reconnect=run(shell,{base:control,screens:'reconnect'})
+  assert.deepEqual([reconnect.result.state,reconnect.result.targets],['passed',['design-catalog','design-preview']])
+  assert.ok(reconnect.result.metrics.executed>=8)
+  resetCalls()
   const approvalsScript=commit(dir+'thread-approvals.js','const panel = true\n')
-  const approvalsRun=run(approvalsScript,{base:script})
+  const approvalsRun=run(approvalsScript,{base:shell})
   assert.deepEqual(approvalsRun.result.targets,['design-catalog'])
   assert.ok(approvalsRun.result.reasons.includes('uncovered:property:'+dir+'thread-approvals.js'))
   assert.ok(!approvalsRun.result.reasons.includes('failed:focused'))
@@ -1040,7 +1074,13 @@ test('modifying only docs/design/nara/app.js selects design-preview and runs foc
   const {cwd,evidence,commit,run}=setup(t)
   const setupBase=seedWebBase(commit,{
     'docs/design/nara/components.html':'<html><body>base</body></html>\n',
-    'docs/design/nara/app.js':'const state = 0\n'
+    'docs/design/nara/app.js':'const state = 0\n',
+    'docs/design/nara/check.mjs':`
+      import {readFileSync} from 'node:fs'
+      import assert from 'node:assert/strict'
+      assert.deepEqual(process.argv.slice(2),['pins','mirror'])
+      assert.match(readFileSync(new URL('app.js', import.meta.url),'utf8'),/state = 1/)
+    `
   })
   installFakeWebRuntime(cwd)
   const head=commit('docs/design/nara/app.js','const state = 1\n')
@@ -1050,4 +1090,8 @@ test('modifying only docs/design/nara/app.js selects design-preview and runs foc
   assert.deepEqual([pass.result.metrics.selected,pass.result.metrics.started,pass.result.metrics.passed,pass.result.metrics.missing],[2,2,2,0])
   assert.ok(pass.result.metrics.executed>=8)
   assert.equal(probeFolders(evidence).length,2)
+  const broken=commit('docs/design/nara/app.js','const state = 2\n')
+  const held=run(broken,{base:head})
+  assert.equal(held.result.state,'held')
+  assert.equal(held.result.metrics.passed<2,true)
 })

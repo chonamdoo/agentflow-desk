@@ -1,6 +1,8 @@
-# 공통 컴포넌트 21개 (버전 5)
+# Nara 공통 부품과 상태
 
-사람이 대화로 AI에게 일을 맡기는 제품의 화면 부품이다. 화면은 이것으로만 만든다. `늘`은 언제나 보이는 모양이고, `그럴 때만`은 그 일이 생겼을 때만 보인다.
+[디자인 시스템](design-system.html)에서 모양과 동작을 확인한다. [크기표](design-system.html?part=sizes)는 보이는 크기와 누를 수 있는 영역을 구분한다. [글자 규칙](design-system.html?part=text)은 이름 한 줄, 미리보기 두 줄, 비용·승인·실패 설명 전체를 적용한다. [모델별 모드](MODEL-MODES.md)는 입력창과 선택 목록에 함께 적용한다.
+
+이전 21개 분류는 부품의 역할을 찾는 색인이다. 한 분류가 여러 부품과 상태를 포함할 수 있다. `늘`은 언제나 보이는 모양이고, `그럴 때만`은 그 일이 생겼을 때만 보인다.
 
 ## 기기별 공통 부품 적용표
 
@@ -255,7 +257,7 @@
 
 ## 함께 쓰는 기본 조각
 
-소유자가 2026-12-30에 승인한 온보딩 기준 화면을 그리려고 더했다. 부품 21개의 ID는 그대로다. 원본은 [common-parts.js](common-parts.js)의 `NaraParts`와 [common-parts.css](common-parts.css) 하나다. 메인 시안과 `components.html`이 같은 파일을 읽는다. 아이콘 원본은 [icons.js](icons.js)의 `NaraIcons` 하나다. 화면마다 비슷한 조각이나 전용 CSS를 새로 만들지 않는다.
+소유자가 2026-12-30에 승인한 온보딩 기준 화면을 그리려고 더했다. 부품 21개의 ID는 그대로다. 원본은 [common-parts.js](common-parts.js)의 `NaraParts`와 [common-parts.css](common-parts.css) 하나다. 공식 시안과 부품 확인 화면은 같은 파일을 읽는다. 아이콘 원본은 [system/icons.js](system/icons.js)의 `NaraIcons` 하나다. 화면마다 비슷한 조각이나 전용 CSS를 새로 만들지 않는다.
 
 | 조각 | 원본 | 규칙 | 지금 쓰는 곳 | 다시 쓸 곳 |
 | --- | --- | --- | --- | --- |

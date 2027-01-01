@@ -1,361 +1,201 @@
-(() => {
-  const params = new URLSearchParams(window.naraParams || "");
-  if (params.get("accountBadge") !== "1") return;
-  const phone = params.get("phone");
-  const icon = (key, size = 16) => NaraIcons.paths[key] ? NaraIcons.icon(key, size) : "";
-  const html = value => String(value ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" })[c]);
-  const names = NaraAccountName;
-  const providers = [
-    { id: "codex", name: "Codex", models: ["GPT-6.3 Astra", "GPT-6.3", "GPT-6.2 Mini"] },
-    { id: "claude", name: "Claude", models: ["Opus 5.6", "Sonnet 5.6", "Haiku 5.6"] },
-    { id: "agy", name: "Antigravity", models: ["Gemini Neon", "Gemini Carbon", "Gemini Helium"] }
-  ];
-  const provider = id => providers.find(p => p.id === id);
-  const address = (p, id) => p + "/" + id;
-  const HOST_LABEL = "서버 기본 로그인";
+const NaraAccounts = (() => {
   const cases = {
-    multi:"여러 계정",
-    single:"한 계정",
-    collision:"이름 겹침",
-    unknown:"미확인",
-    host:"서버 기본 로그인",
-    hostLegacy:"서버 기본(이전 버전)",
-    hostSingle:"서버 기본만"
+    multi:{row:1103,label:"여러 계정"},
+    disconnected:{"label":"고른 계정 연결 끊김","notice":"고른 계정의 연결이 끊겼어요. 다시 로그인하거나 다른 계정을 골라 주세요.","detail":"다시 로그인","row":1151},
+    removed:{"label":"고른 계정 삭제","notice":"선택한 계정을 찾을 수 없어요. 다른 계정을 골라 주세요.","detail":"삭제됨","row":1151},
+    paused:{"label":"고른 계정 사용 중지","notice":"선택한 계정은 사용할 수 없어요. 다른 계정을 골라 주세요.","detail":"사용 중지","row":1151},
+    changed:{"label":"다른 곳에서 계정 변경","notice":"사용 중인 계정이 바뀌었어요. 현재 계정을 확인하고 다시 골라 주세요.","row":1151},
+    busy:{"label":"작업 중 전환 잠금","notice":"작업이 끝난 뒤 계정을 바꿀 수 있어요.","detail":"","locked":true,"row":1151},
+    offline:{"label":"서버 연결 끊김","notice":"연결이 끊겨 계정을 바꿀 수 없어요. 연결 후 다시 열어 주세요.","detail":"","locked":true,"row":1151},
+    single:{row:1104,label:"한 계정"},
+    collision:{row:1104,label:"이름 겹침"},
+    unknown:{row:1105,label:"계정 미확인"},
+    noAccount:{row:1295,label:"연결할 계정 없음"},
+    host:{row:1106,label:"서버 기본 로그인"},
+    hostLegacy:{row:1106,label:"서버 기본 · 이전 버전"},
+    hostSingle:{row:1107,label:"서버 기본만"},
   };
-  const initial = Object.hasOwn(cases, params.get("acctCase")) ? params.get("acctCase") : "multi";
-  const sample = (p, idx, alias, balance) => ({ id:p.slice(0, 2) + "-" + idx, alias, balance });
-  const byId = key => document.querySelector('[data-testid="nara-acct-' + key + '"]');
-  const focus = key => byId(key)?.focus({ preventScroll:true });
-  let active, accounts, scenario, draft, root, newAccount, previous, timer;
-
-  function reset(key) {
-    scenario = key;
-    const clash = key === "collision";
-    accounts = {
-      codex: [sample("codex",1,clash ? "업무-모바일개발팀" : "기본","5시간 72% 남음"),
-              sample("codex",2,clash ? "업무-결제정산팀" : "업무","주간 48% 남음")],
-      claude: [sample("claude",1,"기본","5시간 86% 남음"), sample("claude",2,"Eddie","주간 32% 남음")],
-      agy: [sample("agy",1,"연구","오늘 61% 남음")]
+  const views = { closed:{label:"입력창"}, "1":{label:"모델 선택"}, add:{label:"계정 추가"} };
+  const keys = ["codex","claude","agy","grok"];
+  const services = () => keys.map((id,i)=>({id,name:providerNames[i],models:providerModels[i],i}));
+  const sample = (i,n,alias,balance) => ({id:keys[i].slice(0,2)+"-"+n,alias,balance});
+  const initial = (example=urlParams.get("acctCase")) => {
+    const key = Object.hasOwn(cases,example) ? example : "multi";
+    const clash = key==="collision";
+    const accounts = [
+      [sample(0,1,clash?"업무-모바일개발팀":"기본","5시간 72% 남음"),sample(0,2,clash?"업무-결제정산팀":"업무","주간 48% 남음")],
+      [sample(1,1,"기본","5시간 86% 남음"),sample(1,2,"Eddie","주간 32% 남음")],
+      [sample(2,1,"연구","오늘 61% 남음")],
+      [sample(3,1,"업무","주간 80% 남음")],
+    ].map(list=>list.slice(0,["hostSingle","noAccount"].includes(key)?0:["single","host","hostLegacy"].includes(key)?1:list.length));
+    const {i,id,models} = services().find(item=>item.id===urlParams.get("acctProvider")) || services()[0];
+    const host = ["host","hostLegacy","hostSingle"].includes(key);
+    const account = {
+      id:key==="hostLegacy"?"default:"+id:host||key==="unknown"||!accounts[i].length?null:accounts[i][key==="multi" && accounts[i].length>1?1:0].id,
+      hostLoginInUse:host && key!=="hostLegacy",
     };
-    if (key === "single" || key === "host" || key === "hostLegacy") {
-      for (const p of providers) accounts[p.id].length = 1;
-    } else if (key === "hostSingle") {
-      for (const p of providers) accounts[p.id].length = 0;
-    }
-    const p = provider(params.get("acctProvider")) || providers[0];
-    const a = accounts[p.id];
-    const isHostCase = key === "host" || key === "hostLegacy" || key === "hostSingle";
-    active = {
-      p:p.id,
-      model:p.models[0],
-      id:key === "unknown" ? null : key === "hostLegacy" ? "default:" + p.id : isHostCase ? null : a[key === "multi" && a.length > 1 ? 1 : 0].id,
-      hostLoginInUse:isHostCase && key !== "hostLegacy"
+    const restriction = cases[key].notice ? cases[key] : null;
+    const pending = restriction && accounts[i].length>1 ? accounts[i][1].id : null;
+    if (pending && key==="removed") accounts[i].splice(1,1);
+    return {accounts,choice:{i,x:models[0],account,modes:[]},restriction,pending};
+  };
+  const active = () => urlParams.has("accountBadge");
+  const opening = () => active() && ["1","add"].includes(urlParams.get("acctOpen"));
+  const h = (...args) => React.createElement(...args);
+  const test = key => ({"data-testid":"nara-acct-"+key});
+  const idOf = choice => choice.i+"/"+(choice.account?.id || (choice.account?.hostLoginInUse?"@":"?"));
+  function describe(choice,accounts) {
+    const {i,x,account:{id,hostLoginInUse}} = choice;
+    const selected = NaraAccountName.badges(accounts[i]).find(a=>a.id===id);
+    const host = !selected && (id==="default:"+keys[i] || (id==null && hostLoginInUse===true));
+    const single = host ? !accounts[i].length : selected && accounts[i].length===1;
+    const type = single?"single":selected?"multi":host?"host":"unknown";
+    const name = single?"":selected?accounts[i].length>1?selected.alias:"":host?"서버 기본 로그인":"계정 미확인";
+    const badge = single?"":host?"@":!selected?"?":selected.badge;
+    const label = [x,name].filter(Boolean).join(" · ");
+    const info = type==="unknown"?{available:[],enabled:[],state:""}:ModelModes.modeSet(choice);
+    return {selected,type,badge,label,info,summary:providerNames[i]+" · "+label};
+  }
+  function Badge({ i, type, badge, code }) {
+    return h("span",{className:"naraAcctIconWrap","aria-hidden":true},
+      h(ProviderLogo,{i,n:19}),badge && h("span",{className:"naraAcctCornerBadge","data-badge-kind":type,...test(code)},badge));
+  }
+  function Trigger({ choice, phone, onOpen, disabled, accounts, more }) {
+    const { type,badge,label,info,summary } = describe(choice,accounts);
+    const current = info.enabled.length || info.available.length ? " · "+ModelModes.summary(info) : "";
+    if(more)return h(SettingRow,{title:"모델과 계정 선택",sub:summary+current,
+      art:h(Badge,{i:choice.i,type,badge,code:"corner-badge"}),onClick:onOpen,
+      trigger:{...test("trigger"),disabled,"aria-haspopup":"dialog","aria-label":"모델과 계정 선택 · "+summary+current,"data-part":"model-mode"}});
+    return h(Button,{ className:"model modePicker naraAcctTrigger",...test("trigger"),"data-part":"model-mode",
+      "aria-haspopup":"dialog",title:"모델과 계정 선택 · "+summary+current,onClick:onOpen,disabled },
+      h(Badge,{i:choice.i,type,badge,code:"corner-badge"}),
+      !phone && h(NaraText,{className:"naraAcctTriggerLabel",...test("trigger-label")},label),
+      h(ModelModes.Mark,{info,compact:phone}),!phone && h(Er,{size:14}));
+  }
+  function Add({i,accounts,cancel,save}) {
+    const [login,setLogin]=React.useState(()=>x1(i));
+    const service=login.provider;
+    const rows=React.useMemo(()=>accounts.map(list=>list.map(row=>[row.alias,"구독",null,"","",0,row.email||row.id+"@example.com"])),[accounts]);
+    const select=React.useCallback(value=>{if(value)setLogin(value);else cancel()},[cancel]);
+    NaraAccountFlow.useLogin(login,select,rows,false);
+    const list=accounts[service];
+    const result=NaraAccountName.validate(login.alias,list.map(row=>row.alias));
+    const preview=result.ok?sample(service,list.length+1,result.name,"사용량 미확인"):null;
+    const marker=preview && NaraAccountName.badges([...list,preview]).at(-1).badge;
+    const selector=h(NaraControls.Label,null,"서비스",h(NaraControls.Select,{...test("service"),value:keys[service],
+      disabled:["waiting","verifying"].includes(login.phase),onChange:event=>setLogin(x1(keys.indexOf(event.target.value)))},
+      services().map(({id,name})=>h(NaraControls.Option,{key:id,value:id},name))));
+    return h(eT,{login,setLogin:select,selector,accounts:rows[service],n:providerNames[service],cancel,
+      badge:marker?"아이콘에 표시할 글자 · "+marker:undefined,
+      onVerified:(name,email)=>save(service,{...preview,alias:name,email})});
+  }
+  function Panel({ currentModel, choose, dismiss, library }) {
+    const [store,updateStore]=library;
+    const { accounts }=store;
+    const activeChoice=currentModel?.account?currentModel:store.choice;
+    const access=NaraAccountFlow.access();
+    const locked = Boolean(store.restriction?.locked);
+    const [interrupted,hold]=React.useState(Boolean(store.restriction && (!store.visited || locked)));
+    const [draft,update]=React.useState(()=>interrupted && store.pending ?
+      {...activeChoice,account:{id:store.pending},modes:[]} : activeChoice);
+    const [adding,setAdd]=React.useState(access.manage && !locked && !store.visited && urlParams.get("acctOpen")==="add");
+    const [query,setQuery]=React.useState("");
+    const [added,setAdded]=React.useState(false);
+    const [detail,setDetail]=React.useState(false);
+    const current=describe(activeChoice,accounts);
+    const pending=describe(draft,accounts);
+    const same=choice=>idOf(choice)===idOf(activeChoice) && choice.x===activeChoice.x;
+    const dirty=!interrupted && pending.type!=="unknown" && (!same(draft) || pending.info.enabled.join()!==current.info.enabled.join());
+    const move=choice=>{
+      if(locked)return;
+      hold(false);
+      setQuery("");
+      setAdded(false);
+      setDetail(false);
+      update(same(choice)?activeChoice:{...choice,modes:[]});
     };
-  }
-  const choices = p => names.badges(accounts[p]);
-  const selected = s => choices(s.p).find(a => a.id === s.id);
-  const sessionKind = s => {
-    if (selected(s)) return "registered";
-    if (s.id === "default:" + s.p || (s.id == null && s.hostLoginInUse === true)) return "host";
-    return "unknown";
-  };
-  const showName = p => accounts[p].length > 1 || (p === active.p && sessionKind(active) === "host");
-  const hasProviderRegistered = p => accounts[p].length > 0;
-  const singleLayout = () => {
-    if (sessionKind(active) === "host") return !hasProviderRegistered(active.p);
-    return providers.every(item => accounts[item.id].length <= 1) && !!selected(active);
-  };
-  const accountLabel = s => {
-    const kind = sessionKind(s);
-    if (kind === "host") return hasProviderRegistered(s.p) ? HOST_LABEL : "";
-    if (kind === "unknown") return "계정 미확인";
-    return showName(s.p) ? selected(s).alias : "";
-  };
-  const label = s => {
-    const name = accountLabel(s);
-    return name ? s.model + " · " + name : s.model;
-  };
-  const summary = s => provider(s.p).name + " · " + label(s);
-  const badgeIcon = (p, a, key, kind) => {
-    const index = providers.findIndex(option => option.id === p);
-    const src = typeof FD !== "undefined" ? FD[index] : null;
-    const badgeKind = !kind || kind === "registered" ? (a ? "multi" : "unknown") : kind;
-    const badge = badgeKind === "host" ? "@" : badgeKind === "unknown" ? "?" : badgeKind === "single" ? "" : (a?.badge || "");
-    return `<span class="naraAcctIconWrap" aria-hidden="true">
-      ${src ? `<img class="naraAcctProviderImg" src="${html(src)}" alt="">` : html(provider(p).name[0])}
-      ${badge ? `<span class="naraAcctCornerBadge" data-testid="nara-acct-${key}" data-badge-kind="${badgeKind}">${html(badge)}</span>` : ""}
-    </span>`;
-  };
-
-  function syncComposer() {
-    const box = document.querySelector('[data-part="input"]:not(.voiceComposer)');
-    if (!box) return;
-    const handheld = box.classList.contains("phonewrite");
-    const line = handheld ? box : box.querySelector(".line");
-    if (!line) return;
-    const original = line.querySelector("button.model:not(.naraAcctTrigger)");
-    const single = singleLayout();
-    const activeKind = sessionKind(active);
-    const triggerBadgeKind = single ? "single" : activeKind;
-    if (original) {
-      original.hidden = !single;
-      if (single) {
-        const model = original.querySelector(".smallhide.cut");
-        if (model) model.textContent = " · " + active.model;
-        original.setAttribute("aria-haspopup", "dialog");
-        original.setAttribute("aria-expanded", String(!!root && !newAccount));
-        original.title = "모델 선택 · " + summary(active);
-        original.setAttribute("aria-label", original.title);
-      }
-      original.toggleAttribute("data-nara-acct-orig", !single);
-      if (!original.dataset.naraBound) {
-        original.dataset.naraBound = "1";
-        original.addEventListener("click", event => {
-          event.stopPropagation();
-          open(false, original);
-        });
-      }
-    }
-    let button = byId("trigger");
-    if (!button || !line.contains(button)) {
-      button = document.createElement("button");
-      button.type = "button";
-      button.className = "model naraAcctTrigger" + (handheld ? " naraAcctTriggerPhone" : "");
-      button.dataset.testid = "nara-acct-trigger";
-      button.setAttribute("aria-haspopup", "dialog");
-      button.onclick = () => open(false, button);
-      if (handheld) line.querySelector("textarea").after(button);
-      else if (original) original.after(button);
-      else line.querySelector(".grow")?.after(button);
-    }
-    button.hidden = single;
-    button.classList.toggle("isAndroid", phone === "android");
-    button.setAttribute("aria-expanded", String(!!root && !newAccount));
-    button.title = "모델과 계정 선택 · " + summary(active);
-    button.setAttribute("aria-label", button.title);
-    button.innerHTML = badgeIcon(active.p, selected(active), "corner-badge", triggerBadgeKind) +
-      `<span class="naraAcctTriggerLabel" data-testid="nara-acct-trigger-label">${html(label(active))}</span>` +
-      (handheld ? "" : icon("d", 14));
-    let controls = byId("demo-bar");
-    if (!controls) {
-      const host = document.querySelector(".historyLog, .scroll, .phonebody") || box.closest(".compose") || box;
-      controls = document.createElement("div");
-      controls.dataset.testid = "nara-acct-demo-bar";
-      controls.className = "naraAcctDemoBar";
-      controls.innerHTML = `<select aria-label="시안 상태">${Object.entries(cases).map(([id,text]) =>
-        `<option value="${id}" data-testid="nara-acct-case-${id}">${text}</option>`).join("")}</select>
-        <button type="button" data-testid="nara-acct-pick">모델 선택</button>
-        <button type="button" class="naraAcctDemoBtn" data-testid="nara-acct-add">${icon("plus")}계정 추가</button>`;
-      controls.querySelector("select").onchange = e => { reset(e.target.value); syncComposer(); };
-      controls.querySelector('[data-testid="nara-acct-add"]').onclick = e => open(true, e.currentTarget);
-      controls.querySelector('[data-testid="nara-acct-pick"]').onclick = e => open(false, e.currentTarget);
-      host.before(controls);
-    }
-    const pick = byId("pick");
-    pick.hidden = !single || !handheld;
-    pick.title = "모델 선택 · " + summary(active);
-    pick.setAttribute("aria-label", pick.title);
-    pick.setAttribute("aria-haspopup","dialog");
-    pick.setAttribute("aria-expanded",String(!!root && !newAccount));
-    controls.querySelector("select").value = scenario;
-    if (root && !previous?.isConnected) previous = openerFor(newAccount);
-  }
-
-  function openerFor(adding) {
-    if (adding) return byId("add");
-    const trigger = byId("trigger");
-    if (!trigger?.hidden) return trigger;
-    return document.querySelector('[data-part="input"] button.model:not(.naraAcctTrigger)') || byId("pick");
-  }
-
-  function close(message) {
-    root?.close();
-    root?.remove();
-    root = draft = null;
-    syncComposer();
-    const target = previous?.isConnected && !previous.hidden ? previous : openerFor(newAccount);
-    target?.focus({ preventScroll:true });
-    if (message) {
-      const toast = document.createElement("div");
-      toast.className = "naraAcctToast";
-      toast.dataset.testid = "nara-acct-toast";
-      toast.setAttribute("role","status");
-      toast.textContent = message;
-      document.body.append(toast);
-      clearTimeout(timer);
-      timer = setTimeout(() => toast.remove(), 2000);
-    }
-  }
-
-  function open(adding, opener) {
-    if (root) return;
-    byId("toast")?.remove();
-    previous = opener;
-    newAccount = adding;
-    draft = { ...active, query:"" };
-    root = document.createElement("dialog");
-    root.className = "naraAcctBackdrop" + (phone ? " isPhone" : "") + (phone === "android" ? " isAndroid" : "");
-    root.dataset.testid = "nara-acct-backdrop";
-    root.setAttribute("aria-labelledby","account-dialog-title");
-    root.oncancel = event => { event.preventDefault(); close(); };
-    root.onclick = event => { if (event.target === root) close(); };
-    document.body.append(root);
-    render();
-    root.showModal();
-    syncComposer();
-    focus(adding ? "name" : "dialog");
-  }
-
-  function render() {
-    const p = provider(draft.p);
-    const chosen = selected(draft);
-    const current = selected(active);
-    const dirty = sessionKind(draft) !== "unknown" && (active.p !== draft.p || active.id !== draft.id || active.model !== draft.model);
-    const title = newAccount ? "계정 추가" : "모델과 계정 선택";
-    root.innerHTML = `<div class="naraAcctDialog" tabindex="-1" data-testid="nara-acct-dialog">
-      ${phone ? '<div class="naraAcctGrab" aria-hidden="true"></div>' : ""}
-      <div class="naraAcctHead"><h2 id="account-dialog-title">${title}</h2>
-        <button type="button" class="naraAcctClose" data-testid="nara-acct-close" aria-label="닫기">${icon("x",18)}</button>
-      </div>
-      ${newAccount ? addForm(p) : picker(p, current, chosen, dirty)}
-      <div class="naraAcctFoot">
-        <button type="button" class="naraAcctBtnCancel" data-testid="nara-acct-cancel">취소</button>
-        <button type="button" class="naraAcctBtnApply" data-testid="nara-acct-apply" ${newAccount || !dirty ? "disabled":""}>${newAccount ? "추가" : "적용"}</button>
-      </div></div>`;
-    byId("close").onclick = byId("cancel").onclick = () => close();
-    if (newAccount) return connectForm();
-    byId("apply").onclick = () => {
-      if (!dirty) return;
-      active = { p:draft.p, id:draft.id, model:draft.model, hostLoginInUse:draft.hostLoginInUse };
-      close(label(active) + " 선택됨");
+    const switchTo=(i,id)=>move({i,x:i===draft.i?draft.x:providerModels[i][0],account:{id}});
+    const save=(i,item)=>{
+      updateStore({...store,accounts:accounts.map((list,n)=>n===i?[...list,item]:list)});
+      if(access.choose)switchTo(i,item.id);
+      setAdd(false);
+      setAdded(true);
     };
-    root.querySelectorAll("[data-key]").forEach(button => {
-      button.onclick = () => {
-        const [id, key] = button.dataset.key.split("/");
-        const same = id === draft.p;
-        draft = { p:id, id:key, model:same ? draft.model : provider(id).models[0], query:"" };
-        const target = button.dataset.testid;
-        render();
-        root.querySelector('[data-testid="' + target + '"]')?.focus();
-      };
+    const leave=()=>updateStore(now=>({...now,visited:true}));
+    const close=()=>{leave();dismiss()};
+    const switchMode=choice=>{if(!interrupted){leave();choose(choice)}};
+    const apply=()=>{if(dirty){leave();choose({...draft,modes:pending.info.enabled})}};
+    const shown=services().flatMap(({id,i,name})=>NaraAccountName.badges(accounts[i]).map(item=>{
+      const selected=draft.i===i && draft.account.id===item.id;
+      const reason = !access.choose && (i!==activeChoice.i||item.id!==activeChoice.account.id) ? "보기 전용" : item.id===store.pending ? store.restriction?.detail : "";
+      const title=[name,item.alias,reason].filter(Boolean).join(" · ");
+      return h(Button,{key:id+"/"+item.id,...test("rail-"+id+"-"+item.id),className:"naraAcctRailBtn",
+        "aria-pressed":selected,title,disabled:locked||Boolean(reason),onClick:()=>{if(interrupted||!selected)switchTo(i,item.id)}},
+        h(Badge,{i,badge:item.badge,code:"rail-badge-"+id+"-"+item.id,type:"multi"}),
+        h(NaraText,{className:"naraAcctRailText",policy:"preview"},title));
+    }));
+    const match=query.trim().toLowerCase();
+    const list=providerModels[draft.i].flatMap((model,index)=>{
+      const selected=model===draft.x;
+      const value=selected?draft:{...draft,x:model,modes:[]};
+      const {info}=describe(value,accounts);
+      if (!ModelModes.matches(value,providerNames[value.i],match,info))return [];
+      return h(SettingRow,{key:model,title:model,titlePolicy:"label",next:!selected&&info.available.length>0,trigger:{disabled:interrupted,...test("model-"+keys[draft.i]+"-"+index),"aria-pressed":selected},
+        sub:info.available.length?h(ModelModes.Mark,{info,showAvailable:!selected}):null,
+        onClick:()=>{if(!selected)move(value);if(pending.type!=="unknown" && info.available.length)setDetail(true)}},
+        selected && h(Tr,{size:16,"aria-label":"선택한 모델"}));
     });
-    const search = byId("search");
-    search.oninput = () => {
-      draft.query = search.value;
-      renderModels();
+    const setup=()=>{
+      const page=window.parent;
+      const target=new URL("Nara-설정-비교.html",page.location.href);
+      const query=new URLSearchParams(page.location.search);
+      for(const key of ["platform","device","layout","theme","size"])if(query.has(key))target.searchParams.set(key,query.get(key));
+      const mobile=query.get("platform")==="phone"||query.get("platform")==="mobileWeb";
+      target.searchParams.set("screen",mobile?"prefs":"accounts");
+      target.searchParams.set("accountSetup","empty");
+      if(mobile)target.searchParams.set("pref",query.get("device")==="web"||query.get("platform")==="mobileWeb"?"accounts":"profile");
+      page.location.assign(target.href);
     };
-    renderModels();
+    const missing=!shown.length&&pending.type==="unknown";
+    const show = current.info.enabled.length?" · "+ModelModes.summary(current.info):"";
+    const next = pending.info.enabled.length?" · "+ModelModes.summary(pending.info):"";
+    return h(ModalDialog,{cls:"other accountOptions",label:adding?"계정 추가":"모델과 계정 선택",dismiss:close,
+      trigger:test("backdrop")},
+      h("div",{className:"modalhead",...test("dialog")},
+        h("h2",null,adding?"계정 추가":"모델과 계정 선택"),
+        h("span",{className:"grow"}),
+        h(Button,{icon:or,title:"닫기",...test("close"),onClick:close})),
+      h("div",{className:"otherbody"},
+        adding ? h(Add,{i:draft.i,accounts,cancel:()=>setAdd(false),save}) :
+        missing ? h("div",{className:"modeEditor","data-part":"account-model-options","data-case":"no-account"},
+          h("div",{className:"modeEditorBody"},
+            h(SettingRow,{title:"연결된 계정이 없어요",sub:"설정에서 계정을 연결하면 쓸 수 있는 모델이 여기에 표시돼요.",next:false})),
+          h(FormActions,null,h(Button,{...test("cancel"),onClick:close},"취소"),
+            h(Button,{"data-testid":"model-picker-setup-shortcut",className:"primary",onClick:setup},"설정 열기"))) :
+        detail ? h(ModelModes.Editor,{choice:draft,previous:activeChoice,accounts:[],onBack:()=>setDetail(false),
+          onApply:switchMode,accountLabel:pending.selected?.alias || (pending.type==="host"?"서버 기본 로그인":"")}) :
+        h("div",{className:"modeEditor","data-part":"account-model-options"},
+          h("div",{className:"modeEditorBody"},
+            h("div",{className:"naraAcctSummaryRow",...test("current-summary")},
+              h("strong",null,"사용 중"),h(Badge,{i:activeChoice.i,type:current.type,badge:current.badge,code:"active"}),
+              h("span",null,current.summary+show)),
+            h("div",{className:"naraAcctBody"},
+              h("div",{className:"naraAcctRail",role:"group","aria-label":"제공자와 계정"},
+                shown.length?shown:h("span",{className:"naraAcctNotice",...test("empty-rail")},"등록한 계정이 없어요."),
+                access.manage?h(Button,{className:"naraAcctAdd",...test("add"),disabled:locked,onClick:()=>setAdd(true)},"계정 추가"):h("span",{className:"naraAcctNotice"},"계정 관리는 소유자 권한이 필요해요.")),
+              h("div",{className:"naraAcctCol"},
+                h("div",{className:"naraAcctColHead"},providerNames[draft.i],pending.selected?" · "+pending.selected.alias:""),
+                pending.type==="host" && h("div",{className:"naraAcctNotice",role:"status",...test("host-notice")},"서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요."),
+                !interrupted && pending.type==="unknown" && h("div",{className:"naraAcctNotice",role:"status",...test("unknown-notice")},"계정을 확인할 수 없어요. 사용할 계정을 골라 주세요."),
+                h(SearchInput,{value:query,set:setQuery,hint:"모델 또는 모드 검색",...test("search")}),
+                h("div",{className:"modeList naraAcctList",role:"group","aria-label":"모델 목록"},
+                  list.length?list:h("p",{className:"modeNote",role:"status"},"일치하는 모델이 없어요.")),
+                !interrupted && pending.selected && h("span",{className:"naraAcctBalance"},pending.selected.balance))),
+            dirty && !same(draft) && current.info.enabled.length>0 && h("p",{className:"modeNote"},"기존 모드가 새 계정이나 모델에 자동으로 적용되지는 않아요.")),
+          h("div",{className:"naraAcctPending",...test("preview-status"),role:interrupted?"alert":"status"},
+            interrupted?store.restriction.notice:dirty?(added?"계정을 추가했어요. ":"")+"적용할 선택 · "+pending.summary+next:""),
+          h(FormActions,null,h(Button,{...test("cancel"),onClick:close},"취소"),
+            h(Button,{...test("apply"),className:"primary",disabled:!dirty,onClick:apply},"적용")))));
   }
-
-  function picker(p, current, chosen, dirty) {
-    const rail = providers.flatMap(item => choices(item.id).map(a => {
-      const on = item.id === p.id && a.id === draft.id;
-      const title = item.name + (showName(item.id) ? " · " + a.alias : "");
-      return `<button type="button" class="naraAcctRailBtn" data-key="${address(item.id,a.id)}"
-        data-testid="nara-acct-rail-${item.id}-${a.id}" title="${html(title)}" aria-label="${html(title)}" aria-pressed="${on}">
-        ${badgeIcon(item.id, a, "row-badge-" + a.id)}<span class="naraAcctRailText">${html(showName(item.id) ? a.alias : item.name)}</span>
-      </button>`;
-    })).join("");
-    const activeKind = sessionKind(active);
-    const draftKind = sessionKind(draft);
-    const activeBadgeKind = singleLayout() ? "single" : activeKind;
-    const heading = accountLabel(draft);
-    const notice = draftKind === "host" && hasProviderRegistered(draft.p)
-      ? '<div class="naraAcctNotice" data-testid="nara-acct-host-notice" role="status">서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요.</div>'
-      : draftKind === "unknown"
-        ? '<div class="naraAcctNotice" data-testid="nara-acct-unknown-notice" data-tone="warn" role="status">계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.</div>'
-        : "";
-    return `<div class="naraAcctSummaryStrip">
-        <div class="naraAcctSummaryRow" data-testid="nara-acct-current-summary">
-          <strong>사용 중</strong>${badgeIcon(active.p,current,"active",activeBadgeKind)}
-          <span class="naraAcctSummaryText">${html(summary(active))}</span></div>
-      </div>
-      <div class="naraAcctBody">
-        <div class="naraAcctRail" role="group" aria-label="제공자와 계정">${rail || '<div class="naraAcctNotice" data-testid="nara-acct-empty-rail">등록된 계정이 없어요.</div>'}</div>
-        <div class="naraAcctCol">
-          <div class="naraAcctColHead" aria-live="polite">${html(p.name)}${heading ? " · " + html(heading) : ""}</div>
-          ${notice}
-          <label class="naraAcctSearchWrap">${icon("search",15)}<input type="search" data-testid="nara-acct-search" placeholder="모델 검색" aria-label="모델 검색" autocomplete="off" value="${html(draft.query)}"></label>
-          <div class="naraAcctList" role="group" aria-label="모델 목록"></div>
-          ${chosen ? `<div class="naraAcctBalance">${html(chosen.balance)}</div>` : ""}
-        </div>
-      </div>
-      <div class="naraAcctPending" data-testid="nara-acct-preview-status" role="status">${dirty ? (draft.added ? "계정을 추가했어요. " : "") + "적용할 선택 · " + html(summary(draft)) : ""}</div>`;
-  }
-
-  function renderModels() {
-    const p = provider(draft.p);
-    const list = root.querySelector(".naraAcctList");
-    list.replaceChildren();
-    p.models.forEach((model,index) => {
-      if (!model.toLowerCase().includes(draft.query.trim().toLowerCase())) return;
-      const on = model === draft.model;
-      const button = document.createElement("button");
-      button.className = "naraAcctRow";
-      button.type = "button";
-      button.dataset.testid = "nara-acct-model-" + p.id + "-" + index;
-      button.setAttribute("aria-pressed",String(on));
-      button.innerHTML = `<span>${html(model)}</span>${on ? icon("ok",17) : ""}`;
-      button.onclick = () => {
-        draft.model = model;
-        const value = button.dataset.testid;
-        render();
-        root.querySelector('[data-testid="' + value + '"]')?.focus();
-      };
-      list.append(button);
-    });
-    if (!list.childElementCount) list.textContent = "일치하는 모델이 없어요.";
-  }
-
-  function addForm(p) {
-    return `<form class="naraAcctForm" data-part="form">
-      <label>서비스<select data-testid="nara-acct-service">${providers.map(item =>
-        `<option value="${item.id}" ${item.id === p.id ? "selected":""}>${html(item.name)}</option>`).join("")}</select></label>
-      <label>계정 이름 (필수)<input type="text" data-testid="nara-acct-name" required autocomplete="off" placeholder="예) 업무용" aria-describedby="account-hint"></label>
-      <div id="account-hint" role="status"></div>
-    </form>`;
-  }
-
-  function connectForm() {
-    const input = byId("name"), select = byId("service"), submit = byId("apply");
-    const validate = () => {
-      const result = names.validate(input.value,accounts[select.value].map(a => a.alias));
-      submit.disabled = !result.ok;
-      input.setAttribute("aria-invalid", String(!!input.value && !result.ok));
-      root.querySelector("#account-hint").textContent = result.ok
-        ? accounts[select.value].length ? "아이콘에 표시할 글자 · " + names.badges([...accounts[select.value], sample(select.value, accounts[select.value].length + 1, result.name)]).at(-1).badge : "이 이름을 사용할 수 있어요."
-        : input.value ? result.msg : "이 계정을 구분할 이름을 14자 이내로 입력해 주세요.";
-      return result;
-    };
-    let composing = false;
-    input.oncompositionstart = () => { composing = true; submit.disabled = true; };
-    input.oncompositionend = () => { composing = false; validate(); };
-    input.oninput = () => { if (!composing) validate(); };
-    select.onchange = validate;
-    validate();
-    const save = () => {
-      if (composing) return;
-      const result = validate();
-      if (!result.ok) return;
-      const p = select.value;
-      const a = sample(p,accounts[p].length + 1,result.name,"사용량 미확인");
-      accounts[p].push(a);
-      close();
-      open(false,openerFor(false));
-      draft = { p, id:a.id, model:p === active.p ? active.model : provider(p).models[0], query:"", added:true };
-      render();
-      focus("rail-" + p + "-" + a.id);
-    };
-    input.form.onsubmit = e => { e.preventDefault(); if (!composing) save(); };
-    submit.onclick = save;
-  }
-
-  reset(initial);
-  const observer = new MutationObserver(() => {
-    if ((!byId("trigger") || !byId("demo-bar")) && document.querySelector('.phonewrite textarea, .compose .line > button.model')) syncComposer();
-  });
-  observer.observe(document.body, { childList:true, subtree:true });
-  syncComposer();
-  if (params.get("acctOpen") === "1") open(false,openerFor(false));
-  if (params.get("acctOpen") === "add") open(true,openerFor(true));
+  return { cases, views, initial, active, opening, Trigger, Panel };
 })();

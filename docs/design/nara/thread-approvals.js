@@ -4,50 +4,21 @@
   let initialCount = 4;
   const sampleItems = [
     {
-      id: "apr-thread-1",
-      title: "외부 파일 수정 및 명령 실행 승인 #1",
-      meta: "권한 요청 · 작업 폴더 밖 쓰기",
-      reason: [
-        "작업 폴더 밖 파일을 변경하고 명령을 실행하기 전에 사람 확인이 필요합니다.",
-        "대상 경로: /tmp/af-export/summary-01.csv (기존 요약 파일을 덮어씁니다)",
-        "함께 실행할 검사: 원격 작업 폴더의 테스트 결과와 파일 정합성을 확인합니다.",
-        "되돌리기 여부: 외부 경로에 쓴 파일은 자동 복구되지 않으므로 내용을 먼저 확인해 주세요."
-      ].join("\n")
+      id:"apr-thread-1",title:"요약 파일 덮어쓰기",meta:"폴더 밖에 저장",
+      reason:"작업 폴더 밖의 /tmp/af-export/summary-01.csv를 새 요약으로 덮어써요. 이전 파일은 자동으로 복구할 수 없어요.",
     },
     {
-      id: "apr-thread-2",
-      title: "외부 파일 수정 및 명령 실행 승인 #2",
-      meta: "권한 요청 · 원격 테스트 실행",
-      reason: [
-        "공유 시험 환경에서 통합 검사를 실행하고 로그 파일을 저장하기 전에 확인이 필요합니다.",
-        "대상 경로: /tmp/af-export/check-02.log",
-        "예상 영향: 실행 중에는 다른 대기 작업이 같은 임시 폴더를 잠깐 사용할 수 없습니다.",
-        "확인하지 못한 것: 현재 원격 디스크 여유 공간은 실행 직전에 다시 검사합니다."
-      ].join("\n")
+      id:"apr-thread-2",title:"공유 환경에서 검사",meta:"원격 명령 실행",
+      reason:"통합 검사를 실행하고 /tmp/af-export/check-02.log에 결과를 저장해요. 검사 중에는 같은 임시 폴더를 다른 작업에서 쓸 수 없어요.",
     },
     {
-      id: "apr-thread-3",
-      title: "외부 파일 수정 및 명령 실행 승인 #3",
-      meta: "권한 요청 · 산출물 내보내기",
-      reason: [
-        "검토 결과를 바깥 폴더로 내보내고 요약 문서를 함께 생성하기 전에 사람 확인이 필요합니다.",
-        "대상 경로: /tmp/af-export/review-03.md",
-        "포함 범위: 변경 파일 목록, 실패 없는 검사 요약, 후속 점검 항목만 담습니다.",
-        "개인 정보나 인증 토큰은 포함하지 않습니다."
-      ].join("\n")
+      id:"apr-thread-3",title:"검토 문서 내보내기",meta:"폴더 밖에 저장",
+      reason:"변경한 파일 목록, 통과한 검사와 남은 확인 항목을 /tmp/af-export/review-03.md에 저장해요. 개인 정보와 로그인 정보는 제외해요.",
     },
     {
-      id: "apr-thread-4",
-      title: "외부 파일 수정 및 명령 실행 승인 #4",
-      meta: "권한 요청 · 마지막 일괄 반영",
-      reason: [
-        "앞선 요청과 같은 규칙으로 마지막 산출물을 외부 경로에 반영하기 전에 확인이 필요합니다.",
-        "대상 경로: /tmp/af-export/final-04.json (자동 반영 대상이 아님)",
-        "함께 바뀌는 것: 이전 시점의 임시 결과 목록이 새 요약 기준으로 교체됩니다.",
-        "되돌리기 여부: 승인한 뒤에는 수동으로 이전 파일을 복원해야 합니다.",
-        "스크롤 맨 아래에서 이 마지막 승인 버튼이 가려지지 않고 눌리는지 확인합니다."
-      ].join("\n")
-    }
+      id:"apr-thread-4",title:"결과 목록 교체",meta:"폴더 밖에 저장",
+      reason:"/tmp/af-export/final-04.json의 임시 결과 목록을 새 요약으로 바꿔요. 이전 파일을 되찾으려면 직접 복원해야 해요.",
+    },
   ];
 
   let items = [];
@@ -229,7 +200,7 @@
 
     headingEl = document.createElement("h3");
     headingEl.tabIndex = -1;
-    headingEl.textContent = "확인할 요청";
+    headingEl.textContent = params.get("readOnly")==="1" ? "승인 요청 · 보기 전용" : "확인할 요청";
 
     const controls = document.createElement("div");
     controls.className = "naraApprovalsHeadControls";
@@ -302,42 +273,9 @@
     const list = document.createElement("div");
     list.className = "naraApprovalsList";
     items.forEach((item, index) => {
-      const card = document.createElement("section");
-      card.className = "inputProof naraApprovalCard";
-      card.dataset.part = "ask";
-      card.dataset.approvalId = item.id;
-      card.setAttribute("aria-label", item.title);
-
-      const top = document.createElement("div");
-      top.className = "between";
-      const title = document.createElement("b");
-      title.className = "naraApprovalTitle";
-      title.textContent = item.title;
-      const meta = document.createElement("span");
-      meta.className = "naraApprovalMeta";
-      meta.textContent = item.meta;
-      top.append(title, meta);
-
-      const reason = document.createElement("p");
-      reason.className = "naraApprovalReason";
-      reason.textContent = item.reason;
-
-      const actions = document.createElement("div");
-      actions.className = "proofActions";
-      const deny = document.createElement("button");
-      deny.type = "button";
-      deny.textContent = "거절";
-      deny.dataset.action = "deny";
-      deny.addEventListener("click", event => decide(item, index, "deny", "거절함", event));
-      const approve = document.createElement("button");
-      approve.type = "button";
-      approve.className = "primary";
-      approve.textContent = "승인";
-      approve.dataset.action = "approve";
-      approve.addEventListener("click", event => decide(item, index, "approve", "승인함", event));
-      actions.append(deny, approve);
-
-      card.append(top, reason, actions);
+      const request = { ...item, time: "오후 1:25까지 · 이 요청에만 적용" };
+      const card = NaraApproval.card(TeamWork.node, request, null, (action, event) =>
+        decide(item, index, action, action === "approve" ? "승인함" : "거절함", event));
       list.append(card);
     });
     frag.append(list);
@@ -348,7 +286,7 @@
   };
 
   const decide = (item, index, action, outcome, event) => {
-    if (event && event.detail === 0 && repeatBlocked) return;
+    if (!item.canDecide || !items.includes(item) || (event && event.detail === 0 && repeatBlocked)) return;
     pendingFocus = { index, action };
     items = items.filter(entry => entry.id !== item.id);
     statusText = items.length
@@ -438,7 +376,11 @@
     params = new URLSearchParams(window.naraParams || location.search);
     if (params.get("approvalsView") !== "1") return;
     initialCount = params.get("approvals") === "1" ? 1 : 4;
-    items = sampleItems.slice(0, initialCount);
+    const canDecide = params.get("readOnly") !== "1";
+    items = sampleItems.slice(0, initialCount).map(({id,title,meta,reason}) => ({
+      id,title,meta,canDecide,input:canDecide ? reason : null,
+      summary:"상세 내용은 승인 권한이 있는 기기에서 확인하세요.",
+    }));
     lastMineCount = countMineMessages();
     window.addEventListener("keyup", event => {
       heldKeys.delete(event.key);

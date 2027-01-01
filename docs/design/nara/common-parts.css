@@ -459,12 +459,13 @@
 }
 
 .npg[data-touch] :is(.b, .nst button, .icon) {
-  min-height: var(--sz-control-lg);
+  min-height: var(--control-hit, var(--sz-touch-ios));
+  min-width: var(--control-hit, var(--sz-touch-ios));
 }
 
 .npg[data-touch] .icon {
-  width: var(--sz-control-lg);
-  min-width: var(--sz-control-lg);
+  width: var(--control-hit, var(--sz-touch-ios));
+  min-width: var(--control-hit, var(--sz-touch-ios));
 }
 
 .npg[data-touch] .nst li > button {

@@ -1,40 +1,53 @@
 <!doctype html>
 <html lang="ko">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Nara 시안</title>
-<link rel="stylesheet" href="composer.css">
-<link rel="stylesheet" href="common-parts.css">
-<link rel="stylesheet" href="ui.css">
-<body>
-<div class="tools" id="tools" aria-label="검토 도구"></div>
-<div class="stage" id="stage"></div>
-<script src="icons.js"></script>
-<script src="common-parts.js"></script>
-<script src="data.js"></script>
-<script src="parts.js"></script>
-<script src="examples.js"></script>
-<script src="states.js"></script>
-<script src="kit.js"></script>
-<script src="live.js"></script>
-<script src="mirror.js"></script>
-<script src="activity.js"></script>
-<script src="host.js"></script>
-<script src="secret.js"></script>
-<script src="ux.js"></script>
-<script src="question.js"></script>
-<script src="screens.js"></script>
-<script src="screens-2.js"></script>
-<script src="screens-3.js"></script>
-<script src="screens-4.js"></script>
-<script src="rotate.js"></script>
-<script src="account-name.js"></script>
-<script src="remote-login.js"></script>
-<script src="model.js"></script>
-<script src="usage.js"></script>
-<script src="situations.js"></script>
-<script src="scenarios.js"></script>
-<script src="phone-lock.js"></script>
-<script src="app.js"></script>
-</body>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nara 공식 시안과 공통 부품</title>
+<p><a href="Nara-설정-비교.html">공식 시안</a> · <a href="design-system.html">공통 부품</a> · <a href="Nara-피처맵.html">피처맵</a></p>
+<script>
+const q = new URLSearchParams(location.search)
+const parts = {
+  shell:"shell", head:"shell", dock:"shell", sheet:"controls", msg:"messages", input:"modelModes",
+  ask:"actions", run:"orchestration", flow:"orchestration", out:"orchestration", note:"text", row:"text",
+  view:"shell", sift:"controls", sent:"messages", hist:"messages", num:"usage", cal:"usage",
+  pick:"controls", form:"controls", stop:"actions",
+}
+const tabs = { sn:"동작 대조", st:"세부 동작", mp:"최신 시안", fn:"피처맵", rs:"동작 대조" }
+const devices = { Mac:"mac", 웹:"web", Android:"android", iPhone:"ios", "모바일 웹":"mobileWeb" }
+const dev = q.get("dev")
+const platform = devices[dev] || q.get("platform") || (innerWidth < 600 ? "ios" : "mac")
+const phone = ["ios","android","phone","mobileWeb"].includes(platform)
+const tab = q.get("tab")
+const part = q.get("part") || q.get("mark") || location.hash.match(/^#pc-([a-z]+)/)?.[1]
+if (q.has("light") && !q.has("theme")) q.set("theme",q.get("light")==="1"?"light":"dark")
+let target
+if (part || tab==="gal") {
+  target = new URL("design-system.html",location.href)
+  q.set("part",Object.hasOwn(parts,part) ? parts[part] : part || "basics")
+  q.set("platform",platform==="phone" ? q.get("layout")==="a"?"android":"ios" : platform)
+} else if (Object.hasOwn(tabs,tab) && !q.has("example")) {
+  target = new URL("Nara-피처맵.html",location.href)
+  target.hash = tabs[tab]
+} else {
+  target = new URL("index.html",location.href)
+  if (q.has("sx") && !q.has("example")) q.set("example",q.get("sx"))
+  if (q.has("at") || q.has("sheet") || q.has("example")) {
+    if (!dev) q.set("dev",Object.keys(devices).find(k=>devices[k]===platform) || (phone?"iPhone":"Mac"))
+  } else {
+    if (!q.has("screen")) {
+      const job = q.get("job")
+      const bot = job==="J21" || job==="J30"
+      q.set("screen",bot?"botHeader":q.get("cd")==="empty"&&!phone?"threadEmpty":phone?"paired":"chat")
+      if (bot) q.set("botName",job==="J21"?"냉장고 봇":"입금 봇")
+    }
+    q.set("platform",phone?"phone":platform)
+    if (!q.has("layout")) q.set("layout",platform==="android"?"a":"b")
+    if (platform==="mobileWeb") q.set("device","web")
+  }
+}
+if (phone && q.get("ls")==="1" && !q.has("size")) q.set("size","667x375")
+for (const key of ["tab","light","mark","job","ls","bare","sx"]) q.delete(key)
+target.search = q.toString()
+location.replace(target.href)
+</script>
 </html>

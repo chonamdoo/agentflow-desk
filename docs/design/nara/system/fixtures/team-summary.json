@@ -1,0 +1,221 @@
+{
+  "taskChildren": {
+    "pm": {},
+    "tasks": [
+      {
+        "children": {
+          "running": 1,
+          "waiting": 1,
+          "blocked": 1,
+          "done": 1,
+          "failed": 1,
+          "cancelled": 1,
+          "unconfirmed": 1
+        },
+        "team": {
+          "state": "running",
+          "stopReason": null,
+          "usedTokens": 312000,
+          "limitTokens": 1000000,
+          "usageComplete": true
+        }
+      }
+    ]
+  },
+  "taskIncomplete": {
+    "pm": {},
+    "tasks": [
+      {
+        "unobserved": [
+          "todo",
+          "children",
+          "changedFiles"
+        ],
+        "team": {
+          "state": "running",
+          "stopReason": null,
+          "usedTokens": 8200,
+          "limitTokens": 1000000,
+          "usageComplete": false
+        }
+      }
+    ]
+  },
+  "pmSummary": {
+    "pm": {
+      "children": {
+        "running": 2,
+        "waiting": 0,
+        "blocked": 0,
+        "done": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "unconfirmed": 0
+      },
+      "team": {
+        "state": "running",
+        "stopReason": null,
+        "usedTokens": 312000,
+        "limitTokens": 1000000,
+        "usageComplete": true
+      }
+    },
+    "tasks": []
+  },
+  "pmNotification": {
+    "pm": {
+      "children": {
+        "running": 2,
+        "waiting": 0,
+        "blocked": 0,
+        "done": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "unconfirmed": 0
+      },
+      "team": {
+        "state": "running",
+        "stopReason": null,
+        "usedTokens": 312000,
+        "limitTokens": 1000000,
+        "usageComplete": true
+      }
+    },
+    "tasks": []
+  },
+  "pmActiveAndPrevious": {
+    "pm": {
+      "children": {
+        "running": 1,
+        "waiting": 1,
+        "blocked": 1,
+        "done": 1,
+        "failed": 1,
+        "cancelled": 1,
+        "unconfirmed": 1
+      },
+      "team": {
+        "state": "running",
+        "stopReason": null,
+        "usedTokens": 312000,
+        "limitTokens": 1000000,
+        "usageComplete": true
+      }
+    },
+    "tasks": []
+  },
+  "pmNone": {
+    "pm": {
+      "children": {
+        "running": 0,
+        "waiting": 0,
+        "blocked": 0,
+        "done": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "unconfirmed": 0
+      },
+      "team": null
+    },
+    "tasks": []
+  },
+  "pmNotObserved": {
+    "pm": {
+      "unobserved": [
+        "children",
+        "todo",
+        "changedFiles"
+      ],
+      "team": null
+    },
+    "tasks": []
+  },
+  "pmOlder": {
+    "pm": {},
+    "tasks": []
+  },
+  "pmCountRefresh": {
+    "pm": {
+      "children": {
+        "running": 2,
+        "waiting": 0,
+        "blocked": 0,
+        "done": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "unconfirmed": 0
+      },
+      "team": {
+        "state": "running",
+        "stopReason": null,
+        "usedTokens": 320010,
+        "limitTokens": 1000000,
+        "usageComplete": true
+      }
+    },
+    "tasks": []
+  },
+  "pmAtLimit": {
+    "pm": {
+      "children": {
+        "running": 0,
+        "waiting": 0,
+        "blocked": 0,
+        "done": 1,
+        "failed": 0,
+        "cancelled": 1,
+        "unconfirmed": 0
+      },
+      "team": {
+        "state": "stopped",
+        "stopReason": "budget",
+        "usedTokens": 1000000,
+        "limitTokens": 1000000,
+        "usageComplete": true
+      }
+    },
+    "tasks": []
+  },
+  "pmFresh": {
+    "pm": {
+      "children": {
+        "running": 0,
+        "waiting": 0,
+        "blocked": 0,
+        "done": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "unconfirmed": 0
+      },
+      "team": {
+        "state": "running",
+        "stopReason": null,
+        "usedTokens": 0,
+        "limitTokens": 1000000,
+        "usageComplete": true
+      }
+    },
+    "tasks": []
+  },
+  "pmChildren": {
+    "pm": {
+      "children": {
+        "running": 2,
+        "waiting": 0,
+        "blocked": 0,
+        "done": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "unconfirmed": 0
+      },
+      "team": {
+        "state": "running",
+        "stopReason": null,
+        "usedTokens": 312000,
+        "limitTokens": 1000000,
+        "usageComplete": true
+      }
+    },
+    "tasks": []
+  }
+}

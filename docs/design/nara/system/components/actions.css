@@ -1,0 +1,34 @@
+.textActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--s4u);
+  min-width: 0;
+}
+:is(.textActions,.flowBody) .textAction,
+button.textAction[data-control="text-action"] {
+  min-width:min(100%,var(--hit,var(--sz-button-min)));
+  min-height: var(--hit, var(--in));
+  color: var(--fg2);
+  font-size: var(--t2);
+  padding-inline: 0;
+  background: transparent;
+  font-weight: 550;
+  white-space: normal;
+  max-width: 100%;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.textAction[data-priority="primary"] { color: var(--blue); }
+.textActions > .textAction + .textAction,
+.textActions > .textAction[data-priority="primary"]:only-child { margin-inline-start: auto; }
+.textAction:enabled:hover {
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: var(--s1u);
+}
+
+button.textAction {
+  min-inline-size:min(100%,var(--control-hit,var(--sz-button-min)));
+  justify-content:center;
+}

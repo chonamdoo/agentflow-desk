@@ -11,6 +11,45 @@
   border-radius: calc(var(--sz-composer-radius) + var(--s2u));
 }
 
+[data-part="input"].phonewrite { flex-wrap:nowrap; }
+.flowPhone [data-part="input"].phonewrite { margin-inline:0; padding-inline:var(--s0_5u); }
+[data-part="input"].phonewrite > .icon.phoneSubmit {
+  flex:0 0 var(--sz-button-hit-max);
+  min-width:var(--sz-button-hit-max);
+  min-height:var(--sz-button-hit-max);
+  max-width:var(--sz-button-hit-max);
+  max-height:var(--sz-button-hit-max);
+}
+[data-part="input"].phonewrite[data-density] > textarea {
+  min-inline-size:0;
+  flex:1 1 auto;
+  min-block-size:var(--control-hit,var(--sz-button-min));
+  align-content:center;
+  padding-block:0;
+  max-height:3lh;
+}
+@media (max-height:400px) {
+  [data-part="input"].phonewrite[data-density] > textarea { max-height:2lh; }
+}
+[data-part="input"].phonewrite > textarea:placeholder-shown {
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.phone [data-part="input"].phonewrite:has(textarea:not(:placeholder-shown)) { padding-block:var(--s1u); }
+dialog.composerTools {
+  margin:auto auto 0;
+  padding:0;
+  width:min(var(--sz-compose-menu),100vw);
+  max-width:100%;
+  max-height:calc(100dvh - var(--s3u));
+  border-radius:var(--r4) var(--r4) 0 0;
+  background:var(--bg);
+}
+.composerTools .inside { padding:var(--s2u) var(--s4u) max(env(safe-area-inset-bottom),var(--s4u)); }
+.composerTools .flowBar { justify-content:space-between; align-items:center; }
+.composerTools .row { min-height:var(--hit); }
+.composerTools .row > .grow { min-inline-size:0; }
 .voiceComposer {
   display: grid;
   gap: var(--s3u);

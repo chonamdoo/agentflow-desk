@@ -20,7 +20,73 @@ export const catalogScreens = {
   'settings-usage-time': ['usageTime']
 }
 
+const brandAssets = ['nara-logo.svg', 'provider-agy.png', 'provider-claude.png', 'provider-codex.webp', 'service-gmail.svg', 'service-slack.svg']
 export const catalogFiles = [
+  'docs/design/nara/design-system.html',
+  ...brandAssets.map(name => 'docs/design/nara/gallery/images/'+name),
+  ...[
+    'menu-examples.js','model-handoff.js','status.js'
+  ].map(file => `docs/design/nara/gallery/${file}`),
+  'docs/design/nara/message-actions.css',
+  'docs/design/nara/message-actions.js',
+  ...[
+    'catalog.css','catalog.js','feature-checks.js','index.js','layout.js','screens.js','specimens.js'
+  ].map(file => `docs/design/nara/system/${file}`),
+  ...[
+    'account-flow.js','actions.css','actions.js','agent-skills.js','bot-face.js','bot-guidance.js',
+    'bot-loop.js','bot-workspace.css','bot-workspace.js','button.js','completion.js','composer.js',
+    'computer-access.css','computer-access.js','controls.css','controls.js','conversation-settings.js',
+    'device-settings.js','dialog.js','flows.css','flows.js','form.js','group-members.js','improvement.js',
+    'model-handoff.css','model-handoff.js','model-modes.css','model-modes.js','navigation-footer.js',
+    'navigation.js','notification-save.js','preferences.js','project-review.js','project-study.js',
+    'provider-logo.js','provider-setup.js','recovery.js','search.js','selection.css','selection.js',
+    'sent-message.css','sent-message.js','settings-cases.js','settings-detail.css','settings-detail.js',
+    'settings-row.js','shell.css','shell.js','sidebar.js','skill-access.js','skill-evaluation.js',
+    'skill-evidence.js','skill-samples.js','skill-selection.js','study-data.js','study-plans.js',
+    'surfaces.js','team-cases.js','team.css','team.js','text.css','text.js','thread-panel.js',
+    'thread-tools.js','tool-approval.js','update-status.css','update-status.js','usage-status.css',
+    'usage-status.js','voice-input.js'
+  ].map(file => `docs/design/nara/system/components/${file}`),
+  'docs/design/nara/system/tokens/components.js',
+  'docs/design/nara/system/tokens/color.css',
+  'docs/design/nara/system/tokens/type.css',
+  'docs/design/nara/system/tokens/radius.css',
+  'docs/design/nara/system/tokens/size.css',
+  'docs/design/nara/system/tokens/motion.css',
+  'docs/design/nara/system/tokens/shadow.css',
+  'docs/design/nara/system/icons.js',
+  'docs/design/nara/system/bots.js',
+  'docs/design/nara/system/brand.js',
+  'docs/design/nara/gallery/vendor/react.js',
+  'docs/design/nara/gallery/vendor/lucide.js',
+  'docs/design/nara/gallery/vendor/qrcode.js',
+  'docs/design/nara/gallery/constants.js',
+  'docs/design/nara/gallery/primitives.js',
+  'docs/design/nara/gallery/details-a.js',
+  'docs/design/nara/gallery/details-b.js',
+  'docs/design/nara/gallery/steps-a.js',
+  'docs/design/nara/gallery/steps-b.js',
+  'docs/design/nara/gallery/steps-c.js',
+  'docs/design/nara/gallery/steps-d.js',
+  'docs/design/nara/gallery/mirror.js',
+  'docs/design/nara/gallery/features.js',
+  'docs/design/nara/gallery/sidebar.js',
+  'docs/design/nara/gallery/thread.js',
+  'docs/design/nara/gallery/usage.js',
+  'docs/design/nara/gallery/settings.js',
+  'docs/design/nara/gallery/bots.js',
+  'docs/design/nara/gallery/dispatch.js',
+  'docs/design/nara/gallery/app-shell.js',
+  'docs/design/nara/gallery/phone-shell.js',
+  'docs/design/nara/gallery/main.js',
+  'docs/design/nara/gallery/styles/base.css',
+  'docs/design/nara/gallery/styles/shell.css',
+  'docs/design/nara/gallery/styles/settings.css',
+  'docs/design/nara/gallery/styles/usage.css',
+  'docs/design/nara/gallery/styles/phone.css',
+  'docs/design/nara/gallery/styles/features.css',
+  'docs/design/nara/gallery/styles/bots.css',
+  'docs/design/nara/gallery/styles/details.css',
   'docs/design/nara/composer.css',
   'docs/design/nara/composer.js',
   'docs/design/nara/common-parts.css',
@@ -35,6 +101,8 @@ export const catalogFiles = [
   'docs/design/nara/Nara-설정-비교.html'
 ]
 
+const catalogStyles = catalogFiles.filter(path=>path.endsWith('.css')).map(path=>path.slice('docs/design/nara/'.length,-4))
+
 export const table = {
   checks:{doc:[],copy:['focused'],code:['focused','pair'],guard:['focused','pair','mutation'],
     access:['focused','pair','property','mutation'],data:['focused','pair','property','mutation'],ordering:order,policy:order},
@@ -43,9 +111,10 @@ export const table = {
     ['policy',String.raw`^(?:tools|skills|\.github|\.agent-flow|app/scripts|design/SPEC|docs/adr|docs/qa)/|^server-rs/crates/af-(?:adr-lint|arch-lint|desk-tools|factory-eval|journey-runner|qa-node|review-gate|shadow-verifier|skill[\w-]*|tamper-verdict)/|(?:^|/)(?:AGENTS|REVIEW|CLAUDE|GEMINI|SECURITY|CODEOWNERS)(?:\.md)?$|-policy\.md$|(?:^|/)(?:package\.json|pnpm-[\w.-]+|biome\.jsonc?|Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|gradlew(?:\.bat)?|[\w.-]+\.gradle\.kts|gradle\.properties|Package\.(?:swift|resolved)|[\w.-]+\.config\.\w+|tsconfig[\w.-]*\.json|\.[\w.-]+)$|\.(?:lock|pbxproj|xcconfig|xcscheme|entitlements|plist)$`],
     ['policy',String.raw`^(?!(?:docs/)?evidence/).*\.(?:md|mdx|txt)$`,String.raw`\b(?:adrs?|polic(?:y|ies)|governance|compliance|security|rules?|guardrails?|runbooks?|playbooks?|instructions?|prompts?|contributing|codeowners|checklists?|verification|skills?|contracts?|specs?)\b`],
     ['guard',String.raw`^(?!(?:docs/)?evidence/)(?:.*/)?(?:tests?|\w*Tests?|e2e|__\w+__)/.*\.(?:md|mdx|txt)$`,null,''],
+    ['code','^docs/design/nara/gallery/images/(?:'+brandAssets.map(name=>name.replace('.', '\\.')).join('|')+')$',null,''],
     ['doc',String.raw`^(?!app/docs/factory-loop\.md$)(?:docs|app/docs|app/changes|evidence)/.*\.(?:md|txt|png|jpe?g|svg|webp|gif)$|(?:^|/)(?:readme|changelog|third_party_notices)\.md$|^design/(?:design|research)\.md$`],
     ['guard',fixtureSource],
-    ['code',String.raw`^docs/design/nara/(?:composer|common-parts|ui|${Object.keys(catalogScreens).join('|')})\.css$`,null,''],
+    ['code',String.raw`^docs/design/nara/(?:ui|${catalogStyles.join('|')})\.css$`,null,''],
     ['guard',String.raw`(?:^|/)(?:tests?|\w*Tests?|e2e|__\w+__)/|[._/-](?:test|spec)s?\.\w+$`,null,''],
     ['ordering',String.raw`^design/(?:model|anneal)/|\.tla$`],
     ['copy',String.raw`^(?:app|design|experiments|mobile)/.*\.(?:css|scss|png|jpe?g|svg|webp|gif|ico)$|(?:^|/)values(?:-[\w-]+)?/strings\.xml$|(?:^|/)(?:i18n|locales?|l10n)/[^/]+\.(?:json|ya?ml|strings|po)$|\.(?:xcstrings|strings)$`]
