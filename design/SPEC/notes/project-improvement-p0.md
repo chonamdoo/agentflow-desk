@@ -104,11 +104,10 @@ UPDATE projects SET project_mode = CASE WHEN is_git_repo = 1 THEN 'coding' ELSE 
 
 | 진입점 | 검사 시점 |
 |---|---|
-| `GET /api/af/retro/proposals?project=<id>` | `handle_af_retro_proposals_get`에서 프로젝트를 조회한 뒤 `invoke_af_with_options` 전에 검사한다. 프로젝트 키를 빼서 전역 호출로 재시도하지 않는다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:169-198,243-260`). |
-| `POST /api/projects/{id}/self-improvement/refresh` | `handle_project_refresh`가 본문의 보고서, 로컬 경로, `af retro` 중 하나를 고르기 전에 검사한다. `run_local_refresh_fallback`도 같은 조건을 쓴다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:1361-1374,1462-1518`). |
-| `POST /api/projects/{id}/self-improvement/arch-proposals` | `handle_project_arch_proposals`에서 규칙 로드와 `run_backtest` 전에 검사한다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:2185,2312-2330`). |
+| `GET /api/af/retro/proposals?project=<id>` | `handle_af_retro_proposals_get`에서 프로젝트를 조회한 뒤 `invoke_af_with_options` 전에 검사한다. 프로젝트 키를 빼서 전역 호출로 재시도하지 않는다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:162-190,235-252`). |
+| `POST /api/projects/{id}/self-improvement/refresh` | `handle_project_refresh`가 본문의 보고서와 `af retro` 중 하나를 고르기 전에 검사한다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs`의 `handle_project_refresh`). |
 
-일반 프로젝트에서 위 세 요청은 `200 {"status":"skipped","reasonCode":"general_project"}`로 응답한다. 실제 저장소가 없으면 `reasonCode="git_unavailable"`, 혼합 범위를 지킬 수 없으면 `"outside_code_scope"`다. 앱은 사유를 보여 준다. 기존 권한 거절과 기능 비활성 오류를 성공으로 바꾸지 않는다. 실제 코드 위임은 범위 밖이면 거절한다. 프로젝트가 없으면 먼저 대상을 고르게 한다.
+일반 프로젝트에서 위 두 요청은 `200 {"status":"skipped","reasonCode":"general_project"}`로 응답한다. 실제 저장소가 없으면 `reasonCode="git_unavailable"`, 혼합 범위를 지킬 수 없으면 `"outside_code_scope"`다. 앱은 사유를 보여 준다. 기존 권한 거절과 기능 비활성 오류를 성공으로 바꾸지 않는다. 실제 코드 위임은 범위 밖이면 거절한다. 프로젝트가 없으면 먼저 대상을 고르게 한다.
 
 ### 일반 프로젝트의 `doc-stage1` 처리
 
@@ -139,7 +138,7 @@ UPDATE projects SET project_mode = CASE WHEN is_git_repo = 1 THEN 'coding' ELSE 
 
 1. Git이 없는 원고 프로젝트에서 설정을 열고 점검을 실행한다. `1.0.0`에 고정된 `코드 정원사`를 연결한 뒤 즉시 실행과 예약 실행을 시도한다.
 2. 앱은 실행 전에 코딩 항목을 숨기거나 비활성화한다. “일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.”라고 안내한다. 기존 스킬의 Git 지침은 불러오지 않는다. 범용 점검을 선택하면 S3으로 이어진다.
-3. 같은 프로젝트로 `refresh`, `arch-proposals`와 `GET /api/af/retro/proposals?project=<id>`를 직접 요청한다. 세 응답 모두 `status="skipped"`, `reasonCode="general_project"`여야 한다. **`git log`, `af retro`, `run_backtest` 호출과 `502 af_retro_failed`, `400 arch_backtest_failed` 응답은 각각 0건**이어야 한다. 건너뛴 사유가 보여야 한다.
+3. 같은 프로젝트로 `refresh`와 `GET /api/af/retro/proposals?project=<id>`를 직접 요청한다. 두 응답 모두 `status="skipped"`, `reasonCode="general_project"`여야 한다. **`git log`, `af retro` 호출과 `502 af_retro_failed` 응답은 각각 0건**이어야 한다. 건너뛴 사유가 보여야 한다.
 
 #### S3. 기획 프로젝트에서 범용 점검 네 가지 실행하기
 
@@ -349,7 +348,7 @@ P0-04까지는 대화에 넣은 수치를 참고만 한다. P0-05부터 앱이 �
 | 웹 계약과 대화 | `server-rs/crates/af-desk-tools/src/ts_contracts.rs`, 생성물 `app/apps/web/src/generated/contracts/bots.ts`, `app/apps/web/src/generated/contracts/capabilities.ts`, `app/apps/web/src/generated/contracts/index.ts`, `app/apps/web/src/components/bots/bots-api.ts`, `app/apps/web/src/components/bots/bot-workspace.tsx`, `app/apps/web/src/lib/i18n/messages/ko-pages.ts`, `app/apps/web/src/lib/i18n/messages/en-pages.ts` |
 | 시험 | `server-rs/crates/af-desk-server/tests/self_improvement_api.rs`, `app/apps/web/e2e/bots-nara-list.spec.ts` |
 
-기존 `GET /api/projects/{projectId}/self-improvement`의 `g7PromotionBlocked=true`, `maxAllowedStage="proposed"`를 보존한다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:1022`). 규칙 승격이나 자동 배포에 연결하지 않는다. 새 경로의 공통 접두사는 `/api/projects/{projectId}/self-improvement/reports`다.
+기존 `GET /api/projects/{projectId}/self-improvement`의 `g7PromotionBlocked=true`, `maxAllowedStage="proposed"`를 보존한다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:1047`). 규칙 승격이나 자동 배포에 연결하지 않는다. 새 경로의 공통 접두사는 `/api/projects/{projectId}/self-improvement/reports`다.
 
 | 요청 | 본문 | 성공 응답 |
 |---|---|---|

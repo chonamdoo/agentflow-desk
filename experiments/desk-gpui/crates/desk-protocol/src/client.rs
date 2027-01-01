@@ -1187,7 +1187,7 @@ impl DeskClient {
         &self,
         project_id: &str,
     ) -> Result<SelfImprovementProjectState, DeskError> {
-        self.refresh_self_improvement_with_mode(project_id, "auto")
+        self.refresh_self_improvement_with_mode(project_id, "retro")
             .await
     }
 
@@ -3506,7 +3506,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_self_improvement_sends_explicit_auto_mode_and_decodes_state() {
+    async fn refresh_self_improvement_sends_explicit_retro_mode_and_decodes_state() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -3524,7 +3524,7 @@ mod tests {
             );
             let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
             let body_json: serde_json::Value = serde_json::from_str(body_str).unwrap();
-            assert_eq!(body_json, json!({ "mode": "auto" }));
+            assert_eq!(body_json, json!({ "mode": "retro" }));
             let refresh_resp = json!({
                 "projectId": "proj-1",
                 "settings": {
@@ -3755,41 +3755,6 @@ mod tests {
             )
         };
 
-        let init_git_repo = |repo: &Path| {
-            fs::create_dir_all(repo.join(".agent-flow")).expect("create .agent-flow");
-            let run_git = |args: &[&str]| {
-                let out = Command::new("git")
-                    .arg("-C")
-                    .arg(repo)
-                    .args(args)
-                    .output()
-                    .expect("spawn git");
-                assert!(
-                    out.status.success(),
-                    "git {:?} failed: {}",
-                    args,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            };
-            run_git(&["init", "-b", "main"]);
-            run_git(&["config", "user.name", "Test"]);
-            run_git(&["config", "user.email", "test@example.com"]);
-            fs::write(
-                repo.join(".agent-flow/arch-rules.toml"),
-                "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-no-legacy-hack\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"LEGACY_HACK\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
-            )
-            .expect("write valid arch-rules.toml");
-            fs::write(repo.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
-            run_git(&["add", "."]);
-            run_git(&["commit", "-m", "feat: initial"]);
-            fs::write(repo.join("lib.rs"), "pub fn bad() -> i32 { LEGACY_HACK }\n").expect("write");
-            run_git(&["add", "."]);
-            run_git(&["commit", "-m", "feat: add hack"]);
-            fs::write(repo.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
-            run_git(&["add", "."]);
-            run_git(&["commit", "-m", "fix: remove hack"]);
-        };
-
         let raw_http = Client::builder()
             .no_proxy()
             .gzip(false)
@@ -3797,15 +3762,16 @@ mod tests {
             .expect("raw http");
 
         let (no_af_root, no_af_srv) = spawn_srv("no-af", None);
-        let no_af_repo = no_af_root.join("git-repo");
-        init_git_repo(&no_af_repo);
+        let no_af_repo = no_af_root.join("repo");
+        fs::create_dir_all(&no_af_repo).expect("create no-af repo");
 
         let create_resp = raw_http
             .post(format!("http://127.0.0.1:{}/api/projects", no_af_srv.port))
             .bearer_auth(TEST_TOKEN)
             .json(&json!({
-                "name": "No-AF Local Git",
-                "path": no_af_repo.display().to_string()
+                "name": "No-AF",
+                "path": no_af_repo.display().to_string(),
+                "projectMode": "coding"
             }))
             .send()
             .await
@@ -3830,21 +3796,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        let local_state = client
+        let retro_err = client
             .refresh_self_improvement(&pid)
             .await
-            .expect("auto fallback refresh");
-        assert_eq!(local_state.project_id, pid);
-        assert!(
-            !local_state.proposals.is_empty(),
-            "expected git fallback proposal when af is absent"
-        );
-        assert!(local_state.lessons.is_empty());
-
-        let retro_err = client
-            .refresh_self_improvement_with_mode(&pid, "retro")
-            .await
-            .expect_err("explicit retro without af must fail");
+            .expect_err("refresh without af must fail");
         match retro_err {
             DeskError::HttpStatus { status, message } => {
                 assert_eq!(status, 502);
@@ -3870,66 +3825,6 @@ mod tests {
             }
             other => panic!("unexpected invalid mode error: {other:?}"),
         }
-
-        fs::write(
-            no_af_repo.join(".agent-flow/arch-rules.toml"),
-            "invalid = [toml",
-        )
-        .expect("write invalid arch-rules.toml");
-        let bad_toml_err = client
-            .refresh_self_improvement(&pid)
-            .await
-            .expect_err("invalid arch-rules.toml must fail even with persisted proposals");
-        match bad_toml_err {
-            DeskError::HttpStatus { status, message } => {
-                assert_eq!(status, 400);
-                assert!(
-                    message.contains("arch_backtest_failed"),
-                    "unexpected bad toml error: {message}"
-                );
-            }
-            other => panic!("unexpected bad toml error: {other:?}"),
-        }
-
-        fs::write(
-            no_af_repo.join(".agent-flow/arch-rules.toml"),
-            "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-empty\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"NEVER_MATCHES_ANYTHING_HERE\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
-        )
-        .expect("write valid empty arch-rules.toml");
-        let empty_local = client
-            .refresh_self_improvement(&pid)
-            .await
-            .expect("valid empty backtest must return 200");
-        assert_eq!(empty_local.proposals.len(), 1);
-
-        let empty_repo = no_af_root.join("git-repo-empty");
-        init_git_repo(&empty_repo);
-        fs::write(
-            empty_repo.join(".agent-flow/arch-rules.toml"),
-            "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-empty\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"NEVER_MATCHES_ANYTHING_HERE\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
-        )
-        .expect("write fresh empty arch-rules.toml");
-        let empty_resp = raw_http
-            .post(format!("http://127.0.0.1:{}/api/projects", no_af_srv.port))
-            .bearer_auth(TEST_TOKEN)
-            .json(&json!({
-                "name": "No-AF Empty Local Git",
-                "path": empty_repo.display().to_string()
-            }))
-            .send()
-            .await
-            .expect("create empty project");
-        assert_eq!(empty_resp.status().as_u16(), 201);
-        let empty_json: serde_json::Value = empty_resp.json().await.expect("empty project json");
-        let pid_empty = empty_json["project"]["id"]
-            .as_str()
-            .expect("empty project id")
-            .to_string();
-        let fresh_empty_local = client
-            .refresh_self_improvement(&pid_empty)
-            .await
-            .expect("fresh valid empty backtest must return 200");
-        assert!(fresh_empty_local.proposals.is_empty());
 
         drop(no_af_srv);
 
@@ -4077,7 +3972,7 @@ mod tests {
         let state_on = client_af
             .refresh_self_improvement(pid_on)
             .await
-            .expect("auto refresh with fake af");
+            .expect("refresh with fake af");
         assert!(
             state_on
                 .proposals
@@ -4115,7 +4010,7 @@ mod tests {
         let state_off = client_af
             .refresh_self_improvement(pid_off)
             .await
-            .expect("auto refresh with captureReviewLessons disabled");
+            .expect("refresh with captureReviewLessons disabled");
         assert!(
             !state_off.proposals.is_empty(),
             "expected retro proposals even when captureReviewLessons is false"

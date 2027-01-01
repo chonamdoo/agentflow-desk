@@ -210,15 +210,15 @@ pub fn codex_resume_argv(
         "--cd".to_owned(),
         checkout.to_owned(),
     ]);
-    if let Some(m) = allowed.model {
-        out.extend(m);
-    } else if let Some(m) = &r.model {
+    if let Some(m) = &r.model {
         out.extend(["--model".to_owned(), m.clone()]);
+    } else if let Some(m) = allowed.model {
+        out.extend(m);
     }
-    if let Some(e) = allowed.effort {
-        out.extend(e);
-    } else if let Some(e) = &r.effort {
+    if let Some(e) = &r.effort {
         out.extend(["-c".to_owned(), format!("model_reasoning_effort=\"{e}\"")]);
+    } else if let Some(e) = allowed.effort {
+        out.extend(e);
     }
     out.push(session_id.to_owned());
     out.push(prompt.to_owned());
@@ -494,28 +494,19 @@ pub fn argv_for_codex_sandbox_with_exec_args(
     exec_args: &[String],
 ) -> Vec<String> {
     let allowed = parse_reviewer_exec_args(&r.provider, exec_args);
-    let effective = Reviewer {
-        provider: r.provider.clone(),
-        model: if allowed.model.is_some() {
-            None
-        } else {
-            r.model.clone()
-        },
-        effort: if allowed.effort.is_some() {
-            None
-        } else {
-            r.effort.clone()
-        },
-    };
-    let mut out = argv_for_codex_sandbox(&effective, sandbox, checkout, prefix, suffix);
+    let mut out = argv_for_codex_sandbox(r, sandbox, checkout, prefix, suffix);
     if out.is_empty() {
         return out;
     }
     let mut filtered = Vec::new();
-    if let Some(m) = allowed.model {
+    if r.model.is_none()
+        && let Some(m) = allowed.model
+    {
         filtered.extend(m);
     }
-    if let Some(e) = allowed.effort {
+    if r.effort.is_none()
+        && let Some(e) = allowed.effort
+    {
         filtered.extend(e);
     }
     if filtered.is_empty() {
@@ -988,12 +979,12 @@ mod tests {
         .map(str::to_owned)
         .collect();
 
-        let claude_declared = Reviewer {
+        let claude_unset = Reviewer {
             provider: "claude".to_owned(),
-            model: Some("profile-model".to_owned()),
-            effort: Some("low".to_owned()),
+            model: None,
+            effort: None,
         };
-        let claude_argv = argv_with_exec_args(&claude_declared, "/c", "/p", "/s", &raw);
+        let claude_argv = argv_with_exec_args(&claude_unset, "/c", "/p", "/s", &raw);
         for word in &claude_argv {
             let flag = word.split('=').next().unwrap_or("");
             assert!(!FORBIDDEN_FLAGS.contains(&flag), "{word}");
@@ -1019,8 +1010,6 @@ mod tests {
         assert!(claude_argv.iter().any(|a| a == "--effort=high"));
         for blocked in [
             "claude-haiku-4-5",
-            "profile-model",
-            "low",
             "acceptEdits",
             "sonnet",
             "--tools",
@@ -1092,12 +1081,12 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let codex_declared = Reviewer {
+        let codex_unset = Reviewer {
             provider: "codex".to_owned(),
-            model: Some("profile-codex".to_owned()),
-            effort: Some("medium".to_owned()),
+            model: None,
+            effort: None,
         };
-        let codex_argv = argv_with_exec_args(&codex_declared, "/c", "/p", "/s", &codex_raw);
+        let codex_argv = argv_with_exec_args(&codex_unset, "/c", "/p", "/s", &codex_raw);
         assert_eq!(codex_argv[0], "exec");
         let sb_idx = codex_argv.iter().position(|a| a == "--sandbox").unwrap();
         assert_eq!(codex_argv[sb_idx + 1], "danger-full-access");
@@ -1123,8 +1112,6 @@ mod tests {
                 .any(|a| a == "model_reasoning_effort=\"high\"")
         );
         for blocked in [
-            "profile-codex",
-            "medium",
             "-sdanger-full-access",
             "-C/tmp",
             "read-only",
@@ -1153,6 +1140,11 @@ mod tests {
         assert_eq!(codex_argv[cm_idx + 1], "gpt-5.3-codex");
         assert!(codex_argv.last().unwrap().contains("Review the commit"));
 
+        let codex_declared = Reviewer {
+            provider: "codex".to_owned(),
+            model: Some("profile-codex".to_owned()),
+            effort: Some("medium".to_owned()),
+        };
         let codex_effort_only = argv_with_exec_args(
             &codex_declared,
             "/c",
@@ -1182,6 +1174,205 @@ mod tests {
             ]
         );
         assert!(filter_reviewer_exec_args("other", &["--model".into(), "x".into()]).is_empty());
+    }
+
+    #[test]
+    fn profile_reviewer_model_and_effort_take_precedence_over_inherited_exec_args() {
+        let claude_exec: Vec<String> = [
+            "--model",
+            "claude-sonnet-5-5",
+            "--effort",
+            "medium",
+            "--permission-mode",
+            "acceptEdits",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let claude_both = Reviewer {
+            provider: "claude".to_owned(),
+            model: Some("claude-opus-5-5".to_owned()),
+            effort: Some("high".to_owned()),
+        };
+        let both_argv = argv_with_exec_args(&claude_both, "/c", "/p", "/s", &claude_exec);
+        assert_eq!(
+            both_argv
+                .iter()
+                .filter(|a| a.as_str() == "--model" || a.as_str() == "-m")
+                .count(),
+            1,
+            "{both_argv:?}"
+        );
+        assert_eq!(
+            both_argv
+                .iter()
+                .filter(|a| a.starts_with("--effort"))
+                .count(),
+            1,
+            "{both_argv:?}"
+        );
+        let m_idx = both_argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(both_argv[m_idx + 1], "claude-opus-5-5");
+        let e_idx = both_argv.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(both_argv[e_idx + 1], "high");
+        assert!(!both_argv.iter().any(|a| a == "claude-sonnet-5-5"));
+        assert!(!both_argv.iter().any(|a| a == "medium"));
+        assert!(!both_argv.iter().any(|a| a == "acceptEdits"));
+
+        let claude_model_only = Reviewer {
+            provider: "claude".to_owned(),
+            model: Some("claude-opus-5-5".to_owned()),
+            effort: None,
+        };
+        let model_only_argv =
+            argv_with_exec_args(&claude_model_only, "/c", "/p", "/s", &claude_exec);
+        let mo_m = model_only_argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(model_only_argv[mo_m + 1], "claude-opus-5-5");
+        let mo_e = model_only_argv
+            .iter()
+            .position(|a| a == "--effort")
+            .unwrap();
+        assert_eq!(model_only_argv[mo_e + 1], "medium");
+        assert!(!model_only_argv.iter().any(|a| a == "claude-sonnet-5-5"));
+
+        let claude_effort_only = Reviewer {
+            provider: "claude".to_owned(),
+            model: None,
+            effort: Some("high".to_owned()),
+        };
+        let effort_only_argv =
+            argv_with_exec_args(&claude_effort_only, "/c", "/p", "/s", &claude_exec);
+        let eo_m = effort_only_argv
+            .iter()
+            .position(|a| a == "--model")
+            .unwrap();
+        assert_eq!(effort_only_argv[eo_m + 1], "claude-sonnet-5-5");
+        let eo_e = effort_only_argv
+            .iter()
+            .position(|a| a == "--effort")
+            .unwrap();
+        assert_eq!(effort_only_argv[eo_e + 1], "high");
+        assert!(!effort_only_argv.iter().any(|a| a == "medium"));
+
+        let codex_exec: Vec<String> = [
+            "-m",
+            "gpt-5.3-codex",
+            "-c",
+            "model_reasoning_effort=\"low\"",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let codex_both = Reviewer {
+            provider: "codex".to_owned(),
+            model: Some("gpt-5.4-codex".to_owned()),
+            effort: Some("xhigh".to_owned()),
+        };
+        let codex_both_argv = argv_with_exec_args(&codex_both, "/c", "/p", "/s", &codex_exec);
+        assert!(
+            validate_codex_exec_argv(&codex_both_argv).is_ok(),
+            "{codex_both_argv:?}"
+        );
+        assert_eq!(
+            codex_both_argv
+                .iter()
+                .filter(|a| a.as_str() == "--model" || a.as_str() == "-m")
+                .count(),
+            1,
+            "{codex_both_argv:?}"
+        );
+        assert_eq!(
+            codex_both_argv
+                .iter()
+                .filter(|a| a.starts_with("model_reasoning_effort="))
+                .count(),
+            1,
+            "{codex_both_argv:?}"
+        );
+        let cm = codex_both_argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(codex_both_argv[cm + 1], "gpt-5.4-codex");
+        assert!(
+            codex_both_argv
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"xhigh\"")
+        );
+        assert!(!codex_both_argv.iter().any(|a| a == "gpt-5.3-codex"));
+        assert!(
+            !codex_both_argv
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"low\"")
+        );
+
+        let codex_model_only = Reviewer {
+            provider: "codex".to_owned(),
+            model: Some("gpt-5.4-codex".to_owned()),
+            effort: None,
+        };
+        let codex_mo_argv = argv_with_exec_args(&codex_model_only, "/c", "/p", "/s", &codex_exec);
+        assert!(
+            validate_codex_exec_argv(&codex_mo_argv).is_ok(),
+            "{codex_mo_argv:?}"
+        );
+        let cmo_m = codex_mo_argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(codex_mo_argv[cmo_m + 1], "gpt-5.4-codex");
+        assert!(
+            codex_mo_argv
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"low\"")
+        );
+
+        let resumed_both = codex_resume_argv(
+            &codex_both,
+            CodexSandbox::ReadOnly,
+            "thread-1",
+            "/c",
+            "continue",
+            &codex_exec,
+        );
+        assert!(
+            validate_codex_exec_argv(&resumed_both).is_ok(),
+            "{resumed_both:?}"
+        );
+        let rm = resumed_both.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(resumed_both[rm + 1], "gpt-5.4-codex");
+        assert!(
+            resumed_both
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"xhigh\"")
+        );
+        assert!(!resumed_both.iter().any(|a| a == "gpt-5.3-codex"));
+        assert!(
+            !resumed_both
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"low\"")
+        );
+
+        let codex_unset = Reviewer {
+            provider: "codex".to_owned(),
+            model: None,
+            effort: None,
+        };
+        let resumed_unset = codex_resume_argv(
+            &codex_unset,
+            CodexSandbox::ReadOnly,
+            "thread-2",
+            "/c",
+            "continue",
+            &codex_exec,
+        );
+        assert!(
+            validate_codex_exec_argv(&resumed_unset).is_ok(),
+            "{resumed_unset:?}"
+        );
+        let rum = resumed_unset.iter().position(|a| a == "-m").unwrap();
+        assert_eq!(resumed_unset[rum + 1], "gpt-5.3-codex");
+        assert!(
+            resumed_unset
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"low\"")
+        );
     }
 
     #[test]

@@ -20,6 +20,8 @@ const MAX_PROPOSAL_EVIDENCE_ITEMS: usize = 32;
 const MAX_PROPOSAL_PAYLOAD_STRING_CHARS: usize = 1200;
 const MAX_PROPOSAL_PAYLOAD_DEPTH: usize = 8;
 
+const EXCLUDE_RETIRED_PROPOSAL_KINDS: &str =
+    "kind NOT IN ('arch_rule_proposal', 'subtract_arch_rule')";
 const ALLOWED_PROPOSAL_STATUSES: &[&str] = &["draft", "proposed", "dismissed"];
 const ALLOWED_IMPOSSIBLE_REASON_CATEGORIES: &[&str] =
     &["unclear_request", "verification_gap", "real_model_limit"];
@@ -1003,14 +1005,15 @@ impl crate::DeliveryDb<'_> {
             });
         }
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, project_id, kind, device_class, status, cue, lesson, evidence_json,
                         remove_when, model_observed, review_status, target_path, suggested_command,
                         source_run_ids_json, payload_json, created_at, updated_at
                  FROM self_improvement_proposals
                  WHERE project_id = ?1
-                 ORDER BY CASE status WHEN 'dismissed' THEN 1 ELSE 0 END ASC, updated_at DESC, id ASC",
-            )?;
+                   AND {EXCLUDE_RETIRED_PROPOSAL_KINDS}
+                 ORDER BY CASE status WHEN 'dismissed' THEN 1 ELSE 0 END ASC, updated_at DESC, id ASC"
+            ))?;
             let rows = stmt
                 .query_map([pid], decode_proposal_row)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1034,11 +1037,12 @@ impl crate::DeliveryDb<'_> {
         self.with_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT id, project_id, kind, device_class, status, cue, lesson, evidence_json,
+                    &format!("SELECT id, project_id, kind, device_class, status, cue, lesson, evidence_json,
                             remove_when, model_observed, review_status, target_path, suggested_command,
                             source_run_ids_json, payload_json, created_at, updated_at
                      FROM self_improvement_proposals
-                     WHERE project_id = ?1 AND id = ?2",
+                     WHERE project_id = ?1 AND id = ?2
+                       AND {EXCLUDE_RETIRED_PROPOSAL_KINDS}"),
                     params![pid, prop_id],
                     decode_proposal_row,
                 )
@@ -1770,9 +1774,10 @@ impl crate::DeliveryDb<'_> {
                 );
                 let existing: Option<ExistingProposalUpdateRow> = tx
                     .query_row(
-                        "SELECT kind, status, lesson, remove_when, review_status, model_observed, payload_json
+                        &format!("SELECT kind, status, lesson, remove_when, review_status, model_observed, payload_json
                          FROM self_improvement_proposals
-                         WHERE project_id = ?1 AND id = ?2",
+                         WHERE project_id = ?1 AND id = ?2
+                           AND {EXCLUDE_RETIRED_PROPOSAL_KINDS}"),
                         params![pid, prop_id],
                         |r| {
                             Ok((
@@ -1950,9 +1955,10 @@ impl crate::DeliveryDb<'_> {
                 );
                 let existing: Option<ExistingProposalReviewRow> = tx
                     .query_row(
-                        "SELECT kind, status, device_class, cue, lesson, remove_when, model_observed, payload_json, updated_at
+                        &format!("SELECT kind, status, device_class, cue, lesson, remove_when, model_observed, payload_json, updated_at
                          FROM self_improvement_proposals
-                         WHERE project_id = ?1 AND id = ?2",
+                         WHERE project_id = ?1 AND id = ?2
+                           AND {EXCLUDE_RETIRED_PROPOSAL_KINDS}"),
                         params![pid, prop_id],
                         |r| {
                             Ok((

@@ -35,7 +35,7 @@ export function httpSelfImprovementApi(http: Fetcher): SelfImprovementApi {
   return {
     get: (projectId) => http.get(root(projectId), SelfImprovementState.parse),
     refresh: async (projectId) => {
-      const value = await http.post(`${root(projectId)}/refresh`, { mode: "auto" }, (raw) => raw);
+      const value = await http.post(`${root(projectId)}/refresh`, { mode: "retro" }, (raw) => raw);
       if (value === null || value === undefined) return {};
       const parsed = SelfImprovementRefreshResult.safeParse(value);
       return parsed.success ? parsed.data : {};
