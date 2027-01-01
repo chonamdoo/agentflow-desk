@@ -1681,6 +1681,18 @@ class RustEditLoopSettings(unittest.TestCase):
                 self.assertEqual(task, "server-check")
                 self.assertLessEqual({"af-diff-text", "af-review-gate", "af-factory-core", "af-desk-tools"}, set(args))
 
+    def test_changing_any_provider_capability_input_checks_the_gap_list(self):
+        adapter = "server-rs/crates/af-desk-server/src/providers/grok.rs"
+        with patch.dict(API, ROOT=self.REPO):
+            crates = API["server_workspace"]()
+        for path in (adapter, *API["CAPABILITY_GAP_INPUTS"]):
+            with self.subTest(path=path), patch.dict(API, ROOT=self.REPO, server_workspace=lambda: crates):
+                self.assertTrue((self.REPO / path).exists())
+                filters = [args for task, args in API["select_changed"]([path])[0]
+                           if task == "server" and args[:3] == ["-p", "af-desk-providers", "--lib"]]
+                self.assertEqual(len(filters), 1)
+                self.assertIn("providers::capability_gaps::", filters[0])
+
 
 class BuildFolders(unittest.TestCase):
     def setUp(self):
