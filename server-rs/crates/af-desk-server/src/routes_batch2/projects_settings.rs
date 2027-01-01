@@ -1218,18 +1218,30 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         }
     };
 
-    if let Some(expected_sha) = body.get("expectedSha256").and_then(Value::as_str)
-        && let Ok(existing) = fs::read(&resolved)
-    {
-        let cur_sha = sha256_lower_hex(&existing);
-        if cur_sha != expected_sha {
-            return json_error_opts(
-                StatusCode::CONFLICT,
-                "file_conflict",
-                "File changed since it was read",
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
+    if let Some(expected_sha) = body.get("expectedSha256").and_then(Value::as_str) {
+        match fs::read(&resolved) {
+            Ok(existing) => {
+                let cur_sha = sha256_lower_hex(&existing);
+                if cur_sha != expected_sha {
+                    return json_error_opts(
+                        StatusCode::CONFLICT,
+                        "file_conflict",
+                        "File changed since it was read",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "file_unreadable",
+                    &format!("Cannot read file: {err}"),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
         }
     }
 
