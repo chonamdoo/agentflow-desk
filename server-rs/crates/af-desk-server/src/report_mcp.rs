@@ -8,11 +8,11 @@ use tokio::task::JoinHandle;
 
 use crate::event_hub::Batch4State;
 use crate::features::realtime::mcp_endpoint;
-pub use crate::readonly_brief_mcp::{MCP_PATH, accept_connections, handle_mcp_request};
+pub use crate::readonly_brief_mcp::{MCP_PATH, accept_connections, handle_mcp_request_with_limit};
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::Batch4HttpContext;
 use crate::session_state::ReportServerStarter;
-use crate::work_items::{ReportServerFuture, ReportServerGuard};
+use crate::work_items::{ReportServerFuture, ReportServerGuard, SessionMcpScope};
 
 pub(crate) struct ReportMcpHost {
     pub(crate) realtime: Arc<Batch4State>,
@@ -40,12 +40,20 @@ struct ReportTurn {
     headers: HeaderMap,
     token: String,
     port: u16,
+    max_body_bytes: usize,
 }
 
 impl ReportServerStarter for ReportMcpHost {
-    fn start_report_server(self: Arc<Self>, db: Arc<DeskDb>, token: String) -> ReportServerFuture {
+    fn start_report_server(
+        self: Arc<Self>,
+        db: Arc<DeskDb>,
+        token: String,
+        scope: SessionMcpScope,
+    ) -> ReportServerFuture {
         Box::pin(async move {
-            let server = ReportMcpServer::start(db, self, &token).await.ok()?;
+            let server = ReportMcpServer::start(db, self, &token, scope.max_request_body_bytes())
+                .await
+                .ok()?;
             let url = server.url.clone();
             Some((url, Box::new(server) as ReportServerGuard))
         })
@@ -57,6 +65,7 @@ impl ReportMcpServer {
         db: Arc<DeskDb>,
         host: Arc<ReportMcpHost>,
         token: &str,
+        max_body_bytes: usize,
     ) -> std::io::Result<Self> {
         let batch3 = host
             .batch3
@@ -77,29 +86,36 @@ impl ReportMcpServer {
             headers,
             token: token.to_owned(),
             port,
+            max_body_bytes,
         });
         let accept_task = tokio::spawn(accept_connections(
             listener,
             turn,
             |request, turn| async move {
                 let turn = turn.as_ref();
-                handle_mcp_request(request, turn.port, &turn.token, |body| async move {
-                    let ctx = Batch4HttpContext {
-                        db: &turn.db,
-                        realtime: &turn.host.realtime,
-                        computer_use: &turn.host.realtime.computer_use,
-                        batch3: &turn.batch3,
-                        data_dir: turn.host.data_dir.as_deref(),
-                        install_token: &turn.host.install_token,
-                        version: &turn.host.version,
-                        csp_host: None,
-                        skip_csp: false,
-                        raw_query: None,
-                        headers: &turn.headers,
-                        body: &body,
-                    };
-                    mcp_endpoint::handle(&Method::POST, &ctx).await
-                })
+                handle_mcp_request_with_limit(
+                    request,
+                    turn.port,
+                    &turn.token,
+                    turn.max_body_bytes,
+                    |body| async move {
+                        let ctx = Batch4HttpContext {
+                            db: &turn.db,
+                            realtime: &turn.host.realtime,
+                            computer_use: &turn.host.realtime.computer_use,
+                            batch3: &turn.batch3,
+                            data_dir: turn.host.data_dir.as_deref(),
+                            install_token: &turn.host.install_token,
+                            version: &turn.host.version,
+                            csp_host: None,
+                            skip_csp: false,
+                            raw_query: None,
+                            headers: &turn.headers,
+                            body: &body,
+                        };
+                        mcp_endpoint::handle(&Method::POST, &ctx).await
+                    },
+                )
                 .await
             },
         ));
