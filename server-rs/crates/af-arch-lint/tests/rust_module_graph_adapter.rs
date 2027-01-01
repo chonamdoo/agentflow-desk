@@ -484,7 +484,9 @@ fn control_desk_modal_ids_follow_production_calls_only() {
     fs::write(
         src.join("main.rs"),
         r#"mod pane; mod modal; mod panel; mod shared; #[path="shared.rs"] mod alias;
-        mod moved; mod outside; mod chain; #[cfg(test)] mod debug;
+        mod moved; mod outside; mod chain; mod top; mod outer;
+        #[cfg_attr(unix, path="actual.rs")] mod uncertain;
+        #[cfg(test)] mod debug;
         #[cfg(test)] #[path="outside/corner.rs"] mod probe;
         #[path="panel/.."] mod nested { mod inside; }
         #[cfg_attr(not(test), path = "./actual.rs")] mod sample;
@@ -511,6 +513,14 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         r#"#![path="parts/source.rs"] mod extra;"#,
     )
     .expect("inner path");
+    fs::write(src.join("top.rs"), r#"#![path="."] pub mod corner;"#).expect("root parent");
+    fs::create_dir_all(src.join("outer")).expect("reuse directory");
+    fs::write(src.join("outer.rs"), "mod again;").expect("reused module");
+    fs::write(
+        src.join("outer/again.rs"),
+        r#"#[path="../outer.rs"] mod reused;"#,
+    )
+    .expect("reuse path");
     fs::write(src.join("inside.rs"), r#"#![path="."] mod corner;"#).expect("parent path");
     fs::write(src.join("outside.rs"), r#"#![path="../src/panel/leaf.rs"] pub mod corner; fn show() { render_modal_close_button("outside-direct-close", "x", palette); }"#).expect("outside path");
     fs::write(
@@ -519,7 +529,13 @@ fn control_desk_modal_ids_follow_production_calls_only() {
     )
     .expect("chained path");
     fs::create_dir_all(src.join("a/b")).expect("chained directory");
-    fs::write(src.join("a/sub.rs"), r#"#![path="."] pub mod corner;"#).expect("nested parent");
+    fs::write(src.join("a/sub.rs"), "pub mod bridge;").expect("implicit module");
+    fs::create_dir_all(src.join("a/sub")).expect("implicit directory");
+    fs::write(
+        src.join("a/sub/bridge.rs"),
+        r#"#![path="."] pub mod corner;"#,
+    )
+    .expect("nested parent");
     for dir in [
         "outside",
         "parts",
@@ -533,6 +549,8 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         fs::create_dir_all(src.join(dir)).expect("module directory");
     }
     for (name, id) in [
+        ("again.rs", "reused-close"),
+        ("uncertain.rs", "uncertain-shadow-close"),
         ("outside/corner.rs", "outside-shadow-close"),
         ("a/b/corner.rs", "chain-close"),
         ("child.rs", "alias-child-close"),
@@ -603,6 +621,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         "inner-shadow-close",
         "parent-shadow-close",
         "outside-shadow-close",
+        "uncertain-shadow-close",
         "false-close",
         "bool-close",
         "test-arg-close",
@@ -630,6 +649,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
             "inner-path-close",
             "parent-close",
             "chain-close",
+            "reused-close",
             "outside-direct-close",
         ],
     ]

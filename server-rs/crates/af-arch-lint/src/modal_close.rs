@@ -81,10 +81,11 @@ fn excludes_production(meta: &Meta) -> bool {
             .parse_args_with(single_condition)
             .is_ok_and(|cond| cond.0 == Some(false));
     }
-    active_attrs(meta).is_some_and(|args| args.iter().any(excludes_production))
+    conditional_attrs(meta)
+        .is_some_and(|(guard, args)| guard.0 == Some(true) && args.iter().any(excludes_production))
 }
 
-fn active_attrs(meta: &Meta) -> Option<Punctuated<Meta, Token![,]>> {
+fn conditional_attrs(meta: &Meta) -> Option<(Condition, Punctuated<Meta, Token![,]>)> {
     let Meta::List(list) = meta else { return None };
     if !named(&list.path, "cfg_attr") {
         return None;
@@ -93,20 +94,35 @@ fn active_attrs(meta: &Meta) -> Option<Punctuated<Meta, Token![,]>> {
         let guard: Condition = input.parse()?;
         input.parse::<Token![,]>()?;
         let args = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
-        Ok((guard.0 == Some(true)).then_some(args))
+        Ok((guard, args))
     })
-    .ok()?
+    .ok()
 }
 
-fn module_path(meta: &Meta) -> Option<String> {
-    if let Meta::NameValue(pair) = meta
-        && named(&pair.path, "path")
-        && let Expr::Lit(expr) = &pair.value
-        && let Lit::Str(value) = &expr.lit
-    {
-        return Some(value.value());
+fn declared_path(meta: &Meta) -> Option<Result<String, ()>> {
+    if named(meta.path(), "path") {
+        if let Meta::NameValue(pair) = meta
+            && let Expr::Lit(expr) = &pair.value
+            && let Lit::Str(value) = &expr.lit
+        {
+            return Some(Ok(value.value()));
+        }
+        return Some(Err(()));
     }
-    active_attrs(meta)?.iter().find_map(module_path)
+    let (guard, args) = conditional_attrs(meta)?;
+    let inner = args.iter().find_map(declared_path)?;
+    match guard.0 {
+        Some(true) => Some(inner),
+        Some(false) => None,
+        None => Some(Err(())),
+    }
+}
+
+fn module_path(attrs: &[Attribute]) -> Result<Option<String>, ()> {
+    attrs
+        .iter()
+        .find_map(|attr| declared_path(&attr.meta))
+        .transpose()
 }
 
 fn relative_path(path: &Path) -> Option<PathBuf> {
@@ -160,14 +176,14 @@ struct Module {
 }
 
 impl Module {
-    fn child(&self, item: &syn::ItemMod) -> (PathBuf, bool) {
-        match item.attrs.iter().find_map(|attr| module_path(&attr.meta)) {
+    fn child(&self, item: &syn::ItemMod) -> Option<(PathBuf, bool)> {
+        Some(match module_path(&item.attrs).ok()? {
             Some(name) => (self.explicit_base.join(name), true),
             None => (
                 self.implicit_base.join(item.ident.unraw().to_string()),
                 false,
             ),
-        }
+        })
     }
 }
 
@@ -179,15 +195,23 @@ struct ModuleFile {
 }
 
 impl ModuleFile {
+    fn lookup(&self) -> Option<Self> {
+        Some(Self {
+            path: relative_path(&self.path)?,
+            directory: relative_path(&self.directory)?,
+            declared_in: match &self.declared_in {
+                Some(base) => Some(relative_path(base)?),
+                None => None,
+            },
+        })
+    }
+
     fn module(&self, file: &syn::File) -> Option<Module> {
         if let Some(base) = &self.declared_in
-            && let Some(name) = file.attrs.iter().find_map(|attr| module_path(&attr.meta))
+            && let Some(name) = module_path(&file.attrs).ok()?
         {
-            let declared = base.join(name);
-            if declared.is_absolute() {
-                return None;
-            }
-            let parent = declared.parent().unwrap_or(Path::new(""));
+            let declared = Path::new("src").join(base).join(name);
+            let parent = declared.parent()?.strip_prefix("src").ok()?;
             relative_path(parent)?;
             return Some(Module {
                 implicit_base: parent.to_owned(),
@@ -257,31 +281,28 @@ impl<'ast> Visit<'ast> for ModalIds {
         {
             return;
         }
-        let Some(module) = &self.module else {
-            visit::visit_item_mod(self, item);
-            return;
-        };
-        let (path, explicit) = module.child(item);
+        let child = self.module.as_ref().and_then(|module| module.child(item));
         if let Some((_, items)) = &item.content {
-            let parent = self.module.replace(Module {
+            let scope = child.map(|(path, _)| Module {
                 explicit_base: path.clone(),
                 implicit_base: path,
             });
+            let parent = std::mem::replace(&mut self.module, scope);
             for child in items {
                 self.visit_item(child);
             }
             self.module = parent;
-        } else if explicit {
-            if let Some(file) = relative_path(&path)
-                && let Some(base) = file.parent()
-            {
+        } else if let Some((path, true)) = child {
+            if let Some(base) = path.parent() {
                 self.pending.push(ModuleFile {
                     directory: base.to_owned(),
-                    path: file,
+                    path,
                     declared_in: None,
                 });
             }
-        } else if let Some(dir) = relative_path(&path) {
+        } else if let Some((dir, false)) = child
+            && let Some(module) = &self.module
+        {
             for path in [dir.join("mod.rs"), dir.with_extension("rs")] {
                 self.pending.push(ModuleFile {
                     path,
@@ -384,16 +405,19 @@ pub fn run() -> ExitCode {
                     directory: dir.to_owned(),
                     declared_in: None,
                 },
-                Vec::<PathBuf>::new(),
+                Vec::<ModuleFile>::new(),
             ));
         }
     }
     let mut visited = BTreeSet::new();
     while let Some((entry, mut parents)) = pending.pop() {
-        let Some(source) = input.get(&entry.path) else {
+        let Some(lookup) = entry.lookup() else {
             continue;
         };
-        if parents.contains(&entry.path) || !visited.insert(entry.clone()) {
+        let Some(source) = input.get(&lookup.path) else {
+            continue;
+        };
+        if parents.contains(&lookup) || !visited.insert(entry.clone()) {
             continue;
         }
         let file = match syn::parse_file(source) {
@@ -405,7 +429,7 @@ pub fn run() -> ExitCode {
         };
         collector.module = entry.module(&file);
         collector.visit_file(&file);
-        parents.push(entry.path);
+        parents.push(lookup);
         pending.extend(
             collector
                 .pending
