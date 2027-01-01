@@ -511,7 +511,7 @@ test("an SSE server connects on a real server and the page names the agents it w
     await dialog.getByRole("button", { name: "Grok Build" }).click();
     await expect(dialog.getByRole("status").filter({ hasText: notice })).toHaveCount(0);
     await dialog.getByRole("button", { name: /\(SSE\)/ }).click();
-    await expect(dialog.getByRole("status").filter({ hasText: notice })).toBeVisible();
+    await expect(dialog.getByRole("status").filter({ hasText: notice })).toHaveCount(0);
     await dialog.getByLabel(/^(Server URL|서버 URL)$/).fill(`http://127.0.0.1:${address.port}/sse`);
     await dialog.getByRole("button", { name: /^(Add secret|비밀 값 추가)$/ }).click();
     await dialog.getByLabel(/^(Secret name|비밀 이름) 1$/).fill("Authorization");
@@ -523,6 +523,74 @@ test("an SSE server connects on a real server and the page names the agents it w
     await page.getByTestId("mcp-test-team-notes").click();
     const row = page.getByTestId("mcp-installed-row-team-notes");
     await expect(row.getByTestId("mcp-install-connection-team-notes")).toContainText("2");
+    await expect(row.getByRole("status").filter({ hasText: notice })).toHaveCount(0);
+  } finally {
+    await server.stop();
+    upstream.closeAllConnections();
+    upstream.close();
+  }
+});
+
+test("SSE MCP warns on Codex and agy when AFDESK_B_OFF=1 disables the server relay", async ({
+  page,
+}) => {
+  const upstream = createServer((req, res) => {
+    if (req.headers.authorization !== "Bearer e2e-sse-token") {
+      res.writeHead(401).end();
+    } else if (req.method === "GET") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("event: endpoint\ndata: /messages\n\n");
+      upstream.removeAllListeners("rpc").on("rpc", (reply: object) => {
+        res.write(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
+      });
+    } else {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const { id, method } = JSON.parse(body);
+        res.writeHead(202).end();
+        const result =
+          method === "initialize"
+            ? { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "e2e" } }
+            : { tools: [{ name: "search_notes" }, { name: "add_note" }] };
+        if (id !== undefined) upstream.emit("rpc", { jsonrpc: "2.0", id, result });
+      });
+    }
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const address = upstream.address();
+  if (!address || typeof address === "string") throw new Error("no port");
+  const server = await startE2eServer({
+    env: (_base, env) => ({ ...env, AFDESK_B_OFF: "1" }),
+  });
+  const notice = /SSE.*Codex|Codex.*SSE/;
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/agents?tab=mcp&project=global`);
+    await page.getByRole("button", { name: /^(Add your own|직접 추가)$/ }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel(/^(Name|이름)$/).fill("Relay off notes");
+    await dialog.getByLabel(/^(Install ID|설치 ID)$/).fill("relay-off-notes");
+    await dialog.getByRole("button", { name: "Codex" }).click();
+    await expect(dialog.getByRole("status").filter({ hasText: notice })).toHaveCount(0);
+    await dialog.getByRole("button", { name: /\(SSE\)/ }).click();
+    await expect(dialog.getByRole("status").filter({ hasText: notice })).toBeVisible();
+    await dialog.getByLabel(/^(Server URL|서버 URL)$/).fill(`http://127.0.0.1:${address.port}/sse`);
+    await dialog.getByRole("button", { name: /^(Add secret|비밀 값 추가)$/ }).click();
+    await dialog.getByLabel(/^(Secret name|비밀 이름) 1$/).fill("Authorization");
+    await dialog.getByLabel(/^(Secret value|비밀 값) 1$/).fill("e2e-sse-token");
+    await dialog.getByRole("checkbox", { name: /approve|승인/ }).check();
+    await dialog.getByRole("button", { name: /^(Test connection|연결 시험)$/ }).click();
+    await expect(dialog.getByText(/^(Connected|연결 확인됨).*2/)).toBeVisible();
+    await dialog.getByRole("button", { name: /^(Add|추가)$/ }).click();
+    await page.getByTestId("mcp-test-relay-off-notes").click();
+    const row = page.getByTestId("mcp-installed-row-relay-off-notes");
+    await expect(row.getByTestId("mcp-install-connection-relay-off-notes")).toContainText("2");
     await expect(row.getByRole("status").filter({ hasText: notice })).toBeVisible();
   } finally {
     await server.stop();
