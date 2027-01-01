@@ -647,7 +647,7 @@ function VC({
                       ],
                     }),
                     S.free &&
-                      e.jsx("div", {
+                      e.jsx("label", {
                         className: "replyWrite",
                         children: e.jsx(NaraControls.Multiline, {
                           rows: 1,
@@ -2063,12 +2063,13 @@ function t1({
   values: vo = {},
 }) {
   React.useEffect(() => {
-    if (l === "listen") urlParams.delete("recording");
+    if (l === "listen") {
+      urlParams.delete("recording");
+      urlParams.delete("voiceCase");
+    }
   }, [l]);
   const [x, j] = React.useState(""),
-    [p, y] = React.useState(
-      l === "listen" && urlParams.get("recording") === "1" ? "recording" : "intro",
-    ),
+    [p, y] = React.useState(() => l === "listen" ? NaraVoiceInput.initial() : "intro"),
     [g, S] = React.useState("변경한 파일 두 개를 함께 검토해 줘."),
     v = React.useState(null),
     [k, A] = h || v,
@@ -2201,6 +2202,8 @@ function t1({
                   }),
                 ],
               })
+            : p === "first"
+              ? e.jsx(NaraVoiceInput.FirstUse, { close: i, start: Z(() => y("intro")), blocked: N })
             : p === "recording" && N
               ? e.jsx(Button, { onClick: i, children: "취소" })
               : p === "recording"
@@ -2250,11 +2253,9 @@ function t1({
                                 ? "음성을 글로 바꾸려면 마이크 권한이 필요해요."
                                 : "권한을 허용한 뒤 다시 시도하거나 직접 입력해 주세요.",
                           }),
-                      p === "intro" &&
+                      p === "intro" && !NaraVoiceInput.locationText() &&
                         (() => {
                           const _w = urlParams.has("web") || urlParams.get("phone") === "web",
-                            _ph = urlParams.get("phone"),
-                            _pa = urlParams.has("phone") && !_w,
                             _e =
                               vo._vEngine ??
                               (urlParams.get("state") === "edge" ? "local" : "browser"),
@@ -2275,11 +2276,7 @@ function t1({
                                   : "처리 위치: 외부 제공자 · " +
                                     (_e === "openai" ? "OpenAI" : "ElevenLabs") +
                                     " (기기와 연결 서버를 벗어남 · 유료 호출)"
-                              : _pa
-                                ? _ph === "android"
-                                  ? "처리 위치: Android 기기 또는 연결된 음성 서비스 (기기 밖 전송 여부 보장 안 됨)"
-                                  : "처리 위치: iOS 음성 인식 (기기 내 전용 미설정 · 기기 밖 전송 가능)"
-                                : "처리 위치: 이 Mac 기기 내 도우미 (기기 밖 전송 없음 · 시스템 언어 따름)",
+                              : "처리 위치: 이 Mac 기기 내 도우미 (기기 밖 전송 없음 · 시스템 언어 따름)",
                           });
                         })(),
                       p === "ready" &&
@@ -2303,7 +2300,7 @@ function t1({
                                   e.jsx(Button, {
                                     className: "primary",
                                     disabled: N,
-                                    onClick: Z(() => y("recording")),
+                                    onClick: Z(() => y(NaraVoiceInput.allow())),
                                     children: "허용",
                                   }),
                                 ],

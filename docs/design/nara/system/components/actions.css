@@ -5,7 +5,8 @@
   column-gap: var(--s4u);
   min-width: 0;
 }
-:is(.textActions,.flowBody) .textAction {
+:is(.textActions,.flowBody) .textAction,
+button.textAction[data-control="text-action"] {
   min-width:min(100%,var(--hit,var(--sz-button-min)));
   min-height: var(--hit, var(--in));
   color: var(--fg2);

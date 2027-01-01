@@ -128,6 +128,20 @@ try {
       await frame.getByRole("button", { name: "첨부 제거" }).click();
       assert.equal(await frame.locator(".inputChip").count(), 0);
     } else {
+      const native = /^\+(ios|android)-listen$/.test(id);
+      const firstUse = async () => {
+        await flow.getByRole("dialog", { name: "음성 입력", exact: true }).waitFor();
+        assert.match(await flow.innerText(), /처리 위치/);
+        assert.equal(await flow.getByRole("timer").count(), 0);
+      };
+      if (native) {
+        await firstUse();
+        await press("취소");
+        await flow.waitFor({ state: "hidden" });
+        await composerTool(frame, "말하기");
+        await firstUse();
+        await press("시작");
+      }
       await press("거부");
       await press("다시 시도");
       await press("허용");
@@ -138,13 +152,13 @@ try {
       await press("취소");
       await editor.fill("이전 초안");
       await composerTool(frame, "말하기");
-      await press("허용");
+      if (!native) await press("허용");
       await press("녹음 완료");
       await flow.getByLabel("받아쓴 내용", { exact: true }).fill("취소할 내용");
       await press("취소");
       assert.equal(await editor.inputValue(), "이전 초안");
       await composerTool(frame, "말하기");
-      await press("허용");
+      if (!native) await press("허용");
       await press("녹음 완료");
       const sample = await flow.getByLabel("받아쓴 내용", { exact: true }).inputValue();
       await press("초안에 추가");
@@ -155,6 +169,7 @@ try {
     await flow.waitFor();
     if (purpose === "inbox") await press("기기 연결 승인");
     if (purpose === "listen") {
+      if (/^\+(ios|android)-listen$/.test(id)) await press("시작");
       await press("허용");
       await press("녹음 완료");
     }
@@ -2896,12 +2911,13 @@ try {
         await voice.waitFor();
         await voice.getByText("취소", { exact: true }).click();
         await composerTool(body, "말하기");
-        await body.getByText("마이크 사용 권한", { exact: true }).waitFor();
+        const prompt = platform === "phone" ? "시작" : "마이크 사용 권한";
+        await body.getByText(prompt, { exact: true }).waitFor();
         assert.equal(await voice.count(), 0);
         await index.click("#reset");
         assert.equal(new URL(index.url()).searchParams.has("recording"), false);
         await index.selectOption("#screen", "listen");
-        await index.frameLocator("iframe").first().getByText("마이크 사용 권한", { exact: true }).waitFor();
+        await index.frameLocator("iframe").first().getByText(prompt, { exact: true }).waitFor();
         assert.equal(await index.locator("iframe").first().contentFrame().locator(".voiceComposer").count(), 0);
       }
     }

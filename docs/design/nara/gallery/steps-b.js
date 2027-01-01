@@ -461,21 +461,23 @@ const hi = {
 function NM({ line: l }) {
   const i = Number(l),
     r = React.useMemo(() => kM(i), [i]),
+    memberSample = NaraGroupMembers.sample(i),
     [c, u] = React.useState(r.section),
     [d, h] = React.useState(r.device || "Web"),
     [x, j] = React.useState(() =>
-      fM.map(($) => ($.id === "room-video" && r.roomState ? { ...$, fsmState: r.roomState } : $)),
+      fM.map(room => room.id === "room-video" && r.roomState
+        ? NaraGroupMembers.received({ ...room, fsmState:r.roomState }, memberSample, Wa) : room),
     ),
     [p, y] = React.useState("room-video"),
     [g, S] = React.useState(r.composerMode || "connected"),
     [v, k] = React.useState("지금 답이 끝난 뒤에"),
-    [A, z] = React.useState(""),
+    [A, z] = NaraGroupMembers.useRoomValue(p, ""),
     [w, N] = React.useState(!1),
-    [T, D] = React.useState(""),
-    [Z, H] = React.useState(""),
+    [T, D] = NaraGroupMembers.useRoomValue(p, ""),
+    [Z, H] = NaraGroupMembers.useRoomValue(p, ""),
     [U, W] = React.useState(!1),
     [q, oe] = React.useState(!1),
-    [J, se] = React.useState([]),
+    [J, se] = NaraGroupMembers.useRoomValue(p, []),
     [X, F] = React.useState(() => ({
       active: !!r.retryActive,
       requestId: "req-4321-8f2a",
@@ -484,16 +486,15 @@ function NM({ line: l }) {
       conflictMode: null,
       notice: r.retryActive ? "이전 요청의 전송 결과를 확인하지 못했어요." : "",
     })),
-    [de, B] = React.useState({ id: "auto", label: "자동 (기본)" }),
+    [de, B] = NaraGroupMembers.useRoomValue(p, { id: "auto", label: "자동 (기본)" }),
     [Y, Q] = React.useState(!!r.showReplyOpen),
     [ee, ce] = React.useState(!!r.showErrorFull),
     [O, ne] = React.useState(!1),
     [ie, E] = React.useState(""),
     [L, re] = React.useState(["transcribe", "edit"]),
     [pe, Be] = React.useState(""),
-    [Ke, Xe] = React.useState(!1),
-    [Ge, De] = React.useState([]),
-    [Re, Le] = React.useState(""),
+    [memberDraft, setMemberDraft] = React.useState(() =>
+      NaraGroupMembers.open(fM.find(room => room.id === "room-video"), memberSample)),
     [bt, Pe] = React.useState(!1),
     [jt, He] = React.useState(!1),
     [Ee, lt] = React.useState(!1),
@@ -584,7 +585,7 @@ function NM({ line: l }) {
     }
   }, [Y, Fs, de.id]);
   const Xl = () => {
-      Be(""), E(""), re(["transcribe", "edit"]), ne(!0);
+      setMemberDraft(null), Be(""), E(""), re(["transcribe", "edit"]), ne(!0);
     },
     ke = () => {
       var $;
@@ -630,32 +631,18 @@ function NM({ line: l }) {
           workingBots: [],
           ownerCards: null,
         };
-      j((Ss) => [yt, ...Ss]), y(Ye), ne(!1), Be("");
+      j((Ss) => [yt, ...Ss]), Q(false), oe(false), y(Ye), ne(!1), Be("");
     },
-    sl = () => {
-      Le(""), De(Rt.memberIds), Xe(!0);
+    closeMembers = () => {
+      setMemberDraft(null);
+      zt.current?.focus();
     },
-    Bl = () => {
-      var $;
-      Le(""), Xe(!1), ($ = zt.current) == null || $.focus();
-    },
-    Cn = ($) => {
-      De((Ye) => (Ye.includes($) ? Ye.filter((yt) => yt !== $) : [...Ye, $])), Re && Le("");
-    },
-    Us = () => {
-      var $;
-      if (Ge.length < 2) {
-        Le("봇을 2명 이상 선택하세요.");
-        return;
-      }
-      j((Ye) => Ye.map((yt) => (yt.id === Rt.id ? { ...yt, memberIds: Ge } : yt))),
-        de.id !== "auto" &&
-          de.id !== "all" &&
-          !Ge.includes(de.id) &&
-          B({ id: "auto", label: "자동 (기본)" }),
-        Le(""),
-        Xe(!1),
-        ($ = zt.current) == null || $.focus();
+    saveMembers = ids => {
+      j(rooms => rooms.map(room => room.id === Rt.id
+        ? { ...room, memberIds:ids, revision:(room.revision ?? 0)+1 } : room));
+      if (de.id !== "auto" && de.id !== "all" && !ids.includes(de.id))
+        B({id:"auto",label:"자동 (기본)"});
+      closeMembers();
     },
     Ln = ($) => {
       var Ye;
@@ -913,7 +900,7 @@ function NM({ line: l }) {
                         e.jsx("small", { style: { whiteSpace: "nowrap" }, children: "방 선택" }),
                         e.jsx(NaraControls.Select, {
                           value: Rt.id,
-                          onChange: ($) => y($.target.value),
+                          onChange: ($) => { setMemberDraft(null); Q(false); oe(false); y($.target.value); },
                           children: x.map(($) =>
                             e.jsx(NaraControls.Option, { value: $.id, children: $.name }, $.id),
                           ),
@@ -952,7 +939,11 @@ function NM({ line: l }) {
                       ref: zt,
                       type: "button",
                       disabled: g === "viewer" || Rt.fsmState === "archived",
-                      onClick: sl,
+                      onClick: () => {
+                        ne(false);
+                        if (!memberDraft) setMemberDraft(NaraGroupMembers.open(Rt));
+                      },
+                      "aria-expanded": Boolean(memberDraft),
                       children: "멤버 편집",
                     }),
                   ],
@@ -1119,65 +1110,10 @@ function NM({ line: l }) {
                   }),
                 ],
               }),
-            Ke &&
-              e.jsxs(NaraControls.DialogPanel, {
-                className: "unit",
-                role: "dialog",
-                "aria-label": "그룹 멤버 편집",
-                style: hi,
-                children: [
-                  e.jsx("h3", { children: "그룹 멤버 편집" }),
-                  e.jsx("div", {
-                    role: "group",
-                    "aria-label": "편집할 봇 선택",
-                    style: as,
-                    children: Wa.map(($) =>
-                      e.jsxs(
-                        NaraControls.Label,
-                        {
-                          style: {
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 6,
-                            padding: "4px 8px",
-                            borderRadius: 8,
-                            background: "var(--s1)",
-                          },
-                          children: [
-                            e.jsx(NaraControls.Input, {
-                              type: "checkbox",
-                              checked: Ge.includes($.id),
-                              onChange: () => Cn($.id),
-                            }),
-                            e.jsx(od, { preset: $.preset, size: 22 }),
-                            e.jsx("span", { children: $.name }),
-                          ],
-                        },
-                        $.id,
-                      ),
-                    ),
-                  }),
-                  Re &&
-                    e.jsx("p", {
-                      role: "alert",
-                      style: { margin: 0 },
-                      children: e.jsx("small", { style: { color: "var(--red)" }, children: Re }),
-                    }),
-                  e.jsxs("div", {
-                    className: "bar",
-                    style: as,
-                    children: [
-                      e.jsx(NaraControls.Button, {
-                        type: "button",
-                        className: "primary",
-                        onClick: Us,
-                        children: "저장",
-                      }),
-                      e.jsx(NaraControls.Button, { type: "button", onClick: Bl, children: "취소" }),
-                    ],
-                  }),
-                ],
-              }),
+            memberDraft && e.jsx(NaraGroupMembers.Editor, {
+              room: Rt, draft: memberDraft, setDraft: setMemberDraft, bots: Wa,
+              close: closeMembers, save: saveMembers, locked: g === "viewer" || Rt.fsmState === "archived",
+            }),
             Rt.fsmState === "loop_limit" &&
               e.jsxs("div", {
                 className: "unit",
@@ -1649,6 +1585,8 @@ function NM({ line: l }) {
                     e.jsxs(NaraControls.Button, {
                       ref: Cs,
                       type: "button",
+                      "aria-haspopup": "dialog",
+                      "aria-expanded": Y,
                       disabled: An,
                       onClick: () => Q(($) => !$),
                       children: ["답장할 봇: ", de.label],
@@ -1747,7 +1685,7 @@ function NM({ line: l }) {
                               js.current[Ye] = Ss;
                             },
                             type: "button",
-                            "aria-selected": yt,
+                            "aria-pressed": yt,
                             onKeyDown: (Ss) => Sn(Ss, Ye),
                             onClick: () => Ln($),
                             style: {

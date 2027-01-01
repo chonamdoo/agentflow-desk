@@ -824,9 +824,6 @@
   }
 }
 @media (max-height: 430px) {
-  .phone .mobileUsage .metricSwitch button {
-    min-height: 34px;
-  }
   .metricSwitch {
     margin: 0 var(--space) 4px;
   }
@@ -914,7 +911,7 @@ dialog.usage .netline {
   }
   .phone .netline,
   .phone .netline button {
-    min-height: 38px;
+    min-height: var(--hit);
   }
   .compose textarea {
     height: 32px;

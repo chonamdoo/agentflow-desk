@@ -120,6 +120,8 @@ const NaraSystem = (() => {
     "account-name.js",
     "system/components/account-flow.js",
     "system/components/device-settings.js",
+    "system/components/voice-input.js",
+    "system/components/group-members.js",
     "account-badge.js",
     "system/components/model-handoff.js",
     "system/components/usage-status.js",

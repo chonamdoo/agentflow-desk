@@ -84,7 +84,7 @@ label:has(> input:is([type="checkbox"], [type="radio"])) {
   min-block-size:var(--control-hit,var(--sz-button-min));
 }
 :is(.phone,.flowPhone) label.search,
-:is(.phone,.flowPhone) .replyWrite > textarea,
+:is(.phone,.flowPhone) label.replyWrite,
 .phone .naraPmChoices > label.naraPmChoiceRow {
   min-block-size:var(--control-hit);
 }

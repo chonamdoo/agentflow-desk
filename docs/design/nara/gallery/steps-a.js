@@ -2105,11 +2105,10 @@ function qw({ line: l }) {
                       e.jsx("small", { children: "확인 필요 구역" }),
                       e.jsx(NaraControls.Button, {
                         type: "button",
+                        className: "textAction",
                         "data-testid": "factory-guide-link",
                         onClick: () => qn("needs-you"),
                         style: {
-                          padding: 0,
-                          minHeight: "28px",
                           textDecoration: "underline",
                           color: "var(--blue)",
                           alignSelf: "flex-start",

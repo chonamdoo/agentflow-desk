@@ -102,7 +102,7 @@ const PreferenceHub = (() => {
           change("success", "대화 완료"), row("기기 알림 권한", "privacy"),
         ]),
         SettingsSection("음성 입력", [
-          status("녹음 전 안내", "입력창에서 음성을 처리할 위치와 마이크 권한을 확인해요."),
+          status("녹음 전 안내", NaraVoiceInput.locationText() || "말하기를 누르면 처리 위치와 마이크 권한을 확인할 수 있어요."),
           row("마이크 권한", "privacy"),
         ]),
       ],

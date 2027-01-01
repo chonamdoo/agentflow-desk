@@ -48,7 +48,8 @@ function createNaraComposer({ React, Button, Attach, Microphone, Send }) {
         h(SettingGroup,{label:"사용할 도구"},
           h(SettingRow,{title:"첨부",icon:Attach,onClick:()=>choose(attach)}),
           model && React.cloneElement(model,{more:true,onOpen:()=>choose(model.props.onOpen)}),
-          h(SettingRow,{title:"말하기",icon:Microphone,onClick:()=>choose(talk)}))));
+          h(SettingRow,{title:"말하기",sub:NaraVoiceInput.locationText(),
+            trigger:{"aria-label":"말하기","aria-description":NaraVoiceInput.locationText()},icon:Microphone,onClick:()=>choose(talk)}))));
   }
   return function NaraComposer({ theme, voice, phone, draft, write, open, send, disabled, label, placeholder, file, model, onKeyDown, target }) {
     const box = React.useRef(null);
@@ -57,7 +58,7 @@ function createNaraComposer({ React, Button, Attach, Microphone, Send }) {
     const compact = density === "essential" || density === "model";
     const hiddenModel = density === "essential" && model;
     const close = () => show(false);
-    useEffect(() => { if (!compact || voice) close(); }, [compact, voice]);
+    useEffect(() => { show(false); }, [density, voice]);
     const add = () => {
       if (box.current?.dispatchEvent(new CustomEvent("nara-attach", {bubbles:true,cancelable:true}))) open("attach");
     };

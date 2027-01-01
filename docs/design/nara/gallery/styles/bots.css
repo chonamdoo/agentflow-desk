@@ -503,7 +503,7 @@
 .flowContent :where(.pair) {
   justify-content: space-between;
 }
-.flowContent :where(button:not(:where(.replyDock, .compose, [data-part="input"]) *)) {
+.flowContent :where(button:not(.textAction, .segment button, :where(.replyDock, .compose, [data-part="input"]) *)) {
   background: var(--s2);
   color: var(--fg);
   font-weight: 500;

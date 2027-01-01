@@ -1224,6 +1224,7 @@
   font-weight: 600;
 }
 .replyWrite {
+  display: block;
   margin: 6px 4px 0;
   min-width: 0;
   flex: none;
@@ -1674,7 +1675,7 @@ select:not(.select select) {
 }
 @media (max-height: 250px) {
   .phone .phoneMain:has(.replyScroll) .phonewrite {
-    margin-block: 6px 4px;
+    margin-block: var(--s1u) var(--s0_5u);
   }
   .stage:has(.replyScroll) .titlebar,
   .phone .phoneMain:has(.replyScroll) .phoneheader {
@@ -1782,8 +1783,11 @@ select:not(.select select) {
   border: 2px solid transparent;
   background-clip: padding-box;
 }
+.phone .replyActions button {
+  min-height: var(--sz-control-lg);
+}
 .phone.android .replyActions button {
-  min-height: 48px;
+  min-height: var(--sz-touch-android);
 }
 .phone.android .replyActions .replyContinue {
   border-block-width: 4px;

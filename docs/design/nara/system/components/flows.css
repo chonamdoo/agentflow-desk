@@ -143,8 +143,8 @@
   justify-content:space-between;
   flex-wrap:wrap;
 }
-.flowCount .segment { max-inline-size:100%; }
-.flowCount .segment button { flex-shrink:0; }
+.flowCount .segment { flex:none; inline-size:max-content; max-inline-size:100%; }
+.flowBody .flowCount .segment button { flex:none; min-inline-size:var(--control-hit,var(--sz-button-min)); }
 
 .flowBody [hidden] { display:none; }
 .flowPanel[data-part="project-review"] > [aria-expanded] { border-radius:var(--r-md); }

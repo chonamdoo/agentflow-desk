@@ -33,7 +33,7 @@
   padding-inline-start: var(--sz-control-sm);
   margin-block-start: var(--s1u);
 }
-.handoffContent .textActions { margin-block-start: calc(-1 * var(--s1u)); }
+.handoffContent .textActions { min-inline-size: var(--control-hit, var(--sz-button-min)); margin-block-start: calc(-1 * var(--s1u)); }
 .modelHandoff[data-state="failed"] .handoffIcon { color: var(--red); }
 .modelHandoff[data-state="done"] .handoffContent {
   display: flex;

@@ -72,6 +72,8 @@ figcaption span{flex:none;white-space:nowrap}
 <script src="system/components/computer-access.js"></script>
 <script src="system/components/account-flow.js"></script>
 <script src="system/components/device-settings.js"></script>
+<script src="system/components/voice-input.js"></script>
+<script src="system/components/group-members.js"></script>
 <script src="account-badge.js"></script>
 <script src="system/components/model-modes.js"></script>
 <script src="system/components/flows.js"></script>
@@ -111,6 +113,8 @@ figcaption span{flex:none;white-space:nowrap}
 <select id="diagnosticCase" aria-label="진단 자료" hidden></select>
 <select id="acctCase" aria-label="계정 구분" hidden></select>
 <select id="deviceCase" aria-label="기기와 백업 상태" hidden></select>
+<select id="voiceCase" aria-label="음성 입력 상태" hidden></select>
+<select id="memberCase" aria-label="그룹 멤버 편집 상태" hidden></select>
 <select id="composerCase" aria-label="입력과 질문 상태" hidden></select>
 <select id="workboardCase" aria-label="작업판 상황" hidden></select>
 <select id="accountRole" aria-label="계정 권한" hidden></select>
@@ -175,6 +179,14 @@ const flowPickers=Object.values(NaraFlows.entries).map(flow=>{
  $('teamCase').before(picker)
  return {flow,picker:casePicker(flow.param,flow.cases,flow.initial,flow.screen)}
 })
+const voicePicker=casePicker('voiceCase',NaraVoiceInput.cases,'first')
+const memberPicker=casePicker('memberCase',NaraGroupMembers.cases,'closed')
+voicePicker.onchange=()=>{
+ const url=new URL(location.href)
+ url.searchParams.delete('recording')
+ history.replaceState(null,'',url)
+ draw()
+}
 const deviceCaseValues=NaraDeviceSettings.cases
 const deviceCasePicker=casePicker('deviceCase',Object.fromEntries(Object.entries(deviceCaseValues).map(([key,row])=>[key,{label:row[0]}])),'ready')
 const composerCaseValues={normal:["기본",35,58,811,814,916],single:["질문 한 개",58,916],multi:["질문 세 개",58,916,35,811,814],touch:["터치로 답변",58,916],settled:["다른 창에서 응답",58,916],ended:["작업 종료",58,916],compose:["한글 조합 중",814],mention:["목록 선택 중",814],immediate:["누르면 바로 보내기",814],idle:["답변 대기",811]}
@@ -186,6 +198,10 @@ const switchPicker=casePicker('switchCase',Object.fromEntries(Object.entries(Nar
 const switchScreens=['action254','detail138','detail33','detail143','detail325','detail327']
 const roleScreens=[...switchScreens,'accountBadge','accounts','prefs','detail559','detail560','detail561','detail562']
 function accountCases(current,search){
+ if(current==='listen'&&platform.value==='phone')search.set('voiceCase',voicePicker.value)
+ else search.delete('voiceCase')
+ if(current==='action107')search.set('memberCase',memberPicker.value)
+ else search.delete('memberCase')
  if(current.startsWith("action")&&[458,460,461,462,463,464,465,466,467,468].includes(Number(current.slice(6))))search.set('workboardCase',workboardCasePicker.value)
  else search.delete('workboardCase')
  if(['action35','action58','action811','action814','action916'].includes(current))search.set('composerCase',composerCasePicker.value)
@@ -319,6 +335,8 @@ function syncLocation(){
 }
 function draw(){
  if(screenPick.value!=='server' && ['confirm','resetting','partial','failed','changed'].includes(permissionPickers[0].value))permissionPickers[0].value='local'
+ voicePicker.hidden=screenPick.value!=='listen'||platform.value!=='phone'
+ memberPicker.hidden=screenPick.value!=='action107'
  deviceCasePicker.hidden=!((current=>['action629','action635','action766','action767'].includes(current))(screenPick.value))
  if(!deviceCasePicker.hidden){
   for(const option of deviceCasePicker.options)option.hidden=!deviceCaseValues[option.value].slice(1).includes(Number(screenPick.value.slice(6)))

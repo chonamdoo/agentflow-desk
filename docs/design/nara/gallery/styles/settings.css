@@ -317,7 +317,7 @@ section > button.row:hover,
   padding: 0 16px;
 }
 .accountrows .row {
-  padding: 15px 0;
+  padding: var(--s3u) 0;
 }
 .accountrows .icon {
   margin-right: -5px;

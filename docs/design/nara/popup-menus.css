@@ -642,8 +642,7 @@
   .naraBotEvents button {
     white-space: nowrap;
     flex: none;
-    min-height: 24px !important;
-    height: 24px !important;
+    min-height: var(--control-hit, var(--sz-button-min));
     padding: 0 4px !important;
   }
 
