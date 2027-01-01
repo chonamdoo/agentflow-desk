@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use af_desk_db::{DbError, PmWorkTask, SliceState};
 use serde_json::{Value, json};
 
+use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::orchestration::pm_runtime::read_run_facts;
 use crate::orchestration::pm_work_view::{RunFacts, WorkSnapshot};
@@ -57,6 +58,8 @@ pub(super) async fn load_attempts_json(
     let snapshot_project_id = snapshot.project_id.clone();
     let prior = run_db(ctx.db, move |db| {
         let attempts = db.list_prior_pm_work_attempts(&task_id)?;
+        let aliases = Registry::aliases(db)?;
+        let stored_project_id = aliases.stored_id(&snapshot_project_id);
         let mut out = Vec::with_capacity(attempts.len());
         for (prior_task, session_visible) in attempts {
             let session_provider = if prior_task.session_id.is_some() {
@@ -64,10 +67,10 @@ pub(super) async fn load_attempts_json(
             } else {
                 None
             };
-            let skill_evidence = super::skill_evidence::load_from_db(
+            let skill_evidence = super::skill_evidence::load_from_db_for_stored_project(
                 db,
                 &snapshot_session_id,
-                &snapshot_project_id,
+                stored_project_id,
                 &prior_task,
                 session_visible,
             )?;

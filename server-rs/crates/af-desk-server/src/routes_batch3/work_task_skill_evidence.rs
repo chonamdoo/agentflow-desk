@@ -42,10 +42,15 @@ pub(super) async fn load_skill_evidence(
     let project_id = snapshot.project_id.clone();
     let task_owned = task.clone();
     run_db(ctx.db, move |db| {
-        load_from_db(
+        if parent_session_id.is_empty() || project_id.is_empty() {
+            return Ok(None);
+        }
+        let aliases = Registry::aliases(db)?;
+        let stored_project_id = aliases.stored_id(&project_id);
+        load_from_db_for_stored_project(
             db,
             &parent_session_id,
-            &project_id,
+            stored_project_id,
             &task_owned,
             session_visible,
         )
@@ -53,22 +58,18 @@ pub(super) async fn load_skill_evidence(
     .await
 }
 
-pub(super) fn load_from_db(
+pub(super) fn load_from_db_for_stored_project(
     db: &DeskDb,
     snapshot_session_id: &str,
-    snapshot_project_id: &str,
+    stored_project_id: &str,
     task: &PmWorkTask,
     session_visible: bool,
 ) -> Result<Option<Value>, DbError> {
     if !session_visible || !task.runs_in_session() {
         return Ok(None);
     }
-    if snapshot_session_id.is_empty() || snapshot_project_id.is_empty() {
-        return Ok(None);
-    }
-    let aliases = Registry::aliases(db)?;
-    let stored_project_id = aliases.stored_id(snapshot_project_id);
-    if stored_project_id.is_empty()
+    if snapshot_session_id.is_empty()
+        || stored_project_id.is_empty()
         || task.parent_session_id != snapshot_session_id
         || task.slice.project_id != stored_project_id
     {

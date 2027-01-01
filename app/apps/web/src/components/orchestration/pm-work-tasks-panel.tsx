@@ -646,8 +646,10 @@ export function WorkTaskEvidenceCard({
   connectionStale: boolean;
   readError?: boolean;
 }) {
+  const detailUnverified = !scopeMatches || readError;
   const resultMissing =
-    !result || (task.completion === "human_choice" && result.type === "result" && !result.choice);
+    !detailUnverified &&
+    (!result || (task.completion === "human_choice" && result.type === "result" && !result.choice));
   const evidence = resolveWorkTaskEvidence(task, resultMissing);
   const bucketMeta = RESULT_BUCKET_META[evidence.bucket];
   const isChecks = task.completion === "checks";
@@ -665,6 +667,14 @@ export function WorkTaskEvidenceCard({
     ...(task.model ? [sanitizeEvidenceText(task.model)] : []),
     `시도 ${task.attempt}`,
   ];
+  const completionStateLabel = detailUnverified ? "미확인" : evidence.completionState;
+  const resultLabel = detailUnverified ? "미확인" : bucketMeta.labelKo;
+  const resultTone = detailUnverified ? "idle" : bucketMeta.tone;
+  const nextActionLabel = detailUnverified
+    ? readError
+      ? "최신 기록을 불러오지 못했어요."
+      : "최신 결과를 확인해 주세요."
+    : evidence.nextAction;
 
   return (
     <div data-testid={`pm-result-evidence-${task.id}`} className="space-y-1.5">
@@ -672,23 +682,23 @@ export function WorkTaskEvidenceCard({
       <dl className="grid grid-cols-[minmax(60px,auto)_minmax(0,1fr)] gap-x-2 gap-y-0.5 text-[length:var(--t-3xs)]">
         <dt className="text-[var(--fg3,var(--muted-foreground))]">완료 기준</dt>
         <dd className="break-words text-[var(--fg,var(--foreground))]">
-          {evidence.completionRule} · {evidence.completionState}
+          {evidence.completionRule} · {completionStateLabel}
         </dd>
         <dt className="text-[var(--fg3,var(--muted-foreground))]">제출 지원</dt>
         <dd className={cn("break-words font-medium", statusTextToneClass(evidence.submitTone))}>
           {evidence.submitSupport}
         </dd>
         <dt className="text-[var(--fg3,var(--muted-foreground))]">실행 결과</dt>
-        <dd className={cn("break-words font-medium", statusTextToneClass(bucketMeta.tone))}>
-          {bucketMeta.labelKo}
-          {evidence.runRecordLabel ? ` · ${evidence.runRecordLabel}` : ""}
+        <dd className={cn("break-words font-medium", statusTextToneClass(resultTone))}>
+          {resultLabel}
+          {!detailUnverified && evidence.runRecordLabel ? ` · ${evidence.runRecordLabel}` : ""}
         </dd>
         <dt className="text-[var(--fg3,var(--muted-foreground))]">출처</dt>
         <dd className="break-words text-[var(--fg2,var(--muted-foreground))]">
           {sourceParts.join(" · ")}
         </dd>
         <dt className="text-[var(--fg3,var(--muted-foreground))]">다음 조치</dt>
-        <dd className="break-words text-[var(--fg,var(--foreground))]">{evidence.nextAction}</dd>
+        <dd className="break-words text-[var(--fg,var(--foreground))]">{nextActionLabel}</dd>
       </dl>
       <SkillEvidenceSection
         evidence={scopedSkillEvidence}
