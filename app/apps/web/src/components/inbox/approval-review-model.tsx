@@ -65,7 +65,15 @@ const CELL_BLOCKED_REASON: Readonly<
     "노트북 파일이 없거나 읽을 수 없어 지워질 셀을 확인할 수 없습니다. 승인을 진행할 수 없습니다.",
   cell_not_found:
     "노트북에서 이 셀을 찾지 못해 지워질 내용을 확인할 수 없습니다. 승인을 진행할 수 없습니다.",
+  cell_too_large:
+    "셀이 너무 커서 지워질 내용을 모두 보여 줄 수 없습니다. 승인을 진행할 수 없습니다.",
 };
+
+const CELL_TYPE_NAMES: ReadonlyMap<string, string> = new Map([
+  ["code", "코드"],
+  ["markdown", "마크다운"],
+  ["raw", "원문"],
+]);
 
 const DOC_PATH_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
 const UI_OR_CODE_PATH_RE = /\.(?:tsx|ts|jsx|js|css|scss|rs|kt|swift|html)$/i;
@@ -335,6 +343,15 @@ function removedNotice(before: string | null): string {
   return before === "" ? "지움 · 비어 있는 셀입니다." : "지움";
 }
 
+function cellNotice(change: ApprovalFileChange): string | null {
+  if (change.cell?.status === "read") {
+    return `지금 셀 종류: ${CELL_TYPE_NAMES.get(change.cell.cellType) ?? change.cell.cellType}`;
+  }
+  return change.cell && change.outcome === null
+    ? "지금 셀을 확인하지 못해 바뀌기 전 글은 보여 줄 수 없습니다."
+    : null;
+}
+
 function FileChangeView({
   change,
   total,
@@ -343,6 +360,7 @@ function FileChangeView({
   readonly total: number;
 }) {
   const removed = change.outcome === "removed";
+  const notice = cellNotice(change);
   return (
     <div data-testid="approval-file-change" className="flex flex-col gap-[var(--s2u)]">
       {total > 1 ? (
@@ -359,6 +377,7 @@ function FileChangeView({
           {removedNotice(change.before)}
         </p>
       ) : null}
+      {notice ? <p data-testid="approval-cell-notice">{notice}</p> : null}
       {change.before ? (
         <ChangeExcerpt label={removed ? "지워질 글" : "변경 전 원문"} text={change.before} />
       ) : null}

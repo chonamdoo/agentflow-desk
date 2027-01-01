@@ -7,6 +7,7 @@ export interface ApprovalFileChange {
   readonly diff: string | null;
   readonly outcome: "removed" | "blank" | null;
   readonly replacesAll: boolean;
+  readonly cell?: ToolApprovalTargetCell;
 }
 
 export interface ToolFileChanges {
@@ -113,6 +114,7 @@ function readNotebookCell(
     diff: null,
     outcome: swapOutcome(after),
     replacesAll: false,
+    cell: targetCell,
   };
   return {
     changes: [change],

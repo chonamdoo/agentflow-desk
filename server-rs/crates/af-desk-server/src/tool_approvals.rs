@@ -494,6 +494,7 @@ impl TurnToolApprovalContext {
         if shown_cell != self.current_target_cell(input.tool_input).await {
             self.expire_unconsumed_and_notify(&created.approval_id, "target_changed")
                 .await;
+            return self.lookup_denial(&created.approval_id).await;
         }
 
         let (aid_k, sid_k, tid_k, prov_k, req_k, hash_k) = (

@@ -4,6 +4,7 @@ use af_skill_bundle::fs_no_follow::{PinnedDirHandle, read_bounded};
 use serde_json::Value;
 
 const MAX_NOTEBOOK_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CELL_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -11,6 +12,7 @@ pub enum CellProblem {
     OutsideWorkspace,
     FileUnreadable,
     CellNotFound,
+    CellTooLarge,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -61,13 +63,17 @@ fn find_cell(
     let cell = cell_id
         .and_then(|id| cell_with_id(cells, id))
         .ok_or(CellProblem::CellNotFound)?;
+    let source = cell_source(cell).ok_or(CellProblem::FileUnreadable)?;
+    if source.len() > MAX_CELL_BYTES {
+        return Err(CellProblem::CellTooLarge);
+    }
     Ok(TargetCell::Read {
         cell_type: cell
             .get("cell_type")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        source: cell_source(cell).ok_or(CellProblem::FileUnreadable)?,
+        source,
     })
 }
 

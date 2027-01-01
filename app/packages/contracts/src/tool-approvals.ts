@@ -21,7 +21,7 @@ export const ToolApprovalTargetCellSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("unavailable"),
     reason: z
-      .enum(["outside_workspace", "file_unreadable", "cell_not_found"])
+      .enum(["outside_workspace", "file_unreadable", "cell_not_found", "cell_too_large"])
       .catch("file_unreadable"),
   }),
 ]);
