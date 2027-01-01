@@ -976,14 +976,14 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                 NaraDisplayLang::Ko,
             )) {
                 let unblock = Arc::clone(&callbacks.on_unblock);
-                card = card.child(render_action_button(
+                card = card.child(div().flex().child(render_action_button(
                     SharedString::from(format!("swarm-batch-unblock-{index}")),
                     label.to_string(),
                     false,
                     true,
                     palette,
                     Arc::new(move |window, cx| unblock(target.clone(), window, cx)),
-                ));
+                )));
             }
         }
 

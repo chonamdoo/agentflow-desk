@@ -6016,23 +6016,37 @@ async fn press_unblock(
 }
 
 #[cfg(feature = "gallery-observe")]
+fn scroll_to_observed(window: &mut Window, id: &str, cx: &mut App) -> gpui::Point<gpui::Pixels> {
+    for _ in 0..8 {
+        window.refresh();
+        window.observe_begin();
+        window.draw(cx).clear();
+        let nodes = window.observe_take();
+        let node = nodes
+            .iter()
+            .find(|node| node.id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("{id} is not on the screen"));
+        let (target, view) = (node.bounds.center(), node.clip);
+        if target.y > view.top() && target.y < view.bottom() {
+            return target;
+        }
+        window.observe_dispatch_event(
+            gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                position: view.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.0), view.center().y - target.y)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            }),
+            cx,
+        );
+    }
+    panic!("{id} never scrolled into view");
+}
+
+#[cfg(feature = "gallery-observe")]
 fn click_observed(window: &mut Window, id: &str, cx: &mut App) {
-    window.refresh();
-    window.observe_begin();
-    window.draw(cx).clear();
-    let nodes = window.observe_take();
-    let node = nodes
-        .iter()
-        .find(|node| node.id.as_deref() == Some(id))
-        .unwrap_or_else(|| panic!("{id} is not on the screen"));
-    let position = node.bounds.center();
-    assert!(
-        node.clip.contains(&position),
-        "{id} is scrolled out of view: bounds={:?} clip={:?}",
-        node.bounds,
-        node.clip
-    );
-    window.dispatch_event(
+    let position = scroll_to_observed(window, id, cx);
+    window.observe_dispatch_event(
         gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
             button: gpui::MouseButton::Left,
             position,
@@ -6042,7 +6056,7 @@ fn click_observed(window: &mut Window, id: &str, cx: &mut App) {
         }),
         cx,
     );
-    window.dispatch_event(
+    window.observe_dispatch_event(
         gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
             button: gpui::MouseButton::Left,
             position,
