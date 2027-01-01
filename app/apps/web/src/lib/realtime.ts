@@ -965,11 +965,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const knownSession = queryClient
         .getQueryData<Snapshot>(snapshotKey)
         ?.sessions.find((s) => s.id === env.sessionId);
-      const hasTranscript = Boolean(useTranscriptsStore.getState().byId[env.sessionId]);
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts, {
         hostInstanceId: conn().hostInstanceId,
         ...(knownSession !== undefined ? { projectId: knownSession.projectId ?? null } : {}),
       });
+      const loadedSeq = useTranscriptsStore.getState().byId[env.sessionId]?.seq;
+      const isApplied = loadedSeq !== undefined && loadedSeq >= env.seq;
       if (env.payload.type === "turn.failed" && env.payload.error.code === "usage_limit_reached") {
         limitedTurns.set(env.sessionId, env.payload.turnId);
       }
@@ -977,13 +978,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
       }
       if (
-        !hasTranscript &&
+        !isApplied &&
         (env.payload.type === "turn.started" ||
           env.payload.type === "turn.completed" ||
           env.payload.type === "turn.failed" ||
           env.payload.type === "turn.interrupted")
       ) {
-        void queryClient.invalidateQueries({ queryKey: ["session", env.sessionId] });
+        rereadFromStart(["session", env.sessionId]);
       }
       if (
         env.payload.type === "turn.completed" ||
