@@ -2371,12 +2371,8 @@ async fn an_inserted_contact_is_not_sent_to_a_bot_named_in_its_email() {
 async fn an_answer_is_not_stored_for_a_cli_whose_memory_is_unknown() {
     let fx = InsertFx::start("device-insert-memory", "cursor").await;
     let answer = fx.ask_calendar("req-memory").await;
-    fx.expect_refused(
-        &answer,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "capability_unavailable",
-    )
-    .await;
+    fx.expect_refused(&answer, StatusCode::BAD_REQUEST, "unknown_provider")
+        .await;
     assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
     assert_eq!(fx.calls(), Vec::<Value>::new());
     fx.stop().await;
