@@ -3,7 +3,7 @@ import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { readComposerValue } from "./support/composer";
 import { makeTempRepo, startE2eServer } from "./support/server";
-import { closeSidebarActions, openSidebarActions } from "./support/sidebar-actions";
+import { openSidebarActions } from "./support/sidebar-actions";
 
 function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   mkdirSync(binDir, { recursive: true });
@@ -134,7 +134,6 @@ async function switchProductTheme(
       .first();
     await expect(toggleBtn).toBeVisible({ timeout: 10_000 });
     await toggleBtn.click();
-    await closeSidebarActions(widePage);
   }
   await expect
     .poll(() => widePage.evaluate(() => document.documentElement.classList.contains("dark")), {
@@ -152,6 +151,12 @@ async function switchProductTheme(
       { timeout: 10_000 },
     )
     .toBe(target);
+  const tools = widePage.getByTestId("sidebar-tools-btn");
+  await expect(async () => {
+    if ((await tools.getAttribute("aria-expanded")) === "true")
+      await widePage.keyboard.press("Escape");
+    await expect(tools).toHaveAttribute("aria-expanded", "false", { timeout: 500 });
+  }).toPass({ timeout: 10_000 });
 }
 
 async function applyRootFont(page: Page, rootFontPx: number) {
