@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { ModelInfo, SnapshotProviderDescriptor } from "../src";
+import { describe, expect, it, vi } from "vitest";
+import { ModelInfo, ProviderInfo, SnapshotProviderDescriptor } from "../src";
 
 const golden = JSON.parse(
   readFileSync(
@@ -27,5 +27,17 @@ describe("provider descriptors sent by the server", () => {
     const model = { id: "m", label: "M", family: "f", visualDecision: false };
     expect(ModelInfo.parse(model)).toEqual({ id: "m", label: "M", efforts: [] });
     expect(ModelInfo.safeParse({ ...model, contextWindow: null }).success).toBe(false);
+  });
+
+  it("skips one unreadable model and keeps the provider and its other models", () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const parsed = ProviderInfo.parse({
+      ...golden.providers[0],
+      models: [{ id: "no-label" }, null, { id: "m", label: "M" }],
+    });
+    expect(parsed.models).toEqual([{ id: "m", label: "M", efforts: [] }]);
+    expect(logged).toHaveBeenCalledTimes(2);
+    expect(logged.mock.calls[0]?.[1]).toMatchObject({ id: "no-label" });
+    logged.mockRestore();
   });
 });
