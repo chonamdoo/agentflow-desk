@@ -825,7 +825,11 @@ fn analyze_run_records(
     }
 }
 
-fn provider_block_value(records: &[Record], decision: &Decision) -> Value {
+fn provider_block_value(
+    records: &[Record],
+    state: &af_core::next::State,
+    decision: &Decision,
+) -> Value {
     let Decision::Blocked(af_core::Blocked::ProviderUnavailable {
         category,
         retry_after,
@@ -834,16 +838,14 @@ fn provider_block_value(records: &[Record], decision: &Decision) -> Value {
     else {
         return Value::Null;
     };
-    let last_err = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::ProviderError(pe) => Some((r.seq, crate::project::parse_ts_secs(&r.ts), pe)),
-        _ => None,
-    });
+    let error_seq = state.provider_block_error_seq();
+    let err_rec = error_seq.and_then(|seq| records.iter().find(|r| r.seq == seq));
     let retry_at = if *exhausted {
         None
     } else {
         retry_after
-            .or_else(|| last_err.and_then(|(_, _, pe)| pe.retry_after_s))
-            .and_then(|delta| last_err.map(|(_, since, _)| since.saturating_add(delta)))
+            .zip(err_rec)
+            .map(|(delta, rec)| crate::project::parse_ts_secs(&rec.ts).saturating_add(delta))
     };
     let category_str = serde_json::to_value(category)
         .ok()
@@ -853,7 +855,7 @@ fn provider_block_value(records: &[Record], decision: &Decision) -> Value {
         "category": category_str,
         "exhausted": *exhausted,
         "retry_at": retry_at,
-        "error_seq": last_err.map(|(seq, _, _)| seq),
+        "error_seq": error_seq,
     })
 }
 
@@ -1777,6 +1779,12 @@ fn project_board_with_self<'a>(
             let run_ended = analysis.desired != "live" || analysis.intent_pending;
             let folded = recs.map(af_core::next::fold);
             let decision = folded.as_ref().map(|fold| fold.decide());
+            let provider_block = match (run_ended, recs, folded.as_ref(), decision.as_ref()) {
+                (false, Some(records), Some(fold), Some(decision)) => {
+                    provider_block_value(records, fold, decision)
+                }
+                _ => Value::Null,
+            };
             let next_cmd_val = decision
                 .as_ref()
                 .filter(|_| !run_ended)
@@ -1949,10 +1957,6 @@ fn project_board_with_self<'a>(
                 }
             }
 
-            let provider_block = match (run_ended, recs, decision.as_ref()) {
-                (false, Some(records), Some(decision)) => provider_block_value(records, decision),
-                _ => Value::Null,
-            };
             let mut run_row = json!({
                 "run": run_id,
                 "desired": analysis.desired,
@@ -3379,7 +3383,38 @@ mod tests {
             .unwrap();
             buf.extend_from_slice(&line);
         };
+        let digest = af_core::graph::expand(&af_core::graph::core_stage1()).digest();
+        let limits_payload = json!({
+            "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3, "max_plan_submissions": 5,
+            "max_revisions": 3, "max_revision_acks": 2, "max_node_invocations": null,
+            "provider_retry": {"max": 3, "backoff_s": [60]}, "verify": {"rerun_on_fail": 1},
+            "changed_paths_max": 10
+        });
+        let bundle_payload = json!({
+            "graph": {
+                "id": "core-stage1", "version": 1, "digest_source": "d", "digest_expanded": digest,
+                "treatment_digest": "d", "subgraphs": {}, "node_types": {}, "prompts": {},
+                "loader_format": "1", "source": null, "eval_status": "candidate", "selected_by": "explicit"
+            },
+            "team": null, "skills": {}, "skills_placements": {},
+            "profile": {
+                "stacks": [], "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                "detect_rules_digest": "d", "stacks_declaration_digest": "d", "effective_digest": "d"
+            }
+        });
         let mut buf = genesis;
+        append(
+            &mut buf,
+            "2026-11-24T00:00:01Z",
+            "policy.pinned",
+            limits_payload.clone(),
+        );
+        append(
+            &mut buf,
+            "2026-11-24T00:00:02Z",
+            "bundle.pinned",
+            bundle_payload.clone(),
+        );
         append(
             &mut buf,
             "2026-11-24T00:01:00Z",
@@ -3396,18 +3431,15 @@ mod tests {
         let auth_read = af_core::ledger::read(&buf, run);
         assert!(auth_read.error.is_none(), "{:?}", auth_read.error);
         let auth_records = auth_read.ledger.records;
-        let auth_decision = Decision::Blocked(af_core::Blocked::ProviderUnavailable {
-            category: af_core::taxonomy::ProviderCategory::Auth,
-            retry_after: None,
-            exhausted: true,
-        });
+        let auth_state = af_core::next::fold(&auth_records);
+        let auth_decision = auth_state.decide();
         assert_eq!(
-            provider_block_value(&auth_records, &auth_decision),
+            provider_block_value(&auth_records, &auth_state, &auth_decision),
             json!({
                 "category": "auth",
                 "exhausted": true,
                 "retry_at": null,
-                "error_seq": 2,
+                "error_seq": 4,
             })
         );
 
@@ -3417,7 +3449,7 @@ mod tests {
             "provider.error",
             json!({
                 "call_id": "c2",
-                "kind": "worker",
+                "kind": "reviewer",
                 "category": "rate_limit",
                 "retry_after_s": 30,
                 "observed_from": "result",
@@ -3427,24 +3459,88 @@ mod tests {
         let rl_read = af_core::ledger::read(&buf, run);
         assert!(rl_read.error.is_none(), "{:?}", rl_read.error);
         let rl_records = rl_read.ledger.records;
-        let rl_since = crate::project::parse_ts_secs("2026-11-24T00:02:00Z");
-        let rl_decision = Decision::Blocked(af_core::Blocked::ProviderUnavailable {
-            category: af_core::taxonomy::ProviderCategory::RateLimit,
-            retry_after: Some(60),
-            exhausted: false,
-        });
+        let rl_state = af_core::next::fold(&rl_records);
+        let rl_after_auth_decision = rl_state.decide();
+        assert_eq!(rl_state.provider_block_error_seq(), Some(4));
         assert_eq!(
-            provider_block_value(&rl_records, &rl_decision),
+            provider_block_value(&rl_records, &rl_state, &rl_after_auth_decision),
+            json!({
+                "category": "auth",
+                "exhausted": true,
+                "retry_at": null,
+                "error_seq": 4,
+            })
+        );
+
+        let rl_since = crate::project::parse_ts_secs("2026-11-24T00:02:00Z");
+        let mut tbuf = af_core::ledger::seal_genesis(
+            run,
+            json!({
+                "schema": 1,
+                "run": run,
+                "ts": "2026-11-24T00:00:00Z",
+                "actor": {"kind": "human"},
+                "type": "run.created",
+                "payload": {
+                    "kit_version": "2.0.0-alpha.0",
+                    "render_format": "1",
+                    "pricing_digest": "0".repeat(64),
+                    "prompt_protocol_digest": "0".repeat(64),
+                    "providers": [{"role": "worker", "model": "codex:gpt-5.3-codex"}],
+                    "host_compat": {"host": "claude", "registered": false, "roles": []},
+                    "enforcement": "none",
+                    "integration_base_oid": "0".repeat(40),
+                    "cost": {"coverage": "controller_spawned_only"},
+                    "managed_worker": true
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        append(
+            &mut tbuf,
+            "2026-11-24T00:00:01Z",
+            "policy.pinned",
+            limits_payload,
+        );
+        append(
+            &mut tbuf,
+            "2026-11-24T00:00:02Z",
+            "bundle.pinned",
+            bundle_payload,
+        );
+        append(
+            &mut tbuf,
+            "2026-11-24T00:02:00Z",
+            "provider.error",
+            json!({
+                "call_id": "c3",
+                "kind": "worker",
+                "category": "rate_limit",
+                "retry_after_s": null,
+                "observed_from": "result",
+                "observed_at": "2026-11-24T00:02:00Z"
+            }),
+        );
+        let t_read = af_core::ledger::read(&tbuf, run);
+        assert!(t_read.error.is_none(), "{:?}", t_read.error);
+        let t_records = t_read.ledger.records;
+        let t_state = af_core::next::fold(&t_records);
+        let rl_decision = t_state.decide();
+        assert_eq!(
+            provider_block_value(&t_records, &t_state, &rl_decision),
             json!({
                 "category": "rate_limit",
                 "exhausted": false,
                 "retry_at": rl_since + 60,
-                "error_seq": 3,
+                "error_seq": 4,
             })
         );
 
         assert_eq!(
-            provider_block_value(&rl_records, &Decision::Done),
+            provider_block_value(&t_records, &t_state, &Decision::Done),
             Value::Null
         );
     }

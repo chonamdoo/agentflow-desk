@@ -137,7 +137,7 @@ pub(crate) fn extend_slice_schema(definitions: &mut [Value], tool: &str) {
     };
     input["required"] = json!(["slices"]);
     input["properties"]["baseOid"]["description"] = json!(
-        "Base commit OID for checks slices (optional; when omitted or blank, the project repository's HEAD is resolved automatically)."
+        "Base commit OID for checks slices (optional; when omitted, null, or blank, the project repository's HEAD is resolved automatically)."
     );
     let item = &mut input["properties"]["slices"]["items"];
     item["required"] = json!(["ref", "task", "provider", "model"]);

@@ -273,3 +273,62 @@ def test_provider_retry_generation_matches_the_oracle_on_random_ledgers(af_bin: 
         assert code in (0, 1, 2), (steps, body)
         expected = _oracle(steps)
         assert body["final"] == (expected or quiet["final"]), (steps, body["final"], expected)
+
+
+def test_status_board_reports_provider_block_from_real_ledgers(af_bin: Path, tmp_path: Path):
+    repo = gh.repo(af_bin, tmp_path)
+    auth_run = gh.Run(af_bin, repo, 101, [
+        *lf.base_run(),
+        lf.provider_error("e-auth", "auth", kind="reviewer"),
+        lf.provider_error("e-rl", "rate_limit", kind="reviewer", retry_after_s=15),
+    ])
+    auth_seq = next(r["seq"] for r in auth_run.records() if r["type"] == "provider.error" and r["payload"]["call_id"] == "e-auth")
+
+    rl_run = gh.Run(af_bin, repo, 102, [
+        *lf.base_run(),
+        lf.provider_error("e-rl-only", "rate_limit", retry_after_s=None),
+    ])
+    rl_rec = next(r for r in rl_run.records() if r["type"] == "provider.error")
+    from datetime import datetime
+    rl_epoch = int(datetime.fromisoformat(rl_rec["ts"].replace("Z", "+00:00")).timestamp())
+
+    paused_run = gh.Run(af_bin, repo, 103, [
+        *lf.base_run(),
+        lf.provider_error("e-paused", "auth"),
+        lf.rec("run.paused", {"cause": "user"}, who=lf.actor("human")),
+    ])
+
+    intent_run = gh.Run(af_bin, repo, 104, [
+        *lf.base_run(),
+        lf.provider_error("e-intent", "auth"),
+    ])
+    (lf.run_dir(repo / ".git", intent_run.run) / "abort.intent").write_text(
+        json.dumps({"schema": 1, "run": intent_run.run, "cause": "user", "ts": 1761523200}) + "\n",
+        encoding="utf-8",
+    )
+
+    res = gh.af(af_bin, repo, "status", "--board")
+    assert res.returncode == 0, res.stdout + res.stderr
+    board = json.loads(res.stdout)
+    by_id = {row["run"]: row for row in board["runs"]}
+
+    assert by_id[auth_run.run]["provider_block"] == {
+        "category": "auth",
+        "exhausted": True,
+        "retry_at": None,
+        "error_seq": auth_seq,
+    }, by_id[auth_run.run]
+
+    assert by_id[rl_run.run]["provider_block"] == {
+        "category": "rate_limit",
+        "exhausted": False,
+        "retry_at": rl_epoch + BACKOFF[0],
+        "error_seq": rl_rec["seq"],
+    }, by_id[rl_run.run]
+
+    assert by_id[paused_run.run]["desired"] == "paused", by_id[paused_run.run]
+    assert by_id[paused_run.run]["provider_block"] is None, by_id[paused_run.run]
+
+    assert by_id[intent_run.run]["desired"] == "aborted", by_id[intent_run.run]
+    assert by_id[intent_run.run]["intent_pending"] is True, by_id[intent_run.run]
+    assert by_id[intent_run.run]["provider_block"] is None, by_id[intent_run.run]

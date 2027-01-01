@@ -9056,6 +9056,7 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
         &run_id,
         json!({
             "card_state": "IDLE",
+            "attempt": { "task": "transient-backoff-task", "n": 1 },
             "waiting_on": "none",
             "waiting": { "kind": "provider_backoff", "since": 1 },
             "provider_block": {
@@ -9069,7 +9070,9 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
     let transient_view = fx
         .until(&desk, "transient provider_block stays running", |view| {
             let shown = task(view, "app");
-            shown["status"] == "running" && shown["canPause"] == true
+            shown["status"] == "running"
+                && shown["canPause"] == true
+                && shown["activity"] == "transient-backoff-task"
         })
         .await;
     assert_eq!(task(&transient_view, "app")["status"], "running");
@@ -9128,6 +9131,11 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
     let shown = task(&auth_view, "app");
     let activity = shown["activity"].as_str().unwrap_or("");
     assert!(activity.contains("격리된 HOME"), "{shown}");
+    assert!(
+        activity.contains("af policy override provider_retry.max <n>"),
+        "{shown}"
+    );
+    assert!(activity.contains("af continue"), "{shown}");
     assert!(!activity.contains("다시 붙여 주세요"), "{shown}");
     assert!(!activity.contains(secret), "{shown}");
     assert!(!activity.contains("/Users/"), "{shown}");
@@ -9208,7 +9216,7 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
             "waiting_on": "none",
             "waiting": { "kind": "provider_backoff", "since": 5 },
             "provider_block": {
-                "category": "auth",
+                "category": "oversize_cat_check",
                 "exhausted": true,
                 "retry_at": Value::Null,
                 "error_seq": 42
@@ -9224,8 +9232,8 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
                 let text = shown["activity"].as_str().unwrap_or("");
                 shown["status"] == "needs_review"
                     && shown["reason"] == "run_blocked"
+                    && text.contains("oversize_cat_check")
                     && !text.contains("oversize-should-not-be-read")
-                    && text.contains("제공자 또는 리뷰어 인증이 필요해요")
             },
         )
         .await;
@@ -9254,7 +9262,7 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
             "waiting_on": "none",
             "waiting": { "kind": "provider_backoff", "since": 6 },
             "provider_block": {
-                "category": "auth",
+                "category": "dir_symlink_cat_check",
                 "exhausted": true,
                 "retry_at": Value::Null,
                 "error_seq": 42
@@ -9267,8 +9275,8 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
             let text = shown["activity"].as_str().unwrap_or("");
             shown["status"] == "needs_review"
                 && shown["reason"] == "run_blocked"
+                && text.contains("dir_symlink_cat_check")
                 && !text.contains("dir-symlink-should-not-be-read")
-                && text.contains("제공자 또는 리뷰어 인증이 필요해요")
         })
         .await;
     assert_eq!(task(&sym_dir_view, "app")["canResume"], false);
@@ -9341,6 +9349,26 @@ async fn plan_slices_resolves_head_when_base_oid_omitted_and_keeps_explicit_vali
         .find(|batch| batch["batchId"] == second_id)
         .expect("second batch");
     assert_eq!(second_batch["baseOid"], desk.head, "{second_batch}");
+
+    let null_base = run_plan_raw(&desk, "null base", json!({ "baseOid": Value::Null })).await;
+    assert_eq!(null_base["isError"], false, "{null_base}");
+    let batches_after_null = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", desk.project_id),
+            None,
+        )
+        .await;
+    let third_id = null_base["structuredContent"]["data"]["plan_id"]
+        .as_str()
+        .expect("plan_id");
+    let third_batch = batches_after_null["batches"]
+        .as_array()
+        .expect("batches")
+        .iter()
+        .find(|batch| batch["batchId"] == third_id)
+        .expect("third batch");
+    assert_eq!(third_batch["baseOid"], desk.head, "{third_batch}");
 
     let bad_explicit = run_plan_raw(
         &desk,

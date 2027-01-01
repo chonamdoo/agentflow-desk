@@ -399,7 +399,7 @@ pub fn review_unavailable_block(diagnosis: &ReviewUnavailableDiagnosis) -> WorkB
         .unwrap_or_default();
     let text = if diagnosis.cause == "not_authenticated" {
         format!(
-            "{reviewer} 리뷰어 인증이 필요해요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행되므로, 별도 환경 변수나 인증 정보를 설정해 주세요.{detail}"
+            "{reviewer} 리뷰어 인증이 필요해요. 인증 해결 후 `af policy override provider_retry.max <n>` 및 `af continue`를 실행해 주세요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행됩니다.{detail}"
         )
     } else {
         let cause = redact_diagnostic_text(diagnosis.cause.trim());
@@ -421,14 +421,14 @@ pub fn provider_block_to_work_block(
     }
     let text = match block.category.as_str() {
         "auth" => {
-            "제공자 또는 리뷰어 인증이 필요해요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행되므로, 별도 환경 변수나 인증 정보를 설정해 주세요."
+            "제공자 또는 리뷰어 인증이 필요해요. 인증 해결 후 `af policy override provider_retry.max <n>` 및 `af continue`를 실행해 주세요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행됩니다."
                 .to_string()
         }
         "model_not_found" => {
             "지정한 모델을 찾을 수 없어 실행이 막혔어요. 모델 설정을 확인해 주세요.".to_string()
         }
         other => format!(
-            "제공자를 사용할 수 없어 실행이 막혔어요({}). 인증 상태와 실행 환경을 확인해 주세요.",
+            "제공자를 사용할 수 없어 실행이 막혔어요({}). 인증 해결 후 `af policy override provider_retry.max <n>` 및 `af continue`를 실행해 주세요.",
             redact_diagnostic_text(other)
         ),
     };

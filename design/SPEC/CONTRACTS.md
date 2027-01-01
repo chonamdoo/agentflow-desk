@@ -1400,8 +1400,8 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 - **`provider_block`.** `desired == "live"`이고 `intent_pending == false`이며 `next().decide()`가 `Blocked::ProviderUnavailable { category, retry_after, exhausted }`일 때만 객체 `{"category", "exhausted", "retry_at", "error_seq"}`를 출력하고, 그 밖에는 `null`이다. 기존 `waiting_on`, `waiting`, `card_state`는 바꾸지 않는다.
   - `category`: `ProviderCategory` snake_case 문자열(`"auth"`, `"rate_limit"`, `"overloaded"` 등).
   - `exhausted`: 영구 막힘(재시도 소진 또는 인증·모델 없음 등) 여부(`bool`). `false`는 일시 백오프다.
-  - `retry_at`: `exhausted == false`일 때 `waiting.retry_at`과 같은 규칙의 UTC epoch 초(또는 `null`). `exhausted == true`일 때는 `null`.
-  - `error_seq`: 가장 최근 `provider.error` 레코드의 `seq`(없으면 `null`).
+  - `retry_at`: `exhausted == false`일 때 `decision.retry_after`(원장의 `provider.error.retry_after_s`, 없으면 정책 `provider_retry.backoff_s`)를 원인 `provider.error` 레코드의 시각에 더한 UTC epoch 초(또는 `null`). `waiting.retry_at`(`pe.retry_after_s`만)과 달리 정책 백오프를 포함한다. `exhausted == true`일 때는 `null`.
+  - `error_seq`: 블로킹 결정을 만든 슬롯의 원인 `provider.error` 레코드 `seq`(영구 `Recovery::Person`이면 최초 진입 `seq`, 일시 `Backoff`면 최신 `seq`, 없으면 `null`).
   - Desk는 `exhausted == true`일 때 원장(`ledger.jsonl`)을 직접 읽지 않고, `error_seq`에 해당하는 `review/<error_seq>.unavailable.json` 1개만 조상 심볼릭 링크 차단·`O_NOFOLLOW`·정규 파일·4096B 상한으로 읽어 한국어 진단 사유를 붙인다. 파일이 없거나 거절되면 `category` 기반 안전 폴백 문구를 표시한다. `card_state == "BLOCKED"`(abort-only)에서는 이 파일을 읽지 않고 기존 `attach_block`으로도 폴백하지 않는다.
 
 - **안정 필드와 진단 필드.** 호스트의 판단(붙이기·대기열·진행·공장 루프, INBOX, PM 요약)에 써도 되는 것은 안정 필드뿐이다. 진단 필드는 화면의 "자세히"에만 쓰고, 예고 없이 바뀔 수 있다. 단, `af`가 권위 있는 backoff deadline을 내보내기 전까지 `waiting.since`는 호스트 진행 루프의 `provider_backoff` 재시도 임시 폴백(`C-4`, `ADR-0002`; 사람 대기·예산 정지·보류·중단은 타이머로 재개하지 않는다)과 §20.3 `wait_overdue` 알림의 시간 계산에만 허용한다. 단위는 UTC epoch 초다. 커스텀 v2 YAML 조합 run도 `actions[].argv` 조립 금지·`AF_HUMAN_SURFACE=1` 표면 중립성(§7.2, §7.5)을 동일하게 유지하며, 커스텀 조합 식별·다이제스트 메타는 진단 필드에만 둔다(호스트 분기 입력 금지).
@@ -1471,7 +1471,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
   | `run_failed` | `af:<project>:<card key>:<run>:pr_unreachable` | 카드가 `PR_OPEN`이고, 그 PR 읽기 실패가 10분 이상 이어진 때부터 다음 읽기 성공까지 (Class B). GitHub 제한으로 기다린 시간은 10분에서 뺀다 | `failure` | `{project, cardKey, run, pr, reason}` |
   | `wait_overdue` | `af:<project>:<card key>:wait_overdue` | 최신 보드에서 그 run의 `waiting.kind`가 `provider_backoff` 또는 `ci`이고 `waiting.since`에서 기한이 지난 동안 (Class B) | `needs_you` | `{project, cardKey, run, waitingKind, waitingSince, deadlineMs}` |
   | `conflict` | `af:<project>:<card key>:conflict` | 실행 중 sterile-git(`base_oid..HEAD` ∪ `status --porcelain=v1 -z -uall`) 경로 겹침이 미해소인 동안 (Class A) | `needs_you` | `{project, cardKey, run, overlappingRuns[], overlappingPaths[]}` |
-  | `run_failed` | `af:<project>:<작업 id>:run_failed` | 부모 대화가 보관돼 있고, 작업이 실패(§54.4 `failed`)나 막힘(`run_blocked`)이고, 그 실패를 아직 본 것으로 적지 않은 동안. 사람이 취소한 작업(`reason`이 `cancelled`)과 선행 거절로 철회된 후속 작업(`reason`이 `withdrawn`, 단 시작 거절 `start_failed` 제외)은 뺀다 (Class A) | `failure` | `{project, taskId, parentSessionId, run, reason}` |
+  | `run_failed` | `af:<project>:<작업 id>:run_failed` | 부모 대화가 보관돼 있고, 작업이 실패(§54.4 `failed`)나 막힘(`run_blocked`: `card_state == "BLOCKED"` 또는 `provider_block.exhausted == true`)이고, 그 실패를 아직 본 것으로 적지 않은 동안. 사람이 취소한 작업(`reason`이 `cancelled`)과 선행 거절로 철회된 후속 작업(`reason`이 `withdrawn`, 단 시작 거절 `start_failed` 제외)은 뺀다 (Class A) | `failure` | `{project, taskId, parentSessionId, run, reason}` |
 
   `run_failed`는 `status: "open"`, `priority: "high"`이고 `sessionId`는 보관된 부모 대화다. 작업이 다시 돌거나 끝나거나 취소되면, 부모 대화의 보관을 풀면, 프로젝트를 제거하면, 사람이 닫으면(아래 "바꾸는 요청") 없어진다. 부모 대화를 보관하는 순간 이미 실패했거나 막힌 작업은 본 것으로 적는다. 본 것으로 적는 값은 실패 하나마다 다르다(실행 번호와 시도, 턴 번호, 거절된 요청 번호). 그래서 같은 작업이 다시 돌았다가 또 실패하면 새로 나온다. 표지 `sessions.pm_work_tasks`가 꺼져 있으면 0건이다. 워커 프로세스가 끝난 것만으로는 만들지 않는다(§7.5의 P3).
 
@@ -5247,7 +5247,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 판정 순서는 `done`, `failed`(되돌릴 수 없는 것), 열린 요청, `paused`, `running`, `waiting`, 나머지다. 멈춘 작업에 열린 요청이 있으면 `needs_review`다.
 - `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 결과 제출 또는 격리를 확인할 수 없어 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
 - `server_restarted`는 서버가 꺼져 끊겼고 자동으로 이어 하지 않는 작업이다(§30.9 ③). 자동으로 이어 할 작업은 시작할 때까지 `waiting`과 `slot`이다.
-- `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
+- `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)이거나 `provider_block.exhausted == true`(`card_state == "IDLE"` 포함)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
 - `worker_permission`은 권한이 낮아 시작을 미룬 작업이다(§54.3). `worker_not_attached`는 run은 있는데 붙이기 루프(§7.3)가 작업자를 붙이지 못한다고 답한 작업이다. 둘 다 `activity`에 이유를 적고, 사람이 누를 곳이 있으면 `unblock`(§54.8)에 적는다. 완료 판정은 바꾸지 않는다.
 - 모르는 `status`나 `reason`을 받은 클라이언트는 `확인 필요`로 보인다.
 
@@ -5675,6 +5675,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2027-01-02 · 보드 `provider_block` 첨가·리뷰어 인증 경고·`baseOid` 자동 조회 (`§19`·`§20.3`·`§54`, #5201)
+
+`af-board/1` `runs[]`에 읽기 전용 안정 첨가 필드 `provider_block`(`null` 또는 `{ category, exhausted, retry_at, error_seq }`)을 더했다. `exhausted == true`일 때만 Desk가 `review/<error_seq>.unavailable.json` 1개를 조상 심볼릭 링크 차단·`O_NOFOLLOW`·4096B 상한으로 읽어 `run_blocked` 안내(원장 직접 읽기 금지)를 표시하며, 보관된 대화 INBOX 알림(`§20.3`)도 `provider_block.exhausted == true`를 포함한다. `provider_block.retry_at`은 `decision.retry_after`(정책 백오프 포함)를 쓴다. `plan_slices`는 `baseOid` 생략·`null`·빈 문자열·공백 시 git `HEAD`를 자동 조회하고, `PlanWarnings`에 `reviewer_auth_missing`(`af doctor` `host.reviewer_auth`, `unblock: null`)을 추가했다. 닿는 패키지는 `af-core`, `af-cli`, `af-desk-db-sessions`, `af-desk-server`다.
 
 ### 2027-01-01 · MCP 도구 이름에서 점을 없앰 (`§26.3`·`§46.3`·`§54.3`·`§54.5`·`§54.6`, #5043)
 
