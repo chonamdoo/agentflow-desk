@@ -25,6 +25,7 @@ use crate::http_primitives::RouteRequest;
 use crate::http_primitives::db_error_response_opts;
 use crate::http_primitives::{parse_query_map, run_db};
 use crate::notebook_cell::{TargetCell, read_target_cell};
+use crate::providers::SupportedProvider;
 use crate::routes_wave0::json_response_opts;
 pub use crate::turn_control_wire::{
     CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
@@ -138,6 +139,8 @@ struct LiveTarget {
     project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     execution_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<&'static str>,
 }
 
 struct WaiterRegistration<'a> {
@@ -428,6 +431,10 @@ impl TurnToolApprovalContext {
                     .and_then(Path::to_str)
                     .filter(|cwd| !cwd.is_empty())
                     .map(str::to_owned),
+                notice: (input.acp_kind == Some("execute"))
+                    .then(|| SupportedProvider::from_id(&self.provider).ok())
+                    .flatten()
+                    .and_then(SupportedProvider::supervised_shell_notice),
             },
             tool_name,
             input.tool_input,

@@ -73,6 +73,12 @@ fn a_pending_request_is_a_card_that_can_be_answered_once() {
         );
     }
     assert_eq!(card.item.body, "$ make check\ntimeout: 5\n실행 폴더: /work");
+    let mut noticed = record("n", "pending");
+    noticed.notice = Some("허용해도 실패해요.".to_string());
+    assert_eq!(
+        body_of(&noticed, false, false).0,
+        format!("허용해도 실패해요.\n{}", card.item.body)
+    );
     assert!(approvals.begin(&item("a"), true).is_some());
     assert!(approvals.begin(&item("a"), true).is_none());
     assert!(approvals.begin(&item("a"), false).is_none());

@@ -1171,6 +1171,7 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     assert_eq!(Path::new(&received), fx.workspace);
     assert_eq!(edit_card["executionCwd"].as_str(), Some(received.as_str()));
     assert!(edit_card.get("projectId").is_none());
+    assert!(edit_card.get("notice").is_none(), "{edit_card}");
     let (st_ok, _) = send_json(
         fx.port,
         "POST",
@@ -1191,6 +1192,12 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     let exec_card = fx.wait_pending_approval(&sid, "Bash").await;
     assert_eq!(exec_card["riskLevel"], "high");
     assert_eq!(exec_card["mobileApprovable"], false);
+    assert!(
+        exec_card["notice"]
+            .as_str()
+            .is_some_and(|notice| notice.contains("작업 폴더에 쓸 수 없어요")),
+        "{exec_card}"
+    );
     let (st_deny, _) = send_json(
         fx.port,
         "POST",

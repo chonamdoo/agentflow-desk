@@ -87,6 +87,8 @@ pub struct SessionToolApprovalRecord {
     pub project_id: Option<String>,
     #[serde(default)]
     pub execution_cwd: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 const fn unknown_risk_level() -> ToolApprovalRiskLevel {

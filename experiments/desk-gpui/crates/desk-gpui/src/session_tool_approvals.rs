@@ -725,7 +725,7 @@ pub(crate) fn body_of(
     read_only: bool,
     expanded: bool,
 ) -> (String, BodyPreviewState) {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = record.notice.iter().cloned().collect();
     let masked;
     let input = if should_show_server_text(record, read_only) {
         &record.tool_input
