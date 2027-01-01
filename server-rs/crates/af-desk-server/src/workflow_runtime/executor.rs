@@ -961,6 +961,27 @@ impl WorkflowExecutor {
     }
 }
 
+fn capture_workflow_cursor_and_subscribe(
+    db: &DeskDb,
+    realtime: &Batch4State,
+) -> (
+    crate::workflow_runtime::triggers::WorkflowTriggerCursors,
+    tokio::sync::broadcast::Receiver<crate::event_hub::RealtimeEvent>,
+) {
+    let subscribed_at_ms = now_millis();
+    let subscribed_at_ts = chrono::Utc::now().to_rfc3339();
+    let initial_seq = db.head_seq().ok();
+    let event_rx = realtime.subscribe();
+    (
+        crate::workflow_runtime::triggers::WorkflowTriggerCursors::from_boot_capture(
+            initial_seq,
+            subscribed_at_ms,
+            subscribed_at_ts,
+        ),
+        event_rx,
+    )
+}
+
 async fn handle_workflow_live_event(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -968,7 +989,23 @@ async fn handle_workflow_live_event(
     ev: crate::event_hub::RealtimeEvent,
     ev_now: i64,
 ) -> bool {
-    if ev.seq > 0 && ev.seq <= cursors.last_event_seq && !cursors.needs_event_replay {
+    if matches!(
+        cursors.event_cursor,
+        crate::workflow_runtime::triggers::WorkflowEventCursor::Uninitialized { .. }
+    ) {
+        if ev.seq > 0 {
+            cursors.record_uninitialized_live_seq(ev.seq);
+            let _ = crate::workflow_runtime::triggers::replay_workflow_events_from_cursor(
+                db, realtime, cursors, ev_now,
+            )
+            .await;
+            return true;
+        }
+    } else if let crate::workflow_runtime::triggers::WorkflowEventCursor::Synced(last_seq) =
+        cursors.event_cursor
+        && ev.seq > 0
+        && ev.seq <= last_seq
+    {
         return false;
     }
     if ev.event_type == "bot.chat.message"
@@ -978,9 +1015,7 @@ async fn handle_workflow_live_event(
             .and_then(Value::as_str)
             .is_some_and(|cid| cid.starts_with("wf-run-") || cid.starts_with("webhook-"))
     {
-        if !cursors.needs_event_replay && ev.seq > cursors.last_event_seq {
-            cursors.last_event_seq = ev.seq;
-        }
+        cursors.advance_event_seq_if_synced(ev.seq);
         return false;
     }
     let origin_run = ev.payload.get("workflowRunId").and_then(Value::as_str);
@@ -1000,12 +1035,10 @@ async fn handle_workflow_live_event(
     .await
     {
         Ok(_) => {
-            if !cursors.needs_event_replay && ev.seq > cursors.last_event_seq {
-                cursors.last_event_seq = ev.seq;
-            }
+            cursors.advance_event_seq_if_synced(ev.seq);
         }
         Err(_) => {
-            cursors.needs_event_replay = true;
+            cursors.mark_needs_replay();
         }
     }
     true
@@ -1074,7 +1107,7 @@ pub fn spawn_workflow_runtime(
         .with_cancel_registry(Arc::clone(&state.bot.workflow_run_cancels)),
     );
     let notify = Arc::clone(&state.bot.workflow_notify);
-    let mut event_rx = realtime.subscribe();
+    let (mut cursors, mut event_rx) = capture_workflow_cursor_and_subscribe(&db, &realtime);
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WORKFLOW_STEPS));
     let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
@@ -1119,19 +1152,6 @@ pub fn spawn_workflow_runtime(
     };
 
     tokio::spawn(async move {
-        let mut cursors = crate::workflow_runtime::triggers::WorkflowTriggerCursors::new();
-        if let Ok(max_seq) = run_db(&db, |d| {
-            d.with_conn(|conn| {
-                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .map_err(DbError::from)
-            })
-        })
-        .await
-        {
-            cursors.last_event_seq = max_seq;
-        }
         let boot_now = now_millis();
         let _ = executor.recover_stale_handoffs(None, 100, boot_now).await;
         let _ = executor
@@ -1194,7 +1214,7 @@ pub fn spawn_workflow_runtime(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let now = now_millis();
-                            cursors.needs_event_replay = true;
+                            cursors.mark_needs_replay();
                             let _ = crate::workflow_runtime::triggers::replay_workflow_events_from_cursor(
                                 &db,
                                 &realtime,
@@ -1380,8 +1400,12 @@ mod tests {
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
         );
         let rt = Arc::new(Batch4State::default());
-        let mut cursors = crate::workflow_runtime::triggers::WorkflowTriggerCursors::new();
-        cursors.last_event_seq = 10;
+        let mut cursors =
+            crate::workflow_runtime::triggers::WorkflowTriggerCursors::from_boot_capture(
+                Some(10),
+                0,
+                String::new(),
+            );
 
         let block_reads = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let block_c = Arc::clone(&block_reads);
@@ -1413,13 +1437,13 @@ mod tests {
         };
 
         handle_workflow_live_event(&db, &rt, &mut cursors, mk(11, "noop.ev", json!({})), 100).await;
-        assert!(cursors.needs_event_replay);
-        assert_eq!(cursors.last_event_seq, 10);
+        assert!(cursors.needs_event_replay());
+        assert_eq!(cursors.last_event_seq(), Some(10));
 
         block_reads.store(false, Ordering::SeqCst);
         handle_workflow_live_event(&db, &rt, &mut cursors, mk(12, "noop.ev", json!({})), 100).await;
-        assert!(cursors.needs_event_replay);
-        assert_eq!(cursors.last_event_seq, 10);
+        assert!(cursors.needs_event_replay());
+        assert_eq!(cursors.last_event_seq(), Some(10));
 
         handle_workflow_live_event(
             &db,
@@ -1433,20 +1457,56 @@ mod tests {
             100,
         )
         .await;
-        assert!(cursors.needs_event_replay);
-        assert_eq!(cursors.last_event_seq, 10);
+        assert!(cursors.needs_event_replay());
+        assert_eq!(cursors.last_event_seq(), Some(10));
 
-        cursors.needs_event_replay = false;
+        cursors.event_cursor = crate::workflow_runtime::triggers::WorkflowEventCursor::Synced(10);
         assert!(
             !handle_workflow_live_event(&db, &rt, &mut cursors, mk(10, "noop.ev", json!({})), 100)
                 .await
         );
-        assert_eq!(cursors.last_event_seq, 10);
+        assert_eq!(cursors.last_event_seq(), Some(10));
 
         assert!(
             handle_workflow_live_event(&db, &rt, &mut cursors, mk(14, "noop.ev", json!({})), 100)
                 .await
         );
-        assert_eq!(cursors.last_event_seq, 14);
+        assert_eq!(cursors.last_event_seq(), Some(14));
+    }
+
+    #[tokio::test]
+    async fn uninitialized_cursor_uses_floor_seq_on_lag_without_scanning_preboot() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let base_ms = now_millis();
+        let base_ts = chrono::Utc::now().to_rfc3339();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'preboot', '{}', ?1)",
+                [base_ms - 60_000],
+            )?;
+            conn.execute(
+                "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'afterboot', '{}', ?1)",
+                [base_ms + 1_000],
+            )?;
+            Ok(())
+        })
+        .expect("insert events");
+        let mut cursors =
+            crate::workflow_runtime::triggers::WorkflowTriggerCursors::from_boot_capture(
+                None, base_ms, base_ts,
+            );
+        assert_eq!(cursors.last_event_seq(), None);
+        cursors.mark_needs_replay();
+        let init_seq = crate::workflow_runtime::triggers::ensure_workflow_event_cursor_initialized(
+            &db,
+            &mut cursors,
+        )
+        .await
+        .expect("init seq");
+        assert_eq!(init_seq, 1);
+        assert!(cursors.needs_event_replay());
+        assert_eq!(cursors.last_event_seq(), Some(1));
     }
 }

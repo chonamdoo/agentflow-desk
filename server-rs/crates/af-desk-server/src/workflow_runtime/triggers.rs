@@ -23,16 +23,94 @@ pub struct WorkflowTriggerEvent {
     pub occurred_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowEventCursor {
+    Uninitialized {
+        subscribed_at_ms: i64,
+        subscribed_at_ts: String,
+        earliest_live_seq: Option<i64>,
+        saw_lag: bool,
+    },
+    Synced(i64),
+    NeedsReplay(i64),
+}
+
+impl Default for WorkflowEventCursor {
+    fn default() -> Self {
+        Self::Synced(0)
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct WorkflowTriggerCursors {
-    pub last_event_seq: i64,
+    pub event_cursor: WorkflowEventCursor,
     pub last_schedule_eval_ms: HashMap<String, i64>,
-    pub needs_event_replay: bool,
 }
 
 impl WorkflowTriggerCursors {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn from_boot_capture(
+        initial_seq: Option<i64>,
+        subscribed_at_ms: i64,
+        subscribed_at_ts: String,
+    ) -> Self {
+        let event_cursor = match initial_seq {
+            Some(seq) => WorkflowEventCursor::Synced(seq),
+            None => WorkflowEventCursor::Uninitialized {
+                subscribed_at_ms,
+                subscribed_at_ts,
+                earliest_live_seq: None,
+                saw_lag: false,
+            },
+        };
+        Self {
+            event_cursor,
+            last_schedule_eval_ms: HashMap::new(),
+        }
+    }
+
+    pub fn last_event_seq(&self) -> Option<i64> {
+        match self.event_cursor {
+            WorkflowEventCursor::Uninitialized { .. } => None,
+            WorkflowEventCursor::Synced(seq) | WorkflowEventCursor::NeedsReplay(seq) => Some(seq),
+        }
+    }
+
+    pub fn needs_event_replay(&self) -> bool {
+        matches!(self.event_cursor, WorkflowEventCursor::NeedsReplay(_))
+    }
+
+    pub fn mark_needs_replay(&mut self) {
+        match &mut self.event_cursor {
+            WorkflowEventCursor::Uninitialized { saw_lag, .. } => *saw_lag = true,
+            WorkflowEventCursor::Synced(seq) => {
+                self.event_cursor = WorkflowEventCursor::NeedsReplay(*seq);
+            }
+            WorkflowEventCursor::NeedsReplay(_) => {}
+        }
+    }
+
+    pub fn record_uninitialized_live_seq(&mut self, seq: i64) {
+        if seq <= 0 {
+            return;
+        }
+        if let WorkflowEventCursor::Uninitialized {
+            earliest_live_seq, ..
+        } = &mut self.event_cursor
+        {
+            *earliest_live_seq = Some(earliest_live_seq.map_or(seq, |existing| existing.min(seq)));
+        }
+    }
+
+    pub fn advance_event_seq_if_synced(&mut self, seq: i64) {
+        if let WorkflowEventCursor::Synced(current) = &mut self.event_cursor
+            && seq > *current
+        {
+            *current = seq;
+        }
     }
 }
 
@@ -79,6 +157,41 @@ fn registration_watermark_ms(def: &EnabledWorkflowDef) -> i64 {
     def.created_at_ms.max(def.updated_at_ms)
 }
 
+fn is_retryable_claim_db_error(err: &DbError) -> bool {
+    matches!(err, DbError::Sqlite(_) | DbError::Io(_) | DbError::Poisoned)
+}
+
+fn start_claimed_triggered_run(
+    db: &DeskDb,
+    def: &EnabledWorkflowDef,
+    trigger_kind: WorkflowTriggerKind,
+    dedup_key: &str,
+    proposed_run_id: String,
+    initial_state: Value,
+    now_ms: i64,
+) -> Result<Option<String>, DbError> {
+    let start_body = json!({
+        "workflowRunId": proposed_run_id,
+        "initialState": initial_state,
+        "taint": if trigger_kind == WorkflowTriggerKind::Manual { 0 } else { 1 },
+        "authorityCeiling": if trigger_kind == WorkflowTriggerKind::Manual { 3 } else { 1 },
+    });
+    match db.start_bot_workflow_run_with_delegate_af(&def.bot_id, &def.workflow_id, &start_body) {
+        Ok(_) => Ok(Some(proposed_run_id)),
+        Err(err) => {
+            let _ = db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE workflow_trigger_firings SET status = 'failed', updated_at = ?4 \
+                     WHERE workflow_id = ?1 AND workflow_version = ?2 AND dedup_key = ?3",
+                    af_desk_db::rusqlite::params![def.workflow_id, def.version, dedup_key, now_ms],
+                )?;
+                Ok(())
+            });
+            Err(err)
+        }
+    }
+}
+
 fn claim_and_start_triggered_run(
     db: &DeskDb,
     def: &EnabledWorkflowDef,
@@ -106,26 +219,15 @@ fn claim_and_start_triggered_run(
             return Ok(None);
         }
     }
-    let start_body = json!({
-        "workflowRunId": proposed_run_id,
-        "initialState": initial_state,
-        "taint": if trigger_kind == WorkflowTriggerKind::Manual { 0 } else { 1 },
-        "authorityCeiling": if trigger_kind == WorkflowTriggerKind::Manual { 3 } else { 1 },
-    });
-    match db.start_bot_workflow_run_with_delegate_af(&def.bot_id, &def.workflow_id, &start_body) {
-        Ok(_) => Ok(Some(proposed_run_id)),
-        Err(err) => {
-            let _ = db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE workflow_trigger_firings SET status = 'failed', updated_at = ?4 \
-                     WHERE workflow_id = ?1 AND workflow_version = ?2 AND dedup_key = ?3",
-                    af_desk_db::rusqlite::params![def.workflow_id, def.version, dedup_key, now_ms],
-                )?;
-                Ok(())
-            });
-            Err(err)
-        }
-    }
+    start_claimed_triggered_run(
+        db,
+        def,
+        trigger_kind,
+        dedup_key,
+        proposed_run_id,
+        initial_state,
+        now_ms,
+    )
 }
 
 pub fn is_workflow_or_webhook_origin_event(event_type: &str, payload: &Value) -> bool {
@@ -174,9 +276,10 @@ pub async fn dispatch_workflow_event_trigger(
         &event.payload,
     );
     let db_run = Arc::clone(db);
-    let started = run_db(&db_run, move |d| {
+    let (started, first_claim_err) = run_db(&db_run, move |d| {
         let defs = list_enabled_workflow_definitions(d)?;
         let mut started_runs = Vec::new();
+        let mut first_claim_err: Option<DbError> = None;
         for def in defs {
             if def.trigger.get("type").and_then(Value::as_str) != Some("event") {
                 continue;
@@ -214,23 +317,49 @@ pub async fn dispatch_workflow_event_trigger(
                     "payload": safe_payload.clone(),
                 }
             });
-            if let Ok(Some(run_id)) = claim_and_start_triggered_run(
+            let proposed_run_id = format!("wfr_trg_{}", new_uuid());
+            match d.try_claim_workflow_trigger_firing(&ClaimWorkflowTriggerInput {
+                workflow_id: def.workflow_id.clone(),
+                workflow_version: def.version,
+                trigger_kind: WorkflowTriggerKind::Event,
+                dedup_key: dedup_key.clone(),
+                bot_id: def.bot_id.clone(),
+                origin_workflow_run_id: event.origin_workflow_run_id.clone(),
+                claimed_workflow_run_id: Some(proposed_run_id.clone()),
+                now_ms: event.occurred_at_ms,
+            }) {
+                Ok(WorkflowTriggerClaimOutcome::Claimed(_)) => {}
+                Ok(
+                    WorkflowTriggerClaimOutcome::Duplicate(_)
+                    | WorkflowTriggerClaimOutcome::SelfTriggerRejected { .. },
+                ) => continue,
+                Err(err) => {
+                    if is_retryable_claim_db_error(&err) && first_claim_err.is_none() {
+                        first_claim_err = Some(err);
+                    }
+                    continue;
+                }
+            }
+            if let Ok(Some(run_id)) = start_claimed_triggered_run(
                 d,
                 &def,
                 WorkflowTriggerKind::Event,
                 &dedup_key,
-                event.origin_workflow_run_id.as_deref(),
+                proposed_run_id,
                 initial_state,
                 event.occurred_at_ms,
             ) {
                 started_runs.push(run_id);
             }
         }
-        Ok(started_runs)
+        Ok((started_runs, first_claim_err))
     })
     .await?;
     if !started.is_empty() {
         sync_db_events_and_notify(db, realtime).await;
+    }
+    if let Some(err) = first_claim_err {
+        return Err(err);
     }
     Ok(started)
 }
@@ -393,23 +522,86 @@ pub async fn evaluate_workflow_schedule_triggers(
 
 const WORKFLOW_EVENT_REPLAY_BATCH_SIZE: i64 = 200;
 
+fn load_event_seq_floor_since(
+    db: &DeskDb,
+    subscribed_at_ms: i64,
+    subscribed_at_ts: &str,
+) -> Result<i64, DbError> {
+    db.with_conn(|conn| {
+        let floor_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MIN(seq) - 1, (SELECT COALESCE(MAX(seq), 0) FROM events)) \
+             FROM events \
+             WHERE (typeof(ts) = 'integer' AND ts >= ?1) \
+                OR (typeof(ts) = 'text' AND length(ts) > 0 AND ts NOT GLOB '*[^0-9]*' AND CAST(ts AS INTEGER) >= ?1) \
+                OR (typeof(ts) = 'text' AND ts GLOB '*[^0-9]*' AND ts >= ?2)",
+            af_desk_db::rusqlite::params![subscribed_at_ms, subscribed_at_ts],
+            |row| row.get(0),
+        )?;
+        Ok(floor_seq)
+    })
+}
+
+pub(crate) async fn ensure_workflow_event_cursor_initialized(
+    db: &Arc<DeskDb>,
+    cursors: &mut WorkflowTriggerCursors,
+) -> Result<i64, DbError> {
+    let (subscribed_at_ms, subscribed_at_ts, earliest_live_seq, saw_lag) =
+        match &cursors.event_cursor {
+            WorkflowEventCursor::Synced(seq) | WorkflowEventCursor::NeedsReplay(seq) => {
+                return Ok(*seq);
+            }
+            WorkflowEventCursor::Uninitialized {
+                subscribed_at_ms,
+                subscribed_at_ts,
+                earliest_live_seq,
+                saw_lag,
+            } => (
+                *subscribed_at_ms,
+                subscribed_at_ts.clone(),
+                *earliest_live_seq,
+                *saw_lag,
+            ),
+        };
+    let db_head = Arc::clone(db);
+    let head_seq = run_db(&db_head, |d| d.head_seq()).await?;
+    let init_seq = if saw_lag {
+        let db_floor = Arc::clone(db);
+        let floor_seq = run_db(&db_floor, move |d| {
+            load_event_seq_floor_since(d, subscribed_at_ms, &subscribed_at_ts)
+        })
+        .await?;
+        match earliest_live_seq {
+            Some(earliest) if earliest > 0 => floor_seq.min(earliest.saturating_sub(1)),
+            _ => floor_seq,
+        }
+    } else {
+        match earliest_live_seq {
+            Some(earliest) if earliest > 0 => head_seq.min(earliest.saturating_sub(1)),
+            _ => head_seq,
+        }
+    };
+    cursors.event_cursor = WorkflowEventCursor::NeedsReplay(init_seq);
+    Ok(init_seq)
+}
+
 pub async fn replay_workflow_events_from_cursor(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     cursors: &mut WorkflowTriggerCursors,
     now_ms: i64,
 ) -> Result<Vec<String>, DbError> {
+    let mut current_seq = ensure_workflow_event_cursor_initialized(db, cursors).await?;
     let db_head = Arc::clone(db);
     let target_seq = match run_db(&db_head, |d| d.head_seq()).await {
         Ok(seq) => seq,
         Err(err) => {
-            cursors.needs_event_replay = true;
+            cursors.event_cursor = WorkflowEventCursor::NeedsReplay(current_seq);
             return Err(err);
         }
     };
     let mut started = Vec::new();
-    while cursors.last_event_seq < target_seq {
-        let since_seq = cursors.last_event_seq;
+    while current_seq < target_seq {
+        let since_seq = current_seq;
         let db_load = Arc::clone(db);
         let load_res = run_db(&db_load, move |d| {
             d.with_conn(|conn| {
@@ -487,7 +679,7 @@ pub async fn replay_workflow_events_from_cursor(
         let (max_scanned_seq, events) = match load_res {
             Ok(batch) => batch,
             Err(err) => {
-                cursors.needs_event_replay = true;
+                cursors.event_cursor = WorkflowEventCursor::NeedsReplay(current_seq);
                 return Err(err);
             }
         };
@@ -519,20 +711,20 @@ pub async fn replay_workflow_events_from_cursor(
             {
                 Ok(runs) => runs,
                 Err(err) => {
-                    cursors.needs_event_replay = true;
+                    cursors.event_cursor = WorkflowEventCursor::NeedsReplay(current_seq);
                     return Err(err);
                 }
             };
-            if seq > cursors.last_event_seq {
-                cursors.last_event_seq = seq;
+            if seq > current_seq {
+                current_seq = seq;
             }
             started.append(&mut runs);
         }
-        if max_scanned_seq > cursors.last_event_seq {
-            cursors.last_event_seq = max_scanned_seq;
+        if max_scanned_seq > current_seq {
+            current_seq = max_scanned_seq;
         }
     }
-    cursors.needs_event_replay = false;
+    cursors.event_cursor = WorkflowEventCursor::Synced(current_seq);
     Ok(started)
 }
 
