@@ -6502,15 +6502,21 @@ impl DeskDb {
                 .optional()?;
             let changed = match existing {
                 Some(prev) if is_unfinished_answer(item) && prev != encoded => {
+                    let next_pos: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                        [session_id],
+                        |r| r.get(0),
+                    )?;
                     tx.execute(
-                        "UPDATE items SET status=?5, data=?6, updated_at=?7 \
+                        "UPDATE items SET position=?5, status=?6, data=?7, created_at=?8, updated_at=?8 \
                          WHERE session_id=?1 AND id=?2 AND turn_id=?3 AND thread_id=?4 \
-                         AND EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND id=?3 AND thread_id=?4 AND status IN (?8,?9))",
+                         AND EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND id=?3 AND thread_id=?4 AND status IN (?9,?10))",
                         params![
                             session_id,
                             id,
                             turn_id,
                             thread_id,
+                            next_pos,
                             item["status"].as_str(),
                             encoded,
                             now,

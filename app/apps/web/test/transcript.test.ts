@@ -361,4 +361,97 @@ describe("turn order", () => {
     expect(applied.threads[T]?.itemIds).toEqual(["tool-1", earlyId]);
     expect(applied.items[earlyId]?.position).toBe(4);
   });
+
+  it("moves an unfinished-answer item below later tool cards even when completed text is identical", () => {
+    const base = new MockWorld().sessionSnapshot("s-checkout");
+    const earlyId = "unfinished-answer:t1";
+    const initial: SessionSnapshot = {
+      seq: 1,
+      session: { ...base.session, id: "s-early-same", rootThreadId: T },
+      threads: [
+        {
+          id: T,
+          sessionId: "s-early-same",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: at(0),
+        },
+      ],
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-early-same",
+          threadId: T,
+          kind: "messages",
+          status: "running",
+          startedAt: at(0),
+          completedAt: null,
+          error: null,
+          forkPoint: null,
+          stopReason: null,
+        },
+      ],
+      items: [
+        {
+          sessionId: "s-early-same",
+          id: earlyId,
+          threadId: T,
+          turnId: "t1",
+          position: 2,
+          kind: "assistant_message",
+          status: "completed",
+          item: {
+            id: earlyId,
+            kind: "assistant_message",
+            status: "completed",
+            text: "Same answer A.",
+          },
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+        {
+          sessionId: "s-early-same",
+          id: "tool-1",
+          threadId: T,
+          turnId: "t1",
+          position: 3,
+          kind: "tool_call",
+          status: "completed",
+          item: {
+            id: "tool-1",
+            kind: "tool_call",
+            status: "completed",
+            name: "Bash",
+            input: { command: "echo ok" },
+          },
+          createdAt: at(2),
+          updatedAt: at(2),
+        },
+      ],
+      earlierTurns: 0,
+    };
+
+    const s0 = transcriptFromSnapshot(initial);
+    const live = applyAgentEvent(
+      s0,
+      {
+        type: "item.completed",
+        sessionId: "s-early-same",
+        threadId: T,
+        turnId: "t1",
+        item: {
+          id: earlyId,
+          kind: "assistant_message",
+          status: "completed",
+          text: "Same answer A.",
+        },
+      },
+      { seq: 2, ts: at(3) },
+    );
+    expect(live.threads[T]?.itemIds).toEqual(["tool-1", earlyId]);
+    expect(live.items[earlyId]?.createdAt).toBe(at(3));
+    expect(live.items[earlyId]?.position).toBeUndefined();
+  });
 });

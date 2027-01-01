@@ -280,12 +280,15 @@ export function applyAgentEvent(
       existing.item.text.trim().length > 0
         ? { ...item, text: existing.item.text }
         : item;
+    const owner = threads[threadId];
     const replacedUnfinished =
       existing?.item.kind === "assistant_message" &&
       item.kind === "assistant_message" &&
       item.id.startsWith("unfinished-answer:") &&
+      item.status === "completed" &&
       item.text.trim().length > 0 &&
-      item.text !== existing.item.text;
+      (item.text !== existing.item.text ||
+        (owner !== undefined && owner.itemIds.at(-1) !== item.id));
     mutableItems()[item.id] = {
       item: sanitizeSubagentItem(nextItem),
       threadId,
@@ -297,14 +300,11 @@ export function applyAgentEvent(
     };
     if (!existing) {
       appendThreadItemId(threadId, item.id);
-    } else if (replacedUnfinished) {
-      const owner = threads[threadId];
-      if (owner) {
-        mutableThreads()[threadId] = {
-          ...owner,
-          itemIds: [...owner.itemIds.filter((id) => id !== item.id), item.id],
-        };
-      }
+    } else if (replacedUnfinished && owner) {
+      mutableThreads()[threadId] = {
+        ...owner,
+        itemIds: [...owner.itemIds.filter((id) => id !== item.id), item.id],
+      };
     }
   };
 
