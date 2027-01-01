@@ -357,6 +357,35 @@ pub(crate) fn render_self_improvement_lesson_blocked_notice(
         .child(reason.message())
 }
 
+fn self_improvement_skip_notice(state: &SelfImprovementProjectState) -> Option<String> {
+    if !state.skipped && state.status.as_deref() != Some("skipped") {
+        return None;
+    }
+    let server_text = state
+        .notice
+        .as_deref()
+        .or(state.message.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(text) = server_text {
+        return Some(text.to_string());
+    }
+    let fallback = match state.reason_code.as_deref() {
+        Some("general_project") => {
+            "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요."
+        }
+        Some("mixed_scope_unenforceable") => {
+            "혼합 프로젝트라 저장소 전체 코드 점검은 건너뛰었어요. 허용 범위가 강제되는 작업만 실행할 수 있어요."
+        }
+        Some("git_unavailable") => {
+            "Git 저장소를 확인할 수 없어 코드 점검은 건너뛰었어요. Git을 초기화하거나 저장소 폴더를 연결한 뒤 다시 시도해 주세요."
+        }
+        Some("outside_code_scope") => "허용된 코드 범위 밖의 변경이라 코드 점검을 건너뛰었어요.",
+        _ => "현재 프로젝트에서는 자동 코드 점검을 건너뛰어요.",
+    };
+    Some(fallback.to_string())
+}
+
 pub(crate) fn render_self_improvement_project_section(
     state: &SelfImprovementProjectState,
     lesson_add: SelfImprovementLessonAddView<'_>,
@@ -554,6 +583,23 @@ pub(crate) fn render_self_improvement_project_section(
         || over_limit;
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let (submit_bg, submit_fg) = primary_action_style(palette, !submit_disabled);
+
+    if let Some(skip_text) = self_improvement_skip_notice(state) {
+        container = container.child(
+            div()
+                .id("si-code-check-skipped")
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.surface_elevated))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.text_secondary))
+                .child(skip_text),
+        );
+    }
 
     container = container
         .child(proposals_col)

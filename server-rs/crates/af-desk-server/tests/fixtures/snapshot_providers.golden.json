@@ -155,7 +155,7 @@
       "subagentFormat": "none",
       "cliSyncSupported": true,
       "cliSyncPath": ".gemini/GEMINI.md",
-      "configRoot": null,
+      "configRoot": "agy",
       "limitScope": "account",
       "usageMode": "deduplicated_acp_session",
       "usageTokens": {

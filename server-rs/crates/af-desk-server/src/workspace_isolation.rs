@@ -15,6 +15,8 @@ static PAUSED_LEASE_LIMITS: LazyLock<watch::Sender<Vec<PathBuf>>> =
     LazyLock::new(watch::Sender::default);
 
 pub const DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const WORKSPACE_WAIT_LABEL: &str = "작업 폴더 대기 중…";
+pub const WORKSPACE_APPROVAL_WAIT_LABEL: &str = "앞 대화의 승인을 기다려요";
 const MAX_STAGED_RO_ATTACHMENT_FILES: usize = 16;
 const MAX_STAGED_RO_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GITDIR_FILE_BYTES: u64 = 8192;
@@ -46,18 +48,98 @@ impl Drop for LeaseLimitPause {
     }
 }
 
-async fn lease_limit_reached(cwd: &Path, limit: Duration) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceWaitState {
+    Busy,
+    WaitingApproval,
+}
+
+impl WorkspaceWaitState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Busy => WORKSPACE_WAIT_LABEL,
+            Self::WaitingApproval => WORKSPACE_APPROVAL_WAIT_LABEL,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceWaitUpdate {
+    pub state: WorkspaceWaitState,
+    pub heartbeat: bool,
+}
+
+impl WorkspaceWaitUpdate {
+    pub const fn label(self) -> &'static str {
+        self.state.label()
+    }
+}
+
+async fn lease_limit_reached(
+    cwd: &Path,
+    limit: Duration,
+    heartbeat_interval: Option<Duration>,
+    mut on_update: impl FnMut(WorkspaceWaitUpdate),
+) {
     let key = canonical_workspace_lease_key(cwd);
     let mut paused = PAUSED_LEASE_LIMITS.subscribe();
     let mut left = limit;
+    let mut last_state = None;
+    let hb_dur = heartbeat_interval.filter(|d| !d.is_zero());
     loop {
-        let _ = paused.wait_for(|keys| !keys.contains(&key)).await;
+        let is_paused = paused.borrow().contains(&key);
+        let state = if is_paused {
+            WorkspaceWaitState::WaitingApproval
+        } else {
+            WorkspaceWaitState::Busy
+        };
+        if last_state != Some(state) {
+            last_state = Some(state);
+            on_update(WorkspaceWaitUpdate {
+                state,
+                heartbeat: false,
+            });
+        }
+        if is_paused {
+            match hb_dur {
+                Some(hb) => {
+                    tokio::select! {
+                        _ = paused.wait_for(|keys| !keys.contains(&key)) => {}
+                        _ = tokio::time::sleep(hb) => {
+                            on_update(WorkspaceWaitUpdate {
+                                state: WorkspaceWaitState::WaitingApproval,
+                                heartbeat: true,
+                            });
+                        }
+                    }
+                }
+                None => {
+                    let _ = paused.wait_for(|keys| !keys.contains(&key)).await;
+                }
+            }
+            continue;
+        }
         let resumed_at = tokio::time::Instant::now();
+        let next_tick = hb_dur.map(|hb| hb.min(left)).unwrap_or(left);
+        let is_hb = hb_dur.is_some_and(|hb| hb < left);
         tokio::select! {
             _ = paused.wait_for(|keys| keys.contains(&key)) => {
                 left = left.saturating_sub(resumed_at.elapsed());
             }
-            _ = tokio::time::sleep(left) => return,
+            _ = tokio::time::sleep(next_tick) => {
+                if is_hb {
+                    left = left.saturating_sub(resumed_at.elapsed());
+                    if left.is_zero() {
+                        return;
+                    }
+                    on_update(WorkspaceWaitUpdate {
+                        state: WorkspaceWaitState::Busy,
+                        heartbeat: true,
+                    });
+                } else {
+                    return;
+                }
+            }
         }
     }
 }
@@ -781,8 +863,27 @@ pub async fn acquire_workspace_write_lease_cancellable<F>(
 where
     F: FnOnce(),
 {
-    let limit = lease_limit_reached(cwd, timeout);
-    acquire_workspace_write_lease_before(cwd, cancel_rx, limit, on_waiting).await
+    let mut on_waiting = Some(on_waiting);
+    acquire_workspace_write_lease_with_state(cwd, cancel_rx, timeout, None, |_| {
+        if let Some(cb) = on_waiting.take() {
+            cb();
+        }
+    })
+    .await
+}
+
+pub async fn acquire_workspace_write_lease_with_state<F>(
+    cwd: &Path,
+    cancel_rx: Option<&mut oneshot::Receiver<()>>,
+    timeout: Duration,
+    heartbeat_interval: Option<Duration>,
+    mut on_update: F,
+) -> LeaseAcquireOutcome
+where
+    F: FnMut(WorkspaceWaitUpdate),
+{
+    let limit = lease_limit_reached(cwd, timeout, heartbeat_interval, &mut on_update);
+    wait_for_lease_lock(cwd, cancel_rx, limit).await
 }
 
 pub async fn acquire_workspace_write_lease_for_request(
@@ -790,20 +891,18 @@ pub async fn acquire_workspace_write_lease_for_request(
     cancel_rx: Option<&mut oneshot::Receiver<()>>,
     timeout: Duration,
 ) -> LeaseAcquireOutcome {
-    acquire_workspace_write_lease_before(cwd, cancel_rx, tokio::time::sleep(timeout), || {}).await
+    wait_for_lease_lock(cwd, cancel_rx, tokio::time::sleep(timeout)).await
 }
 
-async fn acquire_workspace_write_lease_before(
+async fn wait_for_lease_lock(
     cwd: &Path,
     cancel_rx: Option<&mut oneshot::Receiver<()>>,
     limit: impl Future<Output = ()>,
-    on_waiting: impl FnOnce(),
 ) -> LeaseAcquireOutcome {
     let lock = get_or_insert_workspace_lock(cwd);
     if let Ok(guard) = lock.clone().try_lock_owned() {
         return LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { _guard: guard });
     }
-    on_waiting();
     let cancel_fut = async {
         match cancel_rx {
             Some(rx) => {
@@ -1265,6 +1364,58 @@ mod tests {
         )
         .await;
         assert!(matches!(timeout_outcome, LeaseAcquireOutcome::TimedOut));
+
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let states_c = Arc::clone(&states);
+        let pause = LeaseLimitPause::while_owner_asks_user(&base);
+        let (state_cancel_tx, mut state_cancel_rx) = oneshot::channel::<()>();
+        let state_handle = tokio::spawn({
+            let base_c = base.clone();
+            async move {
+                acquire_workspace_write_lease_with_state(
+                    &base_c,
+                    Some(&mut state_cancel_rx),
+                    Duration::from_millis(60),
+                    Some(Duration::from_millis(35)),
+                    |u| states_c.lock().expect("states").push(u),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        {
+            let recorded = states.lock().expect("states");
+            assert_eq!(
+                recorded[0],
+                WorkspaceWaitUpdate {
+                    state: WorkspaceWaitState::WaitingApproval,
+                    heartbeat: false
+                }
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .skip(1)
+                    .any(|u| u.state == WorkspaceWaitState::WaitingApproval && u.heartbeat)
+            );
+        }
+        assert!(!state_handle.is_finished());
+        drop(pause);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let recorded = states.lock().expect("states");
+            assert!(recorded.iter().any(|u| {
+                *u == WorkspaceWaitUpdate {
+                    state: WorkspaceWaitState::Busy,
+                    heartbeat: false,
+                }
+            }));
+        }
+        let _ = state_cancel_tx.send(());
+        assert!(matches!(
+            state_handle.await.expect("state task"),
+            LeaseAcquireOutcome::Cancelled
+        ));
         drop(lease_hold);
 
         let _ = fs::remove_dir_all(&base);

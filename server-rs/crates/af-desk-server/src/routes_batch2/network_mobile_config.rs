@@ -30,6 +30,7 @@ pub use crate::network_config_file::{
     filter_revoked_network_devices, read_network_json_for_update,
 };
 use crate::providers::SupportedProvider;
+pub(super) use crate::routes_batch1::system_fs::ensure_no_symlink_components_under;
 use crate::routes_batch1::system_fs::{
     is_forbidden_config_relative_path, is_forbidden_read_config_target, resolve_path_for_guard,
 };
@@ -1918,6 +1919,15 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             )));
         }
+        if is_home_path_blocked_by_provider_allowlist(&normalized_rel) {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                forbidden_msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
         (PathBuf::from(home), ConfigWriteRoot::Home)
     } else if root_name == "auto_memory" {
         let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
@@ -1942,7 +1952,28 @@ async fn resolve_agent_config_file_target(
             )));
         };
         (PathBuf::from(mem_dir), ConfigWriteRoot::AutoMemory)
-    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
+    } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_name) {
+        if !provider
+            .descriptor()
+            .allows_config_root_rel_path(&normalized_rel)
+        {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                forbidden_msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+        if let Err(msg) = ensure_no_symlink_components_under(Path::new(home), cr.dir) {
+            return Err(Box::new(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
         (PathBuf::from(home).join(cr.dir), cr.write_root)
     } else {
         return Err(Box::new(json_error_opts(
@@ -2067,30 +2098,22 @@ fn finalize_contained_agent_config_target(
     Ok(target_path)
 }
 
-fn ensure_no_symlink_components_under(base: &Path, rel: &str) -> Result<(), String> {
-    match fs::symlink_metadata(base) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err("Symlinked root directory is not allowed".to_string());
+fn is_home_path_blocked_by_provider_allowlist(normalized_rel: &str) -> bool {
+    let rel_path = Path::new(normalized_rel);
+    SupportedProvider::ALL.iter().any(|provider| {
+        let desc = provider.descriptor();
+        let Some(cr) = desc.config_root else {
+            return false;
+        };
+        let Ok(sub) = rel_path.strip_prefix(cr.dir) else {
+            return false;
+        };
+        if sub.as_os_str().is_empty() {
+            return !cr.editable_files.is_empty();
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.to_string()),
-    }
-    let mut cursor = base.to_path_buf();
-    for comp in Path::new(rel).components() {
-        if let Component::Normal(seg) = comp {
-            cursor.push(seg);
-            match fs::symlink_metadata(&cursor) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err("Symlinked path component is not allowed".to_string());
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => break,
-                Err(err) => return Err(err.to_string()),
-            }
-        }
-    }
-    Ok(())
+        let sub_str = sub.to_string_lossy().replace('\\', "/");
+        !desc.allows_config_root_rel_path(&sub_str)
+    })
 }
 
 fn is_symlink_path_flag(path: &Path) -> bool {
