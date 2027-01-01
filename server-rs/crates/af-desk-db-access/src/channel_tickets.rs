@@ -1712,11 +1712,17 @@ impl crate::AccessDb<'_> {
                         params![&rec.approval_id, now],
                     );
                     if !is_skill_script_action(&appr_action_id) {
-                        let _ = tx.execute(
+                        let cancelled = tx.execute(
                             "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
                              WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU')",
                             params![&appr_run_id, now],
-                        );
+                        )?;
+                        if cancelled > 0 {
+                            tx.execute(
+                                "DELETE FROM desk_flags WHERE key = ?1",
+                                [format!("routine_run_input:{appr_run_id}")],
+                            )?;
+                        }
                     }
                 }
                 let updated_ticket = tx.execute(
