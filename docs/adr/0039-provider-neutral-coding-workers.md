@@ -29,10 +29,10 @@
 | 공장의 말없는 대체 제거와 거절 이유 표시(N1) | **구현됨** (`#3072`) | `coding_worker.rs`의 `select_coding_worker`, `loop_task.rs`의 `live_worker_refusal` |
 | PM 작업의 작업자 판정 | **구현됨** | `pm_mcp.rs`가 `select_coding_worker`와 `select_enabled_provider`를 부른다 |
 | 코어의 `af providers --json`, `afdesk/10`, 작업자·비용 기록(W2의 일부) | **구현됨** (`#2606`) | `core/crates/af-cli/src/workers.rs`의 `providers_view`, `kitjson.rs`의 `CODING_WORKERS` |
-| 기록 없는 옛 run을 이어받는 표시 | **구현됨** | 코어 `launcher.rs`와 Desk `attach_plan.rs`의 `unrecorded_worker` |
+| 기록 없는 옛 run을 이어받는 표시 | **구현됨** | `core/crates/af-host/src/launcher.rs`와 `server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs`의 `unrecorded_worker` |
 | 등록부의 `coding` 묶음과 프로젝트별 답 API(W1) | 없음. 지금은 참·거짓 값 `af_coding_delegation`만 본다 | `coding_worker.rs` |
 | 선택 함수의 거절 코드 | 10개 가운데 4개(`provider_not_selected`, `unknown_provider`, `provider_disabled`, `unsupported_af_coding_provider`) | `coding_worker.rs` |
-| 관리형 agy 실행(W4) | 꺼져 있고 배선되지 않았다 | 코어 `agy.rs`의 `AGY_SPAWN_ENABLED = false`, `managed.rs`의 "managed ACP worker dispatch is not yet wired" |
+| 관리형 agy 실행(W4) | 꺼져 있고 배선되지 않았다 | `core/crates/af-host/src/agy.rs`의 `AGY_SPAWN_ENABLED = false`, `core/crates/af-cli/src/managed.rs`의 "managed ACP worker dispatch is not yet wired" |
 | 호스트 실측 기록(W4) | 없음. `af providers --json`의 `measured`는 늘 `false`다 | `workers.rs`의 `providers_view` |
 | 진행 루프(W7), `dailyUnpricedRuns`와 예약표(W8) | 없음. Desk는 `af run-tasks`를 부르지 않는다 | `server-rs/`에서 호출과 설정 이름을 찾지 못했다 |
 | 무인 사용 약관 확인 | 하지 않았다 | ADR-0028 §2.5 |
@@ -89,7 +89,7 @@ SPEC과 plan은 **제어기가 모델 없이 만든다**(P1). 같은 프로바�
 - 답은 둘로 나눈다. "이 컴퓨터에서 되는가"는 스냅숏에, "이 프로젝트에서 시작할 수 있는가"는 프로젝트별 API에 둔다. `af` 판과 한도와 기본값이 프로젝트마다 달라서다. 하나로 합치면 한 프로젝트의 답이 다른 프로젝트에 보인다.
 - 화면의 답은 허가가 아니다. 서버가 시작할 때 다시 판정한다.
 - 쓸 수 없는 프로바이더를 숨기지 않는다. 흐리게 두고 이유를 보인다. 공장 항목은 `queued`에 남고 실패 횟수는 늘지 않는다.
-- Android와 iOS에는 공장 화면과 작업자 선택 화면이 없다. INBOX에 일반 알림 1건을 받는다. 같은 (프로젝트, 프로바이더, 코드)에는 다시 만들지 않는다.
+- Android와 iOS에는 공장 화면과 작업자 선택 화면이 없다. INBOX에 일반 알림 1건을 받는다. 같은 (프로젝트, 프로바이더, 코드)에는 다시 만들지 않고, 거절이 풀리면 닫는다.
 
 ## 5. Desk와 코어의 몫
 
@@ -109,9 +109,9 @@ SPEC과 plan은 **제어기가 모델 없이 만든다**(P1). 같은 프로바�
 
 ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다. 로그인 파일, 키체인, 토큰을 읽거나 옮기지 않는다. 막히면 우회하지 않고 거절한다.
 
-- **공장에서 쓰기.** 소유자가 좁은 예외를 정했다. 소유자의 컴퓨터에서, 자동 실행을 켠 프로젝트의, 신뢰 규칙을 통과한 이슈만이다. 무인 사용 약관을 확인하고 ADR-0028 §2.5에 적은 뒤에만 연다. **아직 확인하지 않았다.**
+- **공장에서 쓰기.** 소유자가 좁은 예외를 정했다. 소유자의 컴퓨터에서, 자동 실행을 켠 프로젝트의, 신뢰 규칙을 통과한 이슈만이다. 무인 사용 약관을 확인하고 ADR-0028 §2.5에 적은 뒤에만 연다. **아직 확인하지 않았다.** 워크플로, PM, 위임, 봇, GitHub CI의 무인 시작과 신뢰하지 않는 이슈는 이 예외가 아니다. 무인 사용을 허용하지 않은 프로바이더의 이런 시작은 `owner_start_required`로 거절한다(계약 §53.3. 이 코드는 아직 구현하지 않았다, §1).
 - **덮지 않는 것.** 사람이 화면에서 시작한 agy run도 진행 루프의 호출은 `ci` 주체다. 그 run은 사람이 터미널에서 잇는다.
-- **소유자가 승인한 계획(`#2631`).** 소유자가 직접 승인한 PM 계획의 첫 시작은 사람이 시작한 것으로 본다. 근거는 계약 §54.3이다. 약관이 그렇게 보는지는 `[미확인]`이다.
+- **소유자가 승인한 계획(`#2631`).** 소유자가 직접 승인한 PM 계획의 첫 시작은 사람이 시작한 것으로 본다. 근거는 계약 §54.3이다. 첫 시작에만 해당하고 그 뒤 진행 루프의 호출은 사람이 잇는다. 이 규칙만으로 새로 열리는 프로바이더는 없다. 약관이 그렇게 보는지는 `[미확인]`이다.
 - **남는 위험.** agy가 띄운 명령은 사용자의 로그인 파일을 읽을 수 있다. 샌드박스는 쓰기를 막고 읽기는 막지 않는다.
 
 ## 6. 적합성 시험과 agy 실측
@@ -124,7 +124,7 @@ ADR-0028을 그대로 지킨다. 수정하지 않은 공식 `agy acp`만 쓴다.
 
 ### 7.1 계약 §52 (배포 뒤 감시와 되돌리기)
 
-**§53의 규칙은 §52에 적용되지 않는다.** 되돌리기 PR은 모델과 `af start`를 부르지 않는다. 회귀 정지가 작업자 거절보다 먼저다. 작업자 거절은 연속 실패로 세지 않는다. 세면 회귀 정지를 가린다.
+**§53의 규칙은 §52에 적용되지 않는다.** 되돌리기 PR은 모델과 `af start`를 부르지 않는다. 회귀 정지가 작업자 거절보다 먼저다. 정지 중에는 선택 함수를 부르지 않는다. 작업자 거절은 연속 실패로 세지 않는다. 세면 회귀 정지를 가린다.
 
 ### 7.2 닫힌 이름 목록의 교체
 
@@ -135,11 +135,11 @@ agy 노트의 확정 문구 K1–K5·K10·K15는 세 이름의 새 목록이라 
 | # | 내용 | 선행 | 상태 |
 |---|---|---|---|
 | N1 | 공장의 말없는 대체 제거, `workerRefusal`, 재시도의 프로바이더 고정 | 없음 | 병합 (`#3072`) |
-| N2 | Mac 시작 창의 말없는 대체 제거 | 없음 | 남음. `af_start_modal.rs`의 `first_coding_delegation_provider`가 있다 |
+| N2 | Mac 시작 창의 말없는 대체 제거 | 없음 | 남음. `experiments/desk-gpui/crates/desk-gpui/src/features/workflows/af_start_modal.rs`의 `first_coding_delegation_provider`가 있다 |
 | W1 | `coding` 묶음, 선택 함수의 나머지 거절, 스냅숏과 프로젝트별 답 | N1 | 남음. 선택 함수만 있다 |
 | W2 | 코어 `af providers --json`, `afdesk/10`, 작업자·비용 기록, 모델 없는 시작 | 없음 | 병합 (`#2606`) |
 | W3 | `af tools resolve --provider <id>=<경로>` | W2 | 남음 |
-| W4 | 관리형 ACP 배선, 재는 문과 실측 기록 | W3 | 남음 |
+| W4 | 관리형 ACP 배선, 재는 문과 실측 기록 | W3, 코어 설계 문서의 `#2070` 기록(§11) | 남음 |
 | W5 | 모델 없는 준비 단계 | W2 | 남음 |
 | W6 | 적합성 시험 묶음 | W4, W5 | 남음 |
 | W7 | 진행 루프 | W1, W2, W8 | 남음 |
@@ -160,7 +160,7 @@ agy 노트의 확정 문구 K1–K5·K10·K15는 세 이름의 새 목록이라 
 | B | 진행 루프 | 코어가 제어기 단계를 스스로 이어 가면 지운다 |
 | B | `legacy_core`, `unrecorded_worker` | 지원하는 kit가 모두 `afdesk/10`을 내고 기록 없는 진행 중 run이 0이면 지운다 |
 
-`AFDESK_B_OFF=1`이면 진행 루프가 돌지 않고 한도는 `0`으로 본다. 붙이기와 지금 되는 관리형 시작은 그대로다.
+`AFDESK_B_OFF=1`이면 진행 루프가 돌지 않고 한도는 `0`으로 본다. 붙이기와 지금 되는 관리형 시작은 그대로다. 관리형 run은 사람이 터미널에서 board의 명령으로 잇는다. 준비 단계는 코어의 동작이라 이 변수를 읽지 않는다.
 
 ## 10. 소유자 결정 (2026-12-22)
 
@@ -171,9 +171,12 @@ agy 노트의 확정 문구 K1–K5·K10·K15는 세 이름의 새 목록이라 
 | 3 | 다른 컴퓨터도 열까 | 필요할 때 한 대씩 연다 |
 | 4 | 공장이 agy를 시작해도 되는가 | §5.7의 좁은 예외만. 약관이 무인 사용을 금지하면 "사람이 직접 시작한 것만"으로 돌아간다 |
 
+약관을 확인하기 전에도 N1–W12는 진행할 수 있다. W12b와 W13만 막힌다. 코어와 Desk가 둘 다 막으므로 한쪽만 바꿔서는 열리지 않는다.
+
 ## 11. 미확인
 
 - `[미확인]` **약관이 사람 없는 자동 시작을 허용하는지.** W12b와 W13의 전제 조건이다.
 - `[미확인]` `#2070` 때의 agy 실행 파일이 지금 설치된 것과 같은지.
+- 코어 설계 문서(`core/docs/design/agent-flow-v2-design.md`)에 `#2070`의 3/3 결과가 아직 없다. W4를 시작하기 전에 적는다.
 - `[미확인]` Linux Landlock에서의 agy 동작.
 - `[미확인]` 붙이기 codex가 USD를 남기는지. 비어 있으면 공장이 멈춘다.

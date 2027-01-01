@@ -14,11 +14,16 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 
 | 영역 | 경로 | 공식 스택 | 금지·경계 규칙 |
 |---|---|---|---|
-| **코어·서버·DB·실행기·도구·린트·평가** | `core/`, `server-rs/` | **100% Rust** (`edition = "2024"`, `#![forbid(unsafe_code)]`) | 제품 코드의 Python 금지. 개발·시험 전용 `.py`는 §2.1 허용 목록만 두고, `tools/` 셸 스크립트의 인라인 `python3` 호출은 새로 더하지 않는다. 코딩 상태 소유자는 `af` CLI 단일 진입점으로 유지한다. |
+| **코어·서버·DB·실행기·도구·린트·평가** | `core/`, `server-rs/` | **100% Rust** (`edition = "2024"`). `unsafe`는 두 곳의 기준이 다르다(표 아래) | 제품 코드의 Python 금지. 개발·시험 전용 `.py`는 §2.1 허용 목록만 두고, `tools/` 셸 스크립트의 인라인 `python3` 호출은 새로 더하지 않는다. 코딩 상태 소유자는 `af` CLI 단일 진입점으로 유지한다. |
 | **macOS 데스크톱 앱** | `experiments/desk-gpui/` | **Rust GPUI** (`theme.rs`·`ui_components.rs` SSOT 준수) | Electron·Tauri·Python 기반 데스크톱 래퍼를 도입하지 않는다. UI 레이아웃 변경은 `ADR-0001` 실측 검증 기준을 따른다. |
 | **웹 앱** | `app/apps/web/` | **TypeScript + React + TanStack Query (`@tanstack/react-query`) + Zod (`zod`)** | `app/apps/web` 안에서 두 번째 코어를 만들지 않는다. 서버 응답은 Zod로 검증하고 데이터 상태는 TanStack Query로 관리하며, `ADR-0008` 디자인 토큰(`design-system.ts`)을 따른다. |
 | **Android 모바일 앱** | `mobile/android/` | **Kotlin + Jetpack Compose** | 크로스플랫폼 런타임(React Native·Flutter)으로 대체하지 않는다. |
 | **iOS 모바일 앱** | `mobile/ios/` | **Swift + SwiftUI** | 크로스플랫폼 런타임으로 대체하지 않는다. |
+
+`unsafe` 기준은 작업 공간마다 다르다.
+
+- `server-rs/`는 모든 크레이트에서 `unsafe`를 금지한다(`server-rs/Cargo.toml`의 `unsafe_code = "forbid"`. 이 설정을 물려받지 않는 크레이트 3개는 자기 `Cargo.toml`에 같은 값을 적는다).
+- `core/`는 작업 공간 전체 금지가 없다. 크레이트 10개 가운데 8개가 `#![forbid(unsafe_code)]`를 직접 적는다. `core/crates/af-sandbox`는 운영체제 호출 때문에 `unsafe`를 쓴다. `core/crates/af-review`는 `unsafe` 코드가 없지만 금지 속성도 없다. `core/Cargo.toml`은 `unsafe_op_in_unsafe_fn = "deny"`를 공통으로 건다.
 
 ## 2. 저장소 내 Python 제거 현황 및 Rust 도구 치환
 

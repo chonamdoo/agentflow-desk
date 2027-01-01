@@ -17,16 +17,16 @@
 
 | 항목 | 확인한 사실 | 근거 |
 |---|---|---|
-| `lsp.manager` / `lsp.bridge` (`O-01`, `O-02`) | `AFDESK_LSP_ENABLED=1` 또는 `settings.lsp.enabled == true`로 옵트인하며, `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1`이면 꺼진다. 현재 `lsp_opt_in_enabled`는 `AFDESK_LSP_ENABLED=1`이면 저장된 `false`를 읽기 전에 `true`를 반환한다 | `server-rs/crates/af-desk-server/src/capability/misc.rs` |
-| `AFDESK_LSP_DIRECT_DOWNLOAD` (`O-08`) | 값이 `1`이 아니면 `StrictOfflineRejectSource`로 외부 다운로드를 거절한다 | `server-rs/crates/af-desk-server/src/lsp_manager/install.rs` |
-| `sessions.conversation_quote` (`O-03`) | `settings.sessions.conversationQuote == true`가 아니면 `disabled`다 | `server-rs/crates/af-desk-server/src/capability/sessions.rs` |
-| `sessions.approved_recall` (`O-04`) | `settings.sessions.approvedRecall == true`가 아니면 `disabled`다. 현재 코드는 `§28`·`§34` 선행 조건을 별도로 강제하지 않는다 | `server-rs/crates/af-desk-server/src/capability/sessions.rs` |
-| `bots.memory_restore_review` (`O-05`) | `settings.bots.memoryRestoreReview == true`가 아니면 `disabled`다 | `server-rs/crates/af-desk-server/src/capability/bots.rs` |
-| `providers.multi_account_login` (`O-06`) | 현재 `AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE` 환경변수로만 제어한다 | `server-rs/crates/af-desk-server/src/capability/misc.rs` |
-| `providers.agy_read_only` (`O-07`) | 설정·환경변수 옵트인 외에 `/usr/bin/sandbox-exec` 실행 가능 여부를 검사한다. 현재 `agy_pm_sandbox_support_for_opt_in`은 `Some(false)`여도 환경변수 확인으로 내려간다 | `server-rs/crates/af-desk-server/src/capability/misc.rs`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs` |
-| `AFDESK_CLAUDE_LIVE_PREFLIGHT` (`O-09`) | 일반 비테스트 실행에서는 이미 `true`를 반환하며(`AFDESK_TEST != "1"` 및 격리 bin dir 미설정), 환경변수 `1`은 저장된 기록이 없고 테스트/격리 환경이라 원래 건너뛸 때만 사전 검사를 강제한다. 카나리 검증 캐시 TTL은 `60초`다 | `server-rs/crates/af-desk-server/src/providers/claude_auth.rs` |
-| LSP 플랫폼 제약 (`R-06`) | 비-macOS `sourcekit-lsp` 설치 미리보기는 `501 unsupported_platform`으로 거절한다. 반면 한 프로브 경로는 `override_binary` 검사를 플랫폼 검사보다 먼저 수행한다 | `server-rs/crates/af-desk-server/src/lsp_manager/install.rs` |
-| 기기 조회 제약 (`R-07`) | `QueryKind`는 `calendar_busy`·`contact_selected` 두 값이며 미지원 기기는 `501 unsupported_device`로 거절한다. `§28`은 `/api/personal-connections/device/*`를 `personal_assist.device_query` 아래에 둔다 | `server-rs/crates/af-desk-server/src/personal_connections/device.rs` |
+| `lsp.manager` / `lsp.bridge` (`O-01`, `O-02`) | `AFDESK_LSP_ENABLED=1` 또는 `settings.lsp.enabled == true`로 옵트인하며, `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1`이면 꺼진다. 현재 `lsp_opt_in_enabled`는 `AFDESK_LSP_ENABLED=1`이면 저장된 `false`를 읽기 전에 `true`를 반환한다 | `server-rs/crates/af-desk-server/src/capability/misc.rs`의 `lsp_opt_in_enabled`, `lsp_capability_state_for` |
+| `AFDESK_LSP_DIRECT_DOWNLOAD` (`O-08`) | 값이 `1`이 아니면 `StrictOfflineRejectSource`로 외부 다운로드를 거절한다 | `server-rs/crates/af-desk-server/src/lsp_manager/install.rs`의 `StrictOfflineRejectSource` |
+| `sessions.conversation_quote` (`O-03`) | `settings.sessions.conversationQuote == true`가 아니면 `disabled`다 | `server-rs/crates/af-desk-server/src/capability/sessions.rs`의 `conversation_quote_state` |
+| `sessions.approved_recall` (`O-04`) | `settings.sessions.approvedRecall == true`가 아니면 `disabled`다. 현재 코드는 `§28`·`§34` 선행 조건을 별도로 강제하지 않는다 | `server-rs/crates/af-desk-server/src/capability/sessions.rs`의 `approved_recall_state` |
+| `bots.memory_restore_review` (`O-05`) | `settings.bots.memoryRestoreReview == true`가 아니면 `disabled`다 | `server-rs/crates/af-desk-server/src/capability/bots.rs`의 `memory_restore_review_state` |
+| `providers.multi_account_login` (`O-06`) | 현재 `AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE` 환경변수로만 제어한다 | `server-rs/crates/af-desk-server/src/capability/misc.rs`의 `providers_multi_account_login_state` |
+| `providers.agy_read_only` (`O-07`) | 설정·환경변수 옵트인 외에 `/usr/bin/sandbox-exec` 실행 가능 여부를 검사한다. 현재 `agy_pm_sandbox_support_for_opt_in`은 `Some(false)`여도 환경변수 확인으로 내려간다 | `server-rs/crates/af-desk-server/src/capability/misc.rs`의 `providers_agy_read_only`, `server-rs/crates/af-desk-server/src/agy_sandbox_support.rs`의 `agy_pm_sandbox_support_for_opt_in` |
+| `AFDESK_CLAUDE_LIVE_PREFLIGHT` (`O-09`) | 일반 비테스트 실행에서는 이미 `true`를 반환하며(`AFDESK_TEST != "1"` 및 격리 bin dir 미설정), 환경변수 `1`은 저장된 기록이 없고 테스트/격리 환경이라 원래 건너뛸 때만 사전 검사를 강제한다. 카나리 검증 캐시 TTL은 `60초`다 | `server-rs/crates/af-desk-server/src/providers/claude_auth.rs`의 `should_run_live_claude_preflight`, `CANARY_CACHE_TTL` |
+| LSP 플랫폼 제약 (`R-06`) | 비-macOS `sourcekit-lsp` 설치 미리보기는 `501 unsupported_platform`으로 거절한다. 반면 한 프로브 경로는 `override_binary` 검사를 플랫폼 검사보다 먼저 수행한다 | `server-rs/crates/af-desk-server/src/lsp_manager/install.rs`의 `preview_install`, `unsupported_platform_report` |
+| 기기 조회 제약 (`R-07`) | `QueryKind`는 `calendar_busy`·`contact_selected` 두 값이며 미지원 기기는 `501 unsupported_device`로 거절한다. `§28`은 `/api/personal-connections/device/*`를 `personal_assist.device_query` 아래에 둔다 | `server-rs/crates/af-desk-server/src/personal_connections/device.rs`의 `QueryKind` |
 | `PATCH /api/settings` 현행 권한 범위 | 현재 소유자 검사는 `providers` 일부 키(`agyReadOnlySandbox`, `allowlist`, `defaultModels`, `blackboxModels`, `httpEndpointHosts`, `cliAutoUpdate`), `mobile`, `autonomy`, `projects.*.autonomy`만 막는다. `lsp.*`·`sessions.*`·`bots.*`는 아직 소유자 검사 밖이고 `mobile:standard`는 auth 계층에서 `/api/settings`가 열려 있다 | `server-rs/crates/af-desk-server/src/routes_batch2/projects_settings.rs`, `server-rs/crates/af-desk-server/src/auth.rs` |
 | 기능 표지 스냅샷 제약 | `t1_snapshot_capabilities_list_every_capability_id`는 `available` 항목의 필드 수가 정확히 1개(`state`)인지 검증한다 | `server-rs/crates/af-desk-server/tests/capability_contract.rs` |
 
@@ -78,8 +78,8 @@
 
 **바로잡은 두 경로:** 전에는 긍정 환경변수가 저장된 `false`를 이겼다. 지금은 저장한 값이 환경변수보다 먼저다.
 
-- `lsp_opt_in_enabled`: `capability/misc.rs`의 `resolve_bool_setting_with_env_raw`가 저장값, 환경변수, 기본 꺼짐 순서로 읽는다.
-- `agy_pm_sandbox_support_for_opt_in`: `agy_sandbox_support.rs`에서 `Some(false)`면 환경변수를 보지 않고 꺼짐으로 판정한다.
+- `lsp_opt_in_enabled`: `server-rs/crates/af-desk-server/src/capability/misc.rs`의 `resolve_bool_setting_with_env_raw`가 저장값, 환경변수, 기본 꺼짐 순서로 읽는다.
+- `agy_pm_sandbox_support_for_opt_in`: `server-rs/crates/af-desk-server/src/agy_sandbox_support.rs`에서 `Some(false)`면 환경변수를 보지 않고 꺼짐으로 판정한다.
 
 ### 2.4 기능 표지 스키마 불변과 탐색 분리
 

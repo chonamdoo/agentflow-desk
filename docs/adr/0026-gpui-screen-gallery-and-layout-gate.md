@@ -21,7 +21,7 @@
 ### 2.1 위치와 경계
 
 - 갤러리는 크레이트 안의 cargo feature `gallery`로 둔다. 코드는 `src/gallery/`에만 있다. 제품 코드에 닿는 곳은 `main.rs`의 `#[cfg(feature = "gallery")]` 모듈 선언 한 줄과 CLI 분기 한 곳뿐이다. 분기는 첫 인자가 `--gallery`일 때만 갤러리로 넘어가고, 나머지 경우에는 제품 인자 해석을 그대로 탄다.
-- 크레이트 안에 두므로 `main.rs`의 비공개 열거형(`CenterMode`, `ProjectTab`)과 `SettingsTab`을 와일드카드 없는 `match`로 받는다. 새 모드나 탭을 더하고 등록부를 고치지 않으면 `--features gallery` 빌드가 깨진다.
+- 크레이트 안에 두므로 `main.rs`의 비공개 열거형(`CenterMode`, `ProjectTab`)과 `SettingsTab`을 와일드카드 없는 `match`로 받는다. 새 모드나 탭을 더하고 등록부를 고치지 않으면 `--features gallery` 빌드가 깨진다. 별도 매니페스트로 떼는 안은 이 비공개 열거형에 닿지 못해 고르지 않았다.
 - 갤러리는 코어 상태 기계와 원장 경로를 읽지도 쓰지도 않는다. 픽스처는 서버·파일·프로세스 없이 패널 상태를 직접 채운다. 게이트의 판정은 증거일 뿐이고 완료(`run.done`)를 정하지 않는다.
 
 ### 2.2 등록부와 실행

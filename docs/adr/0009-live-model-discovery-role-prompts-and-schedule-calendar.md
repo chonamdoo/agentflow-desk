@@ -16,7 +16,8 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
 
 **규칙**
 
-- 모델 탐색은 유료 턴을 만들지 않는다. `claude`는 `initialize` 제어 요청, `codex`는 `app-server`의 `model/list`, `agy`는 `agy models`, `grok`은 `grok models`로 묻는다. 응답을 읽는 코드는 `providers/claude.rs`, `providers/codex.rs`, `providers/agy.rs`, `providers/grok.rs`에 있다.
+- 모델 탐색은 유료 턴을 만들지 않는다. `claude`는 `initialize` 제어 요청, `codex`는 `app-server`의 `model/list`, `agy`는 프롬프트 없는 `agy acp --stdio --process-per-session`, `grok`은 `grok models`로 묻는다. 응답을 읽는 코드는 `providers/claude.rs`, `providers/codex.rs`, `providers/agy.rs`, `providers/grok.rs`에 있다.
+- `agy`의 ACP 조회는 지울 수 있는 보완(Class B)이다. 실패하거나 `AFDESK_B_OFF=1`이면 `agy models`로 묻는다. `agy models`의 답에는 노력 수준이 없어 그 칸을 비워 둔다. 지어내지 않는다. `agy models`가 모델과 모델별 사고 강도를 스스로 내면 ACP 조회를 지운다(`server-rs/crates/af-desk-server/src/providers/agy_model_discovery.rs`의 `UNSHIP_TRIGGER`).
 - 서버와 앱에 모델이나 노력 수준의 허용 목록을 두지 않는다. 처음 보는 노력 수준도 받은 글자 그대로 보인다. 실행할 때는 안전한 글자만 있는지 검사한다(`is_safe_effort_token`).
 - `GET /api/snapshot`은 CLI를 기다리지 않는다. 저장된 목록을 바로 돌려주고 뒤에서 새로 고친다.
 - CLI 파일의 크기나 수정 시각, 쓰고 있는 `agy` 홈이 바뀌면 저장된 목록을 버리고 다시 묻는다.
@@ -68,10 +69,10 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
 - 같은 `(봇, 루틴)`이 실행 중이면 겹쳐 실행하지 않는다.
 - 기본 정책 `skip`은 90초 안의 최신 일정만 실행하고 오래된 일정은 건너뛴다. `run_once`는 최신 1건, `catch_up`은 최대 5건을 보충한다. `run_once_on_wake`는 깨어난 뒤 한 번 실행한다.
 - `tzOffsetMinutes`는 동쪽이 양수인 분 단위다. 서울은 `540`이다.
-- cron 해석은 외부 크레이트 없이 `schedule.rs`의 `ParsedCron`이 한다.
+- cron 해석은 외부 크레이트 없이 `server-rs/crates/af-desk-server/src/schedule.rs`의 `ParsedCron`이 한다.
 - 앱은 늦게 온 달력 응답으로 새 화면을 덮지 않는다(`should_apply_calendar_response`).
 
-| 값 | 기준 (`schedule.rs`) |
+| 값 | 기준 (`server-rs/crates/af-desk-server/src/schedule.rs`) |
 |---|---|
 | 확인 주기 | 30초 |
 | 달력 조회 구간 | 기본 7일, 최대 62일 |
@@ -84,8 +85,8 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
 
 **규칙**
 
-- 프로젝트 제거와 대화 삭제는 사용자의 파일이나 Git 작업 폴더를 지우지 않는다. 확인 창이 이 사실을 알린다(`main.rs`의 `build_delete_confirm_copy`).
-- 쓰고 있는 프로젝트나 마지막 대화를 지우면 빈 초안을 만들지 않고 `CenterMode::WorkspaceEmpty`로 간다.
+- 프로젝트 제거와 대화 삭제는 사용자의 파일이나 Git 작업 폴더를 지우지 않는다. 확인 창이 이 사실을 알린다(`experiments/desk-gpui/crates/desk-gpui/src/main.rs`의 `build_delete_confirm_copy`).
+- 쓰고 있는 프로젝트나 마지막 대화를 지우면 빈 초안을 만들지 않고 `CenterMode::WorkspaceEmpty`로 간다. 열어 둔 Diff 패널은 그대로 둔다.
 - 사용자가 다른 화면에 있으면 화면을 바꾸지 않고 안쪽 참조만 정리한다.
 - 프로젝트를 고르지 않은 상태에서는 오류 대신 안내 한 줄만 보인다.
 

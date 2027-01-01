@@ -15,15 +15,15 @@
 
 | 사실 | 근거 |
 |---|---|
-| 연쇄당 홉 상한 6, 봇당 방문 2회 | `rooms.rs`의 `PIPELINE_MAX_HOPS`, `MAX_VISITS_PER_BOT` |
-| pipeline 인계는 상한 외에도 같은 방향 간선(`duplicate_edge`), 방문 초과, 같은 요약(`duplicate_brief`)을 거절한다 | `server-rs/crates/af-desk-db/src/rooms.rs` |
+| 연쇄당 홉 상한 6, 봇당 방문 2회 | `server-rs/crates/af-desk-db/src/rooms.rs`의 `PIPELINE_MAX_HOPS`, `MAX_VISITS_PER_BOT` |
+| pipeline 인계는 상한 외에도 같은 방향 간선(`duplicate_edge`), 방문 초과, 같은 요약(`duplicate_brief`)을 거절한다 | `server-rs/crates/af-desk-db/src/rooms.rs`의 `duplicate_edge`, `duplicate_brief` |
 | 발신 역할과 봇 ID는 인증 주체로 확정한다. 본문 값이 인증 결과와 다르면 인증된 값으로 저장하고 자동 실행을 닫는다 | `server-rs/crates/af-desk-db/src/room_sender.rs`의 `VerifiedPost`, `CONTRACTS.md` §26.9 |
 | 답장은 원문 ID와 수신자 ID의 쌍으로 기록한다 | `server-rs/crates/af-desk-db/src/room_reply.rs`, 표 `p4_room_reply_pairs`, `CONTRACTS.md` §39.7 |
 | claude·codex·agy의 방 라우팅은 `BotRouting::DeskMcpTools`다. 나중에 더한 grok은 아직 `ResponseTags`다 | `server-rs/crates/af-desk-server/src/providers/`의 `room_routing` |
 | 1:1 봇 라우팅은 agy만 MCP고 나머지는 응답 태그다 | 같은 곳의 `bot_routing` |
 | 전달 도구 이름은 `room_route`다 | `server-rs/crates/af-desk-server/src/agy_routing.rs`의 `ROOM_ROUTE_TOOL` |
-| 끼어들기(`Steer`)는 다음 봇 턴 프롬프트로만 들어간다. 모델 탐색이 알리는 값도 `steer: false`다 | `room_runner.rs`, `model_discovery.rs` |
-| `room.completed`와 구형 `room.chain_completed`는 상세를 다시 읽는 신호다. 답장 완료의 근거가 아니다 | `features/realtime/ws_hub.rs`, `CONTRACTS.md` §39.7 |
+| 끼어들기(`Steer`)는 다음 봇 턴 프롬프트로만 들어간다. 모델 탐색이 알리는 값도 `steer: false`다 | `server-rs/crates/af-desk-server/src/room_runner.rs`의 "Latest owner steering note", `server-rs/crates/af-desk-server/src/model_discovery.rs`의 `runner_provider_capabilities_from_caps` |
+| `room.completed`와 구형 `room.chain_completed`는 상세를 다시 읽는 신호다. 답장 완료의 근거가 아니다 | `server-rs/crates/af-desk-server/src/features/realtime/ws_hub.rs`, `CONTRACTS.md` §39.7 |
 | 코딩 완료는 `run.done`, 비코딩 산출물은 `deliverable.sealed`, 둘은 서로 투영하지 않는다 | `CONTRACTS.md` §26.1 |
 
 교차 검토가 정정한 점을 그대로 받는다.
@@ -54,19 +54,19 @@
 | 안 | 내용 | 장점 | 단점·위험 | 영향 범위 |
 |---|---|---|---|---|
 | **M1 (권장)** | 에이전트 → 서버만 MCP. 서버 → 실행 중 에이전트는 다음 턴 프롬프트 유지 | 결정 당시 코드·계약과 같았다. 변경 0 | 끼어들기가 실행 중인 턴에 바로 닿지 않는다. 턴마다 MCP listener를 여는 비용, 모델이 도구를 부르지 않을 가능성은 남는다 | 없음 |
-| M2 | M1 + 실행 중 전달(후보 C)을 프로바이더별로 추가 | 끼어들기가 바로 반영된다 | 프로바이더마다 경로가 다르고 CLI 버전에 의존한다. 도구 실행 중 거절, 접수 불명, 다음 턴 전달과의 중복 처리가 새로 필요하다 | `providers/*`, `agy_acp.rs`, `room_runner.rs`, 활성 핸들, `§28` 기능 표지, 네 앱 |
-| M3 | 1:1 봇 라우팅도 MCP로 통일 | 경로가 하나로 준다 | 1:1 회귀 위험, 시험 재작성. 방 동작과 무관 | `providers/claude.rs`, `providers/codex.rs`, 1:1 실행기 |
+| M2 | M1 + 실행 중 전달(후보 C)을 프로바이더별로 추가 | 끼어들기가 바로 반영된다 | 프로바이더마다 경로가 다르고 CLI 버전에 의존한다. 도구 실행 중 거절, 접수 불명, 다음 턴 전달과의 중복 처리가 새로 필요하다 | `server-rs/crates/af-desk-server/src/providers/`, `server-rs/crates/af-desk-server/src/agy_acp.rs`, `server-rs/crates/af-desk-server/src/room_runner.rs`, 활성 핸들, `§28` 기능 표지, 네 앱 |
+| M3 | 1:1 봇 라우팅도 MCP로 통일 | 경로가 하나로 준다 | 1:1 회귀 위험, 시험 재작성. 방 동작과 무관 | `server-rs/crates/af-desk-server/src/providers/claude.rs`, `server-rs/crates/af-desk-server/src/providers/codex.rs`, 1:1 실행기 |
 
 ### 3.2 순서: 다음 계약 변경을 어느 후보부터 하는가
 
 | 후보 | 얻는 것 | 먼저 정할 점·위험 | 영향 범위 | 판정 |
 |---|---|---|---|---|
-| **F** 발신 역할을 인증 주체로 서버가 정함 | 본문 값으로 소유자 자동 실행을 여는 길을 닫는다 | 메시지 표시·자동 실행·승인 권한을 분리해서 정해야 한다. 구 클라이언트가 `originClass`를 보내는 경우의 호환 | `auth.rs`, `bots_platform.rs`, `rooms.rs`, 큐 재검증, 네 앱 | **1순위**(구현됨, #1743) |
-| **B** 접수·실행·인계·답장 증거 분리 | 원문 ID × 수신자 ID로 답장을 묶는다. 부분 답장·역순 답장을 구분한다 | `§39`의 `reserved`·`accepted`·`unknown`과 재시도 규칙을 깨지 않아야 한다 | `rooms.rs`, `room_summary.rs`, 실행기, 실시간 허브, 네 앱, 여정 종료 판정 | **2순위**(구현됨, #1744) |
+| **F** 발신 역할을 인증 주체로 서버가 정함 | 본문 값으로 소유자 자동 실행을 여는 길을 닫는다 | 메시지 표시·자동 실행·승인 권한을 분리해서 정해야 한다. 구 클라이언트가 `originClass`를 보내는 경우의 호환 | `server-rs/crates/af-desk-server/src/auth.rs`, `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`의 `is_owner_room_message`, `server-rs/crates/af-desk-db/src/rooms.rs`, 큐 재검증, 네 앱 | **1순위**(구현됨, #1743) |
+| **B** 접수·실행·인계·답장 증거 분리 | 원문 ID × 수신자 ID로 답장을 묶는다. 부분 답장·역순 답장을 구분한다 | `§39`의 `reserved`·`accepted`·`unknown`과 재시도 규칙을 깨지 않아야 한다 | `server-rs/crates/af-desk-db/src/rooms.rs`, `server-rs/crates/af-desk-db/src/room_summary.rs`, 실행기, 실시간 허브, 네 앱, 여정 종료 판정 | **2순위**(구현됨, #1744) |
 | A 인계 수락 조건을 실행 전에 고정하고 서버가 판정 | 자기 보고를 완료에서 뺀다 | `run.done`·`deliverable.sealed`·`room.completed`가 이미 다른 진실이다. 일반 대화까지 수락 조건을 강제하지 않을 규칙이 필요하다 | DB·MCP·실행기·판정기·표시, `§9`·`§20`·`§26`, ADR-0025 | 보류(별도 설계) |
 | C 실행 중 전달 | M2와 같다 | B의 증거 기준이 먼저다 | M2와 같다 | 보류 |
 | D 봇 메시지를 소유자 턴 뒤로 미룸 | 소유자 우선 명문화 | 외부 사례 하나가 반대 방향(봇을 실행 중 합류)이다. 대기 대상과 해제 시점이 정의되지 않았다 | 큐·DB·실행기 | 보류 |
-| E 직전 인계자에게 되돌려 넘기기 차단 | 핑퐁을 코드로 막는다 | 같은 간선·방문·요약 거절이 이미 있다(§1). 정당한 되묻기와 재위임을 구별하기 전에는 막지 않는다 | `room_runner.rs`, `rooms.rs` | 보류 |
+| E 직전 인계자에게 되돌려 넘기기 차단 | 핑퐁을 코드로 막는다 | 같은 간선·방문·요약 거절이 이미 있다(§1). 정당한 되묻기와 재위임을 구별하기 전에는 막지 않는다 | `server-rs/crates/af-desk-server/src/room_runner.rs`, `server-rs/crates/af-desk-db/src/rooms.rs` | 보류 |
 
 ## 4. 권장안과 근거
 

@@ -12,7 +12,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 
 ### 2026-12-31 개정 · #4794
 
-`CONTRACTS.md` §7.6의 작업자별 조회 규칙이 아래 초기 결정과 §4의 과거 접근표보다 우선한다. 단일 코어·필수 인라인·직접 지정·기존 도구 제한은 유지한다. 선택형 본문을 먼저 보내는 폴백과 턴마다 모든 파일을 복사하는 방식은 퇴역 대상이다. 조회가 불가능하면 사유만 표시한다. 등록된 모든 어댑터는 동일하게 격리·승인·예산·철회 시험을 거친다. 스킬 조회가 PM 결과 제출 권한을 열지 않는다.
+`CONTRACTS.md` §7.6의 작업자별 조회 규칙이 아래 초기 결정보다 우선한다. 단일 코어·필수 인라인·직접 지정·기존 도구 제한은 유지한다. 선택형 본문을 먼저 보내는 폴백과 턴마다 모든 파일을 복사하는 방식은 퇴역 대상이다. 조회가 불가능하면 사유만 표시한다. 등록된 모든 어댑터는 동일하게 격리·승인·예산·철회 시험을 거친다. 스킬 조회가 PM 결과 제출 권한을 열지 않는다.
 
 ### 초기 결정과 구현 근거
 
@@ -31,7 +31,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 4. **프로바이더 3종 stdio 배선**:
    - `ClaudeAdapter`: `--mcp-config <0600 temp json>` + `--allowedTools mcp__af_skills__{skills_list,skills_get}` (`session_work_items_mcp` / `readonly_mcp`와 공존).
    - `CodexAdapter`: `-c mcp_servers.af_skills.{command,args,enabled_tools}` (봇 턴에서는 `--` 앞에 배치).
-   - `AgyAdapter` / `agy_acp.rs`: ACP stdio `mcpServers` 항목(`name`, `command`, `args`, `env: []`) + `is_skill_mcp_permission` 읽기 전용 도구 허용.
+   - `AgyAdapter` / `server-rs/crates/af-desk-server/src/agy_acp.rs`: ACP stdio `mcpServers` 항목(`name`, `command`, `args`, `env: []`) + `is_skill_mcp_permission` 읽기 전용 도구 허용.
 
 ## 2. Class A 영구 경계 vs Class B 삭제 가능 경계 (`ADR-0002 §2.3`)
 
@@ -39,7 +39,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
   - `resolve_af_executable`(`tools.lock.json` 잠금), `O_NOFOLLOW` + SHA-256 해시 검증, `AfWorker`/`NoTools`/`UnattendedReject` 차단, `0700`/`0600` 임시 디렉터리 RAII 정리, 비밀 문자열 레댁션.
 - **Class B (삭제 가능 하네스 · Unship Trigger)**:
   - `server-rs/crates/af-desk-server/src/skill_mcp.rs` 및 `agent_instructions.rs::format_auto_skills_mcp_compact_section` 단일 경계로 격리한다. `AF_B_OFF=1`은 `af_skills` 브리지만 끄고 전체 본문 주입으로 폴백하며, `AFDESK_B_OFF=1`은 `af_skills` 브리지와 세션 선제 자동 스킬 덤프(`#352 F2`)를 함께 끈다.
-  - **Unship Trigger**: Claude·Codex·AGY가 네이티브 SEP-2640 스킬 MCP를 비대화형(`-p` / `exec` / ACP) 전 경로에서 호스트 보완 없이 동일 SHA-256 고정 보장으로 지원하고, 6개월 평가셋에서 브리지 유무 차이가 사라지면 `skill_mcp.rs`를 제거한다.
+  - **Unship Trigger**: Claude·Codex·AGY가 네이티브 SEP-2640 스킬 MCP를 비대화형(`-p` / `exec` / ACP) 전 경로에서 호스트 보완 없이 동일 SHA-256 고정 보장으로 지원하고, 6개월 평가셋에서 브리지 유무 차이가 사라지면 `server-rs/crates/af-desk-server/src/skill_mcp.rs`를 제거한다.
 
 ## 3. 실측 표 (오프라인 결정론 · 유료 모델 호출 0건)
 
@@ -83,4 +83,4 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 
 긴 스킬은 예산 때문에 본문의 약 80%가 잘렸다. 과제 수가 적으므로 이 표는 방향의 근거로만 쓴다.
 
-그때 고른 방법은 모든 스킬을 `<data_dir>/skills-readonly/`에 읽기 전용으로 복사하고 경로를 알려 주는 것이었다. #4819에서 세션 경로를 `af_skills` 조회로 바꿨고, 지금 세션은 이 폴더를 만들지 않는다(`session_runner.rs`의 `staged_skills_dir`는 늘 `None`이다). 남은 함수 `ensure_readonly_staged_skills_dir`와 읽기 허용 분기는 시험만 쓴다. 이 둘을 지울 때는 그 시험도 함께 정리한다.
+그때 고른 방법은 모든 스킬을 `<data_dir>/skills-readonly/`에 읽기 전용으로 복사하고 경로를 알려 주는 것이었다. #4819에서 세션 경로를 `af_skills` 조회로 바꿨고, 지금 세션은 이 폴더를 만들지 않는다(`server-rs/crates/af-desk-server/src/session_runner.rs`의 `staged_skills_dir`는 늘 `None`이다). 폴더를 만드는 함수 `ensure_readonly_staged_skills_dir`(`server-rs/crates/af-desk-server/src/agent_instructions.rs`)는 이제 시험만 쓴다. AGY 샌드박스가 이 폴더의 읽기를 허용하는 줄은 운영 코드에 남아 있다(`server-rs/crates/af-desk-server/src/agy_acp.rs`가 넘기는 `READONLY_STAGED_SKILLS_DIR_NAME`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs`의 `staged_skills_dir_name`). 함수를 지울 때 이 허용과 시험도 함께 지운다.

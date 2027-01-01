@@ -24,12 +24,13 @@ scope: agentflow-desk, server-rs, desk-gpui, docs/adr
 - 모든 크레이트는 `edition = "2024"`를 쓰고 `unsafe`를 금지한다. clippy 경고 0건과 `ADR-0001`을 지킨다.
 - 비밀 가리기는 `server-rs/crates/af-redact` 하나만 쓴다. 민감 키, URL 자격 증명, 토큰을 가린다. 해석할 수 없는 JSON은 일부만 살리지 않고 전체를 `[REDACTED sha256:...]`로 바꾼다.
 - HTTP는 표준 `hyper`와 `url`·`idna`로 처리한다. 잘못된 입력은 `400`이나 `431`로 답하거나 연결을 끊는다. 다른 런타임의 문서에 없는 동작을 흉내 내지 않는다.
+- 기본으로 허용하는 `Origin`은 이 컴퓨터의 주소(`127.0.0.1`, `localhost`, `[::1]`)와 서버가 뜰 때 만드는 화면 주소뿐이다. Android 에뮬레이터 주소 `10.0.2.2`는 `Host`로는 받지만 `Origin`으로는 따로 적어야 한다. `*`는 받지 않는다(`server-rs/crates/af-desk-server/src/auth.rs`의 `AuthConfig::new`, `is_loopback_host`).
 - 코딩 상태는 `af`만 바꾼다. 서버는 `af`를 자식 프로세스로 부르고 `.agent-flow/` 원장을 직접 쓰지 않는다. 호출하는 곳은 `server-rs/crates/af-desk-server/src/af_exec.rs`다. `af`의 원본은 이제 같은 저장소의 `core/`에 있다(`ADR-0045`).
 - 루트 `Cargo.toml`과 `crates/af-provider-exec`는 `#360`에서 지웠다. 크기와 속도 기준은 `server-rs/crates/af-desk-tools`의 `size-speed-gate`가 잰다.
 
 ### 1.3 옮길 때의 관문 (Hard Cutover Gates)
 
-이관은 끝났다. 서버를 다시 바꿔 끼울 일이 생기면 같은 관문을 쓴다.
+이관은 끝났다. 서버를 다시 바꿔 끼울 일이 생기면 같은 관문을 쓴다. 네 관문을 모두 통과하기 전에는 요청을 새 서버로 옮기지 않는다.
 
 1. **차이 0건:** 같은 녹화 요청을 두 서버에 보내 상태 코드, 주요 헤더, JSON, 오류 코드, WebSocket 프레임을 비교한다(`af-shadow-verifier`). 값이 매번 바뀌는 칸은 빼지 않고 형식을 검사한다. 실패하는 단언을 지우거나 건너뛰지 않는다.
 2. **테이블마다 쓰는 쪽은 하나:** 두 서버가 같은 SQLite 테이블에 쓰지 않는다. 아직 옮기지 않은 요청은 옛 서버로 넘긴다(`--legacy-upstream`).

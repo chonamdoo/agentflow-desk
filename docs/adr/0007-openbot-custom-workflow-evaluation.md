@@ -40,7 +40,7 @@ scope: agentflow-desk, core, design/SPEC, design/model, docs/adr
    - 정적 검사(`V01`–`V18`, `V20`–`V21`)를 모두 통과해야 시작한다. 특히 앞으로만 가는 순환 없는 그래프(`V07`), 되돌아가는 횟수 상한(`V14`), 지원하지 않는 노드 거절(`V12`)을 지킨다. 사용자가 만든 조합에서 푸는 것은 내장 그래프만 허용하던 `V19` 하나다.
    - 검증한 그래프는 시작할 때 `bundle.pinned.graph.definition`에 고정한다. 실행 중에 YAML 파일을 고쳐도 그 실행은 바뀌지 않는다.
    - 워커는 사람 승인 단계를 스스로 승인하지 못한다.
-3. 봇 워크플로는 코딩이 아닌 일에만 쓴다. 코딩 일은 `delegate_af` 단계에서 `af start`로만 넘긴다(`CONTRACTS.md` §26.1–§26.2).
+3. 봇 워크플로는 코딩이 아닌 일에만 쓴다. 코딩 일은 `delegate_af` 단계에서 `af start`로만 넘긴다(`CONTRACTS.md` §26.1–§26.2). 봇 워크플로의 조건 단계(`decide_rule`)는 앞으로만 간다. 뒤로 가는 이동은 저장할 때 거절한다(`server-rs/crates/af-desk-db-bots/src/bot_workflows.rs`의 `decide_rule jump`). 되돌아가는 흐름은 `af` 안에서만 만든다.
 4. 조합 규칙을 바꿀 때는 모델, `CONTRACTS.md`, 코드의 순서로 고친다(`IMPLEMENTER-GUIDE.md` §8).
 
 ### 3.2 지금 코드
