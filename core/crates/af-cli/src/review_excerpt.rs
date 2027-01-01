@@ -19,11 +19,11 @@ use serde_json::{Map, Value, json};
 const FIELD_MAX: usize = 256;
 /// The whole file's bound.
 const TOTAL_MAX: usize = 4096;
-const REDACTED: &str = "<redacted>";
+pub(crate) const REDACTED: &str = "<redacted>";
 
 /// The longest prefix of `text` within [`FIELD_MAX`] bytes, secret-checked
 /// whole and cut.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let mut end = text.len().min(FIELD_MAX);
     while !text.is_char_boundary(end) {
         end -= 1;

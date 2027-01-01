@@ -15,6 +15,7 @@ it prints and leaves on disk; nothing imports the implementation.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -208,6 +209,11 @@ def test_doctor_reports_sandbox_backend_and_reviewer_availability(af_bin: Path, 
     ih.ok_install(af_bin, rp.leader, rp.home, "--hosts", "none", *rh.install_args(paths))
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     if probe["backend"] is not None:
+        rows = {row["subject"]: row for row in _rows(body, "host.reviewers")}
+        assert set(rows) == {"claude", "codex"}
+        assert "CLAUDE_CODE_OAUTH_TOKEN" in rows["claude"]["fix"] and "CODEX_API_KEY" in rows["codex"]["fix"]
+        ready = {"ANTHROPIC_API_KEY": "fixture", "OPENAI_API_KEY": "fixture"}
+        _, body, _ = _doctor(af_bin, rp.leader, rp.home, ready)
         assert not _rows(body, "host.reviewers")
     absent = {"AF_TEST_CONTINUE_FAULT": "sandbox_backend_absent"}
     _, body, _ = _doctor(af_bin, rp.leader, rp.home, absent)
@@ -237,6 +243,10 @@ def test_doctor_reports_toolchain_and_provider_pin_drift(af_bin: Path, tmp_path:
     assert "digest" in providers["codex"]["message"]
     [pin] = _rows(body, "toolchain.pin")
     assert (pin["subject"], pin["severity"]) == ("git", "info")
+    os.truncate(paths["codex"], 257 * 1024 * 1024)
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    large = {c["subject"]: c for c in _rows(body, "toolchain.provider")}["codex"]
+    assert "digest" in large["message"] and "unusable" not in large["message"], large
     git.unlink()
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     [pin] = _rows(body, "toolchain.pin")

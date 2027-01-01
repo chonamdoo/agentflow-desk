@@ -38,7 +38,7 @@
 - INV-4 task당 running attempt ≤ 1. 새 attempt 전 이전 token 폐기 + 프로세스 종료 확인(제어기가 spawn한 attempt; 1단계 host 세션 attempt는 token 폐기만, 설계 §4.3).
 - INV-5 `tree_hash`가 대상 sha와 다른 evidence는 매핑에 쓰지 않는다.
 - INV-6 ledger는 append-only, `prev_hash` 체인.
-- INV-7 단일 소유: ws당 running attempt ≤ 1, checkout당 live binding ≤ 1(binding은 ledger의 투영, 소유 이전은 `continue --take-over`의 attempt 회전으로만), 귀속은 `(ws, attempt)`에서 유도되고 payload 라벨(`session_id`·`agent_id`·`cwd`)로 바뀌지 않는다(설계 §4.3·§5).
+- INV-7 단일 소유: ws당 running attempt ≤ 1, checkout당 live binding ≤ 1(binding은 ledger의 투영, 소유 이전은 `continue --take-over`의 attempt 회전으로만, 예외는 host 프로세스 종료가 증명된 소유자를 같은 attempt에서 이어받는 것 하나 — 설계 §32.9), 귀속은 `(ws, attempt)`에서 유도되고 payload 라벨(`session_id`·`agent_id`·`cwd`)로 바뀌지 않는다(설계 §4.3·§5).
 - INV-8 run 소유 가변 상태(ledger·lock·claim·ws·archive·secret·cache)는 run별로 분리되고, 다른 run의 동작·손상·lock 점유는 이 run의 Decision 입력과 자기 ws 쓰기 허용을 바꾸지 않는다. run 사이 공유 입력은 설계 §4.3에 열거된 것뿐이다.
 - INV-9 모든 blocked·장애 상태는 resume-closed(`status`·`continue`·자기 git 동작으로 같은 run이 전진) 또는 고정 열거된 abort-only 중 하나이고, 환경 조치는 명시 범주다. 어느 층에서도 `.agent-flow/`·runtime root·중앙 ws 루트·`.git/` 아래 파일을 사람이 고치는 단계는 0이다(설계 §4.3·§14.1).
 

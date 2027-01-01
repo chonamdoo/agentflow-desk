@@ -443,8 +443,9 @@ fn pin_state(pin: &Value) -> Result<bool, String> {
     }
     // FIFO/symlink-safe bounded read (`O_NOFOLLOW|O_NONBLOCK` on resolved canonical file, #158 M6).
     let canon = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
-    let bytes = crate::control::read_regular_file_limited(&canon, 256 * 1024 * 1024)
-        .map_err(|e| format!("{path}: {e}"))?;
+    let bytes =
+        crate::control::read_regular_file_limited(&canon, crate::control::MAX_PINNED_BINARY_BYTES)
+            .map_err(|e| format!("{path}: {e}"))?;
     Ok(af_install::fsutil::sha256_hex(&bytes) == pin["sha256"].as_str().unwrap_or(""))
 }
 
@@ -777,6 +778,22 @@ fn reviewer_checks(
     out: &mut Vec<Check>,
 ) {
     let pool = crate::review::available(record, profile, backend);
+    for reviewer in &pool {
+        if crate::review::credentialed(&reviewer.provider) {
+            continue;
+        }
+        let keys = af_review::launch::auth_env(&reviewer.provider).join(" or ");
+        out.push(check(
+            "host.reviewers",
+            Warning,
+            reviewer.provider.clone(),
+            format!(
+                "the {} reviewer has no credential in this environment — reviewers run in an isolated HOME without login files, so the review node is likely to block review_unavailable",
+                reviewer.provider
+            ),
+            format!("set {keys} in the environment `af continue` runs in"),
+        ));
+    }
     if pool.len() >= 2 {
         return;
     }

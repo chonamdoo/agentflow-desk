@@ -257,6 +257,16 @@ pub fn proc_comm(pid: libc::pid_t) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
+pub fn proc_exe(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let size = u32::try_from(buf.len()).ok()?;
+    // SAFETY: proc_pidpath writes at most `size` bytes into `buf`.
+    let got = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), size) };
+    buf.truncate(usize::try_from(got).ok().filter(|n| *n > 0)?);
+    Some(std::ffi::OsString::from_vec(buf).into())
+}
+
 pub struct ProcessArguments {
     pub argv: Vec<Vec<u8>>,
     pub env: Vec<Vec<u8>>,

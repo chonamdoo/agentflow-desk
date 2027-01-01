@@ -133,21 +133,34 @@ fn host_usage(
     let attempt = attempt?;
     let run = root.file_name()?.to_str()?;
     let common = root.ancestors().nth(3)?;
-    let binding = af_boundary::binding::read_run(common, run)
+    let all = af_boundary::binding::read_run(common, run);
+    let ws = af_boundary::binding::first_ws(&all, run, attempt)?;
+    let owners: Vec<_> = af_boundary::binding::owners(&all, run, &ws, attempt)
         .into_iter()
-        .filter(|b| b.attempt == attempt && b.transcript_path.is_some())
-        .min_by_key(|b| b.seq)?;
-    let host = af_host::Host::parse(&binding.host)?;
+        .filter(|b| b.transcript_path.is_some())
+        .collect();
+    let first = owners.first()?;
+    if owners.iter().any(|b| b.host != first.host) {
+        return None;
+    }
+    let host = af_host::Host::parse(&first.host)?;
     let since = records.iter().find_map(|r| match &r.payload {
         Payload::AttemptReserved(a) if a.attempt == attempt => Some(r.ts.clone()),
         _ => None,
     })?;
     let until = crate::seams::clock_now_or_wall();
     let window = af_host::usage::Window::parse(&since, &until)?;
-    let bytes = match crate::host::transcript_bytes(binding.transcript_path.as_deref()?)? {
-        Ok(bytes) => bytes,
-        Err(()) => return None,
-    };
+    let mut paths: Vec<&str> = Vec::new();
+    for path in owners.iter().filter_map(|b| b.transcript_path.as_deref()) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let mut bytes = Vec::new();
+    for path in paths {
+        bytes.extend(crate::host::transcript_bytes(path)?.ok()?);
+        bytes.push(b'\n');
+    }
     let pricing = crate::host::pricing().ok()?;
     let view = af_host::usage::collect_usage(host, &bytes, window, &pricing);
     (view.usage.status == CostStatus::ObservedFromTranscript).then_some(view.usage)
@@ -2387,14 +2400,14 @@ fn carry_owner(root: &Path, run: &str, previous: u64, attempt: u64, nonce: &str)
         return;
     };
     let all = binding::read_run(common, run);
-    let Some(owner) = all
-        .iter()
-        .filter(|b| b.run == run && b.attempt == previous && previous > 0)
-        .min_by_key(|b| b.seq)
+    let Some(owner) = binding::first_ws(&all, run, previous)
+        .filter(|_| previous > 0)
+        .and_then(|ws| binding::owner(&all, run, &ws, previous))
     else {
         return;
     };
     let mut carried = owner.clone();
+    carried.succeeds = None;
     carried.attempt = attempt;
     carried.nonce_digest = sha256_hex(nonce.as_bytes());
     carried.seq = binding::next_seq(&all, run);

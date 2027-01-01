@@ -18,6 +18,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,6 +69,82 @@ def test_foreign_run_damage_never_changes_this_runs_judgement(rp: bh.Repo, damag
 
 def _binding_log(rp: bh.Repo, run: bh.Run) -> Path:
     return rp.common / "agent-flow" / "runs" / run.run / "bindings.jsonl"
+
+
+class _Host:
+    """A process whose executable is named like the host and whose child is the hook."""
+
+    LOOP = (
+        "import json, subprocess, sys\n"
+        "for line in sys.stdin:\n"
+        "    call = json.loads(line)\n"
+        "    ran = subprocess.run(call['argv'], input=call['input'], env=call['env'], capture_output=True, text=True)\n"
+        "    print(json.dumps([ran.returncode, ran.stdout + ran.stderr]), flush=True)\n"
+    )
+
+    def __init__(self, rp: bh.Repo, name: str):
+        self.rp = rp
+        real = Path(sys.executable).resolve()
+        exe = rp.tmp / name / "bin" / "claude"
+        exe.parent.mkdir(parents=True)
+        shutil.copy2(real, exe)
+        (rp.tmp / name / "lib").symlink_to(real.parent.parent / "lib")
+        env = {**ih.env(rp.home), "PYTHONHOME": sys.base_prefix}
+        self.proc = subprocess.Popen([str(exe), "-S", "-c", self.LOOP], cwd=rp.leader, env=env,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def hook(self, name: str, payload: dict) -> tuple[int, str]:
+        argv = [str(self.rp.binary), "hook", name, *(["--host", "claude"] if name in bh.HOST_FLAG_HOOKS else [])]
+        call = {"argv": argv, "input": json.dumps(payload), "env": ih.env(self.rp.home)}
+        self.proc.stdin.write(json.dumps(call) + "\n")
+        self.proc.stdin.flush()
+        code, text = json.loads(self.proc.stdout.readline())
+        return code, text
+
+    def bind(self, run: bh.Run, session: str) -> tuple[int, str]:
+        return self.hook("bind-host-worktree", bh.post_bash(f"af continue --worktree {run.ws}", run.path, session,
+                                                            stdout=bh.lifecycle_stdout(run)))
+
+    def end(self) -> None:
+        self.proc.stdin.close()
+        self.proc.stdout.close()
+        self.proc.wait(timeout=10)
+
+
+def test_a_session_succeeds_an_owner_only_after_its_host_process_ended(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §4.3 INV-7(2027-01-02 개정): 살아 있는 소유자는 계속 막고, 종료가 증명된 소유자만 같은 attempt에서 이어받는다; 끝난 세션은 소유를 되찾지 못한다."""
+    run = bh.make_run(rp, 1)
+    first, second, third = (_Host(rp, name) for name in ("first", "second", "third"))
+    try:
+        assert first.bind(run, "sess-A")[0] == 0
+        code, text = second.bind(run, "sess-B")
+        assert code == 2 and "bound to another session" in text, text
+        first.end()
+        assert second.bind(run, "sess-B")[0] == 0
+        assert [b["session_id"] for b in bh.live_bindings(rp)] == ["sess-B"]
+        code, text = third.bind(run, "sess-A")
+        assert code == 2 and "bound to another session" in text, text
+    finally:
+        for host in (first, second, third):
+            if host.proc.poll() is None:
+                host.end()
+
+
+def test_a_resumed_owner_session_is_judged_by_its_new_process(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §4.3 INV-7(2027-01-02 개정): 같은 세션이 새 프로세스로 돌아오면 첫 hook이 기록을 새로 쓰므로 다른 세션이 넘겨받지 못한다."""
+    run = bh.make_run(rp, 1)
+    first, resumed, other = (_Host(rp, name) for name in ("first", "resumed", "other"))
+    try:
+        assert first.bind(run, "sess-A")[0] == 0
+        first.end()
+        assert resumed.hook("guard-host-worktree", bh.pre_write(run.path / "ok.py", run.path, "sess-A"))[0] == 0
+        code, text = other.bind(run, "sess-B")
+        assert code == 2 and "bound to another session" in text, text
+        assert [b["session_id"] for b in bh.live_bindings(rp)] == ["sess-A"]
+    finally:
+        for host in (first, resumed, other):
+            if host.proc.poll() is None:
+                host.end()
 
 
 def test_corrupt_or_forged_binding_line_does_not_move_ownership(rp: bh.Repo):

@@ -935,6 +935,16 @@ fn mark_running_with_wait(
     ) {
         status["reason"] = json!("review_running");
         status["detail"] = json!(note);
+    } else if *decision == Decision::Blocked(Blocked::ReviewUnavailable)
+        && status["reason"] == "review_unavailable"
+        && let Some(note) = RunDir::open(common, run)
+            .ok()
+            .and_then(|dir| crate::review_unavailable::detail(&dir, records))
+    {
+        status["detail"] = match status["detail"].as_str() {
+            Some(own) => json!(format!("{own}; {note}")),
+            None => json!(note),
+        };
     }
 }
 
@@ -3223,6 +3233,13 @@ fn continue_run_in(
                          `af continue` runs in",
                         af_review::launch::auth_env(provider).join(" or ")
                     );
+                }
+                for diagnosis in ran
+                    .diagnoses
+                    .iter()
+                    .filter(|d| d.cause != crate::review_unavailable::Cause::NotAuthenticated)
+                {
+                    eprintln!("review_unavailable: {}", diagnosis.summary());
                 }
                 let seen = if ran.busy {
                     "in_progress"

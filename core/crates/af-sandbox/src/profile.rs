@@ -179,6 +179,8 @@ pub const DEVICE_FILES: [&str; 6] = [
 /// The POSIX shared memory directory (read and write).
 pub const DEV_SHM: &str = "/dev/shm";
 
+pub const SCRATCH_ENV: [&str; 4] = ["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"];
+
 fn system(path: impl Into<PathBuf>, access: Access) -> Rule {
     Rule {
         path: path.into(),
@@ -316,7 +318,7 @@ pub fn reviewer_profile(paths: &ReviewerPaths, view: &SystemView) -> Profile {
     ] {
         env.push((key.into(), home.clone()));
     }
-    for key in ["TMPDIR", "TMP", "TEMP"] {
+    for key in SCRATCH_ENV {
         env.push((key.into(), scratch.clone()));
     }
     env.extend([
@@ -450,13 +452,15 @@ pub fn managed_worker_profile(
                 .display()
                 .to_string(),
         ),
-        ("TMPDIR".into(), paths.scratch.display().to_string()),
-        ("TMP".into(), paths.scratch.display().to_string()),
-        ("TEMP".into(), paths.scratch.display().to_string()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
         ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
     ];
+    for key in SCRATCH_ENV {
+        profile
+            .env
+            .push((key.into(), paths.scratch.display().to_string()));
+    }
     profile.protected_roots = protected;
     Ok(profile)
 }
@@ -762,6 +766,7 @@ mod tests {
                 "TMPDIR",
                 "TMP",
                 "TEMP",
+                "CLAUDE_CODE_TMPDIR",
                 "GIT_CONFIG_NOSYSTEM",
                 "GIT_CONFIG_GLOBAL",
                 "GIT_TERMINAL_PROMPT",
@@ -840,6 +845,10 @@ mod tests {
                 .env
                 .contains(&("TMPDIR".into(), paths.scratch.display().to_string()))
         );
+        assert!(profile.env.contains(&(
+            "CLAUDE_CODE_TMPDIR".into(),
+            paths.scratch.display().to_string()
+        )));
         assert_eq!(
             ProfileKind::from_name("managed-worker"),
             None,

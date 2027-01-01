@@ -30,7 +30,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use af_boundary::binding::{self, Binding, ReadRunReport};
+use af_boundary::binding::{self, Binding, OwnerLiveness, ReadRunReport};
 use af_boundary::judge::{self, ActiveWs, Ctx, Mode, Protected};
 use af_boundary::shell::{self, Item};
 
@@ -55,6 +55,7 @@ use serde_json::{Map, Value, json};
 const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// §32.9 L1: how long bind waits for the run lock before refusing.
 const BIND_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const OWNER_REFRESH_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct RunInfo {
     run: String,
@@ -724,6 +725,37 @@ fn session(world: &World, host: Host, event: &HostEvent) -> Session {
         .into_iter()
         .find(|b| b.host == host.name() && b.session_id == id)
         .map_or(Session::Unbound, |b| Session::Bound(Box::new(b)))
+}
+
+fn refresh_owner_process(world: &World, host: Host, event: &HostEvent) -> bool {
+    let Session::Bound(b) = session(world, host, event) else {
+        return false;
+    };
+    if crate::owner_process::liveness(b.process.as_ref()) != OwnerLiveness::Gone {
+        return false;
+    }
+    let Ok(dir) = RunDir::open(&world.common, &b.run) else {
+        return false;
+    };
+    let Ok(_lock) = dir.lock_timeout(OWNER_REFRESH_LOCK_TIMEOUT) else {
+        return false;
+    };
+    let all = binding::read_run(&world.common, &b.run);
+    if binding::owner(&all, &b.run, &b.ws, b.attempt).map(|o| o.seq) != Some(b.seq) {
+        return false;
+    }
+    let refreshed = Binding {
+        seq: binding::next_seq(&all, &b.run),
+        bound_at: crate::now_rfc3339(),
+        transcript_path: event
+            .transcript_path
+            .clone()
+            .or_else(|| b.transcript_path.clone()),
+        process: crate::owner_process::observe(&world.record, host.name()),
+        succeeds: Some(b.seq),
+        ..(*b).clone()
+    };
+    binding::append(&world.common, &refreshed).is_ok()
 }
 
 /// The payload cwd, else — on every host — the hook process cwd (#169).
@@ -1510,6 +1542,18 @@ fn bind(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Ve
     let owner_live = owner.as_ref().is_some_and(|o| {
         binding::not_live(o, Some(&fresh), info.claim, &world.common, &all).is_none()
     });
+    let ended_owner = owner
+        .as_ref()
+        .filter(|_| owner_live)
+        .or_else(|| {
+            owner
+                .is_none()
+                .then(|| binding::carried_owner(&all, &fresh, &run, &ws_name))
+                .flatten()
+        })
+        .filter(|o| o.session_id != session_id && o.registration == registration)
+        .filter(|o| crate::owner_process::liveness(o.process.as_ref()) == OwnerLiveness::Gone)
+        .cloned();
     if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
         // A subagent's call (`agent_id`) neither receives the owner's render
         // nor uses it up (§33.7, 2026-11-12); the owner gets it after its
@@ -1624,7 +1668,7 @@ fn bind(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Ve
                 ),
             );
         }
-    } else if latest.takeover {
+    } else if latest.takeover && ended_owner.is_none() {
         return bind_fail(
             diag,
             ReasonCode::BindFailedTakeoverRequired,
@@ -1641,6 +1685,7 @@ fn bind(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Ve
     } else if owner.is_none()
         && let Some(carried) = binding::carried_owner(&all, &fresh, &run, &ws_name)
         && carried.session_id != session_id
+        && ended_owner.is_none()
     {
         return bind_fail(
             diag,
@@ -1655,7 +1700,7 @@ fn bind(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Ve
                 latest.attempt, carried.attempt
             ),
         );
-    } else if owner_live {
+    } else if owner_live && ended_owner.is_none() {
         let lines = unbound_lines(world);
         return bind_fail(
             diag,
@@ -1685,6 +1730,10 @@ fn bind(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Ve
         bound_at: now,
         leader_snapshot: snapshot,
         transcript_path: event.transcript_path.clone(),
+        process: crate::owner_process::observe(&world.record, host.name()),
+        succeeds: ended_owner
+            .filter(|o| o.attempt == latest.attempt)
+            .map(|o| o.seq),
     };
     match binding::append(&world.common, &new) {
         // The binding stands; a subagent's call gets no render (§33.7).
@@ -4123,7 +4172,13 @@ fn run_judged(name: &str, host_flag: Option<&str>) -> (String, u8) {
         diag.finish(&Verdict::Allow, 0);
         return (String::new(), 0);
     }
-    let world = match World::load(record) {
+    let world = match World::load(record).and_then(|world| {
+        if refresh_owner_process(&world, host, &event) {
+            World::load(world.record)
+        } else {
+            Ok(world)
+        }
+    }) {
         Ok(world) => world,
         Err(why) => {
             note(name, &why);

@@ -53,6 +53,7 @@ use serde_json::{Map, Value, json};
 
 use crate::gitctl::{Ctl, Mode};
 use crate::review_excerpt;
+use crate::review_unavailable::{self, Diagnosis, Observed};
 use crate::store::{RunDir, RunLock};
 use crate::verify::{self, Context};
 use crate::{VERSION, decl};
@@ -100,6 +101,7 @@ struct Collected {
     /// §35 18: the classification excerpt kept beside the diagnostic copy.
     excerpt: Option<Vec<u8>>,
     output: Option<Vec<u8>>,
+    diagnosis: Option<Diagnosis>,
     call: Map<String, Value>,
 }
 
@@ -275,11 +277,15 @@ impl SeededLogin {
         if keyed {
             return None;
         }
-        let source = std::env::var_os("CODEX_HOME")
+        let source = Self::codex_source()?;
+        Self::seed(&source.join(Self::FILE), &provider_home.join(".codex"))
+    }
+
+    fn codex_source() -> Option<PathBuf> {
+        std::env::var_os("CODEX_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))?;
-        Self::seed(&source.join(Self::FILE), &provider_home.join(".codex"))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
     }
 
     fn seed(original: &Path, dir: &Path) -> Option<Self> {
@@ -365,6 +371,23 @@ pub fn pinned(record: &KitRecord) -> Vec<Pinned> {
         });
     }
     out
+}
+
+pub fn credentialed(provider: &str) -> bool {
+    let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+    if launch::auth_env(provider).iter().any(|k| set(k).is_some()) {
+        return true;
+    }
+    match provider {
+        "codex" => SeededLogin::codex_source()
+            .is_some_and(|dir| fs::File::open(dir.join(SeededLogin::FILE)).is_ok()),
+        "claude" => {
+            set("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST").is_some()
+                && set("CLAUDE_SESSION_INGRESS_TOKEN_FILE")
+                    .is_some_and(|path| fs::File::open(path).is_ok())
+        }
+        _ => false,
+    }
 }
 
 /// The `execution.reviewers[]` rules of a resolved profile.
@@ -893,6 +916,7 @@ fn materialize(
 pub struct Ran {
     pub appended: Vec<u64>,
     pub unauthenticated: Vec<String>,
+    pub diagnoses: Vec<Diagnosis>,
     pub busy: bool,
     pub deferred: bool,
     pub timed_out: bool,
@@ -903,6 +927,7 @@ impl Ran {
         Self {
             appended,
             unauthenticated: Vec::new(),
+            diagnoses: Vec::new(),
             busy,
             deferred,
             timed_out: false,
@@ -913,6 +938,7 @@ impl Ran {
         Self {
             appended,
             unauthenticated: Vec::new(),
+            diagnoses: Vec::new(),
             busy: false,
             deferred: false,
             timed_out: true,
@@ -2048,17 +2074,21 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         // Codex's per-response token split, read from the job's own rollout
         // before its home is released (the stderr total stays as before).
         let mut codex_rollout: Option<af_host::usage::HostUsage> = None;
+        let mut refusal: Option<&'static str> = None;
         let outcome = match (&materialized, &written, &diff) {
             (Ok(()), Ok(()), Ok(_)) => {
                 let scratch = base_dir.join(format!("scratch-{}", slot.reviewer.provider));
                 let home = base_dir.join(format!("home-{}", slot.reviewer.provider));
                 let made = fs::create_dir_all(&scratch).and_then(|()| fs::create_dir_all(&home));
                 let handed = made
-                    .ok()
-                    .and_then(|()| reviewer_handed(&base_dir, &slot.reviewer.provider).ok());
+                    .map_err(|_| "reviewer_home_unwritable")
+                    .and_then(|()| reviewer_handed(&base_dir, &slot.reviewer.provider));
                 match handed {
-                    None => None,
-                    Some((handed_env, read_files, session)) => {
+                    Err(why) => {
+                        refusal = Some(why);
+                        None
+                    }
+                    Ok((handed_env, read_files, session)) => {
                         let mut input_files = vec![prefix_file.clone(), suffix_file.clone()];
                         input_files.extend(read_files);
                         let mut profile = af_sandbox::reviewer_profile(
@@ -2459,6 +2489,22 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 Some(verify::rec("evidence.review", payload))
             }
         };
+        let diagnosis = (verdict == "unavailable" && fact.is_some()).then(|| {
+            let secrets: Vec<String> = launch::auth_env(&slot.reviewer.provider)
+                .iter()
+                .filter_map(|key| std::env::var(key).ok())
+                .filter(|value| !value.is_empty())
+                .collect();
+            review_unavailable::diagnose(
+                &slot.reviewer.provider,
+                &Observed {
+                    outcome: outcome.as_ref(),
+                    refusal,
+                    leaked,
+                    secrets: &secrets,
+                },
+            )
+        });
         let excerpt = outage
             .as_ref()
             .map(|obs| match slot.reviewer.provider.as_str() {
@@ -2531,6 +2577,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             provider_error,
             excerpt,
             output: review_text,
+            diagnosis,
             call,
         });
     }
@@ -2629,6 +2676,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         claim.release_under_lock(&lock);
         return Ok(Ran::plain(appended, false, false));
     }
+    let mut diagnoses = Vec::new();
     for done in results {
         if let Some(error) = done.provider_error {
             let seqs = verify::append_held(cx.dir, &lock, cx.run, vec![error], &[None])?;
@@ -2649,6 +2697,15 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 let _ = cx
                     .dir
                     .write_in(&lock, "review", &format!("{seq}.txt"), &out);
+            }
+            if let (Some(seq), Some(diagnosis)) = (seq.first(), done.diagnosis) {
+                let _ = cx.dir.write_in(
+                    &lock,
+                    "review",
+                    &review_unavailable::file_name(*seq),
+                    &diagnosis.bytes(),
+                );
+                diagnoses.push(diagnosis);
             }
             appended.extend(seq);
         }
@@ -2675,6 +2732,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         busy: false,
         deferred: false,
         unauthenticated,
+        diagnoses,
         timed_out: false,
     })
 }
