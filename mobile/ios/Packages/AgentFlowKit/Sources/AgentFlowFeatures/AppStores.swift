@@ -126,6 +126,11 @@ final class RoomReadOrder {
     weak var store: RoomDetailStore?
     private var current = Ticket()
     private var receivedUsage: Ticket?
+    private var membersReceivedDuringDetail: Int?
+
+    func recordMembers() {
+        membersReceivedDuringDetail = current.detail
+    }
 
     func start(_ effect: RoomDetailEffect) -> Ticket {
         switch effect {
@@ -147,12 +152,22 @@ final class RoomReadOrder {
 
     func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
         guard acceptsDetail(ticket), store?.state.roomId == incoming.id else { return nil }
+        let live = store?.state.room
+        let resolved: RoomSummary
         if current.usage == ticket.usage {
-            if let live = store?.state.room, live.id == incoming.id, live.turnSeq > incoming.turnSeq { return live }
-            return incoming
+            resolved = incoming
+        } else {
+            guard let live, let completed = incoming.preservingCompletion(
+                from: live, usageReceived: receivedUsage == current
+            ) else { return nil }
+            resolved = completed
         }
-        guard let completed = store?.state.room else { return nil }
-        return incoming.preservingCompletion(from: completed, usageReceived: receivedUsage == current)
+        if let live, live.id == incoming.id,
+           (live.turnSeq > incoming.turnSeq || (membersReceivedDuringDetail == ticket.detail && live.turnSeq == incoming.turnSeq)),
+           !live.matchesMemberEdit(incoming) {
+            return live
+        }
+        return resolved
     }
 }
 
@@ -632,6 +647,7 @@ public final class AppStores {
             board?.send(.approvalAccessLost(message))
         }
 
+        let roomReads = RoomReadOrder()
         let checklistEpoch = checklistConnection
         self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, send in
             let scope = HostScope(currentHost)
@@ -668,7 +684,10 @@ public final class AppStores {
                     }
                 case .fetchRooms:
                     do {
-                        dispatch(.roomsLoaded(try await botRepo.fetchRooms()))
+                        let rooms = try await botRepo.fetchRooms()
+                        guard scope.isCurrent, botConnectionIsCurrent() else { return }
+                        roomReads.store?.send(.observedRooms(rooms))
+                        dispatch(.roomsLoaded(rooms))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("룸을 불러오지 못했습니다: \(Self.errorMessage(error))"))
@@ -956,13 +975,16 @@ public final class AppStores {
         let botsStore = self.bots
         let roomRepo = container.liveRepository()
         var deliveryChanges: [String: Int] = [:]
-        let roomReads = RoomReadOrder()
         self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, send in
             let scope = HostScope(currentHost)
             let dispatch = scope.limit(send)
             let notifyIfUnauthorized = scope.limit(notifyIfUnauthorized)
-            let updateRoomList = scope.limit { (room: RoomSummary) in botsStore.send(.roomUpserted(room)) }
             let connection = selfRoomConnection.current
+            let updateRoomList = scope.limit { (room: RoomSummary) in
+                guard connection == selfRoomConnection.current else { return }
+                if let latest = botsStore.state.rooms.first(where: { $0.id == room.id }), latest.turnSeq > room.turnSeq { return }
+                botsStore.send(.roomUpserted(room))
+            }
             let read = roomReads.start(effect)
             Task {
                 guard scope.isCurrent, connection == selfRoomConnection.current else {
@@ -1032,7 +1054,7 @@ public final class AppStores {
                               roomReads.store?.state.memberRead?.id == request else { return }
                         dispatch(.receivedMembers(request: request, room: incoming))
                         if roomReads.store?.state.memberRead?.source != nil {
-                            deliveryChanges[roomId, default: 0] += 1
+                            roomReads.recordMembers()
                             updateRoomList(incoming)
                         }
                     } catch {

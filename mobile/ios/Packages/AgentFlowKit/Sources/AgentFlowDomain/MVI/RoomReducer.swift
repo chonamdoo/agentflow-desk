@@ -47,7 +47,7 @@ extension RoomSummary {
     public func matchesMemberEdit(_ original: RoomSummary) -> Bool {
         id == original.id && turnSeq == original.turnSeq && name == original.name &&
             mode == original.mode && coordinatorBotId == original.coordinatorBotId &&
-            editableMemberIds == original.editableMemberIds
+            memberCount == original.memberCount && editableMemberIds == original.editableMemberIds
     }
 }
 
@@ -57,6 +57,26 @@ public struct RoomMemberRead: Sendable, Equatable {
     public fileprivate(set) var source: RoomSummary?
     public fileprivate(set) var failed = false
     public fileprivate(set) var changed = false
+    fileprivate var observed: RoomSummary?
+
+    fileprivate mutating func observe(_ room: RoomSummary) {
+        guard !failed, room.id == opening.id else { return }
+        let known = source ?? observed ?? opening
+        guard room.turnSeq >= known.turnSeq, !room.matchesMemberEdit(known) else { return }
+        changed = true
+        guard source == nil else { return }
+        if room.turnSeq == observed?.turnSeq {
+            failed = true
+        } else {
+            observed = room
+        }
+    }
+
+    fileprivate func accepts(_ incoming: RoomSummary) -> Bool {
+        guard !failed, incoming.id == opening.id, incoming.turnSeq >= opening.turnSeq else { return false }
+        guard let observed else { return true }
+        return incoming.turnSeq > observed.turnSeq || incoming.matchesMemberEdit(observed)
+    }
 }
 
 public struct RoomDetailState: Sendable, Equatable {
@@ -81,15 +101,20 @@ public struct RoomDetailState: Sendable, Equatable {
         return room.matchesMemberEdit(source)
     }
 
+    fileprivate mutating func observeMembers(_ incoming: RoomSummary) {
+        if memberRead?.opening.id == incoming.id { memberRead?.observe(incoming) }
+        if let save = memberSaves[incoming.id], !save.changed, let source = save.source,
+           !incoming.matchesMemberEdit(source) {
+            memberSaves[incoming.id]?.changed = true
+        }
+    }
+
     public var room: RoomSummary? {
         didSet {
-            if let read = memberRead, !read.changed, !read.failed,
-               room?.matchesMemberEdit(read.source ?? read.opening) != true {
+            if let room {
+                observeMembers(room)
+            } else if memberRead != nil {
                 memberRead?.changed = true
-            }
-            if let room, let save = memberSaves[room.id], !save.changed,
-               let source = save.source, !room.matchesMemberEdit(source) {
-                memberSaves[room.id]?.changed = true
             }
         }
     }
@@ -282,6 +307,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case consumeBotHandoff
     case dismissCommitHandoff
     case dismissCommitStatusBanner
+    case observedRooms([RoomSummary])
     case readMembers(roomId: String, request: UUID)
     case receivedMembers(request: UUID, room: RoomSummary?)
     case closeMembers(request: UUID)
@@ -1051,6 +1077,9 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isStopping = false
+            if let live = next.room, live.id == updatedRoom.id, live.turnSeq > updatedRoom.turnSeq {
+                return ReduceResult(state: next)
+            }
             let mergedRoom = Self.mergeIncomingRoom(
                 updatedRoom,
                 into: next.room,
@@ -1240,6 +1269,12 @@ public struct RoomDetailReducer: MviReducer {
             next.commitStatusBanner = nil
             return ReduceResult(state: next)
 
+        case .observedRooms(let rooms):
+            if next.memberRead != nil || !next.memberSaves.isEmpty {
+                for room in rooms { next.observeMembers(room) }
+            }
+            return ReduceResult(state: next)
+
         case .readMembers(let roomId, let request):
             guard let room = next.room, next.roomId == roomId, room.id == roomId else {
                 return ReduceResult(state: next)
@@ -1256,8 +1291,7 @@ public struct RoomDetailReducer: MviReducer {
                   let live = next.room, live.id == read.opening.id, next.roomId == live.id else {
                 return ReduceResult(state: next)
             }
-            guard let incoming, incoming.id == live.id, incoming.turnSeq >= live.turnSeq,
-                  incoming.turnSeq > live.turnSeq || !read.changed || live.matchesMemberEdit(incoming) else {
+            guard let incoming, read.accepts(incoming), incoming.turnSeq >= live.turnSeq else {
                 next.memberRead?.failed = true
                 return ReduceResult(state: next)
             }
@@ -1272,6 +1306,7 @@ public struct RoomDetailReducer: MviReducer {
                 )
             }
             read.source = incoming
+            read.observed = nil
             read.changed = false
             next.memberRead = read
             next.needsMemberRefresh = false
@@ -1327,10 +1362,13 @@ public struct RoomDetailReducer: MviReducer {
             guard next.roomId == targetRoomId else { return ReduceResult(state: next) }
             next.isUpdatingMembers = false
             if let request, next.memberRead?.id != request {
-                return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
+                guard let live = next.room, live.id == updatedRoom.id, updatedRoom.turnSeq > live.turnSeq else {
+                    return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
+                }
+            } else {
+                next.memberSaveRevision += 1
+                next.memberSaveError = nil
             }
-            next.memberSaveRevision += 1
-            next.memberSaveError = nil
             if request != nil, let live = next.room, live.id == updatedRoom.id,
                live.turnSeq >= updatedRoom.turnSeq, !live.matchesMemberEdit(updatedRoom) {
                 next.needsMemberRefresh = true
@@ -1375,6 +1413,10 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .realtimeEvent(let event, let receivedAt):
+            if case .roomUpdated(let patch) = event, let save = next.memberSaves[patch.roomId],
+               let source = save.source, !save.changed {
+                next.observeMembers(source.applying(patch))
+            }
             guard let currentRoomId = next.roomId, event.roomId == currentRoomId else {
                 return ReduceResult(state: next)
             }

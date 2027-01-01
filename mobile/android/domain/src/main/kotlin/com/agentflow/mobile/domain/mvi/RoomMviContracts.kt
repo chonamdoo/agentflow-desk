@@ -43,6 +43,7 @@ data class RoomEditSource(
     val name: String,
     val mode: String,
     val members: ImmutableList<String>,
+    val memberCount: Int,
     val coordinatorBotId: String?,
 )
 
@@ -52,6 +53,7 @@ fun RoomSummary.editSource() = RoomEditSource(
     name,
     mode,
     members.ifEmpty { memberDetails.map { it.botId } }.distinct().toImmutableList(),
+    memberCount,
     coordinatorBotId,
 )
 
@@ -61,10 +63,23 @@ data class RoomMemberRead(
     val source: RoomSummary? = null,
     val failed: Boolean = false,
     val changed: Boolean = false,
+    val observed: RoomEditSource? = null,
 ) {
-    fun observe(room: RoomSummary?): RoomMemberRead {
-        if (changed || failed || room?.editSource() == (source?.editSource() ?: opening)) return this
-        return copy(changed = true)
+    fun observe(room: RoomSummary): RoomMemberRead {
+        if (failed || room.roomId != opening.roomId) return this
+        val known = source?.editSource() ?: observed ?: opening
+        if (room.turnSeq < known.turnSeq) return this
+        val incoming = room.editSource()
+        if (incoming == known) return this
+        if (source != null) return if (changed) this else copy(changed = true)
+        if (observed != null && incoming.turnSeq == observed.turnSeq) return copy(failed = true)
+        return copy(changed = true, observed = incoming)
+    }
+
+    fun accepts(incoming: RoomSummary): Boolean {
+        if (failed || incoming.roomId != opening.roomId || incoming.turnSeq < opening.turnSeq) return false
+        val known = observed ?: return true
+        return incoming.turnSeq > known.turnSeq || incoming.editSource() == known
     }
 }
 
@@ -148,6 +163,11 @@ object RoomThreadReducer {
         )
     }
 
+    fun observeRoomList(state: RoomThreadUiState, rooms: List<RoomSummary>): RoomThreadUiState {
+        if (state.memberRead == null && state.memberSaves.isEmpty()) return state
+        return rooms.fold(state) { current, room -> current.observeMembers(room) }
+    }
+
     private const val MAX_TERMINAL_IDS: Int = 256
     const val AWAITING_REPLY_CAP_MS: Long = 10 * 60_000L
 
@@ -191,7 +211,7 @@ object RoomThreadReducer {
             memberSaves = state.memberSaves,
             stoppingRoomIds = state.stoppingRoomIds,
             draftsByRoomId = savedDrafts,
-        )
+        ).observeMembers(cached?.takeIf { it.roomId == roomId })
     }
 
     fun loaded(
@@ -203,6 +223,16 @@ object RoomThreadReducer {
         if (state.roomId != null && state.roomId != room.roomId) {
             return state
         }
+        val live = state.room?.takeIf { it.roomId == room.roomId && it.turnSeq > room.turnSeq }
+        return mergeLoaded(state, live ?: room, initialPage, pageLoadFailed)
+    }
+
+    private fun mergeLoaded(
+        state: RoomThreadUiState,
+        room: RoomSummary,
+        initialPage: RoomMessagesPage?,
+        pageLoadFailed: Boolean,
+    ): RoomThreadUiState {
         val sameRoom = state.room?.roomId == room.roomId
         val nextHasMore: Boolean
         val nextCursor: String?
@@ -724,13 +754,13 @@ object RoomThreadReducer {
         if (read.request != request || read.source != null || read.failed ||
             read.opening.roomId != state.roomId || live.roomId != state.roomId
         ) return state
-        if (result == null || result.roomId != live.roomId || result.turnSeq < live.turnSeq ||
-            result.turnSeq == state.conflictingTurnSeq || state.isAccessForbidden ||
-            (result.turnSeq == live.turnSeq && read.observe(live).changed && result.editSource() != live.editSource())
+        val checked = if (live.editSource() == read.opening) read else read.observe(live)
+        if (result == null || !checked.accepts(result) ||
+            result.turnSeq == state.conflictingTurnSeq || state.isAccessForbidden
         ) return state.copy(memberRead = read.copy(failed = true))
         val latest = if (result.editSource() == live.editSource()) state else loaded(state, result)
         return latest.copy(
-            memberRead = read.copy(source = result, changed = false),
+            memberRead = read.copy(source = result, changed = false, observed = null),
             needsMemberRefresh = false,
             conflictingTurnSeq = null,
         )
@@ -824,6 +854,7 @@ object RoomThreadReducer {
         state: RoomThreadUiState,
         updatedRoom: RoomSummary,
         roomId: String = updatedRoom.roomId,
+        requested: RoomSummary? = null,
     ): RoomThreadUiState {
         val nextStoppingIds = (state.stoppingRoomIds - roomId).toImmutableSet()
         if (state.roomId != null && state.roomId != roomId) {
@@ -832,10 +863,19 @@ object RoomThreadReducer {
                 isStopping = state.roomId in nextStoppingIds,
             )
         }
-        return loaded(state.copy(stoppingRoomIds = nextStoppingIds), updatedRoom).copy(
+        val live = state.room?.takeIf { it.roomId == roomId }
+        val stopped = if (live != null && live.turnSeq > updatedRoom.turnSeq) {
+            if (!updatedRoom.isHalted || requested?.editSource() != live.editSource() ||
+                requested.activeChainId != live.activeChainId
+            ) return state.copy(stoppingRoomIds = nextStoppingIds, isStopping = false)
+            live.copy(state = updatedRoom.state, chainStatus = updatedRoom.chainStatus, haltReason = updatedRoom.haltReason)
+        } else {
+            updatedRoom
+        }
+        return loaded(state.copy(stoppingRoomIds = nextStoppingIds), stopped).copy(
             activeProgress = null,
             awaitingReplySinceMs = null,
-            terminalChainIds = appendBounded(state.terminalChainIds, updatedRoom.activeChainId ?: state.room?.activeChainId),
+            terminalChainIds = appendBounded(state.terminalChainIds, stopped.activeChainId ?: state.room?.activeChainId),
         )
     }
 

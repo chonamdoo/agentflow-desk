@@ -80,6 +80,7 @@ import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.parseHomeProjectDirective
 import com.agentflow.mobile.domain.mvi.BriefingReducer
@@ -290,6 +291,7 @@ class HomeViewModel internal constructor(
 
     private val mutableState = MutableStateFlow(HomeUiState())
     val state: StateFlow<HomeUiState> = mutableState.asStateFlow()
+    internal var onRoomsLoaded: (List<RoomSummary>) -> Unit = {}
 
     private val effectChannel = Channel<HomeUiEffect>(Channel.BUFFERED)
     val effects: Flow<HomeUiEffect> = effectChannel.receiveAsFlow()
@@ -506,6 +508,7 @@ class HomeViewModel internal constructor(
                     snapshot = snapshot,
                     overrides = activePinOverridesForHost(host),
                 )
+                onRoomsLoaded(mergedSnapshot.rooms)
                 mutableState.value = HomeReducer.reduce(
                     mutableState.value,
                     HomeUiIntent.SnapshotLoaded(mergedSnapshot),

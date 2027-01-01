@@ -860,6 +860,20 @@ final class MviReducersTests: XCTestCase {
         XCTAssertTrue(dismissed.state.canReplaceMembers(request: request, snapshot: room))
         let elsewhere = reducer.reduce(state: dismissed.state, intent: .open(roomId: "room-2"))
         XCTAssertTrue(elsewhere.state.canReplaceMembers(request: request, snapshot: room))
+        let extra = RoomSummary(
+            id: room.id, name: room.name, mode: room.mode, state: "IDLE",
+            memberCount: 3, maxHops: 4, coordinatorBotId: "bot-2", turnSeq: room.turnSeq,
+            members: room.members + ["bot-4"]
+        )
+        let listed = reducer.reduce(state: elsewhere.state, intent: .observedRooms([extra]))
+        let staleList = reducer.reduce(state: listed.state, intent: .observedRooms([room]))
+        XCTAssertFalse(staleList.state.canReplaceMembers(request: request, snapshot: room))
+        let unchanged = reducer.reduce(state: elsewhere.state, intent: .observedRooms([room]))
+        XCTAssertTrue(unchanged.state.canReplaceMembers(request: request, snapshot: room))
+        let confirmed = reducer.reduce(state: dismissed.state, intent: .roomUpdated(otherDevice, request: request))
+        XCTAssertEqual(confirmed.state.room?.members, otherDevice.members)
+        XCTAssertNil(confirmed.state.memberRead)
+        XCTAssertTrue(confirmed.effects.isEmpty)
         let observed = reducer.reduce(state: dismissed.state, intent: .loaded(otherDevice))
         let rewound = reducer.reduce(state: observed.state, intent: .roomStopped(room))
         XCTAssertFalse(rewound.state.canReplaceMembers(request: request, snapshot: room))
@@ -890,6 +904,19 @@ final class MviReducersTests: XCTestCase {
         let cancelled = reducer.reduce(state: closed.state, intent: .receivedMembers(request: retry, room: otherDevice))
         XCTAssertEqual(cancelled.state, closed.state)
         let racing = reducer.reduce(state: reopened.state, intent: .loaded(otherDevice))
+        let stopped = reducer.reduce(state: racing.state, intent: .roomStopped(room))
+        let intermediate = RoomSummary(
+            id: room.id, name: room.name, mode: room.mode, state: "IDLE",
+            memberCount: 2, maxHops: 4, coordinatorBotId: "bot-2", turnSeq: 8, members: room.members
+        )
+        let outOfOrder = reducer.reduce(state: stopped.state, intent: .receivedMembers(request: retry, room: intermediate))
+        XCTAssertNil(outOfOrder.state.memberRead?.source)
+        XCTAssertEqual(outOfOrder.state.room?.turnSeq, otherDevice.turnSeq)
+        let listedDuringRead = reducer.reduce(state: reopened.state, intent: .observedRooms([otherDevice]))
+        let lower = reducer.reduce(state: listedDuringRead.state, intent: .receivedMembers(request: retry, room: intermediate))
+        XCTAssertNil(lower.state.memberRead?.source)
+        let same = reducer.reduce(state: listedDuringRead.state, intent: .receivedMembers(request: retry, room: otherDevice))
+        XCTAssertEqual(same.state.memberRead?.source, otherDevice)
         let staleRead = reducer.reduce(state: racing.state, intent: .receivedMembers(request: retry, room: realtimeBumpedRoom))
         XCTAssertEqual(staleRead.state.room?.members, otherDevice.members)
         XCTAssertNil(staleRead.state.memberRead?.source)

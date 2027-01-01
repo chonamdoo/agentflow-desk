@@ -72,6 +72,7 @@ class RoomThreadViewModel @Inject constructor(
     private val owners = mutableMapOf<String, RoomDeliveryContext>()
     private var connection = 0L
     private var deliveryRevision = 0L
+    private var memberRevision = 0L
 
     fun resetConnection() {
         connection++
@@ -103,6 +104,7 @@ class RoomThreadViewModel @Inject constructor(
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
             val revision = deliveryRevision
+            val initialMembers = memberRevision
             val (roomResult, pageResult) = coroutineScope {
                 val roomDeferred = async { roomRepository.openThread(roomId) }
                 val pageDeferred = async {
@@ -148,7 +150,9 @@ class RoomThreadViewModel @Inject constructor(
                             pending = if (clean.isSending) clean.pending else thread.pending,
                             heldExecutions = if (clean.delivery == context) clean.heldExecutions else kotlinx.collections.immutable.persistentMapOf(),
                         ),
-                        room = clean.room?.takeIf { it.roomId == roomId && it.turnSeq > thread.room.turnSeq } ?: thread.room,
+                        room = clean.room?.takeIf {
+                            it.roomId == roomId && initialMembers != memberRevision && it.turnSeq == thread.room.turnSeq
+                        } ?: thread.room,
                         initialPage = pageResult.getOrNull(),
                         pageLoadFailed = transientPageFailure,
                     ).let { next ->
@@ -611,6 +615,10 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
+    fun observeRoomList(rooms: List<RoomSummary>) {
+        mutableState.value = RoomThreadReducer.observeRoomList(mutableState.value, rooms)
+    }
+
     fun editMembers(open: Boolean) {
         memberReadJob?.cancel()
         val current = mutableState.value
@@ -629,7 +637,7 @@ class RoomThreadViewModel @Inject constructor(
             if (active.memberRead?.request != request || active.roomId != roomId) return@launch
             val error = result.exceptionOrNull()
             val next = RoomThreadReducer.finishMemberRead(active, request, result.getOrNull())
-            if (next.memberRead?.source != null) deliveryRevision++
+            if (next.memberRead?.source != null) memberRevision++
             mutableState.value = if (error is AccessForbiddenException || error is SecurityException) {
                 next.copy(isAccessForbidden = true)
             } else {
@@ -721,7 +729,7 @@ class RoomThreadViewModel @Inject constructor(
         viewModelScope.launch {
             roomRepository.stopRoom(roomId = roomId, reason = reason, botId = botId)
                 .onSuccess { updated ->
-                    mutableState.value = RoomThreadReducer.stopSucceeded(mutableState.value, updated, roomId = roomId)
+                    mutableState.value = RoomThreadReducer.stopSucceeded(mutableState.value, updated, roomId, current.room)
                     mutatedChannel.trySend(roomId)
                     val feedback = if (botId.isNullOrBlank()) "그룹 대화를 멈췄습니다" else "선택한 봇과 그룹 대화를 멈췄습니다"
                     messageChannel.trySend(feedback)
