@@ -4368,6 +4368,8 @@ case " $* " in
   *" --input-format "*) IFS= read -r line; printf '%s\n' "$line" > "$root/calls/$n" ;;
   *) /bin/cat > "$root/calls/$n" ;;
 esac
+printf '%s\n' "$*" > "$root/args-$n"
+if [ -e "$root/silent" ]; then exit 0; fi
 if [ -e "$root/hang" ] && /usr/bin/grep -qF -f "$root/hang" "$root/calls/$n"; then
   /bin/rm "$root/hang"
   printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-sess-3210"}}'
@@ -4700,6 +4702,29 @@ async fn a_cut_turn_goes_on_once_when_the_server_ends_before_its_cli_starts() {
     let resumed = chat.input(2);
     assert!(resumed.contains("not a message, an answer, or an approval"));
     assert_eq!(resumed.matches(CUT_REQUEST).count(), 1, "{resumed}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn the_message_after_a_continue_without_an_answer_keeps_the_provider_session() {
+    let mut chat = CutChat::start(true, false).await;
+    CutChat::continue_by_itself(&chat.server, true).await;
+    fs::write(chat.root.join("silent"), "").expect("silent marker");
+    chat.restart(ServerEnd::Killed).await;
+    let snap = wait_for_session_idle(chat.server.port, &chat.sid, 3).await;
+    let failed = snap["turns"].as_array().expect("turns").last().cloned();
+    assert_eq!(
+        failed.expect("automatic turn")["error"]["code"],
+        "cli_missing_result",
+        "{snap}"
+    );
+    fs::remove_file(chat.root.join("silent")).expect("answer again");
+    let next = chat.calls() + 1;
+    chat.send("3210 다음 말").await;
+    wait_for_session_idle(chat.server.port, &chat.sid, 4).await;
+
+    let args = fs::read_to_string(chat.root.join(format!("args-{next}"))).expect("call args");
+    assert!(args.contains("--resume claude-sess-3210"), "{args}");
     chat.finish();
 }
 

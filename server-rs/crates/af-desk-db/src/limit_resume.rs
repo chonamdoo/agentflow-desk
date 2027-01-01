@@ -845,10 +845,16 @@ pub(crate) fn close_project_limit_resumes_on_conn(
     for session_id in session_ids {
         end_limit_resume_on_conn(conn, &session_id, reason)?;
     }
+    if reason == LimitResumeReason::Stopped {
+        crate::restart_continue::stop_waiting_on_conn(conn, Some(project_id))?;
+    }
     Ok(())
 }
 
-fn emit_session_updated_on_conn(conn: &Connection, session_id: &str) -> Result<(), DbError> {
+pub(crate) fn emit_session_updated_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<(), DbError> {
     let session = get_session_on_conn(conn, session_id)?;
     append_event_on_conn(
         conn,
@@ -872,6 +878,7 @@ pub(crate) fn end_limit_resume_on_conn(
 
 pub(crate) fn stop_limit_resumes_on_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
     crate::restart_continue::stop_open_turns_on_estop_on_conn(conn)?;
+    crate::restart_continue::stop_waiting_on_conn(conn, None)?;
     let scheduled = conn
         .prepare(
             "SELECT session_id FROM session_limit_resumes WHERE resume_at IS NOT NULL \

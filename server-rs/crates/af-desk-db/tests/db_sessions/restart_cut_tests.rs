@@ -150,3 +150,66 @@ fn waiting_messages_that_never_ran_do_not_hide_the_cut_turn() {
         );
     }
 }
+
+#[test]
+fn a_waiting_continue_stays_closed_after_a_pause_an_archive_or_an_emergency_stop() {
+    type Change = fn(&DeskDb, &str, bool);
+    let pause: Change = |db, project, on| {
+        db.set_project_kill_switch(project, on).expect("pause");
+    };
+    let patch: Change = |db, project, on| {
+        db.update_project(project, &json!({ "killSwitch": on }))
+            .expect("patch");
+    };
+    let archive: Change = |db, project, on| {
+        if on {
+            db.archive_project(project).expect("archive");
+        } else {
+            db.restore_registered_project(project).expect("restore");
+        }
+    };
+    let estop: Change = |db, _, on| {
+        db.set_estop(on).expect("estop");
+    };
+    for (name, change, before_restart) in [
+        ("pause", pause, false),
+        ("patch", patch, false),
+        ("archive", archive, false),
+        ("estop", estop, false),
+        ("already paused", pause, true),
+    ] {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        let (project, _) = db
+            .create_project(&json!({ "name": "Stop", "path": "/tmp/ws" }))
+            .expect("project");
+        let project = project.id;
+        let (session, _) = db
+            .create_session(
+                &json!({"provider": "codex", "cwd": "/tmp/ws", "projectId": project}),
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let cut = send(&db, &session.id, "messages");
+        if before_restart {
+            change(&db, &project, true);
+            restart(&db);
+        } else {
+            restart(&db);
+            assert!(
+                db.next_restart_continue_except(&[])
+                    .expect("next")
+                    .is_some()
+            );
+            change(&db, &project, true);
+        }
+        change(&db, &project, false);
+
+        assert_eq!(
+            db.next_restart_continue_except(&[]).expect("next"),
+            None,
+            "{name}"
+        );
+        db.continue_session_after_restart(&session.id, cut["turnId"].as_str().expect("cut"), None)
+            .expect_err(name);
+    }
+}

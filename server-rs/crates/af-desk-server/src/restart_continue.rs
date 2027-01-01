@@ -301,7 +301,7 @@ const fn why_not_continued(reason: RestartContinueReason) -> Option<&'static str
             "지금 설정이나 권한으로는 시작할 수 없어 자동으로 잇지 않았어요. 설정을 확인하고 이어 하기를 눌러 주세요.",
         ),
         RestartContinueReason::Unavailable => Some(
-            "작업 폴더나 첨부 파일을 열 수 없어 자동으로 잇지 않았어요. 확인하고 이어 하기를 눌러 주세요.",
+            "문제가 생겨 자동으로 잇지 않았어요. 작업 폴더와 첨부 파일이 그대로인지 보고 이어 하기를 눌러 주세요.",
         ),
         RestartContinueReason::Stopped
         | RestartContinueReason::Replaced

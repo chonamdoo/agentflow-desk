@@ -246,6 +246,9 @@ fn reserve_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbErro
             reason.map(RestartContinueReason::as_str),
         ],
     )?;
+    if is_project_stopped_on_conn(tx, &session)? {
+        stop_waiting_session_on_conn(tx, &cut.session_id)?;
+    }
     Ok(())
 }
 
@@ -309,7 +312,8 @@ pub(crate) fn close_restart_continue_on_conn(
         let now = now_iso();
         conn.execute(
             "UPDATE turns SET status = 'interrupted', completed_at = ?3, error = ?4, \
-             stop_reason = ?5 WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
+             stop_reason = COALESCE(stop_reason, ?5) \
+             WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
             params![session_id, turn_id, now, error, stop_reason],
         )?;
         conn.execute(
@@ -321,6 +325,53 @@ pub(crate) fn close_restart_continue_on_conn(
         )?;
     }
     Ok(true)
+}
+
+fn stop_waiting_session_on_conn(conn: &Connection, session_id: &str) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE turns SET stop_reason = ?2 WHERE status = 'queued' AND session_id = ?1 \
+         AND id = (SELECT turn_id FROM session_restart_continues \
+                   WHERE session_id = ?1 AND state = 'pending')",
+        params![session_id, TURN_STOP_REASON_POLICY_STOP],
+    )?;
+    close_restart_continue_on_conn(conn, session_id, RestartContinueReason::Stopped)?;
+    Ok(())
+}
+
+pub(crate) fn stop_waiting_on_conn(
+    conn: &Connection,
+    project_id: Option<&str>,
+) -> Result<(), DbError> {
+    let waiting = conn
+        .prepare(
+            "SELECT r.session_id FROM session_restart_continues r \
+             JOIN sessions s ON s.id = r.session_id \
+             WHERE r.state = 'pending' AND s.deleted_at IS NULL \
+               AND (?1 IS NULL OR s.project_id = ?1) \
+             ORDER BY r.session_id",
+        )?
+        .query_map([project_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for session_id in waiting {
+        stop_waiting_session_on_conn(conn, &session_id)?;
+        crate::limit_resume::emit_session_updated_on_conn(conn, &session_id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn stop_work_of_paused_project_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    now: &str,
+) -> Result<(), DbError> {
+    crate::completion_checks::record_stop_for_project_on_conn(
+        conn,
+        project_id,
+        crate::completion_checks::STOP_PROJECT_PAUSED,
+        Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+        now,
+    )?;
+    stop_waiting_on_conn(conn, Some(project_id))
 }
 
 fn device_removed_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
@@ -633,10 +684,31 @@ pub(crate) fn no_answer_keeps_provider_session_on_conn(
     session_id: &str,
     error_code: &str,
 ) -> Result<bool, DbError> {
-    Ok(matches!(
+    Ok(is_no_answer(error_code) && is_open_automatic_turn_on_conn(conn, session_id)?)
+}
+
+fn is_no_answer(error_code: &str) -> bool {
+    matches!(
         error_code,
         "cli_missing_result" | "cli_startup_timeout" | "cli_wait_failed"
-    ) && is_open_automatic_turn_on_conn(conn, session_id)?)
+    )
+}
+
+pub(crate) fn kept_provider_session_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    failed_turn_id: &str,
+    error_code: &str,
+) -> Result<bool, DbError> {
+    Ok(is_no_answer(error_code)
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_restart_continues r \
+             JOIN sessions s ON s.id = r.session_id \
+             WHERE r.session_id = ?1 AND r.turn_id = ?2 AND r.state = 'started' \
+               AND s.resume_token IS NOT NULL)",
+            params![session_id, failed_turn_id],
+            |r| r.get(0),
+        )?)
 }
 
 impl DeskDb {

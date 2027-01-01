@@ -6240,7 +6240,7 @@ impl DeskDb {
                 )?;
                 upsert_item_search_on_conn(tx, &sid, &item_id, "assistant_message", &item_json)?;
                 tx.execute(
-                    "UPDATE turns SET status = 'completed', completed_at = ?3 \
+                    "UPDATE turns SET status = 'completed', completed_at = ?3, stop_reason = NULL \
                      WHERE session_id = ?1 AND id = ?2",
                     params![sid, trid, now],
                 )?;
