@@ -78,6 +78,10 @@ impl DeskDb {
         event_kind: &str,
         msg: &Value,
     ) -> Result<Option<(SessionRecord, i64)>, DbError> {
-        SessionsDb(&self.handle).apply_runner_session_lifecycle_event(event_kind, msg)
+        SessionsDb(&self.handle).apply_runner_session_lifecycle_event(
+            event_kind,
+            msg,
+            crate::read::get_inbox_item_on_conn,
+        )
     }
 }

@@ -34,6 +34,181 @@ pub const HOME_CONFIG_ALLOWED_PREFIXES: &[&str] = &[
 
 pub const HOME_CONFIG_ALLOWED_FILES: &[&str] = &[".gemini/GEMINI.md"];
 
+pub const FORBIDDEN_PROVIDER_HISTORY_DIRS: &[&str] = &[
+    "log",
+    "logs",
+    "child-logs",
+    "brain",
+    "sessions",
+    "archived_sessions",
+    "conversations",
+    "transcripts",
+    "history",
+    "file-history",
+    "dictation-history",
+    "debug",
+    "crash",
+    "crashes",
+    "memtrace",
+    "paste-cache",
+    "shell-snapshots",
+    "shell_snapshots",
+    "turn-diff-snapshots",
+    "telemetry",
+    "annotations",
+    "projects",
+    "attachments",
+    "uploads",
+];
+
+pub const FORBIDDEN_PROVIDER_HISTORY_FILES: &[&str] = &[
+    "history.jsonl",
+    "history.sqlite",
+    "session_index.jsonl",
+    "session_index.jsonl.lock",
+    "transcription-history.jsonl",
+    "active_sessions.json",
+    "active_sessions.json.lock",
+    "conversation_summaries.db",
+    "cli.log",
+    ".codex-global-state.json",
+];
+
+pub fn fold_provider_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        match ch {
+            '\u{017f}' => out.push('s'),
+            '\u{00df}' => out.push_str("ss"),
+            '\u{fb06}' => out.push_str("st"),
+            '\u{212a}' => out.push('k'),
+            '\u{0130}' | '\u{0131}' => out.push('i'),
+            '\u{2126}' => out.push('\u{03c9}'),
+            '\u{212b}' => out.push('\u{00e5}'),
+            _ => {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_history_backup_suffixes(mut name: String) -> String {
+    loop {
+        if let Some(stripped) = name.strip_suffix('~') {
+            name = stripped.to_string();
+            continue;
+        }
+        let mut changed = false;
+        for suffix in [".bak", ".old", ".orig", ".tmp", ".backup", ".swp", ".lock"] {
+            if let Some(stripped) = name.strip_suffix(suffix) {
+                name = stripped.to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    name
+}
+
+fn is_history_tail(after: &str) -> bool {
+    if after.is_empty() || after.starts_with('~') {
+        return true;
+    }
+    let Some(rest) = after.strip_prefix('.').or_else(|| after.strip_prefix('-')) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let head = rest.split(['.', '-', '~']).next().unwrap_or(rest);
+    if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        head,
+        "bak"
+            | "old"
+            | "orig"
+            | "tmp"
+            | "backup"
+            | "swp"
+            | "lock"
+            | "previous"
+            | "prev"
+            | "gz"
+            | "gzip"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "zip"
+            | "wal"
+            | "shm"
+            | "journal"
+    )
+}
+
+fn is_forbidden_provider_history_file_name(name: &str) -> bool {
+    if FORBIDDEN_PROVIDER_HISTORY_FILES.contains(&name) {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix(".codex-global-state.json")
+        && (rest.is_empty()
+            || rest.starts_with('.')
+            || rest.starts_with('-')
+            || rest.starts_with('~'))
+    {
+        return true;
+    }
+    false
+}
+
+fn has_forbidden_provider_history_extension(leaf_folded: &str) -> bool {
+    for ext in [".jsonl", ".log", ".sqlite", ".sqlite3", ".db"] {
+        let mut search_from = 0;
+        while let Some(rel_pos) = leaf_folded[search_from..].find(ext) {
+            let after_idx = search_from + rel_pos + ext.len();
+            if is_history_tail(&leaf_folded[after_idx..]) {
+                return true;
+            }
+            search_from = after_idx;
+        }
+    }
+    false
+}
+
+pub fn is_forbidden_provider_history_rel_path(sub_rel: &str) -> bool {
+    let norm = normalize_slash_path(sub_rel);
+    let parts: Vec<&str> = norm
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    let Some(&first) = parts.first() else {
+        return false;
+    };
+    let first_folded = fold_provider_path_segment(first);
+    if FORBIDDEN_PROVIDER_HISTORY_DIRS.contains(&first_folded.as_str()) {
+        return true;
+    }
+    let leaf = parts.last().copied().unwrap_or(first);
+    let leaf_folded = fold_provider_path_segment(leaf);
+    if is_forbidden_provider_history_file_name(&leaf_folded) {
+        return true;
+    }
+    let leaf_stem = strip_history_backup_suffixes(leaf_folded.clone());
+    if is_forbidden_provider_history_file_name(&leaf_stem) {
+        return true;
+    }
+    has_forbidden_provider_history_extension(&leaf_folded)
+        || has_forbidden_provider_history_extension(&leaf_stem)
+}
+
 pub fn is_allowed_home_config_relative_path(normalized_rel: &str) -> bool {
     HOME_CONFIG_ALLOWED_FILES.contains(&normalized_rel)
         || HOME_CONFIG_ALLOWED_PREFIXES
@@ -635,6 +810,112 @@ mod tests {
         assert!(is_allowed_home_config_relative_path(".agents/rules.md"));
         assert!(!is_allowed_home_config_relative_path(".ssh/config"));
         assert!(!is_allowed_home_config_relative_path(".claude"));
+        assert!(is_forbidden_provider_history_rel_path("history.jsonl"));
+        assert!(is_forbidden_provider_history_rel_path("history.jsonl/."));
+        assert!(is_forbidden_provider_history_rel_path("./HISTORY.JSONL"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "hi\u{017f}tory.jsonl"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("log/cli.log"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "log\u{017f}/session.log"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("logs/agent.log"));
+        assert!(is_forbidden_provider_history_rel_path("brain/state.json"));
+        assert!(is_forbidden_provider_history_rel_path("sessions/s1.json"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "\u{017f}essions/s1.json"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "conversations/c1.db"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "transcripts/t1.json"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("projects/p1/a.json"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "project\u{017f}/p1/a.json"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "skills/my-skill/custom.jsonl"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "skills/my-skill/custom.jsonl/."
+        ));
+        assert!(is_forbidden_provider_history_rel_path("state_5.sqlite"));
+        assert!(is_forbidden_provider_history_rel_path("state_5.sqlite-wal"));
+        assert!(is_forbidden_provider_history_rel_path("queue_1.sqlite-shm"));
+        assert!(is_forbidden_provider_history_rel_path("logs_2.sqlite/."));
+        assert!(is_forbidden_provider_history_rel_path(
+            "memories_v2_1.sqlite.bak"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("app.sqlite3-wal"));
+        assert!(is_forbidden_provider_history_rel_path("worktrees.db-shm"));
+        assert!(is_forbidden_provider_history_rel_path("daemon.log"));
+        assert!(is_forbidden_provider_history_rel_path("daemon.log.bak"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "app-server-daemon/daemon.stderr.log.previous"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("cli.log.1"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "daemon.log.2026-01-01"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("history.jsonl.1"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "history.jsonl.bak-170000"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("history.jsonl.gz"));
+        assert!(is_forbidden_provider_history_rel_path(
+            ".codex-global-state.json"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            ".codex-global-state.json.bak"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            ".codex-global-state.json-123"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            ".codex-global-state.json~"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "attachments/u1/pasted.txt"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("uploads/u1/img.png"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "active_se\u{00df}ions.json"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "se\u{00df}ions/x.json"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "hi\u{fb06}ory.jsonl"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/x/scripts/schema.db.ts"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/x/scripts/schema.db.rs"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/x/schema.db.json"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/x/notes.db.md"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path("settings.json"));
+        assert!(!is_forbidden_provider_history_rel_path("config.toml"));
+        assert!(!is_forbidden_provider_history_rel_path("mcp_config.json"));
+        assert!(!is_forbidden_provider_history_rel_path("CLAUDE.md"));
+        assert!(!is_forbidden_provider_history_rel_path("AGENTS.md"));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/my-skill/SKILL.md"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/sqlite-tips/README.md"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/my-skill/references/logs/note.md"
+        ));
         assert!(is_protected_config_write_target(&ConfigWritePolicyInput {
             root: ConfigWriteRoot::Agentflow,
             resolved_base_dir: "/policy-test-root/repo/.git",

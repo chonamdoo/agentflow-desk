@@ -1228,6 +1228,13 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         .unwrap_or_default();
     let candidate_target = base_dir.join(&normalized_rel);
     if blocked.contains(&file_name)
+        || crate::routes_batch1::system_fs::is_forbidden_provider_history_target(
+            &base_dir,
+            &normalized_rel,
+            ctx.data_dir,
+            &home,
+            false,
+        )
         || crate::policy_shadow::is_protected_config_write_target_for_policy(
             config_root,
             &base_dir,
@@ -1303,54 +1310,89 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         );
     }
 
-    if let Some(expected_sha) = body.get("expectedSha256").and_then(Value::as_str) {
-        match fs::read(&resolved) {
-            Ok(existing) => {
-                let cur_sha = sha256_lower_hex(&existing);
-                if cur_sha != expected_sha {
-                    return json_error_opts(
-                        StatusCode::CONFLICT,
-                        "file_conflict",
-                        "File changed since it was read",
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    );
+    let write_outcome = crate::agent_instructions::with_config_file_write_lock(&resolved, || {
+        let expected_sha256 = body
+            .get("expectedSha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_baseline = if let Some(expected_sha) = expected_sha256 {
+            match crate::agent_instructions::read_pinned_config_file(
+                &base_dir,
+                &normalized_rel,
+                crate::agent_instructions::MAX_CONFIG_FILE_BYTES,
+            ) {
+                Ok(crate::agent_instructions::ConfigFileReadOutcome::File(loaded)) => {
+                    let cur_sha = sha256_lower_hex(&loaded.bytes);
+                    if !cur_sha.eq_ignore_ascii_case(expected_sha) {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "file_conflict",
+                            "File changed since it was read".to_string(),
+                        ));
+                    }
+                    crate::agent_instructions::ExpectedConfigBaseline::MatchSnapshotAndSha {
+                        snap: loaded.snap,
+                        sha256: cur_sha,
+                    }
+                }
+                Ok(crate::agent_instructions::ConfigFileReadOutcome::Missing) => {
+                    let empty_sha = sha256_lower_hex(b"");
+                    if !expected_sha.eq_ignore_ascii_case(&empty_sha) {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "file_conflict",
+                            "File changed since it was read".to_string(),
+                        ));
+                    }
+                    crate::agent_instructions::ExpectedConfigBaseline::Missing
+                }
+                Err(err) => {
+                    if err.code == "forbidden_file"
+                        && fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_dir())
+                    {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            "file_unreadable",
+                            "Cannot read file: target is a directory".to_string(),
+                        ));
+                    }
+                    let code = if err.code == "file_changed" {
+                        "file_conflict"
+                    } else {
+                        err.code
+                    };
+                    return Err((err.status, code, err.message));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "file_unreadable",
-                    &format!("Cannot read file: {err}"),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                );
-            }
-        }
-    }
+        } else {
+            crate::agent_instructions::ExpectedConfigBaseline::AnyNonSymlink
+        };
 
-    if let Some(parent) = resolved.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
-        return json_error_opts(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "write_failed",
-            "Cannot create parent folder",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-    let tmp = resolved.with_extension(format!("{}.tmp", new_uuid()));
-    if fs::write(&tmp, content.as_bytes()).is_err() || fs::rename(&tmp, &resolved).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return json_error_opts(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "write_failed",
-            "Cannot write file",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+        crate::agent_instructions::write_regular_file_atomic_checked(
+            &base_dir,
+            &normalized_rel,
+            &resolved,
+            content.as_bytes(),
+            expected_baseline,
+        )
+        .map_err(|err| match err {
+            crate::agent_instructions::ConfigWriteError::Conflict(msg) => {
+                (StatusCode::CONFLICT, "file_conflict", msg)
+            }
+            crate::agent_instructions::ConfigWriteError::Forbidden(msg) => {
+                (StatusCode::FORBIDDEN, "forbidden_file", msg)
+            }
+            crate::agent_instructions::ConfigWriteError::InvalidPath(msg) => {
+                (StatusCode::BAD_REQUEST, "invalid_path", msg)
+            }
+            crate::agent_instructions::ConfigWriteError::Io(msg) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "write_failed", msg)
+            }
+        })
+    });
+    if let Err((status, code, msg)) = write_outcome {
+        return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
     }
     if root_kind == "project" {
         crate::project_materials::invalidate_project_materials_cache(&base_dir);

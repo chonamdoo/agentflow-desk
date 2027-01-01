@@ -694,7 +694,11 @@ fn map_skill_bundle_err(err: SkillBundleError) -> ViewerError {
             io::ErrorKind::PermissionDenied => {
                 ViewerError::forbidden("forbidden_file", "Permission denied")
             }
-            _ => ViewerError::not_found("file_not_found", "No such file"),
+            _ => ViewerError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "file_read_failed",
+                format!("Failed to read file: {io_err}"),
+            ),
         },
         SkillBundleError::Json(_) => ViewerError::forbidden("forbidden_file", "File access failed"),
     }
