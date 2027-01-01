@@ -22,7 +22,6 @@ af-journey-runner = { path = "../af-journey-runner" }
 af-review-gate = { path = "../af-review-gate" }
 af-policy = { path = "../af-policy" }
 af-adr-lint = { path = "../af-adr-lint" }
-af-arch-lint = { path = "../af-arch-lint" }
 af-diff-text = { path = "../af-diff-text" }
 af-desk-db = { path = "../af-desk-db" }
 af-factory-core = { path = "../af-factory-core" }
