@@ -222,8 +222,17 @@ object RoomThreadReducer {
         pageLoadFailed: Boolean = false,
         preserveMembers: Boolean = false,
     ): RoomThreadUiState {
-        val observed = state.observeMembers(room)
-        if (state.roomId != null && state.roomId != room.roomId) return observed
+        return displayDetail(state.observeMembers(room), room, initialPage, pageLoadFailed, preserveMembers)
+    }
+
+    fun displayDetail(
+        state: RoomThreadUiState,
+        room: RoomSummary,
+        initialPage: RoomMessagesPage? = null,
+        pageLoadFailed: Boolean = false,
+        preserveMembers: Boolean = false,
+    ): RoomThreadUiState {
+        if (state.roomId != null && state.roomId != room.roomId) return state
         val live = state.room?.takeIf { it.roomId == room.roomId }
         val detail = when {
             live == null || live.turnSeq < room.turnSeq -> room
@@ -238,7 +247,7 @@ object RoomThreadReducer {
             )
             else -> room
         }
-        return mergeLoaded(observed, detail, initialPage, pageLoadFailed)
+        return mergeLoaded(state, detail, initialPage, pageLoadFailed)
     }
 
     private fun mergeLoaded(
@@ -310,7 +319,7 @@ object RoomThreadReducer {
         } else {
             state.draftsByRoomId
         }
-        return state.observeMembers(room).copy(
+        return state.copy(
             roomId = room.roomId,
             room = room.copy(messages = mergedMessages),
             needsMemberRefresh = false,
@@ -457,7 +466,7 @@ object RoomThreadReducer {
         val targetRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: result.room.roomId
         val nextByRoom = removeCommittingCard(state.committingCardIdsByRoom, targetRoomId, cleanId)
         if (state.roomId != null && state.roomId != targetRoomId) {
-            return state.copy(
+            return state.observeMembers(result.room.takeIf { it.roomId == targetRoomId }).copy(
                 committingCardIdsByRoom = nextByRoom,
                 committingCardIds = nextByRoom[state.roomId] ?: persistentSetOf(),
             )
@@ -755,7 +764,7 @@ object RoomThreadReducer {
 
     fun startMemberRead(state: RoomThreadUiState, request: Long): RoomThreadUiState {
         val room = state.room?.takeIf { it.roomId == state.roomId } ?: return state
-        return state.copy(memberRead = RoomMemberRead(request, room.editSource()))
+        return state.copy(memberRead = RoomMemberRead(request, room.editSource()), memberSaveError = null)
     }
 
     fun finishMemberRead(

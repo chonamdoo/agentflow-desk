@@ -43,6 +43,7 @@ import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HeldExecutionState
+import com.agentflow.mobile.domain.repository.RoomDetailObserver
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import com.agentflow.mobile.domain.repository.RoomSubmission
@@ -1362,6 +1363,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             members = listOf("bot-a", "bot-b"),
         )
         val incoming = CompletableDeferred<RoomSummary>()
+        val progress = CompletableDeferred<Unit>()
         val preflight = CompletableDeferred<RoomSummary>()
         var overlap = false
         var checking = false
@@ -1369,7 +1371,12 @@ class RoomOwnerCardsViewModelAndReducerTest {
         val repo = object : TestRoomRepository {
             override suspend fun openThread(roomId: String): Result<RoomThreadSnapshot> =
                 if (!overlap) super.openThread(roomId)
-                else Result.success(RoomThreadSnapshot(incoming.await(), RoomDeliveryContext(roomId, "scope", roomId), null))
+                else {
+                    val detail = incoming.await()
+                    requireNotNull(kotlin.coroutines.coroutineContext[RoomDetailObserver]).receive(detail)
+                    progress.await()
+                    Result.success(RoomThreadSnapshot(detail, RoomDeliveryContext(roomId, "scope", roomId), null))
+                }
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1))
             override suspend fun getRoom(roomId: String): Result<RoomSummary> =
                 Result.success(if (checking) preflight.await() else room1)
@@ -1441,8 +1448,16 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertEquals(newer.turnSeq, outOfOrder.room?.turnSeq)
         val edit = RoomMemberEdit(room1.editSource(), 11, botIds = listOf("bot-a", "bot-b", "bot-d"))
         val away = RoomThreadReducer.switchRoom(submitted.copy(memberRead = null), "room-2")
-        val listed = RoomThreadReducer.observeRoomList(away, listOf(room1.copy(members = room1.members + "bot-c", memberCount = 3)))
+        val sameTurn = room1.copy(members = room1.members + "bot-c", memberCount = 3)
+        val card = RoomThreadReducer.cardCommitSucceeded(away, "approval", RoomCardCommitResult(sameTurn))
+        assertEquals(away.room, card.room)
+        assertFalse(card.canReplaceMembers(edit, room1))
+        val listed = RoomThreadReducer.observeRoomList(away, listOf(sameTurn))
         assertFalse(listed.canReplaceMembers(edit, room1))
+        val latestRead = RoomThreadReducer.finishMemberRead(reopened, 12, sameTurn)
+        val slowPage = RoomThreadReducer.displayDetail(latestRead, room1, preserveMembers = true)
+        assertFalse(requireNotNull(slowPage.memberRead).changed)
+        assertEquals(sameTurn.members, slowPage.room?.members)
         val listedDuringRead = RoomThreadReducer.observeRoomList(reopened, listOf(newer))
         assertNull(RoomThreadReducer.finishMemberRead(listedDuringRead, 12, saved).memberRead?.source)
         assertEquals(newer, RoomThreadReducer.finishMemberRead(listedDuringRead, 12, newer).memberRead?.source)
@@ -1489,6 +1504,9 @@ class RoomOwnerCardsViewModelAndReducerTest {
         incoming.complete(detail)
         runCurrent()
         assertTrue(requireNotNull(vm.state.value.memberSaves[room1.roomId]).changed)
+        assertTrue(vm.state.value.room?.ownerCards.isNullOrEmpty())
+        progress.complete(Unit)
+        runCurrent()
         assertEquals(detail.ownerCards, vm.state.value.room?.ownerCards)
         assertTrue(vm.state.value.room?.messages.orEmpty().any { it.messageId == "new-detail" })
         preflight.complete(room1)

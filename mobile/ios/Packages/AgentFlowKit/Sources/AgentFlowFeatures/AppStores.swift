@@ -157,7 +157,6 @@ final class RoomReadOrder {
 
     func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
         guard acceptsDetail(ticket), store?.state.roomId == incoming.id else { return nil }
-        observe(incoming)
         let live = store?.state.room
         let resolved: RoomSummary
         if current.usage == ticket.usage {
@@ -290,12 +289,13 @@ public final class AppStores {
     static func handleFetchCompletedUsageEffect(
         roomId: String,
         roomRepo: LiveAgentFlowRepository,
+        onDetail: (@MainActor @Sendable (RoomSummary) -> Void)? = nil,
         isCurrent: @escaping @MainActor () -> Bool,
         notifyIfUnauthorized: @escaping @MainActor (Error) -> Void,
         dispatch: @escaping @MainActor (RoomDetailIntent) -> Void
     ) async {
         do {
-            let snapshot = try await roomRepo.loadRoom(roomId: roomId, isCompletionRefresh: true).room
+            let snapshot = try await roomRepo.loadRoom(roomId: roomId, isCompletionRefresh: true, onDetail: onDetail).room
             guard isCurrent() else { return }
             dispatch(.completedUsageLoaded(snapshot))
         } catch {
@@ -969,6 +969,8 @@ public final class AppStores {
                             coordinatorBotId: coordinatorBotId,
                             starterPrompt: starterPrompt
                         )
+                        guard scope.isCurrent, botConnectionIsCurrent() else { return }
+                        roomReads.observe(room)
                         dispatch(.roomCreated(room))
                     } catch {
                         notifyIfUnauthorized(error)
@@ -990,6 +992,10 @@ public final class AppStores {
                 guard connection == selfRoomConnection.current else { return }
                 if let latest = botsStore.state.rooms.first(where: { $0.id == room.id }), latest.turnSeq > room.turnSeq { return }
                 botsStore.send(.roomUpserted(room))
+            }
+            let observeDetail: @MainActor @Sendable (RoomSummary) -> Void = { incoming in
+                guard scope.isCurrent, connection == selfRoomConnection.current else { return }
+                roomReads.observe(incoming)
             }
             let read = roomReads.start(effect)
             Task {
@@ -1015,7 +1021,9 @@ public final class AppStores {
                         if connection == selfRoomConnection.current { deliveryChanges[id, default: 0] += 1 }
                     }
                     do {
-                        let room = try await roomRepo.deliverRoomMessage(context, request: request, retry: retry)
+                        let room = try await roomRepo.deliverRoomMessage(
+                            context, request: request, retry: retry, onDetail: observeDetail
+                        )
                         guard await current(context) else { return }
                         dispatch(.messageSent(room, roomId: id))
                         updateRoomList(room)
@@ -1044,6 +1052,7 @@ public final class AppStores {
                     await Self.handleFetchCompletedUsageEffect(
                         roomId: roomId,
                         roomRepo: roomRepo,
+                        onDetail: observeDetail,
                         isCurrent: { connection == selfRoomConnection.current && roomReads.acceptsUsage(read) },
                         notifyIfUnauthorized: notifyIfUnauthorized,
                         dispatch: {
@@ -1055,12 +1064,9 @@ public final class AppStores {
                     )
                 case .fetchMembers(let roomId, let request):
                     do {
-                        let incoming = try await roomRepo.loadRoom(roomId: roomId).room
+                        let incoming = try await roomRepo.loadRoom(roomId: roomId, onDetail: observeDetail).room
                         guard scope.isCurrent, connection == selfRoomConnection.current else { return }
-                        guard roomReads.store?.state.memberRead?.id == request else {
-                            if roomReads.store?.state.memberSaves[roomId] != nil { roomReads.observe(incoming) }
-                            return
-                        }
+                        guard roomReads.store?.state.memberRead?.id == request else { return }
                         dispatch(.receivedMembers(request: request, room: incoming))
                         if roomReads.store?.state.memberRead?.source != nil {
                             roomReads.recordMembers()
@@ -1082,11 +1088,10 @@ public final class AppStores {
                                 limit: RoomDetailState.defaultMessagePageSize
                             )
                         }
-                        async let roomTask = roomRepo.loadRoom(roomId: roomId)
+                        async let roomTask = roomRepo.loadRoom(roomId: roomId, onDetail: observeDetail)
                         async let pageTask = fetchFirstPage()
                         let (incoming, context) = try await roomTask
                         guard scope.isCurrent, connection == selfRoomConnection.current else { return }
-                        roomReads.observe(incoming)
                         let page = await pageTask
                         var pending: PendingRoomDelivery?
                         if let context { pending = try await roomRepo.pendingRoomMessage(context) }
@@ -1201,6 +1206,7 @@ public final class AppStores {
                 case .postStop(let roomId):
                     do {
                         let room = try await botRepo.stopRoom(roomId: roomId)
+                        guard scope.isCurrent, connection == selfRoomConnection.current else { return }
                         dispatch(.roomStopped(room, roomId: roomId))
                         updateRoomList(room)
                     } catch {
@@ -1210,6 +1216,7 @@ public final class AppStores {
                 case .postStopBot(let roomId, let botId):
                     do {
                         let room = try await botRepo.stopRoom(roomId: roomId, botId: botId)
+                        guard scope.isCurrent, connection == selfRoomConnection.current else { return }
                         dispatch(.roomStopped(room, roomId: roomId))
                         updateRoomList(room)
                     } catch {
@@ -1223,8 +1230,10 @@ public final class AppStores {
                             cardId: cardId,
                             actionKind: actionKind,
                             optionId: optionId,
-                            params: params
+                            params: params,
+                            onDetail: observeDetail
                         )
+                        guard scope.isCurrent, connection == selfRoomConnection.current else { return }
                         dispatch(.ownerCardCommitted(cardId: cardId, result: result, roomId: roomId))
                         updateRoomList(result.room)
                     } catch {
@@ -1256,7 +1265,7 @@ public final class AppStores {
                     guard roomReads.store?.state.memberSaves[roomId]?.id == request else { return }
                     do {
                         if botIds != nil {
-                            let snapshot = try await roomRepo.loadRoom(roomId: roomId).room
+                            let snapshot = try await roomRepo.loadRoom(roomId: roomId, onDetail: observeDetail).room
                             guard scope.isCurrent, connection == selfRoomConnection.current,
                                   let current = roomReads.store?.state, current.memberSaves[roomId]?.id == request else { return }
                             guard current.canReplaceMembers(request: request, snapshot: snapshot) else {
@@ -1277,11 +1286,25 @@ public final class AppStores {
                               let pending = roomReads.store?.state.memberSaves[roomId], pending.id == request else { return }
                         deliveryChanges[roomId, default: 0] += 1
                         dispatch(.roomUpdated(room, request: request))
-                        guard !pending.changed, room.turnSeq >= source.turnSeq else { return }
-                        if roomReads.store?.state.roomId == roomId, roomReads.store?.state.needsMemberRefresh == true { return }
-                        if let latest = roomReads.store?.state.room, latest.id == roomId {
+                        let previous = botsStore.state.rooms.first { $0.id == roomId }
+                        let detail = roomReads.store?.state
+                        if pending.changed || room.turnSeq < source.turnSeq || (detail?.roomId == roomId && detail?.needsMemberRefresh == true) {
+                            do {
+                                let rooms = try await botRepo.fetchRooms()
+                                guard scope.isCurrent, connection == selfRoomConnection.current else { return }
+                                roomReads.store?.send(.observedRooms(rooms))
+                                guard let refreshed = rooms.first(where: { $0.id == roomId }),
+                                      refreshed.turnSeq >= room.turnSeq, refreshed.turnSeq >= source.turnSeq else { return }
+                                let latest = botsStore.state.rooms.first { $0.id == roomId }
+                                if latest == previous || (latest?.turnSeq ?? -1) < refreshed.turnSeq {
+                                    updateRoomList(refreshed)
+                                }
+                            } catch {
+                                if connection == selfRoomConnection.current { notifyIfUnauthorized(error) }
+                            }
+                        } else if let latest = detail?.room, latest.id == roomId {
                             updateRoomList(latest)
-                        } else if botsStore.state.rooms.first(where: { $0.id == roomId }).map({ $0.turnSeq < room.turnSeq }) ?? true {
+                        } else if previous.map({ $0.turnSeq < room.turnSeq }) ?? true {
                             updateRoomList(room)
                         }
                     } catch {

@@ -44,7 +44,8 @@ final class RoomReplyProgressTests: XCTestCase {
     func testDetailDuringEditKeepsProgressAndPreventsReplacingObservedMembers() throws {
         let base = RoomSummary(
             id: "r", name: "방", mode: "normal", state: "COMPLETED", memberCount: 2, maxHops: 8,
-            turnSeq: 7, activeChainId: "c", members: ["a", "b"]
+            turnSeq: 7, activeChainId: "c", members: ["a", "b"],
+            messages: [RoomMessage(messageId: "one", roomId: "r", senderRole: .user, content: "진행 중")]
         )
         let store = RoomDetailStore(initialState: RoomDetailState(roomId: "r", room: base), reducer: RoomDetailReducer()) { _, _ in }
         let order = RoomReadOrder()
@@ -59,12 +60,25 @@ final class RoomReplyProgressTests: XCTestCase {
         _ = order.start(.fetchCompletedUsage(roomId: "r"))
         var extra = base.applying(RoomSummaryPatch(roomId: "r", members: ["a", "b", "c"]))
         extra.replyProgress = try make(true, true)
+        order.observe(extra)
         let detail = try XCTUnwrap(order.resolve(extra, for: ticket))
         store.send(.loaded(detail))
         XCTAssertEqual(store.state.room?.replyProgress?.label, "답장 완료 4/4")
         XCTAssertFalse(store.state.canReplaceMembers(request: request, snapshot: base))
         XCTAssertEqual(store.state.memberRead?.changed, true)
         XCTAssertEqual(store.state.memberRead?.source, base)
+        store.send(.closeMembers(request: request))
+        store.send(.updateFailed("다시 확인", request: request, conflict: true))
+        let slow = order.start(.fetchRoom(roomId: "r"))
+        order.observe(base)
+        let fresh = UUID()
+        store.send(.readMembers(roomId: "r", request: fresh))
+        store.send(.receivedMembers(request: fresh, room: extra))
+        order.recordMembers()
+        let late = try XCTUnwrap(order.resolve(base, for: slow))
+        store.send(.loaded(late))
+        XCTAssertEqual(store.state.room?.members, extra.members)
+        XCTAssertEqual(store.state.memberRead?.changed, false)
     }
 
     @MainActor

@@ -806,6 +806,22 @@ class MobileParityViewModelsAndWorkingCardTest {
 
         vm.editMembers(true)
         runCurrent()
+        val previousCheck = CompletableDeferred<RoomSummary>()
+        nextRead = previousCheck
+        vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
+        runCurrent()
+        vm.editMembers(false)
+        vm.editMembers(true)
+        runCurrent()
+        assertEquals(beforeEdit, vm.state.value.memberRead?.source)
+        previousCheck.complete(beforeEdit.copy(members = beforeEdit.members + "bot-other", memberCount = 3))
+        runCurrent()
+        assertEquals(0, updates)
+        assertFalse(vm.state.value.isUpdating)
+        assertTrue(requireNotNull(vm.state.value.memberRead).changed)
+        assertNull(vm.state.value.memberSaveError)
+        vm.editMembers(true)
+        runCurrent()
         val closing = CompletableDeferred<RoomSummary>()
         nextRead = closing
         vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))

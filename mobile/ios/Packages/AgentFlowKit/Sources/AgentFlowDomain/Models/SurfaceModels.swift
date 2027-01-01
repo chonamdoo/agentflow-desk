@@ -2123,34 +2123,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             if lDate != rDate { return lDate < rDate }
             return lhs.messageId < rhs.messageId
         }
-        return RoomSummary(
-            id: id,
-            name: name,
-            mode: mode,
-            state: state,
-            memberCount: memberCount,
-            maxHops: maxHops,
-            coordinatorBotId: coordinatorBotId,
-            turnOwner: turnOwner,
-            turnSeq: turnSeq,
-            hopCount: hopCount,
-            standupNextIndex: standupNextIndex,
-            policyEpoch: policyEpoch,
-            taint: taint,
-            starterPrompt: starterPrompt,
-            haltReason: haltReason,
-            activeChainId: activeChainId,
-            interruptRequested: interruptRequested,
-            inRoomHandoff: inRoomHandoff,
-            members: members,
-            memberDetails: memberDetails,
-            messages: merged,
-            activeChainTokensUsed: activeChainTokensUsed,
-            activeChainTokenBudget: activeChainTokenBudget,
-            ownerCards: ownerCards,
-            workspacePath: workspacePath,
-            workspaceLabel: workspaceLabel
-        )
+        return withMessages(merged)
     }
 }
 

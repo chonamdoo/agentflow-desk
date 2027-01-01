@@ -40,6 +40,7 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.RoomEditConflict
+import com.agentflow.mobile.domain.repository.RoomDetailObserver
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.isForbiddenScopeCode
@@ -390,6 +391,7 @@ class RoomRepositoryImpl @Inject constructor(
         }
         val room = DeskMappers.decodeRoomPayload(body)
         require(room.roomId == roomId) { "다른 방의 응답입니다" }
+        kotlin.coroutines.coroutineContext[RoomDetailObserver]?.receive?.invoke(room)
         val scope = ((body["roomSendScope"] ?: (body["room"] as? JsonObject)?.get("roomSendScope")) as? JsonPrimitive)
             ?.content?.takeIf { it.length == 64 && !endpoint.bearerToken.isNullOrBlank() }
         val key = scope?.let { RoomDeliveryKey(host, endpoint, roomId, it) }

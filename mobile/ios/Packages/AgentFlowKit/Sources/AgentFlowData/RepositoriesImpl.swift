@@ -280,7 +280,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func loadRoom(
-        roomId: String, isCompletionRefresh: Bool = false
+        roomId: String, isCompletionRefresh: Bool = false,
+        onDetail: (@MainActor @Sendable (RoomSummary) -> Void)? = nil
     ) async throws -> (room: RoomSummary, delivery: RoomDeliveryContext?) {
         let (profile, token) = try await profileStore.roomCredentials()
         let encodedRoom = try encodedSegment(roomId, field: "roomId")
@@ -291,6 +292,11 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         )
         guard dto.room.roomId == roomId else { throw DomainError.invalidInput("다른 방의 응답이에요.") }
         var room = SurfaceMapper.room(dto.room)
+        if let onDetail {
+            let active = try await profileStore.roomCredentials()
+            guard active.profile == profile, active.token == token else { throw DomainError.noActiveProfile }
+            await onDetail(room)
+        }
         if let detail = dto.room.replyProgress, detail.matches(room.activeChainId),
            let chain = try? encodedSegment(detail.chainId, field: "chainId") {
             let pinned: RoomReplyEnvelope?
@@ -593,7 +599,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
 
     private func reconcileRoomDelivery(
         _ context: RoomDeliveryContext,
-        requestId: String
+        requestId: String,
+        onDetail: (@MainActor @Sendable (RoomSummary) -> Void)?
     ) async throws -> RoomDeliveryReconciliation {
         let (profile, token) = try await profileStore.roomCredentials()
         guard let active = try? RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope),
@@ -620,6 +627,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             )
         }
         let summary = SurfaceMapper.room(dto.room)
+        await onDetail?(summary)
         let heldStates: Set<String> = ["unknown", "reserved"]
         let confirmedStates: Set<String> = ["accepted", "executed", "confirmed", "completed"]
         let deliveryEntries: [RoomDeliveryStateDTO] =
@@ -655,7 +663,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     public func deliverRoomMessage(
         _ context: RoomDeliveryContext,
         request: SendRoomMessageRequestDTO? = nil,
-        retry: PendingRoomDelivery? = nil
+        retry: PendingRoomDelivery? = nil,
+        onDetail: (@MainActor @Sendable (RoomSummary) -> Void)? = nil
     ) async throws -> RoomSummary {
         let key = try await deliveryKey(context)
         let encodedRoom = try encodedSegment(context.roomId, field: "roomId")
@@ -667,7 +676,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             reconcileHandler = nil
         } else {
             reconcileHandler = { @Sendable [self] requestId in
-                try await self.reconcileRoomDelivery(context, requestId: requestId)
+                try await self.reconcileRoomDelivery(context, requestId: requestId, onDetail: onDetail)
             }
         }
         return try await profileStore.roomOutbox.deliver(
@@ -690,7 +699,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 classifyRoomRefusal: true
             )
             guard dto.room.roomId == context.roomId else { throw DomainError.invalidInput("다른 방의 응답이에요.") }
-            return SurfaceMapper.room(dto.room)
+            let room = SurfaceMapper.room(dto.room)
+            if let onDetail, await isCurrentDelivery(context) { await onDetail(room) }
+            return room
         }
     }
 
@@ -730,6 +741,19 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         optionId: String?,
         params: [String: String]?
     ) async throws -> RoomCardCommitResult {
+        try await commitRoomCard(
+            roomId: roomId, cardId: cardId, actionKind: actionKind, optionId: optionId, params: params, onDetail: { _ in }
+        )
+    }
+
+    public func commitRoomCard(
+        roomId: String,
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: [String: String]?,
+        onDetail: @escaping @MainActor @Sendable (RoomSummary) -> Void
+    ) async throws -> RoomCardCommitResult {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 카드 작업을 실행할 수 없습니다.")
@@ -750,7 +774,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         if let room = dto.room {
             resolvedRoom = SurfaceMapper.room(room)
         } else {
-            resolvedRoom = try await fetchRoomDetail(roomId: roomId)
+            resolvedRoom = try await loadRoom(roomId: roomId, onDetail: onDetail).room
         }
         return RoomCardCommitResult(
             room: resolvedRoom,

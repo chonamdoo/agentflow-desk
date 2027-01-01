@@ -20,6 +20,7 @@ import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.mvi.isConnectivityErrorMessage
 import com.agentflow.mobile.domain.repository.AccessForbiddenException
 import com.agentflow.mobile.domain.repository.RoomEditConflict
+import com.agentflow.mobile.domain.repository.RoomDetailObserver
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
@@ -29,6 +30,7 @@ import java.io.IOException
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toPersistentMap
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
@@ -106,7 +108,14 @@ class RoomThreadViewModel @Inject constructor(
             val revision = deliveryRevision
             val initialMembers = memberRevision
             val (roomResult, pageResult) = coroutineScope {
-                val roomDeferred = async { roomRepository.openThread(roomId) }
+                val observer = detailObserver(roomId)
+                val roomDeferred = async(observer) {
+                    roomRepository.openThread(roomId).onSuccess { snapshot ->
+                        if (snapshot.context?.let(roomRepository::isCurrentDelivery) != false) {
+                            observer.receive(snapshot.room)
+                        }
+                    }
+                }
                 val pageDeferred = async {
                     roomRepository.listRoomMessagesPage(
                         roomId = roomId,
@@ -114,14 +123,7 @@ class RoomThreadViewModel @Inject constructor(
                         limit = RoomRepository.DEFAULT_ROOM_MESSAGES_PAGE_SIZE,
                     )
                 }
-                val detail = roomDeferred.await()
-                ensureActive()
-                detail.getOrNull()?.let { snapshot ->
-                    if (snapshot.context?.let(roomRepository::isCurrentDelivery) != false) {
-                        observeRoomList(listOf(snapshot.room))
-                    }
-                }
-                detail to pageDeferred.await()
+                roomDeferred.await() to pageDeferred.await()
             }
             ensureActive()
             if (mutableState.value.roomId != roomId) return@launch
@@ -151,7 +153,7 @@ class RoomThreadViewModel @Inject constructor(
                     val pageFailure = pageResult.exceptionOrNull()
                     val pageForbidden = pageFailure is AccessForbiddenException || pageFailure is SecurityException
                     val transientPageFailure = pageFailure != null && pageFailure !is UnsupportedOperationException
-                    mutableState.value = RoomThreadReducer.loaded(
+                    mutableState.value = RoomThreadReducer.displayDetail(
                         state = clean.copy(
                             delivery = context,
                             pending = if (clean.isSending) clean.pending else thread.pending,
@@ -456,7 +458,7 @@ class RoomThreadViewModel @Inject constructor(
         val sentIds = attachments.mapTo(mutableSetOf()) { it.id }
         val clearedHeld = if (retry != null) current.heldExecutions.toPersistentMap().removing(retry.id) else current.heldExecutions
         mutableState.value = RoomThreadReducer.sendStarted(current.copy(heldExecutions = clearedHeld), attachments.size, roomId)
-        viewModelScope.launch {
+        viewModelScope.launch(detailObserver(roomId)) {
             val result = when {
                 submission != null -> roomRepository.submit(context, submission)
                 confirmedResumeToken != null -> roomRepository.resumePendingDelivery(context, requireNotNull(retry), confirmedResumeToken)
@@ -536,7 +538,8 @@ class RoomThreadViewModel @Inject constructor(
         val cleanCardId = card.cardId.trim()
         if (cleanCardId.isEmpty() || !RoomThreadReducer.canCommitCard(current, card, nowEpochMs)) return
         mutableState.value = RoomThreadReducer.cardCommitStarted(current, cleanCardId, roomId = roomId)
-        viewModelScope.launch {
+        val epoch = connection
+        viewModelScope.launch(detailObserver(roomId)) {
             roomRepository.commitRoomCard(
                 roomId = roomId,
                 cardId = cleanCardId,
@@ -545,6 +548,7 @@ class RoomThreadViewModel @Inject constructor(
                 params = params,
             )
                 .onSuccess { result ->
+                    if (epoch != connection) return@onSuccess
                     mutableState.value = RoomThreadReducer.cardCommitSucceeded(
                         state = mutableState.value,
                         cardId = cleanCardId,
@@ -581,6 +585,7 @@ class RoomThreadViewModel @Inject constructor(
                     messageChannel.trySend(feedback)
                 }
                 .onFailure { error ->
+                    if (epoch != connection) return@onFailure
                     if (error is RoomCardRemoteSettledException) {
                         mutableState.value = RoomThreadReducer.cardCommitSettledRemotely(
                             state = mutableState.value,
@@ -591,8 +596,13 @@ class RoomThreadViewModel @Inject constructor(
                         )
                         if (mutableState.value.roomId == roomId) {
                             messageChannel.trySend(error.message)
-                            roomRepository.getRoom(roomId).onSuccess { refreshed ->
-                                mutableState.value = RoomThreadReducer.loaded(mutableState.value, refreshed)
+                            val initialMembers = memberRevision
+                            readRoom(roomId).onSuccess { refreshed ->
+                                if (epoch == connection) {
+                                    mutableState.value = RoomThreadReducer.displayDetail(
+                                        mutableState.value, refreshed, preserveMembers = initialMembers != memberRevision,
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -621,6 +631,22 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
+    private fun detailObserver(roomId: String): RoomDetailObserver {
+        val epoch = connection
+        var received = false
+        return RoomDetailObserver { incoming ->
+            if (!received && connection == epoch && incoming.roomId == roomId) {
+                received = true
+                observeRoomList(listOf(incoming))
+            }
+        }
+    }
+
+    private suspend fun readRoom(roomId: String): Result<RoomSummary> {
+        val observer = detailObserver(roomId)
+        return withContext(observer) { roomRepository.getRoom(roomId) }.onSuccess(observer.receive)
+    }
+
     fun observeRoomList(rooms: List<RoomSummary>) {
         mutableState.value = RoomThreadReducer.observeRoomList(mutableState.value, rooms)
     }
@@ -637,7 +663,7 @@ class RoomThreadViewModel @Inject constructor(
         val request = ++memberRequest
         mutableState.value = RoomThreadReducer.startMemberRead(current, request)
         memberReadJob = viewModelScope.launch {
-            val result = roomRepository.getRoom(roomId)
+            val result = readRoom(roomId)
             ensureActive()
             val active = mutableState.value
             if (active.memberRead?.request != request || active.roomId != roomId) return@launch
@@ -676,7 +702,7 @@ class RoomThreadViewModel @Inject constructor(
         val activeConnection = connection
         mutableState.value = RoomThreadReducer.updateStarted(current, roomId = roomId)
         viewModelScope.launch {
-            val checked = if (botIds != null) roomRepository.getRoom(roomId) else null
+            val checked = if (botIds != null) readRoom(roomId) else null
             if (connection != activeConnection) return@launch
             ensureActive()
             val conflict = checked?.getOrNull()?.let { !mutableState.value.canReplaceMembers(edit, it) } == true
@@ -732,15 +758,18 @@ class RoomThreadViewModel @Inject constructor(
         val roomId = current.roomId ?: current.room?.roomId ?: return
         if (roomId in current.stoppingRoomIds || current.isStopping) return
         mutableState.value = RoomThreadReducer.stopStarted(current, roomId = roomId)
+        val epoch = connection
         viewModelScope.launch {
             roomRepository.stopRoom(roomId = roomId, reason = reason, botId = botId)
                 .onSuccess { updated ->
+                    if (epoch != connection) return@onSuccess
                     mutableState.value = RoomThreadReducer.stopSucceeded(mutableState.value, updated, roomId, current.room)
                     mutatedChannel.trySend(roomId)
                     val feedback = if (botId.isNullOrBlank()) "그룹 대화를 멈췄습니다" else "선택한 봇과 그룹 대화를 멈췄습니다"
                     messageChannel.trySend(feedback)
                 }
                 .onFailure { error ->
+                    if (epoch != connection) return@onFailure
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화를 멈추지 못했습니다")
                     mutableState.value = RoomThreadReducer.stopFailed(
                         state = mutableState.value,

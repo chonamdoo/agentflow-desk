@@ -841,6 +841,8 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(conflict.effects, [.fetchRoom(roomId: room.id)])
         let fresh = reducer.reduce(state: conflict.state, intent: .loaded(otherDevice))
         XCTAssertFalse(fresh.state.needsMemberRefresh)
+        let reopenedAfterConflict = reducer.reduce(state: fresh.state, intent: .readMembers(roomId: room.id, request: UUID()))
+        XCTAssertNil(reopenedAfterConflict.state.memberSaveError)
         for original in [room, realtimeBumpedRoom] {
             let begin = reducer.reduce(
                 state: RoomDetailState(roomId: room.id, room: original),
@@ -865,6 +867,15 @@ final class MviReducersTests: XCTestCase {
             memberCount: 3, maxHops: 4, coordinatorBotId: "bot-2", turnSeq: room.turnSeq,
             members: room.members + ["bot-4"]
         )
+        let card = reducer.reduce(
+            state: elsewhere.state,
+            intent: .ownerCardCommitted(cardId: "approval", result: RoomCardCommitResult(room: extra))
+        )
+        XCTAssertEqual(card.state.room, elsewhere.state.room)
+        XCTAssertFalse(card.state.canReplaceMembers(request: request, snapshot: room))
+        let closedConflict = reducer.reduce(state: dismissed.state, intent: .updateFailed("다시 확인", request: request, conflict: true))
+        XCTAssertTrue(closedConflict.state.needsMemberRefresh)
+        XCTAssertEqual(closedConflict.effects, [.fetchRoom(roomId: room.id)])
         let listed = reducer.reduce(state: elsewhere.state, intent: .observedRooms([extra]))
         let staleList = reducer.reduce(state: listed.state, intent: .observedRooms([room]))
         XCTAssertFalse(staleList.state.canReplaceMembers(request: request, snapshot: room))

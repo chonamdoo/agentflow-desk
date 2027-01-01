@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.RoomDetailObserver
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runTest
@@ -47,6 +48,7 @@ class RoomOwnerCardsAndParityTest {
     fun replyProgressRequiresAnAuthorizedReadOfTheSameChain() = runTest {
         val evidence = """{"chainId":"c","complete":true,"pairs":[{"originMessageId":"q","recipientId":"b","executed":true,"handedOff":false,"replyMessageId":"a"}]}"""
         val requests = mutableListOf<Pair<String, String>>()
+        var observedId: String? = null
         val api = object : StubApiService() {
             override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> {
                 val base = """{"roomId":"$roomId","name":"readable","activeChainId":"c","replyProgress":$evidence}"""
@@ -54,6 +56,7 @@ class RoomOwnerCardsAndParityTest {
             }
 
             override suspend fun getRoomReplyProgress(roomId: String, chainId: String, binding: HostBinding): Response<JsonObject> {
+                assertEquals(roomId, observedId)
                 requests += roomId to chainId
                 val body = when (roomId) {
                     "denied" -> return Response.error(404, "{}".toResponseBody("application/json".toMediaType()))
@@ -70,7 +73,9 @@ class RoomOwnerCardsAndParityTest {
         val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
         val ids = listOf("ok", "denied", "other", "missing")
         for (id in ids) {
-            val room = repo.openThread(id).getOrThrow().room
+            val room = kotlinx.coroutines.withContext(RoomDetailObserver { observedId = it.roomId }) {
+                repo.openThread(id).getOrThrow().room
+            }
             assertEquals("readable", room.name)
             assertEquals(if (id == "ok") "답장 완료 1/1" else null, room.replyProgress?.label)
         }
