@@ -1313,6 +1313,20 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
         missing_aff.is_empty() && extra_aff.is_empty(),
         "lock vs AFFINITIES drift: missing={missing_aff:?}, extra={extra_aff:?}"
     );
+    for withdrawn_id in ["grilling", "plan-reviewer"] {
+        assert!(
+            !lock_ids.contains(withdrawn_id),
+            "{withdrawn_id} must be revoked in skills.lock.json"
+        );
+        assert!(
+            !pub_ids.contains(withdrawn_id),
+            "{withdrawn_id} must be excluded from publish.config.json"
+        );
+        assert!(
+            !aff_ids.contains(withdrawn_id),
+            "{withdrawn_id} must be excluded from AFFINITIES"
+        );
+    }
 
     for (id, pub_ver) in &pub_map {
         assert_eq!(
@@ -1322,7 +1336,95 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
         );
     }
 
+    for notice in af_skill_bundle::withdrawn_skills::WITHDRAWN_SKILLS {
+        let matching: Vec<_> = releases.iter().filter(|r| r.id == notice.id).collect();
+        assert!(
+            !matching.is_empty(),
+            "withdrawn skill {} must exist in skills.lock.json",
+            notice.id
+        );
+        assert!(
+            matching.iter().all(|r| r.release.revoked),
+            "every release of withdrawn skill {} must be revoked in skills.lock.json",
+            notice.id
+        );
+    }
     let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
+    for withdrawn_id in ["grilling", "plan-reviewer"] {
+        let missing = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "skills_get", "arguments": { "id": withdrawn_id } }
+            }))
+            .expect("withdrawn skills_get");
+        assert_eq!(missing["error"]["code"], -32602, "id={withdrawn_id}");
+        let msg = missing["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("withdrawn") && msg.contains("Replacement:"),
+            "withdrawn skills_get must explain reason and replacement for {withdrawn_id}: {msg}"
+        );
+        let native_missing = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "skills/get",
+                "params": { "uri": format!("skill://desk/releases/1.0.0/{withdrawn_id}/SKILL.md") }
+            }))
+            .expect("withdrawn native skills/get");
+        assert_eq!(native_missing["error"]["code"], -32602, "id={withdrawn_id}");
+        let native_msg = native_missing["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            native_msg.contains("withdrawn") && native_msg.contains("Replacement:"),
+            "withdrawn skills/get must explain reason and replacement for {withdrawn_id}: {native_msg}"
+        );
+        for uri in [
+            format!("skill://desk/{withdrawn_id}/1.0.0/SKILL.md"),
+            format!("skill://desk/releases/1.0.0/{withdrawn_id}/SKILL.md"),
+        ] {
+            let res_missing = wire
+                .dispatch_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": { "uri": uri }
+                }))
+                .expect("withdrawn resources/read");
+            assert_eq!(res_missing["error"]["code"], -32602, "uri={uri}");
+            let res_msg = res_missing["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                res_msg.contains("withdrawn") && res_msg.contains("Replacement:"),
+                "withdrawn resources/read must explain reason and replacement for {uri}: {res_msg}"
+            );
+        }
+    }
+    let mut cursor: Option<String> = None;
+    let mut listed_ids: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let params = match &cursor {
+            Some(c) => json!({ "name": "skills_list", "arguments": { "cursor": c } }),
+            None => json!({ "name": "skills_list", "arguments": {} }),
+        };
+        let page = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": params
+            }))
+            .expect("skills_list");
+        let sc = &page["result"]["structuredContent"];
+        for entry in sc["skills"].as_array().expect("skills array") {
+            listed_ids.insert(entry["id"].as_str().expect("id").to_string());
+        }
+        cursor = sc["nextCursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(!listed_ids.contains("grilling"));
+    assert!(!listed_ids.contains("plan-reviewer"));
     for (id, expected_ver) in [
         ("a2ui-express", "1.0.1"),
         ("app-qa", "1.0.0"),
