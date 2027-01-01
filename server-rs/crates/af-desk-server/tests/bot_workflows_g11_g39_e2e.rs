@@ -5095,6 +5095,113 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
         }
     }
 
+    let (skills_st, skills_body) = h
+        .req(Method::GET, &format!("/api/bots/{bot_id}/skills"), None)
+        .await;
+    assert_eq!(skills_st, StatusCode::OK);
+    let listed_skills = skills_body["skills"].as_array().expect("skills array");
+    for withdrawn_id in ["grilling", "plan-reviewer"] {
+        let entry = listed_skills
+            .iter()
+            .find(|item| item["skillId"] == withdrawn_id)
+            .expect("withdrawn pin returned by HTTP");
+        assert!(
+            entry["withdrawn"]["reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "HTTP GET /api/bots/:id/skills must expose withdrawn.reason for {withdrawn_id}: {entry}"
+        );
+        assert!(
+            entry["withdrawn"]["replacement"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "HTTP GET /api/bots/:id/skills must expose withdrawn.replacement for {withdrawn_id}: {entry}"
+        );
+    }
+
+    let custom_bot_id = create_test_bot(&h, "bot-custom-grilling").await;
+    let custom_tree = sha256_lower_hex(b"user-custom-grilling-content");
+    let custom_now = now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+             VALUES (?1, 'grilling', 'abcdef0123456789abcdef0123456789abcdef01', ?2, 'owner', ?3)",
+            af_desk_db::rusqlite::params![&custom_bot_id, &custom_tree, custom_now],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_skill_catalog (bot_id, skill_id, git_commit, tree_sha256, name, description, triggers_json, allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at) \
+             VALUES (?1, 'grilling', 'abcdef0123456789abcdef0123456789abcdef01', ?2, 'grilling', 'custom skill', '[]', '[]', '1.0.0', '[]', 28, 'owner', 'owner', ?3)",
+            af_desk_db::rusqlite::params![&custom_bot_id, &custom_tree, custom_now],
+        )?;
+        Ok(())
+    })
+    .expect("seed custom grilling bot skill");
+    let (custom_st, custom_body) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{custom_bot_id}/skills"),
+            None,
+        )
+        .await;
+    assert_eq!(custom_st, StatusCode::OK);
+    let custom_entry = custom_body["skills"]
+        .as_array()
+        .expect("custom skills array")
+        .iter()
+        .find(|item| item["skillId"] == "grilling")
+        .expect("custom grilling skill returned");
+    assert!(
+        custom_entry.get("withdrawn").is_none(),
+        "custom same-id skill with different tree_sha256 must not be marked withdrawn: {custom_entry}"
+    );
+
+    let (wf_create_st, wf_created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "name": "Withdrawn Skill Workflow",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "skillIds": ["grilling"],
+                "steps": [{ "kind": "ai", "stepName": "w_ai", "goalPrompt": "Run with grilling", "outputKey": "out" }]
+            })),
+        )
+        .await;
+    assert_eq!(wf_create_st, StatusCode::CREATED, "wf create: {wf_created}");
+    let withdrawn_wf_id = wf_created["workflow"]["workflowId"]
+        .as_str()
+        .or_else(|| wf_created["workflowId"].as_str())
+        .expect("workflowId");
+    let (wf_run_st, wf_run_body) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{withdrawn_wf_id}/run"),
+            Some(json!({ "input": {} })),
+        )
+        .await;
+    assert_eq!(wf_run_st, StatusCode::CREATED, "wf run: {wf_run_body}");
+    let withdrawn_run_id = wf_run_body["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("workflowRunId");
+    let wf_exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&rt),
+        bots_root.clone(),
+        std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(|_| panic!("withdrawn workflow skill must not invoke model")),
+        }),
+        "exec-withdrawn",
+    );
+    let _ = wf_exec.drain_pending_handoffs(10, now_millis()).await;
+    let failed_trace = db.list_workflow_steps(withdrawn_run_id).expect("trace");
+    let failed_json = serde_json::to_string(&failed_trace).unwrap_or_default();
+    assert!(
+        failed_json.contains("workflow_skill_revoked"),
+        "workflow run trace must record workflow_skill_revoked: {failed_json}"
+    );
+
     drop(db);
     h.shutdown().await;
 }

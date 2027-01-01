@@ -1336,6 +1336,19 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
         );
     }
 
+    for notice in af_skill_bundle::withdrawn_skills::WITHDRAWN_SKILLS {
+        let matching: Vec<_> = releases.iter().filter(|r| r.id == notice.id).collect();
+        assert!(
+            !matching.is_empty(),
+            "withdrawn skill {} must exist in skills.lock.json",
+            notice.id
+        );
+        assert!(
+            matching.iter().all(|r| r.release.revoked),
+            "every release of withdrawn skill {} must be revoked in skills.lock.json",
+            notice.id
+        );
+    }
     let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
     for withdrawn_id in ["grilling", "plan-reviewer"] {
         let missing = wire
@@ -1366,6 +1379,25 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
             native_msg.contains("withdrawn") && native_msg.contains("Replacement:"),
             "withdrawn skills/get must explain reason and replacement for {withdrawn_id}: {native_msg}"
         );
+        for uri in [
+            format!("skill://desk/{withdrawn_id}/1.0.0/SKILL.md"),
+            format!("skill://desk/releases/1.0.0/{withdrawn_id}/SKILL.md"),
+        ] {
+            let res_missing = wire
+                .dispatch_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": { "uri": uri }
+                }))
+                .expect("withdrawn resources/read");
+            assert_eq!(res_missing["error"]["code"], -32602, "uri={uri}");
+            let res_msg = res_missing["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                res_msg.contains("withdrawn") && res_msg.contains("Replacement:"),
+                "withdrawn resources/read must explain reason and replacement for {uri}: {res_msg}"
+            );
+        }
     }
     let mut cursor: Option<String> = None;
     let mut listed_ids: BTreeSet<String> = BTreeSet::new();

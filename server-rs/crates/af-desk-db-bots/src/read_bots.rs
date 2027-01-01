@@ -1366,6 +1366,30 @@ impl BotsDb<'_> {
     }
 
     pub fn list_bot_skills(&self, bot_id: &str) -> Result<Vec<Value>, DbError> {
+        fn attach_withdrawn_metadata(entry: &mut Value, skill_id: &str, tree_sha256: &str) {
+            let Some(notice) = af_skill_bundle::withdrawn_skills::withdrawn_skill_notice(skill_id)
+            else {
+                return;
+            };
+            let matches_revoked_release = af_skill_bundle::registry::reviewed_releases()
+                .ok()
+                .is_some_and(|releases| {
+                    releases.iter().any(|rel| {
+                        rel.id == skill_id
+                            && rel.release.revoked
+                            && rel.release.tree.sha256 == tree_sha256
+                    })
+                });
+            if matches_revoked_release && let Some(obj) = entry.as_object_mut() {
+                obj.insert(
+                    "withdrawn".to_string(),
+                    json!({
+                        "reason": notice.reason,
+                        "replacement": notice.replacement,
+                    }),
+                );
+            }
+        }
         self.with_conn(|conn| {
             let mut pin_rows = BTreeMap::new();
             {
@@ -1476,18 +1500,7 @@ impl BotsDb<'_> {
                         "pinnedBy": pinned_by,
                         "pinnedAt": pinned_at
                     });
-                    if let Some(notice) =
-                        af_skill_bundle::withdrawn_skills::withdrawn_skill_notice(&skill_id)
-                        && let Some(obj) = entry.as_object_mut()
-                    {
-                        obj.insert(
-                            "withdrawn".to_string(),
-                            json!({
-                                "reason": notice.reason,
-                                "replacement": notice.replacement,
-                            }),
-                        );
-                    }
+                    attach_withdrawn_metadata(&mut entry, &skill_id, pin_tree);
                     out.push(entry);
                 } else {
                     let mut entry = json!({
@@ -1506,18 +1519,7 @@ impl BotsDb<'_> {
                         "pinnedBy": pinned_by,
                         "pinnedAt": pinned_at
                     });
-                    if let Some(notice) =
-                        af_skill_bundle::withdrawn_skills::withdrawn_skill_notice(&skill_id)
-                        && let Some(obj) = entry.as_object_mut()
-                    {
-                        obj.insert(
-                            "withdrawn".to_string(),
-                            json!({
-                                "reason": notice.reason,
-                                "replacement": notice.replacement,
-                            }),
-                        );
-                    }
+                    attach_withdrawn_metadata(&mut entry, &skill_id, pin_tree);
                     out.push(entry);
                 }
             }

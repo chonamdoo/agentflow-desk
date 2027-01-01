@@ -135,7 +135,9 @@ pub fn handle_resources_read(catalog: &SkillCatalog, params: &Value) -> Result<V
         )
     })?;
     let Some(file) = catalog.get_file_by_uri(uri) else {
-        return Err((-32602, format!("Unknown resource URI: {uri}")));
+        let message = crate::catalog::withdrawn_error_for_uri(uri)
+            .unwrap_or_else(|| format!("Unknown resource URI: {uri}"));
+        return Err((-32602, message));
     };
     Ok(json!({
         "contents": [
