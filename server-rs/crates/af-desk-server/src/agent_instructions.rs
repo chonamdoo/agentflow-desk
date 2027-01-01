@@ -18,7 +18,7 @@ use af_skill_bundle::auto_resolve::{
     resolve_auto_skills_from_candidates,
 };
 use af_skill_bundle::fs_no_follow::{
-    append_line_no_follow, ensure_dir_chain_no_follow, open_regular_no_follow,
+    PinnedDirHandle, append_line_no_follow, ensure_dir_chain_no_follow, open_regular_no_follow,
     read_utf8_no_follow_ancestors,
 };
 use af_skill_bundle::registry::reviewed_releases;
@@ -126,6 +126,551 @@ pub fn load_active_response_style(data_dir: &Path) -> (ResponseStyleSettingsData
 }
 
 pub(crate) const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_CONFIG_FILE_BYTES: u64 = MAX_INSTRUCTIONS_BYTES;
+const DEFAULT_NEW_CONFIG_FILE_MODE: u32 = 0o600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedConfigMeta {
+    pub dev: u64,
+    pub ino: u64,
+    pub size_bytes: u64,
+    pub mtime_nanos: u128,
+    pub unix_mode: Option<u32>,
+    pub nlink: u64,
+}
+
+impl PinnedConfigMeta {
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino, nlink, unix_mode) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (
+                meta.dev(),
+                meta.ino(),
+                meta.nlink(),
+                Some(meta.permissions().mode()),
+            )
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, nlink, unix_mode) = (0, 0, 1, None);
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self {
+            dev,
+            ino,
+            size_bytes: meta.len(),
+            mtime_nanos,
+            unix_mode,
+            nlink,
+        }
+    }
+
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && self.size_bytes == other.size_bytes
+            && self.mtime_nanos == other.mtime_nanos
+            && self.nlink == other.nlink
+    }
+}
+
+pub struct PinnedConfigFile {
+    pub bytes: Vec<u8>,
+    pub snap: PinnedConfigMeta,
+}
+
+pub enum ConfigFileReadOutcome {
+    Missing,
+    File(PinnedConfigFile),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFileReadError {
+    pub status: http::StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ConfigFileReadError {
+    fn new(status: http::StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+pub enum ExpectedConfigBaseline {
+    AnyNonSymlink,
+    Missing,
+    MatchSnapshotAndSha {
+        snap: PinnedConfigMeta,
+        sha256: String,
+    },
+}
+
+pub enum ConfigWriteError {
+    Conflict(String),
+    Forbidden(String),
+    InvalidPath(String),
+    Io(String),
+}
+
+impl ConfigWriteError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Conflict(msg) | Self::Forbidden(msg) | Self::InvalidPath(msg) | Self::Io(msg) => {
+                msg
+            }
+        }
+    }
+}
+
+fn config_file_write_lock_map() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Weak<std::sync::Mutex<()>>>,
+> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn config_file_lock_key(target: &Path) -> String {
+    let resolved = af_protocol::policy::resolve_path_for_policy_strict(target)
+        .unwrap_or_else(|| target.to_path_buf());
+    af_protocol::policy::fold_path_case(&resolved.to_string_lossy())
+}
+
+pub fn with_config_file_write_lock<T>(target: &Path, f: impl FnOnce() -> T) -> T {
+    let key = config_file_lock_key(target);
+    let lock = {
+        let mut map = match config_file_write_lock_map().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let created = std::sync::Arc::new(std::sync::Mutex::new(()));
+            map.insert(key, std::sync::Arc::downgrade(&created));
+            created
+        }
+    };
+    let _guard = match lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    f()
+}
+
+fn is_forbidden_config_leaf_name(leaf: &str) -> bool {
+    let lower = leaf.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") {
+        return true;
+    }
+    if af_protocol::policy::is_forbidden_config_filename(leaf)
+        || crate::artifact_security::is_forbidden_secret_filename(leaf)
+    {
+        return true;
+    }
+    let folded = af_protocol::policy::fold_path_case(leaf);
+    crate::providers::registered_descriptors()
+        .flat_map(crate::providers::ProviderDescriptor::credential_file_names)
+        .any(|name| folded == af_protocol::policy::fold_path_case(name))
+}
+
+fn map_config_bundle_err(err: af_skill_bundle::SkillBundleError) -> ConfigFileReadError {
+    match err {
+        af_skill_bundle::SkillBundleError::Rejected { code, .. } => match code {
+            "symlink_rejected" | "non_regular_file" | "not_a_directory" => {
+                ConfigFileReadError::new(
+                    http::StatusCode::FORBIDDEN,
+                    "forbidden_file",
+                    "Non-regular or symlinked path rejected",
+                )
+            }
+            "path_escape" => ConfigFileReadError::new(
+                http::StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Path escapes root directory",
+            ),
+            _ => ConfigFileReadError::new(
+                http::StatusCode::FORBIDDEN,
+                "forbidden_file",
+                "File access rejected",
+            ),
+        },
+        af_skill_bundle::SkillBundleError::Io(io_err) => match io_err.kind() {
+            ErrorKind::NotFound => ConfigFileReadError::new(
+                http::StatusCode::NOT_FOUND,
+                "file_not_found",
+                "No such file",
+            ),
+            ErrorKind::PermissionDenied => ConfigFileReadError::new(
+                http::StatusCode::FORBIDDEN,
+                "forbidden_file",
+                "Permission denied",
+            ),
+            _ => ConfigFileReadError::new(
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                "file_read_failed",
+                format!("Failed to read file: {io_err}"),
+            ),
+        },
+        af_skill_bundle::SkillBundleError::Json(_) => ConfigFileReadError::new(
+            http::StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "File access failed",
+        ),
+    }
+}
+
+fn verify_strict_regular_single_link_meta(
+    meta: &fs::Metadata,
+) -> Result<PinnedConfigMeta, ConfigFileReadError> {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Only regular files are allowed",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let snap = PinnedConfigMeta::from_metadata(meta);
+        if snap.nlink != 1 {
+            return Err(ConfigFileReadError::new(
+                http::StatusCode::FORBIDDEN,
+                "forbidden_file",
+                "Files with multiple or zero hard links are rejected",
+            ));
+        }
+        Ok(snap)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Err(ConfigFileReadError::new(
+            http::StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Hard-link verification is unavailable on this platform",
+        ))
+    }
+}
+
+pub fn read_pinned_config_file(
+    base_dir: &Path,
+    normalized_rel: &str,
+    max_bytes: u64,
+) -> Result<ConfigFileReadOutcome, ConfigFileReadError> {
+    let trimmed = normalized_rel
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('\\') || seg.contains('\0') {
+            return Err(ConfigFileReadError::new(
+                http::StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "Path escapes root directory",
+            ));
+        }
+        segments.push(seg);
+    }
+    let Some(&leaf_name) = segments.last() else {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path must not be empty",
+        ));
+    };
+    if is_forbidden_config_leaf_name(leaf_name) {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Reading credential or daemon state files is not allowed",
+        ));
+    }
+    let base_meta = match fs::symlink_metadata(base_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(ConfigFileReadOutcome::Missing),
+        Err(err) => return Err(map_config_bundle_err(err.into())),
+    };
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Non-regular or symlinked path rejected",
+        ));
+    }
+    let canonical_base = match fs::canonicalize(base_dir) {
+        Ok(path) => path,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(ConfigFileReadOutcome::Missing),
+        Err(err) => return Err(map_config_bundle_err(err.into())),
+    };
+    let (root_handle, _) =
+        match PinnedDirHandle::open_trusted_root(&canonical_base).map_err(map_config_bundle_err) {
+            Ok(opened) => opened,
+            Err(err) if err.code == "file_not_found" => return Ok(ConfigFileReadOutcome::Missing),
+            Err(err) => return Err(err),
+        };
+    let root_id = root_handle.identity().map_err(map_config_bundle_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if root_id.dev != base_meta.dev() || root_id.ino != base_meta.ino() {
+            return Err(ConfigFileReadError::new(
+                http::StatusCode::FORBIDDEN,
+                "forbidden_file",
+                "Non-regular or symlinked path rejected",
+            ));
+        }
+    }
+    let (mut file, meta) = match root_handle
+        .traverse_and_open_regular_file_no_follow(&segments, |_, _| Ok(()))
+        .map_err(map_config_bundle_err)
+    {
+        Ok(opened) => opened,
+        Err(err) if err.code == "file_not_found" => return Ok(ConfigFileReadOutcome::Missing),
+        Err(err) => return Err(err),
+    };
+    let snap = verify_strict_regular_single_link_meta(&meta)?;
+    let recheck_meta = fs::symlink_metadata(base_dir).map_err(|_| {
+        ConfigFileReadError::new(
+            http::StatusCode::CONFLICT,
+            "file_changed",
+            "Project root changed during open",
+        )
+    })?;
+    if recheck_meta.file_type().is_symlink() || !recheck_meta.is_dir() {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Non-regular or symlinked path rejected",
+        ));
+    }
+    let (recheck_root, _) =
+        PinnedDirHandle::open_trusted_root(&canonical_base).map_err(map_config_bundle_err)?;
+    let recheck_id = recheck_root.identity().map_err(map_config_bundle_err)?;
+    if recheck_id != root_id {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::CONFLICT,
+            "file_changed",
+            "Project root changed during open",
+        ));
+    }
+    if snap.size_bytes > max_bytes {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            "File exceeds 2 MiB read limit",
+        ));
+    }
+    let take_len = max_bytes.min(snap.size_bytes) as usize;
+    let mut bytes = vec![0u8; take_len];
+    let mut total = 0usize;
+    while total < take_len {
+        let n = file.read(&mut bytes[total..]).map_err(|err| {
+            ConfigFileReadError::new(
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                "file_read_failed",
+                format!("Failed to read file: {err}"),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    bytes.truncate(total);
+    let after_meta = file.metadata().map_err(|_| {
+        ConfigFileReadError::new(
+            http::StatusCode::CONFLICT,
+            "file_changed",
+            "File disappeared",
+        )
+    })?;
+    let after_snap = PinnedConfigMeta::from_metadata(&after_meta);
+    if !snap.same_snapshot(&after_snap) || total as u64 != snap.size_bytes {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::CONFLICT,
+            "file_changed",
+            "File changed while reading",
+        ));
+    }
+    let _ = verify_strict_regular_single_link_meta(&after_meta)?;
+    Ok(ConfigFileReadOutcome::File(PinnedConfigFile {
+        bytes,
+        snap,
+    }))
+}
+
+fn ensure_non_symlink_parent_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing symlinked directory: {}", dir.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("Path is not a directory: {}", dir.display()));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|err| err.to_string())
+}
+
+fn target_mode_for_atomic_write(target: &Path) -> Result<u32, ConfigWriteError> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ConfigWriteError::Forbidden(
+                    "Refusing to overwrite symlinked file".to_string(),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(ConfigWriteError::InvalidPath(
+                    "Target path is a directory".to_string(),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(ConfigWriteError::Forbidden(
+                    "Target path is not a regular file".to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if meta.nlink() != 1 {
+                    return Err(ConfigWriteError::Forbidden(
+                        "Files with multiple or zero hard links are rejected".to_string(),
+                    ));
+                }
+                Ok(meta.permissions().mode() & 0o777)
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(DEFAULT_NEW_CONFIG_FILE_MODE)
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(DEFAULT_NEW_CONFIG_FILE_MODE),
+        Err(err) => Err(ConfigWriteError::Io(err.to_string())),
+    }
+}
+
+fn verify_expected_baseline_before_rename(
+    read_base_dir: &Path,
+    read_rel: &str,
+    target: &Path,
+    expected: &ExpectedConfigBaseline,
+) -> Result<(), ConfigWriteError> {
+    match expected {
+        ExpectedConfigBaseline::AnyNonSymlink => {
+            let _ = target_mode_for_atomic_write(target)?;
+            Ok(())
+        }
+        ExpectedConfigBaseline::Missing => match fs::symlink_metadata(target) {
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(meta) if meta.file_type().is_symlink() => Err(ConfigWriteError::Forbidden(
+                "Refusing to overwrite symlinked file".to_string(),
+            )),
+            Ok(_) => Err(ConfigWriteError::Conflict(
+                "File changed on disk since it was loaded".to_string(),
+            )),
+            Err(err) => Err(ConfigWriteError::Io(err.to_string())),
+        },
+        ExpectedConfigBaseline::MatchSnapshotAndSha { snap, sha256 } => {
+            let outcome = read_pinned_config_file(read_base_dir, read_rel, MAX_CONFIG_FILE_BYTES)
+                .map_err(|err| match err.status {
+                http::StatusCode::FORBIDDEN => ConfigWriteError::Forbidden(err.message),
+                http::StatusCode::CONFLICT => ConfigWriteError::Conflict(err.message),
+                http::StatusCode::BAD_REQUEST => ConfigWriteError::InvalidPath(err.message),
+                _ => ConfigWriteError::Io(err.message),
+            })?;
+            match outcome {
+                ConfigFileReadOutcome::Missing => Err(ConfigWriteError::Conflict(
+                    "File changed on disk since it was loaded".to_string(),
+                )),
+                ConfigFileReadOutcome::File(current) => {
+                    let current_sha = af_desk_db::write::sha256_lower_hex(&current.bytes);
+                    if !current.snap.same_snapshot(snap)
+                        || !current_sha.eq_ignore_ascii_case(sha256)
+                    {
+                        Err(ConfigWriteError::Conflict(
+                            "File changed on disk since it was loaded".to_string(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn write_regular_file_atomic_checked(
+    read_base_dir: &Path,
+    read_rel: &str,
+    target: &Path,
+    bytes: &[u8],
+    expected: ExpectedConfigBaseline,
+) -> Result<(), ConfigWriteError> {
+    let parent = target.parent().ok_or_else(|| {
+        ConfigWriteError::InvalidPath("Target path has no parent directory".to_string())
+    })?;
+    ensure_non_symlink_parent_dir(parent).map_err(ConfigWriteError::InvalidPath)?;
+    let target_mode = target_mode_for_atomic_write(target)?;
+    if matches!(expected, ExpectedConfigBaseline::Missing) && fs::symlink_metadata(target).is_ok() {
+        return Err(ConfigWriteError::Conflict(
+            "File changed on disk since it was loaded".to_string(),
+        ));
+    }
+    let tmp_path = parent.join(format!(
+        ".af-cfg-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(target_mode).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigWriteError::Io(err.to_string()));
+    }
+    if let Err(err) =
+        verify_expected_baseline_before_rename(read_base_dir, read_rel, target, &expected)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigWriteError::Io(err.to_string()));
+    }
+    Ok(())
+}
 const MAX_DIFF_DP_CELLS: usize = 4_000_000;
 const DIFF_CONTEXT_LINES: usize = 3;
 
@@ -3981,20 +4526,19 @@ fn read_regular_utf8_guarded_outcome(
             Ok(false) => {}
         }
     }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return GuardedReadOutcome::NotFound,
-        Err(_) => return GuardedReadOutcome::Rejected,
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INSTRUCTIONS_BYTES {
+    let Some(parent) = path.parent() else {
         return GuardedReadOutcome::Rejected;
-    }
-    match fs::read(path)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-    {
-        Some(text) => GuardedReadOutcome::Present(text),
-        None => GuardedReadOutcome::Rejected,
+    };
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return GuardedReadOutcome::Rejected;
+    };
+    match read_pinned_config_file(parent, file_name, MAX_INSTRUCTIONS_BYTES) {
+        Ok(ConfigFileReadOutcome::Missing) => GuardedReadOutcome::NotFound,
+        Ok(ConfigFileReadOutcome::File(loaded)) => match String::from_utf8(loaded.bytes) {
+            Ok(text) => GuardedReadOutcome::Present(text),
+            Err(_) => GuardedReadOutcome::Rejected,
+        },
+        Err(_) => GuardedReadOutcome::Rejected,
     }
 }
 
@@ -4032,32 +4576,34 @@ pub fn load_global_instructions_for_cli_sync(
         Err(err) => return Err(AgentInstructionsError::Io(err.to_string())),
     }
     let global_path = global_instructions_path(data_dir);
-    let user_global = match fs::symlink_metadata(&global_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(AgentInstructionsError::SymlinkRejected(
-                    global_path.display().to_string(),
-                ));
-            }
-            if !meta.is_file() {
-                return Err(AgentInstructionsError::NotRegularFile(
-                    global_path.display().to_string(),
-                ));
-            }
-            if meta.len() > MAX_INSTRUCTIONS_BYTES {
-                return Err(AgentInstructionsError::TooLarge(
-                    global_path.display().to_string(),
-                ));
-            }
-            let bytes = fs::read(&global_path)
-                .map_err(|err| AgentInstructionsError::Io(err.to_string()))?;
-            let text = String::from_utf8(bytes).map_err(|_| {
+    let user_global = match read_pinned_config_file(
+        data_dir,
+        AGENTFLOW_INSTRUCTIONS_FILENAME,
+        MAX_INSTRUCTIONS_BYTES,
+    ) {
+        Ok(ConfigFileReadOutcome::Missing) => None,
+        Ok(ConfigFileReadOutcome::File(loaded)) => {
+            let text = String::from_utf8(loaded.bytes).map_err(|_| {
                 AgentInstructionsError::InvalidUtf8(global_path.display().to_string())
             })?;
             Some(text)
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(AgentInstructionsError::Io(err.to_string())),
+        Err(err) => {
+            return Err(match err.status {
+                http::StatusCode::PAYLOAD_TOO_LARGE => {
+                    AgentInstructionsError::TooLarge(global_path.display().to_string())
+                }
+                http::StatusCode::FORBIDDEN => {
+                    if fs::symlink_metadata(&global_path).is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        AgentInstructionsError::SymlinkRejected(global_path.display().to_string())
+                    } else {
+                        AgentInstructionsError::NotRegularFile(global_path.display().to_string())
+                    }
+                }
+                _ => AgentInstructionsError::Io(err.message),
+            });
+        }
     };
     let (_, style_prompt) = load_active_response_style(data_dir);
     match (style_prompt, user_global) {
@@ -4639,37 +5185,6 @@ fn cli_sync_spec(home: &Path, target: &str) -> Option<(&'static str, PathBuf, &'
     Some((provider.id(), home.join(sync.user_dir), sync.file_name))
 }
 
-fn atomic_write_regular_file(
-    parent_dir: &Path,
-    target_file: &Path,
-    bytes: &[u8],
-) -> Result<(), String> {
-    let tmp_name = format!(
-        ".agentflow-sync-{}-{}.tmp",
-        std::process::id(),
-        Uuid::new_v4()
-    );
-    let tmp_path = parent_dir.join(tmp_name);
-    let write_res = (|| -> Result<(), std::io::Error> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.to_string());
-    }
-    if let Err(err) = fs::rename(&tmp_path, target_file) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.to_string());
-    }
-    Ok(())
-}
-
 fn outcome_with_status(
     root: &str,
     path: &str,
@@ -4688,23 +5203,16 @@ fn outcome_with_status(
 
 fn resolve_backup_file_path(parent_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let unix_ms = Utc::now().timestamp_millis().max(0);
-    for attempt in 0u32..16 {
-        let name = if attempt == 0 {
-            format!("{rel_path}.bak-{unix_ms}")
-        } else {
-            format!("{rel_path}.bak-{unix_ms}-{attempt}")
-        };
-        let candidate = parent_dir.join(name);
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err("Refusing to write backup to symlinked path".to_string());
-            }
-            Ok(_) => continue,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(candidate),
-            Err(err) => return Err(err.to_string()),
+    let name = format!("{rel_path}.bak-{unix_ms}-{}", Uuid::new_v4());
+    let candidate = parent_dir.join(name);
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("Refusing to write backup to symlinked path".to_string())
         }
+        Ok(_) => Err("Backup path already exists".to_string()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(candidate),
+        Err(err) => Err(err.to_string()),
     }
-    Err("Failed to allocate unique backup filename".to_string())
 }
 
 fn sync_single_cli_target(content: &str, home: &Path, target: &str) -> CliSyncTargetOutcome {
@@ -4754,81 +5262,78 @@ fn sync_single_cli_target(content: &str, home: &Path, target: &str) -> CliSyncTa
     }
 
     let target_file = parent_dir.join(rel_path);
-    let existing_bytes = match fs::symlink_metadata(&target_file) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return outcome_with_status(
-                root,
-                rel_path,
-                "error",
-                Some("Refusing to overwrite symlinked CLI instructions file".to_string()),
-                None,
-            );
-        }
-        Ok(meta) if meta.is_dir() => {
-            return outcome_with_status(
-                root,
-                rel_path,
-                "error",
-                Some("Target instructions path is a directory".to_string()),
-                None,
-            );
-        }
-        Ok(meta) if !meta.is_file() => {
-            return outcome_with_status(
-                root,
-                rel_path,
-                "error",
-                Some("Target instructions path is not a regular file".to_string()),
-                None,
-            );
-        }
-        Ok(meta) if meta.len() > MAX_INSTRUCTIONS_BYTES => {
-            return outcome_with_status(
-                root,
-                rel_path,
-                "error",
-                Some(format!(
-                    "Target instructions file exceeds {} bytes limit",
-                    MAX_INSTRUCTIONS_BYTES
-                )),
-                None,
-            );
-        }
-        Ok(_) => match fs::read(&target_file) {
-            Ok(bytes) => Some(bytes),
+    with_config_file_write_lock(&target_file, || {
+        let existing = match read_pinned_config_file(&parent_dir, rel_path, MAX_INSTRUCTIONS_BYTES)
+        {
+            Ok(ConfigFileReadOutcome::Missing) => None,
+            Ok(ConfigFileReadOutcome::File(loaded)) => Some(loaded),
             Err(err) => {
-                return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+                return outcome_with_status(root, rel_path, "error", Some(err.message), None);
             }
-        },
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => {
-            return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
-        }
-    };
-
-    if let Some(ref prev) = existing_bytes
-        && prev.as_slice() == content.as_bytes()
-    {
-        return outcome_with_status(root, rel_path, "unchanged", None, None);
-    }
-
-    let backup_path = if let Some(ref prev) = existing_bytes {
-        let backup_dest = match resolve_backup_file_path(&parent_dir, rel_path) {
-            Ok(path) => path,
-            Err(err) => return outcome_with_status(root, rel_path, "error", Some(err), None),
         };
-        if let Err(err) = atomic_write_regular_file(&parent_dir, &backup_dest, prev) {
-            return outcome_with_status(root, rel_path, "error", Some(err), None);
-        }
-        Some(backup_dest.display().to_string())
-    } else {
-        None
-    };
 
-    match atomic_write_regular_file(&parent_dir, &target_file, content.as_bytes()) {
-        Ok(()) => outcome_with_status(root, rel_path, "synced", None, backup_path),
-        Err(err) => outcome_with_status(root, rel_path, "error", Some(err), backup_path),
-    }
+        if let Some(ref prev) = existing
+            && prev.bytes.as_slice() == content.as_bytes()
+        {
+            return outcome_with_status(root, rel_path, "unchanged", None, None);
+        }
+
+        let (backup_path, expected_baseline) = match existing {
+            Some(prev) => {
+                let backup_dest = match resolve_backup_file_path(&parent_dir, rel_path) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return outcome_with_status(root, rel_path, "error", Some(err), None);
+                    }
+                };
+                let backup_name = backup_dest
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if let Err(err) = write_regular_file_atomic_checked(
+                    &parent_dir,
+                    backup_name,
+                    &backup_dest,
+                    &prev.bytes,
+                    ExpectedConfigBaseline::AnyNonSymlink,
+                ) {
+                    return outcome_with_status(
+                        root,
+                        rel_path,
+                        "error",
+                        Some(err.into_message()),
+                        None,
+                    );
+                }
+                let sha256 = af_desk_db::write::sha256_lower_hex(&prev.bytes);
+                (
+                    Some(backup_dest.display().to_string()),
+                    ExpectedConfigBaseline::MatchSnapshotAndSha {
+                        snap: prev.snap,
+                        sha256,
+                    },
+                )
+            }
+            None => (None, ExpectedConfigBaseline::Missing),
+        };
+
+        match write_regular_file_atomic_checked(
+            &parent_dir,
+            rel_path,
+            &target_file,
+            content.as_bytes(),
+            expected_baseline,
+        ) {
+            Ok(()) => outcome_with_status(root, rel_path, "synced", None, backup_path),
+            Err(err) => outcome_with_status(
+                root,
+                rel_path,
+                "error",
+                Some(err.into_message()),
+                backup_path,
+            ),
+        }
+    })
 }
 
 pub use af_desk_db::memory_scope::{CLI_SYNC_MANAGED_END, CLI_SYNC_MANAGED_START};
@@ -4928,16 +5433,15 @@ pub fn preview_managed_instructions_diff_for_installed_clis(
         };
         let _ = parent_meta;
         let target_file = parent_dir.join(rel_path);
-        let (exists, existing_text) = match fs::symlink_metadata(&target_file) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => continue,
-            Ok(meta) if meta.len() > MAX_INSTRUCTIONS_BYTES => continue,
-            Ok(_) => match fs::read_to_string(&target_file) {
-                Ok(text) => (true, text),
+        let (exists, existing_text) =
+            match read_pinned_config_file(&parent_dir, rel_path, MAX_INSTRUCTIONS_BYTES) {
+                Ok(ConfigFileReadOutcome::Missing) => (false, String::new()),
+                Ok(ConfigFileReadOutcome::File(loaded)) => match String::from_utf8(loaded.bytes) {
+                    Ok(text) => (true, text),
+                    Err(_) => continue,
+                },
                 Err(_) => continue,
-            },
-            Err(err) if err.kind() == ErrorKind::NotFound => (false, String::new()),
-            Err(_) => continue,
-        };
+            };
         let next_text = if desired.is_empty() {
             strip_cli_sync_managed_section(&existing_text).unwrap_or_else(|| existing_text.clone())
         } else {
@@ -5014,79 +5518,81 @@ fn clean_single_cli_target(home: &Path, target: &str) -> CliSyncTargetOutcome {
         );
     }
     let target_file = parent_dir.join(rel_path);
-    let existing_bytes = match fs::symlink_metadata(&target_file) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return outcome_with_status(
-                root,
-                rel_path,
-                "error",
-                Some("Refusing to overwrite symlinked CLI instructions file".to_string()),
-                None,
-            );
-        }
-        Ok(meta) if !meta.is_file() => {
-            return outcome_with_status(
-                root,
-                rel_path,
-                "error",
-                Some("Target instructions path is not a regular file".to_string()),
-                None,
-            );
-        }
-        Ok(meta) if meta.len() > MAX_INSTRUCTIONS_BYTES => {
-            return outcome_with_status(
-                root,
-                rel_path,
-                "error",
-                Some(format!(
-                    "Target instructions file exceeds {} bytes limit",
-                    MAX_INSTRUCTIONS_BYTES
-                )),
-                None,
-            );
-        }
-        Ok(_) => match fs::read(&target_file) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+    with_config_file_write_lock(&target_file, || {
+        let existing = match read_pinned_config_file(&parent_dir, rel_path, MAX_INSTRUCTIONS_BYTES)
+        {
+            Ok(ConfigFileReadOutcome::Missing) => {
+                return outcome_with_status(root, rel_path, "unchanged", None, None);
             }
-        },
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+            Ok(ConfigFileReadOutcome::File(loaded)) => loaded,
+            Err(err) => {
+                return outcome_with_status(root, rel_path, "error", Some(err.message), None);
+            }
+        };
+        let Ok(existing_text) = String::from_utf8(existing.bytes.clone()) else {
             return outcome_with_status(root, rel_path, "unchanged", None, None);
+        };
+        let Some(cleaned) = strip_cli_sync_managed_section(&existing_text) else {
+            return outcome_with_status(root, rel_path, "unchanged", None, None);
+        };
+        let backup_dest = match resolve_backup_file_path(&parent_dir, rel_path) {
+            Ok(path) => path,
+            Err(err) => return outcome_with_status(root, rel_path, "error", Some(err), None),
+        };
+        let backup_name = backup_dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if let Err(err) = write_regular_file_atomic_checked(
+            &parent_dir,
+            backup_name,
+            &backup_dest,
+            &existing.bytes,
+            ExpectedConfigBaseline::AnyNonSymlink,
+        ) {
+            return outcome_with_status(root, rel_path, "error", Some(err.into_message()), None);
         }
-        Err(err) => {
-            return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+        let backup_path = Some(backup_dest.display().to_string());
+        let sha256 = af_desk_db::write::sha256_lower_hex(&existing.bytes);
+        let write_outcome = if cleaned.trim().is_empty() {
+            match read_pinned_config_file(&parent_dir, rel_path, MAX_INSTRUCTIONS_BYTES) {
+                Ok(ConfigFileReadOutcome::Missing) => Ok(()),
+                Ok(ConfigFileReadOutcome::File(current)) => {
+                    let current_sha = af_desk_db::write::sha256_lower_hex(&current.bytes);
+                    if !current.snap.same_snapshot(&existing.snap)
+                        || !current_sha.eq_ignore_ascii_case(&sha256)
+                    {
+                        Err("File changed on disk since it was loaded".to_string())
+                    } else {
+                        fs::remove_file(&target_file).map_err(|err| err.to_string())
+                    }
+                }
+                Err(err) => Err(err.message),
+            }
+        } else {
+            write_regular_file_atomic_checked(
+                &parent_dir,
+                rel_path,
+                &target_file,
+                cleaned.as_bytes(),
+                ExpectedConfigBaseline::MatchSnapshotAndSha {
+                    snap: existing.snap,
+                    sha256,
+                },
+            )
+            .map_err(ConfigWriteError::into_message)
+        };
+        match write_outcome {
+            Ok(()) => outcome_with_status(
+                root,
+                rel_path,
+                "cleaned",
+                Some("Removed Nara managed section".to_string()),
+                backup_path,
+            ),
+            Err(err) => outcome_with_status(root, rel_path, "error", Some(err), backup_path),
         }
-    };
-    let Ok(existing_text) = String::from_utf8(existing_bytes.clone()) else {
-        return outcome_with_status(root, rel_path, "unchanged", None, None);
-    };
-    let Some(cleaned) = strip_cli_sync_managed_section(&existing_text) else {
-        return outcome_with_status(root, rel_path, "unchanged", None, None);
-    };
-    let backup_dest = match resolve_backup_file_path(&parent_dir, rel_path) {
-        Ok(path) => path,
-        Err(err) => return outcome_with_status(root, rel_path, "error", Some(err), None),
-    };
-    if let Err(err) = atomic_write_regular_file(&parent_dir, &backup_dest, &existing_bytes) {
-        return outcome_with_status(root, rel_path, "error", Some(err), None);
-    }
-    let backup_path = Some(backup_dest.display().to_string());
-    let write_outcome = if cleaned.trim().is_empty() {
-        fs::remove_file(&target_file).map_err(|err| err.to_string())
-    } else {
-        atomic_write_regular_file(&parent_dir, &target_file, cleaned.as_bytes())
-    };
-    match write_outcome {
-        Ok(()) => outcome_with_status(
-            root,
-            rel_path,
-            "cleaned",
-            Some("Removed Nara managed section".to_string()),
-            backup_path,
-        ),
-        Err(err) => outcome_with_status(root, rel_path, "error", Some(err), backup_path),
-    }
+    })
 }
 
 pub fn clean_synced_instructions_from_installed_clis(
@@ -8878,5 +9384,73 @@ mod tests {
         assert_eq!(clean_diag.reason, "prompt_budget_exceeded");
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_pinned_config_file_allows_symlink_ancestors_but_rejects_root_and_inner_links() {
+        let root =
+            std::env::temp_dir().join(format!("af-ancestor-symlink-test-{}", Uuid::new_v4()));
+        let real_parent = root.join("real_parent");
+        let symlink_parent = root.join("symlink_parent");
+        let real_data = real_parent.join("data");
+        let real_home = real_parent.join("home");
+        let real_claude = real_home.join(".claude");
+        fs::create_dir_all(&real_data).expect("mkdir data");
+        fs::create_dir_all(&real_claude).expect("mkdir claude");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).expect("symlink parent");
+
+        let linked_data = symlink_parent.join("data");
+        let linked_home = symlink_parent.join("home");
+        let linked_claude = linked_home.join(".claude");
+        fs::write(real_data.join("INSTRUCTIONS.md"), "# Ancestor Guide\n").expect("write instr");
+        fs::write(real_claude.join("CLAUDE.md"), "# Old Claude\n").expect("write CLAUDE.md");
+        fs::write(real_claude.join("settings.json"), "{}\n").expect("write settings.json");
+
+        assert!(
+            load_global_instructions_for_cli_sync(&linked_data)
+                .expect("load global instructions through symlink ancestor")
+                .contains("Ancestor Guide")
+        );
+        assert_eq!(
+            read_regular_utf8_guarded(&linked_claude.join("settings.json"), Some(&linked_claude))
+                .as_deref(),
+            Some("{}\n")
+        );
+        let sync_outcomes = sync_managed_instructions_to_installed_clis(
+            "# Synced Through Ancestor\n",
+            &linked_home,
+            Some(&["claude".to_string()]),
+        );
+        assert_eq!(sync_outcomes.len(), 1);
+        assert_eq!(sync_outcomes[0].status, "synced", "{sync_outcomes:?}");
+        assert!(
+            fs::read_to_string(real_claude.join("CLAUDE.md"))
+                .expect("read synced CLAUDE.md")
+                .contains("Synced Through Ancestor")
+        );
+
+        let symlink_root = symlink_parent.join("claude_link");
+        std::os::unix::fs::symlink(&real_claude, &symlink_root).expect("symlink root dir");
+        assert!(matches!(
+            read_pinned_config_file(&symlink_root, "CLAUDE.md", MAX_CONFIG_FILE_BYTES),
+            Err(err) if err.status == http::StatusCode::FORBIDDEN
+        ));
+
+        let outside = root.join("outside.md");
+        fs::write(&outside, "SECRET\n").expect("write outside");
+        std::os::unix::fs::symlink(&outside, real_claude.join("inner_symlink.md"))
+            .expect("inner symlink");
+        fs::hard_link(&outside, real_claude.join("inner_hardlink.md")).expect("inner hardlink");
+        assert!(matches!(
+            read_pinned_config_file(&linked_claude, "inner_symlink.md", MAX_CONFIG_FILE_BYTES),
+            Err(err) if err.status == http::StatusCode::FORBIDDEN
+        ));
+        assert!(matches!(
+            read_pinned_config_file(&linked_claude, "inner_hardlink.md", MAX_CONFIG_FILE_BYTES),
+            Err(err) if err.status == http::StatusCode::FORBIDDEN
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

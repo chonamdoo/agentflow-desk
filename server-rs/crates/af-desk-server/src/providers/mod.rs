@@ -1202,9 +1202,6 @@ impl ProviderDescriptor {
         let Some(spec) = self.config_root else {
             return false;
         };
-        if spec.editable_files.is_empty() {
-            return true;
-        }
         let clean = normalized_rel.trim_start_matches('/');
         if clean.is_empty()
             || Path::new(clean).components().any(|comp| {
@@ -1217,6 +1214,12 @@ impl ProviderDescriptor {
             })
         {
             return false;
+        }
+        if af_protocol::policy::is_forbidden_provider_history_rel_path(clean) {
+            return false;
+        }
+        if spec.editable_files.is_empty() {
+            return true;
         }
         if spec.editable_files.contains(&clean) {
             return true;
