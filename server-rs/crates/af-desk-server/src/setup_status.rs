@@ -1039,6 +1039,7 @@ pub(crate) async fn run_cli_command(
         crate::providers::drivers::apply_isolated_env_clear(&mut cmd);
     }
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    crate::providers::drivers::strip_parent_session_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1101,6 +1102,7 @@ pub(crate) async fn run_account_cli_command(
         crate::providers::drivers::apply_isolated_env_clear(&mut cmd);
     }
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    crate::providers::drivers::strip_parent_session_env(&mut cmd);
     cmd.env_remove(crate::config::TOKEN_ENV_VAR);
     if !env.use_enriched_home_dirs && !extra_env.contains_key(profile_env_key) {
         cmd.env_remove(profile_env_key);
