@@ -54,6 +54,7 @@ use crate::providers::live_progress::{
     LiveProgressParser, NormalizedProgressEvent, NormalizedTodoEntry,
 };
 use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirs};
+use crate::providers::tool_calls::named_tool_approval_kind;
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
     ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
@@ -1360,9 +1361,13 @@ where
                         });
                     }
                 }
+                let provider_name = SupportedProvider::from_id(provider_label)
+                    .map_or(provider_label, |provider| {
+                        provider.descriptor().display_name
+                    });
                 let mut err = CliTurnError::new(
                     "cli_missing_result",
-                    "Claude did not return a final answer.",
+                    format!("{provider_name} did not return a final answer."),
                 );
                 err.usage = usage.map(Box::new);
                 return Err(err);
@@ -3498,7 +3503,10 @@ where
                                                         crate::tool_approvals::LiveToolApprovalInput {
                                                             request_id: &req_id,
                                                             tool_name: &tool_name,
-                                                            acp_kind: None,
+                                                            acp_kind: Some(named_tool_approval_kind(
+                                                                &tool_name,
+                                                                &tool_input,
+                                                            )),
                                                             tool_input: &tool_input,
                                                         },
                                                         None,
@@ -5075,6 +5083,36 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             .expect("sink must preserve assistant usage");
         assert_eq!(sink_usage.input_tokens, 4400);
         assert_eq!(sink_usage.output_tokens, 20);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_final_answer_names_the_provider_that_ran() {
+        let dir = std::env::temp_dir();
+        let res = run_one_shot_with_evidence(
+            &test_cli_for_script(PathBuf::from("/usr/bin/true"), dir),
+            &empty_process_spec(),
+            StreamDialect::ClaudeStreamJson,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: SupportedProvider::Grok.id(),
+                disabled_providers: &[],
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+            },
+            None,
+            |_| {},
+        )
+        .await;
+        let Err(err) = res else {
+            panic!("a silent run has no answer");
+        };
+        assert_eq!(err.code, "cli_missing_result");
+        assert!(err.message.starts_with("Grok"), "{}", err.message);
     }
 
     #[cfg(unix)]

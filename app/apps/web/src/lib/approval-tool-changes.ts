@@ -1,13 +1,15 @@
-import type { ToolApprovalTargetCell } from "@codeden/contracts";
+import type { ToolApprovalKind, ToolApprovalTargetCell } from "@codeden/contracts";
+import { PATH_KEYS } from "@/lib/tool-approvals";
 
 export interface ApprovalFileChange {
   readonly position: number;
   readonly before: string | null;
   readonly after: string | null;
   readonly diff: string | null;
-  readonly outcome: "removed" | "blank" | null;
+  readonly outcome: "removed" | "blank" | "empty" | null;
   readonly replacesAll: boolean;
   readonly cell?: ToolApprovalTargetCell;
+  readonly given?: readonly { readonly name: string; readonly text: string }[];
 }
 
 export interface ToolFileChanges {
@@ -30,6 +32,14 @@ interface FileToolReader {
 }
 
 const UNREADABLE: ChangeReading = { changes: [], complete: false, hasUnusedFields: false };
+const EMPTY_CHANGE: ApprovalFileChange = {
+  position: 1,
+  before: null,
+  after: null,
+  diff: null,
+  outcome: null,
+  replacesAll: false,
+};
 const SWAP_FIELDS = ["old_string", "new_string", "replace_all"];
 
 export function isToolInput(value: unknown): value is ToolInput {
@@ -45,14 +55,7 @@ function isVisibleText(value: unknown): value is string {
 }
 
 function writtenText(after: string): ChangeReading {
-  const change = {
-    position: 1,
-    before: null,
-    after,
-    diff: null,
-    outcome: null,
-    replacesAll: false,
-  };
+  const change = { ...EMPTY_CHANGE, after };
   return { changes: [change], complete: true, hasUnusedFields: false };
 }
 
@@ -94,6 +97,10 @@ function readSwapList(input: ToolInput): ChangeReading {
 }
 
 function readWrite(input: ToolInput): ChangeReading {
+  if (input.content === "") {
+    const change = { ...EMPTY_CHANGE, outcome: "empty" } as const;
+    return { changes: [change], complete: true, hasUnusedFields: false };
+  }
   return isVisibleText(input.content) ? writtenText(input.content) : UNREADABLE;
 }
 
@@ -152,5 +159,25 @@ export function readToolFileChanges(
     path: isVisibleText(path) ? path : null,
     hasUnusedFields:
       reading.hasUnusedFields || hasFieldOutside(toolInput, [reader.pathKey, ...reader.fields]),
+  };
+}
+
+export function readGivenArguments(
+  toolInput: unknown,
+  kind: ToolApprovalKind | undefined,
+): ChangeReading {
+  if (!isToolInput(toolInput)) return UNREADABLE;
+  const given = Object.entries(toolInput)
+    .filter(([name]) => name !== "locations" && !PATH_KEYS.includes(name.toLowerCase()))
+    .filter(([, value]) => typeof value === "string" || (typeof value === "object" && value))
+    .map(([name, value]) => ({
+      name,
+      text: typeof value === "string" ? value : JSON.stringify(value, null, 2),
+    }));
+  const removed = kind === "delete";
+  return {
+    changes: [{ ...EMPTY_CHANGE, outcome: removed ? "removed" : null, given }],
+    complete: removed || kind === "move" || given.length > 0,
+    hasUnusedFields: false,
   };
 }

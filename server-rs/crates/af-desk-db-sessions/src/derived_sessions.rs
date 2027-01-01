@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use af_protocol::review_verdict::ReviewVerdict;
 use rusqlite::{OptionalExtension, params};
@@ -61,6 +61,53 @@ pub struct PriorSessionReview {
 }
 
 impl SessionsDb<'_> {
+    pub fn turn_request_text(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let text: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT coalesce(json_extract(data, '$.input.text'), json_extract(data, '$.text'))
+                     FROM items
+                     WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'
+                     ORDER BY position ASC LIMIT 1",
+                    params![session_id, turn_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(text
+                .flatten()
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty()))
+        })
+    }
+
+    pub fn recorded_edit_paths(
+        &self,
+        session_ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, DbError> {
+        let session_ids = serde_json::to_string(session_ids)?;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT i.session_id, edited.value
+                 FROM items i, json_tree(i.data, '$.changes') edited
+                 WHERE i.session_id IN (SELECT value FROM json_each(?1))
+                   AND i.kind = 'file_edit'
+                   AND json_extract(i.data, '$.status') = 'completed'
+                   AND edited.key IN ('path', 'previousPath')
+                   AND edited.type = 'text'",
+            )?;
+            let mut paths: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for row in stmt.query_map([session_ids], |row| Ok((row.get(0)?, row.get(1)?)))? {
+                let (session_id, path) = row?;
+                paths.entry(session_id).or_default().insert(path);
+            }
+            Ok(paths)
+        })
+    }
+
     pub fn prior_session_reviews(
         &self,
         source_id: &str,

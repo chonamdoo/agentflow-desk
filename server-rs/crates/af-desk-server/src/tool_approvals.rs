@@ -39,6 +39,8 @@ pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 900_000;
 pub const TOOL_APPROVAL_TTL_ENV_VAR: &str = "AFDESK_TOOL_APPROVAL_TTL_MS";
 const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+const MAX_REQUEST_TEXT_CHARS: usize = 1_000;
+
 const MAX_USER_QUESTIONS: usize = 16;
 const MAX_USER_QUESTION_OPTIONS: usize = 24;
 const MAX_USER_QUESTION_ID_LEN: usize = 128;
@@ -126,13 +128,16 @@ const CRITICAL_COMMAND_PATTERNS: &[&str] = &[
     "reboot",
 ];
 
-#[derive(Clone, Default, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LiveTarget {
     #[serde(skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     execution_cwd: Option<String>,
+    tool_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_text: Option<String>,
 }
 
 struct WaiterRegistration<'a> {
@@ -159,7 +164,7 @@ struct ListedApproval {
     #[serde(flatten)]
     record: SessionToolApprovalRecord,
     #[serde(flatten)]
-    target: LiveTarget,
+    target: Option<LiveTarget>,
     #[serde(rename = "targetCell", skip_serializing_if = "Option::is_none")]
     target_cell: Option<TargetCell>,
 }
@@ -281,9 +286,7 @@ impl ToolApprovalBroker {
                     record.tool_input.clone_from(&waiter.tool_input);
                     target_cell.clone_from(&waiter.target_cell);
                 }
-                let target = waiter
-                    .map(|waiter| waiter.target.clone())
-                    .unwrap_or_default();
+                let target = waiter.map(|waiter| waiter.target.clone());
                 ListedApproval {
                     record,
                     target,
@@ -389,6 +392,7 @@ impl TurnToolApprovalContext {
             input.tool_input,
         );
         let shown_cell = self.current_target_cell(input.tool_input).await;
+        let request_text = self.turn_request_text().await;
         let now = Utc::now();
         let expires_at = now + self.broker.effective_ttl();
         let approval_id = format!("tapp-{}", new_uuid());
@@ -402,6 +406,8 @@ impl TurnToolApprovalContext {
                     .and_then(Path::to_str)
                     .filter(|cwd| !cwd.is_empty())
                     .map(str::to_owned),
+                tool_kind: approval_tool_kind(input.acp_kind),
+                request_text,
             },
             tool_name,
             input.tool_input,
@@ -764,6 +770,21 @@ impl TurnToolApprovalContext {
                 )
             }
         }
+    }
+
+    async fn turn_request_text(&self) -> Option<String> {
+        let (session_id, turn_id) = (self.session_id.clone(), self.turn_id.clone());
+        let text = run_db(&self.db, move |d| {
+            d.turn_request_text(&session_id, &turn_id)
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let mut shown = truncate_chars(&text, MAX_REQUEST_TEXT_CHARS);
+        if shown.len() < text.len() {
+            shown.push('…');
+        }
+        Some(shown)
     }
 
     async fn current_target_cell(&self, tool_input: &Value) -> Option<TargetCell> {
@@ -1183,6 +1204,25 @@ fn has_critical_command_pattern(val: &Value, key_hint: Option<&str>) -> bool {
             .iter()
             .any(|(k, v)| has_critical_command_pattern(v, Some(k.as_str()))),
         _ => false,
+    }
+}
+
+fn approval_tool_kind(acp_kind: Option<&str>) -> &'static str {
+    match acp_kind
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "edit" | "write" => "edit",
+        "delete" => "delete",
+        "move" => "move",
+        "execute" | "shell" | "terminal" | "run_command" => "execute",
+        "read" => "read",
+        "search" => "search",
+        "fetch" => "fetch",
+        "think" => "think",
+        _ => "other",
     }
 }
 

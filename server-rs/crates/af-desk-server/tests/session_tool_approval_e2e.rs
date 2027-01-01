@@ -581,6 +581,7 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     );
     assert_eq!(bash_card["executionCwd"], edit_card["executionCwd"]);
     assert_eq!(bash_card["riskLevel"], "high");
+    assert_eq!(bash_card["toolKind"], "execute");
     assert_eq!(bash_card["mobileApprovable"], false);
     let bash_aid = bash_card["approvalId"].as_str().unwrap();
     let bash_hash = bash_card["actionHash"].as_str().unwrap();
@@ -759,6 +760,8 @@ async fn notebook_cell_requests_show_the_current_cell_and_never_run_on_a_changed
         let card = fx.wait_pending_approval(&sid, "NotebookEdit").await;
         assert_eq!(card["requestId"], request_id);
         assert_eq!(card["targetCell"], target_cell, "{request_id}");
+        assert_eq!(card["toolKind"], "edit");
+        assert_eq!(card["requestText"], "delete cells");
         if ["changed", "stuck"].contains(&request_id) {
             fs::write(
                 fx.workspace.join("work.ipynb"),
