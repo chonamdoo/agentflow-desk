@@ -415,6 +415,15 @@ fn render_tool_approval_inbox_card(
                     StatusTone::Needs,
                 ))),
         )
+        .children(approval.notice.clone().map(|notice| {
+            div()
+                .w_full()
+                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                .flex_shrink_0()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg))
+                .child(notice)
+        }))
         .child(
             div()
                 .w_full()
