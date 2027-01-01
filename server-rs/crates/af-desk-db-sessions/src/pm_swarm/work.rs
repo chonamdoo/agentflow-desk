@@ -2366,8 +2366,13 @@ impl SessionsDb<'_> {
                 [&task.slice.project_id],
                 |r| r.get(0),
             )?;
+            let holds_epoch = !is_estop_on_conn(conn)?
+                && task.slice.authorized_estop_epoch == estop_epoch_on_conn(conn)?;
+            let parent_visible = attempts::session_is_visible(conn, Some(&task.parent_session_id))?;
             Ok(task.plan_approved
                 && is_project_active
+                && holds_epoch
+                && parent_visible
                 && attempts::session_is_visible(conn, Some(session_id))?
                 && !is_work_task_closed_on_conn(conn, session_id)?)
         })

@@ -9539,7 +9539,7 @@ struct RetrySkillMcpArgs<'a> {
     session: &'a SessionRecord,
     preferred_cwd: &'a str,
     prompt: &'a str,
-    permission: ResolvedPermission,
+    permission: &'a mut ResolvedPermission,
     turn_id: &'a str,
     prev_attempt_outcome: &'static str,
     prev_prompt_dispatched: bool,
@@ -9562,6 +9562,14 @@ async fn refresh_session_skill_mcp_for_retry(
         args.prev_attempt_outcome,
         args.prev_prompt_dispatched,
     );
+    *args.permission = args.permission.with_unattended_skill_catalog(
+        crate::work_items::is_open_approved_pm_work_session(
+            args.db,
+            args.data_dir,
+            &args.session.id,
+        )
+        .await,
+    );
     let Some(old_rule) = old_rule else {
         skill_obs_tracker.start_retry_with_fresh_attempt(
             args.next_attempt_reason,
@@ -9571,14 +9579,6 @@ async fn refresh_session_skill_mcp_for_retry(
     };
     let host_counter = session_host_counter(args.state, args.db, args.data_dir, args.session).await;
     let home_dir = Some(resolve_turn_home_dir(&args.state.env, args.data_dir));
-    let permission = args.permission.with_unattended_skill_catalog(
-        crate::work_items::is_open_approved_pm_work_session(
-            args.db,
-            args.data_dir,
-            &args.session.id,
-        )
-        .await,
-    );
     let refreshed = prepare_session_turn_context_with_options(
         args.db,
         args.data_dir,
@@ -9587,7 +9587,7 @@ async fn refresh_session_skill_mcp_for_retry(
         args.prompt,
         chrono::Utc::now().date_naive(),
         permission_turn_options(
-            permission,
+            *args.permission,
             host_counter,
             home_dir,
             Some(args.turn_id.to_string()),
@@ -13923,7 +13923,7 @@ pub fn spawn_session_turn_with_provenance(
                         session: &session,
                         preferred_cwd: &preferred_cwd,
                         prompt: &prompt,
-                        permission,
+                        permission: &mut permission,
                         turn_id: &turn_id,
                         prev_attempt_outcome: "replaced_for_retry",
                         prev_prompt_dispatched,
@@ -14487,7 +14487,7 @@ pub fn spawn_session_turn_with_provenance(
                         session: &retry_skill_session,
                         preferred_cwd: &preferred_cwd,
                         prompt: &prompt,
-                        permission,
+                        permission: &mut permission,
                         turn_id: &turn_id,
                         prev_attempt_outcome: "replaced_for_retry",
                         prev_prompt_dispatched,
@@ -15206,7 +15206,7 @@ pub fn spawn_session_turn_with_provenance(
                                     session: &b_skill_session,
                                     preferred_cwd: &preferred_cwd,
                                     prompt: &prompt,
-                                    permission,
+                                    permission: &mut permission,
                                     turn_id: &turn_id,
                                     prev_attempt_outcome: "replaced_for_retry",
                                     prev_prompt_dispatched,
