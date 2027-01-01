@@ -32,6 +32,11 @@ pub enum PmTurnHearing {
     Missed,
 }
 
+const OWNER_SPOKE_AT_SQL: &str = "COALESCE((SELECT created_at FROM items \
+     WHERE session_id = ?1 AND kind = 'user_message' \
+     AND json_extract(data, '$.input.origin') = 'owner' \
+     ORDER BY position DESC LIMIT 1), '')";
+
 fn seen_keys(raw: Option<&str>) -> Vec<String> {
     raw.and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_default()
@@ -62,10 +67,7 @@ fn is_ready_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError
              OR EXISTS(SELECT 1 FROM session_limit_resumes \
                 WHERE session_id = ?1 AND resume_at IS NOT NULL) \
              OR (SELECT COUNT(*) FROM turns WHERE session_id = ?1 AND kind = ?3 \
-                AND started_at > COALESCE((SELECT created_at FROM items \
-                    WHERE session_id = ?1 AND kind = 'user_message' \
-                    AND json_extract(data, '$.input.origin') = 'owner' \
-                    ORDER BY position DESC LIMIT 1), '')) >= ?4 \
+                AND started_at > {OWNER_SPOKE_AT_SQL}) >= ?4 \
              FROM sessions WHERE id = ?1"
         ),
         params![
@@ -79,6 +81,19 @@ fn is_ready_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError
     Ok(!blocked)
 }
 
+fn has_failed_wake_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM turns woken WHERE session_id = ?1 AND kind = ?2 \
+             AND status = 'failed' AND started_at > {OWNER_SPOKE_AT_SQL} \
+             AND NOT EXISTS(SELECT 1 FROM turns later WHERE later.session_id = ?1 \
+                AND later.status = 'completed' AND later.rowid > woken.rowid))"
+        ),
+        [session_id, PM_WAKE_TURN_KIND],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) fn require_ready_on_conn(conn: &Connection, session_id: &str) -> Result<(), DbError> {
     if is_ready_on_conn(conn, session_id)? {
         return Ok(());
@@ -90,8 +105,11 @@ pub(crate) fn require_ready_on_conn(conn: &Connection, session_id: &str) -> Resu
 }
 
 impl DeskDb {
-    pub fn is_pm_wake_ready(&self, session_id: &str) -> Result<bool, DbError> {
-        self.with_conn(|conn| is_ready_on_conn(conn, session_id))
+    pub fn is_pm_wake_ready(&self, session_id: &str, only_failures: bool) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(is_ready_on_conn(conn, session_id)?
+                && !(only_failures && has_failed_wake_on_conn(conn, session_id)?))
+        })
     }
 
     pub fn pm_wake_state(&self, session_id: &str) -> Result<PmWakeState, DbError> {

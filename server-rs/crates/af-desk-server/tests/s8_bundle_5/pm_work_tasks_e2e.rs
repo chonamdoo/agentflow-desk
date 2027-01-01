@@ -5902,26 +5902,67 @@ async fn task_changes_wake_their_pm_once_and_a_restart_gathers_the_missed_ones()
 }
 
 #[tokio::test]
-async fn wakes_that_fail_to_start_stop_at_six_until_the_owner_speaks() {
+async fn a_failed_wake_about_failures_is_not_repeated_and_other_wakes_stop_at_six() {
     let fx = Fx::start("wake-limit").await;
-    fx.gather_for(Duration::from_secs(60));
+    fx.gather_for(Duration::from_millis(100));
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
-    fx.rule_with(json!({ "when": "# bad", "steps": [], "fail": true }));
+    for failing in ["# bad", "[Worker transition]"] {
+        fx.rule_with(json!({ "when": failing, "steps": [], "fail": true }));
+    }
     fx.run_plan(
         &desk,
         json!([
             approval_task("next", json!({ "dependsOn": ["bad"] })),
-            slice(
-                "bad",
-                "codex",
-                json!({ "kind": "ad", "completion": "human_approval" })
-            )
+            approval_task("bad", json!({}))
         ]),
     )
     .await;
-    fx.until_status(&desk, &[("bad", "failed", Some("turn_failed"))])
+    let wakes = fx.woken(&desk, 1, "failed").await;
+    assert!(wakes[0].1.contains("[bad] status=failed"), "{wakes:#?}");
+    fx.rule("어떻게 됐어", json!([]));
+    fx.say(&desk.pm, "어떻게 됐어").await;
+    let told = fx.turn("어떻게 됐어").await;
+    let prompt = told["prompt"].as_str().expect("prompt");
+    assert!(prompt.contains("[bad] status=failed"), "{prompt}");
+    fx.woken(&desk, 1, "failed").await;
+
+    fx.gather_for(Duration::from_secs(60));
+    for name in ["left", "right"] {
+        fx.rule(
+            &format!("# {name}"),
+            json!([work_tool(
+                "submit_result",
+                json!({ "title": "보세요", "content": "결과" })
+            )]),
+        );
+    }
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("left", json!({})),
+            approval_task("right", json!({}))
+        ]),
+    )
+    .await;
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("left", "needs_review", Some("result")),
+                ("right", "needs_review", Some("result")),
+            ],
+        )
         .await;
+    for name in ["left", "right"] {
+        let (status, answered) = fx
+            .answer(
+                &task(&view, name),
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answered}");
+    }
     let disabled = |ids: Value| json!({ "providers": { "disabled": ids } });
     fx.ok(
         Method::PATCH,
@@ -5930,15 +5971,13 @@ async fn wakes_that_fail_to_start_stop_at_six_until_the_owner_speaks() {
     )
     .await;
     fx.gather_for(Duration::from_millis(100));
-    let wakes = fx.woken(&desk, 6, "failed").await;
-    assert!(wakes[5].1.contains("provider_disabled"), "{wakes:#?}");
+    let wakes = fx.woken(&desk, 7, "failed").await;
+    assert!(wakes[6].1.contains("provider_disabled"), "{wakes:#?}");
 
     fx.ok(Method::PATCH, "/api/settings", Some(disabled(json!([]))))
         .await;
-    fx.rule("어떻게 됐어", json!([]));
-    fx.say(&desk.pm, "어떻게 됐어").await;
-    let told = fx.turn("어떻게 됐어").await;
-    let prompt = told["prompt"].as_str().expect("prompt");
-    assert!(prompt.contains("[bad] status=failed"), "{prompt}");
-    fx.woken(&desk, 6, "failed").await;
+    fx.rule("다 끝났어", json!([]));
+    fx.say(&desk.pm, "다 끝났어").await;
+    fx.turn("다 끝났어").await;
+    fx.woken(&desk, 7, "failed").await;
 }

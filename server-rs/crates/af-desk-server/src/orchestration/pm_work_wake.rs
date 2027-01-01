@@ -35,6 +35,7 @@ struct WorkChange {
     task_id: String,
     key: String,
     line: String,
+    failure: bool,
 }
 
 fn marks(changes: &[WorkChange]) -> Vec<PmWakeMark> {
@@ -90,6 +91,7 @@ fn work_changes(snapshot: &WorkSnapshot, stopped_by_user: &HashSet<String>) -> V
                     standing.reason.as_deref().unwrap_or_default()
                 ),
                 line: snapshot.status_line(task, &standing),
+                failure: true,
             });
         }
         let Some(plan_id) = task.slice.plan_id.as_deref() else {
@@ -125,6 +127,7 @@ fn work_changes(snapshot: &WorkSnapshot, stopped_by_user: &HashSet<String>) -> V
                 "- plan over: done={done} failed={failed} tasks=\"{}\"",
                 titles.join(", ")
             ),
+            failure: failed > 0,
         });
     }
     changes
@@ -251,11 +254,14 @@ impl WorkSupervisor {
         }
         let waited = wakes.gathering_since(parent).elapsed();
         let lookup = parent.clone();
+        let only_failures = fresh.iter().all(|change| change.failure);
         if snapshot.host_hold
             || snapshot.estop
-            || !run_db(&self.db, move |db| db.is_pm_wake_ready(&lookup))
-                .await
-                .unwrap_or(false)
+            || !run_db(&self.db, move |db| {
+                db.is_pm_wake_ready(&lookup, only_failures)
+            })
+            .await
+            .unwrap_or(false)
         {
             return false;
         }
