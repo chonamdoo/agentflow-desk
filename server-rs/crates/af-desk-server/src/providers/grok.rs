@@ -24,7 +24,7 @@ use crate::providers::drivers::{
     apply_isolated_env_clear, frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env,
     resolve_account_env_for_spec,
 };
-use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirRule};
+use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirRule, WriteBoundary};
 use crate::providers::{
     AccountEnvSpec, AccountIdentityProbeContext, AccountIdentityProbeOutcome, AccountLogoutContext,
     AccountLogoutError, AccountLogoutResult, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec,
@@ -56,6 +56,7 @@ const AGENT_COMMAND: &str = "agent";
 const WORKFLOWS_ENV: &str = "GROK_WORKFLOWS";
 const OTHER_TOOLS_MCP_ENVS: [&str; 2] = ["GROK_CLAUDE_MCPS_ENABLED", "GROK_CURSOR_MCPS_ENABLED"];
 const LOGIN_DIR_DENY_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit", "Write"];
+const PROTECTED_PATH_DENY_TOOLS: [&str; 3] = ["Edit", "Write", "Delete"];
 const GROK_HOME_ENV: &str = "GROK_HOME";
 const GROK_API_KEY_ENV_REMOVALS: &[&str] =
     &["XAI_API_KEY", "GROK_API_KEY", "GROK_CODE_XAI_API_KEY"];
@@ -360,6 +361,51 @@ pub(crate) fn escape_grok_deny_path(path: &str) -> String {
         }
     }
     out
+}
+
+fn grok_protected_name_deny_rules(dir: &Path) -> Vec<String> {
+    let mut roots = vec![dir.to_path_buf()];
+    if let Ok(canonical) = std::fs::canonicalize(dir)
+        && canonical != dir
+    {
+        roots.push(canonical);
+    }
+    let mut rules = Vec::new();
+    for root in roots {
+        let raw = root.display().to_string();
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let escaped = escape_grok_deny_path(trimmed);
+        for name in crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES {
+            let class_name: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphabetic() {
+                        format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            for tool in PROTECTED_PATH_DENY_TOOLS {
+                for spelling in [name, class_name.as_str()] {
+                    for pattern in [
+                        format!("{tool}({escaped}/{spelling})"),
+                        format!("{tool}({escaped}/{spelling}/**)"),
+                        format!("{tool}({escaped}/**/{spelling})"),
+                        format!("{tool}({escaped}/**/{spelling}/**)"),
+                    ] {
+                        if !rules.contains(&pattern) {
+                            rules.push(pattern);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rules
 }
 
 fn write_dirs(run: &LoginDenyRun<'_>) -> Vec<PathBuf> {
@@ -1020,6 +1066,12 @@ impl TurnLauncher for GrokAdapter {
         for tool in plan.denied_tools {
             args.extend(["--deny".to_string(), (*tool).to_string()]);
         }
+        let is_bot_write = request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite;
+        if is_bot_write && let Some(cwd) = request.cwd {
+            for rule in grok_protected_name_deny_rules(cwd) {
+                args.extend(["--deny".to_string(), rule]);
+            }
+        }
         if plan.disable_web_search {
             args.push("--disable-web-search".to_string());
         }
@@ -1050,6 +1102,11 @@ impl TurnLauncher for GrokAdapter {
                     true,
                 ),
                 settings_at: None,
+                write_boundary: if is_bot_write {
+                    WriteBoundary::BotWorkspace
+                } else {
+                    WriteBoundary::Standard
+                },
             },
             plan: Box::new(AcpTurnPlan {
                 dialect: AcpDialect::Grok {
@@ -1524,6 +1581,7 @@ mod tests {
             env_remove: &spec.env_remove,
             inherits_env: false,
             cwd: Path::new("/tmp"),
+            write_boundary: WriteBoundary::default(),
         };
         assert!(deny_login_dirs(&mut args, &run));
         assert!(args.ends_with(&["agent", "--no-leader", "stdio"].map(str::to_string)));
@@ -1585,6 +1643,7 @@ mod tests {
             env_remove: &[],
             inherits_env: false,
             cwd: Path::new("/tmp"),
+            write_boundary: WriteBoundary::default(),
         };
         assert!(deny_login_dirs(&mut args, &run));
         let escaped_special = escape_grok_deny_path(

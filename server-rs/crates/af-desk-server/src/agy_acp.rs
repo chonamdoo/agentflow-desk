@@ -8084,6 +8084,7 @@ done
             env_remove: Vec::new(),
             login_guard: Default::default(),
             settings_at: None,
+            write_boundary: Default::default(),
         };
 
         let _ = run_agy_acp_turn(
@@ -11205,6 +11206,7 @@ done
                     env_remove: Vec::new(),
                     login_guard: Default::default(),
                     settings_at: None,
+                    write_boundary: Default::default(),
                 },
                 plan: Box::new(turn_plan),
             },

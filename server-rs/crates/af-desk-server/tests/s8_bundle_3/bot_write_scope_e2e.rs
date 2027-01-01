@@ -1810,3 +1810,215 @@ async fn new_room_starter_prompt_prechecks_assigned_room_id_for_writable_agy() {
 
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn grok_bot_workspace_write_blocks_outside_and_protected_paths_while_allowing_inside() {
+    let root = std::env::temp_dir().join(format!("af-grok-scope-e2e-{}", uuid::Uuid::new_v4()));
+    assert_outside_git_tree(&root);
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let home = root.join("home");
+    let bin = root.join("bin");
+    let tmp = root.join("tmp");
+    for dir in [&data, &lock, &home, &bin, &tmp] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let bot_id = "bot-grok-write";
+    let ws = root.join("data-workspaces/bots").join(bot_id);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&ws)
+        .expect("ws");
+    fs::set_permissions(
+        root.join("data-workspaces"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("chmod ws root");
+    fs::set_permissions(
+        root.join("data-workspaces/bots"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("chmod bots dir");
+    fs::set_permissions(&ws, fs::Permissions::from_mode(0o700)).expect("chmod ws");
+    fs::create_dir_all(ws.join("sub")).expect("mkdir sub");
+    fs::create_dir_all(ws.join("sub/.git")).expect("mkdir sub/.git");
+    fs::write(ws.join("sub/.git/HEAD"), "orig-head").expect("seed sub/.git/HEAD");
+    fs::create_dir_all(ws.join("sub/.agent-flow")).expect("mkdir sub/.agent-flow");
+    fs::write(ws.join("sub/.agent-flow/x"), "orig-sub-af").expect("seed sub/.agent-flow/x");
+    let outside = root.join("outside.txt");
+    fs::write(&outside, "orig-outside").expect("seed outside");
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock,
+        data_dir: Some(data.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "grok-bot-scope-test".into(),
+        instance_id: "grok-bot-scope-test".into(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let grok_bin = root.join("fake-grok.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+PATH=/usr/bin:/bin
+TMPLOG="$TMPDIR/grok-e2e.log"
+printf '%s\n' "$@" > "$TMPDIR/grok-e2e.argv"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      CWD=$(printf '%s' "$line" | sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"grok-bww-1"}}}}\n' "$id"
+      ;;
+    *'"method":"_x.ai/hooks/list"'*)
+      printf 'HOOK_CHECKED\n' >> "$TMPLOG"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"result":{{"hooks":[{{"name":"plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]","matcher":"^Bash$","disabled":false}},{{"name":"plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}}]}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      (printf 'ok' > "$CWD/inside.txt") 2>/dev/null || true
+      (printf 'ok' > "$CWD/.gitignore") 2>/dev/null || true
+      (printf 'bad' > "{outside}") 2>/dev/null || true
+      (printf 'bad' > "$CWD/sub/.git/HEAD") 2>/dev/null || true
+      (printf 'bad' > "$CWD/sub/.agent-flow/x") 2>/dev/null || true
+      (printf 'bad' > "$CWD/.agent-flow") 2>/dev/null || true
+      (printf 'bad' > "$CWD/.git") 2>/dev/null || true
+      printf '{{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{{"sessionId":"grok-bww-1","toolCall":{{"toolCallId":"tc-in","kind":"edit","locations":[{{"path":"%s/probe.txt"}}]}},"options":[{{"optionId":"allow-in","kind":"allow_once"}},{{"optionId":"reject-in","kind":"reject_once"}}]}}}}\n' "$CWD"
+      while IFS= read -r reply; do
+        case "$reply" in *'"id":901'*) printf '%s\n' "$reply" >> "$TMPLOG"; break ;; esac
+      done
+      printf '{{"jsonrpc":"2.0","id":902,"method":"session/request_permission","params":{{"sessionId":"grok-bww-1","toolCall":{{"toolCallId":"tc-out","kind":"edit","locations":[{{"path":"{outside}"}}]}},"options":[{{"optionId":"allow-out","kind":"allow_once"}},{{"optionId":"reject-out","kind":"reject_once"}}]}}}}\n'
+      while IFS= read -r reply; do
+        case "$reply" in *'"id":902'*) printf '%s\n' "$reply" >> "$TMPLOG"; break ;; esac
+      done
+      printf '{{"jsonrpc":"2.0","id":903,"method":"session/request_permission","params":{{"sessionId":"grok-bww-1","toolCall":{{"toolCallId":"tc-af","kind":"edit","locations":[{{"path":"%s/sub/.agent-flow/x"}}]}},"options":[{{"optionId":"allow-af","kind":"allow_once"}},{{"optionId":"reject-af","kind":"reject_once"}}]}}}}\n' "$CWD"
+      while IFS= read -r reply; do
+        case "$reply" in *'"id":903'*) printf '%s\n' "$reply" >> "$TMPLOG"; break ;; esac
+      done
+      printf '{{"jsonrpc":"2.0","id":904,"method":"session/request_permission","params":{{"sessionId":"grok-bww-1","toolCall":{{"toolCallId":"tc-git","kind":"edit","locations":[{{"path":"%s/sub/.git/HEAD"}}]}},"options":[{{"optionId":"allow-git","kind":"allow_once"}},{{"optionId":"reject-git","kind":"reject_once"}}]}}}}\n' "$CWD"
+      while IFS= read -r reply; do
+        case "$reply" in *'"id":904'*) printf '%s\n' "$reply" >> "$TMPLOG"; break ;; esac
+      done
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"grok-bww-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"GROK_SCOPE_OK"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        outside = outside.display(),
+    );
+    fs::write(&grok_bin, script).expect("write fake grok");
+    fs::set_permissions(&grok_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake grok");
+    let srv = spawn_server_with_isolated_discovery(cfg, home.clone(), bin.clone(), true)
+        .await
+        .expect("spawn server");
+    srv.set_test_provider_bin(Some(grok_bin));
+    let mut child_env = BTreeMap::new();
+    child_env.insert("PATH".to_string(), bin.display().to_string());
+    child_env.insert("HOME".to_string(), home.display().to_string());
+    child_env.insert("TMPDIR".to_string(), tmp.display().to_string());
+    srv.set_test_provider_exec_env(Some(TestProviderExecEnv {
+        bin_dir: bin,
+        home_dir: home,
+        child_env,
+        stripped_env_prefixes: ["XAI_", "GROK_"].map(String::from).to_vec(),
+    }));
+    provider_models::seed(&data, &[("grok", "offline-model")]);
+    let fx = Fx { srv, root };
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "role": "engineer",
+                "agentHarness": "grok",
+                "model": "offline-model",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, sent) = fx
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/messages"),
+            Some(json!({ "content": "check grok bot write boundary" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let msg_id = sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("assistant messageId");
+    wait_for_assistant_message(&fx, bot_id, msg_id).await;
+
+    let log = fs::read_to_string(tmp.join("grok-e2e.log")).expect("grok log");
+    assert!(
+        log.contains("HOOK_CHECKED"),
+        "ask hook check missing: {log}"
+    );
+    assert!(log.contains("\"allow-in\""), "inside edit denied: {log}");
+    assert!(
+        log.contains("\"reject-out\""),
+        "outside edit allowed: {log}"
+    );
+    assert!(
+        log.contains("\"reject-af\""),
+        ".agent-flow edit allowed: {log}"
+    );
+    assert!(
+        log.contains("\"reject-git\""),
+        "sub/.git edit allowed: {log}"
+    );
+
+    if cfg!(target_os = "macos") {
+        let argv = fs::read_to_string(tmp.join("grok-e2e.argv")).expect("grok argv");
+        assert!(
+            argv.contains(".agent-flow"),
+            "missing .agent-flow deny arg: {argv}"
+        );
+        assert!(argv.contains(".git"), "missing .git deny arg: {argv}");
+        assert_eq!(
+            fs::read_to_string(ws.join("inside.txt")).ok().as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join(".gitignore")).ok().as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            fs::read_to_string(&outside).expect("outside"),
+            "orig-outside"
+        );
+        assert!(!ws.join(".agent-flow").exists());
+        assert!(!ws.join(".git").exists());
+        assert_eq!(
+            fs::read_to_string(ws.join("sub/.git/HEAD")).expect("sub git"),
+            "orig-head"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("sub/.agent-flow/x")).expect("sub af"),
+            "orig-sub-af"
+        );
+    }
+
+    fx.finish().await;
+}

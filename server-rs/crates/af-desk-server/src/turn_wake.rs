@@ -290,6 +290,7 @@ mod tests {
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
                 settings_at: Some(2),
+                write_boundary: Default::default(),
             },
             dialect: crate::providers::StreamDialect::ClaudeStreamJson,
             startup_timeout: crate::providers::StartupTimeout::Standard,
