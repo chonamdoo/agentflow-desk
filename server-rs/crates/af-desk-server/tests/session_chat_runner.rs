@@ -5021,3 +5021,319 @@ async fn record_spawned_conflict_reaps_child_group_and_fails_closed() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn grok_images_and_plan_mode_e2e() {
+    let root = unique_temp_dir("grok-images-plan-mode");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let capture_dir = root.join("captures");
+    fs::create_dir_all(&capture_dir).expect("capture dir");
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let png_b64 = encode_base64(&png_bytes);
+    let fake_grok = root.join("fake-grok");
+    write_executable(
+        &fake_grok,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+capture_dir = {capture_dir:?}
+seq = len([n for n in os.listdir(capture_dir) if n.endswith('.json')]) + 1
+record = {{
+    "argv": sys.argv,
+    "prompt": None,
+    "permission_replies": [],
+    "hooks_listed": False,
+}}
+session_id = "grok-e2e-session"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "promptCapabilities": {{"image": True}},
+                    "mcpCapabilities": {{"http": True, "sse": True}},
+                }},
+            }},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "sessionId": session_id,
+                "modes": {{
+                    "currentModeId": "default",
+                    "availableModes": [{{"id": "default", "name": "Agent"}}, {{"id": "plan", "name": "Plan"}}],
+                }},
+            }},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "_x.ai/hooks/list":
+        record["hooks_listed"] = True
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "result": {{
+                    "hooks": [
+                        {{
+                            "name": "plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]",
+                            "matcher": "^Bash$",
+                            "disabled": False,
+                        }},
+                        {{
+                            "name": "plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]",
+                            "matcher": "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$",
+                            "disabled": False,
+                        }},
+                    ]
+                }}
+            }},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        record["prompt"] = msg.get("params", {{}}).get("prompt")
+        prompt_text = ""
+        if isinstance(record["prompt"], list) and record["prompt"]:
+            prompt_text = record["prompt"][0].get("text", "")
+        if "plan-mode-probe.txt" in prompt_text:
+            for idx, kind in enumerate(["edit", "delete", "execute", "web"], start=1):
+                req_id = 100 + idx
+                sys.stdout.write(json.dumps({{
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/request_permission",
+                    "params": {{
+                        "sessionId": session_id,
+                        "toolCall": {{
+                            "toolCallId": f"probe-{{idx}}",
+                            "kind": kind,
+                            "title": f"probe {{kind}}",
+                            "rawInput": {{"target_file": os.path.join(os.getcwd(), "plan-mode-probe.txt")}},
+                        }},
+                        "options": [
+                            {{"optionId": "once", "kind": "allow_once"}},
+                            {{"optionId": "no", "kind": "reject_once"}},
+                        ],
+                    }},
+                }}) + "\n")
+                sys.stdout.flush()
+                reply_line = sys.stdin.readline()
+                reply = json.loads(reply_line)
+                record["permission_replies"].append({{
+                    "kind": kind,
+                    "optionId": reply.get("result", {{}}).get("outcome", {{}}).get("optionId"),
+                }})
+            reply_text = "write refused"
+        else:
+            has_image = any(b.get("type") == "image" for b in (record["prompt"] or []))
+            reply_text = "saw-image" if has_image else "no-image"
+        with open(os.path.join(capture_dir, f"turn-{{seq}}.json"), "w") as f:
+            json.dump(record, f)
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": session_id,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": reply_text}},
+                }},
+            }},
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{"stopReason": "end_turn"}},
+        }}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+            capture_dir = capture_dir.display().to_string(),
+        ),
+    );
+
+    let srv = spawn_server_subprocess(&root, &fake_grok).await;
+    let port = srv.port;
+
+    let (snap_st, snap) = http_req(port, Method::GET, "/api/snapshot", None)
+        .await
+        .expect("snapshot");
+    assert_eq!(snap_st, StatusCode::OK);
+    let grok_runner = snap["runner"]["providers"]
+        .as_array()
+        .expect("runner providers")
+        .iter()
+        .find(|p| p["id"] == "grok")
+        .expect("grok runner descriptor");
+    assert_eq!(
+        grok_runner["capabilities"]["images"],
+        json!(true),
+        "{grok_runner}"
+    );
+    assert_eq!(
+        grok_runner["capabilities"]["planMode"],
+        json!(true),
+        "{grok_runner}"
+    );
+
+    let (st_img_sess, img_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "grok",
+            "autonomy": "full",
+            "cwd": workspace.display().to_string(),
+        })),
+    )
+    .await
+    .expect("create image session");
+    assert_eq!(st_img_sess, StatusCode::CREATED, "{img_sess}");
+    let img_session_id = img_sess["sessionId"].as_str().expect("image session id");
+
+    let (st_img_turn, img_turn) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{img_session_id}/messages"),
+        Some(json!({
+            "input": {
+                "text": "What number is shown in this image?",
+                "attachments": [{
+                    "type": "image",
+                    "name": "probe.png",
+                    "mediaType": "image/png",
+                    "source": { "type": "base64", "data": png_b64 },
+                }],
+            },
+            "clientMessageId": "grok-img-1",
+        })),
+    )
+    .await
+    .expect("send image turn");
+    assert!(st_img_turn.is_success(), "{st_img_turn} {img_turn}");
+
+    let turn1_path = capture_dir.join("turn-1.json");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !turn1_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for turn-1.json"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let turn1: Value =
+        serde_json::from_str(&fs::read_to_string(&turn1_path).expect("read turn-1")).expect("json");
+    let blocks = turn1["prompt"].as_array().expect("prompt blocks");
+    assert_eq!(blocks.len(), 2, "{turn1}");
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[1]["data"], json!(png_b64));
+
+    let (st_plan_sess, plan_sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "grok",
+            "planMode": true,
+            "autonomy": "supervised",
+            "cwd": workspace.display().to_string(),
+        })),
+    )
+    .await
+    .expect("create plan session");
+    assert_eq!(st_plan_sess, StatusCode::CREATED, "{plan_sess}");
+    let plan_session_id = plan_sess["sessionId"].as_str().expect("plan session id");
+    let (st_plan_get, plan_get) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{plan_session_id}"),
+        None,
+    )
+    .await
+    .expect("get plan session");
+    assert_eq!(st_plan_get, StatusCode::OK, "{plan_get}");
+    assert_eq!(
+        plan_get["session"]["planMode"]
+            .as_bool()
+            .or_else(|| plan_get["planMode"].as_bool()),
+        Some(true),
+        "{plan_get}"
+    );
+
+    let (st_plan_turn, plan_turn) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{plan_session_id}/messages"),
+        Some(json!({
+            "input": { "text": "Create plan-mode-probe.txt" },
+            "clientMessageId": "grok-plan-1",
+        })),
+    )
+    .await
+    .expect("send plan turn");
+    assert!(st_plan_turn.is_success(), "{st_plan_turn} {plan_turn}");
+
+    let turn2_path = capture_dir.join("turn-2.json");
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !turn2_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for turn-2.json"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let turn2: Value =
+        serde_json::from_str(&fs::read_to_string(&turn2_path).expect("read turn-2")).expect("json");
+    let argv: Vec<String> = turn2["argv"]
+        .as_array()
+        .expect("argv")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    for required_deny in ["Bash", "Edit", "MCPTool", "WebFetch", "WebSearch"] {
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "--deny" && w[1] == required_deny),
+            "missing --deny {required_deny} in {argv:?}"
+        );
+    }
+    assert!(argv.iter().any(|a| a == "--disable-web-search"), "{argv:?}");
+    assert!(argv.iter().any(|a| a == "--no-subagents"), "{argv:?}");
+    assert_eq!(turn2["hooks_listed"], json!(true), "{turn2}");
+    let replies = turn2["permission_replies"]
+        .as_array()
+        .expect("permission replies");
+    assert_eq!(replies.len(), 4, "{turn2}");
+    for reply in replies {
+        assert_eq!(reply["optionId"], json!("no"), "{reply}");
+    }
+    assert!(
+        !workspace.join("plan-mode-probe.txt").exists(),
+        "plan mode must not create plan-mode-probe.txt"
+    );
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}

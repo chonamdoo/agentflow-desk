@@ -3216,8 +3216,8 @@ mod tests {
         assert_eq!(grok["userQuestions"], false);
         assert_eq!(grok["subagents"], true);
         assert_eq!(grok["fork"], true);
-        assert_eq!(grok["images"], false);
-        assert_eq!(grok["planMode"], false);
+        assert_eq!(grok["images"], true);
+        assert_eq!(grok["planMode"], true);
 
         let agy_locked = runner_provider_capabilities_json(
             SupportedProvider::Agy.descriptor(),

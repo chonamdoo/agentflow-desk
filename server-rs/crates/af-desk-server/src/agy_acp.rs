@@ -29,7 +29,8 @@ use crate::agy_routing::{
     is_any_routing_tool_call,
 };
 use crate::chat_attachments::{
-    MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
+    SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
+    read_verified_image_attachment,
 };
 use crate::cli_output::{
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
@@ -1987,15 +1988,15 @@ fn json_i64_field_opt(obj: &Value, keys: &[&str]) -> Option<i64> {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct AgentCapabilities {
+pub(super) struct AgentCapabilities {
     can_load: bool,
     can_resume: bool,
     can_close: bool,
-    can_image_prompt: bool,
+    pub(super) can_image_prompt: bool,
 }
 
 impl AgentCapabilities {
-    fn from_init(init: &Value) -> Self {
+    pub(super) fn from_init(init: &Value) -> Self {
         let is_advertised =
             |val: Option<&Value>| matches!(val, Some(Value::Bool(true) | Value::Object(_)));
         Self {
@@ -2205,6 +2206,7 @@ struct TurnState<F> {
     permission_policy: TurnPermissionPolicy,
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
+    attachments_root: Option<PathBuf>,
     login_dirs: Option<LoginDirs>,
     child_home: Option<PathBuf>,
     has_attachments: bool,
@@ -2280,6 +2282,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             permission_policy: default_policy_for_profile(tool_profile),
             cwd: None,
             readable_dirs: Vec::new(),
+            attachments_root: None,
             login_dirs: None,
             child_home: None,
             has_attachments: false,
@@ -4759,14 +4762,23 @@ async fn build_acp_prompt_blocks(
     guarded_prompt: &str,
     attachments: &[SavedChatAttachment],
     allow_image_blocks: bool,
+    allowed_root: Option<&Path>,
 ) -> Result<Vec<Value>, AcpFailure> {
     let mut blocks = vec![json!({ "type": "text", "text": guarded_prompt })];
     if !allow_image_blocks {
         return Ok(blocks);
     }
+    let root = allowed_root.map(Path::to_path_buf);
     for att in crate::chat_attachments::ordered_images_for_provider(attachments) {
-        let bytes = match tokio::fs::read(&att.path).await {
-            Ok(bytes) => bytes,
+        let att_owned = att.clone();
+        let root_owned = root.clone();
+        let read_result = tokio::task::spawn_blocking(move || {
+            read_verified_image_attachment(&att_owned, root_owned.as_deref())
+        })
+        .await
+        .map_err(|err| AcpFailure::Protocol(format!("Image attachment read task failed: {err}")))?;
+        let (bytes, verified_mime) = match read_result {
+            Ok(pair) => pair,
             Err(err) => {
                 if let Some(num) = att.image_number {
                     return Err(AcpFailure::Protocol(format!(
@@ -4776,19 +4788,10 @@ async fn build_acp_prompt_blocks(
                 continue;
             }
         };
-        if bytes.is_empty() || bytes.len() > MAX_SINGLE_ATTACHMENT_BYTES {
-            if let Some(num) = att.image_number {
-                return Err(AcpFailure::Protocol(format!(
-                    "Numbered image attachment #{num} has invalid size ({} bytes)",
-                    bytes.len()
-                )));
-            }
-            continue;
-        }
         blocks.push(json!({
             "type": "image",
             "data": encode_base64(&bytes),
-            "mimeType": att.mime_type,
+            "mimeType": verified_mime,
         }));
     }
     Ok(blocks)
@@ -5089,8 +5092,13 @@ where
     }
     state.usage.model = effective_model_for_state(effective_plan, state, &opened.setup);
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
-    let prompt_blocks =
-        build_acp_prompt_blocks(&guarded_prompt, &plan.attachments, caps.can_image_prompt).await?;
+    let prompt_blocks = build_acp_prompt_blocks(
+        &guarded_prompt,
+        &plan.attachments,
+        caps.can_image_prompt,
+        state.attachments_root.as_deref(),
+    )
+    .await?;
     if matches!(plan.routing, Some(RoutingToolset::Boxing)) && !has_one_inline_image(&prompt_blocks)
     {
         return Err(AcpFailure::Protocol(
@@ -6274,6 +6282,10 @@ where
         }
     }
     state.readable_dirs = readable_dirs;
+    state.attachments_root = request
+        .sandbox_host
+        .and_then(|host| host.data_dir.as_deref())
+        .map(|data_dir| data_dir.join("chat-attachments"));
     state.login_dirs = request
         .sandbox_host
         .and_then(|host| host.data_dir.as_deref())
@@ -12330,10 +12342,14 @@ done
             inv.args
         );
 
-        let blocks_supported =
-            build_acp_prompt_blocks(&plan_with_img.prompt, &plan_with_img.attachments, true)
-                .await
-                .expect("prompt blocks supported");
+        let blocks_supported = build_acp_prompt_blocks(
+            &plan_with_img.prompt,
+            &plan_with_img.attachments,
+            true,
+            None,
+        )
+        .await
+        .expect("prompt blocks supported");
         assert_eq!(blocks_supported.len(), 2);
         assert_eq!(blocks_supported[0]["type"], "text");
         assert!(
@@ -12348,10 +12364,14 @@ done
         assert_eq!(blocks_supported[1]["mimeType"], "image/png");
         assert_eq!(blocks_supported[1]["data"], encode_base64(&png_bytes));
 
-        let blocks_unsupported =
-            build_acp_prompt_blocks(&plan_with_img.prompt, &plan_with_img.attachments, false)
-                .await
-                .expect("prompt blocks unsupported");
+        let blocks_unsupported = build_acp_prompt_blocks(
+            &plan_with_img.prompt,
+            &plan_with_img.attachments,
+            false,
+            None,
+        )
+        .await
+        .expect("prompt blocks unsupported");
         assert_eq!(blocks_unsupported.len(), 1);
         assert_eq!(blocks_unsupported[0]["type"], "text");
 
@@ -12396,7 +12416,7 @@ done
             is_image: true,
             image_number: Some(2),
         };
-        let err = build_acp_prompt_blocks("check", &[missing, second.clone()], true)
+        let err = build_acp_prompt_blocks("check", &[missing, second.clone()], true, None)
             .await
             .expect_err("missing numbered image must fail closed");
         assert!(format!("{err:?}").contains("#1"));
@@ -12412,7 +12432,7 @@ done
             is_image: true,
             image_number: Some(1),
         };
-        let err_empty = build_acp_prompt_blocks("check", &[empty, second], true)
+        let err_empty = build_acp_prompt_blocks("check", &[empty, second], true, None)
             .await
             .expect_err("empty numbered image must fail closed");
         assert!(format!("{err_empty:?}").contains("#1"));

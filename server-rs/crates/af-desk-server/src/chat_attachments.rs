@@ -3479,6 +3479,111 @@ fn is_non_text_inferred_mime(mime: &str) -> bool {
         )
 }
 
+fn verify_image_magic(mime: &str, bytes: &[u8]) -> Option<&'static str> {
+    let normalized = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "image/jpeg" | "image/jpg" => {
+            (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+                .then_some("image/jpeg")
+        }
+        "image/png" => bytes
+            .starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            .then_some("image/png"),
+        "image/gif" => {
+            (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")).then_some("image/gif")
+        }
+        "image/webp" => (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+            .then_some("image/webp"),
+        _ => None,
+    }
+}
+
+pub fn read_verified_image_attachment(
+    att: &SavedChatAttachment,
+    allowed_root: Option<&Path>,
+) -> Result<(Vec<u8>, &'static str), String> {
+    if !att.is_image || !is_vision_safe_image_mime(&att.mime_type) {
+        return Err("unsupported image mime type".to_string());
+    }
+    let path = &att.path;
+    if path.as_os_str().is_empty()
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Err("invalid image attachment path".to_string());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "image attachment path has no parent".to_string())?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "image attachment path has no file name".to_string())?;
+    let parent_meta =
+        fs::symlink_metadata(parent).map_err(|err| format!("parent metadata failed: {err}"))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err("image attachment parent is not a regular directory".to_string());
+    }
+    let link_meta =
+        fs::symlink_metadata(path).map_err(|err| format!("file metadata failed: {err}"))?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err("image attachment is not a regular file".to_string());
+    }
+    let canon_parent =
+        fs::canonicalize(parent).map_err(|err| format!("parent canonicalize failed: {err}"))?;
+    let canon_path =
+        fs::canonicalize(path).map_err(|err| format!("file canonicalize failed: {err}"))?;
+    if canon_path != canon_parent.join(file_name) {
+        return Err("image attachment path traverses a symbolic link".to_string());
+    }
+    if let Some(root) = allowed_root {
+        let canon_root =
+            fs::canonicalize(root).map_err(|err| format!("root canonicalize failed: {err}"))?;
+        if !canon_path.starts_with(&canon_root) {
+            return Err("image attachment is outside allowed directory".to_string());
+        }
+    }
+    let file = open_regular_file_openat(path)
+        .ok_or_else(|| "image attachment could not be opened safely".to_string())?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|err| format!("opened handle metadata failed: {err}"))?;
+    if opened_meta.file_type().is_symlink() || !opened_meta.file_type().is_file() {
+        return Err("opened image attachment is not a regular file".to_string());
+    }
+    #[cfg(unix)]
+    if file_dev_ino(&opened_meta) != file_dev_ino(&link_meta) {
+        return Err("image attachment identity changed during open".to_string());
+    }
+    let max_bytes = MAX_SINGLE_ATTACHMENT_BYTES as u64;
+    if opened_meta.len() == 0 || opened_meta.len() > max_bytes {
+        return Err(format!(
+            "invalid image attachment size ({} bytes)",
+            opened_meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read image attachment: {err}"))?;
+    if bytes.is_empty() || bytes.len() > MAX_SINGLE_ATTACHMENT_BYTES {
+        return Err(format!(
+            "invalid image attachment size ({} bytes)",
+            bytes.len()
+        ));
+    }
+    let verified_mime = verify_image_magic(&att.mime_type, &bytes)
+        .ok_or_else(|| "image attachment failed magic-byte verification".to_string())?;
+    Ok((bytes, verified_mime))
+}
+
 fn verify_mime_and_magic(
     declared_mime: &str,
     raw_name: &str,
@@ -3500,7 +3605,7 @@ fn verify_mime_and_magic(
 
     match normalized.as_str() {
         "image/jpeg" | "image/jpg" => {
-            if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            if verify_image_magic(&normalized, bytes).is_some() {
                 Ok(("image/jpeg", "jpg", true))
             } else {
                 Err(AttachmentError::new(
@@ -3511,7 +3616,7 @@ fn verify_mime_and_magic(
             }
         }
         "image/png" => {
-            if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            if verify_image_magic(&normalized, bytes).is_some() {
                 Ok(("image/png", "png", true))
             } else {
                 Err(AttachmentError::new(
@@ -3522,7 +3627,7 @@ fn verify_mime_and_magic(
             }
         }
         "image/gif" => {
-            if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            if verify_image_magic(&normalized, bytes).is_some() {
                 Ok(("image/gif", "gif", true))
             } else {
                 Err(AttachmentError::new(
@@ -3533,7 +3638,7 @@ fn verify_mime_and_magic(
             }
         }
         "image/webp" => {
-            if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            if verify_image_magic(&normalized, bytes).is_some() {
                 Ok(("image/webp", "webp", true))
             } else {
                 Err(AttachmentError::new(

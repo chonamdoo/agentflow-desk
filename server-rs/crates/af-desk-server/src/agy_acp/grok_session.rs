@@ -13,13 +13,13 @@ use tokio::time::Instant;
 
 use super::{
     ACP_STOP_REASONS, ALLOW_ONCE_OR_REJECT_ONCE, AcpConnection, AcpFailure, AcpProcess,
-    AcpTurnPlan, AcpTurnRequest, CHILD_EXIT_GRACE, JSONRPC_METHOD_NOT_FOUND, MAX_ACP_ERROR_CHARS,
-    MAX_WAITING_APPROVALS, MODEL_CONFIG_ID, REJECT_ONCE_ONLY, SettledApproval, TurnInterrupt,
-    TurnState, absolute_cwd, acp_initialize_params, child_home, collect_stderr,
-    config_option_current_value, effective_model, extract_acp_tool_approval_fields,
-    find_config_option, grok_ask_hook, is_interaction_tool_call, json_i64_field, mcp_capabilities,
-    permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
-    select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
+    AcpTurnPlan, AcpTurnRequest, AgentCapabilities, CHILD_EXIT_GRACE, JSONRPC_METHOD_NOT_FOUND,
+    MAX_ACP_ERROR_CHARS, MAX_WAITING_APPROVALS, MODEL_CONFIG_ID, REJECT_ONCE_ONLY, SettledApproval,
+    TurnInterrupt, TurnState, absolute_cwd, acp_initialize_params, build_acp_prompt_blocks,
+    child_home, collect_stderr, config_option_current_value, effective_model,
+    extract_acp_tool_approval_fields, find_config_option, grok_ask_hook, is_interaction_tool_call,
+    json_i64_field, mcp_capabilities, permission_outcome_for_policy_with_context, permission_reply,
+    read_bounded_line, select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
     verify_protocol_version, wait_cancel,
 };
 use crate::cli_output::{classify_cli_turn_error, inactivity_timeout_duration};
@@ -1023,7 +1023,7 @@ async fn open<W, R, F>(
     turn: &mut GrokTurn<F>,
     plan: &AcpTurnPlan,
     opening: &Opening<'_>,
-) -> Result<String, Stop>
+) -> Result<(String, AgentCapabilities), Stop>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -1032,6 +1032,7 @@ where
     let init = request(conn, turn, "initialize", acp_initialize_params()).await?;
     verify_protocol_version(&init)
         .map_err(|_| AcpFailure::Protocol(format!("{LABEL} CLI의 ACP 버전을 지원하지 않습니다")))?;
+    let caps = AgentCapabilities::from_init(&init);
     let (http_supported, sse_supported) = mcp_capabilities(&init);
     let entries = turn
         .state
@@ -1144,7 +1145,7 @@ where
     }
     turn.state.usage.model = config_option_current_value(&setup, MODEL_CONFIG_ID)
         .or_else(|| effective_model(plan, &setup));
-    Ok(session_id)
+    Ok((session_id, caps))
 }
 
 fn known_stop_reason(reason: Option<String>) -> Result<String, AcpFailure> {
@@ -1208,7 +1209,7 @@ where
     R: AsyncRead + Unpin,
     F: FnMut(CliProgressSignal),
 {
-    let session_id = tokio::time::timeout(OPEN_TIMEOUT, open(conn, turn, plan, opening))
+    let (session_id, caps) = tokio::time::timeout(OPEN_TIMEOUT, open(conn, turn, plan, opening))
         .await
         .map_err(|_| {
             AcpFailure::Protocol(format!(
@@ -1216,10 +1217,17 @@ where
                 OPEN_TIMEOUT.as_secs()
             ))
         })??;
+    let prompt_blocks = build_acp_prompt_blocks(
+        &plan.prompt,
+        &plan.attachments,
+        caps.can_image_prompt,
+        turn.state.attachments_root.as_deref(),
+    )
+    .await?;
     turn.state.capture_updates = true;
     let prompt = json!({
         "sessionId": session_id,
-        "prompt": [{ "type": "text", "text": plan.prompt }],
+        "prompt": prompt_blocks,
     });
     let prompt_id = conn.send_request("session/prompt", prompt).await?;
     turn.running_prompt = Some(prompt_id);
@@ -1454,6 +1462,7 @@ where
     state.permission_policy = plan.permission_policy;
     state.cwd = Some(cwd.clone());
     state.login_dirs = login_dirs;
+    state.attachments_root = data_dir.map(|dir| dir.join("chat-attachments"));
     state.child_home = child_home;
     state.readable_dirs = plan.extra_readable_dirs.clone();
     state.file_sink = turn_request.file_sink.take();
@@ -2565,5 +2574,175 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn image_attachment_sent_when_supported_and_blocked_when_unsafe() {
+        let root = std::env::temp_dir().join(format!("af-grok-img-{}", uuid::Uuid::new_v4()));
+        let att_root = root.join("chat-attachments");
+        let att_dir = att_root.join("sessions-v2").join("s1");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&att_dir).expect("att dir");
+        std::fs::create_dir_all(&outside_dir).expect("outside dir");
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let valid_png = att_dir.join("probe.png");
+        std::fs::write(&valid_png, png_bytes).expect("valid png");
+        let outside_png = outside_dir.join("secret.png");
+        std::fs::write(&outside_png, png_bytes).expect("outside png");
+        let fake_png = att_dir.join("fake.png");
+        std::fs::write(&fake_png, b"not-a-png").expect("fake png");
+        let oversized_png = att_dir.join("huge.png");
+        let mut huge = png_bytes.to_vec();
+        huge.resize(crate::chat_attachments::MAX_SINGLE_ATTACHMENT_BYTES + 1, 0);
+        std::fs::write(&oversized_png, &huge).expect("huge png");
+
+        let make_att = |id: &str, path: &Path, num: Option<u32>| {
+            crate::chat_attachments::SavedChatAttachment {
+                id: id.to_string(),
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                mime_type: "image/png".to_string(),
+                size_bytes: png_bytes.len(),
+                path: path.to_path_buf(),
+                is_image: true,
+                image_number: num,
+            }
+        };
+
+        let (mut grok, mut conn, mut turn) =
+            start(TurnPermissionPolicy::FullBypass, None, &outside_dir);
+        turn.state.attachments_root = Some(att_root.clone());
+        let mut plan_ok = plan(ToolProfile::WriteWorker);
+        plan_ok.attachments = vec![make_att("ok", &valid_png, Some(1))];
+        let agent = async {
+            grok.reply(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "promptCapabilities": { "image": true } }
+                }),
+            )
+            .await;
+            grok.reply("session/new", json!({ "sessionId": "lead" }))
+                .await;
+            let prompt = grok.receive().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            let blocks = prompt["params"]["prompt"]
+                .as_array()
+                .expect("prompt blocks");
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0]["type"], "text");
+            assert_eq!(blocks[1]["type"], "image");
+            assert_eq!(blocks[1]["mimeType"], "image/png");
+            assert_eq!(
+                blocks[1]["data"],
+                crate::chat_attachments::encode_base64(&png_bytes)
+            );
+            grok.end_turn(&prompt["id"], json!({})).await;
+        };
+        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan_ok, &OPENING));
+        assert!(stop.is_ok());
+
+        let (mut grok_no_img, mut conn_no_img, mut turn_no_img) =
+            start(TurnPermissionPolicy::FullBypass, None, &outside_dir);
+        turn_no_img.state.attachments_root = Some(att_root.clone());
+        let no_img_agent = async {
+            grok_no_img
+                .reply(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "promptCapabilities": { "image": false } }
+                    }),
+                )
+                .await;
+            grok_no_img
+                .reply("session/new", json!({ "sessionId": "lead" }))
+                .await;
+            let prompt = grok_no_img.receive().await;
+            let blocks = prompt["params"]["prompt"]
+                .as_array()
+                .expect("prompt blocks");
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0]["type"], "text");
+            grok_no_img.end_turn(&prompt["id"], json!({})).await;
+        };
+        let (_, stop_no_img) = tokio::join!(
+            no_img_agent,
+            drive(&mut conn_no_img, &mut turn_no_img, &plan_ok, &OPENING)
+        );
+        assert!(stop_no_img.is_ok());
+
+        let mut bad_paths = vec![outside_png.clone(), fake_png.clone(), oversized_png.clone()];
+        #[cfg(unix)]
+        {
+            let link_png = att_dir.join("link.png");
+            std::os::unix::fs::symlink(&outside_png, &link_png).expect("symlink");
+            bad_paths.push(link_png);
+        }
+        for bad in &bad_paths {
+            let err = crate::chat_attachments::read_verified_image_attachment(
+                &make_att("bad", bad, Some(1)),
+                Some(&att_root),
+            )
+            .expect_err("unsafe image must be rejected");
+            assert!(!err.is_empty());
+
+            let blocks = build_acp_prompt_blocks(
+                "skip unsafe",
+                &[make_att("bad-unnumbered", bad, None)],
+                true,
+                Some(&att_root),
+            )
+            .await
+            .expect("unnumbered unsafe image is skipped");
+            assert_eq!(blocks.len(), 1, "unsafe unnumbered image leaked: {bad:?}");
+            assert_eq!(blocks[0]["type"], "text");
+
+            let num_err = build_acp_prompt_blocks(
+                "fail closed",
+                &[make_att("bad-numbered", bad, Some(1))],
+                true,
+                Some(&att_root),
+            )
+            .await
+            .expect_err("numbered unsafe image must fail closed");
+            assert!(format!("{num_err:?}").contains("#1"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_readonly_refuses_mutating_and_web_tools() {
+        let dir = std::env::temp_dir().join(format!("af-grok-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("workspace");
+        for kind in ["edit", "delete", "move", "execute", "fetch", "web", "other"] {
+            let (_, _, mut turn) = start(TurnPermissionPolicy::ReadOnly, None, &dir);
+            turn.asks_user = false;
+            turn.state.tool_profile = ToolProfile::ReadOnlyExplorer;
+            turn.state.capture_updates = true;
+            turn.state.session_id = Some("lead".to_string());
+            let target = dir.join("plan-mode-probe.txt").display().to_string();
+            let params = json!({
+                "sessionId": "lead",
+                "toolCall": {
+                    "toolCallId": "call-plan",
+                    "kind": kind,
+                    "title": "attempt write",
+                    "rawInput": { "target_file": target },
+                },
+                "options": [
+                    { "optionId": "once", "kind": "allow_once" },
+                    { "optionId": "no", "kind": "reject_once" },
+                ],
+            });
+            let outcome = turn.judge_permission(&json!(1), &params).expect("decided");
+            assert_eq!(outcome["optionId"], "no", "kind={kind}");
+            assert!(
+                !dir.join("plan-mode-probe.txt").exists(),
+                "plan mode must not create probe file"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -571,8 +571,8 @@ impl ProviderAdapter for GrokAdapter {
             interactive_question: false,
             subagents: true,
             fork_handoff: true,
-            images: false,
-            plan_mode: false,
+            images: true,
+            plan_mode: true,
             subagent_stop: false,
             history_hide: false,
             hooks: false,
@@ -1190,7 +1190,7 @@ impl TurnLauncher for GrokAdapter {
                     })
                 })
                 .flatten(),
-                attachments: Vec::new(),
+                attachments: request.attachments.to_vec(),
                 extra_readable_dirs: request.extra_readable_dirs.to_vec(),
             }),
         }
@@ -1603,6 +1603,23 @@ mod tests {
         assert_eq!(plan.model, None);
         assert_eq!(plan.effort.as_deref(), Some("high"));
         assert_eq!(plan.resume_session_id.as_deref(), Some("sid-resume"));
+        assert!(GrokAdapter::DESCRIPTOR.capabilities.images);
+        assert!(GrokAdapter::DESCRIPTOR.capabilities.plan_mode);
+        let sample_att = crate::chat_attachments::SavedChatAttachment {
+            id: "att-1".to_string(),
+            name: "probe.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 12,
+            path: PathBuf::from("/tmp/probe.png"),
+            is_image: true,
+            image_number: Some(1),
+        };
+        let mut img_req = make_req(&instructions, &env, perm);
+        img_req.attachments = std::slice::from_ref(&sample_att);
+        let TurnTransport::AcpSession { plan: img_plan, .. } = GrokAdapter.launch(&img_req) else {
+            panic!("Grok must run over ACP");
+        };
+        assert_eq!(img_plan.attachments, vec![sample_att]);
         let AcpDialect::Grok {
             system_prompt,
             asks_user,

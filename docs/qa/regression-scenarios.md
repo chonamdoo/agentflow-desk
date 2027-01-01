@@ -224,3 +224,11 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 관찰: 4건 모두 GitHub 리뷰 기록(`reviews`)이 0건이고, 리뷰 결과는 PR 본문 문장에만 있다. §9 요구 사항은 아니다.
 
 후속: #1590의 실서버 여정·화면 근거는 #1606, #1597의 다른 `leaseId`·`nodeId` 거부 사례는 #1607에서 추적한다. #1597의 QA 카드 화면 근거와 #1593의 계정 목록 화면 확인은 추적 이슈가 아직 없다.
+
+## 12. Grok 그림 첨부·계획 모드 연관 경로 회귀 (#5003)
+
+| ID | 점검 항목 | 호출자·공유 경로 | 합격 기준 |
+|---|---|---|---|
+| **G5003-1** | ACP 그림 첨부 공통 읽기 검증 | `chat_attachments::read_verified_image_attachment` → `agy_acp::build_acp_prompt_blocks` (`agy_acp.rs`, `grok_session.rs`) | `promptCapabilities.image == true`일 때만 `data_dir/chat-attachments` 안 일반 이미지(매직 바이트·8 MiB 이하)를 `image` 블록으로 보낸다. 심볼릭 링크·경계 밖·크기 초과·형식 불일치는 번호 있음=`AcpFailure`, 번호 없음=건너뛰기로 막는다. `agy` 기존 이미지 경로 회귀 0건. |
+| **G5003-2** | 계획 모드 읽기 전용 쓰기 거절 | `providers::mod::ResolvedPermission` → `GrokAdapter::permission_plan` → `grok_session::GrokTurn::judge_permission`, 웹 `PlanToggle` | `planMode: true` 세션에서 `--deny Bash|Edit|MCPTool|WebFetch|WebSearch`, `--disable-web-search`, `--no-subagents`와 `judge_permission` 거절이 함께 걸리고 `plan-mode-probe.txt`가 생기지 않는다. `target_file`은 파일 경로 키로만 다룬다. |
+| **G5003-3** | 설명자·계약·갭 목록 정합 | `model_discovery::runner_provider_capabilities_json`, `capability_gaps.rs`, `tools/provider-capability-gaps.txt`, `@codeden/contracts` | `grok`의 `images`·`planMode`가 `true`이고 `tools/provider-capability-gaps.txt`에서 두 행이 제거되며 `provider-descriptor.test.ts`, `derived_sessions_e2e`, `every_closed_capability_of_every_registered_provider_names_an_issue`가 모두 통과한다. |
