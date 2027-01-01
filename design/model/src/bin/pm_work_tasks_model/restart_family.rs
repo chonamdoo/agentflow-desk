@@ -4,6 +4,7 @@ const PM: usize = 0;
 const TASKS: [usize; 2] = [1, 2];
 const ALL: [usize; 3] = [PM, 1, 2];
 const TEAM_SLOTS: usize = 2;
+const OTHER_TEAMS: u8 = 2;
 const TEAM_BUDGET: u8 = 2;
 const CRASHES: u8 = 2;
 
@@ -36,7 +37,7 @@ struct State {
     cuts: [u8; 3],
     starts: [[u8; CRASHES as usize + 1]; 3],
     crashes: u8,
-    other_team: bool,
+    other_teams: u8,
     used: [u8; 2],
 }
 
@@ -78,7 +79,7 @@ fn init() -> State {
         cuts: [0; 3],
         starts: [[0; CRASHES as usize + 1]; 3],
         crashes: 0,
-        other_team: false,
+        other_teams: 0,
         used: [0; 2],
     }
 }
@@ -88,7 +89,7 @@ fn live(phase: Phase) -> bool {
 }
 
 fn teams(s: &State) -> usize {
-    usize::from(s.other_team) + TASKS.iter().filter(|i| live(s.phases[**i])).count()
+    usize::from(s.other_teams) + TASKS.iter().filter(|i| live(s.phases[**i])).count()
 }
 
 fn full(s: &State) -> bool {
@@ -112,8 +113,8 @@ fn violation(prev: &State, next: &State) -> Option<&'static str> {
         if prev.barred[i] != Barred::No {
             return Some("RF2 답을 기다리던 일을 이어 함");
         }
-        if i != PM && teams(next) > TEAM_SLOTS {
-            return Some("RF4 팀이 도는 턴이 상한을 넘음");
+        if i != PM && teams(prev) >= TEAM_SLOTS {
+            return Some("RF4 자리가 없는데 우리가 팀을 시작함");
         }
         if i != PM && full(prev) {
             return Some("RF5 상한을 다 쓴 팀의 작업을 이어 함");
@@ -209,7 +210,7 @@ fn outside(s: &State, m: Mutation, steps: &mut Steps) {
         let mut next = *s;
         next.up = false;
         next.crashes += 1;
-        next.other_team = false;
+        next.other_teams = 0;
         steps.env("env:서버 꺼짐", next);
     }
     if !s.barred.contains(&Barred::Stopped) {
@@ -225,10 +226,15 @@ fn outside(s: &State, m: Mutation, steps: &mut Steps) {
             }
         }
     }
-    let mut next = *s;
-    next.other_team = !s.other_team;
-    if s.other_team || teams(s) < TEAM_SLOTS {
-        steps.env("env:다른 대화의 팀이 시작하거나 끝남", next);
+    if s.other_teams < OTHER_TEAMS {
+        let mut next = *s;
+        next.other_teams += 1;
+        steps.env("env:다른 대화의 모델이 스스로 팀을 만듦", next);
+    }
+    if s.other_teams > 0 {
+        let mut next = *s;
+        next.other_teams -= 1;
+        steps.env("env:다른 대화의 팀이 끝남", next);
     }
     for i in ALL {
         if s.cards[i] {
@@ -368,7 +374,7 @@ pub(super) fn check(show_trace: bool) {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 7] = [
+    let goals: [Goal; 8] = [
         ("pm_answer_stopped_tasks_resume", |s| {
             s.phases == [Phase::Stopped, Phase::Running, Phase::Running] && s.starts[1][1] == 1
         }),
@@ -385,10 +391,13 @@ pub(super) fn check(show_trace: bool) {
             s.up && s.crashes == 1 && s.phases[1] == Phase::Asking
         }),
         ("second_team_waits_for_slot", |s| {
-            s.up && s.other_team
+            s.up && s.other_teams == 1
                 && s.phases[1] == Phase::Running
                 && s.starts[1][1] == 1
                 && s.phases[2] == Phase::Pending
+        }),
+        ("self_made_team_over_limit_new_team_waits", |s| {
+            s.up && teams(s) > TEAM_SLOTS && s.phases[2] == Phase::Pending
         }),
         ("shared_budget_closes_both", |s| {
             s.up && s.used == [1, 1]

@@ -194,15 +194,16 @@ PM 깨우기 변이 검출: 8 / 8
 이어 하기 변이 검출: 22 / 22
 
 == #4952: PM 하나와 작업 둘을 이어 하는 모델 ==
-PM과 작업 이어 하기 모델  상태 69011  전이 271823  반례 0  순환 0
+PM과 작업 이어 하기 모델  상태 105568  전이 475470  반례 0  순환 0
   도달 pm_answer_stopped_tasks_resume
   도달 whole_stop_resumes_nothing
   도달 stop_while_waiting_stays_stopped
   도달 tool_waiter_button_others_resume
   도달 asking_task_kept
   도달 second_team_waits_for_slot
+  도달 self_made_team_over_limit_new_team_waits
   도달 shared_budget_closes_both
-PM과 작업 이어 하기 도달 가능성: 7 / 7
+PM과 작업 이어 하기 도달 가능성: 8 / 8
   StopSavedOneByOne -> RF1
   ApprovalRevivesStopped -> RF1
   StartAfterStop -> RF1

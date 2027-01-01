@@ -2901,6 +2901,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   | `device_removed` | 말을 보낸 기기의 연결이 풀림 | 있음 |
   | `account_changed` | 제공자나 계정이 바뀜 | 있음 |
   | `setting_off` | 설정이 꺼진 동안 끊겼거나, 기다리는 동안 설정을 끔 | 있음 |
+  | `external_effect` | 봇이나 루틴이 밖으로 보내는 일을 시작했거나 결과를 모름(⑧ 3) | 없음. 보낸 결과를 확인한 뒤 새로 시킨다 |
   | `policy_denied`, `unavailable` | ⑤에서 거절됨, 폴더나 첨부를 열 수 없음 | 있음 |
   | `replaced` | 새 말이 먼저 시작함 | 없음 |
 
@@ -2920,6 +2921,12 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **⑥ 끄기.** 설정은 `sessions.continueAfterRestart`이고 기본은 켜짐이다(§50.1). 끄면 기다리던 예약을 모두 닫는다. `AFDESK_B_OFF=1`이면 자동 시작과 ②·④를 끈다. ①은 남는다.
 - **⑦ 떼기.** 모든 CLI가 첫 턴 중 끊겨도 한 일을 스스로 알려 주면 ④를 지운다(실측은 소유자 승인 필요).
 - **⑧ 봇, 예약, 자동화.** 대화 턴으로 도는 것은 위와 같다. 대화 턴이 없는 봇의 답과 루틴은 기동 복구가 실행을 닫는 트랜잭션에서 같은 요청의 새 실행을 하나 접수하고, 끊긴 실행의 ID를 `resumed_from`에 적는다(§20.2). 끊긴 실행 하나에 한 번이다. 닫는 까닭, 횟수, 속도, 설정은 ③과 같다. 출처와 무인 상한은 끊긴 실행의 것이다. 지나간 예약 시각을 새로 발화하지 않는다.
+  1. **멈춤을 먼저 적는다.** 신호를 보내기 전에 한 트랜잭션에서 그 대화의 열린 답을 `bot_chat_messages.phase = 'failed'`, `reason_code = 'turn_cancelled'`로 닫는다. 답에는 `bot_runs` 행이 없을 수 있어서다(§20.2). 루틴이면 `bot_runs.state = 'CANCELLED'`도 함께 적는다. 비상 정지는 실행을 이미 먼저 닫으므로(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3142`) 열린 답도 그 트랜잭션에서 닫는다. 기동 복구는 닫힌 답과 실행을 고르지 않는다(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:1179`, `server-rs/crates/af-desk-db-bots/src/write_bots.rs:8870`). 그래서 멈춘 것은 잇지 않는다. 이어진 `workflow_runs.status`가 `CANCELLED`인 루틴도 잇지 않는다. 지금 멈춤은 신호만 보내고 적지 않는다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:6299`).
+  2. **프로세스.** 봇과 루틴의 CLI도 띄울 때마다 `session_cli_processes`에 적는다. `session_id`에는 봇 대화 ID, `turn_id`에는 답 메시지 ID로 시작하는 그 CLI의 턴 ID를 넣는다. 적지 못하면 §20.2처럼 정리하고 실패로 닫는다. 새 실행은 끊긴 실행의 프로세스가 0개인지 확인한 뒤 시작한다(③ 3). 그 전에는 접수된 채로 기다린다.
+  3. **밖으로 보낸 일.** 끊긴 실행이 아래 중 하나면 새로 접수하지 않고 `external_effect`로 닫는다. 답의 `reason_code`에 적어 사람에게 보이고, 루틴은 `bot_runs.state = 'NEEDS_YOU'`로 둔다(§26.4의 복원과 같다).
+     - `bot_run_steps.side_effect = 1`인 일의 시도가 `bot_tool_intents`에 있다. 성공했어도 같다.
+     - 그 답의 직접 API 호출이 `RESERVED`나 `UNKNOWN_OUTCOME`이다(§26.6). 기동 때 `RESERVED`를 `UNKNOWN_OUTCOME`으로 바꾸는 일이 봇 복구보다 뒤라서 둘 다 본다(`server-rs/crates/af-desk-server/src/server.rs:577`).
+     - 변경형 외부 MCP(`mutating_requires_approval`)를 붙여 띄웠다. CLI가 바로 부른 도구는 답이 끝날 때만 저장되어(`server-rs/crates/af-desk-server/src/bot_chat_runner.rs:1645`) 꺼지면 기록이 없다. 그래서 띄우기 전에 붙인 사실을 그 답의 `tool_events_json`에 적는다.
 
 ## 31. 프로바이더 깨진 설치와 남은 shim 진단 (`GET /api/setup/status`, #727)
 
@@ -5322,6 +5329,13 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 **도는 값과 확정값.** 네 제공자 모두 도는 중의 환산값이 1만 늘 때마다 그 턴의 행에 `provisional = 1`로 적는다. 확정값이 오면 같은 행의 도는 값을 대신한다. 더하지 않는다. Codex의 누적 기준값은 확정할 때만 바꾼다. 갑자기 꺼졌으면 마지막 도는 값이 남고 `usageComplete: false`로 보인다.
 
+**끊긴 Codex 턴을 이을 때.** 끊긴 턴의 도는 값은 이미 센 것이다. 그래서 다음 턴의 값은 `이번 누적 − 기준값 − 남은 도는 값`이다. 칸마다 빼고 0보다 작으면 0으로 적는다. 예: 기준 60만, 남은 값 20만, 이번 누적 85만이면 5만을 적고 합계는 85만이다.
+
+- **남은 값의 자리.** 도는 값을 적는 트랜잭션에서 기준값과 같은 기록(`desk_flags`의 `codex_cum:<세션>:<Codex 스레드>`, `server-rs/crates/af-desk-db-usage/src/write_usage.rs:335`)에 턴별로 함께 적는다. `usage_ledger`는 팀 전체를 한 줄로 적어 스레드를 가를 수 없다. 자기 턴의 남은 값은 빼지 않는다. 도는 값도 같은 식으로 구한다.
+- **확정.** 사용량 행, 새 기준값, 남은 값 비우기를 한 트랜잭션에서 적는다. 같은 턴을 다시 확정하면 처음에 뺀 기준값과 남은 값을 그대로 쓴다.
+- **잇지 않은 누적값.** 지금 코드처럼 캐시를 더한 입력이나 출력을 견준다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:386`). 이번 누적이 기준값보다 작으면 0부터 다시 센 것이다. 기준값도 남은 값도 빼지 않는다. 기준값 이상이고 `기준값 + 남은 값`보다 작으면 끊긴 턴의 몫이 이어지지 않은 것이다. 기준값만 뺀다. 다시 센 값이 이미 그 합을 넘었으면 가를 수 없다. 지금 코드도 기준값에 대해 같다.
+- **옛 기록.** 저장된 기준값이 없어 앞 행에서 찾을 때는 `provisional = 1`인 행을 뺀다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:282`). 넣으면 두 번 뺀다.
+
 같은 이름의 칸도 CLI마다 뜻이 다르다. 저장하기 전에 아래 표로 한 번만 맞춘다. 상한, 카드, 비용은 맞춘 값만 쓴다. 맞춘 뒤의 뜻은 하나다: 새 입력에는 캐시가 없고, 출력에는 생각 토큰이 들어 있다.
 
 | | 전체를 얻는 곳 | 입력 칸 | 생각 토큰 | 맞추는 방법 |
@@ -5341,7 +5355,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 3. 멈춘 뒤 끝난 팀원의 결과는 남는다. 카드에 `이어 하기` 단추 하나와 `100만을 더 쓸 수 있어요`를 보인다. 사람이 누르거나 새 말을 보내면 남은 작업과 새 턴에 새 키를 붙여 0부터 센다. 서버나 PM이 넣어 둔 말은 그때까지 나가지 않는다.
 4. 도는 중에 정확한 값이 없는 Grok은 답 완료 신호 수와 리더 문맥의 크기로 어림한다. 화면에 `약`을 붙이고, 끝나면 정확한 값으로 바꾼다.
 
-**동시 수.** 제공자 팀이 도는 턴은 호스트 전체에서 4개까지다(`sessions.teamTurnLimit`). 팀 명령과 이어 하는 팀은 시작하기 전에 자리를 기다린다(`waiting`, `slot`). 턴 도중에 스스로 생긴 팀은 멈추지 않고 수에 넣는다. 우리 팀의 작업 세션은 기존 자리(§16.7)를 쓴다.
+**동시 수.** 우리가 시작하는 팀(팀 명령, 이어 하는 팀)은 제공자 팀이 도는 턴이 호스트 전체에서 4개(`sessions.teamTurnLimit`)보다 적을 때만 시작한다. 자리가 없으면 기다린다(`waiting`, `slot`). 대화 도중 모델이 스스로 만든 팀은 멈추지 않고 수에만 넣는다. 그래서 잠깐 4개를 넘을 수 있고, 넘은 동안 새 팀은 시작하지 않는다. 우리 팀의 작업 세션은 기존 자리(§16.7)를 쓴다.
 
 **승인 전에 알린다.** 계획 상세의 항목은 `startable`과 `blocked: {"code","message"}`를 더한다. 시작할 때와 같은 검사를 쓴다. 하나라도 `false`면 승인은 같은 코드의 `409`이고 시작은 0이다.
 

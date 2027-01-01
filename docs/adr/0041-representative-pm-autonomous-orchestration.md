@@ -82,7 +82,7 @@
 | 완료 | 사람의 확인, 개발은 `run.done` | 팀의 제출 도구나 `[done]` 글: 서로 안 맞는 두 합을 내고도 성공으로 끝난 팀이 있었다 |
 | 읽기 전용 `agy`의 기록 | 데이터 폴더만 턴의 임시 폴더로 | `brain` 폴더 쓰기 허용: 다른 모든 대화의 기록을 고칠 수 있다. `HOME` 바꾸기: 로그인이 풀린다 |
 | 재시작 | 끊긴 것은 자동으로 이어 함. 규칙은 §30.9 한 곳. 팀은 리더만 이어 하고 팀원의 결과를 알려 줌(`#4952`) | 멈춤으로만 보이고 사람이 잇기: 소유자가 자동을 골랐다. 팀원을 하나씩 되살리기: 네 CLI에 공통된 길이 없고 끝난 일을 되풀이한다. `af` 작업도 다시 시작하기: run은 서버가 꺼져도 남아 둘이 된다 |
-| 프로세스와 메모리 | 팀이 도는 턴을 호스트 전체에서 4개까지. 잰 최대 734MB(지금 방식의 Grok, 팀원 2명, `#4946`) × 4 ≈ 2.9GB | 메모리를 재서 강제로 멈추기: 남의 프로세스와 섞여 정확히 나누기 어렵고, 잘못 멈출 위험이 더 크다 |
+| 프로세스와 메모리 | 우리가 시작하는 팀은 팀이 도는 턴이 호스트 전체에서 4개보다 적을 때만 시작. 스스로 생긴 팀은 멈추지 않아 잠깐 넘을 수 있다. 잰 최대 734MB(지금 방식의 Grok, 팀원 2명, `#4946`) × 4 ≈ 2.9GB | 메모리를 재서 강제로 멈추기: 남의 프로세스와 섞여 정확히 나누기 어렵고, 잘못 멈출 위험이 더 크다 |
 | 상한의 단위 | 팀 키 하나. 우리 팀은 한 계획의 작업을 모두, 제공자 팀은 리더와 팀원을 더함 | 작업마다 100만: 작업 수만큼 상한이 커져 두 실행 방법이 달라진다 |
 | 토큰의 뜻 | 저장하기 전에 표 하나로 맞춤 | 화면과 상한에서 따로 맞추기: 한 곳이 빠지면 상한과 비용이 어긋난다 |
 
@@ -164,7 +164,7 @@
 | 2 | 팀원 카드: `model`, `waiting`, `unconfirmed`, 턴마다 새 항목, 결과 요약과 위치. Claude, Codex, `agy` 읽기. 거절로 끝난 턴의 알림 | `providers/live_progress.rs`, 제공자별 파일, `session_runner.rs`, `tool_call_items.rs`, `agy_acp.rs` | `items.data`(`kind = subagent`) | 팀원 수, 이름, 끝 상태가 녹화와 같다. 취소된 팀원이 다음 턴에 되살아나지 않는다. 팀원 0명은 팀 결과로 적히지 않는다. 원문은 권한이 있을 때만 읽힌다 | 1 | Codex는 `#4945`, 나머지는 초안 A |
 | 3 | 사용량을 전체 합계로. 도는 값과 확정값 | `agy_acp.rs`, `providers/claude.rs`, `providers/codex.rs`, `session_runner.rs`, `af-desk-db-usage` | `usage_ledger`의 기존 열, `provisional` | 녹화 셋의 합이 647,929, 264,649, 154,724다. 이은 대화는 차이만 적힌다. 도는 중에 강제로 끄면 마지막 값이 남고, 확정값이 오면 더하지 않고 바뀐다 | 2, 15 | 초안 B |
 | 4 | 멈춤과 남은 수 확인, `stop`의 범위, 다시 멈추기와 다시 확인하기 | `process_group.rs`, `routes_batch3/work_tasks.rs`, `sessions_inbox_orch.rs` | `turns.stop_reason`, `pm_swarm_slices.stopped_at`·`stop_reason`, `session_cli_processes` | 신호를 무시하는 팀원이 있으면 `409`이고 보관 0. 작업 0개인 PM 대화도 같다. 작업 여러 개를 멈추는 도중에 꺼도 일부만 멈춘 상태가 없다 | 없음 | 초안 C |
-| 5 | 상한, 팀 키, 단추 하나, 팀의 동시 수 | `session_runner.rs`, `orchestration/pm_work.rs`, 설정 | `usage_ledger.team_key`, `pm_swarm_slices.team_key`, `settings.json`의 `sessions.teamTurnLimit` | 한 계획의 작업 합계나 팀 합계가 100만을 넘기면 그 키의 프로세스 0개, 끝난 결과 보존, 알림 1번. 사람의 말만 새 턴을 연다. 다섯째 팀은 기다린다 | 3, 4 | 초안 D |
+| 5 | 상한, 팀 키, 단추 하나, 팀의 동시 수 | `session_runner.rs`, `orchestration/pm_work.rs`, 설정 | `usage_ledger.team_key`, `pm_swarm_slices.team_key`, `settings.json`의 `sessions.teamTurnLimit` | 한 계획의 작업 합계나 팀 합계가 100만을 넘기면 그 키의 프로세스 0개, 끝난 결과 보존, 알림 1번. 사람의 말만 새 턴을 연다. 자리가 없으면 팀 명령과 이어 하는 팀은 기다린다. 모델이 스스로 만든 팀은 멈추지 않고 수에만 넣고, 4개를 넘은 동안 새 팀은 시작하지 않는다 | 3, 4 | 초안 D |
 | 6 | 보드와 PM 요약: `children`, `team`, `childItems` | `orchestration/pm_work.rs`, `orchestration/pm_work_view.rs`, `pm_swarm/work.rs`, 공용 견본 | 없음. 읽을 때 셈 | 목록, 요약, 알림의 수가 같다. 작업 0개여도 나온다 | 2 | 초안 E |
 | 7 | 화면(패키지마다 PR 하나) | 웹 `pm-work-tasks-panel.tsx`·`thread-view.tsx`, Mac `pm_work_tasks.rs`, Android, iOS | 없음 | 시안과 같은 자리. 확인할 수 없음이 빈 칸이나 완료로 보이지 않는다 | 6 | 초안 F |
 | 8 | 팀 명령을 작업 세션으로, `agy` 기록 폴더 | `orchestration/pm_work.rs`, `agy_acp.rs`, 제공자 설명자 | `pm_swarm_slices`의 기존 열. 폴더는 턴의 임시 폴더 | 원문이 CLI에 그대로 간다. PM의 모델 호출 0회. 프로젝트 쓰기 0. 폴더를 지운 뒤에도 요약과 토큰이 남는다. `이어 하기` 단추가 있는 동안 폴더가 남는다 | 2, 4, 5 | 초안 G |
@@ -186,7 +186,7 @@
 | `pm_work_tasks_model` | `pm_work_tasks_model/team_turn.rs` 팀 턴 | 상태 `787,720`, 전이 `1,474,370` | 반례 `0`, 순환 `0` | `13 / 13` | `23 / 23` (`TT1`–`TT16`, `L_TT`) |
 | `pm_work_tasks_model` | 같은 파일 깨우기 | 상태 `7,120`, 전이 `27,792` | 반례 `0`, 순환 `0` | `3 / 3` | `8 / 8` (`WK1`–`WK5`, `L_WK`) |
 | `pm_work_tasks_model` | `pm_work_tasks_model/restart_resume.rs` 이어 하기 | 상태 `516,318`, 전이 `1,436,570` | 반례 `0`, 순환 `0` | `15 / 15` | `22 / 22` (`RR1`–`RR10`, `L_RR`) |
-| `pm_work_tasks_model` | `pm_work_tasks_model/restart_family.rs` PM과 작업 이어 하기 | 상태 `69,011`, 전이 `271,823` | 반례 `0`, 순환 `0` | `7 / 7` | `10 / 10` (`RF1`–`RF5`, `L_RF`) |
+| `pm_work_tasks_model` | `pm_work_tasks_model/restart_family.rs` PM과 작업 이어 하기 | 상태 `105,568`, 전이 `475,470` | 반례 `0`, 순환 `0` | `8 / 8` | `10 / 10` (`RF1`–`RF5`, `L_RF`) |
 | `pm_work_tasks_model` | 기존 작업 세션 | 상태 `697,056`, 전이 `3,331,488` | 반례 `0`, 순환 `0` | `18 / 18` | `37 / 37` (`W1`–`W17`) |
 
 `W11`의 뜻을 바꿨다. 전에는 "재시작해도 스스로 다시 돌지 않는다"였고, 지금은 "끊긴 일만 이어 하고 멈췄거나 기다리던 일은 이어 하지 않는다"다.
@@ -198,6 +198,7 @@
 - `[미확인]` `agy` 팀원이 프로젝트 파일을 읽는 과제가 §33.3의 기록 폴더에서 끝까지 도는지. 구현 뒤 첫 실측이다.
 - `[미확인]` Claude의 팀원이 리더의 읽기 전용 도구 제한을 물려받는지. 확인 전에는 작업 세션에서 `Workflow`를 열지 않는다.
 - `[미확인]` `ultracode`로 시작하는 말이 언제 팀을 만드는지. 단순한 요청에서는 만들지 않았다.
+- `[미확인]` 강제로 끝난 뒤 이어 한 Codex가 누적 토큰을 잇는지. 초안 B에서 실측한다.
 - `[미확인]` Codex 팀원 스레드에 보낸 `turn/interrupt`가 통하는지. 안 통해도 프로세스 그룹을 끝내 멈춘다.
 - `[미확인]` Grok의 팀원별 확장 메서드(`_x.ai/subagent/cancel`, `/message`, `/get`). 인자 검사까지만 봤다.
 - `[미확인]` Claude 밖의 캐시 읽기 가격 비율, 팀원 10명 이상이나 30분 이상인 팀.
