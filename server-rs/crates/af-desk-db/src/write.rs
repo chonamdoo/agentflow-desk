@@ -7007,7 +7007,7 @@ fn ensure_initial_provider_policy_seeded_for_server_on_conn(
         now_millis(),
     )?;
     write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
-    write_allowlist_mode_on_conn(tx, AllowlistEnrollmentMode::AutoManaged)?;
+    write_allowlist_mode_if_absent_on_conn(tx, AllowlistEnrollmentMode::AutoManaged)?;
     persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
     Ok(crate::settings::ProviderPolicySeed {
         settings: base,
@@ -7061,6 +7061,21 @@ fn write_allowlist_mode_on_conn(
         mode.as_str(),
         Utc::now().timestamp_millis(),
     )
+}
+
+fn write_allowlist_mode_if_absent_on_conn(
+    conn: &Connection,
+    mode: AllowlistEnrollmentMode,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+        params![
+            ALLOWLIST_MODE_KEY,
+            mode.as_str(),
+            Utc::now().timestamp_millis()
+        ],
+    )?;
+    Ok(())
 }
 
 fn collect_active_accounts_for_provider_on_conn(
@@ -7532,7 +7547,7 @@ fn apply_settings_patch_on_conn_with_limit_resume(
         .get("providers")
         .and_then(Value::as_object)
         .is_some_and(|p| p.contains_key("allowlist"));
-    if explicit_allowlist {
+    if auto_allowlist_for_owner && explicit_allowlist {
         write_allowlist_mode_on_conn(tx, AllowlistEnrollmentMode::OwnerManaged)?;
     } else if auto_allowlist_for_owner {
         let newly_enabled: Vec<_> = crate::settings::TRANSIT_PROVIDER_IDS
@@ -7560,7 +7575,7 @@ fn apply_settings_patch_on_conn_with_limit_resume(
                 .collect();
             if crate::settings::read_provider_allowlist(&base).is_none() {
                 write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
-                write_allowlist_mode_on_conn(tx, AllowlistEnrollmentMode::AutoManaged)?;
+                write_allowlist_mode_if_absent_on_conn(tx, AllowlistEnrollmentMode::AutoManaged)?;
             }
             let (_, truncated) = append_allowlist_groups(&mut base, groups);
             log_allowlist_truncation("owner_provider_enable", &truncated);
@@ -7645,7 +7660,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
         .get("providers")
         .and_then(Value::as_object)
         .is_some_and(|p| p.contains_key("allowlist"));
-    if explicit_allowlist {
+    if auto_allowlist_for_owner && explicit_allowlist {
         write_allowlist_mode_on_conn(tx, AllowlistEnrollmentMode::OwnerManaged)?;
     } else if auto_allowlist_for_owner {
         let newly_enabled: Vec<_> = crate::settings::TRANSIT_PROVIDER_IDS
@@ -7673,7 +7688,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
                 .collect();
             if crate::settings::read_provider_allowlist(&base).is_none() {
                 write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
-                write_allowlist_mode_on_conn(tx, AllowlistEnrollmentMode::AutoManaged)?;
+                write_allowlist_mode_if_absent_on_conn(tx, AllowlistEnrollmentMode::AutoManaged)?;
             }
             let (_, truncated) = append_allowlist_groups(&mut base, groups);
             log_allowlist_truncation("owner_provider_enable", &truncated);

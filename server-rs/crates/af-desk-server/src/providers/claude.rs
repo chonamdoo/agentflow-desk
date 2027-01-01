@@ -3325,6 +3325,7 @@ pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String
         let mut obj = Map::new();
         obj.insert("id".to_string(), Value::String(id.to_string()));
         if let Some(resolved) = non_empty_str(raw.get("resolvedModel"))
+            && af_protocol::policy::is_valid_model_id(resolved)
             && resolved != id
         {
             obj.insert(

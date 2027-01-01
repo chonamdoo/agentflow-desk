@@ -25,6 +25,7 @@ pub const MAX_MODEL_ID_LEN: usize = 128;
 
 pub fn is_valid_model_id(raw: &str) -> bool {
     !raw.is_empty()
+        && !raw.starts_with('-')
         && raw.len() <= MAX_MODEL_ID_LEN
         && !raw
             .chars()

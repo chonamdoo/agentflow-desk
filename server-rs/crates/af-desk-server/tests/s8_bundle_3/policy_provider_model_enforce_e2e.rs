@@ -3915,6 +3915,23 @@ async fn fresh_install_allows_all_visible_models_and_recomputes_stale_context_wi
             assert_eq!(est, StatusCode::OK, "{prov_id}/{model_id}: {eval_ok}");
             assert_eq!(eval_ok["allowed"], true, "{prov_id}/{model_id}: {eval_ok}");
 
+            let (cst, created_ok) = fx
+                .req(
+                    Method::POST,
+                    "/api/sessions",
+                    Some(json!({
+                        "provider": prov_id,
+                        "model": model_id,
+                        "cwd": repo.display().to_string()
+                    })),
+                )
+                .await;
+            assert_eq!(
+                cst,
+                StatusCode::CREATED,
+                "{prov_id}/{model_id}: {created_ok}"
+            );
+
             let (pst, patched) = fx
                 .req(
                     Method::PATCH,
@@ -4070,4 +4087,141 @@ async fn fresh_install_allows_all_visible_models_and_recomputes_stale_context_wi
     fx2.srv.take().expect("running server 2").shutdown().await;
     drop(fx2);
     drop(fx);
+}
+
+#[tokio::test]
+async fn boot_re_enrolls_cached_live_models_when_auto_managed() {
+    let root =
+        std::env::temp_dir().join(format!("af-boot-reenroll-cache-{}", uuid::Uuid::new_v4()));
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let repo = root.join("repo");
+    let home = root.join("home");
+    let discovery_bin = root.join("discovery-bin");
+    for dir in [&data, &lock, &repo, &home, &discovery_bin] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    write_executable(
+        &discovery_bin.join("agy"),
+        "#!/bin/sh\nprintf 'agy-crash-recover-1\\tAgy Crash Recover 1\\n'\n",
+    );
+
+    let cfg1 = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock.clone(),
+        data_dir: Some(data.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "5047-boot-recover".into(),
+        instance_id: "5047-boot-recover".into(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv1 =
+        spawn_server_with_isolated_discovery(cfg1, home.clone(), discovery_bin.clone(), false)
+            .await
+            .expect("spawn server 1");
+    let mut fx1 = ProviderPolicyFx {
+        srv: Some(srv1),
+        root: root.clone(),
+        repo: repo.clone(),
+        invoke_log: PathBuf::new(),
+    };
+    let (st, eval_before) = fx1
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": "agy",
+                "surface": "session",
+                "model": "agy-crash-recover-1"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval_before}");
+    assert_eq!(eval_before["allowed"], false, "{eval_before}");
+    fx1.srv.take().expect("srv1").shutdown().await;
+
+    let agy_bin = discovery_bin.join("agy");
+    let meta = fs::metadata(&agy_bin).expect("stat agy");
+    let mtime = meta
+        .modified()
+        .expect("mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs();
+    fs::write(
+        data.join("provider-models-cache.json"),
+        json!({
+            "version": 2,
+            "providers": {
+                "agy": {
+                    "provider": "agy",
+                    "fingerprint": {
+                        "binaryPath": agy_bin.display().to_string(),
+                        "fileSizeBytes": meta.len(),
+                        "mtimeUnixSecs": mtime
+                    },
+                    "status": "live",
+                    "fetchedAt": chrono::Utc::now().to_rfc3339(),
+                    "models": [{ "id": "agy-crash-recover-1", "label": "Agy Crash Recover 1" }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write cached live agy model");
+
+    let cfg2 = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock,
+        data_dir: Some(data),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "5047-boot-recover".into(),
+        instance_id: "5047-boot-recover".into(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv2 = spawn_server_with_isolated_discovery(cfg2, home, discovery_bin, false)
+        .await
+        .expect("spawn server 2");
+    let mut fx2 = ProviderPolicyFx {
+        srv: Some(srv2),
+        root,
+        repo,
+        invoke_log: PathBuf::new(),
+    };
+    let (st, eval_after) = fx2
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({
+                "provider": "agy",
+                "surface": "session",
+                "model": "agy-crash-recover-1"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eval_after}");
+    assert_eq!(eval_after["allowed"], true, "{eval_after}");
+    fx2.srv.take().expect("srv2").shutdown().await;
+    drop(fx2);
+    drop(fx1);
 }

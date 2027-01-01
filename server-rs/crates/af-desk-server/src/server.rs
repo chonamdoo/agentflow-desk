@@ -993,6 +993,7 @@ impl ServerState {
                     Arc::clone(&batch4_state),
                     dir.clone(),
                 )));
+                re_enroll_cached_live_models(notify_db, &batch4_state, dir, &model_discovery).await;
             }
             model_discovery.set_on_updated(Some(build_providers_updated_notifier(
                 Arc::clone(notify_db),
@@ -1627,15 +1628,52 @@ fn build_models_discovered_enroller(
         let realtime = Arc::clone(&realtime);
         let data_dir = data_dir.clone();
         Box::pin(async move {
+            let prov_for_log = provider.clone();
             let enrolled = crate::routes_batch1::run_db(&db, move |d| {
                 d.enroll_discovered_provider_models(&data_dir, &provider, &model_ids)
             })
             .await;
-            if let Ok(true) = enrolled {
-                sync_db_events_and_notify(&db, &realtime).await;
+            match enrolled {
+                Ok(true) => sync_db_events_and_notify(&db, &realtime).await,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "policy_shadow: discovered model enrollment failed for provider={prov_for_log}: {err}"
+                    );
+                }
             }
         })
     })
+}
+
+async fn re_enroll_cached_live_models(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    model_discovery: &ModelDiscoveryCache,
+) {
+    let entries = model_discovery.cached_live_model_ids_by_provider();
+    let mut changed = false;
+    for (provider, model_ids) in entries {
+        let dir = data_dir.to_path_buf();
+        let prov_for_log = provider.clone();
+        let enrolled = crate::routes_batch1::run_db(db, move |d| {
+            d.enroll_discovered_provider_models(&dir, &provider, &model_ids)
+        })
+        .await;
+        match enrolled {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!(
+                    "policy_shadow: boot cached model enrollment failed for provider={prov_for_log}: {err}"
+                );
+            }
+        }
+    }
+    if changed {
+        sync_db_events_and_notify(db, realtime).await;
+    }
 }
 
 fn build_providers_updated_notifier(

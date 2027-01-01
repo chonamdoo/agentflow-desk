@@ -529,6 +529,20 @@ impl ModelDiscoveryCache {
         }
     }
 
+    pub fn cached_live_model_ids_by_provider(&self) -> Vec<(String, Vec<String>)> {
+        let Ok(guard) = self.entries.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|entry| entry.status == "live")
+            .filter_map(|entry| {
+                let ids = collect_discovered_model_ids(&entry.models);
+                (!ids.is_empty()).then(|| (entry.provider.clone(), ids))
+            })
+            .collect()
+    }
+
     fn effective_env(&self, data_dir: &Path) -> (PathBuf, Option<String>) {
         let home_dir = self
             .home_override
@@ -760,10 +774,10 @@ impl ModelDiscoveryCache {
         };
         let discovered =
             (entry.status == "live").then(|| (entry.provider.clone(), entry.models.clone()));
-        self.upsert_and_persist(data_dir, entry);
         if let Some((provider, models)) = discovered {
             self.notify_models_discovered(&provider, &models).await;
         }
+        self.upsert_and_persist(data_dir, entry);
         let notifier = self.on_updated.lock().ok().and_then(|guard| guard.clone());
         if let Some(cb) = notifier {
             cb(event).await;
@@ -4013,25 +4027,41 @@ mod tests {
     #[test]
     fn model_discovery_parsers_share_single_model_id_validator() {
         let too_long = "m".repeat(af_protocol::policy::MAX_MODEL_ID_LEN + 1);
-        let bad_ids = ["bad model", "bad\\model", "bad\x07model", too_long.as_str()];
+        let bad_ids = [
+            "bad model",
+            "bad\\model",
+            "bad\x07model",
+            "--dangerously-skip-permissions",
+            "-c",
+            too_long.as_str(),
+        ];
 
         let claude_payload = json!({
             "response": {
                 "subtype": "success",
                 "response": {
                     "models": [
-                        { "value": "claude-ok-1", "displayName": "OK" },
+                        { "value": "claude-ok-1", "displayName": "OK", "resolvedModel": "claude-resolved-ok" },
+                        { "value": "claude-bad-resolved-1", "displayName": "Bad1", "resolvedModel": "--bad-resolved" },
+                        { "value": "claude-bad-resolved-2", "displayName": "Bad2", "resolvedModel": "bad\\resolved" },
                         { "value": bad_ids[0] },
                         { "value": bad_ids[1] },
                         { "value": bad_ids[2] },
-                        { "value": bad_ids[3] }
+                        { "value": bad_ids[3] },
+                        { "value": bad_ids[4] },
+                        { "value": bad_ids[5] }
                     ]
                 }
             }
         });
         let claude_models = parse_claude_control_models(&claude_payload).expect("claude parse");
-        assert_eq!(claude_models.len(), 1);
+        assert_eq!(claude_models.len(), 3);
         assert_eq!(claude_models[0]["id"], "claude-ok-1");
+        assert_eq!(claude_models[0]["resolvedId"], "claude-resolved-ok");
+        assert_eq!(claude_models[1]["id"], "claude-bad-resolved-1");
+        assert!(claude_models[1].get("resolvedId").is_none());
+        assert_eq!(claude_models[2]["id"], "claude-bad-resolved-2");
+        assert!(claude_models[2].get("resolvedId").is_none());
 
         let codex_payload = json!({
             "data": [
@@ -4039,7 +4069,9 @@ mod tests {
                 { "model": bad_ids[0] },
                 { "model": bad_ids[1] },
                 { "model": bad_ids[2] },
-                { "model": bad_ids[3] }
+                { "model": bad_ids[3] },
+                { "model": bad_ids[4] },
+                { "model": bad_ids[5] }
             ]
         });
         let (codex_models, _) = parse_codex_model_list_page(&codex_payload).expect("codex parse");
@@ -4047,16 +4079,16 @@ mod tests {
         assert_eq!(codex_models[0]["id"], "codex-ok-1");
 
         let agy_stdout = format!(
-            "agy-ok-1\tOK\n{}\tBad\n{}\tBad\n{}\tBad\n{}\tBad\n",
-            bad_ids[0], bad_ids[1], bad_ids[2], bad_ids[3]
+            "agy-ok-1\tOK\n{}\tBad\n{}\tBad\n{}\tBad\n{}\tBad\n{}\tBad\n{}\tBad\n",
+            bad_ids[0], bad_ids[1], bad_ids[2], bad_ids[3], bad_ids[4], bad_ids[5]
         );
         let agy_models = parse_agy_models_output(&agy_stdout).expect("agy parse");
         assert_eq!(agy_models.len(), 1);
         assert_eq!(agy_models[0]["id"], "agy-ok-1");
 
         let grok_stdout = format!(
-            "Available models:\n* grok-4.7 (default)\n- {}\n- {}\n- {}\n",
-            bad_ids[1], bad_ids[2], bad_ids[3]
+            "Available models:\n* grok-4.7 (default)\n- {}\n- {}\n- {}\n- {}\n- {}\n",
+            bad_ids[1], bad_ids[2], bad_ids[3], bad_ids[4], bad_ids[5]
         );
         let grok_models = crate::providers::grok::parse_grok_models_output(&grok_stdout);
         assert_eq!(grok_models.len(), 1);
