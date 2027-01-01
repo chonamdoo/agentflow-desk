@@ -14,20 +14,21 @@ use af_qa_node::hybrid_runtime::{
     rotate_trust_store_auth_session_locked,
 };
 use af_qa_node::probe::SystemDeviceProbe;
-use af_qa_node::remote_transport::verify_hybrid_trust_store_for_qa_node;
+use af_qa_node::remote_channel::{HttpEncryptedRemoteChannel, load_remote_identity_file};
+use af_qa_node::remote_transport::{
+    EncryptedRemoteTransport, EncryptedRemoteTransportConfig, verify_hybrid_trust_store_for_qa_node,
+};
 use af_qa_node::runner::{
     DEFAULT_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, DEFAULT_POLL_MS, PairParams, QaNodeRunner,
     RunOptions, RunnerError, run_once_exit_code, run_pair, run_status,
 };
-use af_qa_node::transport::{
-    ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE, EncryptedRemoteTransportStub, is_class_b_disabled,
-};
+use af_qa_node::transport::{ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE, is_class_b_disabled};
 
 const USAGE: &str = "\
 Usage:
   qa-node pair --url <desk-url> --code <pair-code> --node-id <id> [--config <path>] [--device-name <name>] [--project-id <id>]... [--platform <android|ios>]... [--json]
   qa-node status [--config <path>] [--json]
-  qa-node run [--config <path>] [--once] [--poll-ms <ms>] [--heartbeat-ms <ms>] [--lease-ttl-ms <ms>] [--app-qa-bin <path>] [--journal-dir <path>] [--encrypted-remote --hybrid-state-dir <path> --coordinator-host-id <id>] [--json]
+  qa-node run [--config <path>] [--once] [--poll-ms <ms>] [--heartbeat-ms <ms>] [--lease-ttl-ms <ms>] [--app-qa-bin <path>] [--journal-dir <path>] [--encrypted-remote --hybrid-state-dir <path> --coordinator-host-id <id> --remote-endpoint <url> --remote-identity-file <path>] [--json]
   qa-node hybrid-status [--state-dir <path>] [--json]
   qa-node hybrid-enroll --state-dir <path> --trust-store <path> [--json]
   qa-node hybrid-session --state-dir <path> (--rotate <session-id> | --revoke) [--node-id <id>] [--json]
@@ -272,6 +273,8 @@ async fn cmd_run(args: &[String]) -> u8 {
     let mut encrypted_remote = false;
     let mut hybrid_state_dir: Option<PathBuf> = None;
     let mut coordinator_host_id: Option<String> = None;
+    let mut remote_endpoint: Option<String> = None;
+    let mut remote_identity_file: Option<PathBuf> = None;
     let mut json_out = false;
 
     let mut i = 0;
@@ -349,6 +352,22 @@ async fn cmd_run(args: &[String]) -> u8 {
                 coordinator_host_id = Some(v.clone());
                 i += 2;
             }
+            "--remote-endpoint" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --remote-endpoint");
+                    return 2;
+                };
+                remote_endpoint = Some(v.clone());
+                i += 2;
+            }
+            "--remote-identity-file" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --remote-identity-file");
+                    return 2;
+                };
+                remote_identity_file = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -364,9 +383,14 @@ async fn cmd_run(args: &[String]) -> u8 {
         }
     }
 
-    if !encrypted_remote && (hybrid_state_dir.is_some() || coordinator_host_id.is_some()) {
+    if !encrypted_remote
+        && (hybrid_state_dir.is_some()
+            || coordinator_host_id.is_some()
+            || remote_endpoint.is_some()
+            || remote_identity_file.is_some())
+    {
         eprintln!(
-            "--hybrid-state-dir and --coordinator-host-id require explicit --encrypted-remote opt-in"
+            "--hybrid-state-dir, --coordinator-host-id, --remote-endpoint, and --remote-identity-file require explicit --encrypted-remote opt-in"
         );
         return 2;
     }
@@ -400,9 +424,14 @@ async fn cmd_run(args: &[String]) -> u8 {
             );
             return 4;
         }
-        let (Some(state_dir), Some(coord_id)) = (hybrid_state_dir, coordinator_host_id) else {
+        let (Some(state_dir), Some(coord_id), Some(endpoint), Some(identity_path)) = (
+            hybrid_state_dir,
+            coordinator_host_id,
+            remote_endpoint,
+            remote_identity_file,
+        ) else {
             eprintln!(
-                "--encrypted-remote requires --hybrid-state-dir and --coordinator-host-id\n{USAGE}"
+                "--encrypted-remote requires --hybrid-state-dir, --coordinator-host-id, --remote-endpoint, and --remote-identity-file\n{USAGE}"
             );
             return 2;
         };
@@ -431,13 +460,37 @@ async fn cmd_run(args: &[String]) -> u8 {
                 return 4;
             }
         };
-        let stub = Arc::new(EncryptedRemoteTransportStub::new(
-            verified.coordinator_host_id().to_string(),
+        let identity = match load_remote_identity_file(&identity_path, &store, &verified) {
+            Ok(id) => id,
+            Err(err) => {
+                eprintln!(
+                    "encrypted-remote identity rejected: {}",
+                    sanitize_secret_text(&err.to_string(), &[secret_tok.as_str()])
+                );
+                return 4;
+            }
+        };
+        let channel = match HttpEncryptedRemoteChannel::new(&endpoint) {
+            Ok(ch) => Arc::new(ch),
+            Err(err) => {
+                eprintln!(
+                    "encrypted-remote endpoint rejected: {}",
+                    sanitize_secret_text(&err.to_string(), &[secret_tok.as_str()])
+                );
+                return 2;
+            }
+        };
+        let transport_cfg =
+            EncryptedRemoteTransportConfig::opt_in(verified.coordinator_host_id().to_string());
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            identity,
+            transport_cfg,
+            channel,
         ));
         match QaNodeRunner::with_coordinator_transport(
             cfg,
             verified.coordinator_host_id(),
-            stub,
+            transport,
             Arc::new(SystemDeviceProbe::default()),
             Arc::new(AppQaCliExecutor::new(app_qa_bin)),
             opts,

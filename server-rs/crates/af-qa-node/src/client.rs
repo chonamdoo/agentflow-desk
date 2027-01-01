@@ -677,7 +677,7 @@ impl QaNodeClient {
         sanitize_secret_text(msg, &secrets)
     }
 
-    fn decode_json_status(
+    pub(crate) fn decode_json_status(
         &self,
         status: StatusCode,
         raw: &[u8],
@@ -713,7 +713,7 @@ impl QaNodeClient {
         })
     }
 
-    async fn send_raw(
+    pub(crate) async fn send_raw(
         &self,
         method: &str,
         path: &str,
