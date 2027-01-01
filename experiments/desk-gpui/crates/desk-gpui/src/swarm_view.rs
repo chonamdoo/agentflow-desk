@@ -179,7 +179,7 @@ pub struct SwarmViewCallbacks {
     pub on_toggle_retry_ref: SwarmToggleRetryCallback,
     pub on_retry_selected: SwarmRetrySelectedCallback,
     pub on_open_inbox: SwarmUiCallback,
-    pub on_unblock: Arc<dyn Fn(String, &mut Window, &mut App) + 'static>,
+    pub on_unblock: SwarmBatchSelectCallback,
 }
 
 pub(crate) struct SwarmQuestionCardContext<'a, V: 'static> {
