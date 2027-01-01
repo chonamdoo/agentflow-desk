@@ -1,4 +1,9 @@
-import type { ApprovalDecision, ItemOf, Snapshot } from "@codeden/contracts";
+import type {
+  ApprovalDecision,
+  ItemOf,
+  SessionToolApprovalRecord,
+  Snapshot,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import {
@@ -61,6 +66,7 @@ export function ApprovalCard({
   confirmedFileVersion,
   approvalId,
   actionHash,
+  toolApproval,
   disconnected,
   requireConfirmDialog = false,
   onOpenDetail,
@@ -75,6 +81,7 @@ export function ApprovalCard({
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
+  toolApproval?: SessionToolApprovalRecord;
   disconnected?: boolean;
   requireConfirmDialog?: boolean;
   onOpenDetail?: () => void;
@@ -101,6 +108,7 @@ export function ApprovalCard({
       confirmedFileVersion={confirmedFileVersion}
       approvalId={approvalId}
       actionHash={actionHash}
+      toolApproval={toolApproval}
       disconnected={disconnected}
       requireConfirmDialog={requireConfirmDialog}
       onOpenDetail={onOpenDetail}
@@ -118,6 +126,7 @@ function ActionApprovalCard({
   confirmedFileVersion,
   approvalId,
   actionHash,
+  toolApproval,
   disconnected: disconnectedProp,
   requireConfirmDialog,
   onOpenDetail,
@@ -131,6 +140,7 @@ function ActionApprovalCard({
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
+  toolApproval?: SessionToolApprovalRecord;
   disconnected?: boolean;
   requireConfirmDialog: boolean;
   onOpenDetail?: () => void;
@@ -182,6 +192,7 @@ function ActionApprovalCard({
     projectName: project?.name ?? null,
     confirmedFileVersion,
     actionHash,
+    targetCell: toolApproval?.targetCell,
     disconnected,
   });
   const needsConfirmDialog =
@@ -649,6 +660,7 @@ const CORE_ARG_KEYS = new Set([
   "target_path",
   "notebook_path",
   "cell_id",
+  "cell_type",
   "edit_mode",
   "replace_all",
   "cwd",

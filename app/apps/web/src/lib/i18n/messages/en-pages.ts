@@ -1907,7 +1907,8 @@ export const enPages = {
   "bots.pack.codebase_gardener.title": "Project improvement",
   "bots.pack.codebase_gardener.summary":
     "Investigates one of 10 jobs read-only, such as history, speed, cost, CI, tests, unused code or PR cleanup, and reports evidence and a plan. In general projects it runs only the four document and record checks.",
-  "bots.pack.codebase_gardener.starter1": "Find recurring mistakes and long waits in this project.",
+  "bots.pack.codebase_gardener.starter1":
+    "Find recurring mistakes and long waits in this project.",
   "bots.pack.codebase_gardener.starter2":
     "Investigate how to cut CI time and report the expected gain and risk.",
   "bots.pack.tinkerbot.title": "TinkerBot (Draft Tool Spec Builder)",

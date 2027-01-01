@@ -5875,7 +5875,9 @@ fn product_catalog_block_reason(
             Some("skill_mcp_unattended_rejected")
         }
         Some(perm) if matches!(perm.profile(), ToolProfile::NoTools) => Some("skill_mcp_no_tools"),
-        Some(perm) if perm.rejects_interactive_prompts() => Some("skill_mcp_unattended_restricted"),
+        Some(perm) if !perm.allows_skill_mcp(IsolationScope::Session) => {
+            Some("skill_mcp_unattended_restricted")
+        }
         Some(_) => None,
     }
 }
@@ -9542,7 +9544,7 @@ struct RetrySkillMcpArgs<'a> {
     session: &'a SessionRecord,
     preferred_cwd: &'a str,
     prompt: &'a str,
-    permission: ResolvedPermission,
+    permission: &'a mut ResolvedPermission,
     turn_id: &'a str,
     prev_attempt_outcome: &'static str,
     prev_prompt_dispatched: bool,
@@ -9565,6 +9567,14 @@ async fn refresh_session_skill_mcp_for_retry(
         args.prev_attempt_outcome,
         args.prev_prompt_dispatched,
     );
+    *args.permission = args.permission.with_unattended_skill_catalog(
+        crate::work_items::is_open_approved_pm_work_session(
+            args.db,
+            args.data_dir,
+            &args.session.id,
+        )
+        .await,
+    );
     let Some(old_rule) = old_rule else {
         skill_obs_tracker.start_retry_with_fresh_attempt(
             args.next_attempt_reason,
@@ -9582,7 +9592,7 @@ async fn refresh_session_skill_mcp_for_retry(
         args.prompt,
         chrono::Utc::now().date_naive(),
         permission_turn_options(
-            args.permission,
+            *args.permission,
             host_counter,
             home_dir,
             Some(args.turn_id.to_string()),
@@ -12133,13 +12143,16 @@ pub fn spawn_session_turn_with_provenance(
         let effective_session_model =
             crate::policy_shadow::resolved_model_for_cli(&enforced_policy.resolved_model);
         let effective_autonomy = enforced_autonomy.as_str().to_string();
-        let permission = ResolvedPermission::from_session_policy_with_input(
+        let mut permission = ResolvedPermission::from_session_policy_with_input(
             &session,
             &session_autonomy_input,
             enforced_autonomy,
             enforced_ask,
         )
-        .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt));
+        .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt))
+        .with_unattended_skill_catalog(
+            crate::work_items::is_open_approved_pm_work_session(&db, &data_dir, &session.id).await,
+        );
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             Some(&data_dir),
             provider,
@@ -13915,7 +13928,7 @@ pub fn spawn_session_turn_with_provenance(
                         session: &session,
                         preferred_cwd: &preferred_cwd,
                         prompt: &prompt,
-                        permission,
+                        permission: &mut permission,
                         turn_id: &turn_id,
                         prev_attempt_outcome: "replaced_for_retry",
                         prev_prompt_dispatched,
@@ -14115,6 +14128,14 @@ pub fn spawn_session_turn_with_provenance(
                     ev_snapshot.prompt_dispatched,
                 );
                 let reseed_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
+                permission = permission.with_unattended_skill_catalog(
+                    crate::work_items::is_open_approved_pm_work_session(
+                        &db,
+                        &data_dir,
+                        &session.id,
+                    )
+                    .await,
+                );
                 let reseed_prepared = prepare_session_turn_context_with_options(
                     &db,
                     &data_dir,
@@ -14471,7 +14492,7 @@ pub fn spawn_session_turn_with_provenance(
                         session: &retry_skill_session,
                         preferred_cwd: &preferred_cwd,
                         prompt: &prompt,
-                        permission,
+                        permission: &mut permission,
                         turn_id: &turn_id,
                         prev_attempt_outcome: "replaced_for_retry",
                         prev_prompt_dispatched,
@@ -15190,7 +15211,7 @@ pub fn spawn_session_turn_with_provenance(
                                     session: &b_skill_session,
                                     preferred_cwd: &preferred_cwd,
                                     prompt: &prompt,
-                                    permission,
+                                    permission: &mut permission,
                                     turn_id: &turn_id,
                                     prev_attempt_outcome: "replaced_for_retry",
                                     prev_prompt_dispatched,
