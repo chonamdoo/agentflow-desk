@@ -1247,6 +1247,7 @@ where
         plan,
         caps.can_image_prompt,
         &turn.state.allowed_attachment_roots,
+        turn.state.data_dir.as_deref(),
     )
     .await?;
     turn.state.capture_updates = true;
@@ -1490,6 +1491,7 @@ where
     state.permission_policy = plan.permission_policy;
     state.cwd = Some(cwd.clone());
     state.login_dirs = login_dirs;
+    state.data_dir = data_dir.map(std::path::Path::to_path_buf);
     state.allowed_attachment_roots = build_allowed_attachment_roots(data_dir, plan);
     state.child_home = child_home;
     let mut readable_dirs = collect_attachment_parent_dirs(&plan.attachments);

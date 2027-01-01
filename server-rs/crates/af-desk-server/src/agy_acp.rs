@@ -2212,6 +2212,7 @@ struct TurnState<F> {
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
     allowed_attachment_roots: Vec<PathBuf>,
+    data_dir: Option<PathBuf>,
     login_dirs: Option<LoginDirs>,
     child_home: Option<PathBuf>,
     has_attachments: bool,
@@ -2288,6 +2289,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             cwd: None,
             readable_dirs: Vec::new(),
             allowed_attachment_roots: Vec::new(),
+            data_dir: None,
             login_dirs: None,
             child_home: None,
             has_attachments: false,
@@ -4824,6 +4826,7 @@ async fn build_verified_acp_prompt_blocks(
     plan: &AcpTurnPlan,
     can_image_prompt: bool,
     allowed_roots: &[PathBuf],
+    data_dir: Option<&Path>,
 ) -> Result<Vec<Value>, AcpFailure> {
     let is_boxing = matches!(plan.routing, Some(RoutingToolset::Boxing));
     let requires_image = plan.require_inline_image || is_boxing;
@@ -4831,6 +4834,7 @@ async fn build_verified_acp_prompt_blocks(
         return Err(AcpFailure::InvalidVisualDecision(format!(
             "이 모델은 그림을 볼 수 없어 화면 판단을 실행하지 않았습니다. {}",
             crate::providers::feature_flags::visual_decision_model_guidance_for(
+                data_dir,
                 is_boxing,
                 Some(plan.provider),
             )
@@ -5149,6 +5153,7 @@ where
         plan,
         caps.can_image_prompt,
         &state.allowed_attachment_roots,
+        state.data_dir.as_deref(),
     )
     .await?;
     if opened.is_loaded_history() {
@@ -6328,6 +6333,10 @@ where
         }
     }
     state.readable_dirs = readable_dirs;
+    state.data_dir = request
+        .sandbox_host
+        .and_then(|host| host.data_dir.as_deref())
+        .map(Path::to_path_buf);
     state.allowed_attachment_roots = build_allowed_attachment_roots(
         request
             .sandbox_host
@@ -12456,6 +12465,7 @@ done
             &required_plan,
             true,
             &[root.join("chat-attachments")],
+            None,
         )
         .await
         .expect("verified inline image");
@@ -12465,6 +12475,7 @@ done
             &required_plan,
             false,
             &[root.join("chat-attachments")],
+            None,
         )
         .await
         .expect_err("non-vision model must fail before prompt");
@@ -12477,6 +12488,7 @@ done
             &required_plan,
             true,
             &[root.join("other-root")],
+            None,
         )
         .await
         .expect_err("outside allowed root must be rejected");
@@ -12492,6 +12504,7 @@ done
                 &link_plan,
                 true,
                 &[root.join("chat-attachments")],
+                None,
             )
             .await
             .expect_err("symlink image must be rejected");

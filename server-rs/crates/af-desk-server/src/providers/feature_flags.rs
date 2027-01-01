@@ -133,11 +133,10 @@ pub fn supports_subagent_stop(raw: &str) -> bool {
     capabilities_of(raw).is_some_and(|capabilities| capabilities.subagent_stop)
 }
 
-pub const UNSHIP_TRIGGER: &str = "Remove UNSHIP_TRIGGER, is_acp_visual_text_validation_disabled(), supports_horizontal_visual_decision(), the wrapper functions in bot_chat_runner/visual_decision.rs (is_acp_text_validation_disabled, supports_horizontal), and the TurnOutput::AcpEvents branch in DecisionFormat::for_output/configure once every ACP provider enforces JSON Schema structured output natively on session/prompt (ADR-0002 §2.3). After removal, bind the native ACP schema parameter directly.";
+pub const UNSHIP_TRIGGER: &str = "Remove UNSHIP_TRIGGER, is_acp_visual_text_validation_disabled(), the AcpEvents branch inside supports_horizontal_visual_decision() (keeping the function itself), the wrapper functions in bot_chat_runner/visual_decision.rs (is_acp_text_validation_disabled, supports_horizontal), acp_class_b_off in DecisionFormat::for_output, acp_off in visual_decision_model_guidance_for, and the TurnOutput::AcpEvents branch in DecisionFormat::for_output/configure once every ACP provider enforces JSON Schema structured output natively on session/prompt (ADR-0002 §2.3). After removal, bind the native ACP schema parameter directly.";
 
 pub fn is_acp_visual_text_validation_disabled() -> bool {
-    std::env::var("AFDESK_B_OFF").ok().as_deref() == Some("1")
-        || std::env::var("AF_B_OFF").ok().as_deref() == Some("1")
+    crate::mcp_schema_compat::is_class_b_disabled()
 }
 
 pub fn supports_horizontal_visual_decision(provider: SupportedProvider, model: &str) -> bool {
@@ -156,6 +155,7 @@ pub fn supports_boxing_visual_decision(provider: SupportedProvider, model: &str)
 }
 
 pub fn visual_decision_model_guidance_for(
+    data_dir: Option<&std::path::Path>,
     boxing: bool,
     excluded: Option<SupportedProvider>,
 ) -> String {
@@ -163,6 +163,7 @@ pub fn visual_decision_model_guidance_for(
     let names: Vec<&str> = SupportedProvider::ALL
         .into_iter()
         .filter(|provider| Some(*provider) != excluded)
+        .filter(|provider| super::read_only_supported(data_dir, *provider))
         .filter_map(|provider| {
             let desc = provider.descriptor();
             if !desc.capabilities.images {

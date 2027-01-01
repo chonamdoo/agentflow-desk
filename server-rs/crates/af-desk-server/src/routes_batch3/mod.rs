@@ -1033,6 +1033,7 @@ impl<'a> Batch3Context<'a> {
                 return Err(DbError::InvalidInput {
                     code: "invalid_visual_decision",
                     message: crate::bot_chat_runner::visual_decision::unsupported_model_message_for(
+                        Some(self.data_dir),
                         mode_for_msg,
                         excluded,
                     ),

@@ -1050,11 +1050,11 @@ async fn grok_and_unlisted_agy_visual_decision_contract_and_guards() {
         .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-neon")
         .expect("listed agy model in catalog");
     assert_eq!(grok_model["supportsHorizontal"], true, "{grok_model}");
-    assert_eq!(agy_unlisted["supportsHorizontal"], true, "{agy_unlisted}");
-    assert_eq!(agy_neon["supportsHorizontal"], true, "{agy_neon}");
+    assert_eq!(agy_unlisted["supportsHorizontal"], false, "{agy_unlisted}");
+    assert_eq!(agy_neon["supportsHorizontal"], false, "{agy_neon}");
     assert_eq!(grok_model["supportsBoxing"], false, "{grok_model}");
     assert_eq!(agy_unlisted["supportsBoxing"], false, "{agy_unlisted}");
-    assert_eq!(agy_neon["supportsBoxing"], true, "{agy_neon}");
+    assert_eq!(agy_neon["supportsBoxing"], false, "{agy_neon}");
     let _ = fs::remove_file(&calls_log);
     let _ = fs::remove_file(&prompts_log);
     let _ = fs::remove_file(&trace_log);
@@ -1071,10 +1071,10 @@ async fn grok_and_unlisted_agy_visual_decision_contract_and_guards() {
     assert_eq!(bad_mode["error"]["code"], "invalid_visual_decision");
     let bad_mode_msg = bad_mode["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        bad_mode_msg.contains("그림을 볼 수 있는 모델"),
+        bad_mode_msg.contains("그림을 볼 수 있는 다른 모델"),
         "{bad_mode}"
     );
-    assert!(bad_mode_msg.contains("Antigravity"), "{bad_mode}");
+    assert!(!bad_mode_msg.contains("Antigravity"), "{bad_mode}");
     assert!(!bad_mode_msg.contains("Grok Build"), "{bad_mode}");
     assert!(!bad_mode_msg.contains("Claude"), "{bad_mode}");
     assert!(!bad_mode_msg.contains("Codex"), "{bad_mode}");
@@ -1152,6 +1152,7 @@ async fn grok_and_unlisted_agy_visual_decision_contract_and_guards() {
     let nv_msg = reply_nv["content"].as_str().unwrap_or_default();
     assert!(nv_msg.contains("그림을 볼 수 있는 모델"), "{reply_nv}");
     assert!(!nv_msg.contains("Grok Build"), "{reply_nv}");
+    assert!(!nv_msg.contains("Antigravity"), "{reply_nv}");
     assert_eq!(
         fs::read_to_string(&prompts_log).unwrap().lines().count(),
         2,
@@ -1250,7 +1251,7 @@ async fn visual_decision_acp_text_validation_closes_when_class_b_off() {
             agy_unlisted["supportsBoxing"], false,
             "{set_var}=1 {agy_unlisted}"
         );
-        assert_eq!(agy_neon["supportsBoxing"], true, "{set_var}=1 {agy_neon}");
+        assert_eq!(agy_neon["supportsBoxing"], false, "{set_var}=1 {agy_neon}");
 
         let (refresh_st, refresh_body) = http_req_port(
             port,
@@ -1337,11 +1338,34 @@ async fn visual_decision_acp_text_validation_closes_when_class_b_off() {
             .iter()
             .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-carbon")
             .expect("agy unlisted");
+        let agy_neon = models
+            .iter()
+            .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-neon")
+            .expect("agy neon");
         assert_eq!(agy_unlisted["supportsHorizontal"], true, "{agy_unlisted}");
+        assert_eq!(agy_neon["supportsHorizontal"], true, "{agy_neon}");
+        assert_eq!(agy_unlisted["supportsBoxing"], false, "{agy_unlisted}");
+        assert_eq!(agy_neon["supportsBoxing"], true, "{agy_neon}");
         let _ = fs::remove_file(&calls_log);
         let _ = fs::remove_file(&prompts_log);
         let _ = fs::remove_file(&trace_log);
         let path = "/api/bots/vision-agy/messages";
+        let (st, bad_mode_sbx) = http_req_port(
+            port,
+            Method::POST,
+            path,
+            post_visual_choice("boxing", "grok-boxing-sbx", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_mode_sbx}");
+        assert_eq!(bad_mode_sbx["error"]["code"], "invalid_visual_decision");
+        let bad_mode_sbx_msg = bad_mode_sbx["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(bad_mode_sbx_msg.contains("Antigravity"), "{bad_mode_sbx}");
+        assert!(!bad_mode_sbx_msg.contains("Grok Build"), "{bad_mode_sbx}");
+        assert!(!bad_mode_sbx_msg.contains("Claude"), "{bad_mode_sbx}");
+        assert!(!bad_mode_sbx_msg.contains("Codex"), "{bad_mode_sbx}");
         let (st, posted_agy) = http_req_port(
             port,
             Method::POST,

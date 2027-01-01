@@ -1384,12 +1384,13 @@ impl ModelDiscoveryCache {
                     .filter(|s| !s.is_empty() && *s != model)
                     .map(ToOwned::to_owned);
                 let is_default = m["isDefault"].as_bool() == Some(true);
-                let supports_boxing =
-                    crate::providers::feature_flags::supports_boxing_visual_decision(
+                let read_only = crate::providers::read_only_supported(Some(data_dir), provider);
+                let supports_boxing = read_only
+                    && crate::providers::feature_flags::supports_boxing_visual_decision(
                         provider, model,
                     );
-                let supports_horizontal =
-                    crate::providers::feature_flags::supports_horizontal_visual_decision(
+                let supports_horizontal = read_only
+                    && crate::providers::feature_flags::supports_horizontal_visual_decision(
                         provider, model,
                     );
                 Some(SubscriptionModel {
@@ -2762,8 +2763,12 @@ mod tests {
         assert_eq!(agy.provider_label, "Antigravity");
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
-        let expected_acp_horizontal =
-            !crate::providers::feature_flags::is_acp_visual_text_validation_disabled();
+        let agy_read_only = crate::providers::read_only_supported(
+            Some(&data_dir),
+            crate::providers::SupportedProvider::Agy,
+        );
+        let expected_acp_horizontal = agy_read_only
+            && !crate::providers::feature_flags::is_acp_visual_text_validation_disabled();
         assert!(!agy.supports_boxing);
         assert_eq!(agy.supports_horizontal, expected_acp_horizontal);
 
@@ -2771,7 +2776,7 @@ mod tests {
             .iter()
             .find(|m| m.provider == "agy" && m.model == "gemini-4-neon")
             .expect("agy neon model");
-        assert!(agy_neon.supports_boxing);
+        assert_eq!(agy_neon.supports_boxing, agy_read_only);
         assert_eq!(agy_neon.supports_horizontal, expected_acp_horizontal);
 
         let _ = fs::remove_dir_all(&root);

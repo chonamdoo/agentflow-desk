@@ -6812,6 +6812,7 @@ async fn handle_bot_subroute(
                         StatusCode::BAD_REQUEST,
                         "invalid_visual_decision",
                         &crate::bot_chat_runner::visual_decision::unsupported_model_message_for(
+                            Some(ctx.data_dir),
                             mode_for_msg,
                             excluded,
                         ),
