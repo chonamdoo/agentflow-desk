@@ -3425,6 +3425,24 @@ fn reset_retry_sinks(
     reset_file_evidence_sink(file_sink);
 }
 
+async fn persist_superseded_retry_attempt_usage(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    meta: SessionTurnUsageMeta<'_>,
+    outcome: Option<&Result<ProviderCliOutput, CliTurnError>>,
+    usage_sink: &UsageSnapshotSink,
+) {
+    let snapshot = match outcome {
+        Some(Ok(out)) => out.usage.clone(),
+        Some(Err(err)) => err.usage.as_deref().cloned(),
+        None => None,
+    }
+    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+    if snapshot.is_some() {
+        persist_session_turn_usage(db, session, meta, snapshot.as_ref()).await;
+    }
+}
+
 pub(crate) fn emit_turn_progress(
     realtime: &Batch4State,
     session_id: &str,
@@ -14042,6 +14060,24 @@ pub fn spawn_session_turn_with_provenance(
                         will_start: true,
                         deny_reason: None,
                     });
+                    let fallback_retry_turn_id = format!("{turn_id}:retry:claude_auto_fallback");
+                    persist_superseded_retry_attempt_usage(
+                        &db,
+                        &session,
+                        SessionTurnUsageMeta {
+                            resolved_account_id: resolved_account_id.as_deref(),
+                            auth_generation: turn_auth_generation,
+                            thread_id: &thread_id,
+                            turn_id: &fallback_retry_turn_id,
+                            parsed_resume_token: None,
+                            prefix_sha256: prefix_sha256.as_deref(),
+                            started_at: Some(turn_started_at_ms),
+                            executed_model: model_executed.as_deref(),
+                        },
+                        maybe_outcome.as_ref(),
+                        &usage_sink,
+                    )
+                    .await;
                     reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
                     let (fallback_fut_cli, fallback_fut_transport) =
                         role_extras.exec_target(&cli, &fallback_transport);
@@ -14392,7 +14428,7 @@ pub fn spawn_session_turn_with_provenance(
             .unwrap_or(false)
         };
         if can_auto_retry {
-            for delay in auto_retry_delays {
+            for (retry_idx, delay) in auto_retry_delays.into_iter().enumerate() {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
                 };
@@ -14569,6 +14605,24 @@ pub fn spawn_session_turn_with_provenance(
                     skill_obs_tracker.finish_aborted_retry(&mut session_skill_mcp, "failed");
                     break;
                 };
+                let transient_retry_turn_id = format!("{turn_id}:retry:transient_{retry_idx}");
+                persist_superseded_retry_attempt_usage(
+                    &db,
+                    &session,
+                    SessionTurnUsageMeta {
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        auth_generation: turn_auth_generation,
+                        thread_id: &thread_id,
+                        turn_id: &transient_retry_turn_id,
+                        parsed_resume_token: None,
+                        prefix_sha256: prefix_sha256.as_deref(),
+                        started_at: Some(turn_started_at_ms),
+                        executed_model: model_executed.as_deref(),
+                    },
+                    maybe_outcome.as_ref(),
+                    &usage_sink,
+                )
+                .await;
                 reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
                 active_transport = apply_runtime_launch(retry_base);
                 let (tr_fut_cli, tr_fut_transport) =
