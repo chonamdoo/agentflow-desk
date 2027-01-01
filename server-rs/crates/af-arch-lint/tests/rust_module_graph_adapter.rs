@@ -483,7 +483,8 @@ fn control_desk_modal_ids_follow_production_calls_only() {
     let src = sample.parent().expect("source directory");
     fs::write(
         src.join("main.rs"),
-        r#"mod pane; mod modal; mod panel; #[cfg(test)] mod debug;
+        r#"mod pane; mod modal; mod panel; mod shared; #[path="shared.rs"] mod alias;
+        mod moved; #[cfg(test)] mod debug;
         #[cfg_attr(not(test), path = "./actual.rs")] mod sample;
         #[cfg(test)] #[path = "preview/src/lib.rs"] mod preview;"#,
     )
@@ -497,14 +498,35 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         src.join("panel.rs"),
         r#"#[cfg(test)] #[path = "panel/parts/close.rs"] mod preview;
         #[cfg_attr(not(test), path = "parts")] mod pairing { mod close; }
-        mod implicit { mod close; }"#,
+        mod implicit { mod close; }
+        fn show() { mod local { #[path="close.rs"] mod close; } }"#,
     )
     .expect("inline modules");
     fs::create_dir_all(src.join("preview/src")).expect("nested sources");
-    for dir in ["parts", "panel/parts", "panel/implicit"] {
+    fs::write(src.join("shared.rs"), "mod child;").expect("shared module");
+    fs::write(
+        src.join("moved.rs"),
+        r#"#![path="parts/source.rs"] mod extra;"#,
+    )
+    .expect("inner path");
+    for dir in [
+        "parts",
+        "panel/parts",
+        "panel/implicit",
+        "local",
+        "panel/local",
+        "shared",
+        "moved",
+    ] {
         fs::create_dir_all(src.join(dir)).expect("module directory");
     }
     for (name, id) in [
+        ("child.rs", "alias-child-close"),
+        ("shared/child.rs", "shared-child-close"),
+        ("local/close.rs", "local-close"),
+        ("panel/local/close.rs", "local-shadow-close"),
+        ("parts/extra.rs", "inner-path-close"),
+        ("moved/extra.rs", "inner-shadow-close"),
         ("parts/close.rs", "explicit-close"),
         ("panel/parts/close.rs", "shadow-close"),
         ("panel/implicit/close.rs", "implicit-close"),
@@ -561,6 +583,8 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         "unused-close",
         "preview-close",
         "shadow-close",
+        "local-shadow-close",
+        "inner-shadow-close",
         "false-close",
         "bool-close",
         "test-arg-close",
@@ -582,6 +606,10 @@ fn control_desk_modal_ids_follow_production_calls_only() {
             "explicit-close",
             "implicit-close",
             "raw-vec-close",
+            "alias-child-close",
+            "shared-child-close",
+            "local-close",
+            "inner-path-close",
         ],
     ]
     .concat();

@@ -172,12 +172,37 @@ impl Module {
     }
 }
 
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct ModuleFile {
+    path: PathBuf,
+    directory: PathBuf,
+    declared_in: Option<PathBuf>,
+}
+
+impl ModuleFile {
+    fn module(&self, file: &syn::File) -> Module {
+        if let Some(base) = &self.declared_in
+            && let Some(name) = file.attrs.iter().find_map(|attr| module_path(&attr.meta))
+            && let Some(parent) = base.join(name).parent()
+        {
+            return Module {
+                implicit_base: parent.to_owned(),
+                explicit_base: parent.to_owned(),
+            };
+        }
+        Module {
+            implicit_base: self.directory.clone(),
+            explicit_base: self.path.parent().unwrap_or(&self.directory).to_owned(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ModalIds {
     ids: BTreeSet<String>,
     excluded: bool,
     module: Module,
-    pending: Vec<(PathBuf, PathBuf)>,
+    pending: Vec<ModuleFile>,
 }
 
 macro_rules! scoped {
@@ -206,6 +231,18 @@ impl<'ast> Visit<'ast> for ModalIds {
         self.excluded |= excludes_production(&attr.meta);
     }
 
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        if self.excluded {
+            return;
+        }
+        let parent = std::mem::replace(
+            &mut self.module.implicit_base,
+            self.module.explicit_base.clone(),
+        );
+        visit::visit_block(self, block);
+        self.module.implicit_base = parent;
+    }
+
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         if self.excluded
             || item
@@ -232,11 +269,20 @@ impl<'ast> Visit<'ast> for ModalIds {
             if let Some(file) = relative_path(&path)
                 && let Some(base) = file.parent()
             {
-                self.pending.push((file.clone(), base.to_owned()));
+                self.pending.push(ModuleFile {
+                    directory: base.to_owned(),
+                    path: file,
+                    declared_in: None,
+                });
             }
         } else if let Some(dir) = relative_path(&path) {
-            self.pending.push((dir.join("mod.rs"), dir.clone()));
-            self.pending.push((dir.with_extension("rs"), dir));
+            for path in [dir.join("mod.rs"), dir.with_extension("rs")] {
+                self.pending.push(ModuleFile {
+                    path,
+                    directory: dir.clone(),
+                    declared_in: relative_path(&self.module.explicit_base),
+                });
+            }
         }
     }
 
@@ -325,24 +371,29 @@ pub fn run() -> ExitCode {
     let has_root = input.keys().any(|path| entry_point(path));
     for path in input.keys().filter(|path| !has_root || entry_point(path)) {
         if let Some(dir) = path.parent() {
-            collector.pending.push((path.clone(), dir.to_owned()));
+            collector.pending.push(ModuleFile {
+                path: path.clone(),
+                directory: dir.to_owned(),
+                declared_in: None,
+            });
         }
     }
-    while let Some((path, dir)) = collector.pending.pop() {
-        let Some(source) = input.remove(&path) else {
+    let mut visited = BTreeSet::new();
+    while let Some(entry) = collector.pending.pop() {
+        let Some(source) = input.get(&entry.path) else {
             continue;
         };
-        let file = match syn::parse_file(&source) {
+        if !visited.insert(entry.clone()) {
+            continue;
+        }
+        let file = match syn::parse_file(source) {
             Ok(file) => file,
             Err(error) => {
-                eprintln!("gpui-modal-ids: {}: {error}", path.display());
+                eprintln!("gpui-modal-ids: {}: {error}", entry.path.display());
                 return ExitCode::from(2);
             }
         };
-        collector.module = Module {
-            explicit_base: path.parent().unwrap_or(&dir).to_owned(),
-            implicit_base: dir,
-        };
+        collector.module = entry.module(&file);
         collector.visit_file(&file);
     }
     println!("{}", serde_json::json!(collector.ids));
