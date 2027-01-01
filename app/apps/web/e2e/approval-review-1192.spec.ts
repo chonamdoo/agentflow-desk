@@ -151,6 +151,12 @@ async function switchProductTheme(
       { timeout: 10_000 },
     )
     .toBe(target);
+  const tools = widePage.getByTestId("sidebar-tools-btn");
+  await expect(async () => {
+    if ((await tools.getAttribute("aria-expanded")) === "true")
+      await widePage.keyboard.press("Escape");
+    await expect(tools).toHaveAttribute("aria-expanded", "false", { timeout: 500 });
+  }).toPass({ timeout: 10_000 });
 }
 
 async function applyRootFont(page: Page, rootFontPx: number) {
