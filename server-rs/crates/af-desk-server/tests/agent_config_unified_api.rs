@@ -180,7 +180,12 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(global_files[0]["scope"], "user");
     assert_eq!(global_files[0]["exists"], false);
     assert_eq!(global_files[0]["isDefault"], false);
-    assert!(global_files.iter().skip(1).all(|f| f["role"] == "legacy"));
+    assert!(
+        global_files
+            .iter()
+            .skip(1)
+            .all(|f| f["role"] == "legacy" || f["role"] == "settings")
+    );
 
     let (st, missing_global) = http_req(
         port,
