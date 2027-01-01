@@ -26,7 +26,10 @@ use crate::http_primitives::run_db;
 use crate::mcp_caller::McpCaller;
 use crate::mcp_contract::ToolAnnotations;
 use crate::prompt_compaction::LiveOpenItemRef;
-use crate::providers::{SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider};
+use crate::providers::mcp_call_deadline::active_mcp_call_deadline;
+use crate::providers::{
+    McpCallDeadline, SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider,
+};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::CliUsageSnapshot;
@@ -388,12 +391,22 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
     let claude_config_guard = match provider.skill_transport() {
         SkillTransport::StdioConfig => {
             let tmp_dir = data_dir.join("tmp");
-            match TempMcpConfigFile::create_with_prefix(
+            let call_limit = match scope {
+                SessionMcpScope::SecretRequest => {
+                    active_mcp_call_deadline(provider).and_then(McpCallDeadline::configured_limit)
+                }
+                SessionMcpScope::WorkItems
+                | SessionMcpScope::Report
+                | SessionMcpScope::WorkItemsAndReport
+                | SessionMcpScope::WorkTask
+                | SessionMcpScope::SideChatDeliver => None,
+            };
+            match TempMcpConfigFile::create_with_call_limit(
                 &tmp_dir,
                 file_prefix,
                 server_name,
-                &url,
-                &token,
+                (&url, &token),
+                call_limit,
             ) {
                 Ok(guard) => Some(guard),
                 Err(_) => {
@@ -2672,11 +2685,13 @@ mod tests {
             )
             .expect("create session");
 
-        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
-            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
-                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+        let mut state = crate::session_state::SessionRuntimeState::new(std::sync::Arc::new(
+            crate::runtime_state::BotRuntimeState::new(std::sync::Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
             )),
         ));
+        state.report_mcp_host = Some(std::sync::Arc::new(EphemeralTestStarter));
+        let state = std::sync::Arc::new(state);
         let none_when_no_listener = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
@@ -2830,6 +2845,45 @@ mod tests {
             "Session MCP token must be revoked on close"
         );
 
+        let claude_secret = super::maybe_prepare_session_work_items_mcp(
+            &db,
+            &dir,
+            &state,
+            &sess.id,
+            None,
+            SupportedProvider::Claude,
+            super::SessionMcpScope::SecretRequest,
+        )
+        .await
+        .expect("claude secret mcp");
+        let claude_secret_cfg: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                claude_secret
+                    .attachment
+                    .mcp_config_path
+                    .as_ref()
+                    .expect("claude secret config path"),
+            )
+            .expect("read claude secret config"),
+        )
+        .expect("parse claude secret config");
+        assert_eq!(
+            claude_secret_cfg["mcpServers"]["afdesk_secret"]["timeout"],
+            630_000
+        );
+        claude_secret.close().await;
+        let codex_secret = super::maybe_prepare_session_work_items_mcp(
+            &db,
+            &dir,
+            &state,
+            &sess.id,
+            None,
+            SupportedProvider::Codex,
+            super::SessionMcpScope::SecretRequest,
+        )
+        .await
+        .expect("codex secret mcp");
+
         let codex_active = super::maybe_prepare_session_work_items_mcp(
             &db,
             &dir,
@@ -2860,7 +2914,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
-            secret_request_mcp: None,
+            secret_request_mcp: Some(codex_secret.attachment.clone()),
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2893,6 +2947,17 @@ mod tests {
                 && a.contains(super::MCP_TOOL_WORK_ITEMS_UPSERT)
                 && a.contains(super::MCP_TOOL_WORK_ITEMS_TRANSITION)
         }));
+        let call_limits: Vec<&str> = codex_spec
+            .args
+            .iter()
+            .filter(|a| a.contains("tool_timeout_sec"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            call_limits,
+            ["mcp_servers.afdesk_secret.tool_timeout_sec=630"]
+        );
+        codex_secret.close().await;
         codex_active.close().await;
         assert!(
             db.verify_mcp_token(&codex_token)

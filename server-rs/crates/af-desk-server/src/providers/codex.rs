@@ -348,6 +348,8 @@ impl ProviderAdapter for CodexAdapter {
         super::runtime_settings::AllowedArgRule::Bool("--skip-git-repo-check"),
     ];
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
+    const MCP_CALL_DEADLINE: super::McpCallDeadline =
+        super::McpCallDeadline::Configured(super::mcp_call_deadline::LONG_SESSION_MCP_CALL_LIMIT);
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = true;
     const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
@@ -1047,6 +1049,20 @@ pub fn append_codex_mcp_server_args(
     ));
 }
 
+fn append_codex_mcp_call_limit_args(
+    args: &mut Vec<String>,
+    server_name: &str,
+    deadline: Option<super::McpCallDeadline>,
+) {
+    if let Some(limit) = deadline.and_then(super::McpCallDeadline::configured_limit) {
+        args.push("-c".to_string());
+        args.push(format!(
+            "mcp_servers.{server_name}.tool_timeout_sec={}",
+            limit.as_secs()
+        ));
+    }
+}
+
 fn append_codex_stdio_mcp_server_args(
     args: &mut Vec<String>,
     server_name: &str,
@@ -1392,6 +1408,13 @@ impl TurnLauncher for CodexAdapter {
                         &sr.token_env_var,
                         &sr.token,
                         &sr.allowed_tool_names,
+                    );
+                    append_codex_mcp_call_limit_args(
+                        &mut args,
+                        &sr.server_name,
+                        super::mcp_call_deadline::active_mcp_call_deadline(
+                            SupportedProvider::Codex,
+                        ),
                     );
                 }
                 if let Some(ro) = &request.readonly_mcp {
