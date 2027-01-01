@@ -581,6 +581,22 @@ where
     if !may_answer(ctx.actor) {
         return Some(owner_required(ctx));
     }
+    let stopped_parents = if only_task.is_some() {
+        Vec::new()
+    } else {
+        leaving.parents.clone()
+    };
+    let stopped_tasks: Vec<String> = open
+        .iter()
+        .map(|task| task.slice.slice_id.clone())
+        .collect();
+    if let Err(err) = run_db(ctx.db, move |db| {
+        db.record_pm_work_stop(&stopped_parents, &stopped_tasks)
+    })
+    .await
+    {
+        return db_reply(err);
+    }
     let mut still_open = 0;
     for task in open {
         match change_pause(ctx, task, true).await {

@@ -2501,7 +2501,8 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
         if has_stop_reason {
             tx.execute(
             "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1), \
-             error = COALESCE(error, ?2), stop_reason = ?3 \
+             error = CASE WHEN stop_reason IS NULL THEN COALESCE(error, ?2) ELSE error END, \
+             stop_reason = COALESCE(stop_reason, ?3) \
              WHERE status IN ('running', 'starting')",
             params![&now, SERVER_RESTARTED_ERROR, TURN_STOP_REASON_SERVER_RESTART],
         )?

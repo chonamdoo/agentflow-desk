@@ -1390,15 +1390,9 @@ async fn dispatch_session_turn_action_locked_inner(
     } else {
         false
     };
+    let is_stop = matches!(action.as_str(), "stop" | "interrupt");
     let mut stopped_a_turn =
-        is_control && !compact_already_pending && cancel_active_turn(env.state, &sid);
-    if matches!(action.as_str(), "stop" | "interrupt") {
-        let _ = env
-            .state
-            .secret_requests
-            .cancel_pending_for_session(env.db, env.realtime, &sid, "agent_stopped")
-            .await;
-    }
+        is_control && !is_stop && !compact_already_pending && cancel_active_turn(env.state, &sid);
     if !is_control {
         crate::session_cli_process::refresh_unverified_for_session(env.db, &sid).await;
     }
@@ -1421,7 +1415,7 @@ async fn dispatch_session_turn_action_locked_inner(
     > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
     let send_now_mid_for_db = send_now_queued_message_id;
-    let (mut val, spawn_info, cancelled_turn_ids, claimed_queued) = match run_db(env.db, move |db| {
+    let recorded = run_db(env.db, move |db| {
         super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
         let cancelled_turn_ids = if interrupts_queued {
             db.list_non_held_queued_turn_ids(&sid_c)?
@@ -2123,8 +2117,16 @@ async fn dispatch_session_turn_action_locked_inner(
             )))
         }
     })
-    .await
-    {
+    .await;
+    if is_stop {
+        cancel_active_turn(env.state, &sid);
+        let _ = env
+            .state
+            .secret_requests
+            .cancel_pending_for_session(env.db, env.realtime, &sid, "agent_stopped")
+            .await;
+    }
+    let (mut val, spawn_info, cancelled_turn_ids, claimed_queued) = match recorded {
         Ok(Ok(pair)) => pair,
         Ok(Err(recall_err)) => {
             if let Some(res) = reserved_account_turn.lock().ok().and_then(|mut g| g.take()) {

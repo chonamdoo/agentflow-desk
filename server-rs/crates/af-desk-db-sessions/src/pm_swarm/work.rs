@@ -7,6 +7,7 @@ use crate::session_read::get_session_on_conn;
 use af_desk_db_core::LimitResumeReason;
 use af_desk_db_core::UsageInitiatorKind;
 use af_desk_db_core::append_event_on_conn;
+use af_desk_db_core::models::TURN_STOP_REASON_USER_STOP;
 
 pub const WORK_REQUEST_PREFIX: &str = "wreq-";
 pub const WORK_SESSION_PURPOSE: &str = "work_task";
@@ -2579,6 +2580,39 @@ impl SessionsDb<'_> {
                 end_limit_resume(conn, session_id, LimitResumeReason::Stopped)?;
             }
             require_work_task(conn, task_id)
+        })
+    }
+
+    pub fn record_pm_work_stop(
+        &self,
+        parents: &[String],
+        task_ids: &[String],
+        end_limit_resume: fn(&Connection, &str, LimitResumeReason) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        self.with_write_tx(|conn| {
+            let now = now_iso();
+            let mut stopped = parents.to_vec();
+            for task_id in task_ids {
+                let task = require_work_task(conn, task_id)?;
+                let waits_for_desk =
+                    task.runs_in_session() || task.slice.state == SliceState::Approved;
+                if !waits_for_desk || ensure_unfinished(&task).is_err() {
+                    continue;
+                }
+                if !task.is_paused_by_user() {
+                    mark_paused(conn, task_id, &now, PAUSED_BY_USER)?;
+                }
+                stopped.extend(task.session_id);
+            }
+            for session_id in &stopped {
+                end_limit_resume(conn, session_id, LimitResumeReason::Stopped)?;
+                conn.execute(
+                    "UPDATE turns SET stop_reason = ?2 \
+                     WHERE session_id = ?1 AND status IN ('running', 'starting')",
+                    params![session_id, TURN_STOP_REASON_USER_STOP],
+                )?;
+            }
+            Ok(())
         })
     }
 

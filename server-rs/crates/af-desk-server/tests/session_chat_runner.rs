@@ -4548,6 +4548,44 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
     }
 }
 
+fn cli_is_running(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .expect("look at own fake cli")
+        .success()
+}
+
+#[tokio::test]
+async fn a_stop_is_saved_before_its_cli_is_ended() {
+    let mut chat = CutChat::start(false, false).await;
+    let (pid, _) = chat.hung_call().await;
+    let writer =
+        af_desk_db::rusqlite::Connection::open(chat.root.join("data/agentflow.db")).expect("open");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold writes");
+    let port = chat.server.port;
+    let path = format!("/api/sessions/{}/interrupt", chat.sid);
+    let stop =
+        tokio::spawn(async move { http_req(port, Method::POST, &path, Some(json!({}))).await });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(cli_is_running(&pid), "the stop was not saved yet");
+    writer.execute_batch("ROLLBACK").expect("allow writes");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while cli_is_running(&pid) {
+        assert!(tokio::time::Instant::now() < deadline, "the stop never ran");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    chat.restart(ServerEnd::Killed).await;
+    stop.abort();
+
+    assert_eq!(chat.listed().await, 0);
+    assert_eq!(chat.calls(), 1);
+    chat.finish();
+}
+
 #[tokio::test]
 async fn a_chat_cut_twice_carries_the_notice_once() {
     let mut chat = CutChat::start(true, false).await;
