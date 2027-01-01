@@ -3707,6 +3707,15 @@ fn binding_state(common: &Path, leader: &Path, run: &str, records: &[Record]) ->
 
 /// The session id of the live owner binding of the run's current attempt.
 fn owner_session(common: &Path, leader: &Path, run: &str, records: &[Record]) -> Option<String> {
+    owner_binding(common, leader, run, records).map(|b| b.session_id)
+}
+
+fn owner_binding(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    records: &[Record],
+) -> Option<af_boundary::binding::Binding> {
     let all = af_boundary::binding::read_run(common, run);
     let claim = claim::exists(leader, run);
     let attempt = af_boundary::binding::session_latest(records).attempt;
@@ -3716,7 +3725,50 @@ fn owner_session(common: &Path, leader: &Path, run: &str, records: &[Record]) ->
                 && b.attempt == attempt
                 && af_boundary::binding::not_live(b, Some(records), claim, common, &all).is_none()
         })
-        .map(|b| b.session_id.clone())
+        .cloned()
+}
+
+const PUBLIC_SESSION_ID_MAX: usize = 128;
+
+pub(crate) fn public_owner_session_id(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    records: &[Record],
+) -> Option<String> {
+    let owner = owner_binding(common, leader, run, records)?;
+    let id = owner.session_id.as_str();
+    let opaque = (1..=PUBLIC_SESSION_ID_MAX).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && af_core::secret::secret_shaped(id).is_none();
+    (opaque && !session_was_resumed(Path::new(&owner.checkout), records, id)).then(|| id.to_owned())
+}
+
+fn session_was_resumed(ws: &Path, records: &[Record], session: &str) -> bool {
+    use af_core::record::GenerationCause;
+    if records.iter().any(|r| {
+        matches!(&r.payload, Payload::SessionGeneration(g)
+            if g.session_id == session && g.cause == GenerationCause::Resume)
+    }) {
+        return true;
+    }
+    let spool = ws
+        .join(af_boundary::spool::SCRATCH)
+        .join(af_boundary::spool::RENDERS);
+    match af_install::fsutil::read_regular(&spool) {
+        Ok(None) => false,
+        Ok(Some(bytes)) => bytes
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .any(|line| {
+                line["event"] == "session_start"
+                    && line["cause"] == "resume"
+                    && line["session_id"] == session
+            }),
+        Err(_) => true,
+    }
 }
 
 /// Whether the leader's recorded Claude registration file holds, **now**,

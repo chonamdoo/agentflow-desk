@@ -91,6 +91,12 @@ run_json() {
   if [ -f "$d/worker_path" ]; then
     extra=$(printf '%s,"worker":{"path":"%s"}' "$extra" "$(cat "$d/worker_path")")
   fi
+  owner=$(read_file "$d/owner_session" "")
+  if [ -n "$owner" ]; then
+    extra=$(printf '%s,"owner_session_id":"%s"' "$extra" "$owner")
+  else
+    extra=$(printf '%s,"owner_session_id":null' "$extra")
+  fi
   printf '{"run":"%s","origin":"%s","host":%s,"provider":"%s","desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
     "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$provider" "$desired" "$(card_state_of "$1")" \
     "$(read_file "$d/attempt_n" 1)" "$(read_file "$d/turns" 0)" "$(cat "$d/worktree")" "$1" \
@@ -402,6 +408,53 @@ case "$cmd" in
     printf '{"aborted":"%s"}\n' "$run"
     exit 0
     ;;
+  continue)
+    ws=""; inspect=""; command=""; resolve=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --worktree) ws="$2"; shift 2 ;;
+        --inspect-action) inspect="$2"; shift 2 ;;
+        --command) command="$2"; shift 2 ;;
+        --resolve-command) resolve="$2"; shift 2 ;;
+        *) printf 'af: continue: unsupported argument\n' >&2; exit 2 ;;
+      esac
+    done
+    run="${ws#int-}"
+    d="$st/runs/$run"
+    [ "$ws" != "$run" ] && [ -d "$d" ] || exit 2
+    attempt=$(read_file "$d/attempt_n" 1)
+    applied() {
+      printf '{"state":"applied","receipt":{"command_id":"%s","result":{"kind":"takeover","attempt":%s}}}\n' "$1" "$(cat "$d/command-$1")"
+    }
+    if [ -n "$inspect" ]; then
+      [ -f "$st/owner_after_inspect" ] && cp "$st/owner_after_inspect" "$d/owner_session"
+      printf '{"action":{"run":"%s","head":"h%s","attempt":%s,"kind":"%s"}}\n' "$run" "$attempt" "$attempt" "$inspect"
+      exit 0
+    fi
+    if [ -n "$resolve" ]; then
+      if [ -f "$d/command-$resolve" ]; then applied "$resolve"; else printf '{"state":"not_started"}\n'; fi
+      exit 0
+    fi
+    [ -f "$command" ] || exit 2
+    id=$(sed 's/.*"command_id":"\([^"]*\)".*/\1/' "$command")
+    if [ -f "$d/command-$id" ]; then applied "$id"; exit 0; fi
+    if [ -n "${FAKE_AF_IN_SCOPE:-}" ]; then
+      printf '{"state":"rejected"}\n'
+      exit 2
+    fi
+    if [ -f "$st/take_over_answer" ]; then
+      read -r rc state < "$st/take_over_answer"
+      [ -f "$st/take_over_answer_keep" ] || rm -f "$st/take_over_answer"
+      printf '{"state":"%s"}\n' "$state"
+      exit "$rc"
+    fi
+    grep -q "\"attempt\":$attempt[,}]" "$command" || { printf '{"state":"superseded"}\n'; exit 2; }
+    write_atomic "$d/attempt_n" "$((attempt + 1))"
+    write_atomic "$d/command-$id" "$((attempt + 1))"
+    rm -f "$d/owner_session"
+    applied "$id"
+    exit 0
+    ;;
   scope)
     if [ "${1:-}" != exec ]; then
       printf 'af: unsupported scope command\n' >&2
@@ -477,7 +530,7 @@ case "$cmd" in
     }
     trap on_term TERM
     wt=$(cat "$d/worktree")
-    (while [ ! -f "$gate" ]; do sleep 0.01; done; cd "$wt" && exec "$@") &
+    (while [ ! -f "$gate" ]; do sleep 0.01; done; cd "$wt" && FAKE_AF_IN_SCOPE=1 exec "$@") &
     child=$!
     write_atomic "$d/worker_pid" "$child"
     if [ "$(read_file "$d/desired" live)" != live ]; then

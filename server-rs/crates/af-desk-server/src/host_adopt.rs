@@ -2612,6 +2612,11 @@ fn sanitize_p45_tables(
             .map_err(sqlite_stage_err)?;
     }
 
+    if tables.contains("af_attach_worker_sessions") {
+        conn.execute("DELETE FROM af_attach_worker_sessions", [])
+            .map_err(sqlite_stage_err)?;
+    }
+
     if tables.contains("personal_web_sessions") {
         let changed = conn
             .execute(
@@ -3209,6 +3214,13 @@ fn verify_p45_tables_read_only(
         "session_cli_processes",
         "SELECT COUNT(*) FROM session_cli_processes",
         "Post-restore verification failed: session_cli_processes rows remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "af_attach_worker_sessions",
+        "SELECT COUNT(*) FROM af_attach_worker_sessions",
+        "Post-restore verification failed: af_attach_worker_sessions rows remain",
     )?;
     assert_zero_rows(
         conn,

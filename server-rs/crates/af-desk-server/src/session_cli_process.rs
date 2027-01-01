@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::af_attach_worker_sessions::AttachWorkerSupervisor;
 use af_desk_db::session_cli_processes::{RecordSessionCliProcessInput, SessionCliProcessRecord};
 use af_desk_db::{DbError, DeskDb};
 use af_qa_node::process_identity::{
@@ -20,6 +21,35 @@ const RESTART_REAP_GRACE: Duration = Duration::from_secs(2);
 const CLEAR_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CLEAR_REAP_POLL_WINDOW: Duration = Duration::from_millis(250);
 const BOOT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
+
+pub fn capture_attach_supervisor(pid: u32) -> Option<AttachWorkerSupervisor> {
+    capture_verified_cli_process_identity(pid).map(|identity| AttachWorkerSupervisor {
+        pid: i64::from(identity.pid),
+        pgid: i64::from(identity.pgid),
+        start_time: identity.start_time,
+        boot_id: identity.boot_id,
+    })
+}
+
+pub fn attach_supervisor_is_gone(supervisor: &AttachWorkerSupervisor) -> bool {
+    let (Ok(pid), Ok(pgid)) = (
+        u32::try_from(supervisor.pid),
+        u32::try_from(supervisor.pgid),
+    ) else {
+        return false;
+    };
+    match probe_verified_cli_process_state(&VerifiedCliProcessIdentity {
+        pid,
+        pgid,
+        start_time: supervisor.start_time.clone(),
+        boot_id: supervisor.boot_id.clone(),
+    }) {
+        RestartReapOutcome::Reaped
+        | RestartReapOutcome::AlreadyGone
+        | RestartReapOutcome::ClearMismatch => true,
+        RestartReapOutcome::UnprovableAlive => false,
+    }
+}
 
 pub(crate) fn tracker(
     db: Arc<DeskDb>,

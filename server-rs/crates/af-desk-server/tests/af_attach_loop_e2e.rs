@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -6428,3 +6429,316 @@ async fn degraded_project_counts_attached_live_worker_until_it_exits() {
 
 #[path = "support/worker_autonomy_cap.rs"]
 mod worker_autonomy_cap;
+
+const TAKE_OVER_WORKER: &str = r#"st="$(dirname "$0")/fake-af-state"
+run=$(basename "$PWD")
+d="$st/runs/$run"
+n=$(( $(cat "$d/spawned" 2>/dev/null || echo 0) + 1 ))
+printf '%s' "$n" > "$d/spawned"
+sid="worker-$run-$n"
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid"
+cmd=$(for a in "$@"; do printf '%s\n' "$a"; done | sed -n 's/.*`af \(continue --worktree [^`]*\)`.*/\1/p')
+if [ -n "$cmd" ]; then
+  printf '%s\n' "$cmd" >> "$d/take_over_prompts"
+  eval "\"$(dirname "$0")/af\" $cmd" >> "$d/replays" && printf '%s' "$sid" > "$d/owner_session"
+elif [ ! -s "$d/owner_session" ]; then
+  printf '%s' "$sid" > "$d/owner_session"
+fi
+exit 0"#;
+
+async fn take_over_fixture(tag: &str, class_b_off: bool) -> AttachFixture {
+    let fx = AttachFixture::start_with(
+        tag,
+        HostMode::Normal,
+        Some(AfAttachConfig {
+            class_b_off_override: Some(class_b_off),
+            ..manual_attach_config()
+        }),
+        TAKE_OVER_WORKER,
+        &TAKE_OVER_WORKER.replace(
+            r#""type":"system","subtype":"init","session_id""#,
+            r#""type":"thread.started","thread_id""#,
+        ),
+    )
+    .await;
+    fx.af.knob("turns_to_done", "50");
+    fx.patch_attach_settings(json!({ "fastExitThresholdMs": 0 }))
+        .await;
+    fx
+}
+
+impl AttachFixture {
+    fn start_take_over_run(&self, card: &str) -> String {
+        self.start_fake_run(
+            card,
+            Some(FAKE_HOST_ID),
+            "claude",
+            &["--permission-mode", "auto"],
+        )
+    }
+
+    fn take_over_writes(&self) -> Vec<FakeCall> {
+        self.af
+            .calls_of(("continue", ""))
+            .into_iter()
+            .filter(|call| call.flag("--command").is_some() && !call.cwd.is_empty())
+            .collect()
+    }
+
+    fn scope_attempts(&self, run: &str) -> Vec<String> {
+        self.af
+            .calls_of(("scope", "exec"))
+            .iter()
+            .filter(|call| call.flag("--run") == Some(run))
+            .filter_map(|call| call.flag("--attempt").map(ToString::to_string))
+            .collect()
+    }
+
+    fn set_owner(&self, run: &str, owner: &str) {
+        fs::write(
+            self.af.state.join("runs").join(run).join("owner_session"),
+            owner,
+        )
+        .expect("write owner session");
+    }
+}
+
+#[tokio::test]
+async fn take_over_hands_the_finished_workers_run_to_the_next_worker_and_still_stalls() {
+    let mut fx = take_over_fixture("to1", false).await;
+    let run = fx.start_take_over_run("card:to1");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    run_turns(&attach, &run, 1).await;
+    assert_eq!(
+        fx.af.run_file(&run, "owner_session"),
+        format!("worker-{run}-1")
+    );
+    assert!(fx.af.calls_of(("continue", "")).is_empty());
+
+    fx.shutdown_server().await;
+    fx.restart_server(
+        HostMode::Normal,
+        Some(AfAttachConfig {
+            class_b_off_override: Some(false),
+            ..manual_attach_config()
+        }),
+    )
+    .await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    run_turns(&attach, &run, 1).await;
+    assert_eq!(
+        fx.af.run_file(&run, "owner_session"),
+        format!("worker-{run}-2")
+    );
+    assert_eq!(fx.scope_attempts(&run), ["1", "2"]);
+    let writes = fx.take_over_writes();
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert_eq!(writes[0].argv, writes[1].argv);
+    assert_eq!(
+        writes[0].flag("--worktree"),
+        Some(format!("int-{run}").as_str())
+    );
+    assert!(writes[0].flag("--take-over").is_none());
+    assert!(writes.iter().all(|call| call.human == "unset"));
+    let command = PathBuf::from(writes[0].flag("--command").expect("command file"));
+    let mode = fs::metadata(&command)
+        .expect("command file")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    run_turns(&attach, &run, 3).await;
+    drive_to_stall(&attach, &run, "card:to1", 1).await;
+    assert_eq!(fx.af.run_file(&run, "attempt_n"), "6");
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn take_over_never_touches_a_person_an_unknown_or_a_running_session() {
+    use af_desk_db::af_attach_worker_sessions::AttachWorkerStart;
+    use af_desk_server::session_cli_process::capture_attach_supervisor;
+
+    let mut fx = take_over_fixture("to2", false).await;
+    let finished = fx.start_take_over_run("card:to2finished");
+    let run = fx.start_take_over_run("card:to2");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let mut live = Command::new("/bin/sleep")
+        .arg("600")
+        .process_group(0)
+        .spawn()
+        .expect("spawn live supervisor");
+    fx.open_db()
+        .record_attach_worker_running(&AttachWorkerStart {
+            run_id: run.clone(),
+            owner_session_id: "still-running".to_string(),
+            provider: "claude".to_string(),
+            supervisor: capture_attach_supervisor(live.id()).expect("live identity"),
+        })
+        .expect("record running worker");
+
+    let other_runs_worker = format!("worker-{finished}-1");
+    for (turn, owner) in [
+        "person-in-a-terminal",
+        other_runs_worker.as_str(),
+        "still-running",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fx.set_owner(&run, owner);
+        let report = attach.tick_once().await;
+        assert!(
+            report.attached_runs.contains(&run),
+            "turn {turn}: {report:?}"
+        );
+        wait_until_async("workers exit", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+        let own_calls: Vec<_> = fx
+            .af
+            .calls_of(("continue", ""))
+            .into_iter()
+            .filter(|call| call.flag("--worktree") == Some(format!("int-{run}").as_str()))
+            .collect();
+        assert!(own_calls.is_empty(), "{owner}: {own_calls:?}");
+        assert_eq!(fx.af.run_file(&run, "owner_session"), owner);
+        assert_eq!(fx.af.run_file(&run, "attempt_n"), "1");
+    }
+    assert_eq!(fx.scope_attempts(&run), ["1", "1", "1"]);
+
+    live.kill().expect("stop own child");
+    live.wait().expect("reap own child");
+    attach.tick_once().await;
+    wait_until_async("workers exit", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    assert_eq!(fx.af.run_file(&run, "attempt_n"), "2");
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn take_over_is_off_with_class_b() {
+    let mut fx = take_over_fixture("to3", true).await;
+    let run = fx.start_take_over_run("card:to3");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    run_turns(&attach, &run, 2).await;
+    assert!(fx.af.calls_of(("continue", "")).is_empty());
+    assert_eq!(fx.scope_attempts(&run), ["1", "1"]);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn take_over_settles_every_answer_without_guessing() {
+    let mut fx = take_over_fixture("to4", false).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    for (card, answer, keep, skipped, attempts, writes) in [
+        ("card:to4once", "2 superseded", false, None, ["1", "2"], 3),
+        (
+            "card:to4moved",
+            "2 superseded",
+            true,
+            Some("take_over_superseded"),
+            ["1", ""],
+            2,
+        ),
+        (
+            "card:to4busy",
+            "3 busy",
+            false,
+            Some("take_over_unsettled"),
+            ["1", ""],
+            1,
+        ),
+        (
+            "card:to4unknown",
+            "1 unknown",
+            false,
+            Some("take_over_unsettled"),
+            ["1", ""],
+            1,
+        ),
+        ("card:to4rejected", "2 rejected", false, None, ["1", "1"], 1),
+    ] {
+        let run = fx.start_take_over_run(card);
+        run_turns(&attach, &run, 1).await;
+        fx.af.knob("take_over_answer", answer);
+        if keep {
+            fx.af.knob("take_over_answer_keep", "1");
+        }
+        let before = fx.take_over_writes().len();
+        let report = attach.tick_once().await;
+        wait_until_async("worker exits", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+        for knob in ["take_over_answer", "take_over_answer_keep"] {
+            let _ = fs::remove_file(fx.af.state.join(knob));
+        }
+        let expected: Vec<&str> = attempts.into_iter().filter(|a| !a.is_empty()).collect();
+        assert_eq!(fx.scope_attempts(&run), expected, "{card}: {report:?}");
+        assert_eq!(fx.take_over_writes().len() - before, writes, "{card}");
+        let key = format!("{CONTRACT_PROJECT}:{card}");
+        let reasons: Vec<&str> = report
+            .skipped
+            .iter()
+            .filter(|(skipped_card, _)| *skipped_card == key)
+            .map(|(_, reason)| reason.as_str())
+            .collect();
+        assert_eq!(reasons, skipped.into_iter().collect::<Vec<_>>(), "{card}");
+        fs::write(
+            fx.af.state.join("runs").join(&run).join("desired"),
+            "aborted",
+        )
+        .expect("end run");
+    }
+
+    let run = fx.start_take_over_run("card:to4changed");
+    run_turns(&attach, &run, 1).await;
+    fx.af.knob("owner_after_inspect", "person-in-a-terminal");
+    let before = fx.take_over_writes().len();
+    let report = attach.tick_once().await;
+    assert!(
+        report.skipped.contains(&(
+            format!("{CONTRACT_PROJECT}:card:to4changed"),
+            "take_over_owner_changed".to_string()
+        )),
+        "{report:?}"
+    );
+    assert_eq!(fx.take_over_writes().len(), before);
+    assert_eq!(fx.scope_attempts(&run), ["1"]);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn take_over_is_delivered_again_when_the_next_worker_never_started() {
+    let mut fx = take_over_fixture("to5", false).await;
+    let run = fx.start_fake_run("card:to5", Some(FAKE_HOST_ID), "codex", &["-a", "never"]);
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    run_turns(&attach, &run, 1).await;
+    fx.af.knob("next_refusal", "busy");
+    let refused = attach.tick_once().await;
+    assert_eq!(
+        refused.refused_runs,
+        vec![(run.clone(), "busy".to_string())]
+    );
+    assert_eq!(fx.af.run_file(&run, "attempt_n"), "2");
+    assert_eq!(fx.af.run_file(&run, "owner_session"), "");
+
+    run_turns(&attach, &run, 1).await;
+    assert_eq!(fx.af.run_file(&run, "attempt_n"), "2");
+    assert_eq!(
+        fx.af.run_file(&run, "owner_session"),
+        format!("worker-{run}-2")
+    );
+    assert_eq!(fx.scope_attempts(&run), ["1", "2", "2"]);
+    let files: Vec<_> = fx
+        .take_over_writes()
+        .iter()
+        .filter_map(|call| call.flag("--command").map(ToString::to_string))
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0], files[1]);
+    fx.shutdown_server().await;
+}

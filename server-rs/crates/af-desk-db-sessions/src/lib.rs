@@ -14,6 +14,7 @@ impl Deref for SessionsDb<'_> {
     }
 }
 
+pub mod af_attach_worker_sessions;
 pub mod approved_recall;
 pub mod archived_turns;
 pub mod conversation_recall;
