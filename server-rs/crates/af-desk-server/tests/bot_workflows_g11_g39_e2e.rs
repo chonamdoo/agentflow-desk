@@ -6305,3 +6305,239 @@ async fn workflow_cancel_still_signals_active_step_when_delegation_lookup_fails(
         .expect("dropped sender");
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn workflow_schedule_skips_missed_slots_beyond_ten_minutes() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "af-wf-missed-sched-{}-{}-{nanos}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).expect("create temp root");
+    let db = std::sync::Arc::new(
+        DeskDb::open(
+            &root.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db"),
+    );
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let bot = db
+        .create_bot(&json!({
+            "slug": "bot-wf-missed",
+            "displayName": "Workflow Missed Schedule Bot",
+            "role": "ops",
+            "autonomyLevel": 2
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+    let ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .expect("rfc3339")
+            .timestamp_millis()
+    };
+    let count_firings = |wf_id: &str| -> i64 {
+        db.with_conn(|conn| {
+            let count = conn.query_row(
+                "SELECT COUNT(*) FROM workflow_trigger_firings WHERE workflow_id = ?1",
+                [wf_id],
+                |r| r.get::<_, i64>(0),
+            )?;
+            Ok(count)
+        })
+        .expect("count firings")
+    };
+    let set_timestamps = |wf_id: &str, created_ms: i64, updated_ms: i64| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workflow_definitions SET created_at = ?1, updated_at = ?2 WHERE workflow_id = ?3",
+                af_desk_db::rusqlite::params![created_ms, updated_ms, wf_id],
+            )?;
+            Ok(())
+        })
+        .expect("update timestamps");
+    };
+    let disable_wf = |wf_id: &str| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workflow_definitions SET enabled = 0 WHERE workflow_id = ?1",
+                [wf_id],
+            )?;
+            Ok(())
+        })
+        .expect("disable workflow");
+    };
+    let create_daily_wf = |name: &str, created_ms: i64, updated_ms: i64| -> String {
+        let wf = db
+            .create_bot_workflow_definition(
+                &bot_id,
+                &json!({
+                    "name": name,
+                    "enabled": true,
+                    "trigger": { "type": "schedule", "cron": "0 9 * * *", "timezone": "UTC" },
+                    "skillIds": [],
+                    "steps": [{ "kind": "ai", "stepName": "daily_ai", "goalPrompt": "Run daily", "outputKey": "out" }]
+                }),
+            )
+            .expect("create daily wf");
+        let wf_id = wf["workflowId"].as_str().expect("workflowId").to_string();
+        set_timestamps(&wf_id, created_ms, updated_ms);
+        wf_id
+    };
+
+    let past = ts("2026-06-01T00:00:00.000Z");
+
+    let wf_missed = create_daily_wf("Missed 18:00", past, past);
+    let mut cursors_missed = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let runs_18h = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_missed,
+        ts("2026-06-01T18:00:00.000Z"),
+    )
+    .await
+    .expect("eval 18:00");
+    assert!(
+        runs_18h.is_empty(),
+        "empty cursor at 18:00 must skip missed 09:00 slot"
+    );
+    assert_eq!(count_firings(&wf_missed), 0);
+
+    let runs_next_day = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_missed,
+        ts("2026-06-02T09:00:30.000Z"),
+    )
+    .await
+    .expect("eval next day 09:00:30");
+    assert_eq!(
+        runs_next_day.len(),
+        1,
+        "next day slot at 09:00:30 must fire once"
+    );
+    assert_eq!(count_firings(&wf_missed), 1);
+    disable_wf(&wf_missed);
+
+    let wf_exact = create_daily_wf("Exact 10m", past, past);
+    let mut cursors_exact = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let runs_exact = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_exact,
+        ts("2026-06-01T09:10:00.000Z"),
+    )
+    .await
+    .expect("eval 09:10:00.000");
+    assert_eq!(runs_exact.len(), 1, "exactly 10m late must fire");
+    assert_eq!(count_firings(&wf_exact), 1);
+    disable_wf(&wf_exact);
+
+    let wf_over = create_daily_wf("Over 10m by 1ms", past, past);
+    let mut cursors_over = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let runs_over = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_over,
+        ts("2026-06-01T09:10:00.001Z"),
+    )
+    .await
+    .expect("eval 09:10:00.001");
+    assert!(runs_over.is_empty(), "10m + 1ms late must skip");
+    assert_eq!(count_firings(&wf_over), 0);
+    disable_wf(&wf_over);
+
+    let wf_lag = create_daily_wf("Delayed cursor", past, past);
+    let mut cursors_lag = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let runs_warm = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_lag,
+        ts("2026-06-01T08:00:00.000Z"),
+    )
+    .await
+    .expect("warm cursor at 08:00");
+    assert!(runs_warm.is_empty());
+    let runs_lag = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_lag,
+        ts("2026-06-01T14:00:00.000Z"),
+    )
+    .await
+    .expect("eval delayed cursor at 14:00");
+    assert!(runs_lag.is_empty(), "delayed cursor must skip missed slot");
+    assert_eq!(count_firings(&wf_lag), 0);
+    disable_wf(&wf_lag);
+
+    let wf_dedup = create_daily_wf("Dedup within 10m", past, past);
+    let mut cursors_a = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let runs_first = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_a,
+        ts("2026-06-01T09:03:00.000Z"),
+    )
+    .await
+    .expect("eval first 09:03");
+    assert_eq!(runs_first.len(), 1);
+    assert_eq!(count_firings(&wf_dedup), 1);
+    let mut cursors_b = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let runs_second = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_b,
+        ts("2026-06-01T09:09:00.000Z"),
+    )
+    .await
+    .expect("eval cleared cursor 09:09");
+    assert!(
+        runs_second.is_empty(),
+        "clearing cursor within 10m must not double-fire"
+    );
+    assert_eq!(count_firings(&wf_dedup), 1);
+    disable_wf(&wf_dedup);
+
+    let after_slot = ts("2026-06-01T09:02:00.000Z");
+    let wf_created = create_daily_wf("Created after slot", after_slot, after_slot);
+    let mut cursors_created = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let runs_created = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_created,
+        ts("2026-06-01T09:05:00.000Z"),
+    )
+    .await
+    .expect("eval created after slot");
+    assert!(
+        runs_created.is_empty(),
+        "slot before created_at must not fire even within 10m"
+    );
+    assert_eq!(count_firings(&wf_created), 0);
+    disable_wf(&wf_created);
+
+    let wf_updated = create_daily_wf("Updated after slot", past, after_slot);
+    let mut cursors_updated = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let runs_updated = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
+        &db,
+        &rt,
+        &mut cursors_updated,
+        ts("2026-06-01T09:05:00.000Z"),
+    )
+    .await
+    .expect("eval updated after slot");
+    assert!(
+        runs_updated.is_empty(),
+        "slot before updated_at must not fire even within 10m"
+    );
+    assert_eq!(count_firings(&wf_updated), 0);
+    disable_wf(&wf_updated);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+}
