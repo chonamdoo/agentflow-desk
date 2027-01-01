@@ -29,7 +29,7 @@ pub mod tool_calls;
 
 pub use feature_flags::{SkillOverrideStore, SkillSpec, SubagentFormat};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,7 @@ use af_protocol::pm_delegation::{ModelOrchestrationMode, OrchestrationCapability
 use af_protocol::policy::ConfigWriteRoot;
 pub use af_protocol::providers::UsageMode;
 use af_protocol::providers::{LimitScope, ProviderId, UsageTokenOverlap};
+use http::HeaderName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -3520,6 +3521,35 @@ pub enum ExternalMcpTransport {
         headers: BTreeMap<String, String>,
         secret_header_keys: Vec<String>,
     },
+}
+
+const MCP_TRANSPORT_HEADERS: [HeaderName; 7] = [
+    http::header::HOST,
+    http::header::CONTENT_LENGTH,
+    http::header::TRANSFER_ENCODING,
+    http::header::CONTENT_TYPE,
+    http::header::ACCEPT,
+    HeaderName::from_static("mcp-session-id"),
+    HeaderName::from_static("mcp-protocol-version"),
+];
+
+pub fn check_mcp_user_header_names<'a>(
+    names: impl IntoIterator<Item = &'a String>,
+) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for name in names {
+        let header = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "Invalid HTTP header name".to_string())?;
+        if MCP_TRANSPORT_HEADERS.contains(&header) {
+            return Err(format!(
+                "HTTP header '{header}' is reserved for the MCP transport"
+            ));
+        }
+        if let Some(repeated) = seen.replace(header) {
+            return Err(format!("HTTP header '{repeated}' is set more than once"));
+        }
+    }
+    Ok(())
 }
 
 fn redacted_kv_debug_map<'a>(

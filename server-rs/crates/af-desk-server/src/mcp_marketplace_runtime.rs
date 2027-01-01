@@ -1524,16 +1524,6 @@ pub fn prepare_install_payload(
         } else {
             None
         };
-        if let Some(ref transport) = preview_transport
-            && !provided_secrets.is_empty()
-            && secret_target_for_transport(transport) == "header"
-        {
-            let pairs: Vec<(String, String)> = provided_secrets
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            validate_http_header_pairs(&pairs).map_err(|msg| (400, "invalid_headers", msg))?;
-        }
         let parsed_oauth = match raw_oauth {
             Some(oauth_val) => {
                 if preview_transport.as_deref() == Some("stdio") {
@@ -1552,6 +1542,12 @@ pub fn prepare_install_payload(
             }
             None => None,
         };
+        if let Some(ref transport) = preview_transport
+            && secret_target_for_transport(transport) == "header"
+        {
+            user_http_headers(&Value::Null, &provided_secrets, parsed_oauth.as_ref())
+                .map_err(|msg| (400, "invalid_headers", msg))?;
+        }
 
         let intent = store
             .take_verified(intent_id, expected_hash)
@@ -1637,13 +1633,13 @@ pub fn prepare_install_payload(
     }
 
     let mut normalized = body.clone();
-    let mut all_secrets = provided_secrets;
+    let mut all_secrets = provided_secrets.clone();
     let mut resolved_transport = "stdio";
     let raw_spec = normalized
         .get("specWithoutSecrets")
         .or_else(|| normalized.get("spec"))
         .cloned();
-    if let Some(mut spec) = raw_spec {
+    if let Some(mut spec) = raw_spec.clone() {
         resolved_transport =
             normalize_mcp_spec_with_transport(&mut spec, normalized.get("transport"))?;
         validate_spec_safety(&spec)?;
@@ -1704,6 +1700,14 @@ pub fn prepare_install_payload(
         None => None,
     };
     let secret_target = secret_target_for_transport(resolved_transport);
+    if secret_target == "header" {
+        user_http_headers(
+            raw_spec.as_ref().unwrap_or(&Value::Null),
+            &provided_secrets,
+            parsed_oauth.as_ref(),
+        )
+        .map_err(|msg| (400, "invalid_headers", msg))?;
+    }
     let (vault_refs, warnings) = match install_id {
         Some(install_id) => {
             if !is_valid_mcp_id(&install_id) {
@@ -2867,53 +2871,31 @@ async fn probe_http_mcp_with_oauth(
         }
     };
 
-    let mut headers: Vec<(String, String)> = Vec::new();
-    if let Some(hmap) = spec.get("headers").and_then(Value::as_object) {
-        for (k, v) in hmap {
-            if let Some(s) = v.as_str() {
-                headers.push((k.clone(), s.to_string()));
-            }
-        }
-    }
-    for (k, v) in secrets {
-        if k.eq_ignore_ascii_case("authorization") {
-            let formatted = if v.contains(' ') {
-                v.clone()
-            } else {
-                format!("Bearer {v}")
-            };
-            replace_or_push_auth_header(&mut headers, formatted);
-        } else {
-            headers.push((k.clone(), v.clone()));
-        }
-    }
-
     let initial_bundle = oauth_ctx
         .as_ref()
         .and_then(|ctx| ctx.initial_bundle.clone());
     let mut current_bundle = oauth_ctx.as_ref().map(|ctx| ctx.current_bundle.clone());
-    if let Some(ref bundle) = current_bundle {
-        replace_or_push_auth_header(&mut headers, format_oauth_auth_header(bundle));
-    }
-
     let mut redaction_values =
         collect_redaction_value_set(secrets, initial_bundle.as_ref(), current_bundle.as_ref());
-    if let Err(msg) = validate_http_header_inputs(&parsed, &headers) {
-        let safe_err = scrub_secret_set(&msg, &redaction_values);
-        return McpProbeOutcome {
-            ok: false,
-            error: Some(safe_err.clone()),
-            tool_manifest_sha256: None,
-            discovered_tools: Vec::new(),
-            result_json: err_result_json(
-                elapsed_ms(started),
-                "config_validation",
-                &safe_err,
-                false,
-                None,
-            ),
-        };
-    }
+    let mut headers = match user_http_headers(spec, secrets, current_bundle.as_ref()) {
+        Ok(headers) => headers,
+        Err(msg) => {
+            let safe_err = scrub_secret_set(&msg, &redaction_values);
+            return McpProbeOutcome {
+                ok: false,
+                error: Some(safe_err.clone()),
+                tool_manifest_sha256: None,
+                discovered_tools: Vec::new(),
+                result_json: err_result_json(
+                    elapsed_ms(started),
+                    "config_validation",
+                    &safe_err,
+                    false,
+                    None,
+                ),
+            };
+        }
+    };
 
     let kind = http_kind_for_transport(spec["type"].as_str().unwrap_or_default());
     let probe_res = {
@@ -3105,6 +3087,60 @@ fn validate_http_header_pairs(headers: &[(String, String)]) -> Result<(), String
         }
     }
     Ok(())
+}
+
+fn validate_user_http_headers(headers: &[(String, String)]) -> Result<(), String> {
+    crate::providers::check_mcp_user_header_names(headers.iter().map(|(name, _)| name))?;
+    validate_http_header_pairs(headers)
+}
+
+fn user_http_headers(
+    spec: &Value,
+    secrets: &BTreeMap<String, String>,
+    oauth: Option<&McpOAuthTokenBundle>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut headers: Vec<(String, String)> =
+        collect_spec_string_map(spec, "headers", &mut Vec::new())
+            .into_iter()
+            .collect();
+    for (name, value) in secrets {
+        if value.trim().is_empty() {
+            continue;
+        }
+        headers.push(if name.eq_ignore_ascii_case("authorization") {
+            let value = if value.contains(' ') {
+                value.clone()
+            } else {
+                format!("Bearer {value}")
+            };
+            ("Authorization".to_string(), value)
+        } else {
+            (name.clone(), value.clone())
+        });
+    }
+    if let Some(bundle) = oauth {
+        headers.push((
+            "Authorization".to_string(),
+            format_oauth_auth_header(bundle),
+        ));
+    }
+    validate_user_http_headers(&headers)?;
+    Ok(headers)
+}
+
+pub fn check_oauth_is_only_authorization(install: &Value) -> Result<(), RouteErr> {
+    let oauth_header = "Authorization".to_string();
+    let configured = [
+        install.pointer("/specWithoutSecrets/headers"),
+        install.get("vaultRefs"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_object)
+    .flat_map(Map::keys)
+    .filter(|name| !is_reserved_oauth_ref_key(name));
+    crate::providers::check_mcp_user_header_names(configured.chain([&oauth_header]))
+        .map_err(|msg| (400, "invalid_headers", msg))
 }
 
 fn validate_http_header_inputs(url: &Url, headers: &[(String, String)]) -> Result<(), String> {
@@ -4959,7 +4995,7 @@ fn validate_spec_safety(spec: &Value) -> Result<(), (u16, &'static str, String)>
                 .iter()
                 .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                 .collect();
-            validate_http_header_pairs(&header_pairs)
+            validate_user_http_headers(&header_pairs)
                 .map_err(|msg| (400, "invalid_headers", msg))?;
         }
     } else {
@@ -5643,42 +5679,31 @@ fn build_external_server_from_install(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
                 .to_string();
-            let parsed = validate_mcp_http_url(&raw_url).ok()?;
-            let mut headers = collect_spec_string_map(spec, "headers", &mut raw_keys);
-            let mut secret_header_keys = Vec::new();
-            for (k, v) in resolved_secrets {
-                raw_keys.push(k.clone());
-                if k.eq_ignore_ascii_case("authorization") {
-                    let formatted = if v.contains(' ') {
-                        v
-                    } else {
-                        format!("Bearer {v}")
-                    };
-                    secret_header_keys.push("Authorization".to_string());
-                    headers.insert("Authorization".to_string(), formatted);
-                } else {
-                    secret_header_keys.push(k.clone());
-                    headers.insert(k, v);
-                }
-            }
-            if has_oauth_vault_ref(install) {
+            validate_mcp_http_url(&raw_url).ok()?;
+            let oauth = if has_oauth_vault_ref(install) {
                 let vault_key = resolve_oauth_vault_key(install)?;
                 let bundle = load_oauth_bundle_from_vault(vault?, &vault_key)?;
                 if bundle.needs_reauth || bundle.expires_at.is_some_and(|exp| exp <= now_ms()) {
                     return None;
                 }
-                let formatted = format_oauth_auth_header(&bundle);
-                raw_keys.push("Authorization".to_string());
-                secret_header_keys.push("Authorization".to_string());
-                headers.insert("Authorization".to_string(), formatted);
-            }
-            let header_pairs: Vec<(String, String)> = headers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                Some(bundle)
+            } else {
+                None
+            };
+            let headers: BTreeMap<String, String> =
+                user_http_headers(spec, &resolved_secrets, oauth.as_ref())
+                    .inspect_err(|reason| {
+                        eprintln!("MCP server {install_id} left out of the turn: {reason}");
+                    })
+                    .ok()?
+                    .into_iter()
+                    .collect();
+            raw_keys.extend(headers.keys().cloned());
+            let secret_header_keys = headers
+                .keys()
+                .filter(|name| spec["headers"].get(name.as_str()).is_none())
+                .cloned()
                 .collect();
-            if validate_http_header_inputs(&parsed, &header_pairs).is_err() {
-                return None;
-            }
             (
                 raw_url.clone(),
                 crate::providers::ExternalMcpTransport::Http {
@@ -6165,7 +6190,7 @@ pub async fn discover_direct_api_mcp_tools(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            validate_http_header_inputs(&parsed, &header_pairs)
+            validate_user_http_headers(&header_pairs)
                 .map_err(|err| scrub_secret_output_untruncated(&err, &secrets))?;
             let list_res = timeout(discover_timeout, async {
                 let endpoint = McpEndpoint::open(*transport_kind, &parsed, &header_pairs)
@@ -6279,7 +6304,7 @@ pub async fn call_external_mcp_tool(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            validate_http_header_inputs(&parsed, &header_pairs)
+            validate_user_http_headers(&header_pairs)
                 .map_err(|err| scrub_secret_output_untruncated(&err, &secrets))?;
             let rpc_res = timeout(call_timeout, async {
                 let endpoint = McpEndpoint::open(*transport_kind, &parsed, &header_pairs)
@@ -8517,6 +8542,11 @@ mod tests {
             );
         }
         assert!(checked >= 3);
+
+        install["specWithoutSecrets"]["headers"] = json!({ "authorization": "Basic stored" });
+        let attached =
+            build_external_server_from_install(&install, Some(&vault), &mut BTreeSet::new(), false);
+        assert!(attached.is_none());
     }
 
     #[tokio::test]
@@ -9589,6 +9619,14 @@ mod tests {
             json!({ "X-Custom": "bad\x01val" }),
             json!({ "X Bad": "val" }),
             json!({ "X:Bad": "val" }),
+            json!({ "hOsT": "val" }),
+            json!({ "content-length": "1" }),
+            json!({ "Transfer-Encoding": "chunked" }),
+            json!({ "CONTENT-TYPE": "text/plain" }),
+            json!({ "accept": "text/plain" }),
+            json!({ "mCp-SeSsIoN-Id": "val" }),
+            json!({ "mcp-protocol-version": "2025-03-26" }),
+            json!({ "X-Team": "a", "x-team": "b" }),
         ] {
             let err = prepare_install_payload(
                 &json!({
@@ -9636,6 +9674,48 @@ mod tests {
             .expect_err("header secret injection must be rejected");
             assert_eq!(err.0, 400);
             assert_eq!(err.1, "invalid_headers");
+        }
+        for (headers, secrets, oauth) in [
+            (
+                json!({ "Authorization": "Bearer tok-one-1111" }),
+                json!({ "Authorization": "tok-two-2222" }),
+                Value::Null,
+            ),
+            (
+                json!({ "authorization": "Bearer tok-one-1111" }),
+                json!({}),
+                json!({ "accessToken": "tok-two-2222" }),
+            ),
+            (
+                json!({}),
+                json!({ "authorization": "tok-one-1111" }),
+                json!({ "accessToken": "tok-two-2222" }),
+            ),
+            (
+                json!({}),
+                json!({ "mCp-SeSsIoN-Id": "tok-one-1111" }),
+                Value::Null,
+            ),
+        ] {
+            let err = prepare_install_payload(
+                &json!({
+                    "installId": "two-auth-sources",
+                    "catalogId": "custom",
+                    "confirmedByOwner": true,
+                    "spec": {
+                        "type": "http",
+                        "url": "https://mcp.example.com/mcp",
+                        "headers": headers,
+                    },
+                    "secrets": secrets,
+                    "oauth": oauth,
+                }),
+                &store,
+                Some(&vault),
+            )
+            .expect_err("conflicting headers must be rejected");
+            assert_eq!((err.0, err.1), (400, "invalid_headers"));
+            assert!(!err.2.contains("tok-"), "{}", err.2);
         }
         assert!(vault.list_entries().is_empty());
 

@@ -1494,6 +1494,61 @@ srv.serve_forever()
             .contains("synthetic-https-token-987654")
     );
 
+    let sent_requests = || {
+        let history = fs::read_to_string(&history_path).expect("read history");
+        let history: Value = serde_json::from_str(&history).expect("parse history");
+        history.as_array().expect("history array").len()
+    };
+    let sent_before = sent_requests();
+    let token = "synthetic-https-token-987654";
+    let signed = format!("Bearer {token}");
+    for (headers, secrets) in [
+        (
+            json!({ "mCp-SeSsIoN-Id": "forged-session" }),
+            json!({ "Authorization": token }),
+        ),
+        (
+            json!({}),
+            json!({ "Authorization": token, "mCp-SeSsIoN-Id": "forged-session" }),
+        ),
+        (
+            json!({ "X-Team": "forged-a", "x-team": "forged-b" }),
+            json!({ "Authorization": token }),
+        ),
+        (
+            json!({ "authorization": signed }),
+            json!({ "Authorization": token }),
+        ),
+    ] {
+        let (_, refused) = send_req(
+            Method::POST,
+            "/api/mcp-marketplace/preview-test",
+            Some(json!({
+                "confirmedByOwner": true,
+                "spec": { "type": "http", "url": https_url, "headers": headers },
+                "secrets": secrets,
+            })),
+        )
+        .await;
+        assert_ne!(refused["ok"], true, "{refused}");
+        assert_eq!(sent_requests(), sent_before, "{refused}");
+        for value in [token, "forged-session", "forged-a", "forged-b"] {
+            assert!(!refused.to_string().contains(value), "{refused}");
+        }
+    }
+    let (_, accepted) = send_req(
+        Method::POST,
+        "/api/mcp-marketplace/preview-test",
+        Some(json!({
+            "confirmedByOwner": true,
+            "spec": { "type": "http", "url": https_url, "headers": { "X-Team": "desk" } },
+            "secrets": { "Authorization": token },
+        })),
+    )
+    .await;
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    assert_eq!(sent_requests(), sent_before + 3);
+
     drop(_desk_guard);
     drop(_py_guard);
     let _ = fs::remove_dir_all(&root);
