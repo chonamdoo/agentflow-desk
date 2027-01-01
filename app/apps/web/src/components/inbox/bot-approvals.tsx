@@ -10,7 +10,10 @@ import {
 import { dispatchCardTicket } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { LIVE_BOTS_STATUS, useBotsStatus } from "@/components/shell/bots-status";
-import { SIDEBAR_BOTS_QUERY_KEY } from "@/components/shell/sidebar/sidebar-bots";
+import {
+  SIDEBAR_BOTS_QUERY_KEY,
+  useSidebarBots,
+} from "@/components/shell/sidebar/sidebar-bots";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 
@@ -30,6 +33,8 @@ export function InboxBotApprovals({
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const estopActive = useBotsStatus(LIVE_BOTS_STATUS, 15_000).data?.estop ?? false;
+  const sidebarBots = useSidebarBots().data?.bots ?? [];
+  const avatarSeedsByBotId = new Map(sidebarBots.map((bot) => [bot.botId, bot.avatarSeed]));
   const sending = useRef(new Set<string>());
   const [submittingCardIds, setSubmittingCardIds] = useState<string[]>([]);
   const gone = Object.entries(failures).filter(
@@ -88,6 +93,7 @@ export function InboxBotApprovals({
           <BotCardView
             key={card.cardId}
             card={card}
+            avatarSeed={avatarSeedsByBotId.get(card.botId)}
             gateBlocked={estopActive}
             submitting={submittingCardIds.includes(card.cardId)}
             error={failures[card.cardId]?.text}

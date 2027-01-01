@@ -4627,6 +4627,7 @@ export function BotWorkspace({
         displayName: bot.name,
         slug: bot.botId,
         role: bot.role,
+        avatarKey: bot.avatarSeed,
       })),
     [orderedBots],
   );
@@ -5725,6 +5726,7 @@ export function BotWorkspace({
               <BotCardView
                 key={card.cardId}
                 card={card}
+                avatarSeed={botsById.get(card.botId)?.avatarSeed}
                 gateBlocked={estopActive}
                 submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                 onDispatchTicket={onDispatchTicket}
@@ -6422,7 +6424,8 @@ export function BotWorkspace({
                       }
                     >
                       <BotCharacter
-                        seed={speaker.avatarSeed ?? resolveBotAvatarSeed(activeBot)}
+                        seed={speaker.avatarSeed}
+                        fallbackKey={speaker.ownerId}
                         state={
                           phaseMeta.isInProgress
                             ? "WORKING"
@@ -6589,7 +6592,11 @@ export function BotWorkspace({
                     className="flex flex-col"
                   >
                     <WorkingCard
-                      bot={{ id: activeBot.botId, name: activeBot.name }}
+                      bot={{
+                        id: activeBot.botId,
+                        name: activeBot.name,
+                        avatarSeed: activeBot.avatarSeed,
+                      }}
                       stage={scopedStreamingChatMessage.content.length > 0 ? "writing" : "thinking"}
                       startedAt={
                         scopedStreamingChatMessage.startedAt ??
@@ -6612,7 +6619,11 @@ export function BotWorkspace({
                     className="flex flex-col"
                   >
                     <WorkingCard
-                      bot={{ id: activeBot.botId, name: activeBot.name }}
+                      bot={{
+                        id: activeBot.botId,
+                        name: activeBot.name,
+                        avatarSeed: activeBot.avatarSeed,
+                      }}
                       stage={
                         liveBotProgress.phase === "pass2" || liveBotProgress.hasOutput
                           ? "writing"
@@ -6633,7 +6644,11 @@ export function BotWorkspace({
                     className="flex flex-col"
                   >
                     <WorkingCard
-                      bot={{ id: activeBot.botId, name: activeBot.name }}
+                      bot={{
+                        id: activeBot.botId,
+                        name: activeBot.name,
+                        avatarSeed: activeBot.avatarSeed,
+                      }}
                       stage="thinking"
                       startedAt={runBusyStartedAt ?? roomStartedAt}
                       testId="bot-chat-working-card"
@@ -6748,6 +6763,7 @@ export function BotWorkspace({
                 <BotCardView
                   key={card.cardId}
                   card={card}
+                  avatarSeed={botsById.get(card.botId)?.avatarSeed}
                   gateBlocked={estopActive}
                   submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                   onDispatchTicket={onDispatchTicket}
@@ -7509,7 +7525,11 @@ export function BotWorkspace({
                     .filter((bot): bot is BotRosterItem => bot !== undefined)
                     .map((participant) => ({
                       id: participant.botId,
-                      bot: { id: participant.botId, name: participant.name },
+                      bot: {
+                        id: participant.botId,
+                        name: participant.name,
+                        avatarSeed: participant.avatarSeed,
+                      },
                       stage: "thinking",
                       status:
                         participant.status === "paused"

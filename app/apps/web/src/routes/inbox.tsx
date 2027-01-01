@@ -353,7 +353,6 @@ function InboxInspector({
             <BotCharacter
               seed={item.sessionId ?? item.projectId ?? item.id}
               state={spec.botState}
-              silhouette={spec.silhouette}
               size={32}
               ground="s1"
             />
