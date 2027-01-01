@@ -50,7 +50,7 @@ fn computer_click_mcp_schema() -> Value {
 pub fn mcp_tools_list_payload() -> Value {
     let mut tools = vec![
         json!({
-            "name": "desk.snapshot",
+            "name": "desk_snapshot",
             "description": "Read desk head seq and summary",
             "inputSchema": {
                 "type": "object",
@@ -59,7 +59,7 @@ pub fn mcp_tools_list_payload() -> Value {
             }
         }),
         json!({
-            "name": "desk.projects.list",
+            "name": "desk_projects_list",
             "description": "List active projects",
             "inputSchema": {
                 "type": "object",
@@ -68,7 +68,7 @@ pub fn mcp_tools_list_payload() -> Value {
             }
         }),
         json!({
-            "name": "desk.sessions.list",
+            "name": "desk_sessions_list",
             "description": "List active sessions",
             "inputSchema": {
                 "type": "object",
@@ -77,7 +77,7 @@ pub fn mcp_tools_list_payload() -> Value {
             }
         }),
         json!({
-            "name": "desk.bots.list",
+            "name": "desk_bots_list",
             "description": "List bots",
             "inputSchema": {
                 "type": "object",
@@ -86,7 +86,7 @@ pub fn mcp_tools_list_payload() -> Value {
             }
         }),
         json!({
-            "name": "desk.bots.estop",
+            "name": "desk_bots_estop",
             "description": "Get or toggle emergency stop",
             "inputSchema": {
                 "type": "object",
@@ -99,7 +99,7 @@ pub fn mcp_tools_list_payload() -> Value {
             }
         }),
         json!({
-            "name": "desk.inbox.list",
+            "name": "desk_inbox_list",
             "description": "List inbox items",
             "inputSchema": {
                 "type": "object",
@@ -114,7 +114,7 @@ pub fn mcp_tools_list_payload() -> Value {
     tools.extend(crate::work_items::mcp_work_item_tool_descriptors());
     let extra = json!([
         {
-            "name": "desk.bots.memory.pack",
+            "name": "desk_bots_memory_pack",
             "description": "Build deterministic active memory pack for a bot",
             "inputSchema": {
                 "type": "object",
@@ -126,7 +126,7 @@ pub fn mcp_tools_list_payload() -> Value {
             }
         },
         {
-            "name": "desk.bots.skills.list",
+            "name": "desk_bots_skills_list",
             "description": "List pinned skills metadata for a bot",
             "inputSchema": {
                 "type": "object",
@@ -483,11 +483,11 @@ fn is_full_desk_scope_tool(tool: &str) -> bool {
     matches!(
         tool,
         crate::self_improvement::REPORT_HARNESS_ISSUE
-            | "desk.snapshot"
-            | "desk.projects.list"
-            | "desk.sessions.list"
-            | "desk.bots.list"
-            | "desk.inbox.list"
+            | "desk_snapshot"
+            | "desk_projects_list"
+            | "desk_sessions_list"
+            | "desk_bots_list"
+            | "desk_inbox_list"
     )
 }
 
@@ -1560,6 +1560,7 @@ async fn handle_tool_call(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(crate::mcp_contract::current_mcp_tool_name)
     else {
         return jsonrpc_err(
             id,
@@ -1570,6 +1571,7 @@ async fn handle_tool_call(
             ctx,
         );
     };
+    let tool = tool.as_ref();
 
     let is_fallback_caller = crate::session_todos_fallback::is_fallback_todo_caller(caller);
     if is_fallback_caller && tool != af_protocol::session_todos::SESSION_TODO_FALLBACK_TOOL_NAME {
@@ -1657,7 +1659,7 @@ async fn handle_tool_call(
             .await
             .map(McpToolOutput::structured)
         }
-        "desk.snapshot" => run_db(ctx.db, |db| {
+        "desk_snapshot" => run_db(ctx.db, |db| {
             let seq = db.head_seq()?;
             let projects = db.list_projects(false)?;
             let bots = db.list_bots()?;
@@ -1665,12 +1667,12 @@ async fn handle_tool_call(
         })
         .await
         .map(McpToolOutput::structured),
-        "desk.projects.list" => run_db(ctx.db, |db| {
+        "desk_projects_list" => run_db(ctx.db, |db| {
             Ok(json!({ "projects": db.list_projects(false)? }))
         })
         .await
         .map(McpToolOutput::structured),
-        "desk.sessions.list" => {
+        "desk_sessions_list" => {
             let data_dir = ctx.batch3.sandbox_host().data_dir;
             run_db(ctx.db, move |db| {
                 let mut sessions = db.list_visible_sessions(None, None, None, false)?;
@@ -1697,7 +1699,7 @@ async fn handle_tool_call(
             .await
             .map(McpToolOutput::structured)
         }
-        "desk.bots.list" => {
+        "desk_bots_list" => {
             let direct_api = Arc::clone(&ctx.batch3.bot.direct_api);
             run_db(ctx.db, move |db| {
                 let bots = crate::bot_write_scope::with_effective_write_scopes(
@@ -1710,7 +1712,7 @@ async fn handle_tool_call(
             .await
             .map(McpToolOutput::structured)
         }
-        "desk.bots.estop" => match parse_optional_estop_flag(&args) {
+        "desk_bots_estop" => match parse_optional_estop_flag(&args) {
             Ok(Some(false)) if !matches!(caller, McpCaller::HostInstallToken) => {
                 Err(DbError::Forbidden {
                     code: "desktop_owner_required",
@@ -1759,12 +1761,12 @@ async fn handle_tool_call(
             .map(McpToolOutput::structured),
             Err(err) => Err(err),
         },
-        "desk.inbox.list" => run_db(ctx.db, |db| {
+        "desk_inbox_list" => run_db(ctx.db, |db| {
             Ok(json!({ "items": db.list_inbox(None, None, 100)? }))
         })
         .await
         .map(McpToolOutput::structured),
-        "desk.bots.memory.pack" => match resolve_required_bot_id(caller, &args, ctx).await {
+        "desk_bots_memory_pack" => match resolve_required_bot_id(caller, &args, ctx).await {
             Ok(bot_id) => match parse_optional_non_negative_cap(&args) {
                 Ok(token_cap) => run_db(ctx.db, move |db| {
                     let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
@@ -1776,7 +1778,7 @@ async fn handle_tool_call(
             },
             Err(err) => Err(err),
         },
-        "desk.bots.skills.list" => match resolve_required_bot_id(caller, &args, ctx).await {
+        "desk_bots_skills_list" => match resolve_required_bot_id(caller, &args, ctx).await {
             Ok(bot_id) => run_db(ctx.db, move |db| {
                 let canonical_bot_id = resolve_canonical_bot_id(db, &bot_id)?;
                 let skills = db.list_bot_skills(&canonical_bot_id)?;
@@ -2622,12 +2624,12 @@ mod tests {
         for (req_id, tool_name, arguments) in [
             (
                 101,
-                "desk.session.work_items.list",
+                "desk_session_work_items_list",
                 json!({ "sessionId": sess_b.id }),
             ),
             (
                 102,
-                "desk.session.work_items.upsert",
+                "desk_session_work_items_upsert",
                 json!({
                     "sessionId": sess_b.id,
                     "id": "wi-injected",
@@ -2636,7 +2638,7 @@ mod tests {
             ),
             (
                 103,
-                "desk.session.work_items.transition",
+                "desk_session_work_items_transition",
                 json!({
                     "sessionId": sess_b.id,
                     "itemId": "wi-secret",
@@ -2682,7 +2684,7 @@ mod tests {
                 "id": 104,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.list",
+                    "name": "desk_session_work_items_list",
                     "arguments": { "sessionId": sess_a.id }
                 }
             }),
@@ -2706,7 +2708,7 @@ mod tests {
                 "id": 105,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
@@ -2730,7 +2732,7 @@ mod tests {
                 "id": 106,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.list",
+                    "name": "desk_session_work_items_list",
                     "arguments": { "sessionId": sess_a.id }
                 }
             }),
@@ -2754,7 +2756,7 @@ mod tests {
                 "id": 107,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.transition",
+                    "name": "desk_session_work_items_transition",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
@@ -2784,7 +2786,7 @@ mod tests {
                 "id": 108,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.transition",
+                    "name": "desk_session_work_items_transition",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
@@ -2810,7 +2812,7 @@ mod tests {
                 "id": 109,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
@@ -2840,7 +2842,7 @@ mod tests {
                 "id": 110,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.transition",
+                    "name": "desk_session_work_items_transition",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
@@ -2870,7 +2872,7 @@ mod tests {
                 "id": 1101,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "id": "wi-self-done",
@@ -2919,7 +2921,7 @@ mod tests {
                 "id": 1102,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": {
                         "id": "wi-own",
                         "title": "Tampered after verified_done",
@@ -2947,7 +2949,7 @@ mod tests {
                 "id": 111,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.transition",
+                    "name": "desk_session_work_items_transition",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
@@ -2976,7 +2978,7 @@ mod tests {
                 "id": 1111,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.transition",
+                    "name": "desk_session_work_items_transition",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
@@ -3007,7 +3009,7 @@ mod tests {
                 "id": 1112,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "id": "wi-own",
@@ -3049,7 +3051,7 @@ mod tests {
                 "id": 112,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.list",
+                    "name": "desk_session_work_items_list",
                     "arguments": { "sessionId": sess_a.id }
                 }
             }),
@@ -3067,7 +3069,7 @@ mod tests {
                 "id": 113,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "id": "wi-after-archive",
@@ -3092,7 +3094,7 @@ mod tests {
                 "id": 114,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.transition",
+                    "name": "desk_session_work_items_transition",
                     "arguments": {
                         "sessionId": sess_a.id,
                         "itemId": "wi-own",
@@ -3159,16 +3161,16 @@ mod tests {
         assert_eq!(
             tool_names,
             vec![
-                "desk.session.work_items.list",
-                "desk.session.work_items.upsert",
-                "desk.session.work_items.transition",
+                "desk_session_work_items_list",
+                "desk_session_work_items_upsert",
+                "desk_session_work_items_transition",
             ]
         );
 
         for (req_id, forbidden_tool) in [
-            (2, "desk.bots.estop"),
+            (2, "desk_bots_estop"),
             (3, "desk.snapshot"),
-            (4, "desk.sessions.list"),
+            (4, "desk_sessions_list"),
         ] {
             let (st_deny, deny_resp) = call_mcp_with_token(
                 &db,
@@ -3212,7 +3214,7 @@ mod tests {
                 "id": 5,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": {
                         "items": [
                             { "id": "wi-1", "originTurnSeq": 1, "title": "Task 1", "verbatimConstraint": "Rule 1", "expectedRevision": 0 },
@@ -3243,7 +3245,7 @@ mod tests {
                 "id": 6,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": {
                         "items": [
                             { "id": "wi-rollback-1", "title": "Should roll back", "expectedRevision": 0 },
@@ -3274,7 +3276,7 @@ mod tests {
                 "id": 7,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.transition",
+                    "name": "desk_session_work_items_transition",
                     "arguments": {
                         "itemId": "wi-5",
                         "status": "in_progress",
@@ -3321,7 +3323,7 @@ mod tests {
                 "id": 9,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.list",
+                    "name": "desk_session_work_items_list",
                     "arguments": { "sessionId": sess_b.id }
                 }
             }),
@@ -4413,8 +4415,8 @@ mod tests {
         assert_eq!(fb_names, vec!["afdesk_todo"]);
 
         for forbidden_tool in [
-            "desk.snapshot",
-            "desk.session.work_items.list",
+            "desk_snapshot",
+            "desk_session_work_items_list",
             "report_harness_issue",
         ] {
             let (_, denied) = call_mcp_with_data_dir(

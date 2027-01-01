@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
@@ -211,20 +212,26 @@ pub fn validate_strict_input_schema(schema: &Value, path: &str) -> Result<(), St
     validate_strict_input_node(schema, path, true)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn validate_mcp_tool_name(name: &str) -> Result<(), String> {
+    const MAX_BYTES: usize = 64 - "mcp__agentflow-desk-mcp__".len();
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    if name.is_empty() || name.len() > MAX_BYTES || !name.bytes().all(allowed) {
+        return Err(format!(
+            "tool name '{name}' must be 1 to {MAX_BYTES} characters of [a-zA-Z0-9_-]"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a complete `tools/list` descriptor for tri-provider Code Mode compliance.
 #[cfg(any(test, feature = "test-support"))]
 pub fn validate_codemode_tool_descriptor(descriptor: &Value, path: &str) -> Result<(), String> {
     let Some(obj) = descriptor.as_object() else {
         return Err(format!("{path}: tool descriptor must be an object"));
     };
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if name.is_empty() {
-        return Err(format!("{path}: missing non-empty name"));
-    }
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
+    validate_mcp_tool_name(name).map_err(|err| format!("{path}: {err}"))?;
     let description = obj
         .get("description")
         .and_then(Value::as_str)
@@ -702,12 +709,37 @@ fn validate_strict_input_node(schema: &Value, path: &str, is_root: bool) -> Resu
     Ok(())
 }
 
+pub const LEGACY_DOTTED_MCP_TOOLS: [&str; 14] = [
+    "desk.snapshot",
+    "desk.projects.list",
+    "desk.sessions.list",
+    "desk.bots.list",
+    "desk.bots.estop",
+    "desk.inbox.list",
+    "desk.bots.memory.pack",
+    "desk.bots.skills.list",
+    "desk.session.work_items.list",
+    "desk.session.work_items.upsert",
+    "desk.session.work_items.transition",
+    "desk.session.work.submit_result",
+    "desk.session.work.ask_owner",
+    "desk.session.work.request_send",
+];
+
+pub fn current_mcp_tool_name(tool: &str) -> Cow<'_, str> {
+    if LEGACY_DOTTED_MCP_TOOLS.contains(&tool) {
+        Cow::Owned(tool.replace('.', "_"))
+    } else {
+        Cow::Borrowed(tool)
+    }
+}
+
 /// MCP tool name for listing work items attached to a session.
-pub const MCP_TOOL_WORK_ITEMS_LIST: &str = "desk.session.work_items.list";
+pub const MCP_TOOL_WORK_ITEMS_LIST: &str = "desk_session_work_items_list";
 /// MCP tool name for creating or updating a session work item.
-pub const MCP_TOOL_WORK_ITEMS_UPSERT: &str = "desk.session.work_items.upsert";
+pub const MCP_TOOL_WORK_ITEMS_UPSERT: &str = "desk_session_work_items_upsert";
 /// MCP tool name for transitioning a session work item's status with completion evidence.
-pub const MCP_TOOL_WORK_ITEMS_TRANSITION: &str = "desk.session.work_items.transition";
+pub const MCP_TOOL_WORK_ITEMS_TRANSITION: &str = "desk_session_work_items_transition";
 /// Canonical MCP server name exposed to general session turns for session-scoped work items.
 pub const SESSION_WORK_ITEMS_MCP_SERVER_NAME: &str = "afdesk_work_items";
 /// Environment variable name carrying the per-turn bearer token for Codex without exposing it in argv.
@@ -718,9 +750,9 @@ pub const SESSION_WORK_ITEMS_MCP_TOOLS: [&str; 3] = [
     MCP_TOOL_WORK_ITEMS_UPSERT,
     MCP_TOOL_WORK_ITEMS_TRANSITION,
 ];
-pub const MCP_TOOL_WORK_SUBMIT_RESULT: &str = "desk.session.work.submit_result";
-pub const MCP_TOOL_WORK_ASK_OWNER: &str = "desk.session.work.ask_owner";
-pub const MCP_TOOL_WORK_REQUEST_SEND: &str = "desk.session.work.request_send";
+pub const MCP_TOOL_WORK_SUBMIT_RESULT: &str = "desk_session_work_submit_result";
+pub const MCP_TOOL_WORK_ASK_OWNER: &str = "desk_session_work_ask_owner";
+pub const MCP_TOOL_WORK_REQUEST_SEND: &str = "desk_session_work_request_send";
 pub const SESSION_WORK_TASK_MCP_TOOLS: [&str; 3] = [
     MCP_TOOL_WORK_SUBMIT_RESULT,
     MCP_TOOL_WORK_ASK_OWNER,

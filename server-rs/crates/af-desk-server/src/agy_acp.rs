@@ -11516,7 +11516,7 @@ done
             "session/request_permission",
             &make_perm_req(
                 crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
-                "desk.bots.estop",
+                "desk_bots_estop",
             ),
         ))
         .expect("json reply");
