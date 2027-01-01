@@ -113,7 +113,11 @@ pub struct AgyAdapter;
 
 pub const AGY_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[super::CliInstallMethodSpec {
     method: super::CliInstallMethod::Native,
-    version_source: super::OfficialVersionSource::None,
+    version_source: super::OfficialVersionSource::GithubReleases {
+        owner: "google-antigravity",
+        repo: "antigravity-cli",
+        tag_prefixes: &["v", ""],
+    },
     channel: "stable",
     self_update_supported: true,
     update_argv: &["update"],
@@ -400,11 +404,13 @@ impl ProviderAdapter for AgyAdapter {
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
-            latest_version_check: false,
+            latest_version_check: true,
             opt_in_auto_update: false,
             update_argv: &["update"],
             disable_auto_update_env: Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
-            latest_version_source: None,
+            latest_version_source: Some(
+                "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest",
+            ),
             install_methods: AGY_INSTALL_METHODS,
         },
     };

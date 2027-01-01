@@ -9876,4 +9876,64 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_cli_sync_writes_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-grok-sync-{}", Uuid::new_v4()));
+        let home = root.join("home");
+        let grok_dir = home.join(".grok");
+        fs::create_dir_all(&grok_dir).expect("mkdir .grok");
+
+        let ok = sync_managed_instructions_to_installed_clis(
+            "# Shared Grok Rules\n",
+            &home,
+            Some(&["grok".to_string()]),
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].root, "grok");
+        assert_eq!(ok[0].path, "AGENTS.md");
+        assert_eq!(ok[0].status, "synced", "{ok:?}");
+        let synced_path = grok_dir.join("AGENTS.md");
+        let body = fs::read_to_string(&synced_path).expect("read AGENTS.md");
+        assert!(body.contains("Shared Grok Rules"));
+        let mode = fs::symlink_metadata(&synced_path)
+            .expect("stat AGENTS.md")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let outside = root.join("outside.md");
+        fs::write(&outside, "SECRET\n").expect("write outside");
+        fs::remove_file(&synced_path).expect("remove AGENTS.md");
+        std::os::unix::fs::symlink(&outside, &synced_path).expect("symlink AGENTS.md");
+        let file_symlink = sync_managed_instructions_to_installed_clis(
+            "# Blocked\n",
+            &home,
+            Some(&["grok".to_string()]),
+        );
+        assert_eq!(file_symlink[0].status, "error", "{file_symlink:?}");
+        assert_eq!(
+            fs::read_to_string(&outside).expect("read outside"),
+            "SECRET\n"
+        );
+
+        let sym_home = root.join("sym-home");
+        let real_dir = root.join("real-grok");
+        fs::create_dir_all(&sym_home).expect("mkdir sym-home");
+        fs::create_dir_all(&real_dir).expect("mkdir real-grok");
+        std::os::unix::fs::symlink(&real_dir, sym_home.join(".grok")).expect("symlink .grok");
+        let dir_symlink = sync_managed_instructions_to_installed_clis(
+            "# Blocked Dir\n",
+            &sym_home,
+            Some(&["grok".to_string()]),
+        );
+        assert_eq!(dir_symlink[0].status, "error", "{dir_symlink:?}");
+        assert!(!real_dir.join("AGENTS.md").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

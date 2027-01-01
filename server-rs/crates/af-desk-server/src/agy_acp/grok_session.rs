@@ -1164,9 +1164,10 @@ where
                 format!("{LABEL}이 선택한 모델({wanted})을 적용하지 못했습니다"),
             )));
         }
-        turn.state.record_diagnostic(format!(
-            "{LABEL}이 추론 강도({wanted})를 적용하지 못해 모델 기본값으로 실행합니다"
-        ));
+        return Err(Stop::Told(CliTurnError::new(
+            "unsupported_effort",
+            format!("{LABEL}이 선택한 추론 강도({wanted})를 적용하지 못했습니다"),
+        )));
     }
     turn.state.usage.model = config_option_current_value(&setup, MODEL_CONFIG_ID)
         .or_else(|| effective_model(plan, &setup));
@@ -2981,5 +2982,101 @@ mod tests {
             "{}",
             output.parsed.text
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reasoning_effort_applies_valid_value_and_rejects_unsupported_value() {
+        let (mut grok, mut conn, mut turn) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let mut ok_plan = plan(ToolProfile::WriteWorker);
+        ok_plan.effort = Some("low".to_string());
+        let agent = async {
+            grok.reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+            let snew = grok.receive().await;
+            assert_eq!(snew["method"], "session/new");
+            let setup = json!({
+                "sessionId": "lead",
+                "configOptions": [
+                    {
+                        "id": "reasoning_effort",
+                        "currentValue": "high",
+                        "options": [
+                            { "value": "low" },
+                            { "value": "high" }
+                        ]
+                    }
+                ]
+            });
+            grok.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": setup }))
+                .await;
+            let set_eff = grok.receive().await;
+            assert_eq!(set_eff["method"], "session/set_config_option");
+            assert_eq!(set_eff["params"]["configId"], "reasoning_effort");
+            assert_eq!(set_eff["params"]["value"], "low");
+            grok.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_eff["id"],
+                "result": {
+                    "configOptions": [
+                        {
+                            "id": "reasoning_effort",
+                            "currentValue": "low",
+                            "options": [{ "value": "low" }, { "value": "high" }]
+                        }
+                    ]
+                }
+            }))
+            .await;
+            let prompt = grok.receive().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            grok.send(json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": { "stopReason": "end_turn" } }))
+                .await;
+        };
+        let (_, res) = tokio::join!(agent, drive(&mut conn, &mut turn, &ok_plan, &OPENING));
+        assert!(res.is_ok());
+
+        let (mut grok_bad, mut conn_bad, mut turn_bad) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let mut bad_plan = plan(ToolProfile::WriteWorker);
+        bad_plan.effort = Some("bogus".to_string());
+        let agent_bad = async {
+            grok_bad
+                .reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+            let snew = grok_bad.receive().await;
+            let setup = json!({
+                "sessionId": "lead",
+                "configOptions": [
+                    {
+                        "id": "reasoning_effort",
+                        "currentValue": "high",
+                        "options": [{ "value": "low" }, { "value": "high" }]
+                    }
+                ]
+            });
+            grok_bad
+                .send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": setup }))
+                .await;
+            let set_eff = grok_bad.receive().await;
+            assert_eq!(set_eff["method"], "session/set_config_option");
+            assert_eq!(set_eff["params"]["configId"], "reasoning_effort");
+            assert_eq!(set_eff["params"]["value"], "bogus");
+            grok_bad
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_eff["id"],
+                    "error": { "code": -32602, "message": "Invalid params" }
+                }))
+                .await;
+        };
+        let (_, res_bad) = tokio::join!(
+            agent_bad,
+            drive(&mut conn_bad, &mut turn_bad, &bad_plan, &OPENING)
+        );
+        match res_bad.err().expect("invalid effort must be rejected") {
+            Stop::Told(error) => assert_eq!(error.code, "unsupported_effort"),
+            Stop::Agent(other) => panic!("{other:?}"),
+        }
     }
 }

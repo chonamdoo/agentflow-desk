@@ -32,7 +32,7 @@ pub const AGY_MULTI_ACCOUNT_CAPABILITIES: AgyMultiAccountCapabilities =
         individual_logout: false,
         concurrent_multi_account: false,
         per_account_usage_source: false,
-        latest_version_check: false,
+        latest_version_check: true,
         opt_in_auto_update: false,
     };
 

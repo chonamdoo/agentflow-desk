@@ -1792,13 +1792,16 @@ async fn official_lookup_covers_all_three_providers_states_security_and_zero_upd
         );
     }
 
+    clock.advance_ms(11_000);
     mock.set_json(
-        "/provider/agy/latest",
+        "/github/google-antigravity/antigravity-cli/releases/latest",
         200,
         json!({
-            "version": "1.6.0",
-            "publishedAt": "2026-12-18T00:00:00Z",
-            "prerelease": false
+            "tag_name": "1.6.0",
+            "published_at": "2026-12-18T00:00:00Z",
+            "prerelease": false,
+            "draft": false,
+            "html_url": "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.0"
         }),
         0,
     );
@@ -1883,7 +1886,7 @@ async fn official_lookup_covers_all_three_providers_states_security_and_zero_upd
 
     clock.advance_ms(21_000);
     mock.set_json(
-        "/provider/agy/latest",
+        "/github/google-antigravity/antigravity-cli/releases/latest",
         503,
         json!({ "error": "offline" }),
         0,

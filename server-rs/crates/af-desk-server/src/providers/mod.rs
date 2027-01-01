@@ -1479,6 +1479,9 @@ pub enum OfficialVersionSource {
         repo: &'static str,
         tag_prefixes: &'static [&'static str],
     },
+    CliCheckJson {
+        argv: &'static [&'static str],
+    },
     None,
 }
 
@@ -4490,7 +4493,7 @@ pub(crate) mod tests {
         assert!(!agy.supports_individual_logout());
         assert!(!agy.supports_concurrent_multi_account());
         assert!(!agy.per_account_usage_source);
-        assert!(!agy.latest_version_check);
+        assert!(agy.latest_version_check);
         assert!(!agy.opt_in_auto_update);
         assert_eq!(
             agy.official_login,
