@@ -538,7 +538,7 @@ export function WorkingCard({
   const baseStatus: WorkingStatus = explicitStatus ?? (stage === "done" ? "done" : "running");
   const isTicking =
     !connectionLost &&
-    (baseStatus === "running" || baseStatus === "late") &&
+    (baseStatus === "running" || baseStatus === "late" || baseStatus === "waiting") &&
     elapsedMs === undefined &&
     startedAt !== undefined &&
     startedAt !== null;
