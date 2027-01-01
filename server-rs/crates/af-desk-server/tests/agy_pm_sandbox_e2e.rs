@@ -1719,6 +1719,7 @@ async fn macos_live_agy_acp_initialize_and_session_new_succeed_under_production_
             .filter(|provider| *provider != SupportedProvider::Agy)
             .flat_map(|provider| provider.descriptor().settings_dirs())
             .collect(),
+        private_state_dir: None,
     };
     let prod_policy = collect_default_read_policy_for(
         &fx.repo,

@@ -81,6 +81,17 @@ impl DeskDb {
         BaseDb(&self.handle).enqueue_history_purge(kind, owner_id)
     }
 
+    pub fn pending_bot_conversation_purges(
+        &self,
+        finished_after_ms: i64,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        BaseDb(&self.handle).pending_bot_conversation_purges(finished_after_ms)
+    }
+
+    pub fn is_bot_conversation_purging(&self, conversation_id: &str) -> Result<bool, DbError> {
+        BaseDb(&self.handle).is_bot_conversation_purging(conversation_id)
+    }
+
     pub fn enqueue_bot_conversation_purge(
         &self,
         bot_id: &str,

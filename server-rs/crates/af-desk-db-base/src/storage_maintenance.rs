@@ -1967,6 +1967,51 @@ impl BaseDb<'_> {
         }))
     }
 
+    pub fn pending_bot_conversation_purges(
+        &self,
+        finished_after_ms: i64,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        self.with_conn(|conn| {
+            if !table_exists(conn, "history_purge")? || !table_exists(conn, "bot_conversations")? {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT hp.owner_id, bc.bot_id
+                 FROM history_purge hp
+                 JOIN bot_conversations bc ON bc.conversation_id = hp.owner_id
+                 WHERE hp.kind = 'bot_conversation'
+                   AND (hp.done = 0 OR hp.finished_ms >= ?1)",
+            )?;
+            let rows = stmt
+                .query_map([finished_after_ms], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn is_bot_conversation_purging(&self, conversation_id: &str) -> Result<bool, DbError> {
+        let trimmed_conv = conversation_id.trim();
+        if trimmed_conv.is_empty() {
+            return Ok(false);
+        }
+        self.with_conn(|conn| {
+            if !table_exists(conn, "history_purge")? {
+                return Ok(false);
+            }
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM history_purge
+                     WHERE kind = 'bot_conversation' AND owner_id = ?1
+                 )",
+                [trimmed_conv],
+                |r| r.get(0),
+            )
+            .map_err(DbError::from)
+        })
+    }
+
     /// Enqueues an explicit user history purge job for a room or 1:1 bot conversation without touching `bot_run_events`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn enqueue_history_purge(&self, kind: &str, owner_id: &str) -> Result<(), DbError> {
