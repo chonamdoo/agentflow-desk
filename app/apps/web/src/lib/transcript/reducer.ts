@@ -261,7 +261,12 @@ export function applyAgentEvent(
   const upsertItem = (threadId: string, turnId: string, item: Item) => {
     const ownerTurn = turns[turnId];
     const existing = items[item.id];
-    if (ownerTurn?.status === "interrupted") {
+    const isUnfinishedAnswerCompleted =
+      item.kind === "assistant_message" &&
+      item.id.startsWith("unfinished-answer:") &&
+      item.status === "completed" &&
+      item.text.trim().length > 0;
+    if (ownerTurn?.status === "interrupted" && !isUnfinishedAnswerCompleted) {
       if (!existing || existing.item.status === "cancelled" || item.status !== "cancelled") {
         return;
       }
@@ -284,13 +289,7 @@ export function applyAgentEvent(
     let replacedUnfinished = false;
     let reorderedItemIds: string[] | undefined;
     let nextCreatedAt = existing?.createdAt ?? ts;
-    if (
-      existing?.item.kind === "assistant_message" &&
-      item.kind === "assistant_message" &&
-      item.id.startsWith("unfinished-answer:") &&
-      item.status === "completed" &&
-      item.text.trim().length > 0
-    ) {
+    if (isUnfinishedAnswerCompleted && (!existing || existing.item.kind === "assistant_message")) {
       const withoutItem = owner ? owner.itemIds.filter((id) => id !== item.id) : [];
       const currentIdx = owner ? owner.itemIds.indexOf(item.id) : -1;
       let lastSameTurnIdx = -1;
@@ -306,8 +305,11 @@ export function applyAgentEvent(
           : currentIdx >= 0
             ? currentIdx
             : withoutItem.length;
-      if (item.text !== existing.item.text || (owner !== undefined && currentIdx !== targetIdx)) {
-        replacedUnfinished = true;
+      const shouldPlace = !existing
+        ? targetIdx < withoutItem.length
+        : item.text !== existing.item.text || (owner !== undefined && currentIdx !== targetIdx);
+      if (shouldPlace) {
+        replacedUnfinished = Boolean(existing);
         const nextOtherTurnId = withoutItem[targetIdx];
         const nextOtherTurnCreatedAt =
           nextOtherTurnId !== undefined ? items[nextOtherTurnId]?.createdAt : undefined;
@@ -332,7 +334,14 @@ export function applyAgentEvent(
       createdAt: nextCreatedAt,
     };
     if (!existing) {
-      appendThreadItemId(threadId, item.id);
+      if (reorderedItemIds && owner) {
+        mutableThreads()[threadId] = {
+          ...owner,
+          itemIds: reorderedItemIds,
+        };
+      } else {
+        appendThreadItemId(threadId, item.id);
+      }
     } else if (reorderedItemIds && owner) {
       mutableThreads()[threadId] = {
         ...owner,

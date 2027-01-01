@@ -703,17 +703,33 @@ fn reserve_position_for_turn_on_tx(
     exclude_item_id: Option<&str>,
     fallback_created_at: &str,
 ) -> Result<(i64, String), DbError> {
-    let min_turn_pos: Option<i64> = tx.query_row(
-        "SELECT MIN(position) FROM items WHERE session_id = ?1 AND turn_id = ?2",
+    let same_turn_max: Option<i64> = tx.query_row(
+        "SELECT MAX(position) FROM items \
+         WHERE session_id = ?1 AND turn_id = ?2 \
+         AND id NOT LIKE 'unfinished-answer:%' \
+         AND id NOT LIKE 'interrupted-files:%'",
         params![session_id, turn_id],
         |r| r.get(0),
     )?;
-    let next_other: Option<(i64, String)> = if let Some(min_pos) = min_turn_pos {
+    let exclude_current_pos: Option<i64> = match exclude_item_id {
+        Some(excluded) => tx
+            .query_row(
+                "SELECT position FROM items WHERE session_id = ?1 AND id = ?2",
+                params![session_id, excluded],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let anchor_pos = same_turn_max.or(exclude_current_pos);
+    let next_other: Option<(i64, String)> = if let Some(anchor) = anchor_pos {
         tx.query_row(
-            "SELECT position, created_at FROM items \
-             WHERE session_id = ?1 AND turn_id <> ?2 AND position > ?3 \
-             ORDER BY position ASC LIMIT 1",
-            params![session_id, turn_id, min_pos],
+            "SELECT i.position, i.created_at FROM items i \
+             LEFT JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id \
+             WHERE i.session_id = ?1 AND i.turn_id <> ?2 AND i.position > ?3 \
+             AND COALESCE(t.status, '') <> 'queued' \
+             ORDER BY i.position ASC LIMIT 1",
+            params![session_id, turn_id, anchor],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?
@@ -721,34 +737,8 @@ fn reserve_position_for_turn_on_tx(
         None
     };
     if let Some((target_pos, next_created_at)) = next_other {
-        let same_turn_max: Option<i64> = match exclude_item_id {
-            Some(excluded) => tx.query_row(
-                "SELECT MAX(position) FROM items \
-                 WHERE session_id = ?1 AND turn_id = ?2 AND id <> ?3 AND position < ?4",
-                params![session_id, turn_id, excluded, target_pos],
-                |r| r.get(0),
-            )?,
-            None => tx.query_row(
-                "SELECT MAX(position) FROM items \
-                 WHERE session_id = ?1 AND turn_id = ?2 AND position < ?3",
-                params![session_id, turn_id, target_pos],
-                |r| r.get(0),
-            )?,
-        };
         let insert_pos = same_turn_max.map_or(target_pos, |max_pos| (max_pos + 1).min(target_pos));
-        let needs_shift = match exclude_item_id {
-            Some(excluded) => {
-                let current_pos: Option<i64> = tx
-                    .query_row(
-                        "SELECT position FROM items WHERE session_id = ?1 AND id = ?2",
-                        params![session_id, excluded],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                current_pos != Some(insert_pos)
-            }
-            None => true,
-        };
+        let needs_shift = exclude_current_pos != Some(insert_pos);
         if needs_shift {
             tx.execute(
                 "UPDATE items SET position = position + 1 WHERE session_id = ?1 AND position >= ?2",
