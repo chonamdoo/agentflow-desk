@@ -20,6 +20,7 @@ use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::providers::live_progress::{NormalizedItemStatus, NormalizedProgressEvent};
 use crate::providers::tool_calls::{FileChange, NormalizedToolCall, ToolAction};
+use crate::tool_approvals::RecordRedactor;
 
 use super::bracket_fallback::shown_despite_open_brackets;
 use super::known_secrets::KnownSecrets;
@@ -259,10 +260,10 @@ pub(super) fn queued_tool_calls(
 }
 
 impl LiveToolCalls {
-    pub(super) fn new(cwd: PathBuf, known_secrets: KnownSecrets) -> Self {
+    pub(super) fn new(cwd: PathBuf, known_secrets: Arc<KnownSecrets>) -> Self {
         Self {
             cwd,
-            known_secrets: Arc::new(known_secrets),
+            known_secrets,
             running_output_interval: RUNNING_OUTPUT_INTERVAL,
             rows: HashMap::new(),
             loop_guard: ToolCallLoopGuard::default(),
@@ -520,6 +521,15 @@ pub(super) fn redact_text(known: &KnownSecrets, raw: &str) -> String {
         return redacted;
     }
     shown_despite_open_brackets(raw).unwrap_or(redacted)
+}
+
+pub(super) fn record_redactor(known: Arc<KnownSecrets>) -> RecordRedactor {
+    Arc::new(move |name, input| {
+        (
+            redact_text(&known, name),
+            redact_value(&known, &mut HashMap::new(), "", input),
+        )
+    })
 }
 
 fn redact_once<'a>(
