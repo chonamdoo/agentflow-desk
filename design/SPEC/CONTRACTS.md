@@ -5138,6 +5138,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   - `af start`를 부르기 전에 호스트가 멈춘 경우.
   - `af start`가 종료 코드 `2`로 끝났고 표준 출력 JSON에 `refused`가 있으며, 보드에 그 작업의 run이 없는 경우.
   - 그 밖의 실패(연결 끊김, 시간 초과, 이유 없는 종료)는 `unknown`이다. 파일 자리를 놓지 않는다. 호스트는 `af` 보드만 다시 읽는다. run이 있으면 그 run을 기록한다. 보드에 그 프로젝트가 있고 run이 없으며 거절 이유를 아는 때만 거절로 바꾼다. run이 있는 작업의 파일 자리를 놓는 쪽이 더 위험하기 때문이다.
+- **작업자가 혼자 일할 권한이 없으면 시작하지 않는다(#5042).** `checks` 작업의 작업자는 사람이 지켜보지 않는 실행이다. 유효 권한(프로젝트 권한, `ownerCap`, `unattendedCap` 가운데 가장 낮은 것)으로 그 프로바이더가 묻지 않고 일할 수 없으면 `af start`는 0회다. 화면에는 §54.4의 `worker_permission`이 보인다. 승인은 쓰지 않은 채 남는다. 사람이 권한을 올리면 같은 작업을 시작한다.
+  - 서버는 권한을 스스로 올리지 않는다. 샌드박스와 승인도 끄지 않는다.
+  - 판정은 모든 프로바이더에 같다. 프로바이더 이름으로 가르지 않는다.
+  - 대가: 낮은 권한으로 먼저 시작하고 터미널에서 사람이 잇던 흐름은 이 계획의 작업에는 없다. 그 일은 `af start`나 `start_session`으로 한다.
 - 정지로 풀린 승인은 사람이 `이어서`를 눌러 지금 `estop_epoch`로 다시 묶는다. 그 조작이 같은 `plan_sha`에 대한 새 승인이다.
 - **시작할 수 있는가만 정한다.** 유효 권한, 무인 상한, 승인 질문의 처리(§30.5)는 바꾸지 않는다. PM이 시작한 실행은 계속 사람이 지켜보지 않는 실행이다.
 - **§53.3의 5번.** `approved_plan`이면 `owner_start_required`가 아니다. 1–3번은 모든 작업에 적용한다. 코딩 시작에는 4번을 적용한다. 작업 세션에는 4번 대신 §54.3의 결과 제출·격리 확인을 적용한다. 6–10번의 적용 조건과 각 실행 경로의 기존 보호 규칙은 그대로 유지한다.
@@ -5164,6 +5168,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `waiting` | 대기 | `dependency`, `slot`, `host_hold` |
 | `running` | 진행 중 | `null` |
 | `needs_review` | 확인 필요 | `result`, `question`, `send`, `send_check`, `no_result`, `provider_mcp_unsupported`, `start_unknown`, `run_needs_you`, `run_blocked` |
+| `needs_review` | 막힘 | `worker_permission`, `worker_not_attached` |
 | `paused` | 멈춤 | `user`, `estop`, `server_restarted`, `turn_interrupted`, `provider_disabled`, `unknown_provider`, `unsupported_af_coding_provider`, `provider_not_selected` |
 | `failed` | 실패 | `turn_failed`, `start_failed`, `run_failed`, `cancelled`, `withdrawn` |
 | `done` | 완료 | `null` |
@@ -5172,6 +5177,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 결과 제출 또는 격리를 확인할 수 없어 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
 - `server_restarted`는 서버가 꺼져 끊겼고 자동으로 이어 하지 않는 작업이다(§30.9 ③). 자동으로 이어 할 작업은 시작할 때까지 `waiting`과 `slot`이다.
 - `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
+- `worker_permission`은 권한이 낮아 시작을 미룬 작업이다(§54.3). `worker_not_attached`는 run은 있는데 붙이기 루프(§7.3)가 작업자를 붙이지 못한다고 답한 작업이다. 둘 다 `activity`에 이유를 적고, 사람이 누를 곳이 있으면 `unblock`(§54.8)에 적는다. 완료 판정은 바꾸지 않는다.
 - 모르는 `status`나 `reason`을 받은 클라이언트는 `확인 필요`로 보인다.
 
 ### 54.5 요청
@@ -5266,10 +5272,21 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
    "provider":"<id>","model":"<모델>","effort":null,"attempt":1,
    "sessionId":"<작업 세션>","runId":null,"changedFiles":0,
    "startedAt":"2026-12-23T05:00:00.000Z","endedAt":null,"elapsedMs":600000,
-   "canPause":true,"canResume":false,
+   "canPause":true,"canResume":false,"unblock":null,
    "request":{"id":"wreq-…","type":"result","sessionId":"<작업 세션>","title":"시안을 골라 주세요",
      "options":[{"id":"option-1","title":"따뜻한 색"}],"createdAt":"2026-12-23T05:09:00.000Z"}}]}
 ```
+
+`unblock`은 막힌 작업을 풀려고 사람이 열 화면 하나다. 클라이언트는 그 화면을 여는 단추 하나를 보인다. 모르는 값이면 단추를 그리지 않는다.
+
+| `unblock` | 여는 화면 |
+|---|---|
+| `project_permission` | 그 프로젝트의 권한 설정 |
+| `permission_limits` | 설정의 권한 상한 |
+| `inbox` | `확인`(INBOX) |
+| `null` | 없음. `activity`에 적힌 대로 고친다 |
+
+승인 전에도 같은 이유를 보인다. `checks` 작업이 있는 `proposed` 계획은 `plan_slices`의 답과 `GET /api/projects/:id/swarm/batches`, `GET …/batches/:batchId`에 `warnings: [{"code","message","unblock"}]`을 담는다. `code`는 `worker_permission`과 `reviewers_missing`(`af doctor`의 `host.reviewers` 경고)이다. 경고는 승인을 막지 않는다. 검토자 수를 낮추지 않는다. `af doctor`는 호스트와 프로젝트마다 60초에 한 번만 읽고, 3초 안에 답이 없으면 경고를 내지 않는다.
 
 작업 하나를 읽으면 `{"task":<위 목록의 한 줄>,"request":<요청 또는 null>,"result":<결과 또는 null>}`가 온다. `request`는 그 줄의 `request`에 `content`를 더한 것이다. 열린 요청이 없으면 `null`이다. `content`의 모양은 `request.type`이 정한다.
 
@@ -6603,3 +6620,11 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 1 | §54.2에 `checks` 항목이 하나뿐인 계획도 승인하고 시작할 수 있다고 적었다. 등록만 1개를 받고 목록·수정·승인은 2개를 요구하던 차이를 없앴다. | 작은 개발 작업 하나가 등록된 뒤 승인되지 않았다. | `af-desk-db-sessions`, `af-desk-server`, `experiments/desk-gpui` |
 | 2 | §18.4에 `composition_required`를 더했다. | 흐름이 없는 계획이 승인된 뒤에야 `af start`에서 거절됐다. | `af-desk-server`, `app`, `experiments/desk-gpui` |
 | 3 | §54.3에 거절과 모름을 가르는 기준을 더했다. `pm_swarm_slices.failure_detail` 열을 더했다. | 분명한 거절도 `unknown`으로 남아 같은 파일의 새 계획을 막았다. | `af-desk-db`, `af-desk-db-sessions`, `af-desk-server` |
+
+### 2027-01-01 · 막힌 개발 작업의 이유와 푸는 화면 (#5042)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §54.3에 작업자가 혼자 일할 권한이 없으면 시작을 미룬다고 적었다. | 기본 권한에서 run만 생기고 작업자가 붙지 않은 채 `진행 중`으로 보였다. | `af-desk-server` |
+| 2 | §54.4에 `막힘`(`worker_permission`, `worker_not_attached`)을 더했다. | 이유가 작업 목록에 없었다. | `af-desk-server`, `app`, `experiments/desk-gpui` |
+| 3 | §54.8에 `unblock`과 계획의 `warnings`를 더했다. | 승인하기 전과 막힌 뒤에 누를 곳 하나를 보여야 한다. | 위와 같다. |

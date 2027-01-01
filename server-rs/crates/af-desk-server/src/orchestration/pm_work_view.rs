@@ -9,6 +9,7 @@ use af_desk_db::{
 use af_protocol::FactoryWorkerRefusal;
 use serde_json::{Value, json};
 
+use super::pm_work_block::WorkBlock;
 use crate::providers::SupportedProvider;
 use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
 
@@ -64,6 +65,7 @@ pub struct WorkSnapshot {
     pub provider_refusals: HashMap<String, FactoryWorkerRefusal>,
     pub read_only_blocked_providers: HashSet<String>,
     pub runs: HashMap<String, RunFacts>,
+    pub blocks: HashMap<String, WorkBlock>,
     pub answers: PmAnswerSummary,
     pub estop: bool,
     pub estop_epoch: i64,
@@ -165,6 +167,18 @@ impl WorkSnapshot {
         self.runs.get(&task.slice.slice_id)
     }
 
+    pub fn run_id<'a>(&'a self, task: &'a PmWorkTask) -> Option<&'a str> {
+        self.run(task)
+            .and_then(|run| run.run_id.as_deref())
+            .or(task.slice.af_run_id.as_deref())
+    }
+
+    fn block(&self, task: &PmWorkTask, standing: &Standing) -> Option<&WorkBlock> {
+        self.blocks
+            .get(&task.slice.slice_id)
+            .filter(|block| standing.is(WorkStatus::NeedsReview, block.reason))
+    }
+
     pub fn is_done(&self, task: &PmWorkTask) -> bool {
         if task.runs_in_session() {
             task.is_accepted()
@@ -215,6 +229,7 @@ impl WorkSnapshot {
             provider_refusals: HashMap::new(),
             read_only_blocked_providers: HashSet::new(),
             runs,
+            blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
             estop,
             estop_epoch,
@@ -237,6 +252,7 @@ impl WorkSnapshot {
             provider_refusals: HashMap::new(),
             read_only_blocked_providers: self.read_only_blocked_providers.clone(),
             runs,
+            blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
             estop: false,
             estop_epoch,
@@ -332,6 +348,8 @@ impl WorkSnapshot {
             Standing::new(WorkStatus::Waiting, "dependency")
         } else if self.host_hold {
             Standing::new(WorkStatus::Waiting, "host_hold")
+        } else if let Some(block) = self.blocks.get(&task.slice.slice_id) {
+            Standing::new(WorkStatus::NeedsReview, block.reason)
         } else {
             Standing::new(WorkStatus::Waiting, "slot")
         }
@@ -460,7 +478,10 @@ impl WorkSnapshot {
             (_, Some(RunStatus::Unknown)) | (SliceState::Unknown, None) => {
                 Standing::new(WorkStatus::NeedsReview, "start_unknown")
             }
-            _ => Standing::plain(WorkStatus::Running),
+            _ => match self.blocks.get(&task.slice.slice_id) {
+                Some(block) => Standing::new(WorkStatus::NeedsReview, block.reason),
+                None => Standing::plain(WorkStatus::Running),
+            },
         }
     }
 
@@ -479,6 +500,9 @@ impl WorkSnapshot {
             && standing.is(WorkStatus::Paused, &refusal.code)
         {
             return one_line(&refusal.message);
+        }
+        if let Some(block) = self.block(task, standing) {
+            return one_line(&block.text);
         }
         if !task.runs_in_session() {
             if task.is_start_refused() {
@@ -588,10 +612,7 @@ impl WorkSnapshot {
             "effort": task.slice.pinned_effort,
             "attempt": task.attempt + 1,
             "sessionId": task.session_id,
-            "runId": self
-                .run(task)
-                .and_then(|run| run.run_id.clone())
-                .or_else(|| task.slice.af_run_id.clone()),
+            "runId": self.run_id(task),
             "changedFiles": match task.completion {
                 WorkCompletion::Checks => self.run(task).and_then(|run| run.changed_files),
                 WorkCompletion::HumanChoice | WorkCompletion::HumanApproval => Some(0),
@@ -600,6 +621,7 @@ impl WorkSnapshot {
             "endedAt": ended_at,
             "canPause": can_pause,
             "canResume": can_resume,
+            "unblock": self.block(task, &standing).and_then(|block| block.unblock),
             "request": task.open_request().map(|request| json!({
                 "id": request.id,
                 "type": request.request_type,

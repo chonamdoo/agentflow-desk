@@ -10,6 +10,7 @@ use gpui::{
     relative, rgb, rgba,
 };
 
+use crate::pm_work_tasks::unblock_label;
 use crate::session_question_card::{
     SessionQuestionCardConfig, SessionQuestionDraftKey, SessionQuestionDraftStore,
     SessionQuestionRespondHandler, render_swarm_decision_card,
@@ -20,6 +21,7 @@ use crate::swarm_batches::{
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, dim, radius, space, spacing, type_scale,
 };
+use crate::ui_components::nara::NaraDisplayLang;
 
 pub(crate) const SWARM_QUESTION_SURFACE: &str = "swarm";
 const SWARM_QUESTION_BODY_MAX_HEIGHT_PX: f32 = 200.0;
@@ -177,6 +179,7 @@ pub struct SwarmViewCallbacks {
     pub on_toggle_retry_ref: SwarmToggleRetryCallback,
     pub on_retry_selected: SwarmRetrySelectedCallback,
     pub on_open_inbox: SwarmUiCallback,
+    pub on_unblock: Arc<dyn Fn(String, &mut Window, &mut App) + 'static>,
 }
 
 pub(crate) struct SwarmQuestionCardContext<'a, V: 'static> {
@@ -960,6 +963,28 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
                         open_inbox,
                     )),
             );
+        }
+
+        for (index, warning) in selected_batch.warnings.iter().enumerate() {
+            card = card.child(render_notice_well(
+                warning.message.clone(),
+                StatusTone::Needs,
+                palette,
+            ));
+            if let Some((target, label)) = warning.unblock.clone().zip(unblock_label(
+                warning.unblock.as_deref(),
+                NaraDisplayLang::Ko,
+            )) {
+                let unblock = Arc::clone(&callbacks.on_unblock);
+                card = card.child(render_action_button(
+                    SharedString::from(format!("swarm-batch-unblock-{index}")),
+                    label.to_string(),
+                    false,
+                    true,
+                    palette,
+                    Arc::new(move |window, cx| unblock(target.clone(), window, cx)),
+                ));
+            }
         }
 
         if selected_batch.is_proposed {

@@ -44,6 +44,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useResponsiveSnapshot, useVirtualViewport } from "@/lib/viewport";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import { UnblockLink } from "./unblock-link";
 
 function statusToneClass(tone: WorkTaskTone): string {
   if (tone === "needs") {
@@ -156,6 +157,7 @@ function WorkTaskDetailBody({
 
 function WorkTaskRow({
   sessionId,
+  projectId,
   task,
   active,
   compact,
@@ -168,6 +170,7 @@ function WorkTaskRow({
   onResume,
 }: {
   sessionId: string;
+  projectId: string;
   task: WorkTaskItem;
   active: boolean;
   compact: boolean;
@@ -255,6 +258,7 @@ function WorkTaskRow({
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
+          <UnblockLink unblock={task.unblock} projectId={projectId} />
           {task.canPause ? (
             <Button
               type="button"
@@ -591,6 +595,7 @@ function PmWorkTasksPanelEnabled({
                 <WorkTaskRow
                   key={task.id}
                   sessionId={sessionId}
+                  projectId={data.projectId}
                   task={task}
                   active={Boolean(activeTaskSessionId && task.sessionId === activeTaskSessionId)}
                   compact={isCompact}

@@ -79,6 +79,7 @@ const WorkTaskItemSchema = z.object({
   elapsedMs: z.number().int().nullable(),
   canPause: z.boolean(),
   canResume: z.boolean(),
+  unblock: z.string().nullable().optional(),
   request: WorkTaskRequestSummarySchema.nullable(),
 });
 
@@ -152,7 +153,10 @@ const WORK_TASK_STATUS_META: Readonly<Record<string, WorkTaskStatusMeta>> = {
   failed: { labelKo: "실패", tone: "failed" },
 };
 
+const BLOCKED_WORK_TASK_REASONS = ["worker_permission", "worker_not_attached"];
+
 const KNOWN_WORK_TASK_REASONS = new Set([
+  ...BLOCKED_WORK_TASK_REASONS,
   "plan_not_approved",
   "dependency",
   "slot",
@@ -182,12 +186,14 @@ const KNOWN_WORK_TASK_REASONS = new Set([
 ]);
 
 const UNKNOWN_WORK_TASK_META: WorkTaskStatusMeta = { labelKo: "확인 필요", tone: "needs" };
+const BLOCKED_WORK_TASK_META: WorkTaskStatusMeta = { labelKo: "막힘", tone: "needs" };
 
 export function workTaskStatusMeta(status: string, reason?: string | null): WorkTaskStatusMeta {
   if (!Object.hasOwn(WORK_TASK_STATUS_META, status)) return UNKNOWN_WORK_TASK_META;
   if (reason !== undefined && reason !== null && !KNOWN_WORK_TASK_REASONS.has(reason)) {
     return UNKNOWN_WORK_TASK_META;
   }
+  if (reason && BLOCKED_WORK_TASK_REASONS.includes(reason)) return BLOCKED_WORK_TASK_META;
   return WORK_TASK_STATUS_META[status] ?? UNKNOWN_WORK_TASK_META;
 }
 

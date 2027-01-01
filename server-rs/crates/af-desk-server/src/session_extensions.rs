@@ -155,8 +155,16 @@ pub fn limit_resume_view(db: &DeskDb, data_dir: &Path, session_id: &str) -> Resu
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedRun {
+    pub run: String,
+    pub code: String,
+    pub count: Option<u32>,
+}
+
 pub trait AfAttachNotifier: Send + Sync {
     fn notify_start(&self, cwd: Option<&Path>, host_id: Option<&str>);
+    fn blocked_runs(&self) -> Vec<BlockedRun>;
 }
 
 /// Process-wide orchestration handles shared by session runners, PM tools, and the fleet poll loop.

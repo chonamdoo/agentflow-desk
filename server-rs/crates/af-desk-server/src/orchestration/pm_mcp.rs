@@ -322,6 +322,10 @@ pub trait PmMcpBackend: Send + Sync {
         Box::pin(async {})
     }
 
+    fn plan_warnings(&self, _providers: Vec<String>) -> BoxBackendFuture<'_, Vec<Value>> {
+        Box::pin(async { Vec::new() })
+    }
+
     fn work_tasks_enabled(&self) -> bool {
         false
     }
@@ -770,9 +774,20 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                 },
                 "started": { "type": "boolean" },
                 "stage": out_string(),
+                "warnings": {
+                    "type": "array",
+                    "items": object_schema(
+                        json!({
+                            "code": out_string(),
+                            "message": out_string(),
+                            "unblock": out_nullable_string(),
+                        }),
+                        &["code", "message", "unblock"],
+                    ),
+                },
             }),
             &[
-                "plan_id", "plan_sha", "accepted", "rejected", "started", "stage",
+                "plan_id", "plan_sha", "accepted", "rejected", "started", "stage", "warnings",
             ],
         ),
     );
@@ -1992,6 +2007,7 @@ impl PmShared {
         self.ensure_open()?;
         self.record_decision(&decision).await?;
 
+        let check_providers = super::pm_runtime::check_providers(&accepted);
         if let Some(existing_plan_id) = target_plan_id {
             let project_id = self.turn.project_id.clone();
             let check_plan_id = existing_plan_id.clone();
@@ -2081,6 +2097,7 @@ impl PmShared {
                 "rejected": rejected_json,
                 "started": false,
                 "stage": decision.stage.as_str(),
+                "warnings": self.turn.backend.plan_warnings(check_providers).await,
             })));
         }
 
@@ -2092,6 +2109,7 @@ impl PmShared {
                 "rejected": rejected_json,
                 "started": false,
                 "stage": decision.stage.as_str(),
+                "warnings": [],
             })));
         }
 
@@ -2143,6 +2161,7 @@ impl PmShared {
             "rejected": rejected_json,
             "started": false,
             "stage": decision.stage.as_str(),
+            "warnings": self.turn.backend.plan_warnings(check_providers).await,
         })))
     }
 }

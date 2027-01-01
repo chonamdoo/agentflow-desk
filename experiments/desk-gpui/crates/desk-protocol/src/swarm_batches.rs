@@ -590,6 +590,17 @@ pub struct SwarmBatchDetail {
     pub scope: Option<SwarmBatchScope>,
     #[serde(default)]
     pub integration: Option<SwarmBatchIntegration>,
+    #[serde(default)]
+    pub warnings: Vec<SwarmBatchWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmBatchWarning {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub unblock: Option<String>,
 }
 
 impl SwarmBatchDetail {

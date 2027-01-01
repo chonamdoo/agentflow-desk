@@ -28971,6 +28971,7 @@ impl DeskApp {
         let app_filter = cx.entity();
         let app_open = cx.entity();
         let app_retry = cx.entity();
+        let app_unblock = cx.entity();
         pm_work_tasks::render_pm_work_task_list_panel(
             &self.pm_work_tasks_state,
             self.active_session_id.as_deref(),
@@ -29008,8 +29009,24 @@ impl DeskApp {
                         cx.notify();
                     });
                 }),
+                on_unblock: Arc::new(move |target, _, cx| {
+                    app_unblock.update(cx, |this, cx| this.open_unblock_target(&target, cx));
+                }),
             },
         )
+    }
+
+    fn open_unblock_target(&mut self, target: &str, cx: &mut Context<Self>) {
+        match target {
+            "project_permission" | "permission_limits" => self.open_settings_overlay(
+                Some(SettingsPage::Native(SettingsTab::Environment)),
+                cx,
+            ),
+            "inbox" => {
+                let _ = self.backend.ui_tx.try_send(BackendMsg::NavigateConfirm);
+            }
+            _ => {}
+        }
     }
 
     fn render_pm_work_tasks_rail_section(
@@ -30129,6 +30146,7 @@ impl DeskApp {
                         let app_swarm_toggle = cx.entity();
                         let app_swarm_retry = cx.entity();
                         let app_swarm_inbox = cx.entity();
+                        let app_swarm_unblock = cx.entity();
                         if let Some(swarm_panel) = swarm_view::render_swarm_batches_panel(
                             swarm_view::SwarmPanelProps {
                                 batches: &swarm_presentations,
@@ -30242,6 +30260,11 @@ impl DeskApp {
                                             .backend
                                             .ui_tx
                                             .try_send(BackendMsg::NavigateConfirm);
+                                    });
+                                }),
+                                on_unblock: Arc::new(move |target, _, cx| {
+                                    app_swarm_unblock.update(cx, |this, cx| {
+                                        this.open_unblock_target(&target, cx);
                                     });
                                 }),
                             },
@@ -44619,6 +44642,7 @@ mod tests {
             }],
             scope: None,
             integration: None,
+            warnings: Vec::new(),
         };
         let inbox = vec![inbox_item.clone()];
 

@@ -521,6 +521,21 @@ impl Fx {
     }
 
     async fn project(&self, name: &str) -> Desk {
+        let desk = self.project_without_permission(name).await;
+        self.allow_project(&desk, "auto").await;
+        desk
+    }
+
+    async fn allow_project(&self, desk: &Desk, autonomy: &str) {
+        self.ok(
+            Method::PATCH,
+            &format!("/api/projects/{}", desk.project_id),
+            Some(json!({ "autonomy": autonomy })),
+        )
+        .await;
+    }
+
+    async fn project_without_permission(&self, name: &str) -> Desk {
         let dir = self.root.join(name);
         fs::create_dir_all(dir.join("src")).expect("repo");
         git(&dir, &["init", "-q", "-b", "main"]);
@@ -2726,6 +2741,97 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
     .await;
     let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
     assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
+}
+
+#[tokio::test]
+async fn an_approved_task_waits_for_the_worker_permission_and_goes_on_when_the_owner_raises_it() {
+    let fx = Fx::start("permission").await;
+    fx.turn_on().await;
+    let desk = fx.project_without_permission("alpha").await;
+    let providers = ["claude", "codex"];
+    let plan = fx
+        .plan(
+            &desk,
+            Value::Array(
+                providers
+                    .iter()
+                    .map(|provider| {
+                        slice(
+                            provider,
+                            provider,
+                            json!({
+                                "completion": "checks",
+                                "ownedPaths": [format!("src/{provider}.rs")],
+                                "acceptanceCommand": "cargo test",
+                            }),
+                        )
+                    })
+                    .collect(),
+            ),
+        )
+        .await;
+    let batches = format!("/api/projects/{}/swarm/batches?state=all", desk.project_id);
+    let listed = fx.ok(Method::GET, &batches, None).await;
+    for warnings in [&plan["data"]["warnings"], &listed["batches"][0]["warnings"]] {
+        assert_eq!(
+            warnings.as_array().map(Vec::len),
+            Some(1),
+            "{plan} {listed}"
+        );
+        assert_eq!(warnings[0]["code"], "worker_permission");
+        assert_eq!(warnings[0]["unblock"], "project_permission");
+    }
+
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let blocked = Some("worker_permission");
+    let view = fx
+        .until_status(
+            &desk,
+            &providers.map(|provider| (provider, "needs_review", blocked)),
+        )
+        .await;
+    for provider in providers {
+        let shown = task(&view, provider);
+        assert_eq!(shown["unblock"], "project_permission", "{shown}");
+        assert_eq!(shown["activity"], plan["data"]["warnings"][0]["message"]);
+    }
+    assert!(fx.af_calls("start").is_empty());
+
+    let cap = async |level: &str| {
+        fx.ok(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "autonomy": { "unattendedCap": level } })),
+        )
+        .await
+    };
+    cap("supervised").await;
+    fx.allow_project(&desk, "auto").await;
+    fx.until(&desk, "the unattended limit is named", |view| {
+        let shown = task(view, "claude");
+        shown["reason"].as_str() == blocked && shown["unblock"] == "permission_limits"
+    })
+    .await;
+    assert!(fx.af_calls("start").is_empty());
+
+    cap("auto").await;
+    let view = fx
+        .until(&desk, "the same task starts", |view| {
+            let shown = task(view, "claude");
+            shown["status"] == "running" && shown["runId"].is_string()
+        })
+        .await;
+    let started = task(&view, "claude");
+    assert_eq!(started["attempt"], 1);
+    assert_eq!(started["unblock"], Value::Null);
+    fx.board(
+        &desk,
+        started["id"].as_str().expect("id"),
+        started["runId"].as_str().expect("run"),
+        json!({ "card_state": "DONE", "desired": "done", "completed_at": "2026-12-23T06:00:00.000Z" }),
+    );
+    fx.until_status(&desk, &[("claude", "done", None)]).await;
 }
 
 #[tokio::test]

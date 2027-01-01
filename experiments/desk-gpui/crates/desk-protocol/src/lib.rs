@@ -360,7 +360,7 @@ pub use orchestration::{
     SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchReviseRequest,
     SwarmBatchReviseResponse, SwarmBatchReviseSliceRequest, SwarmBatchScope, SwarmBatchSliceDetail,
     SwarmBatchSliceOutcome, SwarmBatchSliceStatus, SwarmBatchState, SwarmBatchStateFilter,
-    SwarmDecision, normalize_retry_slice_refs,
+    SwarmBatchWarning, SwarmDecision, normalize_retry_slice_refs,
 };
 pub use personal_connections::{
     PersonalAffectedLink, PersonalBotSummary, PersonalChatAnswer, PersonalChatItem,
@@ -378,7 +378,7 @@ pub use pm_work_tasks::{
     WorkTaskItem, WorkTaskListResponse, WorkTaskMutationResponse, WorkTaskOption,
     WorkTaskPmSummary, WorkTaskRequestDetail, WorkTaskRequestSummary, WorkTaskResult,
     WorkTaskSendContent, WorkTaskStatus, WorkTaskTodo, WorkTaskWaitTarget, WorkTasksRealtimeEvent,
-    is_pm_work_tasks_available,
+    is_blocked_work_task_reason, is_pm_work_tasks_available,
 };
 pub use policy::{
     PolicyAutonomyLevel, PolicyAutonomyRestriction, PolicyAutonomyRestrictionReason,

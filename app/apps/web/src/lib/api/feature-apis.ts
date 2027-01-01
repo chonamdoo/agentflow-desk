@@ -359,6 +359,13 @@ export interface SwarmBatchDetail {
   slices: SwarmBatchSliceDetail[];
   scope?: SwarmBatchScopeStatus;
   integration?: SwarmBatchIntegrationSummary;
+  warnings?: SwarmBatchWarning[];
+}
+
+export interface SwarmBatchWarning {
+  code: string;
+  message: string;
+  unblock: string | null;
 }
 
 export interface SwarmBatchListResponse {

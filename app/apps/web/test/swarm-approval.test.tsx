@@ -332,6 +332,34 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     },
   );
 
+  it("shows before approval why the work would stop and one link to fix it", async () => {
+    const message = "이 프로젝트에 ‘자동’ 이상 권한이 정해지지 않아 작업자가 혼자 일할 수 없어요.";
+    const client = clientWithOrchestration({
+      listBatches: vi.fn(async () => ({
+        batches: [
+          makeBatch({
+            warnings: [
+              { code: "worker_permission", message, unblock: "project_permission" },
+              { code: "reviewers_missing", message: "제공자 2곳을 준비해 주세요.", unblock: null },
+            ],
+          }),
+        ],
+      })),
+    });
+    renderWithClient(<SwarmApproval projectId="project" updatedAt="now" />, client, {
+      withRouter: true,
+    });
+
+    const permission = await screen.findByTestId("swarm-batch-warning-worker_permission");
+    expect(permission.textContent).toContain(message);
+    expect(screen.getByTestId("pm-unblock-project_permission").getAttribute("href")).toBe(
+      "/projects/project?tab=settings",
+    );
+    expect(screen.getByTestId("swarm-batch-warning-reviewers_missing")).toBeTruthy();
+    expect(screen.getAllByTestId(/^pm-unblock-/)).toHaveLength(1);
+    expect((screen.getByTestId("swarm-batch-approve") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("explains post-approval composition_changed recovery and start_session on retry and in English", async () => {
     const showError = vi.spyOn(toast, "error").mockReturnValue("toast");
     const retryBatch = vi

@@ -545,6 +545,16 @@ impl StoredPlanBody {
     }
 }
 
+pub(super) fn check_providers(slices: &[PmPlanSlice]) -> Vec<String> {
+    slices
+        .iter()
+        .filter(|slice| slice.work.uses_checks())
+        .map(|slice| slice.provider.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 enum SliceBoardMatch<'a> {
     ConfirmedRun {
         run_id: String,
@@ -2265,7 +2275,7 @@ impl DeskPmBackend {
         let mut batches = Vec::with_capacity(effective_limit.min(prepared.len()));
         for (plan, body, slices) in prepared {
             let accepted = self.accepted_slices(&plan.plan_id).await?;
-            let detail = build_batch_detail_view(
+            let mut detail = build_batch_detail_view(
                 &self.project_id,
                 &plan,
                 &body,
@@ -2279,12 +2289,27 @@ impl DeskPmBackend {
             {
                 continue;
             }
+            self.add_plan_warnings(&mut detail, &body).await;
             batches.push(detail);
             if batches.len() >= effective_limit {
                 break;
             }
         }
         Ok(json!({ "batches": batches }))
+    }
+
+    async fn add_plan_warnings(&self, detail: &mut serde_json::Value, body: &StoredPlanBody) {
+        if detail["state"] == "proposed" {
+            detail["warnings"] = json!(
+                super::pm_work_block::plan_warnings(
+                    &self.db,
+                    &self.data_dir,
+                    &self.project_id,
+                    &check_providers(&body.slices),
+                )
+                .await
+            );
+        }
     }
 
     async fn reconcile_plan_slices_against_board(
@@ -2389,7 +2414,7 @@ impl DeskPmBackend {
         .await
         .map_err(db_error)?;
         let accepted = self.accepted_slices(&plan.plan_id).await?;
-        Ok(build_batch_detail_view(
+        let mut detail = build_batch_detail_view(
             &self.project_id,
             &plan,
             &body,
@@ -2397,7 +2422,9 @@ impl DeskPmBackend {
             board.as_ref(),
             &scope_measure,
             &accepted,
-        ))
+        );
+        self.add_plan_warnings(&mut detail, &body).await;
+        Ok(detail)
     }
 
     pub async fn retry_batch_failed(
@@ -3421,6 +3448,21 @@ impl PmMcpBackend for DeskPmBackend {
         state: &'static str,
     ) -> BoxBackendFuture<'a, ()> {
         Box::pin(self.publish_swarm_batch_frame(action, plan_id, plan_sha, state))
+    }
+
+    fn plan_warnings(
+        &self,
+        providers: Vec<String>,
+    ) -> BoxBackendFuture<'_, Vec<serde_json::Value>> {
+        Box::pin(async move {
+            super::pm_work_block::plan_warnings(
+                &self.db,
+                &self.data_dir,
+                &self.project_id,
+                &providers,
+            )
+            .await
+        })
     }
 
     fn work_tasks_enabled(&self) -> bool {

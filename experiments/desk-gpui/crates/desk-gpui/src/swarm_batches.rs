@@ -4,7 +4,7 @@ use desk_protocol::orchestration::swarm_batches::{SwarmDecision, validate_swarm_
 use desk_protocol::orchestration::{
     SwarmBatchDecisionAction, SwarmBatchDecisionResponse, SwarmBatchDetail, SwarmBatchListResponse,
     SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchSliceDetail, SwarmBatchSliceStatus,
-    SwarmBatchState,
+    SwarmBatchState, SwarmBatchWarning,
 };
 use desk_protocol::{
     DeskError, HostMode, InboxItem, InboxItemKind, InboxItemStatus, validate_question_schema,
@@ -201,6 +201,7 @@ pub struct SwarmBatchPresentation {
     pub selected_retry_refs: Vec<String>,
     pub slices: Vec<SwarmSlicePresentation>,
     pub unlinked_open_project_questions: usize,
+    pub warnings: Vec<SwarmBatchWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2118,6 +2119,11 @@ fn build_batch_presentation_with_resolved(
         },
         slices,
         unlinked_open_project_questions,
+        warnings: if is_proposed {
+            batch.warnings.clone()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -2482,6 +2488,7 @@ mod tests {
                 failed_slice_ids: Vec::new(),
                 unknown_slice_ids: Vec::new(),
             }),
+            warnings: Vec::new(),
         }
     }
 
@@ -2517,6 +2524,7 @@ mod tests {
             )],
             scope: None,
             integration: None,
+            warnings: Vec::new(),
         };
         assert!(!state.apply_list_result(
             &p1,
@@ -3129,6 +3137,7 @@ mod tests {
                 failed_slice_ids: vec!["sl-2".into()],
                 unknown_slice_ids: vec!["sl-3".into()],
             }),
+            warnings: Vec::new(),
         };
         assert!(state.apply_list_result(
             &pid,
@@ -3340,6 +3349,7 @@ mod tests {
                 failed_slice_ids: Vec::new(),
                 unknown_slice_ids: Vec::new(),
             }),
+            warnings: Vec::new(),
         };
         let active_batch = sample_three_slice_active_batch();
         let mut rejected_batch = sample_three_slice_active_batch();
@@ -3489,6 +3499,7 @@ mod tests {
                 failed_slice_ids: Vec::new(),
                 unknown_slice_ids: Vec::new(),
             }),
+            warnings: Vec::new(),
         };
 
         let stale_af_question = make_af_choice_decision(
@@ -3596,6 +3607,7 @@ mod tests {
             )],
             scope: None,
             integration: None,
+            warnings: Vec::new(),
         };
         let mut active_b = sample_three_slice_active_batch();
         active_b.batch_id = "plan-b".into();
@@ -3688,6 +3700,7 @@ mod tests {
                         )],
                         scope: None,
                         integration: None,
+                        warnings: Vec::new(),
                     },
                     {
                         let mut b = sample_three_slice_active_batch();
@@ -3776,6 +3789,7 @@ mod tests {
             )],
             scope: None,
             integration: None,
+            warnings: Vec::new(),
         };
 
         let (p1, g1, e1) = state.select_project(Some("proj-a".into())).unwrap();
@@ -3887,6 +3901,7 @@ mod tests {
             )],
             scope: None,
             integration: None,
+            warnings: Vec::new(),
         };
 
         let (p1, g1, e1) = state.select_project(Some("proj-a".into())).unwrap();

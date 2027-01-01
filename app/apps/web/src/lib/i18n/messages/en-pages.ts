@@ -191,6 +191,8 @@ export const enPages = {
     "This project has no default workflow, so nothing can start. Ask the PM to pick a workflow and make a new plan.",
   "role.swarmWorkflowTeamPin":
     "Refused: it differs from the way of working pinned in .agent-flow/team.yaml.",
+  "role.unblockProjectPermission": "Open project permissions",
+  "role.unblockPermissionLimits": "Open permission limits",
   "role.swarmRevise": "Edit",
   "role.swarmReviseTask": "Task",
   "role.swarmRevisePaths": "Files and folders to change (one per line)",

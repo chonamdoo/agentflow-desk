@@ -188,6 +188,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "이 프로젝트에 기본 작업 흐름이 없어 시작할 수 없습니다. PM에게 작업 흐름을 골라 새 계획을 내 달라고 해 주세요.",
   "role.swarmWorkflowTeamPin":
     "팀 설정(.agent-flow/team.yaml)이 고정한 작업 흐름과 달라서 거절됐어요.",
+  "role.unblockProjectPermission": "프로젝트 권한 열기",
+  "role.unblockPermissionLimits": "권한 상한 열기",
   "role.swarmRevise": "수정",
   "role.swarmReviseTask": "할 일",
   "role.swarmRevisePaths": "고칠 파일·폴더 (한 줄에 하나)",

@@ -530,6 +530,7 @@ impl Batch3State {
         &self,
         attach: Option<Arc<dyn crate::session_extensions::AfAttachNotifier>>,
     ) {
+        self.work_tasks.follow_attach(attach.clone());
         self.session.set_af_attach(attach)
     }
 

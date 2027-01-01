@@ -5,6 +5,8 @@ use af_desk_db::{
 };
 
 use super::*;
+use crate::orchestration::pm_work_block::attach_block;
+use crate::session_extensions::BlockedRun;
 
 const AT: &str = "2026-12-23T05:00:00.000Z";
 const LATER: &str = "2026-12-23T05:10:00.000Z";
@@ -99,6 +101,7 @@ fn snapshot(tasks: Vec<PmWorkTask>) -> WorkSnapshot {
         provider_refusals: HashMap::new(),
         read_only_blocked_providers: HashSet::new(),
         runs: HashMap::new(),
+        blocks: HashMap::new(),
         answers: PmAnswerSummary::default(),
         estop: false,
         estop_epoch: 0,
@@ -399,6 +402,34 @@ fn runs_follow_the_board_and_unknown_counts_stay_null() {
             "{status:?}"
         );
     }
+    let mut unattached = snapshot(vec![task("app", WorkCompletion::Checks)]);
+    unattached
+        .runs
+        .insert("slice-app".to_string(), run(RunStatus::Running));
+    let card = BlockedRun {
+        run: unattached
+            .run_id(&unattached.tasks[0])
+            .expect("run")
+            .to_string(),
+        code: "stalled".to_string(),
+        count: Some(3),
+    };
+    for provider in SupportedProvider::ALL {
+        unattached
+            .blocks
+            .insert("slice-app".to_string(), attach_block(&card, provider.id()));
+        let view = first(&unattached);
+        assert_eq!(view["status"], "needs_review");
+        assert_eq!(view["reason"], "worker_not_attached");
+        assert_eq!(view["unblock"], "inbox");
+        assert!(view["activity"].as_str().unwrap().contains("3번"));
+    }
+    unattached
+        .runs
+        .insert("slice-app".to_string(), run(RunStatus::Done));
+    assert_eq!(first(&unattached)["status"], "done");
+    assert_eq!(first(&unattached)["unblock"], Value::Null);
+
     let lost = with(task("app", WorkCompletion::Checks), |t| {
         t.slice.state = SliceState::Unknown;
     });

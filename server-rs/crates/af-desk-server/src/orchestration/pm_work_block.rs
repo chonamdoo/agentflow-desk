@@ -1,0 +1,238 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use af_desk_db::DeskDb;
+use af_protocol::policy::{PolicyDenyReason, StopInput};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::features::af_cli::attach_plan::{
+    AttachSkipReason, exec_args_has_non_interactive_permission,
+};
+use crate::features::af_cli::cli::{
+    AfCallKind, AfInvokeOptions, WorkerAutonomyPreset, invoke_af_with_options,
+    resolve_af_project_cwd, resolve_project_autonomy_for_af_start,
+};
+use crate::features::af_cli::unrecorded_run::blocked_run_reason;
+use crate::features::af_cli::worker_autonomy::{
+    preset_to_autonomy_level, worker_preset_for_autonomy,
+};
+use crate::http_primitives::run_db;
+use crate::policy_shadow::{AfStartAutonomy, enforce_af_start_policy_with_autonomy};
+use crate::providers::SupportedProvider;
+use crate::session_extensions::BlockedRun;
+
+pub const WORKER_PERMISSION: &str = "worker_permission";
+pub const WORKER_NOT_ATTACHED: &str = "worker_not_attached";
+pub const REVIEWERS_MISSING: &str = "reviewers_missing";
+
+const PROJECT_PERMISSION: &str = "project_permission";
+const PERMISSION_LIMITS: &str = "permission_limits";
+const INBOX: &str = "inbox";
+const REVIEWER_CHECK: &str = "host.reviewers";
+const REVIEWER_CHECK_MAX_AGE: Duration = Duration::from_secs(60);
+const REVIEWER_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkBlock {
+    pub reason: &'static str,
+    pub text: String,
+    pub unblock: Option<&'static str>,
+}
+
+impl WorkBlock {
+    fn warning(&self) -> Value {
+        warning_json(self.reason, &self.text, self.unblock)
+    }
+}
+
+fn warning_json(code: &str, message: &str, unblock: Option<&str>) -> Value {
+    json!({ "code": code, "message": message, "unblock": unblock })
+}
+
+fn permission_block(cause: &str) -> WorkBlock {
+    let (text, unblock) = match cause {
+        "owner_cap" => (
+            "설정의 ‘혼자서 할 수 있는 일’ 권한이 낮아 작업자가 혼자 일할 수 없어요. 이 권한을 ‘자동’ 이상으로 올리면 이어서 시작해요.",
+            Some(PERMISSION_LIMITS),
+        ),
+        "unattended_cap" => (
+            "설정의 ‘무인 실행 권한 상한’이 낮아 작업자가 혼자 일할 수 없어요. 이 상한을 ‘자동’ 이상으로 올리면 이어서 시작해요.",
+            Some(PERMISSION_LIMITS),
+        ),
+        "settings_unreadable" => (
+            "설정 파일(settings.json)을 읽지 못해 작업자를 시작하지 않았어요. 파일을 고치면 이어서 시작해요.",
+            None,
+        ),
+        _ => (
+            "이 프로젝트에 ‘자동’ 이상 권한이 정해지지 않아 작업자가 혼자 일할 수 없어요. 프로젝트 권한을 ‘자동’ 이상으로 고르면 이어서 시작해요.",
+            Some(PROJECT_PERMISSION),
+        ),
+    };
+    WorkBlock {
+        reason: WORKER_PERMISSION,
+        text: text.to_string(),
+        unblock,
+    }
+}
+
+pub async fn start_block(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+    provider_id: &str,
+) -> Option<WorkBlock> {
+    let provider = SupportedProvider::from_id(provider_id).ok()?;
+    let cwd = project_cwd(db, data_dir, project_id).await?;
+    let autonomy = resolve_project_autonomy_for_af_start(db, project_id, &cwd).await;
+    let requested = preset_to_autonomy_level(WorkerAutonomyPreset::from_project_autonomy(
+        autonomy.as_deref(),
+    ));
+    let data_dir = data_dir.to_path_buf();
+    let provider_id = provider.id();
+    let decided = tokio::task::spawn_blocking(move || {
+        enforce_af_start_policy_with_autonomy(
+            StopInput::default(),
+            &data_dir,
+            Some(provider_id),
+            None,
+            None,
+            AfStartAutonomy {
+                requested,
+                attended: false,
+            },
+        )
+    })
+    .await
+    .ok()?;
+    match decided {
+        Ok(outcome) => {
+            let args: Vec<String> = worker_preset_for_autonomy(outcome.effective_autonomy)
+                .exec_args(provider)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            (!exec_args_has_non_interactive_permission(provider, &args))
+                .then(|| permission_block(outcome.interactive_cause))
+        }
+        Err(PolicyDenyReason::OwnerAutonomyCapReadOnly) => Some(permission_block("owner_cap")),
+        Err(_) => None,
+    }
+}
+
+pub fn attach_block(blocked: &BlockedRun, provider_id: &str) -> WorkBlock {
+    let count = blocked.count.unwrap_or(1).max(1);
+    let (text, unblock) = if blocked.code == AttachSkipReason::NeedsInteractiveSession.as_str() {
+        (
+            "이 실행은 자동 권한 없이 시작돼 작업자를 붙이지 못했어요. 확인함에서 이어 갈 방법을 골라 주세요.".to_string(),
+            Some(INBOX),
+        )
+    } else if blocked.code == AttachSkipReason::Stalled.as_str() {
+        (
+            format!("작업자가 {count}번 동안 나아가지 못해 멈췄어요. 확인함에서 다시 붙여 주세요."),
+            Some(INBOX),
+        )
+    } else if blocked.code == AttachSkipReason::BackedOff.as_str() {
+        (
+            format!(
+                "작업자가 시작하자마자 {count}번 끝나 잠시 쉬고 있어요. 확인함에서 이유를 확인해 주세요."
+            ),
+            Some(INBOX),
+        )
+    } else {
+        let name = SupportedProvider::from_id(provider_id)
+            .map_or(provider_id, |provider| provider.descriptor().display_name);
+        (blocked_run_reason(name, &blocked.code), None)
+    };
+    WorkBlock {
+        reason: WORKER_NOT_ATTACHED,
+        text,
+        unblock,
+    }
+}
+
+pub async fn plan_warnings(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+    providers: &[String],
+) -> Vec<Value> {
+    if providers.is_empty() {
+        return Vec::new();
+    }
+    let mut warnings: Vec<Value> = Vec::new();
+    for provider in providers {
+        if let Some(block) = start_block(db, data_dir, project_id, provider).await {
+            let warning = block.warning();
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+    }
+    if let Some(cwd) = project_cwd(db, data_dir, project_id).await {
+        warnings.extend(reviewer_warning(data_dir, &cwd).await);
+    }
+    warnings
+}
+
+async fn project_cwd(db: &Arc<DeskDb>, data_dir: &Path, project_id: &str) -> Option<PathBuf> {
+    if let Some(cwd) = resolve_af_project_cwd(data_dir, project_id) {
+        return Some(cwd);
+    }
+    let id = project_id.to_string();
+    run_db(db, move |db| Ok(PathBuf::from(db.get_project(&id)?.path)))
+        .await
+        .ok()
+}
+
+type ReviewerChecks = HashMap<(PathBuf, PathBuf), (Instant, Option<Value>)>;
+static REVIEWER_CHECKS: LazyLock<Mutex<ReviewerChecks>> = LazyLock::new(Mutex::default);
+
+async fn reviewer_warning(data_dir: &Path, cwd: &Path) -> Option<Value> {
+    let key = (data_dir.to_path_buf(), cwd.to_path_buf());
+    let mut checks = REVIEWER_CHECKS.lock().await;
+    if let Some((read_at, warning)) = checks.get(&key)
+        && read_at.elapsed() < REVIEWER_CHECK_MAX_AGE
+    {
+        return warning.clone();
+    }
+    let warning = read_reviewer_warning(data_dir, cwd).await;
+    checks.retain(|_, (read_at, _)| read_at.elapsed() < REVIEWER_CHECK_MAX_AGE);
+    checks.insert(key, (Instant::now(), warning.clone()));
+    warning
+}
+
+async fn read_reviewer_warning(data_dir: &Path, cwd: &Path) -> Option<Value> {
+    let out = invoke_af_with_options(AfInvokeOptions {
+        home_dir: data_dir,
+        cwd,
+        argv: &["doctor".to_string()],
+        kind: AfCallKind::Read,
+        human: false,
+        timeout_override: Some(REVIEWER_CHECK_TIMEOUT),
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: None,
+    })
+    .await
+    .ok()?;
+    let report: Value = serde_json::from_str(out.stdout.trim()).ok()?;
+    let found = report
+        .pointer("/doctor/checks")?
+        .as_array()?
+        .iter()
+        .find(|check| check["id"] == REVIEWER_CHECK)?;
+    let fix = found["fix"]
+        .as_str()
+        .map(|fix| format!(" 고치는 명령: {fix}"))
+        .unwrap_or_default();
+    Some(warning_json(
+        REVIEWERS_MISSING,
+        &format!(
+            "결과를 검토할 제공자가 모자라 이대로는 완료까지 갈 수 없어요. 제공자 2곳을 준비해 주세요.{fix}"
+        ),
+        None,
+    ))
+}

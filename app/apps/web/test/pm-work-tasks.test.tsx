@@ -234,6 +234,9 @@ describe("PM work tasks contracts and panel", () => {
       labelKo: "확인 필요",
       tone: "needs",
     });
+    for (const reason of ["worker_permission", "worker_not_attached"]) {
+      expect(workTaskStatusMeta("needs_review", reason)).toEqual({ labelKo: "막힘", tone: "needs" });
+    }
     expect(workTaskStatusMeta("future_unknown_state")).toEqual({
       labelKo: "확인 필요",
       tone: "needs",
@@ -271,6 +274,10 @@ describe("PM work tasks contracts and panel", () => {
     const first = baseList.tasks[0] as Record<string, unknown>;
     first.provider = "future-provider-x";
     first.changedFiles = null;
+    first.status = "needs_review";
+    first.reason = "worker_permission";
+    first.activity = "프로젝트 권한을 ‘자동’ 이상으로 고르면 이어서 시작해요.";
+    first.unblock = "project_permission";
     const second = baseList.tasks[1] as Record<string, unknown>;
     second.canPause = false;
     second.canResume = true;
@@ -312,6 +319,13 @@ describe("PM work tasks contracts and panel", () => {
     );
     expect(screen.getByTestId("pm-work-task-open-slice-poster").getAttribute("href")).toBe(
       "/sessions/session-poster",
+    );
+    expect(screen.getByTestId("pm-work-task-status-slice-poster").textContent).toBe("막힘");
+    expect(screen.getByTestId("pm-work-task-row-slice-poster").textContent).toContain(
+      "이어서 시작해요",
+    );
+    expect(screen.getByTestId("pm-unblock-project_permission").getAttribute("href")).toBe(
+      `/projects/${FIXTURE.list.projectId}`,
     );
 
     fireEvent.click(screen.getByTestId("pm-work-task-detail-toggle-slice-poster"));

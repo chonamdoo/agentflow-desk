@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 
 use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
+use super::pm_work_block::{WorkBlock, attach_block, start_block};
 use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
 use super::role_wake::{InboxDeliveryFuture, SessionInboxHost};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -23,6 +24,7 @@ use crate::features::af_cli::cli::{
 };
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
+use crate::session_extensions::AfAttachNotifier;
 use crate::session_state::{
     SessionRuntimeState, WorkDigestFuture, WorkTasksHost, WorkTasksViewFuture,
 };
@@ -161,6 +163,7 @@ pub struct WorkTasks {
     published: Mutex<HashMap<String, String>>,
     running: Mutex<JoinSet<()>>,
     pause_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    attach: Mutex<Option<Arc<dyn AfAttachNotifier>>>,
 }
 
 pub fn holds_work_tasks(session: &SessionRecord) -> bool {
@@ -192,6 +195,47 @@ impl WorkTasks {
             .unwrap_or_else(PoisonError::into_inner)
             .get(task_id)
             .is_some_and(|facts| facts.status == RunStatus::Done)
+    }
+
+    pub fn follow_attach(&self, attach: Option<Arc<dyn AfAttachNotifier>>) {
+        *self.attach.lock().unwrap_or_else(PoisonError::into_inner) = attach;
+    }
+
+    async fn blocks(
+        &self,
+        db: &Arc<DeskDb>,
+        data_dir: &Path,
+        snapshot: &WorkSnapshot,
+    ) -> HashMap<String, WorkBlock> {
+        let attach = self
+            .attach
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let blocked_runs = attach
+            .map(|attach| attach.blocked_runs())
+            .unwrap_or_default();
+        let mut by_provider: HashMap<(&str, &str), Option<WorkBlock>> = HashMap::new();
+        let mut blocks = HashMap::new();
+        for task in snapshot.tasks.iter().filter(|task| !task.runs_in_session()) {
+            let slice = &task.slice;
+            let block = if slice.state == SliceState::Approved && task.plan_approved {
+                let key = (slice.project_id.as_str(), slice.pinned_provider.as_str());
+                if !by_provider.contains_key(&key) {
+                    by_provider.insert(key, start_block(db, data_dir, key.0, key.1).await);
+                }
+                by_provider.get(&key).cloned().flatten()
+            } else {
+                snapshot
+                    .run_id(task)
+                    .and_then(|run_id| blocked_runs.iter().find(|blocked| blocked.run == run_id))
+                    .map(|blocked| attach_block(blocked, &slice.pinned_provider))
+            };
+            if let Some(block) = block {
+                blocks.insert(slice.slice_id.clone(), block);
+            }
+        }
+        blocks
     }
 
     pub async fn invalidate_board(&self, project_id: &str) {
@@ -328,6 +372,7 @@ impl WorkTasks {
                 provider_refusals: HashMap::new(),
                 read_only_blocked_providers: HashSet::new(),
                 runs: HashMap::new(),
+                blocks: HashMap::new(),
                 answers: db.pm_answer_summary(&parent)?,
                 estop,
                 estop_epoch,
@@ -367,6 +412,7 @@ impl WorkTasks {
             }
         }
         snapshot.runs = self.runs(db, data_dir, &snapshot.tasks, max_age).await;
+        snapshot.blocks = self.blocks(db, data_dir, &snapshot).await;
         Ok(Some(snapshot))
     }
 }
@@ -660,6 +706,7 @@ impl WorkSupervisor {
             if snapshot
                 .provider_refusals
                 .contains_key(&task.slice.slice_id)
+                || snapshot.blocks.contains_key(&task.slice.slice_id)
             {
                 return false;
             }
