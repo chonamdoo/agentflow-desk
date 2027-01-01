@@ -29,7 +29,7 @@ implementation or review.
 ## Do not use for
 
 - Feature-local validation or fetch errors that render inline.
-- Ordinary component/hook state or UI-model mapping; use the selected contract's presentation guidance (`react-clean-presentation-architecture` in Clean mode) instead.
+- Ordinary component/hook state or UI-model mapping; use the selected contract's presentation guidance (**Shared Presentation Invariants** of `clean-architecture-core` in Clean mode) instead.
 
 ## AppShell Role
 
@@ -56,7 +56,7 @@ Read `SKILL.md` (`app-shell-error-contract`) before applying the platform rules 
 - For `Maintenance`, replace the current entry with the maintenance flow and guard routes that cannot run during maintenance.
 - In React Router, put global hosts in the root/layout route, not leaf routes.
 - In Next.js App Router, put interactive stores/providers in a Client Component imported by `layout.tsx`; keep the root document server-rendered unless another requirement needs a client boundary.
-- Root switching, history replacement, and client guards recover the user flow; they do not validate sessions, authorize data access, or protect direct Server Action/Route Handler calls. For Next.js trusted-server session or authorization changes, use `nextjs-auth-session` and the installed-version [Next authentication guidance](https://nextjs.org/docs/app/guides/authentication). Common-error UI or login styling alone does not need that branch.
+- Root switching, history replacement, and client guards recover the user flow; they do not validate sessions, authorize data access, or protect direct Server Action/Route Handler calls. For Next.js trusted-server session or authorization changes, use the installed-version [Next authentication guidance](https://nextjs.org/docs/app/guides/authentication). Common-error UI or login styling alone does not need that branch.
 
 ## Review Checklist
 

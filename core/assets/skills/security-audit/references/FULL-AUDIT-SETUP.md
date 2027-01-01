@@ -4,7 +4,7 @@
 
 In full audit mode, resolve these values before reconnaissance:
 
-- **Skill directory**: the absolute directory containing this `SKILL.md`.
+- **Skill directory**: the absolute directory containing the security-audit `SKILL.md`, one level above this `references/` directory.
 - **Target**: the absolute repository root under review.
 - **Repo name**: a stable repository identifier from the directory or local Git remote.
 - **Output directory**: a new writable directory outside the target, defaulting to `~/security-audit-skill/<repo-name>/run-<N>`, where `<N>` is the next unused integer. Use a directory inside the target only when the user explicitly selects it and the parent verifies that version control ignores the whole directory. Otherwise stop and request an external path.

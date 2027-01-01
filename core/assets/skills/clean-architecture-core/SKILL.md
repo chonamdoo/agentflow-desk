@@ -13,13 +13,12 @@ minimum number of modules, files, interfaces, or models.
 
 ## Required Application
 
-Load this core before exactly the platform adapter required by the changed
-source: `android-clean-architecture`, `ios-clean-architecture`,
-`flutter-clean-architecture`, `react-clean-architecture`,
-`react-native-clean-architecture`, or `python-api-clean-architecture`.
+This kit ships no platform adapter skill. Apply this core directly, and take
+framework details from the project's own architecture documents or a platform
+skill the project has attached.
 For UI state, ViewModels/controllers, screens/components, or route wiring, also
-read `references/presentation.md` inside the active platform clean-architecture adapter.
-Shared semantic rules belong here; platform rules belong in their adapter.
+apply **Shared Presentation Invariants** below.
+Shared semantic rules belong here; platform rules belong in the project's documents.
 
 ## Semantic Layers
 
@@ -170,8 +169,9 @@ AppShell / feature presentation -> Shared presentation contract
 
 ## SOLID Boundary
 
-Apply the complete `code-generation-discipline` **SOLID Boundaries** contract,
-including its design evidence, applicability exception, and blocking threshold.
+Apply the **Single Responsibility (SRP)** principle of `code-generation-discipline`.
+**Dependency Rule** and **Must Avoid** in this file cover dependency direction
+and oversized interfaces.
 
 ## Must Avoid
 
@@ -196,7 +196,7 @@ including its design evidence, applicability exception, and blocking threshold.
 
 ## Shared Presentation Invariants
 
-When a platform clean-architecture adapter is active for UI work, apply these platform-neutral presentation invariants alongside the platform's `references/presentation.md`:
+For UI work, apply these platform-neutral presentation invariants alongside the project's own platform rules:
 
 - **Unidirectional Data Flow (UDF):** state flows from state holder to view; user intents flow from view to state holder.
 - **Explicit UI State & One-Shot Effects:** model loading, content, empty, and error states explicitly; never store raw transport DTOs, ORM entities, or repository implementations in UI state.

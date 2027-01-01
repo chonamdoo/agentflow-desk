@@ -6,9 +6,8 @@ skills:
   - {name: clean-architecture-core, source: kit}
   - {name: app-shell-error-contract, source: kit}
   - {name: code-review, source: kit}
-  - {name: solid-architecture-review, source: kit}
 attach:
   core-stage1@1:
     work: [code-generation-discipline, clean-architecture-core, app-shell-error-contract]
     review:correctness: [code-review]
-    review:architecture: [solid-architecture-review, clean-architecture-core]
+    review:architecture: [clean-architecture-core]
