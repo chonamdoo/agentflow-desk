@@ -1853,6 +1853,7 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
   |---|---|---|
   | 자기 실행 파일(경로·digest·동일성) | `/proc/self/exe` | `canonicalize(std::env::current_exe())` — 이름이라 exec 뒤 교체는 보지 못한다 |
   | 검증한 fd 실행(relay·install 위임, #137) | `/proc/self/fd/N` exec | `fexecve`가 없어 그 fd의 현재 경로(`F_GETPATH`, rustix `getpath`)를 exec한다. 검사와 exec 사이 창이 남는다(packaging r1 "darwin `fexecve` 부재" 그대로) |
+  | 관리형 task Git의 작업 폴더 진입(§7.1a) | `/proc/self/fd/N`으로 chdir | 자식이 exec 전에 이미 연 directory fd로 `fchdir`한다. `/dev/fd/N`은 폴더로 열리지 않고(`ENOTDIR`), `/.vol/<dev>/<ino>`는 커널이 경로 문자열로 풀어 다시 찾으므로 교체 창이 남는다 |
   | 프로세스 `(pid, start_time)`·생존·zombie | `/proc/<pid>/stat` field 22 | libproc `proc_pidinfo(PROC_PIDTBSDINFO)` `pbi_start_tv{sec,usec}`(µs, 동일성 값)·`pbi_status == SZOMB` |
   | supervisor의 자식·reviewer session 구성원 | `/proc` 순회 | `proc_listchildpids`·`proc_listallpids` + `getsid`·`pbi_pgid` |
   | birth time(등록 식별) | `statx` `STATX_BTIME` | `st_birthtime`(`Metadata::created`) |
