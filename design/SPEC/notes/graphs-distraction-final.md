@@ -41,7 +41,7 @@ session_id: 7064cdda-946f-4593-a8eb-f58df1db8e6e
 | V4 | `feat/afdesk-m0-integrated`의 코드(`landlock.rs:811-907`, `skill_cmd.rs` 등) | ref SHA만 확인. Neon·`FD`의 `m0:` 인용 전부 |
 | V5 | 용량 수치(4.9MB, 6.4MB, 332KB, 8KB) | 잴 수단이 없었다. 파일 수(112, 366)만 확인 |
 | V6 | `M3.md:22` 원문, `thinkrail-7c9150c.md:48`, `D:1272`, `hook.rs:324-419`, `graph.rs:889-934`·`:1388-1455` 본문과 다이제스트, `next.rs:1758-1892` 본문, `render.rs:1167-1196`·`:1521-1534` | 미열람 또는 Grep 적중 한 줄만 |
-| V7 | 두 HTML, 영상 2편, Google ADK, BigQuery Graph 문서 | 미열람. 두 초안의 U1–U9 / U1–U7 그대로 |
+| V7 | 두 HTML, 영상 2편, Google ADK, BigQuery Graph 문서 | 미열람. 두 초안의 U1–U9 / U1–U7 그대로(U1–U9는 커밋 `d5cd91b3ba`의 `graphs-distraction-fable52.md`) |
 | V8 | Claude `--safe-mode`가 대상 레포 `CLAUDE.md` 로딩을 끄는지 | `launch.rs:7-8`은 "hooks and extensions off"만 적는다 |
 | V9 | `test_worker_leaf_is_not_human` 등의 구현 존재 | SPEC 정의(`M0:247`, `M1:154`)만 확인 |
 | V10 | `tools/local-ci.sh`의 인자(`rust pytest`) | 파일 존재만 확인 |

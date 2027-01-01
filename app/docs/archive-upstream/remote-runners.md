@@ -415,7 +415,7 @@ Credentials are stored in the OS keychain on the server's machine (as other secr
 
 Setup gets a **Sandboxes** section: per provider, which credential sandboxes will use, with a test that starts a throwaway sandbox and runs `<cli> --version` plus the provider's auth status, with no model call.
 
-A separate proposal awaiting the user's decision adds per-session provider homes and a login broker for sandboxed sessions.
+A proposal awaiting the user's decision, [agent-execution.md](agent-execution.md), adds per-session provider homes and a login broker for sandboxed sessions.
 
 ## 15. Orchestrator and PMs
 
@@ -524,7 +524,7 @@ Each phase is one pull request well under 5,000 changed lines, written as an iss
 
 **Split in two.**
 - **4a (built, #309):** the `ExecutionBackend` interface, the `docker` backend through the `docker` CLI, the `execution.backend` project setting and placement, restart and archive, proven with the Fake provider (§5.2). Providers that need credentials are refused in containers.
-- **4b (next):** provider credentials in containers (`runner.credentials`, §14) and a Sandboxes section in Setup. It waits for the user's decision on a separate proposal (per-session provider homes and the login broker), which changes how delivery should work.
+- **4b (next):** provider credentials in containers (`runner.credentials`, §14) and a Sandboxes section in Setup. It waits for the user's decision on [agent-execution.md](agent-execution.md) (per-session provider homes and the login broker), which changes how delivery should work.
 
 **Title:** `feat: Docker execution backend (a container per session, runner inside)`
 

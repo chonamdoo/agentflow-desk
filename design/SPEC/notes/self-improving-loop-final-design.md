@@ -23,7 +23,7 @@ num_turns: 133
 # AgentFlow Desk 자체 개선 루프(Self-Improving Harness Loop) 최종 합의 설계 (Fable 5.2 High × Gemini 4 Neon XHigh)
 
 - 작성 2026-11-21. 읽기 전용 대조(`Read`·`Grep`·`Glob`)만 했다. 파일 수정, 명령 실행, 모델 호출, `gh` 호출은 0건이다. 로그인 파일은 열지 않았다.
-- **표기.** `D`=`design/DESIGN.md`, `C`=`design/SPEC/CONTRACTS.md`, `G`=`design/SPEC/IMPLEMENTER-GUIDE.md`, `M0`/`M2`/`M6`=`design/SPEC/M<n>.md`, `af:`=`agentFlow/crates/`(`main`), `m0:`=`/tmp/convergence-m0/crates/`(`feat/afdesk-m0-integrated`), `v2`=`agentFlow/docs/design/agent-flow-v2-design.md`, `U:D4`=`D4-STOP-RESULT.md`, `U:A31`=`evals_d741c434.md`, `U:A32`=`evals_c03c6e24.md`, `U:CHG`=`evals_2e0d1fdb_CHANGES.md`, `U:RB`=`evals_2e0d1fdb_RUNBOOK-D4.md`, `H2:`=`/tmp/convergence-harness2/`, `F`/`N`=두 초안, `#25`=`/tmp/convergence-fable-result.md`, `#28`=`board_28_neon_step2.md`, `sf`/`cd`/`qa`=병렬 노트 3종.
+- **표기.** `D`=`design/DESIGN.md`, `C`=`design/SPEC/CONTRACTS.md`, `G`=`design/SPEC/IMPLEMENTER-GUIDE.md`, `M0`/`M2`/`M6`=`design/SPEC/M<n>.md`, `af:`=`agentFlow/crates/`(`main`), `m0:`=`/tmp/convergence-m0/crates/`(`feat/afdesk-m0-integrated`), `v2`=`agentFlow/docs/design/agent-flow-v2-design.md`, `U:D4`=`D4-STOP-RESULT.md`, `U:A31`=`evals_d741c434.md`, `U:A32`=`evals_c03c6e24.md`, `U:CHG`=`evals_2e0d1fdb_CHANGES.md`, `U:RB`=`evals_2e0d1fdb_RUNBOOK-D4.md`, `H2:`=`/tmp/convergence-harness2/`, `F`/`N`=두 초안(`N`은 커밋 `d5cd91b3ba`의 `self-improving-loop-neon-xhigh.md`), `#25`=`/tmp/convergence-fable-result.md`, `#28`=`board_28_neon_step2.md`, `sf`/`cd`/`qa`=병렬 노트 3종.
 - **근거 규칙.** 모든 판정에 사유와 직접 근거(이번에 직접 연 `file:line`)를 적는다. 직접 근거가 없는 주장은 `미확인 / 근거 없음 (추론 제외)`로 표시하고 §6에 모은다. 어떤 판정도 그 항목에 기대지 않는다.
 
 ---
