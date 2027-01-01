@@ -1891,18 +1891,6 @@ docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md agent_con
 docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md agent_config_pane.rs:42-43, 2275-2282, 4338
 docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md providers/claude.rs:37-45
 docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md providers/claude.rs:61-744
-docs/adr/0024-scoped-bot-workspace-write.md providers/agy.rs:135
-docs/adr/0024-scoped-bot-workspace-write.md providers/agy.rs:137-140
-docs/adr/0024-scoped-bot-workspace-write.md providers/claude.rs:1102-1117
-docs/adr/0024-scoped-bot-workspace-write.md providers/claude.rs:1147-1193
-docs/adr/0024-scoped-bot-workspace-write.md providers/claude.rs:829
-docs/adr/0024-scoped-bot-workspace-write.md providers/claude.rs:831
-docs/adr/0024-scoped-bot-workspace-write.md providers/claude.rs:841-843
-docs/adr/0024-scoped-bot-workspace-write.md providers/claude.rs:881
-docs/adr/0024-scoped-bot-workspace-write.md routes_batch3/bots_platform.rs:5077
-docs/adr/0024-scoped-bot-workspace-write.md routes_batch3/bots_platform.rs:5349
-docs/adr/0024-scoped-bot-workspace-write.md schedule.rs:2912
-docs/adr/0024-scoped-bot-workspace-write.md src/bots.rs:8-46
 docs/adr/0028-agy-first-class-provider-and-terms-boundary.md af:crates/af-host/src/agy_acp.rs:117-140
 docs/adr/0028-agy-first-class-provider-and-terms-boundary.md af:crates/af-host/src/agy_acp.rs:33-46
 docs/adr/0028-agy-first-class-provider-and-terms-boundary.md agy_account.rs:24-26
