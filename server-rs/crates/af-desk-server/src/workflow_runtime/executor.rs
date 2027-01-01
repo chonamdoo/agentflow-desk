@@ -1475,7 +1475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uninitialized_cursor_uses_floor_seq_on_lag_without_scanning_preboot() {
+    async fn uninitialized_cursor_keeps_stored_event_not_yet_received_and_skips_preboot() {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
         );
@@ -1498,7 +1498,6 @@ mod tests {
                 None, base_ms, base_ts,
             );
         assert_eq!(cursors.last_event_seq(), None);
-        cursors.mark_needs_replay();
         let init_seq = crate::workflow_runtime::triggers::ensure_workflow_event_cursor_initialized(
             &db,
             &mut cursors,

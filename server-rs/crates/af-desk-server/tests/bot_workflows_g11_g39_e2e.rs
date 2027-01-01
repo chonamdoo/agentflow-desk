@@ -5238,7 +5238,9 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
         bots_root.clone(),
         std::sync::Arc::new(ScriptedWorkflowRunner {
             calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            responder: std::sync::Arc::new(|_| panic!("withdrawn workflow skill must not invoke model")),
+            responder: std::sync::Arc::new(|_| {
+                panic!("withdrawn workflow skill must not invoke model")
+            }),
         }),
         "exec-withdrawn",
     );
@@ -5589,7 +5591,7 @@ fn insert_db_event(db: &DeskDb, event_type: &str, payload: &Value, ts: i64) -> i
 fn list_workflow_run_event_ids(db: &DeskDb, wf_id: &str) -> Vec<String> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT state_json FROM workflow_runs WHERE workflow_id = ?1 ORDER BY created_at ASC, workflow_run_id ASC",
+            "SELECT state_json FROM workflow_runs WHERE workflow_id = ?1 ORDER BY rowid ASC",
         )?;
         let rows = stmt
             .query_map([wf_id], |r| r.get::<_, String>(0))?
@@ -5598,7 +5600,9 @@ fn list_workflow_run_event_ids(db: &DeskDb, wf_id: &str) -> Vec<String> {
             .into_iter()
             .filter_map(|raw| {
                 let parsed: Value = serde_json::from_str(&raw).ok()?;
-                parsed["trigger"]["eventId"].as_str().map(ToString::to_string)
+                parsed["trigger"]["eventId"]
+                    .as_str()
+                    .map(ToString::to_string)
             })
             .collect())
     })
@@ -6026,17 +6030,26 @@ async fn workflow_uninitialized_boot_cursor_skips_preboot_and_runs_new_event_onc
 
     let db = new_workflow_replay_test_db();
     let (wf_id, created_at) = create_event_workflow_on_db(&db, "bot-wf-uninit-boot");
+    let registered_at = created_at - 60_000;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_definitions SET created_at = ?2, updated_at = ?2 WHERE workflow_id = ?1",
+            af_desk_db::rusqlite::params![wf_id, registered_at],
+        )?;
+        Ok(())
+    })
+    .expect("backdate workflow registration");
     let pre1 = insert_db_event(
         &db,
         "bot.chat.message",
         &json!({ "conversationId": "conv-pre-1" }),
-        created_at + 1_000,
+        registered_at + 1_000,
     );
     let pre2 = insert_db_event(
         &db,
         "bot.chat.message",
         &json!({ "conversationId": "conv-pre-2" }),
-        created_at + 1_500,
+        registered_at + 1_500,
     );
     let temp_dir = std::env::temp_dir().join(format!(
         "af-wf-uninit-boot-{}-{}",
