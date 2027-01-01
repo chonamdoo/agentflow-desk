@@ -1327,8 +1327,8 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
         ("a2ui-express", "1.0.1"),
         ("app-qa", "1.0.0"),
         ("qa", "1.1.0"),
-        ("codebase-gardener", "2.0.0"),
-        ("control-desk", "1.0.6"),
+        ("codebase-gardener", "3.0.0"),
+        ("control-desk", "1.0.7"),
         ("deep-research", "1.0.0"),
         ("oncall-repro", "1.0.0"),
     ] {
@@ -1360,16 +1360,16 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
                 files
                     .iter()
                     .any(|f| f["relPath"] == "references/desk-feature-map.md"),
-                "control-desk@1.0.6 must serve references/desk-feature-map.md"
+                "control-desk@1.0.7 must serve references/desk-feature-map.md"
             );
         }
         if id == "codebase-gardener" {
             let files = skill["files"].as_array().expect("files");
-            assert_eq!(files.len(), 7);
+            assert_eq!(files.len(), 6);
             let tpl = files
                 .iter()
                 .find(|f| f["relPath"] == "references/report-template.md")
-                .expect("codebase-gardener@2.0.0 must include references/report-template.md");
+                .expect("codebase-gardener@3.0.0 must include references/report-template.md");
             let tpl_uri = tpl["uri"].as_str().expect("tpl uri");
             let tpl_read = wire
                 .dispatch_request(&json!({

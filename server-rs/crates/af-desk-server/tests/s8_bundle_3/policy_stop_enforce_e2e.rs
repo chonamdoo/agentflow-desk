@@ -2040,6 +2040,14 @@ mod c19_estop_hold_resume {
     async fn c19_estop_on_off_cancels_unregistered_session_usage_limit_retry_epoch() {
         let root = temp_dir("retry-epoch");
         let srv = RunningServer::start_in(&root, "retry-epoch", HostMode::Normal).await;
+        let (st, body) = srv
+            .owner(
+                "PATCH",
+                "/api/settings",
+                Some(&json!({ "sessions": { "limitResumeMode": "auto_resume" } })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
         let db = srv.db();
         let (plain, plain_turn) = store_limit_resume(&db);
         let (af_bound, _) = store_limit_resume(&db);
@@ -2302,6 +2310,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
         let req_task = tokio::spawn({
@@ -2410,6 +2419,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
         let req_task = tokio::spawn({
@@ -2732,6 +2742,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "command": "echo rollback" });
         let mut req_task = tokio::spawn({
@@ -2880,6 +2891,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "command": "echo wake" });
         let req_task = tokio::spawn({

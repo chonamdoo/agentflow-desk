@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::completion_checks::{CurrentCode, refresh_behavior_on_conn, track_current_code_on_conn};
 use crate::migrate::{DbError, DeskDb};
 use crate::models::serialize_session_record_value;
 use crate::read::get_session_on_conn;
@@ -163,6 +164,7 @@ pub struct AppendHumanCheckResultInput<'a> {
     pub attachment_ids: &'a [String],
     pub commit_sha: Option<&'a str>,
     pub code_state: Option<&'a str>,
+    pub current_code_state: Option<&'a str>,
     pub approved_by: &'a str,
     pub approved_by_kind: HumanCheckApprovedByKind,
 }
@@ -555,6 +557,25 @@ fn latest_result(
         .optional()?)
 }
 
+pub(crate) fn is_code_confirmed_by_human_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    code_state: &str,
+) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "WITH newest AS (SELECT list_id, created_at FROM session_human_checks WHERE session_id = ?1 ORDER BY list_seq DESC LIMIT 1), \
+         latest AS (SELECT check_id, result, MAX(seq) FROM session_human_check_results \
+             WHERE session_id = ?1 AND (code_state = ?2 OR (code_state IS NULL AND result = 'differs' \
+                 AND created_at >= (SELECT created_at FROM newest))) GROUP BY check_id) \
+         SELECT EXISTS (SELECT 1 FROM newest) \
+             AND NOT EXISTS (SELECT 1 FROM latest WHERE result = 'differs') \
+             AND NOT EXISTS (SELECT 1 FROM session_human_checks c LEFT JOIN latest l ON l.check_id = c.id \
+                 WHERE c.session_id = ?1 AND c.list_id = (SELECT list_id FROM newest) AND l.result IS NOT 'matches')",
+        params![session_id, code_state],
+        |r| r.get(0),
+    )?)
+}
+
 fn mark_request_failed(
     conn: &Connection,
     session_id: &str,
@@ -728,6 +749,7 @@ fn store_human_check_list_on_conn(
             "직접 확인 요청이 대기 상태가 아니어서 목록을 저장할 수 없어요",
         ));
     }
+    refresh_behavior_on_conn(tx, session_id, &now)?;
     let request = require_request(tx, session_id, request_row_id)?;
     let list = Box::new(require_list(tx, session_id, &list_id)?);
     Ok(StoreHumanCheckListOutcome::Stored {
@@ -1038,6 +1060,8 @@ impl DeskDb {
                 params![id, input.session_id, input.check_id, input.result.as_str(), note, att_json, commit_sha, code_state, approved_by, input.approved_by_kind.as_str(), now],
             )?;
             let seq = tx.last_insert_rowid();
+            let current = CurrentCode::State(input.current_code_state);
+            track_current_code_on_conn(tx, input.session_id, current, &now)?;
             let event_seq = emit_session_updated(tx, input.session_id)?;
             Ok(AppendHumanCheckResultOutcome {
                 result: HumanCheckResultRecord {
@@ -1293,6 +1317,7 @@ mod tests {
             attachment_ids,
             commit_sha: Some("c1"),
             code_state: Some("s1"),
+            current_code_state: Some("s1"),
             approved_by: "human",
             approved_by_kind: kind,
         }

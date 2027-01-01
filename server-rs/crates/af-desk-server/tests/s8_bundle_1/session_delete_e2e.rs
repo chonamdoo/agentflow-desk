@@ -130,8 +130,6 @@ fn content_rows(id: &str) -> String {
               updated_at)
              VALUES ('{id}', 'item-1', 'main', 'turn-1', 0, 'message', 'completed',
                      '{{\"text\":\"BODY-{id}\"}}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
-         INSERT INTO item_search (session_id, item_id, text)
-             VALUES ('{id}', 'item-1', 'BODY-{id}');
          INSERT INTO usage_ledger
              (session_id, turn_id, thread_id, provider, model, role, source, ts, updated_at)
              VALUES ('{id}', 'turn-1', 'main', 'never-seen-provider', 'm', 'worker', 'user',
@@ -157,13 +155,15 @@ fn attachment_dir(root: &Path, id: &str) -> PathBuf {
 }
 
 fn seed_conversation(root: &Path, id: &str) {
-    database(root)
-        .execute_batch(&format!(
-            "{}{}",
-            session_row(id, "NULL", "idle"),
-            content_rows(id)
-        ))
-        .expect("seed conversation");
+    let conn = database(root);
+    conn.execute_batch(&format!(
+        "{}{}",
+        session_row(id, "NULL", "idle"),
+        content_rows(id)
+    ))
+    .expect("seed conversation");
+    af_desk_db::write_sessions::sync_item_search_by_id_on_conn(&conn, id, "item-1")
+        .expect("index conversation");
     fs::create_dir_all(attachment_dir(root, id)).expect("attachment dir");
     fs::write(attachment_dir(root, id).join("note.txt"), "ATTACHED").expect("attachment");
 }

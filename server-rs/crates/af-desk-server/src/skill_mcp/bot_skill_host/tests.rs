@@ -770,7 +770,7 @@ fn gardener_skill_filter_blocks_coding_refs_on_doc_phase() {
     };
     assert!(code_filter.allows_ref("references/coding.md"));
     assert!(code_filter.allows_ref("references/theo-10.md"));
-    assert!(!code_filter.allows_ref("references/general.md"));
+    assert!(code_filter.allows_ref("references/general.md"));
 }
 
 #[tokio::test]

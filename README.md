@@ -160,6 +160,8 @@ python3 tools/dev-check.py --parallel --wait 60 server -p af-protocol --test a2u
 python3 tools/dev-check.py --parallel --wait 60 web test/browser-viewport.test.ts
 python3 tools/dev-check.py --parallel --wait 60 android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py --parallel --wait 60 ios
+python3 tools/dev-check.py --parallel --wait 60 core -p af-git --lib
+python3 tools/dev-check.py core-build
 python3 tools/dev-check.py server --workspace
 python3 tools/dev-check.py changed
 python3 tools/dev-check.py changed main
@@ -177,7 +179,8 @@ python3 tools/dev-check.py changed-full main
   - `server-rs/`가 바뀌면 바뀐 크레이트와 그 크레이트를 쓰는 크레이트를 `cargo check --locked --tests`로 먼저 확인합니다. 이어서 바뀐 시험 파일(`tests/*.rs`, `tests/<이름>/main.rs`와 하위 파일 포함)은 그 파일의 시험을, 바뀐 `src/` 파일은 실제 모듈 경로(`#[path = "..."]` 포함)의 lib 시험(`#[test]`가 있을 때)과 이름이 같은 접두사의 통합 시험을 고릅니다. `tests/suite/all.rs`에 합쳐진 시험은 `--test all -- <모듈>::` 필터로 돌립니다. 고른 서버 시험의 통과 수가 0이면 실패로 끝냅니다.
   - 고를 시험이 없으면 `cargo check`만 실행하고 `af-dev-check-plan` JSON의 `check_only`와 `unmatched_server_files`에 남깁니다. `Cargo.toml`·`Cargo.lock`·`build.rs`·`migrations/`·`src/lib.rs`·`src/main.rs`·`tests/suite/all.rs`와 `design/`·`skills/`·`tests/`·분류 밖 경로(`tools/`·`.agent-flow/`·`.github/`·`deploy/`·`native/` 등) 변경은 `full_test_needed`와 `full_test_reasons`에 남깁니다. `tools/` 파일은 짝이 되는 `tools/test-<이름>` 파일을 `tool_tests`에 적습니다. 문서만 바뀐 경우를 빼고 실행할 명령이 0개이면 표준 오류에 알리고 실패합니다.
   - 표준 오류의 `af-dev-check-plan` JSON에는 `scope: "targeted"`, 고른 시험(`steps`), `skipped_full_server: true`, `tool_tests`, `merge_command: "python3 tools/dev-check.py changed-full"`이 들어갑니다.
-- `changed-full`은 병합 직전용입니다. 예전 `changed`처럼 영향받는 시험과 서버 전체 시험을 실행합니다.
+- `changed-full`은 병합 직전용입니다. 예전 `changed`처럼 영향받는 시험과 서버 전체 시험을 실행합니다. `core/`가 바뀌면 `core` 전체 시험을 맨 마지막에 실행합니다. `core/`의 Python 파일이나 `core/pytest.ini`·`core/tests/pyproject.toml`·`core/tests/uv.lock`이 바뀌면 `af-dev-check-plan` JSON의 `core_pytest_command`에 따로 돌릴 코어 pytest 명령을 적습니다.
+- `core`·`core-build`는 `core/rust-toolchain.toml`의 1.97.0을 씁니다. `RUSTUP_TOOLCHAIN`을 지정해도 이 두 작업에서는 무시합니다. core 전체 로컬 검사는 `sh core/tools/local-ci.sh`입니다.
 - Android는 `testDebugUnitTest :core:agui:test :core:model:test :domain:test`로, 나머지는 각 명령의 기본 시험으로 실행합니다. `--wait`는 선택한 시험 전체의 대기 시간 합계에 적용합니다. `--force` 같은 옵션은 `changed`·`changed-full` 앞에 넣으세요. 기준이 `-`로 시작하면 거절합니다. 두 명령 모두 `--parallel`과 함께 쓸 수 없습니다. 시험마다 `changed`가 읽는 경로는 아래와 같습니다(`changed-full`은 `ios`·`android`·`gpui`에서 `server-rs/` 전체를, `server`에서 저장소 전체를 읽습니다).
 
   | 시험 | `changed`에서 읽는 경로 |
@@ -383,7 +386,7 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 | **설치형 구독 CLI 4종** | Claude, Codex, Antigravity, Grok Build를 계정별로 연결합니다. |
 | **미지원 모델 자동 폴백 · `@봇`/`다시 하기` 맥락 보존** | 구버전·미지원 모델(예: Codex 미지원 모델)을 사전 검증해 자동 폴백하고 `unsupported_model` 응답 시 1회 무부작용 복구를 실행합니다. `@봇 멘션`·`다시 하기` 실행 시 입력창 선택 모델과 PNG/파일 첨부 원형을 그대로 보존하며, 실패·`@봇` 턴 이후 모델을 전환해도 직전 대화·첨부 맥락을 이어받습니다. |
 | **응답 말투와 공통 지침** | 응답 말투는 `쉬운 설명 · 간결체`(기본값), `실용 · 핵심형`, `친근 · 협업형`, `직접 입력`, `사용 안 함` 가운데 고릅니다. `INSTRUCTIONS.md`는 비어 있는 상태로 시작합니다. 여기에 적은 지침은 응답 말투와 함께 Claude, Codex, Antigravity에 적용됩니다. |
-| **프로젝트 규칙과 번들 스킬** | 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에 실패 조건과 기대 동작을 짧게 적습니다. 예를 들어 “전송 함수가 실패를 반환하거나 예외를 던지면 완료 기록을 남기지 않는다”라고 적습니다. Nara 세션에서 일반 원칙 8개와 점검 10개가 필요하면 메시지 맨 앞에 `/skill:coding-and-review-principles`를 쓰거나 `startMeta.pinnedSkills`에 `coding-and-review-principles`를 지정합니다. 서버는 요청 문장으로 선택형 스킬을 자동 주입하지 않으며(`ADR-0032` §5), 직접 지정한 스킬만 전달합니다. `database-design` 같은 선택형 스킬은 허용된 목록이 연결된 세션에서 작업자가 필요할 때 0개 이상을 골라 본문을 요청합니다. 로컬과 나라에서 개발할 때 같은 안내를 선택하면 같은 기준을 따릅니다. |
+| **프로젝트 규칙과 번들 스킬** | 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에 실패 조건과 기대 동작을 짧게 적습니다. 예를 들어 “전송 함수가 실패를 반환하거나 예외를 던지면 완료 기록을 남기지 않는다”라고 적습니다. Nara 세션에서 일반 원칙 8개와 점검 10개가 필요하면 메시지 맨 앞에 `/skill:coding-and-review-principles`를 쓰거나 `startMeta.pinnedSkills`에 `coding-and-review-principles`를 지정합니다. 서버는 요청 문장으로 선택형 스킬을 자동 주입하지 않으며(`ADR-0031` §5), 직접 지정한 스킬만 전달합니다. `database-design` 같은 선택형 스킬은 허용된 목록이 연결된 세션에서 작업자가 필요할 때 0개 이상을 골라 본문을 요청합니다. 로컬과 나라에서 개발할 때 같은 안내를 선택하면 같은 기준을 따릅니다. |
 | **`운영 점검` (봇·스킬 관리)** | `봇·스킬 상태`, `문제 재현`, `스킬 자동 개선` 3개 탭으로 봇 실행 상태, 장애 재현 절차, 스킬 개선 이력을 한 화면에서 점검합니다. macOS GPUI, Android, iOS에 동일한 한국어 용어를 적용했습니다. |
 | **대화 압축과 할 일** | `할 일`은 대화마다 SQLite(`session_work_items`)에 저장합니다. 대화를 압축한 뒤에도 끝나지 않은 일과 원래 조건을 되살립니다. Claude, Codex, Antigravity 대화에는 전용 MCP(`afdesk_work_items`)를 연결합니다. 완료 확정(`verified_done`)은 검증 근거(`evidence_ref`)와 사용자 경로에서만 허용합니다. |
 | **봇과 그룹 대화** | 봇은 `템플릿`, `직접 작성`, `내 봇 복제`, `가져오기`로 만듭니다. 봇마다 역할, 지시문, 기본 모델, 승인 수준을 정합니다. 그룹 대화는 `이어달리기`(순서대로 이어받기), `현황 모으기`(차례대로 보고), `조정`(조정자가 나누기) 가운데 고릅니다. |

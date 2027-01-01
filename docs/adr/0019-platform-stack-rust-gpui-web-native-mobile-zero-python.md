@@ -6,7 +6,7 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 
 # ADR-0019: 플랫폼 공식 기술 스택 확정(Rust · GPUI · Web · 네이티브 모바일) 및 제품 Python 금지 정책
 
-소유자 아키텍처 결정에 따라 AgentFlow Desk의 전 계층 공식 기술 스택을 본 ADR로 고정한다. 서버·CLI·실행 코어·개발 도구·린트·오프라인 평가 하네스는 Rust를 공식 스택으로 고정하고, macOS 데스크톱 앱은 Rust GPUI로 고정한다. 웹 클라이언트는 TypeScript + React + TanStack Query + Zod를 사용하며, 모바일 앱은 Android(Kotlin + Jetpack Compose)와 iOS(Swift + SwiftUI) 네이티브 스택을 유지한다. 앱에 들어가거나 제품이 실행 중에 부르는 Python은 금지한다. 개발과 시험에만 쓰는 Python 스크립트는 §2.1의 정확한 경로만 허용하고, CI는 그 밖의 추적 `.py`가 있으면 실패한다.
+소유자 아키텍처 결정에 따라 AgentFlow Desk의 전 계층 공식 기술 스택을 본 ADR로 고정한다. 서버·CLI·실행 코어·개발 도구·린트·오프라인 평가 하네스는 Rust를 공식 스택으로 고정하고, macOS 데스크톱 앱은 Rust GPUI로 고정한다. 웹 클라이언트는 TypeScript + React + TanStack Query + Zod를 사용하며, 모바일 앱은 Android(Kotlin + Jetpack Compose)와 iOS(Swift + SwiftUI) 네이티브 스택을 유지한다. 앱에 들어가거나 제품이 실행 중에 부르는 Python은 금지한다. 개발과 시험에만 쓰는 Python 스크립트는 §2.1의 정확한 경로만 허용하고, 검사는 그 밖의 추적 `.py`가 있으면 실패한다. `core/`의 시험과 평가용 Python은 이 검사에서 빠지며 코어의 자체 기준(`core/AGENTS.md`, ADR-0045)을 따른다.
 
 본 결정은 [`AGENTS.md`](../../AGENTS.md), [`ADR-0001`](./0001-coding-and-design-principles.md)(5단계 강제 계층 및 코드 품질 원칙), [`ADR-0002`](./0002-deletable-harness-working-bots-and-rust-core.md)(삭제 가능한 하네스와 순수 Rust 코어), [`ADR-0006`](./0006-end-codeden-upstream-and-strangler-rust-api-migration.md)(Rust 서버 워크스페이스 이관), [`ADR-0008`](./0008-design-system-ssot-and-shared-components.md)(디자인 시스템 SSOT)과 함께 적용한다.
 
@@ -14,11 +14,16 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 
 | 영역 | 경로 | 공식 스택 | 금지·경계 규칙 |
 |---|---|---|---|
-| **코어·서버·DB·실행기·도구·린트·평가** | `crates/`, `server-rs/` | **100% Rust** (`edition = "2024"`, `#![forbid(unsafe_code)]`) | 제품 코드의 Python 금지. 개발·시험 전용 `.py`는 §2.1 허용 목록만 두고, `tools/` 셸 스크립트의 인라인 `python3` 호출은 새로 더하지 않는다. 코딩 상태 소유자는 `af` CLI 단일 진입점으로 유지한다. |
+| **코어·서버·DB·실행기·도구·린트·평가** | `core/`, `server-rs/` | **100% Rust** (`edition = "2024"`). `unsafe`는 두 곳의 기준이 다르다(표 아래) | 제품 코드의 Python 금지. 개발·시험 전용 `.py`는 §2.1 허용 목록만 두고, `tools/` 셸 스크립트의 인라인 `python3` 호출은 새로 더하지 않는다. 코딩 상태 소유자는 `af` CLI 단일 진입점으로 유지한다. |
 | **macOS 데스크톱 앱** | `experiments/desk-gpui/` | **Rust GPUI** (`theme.rs`·`ui_components.rs` SSOT 준수) | Electron·Tauri·Python 기반 데스크톱 래퍼를 도입하지 않는다. UI 레이아웃 변경은 `ADR-0001` 실측 검증 기준을 따른다. |
 | **웹 앱** | `app/apps/web/` | **TypeScript + React + TanStack Query (`@tanstack/react-query`) + Zod (`zod`)** | `app/apps/web` 안에서 두 번째 코어를 만들지 않는다. 서버 응답은 Zod로 검증하고 데이터 상태는 TanStack Query로 관리하며, `ADR-0008` 디자인 토큰(`design-system.ts`)을 따른다. |
 | **Android 모바일 앱** | `mobile/android/` | **Kotlin + Jetpack Compose** | 크로스플랫폼 런타임(React Native·Flutter)으로 대체하지 않는다. |
 | **iOS 모바일 앱** | `mobile/ios/` | **Swift + SwiftUI** | 크로스플랫폼 런타임으로 대체하지 않는다. |
+
+`unsafe` 기준은 작업 공간마다 다르다.
+
+- `server-rs/`는 모든 크레이트에서 `unsafe`를 금지한다(`server-rs/Cargo.toml`의 `unsafe_code = "forbid"`. 이 설정을 물려받지 않는 크레이트 3개는 자기 `Cargo.toml`에 같은 값을 적는다).
+- `core/`는 작업 공간 전체 금지가 없다. 크레이트 10개 가운데 8개가 `#![forbid(unsafe_code)]`를 직접 적는다. `core/crates/af-sandbox`는 운영체제 호출 때문에 `unsafe`를 쓴다. `core/crates/af-review`는 `unsafe` 코드가 없지만 금지 속성도 없다. `core/Cargo.toml`은 `unsafe_op_in_unsafe_fn = "deny"`를 공통으로 건다.
 
 ## 2. 저장소 내 Python 제거 현황 및 Rust 도구 치환
 
@@ -47,10 +52,10 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 | `native/computer-use-macos/IntegrationTests/background_button.py`, `replay_background.py` | 컴퓨터 사용 도구의 실기기 시험 |
 | `deploy/vm/afdesk-release.py`, `deploy/vm/test-release.py` | 위의 VM 배포 도구 예외와 그 시험. 앱 묶음에는 담지 않는다 |
 
-- `tools/check-adr-ci.sh` Stage 10은 목록에 없는 추적 `.py`가 있거나 목록의 파일이 추적되지 않거나 없으면 즉시 실패(종료 코드 `1`)하고, 이어서 `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`를 실행한다.
+- `tools/check-adr-ci.sh` Stage 10은 `core/` 밖에서 목록에 없는 추적 `.py`가 있거나 목록의 파일이 추적되지 않거나 없으면 즉시 실패(종료 코드 `1`)하고, 이어서 `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`를 실행한다.
 - `experiments/desk-gpui/scripts/check-mac-signature.sh`는 만든 앱 묶음 안에 `.py`나 `.pyc`(대소문자 무관)가 있으면 실패한다.
-- `.github/workflows/feature-map-selectors-ci.yml`은 Python 대신 Rust 툴체인(`1.101.0`)으로 `af-feature-map-check`를 빌드해 기본 Feature Map, `control-desk@1.0.3` 번들 복사본, `--self-test` 3단계를 실행한다.
-- `docs/qa/desk-feature-map.md`, `docs/adr/0017`, `skills/desk/control-desk/1.0.1/SKILL.md`(불변 `1.0.0` 보존, `skills/skills.lock.json` 등록. 현행은 `eb81f774e`(#227)가 게시한 `1.0.3`이고 같은 안내를 담는다. `1.0.2`는 `2ba801388`이 게시했다), `tools/skill-eval-loop/fixtures/control-desk.benchmark.json`의 검증 명령 안내를 모두 `af-feature-map-check`로 동기화했다.
+- `.github/workflows/feature-map-selectors-ci.yml`은 Python 대신 Rust 툴체인(`1.101.0`)으로 `af-feature-map-check`를 빌드해 기본 Feature Map, `control-desk` 현행 판(지금 `1.0.7`)의 번들 복사본, `--self-test` 3단계를 실행한다.
+- `docs/qa/desk-feature-map.md`, `docs/adr/0017`, `skills/desk/control-desk/1.0.1/SKILL.md`(불변 `1.0.0` 보존, `skills/skills.lock.json` 등록. 지금 현행 판은 `1.0.7`이다), `tools/skill-eval-loop/fixtures/control-desk.benchmark.json`의 검증 명령 안내를 모두 `af-feature-map-check`로 동기화했다.
 - `server-rs/crates/af-desk-tools`는 네트워크 모듈(`std::net`, `TcpStream`, `UdpSocket`, `tokio::net`, `reqwest`)을 의존성이나 소스에 포함하지 않으며, 오프라인 결정론 실행과 `paidLlmCalls == 0` 제약을 단위 시험으로 검증한다.
 
 ### 2.2 잔여 인라인 `python3` 레거시 및 외부 CI 도구 추적
@@ -60,12 +65,12 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 | 위치 | 현재 용도 | 구분 | 후속 제거 계획 |
 |---|---|---|---|
 | `.agent-flow/checks/rust-module-graph.sh` | `af-arch-lint` Stage 9 모듈 의존 그래프 추출기(인라인 `python3` heredoc) | 저장소 내 잔여 셸-인라인 `python3` | 별도 PR에서 `af-arch-lint` Rust 크레이트 내부 그래프 추출기로 이관 후 셸 어댑터의 `python3` 호출을 제거한다. |
-| `deploy/vm/{afdesk-hostctl,backup-status.sh,check-sockets.sh,provision.sh,test-bk1.sh,test-gcp.sh,test-static.sh}`, `deploy/vm/gcp/{backup-status.sh,firewall-zero-ingress.sh,restore-volume.sh,snapshot-schedule.sh}` | Ubuntu VM 배포·호스트 상태·소켓 점검 셸 스크립트(인라인 `python3`) | 저장소 내 잔여 셸-인라인 `python3` | `ADR-0017` D4(`deploy/vm` 순수 Rust 전환) 후속 PR에서 Rust CLI로 일괄 치환한다. |
+| `deploy/vm/{afdesk-hostctl,backup-status.sh,check-sockets.sh,provision.sh,test-bk1.sh,test-gcp.sh,test-static.sh}`, `deploy/vm/gcp/{backup-status.sh,cloud-host.sh,firewall-zero-ingress.sh,restore-volume.sh,snapshot-schedule.sh}` | Ubuntu VM 배포·호스트 상태·소켓 점검 셸 스크립트(인라인 `python3`) | 저장소 내 잔여 셸-인라인 `python3` | `ADR-0017` D4(`deploy/vm` 순수 Rust 전환) 후속 PR에서 Rust CLI로 일괄 치환한다. |
 | `.github/workflows/skills-overlap-ci.yml` (`skillevaluator==1.2.1`) | GitHub Actions 러너에 `uv tool install`로 설치하는 외부 PyPI CLI(Tier 1 검사) | 외부 서드파티 CI 바이너리 | 핵심 중복 검사는 이미 `desk-skills check-overlap`(Rust)이 수행한다. Tier 1 규칙을 `af-skill-bundle`·`af-skills-mcp`로 흡수한 뒤 `setup-uv`와 `skillevaluator` 설치 단계를 삭제한다. |
 
 ## 3. 삭제 가능한 하네스 및 Unship 경계 (`ADR-0002` 연계)
 
-[`ADR-0002`](./0002-deletable-harness-working-bots-and-rust-core.md) §2.3과 §2.4의 2-레인 규율에 따라 `server-rs/crates/af-desk-tools`와 오프라인 데이터 픽스처는 **Class B 삭제 가능 도구·평가 하네스**로 분류한다. 제품 런타임 코어(`af-desk-server`, `af-desk-db`, `desk-gpui`, `af-provider-exec`, `app/apps/web`, `mobile/*`)는 `af-desk-tools`에 어떠한 컴파일·런타임 의존성도 갖지 않는다.
+[`ADR-0002`](./0002-deletable-harness-working-bots-and-rust-core.md) §2.3과 §2.4의 2-레인 규율에 따라 `server-rs/crates/af-desk-tools`와 오프라인 데이터 픽스처는 **Class B 삭제 가능 도구·평가 하네스**로 분류한다. 제품 런타임 코어(`af-desk-server`, `af-desk-db`, `desk-gpui`, `app/apps/web`, `mobile/*`)는 `af-desk-tools`에 어떠한 컴파일·런타임 의존성도 갖지 않는다.
 
 | 구성 요소 | 분류 | 런타임 제품 의존성 | Unship(제거) 방법 및 제거 조건 |
 |---|---|---|---|
@@ -89,7 +94,7 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 
 ## 5. 결과 및 확인 기준 (Consequences)
 
-- `git ls-files '*.py'`는 §2.1의 목록만 반환하며, `tools/check-adr-ci.sh` Stage 10이 목록 밖의 새 `.py` 파일 유입을 CI에서 자동 차단한다.
+- `git ls-files '*.py' ':!core/'`는 §2.1의 목록만 반환하며, `tools/check-adr-ci.sh` Stage 10이 목록 밖의 새 `.py` 파일 유입을 CI에서 자동 차단한다.
 - 개발·시험 전용 Python 예외는 Class B다. 같은 일을 Rust 도구나 CLI가 하게 되면 해당 스크립트와 목록의 그 줄을 함께 지운다.
 - `af-desk-tools`는 외부 크레이트를 새로 추가하지 않고 `server-rs/Cargo.lock`에 이미 잠긴 `serde`, `serde_json`, `sha2`, `chrono`와 내부 `af-redact`만 사용한다.
 - `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`와 `cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --all-targets -- -D warnings`가 경고 0건·미실행(ignored) 0건으로 통과해야 한다.

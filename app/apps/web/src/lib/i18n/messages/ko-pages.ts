@@ -1020,6 +1020,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "영구 코어나 종류를 모르는 부분은 초안으로 인정할 수 없어요. 결함으로 처리하거나, 근거를 더 요청하거나, 거절하세요.",
   "improve.err.dismissed": "이미 숨긴 제안이에요.",
   "improve.err.promotion": "이 서버는 제안을 자동으로 적용하지 않아요.",
+  "improve.err.noTools":
+    "작업 기록을 읽는 도구(af)가 이 서버에 설정되지 않아 다시 모을 수 없어요. 서버에서 af tools resolve를 실행한 뒤 다시 눌러 주세요.",
   "improve.err.captureDisabled": "리뷰 교훈 모으기가 꺼져 있어요. 먼저 켜세요.",
   "improve.err.invalidLesson": "적은 내용을 확인해 주세요.",
   "improve.err.projectArchived": "보관한 프로젝트라 저장할 수 없어요.",
@@ -1889,11 +1891,11 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "열린 PR과 CI 상태를 확인하고 검증 완료된 작업만 정리해 주세요.",
   "bots.pack.codebase_gardener.title": "프로젝트 개선",
   "bots.pack.codebase_gardener.summary":
-    "프로젝트의 기록과 문서를 읽기 전용으로 살펴보고, 코드 프로젝트에서는 코드와 반복 실수도 함께 점검합니다. 한 번에 최대 3건만 제안하고, 승인한 1건만 처리합니다.",
+    "기록, 속도, 비용, CI, 시험, 불필요한 코드, PR 정리 등 10가지 작업 중 하나를 읽기 전용으로 조사하고 근거와 개선 계획을 보고합니다. 일반 프로젝트에서는 문서와 기록 네 가지만 점검합니다.",
   "bots.pack.codebase_gardener.starter1":
-    "이 프로젝트의 기록과 문서를 점검해서 바로 줄일 수 있는 낭비 최대 3건을 찾아 주세요.",
+    "이 프로젝트에서 반복된 실수와 오래 기다린 작업을 찾아 주세요.",
   "bots.pack.codebase_gardener.starter2":
-    "코드 프로젝트라면 최근 커밋 100건에서 반복된 실수와 정리 후보 최대 3건을 요약과 HTML 보고서로 정리해 주세요.",
+    "CI 시간을 줄일 방법을 조사하고 예상 효과와 위험을 알려 주세요.",
   "bots.pack.tinkerbot.title": "도구 명세 도우미 봇",
   "bots.pack.tinkerbot.summary":
     "선언형 HTTP 도구 명세 초안을 작성합니다. 생성된 결과물은 사람이 직접 검수해 승인하기 전까지 실행되지 않는 비활성 상태로 유지됩니다.",

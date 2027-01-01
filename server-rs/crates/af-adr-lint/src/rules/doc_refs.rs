@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::RwLock;
 
 use crate::Violation;
+use crate::core_workspace::is_core_path;
 use crate::diff::{FileDiff, FileStatus};
 use crate::text::parallel_flat_map;
 
@@ -170,6 +171,9 @@ fn fence_marker(line: &str) -> Option<(u8, usize)> {
 }
 
 pub fn is_scanned_doc(path: &str) -> bool {
+    if is_core_path(path) {
+        return false;
+    }
     let in_doc_tree =
         (path.starts_with("docs/") || path.starts_with("design/")) && path.ends_with(".md");
     in_doc_tree || path == "AGENTS.md" || path.ends_with("/AGENTS.md")
@@ -234,7 +238,7 @@ pub fn collect_doc_ref_findings(
 ) -> BTreeMap<String, DocRefFinding> {
     let tracked_set: HashSet<&str> = tracked.iter().map(String::as_str).collect();
     let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
-    for path in tracked {
+    for path in tracked.iter().filter(|path| !is_core_path(path)) {
         let name = path.rsplit('/').next().unwrap_or(path.as_str());
         by_name.entry(name).or_default().push(path.as_str());
     }

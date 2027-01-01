@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-flow/handoff/1",
+  "title": "agent-flow handoff",
+  "description": "The handoff an attempt leaves for the next session or attempt (design §8.3). It is advice for the next reader, never evidence of completion: results, permissions and gate positions are not inherited from it. At most 16 KiB; no prompt text, secrets or transcript paths. A handoff whose binding differs from the current invocation, attempt, spec rev, plan rev and sha is recorded as stale_binding.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "binding", "objective"],
+  "properties": {
+    "schema": {"const": 1},
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["invocation", "attempt", "spec_rev", "plan_rev", "sha"],
+      "properties": {
+        "invocation": {"type": "string", "minLength": 1, "maxLength": 64},
+        "attempt": {"type": "integer", "minimum": 0},
+        "spec_rev": {"type": ["integer", "null"], "minimum": 1},
+        "plan_rev": {"type": ["integer", "null"], "minimum": 1},
+        "sha": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"}
+      }
+    },
+    "objective": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "at most 2000 UTF-8 bytes"},
+    "non_goals": {
+      "type": "array", "maxItems": 32,
+      "items": {"type": "string", "minLength": 1, "maxLength": 500, "description": "at most 500 UTF-8 bytes"}
+    },
+    "decisions": {
+      "type": "array", "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text", "status"],
+        "properties": {
+          "text": {"type": "string", "minLength": 1, "maxLength": 512, "description": "at most 512 UTF-8 bytes"},
+          "status": {"enum": ["accepted", "rejected", "superseded"]}
+        }
+      }
+    },
+    "remaining_criteria": {
+      "type": "array", "maxItems": 32,
+      "items": {"type": "string", "minLength": 1, "maxLength": 500}
+    },
+    "blockers": {
+      "type": "array", "maxItems": 32,
+      "items": {"type": "string", "minLength": 1, "maxLength": 500}
+    },
+    "evidence_refs": {
+      "type": "array", "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "sha256"],
+        "properties": {
+          "type": {"type": "string", "minLength": 1, "maxLength": 64},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "open_decisions": {
+      "type": "array", "maxItems": 4,
+      "description": "Design §35: the decisions you need the user to take, stated at every exit — an empty array is the explicit statement that there is none (a work node does not leave without it). blocking: true when the criteria cannot be met without the answer; the controller then waits for the user. An id, once declared, keeps its first question.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "question", "blocking"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+          "question": {"type": "string", "minLength": 1, "maxLength": 512, "description": "at most 512 UTF-8 bytes"},
+          "options": {"type": "array", "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+          "blocking": {"type": "boolean"}
+        }
+      }
+    },
+    "rebuttals": {
+      "type": "array", "maxItems": 6,
+      "description": "Design §35: a review finding you did not change the code for, and why — the next reviewers see it. review_seq is a request-changes review of this run; finding_ref is the reviewer's finding number (F1, F2, …).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["review_seq", "finding_ref", "reason"],
+        "properties": {
+          "review_seq": {"type": "integer", "minimum": 1},
+          "finding_ref": {"type": "string", "pattern": "^F[1-9][0-9]{0,2}$"},
+          "reason": {"type": "string", "minLength": 1, "maxLength": 512, "description": "at most 512 UTF-8 bytes"}
+        }
+      }
+    },
+    "uncommitted_diff_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "final": {"type": "boolean"}
+  }
+}

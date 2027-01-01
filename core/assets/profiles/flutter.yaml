@@ -1,0 +1,27 @@
+# Built-in profile `flutter` (stage 1a catalogue; packaging r1 §4.5, P15: no
+# architecture-lint gate). Project-specific values go in
+# `.agent-flow/profiles/flutter.local.yaml`, never in this file: install
+# refreshes it. Reviewer model and effort are not pinned here (#282).
+id: flutter
+branching:
+  strategy: trunk
+  base: main
+  integration: main
+  naming:
+    prefix: "feat/"
+pr:
+  target_branch: main
+  merge_strategy: squash
+gates:
+  - id: test
+    command: [flutter, test]
+    required: true
+    phase: pre-push
+  - id: lint
+    command: [flutter, analyze]
+    required: false
+    phase: pre-commit
+test_paths:
+  - "test/**"
+  - "integration_test/**"
+  - "**/*_test.dart"

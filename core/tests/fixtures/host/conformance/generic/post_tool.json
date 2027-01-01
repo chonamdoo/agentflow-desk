@@ -1,0 +1,12 @@
+{
+ "_about": "The generic adapter's script shape (af-host event.rs: what a script agent or a hookless host wrapper sends). It carries no session id.",
+ "payload": {
+  "event": "post_tool",
+  "tool_name": "bash",
+  "cwd": "${CWD}",
+  "tool_input": {
+   "command": "${COMMAND}"
+  },
+  "stdout": "${STDOUT}"
+ }
+}

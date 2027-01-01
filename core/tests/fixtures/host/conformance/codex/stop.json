@@ -1,0 +1,14 @@
+{
+ "_about": "Captured from Codex CLI 0.165.0 on 2026-10-29 (`codex exec --json` against a local Responses stand-in — no model call; design §32.x feat/1b-hooks-3); ids and paths are placeholders filled by tests/conformance_ld.py. A `{\"decision\": \"block\", \"reason\": R}` answer made Codex put R in a user message and continue; the next Stop of that chain had `stop_hook_active: true`.",
+ "payload": {
+  "session_id": "${SESSION}",
+  "turn_id": "01a189d2-d45e-7c32-9af5-98ee727d460e",
+  "transcript_path": "${HOME}/.codex/sessions/2026/10/29/rollout-2026-10-29T21-02-11-${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "hook_event_name": "Stop",
+  "model": "mock-model",
+  "permission_mode": "bypassPermissions",
+  "stop_hook_active": false,
+  "last_assistant_message": "done"
+ }
+}

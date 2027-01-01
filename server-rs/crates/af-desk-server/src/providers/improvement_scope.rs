@@ -18,7 +18,7 @@ use crate::providers::BotWriteMode;
 
 pub const CODEBASE_GARDENER_SKILL_ID: &str = "codebase-gardener";
 pub const CODEBASE_GARDENER_LEGACY_VERSION: &str = "1.0.0";
-pub const CODEBASE_GARDENER_CURRENT_VERSION: &str = "2.0.0";
+pub const CODEBASE_GARDENER_CURRENT_VERSION: &str = "3.0.0";
 
 pub const GENERAL_PROJECT_SKIP_NOTICE: &str =
     "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.";
@@ -76,6 +76,7 @@ pub const GENERAL_DOC_REFERENCES: &[&str] = &[
 
 pub const CODING_REFERENCES: &[&str] = &[
     "references/coding.md",
+    "references/general.md",
     "references/theo-10.md",
     "references/measurements.md",
     "references/refutation.md",
@@ -1345,13 +1346,13 @@ pub fn load_general_guidance_markdown() -> Result<String, CliTurnError> {
     .map_err(|err| {
         CliTurnError::new(
             GENERAL_GUIDANCE_UNAVAILABLE_CODE,
-            format!("Failed to load reviewed codebase-gardener@2.0.0 release: {err}"),
+            format!("Failed to load reviewed {CODEBASE_GARDENER_SKILL_ID}@{CODEBASE_GARDENER_CURRENT_VERSION} release: {err}"),
         )
     })?
     .ok_or_else(|| {
         CliTurnError::new(
             GENERAL_GUIDANCE_UNAVAILABLE_CODE,
-            "Reviewed codebase-gardener@2.0.0 release is missing",
+            format!("Reviewed {CODEBASE_GARDENER_SKILL_ID}@{CODEBASE_GARDENER_CURRENT_VERSION} release is missing"),
         )
     })?;
     let (_, bytes) = release
@@ -1361,7 +1362,7 @@ pub fn load_general_guidance_markdown() -> Result<String, CliTurnError> {
         .ok_or_else(|| {
             CliTurnError::new(
                 GENERAL_GUIDANCE_UNAVAILABLE_CODE,
-                "Mandatory references/general.md is missing from codebase-gardener@2.0.0",
+                format!("Mandatory references/general.md is missing from {CODEBASE_GARDENER_SKILL_ID}@{CODEBASE_GARDENER_CURRENT_VERSION}"),
             )
         })?;
     std::str::from_utf8(bytes)

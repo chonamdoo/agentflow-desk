@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::write::now_millis;
-use af_desk_server::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::{Batch4State, sync_db_events_and_notify};
 use af_desk_server::model_discovery::{
@@ -796,7 +795,7 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
             body["files"],
             json!([{
                 "path":"shared.txt", "change":"modify", "patch":served(&evidence["files"][index]),
-                "additions":1, "deletions":1, "binary":false
+                "additions":1, "deletions":1, "binary":false, "sessionPath":"shared.txt"
             }])
         );
     }
@@ -1421,11 +1420,6 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
     let rpcs = read_recorded_turn_rpcs(&log_file);
     assert_eq!(turns.len(), 2);
     assert_eq!(rpcs.len(), 2);
-    let expected_skills_dir =
-        fs::canonicalize(root.join("data").join(READONLY_STAGED_SKILLS_DIR_NAME))
-            .expect("canonical staged skills dir")
-            .display()
-            .to_string();
     for ((((_, args), turn_rpcs), expected_thought), sid) in turns
         .iter()
         .zip(&rpcs)
@@ -1449,8 +1443,6 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
                 "--process-per-session",
                 "--add-dir",
                 expected_attachments_dir.as_str(),
-                "--add-dir",
-                expected_skills_dir.as_str(),
             ]
         );
         assert!(
@@ -2174,44 +2166,19 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     assert!(worker_args[wsys_idx + 1].contains("ASD-STE100"));
     assert!(!worker_args[wsys_idx + 1].contains("[Global Instructions]"));
     assert!(!worker_args[wsys_idx + 1].contains("[Auto-Loaded Stack Skills]"));
-    let expected_skills_dir =
-        fs::canonicalize(root.join("data").join(READONLY_STAGED_SKILLS_DIR_NAME))
-            .expect("canonical worker staged skills dir");
-    let expected_skills_dir_str = expected_skills_dir.display().to_string();
     assert!(
-        worker_args
-            .windows(2)
-            .any(|w| w[0] == "--add-dir" && w[1] == expected_skills_dir_str),
-        "expected worker --add-dir skills-readonly: {worker_args:?}"
+        !worker_args
+            .iter()
+            .any(|arg| arg.contains("skills-readonly")),
+        "the worker must not get a copy of skills it did not ask for: {worker_args:?}"
     );
     let wprompt_idx = worker_args
         .iter()
         .position(|a| a == "-p")
         .expect("claude worker -p prompt");
     let worker_prompt = &worker_args[wprompt_idx + 1];
-    let staged_principles_md = fs::read_dir(&expected_skills_dir)
-        .expect("read staged skills dir")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| name.starts_with("coding-and-review-principles@"))
-        })
-        .map(|dir| dir.join("SKILL.md"))
-        .find(|skill_md| worker_prompt.contains(&skill_md.display().to_string()))
-        .unwrap_or_else(|| {
-            panic!(
-                "expected worker prompt to reference staged coding-and-review-principles SKILL.md under {}: {worker_prompt}",
-                expected_skills_dir.display()
-            )
-        });
     assert!(worker_prompt.contains("coding-and-review-principles@sha256:"));
-    let staged_principles_body =
-        fs::read_to_string(&staged_principles_md).expect("read staged coding principles SKILL.md");
-    assert!(staged_principles_body.contains("10 Core Checks"));
+    assert!(worker_prompt.contains("10 Core Checks"));
     assert!(worker_prompt.ends_with("\n\n[User Message]\nplain worker task"));
     let worker_joined = worker_args.join("\n");
     assert!(!worker_joined.contains("Nara Project Manager"));
@@ -2378,11 +2345,11 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
     let resumed_prompt = turns[2].1.last().unwrap();
     assert!(!resumed_prompt.contains("[Role & Workspace Context]"));
     assert!(!resumed_prompt.contains("[Auto-Loaded Stack Skills]"));
-    if resumed_prompt.contains("[Active Stack Skills Reminder]") {
-        assert!(resumed_prompt.ends_with("\n\n[User Message]\nturn three resumes"));
-    } else {
-        assert_eq!(resumed_prompt, "turn three resumes");
-    }
+    let (resumed_host_context, resumed_user_text) = resumed_prompt
+        .split_once("\n\n[User Message]\n")
+        .expect("resumed turn separates host context from user text");
+    assert!(resumed_host_context.starts_with("[Response Style]\n"));
+    assert_eq!(resumed_user_text, "turn three resumes");
 
     let (_, after_resume) =
         http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
@@ -2429,7 +2396,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"new-native-token"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"retried answer"}}'
 "#,
     );
-    let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).unwrap());
+    let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
     let state = Arc::new(Batch3State::default());
     *state.env.test_provider_bin.lock().unwrap() = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());

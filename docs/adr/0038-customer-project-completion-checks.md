@@ -3,6 +3,7 @@
 - **상태**: 채택 (Accepted). 2026-12-22 소유자가 결정 13개를 승인했다.
 - **날짜**: 2026-12-22
 - **기준 커밋**: `3f39b2320`
+- **구현 상태**(2027-01-01 확인): 서버 `#2990`, 대화별 스위치 `#3070`, 웹 `#3739`, Android `#3025`, iOS `#3026`, Mac `#3922`가 병합됐다. 표지 `sessions.completion_checks`는 아직 `disabled`이고, 배포 빌드에는 이를 켜는 설정이 없다. 켜는 함수는 시험 빌드에만 있다(`completion_checks.rs`의 `is_capability_enabled`).
 - **적용 범위**: `docs/adr/`, `design/SPEC/CONTRACTS.md`(§28·§51), `design/model/src/bin/completion_check_model.rs`, 후속 구현(`#2526` 서버·DB·프로토콜 및 `#2526` 하위 화면 이슈 `#2547`–`#2550`)
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md), [`ADR-0028`](0028-agy-first-class-provider-and-terms-boundary.md), [`ADR-0035`](0035-promise-ledger-and-single-policy-function.md)
 - **관련 이슈**: `#2525`(계약·모델·ADR), `#2526`(구현), `#2547`(웹), `#2548`(Mac GPUI), `#2549`(Android), `#2550`(iOS)
@@ -11,9 +12,11 @@
 
 ---
 
-## 1. 배경 및 현재 확인 사실
+## 1. 배경 및 결정 당시 확인 사실
 
-일반 Desk 코딩 세션은 모델 턴이 끝나도 고객 저장소가 정한 검사(`checks`)를 자동으로 돌리지 않는다. 반대로 저장소를 여는 것만으로 임의 명령을 돌리면 공급망·권한 위험이 크고, 실패를 끝없이 되돌리면 비용이 새거나 사용자 입력을 가로챈다.
+이 절의 줄 번호와 "없다"는 서술은 기준 커밋 `3f39b2320`에서 확인한 값이다. 이후 구현은 §6에 적는다.
+
+결정 당시 일반 Desk 코딩 세션은 모델 턴이 끝나도 고객 저장소가 정한 검사(`checks`)를 자동으로 돌리지 않았다. 반대로 저장소를 여는 것만으로 임의 명령을 돌리면 공급망·권한 위험이 크고, 실패를 끝없이 되돌리면 비용이 새거나 사용자 입력을 가로챈다.
 
 | 확인한 사실 | 근거 |
 |---|---|
@@ -56,14 +59,14 @@
 2. **명령 신뢰**: 소유자(`is_owner_approval_actor`)가 내용을 보고 승인한 SHA-256 해시와 일치할 때만 실행한다. 바뀌면 다시 승인받는다. `PATCH /api/settings`로 `projects.<pid>.completionChecks`를 보내면(부모 객체 우회 포함) `400 invalid_settings_patch`로 거절한다. 기능 표지 `sessions.completion_checks`가 `disabled`인 동안에도 소유자 승인 철회는 `DELETE /api/projects/:projectId/completion-checks`(게이트 예외)로 허용한다.
 3. **실행 조건**: 정상 종료한 쓰기 가능 코딩 턴에서 코드 지문이 바뀌었을 때만 연쇄를 시작한다. 그 밖의 턴은 검사 0, 자동 턴 0이다.
 4. **작은 작업**: 문서·문구 변경도 검사를 건너뛰지 않는다. 통과하면 모델 호출은 0회다.
-5. **상한과 영속성**: 반환은 최대 3회다. 같은 (코드 지문, 실패 서명)이면 조기 중단한다. 횟수·해시·마지막 결과·`auto_turn_ids_json`·원래 권한(`origin_elevation_grant`, `origin_autonomy`)·`estop_epoch`·`stop_detail`·프로세스 신원 4열(`check_pgid`, `check_boot_id`, `check_leader_lstart`, `check_restore_generation`, 전수 `NULL` 또는 전수 `NOT NULL`)은 `completion_check_chains` 표에 저장한다.
+5. **상한과 영속성**: 반환은 최대 3회다. 대화별 `untilChecksPass`·`checkRounds`로 끄거나 1–3회로 줄일 수 있고 기본값은 켜짐·3회다(§51.4.1). 같은 (코드 지문, 실패 서명)이면 조기 중단한다. 횟수·해시·마지막 결과·`auto_turn_ids_json`·원래 권한(`origin_elevation_grant`, `origin_autonomy`)·`estop_epoch`·`stop_detail`·프로세스 신원 4열(`check_pgid`, `check_boot_id`, `check_leader_lstart`, `check_restore_generation`, 전수 `NULL` 또는 전수 `NOT NULL`)은 `completion_check_chains` 표에 저장한다.
 6. **사용자 우선**: 검사 중·대기 중 사용자 메시지나 취소가 오면 자동 재시도를 멈추고, `retry_queued` 상태면 대기 턴도 같은 트랜잭션에서 지운다. `retry_running` 상태는 `cancel`과 `estop` 외에는 즉시 닫지 않고 자동 턴 종료 시 닫는다.
 7. **정지와 권한**: `estop`(`estop_epoch` 고정 포함), `project_paused`(`projects.kill_switch` 직접 조회 및 `set_project_kill_switch`·`update_project` 두 경로의 동일 트랜잭션 기록), `provider_disabled`, `usage_limit`(사건 시점 미기록, 자동 턴 시작 직전 판정 전용), `policy_denied`(§30.2 순서 1–7 거부 코드와 `stop_detail` 기록; `host_boot_hold`는 대기), `AFDESK_B_OFF=1`·표지 비활성(`feature_disabled`, 부팅 정리·대기 턴 삭제·재활성 후 비재개)을 시작 지점마다 다시 확인한다. 자동 턴은 DB에 고정한 `origin_elevation_grant`와 `origin_autonomy`를 각각 `narrow_elevation_grant`와 `min`으로 좁힌 값만 쓰며(`attended: false`), 무인 쓰기 불가(`read_only`·`supervised`)면 자동 턴 없이 `failed`/`retry_unavailable`(`stop_detail = 'unattended_write_unavailable'`)로 닫는다.
 8. **비용과 직접 API**: 자동 턴 사용량은 기존 표·열을 바꾸지 않고 기존 `usage_ledger.turn_kind` 열에 `"completion_check"`를 기록해 따로 합산하며 `usage_ledger.initiator_kind`(§26.7)는 바꾸지 않는다. 자동 턴 ID 목록은 `completion_check_chains.auto_turn_ids_json`에 저장한다. 직접 API 런타임은 `§26.7 P14`에 따라 자동 재시도를 빼고 결과만 남긴다.
-9. **전달 내용**: 실패한 명령·종료 코드·시간 초과·로그 끝 8KB(8,192바이트)만 신뢰하지 않는 자료로 표시해 보낸다. 기존 `redact_sensitive_text`는 200자 절단(`DEFAULT_PREVIEW_LIMIT`)이 있어 쓰지 않고, **`redact_sensitive_text_untruncated`**(`server-rs/crates/af-redact/src/lib.rs:2141`)로 먼저 비밀을 가린 뒤 끝 8KB를 UTF-8 경계에서 자른다.
-10. **완료 의미**: 결과는 `passed`("검사 통과"), `failed`("검사 실패"), `not_run`("실행하지 못함") 세 가지뿐이며 `run.done`과 `af` 원장을 바꾸지 않는다.
+9. **전달 내용**: 실패한 명령·종료 코드·시간 초과·로그 끝 8KB(8,192바이트)만 신뢰하지 않는 자료로 표시해 보낸다. 기존 `redact_sensitive_text`는 200자 절단(`DEFAULT_PREVIEW_LIMIT`)이 있어 쓰지 않고, **`redact_sensitive_text_untruncated`**로 먼저 비밀을 가린 뒤 끝 8KB를 UTF-8 경계에서 자른다.
+10. **완료 의미**: 결과는 `passed`("검사 명령 통과", 2027-01-01 §7에서 문구 변경), `failed`("검사 실패"), `not_run`("실행하지 못함") 세 가지뿐이며 `run.done`과 `af` 원장을 바꾸지 않는다.
 11. **중복 실행**: 고객 CLI 종료 훅을 찾거나 끄지 않는다. 설정 화면에서 `duplicateHookNotice: true`로 알린다.
-12. **프로바이더 분기 금지(서술자 전용)**: 어떤 코드도 프로바이더 이름 문자열로 동작을 가르지 않는다. 같은 세션 이어 보내기 가능 여부와 직접 API 여부는 모두 정적 서술자(`ProviderDescriptor.capabilities`)와 레지스트리 등록부로만 판정한다. 현재 `Capabilities`에 일반 코딩 세션 이어 보내기 필드가 없으므로 `#2526`이 전용 불리언 필드를 추가한다(`supports_isolated_bot_resume`는 격리 봇 전용이므로 재사용하지 않는다).
+12. **프로바이더 분기 금지(서술자 전용)**: 어떤 코드도 프로바이더 이름 문자열로 동작을 가르지 않는다. 같은 세션 이어 보내기 가능 여부와 직접 API 여부는 모두 정적 서술자(`ProviderDescriptor.capabilities`)와 레지스트리 등록부로만 판정한다. 이어 보내기는 `#2526`이 추가한 전용 불리언 필드 `supports_session_continuation`으로 판정한다(`supports_isolated_bot_resume`는 격리 봇 전용이므로 재사용하지 않는다).
 13. **실행 환경 (규칙 A·B·C)**: 세션 작업 폴더에서 서버 비밀 환경 변수를 빼고 `PATH`, `HOME`, `LANG`, `TMPDIR`, `CI=1`만 넘긴다. 프로젝트당 동시 1개. (A) 살아 있는 서버의 중단(`cancel`·`user_message`·`estop`·`project_paused`·`provider_disabled`·`approval_changed`)과 시간 초과는 보유한 미수확 자식 핸들과 `reap_process_group_async`로 즉시 정리한다(런타임 기능 비활성은 부팅 또는 다음 시작 지점에서 관측). (B) 재시작 뒤 저장된 `check_pgid`는 같은 부팅 ID(macOS `kern.bootsessionuuid`), 같은 `post_restore_generation`, 같은 `TZ=UTC LC_ALL=C` `lstart`(`SIGKILL` 직전 재검증 포함)일 때만 신호를 보낸다(`comm`·환경 표식 미사용). (C) 다른 부팅·복원·다른 `lstart`는 신호 0건으로 4열·`check_unverified_since`를 비우고 `check_pending`으로 이동한다. 같은 부팅·세대에서 그룹 생존·신원 미확인이면 신호 0건으로 4열을 유지하고 `check_unverified_since`(최초 1회 고정)를 기록한 뒤 `check_pending`으로 되돌리며 그룹 종료까지 프로젝트 새 검사를 막는다(기한은 대기 중인 모든 연쇄에 적용, 만료 시 `interrupted`·`stop_detail = 'check_group_unverified'`, 차단 유지). `check_running`에 4열이 모두 `NULL`이면 신호 0건으로 `check_pending`으로 되돌린다. 원격 호스트는 첫 버전에서 실행하지 않고 `not_run`/`remote_host`로 표시한다.
 
 ## 4. Class B 경계, 삭제(Unship) 조건, 끄는 방법
@@ -155,15 +158,65 @@
 
 ## 6. 검증 기준과 후속 이슈
 
-- **이 이슈(`#2525`) 범위**: 문서·ADR·모델 계약 확정만 수행한다. 코드 구현은 `#2526`에서 시작한다.
-- **후속 구현 이슈**:
-  - 서버·DB·프로토콜·서술자 필드: `#2526` (유료 모델 호출 없는 가짜 프로바이더로 시험).
-  - 화면 하위 이슈 4개: `#2547`(웹 켜기·승인·결과 보기), `#2548`(Mac GPUI 결과 보기), `#2549`(Android 결과 보기), `#2550`(iOS 결과 보기).
-  - `sessions.completion_checks`는 `#2526` 서버 검증과 `#2547`–`#2550` 네 앱 결과 표시 검증이 모두 끝난 뒤에만 `available`로 연다.
-- **남은 위험**:
-  - `policy_denied`의 개별 §30.2 거부 코드(순서 2a–7)와 `stop_detail` 보존은 `#2526` 서버 시험에서 각 거부 코드별로 검증한다.
-  - `af-desk-server`는 현재 `af-qa-node`에 의존하지 않으므로 `#2526`이 `current_boot_id`·`lstart` 조회 공용화(규칙 B·C), 보유 핸들 기반 즉시 정리(규칙 A), `sanitize_and_verify_restored_desk_db`의 `check_*` 4열 비움, 범용 대기 턴 소비자 차단(fence)을 구현·시험한다.
-  - `drain_next_queued_turn`(`server-rs/crates/af-desk-server/src/session_runner.rs:2999`)에는 부팅 호출자가 없으므로 `#2526`이 부팅 복구 패스(`retry_queued → retry_running`과 대기 턴 소비의 단일 트랜잭션)를 직접 구현·시험한다.
-  - `resolve_unattended_automation_stop_flags`는 비자동화 세션에서 `projects.kill_switch`를 읽지 않으므로 `#2526`이 직접 조회와 `set_project_kill_switch`·`update_project` 두 경로의 트랜잭션 기록을 시험한다.
-  - `validate_project_override_entry`는 현재 `completionChecks` 키를 거절하지 않는다. `#2526`에서 부모 객체 우회를 포함해 거절 시험을 추가한다.
-  - `ProviderDescriptor.capabilities`의 일반 코딩 세션 이어 보내기 필드는 `#2526`에서 추가하고, 프로바이더 이름 분기 0건을 확인한다.
+- **계약 이슈(`#2525`)**: 문서·ADR·모델 계약만 확정했다. 구현은 `#2526`(서버·DB·프로토콜·서술자 필드)과 화면 이슈 `#2547`–`#2550`에서 했다.
+- **표지를 여는 조건**: `sessions.completion_checks`는 서버 검증과 네 앱 결과 표시 검증이 모두 끝난 뒤에만 `available`로 연다. 남은 검증 기록은 [미확인]이다. 여는 조건은 §7.3에서 더 좁혔다.
+- **결정 당시 위험의 처리 결과**:
+  - 프로세스 신원: `af-desk-server`가 `af-qa-node`에 의존해 부팅 ID·`lstart` 조회를 함께 쓴다. `sanitize_and_verify_restored_desk_db`는 `check_*` 4열과 `check_unverified_since`를 비운다.
+  - 부팅 복구: `completion_checks::reconcile_on_boot`를 서버 시작 경로에서 부른다. boot-hold 중이면 해제 뒤에 부른다.
+  - 프로젝트 정지: `set_project_kill_switch`와 `update_project`가 같은 트랜잭션에서 `project_paused`를 기록한다.
+  - 설정 우회: `PATCH /api/settings`의 `completionChecks` 변경과 부모 객체를 통한 삭제를 `invalid_settings_patch`로 거절한다.
+  - 대기 턴 소비자 차단: 범용 승격 함수 `start_queued_turn_on_tx`는 `completion_check` 턴을 `running`으로 바꾸지 않는다. `resume-recovery`가 이 턴을 가져가지 않는지는 `resume_recovery_never_takes_a_queued_retry_turn`이 확인한다.
+  - 거부 코드 보존: `invariant_t1_descriptor_driven_no_provider_name_branching`이 §30.2 거부 코드별 대응을 확인한다. DB의 `stop_detail`까지 확인한 시험은 `model_not_allowed`(정책 거부 경로)와 `project_paused`(`killSwitch` 경로)다. 나머지 코드의 저장 시험은 찾지 못해 [미확인]이다.
+  - 이어 보내기: `can_auto_retry_provider`는 직접 API를 뺀 뒤 `supports_session_continuation`만 본다.
+- **남은 위험**: 검사 프로세스를 띄운 직후 신원 4열을 저장하기 전에 서버가 죽는 창은 §51.9의 잔여 위험으로 남는다.
+
+## 7. 2027-01-01 개정: 명령 통과와 동작 확인을 나눈다
+
+소유자가 "먼저 나눠 보여 주고, 그다음에 켠다"는 순서를 승인했다. 계약은 `CONTRACTS.md` §51.5.1이다.
+
+### 7.1 결정
+
+검사 명령의 종료 코드 0은 "검사 명령 통과"로만 부른다. 바뀐 기능을 실제로 확인했는지는 `behaviorCheck`로 따로 보낸다. 근거는 같은 코드에 사람이 남긴 직접 확인 결과(`CONTRACTS.md` §59)뿐이다.
+
+| 대안 | 장점 | 단점·위험 | 판정 |
+|---|---|---|---|
+| **A. 직접 확인 결과를 근거로 쓴다 (채택)** | 이미 저장한다. 사람 호출자만 쓸 수 있다. 어느 코드를 봤는지(`codeState`) 남는다 | 사람이 확인하기 전에는 늘 "동작 확인 안 됨"이다 | 채택 |
+| **B. 모바일 QA 판정(§27)을 근거로 쓴다** | 기기에서 실제로 실행한다 | 커밋에 묶여 있어 커밋하지 않은 변경을 검사한 결과와 이을 수 없다 | 기각. 커밋까지 묶는 방법이 생기면 다시 본다 |
+| **C. 명령 이름으로 e2e 시험을 골라 동작 확인으로 본다** | 사람이 없어도 된다 | 이름은 무엇을 시험했는지 증명하지 않는다 | 기각 |
+| **D. 에이전트의 확인 보고를 근거로 쓴다** | 빠르다 | 자기 신고다. 저장소 규칙이 금지한다 | 기각 |
+
+"동작 확인"은 지금 코드에만 붙는다. 지금 코드인지는 아래 방법으로 본다.
+
+| 대안 | 장점 | 단점·위험 | 판정 |
+|---|---|---|---|
+| **E. 비용이 적은 때에만 본다: 턴 끝, 새 검사 결과, 직접 확인 저장 (채택)** | 턴 끝에는 이미 쓰는 코드 지문만 비교한다. 트리 값을 더 계산하지 않는다 | 편집기로 직접 고친 변경은 다음 턴이나 다음 저장 전에는 모른다. 커밋만 해도 내려간다 | 채택 |
+| **F. 화면을 열 때마다 트리 값을 계산한다** | 편집기 변경도 바로 안다 | 이 저장소에서 1초 넘게 걸린다 | 기각. 계산이 빨라지면 다시 본다 |
+
+저장은 `last_result_json`의 선택 값 `codeState`와 `codeOutdated`만 더한다. 표, 열, 연쇄의 상태 전이는 바꾸지 않는다. 따라서 `completion_check_model`도 바꾸지 않는다(표시는 모델 밖이다, §5).
+
+### 7.2 표지를 열었을 때의 위험
+
+표지를 열어도 프로젝트마다 꺼진 채 시작한다.
+
+| 위험 | 다루는 방법 | 남는 위험 |
+|---|---|---|
+| 검사 명령이 없는 프로젝트 | 켤 수 없다(`unavailableReason: "no_checks"`, `409 completion_checks_empty`). 승인한 뒤 명령을 지우면 실행하지 않고 `approval_required`로 남긴다 | 없음 |
+| 아주 느린 검사 | 명령마다 기본 600초, 최대 3,600초에서 끊는다. 사용자 메시지와 취소가 검사를 끊는다 | 명령은 20개까지 차례로 돈다. 명령 전체에 거는 시간 상한은 없다. 같은 프로젝트의 다른 대화는 그동안 기다린다 |
+| 비용 | 검사는 모델을 부르지 않는다. 실패를 돌려주는 자동 턴만 비용이 들고 최대 3번이다. 직접 API는 자동 턴을 쓰지 않는다 | 자동 턴 스위치를 고른 적 없는 대화는 켜짐이다(§51.4.1). 웹은 끈 값을 보낸다 |
+| 승인 없는 명령 실행 | 소유자가 본 명령의 해시와 지금 명령이 같을 때만 실행한다. 바뀌면 다시 승인받는다 | 승인한 명령이 부르는 저장소 안 스크립트의 내용 변경은 해시가 잡지 못한다 |
+| 코드 값(`codeState`)이 놓치는 변경 | 검사 앞뒤의 코드 지문이 다르면 `codeState`를 적지 않는다 | `snapshot_tree`는 빈 인덱스에서 시작해 git이 추적하지만 `.gitignore`에도 걸리는 파일을 빠뜨린다. 이 저장소는 167개다. 그 파일만 바뀌면 옛 `confirmed`가 남을 수 있어 표지를 열기 전에 고친다 |
+| 턴 밖에서 바뀐 코드 | 턴 끝, 새 검사 결과, 직접 확인 저장 때 지금 코드인지 본다 | 사람이 편집기로 고치거나 되돌린 뒤 다음 턴이나 저장 전까지 옛 `confirmed`가 남는다. 턴 중에 서버가 죽은 때도 같다 |
+| 코드 값 계산 시간 | 검사마다 한 번 계산한다 | 이 저장소(추적 파일 7,266개)에서 1.17~2.26초다. 작업 폴더의 인덱스를 복사해 시작하면 0.13~0.20초다 |
+| 비개발 작업 | 봇, 방, 루틴, 자동화, 워크플로 대화는 대상이 아니다. 파일이 바뀌지 않은 턴도 검사하지 않는다 | 프로젝트에서 켜면 §54 작업 세션도 파일을 바꾼 턴 뒤에 검사한다. 이 결과는 완료가 아니다. 완료는 §54대로 사람이 판정한다 |
+
+### 7.3 여는 조건과 삭제
+
+- 표지는 네 앱이 두 값을 나눠 보여 주고, `codeState`가 위 파일을 빠뜨리지 않게 고치고, 서버 시험이 통과한 뒤에 연다. 이 개정에서 웹과 Mac을 바꾼다. Android와 iOS는 남은 일이다.
+- 서브모듈 안의 커밋하지 않은 변경은 `codeState`에 들어가지 않는다. 표지를 열기 전에 이 변경도 잡거나, 서브모듈이 있는 저장소에서는 `confirmed`를 내지 않게 고친다.
+- 같은 작업 폴더를 쓰는 다른 대화가 코드를 바꾸면 옛 `confirmed`가 남는다. 표지를 열기 전에 그 폴더를 쓰는 대화의 카드도 함께 내리게 고친다.
+- 사람이 편집기로 고친 변경은 다음 턴이 끝날 때까지 모른다. 표지를 열기 전에 이 한계를 화면에 알리거나 줄인다.
+- `codeState` 없이 남긴 `skipped`가 앞의 `matches`를 덮지 못한다. 표지를 열기 전에 항목의 가장 새 결과가 `matches`일 때만 `confirmed`가 되게 고친다.
+- 검사가 트리 값을 계산하는 동안에는 취소가 바로 듣지 않는다(1~2초). 표지를 열기 전에 취소 신호를 함께 기다리게 고친다.
+- Mac 결과 카드의 실제 화면은 표지가 꺼져 있어 아직 확인하지 않았다. 표지를 열 때 확인한다.
+- 직접 확인을 부탁하고 답하는 화면과 `sessions.human_checks` 표지가 열리기 전에는 모든 결과가 "동작 확인 안 됨"이다.
+- `behaviorCheck`와 직접 확인 저장 경로의 갱신 호출은 완료 검사와 함께 지운다(§4.2). 직접 확인 결과는 §59의 것이므로 남긴다.

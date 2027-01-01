@@ -1,6 +1,6 @@
 # ADR-0042: 프로바이더 무관 자율 Todo 수명주기 — 단일 쓰기 주체와 사용자 체크리스트 분리
 
-- **상태**: 채택 (Accepted). D23 S0 + S1C 계약·DTO·공용 fixture 확정.
+- **상태**: 채택 (Accepted). 서버 저장·조회·실시간 알림과 대체 MCP(`afdesk_todo`)까지 병합했다(#3830, #3848, #3894, #3992). 정체 리마인더를 보내는 코드와 새 `CapabilityId`는 아직 없다.
 - **날짜**: 2026-12-26
 - **기준 커밋**: `8d1dfa019e` (`origin/main`)
 - **적용 범위**: `design/SPEC/CONTRACTS.md`(§18.4·§28·§28.1·§30.5·§33·§54.5·§55), `server-rs/crates/af-protocol/src/session_todos.rs`, `design/fixtures/session-todos/v1/`
@@ -20,7 +20,7 @@
 
 | 대안 | 영향 범위 | 장점 | 단점·위험 | 판정 |
 |---|---|---|---|---|
-| **A. 단일 쓰기 주체 AI 계획 + 사용자 체크리스트 분리 + 능력 기반 모드 판정 (채택)** | `CONTRACTS.md`, `af-protocol/src/session_todos.rs`, 공용 fixture 5종 | 이중 쓰기를 구조적으로 막는다. 사람 항목 보호와 `run.done` 경계가 명확하다. `AFDESK_B_OFF=1`로 대체 MCP 하네스만 즉시 격리한다 | 후속 S1+에서 서버 DB·MCP·UI 배선이 필요하다 | **채택** |
+| **A. 단일 쓰기 주체 AI 계획 + 사용자 체크리스트 분리 + 능력 기반 모드 판정 (채택)** | `CONTRACTS.md`, `af-protocol/src/session_todos.rs`, 공용 fixture 5종 | 이중 쓰기를 구조적으로 막는다. 사람 항목 보호와 `run.done` 경계가 명확하다. `AFDESK_B_OFF=1`로 대체 MCP 하네스만 즉시 격리한다 | 서버 DB·MCP·화면 배선이 따로 필요하다 | **채택** |
 | **B. 네이티브 계획 도구만 허용** | 어댑터 일부 | 구현이 적다 | 내장 도구가 없는 모델에서 자율 계획 추적이 불가능하다 | 기각 |
 | **C. AI 계획을 `session_work_items`에 통합 저장** | 기존 `work_items` 전반 | 테이블이 하나다 | AI가 사람 항목을 덮어쓰거나 `verified_done`을 위조할 위험이 크다 | 기각 |
 
@@ -45,7 +45,7 @@
    - `activeTodoPlan`은 `null`(미발행)과 `entries: []`(명시적 비우기)를 구분한다.
    - ID 없는 `patch`/`split`, 자식 2개 미만 또는 `supersedesId` 없는 `split`, 비어 있지 않은 `clear`, `completeInput: false`인 `replace_complete`, `confirmed: false` 쓰기, NUL·길이 초과·중복 ID를 거절한다.
 5. **기존 표지와 스트림 의미를 유지한다.**
-   - S0 + S1C 단계에서는 `capabilities.rs`에 새 `CapabilityId`를 등록하지 않는다. 런타임 배선 시 등록한다.
+   - 새 `CapabilityId`를 등록하지 않는다. `CONTRACTS.md` §28은 런타임 배선 때 등록한다고 적었지만, 배선 뒤에도 등록하지 않았다.
    - `liveTodoStream`은 대체 MCP `afdesk_todo`가 가능해도 `false`를 유지한다. 네이티브 실시간 스트림 지원 여부와 혼동하지 않는다.
 
 ## 4. Class A / Class B 경계 및 Unship 조건
@@ -55,7 +55,7 @@
 | 부류 | 대상 | `AFDESK_B_OFF=1` 동작 |
 |---|---|---|
 | **Class A (영구 코어)** | `session_todos` 저장 계약, `resolve_todo_tracking_mode`, `TodoPlanChangeEnvelope` 검증, `session_work_items` 보호·`expectedRevision` 정책, `run.done` 분리, `af-protocol/src/session_todos.rs` | 상시 유지. 생략하지 않는다 |
-| **Class B (삭제 가능 보완)** | `afdesk_todo` 대체 MCP 도구 노출·실행, `[Active AI Plan]` 압축·재개 프롬프트 블록(512 B), 턴당 최대 1회 정체 리마인더(256 B) | 즉시 차단. 공개 와이어 사유는 `host_harness_disabled`만 사용한다(`af-protocol` 내부에 `class_b` 용어를 두지 않는다) |
+| **Class B (삭제 가능 보완)** | `session_todos_fallback.rs`의 `afdesk_todo` 대체 MCP 도구 노출·실행과 `[Active AI Plan]` 압축·재개 프롬프트 블록(512 B), 턴당 최대 1회 정체 리마인더(256 B, 검증 함수만 있고 보내는 코드는 없음) | 즉시 차단. 공개 와이어 사유는 `host_harness_disabled`만 사용한다(`af-protocol` 내부에 `class_b` 용어를 두지 않는다) |
 
 - **Unship 조건 (`3~6개월` 또는 주요 모델 업그레이드 시 재검토):**
   - 다단계 작업 `>= 200`건에서 네이티브 경로만으로 등록·전이 반영률 `>= 99%`를 달성하고,
@@ -65,5 +65,5 @@
 
 ## 5. 미확인 사항
 
-- `[미확인]` 실제 프로바이더·모델별 `TodoTrackingCapability` 실측 값(소유자 승인 실측 전까지 기본 `unknown` fail-closed).
-- `[미확인]` 후속 런타임 배선 시 `session_todos` DB 이관·`afdesk_todo` MCP 핸들러·`session_work_items` v2 `expectedRevision` 적용 일정.
+- `[미확인]` 실제 모델별 `TodoTrackingCapability` 실측 값. 지금 어댑터 선언은 claude·codex·agy가 네이티브 사용 가능, grok이 네이티브와 대체 MCP 모두 사용 불가다(`providers/`의 `native_availability`, `scoped_mcp`).
+- `[미확인]` §4의 제거 조건을 재는 실측. 아직 기록이 없다.

@@ -634,7 +634,7 @@
 | 설정 "연결 계정" 섹션, 계정 관리 행 | `testid:add-provider-account-btn`, `testid:add-account-contracts-retry` | 연결 계정 섹션 열림 (`add-account-dialog.tsx`) | "계정 추가"를 누른다. "계정 추가" 창이 열리고 "서비스" 선택 칸이 보인다. 지원 인증 방식 조회가 실패하면 `testid:add-account-contracts-retry`로 다시 시도한다. 실제 계정 로그인은 진행하지 않는다. |
 | 설정 "백업" 섹션 | `testid:backup-restore-command` | 서버가 백업을 지원할 때만 섹션이 나온다. 손상된 백업에는 복원 버튼이 없다. | "지금 백업"을 누른다. 목록에 파일이 생긴다. "복원…"을 누르고 확인 창에서 확인한다. 서버가 파일을 검사한 뒤 서버를 끄고 실행할 명령이 보인다. 이 화면은 데이터를 바꾸지 않는다. |
 | 설정 "이미지 생성" 섹션 | `testid:image-engines`, `testid:image-test` | 엔진 목록은 서버가 보낸 이름으로 나온다. 확인에 실패하면 오류와 "다시 시도"가 나온다. | 엔진을 "끄기"로 바꾼다. 설정 변경을 요청한다. 시험 이미지는 실제 요금이 들 수 있으므로 엔진을 끈 상태에서만 눌러 거절 문구를 확인한다. |
-| 프로젝트 설정 "자기 개선" 섹션 | `testid:self-improvement-refresh` | 프로젝트 화면의 설정 탭. 꺼져 있으면 스위치만 나온다. | "제안 모으기"를 켜고 "다시 모으기"를 누른다. 제안의 "검토"에서 부분 종류와 판단을 둘 다 골라야 저장 버튼이 켜진다. 저장하면 판단이 남는다. 저장소 파일은 바뀌지 않는다. |
+| 프로젝트 설정 "자기 개선" 섹션 | `testid:self-improvement-refresh` | 프로젝트 화면의 설정 탭. 꺼져 있으면 스위치만 나온다. | "제안 모으기"를 켜고 "다시 모으기"를 누른다. 제안의 "검토"에서 부분 종류와 판단을 둘 다 골라야 저장 버튼이 켜진다. 저장하면 판단이 남는다. 저장소 파일은 바뀌지 않는다. 서버에 `af` 도구가 없으면 다시 모을 수 없는 이유와 `af tools resolve` 안내가 나온다. |
 | 프로젝트 원격 저장소 안내 | `testid:check-remote` | 로컬 전용 프로젝트의 저장소 화면과 패널, 자율 모드 창, 원격 누락 경고 띠 | "Check again"을 누른다. 확인 중에는 아이콘이 돌고 비활성이다. 결과 문구가 옆에 뜬다. 새로 연결되면 성공 알림도 뜬다. 실패하면 붉은 "Couldn't check" 문구가 보인다. |
 | 프로젝트 머리말, 팩토리 패널 | `testid:open-factory-view` | 팩토리 모드 프로젝트 | "Factory view"를 누른다. 그 프로젝트의 전체 화면 팩토리 보기로 이동한다. 이동 링크이므로 상태를 바꾸지 않는다. |
 
@@ -853,7 +853,7 @@
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
 | 프로젝트 설정 완료 검사 섹션 (`completion-checks-settings.tsx`, `project-settings.tsx`) | `testid:completion-checks-settings`, `testid:completion-checks-approval-state`, `testid:completion-checks-duplicate-notice`, `testid:completion-checks-confirm-checkbox`, `testid:completion-checks-enable-btn`, `testid:completion-checks-disable-btn`, `testid:completion-checks-owner-notice`, `testid:completion-checks-error` | `sessions.completion_checks === "available"`일 때만 보인다(`disabled`이면 0건). | 소유자는 명령 확인 체크박스를 켠 뒤 `completion-checks-enable-btn`으로 승인·켜기(`PUT`)를 실행한다. `duplicateHookNotice`가 참이면 `"검사가 두 번 돌 수 있어요."` 안내를 보인다. 명령 변경(`409 completion_checks_changed`)·빈 명령(`409 completion_checks_empty`)·설정 오류(`409 project_config_invalid`) 시 재조회를 수행하고 사유를 안내한다. 비소유자(`403 owner_required`)나 `viewOnly`에서는 `completion-checks-owner-notice`와 비활성 버튼을 보여 준다. |
-| 세션 기록 완료 검사 결과 카드 (`completion-check-card.tsx`, `timeline-row.tsx`) | `testid:completion-check-card`, `testid:completion-check-status`, `testid:completion-check-reason`, `testid:completion-check-returns`, `testid:completion-check-usage` | `sessions.completion_checks === "available"`이고 세션 기록에 `kind: "completion_check"` 항목이 있다(`disabled`이면 빈 줄 포함 0건). | 같은 `chainId` 갱신은 한 카드로 교체된다. `검사 통과`/`검사 실패`/`실행하지 못함`(모르는 `state`·`status`·`reason`·`stoppedBy` 안전 폴백)과 자동 반환·자동 턴 횟수·실패 명령·전체 대화 자동 턴 사용량(캐시 토큰 포함, `unknown`이면 `"모름"`, `0` 금지)을 표시한다. |
+| 세션 기록 완료 검사 결과 카드 (`completion-check-card.tsx`, `timeline-row.tsx`) | `testid:completion-check-card`, `testid:completion-check-status`, `testid:completion-check-behavior`, `testid:completion-check-reason`, `testid:completion-check-returns`, `testid:completion-check-usage` | `sessions.completion_checks === "available"`이고 세션 기록에 `kind: "completion_check"` 항목이 있다(`disabled`이면 빈 줄 포함 0건). | 같은 `chainId` 갱신은 한 카드로 교체된다. 끝난 결과에는 명령 결과와 따로 `동작 확인`/`동작 확인 안 됨`을 한 줄로 보인다(값이 없거나 모르면 `동작 확인 안 됨`, `CONTRACTS.md` §51.5.1). `검사 명령 통과`/`검사 실패`/`실행하지 못함`(모르는 `state`·`status`·`reason`·`stoppedBy` 안전 폴백)과 자동 반환·자동 턴 횟수·실패 명령·전체 대화 자동 턴 사용량(캐시 토큰 포함, `unknown`이면 `"모름"`, `0` 금지)을 표시한다. |
 
 ### 13.17 PM 작업 세션 목록·전환 (`CONTRACTS.md §54`, `sessions.pm_work_tasks`)
 
@@ -1133,3 +1133,28 @@
 - **자동화 분류와 예외**: `started_by == "automation"` 또는 자동화 실행 세션의 완료는 `turn_completed`가 아니라 `automation`으로 분류한다. `interrupted == true`, 보관 세션, `af_bound`, `pm`/`orchestrator` 시작, 추가 작업 진행 중(`running`/`starting`/`queued`)은 완료 알림을 보내지 않는다. `attach_needs_interactive`, 예산 보류(`item_budget`), 한도 초기화(`limit_reset`)는 비차단 확인함 항목으로 처리한다.
 - **현행 신규 설치 요약 상태**: 현행 서버 신규 설치 기본값(`needs_you=켬`, `failure=켬`, `turn_completed=끔`, `factory=끔`, `automation=켬`)은 `automation`이 켜져 있어 `전체`·`확인 필요`가 아닌 `직접 선택`으로 표시한다.
 - **피처맵 원본 · 검사 안내**: `docs/qa/desk-feature-map.md`, `docs/design/nara/Nara-피처맵.html`, `docs/design/nara/Nara-설정-비교.html`은 별도 생성기 없이 원본을 직접 편집한다. 주 담당 검증 명령: `node docs/design/nara/check.mjs`, `node docs/design/nara/check-feature-links.mjs focused noti`, `node docs/design/nara/check-feature-links.mjs focused voiceSettings`, `node docs/design/nara/check-feature-links.mjs focused listen`.
+
+### 13.38 설정·대화·봇·파일 보기의 빠진 조작 (Web)
+
+| 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
+|---|---|---|---|
+| 정보 · 다른 설정으로 이동 | `testid:about-go-updates`, `testid:about-go-privacy`, `testid:about-go-setup`, `testid:about-go-safety` | `/settings/about`(`about-settings.tsx`) | 각 행의 ‘열기’를 누른다. 업데이트는 `/settings/updates`, 개인정보는 `/settings/privacy`, 초기 설정은 `/setup`, 안전·진단은 `/incidents`로 이동한다. 이동만으로 설정은 바뀌지 않는다. |
+| 정보 · 기기 연결 요청 | `testid:about-go-pairing`, `testid:about-pairing-open-settings`, `testid:about-subview-back` | `/settings/about` | ‘열기’를 누르면 같은 화면에서 연결 요청 목록으로 바뀌고 제목에 초점이 간다. ‘기기 · 업데이트 열기’는 `/settings/updates`로 이동한다. ‘정보로 돌아가기’는 처음 화면으로 돌아간다. |
+| 정보 · 오픈소스 고지 | `testid:about-open-notices`, `testid:about-notice-search`, `testid:about-notice-clear`, `testid:about-notice-mode-list`, `testid:about-notice-mode-raw`, `testid:about-notice-load-more` | `/settings/about`. 지우기는 검색어가 있을 때, 더 보기는 50건보다 많이 남았을 때만 보인다. | 고지를 열고 패키지 이름·버전·라이선스로 찾는다. 목록과 원문을 바꿔도 검색어는 유지된다. ‘더 보기’는 50건씩 더 보여 준다. 진단 복사나 외부 전송은 일어나지 않는다. |
+| 개인정보 · 관련 화면 | `testid:privacy-go-about`, `testid:privacy-go-incidents` | `/settings/privacy`(`privacy-settings.tsx`) | ‘정보 · 오픈소스 고지’는 `/settings/about`, ‘안전·진단’은 `/incidents`로 이동한다. |
+| 개인정보 · 진단 복사 확인 | `testid:privacy-diagnostics-copy-confirm`, `testid:privacy-diagnostics-copy-cancel` | 진단 미리보기를 펼치고 `testid:privacy-diagnostics-copy-btn`을 누른 상태 | ‘복사 확인’을 눌러야 미리보기 내용이 클립보드에 들어간다. ‘취소’는 클립보드를 바꾸지 않고 취소했다고 알린다. 두 경우 모두 외부로 전송하지 않는다. |
+| 권한 범위 대상 | `testid:permission-scope-project-select`, `testid:permission-scope-session-select`, `testid:permission-scope-pm-project-select`, `testid:permission-scope-automation-select` | 권한 범위 설정(`permission-scope.tsx`)에서 범위를 고른 상태. 고를 대상이 없으면 보이지 않는다. | 프로젝트, 대화, PM, 무인 실행 중 고른 범위의 대상을 바꾼다. 아래에 그 대상의 권한이 나온다. PM은 ‘프로젝트 없음’을, 무인 실행은 기본 경로를 고를 수 있다. |
+| 사용 한도 · 일시 오류 재시도 | `testid:limit-policy-transient-switch`, `testid:limit-policy-legacy-switch` | `limit-resume-settings.tsx`. 한도 뒤 이어 하기 방식을 따로 지원하는 서버는 앞의 스위치를, 지원이 확인되지 않은 서버는 뒤의 스위치를 보여 준다. | 스위치를 바꾸면 `sessions.autoRetry`를 저장한다. 앞의 스위치를 꺼도 한도 뒤 이어 하기 방식은 유지된다. 저장에 실패하면 오류 문구가 보인다. |
+| 알림 · 저장 다시 시도 | `testid:notifications-retry-btn` | 알림 분류 저장이 실패했고 다시 보낼 변경이 남아 있는 상태(`sections-media.tsx`) | ‘다시 시도’를 누르면 실패한 변경만 다시 저장한다. 저장 중에는 비활성이다. |
+| 사용 한도 카드 · 예약 | `testid:usage-limit-cancel-reservation`, `testid:usage-limit-change-reservation` | 한도로 멈춘 대화에 자동 이어 하기나 알림이 예약된 상태(`usage-limit-reservation.tsx`). 서버가 지원하는 동작만 보인다. | ‘이번 예약만 취소’나 ‘이번 알림만 취소’는 이 대화의 예약만 없앤다. 바꾸기는 자동 실행과 알림만 사이를 오간다. 연결이 끊겼거나 처리 중이면 비활성이다. |
+| 사용 한도 카드 · 예외 | `testid:usage-limit-stop-turn`, `testid:usage-limit-recheck`, `testid:usage-limit-open-inbox` | 예약한 실행이 이미 시작됐거나, 요청이 실패했거나, 브라우저 알림이 거부된 상태 | ‘실행 중단’은 지금 도는 턴을 멈춘다. ‘상태 다시 확인’은 대화 상태를 다시 읽고 예약은 바꾸지 않는다. ‘확인함 보기’는 `/inbox`로 이동한다. |
+| 모델 선택기 · 계정 적용 | `testid:model-picker-account-apply`, `testid:model-picker-account-cancel` | 모델 선택기에서 다른 계정을 골라 둔 상태(`model-picker.tsx`) | ‘적용’을 눌러야 계정과 고른 모델이 바뀐다. 계정이 끊겼거나 바뀐 내용이 없으면 비활성이다. ‘취소’는 선택기를 닫고 현재 계정을 유지한다. |
+| 대화 갈라내기 | `testid:fork-confirm-btn`, `testid:fork-cancel-btn`, `testid:fork-recheck-btn` | 갈라내기 확인 창(`fork-confirm-dialog.tsx`) | 미리보기가 준비되면 ‘새 대화로 갈라내기’를 누를 수 있다. 확인 전에는 새 대화가 생기지 않는다. 확인할 수 있는 실패면 그 자리에 ‘다시 확인’이 보이고 미리보기를 새로 읽는다. 취소는 처리 중에만 비활성이다. |
+| 답변 소리 내어 읽기 | `testid:answer-read-aloud-stop` | 답변 읽기를 준비 중이거나 재생 중인 상태(`answer-read-aloud-menu.tsx`) | ‘읽기 정지’를 누르면 준비나 재생이 멈추고 버튼이 사라진다. |
+| 산출물 목록으로 | `testid:artifacts-back-to-list` | 산출물 패널에서 파일 하나를 연 상태(`artifacts-panel.tsx`) | 버튼을 누르면 확대 보기를 닫고 산출물 목록으로 돌아간다. |
+| 봇 대화에서 찾기 | `testid:bot-header-search-btn`, `testid:bot-header-search-input`, `testid:bot-header-search-prev`, `testid:bot-header-search-next`, `testid:bot-header-search-close` | 봇 대화 머리줄(`bot-message-search.tsx`). 이전·다음은 결과가 없으면 비활성이다. | 불러온 대화에서만 찾는다. `Enter`는 다음, `Shift+Enter`는 이전 결과로 이동한다. 닫기나 `Esc`는 검색어를 지운다. 결과로 이동하지 않았으면 원래 읽던 위치로 돌아간다. |
+| 봇 메뉴 · 작업 보드 | `testid:bot-header-board-item` | 봇 대화 머리줄의 더 보기 메뉴(`bot-workspace.tsx`) | 항목에 작업 수가 보인다. 고르면 작업 보드 창이 열린다. |
+| 봇 설정 패널 닫기 | `testid:inspector-close-btn` | 봇 설정 패널을 연 상태(`bot-workspace.tsx`) | 닫기를 누르면 패널이 닫히고 초점이 대화 머리줄로 돌아간다. |
+| 봇 화면 스크롤 영역 | `testid:bots-content-scroll` | `/bots`에서 목록이나 대화를 연 상태(`bots.tsx`) | 목록이나 대화를 위아래로 넘긴다. 봇 대화에서 찾기를 닫을 때 이 영역의 위치를 되돌린다. |
+| 파일 크게 보기 | `testid:file-viewer-expand`, `testid:file-viewer-restore`, `testid:file-viewer-expand-dialog` | 크게 볼 수 있는 파일을 연 상태(`file-viewer.tsx`) | 크게 보기를 누르면 같은 파일이 큰 창에 열린다. 되돌리기, `Esc`, 창 바깥 누르기로 닫으면 초점이 크게 보기 버튼으로 돌아간다. |
+| SVG 확대와 축소 | `testid:file-viewer-svg-zoom-in`, `testid:file-viewer-svg-zoom-out`, `testid:file-viewer-svg-zoom-reset` | SVG 파일의 미리보기 | 한 단계씩 키우거나 줄인다. 가장 크거나 작으면 그 버튼이 비활성이다. 가운데 버튼은 100%로 되돌린다. |

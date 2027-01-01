@@ -1,0 +1,22 @@
+{
+ "_about": "The stdout of each agy hook decision (documented fields only, design \u00a78.2 agy column and \u00a733.8 agy column); `decision` is a required field. Documented, unmeasured: whether agy shows `reason` to the model is M-9.",
+ "source": "documented",
+ "decisions": {
+  "pre_tool_allow": {
+   "decision": "allow"
+  },
+  "pre_tool_deny": {
+   "decision": "deny",
+   "reason": "leader write blocked [protected_path_literal]"
+  },
+  "post_tool": {},
+  "stop_notice_only": {
+   "decision": "continue",
+   "reason": "one notice line"
+  },
+  "stop_idle_busy_or_continuing": {
+   "decision": "allow"
+  },
+  "pre_invocation": {}
+ }
+}

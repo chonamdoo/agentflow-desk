@@ -1,0 +1,227 @@
+# agent-flow profile schema (v1)
+#
+# Profiles describe per-stack behavior without leaking that knowledge into
+# workflow definitions. A workflow phase reads e.g. profile.gates and acts
+# accordingly; the workflow itself stays stack-neutral.
+#
+# 프로젝트별 값(`base`가 `release/26.7.x`인 저장소 등)은 이 파일들을 직접 고치지
+# 않는다. install이 배포 profile을 덮어써야 새 필드가 기존 설치본에 닿으므로, 직접
+# 편집한 값은 다음 install에 사라진다. 대신 같은 디렉터리에 override를 둔다:
+#
+#   .agent-flow/profiles/<profile-id>.local.yaml
+#
+# `architecture`, `branching`, `commit_convention`, `execution`, `gates`, `pr`,
+# `review_angles` are project-overridable. Other keys are rejected rather than
+# silently ignored.
+# dict는 깊게 병합하고 리스트와 스칼라는 통째로 대체한다. 리스트를 대체로 두는
+# 이유는 `gates`와 `architecture.roles` 때문이다: 저장소가 자기 모듈 구조를
+# 선언하는 것은 배포본 표에 **덧붙이는** 일이 아니라 **대신하는** 일이고, 이어
+# 붙이면 맞지 않는 배포본 role이 남아 오탐이 계속된다. 예:
+#
+#   branching:
+#     strategy: release-first
+#     base: "release/26.7.10.x"
+#     integration: "release/26.7.10.x"
+#   pr:
+#     target_branch: "release/26.7.10.x"
+
+version: 1
+
+# Required fields every profile must declare. Comments document expected
+# semantics; runners read these via PyYAML and validate against this shape.
+
+required:
+  - id                  # unique profile identifier (matches filename stem)
+
+optional:
+  capabilities: ["dependency-qualified capability id; declaration lives in _<id>.yaml"]
+  gate_variants:
+    - tool: "build-tool identity; simultaneous matches from different tools require local gates"
+      requires_files: ["all these project-relative files must exist"]
+      any_files: ["at least one must exist when declared"]
+      gates: ["replacement gate mappings using the gates schema below"]
+  branching:
+    strategy: "release-first | trunk | gitflow"
+    base: "branch name to start work from"
+    integration: "branch where PRs target"
+    worktree: "required | optional | disabled"
+    # phase 경계 tripwire가 leader를 훑는 범위. 생략하면 `all`.
+    #
+    # `all`은 `git status --ignored`까지 본다. 그래서 leader에 열어 둔 IDE나 build
+    # daemon이 `build/`·`.gradle/`·`.idea/`를 건드리기만 해도 drift로 잡힌다.
+    # 실측(Android leader): ignored 8,395개 중 8,038개가 `build/`였고, 승인
+    # (`--accept-leader-drift`)은 보고된 그 상태에만 붙으므로 daemon이 계속 쓰는
+    # 동안에는 승인 자체가 무효화돼 수렴하지 않았다.
+    #
+    # `tracked-only`는 git이 무시하는 경로를 뺀다. 매 도구 호출마다 도는
+    # PostToolUse tripwire가 이미 이 범위로 돈다(`scripts/hooks/worktree-tripwire.py`).
+    #
+    # 고를 수 있는 값이 둘뿐인 것이 이 필드의 설계다. "이 경로만 빼 달라"를 받기
+    # 시작하면 목록은 저장소마다 자라고, 나중에는 무엇이 감시되는지 아무도 말할 수
+    # 없게 된다. 두 값의 경계는 둘 다 git이 정의하므로 여기서 자랄 것이 없다.
+    #
+    # 끄면 잃는 것: ignored 경로에는 host가 **실행하는** 것도 있다
+    # (`.claude/hooks/`, `.venv/bin`). 그중 managed hook 변조는 install이 기록한
+    # digest(`kit.json:managed_hook_digests`)를 run 시작이 대조하므로 이 범위와
+    # 무관하게 계속 잡힌다. 그 밖의 ignored 실행 파일 변조는 `tracked-only`에서
+    # 탐지되지 않는다.
+    leader_tripwire: "all | tracked-only"
+    naming:
+      prefix: "namespace prefix for agent-generated branches (e.g. feat/)"
+      slug_style: "kebab-case | snake_case"
+      slug_source: "feature title | slice id | free-form short summary"
+      max_slug_length: 60
+      examples:
+        - "feat/chat-search-bottom-padding"
+        - "feat/og-metadata-preview"
+      # 비ASCII task의 이름 짓기를 활성 host(`AGENT_FLOW_HOST`)에 위임한다.
+      # `{task}`는 인자로 들어가고 stdout 첫 줄을 제안으로 읽는다. 제안은 다시 검증한다.
+      slug_command:
+        claude: ["command", "args...", "{task}"]
+        codex: ["command", "args...", "{task}"]
+        omp: ["command", "args...", "{task}"]
+    # `git worktree add`는 추적 파일만 가져온다. gitignored 머신 설정은 새 worktree에
+    # 없어서 빌드가 leader에서는 되고 worktree에서는 안 된다. 여기 선언한 파일만
+    # leader에서 복사한다 — 이미 있는 파일은 덮지 않고, symlink는 건너뛴다.
+    worktree_setup:
+      copy:
+        - "gitignored machine config to carry into a new worktree (e.g. local.properties)"
+      # 정해진 동작만 켜고 끈다. 명령 문자열은 선언하지 않는다 — 임의 셸을 받으면
+      # 그 한 줄이 CLI 신뢰 컨텍스트에서 검증 없이 돈다.
+      link_node_modules: false   # leader의 node_modules를 symlink로 공유
+
+  gates:
+    # ordered list of verification commands
+    # Each gate mapping accepts only id, command, required, phase, timeout_s, execution, ci_check.
+    # Unknown keys are errors, including typos and metadata; this also applies inside gate_variants.
+    # Explicit local gates replace variant selection; unused variants are not newly validated.
+    - id: "stable id (e.g. build, test, lint)"
+      command: ["command", "argument"]
+      required: true
+      phase: "pre-commit | pre-push | post-merge"
+      execution: "local | ci (default: local)"
+      ci_check: "required exact pull-request check name when execution is ci; forbidden for local"
+      # 이 gate만의 상한(초). 생략하면 호출자 기본값(`agent-flow gates --timeout`,
+      # 기본 600)을 쓴다. timeout은 실패가 아니라 판정 불가로 기록되므로
+      # gradle/xcodebuild처럼 분 단위인 gate는 여기서 늘려 선언한다 — 안 늘리면
+      # "빌드가 깨졌다"가 아니라 "검증이 끊겼다"가 run에 기록된다.
+      timeout_s: 600
+
+  # reviewer subprocess를 어떤 model/effort로 띄우는가.
+  #
+  # provider를 고르는 것은 이 블록이 아니다. reviewer pool 배정(claude/codex 각
+  # 슬롯)은 실행이 정하고, 여기 선언은 **이미 배정된 provider**를 model/effort로
+  # 장식하기만 한다. 배정된 provider에 맞는 candidate가 없으면 그 슬롯은 model
+  # 미지정 기본값으로 돈다 — 다른 provider로 갈아 끼우지 않는다. 갈아 끼우면
+  # artifact 이름(`<angle>-codex.md`)이 실제 실행과 어긋나고, "독립된 두
+  # provider가 봤다"가 존재하지 않는 다양성으로 만족된 것처럼 읽힌다.
+  #
+  # 선언하지 않으면 provider 기본값으로 돈다(model 미지정). 선언했는데 해석할 수
+  # 없으면 리뷰를 막는다 — 조용히 기본 model로 접으면 artifact의
+  # `- model:` 줄이 "선언한 model로 돌았다"를 증명하지 못한다.
+  #
+  # 플래그 번역은 실측한 철자만 쓴다(`claude --help`, `codex exec --help`):
+  # claude는 `--model`/`--effort`, codex는 `--model`과
+  # `-c model_reasoning_effort="<level>"`. reviewer pool은 claude/codex뿐이다 —
+  # omp는 run을 host할 수는 있어도 reviewer provider가 아니다.
+  execution:
+    reviewers:
+      # 먼저 일치하는 rule 하나만 쓴다. 선언 순서가 우선순위다.
+      - match:
+          phase: "optional phase id (e.g. final-review, review); omit to match every review phase"
+          angle: "optional review angle id; omit to match every angle"
+        # 배정된 provider와 일치하는 첫 candidate가 쓰인다. 같은 provider를 여러 번
+        # 선언했을 때의 우선순위가 선언 순서다.
+        candidates:
+          - provider: "claude | codex"
+            model: "optional model id the provider CLI accepts (e.g. fable, gpt-5.6-sol)"
+            effort: "low | medium | high | xhigh"
+
+  review_angles:
+    # zero or more specialist reviewers added at final-review.
+    # The base run always includes one generalist reviewer; angles are extras.
+    - id: "stable angle id"
+      prompt: "path (relative to kit root) to the prompt template"
+      requires: "optional required skill name or name family inherited from a baseline angle"
+      task_terms: ["optional lowercase term matched against the run task"]
+      path_globs: ["optional changed-file glob"]
+      # If either selector key is present, at least one selector must match.
+      # Omit both keys for an unconditional angle.
+
+  skills:
+    # Project-local skills selected when installing this profile.
+    # The installer auto-includes declared dependencies such as clean-architecture-core.
+    install:
+      - "skill-name"
+    # Skills this repo owns and therefore may name. A group activates only when it
+    # declares selectors; a declaration without them has no activation evidence and
+    # stays inert. Installed external skills are never named here - see `external`.
+    required_review:
+      - group: "profile"
+        skills: ["skill-name"]
+        when: "human rationale; not machine-matched"
+        task_terms: ["optional lowercase substring matched against the run task"]
+        path_globs: ["optional changed-file glob"]
+        concerns: ["optional concern id; the group activates when `--concern <id>` names it.
+          A group declaring only concerns never activates on its own - that is the point:
+          it covers what the changed paths cannot reveal (authorization inside an ordinary
+          component, PII handling, a lockfile with a runtime effect)."]
+        missing: "missing local <skill-group>: <skill>"
+    # Installed external skills. We never enumerate their names here: upstream
+    # renames and deletions make any name list stale (measured: 35% name churn in
+    # six months for android/skills). The consumer declares vocabulary and scope;
+    # the runtime matches it against the `name` + `description` every installed
+    # SKILL.md carries. `pins` exists only for a measured vocabulary gap.
+    external:
+      enabled: "bool; when false the vocabulary is parsed but never routed"
+      required_max: "int; deterministic truncation of the required tier"
+      offered_max: "int; deterministic truncation of the offered tier"
+      required_budget_bytes: "int; default 24000, 0 disables. Byte ceiling for the required tier;
+        overflow is demoted to offered. The match that crosses the ceiling is admitted and
+        selection stops there, so the tier can reach budget + that one document. Counts only
+        this vocabulary tier - profile declared skills and their dependencies are never budgeted."
+      pins: ["exact skill name to force into the required tier when matched by a domain"]
+      # tier: a matched skill is `offered` unless `--concern <domain id>` names its domain
+      # or `pins` lists it. Task wording never promotes to required: the same change
+      # described in another language produced a different required set (measured: 6
+      # required / 26,241 B in English, 4 in Korean), and the candidate set is whatever
+      # happens to be installed on this machine.
+      domains:
+        - id: "stable domain id owned by this repo, not by upstream"
+          terms: ["lowercase substring matched against both the run task and the skill text"]
+          path_globs: ["optional changed-file glob that activates this domain"]
+          phases: ["implementation | review"]
+
+  architecture:
+    # Canonical clean architecture role mapping. Paths are platform-native,
+    # but role ids remain semantic and cross-platform.
+    contract: "clean-architecture-core"
+    platform: "android | flutter | react-native | react | ios | python | kotlin-backend"
+    strict_when_roots_present: "optional bool; if true, deterministic lint is n/a until activation_roots exist or are changed"
+    activation_roots: ["optional path roots that indicate the architecture contract is adopted"]
+    roles:
+      - id: "app-shell | android-native | core-domain | core-data | core-database | core-ui | core-design-system | core-resources | core-network | core-platform | core-platform-adapter | core-permission | feature-api | feature-presentation | shared-presentation-contract | application | inbound-adapter | navigation-api | navigation-impl"
+        paths: ["platform/native/path/<context-or-feature>; ** matches zero or more package segments"]
+        modules: ["optional module id pattern"]
+        package_suffix: "optional package suffix pattern"
+        pair_with: "optional role id that must exist for the same semantic boundary"
+        forbidden: ["optional token that must not appear in this role"]
+
+  artifacts:
+    prd: "required | optional | skip"
+    adr: "required | optional | skip"
+    slice_plan: "required | optional | skip"
+
+  vocabulary:
+    # Stack-native renaming. Workflow YAML uses canonical ids (spec,
+    # decision-log); the AI substitutes vocabulary[name] when speaking to the user.
+    prd: "spec"
+    adr: "decision-log"
+
+  commit_convention:
+    style: "conventional | tagged | freeform"
+    co_author: "include | skip"
+
+  pr:
+    target_branch: "main | release | develop"
+    merge_strategy: "squash | rebase | merge"

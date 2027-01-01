@@ -161,8 +161,8 @@ export const CONTRAST_SCENARIOS = Object.freeze({
 });
 
 export const REMAINING_GAPS = Object.freeze([
-  "af-desk-server skill_mcp.rs checks grants and project bindings (check_grant, check_project_grant), but server catalog events still lack sha256, grantVersion, refId, and worker/worktree scope fields required by verifyAttemptEvidence",
-  "af-desk-server skill_mcp.rs prepare_bot_catalog_with_skipped does not accept a project parameter for bot project-isolation cases",
+  "af-desk-server skill_mcp.rs records sha256 and version on allowed read and delivered catalog events and approvalVersion for project_approved skills, but catalog events still lack grantVersion, refId, and worker/worktree scope fields required by verifyAttemptEvidence, and worker reads stay unobservable",
+  "af-desk-server skill_mcp.rs prepare_bot_catalog_with_skipped_for_project accepts a project scope, but live bot and Swarm autonomous selection across projects remains unmeasured",
   "qa-behavior-replay.mjs keeps a static provider list because test lockedCopy imports it without server-rs/crates/af-policy/src/providers.rs",
   "qa-ablation-run.mjs executes only a subset of registered providers and does not run live autonomous selection across all registered providers",
   "worker-skills-inputs.json contains synthetic session/single-project/zero-direct-pin cases only; live CLI/model selection across session, bot, and Swarm remains unmeasured",

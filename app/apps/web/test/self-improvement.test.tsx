@@ -442,7 +442,7 @@ describe("self-improvement over HTTP", () => {
     await api.forgetLesson("p/1", "l");
     const root = "/projects/p%2F1/self-improvement";
     expect(calls).toEqual([
-      [`${root}/refresh`, { mode: "auto" }],
+      [`${root}/refresh`, { mode: "retro" }],
       [`${root}/proposals/x/review`, { decision: "reject", confirmedDeviceClass: "J" }],
       ["PATCH", `${root}/proposals/x`, { status: "dismissed" }],
       ["DELETE", `${root}/lessons/l`, undefined],

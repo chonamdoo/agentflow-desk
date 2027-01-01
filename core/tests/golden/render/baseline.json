@@ -1,0 +1,15 @@
+{
+  "measured": true,
+  "est_tokens": 7821,
+  "source": "golden render corpus (incl. the §34 r1 worst-case rework render: two rejecting reviewers at the kit cap) + entry skill + review angle templates (est_tokens = ceil(bytes/4)); §35 r1 two-layer/6 (P1 verb, work.md decision and rebuttal sentences, reviewer template) re-measured; §32.x feat/1b-freeze-defaults S8 (entry skill C8 abort-restart sentence, +40) re-measured; #111 P3·P4 two-layer/7 (S2 <plan-scope> write_scope verify enforces (union of the plan's tasks), S4 absolute plan pointer pinned to plan.proposed.plan_digest, S5 handoff unavailable line, data rule names <plan-task>; golden work cases carry a plan copy) re-measured, +155; refactor@1 two-layer/8 (contract rework reasons: contract line + HEAD fail receipts; no golden case renders a contract rework, header only) re-measured, +0",
+  "render_format": "two-layer/8",
+  "corpus": {
+    "render_format": "two-layer/8",
+    "files": {
+      "plan.md": "ef79a98be5fdf4dee087e739c0bd7b5c02c29212d68dd9f8f7e1a7cbb3386cb2",
+      "work-attempt-1.md": "aff5a3914e982ef7a07faa1ff866bba757d54a26fb0ac78ca712eaa0e5e74142",
+      "work-rework-review-max.md": "31d02c820563b55f22ba1e650627615e954464747162ce7e5206330a6ff6717f",
+      "work-rework-round-1.md": "416f3e37ad25812c3c92fe0f15c98c0c79b9e1c4144da88aead86362c0e4ab81"
+    }
+  }
+}

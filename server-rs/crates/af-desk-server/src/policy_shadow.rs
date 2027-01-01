@@ -4803,7 +4803,7 @@ mod tests {
 
     #[test]
     fn record_af_start_cause_preserves_first_recorded_cause() {
-        let (_, db) = temp_db();
+        let (_dir, db) = temp_db();
         record_af_start_cause_db(&db, "req-retry", "owner_cap");
         record_af_start_cause_db(&db, "req-retry", "project_supervised");
         let (_, causes) = list_af_start_flags_db(&db, &["req-retry".to_string()]);

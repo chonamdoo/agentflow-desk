@@ -1184,7 +1184,6 @@ async fn boot_hold_blocks_rooms_qa_sessions_and_self_improvement_mutations() {
         "/api/qa-node/started",
         "/api/qa-node/jobs/req-1/android/1/started",
         "/api/projects/proj-1/self-improvement/refresh",
-        "/api/projects/proj-1/self-improvement/arch-proposals",
     ] {
         let (st, resp) =
             send_json_auth(port, "POST", path, Some(TEST_TOKEN), Some(&json!({}))).await;
