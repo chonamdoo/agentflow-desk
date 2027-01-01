@@ -203,6 +203,35 @@ fn base_lock_rejects_a_release_born_revoked() {
     base.skills.remove(0);
     let err = verify_base_lock_immutability(&born_revoked, &base).unwrap_err();
     assert_eq!(err.code(), "release_born_revoked");
+
+    let mut readded = current.clone();
+    let tdd_idx = readded
+        .skills
+        .iter()
+        .position(|s| s.id == "tdd")
+        .expect("tdd in lock");
+    let mut new_tdd = readded.skills[tdd_idx].releases[0].clone();
+    new_tdd.version = "9.9.9".to_string();
+    new_tdd.source.path = "skills/desk/tdd/9.9.9".to_string();
+    new_tdd.revoked = false;
+    readded.skills[tdd_idx].releases.push(new_tdd);
+    let err = verify_base_lock_immutability(&readded, &current).unwrap_err();
+    assert_eq!(err.code(), "core_skill_readded_to_desk");
+
+    let mut core_only_added = current.clone();
+    let mut core_only_entry = current.skills[0].clone();
+    core_only_entry.id = "agent-flow".to_string();
+    core_only_entry.releases[0].source.path = format!(
+        "skills/desk/agent-flow/{}",
+        core_only_entry.releases[0].version
+    );
+    core_only_entry.releases[0].revoked = false;
+    core_only_added.skills.push(core_only_entry);
+    let err = verify_base_lock_immutability(&core_only_added, &current).unwrap_err();
+    assert_eq!(err.code(), "core_skill_readded_to_desk");
+
+    verify_base_lock_immutability(&current, &current)
+        .expect("existing historical core-owned releases stay allowed");
 }
 
 #[cfg(unix)]
@@ -1205,6 +1234,27 @@ fn registry_builders_reject_purged_without_active_successor() {
             .code(),
         "purged_requires_revoked"
     );
+
+    let mut tdd_entry = lock
+        .skills
+        .iter()
+        .find(|s| s.id == "tdd")
+        .expect("tdd")
+        .clone();
+    for rel in &mut tdd_entry.releases {
+        rel.revoked = true;
+        rel.purged = true;
+    }
+    let core_all_purged = SkillLock {
+        schema: 1,
+        skills: vec![tdd_entry],
+    };
+    parse_skill_lock_str(&serde_json::to_string(&core_all_purged).expect("json"))
+        .expect("core-owned all-revoked skill may be purged without active successor");
+    build_reviewed_registry_with(&core_all_purged, |_, _| None)
+        .expect("registry allows core-owned all-revoked purged releases");
+    build_reviewed_registry_with_files(&core_all_purged, |_, _| None)
+        .expect("multi-file registry allows core-owned all-revoked purged releases");
 }
 
 #[test]
@@ -1358,13 +1408,24 @@ fn codebase_gardener_bundle_is_non_executable_self_contained_and_matches_lock() 
         .find("## (B) 코딩·혼합 프로젝트 보고서 형식")
         .expect("section B");
     let sec_a_lower = tpl_v2_text[sec_a_start..sec_b_start].to_ascii_lowercase();
-    for forbidden_a in ["codescopeglobs", "theo-10", "delegate-af", "git", "cargo", "npm", "pytest", "ci=true"] {
+    for forbidden_a in [
+        "codescopeglobs",
+        "theo-10",
+        "delegate-af",
+        "git",
+        "cargo",
+        "npm",
+        "pytest",
+        "ci=true",
+    ] {
         assert!(
             !sec_a_lower.contains(forbidden_a),
             "report-template.md section (A) must not contain {forbidden_a}"
         );
     }
-    assert!(tpl_v2_text[sec_a_start..sec_b_start].contains("이번 점검에서 바꿀 만한 항목이 없어요."));
+    assert!(
+        tpl_v2_text[sec_a_start..sec_b_start].contains("이번 점검에서 바꿀 만한 항목이 없어요.")
+    );
     assert!(tpl_v2_text[sec_b_start..].contains("이번 점검에서 바꿀 만한 항목이 없어요."));
     let mut cursor = 0usize;
     let mut html_blocks = 0usize;
@@ -1383,7 +1444,10 @@ fn codebase_gardener_bundle_is_non_executable_self_contained_and_matches_lock() 
         html_blocks += 1;
         cursor = end;
     }
-    assert_eq!(html_blocks, 2, "report-template.md must provide both general and coding HTML templates");
+    assert_eq!(
+        html_blocks, 2,
+        "report-template.md must provide both general and coding HTML templates"
+    );
     assert!(tpl_v2_text.contains("Strong"));
     assert!(tpl_v2_text.contains("Worth exploring"));
     assert!(tpl_v2_text.contains("Speculative"));
