@@ -729,7 +729,8 @@ export function Sidebar({
                           >
                             <span className="relative inline-flex size-8 shrink-0 items-center justify-center">
                               <BotCharacter
-                                seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                                seed={bot.avatarSeed}
+                                fallbackKey={bot.botId}
                                 state={BOT_CHARACTER[status]}
                                 size={32}
                                 ground="var(--bg)"
@@ -804,7 +805,8 @@ export function Sidebar({
                         >
                           <span className="relative inline-flex size-9 shrink-0 items-center justify-center">
                             <BotCharacter
-                              seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                              seed={bot.avatarSeed}
+                              fallbackKey={bot.botId}
                               state={BOT_CHARACTER[status]}
                               size={36}
                               ground="var(--bg)"
@@ -917,7 +919,8 @@ export function Sidebar({
                             memberBots.map((b, i) => (
                               <span key={b.botId} className={cn(i > 0 && "-ml-2")}>
                                 <BotCharacter
-                                  seed={b.avatarSeed ?? `${b.botId}:${b.displayName}`}
+                                  seed={b.avatarSeed}
+                                  fallbackKey={b.botId}
                                   state="IDLE"
                                   size={18}
                                   ground="var(--bg)"

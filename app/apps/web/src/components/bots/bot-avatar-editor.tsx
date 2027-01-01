@@ -79,7 +79,14 @@ export function BotAvatarEditor({
       >
         <div className="space-y-[var(--s4u)]">
           <div className="flex items-center gap-[var(--s3u)] rounded-[var(--r-lg)] bg-muted p-[var(--s4u)]">
-            <BotCharacter seed={draft ?? seed} size={56} state="IDLE" showPip={false} decorative />
+            <BotCharacter
+              seed={draft ?? seed}
+              fallbackKey={botId}
+              size={56}
+              state="IDLE"
+              showPip={false}
+              decorative
+            />
             <div className="min-w-0">
               <p className="truncate font-semibold">{name}</p>
               <p className="text-xs text-muted-foreground">{selected?.name ?? "기존 아바타"}</p>

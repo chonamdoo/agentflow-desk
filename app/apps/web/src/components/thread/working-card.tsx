@@ -3,7 +3,6 @@ import { useEffect, useState } from "react";
 import {
   BotCharacter,
   type BotCharacterState,
-  type BotSilhouette,
 } from "@/components/bots/bot-character";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
@@ -55,8 +54,7 @@ export interface WorkingDetails {
 export interface WorkingBotIdentity {
   readonly id?: string;
   readonly name: string;
-  readonly silhouette?: BotSilhouette;
-  readonly hue?: string;
+  readonly avatarSeed?: string | null;
   readonly state?: BotCharacterState;
 }
 
@@ -629,9 +627,8 @@ export function WorkingCard({
         {bot ? (
           <>
             <BotCharacter
-              seed={`${bot.id ?? bot.name}:${bot.name}`}
-              silhouette={bot.silhouette}
-              hue={bot.hue}
+              seed={bot.avatarSeed}
+              fallbackKey={bot.id ?? bot.name}
               state={resolveBotEyeState(effectiveStatus, bot.state)}
               size={26}
               ground="s1"

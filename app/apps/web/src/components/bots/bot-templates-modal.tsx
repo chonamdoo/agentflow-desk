@@ -378,7 +378,7 @@ export function BotTemplatesModal({
                       }`}
                     >
                       <BotCharacter
-                        seed={`${tpl.templateId}:${tpl.titleKo}`}
+                        seed={tpl.templateId}
                         state="PAUSED"
                         size={28}
                         ground="var(--s2, var(--secondary))"
