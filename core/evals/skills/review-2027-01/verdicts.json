@@ -1898,7 +1898,7 @@
    "tools/test-skills-ci-smoke.sh:374"
   ],
   "problems": [
-   "references/platform-token-mapping.md 3줄은 기준값이 저장소 정본과 일치한다고 적었지만 틀리다. 17-91줄의 색 41개(대조 스크립트로 다시 셈, 일치 1개)를 origin/main design/tokens/colors.json과 대조하니 일치가 0개다(예: dark bg는 본문 #07090f, 정본 #0d0d0e). 2026-12-26 #3437이 전체 색을 바꿨다",
+   "references/platform-token-mapping.md 3줄은 기준값이 저장소 정본과 일치한다고 적었지만 틀리다. 17-91줄의 색 41개를 origin/main design/tokens/colors.json과 대조하니 1개만 일치한다(예: dark bg는 본문 #07090f, 정본 #0d0d0e). 2026-12-26 #3437이 전체 색을 바꿨다",
    "SKILL.md 45줄의 반경 5/7/9/12/16/22는 지금 4/6/10/16/20/24다(design/tokens/primitives.json)",
    "SKILL.md 47줄의 글자 크기 hero 40/44, display 27/34는 지금 웹 기준 24/32다(design/tokens/primitives.json)",
    "SKILL.md 46줄의 간격은 9단계지만 정본은 반 칸을 더한 13단계다(design/tokens/spacing.json)",
