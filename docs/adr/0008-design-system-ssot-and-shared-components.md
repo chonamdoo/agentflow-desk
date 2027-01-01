@@ -14,9 +14,10 @@ scope: agentflow-desk (web, desk-gpui, mobile/android, mobile/ios)
 
 ## 1. 맥락 (Context)
 
-- 홈·프로젝트 대화(`thread_pane.rs`, `thread-view.tsx`)와 봇 대화(`bots_pane.rs`, `bot-workspace.tsx`), 사이드바(`task_pane.rs`, `sidebar.tsx`), 설정·모달(`main.rs`, `af_workflow_modal.rs`, `af_start_modal.rs`, `af-workflow-dialog.tsx`, `af-start-dialog.tsx`)은 동일한 상호작용 패턴을 공유한다.
-- 특정 화면 구현 파일 안에 팝업 마크업, 상태 배지 스타일, hex 색상 상수, 임의 여백 수치를 직접 복제하면 화면마다 패딩·명도·경계선·오버레이 레이어가 어긋나고 수정 시 누락이 반복된다.
-- 따라서 토큰 정의와 재사용 컴포넌트의 정본 위치를 코드 구조 수준에서 고정하고, `ADR-0001`의 레이아웃 실측 검증과 `no-comments` 규칙을 함께 집행한다.
+- 여러 화면이 같은 상호작용 패턴을 쓴다. 화면 파일 안에 팝업, 배지, 색, 여백을 직접 복제하면 화면마다 모양이 어긋나고 고칠 때 빠뜨린다.
+- 그래서 토큰과 공용 부품의 정본 위치를 정하고, `ADR-0001`의 레이아웃 실측과 주석 금지 규칙을 함께 적용한다.
+
+> 단계별 이행 기록과 린트의 세부 판정 설명은 2027-01-01에 덜어 냈다. 전문은 `git show da6736179f:docs/adr/0008-design-system-ssot-and-shared-components.md`로 본다.
 
 ---
 
@@ -69,39 +70,27 @@ scope: agentflow-desk (web, desk-gpui, mobile/android, mobile/ios)
 
 ### 3.2 GPUI 디자인 값 단일 출처와 CI 강제 (2026-12-05 개정)
 
-설계는 `design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md` §4이고, 사용자 결정은 같은 문서 §10에 있다. 사용자는 GPUI의 여백·크기·글자 크기·줄 높이·모서리·색을 전부 토큰 하나의 출처에서 가져오고, 컴포넌트가 값을 직접 쓰면 CI가 막도록 지시했다.
+사용자는 GPUI의 여백·크기·글자 크기·줄 높이·모서리·색을 토큰 한 곳에서 가져오고, 컴포넌트가 값을 직접 쓰면 CI가 막도록 지시했다. 설계는 `design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md` §4이고 사용자 결정은 같은 문서 §10에 있다.
 
-1. GPUI 컴포넌트(`experiments/desk-gpui/crates/desk-gpui/src/` 가운데 `theme.rs`와 `design_tokens.rs`를 뺀 전부)는 여백·크기·글자 크기·줄 높이·모서리·불투명도·색의 값을 직접 쓰지 않는다. 숫자 리터럴, 숫자를 담은 지역 상수, 원시 색 리터럴, 값이 이름에 든 gpui 헬퍼가 모두 해당한다.
-2. 값은 `theme.rs`의 원시 눈금과 `design_tokens.rs`의 의미 토큰에만 둔다. 같은 컨테이너의 형제 표면은 같은 `surface::*` 토큰을 참조한다.
-3. 여백 토큰은 컨테이너의 안쪽 테두리 선(padding box 가장자리)을 기준으로 정의하고, 실측 검증도 같은 기준으로 한다. 1px 테두리는 `border::HAIRLINE`으로 따로 센다.
-4. 이 규칙은 `af-adr-lint`의 `gpui-direct-design-value`가 강제한다. 예외는 그 규칙의 닫힌 목록뿐이고 자리별 예외는 없다. 옮기는 동안의 기준선 파일은 T3에서 삭제하며 다시 만들지 않는다.
+1. GPUI 컴포넌트는 여백·크기·글자 크기·줄 높이·모서리·불투명도·색의 값을 직접 쓰지 않는다. 숫자 리터럴, 숫자를 담은 지역 상수, 원시 색 리터럴, 값이 이름에 든 gpui 헬퍼가 모두 해당한다.
+2. 값은 `experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs`와 생성 파일(`generated_spacing.rs`, `generated_tokens.rs`)에만 둔다. 같은 컨테이너의 형제 표면은 같은 토큰을 참조한다.
+3. 여백은 컨테이너의 안쪽 테두리 선을 기준으로 정의하고 실측도 같은 기준으로 한다. 1px 테두리는 `border::HAIRLINE`으로 따로 센다.
+4. `af-adr-lint`의 `gpui-direct-design-value`가 강제한다. 커밋 전 `sh tools/lint-diff.sh --staged`는 추가되거나 고쳐 쓴 줄을 본다. CI 2단계의 `--check-design-tokens`는 파일 전체를 센다. 기준선 `experiments/desk-gpui/design-token-baseline.json`이 비어 있으므로 검사하는 모든 파일은 0건이어야 한다. 기준선에 항목을 다시 더하지 않는다. 예외는 규칙의 닫힌 목록뿐이고 자리별 예외는 없다.
 
-| 층 | 파일 | 내용 | 숫자 리터럴 |
-|---|---|---|---|
-| 원시 눈금 | `theme.rs` | `space`, `radius`, `type_scale`, `ThemePalette`, `motion`. T1-a에서 반 칸 `space::S0_5U`(2)·`S1_5U`(6)·`S2_5U`(10)·`S3_5U`(14)와 `border::HAIRLINE`(1)을 더한다 | 허용 |
-| 의미 토큰 | `design_tokens.rs`(T1-a에서 만든다) | `surface::*`, `control::*`, `text_role::*`, `stack::*`, `indent::*`, `dim::*`. 원시 눈금을 참조만 한다 | `dim` 모듈(컴포넌트 고유 너비·높이·상한)에서만 허용 |
-| 컴포넌트 | 그 밖의 `src` 전부 | 토큰만 참조한다 | 금지 |
+| 구분 | 내용 |
+|---|---|
+| 검사하지 않는 파일 | `theme.rs`, 생성 토큰 파일, `ui_components.rs`와 `ui_components/`, `src/gallery/`, 시험 코드 |
+| P1 | `px(…)`, `rems(…)`, `text_size(…)`, `line_height(…)`, `opacity(…)`, `size(…)`, `point(…)` 등의 인자에 든 0이 아닌 숫자 |
+| P2 | 숫자로 초기화한 같은 파일의 상수를 P1이나 P3 자리에 쓴 것 |
+| P3 | 원시 색. `rgb(…)`, `rgba(…)`, `hsl(…)`, `hsla(…)`의 숫자와 `Rgba { … }`, `Hsla { … }` |
+| P4 | 값이 이름에 든 헬퍼. 여백·크기·위치의 숫자 접미, `text_xs`부터 `text_3xl`까지, 크기별 모서리 헬퍼, 두께 2 이상의 `border*_<n>` |
+| 허용 | 0, 비율과 채움(`_full`, `_auto`, 분수, `relative(…)`, `flex_1`), 1px 테두리, 변수에서 온 값, 인덱스·배열 길이·비교 피연산자 |
 
-- **눈금 밖의 값.** 지금 코드에 있는 눈금 밖 글자 크기(11.5, 10.5 등)와 홀수 여백은 옮기는 동안만 `type_scale::legacy`, `space::legacy`에 이름을 준다. 값은 그대로 두고 이름만 주는 임시 장치다. 어느 눈금 단계로 당길지는 T2 착수 때 정하고, T2가 끝나면 `legacy` 모듈을 지운다. T3부터 린트가 `legacy::` 참조를 막는다.
-- **규칙의 대상.** `experiments/desk-gpui/crates/desk-gpui/src/**`의 `.rs` 파일 가운데 `theme.rs`, `design_tokens.rs`의 `dim` 모듈, `src/gallery/**`, 시험 코드(`#[cfg(test)]` 범위, 시험 경로)를 뺀 전부다. 색 규칙(`ADR-0008-DESIGN-SYSTEM-SSOT`)이 빼 주는 `ui_components.rs`와 `ui_components/`는 T3부터 대상에 넣는다.
-- **잡는 것.** P1–P3는 `syn` 구문 트리 순회로 분류하고(구문 분석에 실패한 파일이나 매크로 본문만 기존 토큰 분류기로 폴백한다), P4는 렉서 기준으로 본다. 문자열과 주석 안은 보지 않는다.
-  - **P1** `px(…)`, `rems(…)`, `Rems(…)`, `Pixels::from(…)`, `text_size(…)`, `line_height(…)`, `opacity(…)`, `size(…)`, `point(…)` 인자 안의 0이 아닌 숫자 리터럴. 여러 줄에 걸친 인자, 블록·`match`·`loop` 안의 값, 시프트 피연산자(`1 << 4`)도 본다. `px(space::S2U * 2.0)`, `text_size(px(h) * 2.0)`도 걸린다. `gpui`가 아닌 경로로 부른 같은 이름의 함수(`RenderImage::size`)는 대상이 아니다. 이 경로 예외는 P1에만 있다. 함수 선언의 이름(`fn size(buf: [u8; N])`)은 호출이 아니므로 P1·P3 모두 대상이 아니다. `Pixels`의 필드는 `pub(crate)`라 `Pixels(…)` 생성자는 앱에서 쓸 수 없어 목록에 없다.
-  - **P2** 같은 파일의 `const`/`static`이 숫자 리터럴로 초기화되고, 그 이름(경로 없이, 또는 `Self::`·`self::`로)이 P1 또는 P3의 인자 자리에 쓰인 것. P1 자리에서는 0이 아닌 리터럴로 초기화한 상수만 세고(E1), P3 자리에서는 0도 색이므로 `const BLACK: u32 = 0x000000;`도 센다. 초기값 안의 인덱스·배열 길이·비교 피연산자(E5)는 세지 않는다. 이름이 `_`인 `const`는 세지 않는다. 초기값이 `=` 다음 줄에 있어도 그 리터럴 줄만 바뀌면 걸린다. `design_tokens.rs`에서는 `dim` 모듈 밖의 0이 아닌 숫자 리터럴 전부(배열·`return`·레이블 블록의 `break 'a [..]` 값, 시프트 식 포함).
-  - **P3** 원시 색: `rgb(…)`, `rgba(…)`, `hsl(…)`, `hsla(…)` 인자 안의 숫자 리터럴. 색 값뿐 아니라 그 안의 문턱값도 본다(조건식과 `match` 갈래의 값, 범위, 시프트, 여러 줄 인자 포함, 경로를 붙여 불러도 같다). 비교·범위·패턴 피연산자는 255 이하의 십진 정수일 때만 E5로 빠지고, `0x` 리터럴과 실수는 비교 피연산자여도 센다. `Rgba { … }`, `Hsla { … }` 구조체 리터럴도 원시 색이다. 메서드 `.rgb(…)`, 함수 선언 `fn rgba(…)`, 패턴 자리는 값을 만들지 않으므로 대상이 아니다. 패턴 자리는 `let`·`if let`·`for … in`의 패턴, 문장 첫머리의 구조 분해 대입(`Rgba { r, .. } = c;`), `match` 갈래(`c @`·`ref c @`·속성 `#[..]`·맨 앞 `|`가 붙은 갈래 포함)와 가드가 붙은 갈래(`Rgba { a, .. } if a > 0.5 =>`), `matches!(값, 패턴)`의 둘째 인자, 함수·클로저 인자 패턴, 또는 패턴(`Rgba { .. } | Rgba { .. }`)의 각 갈래, 그리고 이들 안에서 튜플·튜플 구조체·슬라이스·구조체 필드로 감싼 패턴(`Some(Rgba { .. })`, `(Hsla { .. }, _)`, `Theme { accent: Rgba { .. } }`)이다. 함수 호출·인덱스·블록·`match` 본문 안이나 가드 식(`matches!`의 `if` 가드 포함) 안의 구조체 리터럴은 값으로 센다. 여러 줄 색 호출은 호출 하나당 위반 하나로 세며, 바뀐 줄이 그 호출의 어느 리터럴 줄이어도 걸린다. 위반 메시지는 그 호출에서 바뀐 줄에 걸린 첫 리터럴을 적는다. 같은 호출 안의 지역 상수(P2)도 이 위반 하나에 묶인다.
-  - **P4** 값이 이름에 든 gpui 헬퍼: 여백·크기·위치(`p*`, `m*`, `gap*`, `w`, `h`, `size`, `min_*`, `max_*`, `top`, `left`, `right`, `bottom`, `inset`)의 숫자 접미(`_2`, `_3p5`, `_px` 등), `text_xs`~`text_3xl`, `rounded_xs`~`rounded_3xl`(모서리별 변형 포함), 두께 2 이상의 `border*_<n>`.
-- **닫힌 예외.**
-  - **E1** 0: `px(0.0)`, `px(0.)`, 접미 `_0`.
-  - **E2** 비율·채움: `_full`, `_auto`, 분수 접미(`w_1_2` 등), `relative(…)`, `flex_1`, `rounded_none`.
-  - **E3** `border_1`, `border_{t,b,l,r,x,y}_1`. 1px 선 하나뿐인 닫힌 집합이라 `border::HAIRLINE`과 같은 뜻으로 보고 허용한다(사용자 결정 6).
-  - **E4** 변수에서 온 값(`px(width)`). 리터럴이 아니므로 대상이 아니다. 창 크기, 드래그 위치, 측정값이 여기 든다. 계산 결과가 눈금을 벗어나는지는 갤러리의 `L08 token-value`(설계 §3.3, G 슬라이스)가 본다.
-  - **E5** 값이 아닌 숫자: 인덱스(`widths[1]`), 배열 길이(`[f32; 4]`), 비교·범위·패턴 피연산자(`if n > 1`, `1 =>`, `0..3`. P3 자리에서는 255 이하의 십진 정수만), 이미지 프레임 번호(`image.size(0)`처럼 메서드 `.size`의 유일한 인자), 튜플 필드(`pair.1`).
-- **알려진 빈틈.** 리터럴에서 바로 바꾸는 `23.0.into()`, `let w: Pixels = 23.0.into()`는 대상 함수 이름이 없어 이 규칙이 보지 못한다. 갤러리의 `L08 token-value`가 렌더 결과로 잡는다.
+자세한 판정은 `server-rs/crates/af-adr-lint/src/design_values.rs`와 그 시험이 정본이다.
 
-| 단계 | 검사 범위 | 강제 위치 |
-|---|---|---|
-| T0-a(이 개정) | 추가된 줄. 빚이 남은 파일에서도 새 줄과 고쳐 쓴 줄에는 직접 값을 쓸 수 없다 | 커밋 전 `sh tools/lint-diff.sh --staged`, CI 2단계의 diff 검사 |
-| T0-b | 파일 전체. 파일별·패턴별 건수가 `experiments/desk-gpui/design-token-baseline.json`을 넘거나 기준 커밋보다 늘면 실패하고, 기준선에 없는 파일은 0건이어야 한다 | `--check-design-tokens`, `tools/check-adr-ci.sh` 2단계 |
-| T3(엄격 전환) | 기준선 파일 삭제 뒤 전체 0건. 기준선 파일이 다시 생기면 `af-adr-lint` 자체 시험이 실패한다 | 같은 자리 |
+- **눈금 밖의 값.** 눈금에 없는 기존 값은 `theme.rs`의 `legacy` 모듈에 이름만 주었다. 임시 장치다. 눈금으로 모두 옮기면 `legacy` 모듈을 지운다.
+- **남은 일.** `legacy` 참조 금지와 `ui_components`의 예외 삭제는 아직 없다. 둘이 끝나면 빈 기준선 파일과 그것을 읽는 코드를 지운다.
+- **알려진 빈틈.** `let w: Pixels = 23.0.into()`처럼 함수 이름 없이 바꾸는 값은 이 규칙이 보지 못한다. 계산 결과가 눈금을 벗어나는지는 갤러리의 `L08`이 본다([`ADR-0026`](0026-gpui-screen-gallery-and-layout-gate.md)).
 
 ### 3.3 4플랫폼 공통 여백 원본 · Rust 생성기 · 신규 직접값 차단 (2026-12-13 개정)
 
@@ -118,7 +107,7 @@ Web, GPUI, Android, iOS 네 플랫폼이 같은 4px 기반 여백 눈금을 공�
 | iOS | `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowSpace.swift` | `Theme.swift`의 `AgentFlowSpace`가 `u0_5`..`u9`로 참조 (기존 `u1`..`u9` 유지) |
 
 3. **CI 불일치 및 연결 계층 우회 차단:** `tools/check-adr-ci.sh` Stage 10이 `af-desk-tools gen-spacing-tokens --repo-root <ROOT> --check`를 실행한다. `design/tokens/spacing.json`과 4플랫폼 생성물 중 하나라도 다르거나 누락되거나, 연결 계층(`index.css` `@import` 누락·`--s*u` 수동 재선언, `theme.rs`·`AgentFlowTheme.kt`·`Theme.swift`의 생성물 위임 깨짐)이 수동 덮어쓰기되면 CI가 즉시 실패한다.
-4. **4플랫폼 신규 여백 직접값 diff 차단 (`af-adr-lint`):** 기존 기준선(`experiments/desk-gpui/design-token-baseline.json`)은 확대하지 않으며, 새로 추가하거나 고쳐 쓴 줄의 직접 여백 수치를 아래 규칙으로 차단한다.
+4. **4플랫폼 신규 여백 직접값 diff 차단 (`af-adr-lint`):** 새로 추가하거나 고쳐 쓴 줄의 직접 여백 수치를 아래 규칙으로 차단한다.
    - **GPUI (`gpui-direct-design-value`):** §3.2 규칙을 유지하고 `generated_spacing.rs`를 `theme.rs`와 함께 SSOT 파일로 인정한다(`theme.rs` 내부 `#[path = "generated_spacing.rs"]` 연결 및 `generated_spacing::SPACE_SCALE` 위임).
    - **Web (`web-direct-spacing-value`):** `app/apps/web/src/`의 TS/TSX 추가 줄에서 구문 기반 클래스 소비 추출(`className`/`class`/`*ClassName` JSX 속성, DOM `.className`/`.classList`, `cn`/`clsx`/`classNames`/`twMerge`/`twJoin`/`cva` 호출 및 렉시컬 스코프 내 정적 바인딩 추적)과 순수 Rust 여백 토큰 판정을 분리해, 임의 여백 클래스(`p-[17px]`, `gap-[11px]`, `[padding:17px]` 등)와 13단계(`0, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 72px`) 밖의 모든 비눈금 Tailwind 숫자 유틸리티(`p-4.25`, `p-7`, `gap-11`, `p-100`, `p-px` 등 — 표준 9단계·반 칸 4종 유틸리티 `0.5/1/1.5/2/2.5/3/3.5/4/5/6/8/12/18`은 허용)를 차단한다. 동시에 `style={...}`·`CSSProperties` inline style 및 `.style.<prop> =` 정적 여백(여러 줄 RHS·삼항·렉시컬 지역 상수 포함), 그리고 `index.css` 포함 웹 CSS(`generated-spacing.css` 제외) 추가 줄의 직접 px/rem 여백 선언을 차단한다. 닫힌 예외는 `0`/`0px`, `auto`, `var(--*)`, `env(safe-area-inset-*)`뿐이며, 미사용 문자열 바인딩·비클래스 JSX 속성(`name="p-7"`, `id="pr-1040"` 등)·일반 문구·`style={...}` 밖 일반 옵션 객체(`shift({ padding: 8 })` 등)는 대상에서 제외한다.
    - **Android (`android-direct-spacing-value`):** `mobile/android/`의 Kotlin 추가 줄(SSOT 파일과 테스트 제외)에서 `padding(12.dp)`, `Dp(12f)`, `absolutePadding(...)`, `PaddingValues(...)`, `spacedBy(8.dp)`, `Spacer(...height/width/size/requiredHeight/requiredWidth/requiredSize(...))`, 명명된 여백 인자(`spacing = 8.dp` 등)와 이를 참조하는 지역 상수(`val pad = 12.dp`)의 0이 아닌 dp 리터럴을 차단한다. 닫힌 예외는 `0`, 모서리 반경(radius), 테두리(border), 아이콘 크기(icon), 접근성 터치 최소 크기(`44`/`48`), `WindowInsets(...)` 괄호 범위뿐이다.

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,9 +12,12 @@ use af_protocol::pm_delegation::{
 use af_redact::{
     is_sensitive_json_key, redact_sensitive_text_untruncated, redacted_marker, scan_secret_spans,
 };
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
 
 use crate::agy_account::{
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, AgyAccountIdentity, AgyAcpConnectionBinding,
@@ -48,6 +52,7 @@ use crate::providers::{
     OrchestrationTransport, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
     SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
 };
+use crate::tool_approvals::{LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext};
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
 pub const AGY_ACP_ARGS: [&str; 3] = ["acp", "--stdio", "--process-per-session"];
@@ -70,6 +75,7 @@ pub(crate) const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_ACP_ERROR_CHARS: usize = 2000;
 const MAX_SEEN_TOOL_CALLS: usize = 256;
 const MAX_TOOL_CALL_ID_CHARS: usize = 256;
+const MAX_WAITING_APPROVALS: usize = 32;
 const ACP_STOP_REASONS: [&str; 5] = [
     "end_turn",
     "max_tokens",
@@ -2065,13 +2071,54 @@ impl CancelSessionReport {
     }
 }
 
-fn cancelled_permission_reply(request_id: &Value) -> String {
+fn permission_reply(request_id: &Value, outcome: &Value) -> String {
     json!({
         "jsonrpc": "2.0",
         "id": request_id,
-        "result": { "outcome": { "outcome": "cancelled" } },
+        "result": { "outcome": outcome },
     })
     .to_string()
+}
+
+fn cancelled_permission_reply(request_id: &Value) -> String {
+    permission_reply(request_id, &json!({ "outcome": "cancelled" }))
+}
+
+struct SettledApproval {
+    request_id: Value,
+    params: Value,
+    verdict: ToolApprovalVerdict,
+}
+
+type ApprovalWait = Pin<Box<dyn Future<Output = SettledApproval> + Send>>;
+
+fn wait_for_approval(
+    ctx: TurnToolApprovalContext,
+    request_id: Value,
+    params: Value,
+    stop: watch::Receiver<bool>,
+) -> ApprovalWait {
+    Box::pin(async move {
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let (approval_request_id, tool_name, acp_kind, tool_input) =
+            extract_acp_tool_approval_fields(&request_id, tool_call);
+        let verdict = ctx
+            .request_approval(
+                LiveToolApprovalInput {
+                    request_id: &approval_request_id,
+                    tool_name: &tool_name,
+                    acp_kind: acp_kind.as_deref(),
+                    tool_input: &tool_input,
+                },
+                Some(stop),
+            )
+            .await;
+        SettledApproval {
+            request_id,
+            params,
+            verdict,
+        }
+    })
 }
 
 struct TurnState<F> {
@@ -2093,6 +2140,8 @@ struct TurnState<F> {
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
     permission_rpcs: Vec<(Value, PermissionRpcState)>,
+    waiting_approvals: FuturesUnordered<ApprovalWait>,
+    approval_stop: watch::Sender<bool>,
     skill_mcp: Option<SkillMcpAttachment>,
     external_mcp: Option<ExternalMcpAttachment>,
     session_id: Option<String>,
@@ -2162,6 +2211,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_approval: None,
             last_permission_denied_by_user: false,
             permission_rpcs: Vec::new(),
+            waiting_approvals: FuturesUnordered::new(),
+            approval_stop: watch::Sender::new(false),
             skill_mcp: None,
             external_mcp: None,
             session_id: None,
@@ -2750,7 +2801,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn record_pending_permission(&mut self, request_id: &Value) {
-        if !self.permission_rpcs.iter().any(|(id, _)| id == request_id) {
+        if !self.is_known_permission(request_id) {
             self.permission_rpcs
                 .push((request_id.clone(), PermissionRpcState::Pending));
         }
@@ -2782,6 +2833,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
+    fn is_known_permission(&self, request_id: &Value) -> bool {
+        self.permission_rpcs.iter().any(|(id, _)| id == request_id)
+    }
+
     fn is_permission_reply_started_or_replied(&self, request_id: &Value) -> bool {
         self.permission_rpcs.iter().any(|(id, status)| {
             id == request_id
@@ -2806,12 +2861,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .collect()
     }
 
-    async fn answer_request_async(
+    fn answer_or_wait(
         &mut self,
         request_id: &Value,
         method: &str,
         params: &Value,
-    ) -> String {
+    ) -> Option<String> {
         let supervised_request = method == "session/request_permission"
             && self.permission_policy == TurnPermissionPolicy::Supervised
             && !self.cancelling
@@ -2844,47 +2899,39 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 .is_none_or(|s| s.trim().is_empty())
             {
                 select_permission(params, &REJECT_ONCE_ONLY)
-            } else if let Some(ctx) = &self.tool_approval {
-                let (req_id, tool_name, acp_kind, tool_input) =
-                    extract_acp_tool_approval_fields(request_id, tool_call);
-                match ctx
-                    .request_approval(
-                        crate::tool_approvals::LiveToolApprovalInput {
-                            request_id: &req_id,
-                            tool_name: &tool_name,
-                            acp_kind: acp_kind.as_deref(),
-                            tool_input: &tool_input,
-                        },
-                        None,
-                    )
-                    .await
-                {
-                    crate::tool_approvals::ToolApprovalVerdict::Allow => {
-                        select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
-                    }
-                    crate::tool_approvals::ToolApprovalVerdict::DeniedByUser { .. } => {
-                        let outcome = select_permission(params, &REJECT_ONCE_ONLY);
-                        self.last_permission_denied_by_user = outcome["outcome"] == "selected";
-                        outcome
-                    }
-                    crate::tool_approvals::ToolApprovalVerdict::Deny { .. } => {
-                        select_permission(params, &REJECT_ONCE_ONLY)
-                    }
-                    crate::tool_approvals::ToolApprovalVerdict::Cancelled => {
-                        json!({ "outcome": "cancelled" })
-                    }
-                }
+            } else if let Some(ctx) = &self.tool_approval
+                && self.waiting_approvals.len() < MAX_WAITING_APPROVALS
+            {
+                self.waiting_approvals.push(wait_for_approval(
+                    ctx.clone(),
+                    request_id.clone(),
+                    params.clone(),
+                    self.approval_stop.subscribe(),
+                ));
+                return None;
             } else {
                 select_permission(params, &REJECT_ONCE_ONLY)
             };
-            return json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": { "outcome": outcome },
-            })
-            .to_string();
+            return Some(permission_reply(request_id, &outcome));
         }
-        self.answer_request(request_id, method, params)
+        Some(self.answer_request(request_id, method, params))
+    }
+
+    fn settle_approval(&mut self, settled: &SettledApproval) -> String {
+        let params = &settled.params;
+        let outcome = match settled.verdict {
+            ToolApprovalVerdict::Allow => select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE),
+            ToolApprovalVerdict::DeniedByUser { .. } | ToolApprovalVerdict::Deny { .. } => {
+                select_permission(params, &REJECT_ONCE_ONLY)
+            }
+            ToolApprovalVerdict::Cancelled => json!({ "outcome": "cancelled" }),
+        };
+        if matches!(settled.verdict, ToolApprovalVerdict::DeniedByUser { .. })
+            && outcome["outcome"] == "selected"
+        {
+            self.last_permission_denied_by_user = true;
+        }
+        permission_reply(&settled.request_id, &outcome)
     }
 
     fn answer_request(&self, request_id: &Value, method: &str, params: &Value) -> String {
@@ -3429,6 +3476,30 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         writer.flush().await.map_err(|_| AcpFailure::Exited)
     }
 
+    async fn write_permission_reply<F: FnMut(CliProgressSignal)>(
+        &mut self,
+        state: &mut TurnState<F>,
+        request_id: &Value,
+        reply: &str,
+    ) -> Result<(), AcpFailure> {
+        state.begin_permission_reply(request_id);
+        self.write_line(reply).await?;
+        state.mark_permission_replied(request_id);
+        Ok(())
+    }
+
+    async fn cancel_pending_permissions<F: FnMut(CliProgressSignal)>(
+        &mut self,
+        state: &mut TurnState<F>,
+    ) -> Result<(), AcpFailure> {
+        for request_id in state.pending_permission_ids() {
+            let reply = cancelled_permission_reply(&request_id);
+            self.write_permission_reply(state, &request_id, &reply)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn request<F: FnMut(CliProgressSignal)>(
         &mut self,
         method: &str,
@@ -3460,7 +3531,8 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         let mut last_activity = tokio::time::Instant::now();
         loop {
             let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());
-            if remaining.is_zero() {
+            let waiting_for_user = !state.waiting_approvals.is_empty();
+            if remaining.is_zero() && !waiting_for_user {
                 return Err(AcpFailure::Protocol(format!(
                     "Antigravity 응답이 {}초 동안 출력 없이 멈췄습니다",
                     inactivity_limit.as_secs()
@@ -3476,11 +3548,17 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 ) => {
                     line.inspect_err(|_| state.mark_incomplete_file_stream())?
                 }
+                Some(settled) = state.waiting_approvals.next() => {
+                    last_activity = tokio::time::Instant::now();
+                    let reply = state.settle_approval(&settled);
+                    self.write_permission_reply(state, &settled.request_id, &reply).await?;
+                    continue;
+                }
                 _ = self.heartbeat.tick() => {
                     state.emit_heartbeat();
                     continue;
                 }
-                _ = tokio::time::sleep(remaining) => {
+                _ = tokio::time::sleep(remaining), if !waiting_for_user => {
                     return Err(AcpFailure::Protocol(format!(
                         "Antigravity 응답이 {}초 동안 출력 없이 멈췄습니다",
                         inactivity_limit.as_secs()
@@ -3503,21 +3581,21 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                     Some(request_id) => {
                         let is_permission = incoming_method == "session/request_permission";
                         if is_permission {
-                            if state.is_permission_reply_started_or_replied(request_id) {
+                            if state.is_known_permission(request_id) {
                                 continue;
                             }
                             state.record_pending_permission(request_id);
                         }
-                        let reply = state
-                            .answer_request_async(request_id, incoming_method, &incoming_params)
-                            .await;
-                        last_activity = tokio::time::Instant::now();
+                        let Some(reply) =
+                            state.answer_or_wait(request_id, incoming_method, &incoming_params)
+                        else {
+                            continue;
+                        };
                         if is_permission {
-                            state.begin_permission_reply(request_id);
-                        }
-                        self.write_line(&reply).await?;
-                        if is_permission {
-                            state.mark_permission_replied(request_id);
+                            self.write_permission_reply(state, request_id, &reply)
+                                .await?;
+                        } else {
+                            self.write_line(&reply).await?;
                         }
                     }
                     None => state.handle_notification_with_history_state(
@@ -3620,9 +3698,8 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         if !self.partial.is_empty() || !self.reader.buffer().is_empty() {
             state.mark_incomplete_file_stream();
         }
-        let pending_ids = state.pending_permission_ids();
         let session_id = state.session_id.clone();
-        if session_id.is_none() && pending_ids.is_empty() {
+        if session_id.is_none() && state.pending_permission_ids().is_empty() {
             return finish_cancel_report(state, true, false, None);
         }
         let prompt_id = self.next_id.saturating_sub(1);
@@ -3639,18 +3716,10 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 failure_reason = Some("session/cancel 전송 실패");
                 return;
             }
-            for request_id in &pending_ids {
-                if state.is_permission_reply_started_or_replied(request_id) {
-                    continue;
-                }
-                state.begin_permission_reply(request_id);
-                let reply = cancelled_permission_reply(request_id);
-                if self.write_line(&reply).await.is_err() {
-                    io_ok = false;
-                    failure_reason = Some("cancelled 응답 전송 실패");
-                    return;
-                }
-                state.mark_permission_replied(request_id);
+            if self.cancel_pending_permissions(state).await.is_err() {
+                io_ok = false;
+                failure_reason = Some("cancelled 응답 전송 실패");
+                return;
             }
             if session_id.is_none() {
                 return;
@@ -3730,7 +3799,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
     }
 
     async fn close_session<F: FnMut(CliProgressSignal)>(&mut self, state: &mut TurnState<F>) {
-        if !state.capabilities.can_close {
+        let answered =
+            tokio::time::timeout(SESSION_CLOSE_GRACE, self.cancel_pending_permissions(state)).await;
+        if !matches!(answered, Ok(Ok(()))) || !state.capabilities.can_close {
             return;
         }
         let Some(session_id) = state.session_id.clone() else {
@@ -5891,6 +5962,15 @@ where
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },
     };
+    state.approval_stop.send_replace(true);
+    if matches!(
+        outcome,
+        Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut)
+    ) && let Some(ctx) = &request.tool_approval
+    {
+        ctx.expire_all_pending_for_turn("turn_cancelled").await;
+    }
+    while state.waiting_approvals.next().await.is_some() {}
     let should_block_history = match state.pending_identity_rejection {
         PendingIdentityRejection::None => false,
         PendingIdentityRejection::ConfirmedDifferent => true,
@@ -5911,9 +5991,6 @@ where
     match &outcome {
         Ok(_) => conn.close_session(&mut state).await,
         Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut) => {
-            if let Some(ctx) = &request.tool_approval {
-                ctx.expire_all_pending_for_turn("turn_cancelled").await;
-            }
             let cancel_report = conn.cancel_session(&mut state, SESSION_CANCEL_GRACE).await;
             cancel_permission_detail = cancel_report.format_unreplied_detail();
             if cancel_report.allows_close_session() {
@@ -7926,6 +8003,7 @@ done
             public_project_id: None,
             cwd: Some(cwd.to_path_buf()),
             execution_cwd: Some(cwd.to_path_buf()),
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         (db, ctx, sess.id)
     }
@@ -8350,6 +8428,7 @@ done
             public_project_id: None,
             cwd: Some(dir.clone()),
             execution_cwd: Some(dir.clone()),
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
 
         let log2 = dir.join("race-2.log");
@@ -13428,12 +13507,12 @@ done
 
             let async_read: Value = serde_json::from_str(
                 &state
-                    .answer_request_async(
+                    .answer_or_wait(
                         &json!(1),
                         "session/request_permission",
                         &make_req("read", &staged_skill),
                     )
-                    .await,
+                    .expect("answered at once"),
             )
             .expect("json");
             assert_eq!(
@@ -13444,12 +13523,12 @@ done
             for write_kind in ["edit", "write"] {
                 let async_write: Value = serde_json::from_str(
                     &state
-                        .answer_request_async(
+                        .answer_or_wait(
                             &json!(2),
                             "session/request_permission",
                             &make_req(write_kind, &staged_skill),
                         )
-                        .await,
+                        .expect("answered at once"),
                 )
                 .expect("json");
                 assert_eq!(
