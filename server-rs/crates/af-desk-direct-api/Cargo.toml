@@ -18,6 +18,7 @@ test-support = ["af-desk-core/test-support"]
 af-desk-core = { path = "../af-desk-core" }
 af-desk-db = { path = "../af-desk-db" }
 af-policy = { path = "../af-policy" }
+af-redact = { path = "../af-redact" }
 af-vault = { path = "../af-vault" }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
