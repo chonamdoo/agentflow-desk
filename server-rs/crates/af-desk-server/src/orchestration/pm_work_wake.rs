@@ -191,6 +191,13 @@ impl PmWakes {
         }
     }
 
+    fn is_telling(&self, session_id: &str) -> bool {
+        self.telling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(session_id)
+    }
+
     fn gathering_since(&self, session_id: &str) -> Instant {
         *self
             .gathering
@@ -265,7 +272,7 @@ impl WorkSupervisor {
         {
             return false;
         }
-        if waited < config.window || self.is_stopping() {
+        if wakes.is_telling(parent) || waited < config.window || self.is_stopping() {
             return true;
         }
         wakes.stop_gathering(parent);
