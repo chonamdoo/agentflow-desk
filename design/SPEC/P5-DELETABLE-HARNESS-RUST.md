@@ -8,7 +8,7 @@
   - 코딩 실행·상태 변경·원장·종료·보류 계약의 유일한 정본은 [`CONTRACTS.md`](CONTRACTS.md)다.
   - 비코딩 봇 플랫폼 전역 불변식 `I1`–`I10`과 Electron 메모리 규율 `E1`–`E3`, `E5`의 정본은 [`P4-BOT-PLATFORM.md`](P4-BOT-PLATFORM.md)다(**`E4`는 `P4-BOT-PLATFORM.md`에 독립 정의가 없어 본 문서에서 미검증으로 유지한다**).
   - 코드 품질·설계·`no-comments` 원칙은 [`docs/adr/0001-coding-and-design-principles.md`](../../docs/adr/0001-coding-and-design-principles.md), Stage 3 소유자 승인 결정(`C-1`–`C-4`, `D-T1`–`D-T5`, Dual MCP, Rust/TS 경계, Ship & Unship, Anti-Slop, Review Alpha)은 [`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`](../../docs/adr/0002-deletable-harness-working-bots-and-rust-core.md)에 기록한다.
-  - 설계 근거 및 갭 리뷰 원문은 [`notes/p5-full-design-fable52.md`](notes/p5-full-design-fable52.md)와 [`notes/p5-gap-review-astra62.md`](notes/p5-gap-review-astra62.md)에 보존한다.
+  - 설계 근거와 갭 리뷰 원문은 저장소에서 뺐다. 커밋 `1a4ca4daee`의 `design/SPEC/notes/`에 있다.
 - **클린룸 및 라이선스 원칙:** 모든 외부 참조는 공개 OSS 저장소·표준 문서(`getpaseo/paseo` Apache-2.0, `elie222/rakazo` Apache-2.0, `dmmulroy/anti-slop` MIT, Dex Horthy 12 Rules, MCP `2025-11-25`·`2026-07-28` 사양, Jediah Katz AI Engineer NYC 공개 발표 정리)로만 제한한다. 외부 에이전트 CLI를 확장 런타임으로 spawn하지 않으며(외부 런타임 프로세스 0개), `app/**` 및 `extensions/**` 제품 카피·주석에 영감 출처 제품명을 넣지 않는다.
 
 ---

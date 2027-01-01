@@ -4,7 +4,7 @@
 
 - 설계: [docs/design/agent-flow-v2-design.md](docs/design/agent-flow-v2-design.md)
 - 원본 에픽(사본): [docs/epic/origin-agent-flow-468.md](docs/epic/origin-agent-flow-468.md)
-- 적대적 리뷰 12건: [docs/reviews/](docs/reviews/)
+- 설계 정본이 인용하는 리뷰: [docs/reviews/](docs/reviews/)
 - 실험 중간 결과: [docs/references/](docs/references/)
 - v1 참조 자산(회귀 원장·guard 923개·PR/이슈 인덱스·workflows·hooks·skills, b421c977 고정): [references/v1@b421c977/](references/v1@b421c977/)
 
@@ -20,7 +20,7 @@
 
 ## 상태
 
-구현·검증 진행 중이다. #74의 승인·takeover 단일 action receipt와 로컬 검증 범위는 [구현 후속 기록](docs/reviews/issue74-redelivery-2026-11-04/COMMAND_IMPLEMENTATION.md)을 따른다. 이 경계의 검증을 전체 제품·managed 실행·배포 완료로 취급하지 않는다.
+구현·검증 진행 중이다. #74의 승인·takeover 단일 action receipt는 [설계 정본의 "단일 action receipt" 항목](docs/design/agent-flow-v2-design.md#L224)을 따른다. 이 경계의 검증을 전체 제품·managed 실행·배포 완료로 취급하지 않는다.
 
 ## 개발 환경
 
