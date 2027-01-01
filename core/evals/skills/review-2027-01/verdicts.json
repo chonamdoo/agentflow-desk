@@ -2875,7 +2875,7 @@
    "심각도 이름이 네 가지로 갈린다: 이 스킬 `critical/high/medium`, assets/schemas/review-verdict.schema.json `blocker/major/minor/nit`, assets/templates/_shared/review/correctness.md `must-fix/should-fix/note`, Desk 스킬 `blocking/advisory/unverified`.",
    "53행의 ADR-0001은 키트를 설치한 사용자 저장소에 없다."
   ],
-  "reason": "합친 판이 가장 많이 찾았지만 미리 정한 기준을 모두 만족하지 못했다(RESULTS.md). 새 사례로 확인한 뒤 정한다."
+  "reason": "합친 판이 새 버그 8건에서 스킬 없음보다 낫다는 근거가 없다(RESULTS.md 추가 확인). 지금 판을 쓴다."
  },
  {
   "skill": "codebase-design",
@@ -3057,7 +3057,7 @@
    "심각도 이름이 저장소 REVIEW.md의 `blocking/major/minor/pre_existing`과 다르다.",
    "12행이 coding-and-review-principles를 읽으라고 하므로 두 스킬을 함께 옮겨야 한다."
   ],
-  "reason": "합친 판이 가장 많이 찾았지만 미리 정한 기준을 모두 만족하지 못했다(RESULTS.md). 새 사례로 확인한 뒤 정한다."
+  "reason": "합친 판이 새 버그 8건에서 스킬 없음보다 낫다는 근거가 없다(RESULTS.md 추가 확인). 지금 판을 쓴다."
  },
  {
   "skill": "codebase-design",
