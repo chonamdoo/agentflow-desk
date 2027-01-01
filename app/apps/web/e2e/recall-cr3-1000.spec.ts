@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, type Request, type Response, test } from "@playwright/test";
 import { expectComposerValue } from "./support/composer";
@@ -33,9 +33,14 @@ async function ok<T>(server: E2eServer, page: Page, method: string, path: string
 }
 
 function setFlags(server: E2eServer, quote: boolean, approvedRecall = false) {
+  const path = join(server.home, "settings.json");
+  const saved = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
   writeFileSync(
-    join(server.home, "settings.json"),
-    JSON.stringify({ sessions: { conversationQuote: quote, approvedRecall } }),
+    path,
+    JSON.stringify({
+      ...saved,
+      sessions: { ...saved.sessions, conversationQuote: quote, approvedRecall },
+    }),
   );
 }
 
@@ -239,6 +244,117 @@ test("persistent memory routes fail closed on this server and the screens say wh
   );
   await capture(page, "wide-5-settings-memory-off");
   await page.close();
+});
+
+test("a memory left out of the next chat survives a reload, and a held send says why above the message box", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  setFlags(server, true, true);
+  const setup = await browser.newPage();
+  await setup.goto(server.launchUrl);
+  const found = await ok<{ hits: { sessionId: string; itemId: string }[] }>(
+    server,
+    setup,
+    "GET",
+    "/search/transcripts?q=CR3-원문&speaker=owner",
+  );
+  const { sessionId, itemId } = found.hits[0] ?? { sessionId: "", itemId: "" };
+  const original = await ok<{ contentRevision: number; contentSha256: string }>(
+    server,
+    setup,
+    "GET",
+    `/sessions/${sessionId}/items/${itemId}/source`,
+  );
+  const approved = await ok<{ memory: { memoryId: string } }>(
+    server,
+    setup,
+    "POST",
+    "/recall/memories",
+    {
+      sessionId,
+      itemId,
+      contentRevision: original.contentRevision,
+      contentSha256: original.contentSha256,
+    },
+  );
+  const id = approved.memory.memoryId;
+
+  for (const layout of [
+    { name: "wide-light", viewport: { width: 1440, height: 900 }, theme: "light" },
+    { name: "wide-dark", viewport: { width: 1440, height: 900 }, theme: "dark" },
+    { name: "narrow-light", viewport: { width: 390, height: 844 }, theme: "light" },
+    { name: "narrow-dark", viewport: { width: 390, height: 844 }, theme: "dark" },
+  ] as const) {
+    await test.step(layout.name, async () => {
+      const context = await browser.newContext({
+        viewport: layout.viewport,
+        colorScheme: layout.theme,
+      });
+      const page = await context.newPage();
+      await page.goto(server.launchUrl);
+      await page.goto(`${server.url}/projects/${projectId}/new`);
+      const card = page.getByTestId(`recall-memory-${id}`);
+      await card.getByRole("button", { name: /^(Leave out this time|이번에는 빼기)$/ }).click();
+      await expect(card).toHaveAttribute("data-excluded", "true");
+      const box = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+      const draft = `${layout.name} 뺀 기억 확인`;
+      await box.fill(draft);
+
+      const posts: Request[] = [];
+      page.on("request", (request) => {
+        if (request.method() === "POST" && new URL(request.url()).pathname === "/api/sessions")
+          posts.push(request);
+      });
+      let answer = () => {};
+      const held = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      const stopHolding = server.onPageRequest("/api/recall/memories", async () => {
+        await held;
+        return { status: 500, json: { error: { code: "internal", message: "down" } } };
+      });
+      try {
+        await page.reload();
+        const hold = page.getByTestId("recall-memory-send-held");
+        await expect(hold.getByRole("status")).toHaveText(
+          /Checking the memory you left out|뺀 기억을 확인하는 중/,
+        );
+        await expect(hold).toBeInViewport({ ratio: 1 });
+        await expect(page.locator("html.dark")).toHaveCount(layout.theme === "dark" ? 1 : 0);
+        await expectComposerValue(box, draft);
+        await box.press("Enter");
+        await capture(page, `${layout.name}-11-left-out-checking`);
+        answer();
+        await expect(hold.getByRole("alert")).toContainText(/Sending is paused|전송을 막았습니다/);
+        await expect(hold).toBeInViewport({ ratio: 1 });
+        await expect(hold.getByTestId("recall-memory-retry")).toBeInViewport({ ratio: 1 });
+        await expect(box).toBeInViewport({ ratio: 1 });
+        await box.press("Enter");
+        await noSideScroll(page, `${layout.name} held send`);
+        await capture(page, `${layout.name}-12-left-out-held`);
+        stopHolding();
+        await hold.getByTestId("recall-memory-retry").click();
+        await expect(hold).toHaveCount(0);
+        await expect(card).toContainText(/Left out this time|이번에는 뺌/);
+        await card.scrollIntoViewIfNeeded();
+        await expect(card).toBeInViewport({ ratio: 1 });
+        await capture(page, `${layout.name}-13-left-out-after-retry`);
+        expect(posts).toHaveLength(0);
+        await box.press("Enter");
+        await expect(page).toHaveURL(/\/sessions\//, { timeout: 30_000 });
+        expect(posts).toHaveLength(1);
+        expect(posts[0]?.postData()).toContain(JSON.stringify([id]));
+      } finally {
+        answer();
+        stopHolding();
+        await context.close();
+      }
+    });
+  }
+  await ok(server, setup, "POST", `/recall/memories/${id}/revoke`, {});
+  await setup.close();
+  setFlags(server, true);
 });
 
 test("a server refusal after preflight rechecks the submitted source and leaves the draft intact", async ({
