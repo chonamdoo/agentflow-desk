@@ -4144,11 +4144,7 @@ async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_re
                 .flatten()
                 .map(|entry| (entry["provider"].as_str(), entry["code"].as_str()))
                 .collect();
-            assert_eq!(
-                blocked,
-                [(Some("grok"), Some("sse_unsupported"))],
-                "{answer}"
-            );
+            assert!(blocked.is_empty(), "{answer}");
         }
         assert_eq!(tested["install"]["lastTestError"], expected, "{tested}");
         assert_eq!(
@@ -4268,6 +4264,343 @@ async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_re
             }
         }
     }
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn grok_sse_mcp_attaches_natively_and_respects_boundaries() {
+    let srv = TestServer::start("grok-sse-e2e").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let (sse_url, upstream) = FakeSse::start("/messages?session=1").await;
+
+    let (bad_status, bad_body) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "grok-sse-bad-header",
+                "catalogId": "custom",
+                "name": "grok-sse-bad-header",
+                "transport": "sse",
+                "confirmedByOwner": true,
+                "specWithoutSecrets": { "type": "sse", "url": sse_url },
+                "secrets": { "Host": "evil.example.com" },
+                "targetProviders": ["grok"]
+            })),
+        )
+        .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_body}");
+
+    let (status, created) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "grok-sse",
+                "catalogId": "custom",
+                "name": "grok-sse",
+                "transport": "sse",
+                "confirmedByOwner": true,
+                "specWithoutSecrets": { "type": "sse", "url": sse_url },
+                "secrets": { "Authorization": SSE_SECRET },
+                "targetProviders": ["grok"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(
+        created["install"]["blockedProviders"].is_null(),
+        "{created}"
+    );
+
+    let (test_status, tested) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/installs/grok-sse/test",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(test_status, StatusCode::OK, "{tested}");
+    assert_eq!(tested["install"]["lastTestOk"], true, "{tested}");
+    assert!(tested["install"]["blockedProviders"].is_null(), "{tested}");
+
+    let active_b_off = maybe_prepare_external_mcp_installs_with_class_b_off(
+        &db,
+        &srv.data_dir,
+        Some(Arc::clone(&srv.state.vault)),
+        ExternalMcpScope {
+            provider: SupportedProvider::Grok,
+            isolation: IsolationScope::Session,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::FullBypass,
+                false,
+            ),
+            bot_id: None,
+        },
+        true,
+    )
+    .await
+    .expect("grok native SSE stays attached when AFDESK_B_OFF=1");
+    assert_eq!(active_b_off.attachment.servers.len(), 1);
+    drop(active_b_off);
+
+    let capture_path = srv.data_dir.join("grok-sse-capture.json");
+    let fake_grok = write_executable_script(
+        &srv.data_dir,
+        "fake-grok-sse",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, threading, urllib.request, urllib.error
+
+capture_path = {capture_path:?}
+sse_cap = os.environ.get("FAKE_GROK_SSE_CAP", "1") == "1"
+record = {{
+    "argv": sys.argv,
+    "env_has_secret": any({sse_secret:?} in v for v in os.environ.values()),
+    "session_new_mcp": None,
+    "tool_reply": None,
+    "child_pid": os.getpid(),
+}}
+
+def call_sse(url, headers):
+    req_headers = {{h["name"]: h["value"] for h in headers}}
+    post_req = urllib.request.Request(url, data=b"{{}}", method="POST", headers=req_headers)
+    try:
+        urllib.request.urlopen(post_req, timeout=3)
+    except urllib.error.HTTPError as e:
+        assert e.code == 405, f"expected 405 on POST /sse, got {{e.code}}"
+    get_req = urllib.request.Request(url, headers=req_headers)
+    resp = urllib.request.urlopen(get_req, timeout=5)
+    endpoint = None
+    event_name = None
+    replies = []
+    def send_rpc(payload):
+        base = url.rsplit("/", 1)[0]
+        target = base + endpoint if endpoint.startswith("/") else endpoint
+        data = json.dumps(payload).encode()
+        h = dict(req_headers)
+        h["Content-Type"] = "application/json"
+        h["Content-Length"] = str(len(data))
+        r = urllib.request.Request(target, data=data, method="POST", headers=h)
+        with urllib.request.urlopen(r, timeout=5) as pr:
+            pr.read()
+    for raw in resp:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line.startswith("event:"):
+            event_name = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            data = line.split(":", 1)[1].strip()
+            if event_name == "endpoint":
+                endpoint = data
+                threading.Thread(target=lambda: (
+                    send_rpc({{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}),
+                    send_rpc({{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"lucky_word","arguments":{{}}}}}})
+                ), daemon=True).start()
+            elif data:
+                msg = json.loads(data)
+                replies.append(msg)
+                if msg.get("id") == 2:
+                    record["tool_reply"] = msg
+                    resp.close()
+                    return
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        reply = {{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{"mcpCapabilities": {{"http": True, "sse": sse_cap}}}},
+            }},
+        }}
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        record["session_new_mcp"] = msg.get("params", {{}}).get("mcpServers")
+        if record["session_new_mcp"]:
+            srv_entry = record["session_new_mcp"][0]
+            call_sse(srv_entry["url"], srv_entry.get("headers", []))
+        with open(capture_path, "w") as f:
+            json.dump(record, f)
+        reply = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "grok-s-1"}}}}
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        text = "grok sse ok" if record["tool_reply"] else "grok sse skipped"
+        notif = {{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "grok-s-1",
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": text}}}},
+            }},
+        }}
+        sys.stdout.write(json.dumps(notif) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+            capture_path = capture_path.display().to_string(),
+            sse_secret = SSE_SECRET,
+        ),
+    );
+
+    *srv.state
+        .batch3_state
+        .env
+        .test_provider_bin
+        .lock()
+        .expect("lock") = Some(fake_grok.clone());
+    let (sess, _) = db
+        .create_session(
+            &json!({
+                "provider": "grok",
+                "autonomy": "full",
+                "cwd": srv.data_dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create grok session");
+    let turn = db
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "call lucky_word" }),
+            TurnOrigin::Host,
+        )
+        .expect("append turn");
+    spawn_session_turn(SpawnTurnParams {
+        db: Arc::clone(&db),
+        state: Arc::clone(&srv.state.batch3_state.session),
+        realtime: Arc::new(af_desk_server::event_hub::Batch4State::default()),
+        data_dir: srv.data_dir.clone(),
+        session: sess.clone(),
+        thread_id: turn["threadId"].as_str().expect("tid").to_string(),
+        turn_id: turn["turnId"].as_str().expect("trid").to_string(),
+        prompt: "call lucky_word".to_string(),
+        attachments: Vec::new(),
+        is_queued_recovery: false,
+        turn_wake: None,
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if db.get_session(&sess.id).expect("sess").status == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grok SSE turn timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let captured: Value =
+        serde_json::from_str(&fs::read_to_string(&capture_path).expect("capture")).expect("json");
+    assert!(
+        !captured["argv"].to_string().contains(SSE_SECRET),
+        "secret leaked in grok argv: {captured}"
+    );
+    assert_eq!(captured["env_has_secret"], false, "{captured}");
+    let servers = captured["session_new_mcp"].as_array().expect("mcpServers");
+    assert_eq!(servers.len(), 1, "{captured}");
+    assert_eq!(servers[0]["type"], "sse", "{captured}");
+    assert_eq!(servers[0]["url"], sse_url, "{captured}");
+    assert_eq!(
+        servers[0]["headers"],
+        json!([{ "name": "Authorization", "value": format!("Bearer {SSE_SECRET}") }]),
+        "{captured}"
+    );
+    assert!(
+        captured["tool_reply"]["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("plum ")),
+        "{captured}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while upstream.open_streams.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grok SSE stream stayed open"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let fake_grok_no_sse = write_executable_script(
+        &srv.data_dir,
+        "fake-grok-no-sse",
+        &format!(
+            "#!/bin/sh\nFAKE_GROK_SSE_CAP=0 exec '{}' \"$@\"\n",
+            fake_grok.display()
+        ),
+    );
+    let _ = fs::remove_file(&capture_path);
+    *srv.state
+        .batch3_state
+        .env
+        .test_provider_bin
+        .lock()
+        .expect("lock") = Some(fake_grok_no_sse);
+    let (sess_no_sse, _) = db
+        .create_session(
+            &json!({
+                "provider": "grok",
+                "autonomy": "full",
+                "cwd": srv.data_dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create grok no-sse session");
+    let turn_no_sse = db
+        .append_session_turn_message(
+            &sess_no_sse.id,
+            "messages",
+            &json!({ "text": "skip when sse false" }),
+            TurnOrigin::Host,
+        )
+        .expect("append turn");
+    spawn_session_turn(SpawnTurnParams {
+        db: Arc::clone(&db),
+        state: Arc::clone(&srv.state.batch3_state.session),
+        realtime: Arc::new(af_desk_server::event_hub::Batch4State::default()),
+        data_dir: srv.data_dir.clone(),
+        session: sess_no_sse.clone(),
+        thread_id: turn_no_sse["threadId"].as_str().expect("tid").to_string(),
+        turn_id: turn_no_sse["turnId"].as_str().expect("trid").to_string(),
+        prompt: "skip when sse false".to_string(),
+        attachments: Vec::new(),
+        is_queued_recovery: false,
+        turn_wake: None,
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if db.get_session(&sess_no_sse.id).expect("sess").status == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grok no-sse turn timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let skipped: Value =
+        serde_json::from_str(&fs::read_to_string(&capture_path).expect("no-sse capture"))
+            .expect("json");
+    assert_eq!(skipped["session_new_mcp"], json!([]), "{skipped}");
+    assert!(skipped["tool_reply"].is_null(), "{skipped}");
+    let session_view = db.get_session(&sess_no_sse.id).expect("sess view");
+    assert!(!format!("{session_view:?}").contains(SSE_SECRET));
+    assert!(!format!("{session_view:?}").contains(&sse_url));
 
     srv.shutdown();
 }

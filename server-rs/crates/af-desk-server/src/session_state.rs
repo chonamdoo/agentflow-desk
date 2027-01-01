@@ -80,6 +80,7 @@ pub struct SessionRuntimeState {
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
     pub pm_turn_closers: Mutex<HashMap<String, (String, Arc<std::sync::atomic::AtomicBool>)>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub team_record_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub cli_clear_drain_waiters: Mutex<HashSet<String>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -119,6 +120,7 @@ impl SessionRuntimeState {
             active_turns: Mutex::default(),
             pm_turn_closers: Mutex::default(),
             session_locks: Mutex::default(),
+            team_record_locks: Mutex::default(),
             cli_clear_drain_waiters: Mutex::default(),
             shutdown_rx: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -291,6 +293,14 @@ impl SessionRuntimeState {
                 .entry(session_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub fn team_record_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .team_record_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(guard.entry(session_id.to_string()).or_default())
     }
 
     pub fn session_switch_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {

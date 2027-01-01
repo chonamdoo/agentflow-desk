@@ -28,14 +28,14 @@ use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirRule, Wr
 use crate::providers::{
     AccountEnvSpec, AccountIdentityProbeContext, AccountIdentityProbeOutcome, AccountLogoutContext,
     AccountLogoutError, AccountLogoutResult, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec,
-    ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
-    LoginVerification, ModelDiscoverer, ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy,
-    OrchestrationTransport, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
-    ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ReadOnlySupport,
-    ResolvedPermission, RouteAccountLogoutOutcome, RouteAccountLogoutRequest, SetupProbe,
-    SetupSpec, SkillSpec, StartupTimeout, StructuredProgressSupport, SubscriptionGuard,
-    SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport,
-    VisualDecisionSupport,
+    ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel,
+    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelOrchestrationQuery,
+    ModelPolicy, ModelRefreshPolicy, OrchestrationTransport, PermissionMapping, ProcessSpec,
+    ProfileDirEnv, ProviderAdapter, ProviderDescriptor, ProviderError, QuotaProbe,
+    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, RouteAccountLogoutOutcome,
+    RouteAccountLogoutRequest, SetupProbe, SetupSpec, SkillSpec, StartupTimeout,
+    StructuredProgressSupport, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput,
+    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
     CommandRun, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, find_executable,
@@ -531,6 +531,7 @@ impl ProviderAdapter for GrokAdapter {
             editable_files: &[],
             write_root: ConfigWriteRoot::Home,
         }),
+        team: crate::providers::grok_team::TEAM,
         login_store: None,
         login_dir_rule: LoginDirRule::ArgvWithWrapper(deny_login_dirs, write_dirs),
         account_env: AccountEnvSpec {
@@ -576,7 +577,7 @@ impl ProviderAdapter for GrokAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
-            mcp_sse: super::McpSseSupport::Unsupported,
+            mcp_sse: super::McpSseSupport::Native,
             forbids_supervised_mutating_mcp: false,
             config_dir_override: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
@@ -1090,6 +1091,23 @@ impl TurnLauncher for GrokAdapter {
             handoff_context,
             request.attachments,
         );
+        let has_external_mcp = request
+            .external_mcp
+            .as_ref()
+            .is_some_and(|ext| !ext.servers.is_empty());
+        let mcp_tool_denied = plan.denied_tools.contains(&"MCPTool");
+        if is_bot_write
+            && has_external_mcp
+            && mcp_tool_denied
+            && request
+                .permission
+                .allows_external_mcp_installs(request.isolation)
+        {
+            eprintln!(
+                "MCP servers left out of the {} turn: MCPTool is denied for this permission policy",
+                SupportedProvider::Grok.id()
+            );
+        }
         TurnTransport::AcpSession {
             spawn: ProcessSpec {
                 input: None,
@@ -1142,7 +1160,36 @@ impl TurnLauncher for GrokAdapter {
                 fallback_todo_mcp: None,
                 secret_request_mcp: None,
                 skill_mcp: None,
-                external_mcp: None,
+                external_mcp: (matches!(
+                    request.isolation,
+                    IsolationScope::Session | IsolationScope::Bot
+                ) && !plan.denied_tools.contains(&"MCPTool")
+                    && request
+                        .permission
+                        .allows_external_mcp_installs(request.isolation))
+                .then(|| {
+                    request.external_mcp.as_ref().and_then(|ext| {
+                        let servers: Vec<_> = ext
+                            .servers
+                            .iter()
+                            .filter(|srv| {
+                                request.permission.allows_external_mcp_server(
+                                    SupportedProvider::Grok,
+                                    request.isolation,
+                                    &srv.risk_tier,
+                                )
+                            })
+                            .cloned()
+                            .collect();
+                        (!servers.is_empty()).then(|| {
+                            Box::new(ExternalMcpAttachment {
+                                servers,
+                                mcp_config_path: ext.mcp_config_path.clone(),
+                            })
+                        })
+                    })
+                })
+                .flatten(),
                 attachments: Vec::new(),
                 extra_readable_dirs: request.extra_readable_dirs.to_vec(),
             }),
@@ -1787,6 +1834,144 @@ mod tests {
         let stderr_line = detail.lines().nth(1).expect("stderr line");
         assert!(stderr_line.len() <= 320);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grok_external_mcp_respects_permission_boundaries_and_keeps_secrets_out_of_spawn() {
+        let instructions = TurnInstructions::empty();
+        let account_env = AccountRuntimeEnv::default();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer grok-secret-token-xyz".to_string(),
+        );
+        let attachment = ExternalMcpAttachment {
+            servers: vec![
+                super::super::ExternalMcpServer {
+                    install_id: "grok-ro".to_string(),
+                    server_name: "grok-ro".to_string(),
+                    display_name: "Grok RO".to_string(),
+                    risk_tier: "read_only".to_string(),
+                    discovered_tool_names: vec!["lucky_word".to_string()],
+                    transport: super::super::ExternalMcpTransport::Http {
+                        transport_kind: super::super::ExternalMcpHttpKind::Sse,
+                        url: "http://127.0.0.1:9999/sse".to_string(),
+                        headers: headers.clone(),
+                        secret_header_keys: vec!["Authorization".to_string()],
+                    },
+                },
+                super::super::ExternalMcpServer {
+                    install_id: "grok-rw".to_string(),
+                    server_name: "grok-rw".to_string(),
+                    display_name: "Grok RW".to_string(),
+                    risk_tier: "mutating_requires_approval".to_string(),
+                    discovered_tool_names: vec!["write_note".to_string()],
+                    transport: super::super::ExternalMcpTransport::Http {
+                        transport_kind: super::super::ExternalMcpHttpKind::Sse,
+                        url: "http://127.0.0.1:9998/sse".to_string(),
+                        headers,
+                        secret_header_keys: vec!["Authorization".to_string()],
+                    },
+                },
+            ],
+            mcp_config_path: None,
+        };
+        let launch_with = |isolation, permission| {
+            let mut req = make_req(&instructions, &account_env, permission);
+            req.isolation = isolation;
+            req.external_mcp = Some(attachment.clone());
+            match GrokAdapter.launch(&req) {
+                TurnTransport::AcpSession { spawn, plan } => (spawn, plan),
+                _ => panic!("expected AcpSession"),
+            }
+        };
+        let (spawn, full) = launch_with(
+            IsolationScope::Session,
+            ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::FullBypass,
+                false,
+            ),
+        );
+        assert_eq!(full.external_mcp.as_ref().map(|e| e.servers.len()), Some(2));
+        assert!(!format!("{:?}", spawn.args).contains("grok-secret-token-xyz"));
+        assert!(!format!("{:?}", spawn.env).contains("grok-secret-token-xyz"));
+
+        let (_, supervised) = launch_with(
+            IsolationScope::Session,
+            ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::Supervised,
+                false,
+            ),
+        );
+        assert_eq!(
+            supervised.external_mcp.as_ref().map(|e| e.servers.len()),
+            Some(2)
+        );
+
+        let (_, unattended_sup) = launch_with(
+            IsolationScope::Session,
+            ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::Supervised,
+                true,
+            ),
+        );
+        assert!(unattended_sup.external_mcp.is_none());
+
+        for (isolation, permission) in [
+            (
+                IsolationScope::Session,
+                ResolvedPermission::from_parts(
+                    ToolProfile::ReadOnlyExplorer,
+                    TurnPermissionPolicy::ReadOnly,
+                    false,
+                ),
+            ),
+            (
+                IsolationScope::Session,
+                ResolvedPermission::from_parts(
+                    ToolProfile::NoTools,
+                    TurnPermissionPolicy::FullBypass,
+                    false,
+                ),
+            ),
+            (
+                IsolationScope::Session,
+                ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::UnattendedReject,
+                    true,
+                ),
+            ),
+            (
+                IsolationScope::Bot,
+                ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::BotWorkspaceWrite,
+                    false,
+                ),
+            ),
+            (
+                IsolationScope::AfWorker,
+                ResolvedPermission::from_parts(
+                    ToolProfile::WriteWorker,
+                    TurnPermissionPolicy::FullBypass,
+                    false,
+                ),
+            ),
+        ] {
+            let (_, blocked) = launch_with(isolation, permission);
+            assert!(
+                blocked.external_mcp.is_none(),
+                "expected no external_mcp for {isolation:?} {permission:?}"
+            );
+        }
+        assert_eq!(
+            GrokAdapter::DESCRIPTOR.capabilities.mcp_sse,
+            super::super::McpSseSupport::Native
+        );
     }
 
     #[test]

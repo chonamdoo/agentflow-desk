@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSubagentStop } from "@/components/thread/cards/use-subagent-stop";
 import { resolveElapsedLabel, useSheetClock } from "@/components/thread/subtasks-sheet";
+import { subagentState } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { cn } from "@/lib/utils";
@@ -231,7 +232,9 @@ export function LiveActivityPill({
   );
 }
 
-function agentStateLabel(status: ItemOf<"subagent">["status"]): string {
+function agentStateLabel(item: ItemOf<"subagent">): string {
+  const status = subagentState(item);
+  if (status === "unconfirmed") return "확인할 수 없음";
   if (status === "in_progress") return "작업 중";
   if (status === "completed") return "완료";
   if (status === "failed") return "실패";
@@ -260,7 +263,7 @@ function AgentSheetRow({
   const title = item.description || item.agentType || "하위 작업";
   const running = item.status === "in_progress";
   const elapsed = resolveElapsedLabel(item, startedAt, now, lang);
-  const metaParts = [agentStateLabel(item.status), elapsed, item.agentType].filter(Boolean);
+  const metaParts = [agentStateLabel(item), elapsed, item.agentType].filter(Boolean);
   const showRealStop = running && canStop;
   const connectionLost = useLiveConnectionLost();
 
@@ -411,7 +414,7 @@ function AgentsSheetBody({
             </h3>
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-[length:var(--t-ui)]">
               <dt className="text-[var(--fg3)]">상태</dt>
-              <dd className="text-[var(--fg)]">{agentStateLabel(detailItem.status)}</dd>
+              <dd className="text-[var(--fg)]">{agentStateLabel(detailItem)}</dd>
               {resolveElapsedLabel(detailItem, startedAtById?.[detailItem.id], now, lang) && (
                 <>
                   <dt className="text-[var(--fg3)]">지난 시간</dt>

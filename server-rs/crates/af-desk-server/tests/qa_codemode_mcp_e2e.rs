@@ -46,7 +46,7 @@ fn provider_command(provider: &str, record: &Value) -> Option<Value> {
             config.get("command")?;
             Some(config)
         }
-        "agy" => record["stdin"].as_array()?.iter().find_map(|line| {
+        "agy" | "grok" => record["stdin"].as_array()?.iter().find_map(|line| {
             let message: Value = serde_json::from_str(line.as_str()?).unwrap();
             message
                 .pointer("/params/mcpServers")?
@@ -462,9 +462,12 @@ async fn strict_proofs(
 async fn gate_five_provider_contract_evidence_replay_and_deletion() {
     let root = unique_temp_dir("qa-gate-five");
     let mut baseline = None;
-    for provider in ["claude", "codex", "agy"] {
-        for off in [false, true] {
-            let dir = root.join(format!("{provider}-{off}"));
+    for provider in ["claude", "codex", "agy", "grok"] {
+        for (off, qa_off) in [(false, false), (true, false), (false, true)] {
+            if qa_off && provider != "grok" {
+                continue;
+            }
+            let dir = root.join(format!("{provider}-{off}-{qa_off}"));
             fs::create_dir(&dir).unwrap();
             let (fake, record) = write_recording_fake_provider(&dir, provider, false);
             let server = spawn_server_subprocess(
@@ -472,7 +475,7 @@ async fn gate_five_provider_contract_evidence_replay_and_deletion() {
                 Some(&fake),
                 &[
                     ("AFDESK_B_OFF", off.then_some("1")),
-                    ("AFDESK_QA_MCP_OFF", None),
+                    ("AFDESK_QA_MCP_OFF", qa_off.then_some("1")),
                 ],
             )
             .await;
@@ -480,7 +483,12 @@ async fn gate_five_provider_contract_evidence_replay_and_deletion() {
             send_provider_task(&dir, &server, provider, "Inspect the QA recording").await;
             let captured = wait_for_record_file(&record).await;
             let config = provider_command(provider, &captured);
-            assert_eq!(config.is_none(), off, "{provider} off={off}");
+            let expect_absent = off || qa_off;
+            assert_eq!(
+                config.is_none(),
+                expect_absent,
+                "{provider} off={off} qa_off={qa_off}"
+            );
             if let Some(config) = config {
                 assert_eq!(
                     fs::canonicalize(config["command"].as_str().unwrap()).unwrap(),

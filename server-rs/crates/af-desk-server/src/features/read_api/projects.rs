@@ -1156,6 +1156,7 @@ mod tests {
             ])),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         };
         let resp = super::handle_global_commands(&ctx).await;
         assert_eq!(resp.status(), http::StatusCode::OK);

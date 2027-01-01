@@ -15,6 +15,7 @@ use super::projects::{
     CommandProviderFilter, list_folder_tree, read_slash_commands_for_context,
     resolve_command_home_dir,
 };
+use crate::providers::team_records::{MAX_RESULT_BYTES, RecordBases, TeamRecordRef};
 #[cfg(windows)]
 use crate::routes_batch1::resolve_contained_path;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -65,6 +66,57 @@ fn with_limit_resume(
         detail["stopping"] = Value::Bool(true);
     }
     Ok(detail)
+}
+
+fn tool_call_output(item_id: &str, item: &Value) -> Value {
+    let output = item.get("output");
+    let text = output
+        .and_then(|o| o.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let total_bytes = text.len() as u64;
+    let truncated = output
+        .and_then(|o| o.get("truncated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let output_bytes = output
+        .and_then(|o| o.get("totalBytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(total_bytes)
+        .max(total_bytes);
+    json!({
+        "itemId": item_id,
+        "text": text,
+        "totalBytes": total_bytes,
+        "truncated": truncated,
+        "outputBytes": output_bytes,
+    })
+}
+
+enum ItemOutput {
+    Stored(Value),
+    Recorded(String),
+}
+
+fn teammate_record(item: &Value, bases: RecordBases<'_>) -> Result<String, DbError> {
+    item.get("result")
+        .and_then(TeamRecordRef::from_wire_json)
+        .and_then(|record| record.read_result(bases))
+        .ok_or_else(|| DbError::NotFound {
+            code: "output_gone",
+            message: "The teammate record is gone".to_string(),
+        })
+}
+
+fn teammate_output(item_id: &str, text: &str) -> Value {
+    let shown = &text[..text.floor_char_boundary(MAX_RESULT_BYTES)];
+    json!({
+        "itemId": item_id,
+        "text": shown,
+        "totalBytes": shown.len(),
+        "truncated": shown.len() < text.len(),
+        "outputBytes": text.len(),
+    })
 }
 
 async fn work_tasks_view(
@@ -716,6 +768,8 @@ async fn handle_nested_thread_or_item(
     {
         let sid = session_id.to_string();
         let iid = item_id.to_string();
+        let home = resolve_command_home_dir(ctx);
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
             db.get_session(&sid)?.validate_wire_role()?;
             let record = db.get_item(&sid, &iid)?;
@@ -724,36 +778,32 @@ async fn handle_nested_thread_or_item(
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if kind != "tool_call" {
-                return Err(DbError::InvalidInput {
+            match kind {
+                "tool_call" => Ok(ItemOutput::Stored(tool_call_output(&iid, &record.item))),
+                "subagent" => {
+                    let bases = RecordBases {
+                        home: &home,
+                        data: &data_dir,
+                    };
+                    teammate_record(&record.item, bases).map(ItemOutput::Recorded)
+                }
+                _ => Err(DbError::InvalidInput {
                     code: "no_output",
-                    message: "Only tool calls have output".to_string(),
-                });
+                    message: "Only tool calls and teammates have output".to_string(),
+                }),
             }
-            let output = record.item.get("output");
-            let text = output
-                .and_then(|o| o.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let total_bytes = text.len() as u64;
-            let truncated = output
-                .and_then(|o| o.get("truncated"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let output_bytes = output
-                .and_then(|o| o.get("totalBytes"))
-                .and_then(Value::as_u64)
-                .unwrap_or(total_bytes)
-                .max(total_bytes);
-            Ok(json!({
-                "itemId": iid,
-                "text": text,
-                "totalBytes": total_bytes,
-                "truncated": truncated,
-                "outputBytes": output_bytes,
-            }))
         })
         .await;
+        let res = match res {
+            Ok(ItemOutput::Stored(payload)) => Ok(payload),
+            Ok(ItemOutput::Recorded(text)) => {
+                let text =
+                    crate::session_runner::hide_stored_secrets(ctx.session, ctx.data_dir, &text)
+                        .await;
+                Ok(teammate_output(item_id, &text))
+            }
+            Err(err) => Err(err),
+        };
         return Some(match res {
             Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
@@ -901,6 +951,7 @@ mod tests {
             recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         };
         let resp = handle(path, &ctx).await.expect("session route");
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
@@ -1164,6 +1215,7 @@ mod tests {
             recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         };
         let resp = handle("/sessions/s-mob/commands", &unrestricted_ctx)
             .await
@@ -1195,6 +1247,7 @@ mod tests {
             ])),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         };
         let resp = handle("/sessions/s-mob/commands", &restricted_ctx)
             .await

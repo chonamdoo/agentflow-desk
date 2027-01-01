@@ -17,7 +17,7 @@ use super::{
     MAX_WAITING_APPROVALS, MODEL_CONFIG_ID, REJECT_ONCE_ONLY, SettledApproval, TurnInterrupt,
     TurnState, absolute_cwd, acp_initialize_params, child_home, collect_stderr,
     config_option_current_value, effective_model, extract_acp_tool_approval_fields,
-    find_config_option, grok_ask_hook, is_interaction_tool_call, json_i64_field,
+    find_config_option, grok_ask_hook, is_interaction_tool_call, json_i64_field, mcp_capabilities,
     permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
     select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
     verify_protocol_version, wait_cancel,
@@ -35,11 +35,13 @@ use crate::providers::drivers::{
     CliProcessTracker, clear_spawned_cli_process_if_gone, sandbox_exec_spawn_failure,
 };
 use crate::providers::live_progress::{
-    NormalizedItemStatus, NormalizedProgressEvent, NormalizedSubagentStats,
+    NormalizedProgressEvent, NormalizedSubagentStats, SubagentMember, SubagentState,
 };
 use crate::providers::login_dirs::{LoginDirs, wrapped_binary};
 use crate::providers::team_results::TeamResultLedger;
-use crate::providers::{ProviderError, SupportedProvider};
+use crate::providers::{
+    ExternalMcpHttpKind, ExternalMcpTransport, ProviderError, SupportedProvider,
+};
 use crate::tool_approvals::{ToolApprovalVerdict, check_tool_hard_deny};
 
 const LABEL: &str = "Grok";
@@ -104,6 +106,7 @@ struct Teammate {
     parent: Option<String>,
     agent_type: Option<String>,
     description: Option<Arc<str>>,
+    member: Box<SubagentMember>,
     spawn_call: Option<String>,
 }
 
@@ -185,18 +188,18 @@ impl Team {
                     parent: parent.filter(|_| !works_for_lead),
                     agent_type: text_field(update, "subagent_type"),
                     description: text_field(update, "description").map(Arc::from),
+                    member: Box::new(SubagentMember {
+                        model: text_field(update, "model"),
+                        lead: lead.map(str::to_string),
+                        record_id: None,
+                        record: None,
+                    }),
                     spawn_call: works_for_lead.then(|| self.spawn_call()).flatten(),
                 };
                 if works_for_lead {
                     self.results.started(&child_id);
                 }
-                self.send(
-                    &child_id,
-                    &mate,
-                    NormalizedItemStatus::InProgress,
-                    None,
-                    None,
-                );
+                self.send(&child_id, &mate, SubagentState::Working, None, None);
                 self.sessions.insert(mate.session.clone());
                 self.open.insert(child_id, mate);
             }
@@ -205,16 +208,16 @@ impl Team {
                     return;
                 };
                 let status = match update.get("status").and_then(Value::as_str) {
-                    Some("completed") => NormalizedItemStatus::Completed,
-                    Some("cancelled") => NormalizedItemStatus::Cancelled,
-                    _ => NormalizedItemStatus::Failed,
+                    Some("completed") => SubagentState::Completed,
+                    Some("cancelled") => SubagentState::Cancelled,
+                    _ => SubagentState::Failed,
                 };
                 let waiting_tool = mate
                     .spawn_call
                     .as_ref()
                     .is_some_and(|id| self.tools.spawning.contains(id));
                 match status {
-                    NormalizedItemStatus::Cancelled => self.results.stopped(&child_id),
+                    SubagentState::Cancelled => self.results.stopped(&child_id),
                     _ if waiting_tool => self.results.settled(&child_id),
                     _ => self.results.finished(&child_id),
                 }
@@ -236,13 +239,7 @@ impl Team {
 
     fn cancel_open(&mut self) {
         for (child_id, mate) in std::mem::take(&mut self.open) {
-            self.send(
-                &child_id,
-                &mate,
-                NormalizedItemStatus::Cancelled,
-                None,
-                None,
-            );
+            self.send(&child_id, &mate, SubagentState::Cancelled, None, None);
         }
     }
 
@@ -250,7 +247,7 @@ impl Team {
         &self,
         child_id: &str,
         mate: &Teammate,
-        status: NormalizedItemStatus,
+        status: SubagentState,
         summary: Option<Arc<str>>,
         stats: Option<NormalizedSubagentStats>,
     ) {
@@ -265,6 +262,7 @@ impl Team {
                 summary,
                 stats: stats.filter(|stats| !stats.is_empty()),
                 claude_stop_task_id: None,
+                member: mate.member.clone(),
             });
         }
     }
@@ -1034,7 +1032,43 @@ where
     let init = request(conn, turn, "initialize", acp_initialize_params()).await?;
     verify_protocol_version(&init)
         .map_err(|_| AcpFailure::Protocol(format!("{LABEL} CLI의 ACP 버전을 지원하지 않습니다")))?;
-    let mut params = json!({ "cwd": opening.cwd, "mcpServers": [] });
+    let (http_supported, sse_supported) = mcp_capabilities(&init);
+    let entries = turn
+        .state
+        .external_mcp_server_entries(http_supported, sse_supported);
+    let skipped_diagnostics: Vec<String> = if turn.state.should_attach_external_mcp()
+        && let Some(ext) = &turn.state.external_mcp
+    {
+        let attached: BTreeSet<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        ext.servers
+            .iter()
+            .filter(|server| !attached.contains(server.server_name.as_str()))
+            .map(|server| {
+                let kind = match &server.transport {
+                    ExternalMcpTransport::Stdio { .. } => "stdio",
+                    ExternalMcpTransport::Http {
+                        transport_kind: ExternalMcpHttpKind::StreamableHttp,
+                        ..
+                    } => "http",
+                    ExternalMcpTransport::Http {
+                        transport_kind: ExternalMcpHttpKind::Sse,
+                        ..
+                    } => "sse",
+                };
+                format!(
+                    "{LABEL}이 {kind} MCP 서버({})를 지원하지 않아 건너뛰었습니다",
+                    server.server_name
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for message in skipped_diagnostics {
+        turn.state.record_diagnostic(message);
+    }
+    let mcp_servers: Vec<Value> = entries.into_iter().map(|(_, entry)| entry).collect();
+    let mut params = json!({ "cwd": opening.cwd, "mcpServers": mcp_servers });
     if let Some(system_prompt) = opening.system_prompt {
         params["_meta"]["systemPromptOverride"] = json!(system_prompt);
     }
@@ -1424,6 +1458,7 @@ where
     state.readable_dirs = plan.extra_readable_dirs.clone();
     state.file_sink = turn_request.file_sink.take();
     state.evidence_sink = turn_request.evidence_sink.take();
+    state.external_mcp = turn_request.plan.external_mcp.as_deref().cloned();
     state.tool_approval = turn_request.tool_approval.clone();
     if let Some(approval) = &mut state.tool_approval {
         approval.execution_cwd = Some(cwd.clone());
@@ -1925,10 +1960,10 @@ mod tests {
         assert_eq!(
             seen,
             [
-                ("mate".to_string(), NormalizedItemStatus::InProgress),
-                ("other".to_string(), NormalizedItemStatus::InProgress),
-                ("mate".to_string(), NormalizedItemStatus::Completed),
-                ("other".to_string(), NormalizedItemStatus::Completed),
+                ("mate".to_string(), SubagentState::Working),
+                ("other".to_string(), SubagentState::Working),
+                ("mate".to_string(), SubagentState::Completed),
+                ("other".to_string(), SubagentState::Completed),
             ]
         );
     }
@@ -2206,11 +2241,50 @@ mod tests {
             start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
         let mut plan = plan(ToolProfile::WriteWorker);
         plan.resume_session_id = Some("lead".to_string());
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer resume-sse-secret-5011".to_string(),
+        );
+        turn.state.external_mcp = Some(crate::providers::ExternalMcpAttachment {
+            servers: vec![crate::providers::ExternalMcpServer {
+                install_id: "resume-sse".to_string(),
+                server_name: "resume-sse".to_string(),
+                display_name: "Resume SSE".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["lucky_word".to_string()],
+                transport: ExternalMcpTransport::Http {
+                    transport_kind: ExternalMcpHttpKind::Sse,
+                    url: "http://127.0.0.1:9911/sse".to_string(),
+                    headers,
+                    secret_header_keys: vec!["Authorization".to_string()],
+                },
+            }],
+            mcp_config_path: None,
+        });
         let agent = async {
-            grok.reply("initialize", json!({ "protocolVersion": 1 }))
-                .await;
+            grok.reply(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "mcpCapabilities": { "http": true, "sse": true } }
+                }),
+            )
+            .await;
+            let resume = grok.receive().await;
+            assert_eq!(resume["method"], "session/resume");
+            assert_eq!(
+                resume["params"]["mcpServers"],
+                json!([{
+                    "type": "sse",
+                    "name": "resume-sse",
+                    "url": "http://127.0.0.1:9911/sse",
+                    "headers": [{ "name": "Authorization", "value": "Bearer resume-sse-secret-5011" }],
+                }])
+            );
             let setup = json!({ "modes": { "currentModeId": "plan" } });
-            grok.reply("session/resume", setup).await;
+            grok.send(json!({ "jsonrpc": "2.0", "id": resume["id"], "result": setup }))
+                .await;
             let change = grok.receive().await;
             assert_eq!(change["method"], "session/set_mode");
             assert_eq!(change["params"]["modeId"], "default");
@@ -2224,6 +2298,50 @@ mod tests {
         };
         let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
         assert!(stop.is_ok());
+
+        let (mut grok_no_sse, mut conn_no_sse, mut turn_no_sse) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        turn_no_sse.state.external_mcp = turn.state.external_mcp.clone();
+        let no_sse_plan = plan.clone();
+        let no_sse_agent = async {
+            grok_no_sse
+                .reply(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "mcpCapabilities": { "http": true, "sse": false } }
+                    }),
+                )
+                .await;
+            let resume = grok_no_sse.receive().await;
+            assert_eq!(resume["method"], "session/resume");
+            assert_eq!(resume["params"]["mcpServers"], json!([]));
+            let setup = json!({ "modes": { "currentModeId": "default" } });
+            grok_no_sse
+                .send(json!({ "jsonrpc": "2.0", "id": resume["id"], "result": setup }))
+                .await;
+            let prompt = grok_no_sse.receive().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            let end = json!({ "stopReason": "end_turn" });
+            grok_no_sse
+                .send(json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": end }))
+                .await;
+        };
+        let (_, stop_no_sse) = tokio::join!(
+            no_sse_agent,
+            drive(&mut conn_no_sse, &mut turn_no_sse, &no_sse_plan, &OPENING)
+        );
+        assert!(stop_no_sse.is_ok());
+        assert!(
+            turn_no_sse.state.diagnostics.iter().any(|line| {
+                line.contains("sse")
+                    && line.contains("resume-sse")
+                    && !line.contains("http://127.0.0.1:9911/sse")
+                    && !line.contains("resume-sse-secret-5011")
+            }),
+            "expected safe skip diagnostic, got {:?}",
+            turn_no_sse.state.diagnostics
+        );
     }
 
     #[tokio::test]

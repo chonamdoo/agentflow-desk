@@ -220,6 +220,7 @@ pub enum TurnReply {
     Answered,
     Blank,
     DeniedByUser,
+    NoTeammates,
 }
 
 impl TurnReply {
@@ -232,6 +233,10 @@ impl TurnReply {
             Self::DeniedByUser => Some(CliTurnError::new(
                 "tool_denied",
                 "명령이 거절되어 멈췄어요.",
+            )),
+            Self::NoTeammates => Some(CliTurnError::new(
+                "team_without_members",
+                "팀원 없이 끝났어요.",
             )),
             Self::Answered if !text.trim().is_empty() => None,
             Self::Answered | Self::Blank => Some(CliTurnError::new(

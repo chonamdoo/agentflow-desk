@@ -11,7 +11,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { subagentCostLines, subagentCostText } from "@/components/usage/format";
 import { useSubagentCost } from "@/components/usage/subagent-cost";
-import { subagentStatsParts, subagentStatsTitle } from "@/lib/format";
+import { subagentState, subagentStatsParts, subagentStatsTitle } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { threadItems } from "@/lib/transcript/reducer";
@@ -58,7 +58,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   const running = item.status === "in_progress";
   const failed = item.status === "failed";
   const finished = item.status === "completed";
-  const statusText = t(`status.subagent.${item.status}`);
+  const statusText = t(`status.subagent.${subagentState(item)}`);
   const costText = running ? null : subagentCostText(cost);
   const stats = running
     ? []
