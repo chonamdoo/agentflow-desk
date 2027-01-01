@@ -1561,6 +1561,30 @@ async fn assert_pre_send_keyboard_order(
 }
 
 #[cfg(feature = "gallery-observe")]
+async fn reveal_account_preview(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    let preview = observe_frame(cx, window)
+        .into_iter()
+        .find(|node| node.id.as_deref() == Some("account-impact-preview-box"))
+        .expect("disconnect preview in account settings");
+    app.update(cx, |app, cx| {
+        let offset = app.settings_scroll.offset();
+        let delta = preview.clip.center().y - preview.bounds.center().y;
+        app.settings_scroll
+            .set_offset(gpui::point(offset.x, offset.y + delta));
+        cx.notify();
+    })
+    .expect("scroll account preview into view");
+    settle_and_draw(cx, window).await;
+    let nodes = observe_frame(cx, window);
+    visible_center(&nodes, "account-impact-cancel");
+    visible_center(&nodes, "account-impact-confirm");
+}
+
+#[cfg(feature = "gallery-observe")]
 async fn capture_product(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -1586,6 +1610,9 @@ async fn capture_product(
             app.update(cx, |app, cx| app.set_theme_mode(mode, cx))
                 .unwrap();
             settle_and_draw(cx, window).await;
+            if stage == "disconnect" {
+                reveal_account_preview(cx, app, window).await;
+            }
             let ((w,h,mut bytes),rows)=window.update(cx,|_,win,cx| {
                 win.observe_begin(); win.draw(cx).clear(); let nodes=win.observe_take();
                 let rect=|b: gpui::Bounds<gpui::Pixels>| [f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)];
@@ -2239,6 +2266,63 @@ async fn assert_subscription_layout(
             println!("FOOTER registered={registered} theme={mode:?} bounds={footer:?}");
         }
     }
+    let account_id = registered_account_id.expect("registered subscription");
+    app.update(cx, |app, cx| {
+        app.open_settings_overlay(
+            Some(crate::SettingsPage::Native(
+                crate::settings_pane::SettingsTab::Models,
+            )),
+            cx,
+        );
+        app.provider_accounts_state.accounts_collapsed = true;
+        let generation = app
+            .quota_connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        app.backend.fetch_provider_account_impact(
+            generation,
+            account_id.clone(),
+            crate::provider_accounts_view::AccountImpactActionMode::Disconnect,
+        );
+    })
+    .expect("request disconnect preview in account settings");
+    wait_for_drawn_app(cx, app, window, "disconnect preview", |app, _| {
+        app.provider_accounts_state
+            .pending_impact
+            .as_ref()
+            .is_some_and(|dialog| dialog.account_id == account_id && !dialog.loading)
+    })
+    .await;
+    app.read_with(cx, |app, _| {
+        let state = &app.provider_accounts_state;
+        let dialog = state.pending_impact.as_ref().expect("active preview");
+        assert_eq!(
+            dialog.impact.as_ref().expect("server impact").account_id,
+            account_id
+        );
+        assert!(state.accounts_collapsed && state.show_accounts());
+    })
+    .expect("impact keeps the collapsed account list visible");
+    #[cfg(feature = "gallery-observe")]
+    {
+        capture_product(cx, app, window, "disconnect").await;
+        reveal_account_preview(cx, app, window).await;
+        click_node(cx, window, "account-impact-cancel");
+    }
+    #[cfg(not(feature = "gallery-observe"))]
+    app.read_with(cx, |app, _| {
+        app.backend
+            .ui_tx
+            .try_send(BackendMsg::DismissAccountImpactDialog)
+            .expect("cancel disconnect");
+    })
+    .expect("dismiss account preview");
+    wait_for_drawn_app(cx, app, window, "restore collapsed list", |app, _| {
+        let state = &app.provider_accounts_state;
+        state.pending_impact.is_none() && state.accounts_collapsed && !state.show_accounts()
+    })
+    .await;
+    app.update(cx, |app, cx| app.close_settings_overlay(None, cx))
+        .expect("close account settings");
 }
 
 async fn assert_settings_layout(
