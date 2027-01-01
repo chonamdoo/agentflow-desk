@@ -37,6 +37,7 @@ pub use af_desk_routes::computer_use;
 pub use af_desk_routes::config;
 pub use af_desk_routes::conversation_grounding;
 pub use af_desk_routes::conversation_recall;
+pub use af_desk_routes::cut_turn_usage;
 pub use af_desk_routes::decision_evidence;
 pub use af_desk_routes::decision_grounding;
 pub use af_desk_routes::decision_grounding_scalars;

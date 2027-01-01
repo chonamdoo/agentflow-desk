@@ -61,7 +61,7 @@ const SESSION_FLAG_NAMES: [&str; 11] = [
     "pm_delegation_isolated_v1",
 ];
 
-const SESSION_SCOPED_FLAG_NAMES: [&str; 7] = [
+const SESSION_SCOPED_FLAG_NAMES: [&str; 8] = [
     "session_login",
     "bot_turn_login",
     "home_bound_turn",
@@ -69,6 +69,7 @@ const SESSION_SCOPED_FLAG_NAMES: [&str; 7] = [
     "turn_sender",
     "recovery_source_turn",
     "queued_msg_artifacts",
+    "usage_open_turn",
 ];
 
 const PERMISSION_START_META_KEYS: [&str; 7] = [

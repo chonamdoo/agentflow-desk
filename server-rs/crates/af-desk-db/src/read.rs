@@ -3596,6 +3596,7 @@ impl DeskDb {
                 tokens_observed: bool,
                 thread_id: String,
                 source: String,
+                is_provisional: bool,
             }
             let bot_context = match session_id
                 .strip_prefix("bot:")
@@ -3707,6 +3708,7 @@ impl DeskDb {
                     tokens_observed: r.get::<_, i64>(13)? != 0,
                     thread_id: r.get(14)?,
                     source: r.get(15)?,
+                    is_provisional: r.get::<_, i64>(16)? != 0,
                 })
             };
             let collected_rows: Vec<SessionUsageRow> = match (bot_context.as_ref(), conv_filter) {
@@ -3714,7 +3716,7 @@ impl DeskDb {
                     let canonical_sid = format!("bot:{canonical_bot_id}");
                     let legacy_conv_sid = format!("bot:{canonical_bot_id}:{cid}");
                     let mut stmt = conn.prepare(
-                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, ''), source
+                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, ''), source, provisional
                          FROM usage_ledger
                          WHERE ((session_id = ?1 OR session_id = ?2) AND thread_id = ?3)
                             OR session_id = ?4
@@ -3729,7 +3731,7 @@ impl DeskDb {
                 (Some((canonical_bot_id, _)), None) => {
                     let canonical_sid = format!("bot:{canonical_bot_id}");
                     let mut stmt = conn.prepare(
-                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, ''), source
+                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, ''), source, provisional
                          FROM usage_ledger
                          WHERE session_id = ?1 OR session_id = ?2
                          ORDER BY updated_at DESC, ts DESC, rowid DESC",
@@ -3739,7 +3741,7 @@ impl DeskDb {
                 }
                 (None, _) => {
                     let mut stmt = conn.prepare(
-                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, ''), source
+                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, ''), source, provisional
                          FROM usage_ledger WHERE session_id = ?1
                          ORDER BY updated_at DESC, ts DESC, rowid DESC",
                     )?;
@@ -3789,6 +3791,7 @@ impl DeskDb {
                 .map(|row| row.model.trim())
                 .find(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
                 .map(ToString::to_string);
+            let mut usage_complete = true;
             for row in collected_rows {
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
@@ -3798,6 +3801,7 @@ impl DeskDb {
                         continue;
                     }
                 }
+                usage_complete &= !row.is_provisional;
                 let inp = uncached_ledger_input(&row.provider, row.inp, row.cw);
                 let in_context_scope = row.source != "utility"
                     && match (bot_context.as_ref(), effective_bot_conv.as_deref()) {
@@ -4178,6 +4182,7 @@ impl DeskDb {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
+                usage_complete,
                 latest_turn_context_tokens,
                 context_usage: Some(context_usage),
                 completion_checks,

@@ -275,6 +275,7 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
             started_at: None,
             usage_observed: true,
             initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
+            ..Default::default()
         })
         .expect("record turn usage");
         let summary = db.usage_session(&sid).expect("usage summary");

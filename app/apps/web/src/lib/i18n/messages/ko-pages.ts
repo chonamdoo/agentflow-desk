@@ -2690,6 +2690,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "usage.cost.cacheHitRate": "{turns}턴 · 캐시 적중률 {rate}",
   "usage.cost.unknown": "모름",
   "usage.cost.tokensUnknown": "토큰 모름",
+  "usage.cost.approximate": "약 {count}",
+  "usage.cost.approximateReason": "아직 세고 있거나, 끊긴 턴의 사용량을 모두 확인하지 못했어요",
   "usage.cost.unknownTokenTurns": "토큰을 모르는 턴 {count}개",
   "usage.cost.turnFooter": "{cost} · {tokens}토큰",
   "usage.cost.ofCap": "{cap} 중 {spent}",

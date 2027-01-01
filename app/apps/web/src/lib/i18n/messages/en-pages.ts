@@ -2714,6 +2714,9 @@ export const enPages = {
   "usage.cost.cacheHitRate": "{turns} turns · cache hit rate {rate}",
   "usage.cost.unknown": "Unknown",
   "usage.cost.tokensUnknown": "Tokens unknown",
+  "usage.cost.approximate": "~{count}",
+  "usage.cost.approximateReason":
+    "Still counting, or some usage from an interrupted turn could not be confirmed",
   "usage.cost.unknownTokenTurns": "{count} turns without token counts",
   "usage.cost.turnFooter": "{cost} · {tokens} tokens",
   "usage.cost.ofCap": "{spent} of {cap}",

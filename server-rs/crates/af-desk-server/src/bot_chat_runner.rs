@@ -15,7 +15,7 @@ use af_desk_db::read_bots::{
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
     BotMessagePhase, BotResumeRotation, DbError, DeskDb, RateLimitWindowRecord, UsageInitiatorKind,
-    is_provider_disabled, normalize_provider_id, read_disabled_providers,
+    UsageStage, is_provider_disabled, normalize_provider_id, read_disabled_providers,
     truncate_preview_ellipsis,
 };
 use af_redact::{
@@ -58,7 +58,7 @@ use crate::session_runner::{
     ProviderCliOutput, TeamResults, ToolProfile, TurnPermissionPolicy, UsagePersistenceTarget,
     UsageSnapshotSink, classify_cli_turn_error, compute_static_prefix_sha256, emit_turn_progress,
     format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
-    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
+    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session, stage_of_error,
 };
 pub use crate::turn_files::FileEvidence;
 #[cfg(test)]
@@ -2468,8 +2468,14 @@ impl SubagentPendingRegistry {
             }
             let snap = entry.sink.lock().ok().and_then(|g| g.clone());
             if snap.is_some() {
-                persist_bot_pass_usage(db, entry.target, entry.compaction_scope, snap.as_ref())
-                    .await;
+                persist_bot_pass_usage(
+                    db,
+                    entry.target,
+                    entry.compaction_scope,
+                    snap.as_ref(),
+                    UsageStage::Cut,
+                )
+                .await;
                 entry.persisted.store(true, Ordering::Release);
             }
         }
@@ -2489,6 +2495,7 @@ async fn persist_bot_pass_usage(
     target: UsagePersistenceTarget,
     compaction_scope: BotCompactionScope,
     snapshot: Option<&CliUsageSnapshot>,
+    stage: UsageStage,
 ) {
     let Some(snap) = snapshot else {
         return;
@@ -2497,7 +2504,7 @@ async fn persist_bot_pass_usage(
     let thread_id = target.thread_id.clone();
     let turn_id = target.turn_id.clone();
     let ctx_tok = snap.last_context_tokens();
-    persist_usage_snapshot(db, target, Some(snap)).await;
+    persist_usage_snapshot(db, target, Some(snap), stage).await;
     if !compact_boundary {
         return;
     }
@@ -2641,8 +2648,14 @@ impl Drop for BotCliTurn {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let db = Arc::clone(&self.db);
             handle.spawn(async move {
-                persist_bot_pass_usage(&db, state.target, state.compaction_scope, Some(&snap))
-                    .await;
+                persist_bot_pass_usage(
+                    &db,
+                    state.target,
+                    state.compaction_scope,
+                    Some(&snap),
+                    UsageStage::Cut,
+                )
+                .await;
             });
         }
     }
@@ -3544,6 +3557,7 @@ impl BotCliTurn {
         &self,
         target: UsagePersistenceTarget,
         snapshot: Option<&CliUsageSnapshot>,
+        stage: UsageStage,
     ) {
         if snapshot.is_none() {
             return;
@@ -3553,6 +3567,7 @@ impl BotCliTurn {
             target,
             self.usage_attribution.compaction_scope.clone(),
             snapshot,
+            stage,
         )
         .await;
     }
@@ -4680,7 +4695,8 @@ impl BotCliTurn {
             BotPassOutcome::Cancelled => {
                 let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
                 if !persisted.load(Ordering::Acquire) && fallback.is_some() {
-                    self.persist_pass_usage(target, fallback.as_ref()).await;
+                    self.persist_pass_usage(target, fallback.as_ref(), UsageStage::Cut)
+                        .await;
                     persisted.store(true, Ordering::Release);
                 }
                 let estop_now = run_db(&self.db, |db| {
@@ -4701,7 +4717,8 @@ impl BotCliTurn {
             BotPassOutcome::Stopped(err) => {
                 let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
                 if !persisted.load(Ordering::Acquire) && fallback.is_some() {
-                    self.persist_pass_usage(target, fallback.as_ref()).await;
+                    self.persist_pass_usage(target, fallback.as_ref(), UsageStage::Cut)
+                        .await;
                     persisted.store(true, Ordering::Release);
                 }
                 Err(Box::new((err, snapshot_evidence(&evidence_sink))))
@@ -4709,7 +4726,12 @@ impl BotCliTurn {
             BotPassOutcome::Finished(result) => match *result {
                 Ok(mut output) => {
                     if !persisted.load(Ordering::Acquire) && output.usage.is_some() {
-                        self.persist_pass_usage(target, output.usage.as_ref()).await;
+                        self.persist_pass_usage(
+                            target,
+                            output.usage.as_ref(),
+                            UsageStage::Confirmed,
+                        )
+                        .await;
                         persisted.store(true, Ordering::Release);
                     }
                     if let Some(error) = output.reply.failure(&output.parsed.text)
@@ -4755,7 +4777,12 @@ impl BotCliTurn {
                         guard.absorb_usage(u);
                     }
                     if !persisted.load(Ordering::Acquire) && fallback.is_some() {
-                        self.persist_pass_usage(target, fallback.as_ref()).await;
+                        self.persist_pass_usage(
+                            target,
+                            fallback.as_ref(),
+                            stage_of_error(fallback.as_ref()),
+                        )
+                        .await;
                         persisted.store(true, Ordering::Release);
                     }
                     Err(Box::new((err, snapshot_evidence(&evidence_sink))))
