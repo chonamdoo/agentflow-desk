@@ -3816,3 +3816,367 @@ done
 
     srv.shutdown();
 }
+
+const SSE_SECRET: &str = "synthetic-sse-secret-0011223344";
+
+#[derive(Default)]
+struct FakeSse {
+    outbox: std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>,
+    open_streams: AtomicU64,
+}
+
+impl FakeSse {
+    async fn start(endpoint: &'static str) -> (String, Arc<Self>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sse");
+        let url = format!("http://{}/sse", listener.local_addr().expect("addr"));
+        let server = Arc::new(Self::default());
+        let accepting = Arc::clone(&server);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(Arc::clone(&accepting).serve(stream, endpoint));
+            }
+        });
+        (url, server)
+    }
+
+    async fn serve(self: Arc<Self>, stream: TcpStream, endpoint: &'static str) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            if reader.read_line(&mut head).await.unwrap_or(0) == 0 {
+                return;
+            }
+        }
+        let head = head.to_ascii_lowercase();
+        let status = if !head.contains(&format!("authorization: bearer {SSE_SECRET}")) {
+            "401 Unauthorized"
+        } else if head.starts_with("get /sse ") {
+            return self.stream_replies(reader, writer, endpoint).await;
+        } else if head.starts_with("post /messages?session=1 ") {
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .and_then(|raw| raw.parse().ok())
+                .expect("content length");
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).await.expect("body");
+            let message: Value = serde_json::from_slice(&body).expect("json");
+            let holds_post = message["params"]["name"] == "slow_word";
+            if holds_post {
+                tokio::time::sleep(Duration::from_secs(11)).await;
+            }
+            self.receive(&message);
+            if holds_post {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            "202 Accepted"
+        } else {
+            "405 Method Not Allowed"
+        };
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = writer.write_all(reply.as_bytes()).await;
+    }
+
+    async fn stream_replies(
+        &self,
+        mut reader: impl tokio::io::AsyncRead + Unpin,
+        mut writer: impl tokio::io::AsyncWrite + Unpin,
+        endpoint: &str,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (sender, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        self.outbox.lock().expect("outbox").push(sender);
+        self.open_streams.fetch_add(1, Ordering::SeqCst);
+        let opening = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=utf-8\r\nConnection: close\r\n\r\n\
+             event: endpoint\r\ndata: {endpoint}\r\n\r\n"
+        );
+        let _ = writer.write_all(opening.as_bytes()).await;
+        loop {
+            tokio::select! {
+                reply = replies.recv() => {
+                    let Some(reply) = reply else { break };
+                    let event = format!(": keep-alive\n\nevent:\ndata: {reply}\n\n");
+                    let _ = writer.write_all(event.as_bytes()).await;
+                }
+                _ = reader.read_u8() => break,
+            }
+        }
+        self.open_streams.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn receive(&self, message: &Value) {
+        let mut outbox = self.outbox.lock().expect("outbox");
+        let result = match message["method"].as_str() {
+            Some("initialize") => json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "fake-sse", "version": "1.0.0" }
+            }),
+            Some("tools/list") => json!({ "tools": [{
+                "name": "lucky_word",
+                "description": "Returns a word",
+                "inputSchema": { "type": "object", "properties": {} }
+            }] }),
+            Some("tools/call") if message["params"]["name"] == "hang_up" => {
+                outbox.pop();
+                return;
+            }
+            Some("tools/call") => json!({
+                "content": [{ "type": "text", "text": format!("plum {SSE_SECRET}") }],
+                "structuredContent": { SSE_SECRET: SSE_SECRET }
+            }),
+            _ => return,
+        };
+        let id = &message["id"];
+        let padding = "x".repeat(1024 * 1024);
+        let reply = match message["params"]["name"].as_str() {
+            Some("large_id_first") => {
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"result":"{padding}"}}"#)
+            }
+            Some("large_id_last") => {
+                format!(r#"{{"result":"{padding}","jsonrpc":"2.0","id":{id}}}"#)
+            }
+            _ => json!({ "jsonrpc": "2.0", "id": id, "result": result, "note": SSE_SECRET })
+                .to_string(),
+        };
+        let _ = outbox.last().expect("open stream").send(reply);
+    }
+}
+
+async fn post_rpc(
+    url: &str,
+    authorization: &str,
+    session: Option<&str>,
+    method: &str,
+    params: Value,
+) -> (StatusCode, Option<String>, Value) {
+    let mut request = reqwest::Client::new()
+        .post(url)
+        .header(AUTHORIZATION, authorization)
+        .json(&json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }));
+    if let Some(session) = session {
+        request = request.header("mcp-session-id", session);
+    }
+    let response = request.send().await.expect("relay answers");
+    let status = response.status();
+    let session = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string);
+    (
+        status,
+        session,
+        response.json().await.unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn sse_client_waits_for_a_slow_tool_and_refuses_only_the_large_answers() {
+    use af_desk_server::direct_api::sse_mcp::SseMcpClient;
+
+    let (sse_url, _upstream) = FakeSse::start("/messages?session=1").await;
+    let headers = [("Authorization".to_string(), format!("Bearer {SSE_SECRET}"))];
+    let client = SseMcpClient::connect(&sse_url.parse().expect("url"), &headers)
+        .await
+        .expect("connected");
+    let call = async |id: u64, name: &str| {
+        client
+            .request(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name }
+            }))
+            .await
+            .map(|reply| reply["id"].clone())
+            .map_err(|err| err.to_message())
+    };
+    let (slow, others) = tokio::join!(call(1, "slow_word"), async {
+        let mut others = Vec::new();
+        for (id, name) in [
+            (2, "large_id_first"),
+            (3, "large_id_last"),
+            (4, "lucky_word"),
+        ] {
+            others.push(call(id, name).await);
+        }
+        others
+    });
+    let too_large = Err("SSE MCP server sent a message larger than 1048576 bytes".to_string());
+    assert_eq!(others, [too_large.clone(), too_large, Ok(json!(4))]);
+    assert_eq!(slow, Ok(json!(1)));
+}
+
+#[tokio::test]
+async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_relay() {
+    use af_desk_server::providers::{ExternalMcpHttpKind, McpSseSupport};
+
+    let srv = TestServer::start("sse-relay").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let (sse_url, upstream) = FakeSse::start("/messages?session=1").await;
+    let (outside_url, _) = FakeSse::start("http://127.0.0.1:1/messages").await;
+    let providers: Vec<&str> = SupportedProvider::ALL.iter().map(|p| p.id()).collect();
+    for (install_id, url, expected) in [
+        ("sse-lucky", &sse_url, Value::Null),
+        (
+            "sse-outside",
+            &outside_url,
+            json!("SSE MCP server pointed to an address outside the registered one"),
+        ),
+    ] {
+        let (status, created) = srv
+            .send(
+                Method::POST,
+                "/api/mcp-marketplace/install",
+                Some(json!({
+                    "installId": install_id,
+                    "catalogId": "custom",
+                    "name": install_id,
+                    "transport": "sse",
+                    "confirmedByOwner": true,
+                    "specWithoutSecrets": { "type": "sse", "url": url },
+                    "secrets": { "Authorization": SSE_SECRET },
+                    "targetProviders": providers
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let test_path = format!("/api/mcp-marketplace/installs/{install_id}/test");
+        let (_, tested) = srv.send(Method::POST, &test_path, Some(json!({}))).await;
+        for answer in [&created, &tested] {
+            let blocked = answer["install"]["blockedProviders"].as_array();
+            let blocked: Vec<_> = blocked
+                .into_iter()
+                .flatten()
+                .map(|entry| (entry["provider"].as_str(), entry["code"].as_str()))
+                .collect();
+            assert_eq!(
+                blocked,
+                [(Some("grok"), Some("sse_unsupported"))],
+                "{answer}"
+            );
+        }
+        assert_eq!(tested["install"]["lastTestError"], expected, "{tested}");
+        assert_eq!(
+            tested["install"]["lastTestOk"],
+            expected.is_null(),
+            "{tested}"
+        );
+    }
+
+    let prepare = |provider, policy, class_b_off| {
+        let scope = ExternalMcpScope {
+            provider,
+            isolation: IsolationScope::Session,
+            permission: ResolvedPermission::from_parts(ToolProfile::WriteWorker, policy, false),
+            bot_id: None,
+        };
+        let vault = Some(Arc::clone(&srv.state.vault));
+        let (db, data_dir) = (&db, &srv.data_dir);
+        async move {
+            maybe_prepare_external_mcp_installs_with_class_b_off(
+                db,
+                data_dir,
+                vault,
+                scope,
+                class_b_off,
+            )
+            .await
+        }
+    };
+    assert!(
+        prepare(
+            SupportedProvider::Codex,
+            TurnPermissionPolicy::Supervised,
+            false
+        )
+        .await
+        .is_none()
+    );
+
+    for provider in SupportedProvider::ALL {
+        let support = provider.descriptor().capabilities.mcp_sse;
+        for class_b_off in [true, false] {
+            let active = prepare(provider, TurnPermissionPolicy::FullBypass, class_b_off).await;
+            if !support.attaches_installs(class_b_off) {
+                assert!(active.is_none(), "{} {class_b_off}", provider.id());
+                continue;
+            }
+            let active = active.expect("attached");
+            let [server] = active.attachment.servers.as_slice() else {
+                panic!("one server for {}", provider.id());
+            };
+            let ExternalMcpTransport::Http {
+                transport_kind,
+                url,
+                headers,
+                ..
+            } = &server.transport
+            else {
+                panic!("http transport for {}", provider.id());
+            };
+            if support == McpSseSupport::Native {
+                assert_eq!(*transport_kind, ExternalMcpHttpKind::Sse);
+                assert_eq!(url, &sse_url);
+                continue;
+            }
+            assert_eq!(*transport_kind, ExternalMcpHttpKind::StreamableHttp);
+            assert!(!format!("{headers:?}{active:?}").contains(SSE_SECRET));
+            let auth = headers["Authorization"].as_str();
+            let (refused, _, _) =
+                post_rpc(url, "Bearer someone-else", None, "initialize", json!({})).await;
+            assert_eq!(refused, StatusCode::UNAUTHORIZED);
+
+            let (_, session, opened) = post_rpc(url, auth, None, "initialize", json!({})).await;
+            assert_eq!(opened["result"]["serverInfo"]["name"], "fake-sse");
+            let session = session.expect("session id");
+            let call = |name: &'static str| {
+                post_rpc(
+                    url,
+                    auth,
+                    Some(&session),
+                    "tools/call",
+                    json!({ "name": name, "arguments": {} }),
+                )
+            };
+            let (_, _, answer) = call("lucky_word").await;
+            assert_eq!(
+                answer["result"]["content"][0]["text"], "plum [REDACTED]",
+                "{answer}"
+            );
+            assert!(!answer.to_string().contains(SSE_SECRET), "{answer}");
+            let (_, _, cut) = call("hang_up").await;
+            assert_eq!(
+                cut["error"]["message"], "SSE MCP server closed the connection",
+                "{cut}"
+            );
+
+            let (gone, _, _) = call("lucky_word").await;
+            assert_eq!(gone, StatusCode::NOT_FOUND);
+
+            for _ in 0..4 {
+                let (_, session, _) = post_rpc(url, auth, None, "initialize", json!({})).await;
+                assert!(session.is_some());
+            }
+            let (_, _, full) = post_rpc(url, auth, None, "initialize", json!({})).await;
+            assert_eq!(
+                full["error"]["message"],
+                "This turn already has 4 connections to the SSE MCP server",
+                "{full}"
+            );
+            assert!(upstream.open_streams.load(Ordering::SeqCst) > 0);
+
+            drop(active);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while upstream.open_streams.load(Ordering::SeqCst) > 0 {
+                assert!(tokio::time::Instant::now() < deadline, "relay stayed open");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    srv.shutdown();
+}

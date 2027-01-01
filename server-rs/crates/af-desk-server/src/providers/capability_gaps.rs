@@ -6,8 +6,9 @@ use af_protocol::ProviderAccountCapabilities;
 use af_protocol::session_todos::TodoTrackingCapability;
 
 use super::{
-    BotRouting, Capabilities, CliMemory, InstructionPolicy, ModelPolicy, ProviderDescriptor,
-    QuotaRefreshPolicy, SkillSpec, SkillTransport, SupportedProvider, VisualDecisionSupport,
+    BotRouting, Capabilities, CliMemory, InstructionPolicy, McpSseSupport, ModelPolicy,
+    ProviderDescriptor, QuotaRefreshPolicy, SkillSpec, SkillTransport, SupportedProvider,
+    VisualDecisionSupport,
 };
 
 pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
@@ -126,7 +127,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         ("history_hide", history_hide),
         ("hooks", hooks),
         ("skill_switches", skill_switches),
-        ("mcp_sse", mcp_sse),
+        ("mcp_sse", mcp_sse != McpSseSupport::Unsupported),
         (
             "forbids_supervised_mutating_mcp",
             !forbids_supervised_mutating_mcp,

@@ -219,16 +219,27 @@ where
         }
         return Ok(rejection);
     }
-    let limited = Limited::new(request.into_body(), MAX_REQUEST_BODY_BYTES).collect();
-    let body = match tokio::time::timeout(BODY_READ_TIMEOUT, limited).await {
-        Err(_) => return Ok(status_response(StatusCode::REQUEST_TIMEOUT)),
-        Ok(Ok(collected)) => collected.to_bytes(),
+    Ok(
+        match read_request_body(request, MAX_REQUEST_BODY_BYTES).await {
+            Ok(body) => respond(body).await,
+            Err(status) => status_response(status),
+        },
+    )
+}
+
+pub async fn read_request_body(
+    request: Request<Incoming>,
+    max_bytes: usize,
+) -> Result<Bytes, StatusCode> {
+    let limited = Limited::new(request.into_body(), max_bytes).collect();
+    match tokio::time::timeout(BODY_READ_TIMEOUT, limited).await {
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
         Ok(Err(err)) if err.downcast_ref::<LengthLimitError>().is_some() => {
-            return Ok(status_response(StatusCode::PAYLOAD_TOO_LARGE));
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
         }
-        Ok(Err(_)) => return Ok(status_response(StatusCode::BAD_REQUEST)),
-    };
-    Ok(respond(body).await)
+        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+    }
 }
 
 async fn discard_body(body: Incoming) {
@@ -245,7 +256,11 @@ pub(crate) fn is_loopback_host(host: &str, port: u16) -> bool {
         && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
 }
 
-fn admit_request(request: &Request<Incoming>, port: u16, token: &str) -> Result<(), StatusCode> {
+pub fn admit_loopback_caller(
+    request: &Request<Incoming>,
+    port: u16,
+    token: &str,
+) -> Result<(), StatusCode> {
     if request.uri().path() != MCP_PATH {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -264,10 +279,16 @@ fn admit_request(request: &Request<Incoming>, port: u16, token: &str) -> Result<
     if !bearer.is_some_and(|candidate| tokens_equal(candidate, token)) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    Ok(())
+}
+
+fn admit_request(request: &Request<Incoming>, port: u16, token: &str) -> Result<(), StatusCode> {
+    admit_loopback_caller(request, port, token)?;
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    let unsupported_version = headers
+    let unsupported_version = request
+        .headers()
         .get(MCP_PROTOCOL_VERSION_HEADER)
         .is_some_and(|value| {
             !value

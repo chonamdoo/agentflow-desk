@@ -301,12 +301,7 @@ export function BotPackGallery({
                 data-testid={`scenario-pack-card-${pack.packId}`}
                 className="flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s3u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s2u)] transition-colors hover:bg-[var(--hov)]"
               >
-                <BotCharacter
-                  seed={`${pack.packId}:${pack.title}`}
-                  state="PAUSED"
-                  size={28}
-                  ground="var(--bg)"
-                />
+                <BotCharacter seed={pack.packId} state="PAUSED" size={28} ground="var(--bg)" />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[length:var(--t-body)] font-medium text-fg">
                     {localizedCopy.title}

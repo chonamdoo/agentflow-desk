@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { ActionSheetDialog } from "@/components/ui/action-sheet-dialog";
 import { Button } from "@/components/ui/button";
-import { botProfile } from "@/lib/bot-profiles";
+import { botProfile, resolveBotProfile } from "@/lib/bot-profiles";
 import { BotAvatarPicker } from "./bot-avatar-picker";
 import { BotCharacter } from "./bot-character";
 import { patchBot } from "./bots-api";
@@ -23,12 +23,13 @@ export function BotAvatarEditor({
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  const current = resolveBotProfile(seed, botId);
   const selected = botProfile(draft);
-  const disabled = locked || saving || !selected || draft === seed;
+  const disabled = locked || saving || !selected || draft === current.seed;
   const changeOpen = (open: boolean) => {
     if (saving) return;
     setFailed(false);
-    setDraft(open ? seed : null);
+    setDraft(open ? current.seed : null);
   };
   const apply = async () => {
     if (disabled || !selected) return;
@@ -79,14 +80,21 @@ export function BotAvatarEditor({
       >
         <div className="space-y-[var(--s4u)]">
           <div className="flex items-center gap-[var(--s3u)] rounded-[var(--r-lg)] bg-muted p-[var(--s4u)]">
-            <BotCharacter seed={draft ?? seed} size={56} state="IDLE" showPip={false} decorative />
+            <BotCharacter
+              seed={draft ?? current.seed}
+              fallbackKey={botId}
+              size={56}
+              state="IDLE"
+              showPip={false}
+              decorative
+            />
             <div className="min-w-0">
               <p className="truncate font-semibold">{name}</p>
-              <p className="text-xs text-muted-foreground">{selected?.name ?? "기존 아바타"}</p>
+              <p className="text-xs text-muted-foreground">{selected?.name ?? current.name}</p>
             </div>
           </div>
           <BotAvatarPicker
-            avatarSeed={draft ?? seed}
+            avatarSeed={draft ?? current.seed}
             setAvatarSeed={(value) => {
               setFailed(false);
               setDraft(value);

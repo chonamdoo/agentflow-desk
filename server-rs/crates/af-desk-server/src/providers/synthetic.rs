@@ -215,7 +215,7 @@ impl ProviderAdapter for SyntheticAdapter {
             history_hide: false,
             hooks: false,
             skill_switches: false,
-            mcp_sse: false,
+            mcp_sse: super::McpSseSupport::Unsupported,
             forbids_supervised_mutating_mcp: false,
             config_dir_override: false,
             cli_memory: crate::providers::CliMemory::NeverSaves,

@@ -20,7 +20,7 @@ use super::{
     find_config_option, grok_ask_hook, is_interaction_tool_call, json_i64_field,
     permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
     select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
-    verify_protocol_version, wait_cancel, wait_for_approval,
+    verify_protocol_version, wait_cancel,
 };
 use crate::cli_output::{classify_cli_turn_error, inactivity_timeout_duration};
 use crate::cli_turn_types::{
@@ -327,7 +327,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             self.team.observe(self.state.session_id.as_deref(), message);
         }
         if !about_lead {
-            self.observe_teammate_files(method, params, update);
+            self.observe_teammate_tool(method, params, update);
             return;
         }
         match method {
@@ -363,18 +363,18 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         }
     }
 
-    fn observe_teammate_files(&self, method: &str, params: &Value, update: &Value) {
+    fn observe_teammate_tool(&mut self, method: &str, params: &Value, update: &Value) {
         let from_teammate =
             text_field(params, "sessionId").is_some_and(|id| self.team.sessions.contains(&id));
         let is_tool_call = matches!(
             update.get("sessionUpdate").and_then(Value::as_str),
             Some("tool_call" | "tool_call_update")
         );
-        if method == "session/update"
-            && from_teammate
-            && is_tool_call
-            && let Some(files) = &self.state.file_sink
-        {
+        if method != "session/update" || !from_teammate || !is_tool_call {
+            return;
+        }
+        self.state.close_approval_the_cli_gave_up(update);
+        if let Some(files) = &self.state.file_sink {
             files.lock().expect("file evidence").acp(update);
         }
     }
@@ -429,12 +429,8 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             if self.state.waiting_approvals.len() >= MAX_WAITING_APPROVALS {
                 select_permission(params, &REJECT_ONCE_ONLY)
             } else {
-                self.state.waiting_approvals.push(wait_for_approval(
-                    approval.clone(),
-                    request_id.clone(),
-                    params.clone(),
-                    self.state.approval_stop.subscribe(),
-                ));
+                self.state
+                    .ask_a_person(approval.clone(), request_id, params);
                 return None;
             }
         } else if writes && policy == TurnPermissionPolicy::FullBypass {
@@ -472,6 +468,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
 
     fn settle_approval(&mut self, settled: &SettledApproval) -> Value {
         let params = &settled.params;
+        self.state.stop_waiting_for(&settled.request_id);
         let mut tool = tool_label(params.get("toolCall").unwrap_or(&Value::Null));
         let mut by_user = false;
         let outcome = match &settled.verdict {
@@ -1632,6 +1629,16 @@ mod tests {
             assert_eq!(grok.decision().await, (json!(11), json!("once")));
             approve_when_asked(&approval, "10:call-10").await;
             assert_eq!(grok.decision().await, (json!(10), json!("once")));
+            for (id, session) in [(16, "lead"), (17, "mate")] {
+                grok.ask(id, session, "execute", "d").await;
+                let ended = json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": format!("call-{id}"),
+                    "status": "failed",
+                });
+                grok.notify("session/update", session, ended).await;
+                assert_eq!(grok.decision().await, (json!(id), json!("no")));
+            }
             let result = json!({ "stopReason": "cancelled" });
             grok.send(json!({ "jsonrpc": "2.0", "id": prompt, "result": result }))
                 .await;
