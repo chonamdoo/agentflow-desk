@@ -5584,14 +5584,12 @@ fn seed_child_rows(fx: &mut ScopeFixture) {
             .join(id("team"))
             .join("agent-host/projects/work/agent-transcripts/lead/subagents");
         fs::create_dir_all(&answers).expect("mkdir teammate record");
-        fs::write(
-            answers.join(format!("{}.jsonl", id("mate"))),
-            format!(
-                "{}\n",
-                json!({"role": "assistant", "message": {"content": [{"type": "text", "text": id("answer")}]}})
-            ),
-        )
-        .expect("write teammate record");
+        let answer = format!(
+            "{}\n",
+            json!({"role": "assistant", "message": {"content": [{"type": "text", "text": id("answer")}]}})
+        );
+        fs::write(answers.join(format!("{}.jsonl", id("mate"))), &answer)
+            .expect("write teammate record");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, routine_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at, finished_at) \
@@ -5642,7 +5640,7 @@ fn seed_child_rows(fx: &mut ScopeFixture) {
                     SEED_NOW,
                 ],
             )?;
-            let record = json!({"provider": "grok", "base": "data", "dir": id("team"), "lead": "lead", "member": id("mate")});
+            let record = json!({"provider": "grok", "base": "data", "dir": id("team"), "lead": "lead", "member": id("mate"), "start": 0, "end": answer.len()});
             conn.execute(
                 "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
                  VALUES (?1, ?2, 'thread-1', 'turn-1', 1, 'subagent', 'completed', ?3, ?4, ?4)",

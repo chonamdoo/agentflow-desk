@@ -43,6 +43,10 @@ impl RecordDigest for GrokTeammate {
         }
     }
 
+    fn start_turn(&mut self) {
+        self.found.text = None;
+    }
+
     fn summary(&self) -> RecordSummary {
         self.found.clone()
     }

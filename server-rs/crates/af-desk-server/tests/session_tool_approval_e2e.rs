@@ -294,7 +294,7 @@ for raw in sys.stdin:
                 "id": perm_req_id,
                 "method": "session/request_permission",
                 "params": {
-                    "sessionId": "agy-g1-1",
+                    "sessionId": step.get("session_id", "agy-g1-1"),
                     "toolCall": {
                         "toolCallId": step["tool_call_id"],
                         "title": step["title"],
@@ -1286,13 +1286,19 @@ async fn timeout_expires_and_fails_closed_for_both_claude_and_agy_w6() {
 
 #[tokio::test]
 async fn agy_turn_that_ends_silently_after_a_denial_fails_and_says_why() {
-    for (explicit, invalid_followup) in [(true, false), (false, false), (true, true)] {
+    for (explicit, invalid_followup, session_id) in [
+        (true, false, "agy-g1-1"),
+        (false, false, "agy-g1-1"),
+        (true, true, "agy-g1-1"),
+        (false, false, "someone-else"),
+    ] {
         let stage = temp_dir("agy-silent-reject-stage");
         let marker = stage.join("did-write");
         let fake_agy = stage.join("bin/agy");
         let edit = |id: &str| {
             json!({
                 "tool_call_id": id,
+                "session_id": session_id,
                 "title": "Edit",
                 "kind": "edit",
                 "input": { "file_path": marker },

@@ -91,6 +91,12 @@ impl RecordDigest for ClaudeTeammate {
         }
     }
 
+    fn start_turn(&mut self) {
+        self.spent.clear();
+        self.found.tokens = None;
+        self.found.text = None;
+    }
+
     fn summary(&self) -> RecordSummary {
         self.found.clone()
     }

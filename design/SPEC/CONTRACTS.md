@@ -3190,11 +3190,11 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 6. **대체 MCP와 `liveTodoStream` 분리 (D23 S0 + S1C, `ADR-0042`).** `afdesk_todo` 대체 MCP가 열려 있어도 네이티브 실시간 스트림을 연결하지 않은 프로바이더의 `liveTodoStream`은 `false`를 유지한다.
 
 7. **제공자 팀의 팀원 (`#4987`, 서버 구현됨).** 팀원도 `subagent` 항목이다. 네 제공자가 §33.3의 같은 상태를 쓴다. 새 표와 새 `status` 값은 없다. 선택 필드 셋을 더한다.
-   - `model`: 팀원이 쓴 모델. `stats.totalTokens`는 그 팀원 몫이며 카드에만 보인다.
+   - `model`: 팀원이 쓴 모델. `stats.totalTokens`는 그 팀원이 그 턴에 쓴 몫이며 카드에만 보인다. 앞 턴에 쓴 양은 넣지 않는다.
    - `waiting`: `in_progress`일 때만 `turn`(차례), `approval`(승인), `usage_limit`(한도) 가운데 하나다.
    - `unconfirmed: true`: 기록을 읽지 못했거나 도중에 끊겨 끝을 모를 때만 붙인다. `status`는 `cancelled`다. 화면은 `확인할 수 없음`으로 보이고 완료로 세지 않는다. 이 필드를 모르는 클라이언트는 `취소됨`으로 보인다.
    - **항목은 턴마다 새로 만든다.** 다음 턴에 같은 팀원이 다시 움직이면 새 항목을 만들고 `threads.parent_item_id`를 새 항목으로 바꾼다. 앞 턴의 항목을 다시 쓰면 취소된 팀원이 되살아난다. 수를 셀 때는 `(부모 세션, 자식 ID)`마다 가장 최근 항목 하나만 쓴다.
-   - 닫힌 턴에는 `in_progress` 항목을 남기지 않는다. 끝난 항목은 바꾸지 않는다. 턴이 닫힌 뒤에 온 상태는 지금처럼 버린다(`server-rs/crates/af-desk-server/src/session_runner.rs:11025`).
+   - 닫힌 턴에는 `in_progress` 항목을 남기지 않는다. 끝난 항목의 상태와 내용은 바꾸지 않는다. 턴을 닫을 때 `result`의 끝 위치만 한 번 맞춘다(§33.3). 턴이 닫힌 뒤에 온 상태는 지금처럼 버린다(`server-rs/crates/af-desk-server/src/session_runner.rs:11076`).
    - 팀원의 `completed`는 그 실행이 끝났다는 뜻이다. 작업 완료, 권한, `orchestration` 판정의 근거가 아니다.
 
 ### 33.1 개별 자식 멈춤 (#1747)
@@ -3269,21 +3269,22 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | 차례, 승인, 한도를 기다림 | `in_progress` | `turn`, `approval`, `usage_limit` |
 | 끝 신호. `agy`는 쉬는 팀원이 있는 채 턴이 정상으로 끝남 | `completed` | 없음 |
 | 오류로 끝남. 한도에 걸린 채 턴이 끝남 | `failed` | 없음 |
-| 멈춤 신호. 턴이 멈추거나 서버가 다시 시작됨 | `cancelled` | 없음 |
+| 멈춤 신호. 팀원 기록의 `turn_aborted`. 턴이 멈추거나 서버가 다시 시작됨 | `cancelled` | 없음 |
 | 읽지 못하거나 모르는 형식인 채 턴이 끝남 | `cancelled` | `unconfirmed: true` |
 
 - **`agy`의 팀원 활동을 리더와 나눈다.** 도구 호출의 ID가 `<팀원 대화 UUID>:call_<숫자>`면 그 팀원 것이고, `call_<숫자>`면 리더 것이다. 팀원의 호출은 승인이 필요한 것만 ACP로 온다. 나머지 활동과 상태는 기록 파일에서만 읽는다.
 - **`agy` 리더의 토큰은 도는 중에도 보인다.** `_meta.antigravity.turnUsage`를 읽는다. 모델을 부르지 않는다. 한 턴에 요청이 여러 번이면 덮어쓰지 않고 더한다.
 - **`agy`의 `phase`와 `KILLED`는 쓰지 않는다.** `phase`만으로 끝을 판단하지 않는다. `phase`는 끝나도 `RUNNING`이고, 리더는 일을 마친 팀원도 `KILLED`로 바꾼다. 마지막 답이 있으면 완료다. 강제로 끝난 뒤에는 `members.json`의 `wake_mode`도 계속 `working`이라 일하는 중이나 끝의 근거로 쓰지 않는다.
-- **종료 이유만으로 성공이라고 하지 않는다.** 팀 명령을 보낸 턴에서 본 팀원이 0명이면 `팀원 없이 끝났어요.`를 보이고 팀 결과로 적지 않는다. `agy`는 팀을 만들지 못해도 `end_turn`을 보낸다.
+- **종료 이유만으로 성공이라고 하지 않는다.** 팀 명령을 보낸 턴에서 본 팀원이 0명이면 `팀원 없이 끝났어요.`를 보이고 팀 결과로 적지 않는다. 앞 턴에만 움직인 팀원은 세지 않는다. 기록을 읽지 못한 팀원이 있으면 0명이라고 하지 않는다. `agy`는 팀을 만들지 못해도 `end_turn`을 보낸다.
 - **이어 한 Claude의 첫 신호는 답이 아니다.** 끊긴 팀은 `task_notification`의 `status: stopped`, `reason: unfinished_at_resume`로 온다. 그 작업의 팀원을 `cancelled`로 둔다. 바로 뒤에 `num_turns: 0`이고 사용량이 0인 빈 `result`가 하나 온다. 이것을 새 턴의 답, 사용량, 입력을 닫는 신호로 쓰지 않는다.
 - **Claude의 빈 `result`는 앞의 답을 지우지 않는다.** 팀원의 보고에 이미 답한 뒤에도 `num_turns: 0`, `origin.kind: task-notification`인 빈 `result`가 마지막에 온다. 그 전에 받은 답을 턴의 답으로 둔다.
 - **Claude `local_agent` 팀원의 이름은 시작할 때의 `description`이다.** `task_progress`의 `description`은 지금 하는 일이라 이름을 바꾸지 않는다. 카드의 ID는 `tool_use_id`, 기록 파일의 ID는 `task_id`다.
 - **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 오류 코드는 `tool_denied`다.
 - 리더(`coordinator`)는 팀원 수에 넣지 않는다. `monitor`와 `narrator`는 역할을 적어 카드에 보이고 사용량에 넣되 팀원 수에는 넣지 않는다.
-- 팀이 있을 때만 5초마다 늘어난 부분을 읽는다. 끝나지 않은 줄은 다음에 읽는다. 턴을 닫기 전에 마지막으로 한 번 읽는다.
-- 그 턴의 리더와 명단에 있는 팀원의 기록만 연다. ID의 모양을 검사하고 심볼릭 링크를 따라가지 않는다.
-- **결과는 요약과 위치만 저장한다.** DB에는 가린 요약 240자(§33.2)와 결과 위치를 적는다. 원문은 `GET /api/sessions/:id/items/:itemId/output`이 권한을 확인하고 CLI 기록에서 읽어 비밀을 가린 뒤 준다. 이 경로는 `tool_call`과 `subagent`를 받는다. 원문은 1 MiB에서 자르고 `truncated`와 `outputBytes`로 알린다. 기록이 지워졌거나 위치를 모르면 `404 output_gone`이다.
+- 팀이 있을 때만 5초마다 늘어난 부분을 읽는다. 끝나지 않은 줄은 다음에 읽는다. 턴을 닫기 전에 마지막으로 한 번 읽고, 그때 바뀐 상태와 토큰도 카드에 적는다. 읽다가 깨진 줄을 만나면 그 턴에는 그 기록을 더 읽지 않고, 먼저 본 끝 신호도 쓰지 않는다.
+- 그 턴의 리더와 명단에 있는 팀원의 기록만 연다. ID의 모양을 검사하고 심볼릭 링크를 따라가지 않는다. 결과 위치의 폴더 부분도 같다. 그래서 CLI 설정 폴더가 심볼릭 링크면 카드는 보이지만 결과 위치는 적지 않는다.
+- **기록은 턴마다 자기 구간만 쓴다.** 한 팀원의 기록 파일은 여러 턴 동안 이어진다. 결과 위치(`result`)에 그 턴의 시작과 끝 바이트 위치(`start`, `end`)를 함께 적는다. 시작은 같은 파일을 쓴 앞 항목의 `end`이고, 앞 항목이 없으면 `0`이다. `agy`는 턴을 시작할 때의 파일 끝이다. 카드의 토큰과 원문은 이 구간에서만 읽는다. 위치를 적지 못한 팀원은 앞 구간을 알 수 없어 처음부터 센다.
+- **결과는 요약과 위치만 저장한다.** DB에는 가린 요약 240자(§33.2)와 결과 위치를 적는다. 원문은 `GET /api/sessions/:id/items/:itemId/output`이 권한을 확인하고 CLI 기록에서 읽어 비밀을 가린 뒤 준다. 이 경로는 `tool_call`과 `subagent`를 받는다. 원문은 1 MiB에서 자르고 `truncated`와 `outputBytes`로 알린다. 기록이 지워졌거나, 적어 둔 `end`보다 짧아졌거나, 위치를 모르거나, `AFDESK_B_OFF=1`이면 `404 output_gone`이다.
 - 게시판 글과 팀의 계획 파일은 저장하지 않는다(§33.2).
 
 **읽기 전용 `agy` 턴의 기록 폴더(설계, 구현 전).** 지금 샌드박스는 팀 폴더를 만들지 못하게 막아 팀원이 0명이 된다. 샌드박스를 더 열지 않고, 승인도 건너뛰지 않는다. `--gemini-dir`로 `agy`의 데이터 폴더만 그 턴의 임시 폴더로 옮긴다. 승인 검토 턴이 이미 같은 인자를 쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:6079`).
@@ -6748,3 +6749,4 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 1 | §33 표의 `agy` `liveSubagentStream`을 `true`로 바꾸고 §33 7항과 §33.3의 "구현 전"을 지웠다. 읽기 전용 `agy` 턴의 기록 폴더는 구현 전으로 남긴다. | 네 제공자의 팀원을 같은 `subagent` 항목으로 보낸다. | `af-desk-server`, `af-desk-db-sessions`, `@codeden/contracts`, `@codeden/web` |
 | 2 | §33.3에 Claude `local_agent`의 결과와 이름을 읽는 곳, 답 뒤에 오는 빈 `result`의 처리를 더했다. | 설치된 Claude 2.1.358로 재니 끝난 팀의 답이 빈 `result`에 덮여 실패로 보였고, 팀원의 이름과 보고도 틀렸다. | `af-desk-server` |
 | 3 | §33.3에 `subagent` 원문 읽기의 상한 1 MiB와 `404 output_gone`을 적었다. | 기록은 사용자의 CLI가 지울 수 있다. | `af-desk-server` |
+| 4 | §33 7항과 §33.3에 턴마다 읽을 구간(`start`, `end`), 폴더 부분의 심볼릭 링크 거절, 앞 턴 팀원을 세지 않는 규칙, 깨진 기록과 `turn_aborted`의 처리를 적었다. | 앞 턴 카드의 원문이 다음 턴의 답으로 바뀌었다. 두 번째 팀 명령은 팀원이 0명이어도 성공으로 끝났다. | `af-desk-server` |

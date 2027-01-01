@@ -1373,6 +1373,10 @@ def send(row):
 if provider in ("codex", "claude"):
     for row in team["stream"]:
         send(row)
+    for name, text in team.get("late", {}).items():
+        time.sleep(0.3)
+        with (Path(os.environ["HOME"]) / name).open("a") as out:
+            out.write(text)
     sys.exit(0)
 
 def flag(name, default):
@@ -1419,6 +1423,8 @@ def agy_turn(rid, words):
         if name != "coordinator"}
     if "nobody" in words:
         add(lead, rows[lead][:1])
+    elif "again" in words:
+        add(others["red"], team["again"])
     elif "stop" in words:
         add_roster()
         for member in others.values():
@@ -1536,6 +1542,21 @@ impl RecordedTeam {
         }
     }
 
+    async fn say(&self, words: &str) {
+        let path = format!("/api/sessions/{}/messages", self.sid);
+        let (status, answer) =
+            http_req(self.port, Method::POST, &path, Some(json!({"text": words})))
+                .await
+                .expect("next message");
+        assert!(status.is_success(), "{answer}");
+    }
+
+    async fn restart(&mut self, env: &[(&str, &str)]) {
+        shutdown_subagent_server(&mut self.server).await;
+        let cli = self.root.join("bin/fake-team-cli");
+        (self.server, self.port) = spawn_subagent_server_with_env(&self.root, &cli, env).await;
+    }
+
     async fn turn_end(&self, turns: usize) -> Value {
         self.wait_until(|snap| {
             snap["session"]["status"] == "idle"
@@ -1583,7 +1604,7 @@ fn names_and_states(snap: &Value) -> Vec<(String, String, bool)> {
         .collect()
 }
 
-fn write_team_records(root: &Path, provider: &str, team: &Value) {
+fn team_records(provider: &str, team: &Value) -> Vec<(String, String)> {
     let (key, dir) = match provider {
         "codex" => ("rollouts", ".codex/sessions".to_string()),
         "claude" => {
@@ -1607,12 +1628,50 @@ fn write_team_records(root: &Path, provider: &str, team: &Value) {
                 format!(".grok/agent-host/projects/work/agent-transcripts/{lead}/subagents"),
             )
         }
-        _ => return,
+        _ => return Vec::new(),
     };
-    for (name, rows) in team[key].as_object().expect("teammate records") {
-        let path = root.join(&dir).join(name);
+    team[key]
+        .as_object()
+        .expect("teammate records")
+        .iter()
+        .map(|(name, rows)| {
+            let rows = as_lines(rows.as_array().expect("record rows"));
+            (format!("{dir}/{name}"), rows)
+        })
+        .collect()
+}
+
+fn write_team_records(root: &Path, provider: &str, team: &Value) {
+    for (name, rows) in team_records(provider, team) {
+        let path = root.join(name);
         fs::create_dir_all(path.parent().expect("record dir")).expect("record dir");
-        fs::write(path, as_lines(rows.as_array().expect("record rows"))).expect("record");
+        fs::write(path, rows).expect("record");
+    }
+}
+
+fn second_answer(provider: &str, model: &str) -> Vec<Value> {
+    let said = json!([{"type": "text", "text": "SECOND-ANSWER"}]);
+    match provider {
+        "codex" => {
+            let event = |payload: Value| json!({"type": "event_msg", "payload": payload});
+            vec![
+                event(json!({"type": "task_started", "turn_id": "second",
+                    "turn_attribution": {"parent_turn_id": "lead-second"}})),
+                event(json!({"type": "token_count",
+                    "info": {"total_token_usage": {"total_tokens": 36_564}}})),
+                event(json!({"type": "task_complete", "turn_id": "second",
+                    "last_agent_message": "SECOND-ANSWER", "duration_ms": 700})),
+            ]
+        }
+        "claude" => vec![json!({"type": "assistant", "message": {"id": "msg_second",
+            "model": model, "usage": {"input_tokens": 900, "output_tokens": 100},
+            "content": said}})],
+        "grok" => vec![json!({"role": "assistant", "message": {"content": said}})],
+        _ => vec![
+            json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2027-01-01T07:00:00Z", "model": model, "input_tokens": 900,
+            "output_tokens": 100, "content": "SECOND-ANSWER"}),
+        ],
     }
 }
 
@@ -2352,16 +2411,7 @@ async fn an_agy_team_never_looks_finished_when_it_was_empty_stopped_or_unreadabl
         assert_eq!(card["status"], "cancelled", "{card}");
         assert!(card["unconfirmed"].is_null(), "{card}");
     }
-    let path = format!("/api/sessions/{}/messages", stopped.sid);
-    let (status, _) = http_req(
-        stopped.port,
-        Method::POST,
-        &path,
-        Some(json!({"text": "thanks"})),
-    )
-    .await
-    .expect("next message");
-    assert!(status.is_success());
+    stopped.say("thanks").await;
     let snap = stopped.turn_end(2).await;
     assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
     assert_eq!(team_cards(&snap), after_stop);
@@ -2383,4 +2433,210 @@ async fn an_agy_team_never_looks_finished_when_it_was_empty_stopped_or_unreadabl
         assert_eq!(agy["capabilities"]["liveSubagentStream"], false, "{agy}");
     }
     off.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn each_turn_keeps_its_own_part_of_a_teammate_record() {
+    let recorded = recorded_teams();
+    for (provider, recording, name, model, tokens, first) in [
+        (
+            "agy",
+            "agy",
+            "red",
+            "gemini-4-neon-high",
+            Some(1_000),
+            "RED-23",
+        ),
+        (
+            "codex",
+            "codex",
+            "alpha",
+            "gpt-6.3-astra",
+            Some(1_000),
+            "20195",
+        ),
+        (
+            "claude",
+            "claude_agents",
+            "red",
+            "claude-opus-5-6",
+            Some(1_000),
+            "1394",
+        ),
+        (
+            "grok",
+            "grok",
+            "Sum alpha.txt values",
+            "grok-4.7-high",
+            None,
+            "20195",
+        ),
+    ] {
+        let mut recording = recorded[recording].clone();
+        let again = second_answer(provider, model);
+        recording["again"] = json!(again);
+        let mut records = team_records(provider, &recording);
+        records.retain(|(_, rows)| rows.contains(first));
+        if provider == "claude" {
+            for (name, rows) in recording["transcripts"]
+                .as_object()
+                .expect("transcripts")
+                .clone()
+            {
+                let mut rows = rows.as_array().expect("rows").clone();
+                let last = rows.pop().expect("last row");
+                recording["transcripts"][&name] = json!(rows);
+                let path = team_records(provider, &recording)
+                    .into_iter()
+                    .find_map(|(path, _)| path.ends_with(&name).then_some(path))
+                    .expect("record path");
+                recording["late"][path] = json!(as_lines(&[last]));
+            }
+        }
+        let mut team = RecordedTeam::start(provider, &recording, "/swarm replay", &[]).await;
+        fs::write(team.root.join("bin/release"), "").expect("release");
+        let of_name = |snap: &Value| -> Vec<Value> {
+            team_cards(snap)
+                .into_iter()
+                .filter(|card| card["description"] == name)
+                .collect()
+        };
+        let before = of_name(&team.turn_end(1).await);
+        assert_eq!(before.len(), 1, "{provider}: {before:?}");
+
+        recording["late"] = json!({});
+        fs::write(team.root.join("bin/recording.json"), recording.to_string()).expect("recording");
+        let root = team.root.clone();
+        let add_second_answer = || {
+            for (path, _) in &records {
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.join(path))
+                    .expect("teammate record");
+                std::io::Write::write_all(&mut file, as_lines(&again).as_bytes())
+                    .expect("second answer");
+            }
+        };
+        add_second_answer();
+        team.say("/swarm again").await;
+        let snap = team.turn_end(2).await;
+        let after = of_name(&snap);
+        assert_eq!(after.len(), 2, "{provider}: {after:?}");
+        assert_eq!(after[0]["stats"], before[0]["stats"], "{provider}");
+        assert_eq!(after[1]["status"], "completed", "{provider}: {}", after[1]);
+        assert_eq!(after[1]["model"], model, "{provider}: {}", after[1]);
+        assert_eq!(
+            after[1]["stats"]["totalTokens"].as_u64(),
+            tokens,
+            "{}",
+            after[1]
+        );
+        for (card, own, other) in [
+            (&after[0], first, "SECOND-ANSWER"),
+            (&after[1], "SECOND-ANSWER", first),
+        ] {
+            let (status, original) = team.original(card).await;
+            assert_eq!(status, StatusCode::OK, "{provider}: {original}");
+            let text = original["text"].as_str().expect("original text");
+            assert!(text.contains(own), "{provider}: {text}");
+            assert!(!text.contains(other), "{provider}: {text}");
+        }
+
+        if provider == "agy" {
+            team.say("/swarm nobody comes").await;
+            let snap = team.turn_end(3).await;
+            let error = &snap["turns"][2]["error"]["code"];
+            assert_eq!(error, "team_without_members", "{snap}");
+            team.restart(&[("AFDESK_B_OFF", "1")]).await;
+            let (status, gone) = team.original(&after[0]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+        }
+        if provider == "codex" {
+            let (real, link) = (team.root.join("elsewhere"), team.root.join(".codex"));
+            fs::rename(&link, &real).expect("move the records");
+            std::os::unix::fs::symlink(&real, &link).expect("link the records");
+            let (status, gone) = team.original(&after[0]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+            assert_eq!(gone["error"]["code"], "output_gone", "{gone}");
+
+            add_second_answer();
+            team.say("/swarm through the link").await;
+            let linked = of_name(&team.turn_end(3).await);
+            assert_eq!(linked.len(), 3, "{linked:?}");
+            assert_eq!(linked[2]["status"], "completed", "{linked:?}");
+            fs::remove_file(&link).expect("unlink");
+            fs::rename(&real, &link).expect("put the records back");
+            let (status, _) = team.original(&linked[0]).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, gone) = team.original(&linked[2]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+        }
+        team.stop().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_last_rows_of_a_teammate_record_decide_an_end_the_cli_never_sent() {
+    let row =
+        |name: &str, status: &str, unconfirmed| (name.to_string(), status.to_string(), unconfirmed);
+    let mut recording = recorded_teams()["codex"].clone();
+    let stream = recording["stream"].as_array_mut().expect("stream");
+    stream.retain(|row| {
+        row["type"] != "turn.completed" && row["item"]["type"] != "sub_agent_activity"
+    });
+    let records = team_records("codex", &recording);
+    let path_of = |answer: &str| {
+        let found = records.iter().find(|(_, rows)| rows.contains(answer));
+        found.expect("record").0.clone()
+    };
+    let (alpha, beta) = (path_of("20195"), path_of("21588"));
+
+    let mut broken = recording.clone();
+    broken["late"][&alpha] = json!("{ not json }\n");
+    let team = RecordedTeam::start("codex", &broken, "start", &[]).await;
+    let mut seen = names_and_states(&team.turn_end(1).await);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            row("alpha", "cancelled", true),
+            row("beta", "completed", false)
+        ]
+    );
+    team.stop().await;
+
+    for rows in recording["rollouts"]
+        .as_object_mut()
+        .expect("rollouts")
+        .values_mut()
+    {
+        let rows = rows.as_array_mut().expect("rows");
+        let (end, spent) = (rows.pop().expect("end"), rows.pop().expect("last spending"));
+        let late = if end["payload"]["last_agent_message"] == "20195" {
+            let mut aborted = end;
+            aborted["payload"]["type"] = json!("turn_aborted");
+            (&alpha, aborted)
+        } else {
+            (&beta, spent)
+        };
+        broken["late"][late.0] = json!(as_lines(&[late.1]));
+    }
+    recording["late"] = broken["late"].clone();
+    let team = RecordedTeam::start("codex", &recording, "start", &[]).await;
+    let snap = team.turn_end(1).await;
+    let mut seen = names_and_states(&snap);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            row("alpha", "cancelled", false),
+            row("beta", "cancelled", true)
+        ]
+    );
+    let cards = team_cards(&snap);
+    let beta = cards.iter().find(|card| card["description"] == "beta");
+    assert_eq!(beta.expect("beta")["stats"]["totalTokens"], 35_765);
+    team.stop().await;
 }

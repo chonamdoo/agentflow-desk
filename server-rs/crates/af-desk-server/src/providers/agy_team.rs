@@ -11,7 +11,7 @@ use super::live_progress::{
     NormalizedProgressEvent, NormalizedSubagentStats, SubagentMember, SubagentState, SubagentWait,
 };
 use super::team_records::{
-    RecordBases, RecordCursor, RecordDigest, RecordError, RecordSummary, RecordedEnd,
+    RecordBases, RecordCursor, RecordDigest, RecordError, RecordRange, RecordSummary, RecordedEnd,
     TeamRecordRef, TeamRecordSpec, TeamSpec, open_record,
 };
 
@@ -98,12 +98,6 @@ pub struct AgyTeammate {
 }
 
 impl AgyTeammate {
-    fn forget_spending(&mut self) {
-        self.tokens = None;
-        self.tool_uses = None;
-        self.text = None;
-    }
-
     fn absorb_answer(&mut self, record: &Value) {
         let calls = record["tool_calls"]
             .as_array()
@@ -181,6 +175,12 @@ impl RecordDigest for AgyTeammate {
                 Activity::Broken(reason)
             };
         }
+    }
+
+    fn start_turn(&mut self) {
+        self.tokens = None;
+        self.tool_uses = None;
+        self.text = None;
     }
 
     fn summary(&self) -> RecordSummary {
@@ -263,6 +263,7 @@ struct Mate {
     name: String,
     role: String,
     model: Option<String>,
+    start: u64,
     cursor: RecordCursor,
     record: AgyTeammate,
     reading: Reading,
@@ -290,6 +291,7 @@ pub struct KeptRecords {
 }
 
 struct Place {
+    brain: PathBuf,
     root: PathBuf,
     kept: Option<KeptRecords>,
     lead: String,
@@ -297,14 +299,14 @@ struct Place {
 }
 
 impl Place {
-    fn record_of(&self, member: &str) -> Option<TeamRecordRef> {
+    fn record_of(&self, member: &str, turn: RecordRange) -> Option<TeamRecordRef> {
         let kept = self.kept.as_ref()?;
         let bases = RecordBases {
             home: &kept.home,
             data: &kept.data,
         };
         let provider = crate::providers::SupportedProvider::Agy.id();
-        TeamRecordRef::new(provider, &self.root, bases, Some(&self.lead), member)
+        TeamRecordRef::new(provider, &self.brain, bases, Some(&self.lead), member, turn)
     }
 }
 
@@ -328,6 +330,7 @@ impl AgyTeam {
             lead_cursor: RecordCursor::at_end(&root, &transcript_path(&root, lead))
                 .unwrap_or_default(),
             place: Place {
+                brain: brain.to_path_buf(),
                 root,
                 kept,
                 lead: lead.to_string(),
@@ -339,7 +342,10 @@ impl AgyTeam {
         team.read_roster(Attendance::EarlierTurn);
         for (id, mate) in &mut team.mates {
             match RecordCursor::at_end(&team.place.root, &transcript_path(&team.place.root, id)) {
-                Ok(cursor) => mate.cursor = cursor,
+                Ok(cursor) => {
+                    mate.start = cursor.offset();
+                    mate.cursor = cursor;
+                }
                 Err(RecordError::Missing) => {}
                 Err(RecordError::Unreadable) => mate.reading = Reading::Lost,
             }
@@ -348,7 +354,12 @@ impl AgyTeam {
     }
 
     pub fn has_no_teammates(&self) -> bool {
-        self.roster != Roster::Unreadable && !self.mates.values().any(|mate| is_counted(&mate.role))
+        self.roster != Roster::Unreadable
+            && !self.mates.values().any(|mate| {
+                let may_have_come =
+                    mate.attendance == Attendance::ThisTurn || mate.reading == Reading::Lost;
+                may_have_come && is_counted(&mate.role)
+            })
     }
 
     pub fn poll(&mut self, awaiting_approval: &HashSet<String>) {
@@ -404,7 +415,6 @@ impl AgyTeam {
                         if record["source"] == "MODEL" && mate.attendance == Attendance::EarlierTurn
                         {
                             mate.attendance = Attendance::ThisTurn;
-                            mate.record.forget_spending();
                         }
                         mate.record.absorb(record);
                     }
@@ -488,6 +498,7 @@ impl AgyTeam {
                 name: name.clone(),
                 role: role.to_string(),
                 model: None,
+                start: 0,
                 cursor: RecordCursor::default(),
                 record: AgyTeammate::default(),
                 reading: Reading::Good,
@@ -517,6 +528,10 @@ impl Mate {
             tool_uses: self.record.tool_uses,
             duration_ms: None,
         };
+        let turn = RecordRange {
+            start: self.start,
+            end: self.cursor.offset(),
+        };
         let event = NormalizedProgressEvent::Subagent {
             child_id: id.to_string(),
             parent_child_id: None,
@@ -531,7 +546,7 @@ impl Mate {
                 model: self.model.clone().or_else(|| self.record.model.clone()),
                 lead: Some(place.lead.clone()),
                 record_id: None,
-                record: place.record_of(id),
+                record: place.record_of(id, turn),
             }),
         };
         if self.shown.as_ref() != Some(&event) {

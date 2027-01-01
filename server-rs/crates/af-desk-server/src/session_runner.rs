@@ -9863,6 +9863,21 @@ async fn run_gated_session_turn_attempt(
                 ctx.data_dir,
             )
         });
+    let team_records = match team_records {
+        Some(records) => {
+            match earlier_teammate_records(ctx.db, ctx.session_id, ctx.turn_id).await {
+                Ok(earlier) => Some(records.after(earlier)),
+                Err(err) => {
+                    eprintln!(
+                        "Teammate records stay closed for {}:{}: {err}",
+                        ctx.session_id, ctx.turn_id
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     let (live_progress_tx, live_progress_handle, handled) =
         spawn_live_progress_consumer(LiveProgressConsumerCfg {
             db: Arc::clone(ctx.db),
@@ -10160,6 +10175,32 @@ fn parse_persisted_subagent_stats(val: &Value) -> Option<NormalizedSubagentStats
         duration_ms: val.get("durationMs").and_then(Value::as_u64),
     };
     if stats.is_empty() { None } else { Some(stats) }
+}
+
+async fn earlier_teammate_records(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Vec<TeamRecordRef>, DbError> {
+    let (sid, trid) = (session_id.to_string(), turn_id.to_string());
+    run_db(db, move |d| {
+        d.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT json_extract(data, '$.result') FROM items \
+                 WHERE session_id = ?1 AND turn_id != ?2 AND kind = 'subagent' \
+                   AND json_extract(data, '$.result') IS NOT NULL \
+                 ORDER BY position ASC",
+            )?;
+            let stored = stmt
+                .query_map([&sid, &trid], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(stored
+                .iter()
+                .filter_map(|raw| TeamRecordRef::from_wire_json(&serde_json::from_str(raw).ok()?))
+                .collect())
+        })
+    })
+    .await
 }
 
 async fn load_existing_live_subagent_state(
@@ -10707,6 +10748,30 @@ impl LiveTurnProgressProjector {
         }
     }
 
+    async fn settle_teammate_record(
+        &self,
+        db: &Arc<DeskDb>,
+        child_id: &str,
+        record: TeamRecordRef,
+        report: &mut LiveProgressDrainReport,
+    ) {
+        let child_thread_id =
+            live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, child_id);
+        let item_id = match self.subagents.get(&child_thread_id) {
+            Some(entry) if entry.phase == LiveSubagentPhase::Ended => entry.item_id.clone(),
+            _ => return,
+        };
+        let sid = self.session_id.clone();
+        let settled = run_db(db, move |d| {
+            settle_teammate_record_on_db(d, &sid, &item_id, &record)
+        })
+        .await;
+        if let Err(err) = settled {
+            report.db_error_count = report.db_error_count.saturating_add(1);
+            report.last_db_error = Some(err.to_string());
+        }
+    }
+
     fn started_parent_thread_id(&self, parent_child_id: Option<&str>) -> String {
         parent_child_id
             .map(|pid| live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, pid))
@@ -11020,6 +11085,24 @@ impl LiveTurnProgressProjector {
             }
         }
     }
+}
+
+fn settle_teammate_record_on_db(
+    db: &DeskDb,
+    session_id: &str,
+    item_id: &str,
+    record: &TeamRecordRef,
+) -> Result<(), DbError> {
+    let location = record.to_wire_json().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE items SET data = json_set(data, '$.result', json(?3)) \
+             WHERE session_id = ?1 AND id = ?2 AND kind = 'subagent' \
+               AND json_extract(data, '$.result') IS NOT NULL",
+            [session_id, item_id, &location],
+        )?;
+        Ok(())
+    })
 }
 
 struct PersistLiveTodoParams<'a> {
@@ -11475,8 +11558,16 @@ fn spawn_live_progress_consumer(
                 .announce_tool_calls(&db, &realtime, more_are_queued)
                 .await;
         }
-        for event in team_records.iter_mut().flat_map(LiveTeamRecords::finish) {
+        let team = team_records
+            .map(LiveTeamRecords::finish)
+            .unwrap_or_default();
+        for event in team.changed {
             projector.apply(&db, &realtime, event, &mut report).await;
+        }
+        for (child_id, record) in team.records {
+            projector
+                .settle_teammate_record(&db, &child_id, record, &mut report)
+                .await;
         }
         projector.send_waiting_tool_output(&db, &mut report).await;
         projector.announce_tool_calls(&db, &realtime, false).await;

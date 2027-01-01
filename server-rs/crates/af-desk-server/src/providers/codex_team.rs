@@ -40,6 +40,8 @@ struct CodexTeammate {
     own_turns: HashSet<String>,
     found: RecordSummary,
     saw_header: bool,
+    spent: u64,
+    spent_before: u64,
 }
 
 impl CodexTeammate {
@@ -93,12 +95,25 @@ impl RecordDigest for CodexTeammate {
                 self.found.end = RecordedEnd::Interrupted;
             }
             (Some("event_msg"), Some("token_count")) if !self.own_turns.is_empty() => {
-                self.found.tokens = payload
+                if let Some(spent) = payload
                     .pointer("/info/total_token_usage/total_tokens")
                     .and_then(Value::as_u64)
-                    .or(self.found.tokens);
+                {
+                    self.spent = spent;
+                    self.found.tokens = Some(spent.saturating_sub(self.spent_before));
+                }
             }
             _ => {}
+        }
+    }
+
+    fn start_turn(&mut self) {
+        self.spent_before = self.spent;
+        self.found.tokens = None;
+        self.found.duration_ms = None;
+        self.found.text = None;
+        if self.found.end != RecordedEnd::Running {
+            self.found.end = RecordedEnd::NotSeen;
         }
     }
 

@@ -3191,6 +3191,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let chosen = serde_json::from_str::<Value>(reply)
             .ok()
             .and_then(|reply| reply.pointer("/result/outcome/optionId").cloned());
+        if !self.capture_updates || !self.matches_active_session(params) {
+            return;
+        }
         let rejects = params["options"].as_array().is_some_and(|options| {
             options.iter().any(|option| {
                 Some(&option["optionId"]) == chosen.as_ref()

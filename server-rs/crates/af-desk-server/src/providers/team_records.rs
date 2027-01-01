@@ -54,6 +54,12 @@ impl RecordBases<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordRange {
+    pub start: u64,
+    pub end: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamRecordRef {
     pub provider: String,
@@ -61,6 +67,7 @@ pub struct TeamRecordRef {
     pub dir: String,
     pub lead: Option<String>,
     pub member: String,
+    pub turn: RecordRange,
 }
 
 impl TeamRecordRef {
@@ -70,6 +77,7 @@ impl TeamRecordRef {
         bases: RecordBases<'_>,
         lead: Option<&str>,
         member: &str,
+        turn: RecordRange,
     ) -> Option<Self> {
         let (base, dir) = [RecordBase::Data, RecordBase::Home]
             .into_iter()
@@ -80,7 +88,16 @@ impl TeamRecordRef {
             dir,
             lead: lead.filter(|id| is_record_id(id)).map(str::to_string),
             member: is_record_id(member).then(|| member.to_string())?,
+            turn,
         })
+    }
+
+    fn is_same_file(&self, other: &Self) -> bool {
+        let file = |record: &Self| Self {
+            turn: self.turn,
+            ..record.clone()
+        };
+        file(self) == file(other)
     }
 
     pub fn to_wire_json(&self) -> Value {
@@ -89,6 +106,8 @@ impl TeamRecordRef {
             "base": self.base.as_str(),
             "dir": self.dir,
             "member": self.member,
+            "start": self.turn.start,
+            "end": self.turn.end,
         });
         if let Some(lead) = &self.lead {
             wire["lead"] = json!(lead);
@@ -98,6 +117,7 @@ impl TeamRecordRef {
 
     pub fn from_wire_json(wire: &Value) -> Option<Self> {
         let text = |key: &str| wire.get(key).and_then(Value::as_str);
+        let offset = |key: &str| wire.get(key).and_then(Value::as_u64);
         let lead = text("lead");
         if lead.is_some_and(|id| !is_record_id(id)) {
             return None;
@@ -110,39 +130,50 @@ impl TeamRecordRef {
                 .to_string(),
             lead: lead.map(str::to_string),
             member: text("member").filter(|id| is_record_id(id))?.to_string(),
+            turn: RecordRange {
+                start: offset("start")?,
+                end: offset("end")?,
+            },
         })
     }
 
     pub fn read_result(&self, bases: RecordBases<'_>) -> Option<String> {
+        if crate::mcp_schema_compat::is_class_b_off() {
+            return None;
+        }
         let spec = SupportedProvider::from_id(&self.provider)
             .ok()?
             .descriptor()
             .team
             .records?;
-        let root = std::fs::canonicalize(bases.path(self.base).join(&self.dir)).ok()?;
+        let root = plain_dir_below(bases.path(self.base), &self.dir)?;
         let path = (spec.locate)(&root, self.lead.as_deref(), &self.member)?;
-        let mut digest = (spec.digest)();
-        for_each_record(&root, &path, |record| digest.absorb(record)).ok()?;
+        let mut digest = spec.digest_at(&root, &path, self.turn.start).ok()?;
+        for_each_record(&root, &path, self.turn, |record| digest.absorb(record)).ok()?;
         digest.summary().text
     }
 }
 
-fn relative_dir(base: &Path, root: &Path) -> Option<String> {
-    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
-    let below = root
-        .strip_prefix(base)
-        .map(Path::to_path_buf)
+fn plain_dir_below(base: &Path, dir: &str) -> Option<PathBuf> {
+    let base = std::fs::canonicalize(base).ok()?;
+    let dir = plain_path_below(&base, Path::new(dir)).ok()?;
+    std::fs::canonicalize(dir)
         .ok()
-        .or_else(|| {
-            canonical(root)?
-                .strip_prefix(canonical(base)?)
-                .map(Path::to_path_buf)
-                .ok()
-        })?;
-    below
-        .to_str()
-        .filter(|dir| is_plain_relative(dir))
-        .map(str::to_string)
+        .filter(|real| real.starts_with(&base))
+}
+
+fn relative_dir(base: &Path, root: &Path) -> Option<String> {
+    let below = match root.strip_prefix(base) {
+        Ok(below) => below.to_path_buf(),
+        Err(_) => std::fs::canonicalize(root)
+            .ok()?
+            .strip_prefix(std::fs::canonicalize(base).ok()?)
+            .ok()?
+            .to_path_buf(),
+    };
+    let dir = below.to_str().filter(|dir| is_plain_relative(dir))?;
+    plain_dir_below(base, dir)?;
+    Some(dir.to_string())
 }
 
 fn is_plain_relative(dir: &str) -> bool {
@@ -175,10 +206,7 @@ fn record_error(err: &std::io::Error) -> RecordError {
     }
 }
 
-pub fn open_record(root: &Path, path: &Path) -> Result<File, RecordError> {
-    let below = path
-        .strip_prefix(root)
-        .map_err(|_| RecordError::Unreadable)?;
+fn plain_path_below(root: &Path, below: &Path) -> Result<PathBuf, RecordError> {
     let mut current = root.to_path_buf();
     for part in below.components() {
         let Component::Normal(name) = part else {
@@ -190,7 +218,15 @@ pub fn open_record(root: &Path, path: &Path) -> Result<File, RecordError> {
             return Err(RecordError::Unreadable);
         }
     }
-    let (file, _) = af_skill_bundle::fs_no_follow::open_regular_no_follow(path)
+    Ok(current)
+}
+
+pub fn open_record(root: &Path, path: &Path) -> Result<File, RecordError> {
+    let below = path
+        .strip_prefix(root)
+        .map_err(|_| RecordError::Unreadable)?;
+    let plain = plain_path_below(root, below)?;
+    let (file, _) = af_skill_bundle::fs_no_follow::open_regular_no_follow(&plain)
         .map_err(|_| RecordError::Unreadable)?;
     Ok(file)
 }
@@ -209,9 +245,17 @@ pub fn child_dirs(dir: &Path) -> Vec<PathBuf> {
 fn for_each_record(
     root: &Path,
     path: &Path,
+    range: RecordRange,
     mut each: impl FnMut(&Value),
 ) -> Result<(), RecordError> {
-    let mut reader = BufReader::new(open_record(root, path)?);
+    let mut file = open_record(root, path)?;
+    let size = file.metadata().map_err(|_| RecordError::Unreadable)?.len();
+    if range.start > range.end || range.end > size {
+        return Err(RecordError::Unreadable);
+    }
+    file.seek(SeekFrom::Start(range.start))
+        .map_err(|_| RecordError::Unreadable)?;
+    let mut reader = BufReader::new(file.take(range.end - range.start));
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -240,6 +284,10 @@ impl RecordCursor {
         Ok(cursor)
     }
 
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
     pub fn read_growth(&mut self, root: &Path, path: &Path) -> Result<Vec<Value>, RecordError> {
         let mut file = open_record(root, path)?;
         let size = file.metadata().map_err(|_| RecordError::Unreadable)?.len();
@@ -259,12 +307,13 @@ impl RecordCursor {
                 Ok(Vec::new())
             };
         };
-        self.offset += last_newline as u64 + 1;
-        grown[..last_newline]
+        let records = grown[..last_newline]
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.trim_ascii().is_empty())
             .map(|line| serde_json::from_slice(line).map_err(|_| RecordError::Unreadable))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        self.offset += last_newline as u64 + 1;
+        Ok(records)
     }
 
     pub fn read_all_growth(&mut self, root: &Path, path: &Path) -> Result<Vec<Value>, RecordError> {
@@ -301,6 +350,7 @@ pub struct RecordSummary {
 
 pub trait RecordDigest: Send {
     fn absorb(&mut self, record: &Value);
+    fn start_turn(&mut self);
     fn summary(&self) -> RecordSummary;
 }
 
@@ -308,6 +358,24 @@ pub trait RecordDigest: Send {
 pub struct TeamRecordSpec {
     pub locate: fn(root: &Path, lead: Option<&str>, member: &str) -> Option<PathBuf>,
     pub digest: fn() -> Box<dyn RecordDigest>,
+}
+
+impl TeamRecordSpec {
+    fn digest_at(
+        &self,
+        root: &Path,
+        path: &Path,
+        start: u64,
+    ) -> Result<Box<dyn RecordDigest>, RecordError> {
+        let mut digest = (self.digest)();
+        let before = RecordRange {
+            start: 0,
+            end: start,
+        };
+        for_each_record(root, path, before, |record| digest.absorb(record))?;
+        digest.start_turn();
+        Ok(digest)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -328,13 +396,39 @@ impl TeamSpec {
     }
 }
 
+struct FollowedRecord {
+    path: PathBuf,
+    start: u64,
+    cursor: RecordCursor,
+    digest: Box<dyn RecordDigest>,
+}
+
+enum MemberReading {
+    NotFound,
+    Following(FollowedRecord),
+    Lost,
+}
+
 struct MemberRecord {
     lead: Option<String>,
     id: String,
-    path: Option<PathBuf>,
-    cursor: RecordCursor,
-    digest: Box<dyn RecordDigest>,
+    reading: MemberReading,
     last: NormalizedProgressEvent,
+}
+
+impl MemberRecord {
+    fn is_open(&self) -> bool {
+        matches!(
+            &self.last,
+            NormalizedProgressEvent::Subagent { status, .. } if !status.is_terminal()
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct FinishedTeam {
+    pub changed: Vec<NormalizedProgressEvent>,
+    pub records: Vec<(String, TeamRecordRef)>,
 }
 
 pub struct LiveTeamRecords {
@@ -343,7 +437,8 @@ pub struct LiveTeamRecords {
     root: PathBuf,
     home: PathBuf,
     data: PathBuf,
-    open: BTreeMap<String, MemberRecord>,
+    earlier: Vec<TeamRecordRef>,
+    members: BTreeMap<String, MemberRecord>,
     next_poll: Option<Instant>,
 }
 
@@ -376,9 +471,15 @@ impl LiveTeamRecords {
             root,
             home: home.to_path_buf(),
             data: data.to_path_buf(),
-            open: BTreeMap::new(),
+            earlier: Vec::new(),
+            members: BTreeMap::new(),
             next_poll: None,
         })
+    }
+
+    pub fn after(mut self, earlier: Vec<TeamRecordRef>) -> Self {
+        self.earlier = earlier;
+        self
     }
 
     pub fn next_poll(&self) -> Option<Instant> {
@@ -387,77 +488,124 @@ impl LiveTeamRecords {
 
     pub fn observe(&mut self, event: &mut NormalizedProgressEvent) {
         let NormalizedProgressEvent::Subagent {
-            child_id,
-            status,
-            member,
-            ..
-        } = &mut *event
+            child_id, member, ..
+        } = &*event
         else {
             return;
         };
         if member.record.is_some() {
             return;
         }
-        let (child_id, terminal) = (child_id.clone(), status.is_terminal());
+        let child_id = child_id.clone();
         let (lead, record_id) = (member.lead.clone(), member.record_id.clone());
-        let mut record = self.open.remove(&child_id).unwrap_or_else(|| MemberRecord {
-            lead: None,
-            id: child_id.clone(),
-            path: None,
-            cursor: RecordCursor::default(),
-            digest: (self.spec.digest)(),
-            last: event.clone(),
-        });
+        let mut record = self
+            .members
+            .remove(&child_id)
+            .unwrap_or_else(|| MemberRecord {
+                lead: None,
+                id: child_id.clone(),
+                reading: MemberReading::NotFound,
+                last: event.clone(),
+            });
         record.lead = lead.or(record.lead);
         record.id = record_id.unwrap_or(record.id);
         self.fill(&mut record, event);
-        if !terminal {
-            record.last = event.clone();
-            self.open.insert(child_id, record);
-            self.next_poll
-                .get_or_insert_with(|| Instant::now() + TEAM_POLL_INTERVAL);
-        } else if self.open.is_empty() {
+        record.last = event.clone();
+        self.members.insert(child_id, record);
+        if !self.members.values().any(MemberRecord::is_open) {
             self.next_poll = None;
+        } else if self.next_poll.is_none() {
+            self.next_poll = Some(Instant::now() + TEAM_POLL_INTERVAL);
         }
     }
 
     pub fn poll(&mut self) -> Vec<NormalizedProgressEvent> {
-        self.next_poll = (!self.open.is_empty()).then(|| Instant::now() + TEAM_POLL_INTERVAL);
         let mut changed = Vec::new();
-        for (child_id, mut record) in std::mem::take(&mut self.open) {
+        let mut members = std::mem::take(&mut self.members);
+        for record in members.values_mut().filter(|record| record.is_open()) {
             let mut event = record.last.clone();
-            self.fill(&mut record, &mut event);
+            self.fill(record, &mut event);
             if event != record.last {
                 record.last = event.clone();
                 changed.push(event);
             }
-            self.open.insert(child_id, record);
         }
+        self.members = members;
+        self.next_poll = self
+            .members
+            .values()
+            .any(MemberRecord::is_open)
+            .then(|| Instant::now() + TEAM_POLL_INTERVAL);
         changed
     }
 
-    pub fn finish(&mut self) -> Vec<NormalizedProgressEvent> {
-        let mut finished = self.poll();
-        self.next_poll = None;
-        finished.clear();
-        for (_, record) in std::mem::take(&mut self.open) {
-            let summary = record.digest.summary();
-            if summary.end != RecordedEnd::Finished {
-                continue;
-            }
-            let mut event = record.last;
-            if let NormalizedProgressEvent::Subagent {
+    pub fn finish(mut self) -> FinishedTeam {
+        let mut team = FinishedTeam::default();
+        for (child_id, mut record) in std::mem::take(&mut self.members) {
+            let mut event = record.last.clone();
+            self.fill(&mut record, &mut event);
+            let NormalizedProgressEvent::Subagent {
                 status,
-                summary: text,
+                summary,
+                member,
                 ..
             } = &mut event
-            {
-                *status = SubagentState::Completed;
-                *text = summary.text.map(Arc::from);
+            else {
+                continue;
+            };
+            if !record.is_open() {
+                team.records
+                    .extend(member.record.take().map(|found| (child_id, found)));
+                continue;
             }
-            finished.push(event);
+            if let MemberReading::Following(followed) = &record.reading {
+                let found = followed.digest.summary();
+                if found.end == RecordedEnd::Finished {
+                    *status = SubagentState::Completed;
+                    *summary = found.text.map(Arc::from);
+                }
+            }
+            if event != record.last {
+                team.changed.push(event);
+            }
         }
-        finished
+        team
+    }
+
+    fn record_of(&self, record: &MemberRecord, turn: RecordRange) -> Option<TeamRecordRef> {
+        let bases = RecordBases {
+            home: &self.home,
+            data: &self.data,
+        };
+        let lead = record.lead.as_deref();
+        TeamRecordRef::new(self.provider, &self.root, bases, lead, &record.id, turn)
+    }
+
+    fn follow(&self, root: &Path, record: &MemberRecord) -> MemberReading {
+        let Some(path) = is_record_id(&record.id)
+            .then(|| (self.spec.locate)(root, record.lead.as_deref(), &record.id))
+            .flatten()
+        else {
+            return MemberReading::NotFound;
+        };
+        let start = self
+            .record_of(record, RecordRange { start: 0, end: 0 })
+            .and_then(|found| {
+                self.earlier
+                    .iter()
+                    .rfind(|earlier| earlier.is_same_file(&found))
+            })
+            .map_or(0, |earlier| earlier.turn.end);
+        match self.spec.digest_at(root, &path, start) {
+            Ok(digest) => MemberReading::Following(FollowedRecord {
+                path,
+                start,
+                cursor: RecordCursor { offset: start },
+                digest,
+            }),
+            Err(RecordError::Missing) => MemberReading::NotFound,
+            Err(RecordError::Unreadable) => MemberReading::Lost,
+        }
     }
 
     fn fill(&self, record: &mut MemberRecord, event: &mut NormalizedProgressEvent) {
@@ -473,35 +621,29 @@ impl LiveTeamRecords {
         else {
             return;
         };
-        if !is_record_id(&record.id) {
-            return;
-        }
         let Ok(root) = std::fs::canonicalize(&self.root) else {
             return;
         };
-        if record.path.is_none() {
-            record.path = (self.spec.locate)(&root, record.lead.as_deref(), &record.id);
+        if matches!(record.reading, MemberReading::NotFound) {
+            record.reading = self.follow(&root, record);
         }
-        let Some(path) = &record.path else {
+        let MemberReading::Following(followed) = &mut record.reading else {
             return;
         };
-        let Ok(grown) = record.cursor.read_all_growth(&root, path) else {
-            return;
-        };
-        for row in &grown {
-            record.digest.absorb(row);
+        match followed.cursor.read_all_growth(&root, &followed.path) {
+            Ok(grown) => grown.iter().for_each(|row| followed.digest.absorb(row)),
+            Err(RecordError::Missing) => return,
+            Err(RecordError::Unreadable) => {
+                record.reading = MemberReading::Lost;
+                return;
+            }
         }
-        let found = record.digest.summary();
-        member.record = TeamRecordRef::new(
-            self.provider,
-            &self.root,
-            RecordBases {
-                home: &self.home,
-                data: &self.data,
-            },
-            record.lead.as_deref(),
-            &record.id,
-        );
+        let found = followed.digest.summary();
+        let turn = RecordRange {
+            start: followed.start,
+            end: followed.cursor.offset(),
+        };
+        member.record = self.record_of(record, turn);
         if member.model.is_none() {
             member.model = found.model;
         }
@@ -524,9 +666,14 @@ impl LiveTeamRecords {
                 SubagentState::Working
             }
             (SubagentState::Unconfirmed, RecordedEnd::Finished) => SubagentState::Completed,
-            (SubagentState::Unconfirmed, RecordedEnd::Interrupted) => SubagentState::Cancelled,
             (SubagentState::Completed, RecordedEnd::Running) => SubagentState::Unconfirmed,
-            (SubagentState::Completed, RecordedEnd::Interrupted) => SubagentState::Cancelled,
+            (
+                SubagentState::Working
+                | SubagentState::Waiting(_)
+                | SubagentState::Unconfirmed
+                | SubagentState::Completed,
+                RecordedEnd::Interrupted,
+            ) => SubagentState::Cancelled,
             (state, _) => state,
         };
         if *status == SubagentState::Completed && summary.is_none() {
