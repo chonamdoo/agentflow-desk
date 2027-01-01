@@ -2608,7 +2608,7 @@ esac
         };
         for policy in [
             TurnPermissionPolicy::UnattendedReject,
-            TurnPermissionPolicy::FullBypass,
+            TurnPermissionPolicy::ReadOnly,
         ] {
             let mut req = make_req(
                 &instructions,

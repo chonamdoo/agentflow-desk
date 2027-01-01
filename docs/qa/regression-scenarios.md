@@ -166,12 +166,12 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 | **T10** | 저장소에 연결된 Claude 봇의 1:1 턴은 읽기 전용이고 안내가 보인다 | 저장소(`.git`)를 가진 프로젝트에 연결한 `workspace_write` Claude 봇에 1:1 메시지 전송(`ADR-0033` D5) | 가짜 CLI argv에 쓰기 도구·쓰기 샌드박스가 없고(Claude `Edit,Write` 없음, Codex `--sandbox read-only`), 봇 응답의 `effectiveWriteScope`가 `read_only`/`repo_tree`이며 Web·GPUI 권한 탭에 저장소 읽기 전용 안내가 보인다. |
 | **T11** | 저장소에 연결된 AGY 봇의 1:1 턴은 이유와 함께 거절된다 | 같은 조건의 `workspace_write` AGY 봇에 1:1 메시지 전송 | 프로바이더 프로세스를 띄우기 전에 `providers.agy_read_only` 사유와 저장소 읽기 전용 문구로 거절되고(스폰 0건), Web·GPUI에 "사용할 수 없음"과 저장소 연결 안내가 보인다. |
 | **T12** | 쓰기 가능 세션의 `@봇` 턴은 저장소 안에서 읽기 전용이다 | 저장소(`.git`)를 가진 폴더와 일반 폴더에서 각각 `workspace_write` 봇을 `@봇`으로 호출 | 저장소 폴더의 `@봇` 턴은 읽기 전용 argv로 실행되어 쓰기 도구·쓰기 샌드박스가 없고, 일반 폴더의 `@봇` 턴은 쓰기 argv를 유지한다. |
-| **T13** | Grok 짧은 글(`text_only_one_shot`) 격리 및 회복성(`#4943`) | Claude 비활성 상태에서 `utilityModel.provider = "grok"`으로 대화 제목 자동 생성, `session/request_permission` 거절, `grok` 실패 시 기본 제목 유지 확인 | `grok` `NoTools` 호출은 `--deny *`, `--disable-web-search`, `--no-subagents`, `GROK_WORKFLOWS=0`, `mcpServers: []`, `session/resume` 거절, 모든 권한 요청 거절로 동작하며 실패 시 기존 제목을 유지하고 대화를 막지 않는다. |
 | **T13** | 그룹 룸 단일 타깃 턴은 룸 작업 폴더에 쓴다 | 그룹 룸에서 `replyTarget`으로 `workspace_write` 봇 한 명을 지정해 전송, 룸 작업 폴더가 저장소가 된 경우도 함께 확인 | 룸 작업 폴더가 격리 폴더인 동안은 쓰기 argv로 실행되고, 저장소 표식(`.git`)이 생기면 읽기 전용으로 강등된다. |
 | **T14** | AGY는 격리 폴더 안의 `.git/…`·`.agent-flow/…` 쓰기를 거부한다 | 격리 `cwd`에서 AGY ACP `session/request_permission`으로 `.git/config`·`.agent-flow/x` 편집(상대·절대·심볼릭·대소문자 변형) 요청 | 모든 경로 형태가 거부(`reject`)되고 `.github/…`·`.gitignore` 같은 일반 파일 편집은 허용된다. |
 | **T15** | 홈 디렉터리(또는 데이터 폴더의 상위)가 Git 저장소일 때 모든 봇 작업 공간이 읽기 전용이다 | `$HOME`에 `.git`을 두고 데이터 폴더를 그 아래에 둔 채 `workspace_write` Claude·Codex·AGY 봇에 1:1 메시지 전송 | Claude·Codex 봇은 읽기 전용 argv로 실행되어 `effectiveWriteScope`가 `read_only`/`repo_tree`이고, AGY 쓰기 봇은 스폰 전에 `providers.agy_read_only`로 거절된다. 작업 폴더가 없거나 디렉터리가 아니면 읽기 전용(`workspace_unverified`)으로 처리된다. |
+| **T16** | Grok 짧은 글(`text_only_one_shot`) 격리 및 회복성(`#4943`) | Claude 비활성 상태에서 `utilityModel.provider = "grok"`으로 대화 제목 자동 생성, `session/request_permission` 거절, `grok` 실패 시 기본 제목 유지 확인 | `grok` `NoTools` 호출은 `--deny *`, `--disable-web-search`, `--no-subagents`, `GROK_WORKFLOWS=0`, `mcpServers: []`, `session/resume` 거절, 모든 권한 요청 거절로 동작하며, `UnattendedReject`는 답변 글이 있어도 거절 시 `tool_denied`로 실패해 기존 제목을 유지하고 대화를 막지 않는다. |
 
-- [ ] **T1 ~ T15** B+ 봇 쓰기 격리·전체 첨부 포맷·웹 링크·Diff·대기열·실시간·취소·저장소 트리 쓰기 강등 회귀 테스트 통과
+- [ ] **T1 ~ T16** B+ 봇 쓰기 격리·전체 첨부 포맷·웹 링크·Diff·대기열·실시간·취소·저장소 트리 쓰기 강등 회귀 테스트 통과
 
 ---
 

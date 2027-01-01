@@ -16,7 +16,7 @@ agy skill_switches #5007
 agy skills.subagent_dir #5054
 agy subagent_stop #5016
 agy subagents #4987
-agy text_only_one_shot #4943
+agy text_only_one_shot #5019
 agy visual_decision #5005
 claude auto_edit_tool_approval #5090
 claude history_hide #5010

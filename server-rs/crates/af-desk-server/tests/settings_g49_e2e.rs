@@ -3035,6 +3035,7 @@ write_log()
     fs::write(&fake_grok, script).expect("write fake grok");
     fs::set_permissions(&fake_grok, fs::Permissions::from_mode(0o755)).expect("chmod");
 
+    let db_path = data_dir.join("agentflow.db");
     let srv = spawn_server(test_config(data_dir, lock_dir), None)
         .await
         .expect("spawn server");
@@ -3184,19 +3185,48 @@ write_log()
         .find(|e| e["method"] == "session/new")
         .expect("session/new");
     assert_eq!(session_new["params"]["mcpServers"], json!([]));
+    assert!(
+        events.iter().any(|e| {
+            e["method"] == "session/set_config_option"
+                && e["params"]["configId"] == "reasoning_effort"
+                && e["params"]["value"] == "low"
+        }),
+        "expected reasoning_effort=low in {events:?}"
+    );
+
+    let db = Arc::new(DeskDb::open(&db_path, None).expect("open db"));
+    let wait_utility_ledger = |sid: &str| {
+        let db = Arc::clone(&db);
+        let sid = sid.to_string();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let recorded: i64 = db
+                    .with_read_conn(|conn| {
+                        Ok(conn.query_row(
+                            "SELECT COUNT(*) FROM usage_ledger WHERE session_id = ?1 AND turn_kind = 'utility:session_title'",
+                            [sid.as_str()],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .expect("query usage_ledger");
+                if recorded >= 1 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "utility:session_title ledger row missing for {sid}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    wait_utility_ledger(&sid_ok).await;
 
     let sid_perm = run_case("ask_permission", "hello grok perm").await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if read_utility_logs().len() >= 2 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "permission utility call missing"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_utility_ledger(&sid_perm).await;
     let perm_logs = read_utility_logs();
     assert_eq!(perm_logs.len(), 2, "{perm_logs:?}");
     assert_eq!(
@@ -3215,17 +3245,7 @@ write_log()
     assert_eq!(perm_sess["session"]["title"], "hello grok perm");
 
     let sid_fail = run_case("fail", "hello grok fail").await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if read_utility_logs().len() >= 3 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "fail utility call missing"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_utility_ledger(&sid_fail).await;
     let fail_logs = read_utility_logs();
     assert_eq!(fail_logs.len(), 3, "{fail_logs:?}");
     let (_, fail_sess) = http_req(

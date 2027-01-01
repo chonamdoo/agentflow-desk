@@ -708,7 +708,8 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         let answered = !self.said.is_empty();
         let error = match stop_reason {
             "end_turn" | "cancelled"
-                if self.state.tool_profile == ToolProfile::NoTools && !self.denied.is_empty() =>
+                if self.state.permission_policy == TurnPermissionPolicy::UnattendedReject
+                    && !self.denied.is_empty() =>
             {
                 Some((
                     "tool_denied",
@@ -1089,7 +1090,10 @@ where
     if let Some(dir) = opening.ask_hook_dir {
         params["_meta"]["pluginDirs"] = json!([dir]);
     }
-    if plan.tool_profile == ToolProfile::NoTools && plan.resume_session_id.is_some() {
+    if (plan.tool_profile == ToolProfile::NoTools
+        || plan.permission_policy == TurnPermissionPolicy::UnattendedReject)
+        && plan.resume_session_id.is_some()
+    {
         return Err(Stop::Told(CliTurnError::new(
             crate::providers::CAPABILITY_UNAVAILABLE_CODE,
             format!("{LABEL} 도구 없는 호출에서는 기존 대화를 이어갈 수 없습니다."),
@@ -1111,7 +1115,9 @@ where
         (session_id, setup)
     };
     turn.state.session_id = Some(session_id.clone());
-    if turn.state.permission_policy != TurnPermissionPolicy::FullBypass {
+    if turn.state.tool_profile == ToolProfile::NoTools
+        || turn.state.permission_policy != TurnPermissionPolicy::FullBypass
+    {
         require_ask_hook(conn, turn, &session_id).await?;
     }
     if setup
@@ -2864,13 +2870,13 @@ mod tests {
         let (mut grok, mut conn, mut turn) =
             start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
         turn.state.tool_profile = ToolProfile::NoTools;
-        let mut plan = plan(ToolProfile::NoTools);
-        plan.resume_session_id = Some("lead".to_string());
+        let mut no_tools_plan = plan(ToolProfile::NoTools);
+        no_tools_plan.resume_session_id = Some("lead".to_string());
         let agent = async {
             grok.reply("initialize", json!({ "protocolVersion": 1 }))
                 .await;
         };
-        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
+        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &no_tools_plan, &OPENING));
         match stop.err().expect("resume must be refused") {
             Stop::Told(error) => {
                 assert_eq!(error.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
@@ -2878,10 +2884,33 @@ mod tests {
             Stop::Agent(other) => panic!("{other:?}"),
         }
 
-        let (_, _, mut perm_turn) = start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
-        perm_turn.state.tool_profile = ToolProfile::NoTools;
-        perm_turn.state.capture_updates = true;
-        perm_turn.state.session_id = Some("lead".to_string());
+        let (mut grok_ur, mut conn_ur, mut turn_ur) = start(
+            TurnPermissionPolicy::UnattendedReject,
+            None,
+            Path::new("/w"),
+        );
+        let mut plan_ur = plan(ToolProfile::WriteWorker);
+        plan_ur.permission_policy = TurnPermissionPolicy::UnattendedReject;
+        plan_ur.resume_session_id = Some("lead".to_string());
+        let agent_ur = async {
+            grok_ur
+                .reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+        };
+        let (_, stop_ur) = tokio::join!(
+            agent_ur,
+            drive(&mut conn_ur, &mut turn_ur, &plan_ur, &OPENING)
+        );
+        match stop_ur
+            .err()
+            .expect("UnattendedReject resume must be refused")
+        {
+            Stop::Told(error) => {
+                assert_eq!(error.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
+            }
+            Stop::Agent(other) => panic!("{other:?}"),
+        }
+
         let params = json!({
             "sessionId": "lead",
             "toolCall": { "toolCallId": "t1", "title": "Write", "kind": "edit" },
@@ -2890,14 +2919,61 @@ mod tests {
                 { "optionId": "deny", "kind": "reject_once" }
             ]
         });
-        let outcome = perm_turn
+
+        let (_, _, mut bypass_no_tools) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        bypass_no_tools.state.tool_profile = ToolProfile::NoTools;
+        bypass_no_tools.state.capture_updates = true;
+        bypass_no_tools.state.session_id = Some("lead".to_string());
+        let outcome = bypass_no_tools
             .judge_permission(&json!(1), &params)
             .expect("must reject immediately");
         assert_eq!(outcome["optionId"], "deny");
-        let err = perm_turn
+
+        let (_, _, mut unattended_turn) = start(
+            TurnPermissionPolicy::UnattendedReject,
+            None,
+            Path::new("/w"),
+        );
+        unattended_turn.state.tool_profile = ToolProfile::NoTools;
+        unattended_turn.state.capture_updates = true;
+        unattended_turn.state.session_id = Some("lead".to_string());
+        unattended_turn.said.push("Short Title".to_string());
+        let outcome = unattended_turn
+            .judge_permission(&json!(2), &params)
+            .expect("must reject immediately");
+        assert_eq!(outcome["optionId"], "deny");
+        let err = unattended_turn
             .finish("end_turn")
             .err()
-            .expect("denied tool must fail NoTools turn");
+            .expect("denied tool must fail UnattendedReject turn even with answer text");
         assert_eq!(err.code, "tool_denied");
+
+        let (_, _, mut assistant_turn) =
+            start(TurnPermissionPolicy::ReadOnly, None, Path::new("/w"));
+        assistant_turn.state.tool_profile = ToolProfile::NoTools;
+        assistant_turn.state.capture_updates = true;
+        assistant_turn.state.session_id = Some("lead".to_string());
+        assistant_turn.said.push("Assistant reply".to_string());
+        let outcome = assistant_turn
+            .judge_permission(&json!(3), &params)
+            .expect("must reject immediately");
+        assert_eq!(outcome["optionId"], "deny");
+        let Ok(output) = assistant_turn.finish("end_turn") else {
+            panic!("NoTools + ReadOnly assistant turn with answer must keep reply");
+        };
+        assert!(
+            output.parsed.text.contains("Assistant reply"),
+            "{}",
+            output.parsed.text
+        );
+        assert!(
+            output
+                .parsed
+                .text
+                .contains("이 대화의 권한으로 쓸 수 없어 실행하지 않은 도구: Write"),
+            "{}",
+            output.parsed.text
+        );
     }
 }
