@@ -156,10 +156,11 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 
 | 능력 | 닫힘의 뜻 |
 | --- | --- |
-| 참·거짓 값(`images`, `hooks`, `mcp_sse`, 계정 능력 등) | `false` |
+| 참·거짓 값(`images`, `hooks`, 계정 능력 등) | `false` |
 | `forbids_supervised_mutating_mcp` | `true`. 승인을 물을 수 없어 쓰는 MCP를 막은 상태다. 막는 규칙은 승인이 될 때까지 그대로 둔다 |
 | `room_routing` | `DeskMcpTools`가 아니다. 꼬리표 방식에는 방의 지난 글을 찾는 도구가 없다 |
 | `live_todo_stream`, `live_subagent_stream` | `Unsupported` |
+| `mcp_sse` | `Unsupported`. 서버가 SSE를 바꿔 주는 `ServerRelay`는 열린 값이다. 공개 응답 `capabilities.mcpSse`는 `Native`일 때만 `true`라 이 목록과 다를 수 있다(`#5011`) |
 | `cli_memory` | `Unknown`. 휴대폰에서 받은 글을 그 프로바이더에 보내지 않는다 |
 | `visual_decision` | `EveryModel`이 아니다. 일부 모델만 되는 `ListedModels`도 닫힌 칸이다 |
 | `quota_refresh` | `NotTracked`. 눌러야 보이는 `ManualOnly`는 열린 값이다. agy의 사용량 조회는 약관 경계 때문에 수동과 `300`초 캐시 하한을 지켜야 한다(`ADR-0028` T5). Claude는 조회하지 않고 대화에서 마지막으로 받은 값과 받은 시각을 보인다(`#5009`). 그때 이 뜻의 새 값을 더해 `NotTracked`에서 옮긴다 |

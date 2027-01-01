@@ -11,7 +11,6 @@ agy interactive_question #5001
 agy isolated_multi_profile #5012
 agy latest_version_check #5014
 agy live_subagent_stream #4987
-agy mcp_sse #5011
 agy per_account_usage_source #5009
 agy reports_compaction #5008
 agy skill_switches #5007
@@ -27,7 +26,6 @@ codex forbids_supervised_mutating_mcp #4996
 codex hooks #5006
 codex interactive_question #5001
 codex live_tool_approval #4996
-codex mcp_sse #5011
 codex reports_compaction #5008
 codex subagent_stop #4996
 grok af_coding_delegation #5017

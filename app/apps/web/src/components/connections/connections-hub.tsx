@@ -51,6 +51,7 @@ import { linkImapAccount, PersonalFailure } from "@/components/channels/personal
 import { PersonalManager } from "@/components/channels/personal-manager";
 import { TelegramReceiveSwitches } from "@/components/channels/telegram-receive-switches";
 import { unifiedConnectorsQuery } from "@/components/channels/unified-connectors";
+import { McpBlockedNotice } from "@/components/mcp-marketplace/McpBlockedNotice";
 import { McpCustomDialog } from "@/components/mcp-marketplace/McpCustomDialog";
 import { type BotOptionItem, McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
 import { McpOAuthActions, McpOAuthBadge } from "@/components/mcp-marketplace/McpOAuthControls";
@@ -1155,6 +1156,11 @@ export function ConnectionsHub({
                         {evaluation.unusableReason}
                       </p>
                     ) : null}
+                    <McpBlockedNotice
+                      providers={(selectedInstall.blockedProviders ?? []).map(
+                        (blocked) => blocked.provider,
+                      )}
+                    />
 
                     <div className="flex flex-col gap-2">
                       <h5 className="text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]">

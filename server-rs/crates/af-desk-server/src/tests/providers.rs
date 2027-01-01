@@ -181,7 +181,10 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
         );
         assert_eq!(dto.subagent_dir.as_deref(), descriptor.skills.subagent_dir);
         assert_eq!(dto.subagent_format, descriptor.skills.subagent_format);
-        assert_eq!(dto.capabilities.mcp_sse, descriptor.capabilities.mcp_sse);
+        assert_eq!(
+            dto.capabilities.mcp_sse,
+            descriptor.capabilities.mcp_sse.is_native()
+        );
         assert_eq!(
             dto.capabilities.visual_decision,
             descriptor.models.visual_decision

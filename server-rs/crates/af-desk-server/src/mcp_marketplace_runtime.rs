@@ -23,6 +23,8 @@ use tokio::process::Command;
 pub use tokio::time::timeout;
 use url::{Host, Url};
 
+use crate::direct_api::sse_mcp::{SseMcpClient, SseMcpError};
+use crate::providers::McpSseSupport;
 use crate::vault::{CompareReplaceOutcome, PersistenceMode, ServerVault, VaultWarning};
 
 const INTENT_TTL_SECS: u64 = 15 * 60;
@@ -607,6 +609,51 @@ pub fn enrich_install_with_oauth_metadata(install: &mut Value, vault: Option<&Se
     if let Some(obj) = install.as_object_mut() {
         obj.insert("oauth".to_string(), meta);
     }
+}
+
+pub fn enrich_install_view(install: &mut Value, vault: Option<&ServerVault>) {
+    enrich_install_with_oauth_metadata(install, vault);
+    add_blocked_providers(install, crate::mcp_schema_compat::is_class_b_off());
+}
+
+pub fn add_blocked_providers(install: &mut Value, class_b_off: bool) {
+    let transport = install.get("transport").and_then(Value::as_str);
+    if transport.and_then(canonical_mcp_transport) != Some("sse") {
+        return;
+    }
+    let blocked: Vec<Value> = crate::providers::SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| {
+            install_targets_provider(install, ExternalMcpTarget::Installed(*provider))
+        })
+        .filter_map(|provider| {
+            let (code, reason) = sse_block_reason(provider, class_b_off)?;
+            Some(json!({ "provider": provider.id(), "code": code, "reason": reason }))
+        })
+        .collect();
+    if let Some(fields) = install.as_object_mut()
+        && !blocked.is_empty()
+    {
+        fields.insert("blockedProviders".to_string(), Value::Array(blocked));
+    }
+}
+
+fn sse_block_reason(
+    provider: crate::providers::SupportedProvider,
+    class_b_off: bool,
+) -> Option<(&'static str, &'static str)> {
+    let support = provider.descriptor().capabilities.mcp_sse;
+    if support.attaches_installs(class_b_off) {
+        return None;
+    }
+    Some(if support == McpSseSupport::ServerRelay {
+        ("sse_relay_off", "The server's SSE relay is turned off")
+    } else {
+        (
+            "sse_unsupported",
+            "This provider cannot use SSE MCP servers yet",
+        )
+    })
 }
 
 fn build_oauth_refresh_request(
@@ -2436,6 +2483,50 @@ fn verify_jsonrpc_reply_id(reply: &Value, expected_id: u64) -> Result<(), String
     }
 }
 
+enum McpEndpoint {
+    StreamableHttp(Url),
+    Sse(SseMcpClient),
+}
+
+impl McpEndpoint {
+    async fn open(
+        kind: crate::providers::ExternalMcpHttpKind,
+        url: &Url,
+        headers: &[(String, String)],
+    ) -> Result<Self, McpHttpPostError> {
+        match kind {
+            crate::providers::ExternalMcpHttpKind::StreamableHttp => {
+                Ok(Self::StreamableHttp(url.clone()))
+            }
+            crate::providers::ExternalMcpHttpKind::Sse => {
+                Ok(Self::Sse(SseMcpClient::connect(url, headers).await?))
+            }
+        }
+    }
+
+    async fn request(
+        &self,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> Result<(Value, Option<String>), McpHttpPostError> {
+        match self {
+            Self::StreamableHttp(url) => post_mcp_jsonrpc_with_status(url, headers, body).await,
+            Self::Sse(client) => Ok((client.request(body).await?, None)),
+        }
+    }
+
+    async fn notify(
+        &self,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> Result<(), McpHttpPostError> {
+        match self {
+            Self::StreamableHttp(url) => post_mcp_jsonrpc_notification(url, headers, body).await,
+            Self::Sse(client) => Ok(client.notify(body).await?),
+        }
+    }
+}
+
 async fn post_mcp_jsonrpc_notification(
     url: &Url,
     headers: &[(String, String)],
@@ -2478,7 +2569,7 @@ async fn post_mcp_jsonrpc_notification(
 }
 
 async fn initialize_http_mcp_session_with_status(
-    parsed: &Url,
+    endpoint: &McpEndpoint,
     headers: &[(String, String)],
 ) -> Result<HttpMcpInitInfo, (&'static str, McpHttpPostError)> {
     let init_req = json!({
@@ -2491,7 +2582,8 @@ async fn initialize_http_mcp_session_with_status(
             "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    let (init_reply, session_id) = post_mcp_jsonrpc_with_status(parsed, headers, &init_req)
+    let (init_reply, session_id) = endpoint
+        .request(headers, &init_req)
         .await
         .map_err(|e| ("initialize", e))?;
     verify_jsonrpc_reply_id(&init_reply, 1)
@@ -2529,7 +2621,8 @@ async fn initialize_http_mcp_session_with_status(
         "method": "notifications/initialized",
         "params": {}
     });
-    post_mcp_jsonrpc_notification(parsed, &session_headers, &notif)
+    endpoint
+        .notify(&session_headers, &notif)
         .await
         .map_err(|e| ("initialize", e))?;
     Ok((
@@ -2542,16 +2635,16 @@ async fn initialize_http_mcp_session_with_status(
 }
 
 async fn initialize_http_mcp_session(
-    parsed: &Url,
+    endpoint: &McpEndpoint,
     headers: &[(String, String)],
 ) -> Result<HttpMcpInitInfo, (&'static str, String)> {
-    initialize_http_mcp_session_with_status(parsed, headers)
+    initialize_http_mcp_session_with_status(endpoint, headers)
         .await
         .map_err(|(stage, err)| (stage, err.to_message()))
 }
 
 async fn list_http_raw_tools_with_status(
-    parsed: &Url,
+    endpoint: &McpEndpoint,
     session_headers: &[(String, String)],
 ) -> Result<(Vec<Value>, bool), (&'static str, McpHttpPostError)> {
     let mut tools = Vec::new();
@@ -2567,7 +2660,8 @@ async fn list_http_raw_tools_with_status(
             "method": "tools/list",
             "params": params,
         });
-        let (list_reply, _) = post_mcp_jsonrpc_with_status(parsed, session_headers, &list_req)
+        let (list_reply, _) = endpoint
+            .request(session_headers, &list_req)
             .await
             .map_err(|e| ("tools_list", e))?;
         verify_jsonrpc_reply_id(&list_reply, next_id)
@@ -2584,10 +2678,10 @@ async fn list_http_raw_tools_with_status(
 }
 
 async fn list_http_raw_tools(
-    parsed: &Url,
+    endpoint: &McpEndpoint,
     session_headers: &[(String, String)],
 ) -> Result<(Vec<Value>, bool), (&'static str, String)> {
-    list_http_raw_tools_with_status(parsed, session_headers)
+    list_http_raw_tools_with_status(endpoint, session_headers)
         .await
         .map_err(|(stage, err)| (stage, err.to_message()))
 }
@@ -2696,15 +2790,19 @@ enum ProbeHttpError {
 }
 
 async fn execute_http_probe_once(
+    kind: crate::providers::ExternalMcpHttpKind,
     parsed: &Url,
     headers: &[(String, String)],
 ) -> Result<
     (String, String, Option<String>, Option<String>, Vec<Value>),
     (&'static str, McpHttpPostError),
 > {
+    let endpoint = McpEndpoint::open(kind, parsed, headers)
+        .await
+        .map_err(|err| ("initialize", err))?;
     let (server_name, server_version, server_title, protocol_version, list_headers) =
-        initialize_http_mcp_session_with_status(parsed, headers).await?;
-    let (tools, _more_pages) = list_http_raw_tools_with_status(parsed, &list_headers).await?;
+        initialize_http_mcp_session_with_status(&endpoint, headers).await?;
+    let (tools, _more_pages) = list_http_raw_tools_with_status(&endpoint, &list_headers).await?;
     Ok((
         server_name,
         server_version,
@@ -2817,12 +2915,13 @@ async fn probe_http_mcp_with_oauth(
         };
     }
 
+    let kind = http_kind_for_transport(spec["type"].as_str().unwrap_or_default());
     let probe_res = {
         let mut retried_401 = false;
         loop {
             let step = timeout(
                 MCP_PROBE_TIMEOUT,
-                execute_http_probe_once(&parsed, &headers),
+                execute_http_probe_once(kind, &parsed, &headers),
             )
             .await;
             match step {
@@ -3126,6 +3225,15 @@ async fn resolve_and_validate_https_target_ip(
 enum McpHttpPostError {
     HttpStatus(u16),
     Other(String),
+}
+
+impl From<SseMcpError> for McpHttpPostError {
+    fn from(err: SseMcpError) -> Self {
+        match err {
+            SseMcpError::HttpStatus(code) => Self::HttpStatus(code),
+            SseMcpError::Failed(message) => Self::Other(message),
+        }
+    }
 }
 
 impl McpHttpPostError {
@@ -4034,7 +4142,7 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || (ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
-fn redact_exact_secrets(text: &str, secrets: &[String]) -> String {
+pub(crate) fn redact_exact_secrets(text: &str, secrets: &[String]) -> String {
     const SENTINEL: &str = "[REDACTED]";
     let mut ordered: Vec<&str> = secrets
         .iter()
@@ -4638,6 +4746,14 @@ fn canonical_mcp_transport(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn http_kind_for_transport(raw: &str) -> crate::providers::ExternalMcpHttpKind {
+    if canonical_mcp_transport(raw) == Some("sse") {
+        crate::providers::ExternalMcpHttpKind::Sse
+    } else {
+        crate::providers::ExternalMcpHttpKind::StreamableHttp
+    }
+}
+
 fn spec_type_for_transport(canonical_transport: &str) -> &'static str {
     match canonical_transport {
         "stdio" => "stdio",
@@ -5137,6 +5253,7 @@ pub fn cleanup_stale_external_mcp_files(data_dir: &Path) -> usize {
 #[derive(Debug)]
 pub struct ActiveExternalMcpSession {
     pub attachment: crate::providers::ExternalMcpAttachment,
+    _sse_relays: Vec<crate::mcp_sse_relay::SseMcpRelay>,
     _claude_config_guard: Option<crate::readonly_brief_mcp::TempMcpConfigFile>,
 }
 
@@ -5288,20 +5405,24 @@ impl ExternalMcpTarget {
     }
 }
 
+fn install_targets_provider(install: &Value, target: ExternalMcpTarget) -> bool {
+    install
+        .get("targetProviders")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|entry| target.matches_provider_entry(entry))
+        })
+}
+
 fn install_matches_target_allowlist(
     install: &Value,
     target: ExternalMcpTarget,
     bot_id: Option<&str>,
 ) -> bool {
-    let Some(providers) = install.get("targetProviders").and_then(Value::as_array) else {
-        return false;
-    };
-    let provider_ok = providers.iter().any(|entry| {
-        entry
-            .as_str()
-            .is_some_and(|s| target.matches_provider_entry(s))
-    });
-    if !provider_ok {
+    if !install_targets_provider(install, target) {
         return false;
     }
     let target_bots: Vec<&str> = install
@@ -5515,11 +5636,7 @@ fn build_external_server_from_install(
             )
         }
         "http" | "streamable-http" | "sse" => {
-            let transport_kind = if spec_type == "sse" {
-                crate::providers::ExternalMcpHttpKind::Sse
-            } else {
-                crate::providers::ExternalMcpHttpKind::StreamableHttp
-            };
+            let transport_kind = http_kind_for_transport(spec_type);
             let raw_url = spec
                 .get("url")
                 .and_then(Value::as_str)
@@ -6037,7 +6154,12 @@ pub async fn discover_direct_api_mcp_tools(
                 Err(_) => return Err("MCP tool discovery timed out".to_string()),
             }
         }
-        crate::providers::ExternalMcpTransport::Http { url, headers, .. } => {
+        crate::providers::ExternalMcpTransport::Http {
+            transport_kind,
+            url,
+            headers,
+            ..
+        } => {
             let parsed = validate_mcp_http_url(url)?;
             let header_pairs: Vec<(String, String)> = headers
                 .iter()
@@ -6046,9 +6168,12 @@ pub async fn discover_direct_api_mcp_tools(
             validate_http_header_inputs(&parsed, &header_pairs)
                 .map_err(|err| scrub_secret_output_untruncated(&err, &secrets))?;
             let list_res = timeout(discover_timeout, async {
+                let endpoint = McpEndpoint::open(*transport_kind, &parsed, &header_pairs)
+                    .await
+                    .map_err(|e| ("initialize", e.to_message()))?;
                 let (_, _, _, _, session_headers) =
-                    initialize_http_mcp_session(&parsed, &header_pairs).await?;
-                let (tools, _) = list_http_raw_tools(&parsed, &session_headers).await?;
+                    initialize_http_mcp_session(&endpoint, &header_pairs).await?;
+                let (tools, _) = list_http_raw_tools(&endpoint, &session_headers).await?;
                 Ok::<Vec<Value>, (&'static str, String)>(tools)
             })
             .await;
@@ -6143,7 +6268,12 @@ pub async fn call_external_mcp_tool(
                 Err(_) => return Err("MCP tool call timed out".to_string()),
             }
         }
-        crate::providers::ExternalMcpTransport::Http { url, headers, .. } => {
+        crate::providers::ExternalMcpTransport::Http {
+            transport_kind,
+            url,
+            headers,
+            ..
+        } => {
             let parsed = validate_mcp_http_url(url)?;
             let header_pairs: Vec<(String, String)> = headers
                 .iter()
@@ -6152,9 +6282,13 @@ pub async fn call_external_mcp_tool(
             validate_http_header_inputs(&parsed, &header_pairs)
                 .map_err(|err| scrub_secret_output_untruncated(&err, &secrets))?;
             let rpc_res = timeout(call_timeout, async {
+                let endpoint = McpEndpoint::open(*transport_kind, &parsed, &header_pairs)
+                    .await
+                    .map_err(|e| ("initialize", e.to_message()))?;
                 let (_, _, _, _, session_headers) =
-                    initialize_http_mcp_session(&parsed, &header_pairs).await?;
-                let (reply, _) = post_mcp_jsonrpc_with_status(&parsed, &session_headers, &call_req)
+                    initialize_http_mcp_session(&endpoint, &header_pairs).await?;
+                let (reply, _) = endpoint
+                    .request(&session_headers, &call_req)
                     .await
                     .map_err(|e| ("tools_call", e.to_message()))?;
                 verify_jsonrpc_reply_id(&reply, 2).map_err(|e| ("tools_call", e))?;
@@ -6255,6 +6389,41 @@ pub async fn maybe_prepare_external_mcp_installs(
     .await
 }
 
+async fn prepare_sse_servers(
+    servers: &mut Vec<crate::providers::ExternalMcpServer>,
+    provider: crate::providers::SupportedProvider,
+    class_b_off: bool,
+) -> Vec<crate::mcp_sse_relay::SseMcpRelay> {
+    if provider.descriptor().capabilities.mcp_sse.is_native() {
+        return Vec::new();
+    }
+    let blocked = sse_block_reason(provider, class_b_off);
+    let relays = if blocked.is_none() {
+        crate::mcp_sse_relay::relay_sse_servers(servers).await
+    } else {
+        Vec::new()
+    };
+    let reason = blocked.map_or("The server's SSE relay did not start", |(_, reason)| reason);
+    servers.retain(|server| {
+        let still_sse = matches!(
+            server.transport,
+            crate::providers::ExternalMcpTransport::Http {
+                transport_kind: crate::providers::ExternalMcpHttpKind::Sse,
+                ..
+            }
+        );
+        if still_sse {
+            eprintln!(
+                "MCP server {} left out of the {} turn: {reason}",
+                server.install_id,
+                provider.id()
+            );
+        }
+        !still_sse
+    });
+    relays
+}
+
 /// Filters and prepares allowlisted external `mcp_installs` with an explicit Class B off toggle.
 pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     db: &Arc<DeskDb>,
@@ -6335,6 +6504,7 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
         class_b_off,
     );
     servers.extend(crate::qa_mcp::attachment(&scope, class_b_off));
+    let sse_relays = prepare_sse_servers(&mut servers, scope.provider, class_b_off).await;
     if servers.is_empty() {
         return None;
     }
@@ -6366,6 +6536,7 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
             servers,
             mcp_config_path,
         },
+        _sse_relays: sse_relays,
         _claude_config_guard: claude_config_guard,
     })
 }
@@ -6864,7 +7035,7 @@ mod tests {
             }
         });
         let url = Url::parse(&format!("http://{addr}/mcp")).expect("url");
-        let res = initialize_http_mcp_session(&url, &[]).await;
+        let res = initialize_http_mcp_session(&McpEndpoint::StreamableHttp(url), &[]).await;
         task.abort();
         assert!(
             res.is_err(),

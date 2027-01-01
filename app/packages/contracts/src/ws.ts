@@ -316,6 +316,7 @@ export const SnapshotProviderCapabilities = z.looseObject({
   af_coding_delegation: z.boolean().optional(),
   readOnly: z.boolean().optional(),
   mcpSse: z.boolean().optional(),
+  mcpSseInstalls: z.boolean().optional(),
   skillSwitches: z.boolean().optional(),
   officialLogin: z.boolean().optional(),
   identityVerification: z.boolean().optional(),
