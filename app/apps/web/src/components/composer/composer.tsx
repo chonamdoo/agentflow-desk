@@ -1,5 +1,4 @@
 import {
-  isEverydaySession,
   isSideChatSession,
   type MaterialRef,
   type Session,
@@ -7,16 +6,7 @@ import {
   type UserInputInit,
 } from "@codeden/contracts";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
-import {
-  Archive,
-  ArchiveRestore,
-  FolderTree,
-  GitBranch,
-  ListPlus,
-  Shield,
-  Square,
-  Zap,
-} from "lucide-react";
+import { Archive, ArchiveRestore, ListPlus, Shield, Square, Zap } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -438,49 +428,6 @@ export function Composer({
         />
       )}
     </ComposerBox>
-  );
-}
-
-function ExecutionLocationBar({ session }: { session: Session }) {
-  const { t } = useI18n();
-  const everyday = isEverydaySession(session);
-  const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
-  const folderName = session.cwd?.split(/[\\/]/).at(-1);
-  const showWorkspace = session.role !== "orchestrator" && session.role !== "pm";
-  return (
-    <div
-      className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
-      data-testid="execution-location-bar"
-    >
-      {showWorkspace && (
-        <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg2,var(--foreground))]">
-          <FolderTree className="size-2.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
-          <span className="truncate">
-            {everyday
-              ? t("role.scratchWorkspace")
-              : (worktreeName ?? folderName ?? t("composer.workspaceFallback"))}
-          </span>
-        </span>
-      )}
-      {session.branch && (
-        <span
-          className="inline-flex max-w-56 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg3,var(--muted-foreground))]"
-          title={
-            session.baseBranch ? `${session.branch} from ${session.baseBranch}` : session.branch
-          }
-        >
-          <GitBranch className="size-2.5 shrink-0" />
-          <span className="truncate">{session.branch}</span>
-          {session.baseBranch && <span className="opacity-65">→ {session.baseBranch}</span>}
-        </span>
-      )}
-      {session.scope.paths && session.scope.paths.length > 0 && (
-        <span className="inline-flex max-w-44 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg3,var(--muted-foreground))]">
-          <Shield className="size-2.5 shrink-0" />
-          <span className="truncate">{session.scope.paths.join(", ")}</span>
-        </span>
-      )}
-    </div>
   );
 }
 
@@ -1242,15 +1189,6 @@ export function SessionComposer({
             </>
           ) : (
             pinnedBanner
-          )
-        }
-        footer={
-          compact ||
-          phone ||
-          ((session.role === "orchestrator" || session.role === "pm") &&
-            !session.branch &&
-            !session.scope.paths?.length) ? undefined : (
-            <ExecutionLocationBar session={session} />
           )
         }
         running={running}
