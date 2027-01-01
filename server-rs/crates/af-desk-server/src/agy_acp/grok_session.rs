@@ -15,8 +15,8 @@ use super::{
     ACP_STOP_REASONS, ALLOW_ONCE_OR_REJECT_ONCE, AcpConnection, AcpFailure, AcpProcess,
     AcpTurnPlan, AcpTurnRequest, AgentCapabilities, CHILD_EXIT_GRACE, JSONRPC_METHOD_NOT_FOUND,
     MAX_ACP_ERROR_CHARS, MAX_WAITING_APPROVALS, MODEL_CONFIG_ID, REJECT_ONCE_ONLY, SettledApproval,
-    TurnInterrupt, TurnState, absolute_cwd, acp_initialize_params, build_acp_prompt_blocks,
-    build_allowed_attachment_roots, child_home, collect_stderr, config_option_current_value,
+    TurnInterrupt, TurnState, absolute_cwd, acp_initialize_params, build_allowed_attachment_roots,
+    build_verified_acp_prompt_blocks, child_home, collect_stderr, config_option_current_value,
     effective_model, extract_acp_tool_approval_fields, find_config_option, grok_ask_hook,
     is_interaction_tool_call, json_i64_field, mcp_capabilities,
     permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
@@ -1242,11 +1242,12 @@ where
                 OPEN_TIMEOUT.as_secs()
             ))
         })??;
-    let prompt_blocks = build_acp_prompt_blocks(
+    let prompt_blocks = build_verified_acp_prompt_blocks(
         &plan.prompt,
-        &plan.attachments,
+        plan,
         caps.can_image_prompt,
         &turn.state.allowed_attachment_roots,
+        turn.state.data_dir.as_deref(),
     )
     .await?;
     turn.state.capture_updates = true;
@@ -1368,6 +1369,9 @@ fn classify(
         AcpFailure::Silent(message) | AcpFailure::Protocol(message) => {
             CliTurnError::new("cli_failed", message.clone())
         }
+        AcpFailure::InvalidVisualDecision(message) => {
+            CliTurnError::new("invalid_visual_decision", message.clone())
+        }
         AcpFailure::Io(err) => CliTurnError::new(
             "cli_failed",
             format!("{LABEL} CLI 출력을 읽지 못했습니다: {err}"),
@@ -1487,6 +1491,7 @@ where
     state.permission_policy = plan.permission_policy;
     state.cwd = Some(cwd.clone());
     state.login_dirs = login_dirs;
+    state.data_dir = data_dir.map(std::path::Path::to_path_buf);
     state.allowed_attachment_roots = build_allowed_attachment_roots(data_dir, plan);
     state.child_home = child_home;
     let mut readable_dirs = collect_attachment_parent_dirs(&plan.attachments);
@@ -1597,6 +1602,7 @@ mod tests {
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
+    use super::super::build_acp_prompt_blocks;
     use super::super::tests::{plan, seed_supervised_tool_approval_context};
     use super::*;
     use crate::providers::drivers::{

@@ -189,6 +189,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `extra_user_dirs`, `user_command_dirs`, `project_command_dirs` | 그 CLI가 더 읽는 폴더의 위치다 |
 | `display_only_text` | `text_only_one_shot`을 구현하는 값이다(화면 표시 전용 짧은 글의 추론 강도). 닫힘 여부는 `text_only_one_shot`으로 본다 |
 | `teammate_approval_limit` | CLI가 팀원의 승인을 기다리는 시간이다. 승인 기능이 있는지를 뜻하지 않는다. 값이 없으면 Desk의 승인 기한만 쓴다(`#5056`) |
+| `boxing_decision` | `visual_decision`의 게임 연속 동작 도구 방식이다. 닫힘 여부는 `visual_decision`으로 본다(`#5005`) |
 | `handoff_on_resume`, `sdk_required`, 그 밖의 이름·로그인·격리·전송 값 | CLI를 다루는 방법을 적은 값이다 |
 
 - **못 잡는 것.**

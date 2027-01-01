@@ -515,7 +515,8 @@ impl ProviderAdapter for GrokAdapter {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: true,
             strict_live_effort_validation: false,
-            visual_decision: VisualDecisionSupport::Unsupported,
+            visual_decision: VisualDecisionSupport::EveryModel,
+            boxing_decision: VisualDecisionSupport::Unsupported,
         },
         quota_refresh: QuotaRefreshPolicy::NotTracked,
         limit_scope: REGISTRATION.limit_scope,
@@ -1217,6 +1218,7 @@ impl TurnLauncher for GrokAdapter {
                 attachments: request.attachments.to_vec(),
                 extra_readable_dirs: request.extra_readable_dirs.to_vec(),
                 extra_attachment_roots: Vec::new(),
+                require_inline_image: false,
             }),
         }
     }

@@ -576,3 +576,825 @@ exit 13
     .unwrap();
     f.finish().await;
 }
+
+fn write_exec_script(path: &Path, body: &str) {
+    fs::write(path, body).expect("write script");
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+async fn wait_bot_reply(f: &Fixture, path: &str, message_id: &Value, debug_dir: &Path) -> Value {
+    let last = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+    let last_ref = std::sync::Arc::clone(&last);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, messages) = f.request(Method::GET, path, Value::Null).await;
+            let reply = messages["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .find(|m| m["messageId"] == *message_id)
+                .expect("assistant message")
+                .clone();
+            *last_ref.lock().unwrap() = reply.clone();
+            if reply["isFinal"] == true {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let calls = fs::read_to_string(debug_dir.join("acp-calls.log")).unwrap_or_default();
+        let prompts = fs::read_to_string(debug_dir.join("acp-prompts.log")).unwrap_or_default();
+        let trace = fs::read_to_string(debug_dir.join("acp-trace.log")).unwrap_or_default();
+        let last_reply = last.lock().unwrap().clone();
+        let tail = trace.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        panic!(
+            "timed out waiting for bot reply\nlast={last_reply}\ncalls_lines={}\nprompts_lines={}\ntrace_tail={tail}",
+            calls.lines().count(),
+            prompts.lines().count(),
+        );
+    })
+}
+
+const VALID_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF7sAAAAASUVORK5CYII=";
+
+#[path = "../support/server_bin.rs"]
+mod server_bin;
+
+struct ServerChildGuard(Option<std::process::Child>);
+
+impl Drop for ServerChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_isolated_server_with_env(
+    root: &Path,
+    bin_dir: &Path,
+    fake_home: &Path,
+    set_env: &[(&str, &str)],
+    remove_env: &[&str],
+) -> (u16, ServerChildGuard) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let bin = server_bin::resolve_server_binary();
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&lock_home).expect("mkdir lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let migrations_dir = af_desk_db::test_support::migrations_dir();
+    let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--lock-home",
+        lock_home.to_str().expect("lock utf8"),
+        "--data-dir",
+        data_dir.to_str().expect("data utf8"),
+        "--migrations-dir",
+        migrations_dir.to_str().expect("migrations utf8"),
+    ])
+    .env("AFDESK_TOKEN", TOKEN)
+    .env("AFDESK_TEST", "1")
+    .env("AFDESK_ISOLATED_BIN_DIR", bin_dir)
+    .env("HOME", fake_home)
+    .env("PATH", bin_dir)
+    .env_remove("AGY_HOME")
+    .env_remove("CLAUDE_CONFIG_DIR")
+    .env_remove("CODEX_HOME")
+    .env_remove("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    for key in remove_env {
+        cmd.env_remove(key);
+    }
+    for (key, val) in set_env {
+        cmd.env(key, val);
+    }
+    let child = cmd.spawn().expect("spawn af-desk-server");
+    let mut guard = ServerChildGuard(Some(child));
+    let stdout = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "server exited before ready");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    let url = ready["url"].as_str().expect("url");
+    let parsed = url::Url::parse(url).expect("parse url");
+    let port = parsed.port().expect("port");
+    (port, guard)
+}
+
+async fn http_req_port(port: u16, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+    let socket = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .expect("http handshake");
+    tokio::spawn(conn);
+    let payload = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Full::new(Bytes::from(payload)))
+        .expect("build request");
+    let response = sender.send_request(request).await.expect("http response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes).expect("parse json");
+    (status, value)
+}
+
+async fn wait_bot_reply_port(port: u16, path: &str, message_id: &Value, debug_dir: &Path) -> Value {
+    let last = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+    let last_ref = std::sync::Arc::clone(&last);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, messages) = http_req_port(port, Method::GET, path, Value::Null).await;
+            let reply = messages["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .find(|m| m["messageId"] == *message_id)
+                .expect("assistant message")
+                .clone();
+            *last_ref.lock().unwrap() = reply.clone();
+            if reply["isFinal"] == true {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let trace = fs::read_to_string(debug_dir.join("acp-trace.log")).unwrap_or_default();
+        let last_reply = last.lock().unwrap().clone();
+        let tail = trace
+            .lines()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!("timed out waiting for bot reply\nlast={last_reply}\ntrace_tail={tail}");
+    })
+}
+
+fn count_named_file_lines(dir: &Path, file_name: &str) -> usize {
+    if !dir.exists() {
+        return 0;
+    }
+    let mut total = 0;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_dir() && !ft.is_symlink() {
+                total += count_named_file_lines(&path, file_name);
+            } else if ft.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
+                total += fs::read_to_string(&path)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
+fn write_fake_acp_bins(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(root.join("home")).unwrap();
+    let calls_log = root.join("acp-calls.log");
+    let prompts_log = root.join("acp-prompts.log");
+    let trace_log = root.join("acp-trace.log");
+    let mode_file = root.join("acp-mode.txt");
+    fs::write(&mode_file, "ok").unwrap();
+
+    write_exec_script(
+        &bin.join("grok"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "whoami" ]; then
+  echo 'Logged in'
+  exit 0
+fi
+if [ "$1" = "models" ]; then
+  printf 'Available models:\n  * grok-4.7 (default)\n'
+  exit 0
+fi
+echo "GROK $*" >> "{calls_log}"
+printf 'GROK_START %s\n' "$*" >> "{trace_log}"
+mode=$(/bin/cat "{mode_file}")
+img_cap=true
+if [ "$mode" = "no_image" ]; then
+  img_cap=false
+fi
+reply='{{"choice":"left"}}'
+if [ "$mode" = "malformed" ]; then
+  reply='left side looks better'
+fi
+case " $* " in
+  *" --permission-mode default "*) ;;
+  *) echo 'missing permission-mode default' >&2; exit 21 ;;
+esac
+case " $* " in
+  *" --sandbox workspace "*|*" --sandbox off "*) ;;
+  *) echo 'missing sandbox flag' >&2; exit 22 ;;
+esac
+case " $* " in
+  *" --deny * "*) ;;
+  *) echo 'missing deny all' >&2; exit 23 ;;
+esac
+case " $* " in
+  *" --disable-web-search "*) ;;
+  *) echo 'missing disable-web-search' >&2; exit 24 ;;
+esac
+case " $* " in
+  *" --no-subagents "*) ;;
+  *) echo 'missing no-subagents' >&2; exit 25 ;;
+esac
+while IFS= read -r line; do
+  printf 'IN %s\n' "$line" >> "{trace_log}"
+  id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":%s}}}}}}}}\n' "$id" "$img_cap"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s-grok"}}}}\n' "$id"
+      ;;
+    *'"method":"_x.ai/hooks/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"result":{{"hooks":[{{"name":"plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]","matcher":"^Bash$","disabled":false}},{{"name":"plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}}]}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" >> "{prompts_log}"
+      case "$line" in
+        *'"type":"image"'*) ;;
+        *) exit 26 ;;
+      esac
+      case "$line" in
+        *'"mimeType":"image/png"'*) ;;
+        *) exit 27 ;;
+      esac
+      escaped=$(printf '%s' "$reply" | /usr/bin/sed 's/\\/\\\\/g; s/"/\\"/g')
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-grok","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"%s"}}}}}}}}\n' "$escaped"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            calls_log = calls_log.display(),
+            prompts_log = prompts_log.display(),
+            trace_log = trace_log.display(),
+            mode_file = mode_file.display(),
+        ),
+    );
+    write_exec_script(
+        &bin.join("agy"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf 'gemini-4-carbon\tGemini 4 Carbon\ngemini-4-neon\tGemini 4 Neon\n'
+  exit 0
+fi
+echo "AGY $*" >> "{calls_log}" 2>/dev/null || true
+printf 'AGY_START %s\n' "$*" >> "{trace_log}" 2>/dev/null || true
+gemini_dir=""
+prev_arg=""
+for arg in "$@"; do
+  if [ "$prev_arg" = "--gemini-dir" ]; then
+    gemini_dir="$arg"
+  fi
+  prev_arg="$arg"
+done
+prompt_seen=0
+while IFS= read -r line; do
+  printf 'IN %s\n' "$line" >> "{trace_log}" 2>/dev/null || true
+  id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":true}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s-agy","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"model","currentValue":"gemini-4-carbon","options":[{{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}},{{"value":"gemini-4-neon","name":"Gemini 4 Neon"}}]}}]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/set_model"'*|*'"method":"session/set_mode"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"model","currentValue":"gemini-4-carbon","options":[{{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}},{{"value":"gemini-4-neon","name":"Gemini 4 Neon"}}]}}]}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt_seen=$((prompt_seen + 1))
+      if [ "$prompt_seen" -gt 1 ]; then
+        exit 33
+      fi
+      printf '%s\n' "$line" >> "{prompts_log}" 2>/dev/null || true
+      if [ -n "$gemini_dir" ]; then
+        printf '1\n' >> "$gemini_dir/agy-prompt-count.log" 2>/dev/null || true
+      fi
+      printf '1\n' >> "${{HOME:-.}}/agy-prompt-count.log" 2>/dev/null || true
+      printf '1\n' >> "${{TMPDIR:-.}}/agy-prompt-count.log" 2>/dev/null || true
+      case "$line" in
+        *'"type":"image"'*) ;;
+        *) exit 31 ;;
+      esac
+      case "$line" in
+        *'"mimeType":"image/png"'*) ;;
+        *) exit 32 ;;
+      esac
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-agy","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{{\\"choice\\":\\"right\\"}}"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            calls_log = calls_log.display(),
+            prompts_log = prompts_log.display(),
+            trace_log = trace_log.display(),
+        ),
+    );
+    (bin, calls_log, prompts_log, trace_log, mode_file)
+}
+
+fn post_visual_choice(mode: &str, id: &str, provider: &str, account: &str, model: &str) -> Value {
+    json!({
+        "visualDecision": mode,
+        "content": "Choose the side with the big red circle",
+        "clientMessageId": id,
+        "modelSelection": {
+            "provider": provider,
+            "accountId": account,
+            "model": model
+        },
+        "attachments": [{
+            "name": "choice.png",
+            "mimeType": "image/png",
+            "dataBase64": VALID_PNG_B64
+        }]
+    })
+}
+
+fn find_snapshot_model_visual_decision(
+    snapshot: &Value,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<bool> {
+    snapshot["runner"]["providers"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"] == provider_id)?["models"]
+        .as_array()?
+        .iter()
+        .find(|m| m["id"] == model_id)?["visualDecision"]
+        .as_bool()
+}
+
+async fn wait_snapshot_model_visual_decision(port: u16, provider_id: &str, model_id: &str) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (st, snapshot) =
+                http_req_port(port, Method::GET, "/api/snapshot", Value::Null).await;
+            assert_eq!(st, StatusCode::OK, "{snapshot}");
+            if let Some(flag) =
+                find_snapshot_model_visual_decision(&snapshot, provider_id, model_id)
+            {
+                return flag;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {provider_id}/{model_id} in /api/snapshot"))
+}
+
+#[tokio::test]
+async fn grok_and_unlisted_agy_visual_decision_contract_and_guards() {
+    let root = std::env::temp_dir().join(format!("af-5005-e2e-{}", uuid::Uuid::new_v4()));
+    let (bin, calls_log, prompts_log, trace_log, mode_file) = write_fake_acp_bins(&root);
+
+    let f = Fixture::open_with_discovery(root.clone(), false).await;
+    f.server.set_test_provider_bin(None);
+    f.server.set_test_provider_exec_env(Some(
+        af_desk_server::providers::drivers::TestProviderExecEnv {
+            bin_dir: bin.clone(),
+            home_dir: root.join("home"),
+            child_env: std::collections::BTreeMap::new(),
+            stripped_env_prefixes: Vec::new(),
+        },
+    ));
+    let (st, bot) = f
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "vision-grok",
+                "slug": "vision-grok",
+                "displayName": "Vision Grok",
+                "agentHarness": "grok",
+                "writeMode": "read_only"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+    let (_, catalog) = f
+        .request(
+            Method::GET,
+            "/api/bots/vision-grok/chat-models",
+            Value::Null,
+        )
+        .await;
+    let models = catalog["models"].as_array().expect("models");
+    let grok_model = models
+        .iter()
+        .find(|m| m["provider"] == "grok" && m["model"] == "grok-4.7")
+        .expect("grok model in catalog");
+    let agy_unlisted = models
+        .iter()
+        .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-carbon")
+        .expect("unlisted agy model in catalog");
+    let agy_neon = models
+        .iter()
+        .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-neon")
+        .expect("listed agy model in catalog");
+    assert_eq!(grok_model["supportsHorizontal"], true, "{grok_model}");
+    assert_eq!(agy_unlisted["supportsHorizontal"], false, "{agy_unlisted}");
+    assert_eq!(agy_neon["supportsHorizontal"], false, "{agy_neon}");
+    assert_eq!(grok_model["supportsBoxing"], false, "{grok_model}");
+    assert_eq!(agy_unlisted["supportsBoxing"], false, "{agy_unlisted}");
+    assert_eq!(agy_neon["supportsBoxing"], false, "{agy_neon}");
+    let _ = fs::remove_file(&calls_log);
+    let _ = fs::remove_file(&prompts_log);
+    let _ = fs::remove_file(&trace_log);
+
+    let path = "/api/bots/vision-grok/messages";
+    let (st, bad_mode) = f
+        .request(
+            Method::POST,
+            path,
+            post_visual_choice("boxing", "grok-boxing-bad", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_mode}");
+    assert_eq!(bad_mode["error"]["code"], "invalid_visual_decision");
+    let bad_mode_msg = bad_mode["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        bad_mode_msg.contains("그림을 볼 수 있는 다른 모델"),
+        "{bad_mode}"
+    );
+    assert!(!bad_mode_msg.contains("Antigravity"), "{bad_mode}");
+    assert!(!bad_mode_msg.contains("Grok Build"), "{bad_mode}");
+    assert!(!bad_mode_msg.contains("Claude"), "{bad_mode}");
+    assert!(!bad_mode_msg.contains("Codex"), "{bad_mode}");
+
+    let (st, posted) = f
+        .request(
+            Method::POST,
+            path,
+            post_visual_choice("horizontal", "grok-ok", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{posted}");
+    let reply = wait_bot_reply(&f, path, &posted["assistantMessage"]["messageId"], &root).await;
+    assert_eq!(reply["phase"], "done", "{reply}");
+    assert_eq!(reply["content"], r#"{"choice":"left"}"#);
+    assert_eq!(
+        fs::read_to_string(&calls_log).unwrap().lines().count(),
+        1,
+        "grok must be called once"
+    );
+    assert_eq!(
+        fs::read_to_string(&prompts_log).unwrap().lines().count(),
+        1,
+        "grok session/prompt must be called once"
+    );
+
+    fs::write(&mode_file, "malformed").unwrap();
+    let (st, posted_bad) = f
+        .request(
+            Method::POST,
+            path,
+            post_visual_choice("horizontal", "grok-bad", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{posted_bad}");
+    let reply_bad = wait_bot_reply(
+        &f,
+        path,
+        &posted_bad["assistantMessage"]["messageId"],
+        &root,
+    )
+    .await;
+    assert_eq!(reply_bad["phase"], "failed", "{reply_bad}");
+    assert_eq!(
+        reply_bad["reasonCode"], "invalid_visual_decision",
+        "{reply_bad}"
+    );
+    assert_eq!(
+        fs::read_to_string(&calls_log).unwrap().lines().count(),
+        2,
+        "malformed reply must not trigger a retry"
+    );
+    assert_eq!(
+        fs::read_to_string(&prompts_log).unwrap().lines().count(),
+        2,
+        "malformed reply must send only one session/prompt"
+    );
+
+    fs::write(&mode_file, "no_image").unwrap();
+    let (st, posted_nv) = f
+        .request(
+            Method::POST,
+            path,
+            post_visual_choice("horizontal", "grok-nv", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{posted_nv}");
+    let reply_nv =
+        wait_bot_reply(&f, path, &posted_nv["assistantMessage"]["messageId"], &root).await;
+    assert_eq!(reply_nv["phase"], "failed", "{reply_nv}");
+    assert_eq!(
+        reply_nv["reasonCode"], "invalid_visual_decision",
+        "{reply_nv}"
+    );
+    let nv_msg = reply_nv["content"].as_str().unwrap_or_default();
+    assert!(nv_msg.contains("그림을 볼 수 있는 모델"), "{reply_nv}");
+    assert!(!nv_msg.contains("Grok Build"), "{reply_nv}");
+    assert!(!nv_msg.contains("Antigravity"), "{reply_nv}");
+    assert_eq!(
+        fs::read_to_string(&prompts_log).unwrap().lines().count(),
+        2,
+        "non-vision model must not receive session/prompt"
+    );
+
+    let (st, posted_agy) = f
+        .request(
+            Method::POST,
+            path,
+            post_visual_choice(
+                "horizontal",
+                "agy-unlisted",
+                "agy",
+                "host:agy",
+                "gemini-4-carbon",
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{posted_agy}");
+    assert_eq!(
+        posted_agy["error"]["code"], "capability_unavailable",
+        "agy without sandbox opt-in must fail closed: {posted_agy}"
+    );
+    assert_eq!(
+        posted_agy["error"]["capability"], "providers.agy_read_only",
+        "{posted_agy}"
+    );
+
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn visual_decision_acp_text_validation_closes_when_class_b_off() {
+    for (set_var, remove_var) in [("AFDESK_B_OFF", "AF_B_OFF"), ("AF_B_OFF", "AFDESK_B_OFF")] {
+        let root = std::env::temp_dir().join(format!("af-5005-boff-{}", uuid::Uuid::new_v4()));
+        let (bin, calls_log, prompts_log, trace_log, _mode_file) = write_fake_acp_bins(&root);
+        let (port, guard) = spawn_isolated_server_with_env(
+            &root,
+            &bin,
+            &root.join("home"),
+            &[(set_var, "1")],
+            &[remove_var, "AFDESK_AGY_PM_SANDBOX"],
+        );
+        let (st, bot) = http_req_port(
+            port,
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "vision-off",
+                "slug": "vision-off",
+                "displayName": "Vision Off",
+                "agentHarness": "grok",
+                "writeMode": "read_only"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{set_var}=1 {bot}");
+        let (_, catalog) = http_req_port(
+            port,
+            Method::GET,
+            "/api/bots/vision-off/chat-models",
+            Value::Null,
+        )
+        .await;
+        let models = catalog["models"].as_array().expect("models");
+        let grok_model = models
+            .iter()
+            .find(|m| m["provider"] == "grok" && m["model"] == "grok-4.7")
+            .expect("grok model");
+        let agy_unlisted = models
+            .iter()
+            .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-carbon")
+            .expect("agy unlisted");
+        let agy_neon = models
+            .iter()
+            .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-neon")
+            .expect("agy neon");
+        assert_eq!(
+            grok_model["supportsHorizontal"], false,
+            "{set_var}=1 {grok_model}"
+        );
+        assert_eq!(
+            agy_unlisted["supportsHorizontal"], false,
+            "{set_var}=1 {agy_unlisted}"
+        );
+        assert_eq!(
+            agy_neon["supportsHorizontal"], false,
+            "{set_var}=1 {agy_neon}"
+        );
+        assert_eq!(
+            grok_model["supportsBoxing"], false,
+            "{set_var}=1 {grok_model}"
+        );
+        assert_eq!(
+            agy_unlisted["supportsBoxing"], false,
+            "{set_var}=1 {agy_unlisted}"
+        );
+        assert_eq!(agy_neon["supportsBoxing"], false, "{set_var}=1 {agy_neon}");
+
+        let (refresh_st, refresh_body) = http_req_port(
+            port,
+            Method::GET,
+            "/api/providers/models?refresh=1",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(refresh_st, StatusCode::OK, "{set_var}=1 {refresh_body}");
+        assert!(
+            !wait_snapshot_model_visual_decision(port, "grok", "grok-4.7").await,
+            "{set_var}=1 snapshot grok-4.7 must be false"
+        );
+        assert!(
+            !wait_snapshot_model_visual_decision(port, "agy", "gemini-4-carbon").await,
+            "{set_var}=1 snapshot gemini-4-carbon must be false"
+        );
+        assert!(
+            wait_snapshot_model_visual_decision(port, "agy", "gemini-4-neon").await,
+            "{set_var}=1 snapshot gemini-4-neon must remain true via boxing"
+        );
+
+        let _ = fs::remove_file(&calls_log);
+        let _ = fs::remove_file(&prompts_log);
+        let _ = fs::remove_file(&trace_log);
+        let path = "/api/bots/vision-off/messages";
+        for (id, provider, account, model) in [
+            ("grok-off", "grok", "host:grok", "grok-4.7"),
+            ("agy-off", "agy", "host:agy", "gemini-4-carbon"),
+        ] {
+            let (st, err) = http_req_port(
+                port,
+                Method::POST,
+                path,
+                post_visual_choice("horizontal", id, provider, account, model),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{set_var}=1 {provider} {err}");
+            assert_eq!(err["error"]["code"], "invalid_visual_decision");
+            let msg = err["error"]["message"].as_str().unwrap_or_default();
+            assert!(!msg.contains("Grok Build"), "{set_var}=1 {err}");
+            assert!(!msg.contains("Antigravity"), "{set_var}=1 {err}");
+        }
+        assert!(!calls_log.exists(), "{set_var}=1 must not spawn CLI");
+        assert!(!prompts_log.exists(), "{set_var}=1 must not send prompt");
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let root = std::env::temp_dir().join(format!("af-5005-agysbx-{}", uuid::Uuid::new_v4()));
+        let (bin, calls_log, prompts_log, trace_log, _mode_file) = write_fake_acp_bins(&root);
+        let (port, guard) = spawn_isolated_server_with_env(
+            &root,
+            &bin,
+            &root.join("home"),
+            &[("AFDESK_AGY_PM_SANDBOX", "1")],
+            &["AFDESK_B_OFF", "AF_B_OFF"],
+        );
+        let (st, bot) = http_req_port(
+            port,
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "vision-agy",
+                "slug": "vision-agy",
+                "displayName": "Vision Agy",
+                "agentHarness": "agy",
+                "writeMode": "read_only"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot}");
+        let (_, catalog) = http_req_port(
+            port,
+            Method::GET,
+            "/api/bots/vision-agy/chat-models",
+            Value::Null,
+        )
+        .await;
+        let models = catalog["models"].as_array().expect("models");
+        let agy_unlisted = models
+            .iter()
+            .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-carbon")
+            .expect("agy unlisted");
+        let agy_neon = models
+            .iter()
+            .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-neon")
+            .expect("agy neon");
+        assert_eq!(agy_unlisted["supportsHorizontal"], true, "{agy_unlisted}");
+        assert_eq!(agy_neon["supportsHorizontal"], true, "{agy_neon}");
+        assert_eq!(agy_unlisted["supportsBoxing"], false, "{agy_unlisted}");
+        assert_eq!(agy_neon["supportsBoxing"], true, "{agy_neon}");
+        let _ = fs::remove_file(&calls_log);
+        let _ = fs::remove_file(&prompts_log);
+        let _ = fs::remove_file(&trace_log);
+        let path = "/api/bots/vision-agy/messages";
+        let (st, bad_mode_sbx) = http_req_port(
+            port,
+            Method::POST,
+            path,
+            post_visual_choice("boxing", "grok-boxing-sbx", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_mode_sbx}");
+        assert_eq!(bad_mode_sbx["error"]["code"], "invalid_visual_decision");
+        let bad_mode_sbx_msg = bad_mode_sbx["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(bad_mode_sbx_msg.contains("Antigravity"), "{bad_mode_sbx}");
+        assert!(!bad_mode_sbx_msg.contains("Grok Build"), "{bad_mode_sbx}");
+        assert!(!bad_mode_sbx_msg.contains("Claude"), "{bad_mode_sbx}");
+        assert!(!bad_mode_sbx_msg.contains("Codex"), "{bad_mode_sbx}");
+        let (st, posted_agy) = http_req_port(
+            port,
+            Method::POST,
+            path,
+            post_visual_choice(
+                "horizontal",
+                "agy-unlisted-sandboxed",
+                "agy",
+                "host:agy",
+                "gemini-4-carbon",
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{posted_agy}");
+        let reply_agy = wait_bot_reply_port(
+            port,
+            path,
+            &posted_agy["assistantMessage"]["messageId"],
+            &root,
+        )
+        .await;
+        assert_eq!(reply_agy["phase"], "done", "{reply_agy}");
+        assert_eq!(reply_agy["content"], r#"{"choice":"right"}"#);
+        let prompt_count = count_named_file_lines(&root, "agy-prompt-count.log");
+        assert_eq!(
+            prompt_count, 1,
+            "sandboxed fake agy must receive exactly one session/prompt (observed {prompt_count})"
+        );
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
