@@ -91,7 +91,7 @@ function botRowStatusPill(
   }
   if (status === "paused" || status === "stopped") {
     return {
-      text: `⏸ ${t("nav.botStatusPaused")}`,
+      text: status === "stopped" ? t("nav.botStatusStopped") : `⏸ ${t("nav.botStatusPaused")}`,
       className:
         "bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_15%,transparent)] text-[var(--refusal,var(--muted-foreground))]",
     };
@@ -686,7 +686,7 @@ export function Sidebar({
                         ? botRowStatusPill(status, t)
                         : null;
                     const botAccessibleName = stoppedPill
-                      ? `${bot.displayName} · ${t("nav.botStatusPaused")}`
+                      ? `${bot.displayName} · ${t(status === "stopped" ? "nav.botStatusStopped" : "nav.botStatusPaused")}`
                       : bot.displayName;
                     const isCtxOpen = botCtxMenu?.botId === bot.botId;
                     const isSelectedBot = routeBotId === bot.botId;
@@ -734,7 +734,7 @@ export function Sidebar({
                                 state={BOT_CHARACTER[status]}
                                 size={32}
                                 ground="var(--bg)"
-                                showPip={false}
+                                showPip={status === "working" || status === "needs"}
                               />
                               {hasUnread && (
                                 <span
@@ -810,7 +810,7 @@ export function Sidebar({
                               state={BOT_CHARACTER[status]}
                               size={36}
                               ground="var(--bg)"
-                              showPip={false}
+                              showPip={status === "working" || status === "needs"}
                             />
                             {hasUnread && (
                               <span

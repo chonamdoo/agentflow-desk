@@ -99,6 +99,7 @@ export const enShell = {
   "nav.botStatusWorking": "Working",
   "nav.botStatusNeeds": "Needs review",
   "nav.botStatusPaused": "Paused",
+  "nav.botStatusStopped": "Stopped",
   "nav.projectStatusWorking": "Working {count}",
   "nav.projectStatusReady": "Ready to merge",
   "nav.projectStatusNeeds": "Review {count}",

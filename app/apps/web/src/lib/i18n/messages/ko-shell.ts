@@ -103,6 +103,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "nav.botStatusWorking": "작업 중",
   "nav.botStatusNeeds": "확인",
   "nav.botStatusPaused": "멈춤",
+  "nav.botStatusStopped": "전체 정지",
   "nav.projectStatusWorking": "작업 중 {count}",
   "nav.projectStatusReady": "머지 준비",
   "nav.projectStatusNeeds": "확인 {count}",

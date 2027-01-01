@@ -6435,7 +6435,7 @@ export function BotWorkspace({
                         }
                         size={24}
                         ground="var(--s1, var(--card))"
-                        showPip={false}
+                        showPip={phaseMeta.isInProgress || statusMeta.tone === "needs"}
                         className="mt-0.5 shrink-0"
                       />
                       <div
@@ -6486,7 +6486,7 @@ export function BotWorkspace({
                             사유: {msg.reasonCode}
                           </p>
                         ) : null}
-                        <BotCallCardList items={botCallItems} />
+                        <BotCallCardList items={botCallItems} bots={bots} />
                         {regularToolEvents.length > 0 ? (
                           <details
                             data-testid={`bot-chat-tools-${msg.messageId}`}

@@ -10,10 +10,7 @@ import {
 import { dispatchCardTicket } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { LIVE_BOTS_STATUS, useBotsStatus } from "@/components/shell/bots-status";
-import {
-  SIDEBAR_BOTS_QUERY_KEY,
-  useSidebarBots,
-} from "@/components/shell/sidebar/sidebar-bots";
+import { SIDEBAR_BOTS_QUERY_KEY, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 

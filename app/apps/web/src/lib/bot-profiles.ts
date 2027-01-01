@@ -33,10 +33,7 @@ function fnv1a64(input: string): bigint {
   return hash;
 }
 
-function fallbackPresetIndex(
-  fallbackKey: string,
-  paletteLen = BOT_PROFILE_PALETTE_LEN,
-): number {
+function fallbackPresetIndex(fallbackKey: string, paletteLen = BOT_PROFILE_PALETTE_LEN): number {
   if (paletteLen <= 0) return 0;
   return Number(fnv1a64(fallbackKey) % BigInt(paletteLen));
 }

@@ -99,12 +99,7 @@ export function DsApprovalCard({
       )}
     >
       <header className="mb-[var(--s4u)] flex items-center gap-2.5">
-        <BotCharacter
-          seed={botSeed ?? botName}
-          state="NEEDS_YOU"
-          size={30}
-          ground="s1"
-        />
+        <BotCharacter seed={botSeed ?? botName} state="NEEDS_YOU" size={30} ground="s1" />
         <div className="grid min-w-0 flex-1 gap-0.5">
           <span className="t-ui text-fg">{botName}</span>
           <span className="t-3xs ink4">{meta}</span>

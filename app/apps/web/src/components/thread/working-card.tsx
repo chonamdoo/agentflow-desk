@@ -1,9 +1,6 @@
 import type { ItemOf } from "@codeden/contracts";
 import { useEffect, useState } from "react";
-import {
-  BotCharacter,
-  type BotCharacterState,
-} from "@/components/bots/bot-character";
+import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
