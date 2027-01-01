@@ -50,6 +50,16 @@ pub struct CliCacheMetrics {
     pub(crate) seen_message_ids: HashSet<String>,
     pub(crate) assistant_message_usage: std::collections::HashMap<String, [i64; 5]>,
     pub(crate) active_stream_message_ids: std::collections::HashMap<Option<String>, String>,
+    pub(crate) counted_result_usage: Option<CountedResultUsage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CountedResultUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_write_1h_tokens: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
