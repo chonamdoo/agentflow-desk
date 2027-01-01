@@ -4272,6 +4272,13 @@ mod tests {
             ),
             ("single_escape_flag", ",--token='\\''a", 4_096, 8_192, false),
             (
+                "nested_opener_without_its_closer",
+                "--token '\\''x '\" ",
+                4_096,
+                8_192,
+                false,
+            ),
+            (
                 "buildkit_single_escape_cmd_sub",
                 "[--secret id='\\''$(x'\\''",
                 4_096,
@@ -4595,6 +4602,36 @@ mod tests {
                 r#"{"command": "sh -c \"deploy --password mySecret123\" && echo \"ok\""}"#,
                 "mySecret123",
                 r#"\" && echo \"ok\""}"#,
+            ),
+            (
+                r#"bash -lc 'bash -lc "bash -lc '\''run --password '\''\\'\'''\'',Zq7x4'\''\\'\'''\'' -v'\''"'"#,
+                "Zq7x4",
+                r#" -v'\''"'"#,
+            ),
+            (
+                r#"bash -lc 'bash -lc "bash -lc '\''run --password '\''\\'\'''\'']Zq7x4'\''\\'\'''\'' -v'\''"'"#,
+                "Zq7x4",
+                r#" -v'\''"'"#,
+            ),
+            (
+                r#"bash -lc 'bash -lc "bash -lc '\''run --password '\''\\'\'''\''}Zq7x4'\''\\'\'''\'' -v'\''"'"#,
+                "Zq7x4",
+                r#" -v'\''"'"#,
+            ),
+            (
+                r#"bash -lc 'sh -c '"'"'sh -c '"'"'"'"'"'"'"'"'run --token='"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'&Zq7x4'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"'"' -v'"'"'"'"'"'"'"'"''"'"''"#,
+                "Zq7x4",
+                r#"] -v'"'"'"'"'"'"'"'"''"'"''"#,
+            ),
+            (
+                r#"{"command": "bash -lc 'mysql --password='\\''&Zq7x4'\\'' -e 1'"}"#,
+                "Zq7x4",
+                r#" -e 1'"}"#,
+            ),
+            (
+                r#"bash -lc 'run --password='\''Zq'\''\'\'''\''7x4'\'' -e 1'"#,
+                "7x4",
+                r#" -e 1'"#,
             ),
         ] {
             let shown = RedactedText::redact(input);

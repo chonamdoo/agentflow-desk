@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use serde_json::Value;
 
@@ -2513,6 +2514,74 @@ fn is_escaped_double_open_at(line: &str, pos: usize) -> bool {
                 || is_closing_quote_delimiter(line, pos + 2)))
 }
 
+const MAX_NESTED_CLOSER_LOOKAHEAD: usize = 64;
+
+fn quote_run_end(bytes: &[u8], pos: usize) -> usize {
+    bytes[pos..]
+        .iter()
+        .position(|b| !matches!(b, b'\'' | b'"' | b'\\'))
+        .map_or(bytes.len(), |rel| pos + rel)
+}
+
+struct NestedQuoteClosers {
+    runs: Vec<(usize, usize)>,
+}
+
+impl NestedQuoteClosers {
+    fn collect(line: &str) -> Self {
+        let bytes = line.as_bytes();
+        let mut runs = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let end = quote_run_end(bytes, pos);
+            if end - pos > 1 && is_closing_quote_delimiter(line, end) {
+                runs.push((pos, end));
+            }
+            pos = end + 1;
+        }
+        Self { runs }
+    }
+
+    fn quoted_value(&self, line: &str, v_start: usize) -> Option<ScannedFlagValue> {
+        let bytes = line.as_bytes();
+        let inner_start = quote_run_end(bytes, v_start);
+        let opener = &bytes[v_start..inner_start];
+        let quote = match opener.last() {
+            Some(b'\'') => ShellWordQuote::Single,
+            Some(b'"') => ShellWordQuote::DoubleOrEscaped,
+            _ => return None,
+        };
+        let (first_half, second_half) = opener.split_at(opener.len() / 2);
+        if opener.len() < 2 || first_half == second_half {
+            return None;
+        }
+        let first = self.runs.partition_point(|(start, _)| *start < inner_start);
+        self.runs[first..]
+            .iter()
+            .take(MAX_NESTED_CLOSER_LOOKAHEAD)
+            .find(|(start, end)| {
+                let run = &bytes[*start..*end];
+                let reopens = run.len() > opener.len() * 2 && run.ends_with(opener);
+                run.starts_with(opener) && !reopens
+            })
+            .map(|(inner_end, _)| {
+                let next_pos = inner_end + opener.len();
+                let keeps_quotes = opener == b"\\\"";
+                ScannedFlagValue {
+                    inner_start,
+                    inner_end: *inner_end,
+                    hidden: if keeps_quotes {
+                        inner_start..*inner_end
+                    } else {
+                        v_start..next_pos
+                    },
+                    next_pos,
+                    quote,
+                }
+            })
+    }
+}
+
 fn escaped_single_segment_end(bytes: &[u8], inner_start: usize) -> usize {
     let Some(rel) = bytes[inner_start..].iter().position(|b| *b == b'\'') else {
         return bytes.len();
@@ -2588,6 +2657,7 @@ fn collect_cmd_sub_closes(line: &str) -> HashMap<usize, usize> {
 struct ScannedFlagValue {
     inner_start: usize,
     inner_end: usize,
+    hidden: Range<usize>,
     next_pos: usize,
     quote: ShellWordQuote,
 }
@@ -2644,6 +2714,7 @@ fn scan_flag_value_forward(
     sensitive_flag: bool,
     outer: OuterQuoteContext,
     cmd_sub_closes: &HashMap<usize, usize>,
+    nested_closers: &NestedQuoteClosers,
 ) -> Option<ScannedFlagValue> {
     let bytes = line.as_bytes();
     if v_start >= bytes.len() {
@@ -2660,6 +2731,10 @@ fn scan_flag_value_forward(
     {
         return None;
     }
+    if sensitive_flag && let Some(value) = nested_closers.quoted_value(line, v_start) {
+        return Some(value);
+    }
+    let opener_end = quote_run_end(bytes, v_start);
     let mut pos = v_start;
     let mut pieces = 0usize;
     let mut single_inner: Option<(usize, usize, ShellWordQuote)> = None;
@@ -2677,6 +2752,7 @@ fn scan_flag_value_forward(
             && let Some(elen) = is_bash_single_escape_at(bytes, pos)
         {
             if outer == OuterQuoteContext::SingleThenEscapedSingle
+                && pos >= opener_end
                 && is_empty_flag_closing_quote(line, pos, outer)
             {
                 break;
@@ -2767,6 +2843,7 @@ fn scan_flag_value_forward(
         return Some(ScannedFlagValue {
             inner_start,
             inner_end,
+            hidden: inner_start..inner_end,
             next_pos: pos,
             quote,
         });
@@ -2774,6 +2851,7 @@ fn scan_flag_value_forward(
     Some(ScannedFlagValue {
         inner_start: v_start,
         inner_end: pos,
+        hidden: v_start..pos,
         next_pos: pos,
         quote: ShellWordQuote::Unquoted,
     })
@@ -2790,6 +2868,7 @@ fn scan_cli_flag_line(
     }
     let bytes = line.as_bytes();
     let cmd_sub_closes = collect_cmd_sub_closes(line);
+    let nested_closers = NestedQuoteClosers::collect(line);
     let mut pos = 0usize;
     let mut outer = OuterQuoteContext::None;
 
@@ -2992,6 +3071,7 @@ fn scan_cli_flag_line(
                         sensitive_flag,
                         outer,
                         &cmd_sub_closes,
+                        &nested_closers,
                     ) {
                         let val = &line[word.inner_start..word.inner_end];
                         let is_quoted = word.quote != ShellWordQuote::Unquoted;
@@ -3017,8 +3097,8 @@ fn scan_cli_flag_line(
                                     && looks_like_opaque_flag_value(val)));
                         if should_redact {
                             spans.push(SecretSpan {
-                                start: line_offset + word.inner_start,
-                                end: line_offset + word.inner_end,
+                                start: line_offset + word.hidden.start,
+                                end: line_offset + word.hidden.end,
                                 kind: SecretKind::SensitiveKeyValue,
                             });
                             pos = word.next_pos;

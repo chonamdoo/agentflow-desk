@@ -1629,6 +1629,16 @@ mod tests {
                 vec![],
                 vec!["bash -lc 'echo '\\''--token='\\'' && make'"],
             ),
+            (
+                "bash -lc 'bash -lc \"bash -lc '\\''run --password '\\''\\\\'\\'''\\'',Zq7x4'\\''\\\\'\\'''\\'' -v'\\''\"'\n".to_string(),
+                vec![",Zq7x4"],
+                vec!["run --password ", " -v'\\''\"'"],
+            ),
+            (
+                "{\"command\": \"bash -lc 'mysql --password='\\\\''&Zq7x4'\\\\'' -e 1'\"}\n".to_string(),
+                vec!["Zq7x4"],
+                vec!["--password=", " -e 1'\"}"],
+            ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);
             for piece in hidden {

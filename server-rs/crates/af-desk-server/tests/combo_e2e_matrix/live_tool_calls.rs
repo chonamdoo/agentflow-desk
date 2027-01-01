@@ -689,6 +689,61 @@ async fn a_registered_api_key_and_the_server_token_reach_nobody() {
     }
 }
 
+#[tokio::test]
+async fn a_password_in_nested_shell_quotes_reaches_nobody_and_the_command_stays_readable() {
+    let secret = "x9Kfoo7";
+    let in_double = format!(r#"bash -lc "mysql --password=\"&{secret}\" -e 1""#);
+    let in_single = format!(r"bash -lc 'mysql --password='\''&{secret}'\'' -e 1'");
+    let calls = [
+        ended("call-1", &in_double, &format!("+ {in_double}\n"), 0),
+        ended("call-2", &in_single, &format!("+ {in_single}\n"), 0),
+    ];
+    for provider in SupportedProvider::ALL {
+        let label = provider.id();
+        let harness = SandboxHarness::start(&format!("tool-nested-{label}")).await;
+        install_fake_cli_scripts(&harness, provider, &scripts_for(&calls, 1, ""));
+        let frames = listen_until_the_turn_ends(harness.server().port(), None).await;
+        let sid = start_turn(&harness, provider).await;
+        let frames = frames.await.expect("app frames");
+        let snapshot = harness.wait_for_session_terminal(&sid).await;
+        let rows = tool_rows(&snapshot);
+        assert_eq!(rows.len(), 2, "{label}: {snapshot}");
+        let told = told_items(&frames);
+        for (row, (before, after)) in rows.iter().zip([
+            (r#"bash -lc "mysql --password=\""#, r#"\" -e 1""#),
+            ("bash -lc 'mysql --password=", " -e 1'"),
+        ]) {
+            let last = told
+                .iter()
+                .rfind(|item| item["id"] == row["id"])
+                .unwrap_or_else(|| panic!("{label}: no live row in {frames:?}"));
+            assert_eq!(last, row, "{label}");
+            for (text, start, end) in [
+                (&row["command"], "", ""),
+                (&row["input"]["command"], "", ""),
+                (&row["output"]["text"], "+ ", "\n"),
+            ] {
+                assert_only_the_secret_is_hidden(
+                    text.as_str().expect("row text"),
+                    &format!("{start}{before}"),
+                    &format!("{after}{end}"),
+                );
+            }
+        }
+        assert!(!frames.join("\n").contains(secret), "{label}: {frames:?}");
+        assert!(
+            !snapshot.to_string().contains(secret),
+            "{label}: {snapshot}"
+        );
+        assert_eq!(
+            places_in_db(&harness, secret),
+            Vec::<String>::new(),
+            "{label}"
+        );
+        harness.shutdown().await;
+    }
+}
+
 async fn assert_a_split_secret_reaches_nobody(name: &str, secret: &str, stored: Option<&str>) {
     let (half, other_half) = secret.split_at(16);
     let sample = SplitSecret {
