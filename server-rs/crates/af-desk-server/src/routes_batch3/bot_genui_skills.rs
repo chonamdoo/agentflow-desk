@@ -32,12 +32,13 @@ use crate::http_primitives::run_db;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
-    drivers::{ProviderCli, TurnHandles, run_turn},
+    display_text::run_one_shot_text_turn,
+    drivers::{ProviderCli, TurnHandles},
 };
 use crate::routes_batch3::qa_summary_turn::{
     ModelOneShotRequest, ModelOneShotResponse, ProposedQaToolCall, QaSummaryTurnParams,
     TextOnlyModelExecutor, TextOnlyProviderTarget, execute_qa_summary_turn, is_non_chat_mode,
-    parse_turn_skill_selection,
+    parse_turn_skill_selection, provider_capabilities_for_harness,
 };
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::json_response_opts;
@@ -764,6 +765,9 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
         target: &TextOnlyProviderTarget,
         request: &ModelOneShotRequest,
     ) -> Result<ModelOneShotResponse, &'static str> {
+        if !provider_capabilities_for_harness(&target.provider_id).text_only_one_shot {
+            return Err("capability_unavailable");
+        }
         self.invoke_guarded(target, request, None, None)
     }
 }
@@ -778,7 +782,7 @@ impl HostTextOnlyModelExecutor {
     ) -> Result<ModelOneShotResponse, &'static str> {
         let provider = SupportedProvider::from_id(&target.provider_id)
             .map_err(|_| "capability_unavailable")?;
-        if !provider.descriptor().capabilities.text_only_one_shot {
+        if !provider.descriptor().capabilities.supports_display_text() {
             return Err("capability_unavailable");
         }
         let shadow_host_mode = self.state.current_host_mode();
@@ -909,7 +913,11 @@ impl HostTextOnlyModelExecutor {
                         prompt: &request.user_prompt,
                         resume_token: None,
                         model: resolved_model.as_deref(),
-                        effort: None,
+                        effort: provider
+                            .descriptor()
+                            .capabilities
+                            .display_only_text
+                            .map(|display| display.effort),
                         service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
@@ -952,7 +960,8 @@ impl HostTextOnlyModelExecutor {
                     .map(|gate| gate as &crate::providers::drivers::LaunchGate<'_>),
                 cancel_rx: Some(acp_cancel_rx),
             };
-            let mut turn_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |_| {}));
+            let mut turn_fut =
+                std::pin::pin!(run_one_shot_text_turn(provider, &cli, transport, handles));
             let out = tokio::select! {
                 biased;
                 _ = async {

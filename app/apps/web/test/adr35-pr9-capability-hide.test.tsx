@@ -1072,7 +1072,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     expect(prRow.textContent).not.toContain("A session's pull request needs a fix");
   });
 
-  it("formats text_only_one_shot capability_unavailable errors cleanly in the settings save toast", async () => {
+  it("formats display_text capability_unavailable errors cleanly in the settings save toast", async () => {
     useLocaleStore.getState().setLanguage("ko");
     const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
       providers: (base) => [
@@ -1088,8 +1088,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       new ApiRequestError(
         400,
         "capability_unavailable",
-        "Provider 'future-b' lacks the required capability 'text_only_one_shot'.",
-        { capability: "text_only_one_shot" },
+        "Provider 'future-b' lacks the required capability 'display_text'.",
+        { capability: "display_text" },
       ),
     );
     const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
@@ -1103,7 +1103,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     const description = (toastErrorSpy.mock.calls[0]?.[1] as { description?: string } | undefined)
       ?.description;
     expect(description).toContain("단발 글 호출을 지원하지 않아");
-    expect(description).not.toContain("text_only_one_shot");
+    expect(description).not.toContain("display_text");
     toastErrorSpy.mockRestore();
   });
 
@@ -1171,6 +1171,12 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
           displayName: "Future B",
           capabilities: { ...base, oneShot: false },
           models: [{ id: "b-1", label: "Model B1", efforts: [] }],
+        },
+        {
+          id: "future-c",
+          displayName: "Future C",
+          capabilities: { ...base, oneShot: true, followups: false },
+          models: [{ id: "c-1", label: "Model C1", efforts: [] }],
         },
       ],
     });
@@ -1246,6 +1252,13 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
         show: true,
         job: true,
         expected: "사용 가능:",
+        testId: "settings-followups-state-help",
+      },
+      {
+        provider: "future-c",
+        show: true,
+        job: true,
+        expected: "준비 필요:",
         testId: "settings-followups-state-help",
       },
       {

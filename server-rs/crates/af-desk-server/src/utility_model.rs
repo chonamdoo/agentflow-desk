@@ -23,7 +23,8 @@ use crate::providers::contract::{
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
     SupportedProvider, TurnInstructions, TurnRequest,
-    drivers::{ProviderCli, TurnHandles, run_turn},
+    display_text::run_one_shot_text_turn,
+    drivers::{ProviderCli, TurnHandles},
 };
 use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 use crate::session_state::SessionRuntimeState;
@@ -105,6 +106,15 @@ impl UtilityJob {
             Self::SessionTitles => "sessionTitles",
             Self::NoticeSummaries => "noticeSummaries",
             Self::HandoffSummaries => "handoffSummaries",
+        }
+    }
+
+    const fn required_feature(self) -> ContractFeature {
+        match self {
+            Self::SessionTitles | Self::NoticeSummaries => ContractFeature::DisplayText,
+            Self::Followups | Self::ReadAloudSummary | Self::HandoffSummaries => {
+                ContractFeature::TextOnlyOneShot
+            }
         }
     }
 
@@ -328,12 +338,24 @@ pub fn ensure_utility_provider_capable(provider: &str) -> Result<(), ProviderCon
     if provider == "auto" || is_utility_provider_off(provider) {
         return Ok(());
     }
+    ensure_provider_feature(provider, ContractFeature::DisplayText)
+}
+
+pub fn utility_text_is_display_only(settings: &Value) -> bool {
+    SupportedProvider::from_id(&read_utility_model_settings(settings).provider)
+        .is_ok_and(|provider| !provider.descriptor().capabilities.text_only_one_shot)
+}
+
+fn ensure_provider_feature(
+    provider: &str,
+    feature: ContractFeature,
+) -> Result<(), ProviderContractRejection> {
     evaluate_provider_contract_action(
         None,
         &[],
         &ProviderContractAction {
             provider_id: provider,
-            feature: ContractFeature::TextOnlyOneShot,
+            feature,
             requested_owner_id: None,
             actual_parent_owner_id: None,
             forwards_credentials: false,
@@ -406,7 +428,7 @@ pub(crate) fn resolve_utility_route(
             reason: "provider_not_allowed",
         };
     }
-    if let Err(rejection) = ensure_utility_provider_capable(&cfg.provider) {
+    if let Err(rejection) = ensure_provider_feature(&cfg.provider, job.required_feature()) {
         return UtilityRoute::Denied {
             reason: match rejection {
                 ProviderContractRejection::UnsupportedFeature { feature, .. } => feature,
@@ -581,7 +603,11 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                         prompt: &request.prompt,
                         resume_token: None,
                         model: resolved_model.as_deref(),
-                        effort: None,
+                        effort: provider
+                            .descriptor()
+                            .capabilities
+                            .display_only_text
+                            .map(|display| display.effort),
                         service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
@@ -621,7 +647,8 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
             };
             let outer_budget = request.timeout_ms.clamp(100, DEFAULT_UTILITY_TIMEOUT_MS);
             let inner_timeout_ms = outer_budget.saturating_sub(500).max(50);
-            let mut turn_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |_| {}));
+            let mut turn_fut =
+                std::pin::pin!(run_one_shot_text_turn(provider, &cli, transport, handles));
             let out = tokio::select! {
                 biased;
                 _ = estop_rx.changed() => {
@@ -1627,25 +1654,29 @@ mod tests {
 
     #[tokio::test]
     async fn utility_jobs_call_a_model_only_on_providers_with_the_one_shot_capability() {
-        for provider in SupportedProvider::ALL {
-            let settings = json!({
-                "utilityModel": {
-                    "provider": provider.id(),
-                    "jobs": { "noticeSummaries": true }
-                }
-            });
+        let jobs = [
+            UtilityJob::SessionTitles,
+            UtilityJob::NoticeSummaries,
+            UtilityJob::Followups,
+            UtilityJob::HandoffSummaries,
+        ];
+        for (provider, job) in SupportedProvider::ALL
+            .into_iter()
+            .flat_map(|provider| jobs.map(|job| (provider, job)))
+        {
+            let settings = json!({ "utilityModel": { "provider": provider.id() } });
             let fake = FakeUtilityExecutor::ok("Summary ok");
             let exec: Arc<dyn UtilityModelExecutor> = fake.clone();
             let caller = UtilityCaller {
                 session_id: None,
                 project_id: None,
                 origin: UtilityOrigin::InboxNotice,
-                dedup_key: format!("one-shot-{}", provider.id()),
+                dedup_key: format!("one-shot-{}-{}", provider.id(), job.as_key()),
             };
             let policy = UtilityPolicy::from_settings(&settings);
             let result = execute_utility_job(
                 &settings,
-                UtilityJob::NoticeSummaries,
+                job,
                 &caller,
                 &policy,
                 "prompt",
@@ -1656,19 +1687,22 @@ mod tests {
                 },
             )
             .await;
-            let route =
-                resolve_utility_route(&settings, UtilityJob::NoticeSummaries, &caller, &policy);
-            if provider.descriptor().capabilities.text_only_one_shot {
+            let caps = provider.descriptor().capabilities;
+            let (allowed, reason) = match job {
+                UtilityJob::SessionTitles | UtilityJob::NoticeSummaries => {
+                    (caps.supports_display_text(), "display_text")
+                }
+                _ => (caps.text_only_one_shot, "text_only_one_shot"),
+            };
+            if allowed {
                 assert_eq!(result.text.as_deref(), Some("Summary ok"));
                 assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
             } else {
                 assert_eq!(result.text, None);
                 assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
                 assert_eq!(
-                    route,
-                    UtilityRoute::Denied {
-                        reason: "text_only_one_shot"
-                    }
+                    resolve_utility_route(&settings, job, &caller, &policy),
+                    UtilityRoute::Denied { reason }
                 );
             }
         }

@@ -123,11 +123,17 @@ pub struct DefaultAgyReadPolicy {
 #[derive(Debug)]
 pub struct AgyPmSandboxSession {
     _profile_guard: SandboxProfileGuard,
-    _leader_tmp_guard: Option<SandboxLeaderTmpGuard>,
+    leader_tmp_guard: Option<SandboxLeaderTmpGuard>,
     allowed_loopback_ports: Vec<u16>,
 }
 
 impl AgyPmSandboxSession {
+    pub fn private_dir(&self) -> Option<&Path> {
+        self.leader_tmp_guard
+            .as_ref()
+            .map(SandboxLeaderTmpGuard::path)
+    }
+
     pub fn allows_loopback_port(&self, port: u16) -> bool {
         port != 0 && self.allowed_loopback_ports.contains(&port)
     }
@@ -1645,7 +1651,7 @@ pub fn prepare_agy_pm_sandbox_command(
             wrapped,
             AgyPmSandboxSession {
                 _profile_guard: profile_guard,
-                _leader_tmp_guard: None,
+                leader_tmp_guard: None,
                 allowed_loopback_ports,
             },
         ));
@@ -1696,7 +1702,7 @@ pub fn prepare_agy_pm_sandbox_command(
         wrapped,
         AgyPmSandboxSession {
             _profile_guard: profile_guard,
-            _leader_tmp_guard: Some(leader_guard),
+            leader_tmp_guard: Some(leader_guard),
             allowed_loopback_ports: effective_ports,
         },
     ))

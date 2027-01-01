@@ -1423,14 +1423,19 @@ async fn pr_feedback_conflict_is_reported_while_a_delivered_review_is_still_open
 
 #[tokio::test]
 async fn pr_feedback_inbox_summary_appears_only_when_a_model_wrote_it() {
-    for (label, provider, expected_calls) in
-        [("summary-auto", "auto", 0), ("summary-model", "claude", 1)]
-    {
+    for (label, provider, expected_calls, reused_in_prompts) in [
+        ("summary-auto", "auto", 0, "0"),
+        ("summary-model", "claude", 1, "1"),
+        ("summary-display-only", "agy", 1, "0"),
+    ] {
         let (root, runtime, _pid, sid) = test_runtime(
             label,
             json!({
                 "sessions": { "prFeedback": true },
-                "providers": { "allowlist": [{ "provider": "claude", "model": "haiku-4.5" }] },
+                "providers": { "allowlist": [
+                    { "provider": "claude", "model": "haiku-4.5" },
+                    { "provider": "agy", "model": "default" }
+                ] },
                 "utilityModel": { "provider": provider }
             }),
         );
@@ -1454,6 +1459,15 @@ async fn pr_feedback_inbox_summary_appears_only_when_a_model_wrote_it() {
         let has_model_summary = expected_calls == 1;
         assert_eq!(body.contains("요약:"), has_model_summary);
         assert_eq!(body.contains("Generated summary #1"), has_model_summary);
+        assert_eq!(
+            query_string(
+                &runtime,
+                "SELECT CAST(COUNT(json_extract(summary_json, '$.summary')) AS TEXT) FROM session_pr_feedback_deliveries WHERE head_sha = ?1",
+                &format!("sha-{label}"),
+            ),
+            reused_in_prompts,
+            "{label}"
+        );
         let updated_bodies: Vec<String> = runtime
             .db
             .list_events_after(0, 100)
@@ -1935,6 +1949,7 @@ fn pr_feedback_enrich_preserves_concurrent_dispatch_state() {
                 "https://github.com/acme/demo/pull/66",
                 200,
             ),
+            true,
         )
         .expect("enrich")
     );

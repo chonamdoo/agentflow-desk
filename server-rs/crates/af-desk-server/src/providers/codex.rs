@@ -425,6 +425,7 @@ impl ProviderAdapter for CodexAdapter {
             auto_fallback_priority: Some(1),
             af_coding_delegation: true,
             text_only_one_shot: false,
+            display_only_text: None,
             supports_isolated_bot_resume: REGISTRATION.supports_isolated_bot_resume,
             supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Native,

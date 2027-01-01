@@ -13,6 +13,7 @@ pub mod codex;
 pub mod codex_auth;
 mod codex_login_dirs;
 pub mod contract;
+pub mod display_text;
 pub mod drivers;
 pub mod feature_flags;
 pub mod grok;
@@ -1659,6 +1660,7 @@ pub struct Capabilities {
     pub auto_fallback_priority: Option<u8>,
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
+    pub display_only_text: Option<display_text::DisplayOnlyText>,
     pub supports_isolated_bot_resume: bool,
     pub supports_session_continuation: bool,
     pub read_only: ReadOnlySupport,
@@ -1679,6 +1681,12 @@ pub struct Capabilities {
     pub mcp_sse: bool,
     pub forbids_supervised_mutating_mcp: bool,
     pub cli_memory: CliMemory,
+}
+
+impl Capabilities {
+    pub const fn supports_display_text(&self) -> bool {
+        self.text_only_one_shot || self.display_only_text.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

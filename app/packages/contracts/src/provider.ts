@@ -73,6 +73,7 @@ export const ProviderCapabilities = z.object({
    */
   systemPrompt: z.boolean().optional(),
   oneShot: z.boolean().optional(),
+  followups: z.boolean().optional(),
   liveTodoStream: z.boolean().optional(),
   liveSubagentStream: z.boolean().optional(),
   officialLogin: z.boolean().optional(),

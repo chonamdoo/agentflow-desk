@@ -146,6 +146,7 @@ const RPC_ERROR_REASON_KEYS: [&str; 7] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpTurnPlan {
     pub provider: SupportedProvider,
+    pub private_store: bool,
     pub prompt: String,
     pub fallback_prompt: Option<String>,
     pub resume_session_id: Option<String>,
@@ -5688,6 +5689,16 @@ where
                 )
             })?;
         command = wrapped;
+        if request.plan.private_store
+            && profile.is_none()
+            && let Some(dir) = session.private_dir()
+        {
+            command
+                .arg(GEMINI_DIR_FLAG)
+                .arg(dir.join(REVIEW_HOME_DIR))
+                .arg(APP_DATA_DIR_FLAG)
+                .arg(REVIEW_APP_DATA_DIR);
+        }
         Some(session)
     } else {
         None
@@ -6064,6 +6075,7 @@ mod tests {
 
     fn plan(profile: ToolProfile) -> AcpTurnPlan {
         AcpTurnPlan {
+            private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "hello".to_string(),
             fallback_prompt: None,
@@ -6796,6 +6808,7 @@ mod tests {
         );
         let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
         let turn_plan = AcpTurnPlan {
+            private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "후속 질문".to_string(),
             fallback_prompt: Some(
@@ -13974,6 +13987,7 @@ for line in sys.stdin:
             |_| {},
         );
         let plan = AcpTurnPlan {
+            private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "hi".to_string(),
             resume_session_id: None,

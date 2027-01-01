@@ -122,6 +122,7 @@ pub enum ContractFeature {
     IsolatedBotResume,
     SkillDelivery,
     TextOnlyOneShot,
+    DisplayText,
 }
 
 impl ContractFeature {
@@ -137,6 +138,7 @@ impl ContractFeature {
             Self::IsolatedBotResume => "isolated_bot_resume",
             Self::SkillDelivery => "skill_delivery",
             Self::TextOnlyOneShot => "text_only_one_shot",
+            Self::DisplayText => "display_text",
         }
     }
 }
@@ -642,6 +644,8 @@ pub fn evaluate_provider_contract_action(
         }
         ContractFeature::TextOnlyOneShot => SupportedProvider::from_id(spec.id)
             .is_ok_and(|official| official.descriptor().capabilities.text_only_one_shot),
+        ContractFeature::DisplayText => SupportedProvider::from_id(spec.id)
+            .is_ok_and(|official| official.descriptor().capabilities.supports_display_text()),
     };
 
     if !supported {

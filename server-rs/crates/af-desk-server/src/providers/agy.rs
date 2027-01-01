@@ -278,6 +278,9 @@ impl ProviderAdapter for AgyAdapter {
             auto_fallback_priority: None,
             af_coding_delegation: false,
             text_only_one_shot: false,
+            display_only_text: Some(crate::providers::display_text::DisplayOnlyText {
+                effort: "low",
+            }),
             supports_isolated_bot_resume: REGISTRATION.supports_isolated_bot_resume,
             supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Locked(
@@ -616,6 +619,7 @@ impl TurnLauncher for AgyAdapter {
             append_attachments_prompt_block(request.prompt, available_handoff, request.attachments);
         let plan = AcpTurnPlan {
             provider: SupportedProvider::Agy,
+            private_store: false,
             prompt: frame_prompt(
                 &prompt_with_attachments,
                 prefixed_role_prompt,
