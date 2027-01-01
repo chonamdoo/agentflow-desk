@@ -130,6 +130,7 @@
   5. 3개 프로바이더(Claude·Codex·AGY) 세션 턴 실행 시 세션 스코프 토큰으로 바인딩된 로컬 MCP(`afdesk_work_items`, `desk_session_work_items_{list,upsert,transition}`, `sessionId` 생략 자동 바인딩·배치 `items[]`·`in_progress` 우선 정렬)를 자동 주입하는 경계는 Class A 영구 코어로 유지하며, `ADR-0012` 권한 격리 경계를 다음과 같이 엄격히 고정한다:
      - **차단 경계 (`NoTools` · `UnattendedReject` · 비유인 격리)**: `ToolProfile::NoTools`, `TurnPermissionPolicy::UnattendedReject`, 또는 비유인 비-`full`(`rejects_interactive_prompts() == true`) 세션에는 `session_runner`·3개 프로바이더 어댑터·AGY ACP 권한 판정기 전 계층에서 `afdesk_work_items` MCP 서버·토큰·`--allowedTools`·`allow_once` 예외를 절대 주입하거나 허용하지 않는다(`reject_once`).
      - **원장 3도구 예외 경계 (유인 `ReadOnly` · `plan_mode`)**: 유인(`attended`) 세션의 `ReadOnly`(`ReadOnlyExplorer`·`plan_mode`·`read_only` 자율성) 및 `Supervised`/`WorkspaceAutoEdit`/`FullBypass` 모드에서는 워크스페이스 쓰기·임의 명령 차단을 유지한 채, `afdesk_work_items` 서버의 닫힌 원장 3도구(`desk_session_work_items_{list,upsert,transition}`)에 한해 자동 주입 및 AGY `allow_once` 예외를 허용한다. 동 서버의 타 도구(`desk_bots_estop` 등)와 타 MCP 서버 도구는 `reject_once` 및 HTTP `403`으로 차단한다.
+     - **옛 도구 이름의 제거(Unship) 조건**: 점이 든 옛 이름 호환은 `design/SPEC/CONTRACTS.md` §54.5의 90일 조건에 따라 제거한다.
      - **토큰 수명주기 및 기동 청소**: 턴 단위 토큰 폐기는 DB 폐기 성공 시에만 완료 표시하고 실패 시 `Drop` 재시도를 유지하며, 서버 기동 시 비정상 종료로 남은 `role = 'session_work_items'` 토큰을 일괄 삭제하고 `<data_dir>/tmp/afdesk-work-items-mcp-*.json` 잔존 임시 파일을 정리한다.
 - **수명주기 및 아카이브 정책 (안 1 채택)**:
   1. 종결 상태인 완료(`verified_done`, 비어 있지 않은 `evidence_ref` 필수)와 제외(`dropped_by_user`) 행은 감사 이력 보존을 위해 SQLite `session_work_items`에 유지하되, 프롬프트 재주입 대상에서는 완전히 제외(0바이트)한다.

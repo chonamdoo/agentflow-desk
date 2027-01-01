@@ -467,6 +467,13 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
         "desk_bots_list",
         "desk_inbox_list",
     ];
+    let legacy_global_tools = [
+        "desk.snapshot",
+        "desk.projects.list",
+        "desk.sessions.list",
+        "desk.bots.list",
+        "desk.inbox.list",
+    ];
 
     for tok in ["http-bot-a-tok", "http-sess-tok"] {
         let (st_list, list_resp) = send_json(
@@ -483,7 +490,7 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        for tool_name in global_tools {
+        for tool_name in global_tools.into_iter().chain(legacy_global_tools) {
             assert!(
                 !advertised.contains(&tool_name),
                 "tok={tok} must not advertise {tool_name}"

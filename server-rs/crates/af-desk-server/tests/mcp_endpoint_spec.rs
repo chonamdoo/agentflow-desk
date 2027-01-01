@@ -1026,15 +1026,27 @@ fn mcp_tools_list_descriptors_have_unique_names_and_valid_object_schemas() {
         .chain(af_desk_server::lsp_manager::bridge::LSP_BRIDGE_TOOLS)
         .chain(af_desk_server::readonly_brief_mcp::READONLY_BRIEF_TOOLS)
         .chain(af_desk_server::session_todos_fallback::FALLBACK_TODO_MCP_TOOLS)
+        .chain(af_desk_server::mcp_contract::SECRET_REQUEST_MCP_TOOLS)
         .collect();
     for legacy in af_desk_server::mcp_contract::LEGACY_DOTTED_MCP_TOOLS {
         let current = af_desk_server::mcp_contract::current_mcp_tool_name(legacy);
         assert!(published.contains(current.as_ref()), "{legacy}");
+        assert!(
+            af_desk_server::mcp_contract::validate_mcp_tool_name(legacy).is_err(),
+            "{legacy}"
+        );
     }
     for name in published {
         assert_eq!(
             af_desk_server::mcp_contract::validate_mcp_tool_name(name),
             Ok(())
+        );
+    }
+    for (length, accepted) in [(0, false), (39, true), (40, false)] {
+        assert_eq!(
+            af_desk_server::mcp_contract::validate_mcp_tool_name(&"a".repeat(length)).is_ok(),
+            accepted,
+            "{length} bytes"
         );
     }
 }
