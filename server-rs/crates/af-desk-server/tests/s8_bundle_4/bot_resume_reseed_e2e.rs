@@ -2074,16 +2074,11 @@ async fn g6a_e2e_http_and_ws_never_expose_resume_token_hash_or_epoch() {
     let (lease_tx, lease_rx) = oneshot::channel();
     let grabber_cwd = wait_cwd.clone();
     tokio::spawn(async move {
-        loop {
-            if let Some(lease) =
-                af_desk_server::workspace_isolation::try_acquire_workspace_write_lease(&grabber_cwd)
-            {
-                let _ = lease_tx.send(lease);
-                break;
-            }
-            tokio::time::sleep(Duration::from_micros(500)).await;
-        }
+        let lease =
+            af_desk_server::workspace_isolation::acquire_workspace_write_lease(&grabber_cwd).await;
+        let _ = lease_tx.send(lease);
     });
+    tokio::task::yield_now().await;
     fs::write(&snf_release, "1").expect("release snf gate");
     let held_lease = tokio::time::timeout(TIMEOUT, lease_rx)
         .await
