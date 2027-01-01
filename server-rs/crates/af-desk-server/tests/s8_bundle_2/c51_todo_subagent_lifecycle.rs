@@ -1442,6 +1442,15 @@ RERUN
 
 #[cfg(unix)]
 async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Child, u16) {
+    spawn_subagent_server_with_env(root, cli, &[]).await
+}
+
+#[cfg(unix)]
+async fn spawn_subagent_server_with_env(
+    root: &Path,
+    cli: &Path,
+    extra_env: &[(&str, &str)],
+) -> (tokio::process::Child, u16) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let mut cmd =
@@ -1452,6 +1461,7 @@ async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Chil
         .env("AFDESK_TOKEN", TEST_TOKEN)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .envs(extra_env.iter().copied())
         .args(["--host", "127.0.0.1", "--port", "0", "--lock-home"])
         .arg(root.join("lock"))
         .arg("--data-dir")
@@ -1631,6 +1641,89 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"D
             assert_eq!(terminal[0].payload["turnId"], entry["turnId"]);
             assert_eq!(terminal[0].payload["threadId"], entry["threadId"]);
         }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_team_that_goes_quiet_times_out_and_keeps_the_answer_it_already_gave() {
+    let root = unique_temp_dir("resting-team");
+    for dir in ["lock", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("server dir");
+    }
+    let cli = root.join("fake-claude");
+    write_executable(
+        &cli,
+        r#"#!/bin/sh
+IFS= read -r prompt
+printf '%s\n' "$prompt" > "$0.prompt"
+resting='{"task_id":"resting","run_id":"run-resting","task_type":"local_agent"}'
+ended='{"task_id":"ended","run_id":"run-ended","task_type":"local_agent"}'
+case "$prompt" in
+    *"owed follow-up"*) team="$resting,$ended" ;;
+    *) team="$resting" ;;
+esac
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '{"type":"system","subtype":"background_tasks_changed","tasks":[%s]}\n' "$team"
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Waiting for the team."}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}],"waiting_task_ids":["resting"]}'
+while IFS= read -r ignored; do :; done
+"#,
+    );
+    let (mut server, port) =
+        spawn_subagent_server_with_env(&root, &cli, &[("AFDESK_INACTIVITY_TIMEOUT_SECS", "1")])
+            .await;
+    let mut outcomes = Vec::new();
+    let mut next_prompts = Vec::new();
+    for prompt in ["owed follow-up", "no first report"] {
+        let (status, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"provider":"claude","autonomy":"supervised","text":prompt,"cwd":root})),
+        )
+        .await
+        .expect("start turn");
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let sid = created["sessionId"].as_str().expect("session id");
+        let snap = wait_for_session_idle(port, sid).await;
+        let shown: Vec<_> = snap["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|entry| &entry["item"])
+            .filter(|item| item["kind"] != "user_message")
+            .map(|item| json!([item["status"], item["text"], item["error"]["code"]]))
+            .collect();
+        outcomes.push(json!({"turn": snap["turns"][0]["status"], "shown": shown}));
+        let (status, sent) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({"text": "what did the team say?"})),
+        )
+        .await
+        .expect("start next turn");
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        wait_for_session_idle(port, sid).await;
+        next_prompts.push(fs::read_to_string(root.join("fake-claude.prompt")).expect("prompt"));
+    }
+    shutdown_subagent_server(&mut server).await;
+    let _ = fs::remove_dir_all(&root);
+    let timed_out_with_answer = json!({"turn": "failed", "shown": [
+        ["completed", "Waiting for the team.", null],
+        ["failed", null, "turn_timeout"],
+    ]});
+    assert_eq!(
+        outcomes,
+        [timed_out_with_answer.clone(), timed_out_with_answer]
+    );
+    for prompt in next_prompts {
+        assert_eq!(
+            prompt.matches("Assistant: Waiting for the team.").count(),
+            1,
+            "{prompt}"
+        );
     }
 }
 

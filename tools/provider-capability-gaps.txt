@@ -23,7 +23,6 @@ agy visual_decision #5005
 claude history_hide #5010
 claude per_account_usage_source #5009
 claude quota_refresh #5009
-codex display_text #4943
 codex forbids_supervised_mutating_mcp #4996
 codex hooks #5006
 codex interactive_question #5001
@@ -31,7 +30,6 @@ codex live_tool_approval #4996
 codex mcp_sse #5011
 codex reports_compaction #5008
 codex subagent_stop #4996
-codex text_only_one_shot #4943
 grok af_coding_delegation #5017
 grok auto_fallback #5004
 grok cli_sync #5014

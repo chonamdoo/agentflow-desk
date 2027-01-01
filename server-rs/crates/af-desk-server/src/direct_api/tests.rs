@@ -174,6 +174,14 @@ fn expected_happy_charge(runtime: DirectApiRuntime) -> i64 {
     }
 }
 
+fn expected_happy_total_tokens(runtime: DirectApiRuntime) -> i64 {
+    match runtime {
+        DirectApiRuntime::AnthropicMessages => 100 + 50 + 200 + 10,
+        DirectApiRuntime::OpenaiResponses => 300 + 60,
+        DirectApiRuntime::GoogleGenerateContent => 300 + 50 + 10 + 20,
+    }
+}
+
 fn header_value<'a>(req: &'a RecordedRequest, name: &str) -> Option<&'a str> {
     req.headers
         .iter()
@@ -478,11 +486,7 @@ fn direct_api_rejects_unpinned_hosts_downgrades_and_query_keys() {
 
 #[tokio::test]
 async fn direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_usd() {
-    for runtime in [
-        DirectApiRuntime::AnthropicMessages,
-        DirectApiRuntime::OpenaiResponses,
-        DirectApiRuntime::GoogleGenerateContent,
-    ] {
+    for runtime in DirectApiRuntime::ALL {
         let fixture = Fixture::new(&format!("happy-{}", runtime.as_str()), runtime, 10_000);
         let stub = StubServer::start(vec![StubAction::Json {
             status: 200,
@@ -560,6 +564,16 @@ async fn direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_u
             })
             .expect("usage_ledger query");
         assert_eq!(ledger_count, 1);
+        let usage = fixture
+            .db
+            .usage_session(&format!("bot:{}", fixture.bot_id))
+            .expect("usage session");
+        assert_eq!(
+            usage.totals.total_tokens,
+            expected_happy_total_tokens(runtime),
+            "{}",
+            runtime.as_str()
+        );
         assert!(!fixture.db_contains_secret(sentinel));
         assert!(!fixture.db_contains_secret(SENTINEL_PROMPT));
         let duplicate = executor
@@ -1203,6 +1217,67 @@ async fn direct_api_policy_order_revocation_budget_and_parser_bounds() {
     };
     assert!(super::google_generate_content::parse_response(&bad_google).is_err());
 
+    let google_stop_no_parts_reconciled = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "candidates": [{"finishReason": "STOP", "content": {"role": "model"}}],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "thoughtsTokenCount": 5,
+                "totalTokenCount": 17
+            }
+        }))
+        .expect("json"),
+    };
+    let parsed_stop_no_parts =
+        super::google_generate_content::parse_response(&google_stop_no_parts_reconciled)
+            .expect("reconciled STOP without parts settles as empty");
+    assert_eq!(
+        parsed_stop_no_parts.stop_reason,
+        DirectApiStopReason::EndTurn
+    );
+    assert!(parsed_stop_no_parts.text.is_empty());
+    assert!(parsed_stop_no_parts.tool_calls.is_empty());
+    assert_eq!(parsed_stop_no_parts.usage.input_tokens, 12);
+    assert_eq!(parsed_stop_no_parts.usage.output_tokens, 0);
+    assert_eq!(parsed_stop_no_parts.usage.reasoning_tokens, 5);
+    assert_eq!(
+        super::turn::next_step(&parsed_stop_no_parts)
+            .err()
+            .expect("empty Google STOP fails next_step")
+            .code,
+        "direct_api_response_empty"
+    );
+
+    let google_stop_no_parts_unreconciled = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "candidates": [{"finishReason": "STOP", "content": {"role": "model"}}],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "totalTokenCount": 20
+            }
+        }))
+        .expect("json"),
+    };
+    assert!(
+        super::google_generate_content::parse_response(&google_stop_no_parts_unreconciled).is_err()
+    );
+
+    let google_stop_no_parts_no_total = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "candidates": [{"finishReason": "STOP", "content": {"role": "model"}}],
+            "usageMetadata": {
+                "promptTokenCount": 12
+            }
+        }))
+        .expect("json"),
+    };
+    assert!(
+        super::google_generate_content::parse_response(&google_stop_no_parts_no_total).is_err()
+    );
+
     let bad_anthropic = DirectApiHttpResponse {
         status: 200,
         body: serde_json::to_vec(&json!({
@@ -1213,6 +1288,142 @@ async fn direct_api_policy_order_revocation_budget_and_parser_bounds() {
         .expect("json"),
     };
     assert!(super::anthropic_messages::parse_response(&bad_anthropic).is_err());
+
+    let max_valid_prop = "a".repeat(64);
+    let too_long_prop = "a".repeat(65);
+    let anthropic_req_with_bad_props = DirectApiRequest {
+        model: "claude-haiku-4-5".to_string(),
+        system: None,
+        messages: vec![DirectApiMessage::UserText("hi".to_string())],
+        tools: vec![
+            super::types::DirectApiToolDef {
+                name: "lookup".to_string(),
+                description: "valid nested".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "ok.key-1": {"type": "string"},
+                        max_valid_prop.clone(): {"type": "string"},
+                        "where": {
+                            "type": "object",
+                            "properties": {
+                                "$and": {"type": "array"}
+                            }
+                        }
+                    }
+                }),
+            },
+            super::types::DirectApiToolDef {
+                name: "bad_dollar".to_string(),
+                description: "dollar".to_string(),
+                input_schema: json!({"type": "object", "properties": {"$filter": {"type": "string"}}}),
+            },
+            super::types::DirectApiToolDef {
+                name: "bad_space".to_string(),
+                description: "space".to_string(),
+                input_schema: json!({"type": "object", "properties": {"user id": {"type": "string"}}}),
+            },
+            super::types::DirectApiToolDef {
+                name: "bad_bracket".to_string(),
+                description: "bracket".to_string(),
+                input_schema: json!({"type": "object", "properties": {"filter[name]": {"type": "string"}}}),
+            },
+            super::types::DirectApiToolDef {
+                name: "bad_empty_prop".to_string(),
+                description: "empty".to_string(),
+                input_schema: json!({"type": "object", "properties": {"": {"type": "string"}}}),
+            },
+            super::types::DirectApiToolDef {
+                name: "bad_long_prop".to_string(),
+                description: "too long".to_string(),
+                input_schema: json!({"type": "object", "properties": {too_long_prop: {"type": "string"}}}),
+            },
+        ],
+        max_output_tokens: 64,
+        max_input_tokens: None,
+    };
+    let encoded_tools_body: Value = serde_json::from_slice(
+        &super::anthropic_messages::encode_request(&anthropic_req_with_bad_props)
+            .expect("encode filters bad top-level property keys"),
+    )
+    .expect("json");
+    let sent_tools = encoded_tools_body["tools"]
+        .as_array()
+        .expect("tools array present");
+    let sent_names: Vec<&str> = sent_tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(sent_names, vec!["lookup"]);
+    assert!(
+        sent_tools[0]["input_schema"]["properties"]["where"]["properties"]
+            .get("$and")
+            .is_some()
+    );
+    let anthropic_req_all_bad_props = DirectApiRequest {
+        tools: vec![super::types::DirectApiToolDef {
+            name: "bad_only".to_string(),
+            description: "dollar".to_string(),
+            input_schema: json!({"type": "object", "properties": {"$filter": {"type": "string"}}}),
+        }],
+        ..anthropic_req_with_bad_props
+    };
+    let encoded_all_bad: Value = serde_json::from_slice(
+        &super::anthropic_messages::encode_request(&anthropic_req_all_bad_props)
+            .expect("encode omits all-invalid tools"),
+    )
+    .expect("json");
+    assert!(encoded_all_bad.get("tools").is_none(), "{encoded_all_bad}");
+
+    let empty_end_turn = super::types::DirectApiResponse {
+        text: "  \n\t ".to_string(),
+        tool_calls: Vec::new(),
+        stop_reason: DirectApiStopReason::EndTurn,
+        stop_reason_detail: Some("end_turn".to_string()),
+        usage: af_desk_db::DirectApiTokenUsage {
+            input_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+        },
+        provider_payload: None,
+    };
+    let empty_err = super::turn::next_step(&empty_end_turn)
+        .err()
+        .expect("empty end_turn must not be treated as an answer");
+    assert_eq!(empty_err.code, "direct_api_response_empty");
+    assert!(
+        empty_err.message.starts_with("답이 비어 있음"),
+        "{}",
+        empty_err.message
+    );
+    let non_empty_end_turn = super::types::DirectApiResponse {
+        text: "ok".to_string(),
+        ..empty_end_turn.clone()
+    };
+    assert!(matches!(
+        super::turn::next_step(&non_empty_end_turn),
+        Ok(super::turn::DirectApiNextStep::Answer)
+    ));
+    let tool_end_turn = super::types::DirectApiResponse {
+        tool_calls: vec![super::types::DirectApiToolCall {
+            id: "c1".to_string(),
+            wire_id: None,
+            name: "lookup".to_string(),
+            arguments: json!({}),
+        }],
+        ..empty_end_turn
+    };
+    let tool_end_err = super::turn::next_step(&tool_end_turn)
+        .err()
+        .expect("end_turn with tool calls must not be treated as an answer");
+    assert_eq!(tool_end_err.code, "direct_api_response_incomplete");
+    assert!(
+        tool_end_err.message.starts_with("응답이 끝나지 않음"),
+        "{}",
+        tool_end_err.message
+    );
     let zero_in = DirectApiTokenRates {
         input_micro_usd_per_m: 0,
         ..test_rates()
@@ -1904,6 +2115,154 @@ fn parse_response_accepts_live_verified_payloads() {
     assert_eq!(parsed_openai.stop_reason, DirectApiStopReason::EndTurn);
     assert_eq!(parsed_openai.usage.input_tokens, 9);
     assert_eq!(parsed_openai.usage.output_tokens, 5);
+    assert_eq!(parsed_openai.usage.cache_write_tokens, 0);
+
+    let openai_cw_total = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "OK" }]
+            }],
+            "usage": {
+                "input_tokens": 300,
+                "input_tokens_details": {
+                    "cached_tokens": 200,
+                    "cache_write_tokens": 40,
+                    "cache_write_tokens_details": {
+                        "ttl_30m_tokens": 25,
+                        "ttl_12h_tokens": 15
+                    }
+                },
+                "output_tokens": 10
+            }
+        }))
+        .expect("serialize openai cw total"),
+    };
+    let parsed_cw_total =
+        super::openai_responses::parse_response(&openai_cw_total).expect("openai cw total ok");
+    assert_eq!(parsed_cw_total.usage.input_tokens, 60);
+    assert_eq!(parsed_cw_total.usage.cache_read_tokens, 200);
+    assert_eq!(parsed_cw_total.usage.cache_write_tokens, 40);
+
+    let openai_cw_details = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "OK" }]
+            }],
+            "usage": {
+                "input_tokens": 300,
+                "input_tokens_details": {
+                    "cached_tokens": 100,
+                    "cache_write_tokens_details": {
+                        "ttl_30m_tokens": 25,
+                        "ttl_12h_tokens": 15
+                    }
+                },
+                "output_tokens": 10
+            }
+        }))
+        .expect("serialize openai cw details"),
+    };
+    let parsed_cw_details =
+        super::openai_responses::parse_response(&openai_cw_details).expect("openai cw details ok");
+    assert_eq!(parsed_cw_details.usage.input_tokens, 160);
+    assert_eq!(parsed_cw_details.usage.cache_read_tokens, 100);
+    assert_eq!(parsed_cw_details.usage.cache_write_tokens, 40);
+
+    let openai_cw_overflow = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 300,
+                "input_tokens_details": {
+                    "cached_tokens": 200,
+                    "cache_write_tokens": 101
+                },
+                "output_tokens": 10
+            }
+        }))
+        .expect("serialize openai cw overflow"),
+    };
+    assert!(super::openai_responses::parse_response(&openai_cw_overflow).is_err());
+
+    let openai_cw_bad_ttl = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 300,
+                "input_tokens_details": {
+                    "cache_write_tokens_details": {
+                        "ttl_30m_tokens": -1
+                    }
+                },
+                "output_tokens": 10
+            }
+        }))
+        .expect("serialize openai cw bad ttl"),
+    };
+    assert!(super::openai_responses::parse_response(&openai_cw_bad_ttl).is_err());
+
+    for (label, details, expected_input, expected_cw) in [
+        (
+            "zero total with ttl details",
+            json!({
+                "cached_tokens": 100,
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 25,
+                    "ttl_12h_tokens": 15
+                }
+            }),
+            160,
+            40,
+        ),
+        (
+            "smaller total with larger ttl details",
+            json!({
+                "cached_tokens": 100,
+                "cache_write_tokens": 30,
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 25,
+                    "ttl_12h_tokens": 15
+                }
+            }),
+            160,
+            40,
+        ),
+    ] {
+        let resp = DirectApiHttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&json!({
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "OK" }]
+                }],
+                "usage": {
+                    "input_tokens": 300,
+                    "input_tokens_details": details,
+                    "output_tokens": 10
+                }
+            }))
+            .expect("serialize openai cw max"),
+        };
+        let parsed = super::openai_responses::parse_response(&resp).expect(label);
+        assert_eq!(parsed.usage.input_tokens, expected_input, "{label}");
+        assert_eq!(parsed.usage.cache_read_tokens, 100, "{label}");
+        assert_eq!(parsed.usage.cache_write_tokens, expected_cw, "{label}");
+    }
 
     let google_resp = DirectApiHttpResponse {
         status: 200,

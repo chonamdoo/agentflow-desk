@@ -1,5 +1,5 @@
 import { FactoryLoop, type Project, Session, type Snapshot } from "@codeden/contracts";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
 import { usageKeys } from "@/components/usage/api";
@@ -1442,7 +1442,11 @@ describe("realtime runner status", () => {
     const targetSessionId = snapshot.sessions[0]?.id ?? "session-1";
     const threadId = snapshot.sessions[0]?.rootThreadId ?? `th-${targetSessionId}`;
 
+    const cachedKey = ["session", targetSessionId, 20, null, null, null] as const;
     useTranscriptsStore.getState().clearAll();
+    queryClient.setQueryData(cachedKey, {
+      seq: snapshot.seq,
+    });
     stop = startRealtime(client, queryClient);
     await expect
       .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
@@ -1465,14 +1469,7 @@ describe("realtime runner status", () => {
         },
       ],
     });
-    await expect
-      .poll(() =>
-        invalidateSpy.mock.calls.some(
-          (call) =>
-            JSON.stringify(call[0]) === JSON.stringify({ queryKey: ["session", targetSessionId] }),
-        ),
-      )
-      .toBe(true);
+    await expect.poll(() => queryClient.getQueryState(cachedKey)?.isInvalidated).toBe(true);
 
     const targetSession = snapshot.sessions[0];
     if (!targetSession) throw new Error("Missing session in snapshot");
@@ -1699,4 +1696,417 @@ describe("realtime runner status", () => {
       useConnectionStore.getState().resetHostConnection();
     }
   });
+
+  it.each([
+    { scenario: "first-load", label: "first load without cached data" },
+    { scenario: "re-entry-cached", label: "re-entry with cached data" },
+    { scenario: "leave-during-load", label: "leave while loading and return" },
+    {
+      scenario: "miss-item-leave-complete",
+      label: "miss item.completed while opening, leave, then turn.completed",
+    },
+    {
+      scenario: "evicted-miss-item",
+      label: "evicted inactive cached session misses item.completed before returning",
+    },
+    {
+      scenario: "rapid-events",
+      label: "rapid turn events faster than fetch response",
+    },
+    {
+      scenario: "same-seq-missing-item",
+      label: "same seq snapshot carries a missing reply item",
+    },
+    {
+      scenario: "lower-seq-reread-after-new-turn",
+      label: "lower seq reread completes t1 and recovers reply after t2 started",
+    },
+    {
+      scenario: "lower-seq-missing-item-only",
+      label: "lower seq reread recovers missing reply item even when t1 is still running",
+    },
+  ])(
+    "keeps missed transcript events until a newer request succeeds ($label)",
+    async ({ scenario }) => {
+      const { snapshot, client, push } = await liveClient();
+      const queryClient = new QueryClient();
+      const targetSession = snapshot.sessions[0];
+      if (!targetSession) throw new Error("Missing session in snapshot");
+      const targetSessionId = targetSession.id;
+      const threadId = targetSession.rootThreadId ?? `th-${targetSessionId}`;
+      const queryKey = ["session", targetSessionId, 20, null, null, null] as const;
+      const staleCachedSeq = snapshot.seq - 1;
+      const inFlightStaleSeq = snapshot.seq;
+      const completedSeq = snapshot.seq + 1;
+      const lateCompletedSeq = snapshot.seq + 2;
+      const sendItemCompleted = (seq: number) => {
+        push({
+          type: "events",
+          events: [
+            {
+              seq,
+              sessionId: targetSessionId,
+              ts: snapshot.generatedAt,
+              type: "agent.item.completed",
+              payload: {
+                sessionId: targetSessionId,
+                threadId,
+                turnId: "turn-race-1",
+                item: {
+                  id: `item-race-${seq}`,
+                  kind: "assistant_message",
+                  status: "completed",
+                  text: "ok",
+                },
+              },
+            },
+          ],
+        });
+      };
+      const sendTurnCompleted = (seq: number) => {
+        push({
+          type: "events",
+          events: [
+            {
+              seq,
+              sessionId: targetSessionId,
+              ts: snapshot.generatedAt,
+              type: "agent.turn.completed",
+              payload: {
+                sessionId: targetSessionId,
+                threadId,
+                turnId: "turn-race-1",
+              },
+            },
+          ],
+        });
+      };
+      if (scenario === "re-entry-cached" || scenario === "evicted-miss-item") {
+        queryClient.setQueryData(queryKey, { seq: staleCachedSeq });
+      }
+      const resolvers: Array<(value: { seq: number }) => void> = [];
+      let fetchCount = 0;
+      const makeObserver = () =>
+        new QueryObserver(queryClient, {
+          queryKey,
+          staleTime: Infinity,
+          queryFn: () => {
+            fetchCount += 1;
+            return new Promise<{ seq: number }>((resolve) => {
+              resolvers.push(resolve);
+            });
+          },
+        });
+      const seenSeqs: Array<number | undefined> = [];
+      const seenLoading: boolean[] = [];
+      const seenErrors: boolean[] = [];
+      const track = (observer: ReturnType<typeof makeObserver>) =>
+        observer.subscribe((result) => {
+          seenSeqs.push(result.data?.seq);
+          seenLoading.push(result.isLoading);
+          seenErrors.push(result.status === "error");
+        });
+      let unsubscribe = () => {};
+      try {
+        useTranscriptsStore.getState().clearAll();
+        stop = startRealtime(client, queryClient);
+        await expect
+          .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+          .toBe(snapshot.seq);
+
+        if (
+          scenario === "lower-seq-reread-after-new-turn" ||
+          scenario === "lower-seq-missing-item-only"
+        ) {
+          const baseThread = {
+            id: threadId,
+            sessionId: targetSessionId,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: snapshot.generatedAt,
+          };
+          const turn1Running = {
+            id: "turn-t1",
+            sessionId: targetSessionId,
+            threadId,
+            status: "running" as const,
+            startedAt: snapshot.generatedAt,
+            completedAt: null,
+            error: null,
+          };
+          const turn1Completed = {
+            ...turn1Running,
+            status: "completed" as const,
+            completedAt: snapshot.generatedAt,
+          };
+          const replyItem = {
+            sessionId: targetSessionId,
+            turnId: "turn-t1",
+            threadId,
+            position: 1,
+            createdAt: snapshot.generatedAt,
+            updatedAt: snapshot.generatedAt,
+            item: {
+              id: "item-t1-reply",
+              kind: "assistant_message" as const,
+              status: "completed" as const,
+              text: "t1 recovered reply",
+            },
+          };
+          const firstSeq = snapshot.seq;
+          const rereadSeq = snapshot.seq + 2;
+          const nextTurnSeq = snapshot.seq + 3;
+          const isTurnCompletedInReread = scenario === "lower-seq-reread-after-new-turn";
+
+          unsubscribe = track(makeObserver());
+          await expect.poll(() => fetchCount).toBe(1);
+
+          sendItemCompleted(snapshot.seq + 1);
+          if (isTurnCompletedInReread) {
+            push({
+              type: "events",
+              events: [
+                {
+                  seq: rereadSeq,
+                  sessionId: targetSessionId,
+                  ts: snapshot.generatedAt,
+                  type: "agent.turn.completed",
+                  payload: {
+                    sessionId: targetSessionId,
+                    threadId,
+                    turnId: "turn-t1",
+                  },
+                },
+              ],
+            });
+          }
+
+          resolvers[0]?.({ seq: firstSeq });
+          useTranscriptsStore.getState().load(
+            {
+              seq: firstSeq,
+              session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+              threads: [baseThread],
+              turns: [turn1Running],
+              items: [],
+              earlierTurns: 0,
+            },
+            { replace: true },
+          );
+          await expect.poll(() => fetchCount).toBe(2);
+
+          push({
+            type: "events",
+            events: [
+              {
+                seq: nextTurnSeq,
+                sessionId: targetSessionId,
+                ts: snapshot.generatedAt,
+                type: "agent.turn.started",
+                payload: {
+                  sessionId: targetSessionId,
+                  threadId,
+                  turnId: "turn-t2",
+                },
+              },
+            ],
+          });
+          expect(useTranscriptsStore.getState().byId[targetSessionId]?.seq).toBe(nextTurnSeq);
+
+          resolvers[1]?.({ seq: rereadSeq });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(rereadSeq);
+          useTranscriptsStore.getState().load(
+            {
+              seq: rereadSeq,
+              session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+              threads: [baseThread],
+              turns: [isTurnCompletedInReread ? turn1Completed : turn1Running],
+              items: [replyItem],
+              earlierTurns: 0,
+            },
+            { replace: false },
+          );
+          const loaded = useTranscriptsStore.getState().byId[targetSessionId];
+          expect(loaded?.items["item-t1-reply"]).toMatchObject({
+            item: { text: "t1 recovered reply" },
+          });
+          expect(loaded?.turns["turn-t1"]?.status).toBe(
+            isTurnCompletedInReread ? "completed" : "running",
+          );
+          expect(loaded?.turns["turn-t2"]?.status).toBe("running");
+          return;
+        }
+
+        if (scenario === "same-seq-missing-item") {
+          const sameSeq = snapshot.seq + 2;
+          const baseTurn = {
+            id: "turn-same-seq-1",
+            sessionId: targetSessionId,
+            threadId,
+            status: "completed" as const,
+            startedAt: snapshot.generatedAt,
+            completedAt: snapshot.generatedAt,
+            error: null,
+          };
+          const baseThread = {
+            id: threadId,
+            sessionId: targetSessionId,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: snapshot.generatedAt,
+          };
+          useTranscriptsStore.getState().load(
+            {
+              seq: sameSeq,
+              session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+              threads: [baseThread],
+              turns: [baseTurn],
+              items: [],
+              earlierTurns: 0,
+            },
+            { replace: true },
+          );
+          useTranscriptsStore.getState().load(
+            {
+              seq: sameSeq,
+              session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+              threads: [baseThread],
+              turns: [baseTurn],
+              items: [
+                {
+                  sessionId: targetSessionId,
+                  turnId: baseTurn.id,
+                  threadId,
+                  position: 1,
+                  createdAt: snapshot.generatedAt,
+                  updatedAt: snapshot.generatedAt,
+                  item: {
+                    id: "item-missed-11",
+                    kind: "assistant_message",
+                    status: "completed",
+                    text: "recovered reply",
+                  },
+                },
+              ],
+              earlierTurns: 0,
+            },
+            { replace: false },
+          );
+          expect(
+            useTranscriptsStore.getState().byId[targetSessionId]?.items["item-missed-11"],
+          ).toMatchObject({
+            item: { text: "recovered reply" },
+          });
+          return;
+        }
+
+        if (scenario === "evicted-miss-item") {
+          sendItemCompleted(completedSeq);
+          unsubscribe = track(makeObserver());
+          await expect.poll(() => fetchCount).toBe(1);
+          resolvers[0]?.({ seq: completedSeq });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(completedSeq);
+          return;
+        }
+
+        unsubscribe = track(makeObserver());
+        if (scenario === "re-entry-cached") {
+          void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
+        }
+        await expect.poll(() => fetchCount).toBe(1);
+        seenSeqs.length = 0;
+        seenLoading.length = 0;
+        seenErrors.length = 0;
+
+        if (scenario === "leave-during-load") {
+          unsubscribe();
+          sendTurnCompleted(completedSeq);
+          resolvers[0]?.({ seq: inFlightStaleSeq });
+          await new Promise((r) => setTimeout(r, 20));
+          unsubscribe = track(makeObserver());
+          await expect.poll(() => fetchCount).toBe(2);
+          resolvers[1]?.({ seq: completedSeq });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(completedSeq);
+          return;
+        }
+
+        if (scenario === "miss-item-leave-complete") {
+          sendItemCompleted(completedSeq);
+          unsubscribe();
+          resolvers[0]?.({ seq: inFlightStaleSeq });
+          useTranscriptsStore.getState().load(
+            {
+              seq: inFlightStaleSeq,
+              session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+              threads: [
+                {
+                  id: threadId,
+                  sessionId: targetSessionId,
+                  parentThreadId: null,
+                  parentItemId: null,
+                  title: null,
+                  agentType: null,
+                  createdAt: snapshot.generatedAt,
+                },
+              ],
+              turns: [],
+              items: [],
+              earlierTurns: 0,
+            },
+            { replace: true },
+          );
+          await new Promise((r) => setTimeout(r, 20));
+          sendTurnCompleted(lateCompletedSeq);
+          unsubscribe = track(makeObserver());
+          await expect.poll(() => fetchCount).toBe(2);
+          resolvers[1]?.({ seq: lateCompletedSeq });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(lateCompletedSeq);
+          return;
+        }
+
+        if (scenario === "rapid-events") {
+          for (let i = 1; i <= 5; i += 1) {
+            sendTurnCompleted(snapshot.seq + i);
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          expect(fetchCount).toBe(1);
+          resolvers[0]?.({ seq: inFlightStaleSeq });
+          await expect.poll(() => fetchCount).toBe(2);
+          resolvers[1]?.({ seq: snapshot.seq + 5 });
+          await expect
+            .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+            .toBe(snapshot.seq + 5);
+          return;
+        }
+
+        sendTurnCompleted(completedSeq);
+        resolvers[0]?.({ seq: inFlightStaleSeq });
+        await expect.poll(() => fetchCount).toBe(2);
+        if (scenario === "re-entry-cached") {
+          expect(seenSeqs).not.toContain(undefined);
+          expect(seenLoading).not.toContain(true);
+        }
+        expect(seenErrors).not.toContain(true);
+
+        resolvers[1]?.({ seq: completedSeq });
+        await expect
+          .poll(() => queryClient.getQueryData<{ seq: number }>(queryKey)?.seq)
+          .toBe(completedSeq);
+      } finally {
+        unsubscribe();
+      }
+    },
+  );
 });
