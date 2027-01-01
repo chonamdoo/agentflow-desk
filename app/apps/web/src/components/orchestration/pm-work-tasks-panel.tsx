@@ -195,7 +195,7 @@ function resolveWorkTaskEvidence(
   let completionState = "확인 대기";
   if (isChecks) {
     if (meta.tone === "done") completionState = task.runId ? "run.done 충족" : "실행 기록 미수신";
-    else if (meta.tone === "failed") completionState = "미충족";
+    else if (bucket === "failed") completionState = "미충족";
     else if (task.reason === "start_unknown") completionState = "관측 불가";
   } else if (isChoice || isApproval) {
     if (doneWithoutResult) completionState = "결과 없음";
@@ -204,7 +204,7 @@ function resolveWorkTaskEvidence(
     else if (task.reason === "no_result") completionState = "결과 없음";
     else if (task.reason === "result") completionState = isChoice ? "선택 대기" : "승인 대기";
     else if (isSend) completionState = "별도 승인 대기";
-    else if (meta.tone === "failed") completionState = "미충족";
+    else if (bucket === "failed") completionState = "미충족";
   } else {
     completionState = "미확인";
   }
@@ -636,7 +636,8 @@ export function WorkTaskEvidenceCard({
   scopeMatches: boolean;
   connectionStale: boolean;
 }) {
-  const resultMissing = !result || (task.completion === "human_choice" && !result.choice);
+  const resultMissing =
+    !result || (task.completion === "human_choice" && result.type === "result" && !result.choice);
   const evidence = resolveWorkTaskEvidence(task, resultMissing);
   const bucketMeta = RESULT_BUCKET_META[evidence.bucket];
   const isChecks = task.completion === "checks";
