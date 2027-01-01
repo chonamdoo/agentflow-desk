@@ -789,6 +789,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       resetBotChatProgressStore();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
+      clearSnapshotCoalesce(client);
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       refreshPersonalAssistCapability(refetchEpoch, true);
       invalidateOtherQueries();

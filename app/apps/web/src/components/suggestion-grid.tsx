@@ -3,11 +3,10 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { RequestExample, type RequestKind } from "@/components/request-example";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
+import { type AppliedDraftText, applyDraftText, restoreDraftText } from "@/lib/draft-apply";
 import { hasOpenModalDialog, isSafelyFocusable } from "@/lib/focus-safety";
 import { useI18n } from "@/lib/i18n";
 import {
-  applySuggestionDraftText,
-  attachmentIdsOf,
   getStarterCopy,
   hasExistingDraftContent,
   sameAttachmentIds,
@@ -45,11 +44,8 @@ type PendingSuggestionDialogClose =
       readonly triggerEl: HTMLButtonElement | null;
     };
 
-interface SuggestionUndoSnapshot {
+interface SuggestionUndoSnapshot extends AppliedDraftText {
   readonly draftKey: string;
-  readonly previousText: string;
-  readonly appliedText: string;
-  readonly appliedAttachmentIds: readonly string[];
   readonly appliedIssue: Draft["pmIssue"];
   readonly restore?: () => void;
 }
@@ -106,17 +102,12 @@ export function SuggestionGrid({
   ) => {
     if (isComposing || expectedDraftKey !== draftKey || !draftActionAllowed(epoch)) return;
     const store = useComposerStore.getState();
-    const liveDraft = getDraft(store, draftKey);
-    const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
-    store.setText(draftKey, nextText);
-    const appliedText = getDraft(useComposerStore.getState(), draftKey).text;
+    const applied = applyDraftText(draftKey, prompt, mode);
     const restoreAfterApply = onAfterApply?.(mode);
     if (mode === "append" || mode === "replace") {
       setUndoSnapshot({
         draftKey,
-        previousText: liveDraft.text,
-        appliedText,
-        appliedAttachmentIds: attachmentIdsOf(liveDraft),
+        ...applied,
         appliedIssue: getDraft(useComposerStore.getState(), draftKey).pmIssue,
         restore: typeof restoreAfterApply === "function" ? restoreAfterApply : undefined,
       });
@@ -185,7 +176,7 @@ export function SuggestionGrid({
       setUndoSnapshot(null);
       return;
     }
-    store.setText(draftKey, undoSnapshot.previousText);
+    restoreDraftText(draftKey, undoSnapshot);
     undoSnapshot.restore?.();
     store.focus();
     setUndoSnapshot(null);

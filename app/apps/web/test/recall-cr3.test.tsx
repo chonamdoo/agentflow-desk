@@ -254,6 +254,26 @@ describe("the new chat with a quote and memory", () => {
     expect(JSON.stringify(request)).not.toContain("main에 직접");
   });
 
+  it("says why the send is held and recovers when the left-out memory can't be checked", async () => {
+    const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
+    const recall = recallFake();
+    vi.mocked(recall.listMemories).mockRejectedValueOnce(new Error("down"));
+    useNewSessionStore.getState().setExcludedMemoryIds(PROJECT, ["mem-2"]);
+    const box = await openDraft(
+      clientWith({ quote: ON, memory: ON }, recall, { startSession: start }),
+    );
+    const panel = await screen.findByTestId("recall-memory-panel");
+    expect((await within(panel).findByRole("alert")).textContent).toContain("Sending is paused");
+    setComposerText(box, "보내기");
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
+    await screen.findByTestId("recall-memory-mem-2");
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    expect(start.mock.calls[0]?.[0].excludeMemoryIds).toEqual(["mem-2"]);
+  });
+
   it("blocks the send when the original changed after it was picked", async () => {
     const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
     const recall = recallFake({

@@ -343,7 +343,9 @@ export function OwnerSearchResults({
     );
     return (
       <EmptyState icon={<SearchX />} title={t("search.noMatchesTitle")} className="py-[var(--s8u)]">
-        {filtered ? t("search.noMatchesFiltered", { query: q }) : t("search.noMatchesAll", { query: q })}
+        {filtered
+          ? t("search.noMatchesFiltered", { query: q })
+          : t("search.noMatchesAll", { query: q })}
       </EmptyState>
     );
   }
@@ -469,6 +471,7 @@ export function NextChatMemories({
   excluded: readonly string[];
   busy: boolean;
 }) {
+  const { t } = useI18n();
   const copy = useCopy();
   const { gate, memories } = useRecallMemories(projectId);
   if (!gate.ok) {
@@ -481,14 +484,39 @@ export function NextChatMemories({
       </div>
     );
   }
-  if (memories.isError) {
+  const retrying = memories.isFetching && !memories.data && memories.errorUpdateCount > 0;
+  if (memories.isError || retrying) {
     return (
-      <div className="mt-[var(--s3u)] w-full text-left" data-testid="recall-memory-panel">
-        <Reason
-          reason={recallErrorReason(memories.error)}
-          testId="recall-memory-unavailable"
-          copy={copy}
-        />
+      <div
+        className="mt-[var(--s3u)] flex w-full flex-col items-start gap-2 text-left"
+        data-testid="recall-memory-panel"
+      >
+        {excluded.length > 0 && (
+          <p role="alert" data-testid="recall-memory-send-held" className="text-xs">
+            {copy.excludedUnchecked}
+          </p>
+        )}
+        {memories.isError && (
+          <Reason
+            reason={recallErrorReason(memories.error)}
+            testId="recall-memory-unavailable"
+            copy={copy}
+          />
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-11 min-h-11"
+          data-testid="recall-memory-retry"
+          aria-disabled={retrying}
+          onClick={() => {
+            if (!memories.isFetching) void memories.refetch();
+          }}
+        >
+          {memories.isFetching && <Loader2 className="size-3.5 animate-spin" />}
+          {t("request.retry")}
+        </Button>
       </div>
     );
   }
