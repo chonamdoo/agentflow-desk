@@ -22153,13 +22153,15 @@ impl DeskApp {
                         cx.notify();
                     });
                 }
-                if !is_latest {
-                    return;
+                if self.provider_account_probe_request == Some(request) {
+                    self.provider_accounts_state.probing_account_id = None;
+                    self.provider_account_probe_request = None;
+                    cx.notify();
                 }
-                self.provider_accounts_state.probing_account_id = None;
-                self.provider_account_probe_request = None;
-                self.provider_accounts_state.error_message = res.err();
-                cx.notify();
+                if is_latest {
+                    self.provider_accounts_state.error_message = res.err();
+                    cx.notify();
+                }
             }
             BackendMsg::ProviderSettingsTabSelected(tab) => {
                 self.provider_accounts_state.active_tab = tab;

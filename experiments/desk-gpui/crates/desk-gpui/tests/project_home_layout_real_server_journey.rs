@@ -2266,7 +2266,21 @@ async fn assert_subscription_layout(
             println!("FOOTER registered={registered} theme={mode:?} bounds={footer:?}");
         }
     }
-    let account_id = registered_account_id.expect("registered subscription");
+    let probe_id = registered_account_id.expect("registered subscription");
+    let account_id = app
+        .read_with(cx, |app, _| {
+            app.provider_accounts_state
+                .accounts
+                .iter()
+                .find(|item| {
+                    item.account.auth_mode == desk_protocol::ProviderAccountAuthMode::ApiKey
+                })
+                .expect("separate account for disconnect")
+                .account
+                .id
+                .clone()
+        })
+        .expect("read isolated key account");
     app.update(cx, |app, cx| {
         app.open_settings_overlay(
             Some(crate::SettingsPage::Native(
@@ -2275,6 +2289,11 @@ async fn assert_subscription_layout(
             cx,
         );
         app.provider_accounts_state.accounts_collapsed = true;
+        app.probe_subscription_account(probe_id.clone(), cx);
+        assert_eq!(
+            app.provider_accounts_state.probing_account_id.as_ref(),
+            Some(&probe_id)
+        );
         let generation = app
             .quota_connection_generation
             .load(std::sync::atomic::Ordering::Acquire);

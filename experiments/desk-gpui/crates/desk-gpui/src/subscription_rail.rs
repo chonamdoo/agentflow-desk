@@ -796,6 +796,27 @@ impl DeskApp {
         }
     }
 
+    pub(super) fn probe_subscription_account(
+        &mut self,
+        account_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let busy = self.provider_accounts_state.probing_account_id.as_deref()
+            == Some(account_id.as_str())
+            || self.setup_state.loading;
+        if !busy && self.surface_state.connection.connected {
+            let connection = self.backend.connection_generation();
+            if let Some(request) = self
+                .backend
+                .start_provider_account_probe(connection, account_id.clone())
+            {
+                self.provider_account_probe_request = Some(request);
+                self.provider_accounts_state.probing_account_id = Some(account_id);
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn subscription_popup(
         &self,
         groups: &[Service],
@@ -859,20 +880,7 @@ impl DeskApp {
                         palette,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let busy = this.provider_accounts_state.probing_account_id.as_deref()
-                            == Some(account_id.as_str())
-                            || this.setup_state.loading;
-                        if !busy && this.surface_state.connection.connected {
-                            let connection = this.backend.connection_generation();
-                            if this
-                                .backend
-                                .probe_provider_account(connection, account_id.clone())
-                            {
-                                this.provider_accounts_state.probing_account_id =
-                                    Some(account_id.clone());
-                                cx.notify();
-                            }
-                        }
+                        this.probe_subscription_account(account_id.clone(), cx);
                     }))
                     .into_any_element()
                 });
