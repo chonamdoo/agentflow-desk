@@ -1590,6 +1590,13 @@ pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) ->
             continue;
         };
         let id_name = non_empty_str(entry.get("id")).map(ToString::to_string);
+        if non_empty_str(entry.get("label")).is_none()
+            && let Some(label) = non_empty_str(entry.get("displayName"))
+                .map(ToString::to_string)
+                .or_else(|| id_name.clone())
+        {
+            entry.insert("label".to_string(), Value::String(label));
+        }
         let resolved_name = non_empty_str(entry.get("resolvedId")).map(ToString::to_string);
         let id_traits = id_name.as_deref().map(af_protocol::providers::model_traits);
         let resolved_traits = resolved_name
@@ -2735,7 +2742,19 @@ mod tests {
                     json!({ "id": "alias", "resolvedId": "claude-opus-4-6" }),
                     json!({ "id": "gemini-4-neon", "contextWindow": 7 }),
                     json!({ "id": "never-seen", "contextWindow": null }),
+                    json!({ "id": "named", "displayName": "Named" }),
+                    json!({ "id": "labelled", "label": "Labelled", "displayName": "Other" }),
                 ],
+            );
+            let labels: Vec<&str> = models
+                .iter()
+                .map(|model| model["label"].as_str().expect("label"))
+                .collect();
+            assert_eq!(
+                labels,
+                ["alias", "gemini-4-neon", "never-seen", "Named", "Labelled"],
+                "{}",
+                provider.id()
             );
             assert_eq!(models[0]["contextWindow"], 200_000, "{}", provider.id());
             assert_eq!(models[0]["family"], "claude");
@@ -2748,9 +2767,9 @@ mod tests {
                 .map(|model| model["visualDecision"].as_bool().expect("visualDecision"))
                 .collect();
             let expected = match provider.descriptor().models.visual_decision {
-                VisualDecisionSupport::EveryModel => vec![true, true, true],
-                VisualDecisionSupport::ListedModels => vec![false, true, false],
-                VisualDecisionSupport::Unsupported => vec![false, false, false],
+                VisualDecisionSupport::EveryModel => vec![true; 5],
+                VisualDecisionSupport::ListedModels => vec![false, true, false, false, false],
+                VisualDecisionSupport::Unsupported => vec![false; 5],
             };
             assert_eq!(visual, expected, "{}", provider.id());
         }
