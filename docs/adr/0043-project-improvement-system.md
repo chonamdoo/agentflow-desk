@@ -1,13 +1,13 @@
 # ADR-0043 프로젝트 개선
 
-- **상태** P0 구현 병합 완료(2026-12-29), P1·P2는 제안 (Proposed). 표시 이름은 `프로젝트 개선`으로 결정했다.
+- **상태** P0는 코드 병합 완료(2026-12-29), 제품 연결은 일부(§5). P1·P2는 제안 (Proposed). 표시 이름은 `프로젝트 개선`으로 결정했다.
 - **날짜** 2026-12-28
 - **기준 커밋** `d4d3b7960e`
 - **구현 명세** [P0 이슈별 파일, 입출력과 수락 시험](../../design/SPEC/notes/project-improvement-p0.md)
 
 **코딩 점검은 코드 작업을 할 때만 실행한다.** 일반 프로젝트에서는 기록, 비용과 속도, 반복 실패, 문서와 교훈을 점검한다. 한 프로젝트에서 후보를 최대 3건까지 보여 준다. 독립 검토를 거쳐 소유자가 승인한 1건만 처리한다. 첫 코딩 적용 대상은 `agentflow-desk`다.
 
-P0 구현은 병합했다(§5). P1·P2는 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). **`P0-05`·`P0-06`의 `§26`(`/api/projects/{projectId}/self-improvement/reports`·`/{reportId}`·`/{reportId}/refute`·`/{reportId}/select` 및 오류 코드)와 `§28`(`bots.project_improvement`·`bots.project_improvement_handoff`) 확장도 소유자 `design-change` 승인(2026-12-29 07:52 KST)을 기록하고 정본(`CONTRACTS.md`)에 반영했다.** 지금 코드의 두 표지는 모두 `selfImprovement.enabled`가 `true`일 때만 `available`이며 기본값은 `disabled`다(`capability/bots.rs`의 `project_improvement_state`). S1~S5 전체 검증 기록은 [미확인]이다. 아래 예시와 기준값은 실측 결과가 아니다.
+P0 코드는 병합했지만 제품 연결이 남았다(§5). P1·P2는 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). **`P0-05`·`P0-06`의 `§26`(`/api/projects/{projectId}/self-improvement/reports`·`/{reportId}`·`/{reportId}/refute`·`/{reportId}/select` 및 오류 코드)와 `§28`(`bots.project_improvement`·`bots.project_improvement_handoff`) 확장도 소유자 `design-change` 승인(2026-12-29 07:52 KST)을 기록하고 정본(`CONTRACTS.md`)에 반영했다.** `bots.project_improvement_handoff`는 `P0-06` 구현·검증이 끝날 때까지 `disabled`로 유지한다(`CONTRACTS.md` §28). **남은 차이:** 지금 코드는 이 조건을 확인하지 않고 `selfImprovement.enabled`가 `true`이면 두 표지를 함께 연다(기본 꺼짐, `capability/bots.rs`의 `project_improvement_state`). S1~S5 전체 검증 기록은 [미확인]이다. P0-00a는 현행 계약 안에서 쓰기를 제한하므로 이 승인을 기다리지 않았다. 아래 예시와 기준값은 실측 결과가 아니다.
 
 ## 1. 사용자가 보는 이름과 동작
 
@@ -40,7 +40,7 @@ P0 구현은 병합했다(§5). P1·P2는 제안이다. 기존 [실행 계약](.
 - **범용 점검**은 허용된 기록과 문서만 읽는다. 6개월 기록 보존, 구독·비용·속도 효율, 반복 실패에서 뽑은 평가 사례, 문서·교훈 정돈을 다룬다. 소유자는 교훈 추가, 문서 수정 초안 작성, 봇 지침 갱신 중 한 건을 승인한다. 코드 위임이나 PR을 만들지 않는다.
 - **원본 보호**는 모든 용도에 적용한다. 프로젝트에 연결한 폴더는 봇에 `ReadOnly`로만 제공한다. 서버가 직접 만든 격리 공간임을 확인해야 기존 쓰기 정책을 적용할 수 있다. 읽기 전용을 보장할 수 없으면 실행을 막는다. 소유자가 초안을 승인해도 봇에 원본 쓰기 권한을 주지 않는다.
 
-**[ADR-0024](0024-scoped-bot-workspace-write.md) §2.3·§2.5 부분 개정(P0-00a, 반영됨).** 기존 `Isolated → BotWorkspaceWrite` 행에서 Git이 없는 프로젝트 폴더와 그 하위 경로를 뺐다. 서버가 직접 만든 격리 공간을 작업 폴더(`cwd`)로 쓸 때만 이 행을 적용한다. 기존 `workspace_write` 봇의 저장 설정은 유지한다. Git이 없는 프로젝트에 연결된 Claude·Codex 봇은 `ReadOnly`로 실행한다. AGY는 `providers.agy_read_only`가 `available`이 아니면 실행 전에 거절한다. 저장소와 확인할 수 없는 경로의 제한은 유지한다.
+**[ADR-0024](0024-scoped-bot-workspace-write.md) §2.3·§2.5 부분 개정(P0-00a, 반영됨).** 기존 `Isolated → BotWorkspaceWrite` 행에서 Git이 없는 프로젝트 폴더와 그 하위 경로를 뺐다. 서버가 직접 만든 격리 공간을 작업 폴더(`cwd`)로 쓸 때만 이 행을 적용한다. 기존 `workspace_write` 봇의 저장 설정은 유지한다. Git이 없는 프로젝트에 연결된 봇은 모든 프로바이더에서 `ReadOnly`로 내려간다. 읽기 전용 잠금이 필요한 프로바이더는 그 표지가 `available`이 아니면 실행 전에 거절한다. 저장소와 확인할 수 없는 경로의 제한은 유지한다.
 
 | 선택 | 이점과 영향 | 비용과 판단 근거 |
 |---|---|---|
@@ -56,7 +56,7 @@ P0 구현은 병합했다(§5). P1·P2는 제안이다. 기존 [실행 계약](.
 1. **일반 폴더에서 쓰기 권한이 넓어졌다.** `.git`과 `.agent-flow`가 없는 프로젝트 폴더도 `BotCwdKind::Isolated`가 되어 봇이 원본을 덮어쓸 수 있었다. P0-00a(`#4107`)가 이 경로를 닫았다. 지금은 `BotCwdProvenance::Isolated`로 서버가 만든 격리 공간임을 확인한 폴더만 `Isolated`다(`src/workspace_isolation.rs`의 `classify_with_provenance`).
 2. **저장소가 필요한 점검이 먼저 실행될 수 있었다.** 일반 프로젝트에서도 `502 af_retro_failed`와 `400 arch_backtest_failed`가 나올 수 있었다. P0-00b(`#4162`)부터 일반은 `general_project`, 범위를 강제할 수 없는 혼합은 `mixed_scope_unenforceable`로 건너뛴다(`src/self_improvement/mod.rs`). 봇 실행은 P0-04(`#4178`, `#4201`)의 범위 판정이 고정 스킬 버전까지 먼저 검사한다(`src/providers/improvement_scope.rs`). 새 봇의 기본 스킬은 `codebase-gardener` `2.0.0`이다. 일반 프로젝트에서는 두 오류를 내지 않는다.
 3. **프로젝트 생성과 네 플랫폼의 판단이 달랐다.** 빈 프로젝트는 항상 Git을 초기화했고 `kind`와 `isGitRepo`로는 용도를 구분할 수 없었다. P0-00b가 `projectMode`를 서버(`#4162`)에 저장하고 웹(`#4152`), iOS(`#4154`), Android(`#4155`), Mac(`#4157`)에 반영했다. 정의는 `af-desk-db-core`의 `ProjectMode`, 생성 입력 판정은 `src/routes_batch2/empty_project.rs`의 `parse_empty_project_mode`다.
-4. **문서 작업도 코드 위임으로 보내면 막혔다.** Git이 없으면 `not_a_git_repo`로 코딩 세션 초안을 돌려준다. 이 검사는 유지한다. 일반 문서 요청은 P0-00b(`#4175`)의 문서 초안과 비코딩 승인으로 처리한다(`af-desk-db-bots`의 `document_drafts.rs`).
+4. **문서 작업도 코드 위임으로 보내면 막혔다.** Git이 없으면 `not_a_git_repo`로 코딩 세션 초안을 돌려준다. 이 검사는 유지한다. P0-00b(`#4175`)가 일반 문서 요청용 초안과 비코딩 승인을 서버에 더했다(`af-desk-db-bots`의 `document_drafts.rs`). 이 API를 부르는 앱은 아직 없다.
 
 ### 1.3 설정은 세 가지다
 
@@ -270,7 +270,12 @@ struct EvalCase {
 
 ## 5. 구현 순서와 첫 적용
 
-**P0은 원본 보호를 먼저 적용한 뒤 읽기 전용 조사와 소유자가 승인한 한 건까지 연다.** P0-01~03은 로컬 파일만 읽는다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md)에 이슈별 수정 경로와 S1~S5 수락 기준을 적었다. **P0 이슈 8개의 구현은 모두 병합했다.**
+**P0은 원본 보호를 먼저 적용한 뒤 읽기 전용 조사와 소유자가 승인한 한 건까지 연다.** P0-01~03은 로컬 파일만 읽는다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md)에 이슈별 수정 경로와 S1~S5 수락 기준을 적었다. **P0 이슈 8개의 코드는 모두 병합했다. 제품 연결은 네 가지가 남았다.**
+
+1. 문서 초안 API를 부르는 앱이 없다.
+2. 점검 수집기는 `af-desk-tools collect-improvement-signals` 명령에서만 쓴다. 서버와 앱은 부르지 않는다.
+3. 개선 보고서 화면은 웹에만 있다.
+4. Git이 없는 코딩 프로젝트에서 `self_improvement/mod.rs`의 `refresh` 등 세 경로는 `projectMode`만 보고 §1.1의 안내를 내지 않는다. 봇 실행 경로는 안내를 낸다.
 
 | 이슈 (병합 PR) | 작업 단위 | 다음 단계로 넘어가는 조건 |
 |---|---|---|
@@ -279,7 +284,7 @@ struct EvalCase {
 | P0-01 (`#4117`) | `af-protocol`, `af-desk-tools run-outcomes`에 측정 형식과 6개월 보존 점검 추가 | 누락 기간과 보존 설정을 구분하고 기존 출력은 바이트 단위로 유지한다. |
 | P0-02 (`#4119`) | 기기 부하와 도구 시간 집계 | 같은 표본과 호출을 한 번만 세고, p95와 합계를 재현한다. |
 | P0-03 (`#4124`) | 시험·CI 실행 시간과 변경 전후 비교 | 병렬 시간을 중복 계산하지 않고 실패한 실행으로 개선을 주장하지 않는다. |
-| P0-04 (`#4161`, `#4163`, `#4178`, `#4201`) | 네 플랫폼의 이름과 범위 표시, 범용 점검 네 가지와 코딩 보고 연결 | 기존 봇을 다시 설치하지 않아도 찾는다. 두 범위에서 합쳐 최대 3건을 보고한다. |
+| P0-04 (`#4161`, `#4163`, `#4178`, `#4201`, 연결 일부) | 네 플랫폼의 이름과 범위 표시, 범용 점검 네 가지와 코딩 보고 연결 | 기존 봇을 다시 설치하지 않아도 찾는다. 두 범위에서 합쳐 최대 3건을 보고한다. |
 | P0-05 (`#4251`) | 독립 검토와 근거 확인 | 서버가 독립성을 확인하지 못하면 보고만 한다. |
 | P0-06 (`#4266`) | 한 건 승인 후 범용 행동 또는 코드 위임 실행 | 동시 승인에도 한 번만 처리한다. 두 경로의 결과를 구분하고 S1~S5 전체를 검증한다. |
 

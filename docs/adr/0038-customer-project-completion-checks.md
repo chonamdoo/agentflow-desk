@@ -3,7 +3,7 @@
 - **상태**: 채택 (Accepted). 2026-12-22 소유자가 결정 13개를 승인했다.
 - **날짜**: 2026-12-22
 - **기준 커밋**: `3f39b2320`
-- **구현 상태**(2027-01-01 확인): 서버 `#2990`, 대화별 스위치 `#3070`, 웹 `#3739`, Android `#3025`, iOS `#3026`, Mac `#3922`가 병합됐다. 표지 `sessions.completion_checks`의 기본 상태는 아직 `disabled`다(`capability/sessions.rs`의 `completion_checks_state`).
+- **구현 상태**(2027-01-01 확인): 서버 `#2990`, 대화별 스위치 `#3070`, 웹 `#3739`, Android `#3025`, iOS `#3026`, Mac `#3922`가 병합됐다. 표지 `sessions.completion_checks`는 아직 `disabled`이고, 배포 빌드에는 이를 켜는 설정이 없다. 켜는 함수는 시험 빌드에만 있다(`completion_checks.rs`의 `is_capability_enabled`).
 - **적용 범위**: `docs/adr/`, `design/SPEC/CONTRACTS.md`(§28·§51), `design/model/src/bin/completion_check_model.rs`, 후속 구현(`#2526` 서버·DB·프로토콜 및 `#2526` 하위 화면 이슈 `#2547`–`#2550`)
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md), [`ADR-0028`](0028-agy-first-class-provider-and-terms-boundary.md), [`ADR-0035`](0035-promise-ledger-and-single-policy-function.md)
 - **관련 이슈**: `#2525`(계약·모델·ADR), `#2526`(구현), `#2547`(웹), `#2548`(Mac GPUI), `#2549`(Android), `#2550`(iOS)
@@ -165,5 +165,7 @@
   - 부팅 복구: `completion_checks::reconcile_on_boot`를 서버 시작 경로에서 부른다. boot-hold 중이면 해제 뒤에 부른다.
   - 프로젝트 정지: `set_project_kill_switch`와 `update_project`가 같은 트랜잭션에서 `project_paused`를 기록한다.
   - 설정 우회: `PATCH /api/settings`의 `completionChecks` 변경과 부모 객체를 통한 삭제를 `invalid_settings_patch`로 거절한다.
+  - 대기 턴 소비자 차단: 범용 승격 함수 `start_queued_turn_on_tx`는 `completion_check` 턴을 `running`으로 바꾸지 않는다. `resume-recovery`가 이 턴을 가져가지 않는지는 `resume_recovery_never_takes_a_queued_retry_turn`이 확인한다.
+  - 거부 코드 보존: `invariant_t1_descriptor_driven_no_provider_name_branching`이 §30.2 거부 코드별 대응을 확인한다. DB의 `stop_detail`까지 확인한 시험은 `model_not_allowed` 하나다. 나머지 코드의 저장 시험은 찾지 못해 [미확인]이다.
   - 이어 보내기: `can_auto_retry_provider`는 직접 API를 뺀 뒤 `supports_session_continuation`만 본다.
 - **남은 위험**: 검사 프로세스를 띄운 직후 신원 4열을 저장하기 전에 서버가 죽는 창은 §51.9의 잔여 위험으로 남는다.

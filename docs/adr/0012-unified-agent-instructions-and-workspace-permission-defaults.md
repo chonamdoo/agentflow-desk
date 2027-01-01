@@ -8,7 +8,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 
 `agentflow-desk`의 Rust 서버(`server-rs/crates/af-desk-server`)와 네이티브 GPUI 데스크톱 앱(`experiments/desk-gpui`)에서 여러 코딩 도구(`claude`, `codex`, `agy`, `grok`)에 걸친 지침 관리 파편화를 해소하고, 사람이 연 코딩 세션의 기본 권한과 원클릭 전체 허용(`full`) 정책을 일관된 단일 계약으로 고정한다. 기존 절대 규칙(`AGENTS.md`), 기본 점검 기준·설계 원칙(`ADR-0001`), UI 문구 기준(`ADR-0003`), 실시간 모델 탐색·역할 프롬프트 주입(`ADR-0009`), 스킬 배포 경계(`ADR-0010`), `agy` 턴 단위 라우팅 MCP 도구(`ADR-0011`)와 함께 적용한다.
 
-**결정 한 줄:** **AgentFlow는 전역(`<data_dir>/INSTRUCTIONS.md`)과 프로젝트(`<project>/.agent-flow/INSTRUCTIONS.md`) 단일 공통 지침을 SSOT로 삼아 등록된 모든 프로바이더의 턴 실행 시 DB 원문 불변으로 자동 주입하고, 호스트 CLI 파일 동기화는 심볼릭 링크를 차단하는 명시적 수동 버튼으로만 제공하며, 사람이 연 코딩 세션의 기본 권한은 워크스페이스 자동 편집(옵션 1)으로 두고 전체 허용(`full`)은 원클릭 전환으로 분리하되 읽기 전용 역할과 무인 세션은 계속 격리한다.**
+**결정 한 줄:** **AgentFlow는 전역(`<data_dir>/INSTRUCTIONS.md`)과 프로젝트(`<project>/.agent-flow/INSTRUCTIONS.md`) 단일 공통 지침을 SSOT로 삼아 등록된 모든 프로바이더의 턴 실행 시 DB 원문 불변으로 자동 주입하고, 호스트 CLI 파일 동기화는 심볼릭 링크를 차단하는 명시적 수동 버튼으로만 제공하며, 사람이 연 코딩 세션의 기본 권한은 워크스페이스 자동 편집(옵션 1)으로 두고 전체 허용(`full`)은 원클릭 전환으로 분리하되 읽기 전용 역할과 무인 비-`full` 세션은 계속 격리한다.**
 
 ---
 
@@ -26,8 +26,8 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
    - 정본 파일명은 `AGENTFLOW_INSTRUCTIONS_FILENAME = "INSTRUCTIONS.md"`로 고정한다.
    - 전역 공통 지침: `<data_dir>/INSTRUCTIONS.md` (`global_instructions_path`)
    - 프로젝트 공통 지침: `<project_dir>/.agent-flow/INSTRUCTIONS.md` (`project_instructions_path`)
-   - **기본값은 빈 지침이다 (`DEFAULT_AGENTFLOW_INSTRUCTIONS_MD = ""`, 2026-12-04 `9e63bfba44` 개정)**: 처음에는 10항목 + 8원칙을 모든 사용자에게 기본 적용했다. 지금은 파일이 없으면 공통 지침 구간을 넣지 않는다. 응답 말투(Response Style)만 별도 `[Response Style]` 구간으로 들어간다.
-   - 사용자가 전역 `INSTRUCTIONS.md`를 저장하면 그 본문을 쓰고, 프로젝트 `.agent-flow/INSTRUCTIONS.md`가 있으면 함께 결합한다. `INSTRUCTIONS.md` 항목은 파일이 없어도 `role: "primary"`, `isDefault: false`로 보고한다. `isDefault: true`는 기본 응답 말투 항목에만 쓴다.
+   - **기본값은 빈 지침이다 (`DEFAULT_AGENTFLOW_INSTRUCTIONS_MD = ""`, 2026-12-04 `9e63bfba44` 개정)**: 처음에는 10항목 + 8원칙을 모든 사용자에게 기본 적용했다. 지금은 전역 파일이 없으면 `[Global Instructions]` 구간을 넣지 않는다. 응답 말투, 프로젝트 지침, 주석 금지 지침, 출력 절약 지침 등은 조건에 따라 별도 구간으로 들어간다.
+   - 사용자가 전역 `INSTRUCTIONS.md`를 저장하면 그 본문을 쓰고, 프로젝트 `.agent-flow/INSTRUCTIONS.md`가 있으면 함께 결합한다. 설정 파일 목록(`discover_agent_config_files`)은 파일이 없어도 `INSTRUCTIONS.md`를 `role: "primary"`, `isDefault: false`로 보고한다. 세션 로드 목록(`discover_loaded_session_config_with_context`)은 내용이 있는 전역 파일과 존재하는 프로젝트 파일만 넣는다. `isDefault: true`는 이 목록의 기본 응답 말투 항목에만 쓴다.
    - `load_effective_instructions(data_dir, project_dir)`는 전역 및 프로젝트 `.agent-flow` 디렉터리·파일에 대해 `fs::symlink_metadata`로 심볼릭 링크 여부를 검사해 거부하고, 크기 상한(2 MiB)과 UTF-8 검증을 통과한 비어 있지 않은 본문만 `[Global Instructions]` / `[Project Instructions]` 구간으로 결합한다.
 2. **턴 실행 시점 비침습 자동 주입 (`session_runner.rs`, `bot_chat_runner.rs`, `room_runner.rs`)**
    - `ADR-0009`·`ADR-0010` 원칙에 따라 DB의 사용자 메시지·봇 `SOUL`/지침 원문은 변경하지 않고, CLI 호출 인자 조립 단계에서만 `load_effective_instructions` 결과를 결합한다.
@@ -84,11 +84,11 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `Supervised` | 유효 권한이 `supervised`인 `WriteWorker` | 승인 질문을 Desk로 넘긴다(`--permission-prompt-tool stdio`). 승인 거절 실행은 `--permission-mode dontAsk` | `--sandbox read-only`(재개 `-c sandbox_mode="read-only"`) + `-c approval_policy="never"` | `--sandbox` + `WriteWorker` 기본 가드(`interaction_*` 취소, `toolCallId` 부재 거절) | `default`(승인 거절 실행은 `dontAsk`) |
 | `WorkspaceAutoEdit` (옵션 1 기본) | 유효 권한이 `auto`인 `WriteWorker` | `--permission-mode auto` (헤드리스 `-p`에서도 워크스페이스 내 빌드·테스트·QA 명령 허용, 자동 모드 안전 경계 유지) | `-c sandbox_mode="workspace-write" -c approval_policy="never"` | 워크스페이스 작업 허용 (`WriteWorker` 가드 유지) | `acceptEdits`(승인 거절 실행은 `dontAsk`) |
 | `FullBypass` (원클릭 Dangerous) | 유효 권한이 `full`인 `WriteWorker` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | 전체 도구 허용 (비활성/세션 불일치/`cancelling`/잘못된 요청 가드 유지) | `bypassPermissions` |
-| `BotWorkspaceWrite` | 격리 작업 폴더의 봇 턴(ADR-0024 §2.3) | ADR-0024 §2.4 | ADR-0024 §2.4 | ADR-0024 §2.4 | `acceptEdits` |
+| `BotWorkspaceWrite` | 격리 작업 폴더의 봇 턴(ADR-0024 §2.3) | ADR-0024 §2.4 | ADR-0024 §2.4 | ADR-0024 §2.4 | ADR-0024 §2.4 |
 
 2. **보호 대상 격리 유지**
    - `ReadOnlyExplorer`는 `autonomy` 값과 무관하게 항상 `TurnPermissionPolicy::ReadOnly`로 고정해 오케스트레이터·탐색기 역할이 임의로 파일을 수정하지 못하게 막는다.
-   - 무인 세션은 승인 질문을 즉시 거절해 멈추지 않는다. 읽기 도구는 유지하고 `NoTools`로 낮추지 않는다(`CONTRACTS.md` §30.5, `#676` 개정. 처음에는 무인 비-`full` 세션을 `NoTools`로 낮췄다).
+   - 무인 세션은 승인 질문을 즉시 거절해 멈추지 않는다. 읽기 도구는 유지하고 `NoTools`로 낮추지 않는다(`CONTRACTS.md` §30.5, ADR-0035 `#671` 개정. 처음에는 무인 비-`full` 세션을 `NoTools`로 낮췄다).
    - 봇과 룸은 기본으로 `ToolProfile::ReadOnlyExplorer` 또는 `ToolProfile::NoTools`만 받는다. 소유자가 `workspace_write`로 바꾼 봇만 ADR-0024 조건에서 `BotWorkspaceWrite`를 받는다. Claude의 `WebSearch,WebFetch` 허용은 봇·룸에만 한정하며, 코딩 세션의 `ReadOnly`·`plan_mode`·`explorer`·`orchestrator`는 계속 로컬 전용 `--tools Read,Grep,Glob`로 격리한다.
    - `agy_acp.rs`는 `FullBypass`에서도 `cancelling`, `!capture_updates`, `!matches_active_session(params)`, `!has_tool_call_id` 요청을 계속 거절/취소하고, `WriteWorker`에서 `interaction_*` 요청이 무한 대기하지 않도록 즉시 `cancelled` 응답을 유지한다(`ADR-0011` 라우팅 예외는 기존 조건 그대로 보존).
 

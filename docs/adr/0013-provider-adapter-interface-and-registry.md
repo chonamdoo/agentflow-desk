@@ -106,7 +106,7 @@ pub trait ProviderAdapter:
 
 1. **지침 주입(`EffectiveInstructions` · `TurnInstructions`)**: 호출부가 `EffectiveInstructions::load` → `TurnInstructions::compose`로만 `TurnRequest.instructions`를 구성하며 DB 원문을 변형하지 않는다. `InstructionChannel`이 매 턴(`--append-system-prompt`)·첫 턴(`FirstTurnPrompt`)·재개 폴백(`fallback_prompt`) 전달 방식을 결정한다.
 2. **권한 정책(`ResolvedPermission`)**: 세션은 `ResolvedPermission::from_session_policy*`, 봇은 `resolve_bot_turn_permission`(ADR-0024)으로 권한을 정하고, 각 어댑터의 `PermissionMapping::permission_plan`이 `TurnPermissionPolicy` 6종을 전부 매치해 사후 인자 패치를 제거한다.
-3. **무인 가드**: `ResolvedPermission::rejects_interactive_prompts()`를 통해 Claude(`--permission-mode dontAsk`), Codex(`approval_policy="never"`를 프롬프트 앞 위치에 배치), AGY(비대화식 ACP 거절), Grok(`--permission-mode dontAsk`)으로 원천 인코딩한다.
+3. **무인 비-`full` 가드**: `ResolvedPermission::rejects_interactive_prompts()`를 통해 Claude(`--permission-mode dontAsk`), Codex(`approval_policy="never"`를 프롬프트 앞 위치에 배치), AGY(비대화식 ACP 거절), Grok(`--permission-mode dontAsk`)으로 원천 인코딩한다.
 4. **턴 수명·PGID 회수**: `drivers::run_turn`이 `TurnTransport`에 따라 `drivers::run_one_shot`(PGID 격리·회수 `ProcessGroupGuard`, 1MiB/64KiB 상한, 기동 타임아웃) 또는 `run_agy_acp_turn`으로 라우팅한다.
 5. **수동 CLI 동기화**: `agent_instructions.rs`가 `SupportedProvider::from_id` + `descriptor().cli_sync`만 조회하여 전역 전용 동기화·심볼릭 링크 차단·`.bak-<ts>` 백업을 수행한다.
 6. **메타·진단 일관성**: `all_provider_dtos`(`/api/snapshot`), `setup_status::run_all_checks`(`/api/setup/status`), `model_discovery.rs`, `routes_batch*`가 모두 `SupportedProvider::ALL`과 `DESCRIPTOR`를 단일 출처로 읽는다.
@@ -115,7 +115,7 @@ pub trait ProviderAdapter:
 
 - `TurnLauncher::launch`는 `TurnTransport::OneShotCli { spawn, dialect, startup_timeout, interactive_control }` 또는 `TurnTransport::AcpSession { spawn, plan }`만 반환한다.
 - **직접 HTTP 전송 (2026-12-15, `#1386`·`#1394`, 구현 `#2420`).** 전송 종류에 공급사 공개 HTTPS API를 직접 부르는 직접 HTTP를 더했다. `CONTRACTS.md` §26.6의 직접 API 런타임 3종(`anthropic-messages`, `openai-responses`, `google-generate-content`)이 쓰며, 정책 판정은 §30의 `effective_policy`가 모델 호출 시작마다 맡는다. `TurnTransport`의 변형이 아니라 별도 경로 `server-rs/crates/af-desk-server/src/direct_api/`로 두고, 서버 프로세스 안의 TLS 클라이언트(`reqwest`, 리디렉션과 재시도 0건)로 부른다. `SupportedProvider::ALL`에는 넣지 않는다.
-- **직접 API 개방 조건 (`#2358`).** 승인된 계약(`#2418`), 비용 예약·정산(`#2419`), 호출별 어댑터 통제와 루프백 거절 시험(`#2420`), 런타임별 활성화 검증(`#2421`) 순서로 구현했다. 런타임마다 전송·단가·운영 승인·스키마·기동 정산·보관함이 모두 준비됐을 때만 표지가 열린다(`capability/misc.rs`의 `direct_api_state`). 키를 저장한 것만으로는 호출되지 않는다.
+- **직접 API 개방 조건 (`#2358`).** 승인된 계약(`#2418`), 비용 예약·정산(`#2419`), 호출별 어댑터 통제와 루프백 거절 시험(`#2420`), 런타임별 활성화 검증(`#2421`) 순서로 구현했다. 표지가 열리는 조건은 `ADR-0027` §2.4와 `CONTRACTS.md` §28이 정한다.
 - 공통 바이너리 탐색(`ProviderCli::resolve`), 프롬프트 프레이밍(`frame_prompt`), 계정 환경 바인딩(`resolve_account_env_for_spec`, `bind_api_key_env_for_spec`), 스트림 사용량·파일 증거 수집(`StreamingUsageTracker`), PGID 회수(`reap_child_process_group`, `ProcessGroupGuard`)는 `providers/drivers.rs`에 모은다.
 
 ### 2.5 `/api/snapshot` `providers[]`와 `SetupCheck` 확장 (하위 호환)
@@ -148,7 +148,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 ### 계약·불변식
 
 - 호출부(`routes_batch*`, `session_runner.rs`, `room_runner.rs`, `setup_status.rs`, `model_discovery.rs`, `agent_instructions.rs`, `bot_chat_runner.rs` 공식 경로)에 프로바이더 ID 문자열 분기(`if id == "agy"` 등)를 두지 않는다.
-- ADR-0012의 전역 전용 CLI 동기화, `.bak-<ts>`, 심볼릭 링크 차단, 권한 우선순위 체인, `read_only` 강제, 무인 보호 불변식을 유지한다.
+- ADR-0012의 전역 전용 CLI 동기화, `.bak-<ts>`, 심볼릭 링크 차단, 권한 우선순위 체인, `read_only` 강제, 무인 비-`full` 보호 불변식을 유지한다.
 - `af start --provider` 코딩 세션 위임 가능 여부는 `POST /api/af/start`의 `build_af_op_argv`가 `SupportedProvider::from_id` 및 `capabilities.af_coding_delegation`으로 `400` Fail-Fast 검증한다(기본 `false`, `Claude`/`Codex`만 `true`, `CONTRACTS.md` 기준). 반면 다중 프로바이더 워크플로 스텝(`resolve_workflow_step_invocation`)은 각 스텝에서 전체 `SupportedProvider`를 계속 사용할 수 있다.
 - ADR-0001에 따라 일반 `//`·`/* */` 주석을 추가하지 않고 `///` rustdoc과 자기 서술적 타입으로 의도를 표현한다.
 

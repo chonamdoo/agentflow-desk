@@ -32,7 +32,7 @@
   - `DONE_VERIFIED`는 `desired == "done"`, `--summary`의 커밋과 검증 결과, 원장의 `run.done` 이벤트, 시험 변조 판정 통과를 모두 확인했을 때만 확정한다(`CONTRACTS.md` §26.2). 자기 신고 텍스트나 `desired == "live"` 상태의 `card_state`는 완료로 취급하지 않는다.
   - 종료(`done` / `aborted` / `failed`) 시 `af_delegations`를 갱신하고 원 발신 그룹 룸(`append_p4_room_notice_message`) 또는 1:1 봇 대화(`append_bot_chat_notice_message`)에 `afRunId`·프로젝트·브랜치·워크트리·커밋 요약이 포함된 간결한 한국어 완료 메시지를 게시한 뒤 실시간 이벤트를 푸시한다.
 - **우아한 프리필 폴백 (`delegated: false`)**:
-  - 프로젝트 미지정(`project_not_specified`), 비-Git 디렉터리(`not_a_git_repo`), `af` 실행 파일 부재(`af_unavailable`), 미지원 프로바이더(`unsupported_af_coding_provider`), 또는 `af start` 거절/타임아웃 시 HTTP 오류로 크래시하지 않고 `delegated: false`, 한국어 `reason`, `fallbackReasonCode`, 기존 `prefill`(`projectId`, `branchName`, `task`, `defaultBranch`)을 반환한다. 정지 상태는 예외다. `estop_active`는 403, `host_boot_hold`·`scope_paused`·`project_paused`는 409로 거절한다(`CONTRACTS.md` §30.2). `general` 프로젝트는 400, `mixed` 프로젝트는 403으로 거절한다(ADR-0043).
+  - 룸 위임의 프로젝트 미지정(`project_not_specified`), 비-Git 디렉터리(`not_a_git_repo`), `af` 실행 파일 부재(`af_unavailable`), 미지원 프로바이더(`unsupported_af_coding_provider`), 또는 `af start` 거절/타임아웃 시 HTTP 오류로 크래시하지 않고 `delegated: false`, 한국어 `reason`, `fallbackReasonCode`, 기존 `prefill`(`projectId`, `branchName`, `task`, `defaultBranch`)을 반환한다. 1:1 봇 위임에서 프로젝트가 없으면 400 `project_required`다. 정지 상태도 예외다. `estop_active`는 403, `host_boot_hold`·`scope_paused`는 409로 거절한다. `project_paused`(409)는 `CONTRACTS.md` §30.2가 요구하지만 위임 경로가 아직 확인하지 않는다(판정 입력이 항상 `false`). `general` 프로젝트는 400, `mixed` 프로젝트는 403으로 거절한다(ADR-0043).
 
 ### 2.2 그룹 룸 `replyTarget`, `durationMs`, 작업 공간 정보
 
