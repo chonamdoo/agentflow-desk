@@ -1227,6 +1227,120 @@ async fn direct_api_policy_order_revocation_budget_and_parser_bounds() {
         .expect("json"),
     };
     assert!(super::anthropic_messages::parse_response(&bad_anthropic).is_err());
+
+    let max_valid_name = "a".repeat(128);
+    let too_long_name = "a".repeat(129);
+    let anthropic_req_with_bad_tools = DirectApiRequest {
+        model: "claude-haiku-4-5".to_string(),
+        system: None,
+        messages: vec![DirectApiMessage::UserText("hi".to_string())],
+        tools: vec![
+            super::types::DirectApiToolDef {
+                name: "lookup".to_string(),
+                description: "valid".to_string(),
+                input_schema: json!({"type": "object", "properties": {"bad.prop": {"type": "string"}}}),
+            },
+            super::types::DirectApiToolDef {
+                name: max_valid_name.clone(),
+                description: "max len".to_string(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+            super::types::DirectApiToolDef {
+                name: "bad.tool".to_string(),
+                description: "dot".to_string(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+            super::types::DirectApiToolDef {
+                name: "has space".to_string(),
+                description: "space".to_string(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+            super::types::DirectApiToolDef {
+                name: String::new(),
+                description: "empty".to_string(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+            super::types::DirectApiToolDef {
+                name: too_long_name.clone(),
+                description: "too long".to_string(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+        ],
+        max_output_tokens: 64,
+        max_input_tokens: None,
+    };
+    let encoded_tools_body: Value = serde_json::from_slice(
+        &super::anthropic_messages::encode_request(&anthropic_req_with_bad_tools)
+            .expect("encode filters bad tool names"),
+    )
+    .expect("json");
+    let sent_tools = encoded_tools_body["tools"]
+        .as_array()
+        .expect("tools array present");
+    let sent_names: Vec<&str> = sent_tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(sent_names, vec!["lookup", max_valid_name.as_str()]);
+    assert!(
+        sent_tools[0]["input_schema"]["properties"]
+            .get("bad.prop")
+            .is_some()
+    );
+    let anthropic_req_all_bad_tools = DirectApiRequest {
+        tools: vec![super::types::DirectApiToolDef {
+            name: "bad.only".to_string(),
+            description: "dot".to_string(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        }],
+        ..anthropic_req_with_bad_tools
+    };
+    let encoded_all_bad: Value = serde_json::from_slice(
+        &super::anthropic_messages::encode_request(&anthropic_req_all_bad_tools)
+            .expect("encode omits all-invalid tools"),
+    )
+    .expect("json");
+    assert!(encoded_all_bad.get("tools").is_none(), "{encoded_all_bad}");
+
+    let empty_end_turn = super::types::DirectApiResponse {
+        text: "  \n\t ".to_string(),
+        tool_calls: Vec::new(),
+        stop_reason: DirectApiStopReason::EndTurn,
+        stop_reason_detail: Some("end_turn".to_string()),
+        usage: af_desk_db::DirectApiTokenUsage {
+            input_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+        },
+        provider_payload: None,
+    };
+    let empty_err = super::turn::next_step(&empty_end_turn)
+        .err()
+        .expect("empty end_turn must not be treated as an answer");
+    assert_eq!(empty_err.code, "direct_api_response_empty");
+    let non_empty_end_turn = super::types::DirectApiResponse {
+        text: "ok".to_string(),
+        ..empty_end_turn.clone()
+    };
+    assert!(matches!(
+        super::turn::next_step(&non_empty_end_turn),
+        Ok(super::turn::DirectApiNextStep::Answer)
+    ));
+    let tool_end_turn = super::types::DirectApiResponse {
+        tool_calls: vec![super::types::DirectApiToolCall {
+            id: "c1".to_string(),
+            wire_id: None,
+            name: "lookup".to_string(),
+            arguments: json!({}),
+        }],
+        ..empty_end_turn
+    };
+    assert!(matches!(
+        super::turn::next_step(&tool_end_turn),
+        Ok(super::turn::DirectApiNextStep::Answer)
+    ));
     let zero_in = DirectApiTokenRates {
         input_micro_usd_per_m: 0,
         ..test_rates()
@@ -1918,6 +2032,103 @@ fn parse_response_accepts_live_verified_payloads() {
     assert_eq!(parsed_openai.stop_reason, DirectApiStopReason::EndTurn);
     assert_eq!(parsed_openai.usage.input_tokens, 9);
     assert_eq!(parsed_openai.usage.output_tokens, 5);
+    assert_eq!(parsed_openai.usage.cache_write_tokens, 0);
+
+    let openai_cw_total = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "OK" }]
+            }],
+            "usage": {
+                "input_tokens": 300,
+                "input_tokens_details": {
+                    "cached_tokens": 200,
+                    "cache_write_tokens": 40,
+                    "cache_write_tokens_details": {
+                        "ttl_30m_tokens": 25,
+                        "ttl_12h_tokens": 15
+                    }
+                },
+                "output_tokens": 10
+            }
+        }))
+        .expect("serialize openai cw total"),
+    };
+    let parsed_cw_total =
+        super::openai_responses::parse_response(&openai_cw_total).expect("openai cw total ok");
+    assert_eq!(parsed_cw_total.usage.input_tokens, 60);
+    assert_eq!(parsed_cw_total.usage.cache_read_tokens, 200);
+    assert_eq!(parsed_cw_total.usage.cache_write_tokens, 40);
+
+    let openai_cw_details = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "OK" }]
+            }],
+            "usage": {
+                "input_tokens": 300,
+                "input_tokens_details": {
+                    "cached_tokens": 100,
+                    "cache_write_tokens_details": {
+                        "ttl_30m_tokens": 25,
+                        "ttl_12h_tokens": 15
+                    }
+                },
+                "output_tokens": 10
+            }
+        }))
+        .expect("serialize openai cw details"),
+    };
+    let parsed_cw_details =
+        super::openai_responses::parse_response(&openai_cw_details).expect("openai cw details ok");
+    assert_eq!(parsed_cw_details.usage.input_tokens, 160);
+    assert_eq!(parsed_cw_details.usage.cache_read_tokens, 100);
+    assert_eq!(parsed_cw_details.usage.cache_write_tokens, 40);
+
+    let openai_cw_overflow = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 300,
+                "input_tokens_details": {
+                    "cached_tokens": 200,
+                    "cache_write_tokens": 101
+                },
+                "output_tokens": 10
+            }
+        }))
+        .expect("serialize openai cw overflow"),
+    };
+    assert!(super::openai_responses::parse_response(&openai_cw_overflow).is_err());
+
+    let openai_cw_bad_ttl = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 300,
+                "input_tokens_details": {
+                    "cache_write_tokens_details": {
+                        "ttl_30m_tokens": -1
+                    }
+                },
+                "output_tokens": 10
+            }
+        }))
+        .expect("serialize openai cw bad ttl"),
+    };
+    assert!(super::openai_responses::parse_response(&openai_cw_bad_ttl).is_err());
 
     let google_resp = DirectApiHttpResponse {
         status: 200,

@@ -25,6 +25,24 @@ pub(crate) fn extra_headers() -> Vec<(&'static str, &'static str)> {
     vec![(ANTHROPIC_VERSION_HEADER, ANTHROPIC_API_VERSION)]
 }
 
+const ANTHROPIC_TOOL_NAME_MAX_LEN: usize = 128;
+
+fn invalid_tool_name_reason(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("empty tool name");
+    }
+    if name.len() > ANTHROPIC_TOOL_NAME_MAX_LEN {
+        return Some("tool name exceeds 128 bytes");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Some("tool name contains disallowed characters");
+    }
+    None
+}
+
 pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, DirectApiError> {
     let model = request.model.trim();
     if model.is_empty() || model.eq_ignore_ascii_case("default") {
@@ -92,18 +110,22 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         body["system"] = Value::String(system.to_string());
     }
     if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
-            .tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
-                })
-            })
-            .collect();
-        body["tools"] = Value::Array(tools);
+        let mut tools = Vec::with_capacity(request.tools.len());
+        for tool in &request.tools {
+            if let Some(reason) = invalid_tool_name_reason(&tool.name) {
+                let logged_name: String = tool.name.chars().take(64).collect();
+                eprintln!("direct_api: dropped Anthropic tool {logged_name:?} ({reason})");
+                continue;
+            }
+            tools.push(json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+            }));
+        }
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+        }
     }
     serde_json::to_vec(&body)
         .map_err(|_| DirectApiError::invalid_request("Failed to serialize Anthropic request"))

@@ -17,6 +17,11 @@ pub fn next_step(
     response: &DirectApiResponse,
 ) -> Result<DirectApiNextStep, DirectApiUnfinishedResponse> {
     let (code, what) = match response.stop_reason {
+        DirectApiStopReason::EndTurn
+            if response.text.trim().is_empty() && response.tool_calls.is_empty() =>
+        {
+            ("direct_api_response_empty", "was empty")
+        }
         DirectApiStopReason::EndTurn => return Ok(DirectApiNextStep::Answer),
         DirectApiStopReason::ToolUse if !response.tool_calls.is_empty() => {
             return Ok(DirectApiNextStep::RunTools);
