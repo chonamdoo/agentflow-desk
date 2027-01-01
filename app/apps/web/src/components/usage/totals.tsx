@@ -2,7 +2,15 @@ import type { UsageReport } from "@codeden/contracts";
 import { ArrowDownRight, ArrowUpRight } from "lucide-react";
 import { NaraNum } from "@/components/nara";
 import { cn } from "@/lib/utils";
-import { isApiEquivalent, money, percent, tokens, totalTokens, trend } from "./format";
+import {
+  isApiEquivalent,
+  money,
+  percent,
+  resolveOutputTokens,
+  resolveTotalsTokens,
+  tokens,
+  trend,
+} from "./format";
 
 function Tile({
   label,
@@ -87,9 +95,9 @@ export function UsageTotals({ report }: { report: UsageReport }) {
       <Tile
         testId="usage-tokens"
         label="Tokens"
-        value={tokens(totalTokens(t))}
-        delta={trend(totalTokens(t), totalTokens(p))}
-        sub={`${tokens(t.inputTokens)} in · ${tokens(t.outputTokens)} out · ${tokens(t.cacheReadTokens)} cached`}
+        value={tokens(resolveTotalsTokens(t))}
+        delta={trend(resolveTotalsTokens(t), resolveTotalsTokens(p))}
+        sub={`${tokens(t.inputTokens)} in · ${tokens(resolveOutputTokens(t))} out · ${tokens(t.cacheReadTokens)} cached`}
       />
       <Tile
         label="Cache hit rate"

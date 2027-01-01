@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
-import { openSidebarActions } from "./support/sidebar-actions";
+import { closeSidebarActions, openSidebarActions } from "./support/sidebar-actions";
 
 async function assertUnlocked(page: Page) {
   const status = await page.evaluate(async () => {
@@ -37,6 +37,7 @@ async function switchProductTheme(
       .first();
     await expect(toggleBtn).toBeVisible({ timeout: 10_000 });
     await toggleBtn.click();
+    await closeSidebarActions(page);
   }
   await expect
     .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")), {

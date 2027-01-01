@@ -426,23 +426,42 @@ describe("New session draft persistence", () => {
     useComposerStore.setState({ drafts: {} });
     hydrateComposerDrafts();
     expect(useComposerStore.getState().drafts).toEqual({
-      [newSessionDraftKey("p1")]: { text: "Write the docs", attachments: [image] },
-      [newSessionDraftKey("p2")]: { text: "", attachments: [image] },
+      [newSessionDraftKey("p1")]: {
+        text: "Write the docs[Image #1]",
+        segments: [
+          { kind: "text", text: "Write the docs" },
+          { kind: "chip", id: "a1" },
+        ],
+        attachments: [image],
+      },
+      [newSessionDraftKey("p2")]: {
+        text: "[Image #1]",
+        segments: [{ kind: "chip", id: "a1" }],
+        attachments: [image],
+      },
       "session-1": { text: "A follow-up", attachments: [] },
     });
   });
 
-  it("stores the options and work key in the browser, not the first messages", () => {
+  it("restores the options and work key from the browser, not the first messages", () => {
     const store = useNewSessionStore.getState();
-    store.setChoice("p1", { provider: "plain", planMode: true });
+    store.setChoice("p1", { provider: "plain", planMode: true, serviceTier: "fast" });
     store.setWorkKey("p1", "issue:7");
     store.setFirstMessage("s1", { text: "hello" });
     expect(localStorage.getItem("codeden.new-session")).toBeNull();
     const saved = JSON.parse(sessionStorage.getItem("agentflow.session-drafts") ?? "{}");
     expect(saved).not.toHaveProperty("firstMessages");
-    expect(saved.newSessions).toEqual({
-      p1: { choice: { ...emptyChoice, provider: "plain", planMode: true }, workKey: "issue:7" },
-    });
+    const drafts = {
+      p1: {
+        choice: { ...emptyChoice, provider: "plain", planMode: true, serviceTier: "fast" },
+        workKey: "issue:7",
+      },
+    };
+    expect(saved.newSessions).toEqual(drafts);
+    useNewSessionStore.setState(useNewSessionStore.getInitialState());
+    sessionStorage.setItem("agentflow.session-drafts", JSON.stringify(saved));
+    hydrateComposerDrafts();
+    expect(useNewSessionStore.getState().drafts).toEqual(drafts);
     store.reset("p1");
     expect(useNewSessionStore.getState().drafts).toEqual({});
   });

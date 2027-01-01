@@ -235,6 +235,16 @@ class BuildChecks(unittest.TestCase):
             ("server-check", ["-p", "*"]),
             ("server-check", ["--package=af-*"]),
             ("build", []),
+            ("build", ["-p", "af-desk-server"]),
+            ("build", ["--bin", "af-desk-server"]),
+            ("build", ["--lib"]),
+            ("build", ["-p", "af-*", "--lib"]),
+            ("build", ["-p", "af-desk-server", "--bin", "af-*"]),
+            ("build", ["-p", "af-desk-server", "--bin"]),
+            *[("build", ["-p", "af-desk-server", "--bin", "af-desk-server", *extra]) for extra in (
+                ["--workspace"], ["--all"], ["--all-targets"], ["--bins"], ["--examples"], ["--release"], ["-r"],
+                ["-vr"], ["--profile", "release"], ["--profile=dist"], ["--config", "build.jobs=18"], ["-j", "18"],
+            )],
             ("android", ["connectedDebugAndroidTest"]),
             ("android", [":app:cAT"]),
             ("android", ["deviceCheck"]),
@@ -260,11 +270,37 @@ class BuildChecks(unittest.TestCase):
                     API["admit"](dup, self.folder, "rust", True, 0, scope=shared_scope)
                 self.assertEqual(API["admit"](held, self.folder, "rust", True, 0, scope=other_scope), (1, True))
 
-    def test_parallel_named_test_argument(self):
-        args = ["--test=room_summary_e2e", "--", "--nocapture"]
-        with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
-            with patch.dict(API, run=lambda *values, force: (*values, force)):
-                self.assertEqual(API["main"](), ("server", args, 1800, True, False))
+    def test_build_uses_the_target_lock_of_the_workspace_it_builds(self):
+        scope = API["rust_target_scope"]
+        root = API["ROOT"]
+        for task, manifest in [
+            ("server", "server-rs/Cargo.toml"),
+            ("server", "server-rs/crates/af-desk-server/Cargo.toml"),
+            ("gpui", "experiments/desk-gpui/Cargo.toml"),
+            ("core", "core/crates/af-cli/Cargo.toml"),
+        ]:
+            with self.subTest(manifest=manifest), contextlib.chdir(root):
+                self.assertEqual(scope("build", {}, ["--manifest-path", manifest]), scope(task, {}))
+                self.assertEqual(scope("build", {}, [f"--manifest-path={manifest}"]), scope(task, {}))
+            with self.subTest(cwd=manifest), contextlib.chdir((root / manifest).parent):
+                self.assertEqual(scope("build", {}), scope(task, {}))
+        with contextlib.chdir(self.folder):
+            expected = (os.path.realpath("out"), "rust-target")
+            self.assertEqual(scope("build", {"CARGO_TARGET_DIR": "out"}), expected)
+            self.assertEqual(scope("build", {}, ["--target-dir", "out"]), expected)
+
+    def test_parallel_named_target_arguments(self):
+        for task, args in [
+            ("server", ["--test=room_summary_e2e", "--", "--nocapture"]),
+            ("build", ["-p", "af-desk-server", "--bin", "af-desk-server"]),
+            ("build", ["--package=af-protocol", "--lib", "--profile", "dev"]),
+            ("build", ["--manifest-path", "server-rs/Cargo.toml", "--offline", "--locked",
+                       "-p", "af-desk-server", "--bin=af-desk-server", "--features", "af-desk-server/test-support"]),
+        ]:
+            with self.subTest(task=task, args=args), \
+                    patch.object(sys, "argv", ["dev-check", "--parallel", task, *args]), \
+                    patch.dict(API, run=lambda *values, force: (*values, force)):
+                self.assertEqual(API["main"](), (task, args, 1800, True, False))
 
     def test_child_cannot_leak_a_lock_to_a_daemon(self):
         child = """
@@ -1680,6 +1716,18 @@ class RustEditLoopSettings(unittest.TestCase):
                 task, args = API["select_server_steps"]([f"server-rs/crates/{path}"])["steps"][0]
                 self.assertEqual(task, "server-check")
                 self.assertLessEqual({"af-diff-text", "af-review-gate", "af-factory-core", "af-desk-tools"}, set(args))
+
+    def test_changing_any_provider_capability_input_checks_the_gap_list(self):
+        adapter = "server-rs/crates/af-desk-server/src/providers/grok.rs"
+        with patch.dict(API, ROOT=self.REPO):
+            crates = API["server_workspace"]()
+        for path in (adapter, *API["CAPABILITY_GAP_INPUTS"]):
+            with self.subTest(path=path), patch.dict(API, ROOT=self.REPO, server_workspace=lambda: crates):
+                self.assertTrue((self.REPO / path).exists())
+                filters = [args for task, args in API["select_changed"]([path])[0]
+                           if task == "server" and args[:3] == ["-p", "af-desk-providers", "--lib"]]
+                self.assertEqual(len(filters), 1)
+                self.assertIn("providers::capability_gaps::", filters[0])
 
 
 class BuildFolders(unittest.TestCase):

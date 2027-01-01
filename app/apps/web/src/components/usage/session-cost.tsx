@@ -7,7 +7,7 @@ import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { usageKeys, useSessionUsage } from "./api";
-import { money, percent, tokens, totalTokens } from "./format";
+import { money, percent, resolveOutputTokens, resolveTotalsTokens, tokens } from "./format";
 
 export function useLiveSessionUsage(
   sessionId: string,
@@ -100,14 +100,14 @@ export function SessionTotalTokensText({
     return null;
   }
   const t = data.totals;
-  const cumulative = t.totalTokens ?? totalTokens(t);
+  const cumulative = resolveTotalsTokens(t);
   return (
     <span
       data-testid="details-total-tokens"
       className="tabular-nums"
       title={[
         tr("usage.cost.inputTokens", { count: tokens(t.inputTokens) }),
-        tr("usage.cost.outputTokens", { count: tokens(t.outputTokens) }),
+        tr("usage.cost.outputTokens", { count: tokens(resolveOutputTokens(t)) }),
         tr("usage.cost.cacheReads", { count: tokens(t.cacheReadTokens) }),
         tr("usage.cost.cacheWrites", { count: tokens(t.cacheWriteTokens) }),
       ].join(" · ")}
@@ -130,7 +130,7 @@ export function SessionCostChip({
   const { data } = useLiveSessionUsage(sessionId);
   if (!data || data.totals.turns === 0 || data.totals.usageStatus === "no_data") return null;
   const t = data.totals;
-  const cumulative = t.totalTokens ?? totalTokens(t);
+  const cumulative = resolveTotalsTokens(t);
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -151,7 +151,7 @@ export function SessionCostChip({
         <div className="font-medium">{costHeading(data)}</div>
         <div className="tabular-nums">
           {tr("usage.cost.inputTokens", { count: tokens(t.inputTokens) })} ·{" "}
-          {tr("usage.cost.outputTokens", { count: tokens(t.outputTokens) })}
+          {tr("usage.cost.outputTokens", { count: tokens(resolveOutputTokens(t)) })}
         </div>
         <div className="tabular-nums">
           {tr("usage.cost.cacheReads", { count: tokens(t.cacheReadTokens) })} ·{" "}
