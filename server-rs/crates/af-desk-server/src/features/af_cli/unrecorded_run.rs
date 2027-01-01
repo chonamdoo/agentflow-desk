@@ -35,7 +35,10 @@ pub fn unrecorded_run_notice(provider: SupportedProvider, blocked: Option<&str>)
 
 pub fn blocked_run_reason(name: &str, code: &str) -> String {
     match code {
-        "no_scope" => "실행 범위가 없어요. 이 작업을 중단한 뒤 다시 시도해 주세요.".to_string(),
+        "no_scope" => {
+            "실행 범위가 없어요. 컴퓨터에서 af scope init을 실행한 뒤, 이 작업을 중단하고 다시 시도해 주세요."
+                .to_string()
+        }
         "needs_interactive_session" => {
             "자동 권한 설정이 없어요. 터미널에서 이어 가거나, 중단한 뒤 다시 시도해 주세요."
                 .to_string()
