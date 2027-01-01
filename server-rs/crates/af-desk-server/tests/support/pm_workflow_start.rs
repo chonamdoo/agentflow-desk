@@ -225,19 +225,23 @@ async fn start_without_a_workflow_hands_over_the_requirements_of_the_task() {
     let record = pm_calls(
         &fx,
         &seeded,
-        "start with the project requirements",
+        "start beside the project requirements",
         json!([["own", "start_session", own]]),
     )
     .await;
     assert_ok_envelope(pm_entry(&record, "own"), "afdesk.pm-start-session/1");
+    let own_spec = task_spec_path(&fx, own_request);
     let starts = fx.af_start_lines();
     assert!(
         starts
             .last()
-            .is_some_and(|start| start.contains(" --spec .agent-flow/spec.md ")),
+            .is_some_and(|start| start.contains(&format!(" --spec {} ", own_spec.display()))),
         "{starts:?}"
     );
-    assert!(!task_spec_path(&fx, own_request).exists());
+    assert_eq!(
+        fs::read_to_string(own_spec).expect("own spec"),
+        "# implement the change\n\n- task: implement the change (verify: manual)\n"
+    );
 }
 
 #[cfg(target_os = "macos")]

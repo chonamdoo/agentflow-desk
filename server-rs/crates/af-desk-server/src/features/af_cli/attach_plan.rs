@@ -737,6 +737,7 @@ mod tests {
             "/wt/agy",
             "/wt/interactive",
             "/wt/ready",
+            "/wt/managed",
         ] {
             local.existing_worktrees.insert(wt.to_string());
         }
@@ -767,6 +768,7 @@ mod tests {
                         Some("interactive"),
                     ),
                     sample_card("card:11-ready", "IDLE", Some(HOST_A), Some("ready")),
+                    sample_card("card:12-managed", "IDLE", Some(HOST_A), Some("managed")),
                 ],
                 runs: vec![
                     sample_run(
@@ -806,6 +808,15 @@ mod tests {
                         "claude",
                         &["--permission-mode", "auto"],
                     ),
+                    BoardRun {
+                        worker_path: Some(WorkerPath::Managed),
+                        ..sample_run(
+                            "managed",
+                            Some(HOST_A),
+                            "claude",
+                            &["--permission-mode", "auto"],
+                        )
+                    },
                 ],
                 requests: vec![],
             }],
@@ -836,6 +847,7 @@ mod tests {
                 ("card:09-agy", "unsupported"),
                 ("card:10-interactive", "needs_interactive_session"),
                 ("card:11-ready", "attach"),
+                ("card:12-managed", "managed"),
             ]
         );
 

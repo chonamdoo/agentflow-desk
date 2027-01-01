@@ -3201,7 +3201,7 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
     let fx = Fx::start("refused-start").await;
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
-    let refusal = json!({ "refused": "dirty_base", "message": "commit your changes first" });
+    let refusal = json!({ "refused": "dirty_base", "message": "commit your changes first; password=hunter2hunter2" });
     let requested = json!({ "requested": "r", "origin": "card:app", "run": null });
     fs::write(
         fx.root.join("refusal.json"),
@@ -3224,6 +3224,34 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
         why.contains("dirty_base") && why.contains("commit your changes first"),
         "{why}"
     );
+    let stored_details = || {
+        fx.db()
+            .with_conn(|conn| {
+                let mut rows = conn.prepare(
+                    "SELECT failure_detail FROM pm_swarm_slices WHERE failure_code = 'dirty_base' ORDER BY rowid",
+                )?;
+                let details = rows.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(details.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("details")
+    };
+    let all_masked = |count: usize| {
+        let details = stored_details();
+        assert_eq!(details.len(), count, "{details:?}");
+        for detail in details {
+            assert!(
+                detail.contains("commit your changes first") && !detail.contains("hunter2"),
+                "{detail}"
+            );
+        }
+    };
+    all_masked(1);
+    let left_specs = || {
+        fs::read_dir(fx.root.join("data/pm-specs"))
+            .expect("specs")
+            .count()
+    };
+    assert_eq!(left_specs(), 0);
 
     let project_row = json!([{
         "id": desk.project_id,
@@ -3242,6 +3270,8 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
             is_second(view, "needs_review", Some("start_unknown"))
         })
         .await;
+    all_masked(2);
+    assert_eq!(left_specs(), 0);
     let reasons = |plan: Value| plan["data"]["rejected"][0]["reasons"].to_string();
     let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
     assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
