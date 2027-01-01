@@ -27,6 +27,7 @@ pub struct WorkflowTriggerEvent {
 pub struct WorkflowTriggerCursors {
     pub last_event_seq: i64,
     pub last_schedule_eval_ms: HashMap<String, i64>,
+    pub needs_event_replay: bool,
 }
 
 impl WorkflowTriggerCursors {
@@ -385,111 +386,148 @@ pub async fn evaluate_workflow_schedule_triggers(
     Ok(started)
 }
 
+const WORKFLOW_EVENT_REPLAY_BATCH_SIZE: i64 = 200;
+
 pub async fn replay_workflow_events_from_cursor(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     cursors: &mut WorkflowTriggerCursors,
     now_ms: i64,
 ) -> Result<Vec<String>, DbError> {
-    let since_seq = cursors.last_event_seq;
-    let db_load = Arc::clone(db);
-    let (max_scanned_seq, events) = run_db(&db_load, move |d| {
-        d.with_conn(|conn| {
-            let (mut records, timestamps) = {
-                let mut stmt = conn.prepare(
-                    "SELECT seq, session_id, type, payload, ts \
-                     FROM events \
-                     WHERE seq > ?1 \
-                     ORDER BY seq ASC LIMIT 200",
-                )?;
-                let rows = stmt.query_map([since_seq], |r| {
-                    let seq: i64 = r.get(0)?;
-                    let session_id: Option<String> = r.get(1)?;
-                    let event_type: String = r.get(2)?;
-                    let raw_payload: String = r.get(3)?;
-                    let ts: i64 = match r.get_ref(4)? {
-                        af_desk_db::rusqlite::types::ValueRef::Integer(n) => n,
-                        af_desk_db::rusqlite::types::ValueRef::Text(bytes) => {
-                            let s = std::str::from_utf8(bytes).unwrap_or("");
-                            s.parse::<i64>()
-                                .ok()
-                                .or_else(|| {
-                                    chrono::DateTime::parse_from_rfc3339(s)
-                                        .ok()
-                                        .map(|dt| dt.timestamp_millis())
-                                })
-                                .unwrap_or(0)
-                        }
-                        _ => 0,
-                    };
-                    let payload: Value =
-                        serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
-                    Ok((
-                        af_desk_db::models::EventRecord {
-                            seq,
-                            session_id,
-                            event_type,
-                            payload,
-                            ts: String::new(),
-                        },
-                        ts,
-                    ))
-                })?;
-                let mut recs = Vec::new();
-                let mut ts_list = Vec::new();
-                for row in rows {
-                    let (rec, ts) = row?;
-                    recs.push(rec);
-                    ts_list.push(ts);
-                }
-                (recs, ts_list)
-            };
-            let max_seq = records.last().map(|ev| ev.seq).unwrap_or(since_seq);
-            let keep =
-                af_desk_db::write_realtime::hydrate_event_payloads_on_conn(conn, &mut records)?;
-            let hydrated = records
-                .into_iter()
-                .zip(timestamps)
-                .zip(keep)
-                .filter_map(|((ev, ts), retained)| {
-                    retained.then_some((ev.seq, ev.event_type, ev.payload, ts))
-                })
-                .collect::<Vec<_>>();
-            Ok((max_seq, hydrated))
-        })
-    })
-    .await?;
-    let mut started = Vec::new();
-    for (seq, event_type, payload, ts) in events {
-        if seq > cursors.last_event_seq {
-            cursors.last_event_seq = seq;
+    let db_head = Arc::clone(db);
+    let target_seq = match run_db(&db_head, |d| d.head_seq()).await {
+        Ok(seq) => seq,
+        Err(err) => {
+            cursors.needs_event_replay = true;
+            return Err(err);
         }
-        let scope = payload
-            .get("projectId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let origin_run = payload
-            .get("workflowRunId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let mut runs = dispatch_workflow_event_trigger(
-            db,
-            realtime,
-            WorkflowTriggerEvent {
-                event_id: format!("db:{seq}"),
-                event_type,
-                scope_project_id: scope,
-                origin_workflow_run_id: origin_run,
-                payload,
-                occurred_at_ms: if ts > 0 { ts } else { now_ms },
-            },
-        )
-        .await?;
-        started.append(&mut runs);
+    };
+    let mut started = Vec::new();
+    while cursors.last_event_seq < target_seq {
+        let since_seq = cursors.last_event_seq;
+        let db_load = Arc::clone(db);
+        let load_res = run_db(&db_load, move |d| {
+            d.with_conn(|conn| {
+                let (mut records, timestamps) = {
+                    let mut stmt = conn.prepare(
+                        "SELECT seq, session_id, type, payload, ts \
+                         FROM events \
+                         WHERE seq > ?1 AND seq <= ?2 \
+                         ORDER BY seq ASC LIMIT ?3",
+                    )?;
+                    let rows = stmt.query_map(
+                        af_desk_db::rusqlite::params![
+                            since_seq,
+                            target_seq,
+                            WORKFLOW_EVENT_REPLAY_BATCH_SIZE
+                        ],
+                        |r| {
+                            let seq: i64 = r.get(0)?;
+                            let session_id: Option<String> = r.get(1)?;
+                            let event_type: String = r.get(2)?;
+                            let raw_payload: String = r.get(3)?;
+                            let ts: i64 = match r.get_ref(4)? {
+                                af_desk_db::rusqlite::types::ValueRef::Integer(n) => n,
+                                af_desk_db::rusqlite::types::ValueRef::Text(bytes) => {
+                                    let s = std::str::from_utf8(bytes).unwrap_or("");
+                                    s.parse::<i64>()
+                                        .ok()
+                                        .or_else(|| {
+                                            chrono::DateTime::parse_from_rfc3339(s)
+                                                .ok()
+                                                .map(|dt| dt.timestamp_millis())
+                                        })
+                                        .unwrap_or(0)
+                                }
+                                _ => 0,
+                            };
+                            let payload: Value =
+                                serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
+                            Ok((
+                                af_desk_db::models::EventRecord {
+                                    seq,
+                                    session_id,
+                                    event_type,
+                                    payload,
+                                    ts: String::new(),
+                                },
+                                ts,
+                            ))
+                        },
+                    )?;
+                    let mut recs = Vec::new();
+                    let mut ts_list = Vec::new();
+                    for row in rows {
+                        let (rec, ts) = row?;
+                        recs.push(rec);
+                        ts_list.push(ts);
+                    }
+                    (recs, ts_list)
+                };
+                let max_seq = records.last().map(|ev| ev.seq).unwrap_or(since_seq);
+                let keep =
+                    af_desk_db::write_realtime::hydrate_event_payloads_on_conn(conn, &mut records)?;
+                let hydrated = records
+                    .into_iter()
+                    .zip(timestamps)
+                    .zip(keep)
+                    .filter_map(|((ev, ts), retained)| {
+                        retained.then_some((ev.seq, ev.event_type, ev.payload, ts))
+                    })
+                    .collect::<Vec<_>>();
+                Ok((max_seq, hydrated))
+            })
+        })
+        .await;
+        let (max_scanned_seq, events) = match load_res {
+            Ok(batch) => batch,
+            Err(err) => {
+                cursors.needs_event_replay = true;
+                return Err(err);
+            }
+        };
+        if max_scanned_seq <= since_seq {
+            break;
+        }
+        for (seq, event_type, payload, ts) in events {
+            let scope = payload
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let origin_run = payload
+                .get("workflowRunId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let mut runs = match dispatch_workflow_event_trigger(
+                db,
+                realtime,
+                WorkflowTriggerEvent {
+                    event_id: format!("db:{seq}"),
+                    event_type,
+                    scope_project_id: scope,
+                    origin_workflow_run_id: origin_run,
+                    payload,
+                    occurred_at_ms: if ts > 0 { ts } else { now_ms },
+                },
+            )
+            .await
+            {
+                Ok(runs) => runs,
+                Err(err) => {
+                    cursors.needs_event_replay = true;
+                    return Err(err);
+                }
+            };
+            if seq > cursors.last_event_seq {
+                cursors.last_event_seq = seq;
+            }
+            started.append(&mut runs);
+        }
+        if max_scanned_seq > cursors.last_event_seq {
+            cursors.last_event_seq = max_scanned_seq;
+        }
     }
-    if max_scanned_seq > cursors.last_event_seq {
-        cursors.last_event_seq = max_scanned_seq;
-    }
+    cursors.needs_event_replay = false;
     Ok(started)
 }
 

@@ -961,6 +961,56 @@ impl WorkflowExecutor {
     }
 }
 
+async fn handle_workflow_live_event(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    cursors: &mut crate::workflow_runtime::triggers::WorkflowTriggerCursors,
+    ev: crate::event_hub::RealtimeEvent,
+    ev_now: i64,
+) -> bool {
+    if ev.seq > 0 && ev.seq <= cursors.last_event_seq && !cursors.needs_event_replay {
+        return false;
+    }
+    if ev.event_type == "bot.chat.message"
+        && ev
+            .payload
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .is_some_and(|cid| cid.starts_with("wf-run-") || cid.starts_with("webhook-"))
+    {
+        if !cursors.needs_event_replay && ev.seq > cursors.last_event_seq {
+            cursors.last_event_seq = ev.seq;
+        }
+        return false;
+    }
+    let origin_run = ev.payload.get("workflowRunId").and_then(Value::as_str);
+    let scope = ev.payload.get("projectId").and_then(Value::as_str);
+    match crate::workflow_runtime::triggers::dispatch_workflow_event_trigger(
+        db,
+        realtime,
+        crate::workflow_runtime::triggers::WorkflowTriggerEvent {
+            event_id: format!("db:{}", ev.seq),
+            event_type: ev.event_type,
+            scope_project_id: scope.map(ToString::to_string),
+            origin_workflow_run_id: origin_run.map(ToString::to_string),
+            payload: ev.payload,
+            occurred_at_ms: ev_now,
+        },
+    )
+    .await
+    {
+        Ok(_) => {
+            if !cursors.needs_event_replay && ev.seq > cursors.last_event_seq {
+                cursors.last_event_seq = ev.seq;
+            }
+        }
+        Err(_) => {
+            cursors.needs_event_replay = true;
+        }
+    }
+    true
+}
+
 pub fn spawn_workflow_runtime(
     db: Arc<DeskDb>,
     state: Arc<Batch3State>,
@@ -1128,41 +1178,23 @@ pub fn spawn_workflow_runtime(
                     }
                     match ev_res {
                         Ok(ev) => {
-                            if ev.seq > cursors.last_event_seq {
-                                cursors.last_event_seq = ev.seq;
-                            }
-                            if ev.event_type == "bot.chat.message"
-                                && ev
-                                    .payload
-                                    .get("conversationId")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|cid| {
-                                        cid.starts_with("wf-run-") || cid.starts_with("webhook-")
-                                    })
-                            {
-                                continue;
-                            }
-                            let origin_run = ev.payload.get("workflowRunId").and_then(Value::as_str);
-                            let scope = ev.payload.get("projectId").and_then(Value::as_str);
                             let ev_now = now_millis();
-                            let _ = crate::workflow_runtime::triggers::dispatch_workflow_event_trigger(
+                            if handle_workflow_live_event(
                                 &db,
                                 &realtime,
-                                crate::workflow_runtime::triggers::WorkflowTriggerEvent {
-                                    event_id: format!("db:{}", ev.seq),
-                                    event_type: ev.event_type.clone(),
-                                    scope_project_id: scope.map(ToString::to_string),
-                                    origin_workflow_run_id: origin_run.map(ToString::to_string),
-                                    payload: ev.payload.clone(),
-                                    occurred_at_ms: ev_now,
-                                },
+                                &mut cursors,
+                                ev,
+                                ev_now,
                             )
-                            .await;
-                            let ready = executor.list_ready_handoff_requests(50, ev_now).await;
-                            spawn_ready(&executor, &sem, &in_flight, ready);
+                            .await
+                            {
+                                let ready = executor.list_ready_handoff_requests(50, ev_now).await;
+                                spawn_ready(&executor, &sem, &in_flight, ready);
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             let now = now_millis();
+                            cursors.needs_event_replay = true;
                             let _ = crate::workflow_runtime::triggers::replay_workflow_events_from_cursor(
                                 &db,
                                 &realtime,
@@ -1338,5 +1370,83 @@ mod tests {
         let trace = db.list_workflow_steps(&run_id).expect("trace");
         assert_eq!(trace["workflowRun"]["status"], "NEEDS_YOU");
         assert_eq!(trace["handoffs"][0]["state"], "expired");
+    }
+
+    #[tokio::test]
+    async fn handle_workflow_live_event_keeps_cursor_when_replay_needed_or_dispatch_fails() {
+        use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = Arc::new(Batch4State::default());
+        let mut cursors = crate::workflow_runtime::triggers::WorkflowTriggerCursors::new();
+        cursors.last_event_seq = 10;
+
+        let block_reads = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let block_c = Arc::clone(&block_reads);
+        db.with_conn(|conn| {
+            let _ = conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if block_c.load(Ordering::SeqCst)
+                    && matches!(
+                        ctx.action,
+                        AuthAction::Read {
+                            table_name: "workflow_definitions",
+                            column_name: "workflow_id"
+                        }
+                    )
+                {
+                    return Authorization::Deny;
+                }
+                Authorization::Allow
+            }));
+            Ok(())
+        })
+        .expect("set authorizer");
+
+        let mk = |seq: i64, event_type: &str, payload: Value| crate::event_hub::RealtimeEvent {
+            seq,
+            event_type: event_type.to_string(),
+            bot_id: None,
+            session_id: None,
+            payload,
+        };
+
+        handle_workflow_live_event(&db, &rt, &mut cursors, mk(11, "noop.ev", json!({})), 100).await;
+        assert!(cursors.needs_event_replay);
+        assert_eq!(cursors.last_event_seq, 10);
+
+        block_reads.store(false, Ordering::SeqCst);
+        handle_workflow_live_event(&db, &rt, &mut cursors, mk(12, "noop.ev", json!({})), 100).await;
+        assert!(cursors.needs_event_replay);
+        assert_eq!(cursors.last_event_seq, 10);
+
+        handle_workflow_live_event(
+            &db,
+            &rt,
+            &mut cursors,
+            mk(
+                13,
+                "bot.chat.message",
+                json!({ "conversationId": "wf-run-123" }),
+            ),
+            100,
+        )
+        .await;
+        assert!(cursors.needs_event_replay);
+        assert_eq!(cursors.last_event_seq, 10);
+
+        cursors.needs_event_replay = false;
+        assert!(
+            !handle_workflow_live_event(&db, &rt, &mut cursors, mk(10, "noop.ev", json!({})), 100)
+                .await
+        );
+        assert_eq!(cursors.last_event_seq, 10);
+
+        assert!(
+            handle_workflow_live_event(&db, &rt, &mut cursors, mk(14, "noop.ev", json!({})), 100)
+                .await
+        );
+        assert_eq!(cursors.last_event_seq, 14);
     }
 }

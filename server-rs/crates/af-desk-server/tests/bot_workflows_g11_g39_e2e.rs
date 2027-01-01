@@ -5542,6 +5542,410 @@ async fn workflow_live_event_and_replay_fire_exactly_once_and_ignore_isolated_ch
     h.shutdown().await;
 }
 
+fn new_workflow_replay_test_db() -> std::sync::Arc<DeskDb> {
+    std::sync::Arc::new(
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+    )
+}
+
+fn create_event_workflow_on_db(db: &DeskDb, bot_name: &str) -> (String, i64) {
+    let bot = db
+        .create_bot(&json!({
+            "displayName": bot_name,
+            "role": "assistant",
+            "agentHarness": "claude",
+            "executionMode": "single_pass",
+        }))
+        .expect("bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    let wf = db
+        .create_bot_workflow_definition(
+            &bot_id,
+            &json!({
+                "name": "Replay Event WF",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "bot.chat.message" },
+                "skillIds": [],
+                "steps": [{ "kind": "ai", "stepName": "s1", "goalPrompt": "Handle", "outputKey": "out" }]
+            }),
+        )
+        .expect("wf");
+    let wf_id = wf["workflowId"].as_str().expect("wfId").to_string();
+    let created_at = wf["createdAt"].as_i64().expect("createdAt");
+    (wf_id, created_at)
+}
+
+fn insert_db_event(db: &DeskDb, event_type: &str, payload: &Value, ts: i64) -> i64 {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, ?1, ?2, ?3)",
+            af_desk_db::rusqlite::params![event_type, payload.to_string(), ts],
+        )?;
+        Ok(conn.last_insert_rowid())
+    })
+    .expect("insert event")
+}
+
+fn list_workflow_run_event_ids(db: &DeskDb, wf_id: &str) -> Vec<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT state_json FROM workflow_runs WHERE workflow_id = ?1 ORDER BY created_at ASC, workflow_run_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([wf_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|raw| {
+                let parsed: Value = serde_json::from_str(&raw).ok()?;
+                parsed["trigger"]["eventId"].as_str().map(ToString::to_string)
+            })
+            .collect())
+    })
+    .expect("list run event ids")
+}
+
+#[tokio::test]
+async fn workflow_runtime_loop_replays_500_event_backlog_and_skips_preboot() {
+    let db = new_workflow_replay_test_db();
+    let (wf_id, created_at) = create_event_workflow_on_db(&db, "bot-wf-backlog-500");
+    let preboot_seq = insert_db_event(
+        &db,
+        "bot.chat.message",
+        &json!({ "conversationId": "conv-preboot" }),
+        created_at + 1_000,
+    );
+    let temp_dir = std::env::temp_dir().join(format!(
+        "af-wf-backlog-500-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&temp_dir).expect("temp dir");
+    let b3 = std::sync::Arc::new(af_desk_server::routes_batch3::Batch3State::default());
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    af_desk_server::workflow_runtime::spawn_workflow_runtime(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&b3),
+        std::sync::Arc::clone(&rt),
+        temp_dir.clone(),
+        shutdown_rx,
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let target_offset = 221usize;
+    let mut burst = Vec::with_capacity(500);
+    let mut target_seq = 0i64;
+    for i in 1..=500usize {
+        if i == target_offset {
+            let payload = json!({ "conversationId": "conv-backlog" });
+            let seq = insert_db_event(&db, "bot.chat.message", &payload, created_at + 2_000);
+            target_seq = seq;
+            burst.push((seq, "bot.chat.message", payload));
+        } else {
+            let payload = json!({ "n": i });
+            let seq = insert_db_event(&db, "noop.backlog", &payload, created_at + 2_000);
+            burst.push((seq, "noop.backlog", payload));
+        }
+    }
+    let last_burst_seq = burst.last().map(|x| x.0).unwrap_or(0);
+    rt.last_broadcast_seq
+        .store(last_burst_seq, Ordering::Release);
+    let started_at = Instant::now();
+    for (seq, event_type, payload) in burst {
+        rt.publish_event(seq, event_type, None, None, payload);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if !list_workflow_run_event_ids(&db, &wf_id).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let elapsed_ms = started_at.elapsed().as_millis();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let event_ids = list_workflow_run_event_ids(&db, &wf_id);
+    let _ = shutdown_tx.send(true);
+    let _ = fs::remove_dir_all(&temp_dir);
+    assert!(
+        elapsed_ms < 10_000,
+        "500 event backlog replay elapsed too long: {elapsed_ms}ms"
+    );
+    assert_eq!(
+        event_ids,
+        vec![format!("db:{target_seq}")],
+        "expected exactly target event db:{target_seq} (preboot db:{preboot_seq} skipped), elapsed={elapsed_ms}ms"
+    );
+}
+
+#[tokio::test]
+async fn workflow_replay_handles_batch_boundaries_and_filtered_only_batch() {
+    let db = new_workflow_replay_test_db();
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let (wf_id, created_at) = create_event_workflow_on_db(&db, "bot-wf-boundaries");
+    let mut cursors = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let mut expected_ids = Vec::new();
+
+    for count in [200usize, 201usize, 400usize] {
+        let mut last_seq = 0i64;
+        for i in 1..=count {
+            if i == count {
+                last_seq = insert_db_event(
+                    &db,
+                    "bot.chat.message",
+                    &json!({ "conversationId": format!("conv-b-{count}") }),
+                    created_at + 1_000 + count as i64,
+                );
+                expected_ids.push(format!("db:{last_seq}"));
+            } else {
+                last_seq = insert_db_event(
+                    &db,
+                    "noop.boundary",
+                    &json!({ "n": i }),
+                    created_at + 1_000 + count as i64,
+                );
+            }
+        }
+        cursors.needs_event_replay = true;
+        let runs = af_desk_server::workflow_runtime::replay_workflow_events_from_cursor(
+            &db,
+            &rt,
+            &mut cursors,
+            created_at + 5_000,
+        )
+        .await
+        .expect("boundary replay");
+        assert_eq!(runs.len(), 1, "count={count}");
+        assert_eq!(cursors.last_event_seq, last_seq, "count={count}");
+        assert!(!cursors.needs_event_replay, "count={count}");
+    }
+
+    for i in 1..=200usize {
+        insert_db_event(
+            &db,
+            "agent.item.completed",
+            &json!({ "bodyOmitted": true, "sessionId": "missing-s", "itemId": format!("missing-{i}") }),
+            created_at + 2_000,
+        );
+    }
+    let after_filtered_seq = insert_db_event(
+        &db,
+        "bot.chat.message",
+        &json!({ "conversationId": "conv-after-filtered" }),
+        created_at + 3_000,
+    );
+    expected_ids.push(format!("db:{after_filtered_seq}"));
+    cursors.needs_event_replay = true;
+    let runs = af_desk_server::workflow_runtime::replay_workflow_events_from_cursor(
+        &db,
+        &rt,
+        &mut cursors,
+        created_at + 6_000,
+    )
+    .await
+    .expect("filtered batch replay");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(cursors.last_event_seq, after_filtered_seq);
+    assert!(!cursors.needs_event_replay);
+    assert_eq!(list_workflow_run_event_ids(&db, &wf_id), expected_ids);
+}
+
+#[tokio::test]
+async fn workflow_replay_stops_before_failed_event_and_retries_without_duplicate() {
+    use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let db = new_workflow_replay_test_db();
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let (wf_id, created_at) = create_event_workflow_on_db(&db, "bot-wf-retry");
+    let seq1 = insert_db_event(
+        &db,
+        "bot.chat.message",
+        &json!({ "conversationId": "conv-r1" }),
+        created_at + 1_000,
+    );
+    let seq2 = insert_db_event(
+        &db,
+        "bot.chat.message",
+        &json!({ "conversationId": "conv-r2" }),
+        created_at + 2_000,
+    );
+    let seq3 = insert_db_event(
+        &db,
+        "bot.chat.message",
+        &json!({ "conversationId": "conv-r3" }),
+        created_at + 3_000,
+    );
+
+    let saw_first_insert = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let denied_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_c = std::sync::Arc::clone(&saw_first_insert);
+    let deny_c = std::sync::Arc::clone(&denied_once);
+    db.with_conn(|conn| {
+        let _ = conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Insert {
+                    table_name: "workflow_runs"
+                }
+            ) {
+                saw_c.store(true, Ordering::SeqCst);
+            }
+            if saw_c.load(Ordering::SeqCst)
+                && matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "workflow_definitions",
+                        column_name: "workflow_id"
+                    }
+                )
+                && !deny_c.swap(true, Ordering::SeqCst)
+            {
+                return Authorization::Deny;
+            }
+            Authorization::Allow
+        }));
+        Ok(())
+    })
+    .expect("set authorizer");
+
+    let mut cursors = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let first = af_desk_server::workflow_runtime::replay_workflow_events_from_cursor(
+        &db,
+        &rt,
+        &mut cursors,
+        created_at + 4_000,
+    )
+    .await;
+    assert!(first.is_err(), "expected failure on second event");
+    assert!(cursors.needs_event_replay);
+    assert_eq!(cursors.last_event_seq, seq1);
+    assert_eq!(
+        list_workflow_run_event_ids(&db, &wf_id),
+        vec![format!("db:{seq1}")]
+    );
+
+    db.with_conn(|conn| {
+        let _ = conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        Ok(())
+    })
+    .expect("clear authorizer");
+
+    let retry_target_seq = db.head_seq().expect("head seq before retry");
+    let second = af_desk_server::workflow_runtime::replay_workflow_events_from_cursor(
+        &db,
+        &rt,
+        &mut cursors,
+        created_at + 5_000,
+    )
+    .await
+    .expect("retry replay");
+    assert_eq!(second.len(), 2);
+    assert!(!cursors.needs_event_replay);
+    assert_eq!(cursors.last_event_seq, retry_target_seq);
+    assert!(cursors.last_event_seq >= seq3);
+    assert_eq!(
+        list_workflow_run_event_ids(&db, &wf_id),
+        vec![
+            format!("db:{seq1}"),
+            format!("db:{seq2}"),
+            format!("db:{seq3}"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn workflow_live_failure_freezes_cursor_until_periodic_retry_and_dedups() {
+    use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let db = new_workflow_replay_test_db();
+    let (wf_id, created_at) = create_event_workflow_on_db(&db, "bot-wf-live-fail");
+    let temp_dir = std::env::temp_dir().join(format!(
+        "af-wf-live-fail-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&temp_dir).expect("temp dir");
+    let b3 = std::sync::Arc::new(af_desk_server::routes_batch3::Batch3State::default());
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    af_desk_server::workflow_runtime::spawn_workflow_runtime(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&b3),
+        std::sync::Arc::clone(&rt),
+        temp_dir.clone(),
+        shutdown_rx,
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let fail_payload = json!({ "conversationId": "conv-live-fail" });
+    let after_payload = json!({ "conversationId": "conv-live-after" });
+    let seq_fail = insert_db_event(&db, "bot.chat.message", &fail_payload, created_at + 1_000);
+    let seq_after = insert_db_event(&db, "bot.chat.message", &after_payload, created_at + 2_000);
+    rt.last_broadcast_seq.store(seq_after, Ordering::Release);
+
+    let block_reads = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let block_c = std::sync::Arc::clone(&block_reads);
+    db.with_conn(|conn| {
+        let _ = conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if block_c.load(Ordering::SeqCst)
+                && matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "workflow_definitions",
+                        column_name: "workflow_id"
+                    }
+                )
+            {
+                return Authorization::Deny;
+            }
+            Authorization::Allow
+        }));
+        Ok(())
+    })
+    .expect("set authorizer");
+
+    rt.publish_event(seq_fail, "bot.chat.message", None, None, fail_payload);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(list_workflow_run_event_ids(&db, &wf_id).is_empty());
+
+    block_reads.store(false, Ordering::SeqCst);
+    rt.publish_event(seq_after, "bot.chat.message", None, None, after_payload);
+
+    let live_deadline = Instant::now() + Duration::from_secs(2);
+    let mut ids = Vec::new();
+    while Instant::now() < live_deadline {
+        ids = list_workflow_run_event_ids(&db, &wf_id);
+        if !ids.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(ids, vec![format!("db:{seq_after}")]);
+
+    let retry_deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < retry_deadline {
+        ids = list_workflow_run_event_ids(&db, &wf_id);
+        if ids.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut final_ids = list_workflow_run_event_ids(&db, &wf_id);
+    final_ids.sort();
+    let _ = shutdown_tx.send(true);
+    db.with_conn(|conn| {
+        let _ = conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        Ok(())
+    })
+    .expect("clear authorizer");
+    let _ = fs::remove_dir_all(&temp_dir);
+    let mut expected = vec![format!("db:{seq_fail}"), format!("db:{seq_after}")];
+    expected.sort();
+    assert_eq!(final_ids, expected);
+}
+
 #[tokio::test]
 async fn workflow_real_runner_isolates_conversation_and_disables_deep_drill() {
     let h = TestHarness::start("real-wf-iso", HostMode::Normal).await;
