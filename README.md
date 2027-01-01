@@ -160,6 +160,8 @@ python3 tools/dev-check.py --parallel --wait 60 server -p af-protocol --test a2u
 python3 tools/dev-check.py --parallel --wait 60 web test/browser-viewport.test.ts
 python3 tools/dev-check.py --parallel --wait 60 android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py --parallel --wait 60 ios
+python3 tools/dev-check.py --parallel --wait 60 core -p af-git --lib
+python3 tools/dev-check.py core-build
 python3 tools/dev-check.py server --workspace
 python3 tools/dev-check.py changed
 python3 tools/dev-check.py changed main
@@ -177,7 +179,8 @@ python3 tools/dev-check.py changed-full main
   - `server-rs/`가 바뀌면 바뀐 크레이트와 그 크레이트를 쓰는 크레이트를 `cargo check --locked --tests`로 먼저 확인합니다. 이어서 바뀐 시험 파일(`tests/*.rs`, `tests/<이름>/main.rs`와 하위 파일 포함)은 그 파일의 시험을, 바뀐 `src/` 파일은 실제 모듈 경로(`#[path = "..."]` 포함)의 lib 시험(`#[test]`가 있을 때)과 이름이 같은 접두사의 통합 시험을 고릅니다. `tests/suite/all.rs`에 합쳐진 시험은 `--test all -- <모듈>::` 필터로 돌립니다. 고른 서버 시험의 통과 수가 0이면 실패로 끝냅니다.
   - 고를 시험이 없으면 `cargo check`만 실행하고 `af-dev-check-plan` JSON의 `check_only`와 `unmatched_server_files`에 남깁니다. `Cargo.toml`·`Cargo.lock`·`build.rs`·`migrations/`·`src/lib.rs`·`src/main.rs`·`tests/suite/all.rs`와 `design/`·`skills/`·`tests/`·분류 밖 경로(`tools/`·`.agent-flow/`·`.github/`·`deploy/`·`native/` 등) 변경은 `full_test_needed`와 `full_test_reasons`에 남깁니다. `tools/` 파일은 짝이 되는 `tools/test-<이름>` 파일을 `tool_tests`에 적습니다. 문서만 바뀐 경우를 빼고 실행할 명령이 0개이면 표준 오류에 알리고 실패합니다.
   - 표준 오류의 `af-dev-check-plan` JSON에는 `scope: "targeted"`, 고른 시험(`steps`), `skipped_full_server: true`, `tool_tests`, `merge_command: "python3 tools/dev-check.py changed-full"`이 들어갑니다.
-- `changed-full`은 병합 직전용입니다. 예전 `changed`처럼 영향받는 시험과 서버 전체 시험을 실행합니다.
+- `changed-full`은 병합 직전용입니다. 예전 `changed`처럼 영향받는 시험과 서버 전체 시험을 실행합니다. `core/`가 바뀌면 `core` 전체 시험을 맨 마지막에 실행합니다.
+- `core`·`core-build`는 `core/rust-toolchain.toml`의 1.97.0을 씁니다. `RUSTUP_TOOLCHAIN`을 지정해도 이 두 작업에서는 무시합니다. core 전체 로컬 검사는 `sh core/tools/local-ci.sh`입니다.
 - Android는 `testDebugUnitTest :core:agui:test :core:model:test :domain:test`로, 나머지는 각 명령의 기본 시험으로 실행합니다. `--wait`는 선택한 시험 전체의 대기 시간 합계에 적용합니다. `--force` 같은 옵션은 `changed`·`changed-full` 앞에 넣으세요. 기준이 `-`로 시작하면 거절합니다. 두 명령 모두 `--parallel`과 함께 쓸 수 없습니다. 시험마다 `changed`가 읽는 경로는 아래와 같습니다(`changed-full`은 `ios`·`android`·`gpui`에서 `server-rs/` 전체를, `server`에서 저장소 전체를 읽습니다).
 
   | 시험 | `changed`에서 읽는 경로 |

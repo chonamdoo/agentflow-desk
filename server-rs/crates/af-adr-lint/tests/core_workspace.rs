@@ -75,8 +75,20 @@ fn core_changes_run_core_lint_and_keep_the_secret_file_rule() {
     let (code, text) = lint(&root, &["--base", "main"]);
     assert_eq!(code, Some(1), "{text}");
     assert!(
-        text.contains(&format!("core saw --repo core {import}..HEAD")),
+        text.contains(&format!("core saw --repo core {import}\n")),
         "{text}"
     );
+
+    write(&root, "core/config/.env", "A=2\n");
+    let diff = Command::new("git")
+        .arg("diff")
+        .current_dir(&root)
+        .output()
+        .expect("git");
+    let patch = root.join("unstaged.diff");
+    fs::write(&patch, diff.stdout).expect("write");
+    let (code, text) = lint(&root, &["--diff-file", &patch.display().to_string()]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("core saw --repo core HEAD\n"), "{text}");
     let _ = fs::remove_dir_all(&root);
 }

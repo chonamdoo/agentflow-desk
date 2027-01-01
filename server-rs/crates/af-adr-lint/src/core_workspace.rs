@@ -25,9 +25,7 @@ pub(crate) fn check_core_diffs(
     for diff in core_diffs {
         check_secret_hygiene(diff, violations);
     }
-    let Some(target) = core_lint_target(repo_root, source)? else {
-        return Ok(());
-    };
+    let target = core_lint_target(repo_root, source)?;
     let output = Command::new("sh")
         .current_dir(repo_root)
         .args([CORE_LINT_SCRIPT, "--repo", "core", &target])
@@ -49,19 +47,18 @@ pub(crate) fn check_core_diffs(
     Ok(())
 }
 
-fn core_lint_target(repo_root: &Path, source: &DiffSource) -> Result<Option<String>, String> {
+fn core_lint_target(repo_root: &Path, source: &DiffSource) -> Result<String, String> {
     match source {
-        DiffSource::Staged => Ok(Some("--staged".to_string())),
+        DiffSource::Staged => Ok("--staged".to_string()),
         DiffSource::Range(range) => {
             validate_git_ref_arg(range, "--diff")?;
-            Ok(Some(range.clone()))
+            Ok(range.clone())
         }
-        DiffSource::DiffFile(_) => Ok(None),
+        DiffSource::DiffFile(_) => Ok("HEAD".to_string()),
         DiffSource::Base(base) => {
             validate_git_ref_arg(base, "--base")?;
             let merge_base = run_git(repo_root, &["merge-base", base, "HEAD"])?;
             let merge_base = merge_base.trim();
-            let range = format!("{merge_base}..HEAD");
             if run_git(
                 repo_root,
                 &[
@@ -72,8 +69,9 @@ fn core_lint_target(repo_root: &Path, source: &DiffSource) -> Result<Option<Stri
             )
             .is_ok()
             {
-                return Ok(Some(range));
+                return Ok(merge_base.to_string());
             }
+            let range = format!("{merge_base}..HEAD");
             let imported = run_git(
                 repo_root,
                 &[
@@ -86,7 +84,7 @@ fn core_lint_target(repo_root: &Path, source: &DiffSource) -> Result<Option<Stri
             )?;
             match imported.trim() {
                 "" => Err(format!("no earlier core tree to compare with in {range}")),
-                commit => Ok(Some(format!("{commit}..HEAD"))),
+                commit => Ok(commit.to_string()),
             }
         }
     }

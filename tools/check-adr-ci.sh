@@ -1009,7 +1009,17 @@ desk_server_test() {
   cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${DESK_SERVER_TEST_FEATURES[@]}" "$@"
 }
 
+core_changed_since_base() {
+  local merge_base
+  merge_base="$(git -C "$REPO_ROOT" merge-base "$BASE_REF" HEAD)" || return 0
+  ! git -C "$REPO_ROOT" diff --quiet "$merge_base" -- core/Cargo.toml core/Cargo.lock core/rust-toolchain.toml core/crates core/assets
+}
+
 run_stage_4() {
+  if core_changed_since_base; then
+    (cd "$REPO_ROOT/core" && env -u RUSTUP_TOOLCHAIN cargo clippy --workspace --all-targets --locked -- -D warnings)
+    (cd "$REPO_ROOT/core" && env -u RUSTUP_TOOLCHAIN cargo clippy -p af-cli --all-targets --locked --features test-seams -- -D warnings)
+  fi
   cargo clippy --manifest-path "$SERVER_MANIFEST" --workspace --tests --features "$DESK_SERVER_PKG/test-support" -- -D warnings
 }
 

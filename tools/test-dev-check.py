@@ -1079,9 +1079,11 @@ class CoreWorkspace(unittest.TestCase):
             self.assertEqual(json.loads(seen.read_text()), [real, None, f"{real}/target/.af-dev-check"])
 
     def test_core_changes_select_the_crates_that_use_them(self):
-        changed = ["core/crates/af-git/src/lib.rs", "core/assets/skills/qa/SKILL.md", "core/tests/conftest.py"]
+        changed = ["core/crates/af-git/src/lib.rs", "core/assets/skills/qa/SKILL.md", "core/tests/conftest.py",
+                   "core/assets/schemas/review-verdict.schema.json"]
         for files, users, others in [(changed[:1], {"af-git", "af-cli"}, {"af-decl"}),
-                                     (changed[1:2], {"af-install", "af-cli"}, {"af-git"})]:
+                                     (changed[1:2], {"af-install", "af-cli"}, {"af-git", "af-review"}),
+                                     (changed[3:], {"af-install", "af-review", "af-cli"}, {"af-git"})]:
             steps, info = API["select_changed"](files)
             self.assertEqual(steps[-1][0], "core")
             self.assertLessEqual(users, set(steps[-1][1]))

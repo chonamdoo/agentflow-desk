@@ -113,6 +113,7 @@ LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 NIGHTLY_TASKS = ("server", "server-check", "gpui")
 CORE_TASKS = ("core", "core-build")
 CORE_EMBEDDED_ASSETS = "core/assets"
+CORE_REVIEW_SCHEMAS = "core/assets/schemas"
 COUNTED_TASKS = ("server", "gpui", "core")
 ISOLATED_TASKS = (*NIGHTLY_TASKS, "core")
 NIGHTLY_THREADS_CAP = 8
@@ -1548,6 +1549,8 @@ def changed_core_packages(files):
         found = {"af-install"} & set(crates)
     else:
         found = set()
+    if any(covers(CORE_REVIEW_SCHEMAS, path) for path in files):
+        found |= {"af-review"} & set(crates)
     for path in files:
         parts = Path(path).parts
         if len(parts) > 3 and parts[:2] == ("core", "crates") and parts[2] in by_dir:
@@ -2794,7 +2797,7 @@ def run_changed(args, wait, force):
 def run_changed_full(args, wait, force):
     global _ACTIVE_CALL
     files = changed_files(args[0] if args else "origin/main")
-    plan = select(files)
+    plan = sorted(select(files), key=lambda task: task in CORE_TASKS)
     print(json.dumps({
         "event": "af-dev-check-plan",
         "timestamp": int(time.time()),
