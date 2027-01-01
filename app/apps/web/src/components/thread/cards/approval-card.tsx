@@ -293,9 +293,11 @@ function ActionApprovalCard({
             ? t("approval.approvedOnce")
             : item.decision === "allow_session"
               ? t("approval.alwaysAllowedSession")
-              : item.decision === "deny"
-                ? t("approval.denied")
-                : t("approval.cancelled")}
+              : item.reason === "provider_timeout"
+                ? t("approval.providerTimedOut", { provider: session?.provider ?? "CLI" })
+                : item.decision === "deny"
+                  ? t("approval.denied")
+                  : t("approval.cancelled")}
           {item.decidedBy && item.decidedBy !== "user"
             ? ` ${t("approval.decidedBy", { actor: item.decidedBy })}`
             : ""}

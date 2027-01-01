@@ -342,6 +342,7 @@ export const enShell = {
   "approval.alwaysAllowedSession": "Always allowed this session",
   "approval.denied": "Denied",
   "approval.cancelled": "Cancelled",
+  "approval.providerTimedOut": "Timed out, so {provider} cancelled it",
   "approval.decidedBy": "by {actor}",
   "approval.sendFailed": "Couldn't send the decision",
   "approval.toolLabel": "Tool",

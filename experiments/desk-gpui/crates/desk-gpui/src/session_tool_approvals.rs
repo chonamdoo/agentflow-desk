@@ -479,6 +479,7 @@ fn settled_without_answer(
         ToolApprovalStatus::Expired => {
             let reason = match now.decision_reason.as_deref() {
                 Some("expired") => Some("승인 시간 지남"),
+                Some("provider_timeout") => Some("시간이 지나 CLI가 취소"),
                 Some("estop_active") => Some("전체 정지"),
                 Some("turn_cancelled") => Some("대화 멈춤"),
                 Some("server_restarted") => Some("서버 다시 시작"),

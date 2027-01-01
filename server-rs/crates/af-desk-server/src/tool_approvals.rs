@@ -37,6 +37,7 @@ pub const MIN_TOOL_APPROVAL_TTL_MS: u64 = 100;
 pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 900_000;
 pub const TOOL_APPROVAL_TTL_ENV_VAR: &str = "AFDESK_TOOL_APPROVAL_TTL_MS";
 const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const PROVIDER_TIMEOUT_REASON: &str = "provider_timeout";
 
 const MAX_USER_QUESTIONS: usize = 16;
 const MAX_USER_QUESTION_OPTIONS: usize = 24;
@@ -310,6 +311,11 @@ pub struct TurnToolApprovalContext {
     pub execution_cwd: Option<PathBuf>,
 }
 
+pub struct CliPatience {
+    pub limit: Option<Duration>,
+    pub gave_up: oneshot::Receiver<()>,
+}
+
 pub async fn resolve_public_project_id(
     db: &Arc<DeskDb>,
     stored_project_id: Option<&str>,
@@ -328,6 +334,16 @@ impl TurnToolApprovalContext {
         &self,
         input: LiveToolApprovalInput<'_>,
         cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> ToolApprovalVerdict {
+        self.request_approval_while_cli_waits(input, cancel_rx, None)
+            .await
+    }
+
+    pub async fn request_approval_while_cli_waits(
+        &self,
+        input: LiveToolApprovalInput<'_>,
+        cancel_rx: Option<watch::Receiver<bool>>,
+        patience: Option<CliPatience>,
     ) -> ToolApprovalVerdict {
         if cancel_rx.as_ref().is_some_and(|stop| *stop.borrow()) {
             return ToolApprovalVerdict::Cancelled;
@@ -353,7 +369,13 @@ impl TurnToolApprovalContext {
             input.tool_input,
         );
         let now = Utc::now();
-        let expires_at = now + self.broker.effective_ttl();
+        let card_ttl = self.broker.effective_ttl();
+        let cli_limit = patience
+            .as_ref()
+            .and_then(|patience| patience.limit)
+            .filter(|limit| *limit < card_ttl);
+        let expires_at = now + cli_limit.unwrap_or(card_ttl);
+        let timeout_reason = cli_limit.map_or("expired", |_| PROVIDER_TIMEOUT_REASON);
         let approval_id = format!("tapp-{}", new_uuid());
         let (registration, waiter_rx) = self.broker.register_waiter(
             &approval_id,
@@ -422,11 +444,13 @@ impl TurnToolApprovalContext {
             Signalled,
             TimedOut,
             Cancelled,
+            CliGaveUp,
         }
         let lease_limit_pause = self.pause_lease_limit();
         let wait_outcome = tokio::select! {
             biased;
             _ = wait_opt_cancel(cancel_rx) => WaitOutcome::Cancelled,
+            () = wait_cli_gave_up(patience) => WaitOutcome::CliGaveUp,
             _ = waiter_rx => WaitOutcome::Signalled,
             () = wait_until(expires_at) => WaitOutcome::TimedOut,
         };
@@ -440,10 +464,17 @@ impl TurnToolApprovalContext {
                 return ToolApprovalVerdict::Cancelled;
             }
             WaitOutcome::TimedOut => {
-                self.expire_and_notify(&created.approval_id, "expired")
+                self.expire_and_notify(&created.approval_id, timeout_reason)
                     .await;
                 return ToolApprovalVerdict::Deny {
                     message: "Tool approval request expired without a response".to_string(),
+                };
+            }
+            WaitOutcome::CliGaveUp => {
+                self.expire_unconsumed_and_notify(&created.approval_id, PROVIDER_TIMEOUT_REASON)
+                    .await;
+                return ToolApprovalVerdict::Deny {
+                    message: "The CLI stopped waiting for this approval".to_string(),
                 };
             }
             WaitOutcome::Signalled => {}
@@ -860,6 +891,15 @@ async fn wait_until(deadline: DateTime<Utc>) {
     while let Ok(left) = (deadline - Utc::now()).to_std() {
         tokio::time::sleep(left.min(EXPIRY_CHECK_INTERVAL)).await;
     }
+}
+
+async fn wait_cli_gave_up(patience: Option<CliPatience>) {
+    if let Some(patience) = patience
+        && patience.gave_up.await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 async fn wait_opt_cancel(rx: Option<watch::Receiver<bool>>) {
