@@ -53,6 +53,7 @@ use serde_json::{Map, Value, json};
 
 use crate::gitctl::{Ctl, Mode};
 use crate::review_excerpt;
+use crate::review_unavailable::{self, Cause, Diagnosis, Observed};
 use crate::store::{RunDir, RunLock};
 use crate::verify::{self, Context};
 use crate::{VERSION, decl};
@@ -100,6 +101,7 @@ struct Collected {
     /// §35 18: the classification excerpt kept beside the diagnostic copy.
     excerpt: Option<Vec<u8>>,
     output: Option<Vec<u8>>,
+    diagnosis: Option<Diagnosis>,
     call: Map<String, Value>,
 }
 
@@ -275,11 +277,15 @@ impl SeededLogin {
         if keyed {
             return None;
         }
-        let source = std::env::var_os("CODEX_HOME")
+        let source = Self::codex_source()?;
+        Self::seed(&source.join(Self::FILE), &provider_home.join(".codex"))
+    }
+
+    fn codex_source() -> Option<PathBuf> {
+        std::env::var_os("CODEX_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))?;
-        Self::seed(&source.join(Self::FILE), &provider_home.join(".codex"))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
     }
 
     fn seed(original: &Path, dir: &Path) -> Option<Self> {
@@ -299,6 +305,12 @@ impl SeededLogin {
             original: original.to_owned(),
             copied_digest: sha256_hex(&bytes),
         })
+    }
+
+    fn secrets(&self) -> Vec<String> {
+        fs::read(self.dir.join(Self::FILE))
+            .map(|bytes| review_unavailable::login_secrets(&bytes))
+            .unwrap_or_default()
     }
 
     /// Write a refreshed copy back (temp file + rename next to the original)
@@ -365,6 +377,25 @@ pub fn pinned(record: &KitRecord) -> Vec<Pinned> {
         });
     }
     out
+}
+
+pub fn credentialed(provider: &str) -> bool {
+    let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+    let filled = |path: &Path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
+    if launch::auth_env(provider).iter().any(|k| set(k).is_some()) {
+        return true;
+    }
+    match provider {
+        "codex" => {
+            SeededLogin::codex_source().is_some_and(|dir| filled(&dir.join(SeededLogin::FILE)))
+        }
+        "claude" => {
+            set("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST").is_some()
+                && set("CLAUDE_SESSION_INGRESS_TOKEN_FILE")
+                    .is_some_and(|path| filled(Path::new(&path)))
+        }
+        _ => false,
+    }
 }
 
 /// The `execution.reviewers[]` rules of a resolved profile.
@@ -892,7 +923,7 @@ fn materialize(
 /// What [`run`] appended.
 pub struct Ran {
     pub appended: Vec<u64>,
-    pub unauthenticated: Vec<String>,
+    pub diagnoses: Vec<Diagnosis>,
     pub busy: bool,
     pub deferred: bool,
     pub timed_out: bool,
@@ -902,7 +933,7 @@ impl Ran {
     fn plain(appended: Vec<u64>, busy: bool, deferred: bool) -> Self {
         Self {
             appended,
-            unauthenticated: Vec::new(),
+            diagnoses: Vec::new(),
             busy,
             deferred,
             timed_out: false,
@@ -912,7 +943,7 @@ impl Ran {
     fn timed_out(appended: Vec<u64>) -> Self {
         Self {
             appended,
-            unauthenticated: Vec::new(),
+            diagnoses: Vec::new(),
             busy: false,
             deferred: false,
             timed_out: true,
@@ -2019,7 +2050,6 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         .and_then(|ctl| ctl.request_for_run(cx.run).cloned());
     let backend = backend();
     let mut results: Vec<Collected> = Vec::new();
-    let mut unauthenticated: Vec<String> = Vec::new();
     let mut superseded = false;
     let mut refused: Option<Fail> = None;
     let mut leaf_cleanup_failed = false;
@@ -2048,17 +2078,25 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         // Codex's per-response token split, read from the job's own rollout
         // before its home is released (the stderr total stays as before).
         let mut codex_rollout: Option<af_host::usage::HostUsage> = None;
+        let mut refusal: Option<&'static str> = None;
+        let mut secrets: Vec<String> = launch::auth_env(&slot.reviewer.provider)
+            .iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .collect();
         let outcome = match (&materialized, &written, &diff) {
             (Ok(()), Ok(()), Ok(_)) => {
                 let scratch = base_dir.join(format!("scratch-{}", slot.reviewer.provider));
                 let home = base_dir.join(format!("home-{}", slot.reviewer.provider));
                 let made = fs::create_dir_all(&scratch).and_then(|()| fs::create_dir_all(&home));
                 let handed = made
-                    .ok()
-                    .and_then(|()| reviewer_handed(&base_dir, &slot.reviewer.provider).ok());
+                    .map_err(|_| "reviewer_home_unwritable")
+                    .and_then(|()| reviewer_handed(&base_dir, &slot.reviewer.provider));
                 match handed {
-                    None => None,
-                    Some((handed_env, read_files, session)) => {
+                    Err(why) => {
+                        refusal = Some(why);
+                        None
+                    }
+                    Ok((handed_env, read_files, session)) => {
                         let mut input_files = vec![prefix_file.clone(), suffix_file.clone()];
                         input_files.extend(read_files);
                         let mut profile = af_sandbox::reviewer_profile(
@@ -2151,6 +2189,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             None
                         };
                         if let Some(l) = &login {
+                            secrets.extend(l.secrets());
                             profile
                                 .env
                                 .push(("CODEX_HOME".into(), l.dir.to_string_lossy().into_owned()));
@@ -2297,6 +2336,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             }
                         };
                         if let Some(l) = login {
+                            secrets.extend(l.secrets());
                             // The home is this job's alone and the provider has
                             // exited: the window is open-ended (a second-truncated
                             // end would drop the last second's responses).
@@ -2336,21 +2376,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let wall_ended = crate::now_rfc3339();
         // Judged only when the process ended by itself, cleanly, with its
         // whole group gone and nothing left behind (#33·#244·#246).
-        let clean = outcome.as_ref().is_some_and(|o| {
-            o.exit_code == Some(0)
-                && o.signal.is_none()
-                && !o.timed_out
-                && !o.unreaped
-                && !o.escaped
-                && !o.output_truncated
-                && o.spawn_errno.is_none()
-        });
-        if !clean
-            && let Some(o) = outcome.as_ref()
-            && launch::unauthenticated(&slot.reviewer.provider, &o.stdout, &o.stderr)
-        {
-            unauthenticated.push(slot.reviewer.provider.clone());
-        }
+        let clean = outcome
+            .as_ref()
+            .is_some_and(review_unavailable::ended_cleanly);
         // A reviewer whose output holds the host session's credential is never
         // kept (Stage 3 D2 follow-up): no text, no copy, `unavailable`, and no
         // string read from that output reaches a fact — the model name from
@@ -2459,6 +2487,17 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 Some(verify::rec("evidence.review", payload))
             }
         };
+        let diagnosis = (verdict == "unavailable").then(|| {
+            review_unavailable::diagnose(
+                &slot.reviewer.provider,
+                &Observed {
+                    outcome: outcome.as_ref(),
+                    refusal,
+                    leaked,
+                    secrets: &secrets,
+                },
+            )
+        });
         let excerpt = outage
             .as_ref()
             .map(|obs| match slot.reviewer.provider.as_str() {
@@ -2531,6 +2570,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             provider_error,
             excerpt,
             output: review_text,
+            diagnosis,
             call,
         });
     }
@@ -2629,7 +2669,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         claim.release_under_lock(&lock);
         return Ok(Ran::plain(appended, false, false));
     }
-    for done in results {
+    let mut diagnoses = Vec::new();
+    for mut done in results {
         if let Some(error) = done.provider_error {
             let seqs = verify::append_held(cx.dir, &lock, cx.run, vec![error], &[None])?;
             keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
@@ -2650,7 +2691,21 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                     .dir
                     .write_in(&lock, "review", &format!("{seq}.txt"), &out);
             }
+            if let (Some(seq), Some(diagnosis)) = (seq.first(), done.diagnosis.take()) {
+                let _ = cx.dir.write_in(
+                    &lock,
+                    "review",
+                    &review_unavailable::file_name(*seq),
+                    &diagnosis.bytes(),
+                );
+                diagnoses.push(diagnosis);
+            }
             appended.extend(seq);
+        }
+        if let Some(diagnosis) = done.diagnosis.take()
+            && diagnosis.cause == Cause::NotAuthenticated
+        {
+            diagnoses.push(diagnosis);
         }
         appended.extend(verify::append_held(
             cx.dir,
@@ -2674,7 +2729,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         appended,
         busy: false,
         deferred: false,
-        unauthenticated,
+        diagnoses,
         timed_out: false,
     })
 }

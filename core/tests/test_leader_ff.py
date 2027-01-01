@@ -102,6 +102,23 @@ def test_leader_ff_with_two_runs_is_atomic_or_skipped(af_bin: Path, tmp_path: Pa
     assert shas[_head(rp2)] is moved[0]
 
 
+def test_a_second_run_takes_its_own_spec_after_the_first_one_was_merged(af_bin: Path, tmp_path: Path):
+    """원장 #162 — 유지(초기 SPEC 무승인 baseline) — 설계 §6(개정 2027-01-02, agentflow-desk#5168): 첫 run이 커밋한 `.agent-flow/spec.md`가 leader에 합쳐진 뒤에도 두 번째 `start --spec`은 자기 요구사항을 rev 1 baseline으로 쓰고 done까지 가며, leader의 spec은 그 run의 것이 된다."""
+    rp, a = _setup(af_bin, tmp_path)
+    _, result = rh.to_review(rp, a, _env(tmp_path))
+    assert vh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    assert rp.git("show", f"HEAD:{sh.SPEC_PATH}").strip() == rh.SPEC.strip()
+    b = _second(rp)
+    second = rh.SPEC.replace("adds a flag", "adds a second flag")
+    assert (sh.ws_of(b) / sh.SPEC_PATH).read_text() == second
+    base = sh.one(rp, b["run"], "spec.baselined")
+    assert base["rev"] == 1 and "adds a second flag" in str(base)
+    vh.work(rp, b, {"second.txt": "y\n"})
+    result = vh.cont(rp, b, extra_env=_env(tmp_path))
+    assert vh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    assert rp.git("show", f"HEAD:{sh.SPEC_PATH}").strip() == second.strip()
+
+
 def test_leader_ff_never_is_the_default_and_leaves_the_leader_untouched(af_bin: Path, tmp_path: Path):
     """원장 #225 — 유지(leader ff는 사용자 선택, 기본 `never`) — 설계 §7.4·§21: team 선언이 없으면 `policy.pinned.leader_ff`는 `never`이고 `done` 뒤 leader 브랜치·작업 트리가 그대로이며 `leader_ff.skipped`도 없다."""
     rp, a = _setup(af_bin, tmp_path, team=None)

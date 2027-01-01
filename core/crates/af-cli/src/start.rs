@@ -5600,10 +5600,13 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, ctx: &Ctx) -> R<()>
         }
         Err(e) => return Err(unsafe_dir(e)),
     };
+    let create_flags =
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut replacing = false;
     let fd = match rustix::fs::openat(
         &agent_flow,
         "spec.md",
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        create_flags,
         Mode::from_raw_mode(0o644),
     ) {
         Ok(fd) => fd,
@@ -5611,6 +5614,16 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, ctx: &Ctx) -> R<()>
         // with exactly these bytes is this run's SPEC as it stands — nothing
         // is written and nothing journaled (an undo never touches it).
         Err(rustix::io::Errno::EXIST) if same_spec(&agent_flow, spec) => return Ok(()),
+        Err(rustix::io::Errno::EXIST) if !journal.reuse && plain_file(&agent_flow, "spec.md") => {
+            replacing = true;
+            rustix::fs::openat(
+                &agent_flow,
+                SPEC_REPLACEMENT,
+                create_flags,
+                Mode::from_raw_mode(0o644),
+            )
+            .map_err(|e| io_fail(".agent-flow/spec.md", e.into()))?
+        }
         Err(e) => {
             return Err(if e == rustix::io::Errno::EXIST {
                 fail(
@@ -5627,9 +5640,23 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, ctx: &Ctx) -> R<()>
         }
     };
     let mut file = fs::File::from(fd);
-    if let Err(e) = file.write_all(spec).and_then(|()| file.sync_all()) {
+    let created = if replacing {
+        SPEC_REPLACEMENT
+    } else {
+        "spec.md"
+    };
+    let written = file
+        .write_all(spec)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            if replacing {
+                rustix::fs::renameat(&agent_flow, SPEC_REPLACEMENT, &agent_flow, "spec.md")?;
+            }
+            Ok(())
+        });
+    if let Err(e) = written {
         // This process created it (`O_EXCL`): a partial SPEC goes with it.
-        let _ = rustix::fs::unlinkat(&agent_flow, "spec.md", rustix::fs::AtFlags::empty());
+        let _ = rustix::fs::unlinkat(&agent_flow, created, rustix::fs::AtFlags::empty());
         return Err(io_fail(".agent-flow/spec.md", e));
     }
     // The digest is journaled only after the `O_EXCL` create and the write
@@ -5642,6 +5669,14 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, ctx: &Ctx) -> R<()>
         std::process::abort();
     }
     Ok(())
+}
+
+const SPEC_REPLACEMENT: &str = "spec.md.start";
+
+fn plain_file(dir: &rustix::fd::OwnedFd, name: &str) -> bool {
+    use rustix::fs::{AtFlags, FileType, statat};
+    statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_file())
 }
 
 /// Whether `<ws>/.agent-flow/spec.md` (under the already opened directory

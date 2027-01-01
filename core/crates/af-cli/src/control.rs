@@ -27,6 +27,7 @@ const MAX_BUDGET_SECS: u64 = 86_400;
 const GUARD_MAX_AGE_NS: u64 = 150 * 1_000_000_000;
 const GUARD_LOOP_MAX_SECS: u64 = 120;
 const MAX_OWNER_BYTES: u64 = 64 * 1024;
+pub const MAX_PINNED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
