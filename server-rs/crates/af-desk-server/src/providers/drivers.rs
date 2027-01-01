@@ -43,7 +43,7 @@ use crate::providers::agy::process_agy_auth_records;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
     CLAUDE_SESSION_NOT_FOUND_SIGNATURES, ingest_claude_value, is_claude_terminal_record,
-    matches_claude_session_not_found_signature, parse_claude_output,
+    matches_claude_session_not_found_signature, missing_resume_class_b, parse_claude_output,
 };
 use crate::providers::codex::{
     CODEX_SESSION_NOT_FOUND_SIGNATURES, archive_codex_thread, codex_assistant_message_text,
@@ -1383,6 +1383,14 @@ where
                 &stderr_text,
                 resume_requested,
                 CLAUDE_SESSION_NOT_FOUND_SIGNATURES,
+            );
+            err = missing_resume_class_b::annotate_if_matched(
+                provider_label,
+                err,
+                &spawn.args,
+                &stderr_text,
+                resume_requested,
+                crate::mcp_schema_compat::is_class_b_disabled(),
             );
             err.usage = usage.map(Box::new);
             Err(err)
