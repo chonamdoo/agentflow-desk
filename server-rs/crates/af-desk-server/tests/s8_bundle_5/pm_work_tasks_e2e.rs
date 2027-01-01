@@ -5988,6 +5988,12 @@ async fn task_changes_wake_their_pm_once_and_a_restart_gathers_the_missed_ones()
     fx.rule("오래 걸리는 일", json!([{ "hold": "pm" }]));
     fx.say(&desk.pm, "오래 걸리는 일").await;
     fx.held("pm").await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "continueAfterRestart": false } })),
+    )
+    .await;
     fx.restart().await;
     fx.gather_for(Duration::from_millis(300));
     fx.until_status(&desk, &[("cut", "paused", Some("server_restarted"))])
