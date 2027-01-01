@@ -49,7 +49,7 @@ pub fn from_item(value: &Value) -> Option<CompletionCheckItem> {
 
 pub fn title(item: &CompletionCheckItem, lang: NaraDisplayLang) -> &'static str {
     match item.tone() {
-        CompletionCheckTone::Passed => lang.text("검사 통과", "Checks passed"),
+        CompletionCheckTone::Passed => lang.text("검사 명령 통과", "Check commands passed"),
         CompletionCheckTone::Failed => lang.text("검사 실패", "Checks failed"),
         CompletionCheckTone::Active => match item.state.as_deref() {
             Some("check_pending") => lang.text("검사 대기 중", "Check pending"),
@@ -60,6 +60,16 @@ pub fn title(item: &CompletionCheckItem, lang: NaraDisplayLang) -> &'static str 
         },
         CompletionCheckTone::NotRun => lang.text("실행하지 못함", "Could not run"),
     }
+}
+
+pub fn behavior_label(item: &CompletionCheckItem, lang: NaraDisplayLang) -> Option<&'static str> {
+    if item.state.as_deref() != Some("reported") {
+        return None;
+    }
+    Some(match item.behavior_check.as_deref() {
+        Some("confirmed") => lang.text("동작 확인", "Behavior confirmed"),
+        _ => lang.text("동작 확인 안 됨", "Behavior not confirmed"),
+    })
 }
 
 pub fn status_badge_spec(
@@ -256,6 +266,9 @@ pub fn plain_text(item: &CompletionCheckItem, lang: NaraDisplayLang) -> String {
         title(item, lang),
         returns_summary(item, lang)
     )];
+    if let Some(behavior) = behavior_label(item, lang) {
+        lines.push(behavior.to_string());
+    }
     if let Some(reason) = reason_text(item, lang) {
         lines.push(reason);
     }
@@ -285,6 +298,7 @@ pub fn render_card(
     palette: &ThemePalette,
 ) -> Div {
     let (glyph, badge, tone) = status_badge_spec(item, lang);
+    let behavior = behavior_label(item, lang);
     let reason = reason_text(item, lang);
     let approval_hint = web_approval_hint(item, lang);
     let usage_line = usage_text(item, usage, lang);
@@ -335,6 +349,16 @@ pub fn render_card(
                         .child(returns_summary(item, lang)),
                 ),
         )
+        .when_some(behavior, |card, label| {
+            card.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(label),
+            )
+        })
         .when_some(reason, |card, text| {
             card.child(
                 div()
@@ -443,8 +467,23 @@ mod tests {
             "autoTurnIds": []
         }))
         .expect("passed");
-        assert_eq!(title(&passed, NaraDisplayLang::Ko), "검사 통과");
-        assert_eq!(title(&passed, NaraDisplayLang::En), "Checks passed");
+        assert_eq!(title(&passed, NaraDisplayLang::Ko), "검사 명령 통과");
+        assert_eq!(title(&passed, NaraDisplayLang::En), "Check commands passed");
+        for (state, behavior_check, expected) in [
+            ("reported", None, Some("동작 확인 안 됨")),
+            ("reported", Some("agent_said_so"), Some("동작 확인 안 됨")),
+            ("reported", Some("confirmed"), Some("동작 확인")),
+            ("check_running", Some("confirmed"), None),
+        ] {
+            let item = from_item(&json!({
+                "kind": "completion_check",
+                "chainId": "cc-b",
+                "state": state,
+                "behaviorCheck": behavior_check
+            }))
+            .expect("behavior");
+            assert_eq!(behavior_label(&item, NaraDisplayLang::Ko), expected);
+        }
         assert_eq!(usage_text(&passed, None, NaraDisplayLang::Ko), None);
 
         let failed = from_item(&json!({

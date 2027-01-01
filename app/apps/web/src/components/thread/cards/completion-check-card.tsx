@@ -25,6 +25,7 @@ const CompletionCheckDataSchema = z.object({
   reason: z.string().nullable().optional(),
   stoppedBy: z.string().nullable().optional(),
   stopDetail: z.string().nullable().optional(),
+  behaviorCheck: z.string().nullable().optional(),
   returnedCount: z.int().nonnegative().default(0),
   maxReturns: z.int().nonnegative().default(3),
   commandsHash: z.string().optional(),
@@ -84,7 +85,7 @@ function resolveStateDisplay(
   const state = data.state ?? "";
   if (state === "reported") {
     if (data.status === "passed") {
-      return { label: isEn ? "Checks passed" : "검사 통과", tone: "passed" };
+      return { label: isEn ? "Check commands passed" : "검사 명령 통과", tone: "passed" };
     }
     if (data.status === "failed") {
       return { label: isEn ? "Checks failed" : "검사 실패", tone: "failed" };
@@ -111,6 +112,17 @@ function resolveStateDisplay(
     };
   }
   return notRun;
+}
+
+function resolveBehavior(
+  data: CompletionCheckData,
+  isEn: boolean,
+): { confirmed: boolean; label: string } | null {
+  if (data.state !== "reported") return null;
+  if (data.behaviorCheck === "confirmed") {
+    return { confirmed: true, label: isEn ? "Behavior confirmed" : "동작 확인" };
+  }
+  return { confirmed: false, label: isEn ? "Behavior not confirmed" : "동작 확인 안 됨" };
 }
 
 function resolveReasonText(data: CompletionCheckData, isEn: boolean): string | null {
@@ -176,6 +188,7 @@ function CompletionCheckCardBody({
   const checkUsage = usageQuery.data?.completionChecks;
 
   const { label, tone } = resolveStateDisplay(data, isEn);
+  const behavior = resolveBehavior(data, isEn);
   const reasonText = resolveReasonText(data, isEn);
   const Icon =
     tone === "passed"
@@ -233,6 +246,16 @@ function CompletionCheckCardBody({
             : `자동 반환 ${data.returnedCount}/${data.maxReturns}회 · 자동 턴 ${data.autoTurnIds.length}회`}
         </span>
       </div>
+
+      {behavior && (
+        <p
+          data-testid="completion-check-behavior"
+          data-confirmed={behavior.confirmed}
+          className="mt-1.5 text-[length:var(--t-2xs)] text-[var(--fg2)]"
+        >
+          {behavior.label}
+        </p>
+      )}
 
       {reasonText && (
         <p
