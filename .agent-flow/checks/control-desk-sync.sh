@@ -1,14 +1,16 @@
 #!/bin/sh
 set -eu
 export LC_ALL=C
-exec python3 -I - "$@" <<'PYEOF'
+exec python3 -I - "$0" "$@" <<'PYEOF'
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
+CHECK_SCRIPT = Path(sys.argv.pop(1)).resolve()
 ALL_KINDS = ("testid", "gpui-id", "ios-id", "android-tag", "api")
 REQUIRED_NON_EMPTY_KINDS = ("testid", "gpui-id", "ios-id", "api")
 IDENT_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
@@ -576,107 +578,26 @@ def extract_second_quoted_arg_after_ident(text: str, fn_name: str, allowed: set)
     return out
 
 
-def modal_close_ids(src: str) -> set:
-    helper = "render_modal_close_button"
-    if helper not in src:
+def modal_close_ids(sources: dict) -> set:
+    if not sources:
         return set()
-    lex = re.compile(
-        r'//[^\n]*|/\*|[bc]?r(?P<hash>#{0,255})".*?"(?P=hash)'
-        r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'|\w+|\S',
-        re.DOTALL,
-    )
-    root = []
-    stack = [root]
-    pos = 0
-    while token := lex.search(src, pos):
-        pos = token.end()
-        word = token[0]
-        if word.startswith("//"):
-            continue
-        if word == "/*":
-            depth = 1
-            for mark in re.compile(r'/\*|\*/').finditer(src, pos):
-                depth += 1 if mark[0] == "/*" else -1
-                if not depth:
-                    pos = mark.end()
-                    break
-            if depth:
-                break
-        elif word in ("(", "[", "{"):
-            group = []
-            stack[-1].append((word, group))
-            stack.append(group)
-        elif word in (")", "]", "}"):
-            if len(stack) > 1:
-                stack.pop()
-        else:
-            stack[-1].append(word)
-
-    def cfg(parts):
-        if parts == ["test"] or parts == ["feature", "=", '"test-support"']:
-            return False
-        if len(parts) != 2 or parts[1][0] != "(":
-            return None
-        terms = [[]]
-        for part in parts[1][1]:
-            if part == ",":
-                terms.append([])
-            else:
-                terms[-1].append(part)
-        values = [cfg(term) for term in terms if term]
-        if parts[0] == "not" and len(values) == 1 and values[0] is not None:
-            return not values[0]
-        if parts[0] == "all":
-            return False if False in values else None if None in values else True
-        if parts[0] == "any":
-            return True if True in values else None if None in values else False
-        return None
-
-    def test_only(attr):
-        if len(attr) == 2 and attr[0] == "cfg" and attr[1][0] == "(":
-            return cfg(attr[1][1]) is False
-        path = attr[:-1] if attr and attr[-1][0] == "(" else attr
-        return path == ["test"] or path[-3:] == [":", ":", "test"]
-
-    ids = set()
-    def visit(items):
-        skip = False
-        body = False
-        for i, item in enumerate(items):
-            prev = items[max(0, i - 3):i]
-            if item[0] == "[" and (prev[-1:] == ["#"] or prev[-2:] == ["#", "!"]):
-                if test_only(item[1]):
-                    if prev[-1] == "!":
-                        return
-                    skip = True
-                continue
-            if skip:
-                if item in ("fn", "impl", "struct", "enum", "trait", "mod"):
-                    body = True
-                if item[0] == "{" or item == ";" or (item == "," and not body):
-                    skip = body = False
-                continue
-            if not isinstance(item, tuple):
-                continue
-            if prev[-2:-1] in (["stringify"], ["quote"], ["quote_spanned"]) and prev[-1:] == ["!"]:
-                continue
-            if prev[:2] == ["macro_rules", "!"]:
-                continue
-            group, args = item
-            if group == "(" and prev[-1:] == [helper] and prev[-2:-1] != ["."]:
-                if len(args) >= 2 and args[1] == "," and isinstance(args[0], str) and args[0].startswith('"'):
-                    selector = parse_quoted_selector(args[0])
-                    if selector:
-                        ids.add(selector)
-            visit(args)
-
-    visit(root)
-    return ids
+    binary = os.environ.get("AF_ARCH_LINT_BIN")
+    cmd = [binary] if binary else [
+        "cargo", "run", "--quiet", "--locked", "--manifest-path",
+        str(CHECK_SCRIPT.parents[2] / "server-rs/Cargo.toml"),
+        "-p", "af-arch-lint", "--bin", "af-arch-lint", "--",
+    ]
+    output = subprocess.check_output(cmd + ["gpui-modal-ids"], input=json.dumps(sources).encode())
+    ids = json.loads(output)
+    if not isinstance(ids, list) or not all(isinstance(s, str) for s in ids):
+        raise ValueError("invalid gpui-modal-ids result")
+    return {s for s in ids if s and all(ch in SELECTOR_CH for ch in s)}
 
 
 def collect_gpui_ids(root: Path) -> set:
     crates_root = root / "experiments/desk-gpui/crates"
     found = set()
+    modal_sources = {}
     for crate_name in GPUI_SOURCE_CRATES:
         base = crates_root / crate_name / "src"
         for p in walk_ext(base, "rs"):
@@ -684,13 +605,15 @@ def collect_gpui_ids(root: Path) -> set:
             if is_rust_test_file(rel):
                 continue
             source = p.read_text(encoding="utf-8", errors="replace")
-            found.update(modal_close_ids(source))
+            if "render_modal_close_button" in source:
+                modal_sources[p.relative_to(root).as_posix()] = source
             prod = strip_rust_cfg_test(source)
             found.update(extract_quoted_after(prod, ".id(", False, ")", False, SELECTOR_CH))
             for wrapper in GPUI_ID_WRAPPERS:
                 found.update(extract_first_quoted_arg(prod, wrapper, SELECTOR_CH))
             for wrapper in GPUI_SECOND_ARG_ID_WRAPPERS:
                 found.update(extract_second_quoted_arg_after_ident(prod, wrapper, SELECTOR_CH))
+    found.update(modal_close_ids(modal_sources))
     return found
 
 

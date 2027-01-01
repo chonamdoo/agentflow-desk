@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod modal_close;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -36,6 +38,7 @@ fn main() -> ExitCode {
         "backtest" => cmd_backtest(&args[1..]),
         "baseline" => cmd_baseline(&args[1..]),
         "agy-check" => cmd_agy_check(&args[1..]),
+        "gpui-modal-ids" if args.len() == 1 => modal_close::run(),
         "routing-check" => cmd_routing_check(&args[1..]),
         other => {
             eprintln!("af-arch-lint: unknown subcommand '{other}'");
@@ -758,5 +761,6 @@ fn print_usage() {
     eprintln!(
         "  af-arch-lint agy-check --mode <fs|keychain|launch-site|subcommand|forbidden-flags> [--group <argv|credential>] [--rule <id>] [<target_dir>]"
     );
+    eprintln!("  af-arch-lint gpui-modal-ids < sources.json");
     eprintln!("  af-arch-lint routing-check [--rule <id>] [--strict] [<target_dir>]");
 }

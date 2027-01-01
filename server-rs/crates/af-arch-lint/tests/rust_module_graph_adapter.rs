@@ -459,3 +459,157 @@ fn use_regex_does_not_match_cause_or_pause_and_resolves_relative_child_mods_and_
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn control_desk_modal_ids_follow_production_calls_only() {
+    fn copy_fixture(from: &Path, to: &Path) {
+        fs::create_dir_all(to).expect("fixture directory");
+        for entry in fs::read_dir(from).expect("fixture files") {
+            let entry = entry.expect("fixture");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                copy_fixture(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).expect("copy fixture");
+            }
+        }
+    }
+
+    let checks = workspace_repo_root().join(".agent-flow/checks");
+    let root = temp_tree("modal-ids");
+    copy_fixture(&checks.join("fixtures/control-desk-sync/positive"), &root);
+    let map = root.join("docs/qa/desk-feature-map.md");
+    let sample = root.join("experiments/desk-gpui/crates/desk-gpui/src/modal.rs");
+    let check = |source: &str| {
+        fs::write(&sample, source).expect("write Rust example");
+        let out = std::process::Command::new("sh")
+            .arg(checks.join("control-desk-sync.sh"))
+            .arg(&root)
+            .env("AF_ARCH_LINT_BIN", env!("CARGO_BIN_EXE_af-arch-lint"))
+            .output()
+            .expect("control desk check");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload = af_arch_lint::adapter::parse_check_payload(
+            &String::from_utf8(out.stdout).expect("output"),
+        )
+        .expect("report");
+        payload
+            .violations
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect::<Vec<_>>()
+    };
+    let absent = [
+        "close-label",
+        "close-second-id",
+        "test-close-id",
+        "other-close",
+        "test-fn-close",
+        "raw-close",
+        "array-close",
+        "all-close",
+        "any-close",
+        "tokio-close",
+        "gpui-close",
+        "text-close",
+        "inner-close",
+        "method-close",
+        "generic-probe-close",
+        "disabled-field-close",
+        "disabled-arg-close",
+        "nested-arm-close",
+        "other-attribute-close",
+    ];
+    let ids = [
+        absent.as_slice(),
+        &[
+            "wrapper-close-id",
+            "production-close",
+            "field-close",
+            "arg-close",
+            "arm-close",
+            "after-callback-close",
+            "vec-close",
+            "repeat-close",
+        ],
+    ]
+    .concat();
+    let source = r##"
+#[cfg(test)]
+fn example() { render_modal_close_button("test-fn-close", "x", palette, cb); }
+const EXAMPLE: &str = r#"render_modal_close_button("raw-close", "x", palette, cb)"#;
+#[cfg(test)]
+fn with_array(value: [u8; 4]) { render_modal_close_button("array-close", "x", palette, cb); }
+#[cfg(all(test, target_os = "macos"))]
+fn only_test() { render_modal_close_button("all-close", "x", palette, cb); }
+#[cfg(any(test, feature = "test-support"))]
+fn helpers() { render_modal_close_button("any-close", "x", palette, cb); }
+#[tokio::test]
+async fn worker() { render_modal_close_button("tokio-close", "x", palette, cb); }
+#[gpui::test]
+fn ui() { render_modal_close_button("gpui-close", "x", palette, cb); }
+mod hidden {
+    #![cfg(test)]
+    fn demo() { render_modal_close_button("inner-close", "x", palette, cb); }
+}
+#[cfg(test)]
+mod tests {
+    fn t() { render_modal_close_button("test-close-id", "x", palette, cb); }
+}
+#[cfg(not(test))]
+fn prod(#[cfg(test)] debug: bool) {
+    crate::ui_components::render_modal_close_button("wrapper-close-id", "close-label", palette);
+    render_modal_close_button(dynamic, "close-second-id", palette);
+    other_render_modal_close_button("other-close", "x", palette);
+    #[cfg(test)]
+    let _probe: Result<_, ()> = Ok(render_modal_close_button("generic-probe-close", "x", palette, cb));
+    let _ = Controls {
+        #[cfg(feature = "test-support")] callback: None::<fn()>,
+        #[cfg(test)] probe: render_modal_close_button("disabled-field-close", "x", palette, cb),
+        close: render_modal_close_button("after-callback-close", "x", palette, cb),
+    };
+    let _ = vec![render_modal_close_button("vec-close", "x", palette, cb)];
+    let _ = vec![render_modal_close_button("repeat-close", "x", palette); 2];
+    div().child(#[cfg(test)] render_modal_close_button("disabled-arg-close", "x", palette, cb));
+    match enabled {
+        #[cfg(not(not(test)))] _ => render_modal_close_button("nested-arm-close", "x", palette, cb),
+        _ => (),
+    }
+    #[cfg_attr(not(test), cfg(test))]
+    let _ = render_modal_close_button("other-attribute-close", "x", palette, cb);
+    other.render_modal_close_button("method-close", "x", palette, cb);
+    let _ = stringify!(render_modal_close_button("text-close", "x", palette, cb));
+    render_modal_close_button("production-close", "x", palette, cb);
+    let _ = Controls { #[cfg(test)] debug: true, close: render_modal_close_button("field-close", "x", palette, cb) };
+    div().child(#[cfg(test)] div()).child(render_modal_close_button("arg-close", "x", palette, cb));
+    match enabled {
+        #[cfg(test)] true => (),
+        _ => { render_modal_close_button("arm-close", "x", palette, cb); }
+    }
+}
+"##;
+    let mut contents = fs::read_to_string(&map).expect("map");
+    for id in &ids {
+        contents.push_str(&format!("\n- `gpui-id:{id}`"));
+    }
+    fs::write(map, contents).expect("write map");
+    let missing = |id: &str| format!("cited selector gpui-id:{id} not found in repository sources");
+    let mut expected = absent.map(missing).to_vec();
+    assert_eq!(check(source), expected);
+    expected.push(missing("wrapper-close-id"));
+    assert_eq!(
+        check(&source.replace("wrapper-close-id", "wrapper-close-renamed")),
+        expected
+    );
+    let removed = source
+        .lines()
+        .filter(|line| !line.contains("wrapper-close-id"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(check(&removed), expected);
+    fs::remove_dir_all(root).expect("clean fixture");
+}

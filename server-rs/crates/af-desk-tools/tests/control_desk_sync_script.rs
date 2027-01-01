@@ -130,8 +130,6 @@ fn render(dynamic_id: &'static str) {
     context_menu_item_styled("wrapper-item-id", "menu-item-label", None, true, false, palette, cb);
     composer_chrome_with_height("wrapper-height-id", parts, false, palette);
     render_page_button("wrapper-page-id", button, palette, cb);
-    crate::ui_components::render_modal_close_button("wrapper-close-id", "close-label", palette, cb);
-    render_modal_close_button(id, "close-second-id", palette, cb);
     render_page_button(dynamic_id, text_button("ignored-button-label"), palette, cb);
     other_context_menu_container("wrong-context-menu-id", palette);
     secondary_btn(palette, "wrapper-secondary-btn-id", "secondary-label", false, cb);
@@ -154,12 +152,11 @@ mod tests {
     fn t() {
         nara_header_tab("cfg-test-only-id", "ignored", true, palette);
         small_btn(palette, "cfg-test-small-btn", "ignored", cb);
-        render_modal_close_button("test-close-id", "close", palette, cb);
     }
 }
 "#;
 
-const GPUI_VALID_IDS: [&str; 19] = [
+const GPUI_VALID_IDS: [&str; 18] = [
     "direct-gpui-id",
     "wrapper-tab-id",
     "wrapper-field-id",
@@ -171,7 +168,6 @@ const GPUI_VALID_IDS: [&str; 19] = [
     "wrapper-item-id",
     "wrapper-height-id",
     "wrapper-page-id",
-    "wrapper-close-id",
     "wrapper-secondary-btn-id",
     "wrapper-small-btn-id",
     "wrapper-composer-id",
@@ -181,11 +177,8 @@ const GPUI_VALID_IDS: [&str; 19] = [
     "pane-chat-direct-id",
 ];
 
-const GPUI_IGNORED_IDS: [&str; 27] = [
+const GPUI_IGNORED_IDS: [&str; 24] = [
     "second-arg-label",
-    "close-label",
-    "close-second-id",
-    "test-close-id",
     "dynamic-second-arg",
     "wrong-prefix-id",
     "wrong-suffix-id",
@@ -314,84 +307,43 @@ fn accepts_gpui_wrapper_ids_and_matches_rust_collector() {
     assert_eq!(script_ignored, expected);
     assert_eq!(rust_ignored, expected);
 
-    let absent = [
-        "test-fn-close",
-        "raw-close",
-        "array-close",
-        "all-close",
-        "any-close",
-        "tokio-close",
-        "gpui-close",
-        "text-close",
-        "inner-close",
-        "method-close",
-    ];
-    let ids = [
-        absent.as_slice(),
-        &["production-close", "field-close", "arg-close", "arm-close"],
-    ]
-    .concat();
-    let (missing, _) = gpui_violations(
-        r##"
-#[cfg(test)]
-fn example() { render_modal_close_button("test-fn-close", "x", palette, cb); }
-const EXAMPLE: &str = r#"render_modal_close_button("raw-close", "x", palette, cb)"#;
-#[cfg(test)]
-fn with_array(value: [u8; 4]) { render_modal_close_button("array-close", "x", palette, cb); }
-#[cfg(all(test, target_os = "macos"))]
-fn only_test() { render_modal_close_button("all-close", "x", palette, cb); }
-#[cfg(any(test, feature = "test-support"))]
-fn helpers() { render_modal_close_button("any-close", "x", palette, cb); }
-#[tokio::test]
-async fn worker() { render_modal_close_button("tokio-close", "x", palette, cb); }
-#[gpui::test]
-fn ui() { render_modal_close_button("gpui-close", "x", palette, cb); }
-mod hidden {
-    #![cfg(test)]
-    fn demo() { render_modal_close_button("inner-close", "x", palette, cb); }
+    let repo = tempfile::tempdir().expect("temp dir");
+    let gpui = repo
+        .path()
+        .join("experiments/desk-gpui/crates/desk-gpui/src");
+    fs::create_dir_all(&gpui).expect("gpui dir");
+    let file = gpui.join("modal.rs");
+    let call = r#"fn close() {
+    crate::ui_components::render_modal_close_button("wrapper-close-id", "close-label", palette);
+    render_modal_close_button(dynamic, "close-second-id", palette);
 }
-#[cfg(not(test))]
-fn prod(#[cfg(test)] debug: bool) {
-    other.render_modal_close_button("method-close", "x", palette, cb);
-    let _ = stringify!(render_modal_close_button("text-close", "x", palette, cb));
-    render_modal_close_button("production-close", "x", palette, cb);
-    let _ = Controls { #[cfg(test)] debug: true, close: render_modal_close_button("field-close", "x", palette, cb) };
-    div().child(#[cfg(test)] div()).child(render_modal_close_button("arg-close", "x", palette, cb));
-    match enabled {
-        #[cfg(test)] true => (),
-        _ => { render_modal_close_button("arm-close", "x", palette, cb); }
+#[cfg(test)]
+mod tests { fn t() { render_modal_close_button("test-close-id", "x", palette); } }
+"#;
+    for (source, expected) in [
+        (call.to_string(), vec!["wrapper-close-id"]),
+        (
+            call.replace("wrapper-close-id", "renamed-close"),
+            vec!["renamed-close"],
+        ),
+        (String::new(), vec![]),
+    ] {
+        fs::write(&file, source).expect("write gpui");
+        let ids = af_desk_tools::feature_map::collect_gpui_ids(repo.path());
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), expected);
     }
-}
-"##,
-        &ids,
-    );
-    assert_eq!(
-        missing,
-        absent.map(|id| format!("cited selector gpui-id:{id} not found in repository sources"))
-    );
 }
 
 #[test]
 fn reports_renamed_gpui_wrapper_ids_in_both_checkers() {
     let renamed = GPUI_WRAPPER_SRC
         .replace("wrapper-tab-id", "wrapper-tab-renamed")
-        .replace("wrapper-sidebar-id", "wrapper-sidebar-renamed")
-        .replace("wrapper-close-id", "wrapper-close-renamed");
+        .replace("wrapper-sidebar-id", "wrapper-sidebar-renamed");
     let (script_missing, rust_missing) = gpui_violations(&renamed, &GPUI_VALID_IDS);
     let expected = vec![
         "cited selector gpui-id:wrapper-tab-id not found in repository sources".to_string(),
         "cited selector gpui-id:wrapper-sidebar-id not found in repository sources".to_string(),
-        "cited selector gpui-id:wrapper-close-id not found in repository sources".to_string(),
     ];
     assert_eq!(script_missing, expected);
     assert_eq!(rust_missing, expected);
-
-    let removed = GPUI_WRAPPER_SRC
-        .lines()
-        .filter(|line| !line.contains("wrapper-close-id"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let (script_missing, rust_missing) = gpui_violations(&removed, &["wrapper-close-id"]);
-    assert_eq!(script_missing, &expected[2..]);
-    assert_eq!(rust_missing, &expected[2..]);
 }
