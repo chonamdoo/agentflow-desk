@@ -762,3 +762,94 @@ async fn a04_concurrent_prepare_bot_chat_turn_commits_and_executes_in_strict_use
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn a09_stop_route_and_setting_off_close_bot_restart_continues() {
+    let root = std::env::temp_dir().join(format!("phase-e2e-stop-{}", uuid::Uuid::new_v4()));
+    let fixture = ServerFixture::start_with_script(root.clone(), deep_drill_script()).await;
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
+    db.create_bot(&json!({
+        "botId": "bot-stop-e2e",
+        "displayName": "Stop Bot",
+        "role": "researcher",
+        "harness": "claude"
+    }))
+    .expect("create bot");
+    let open_msg = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-stop-e2e",
+            &json!({ "conversationId": "conv-stop-e2e", "content": "working" }),
+            Some("pending"),
+        )
+        .expect("open msg");
+    let open_mid = open_msg["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid")
+        .to_string();
+
+    let (st, reply) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/bot-stop-e2e/conversations/conv-stop-e2e/stop",
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    let (phase, reason): (String, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT phase, reason_code FROM bot_chat_messages WHERE message_id = ?1",
+                [&open_mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("read stopped msg");
+    assert_eq!(phase, "failed");
+    assert_eq!(reason.as_deref(), Some("turn_cancelled"));
+    db.reconcile_orphaned_bot_messages_on_boot()
+        .expect("reconcile after stop");
+    assert!(
+        db.next_bot_restart_continue_except(&[])
+            .expect("next")
+            .is_none()
+    );
+
+    let pending_msg = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-stop-e2e",
+            &json!({ "conversationId": "conv-off-e2e", "content": "wait" }),
+            Some("pending"),
+        )
+        .expect("pending msg");
+    let pending_mid = pending_msg["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid")
+        .to_string();
+    db.reconcile_orphaned_bot_messages_on_boot()
+        .expect("reconcile pending");
+    let (st, settings_reply) = fixture
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            json!({ "sessions": { "continueAfterRestart": false } }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{settings_reply}");
+    let (state, off_reason): (String, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state, reason FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
+                [&pending_mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("read off row");
+    assert_eq!(state, "closed");
+    assert_eq!(off_reason.as_deref(), Some("setting_off"));
+
+    fixture.finish().await;
+}

@@ -704,3 +704,431 @@ fn bot_delete_conversation_advances_default_and_preserves_tombstone() {
         3
     );
 }
+
+fn open_test_db() -> DeskDb {
+    DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open test db")
+}
+
+fn seed_bot_with_provider(db: &DeskDb, bot_id: &str, provider: &str) {
+    db.create_bot(&json!({
+        "botId": bot_id,
+        "displayName": bot_id,
+        "role": "researcher",
+        "harness": provider,
+    }))
+    .expect("create bot");
+}
+
+fn seed_direct_api_reservation(db: &DeskDb, bot_id: &str, turn_id: &str, status: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO direct_api_budgets (bot_id, cap_micro_usd, active, budget_locked, revision, updated_at)
+             VALUES (?1, 100000, 1, 0, 1, '2027-01-02T00:00:00Z')",
+            [bot_id],
+        )?;
+        let (release_reason, actual_micro_usd, tokens): (Option<&str>, Option<i64>, Option<i64>) =
+            match status {
+                "RELEASED" => (Some("never_attempted"), None, None),
+                "SETTLED" => (None, Some(10), Some(1)),
+                _ => (None, None, None),
+            };
+        conn.execute(
+            "INSERT INTO direct_api_call_reservations
+             (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation,
+              estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason,
+              input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at)
+             VALUES (?1, ?2, 0, 'anthropic-messages', 'test-model', 'acct-1', 1, 1,
+                     0, 1, 100, ?3, ?4, ?5,
+                     ?6, ?6, ?6, ?6, ?6, '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z')",
+            params![bot_id, turn_id, actual_micro_usd, status, release_reason, tokens],
+        )?;
+        Ok(())
+    })
+    .expect("seed direct api reservation");
+}
+
+#[test]
+fn bot_restart_continue_preserves_external_mcp_marker_on_overwrite() {
+    let db = open_test_db();
+    seed_bot_with_provider(&db, "bot-mcp-preserve", "claude");
+    let created = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-mcp-preserve",
+            &json!({ "conversationId": "conv-mcp-preserve", "content": "check external" }),
+            Some("pending"),
+        )
+        .expect("create turn");
+    let mid = created["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid");
+
+    db.record_bot_message_external_mcp_attached(mid, &["github_write".to_string()])
+        .expect("record external mcp");
+    db.update_bot_chat_message_content_with_phase_and_tool_events(
+        mid,
+        "updated progress",
+        BotMessagePhase::Pass1,
+        &[json!({ "type": "tool_call", "name": "read_file" })],
+    )
+    .expect("overwrite tool events");
+
+    let raw: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT tool_events_json FROM bot_chat_messages WHERE message_id = ?1",
+                [mid],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("read tool_events_json");
+    assert!(
+        af_desk_db::bot_restart_continue::tool_events_have_mutating_external_mcp(Some(&raw))
+            .expect("parse marker"),
+        "external MCP marker must survive overwrite: {raw}"
+    );
+    let parsed: Value = serde_json::from_str(&raw).expect("valid json");
+    let arr = parsed.as_array().expect("array");
+    assert!(arr.iter().any(|e| e["name"] == "read_file"), "{raw}");
+
+    db.reconcile_orphaned_bot_messages_on_boot()
+        .expect("reconcile");
+    let (phase, reason): (String, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT phase, reason_code FROM bot_chat_messages WHERE message_id = ?1",
+                [mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("read message");
+    assert_eq!(phase, "failed");
+    assert_eq!(reason.as_deref(), Some("external_effect"));
+    assert!(
+        db.next_bot_restart_continue_except(&[])
+            .expect("next")
+            .is_none()
+    );
+}
+
+#[test]
+fn bot_restart_continue_direct_api_and_side_effect_intents_block_resume() {
+    let db = open_test_db();
+    for (suffix, status, should_resume) in [
+        ("settled", "SETTLED", false),
+        ("reserved", "RESERVED", false),
+        ("unknown", "UNKNOWN_OUTCOME", false),
+        ("released", "RELEASED", true),
+    ] {
+        let bot_id = format!("bot-api-{suffix}");
+        seed_bot_with_provider(&db, &bot_id, "codex");
+        let created = db
+            .upsert_bot_chat_turn_with_initial_content(
+                &bot_id,
+                &json!({ "conversationId": format!("conv-api-{suffix}"), "content": "hi" }),
+                Some("pending"),
+            )
+            .expect("create turn");
+        let mid = created["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid");
+        seed_direct_api_reservation(&db, &bot_id, mid, status);
+        db.reconcile_orphaned_bot_messages_on_boot()
+            .expect("reconcile");
+        let (state, reason): (String, Option<String>) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT state, reason FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
+                    [mid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .expect("read restart row");
+        if should_resume {
+            assert_eq!(state, "pending", "{status}");
+            assert_eq!(reason, None, "{status}");
+            db.close_all_bot_restart_continues(
+                af_desk_db::bot_restart_continue::BotRestartContinueReason::SettingOff,
+            )
+            .expect("clear");
+        } else {
+            assert_eq!(state, "closed", "{status}");
+            assert_eq!(reason.as_deref(), Some("external_effect"), "{status}");
+        }
+    }
+
+    seed_bot_with_provider(&db, "bot-intent-se", "agy");
+    let created = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-intent-se",
+            &json!({ "conversationId": "conv-intent-se", "content": "send email" }),
+            Some("pending"),
+        )
+        .expect("create turn");
+    let mid = created["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid");
+    let run = db
+        .create_bot_run(
+            "bot-intent-se",
+            &json!({ "domain": "custom", "state": "RUNNING" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create run");
+    let run_id = run["runId"].as_str().expect("run id");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_run_steps (step_id, run_id, seq, kind, action_class, side_effect, state)
+             VALUES ('step-se-1', ?1, 2, 'tool', 'send', 1, 'executing')",
+            [run_id],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_tool_intents
+             (call_id, bot_id, turn_key, slot, step_id, tool_name, action_class, route,
+              schema_sha256, payload_sha256, policy_epoch, binding_generation, created_at)
+             VALUES ('call-se-1', 'bot-intent-se', ?1, 0, 'step-se-1', 'mail.send', 'send', 'host',
+                     ?2, ?2, 1, 1, 1000)",
+            params![mid, "a".repeat(64)],
+        )?;
+        Ok(())
+    })
+    .expect("seed side effect intent");
+    db.reconcile_orphaned_bot_messages_on_boot()
+        .expect("reconcile");
+    let reason: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT reason_code FROM bot_chat_messages WHERE message_id = ?1",
+                [mid],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("read reason");
+    assert_eq!(reason, "external_effect");
+}
+
+#[test]
+fn bot_restart_continue_routine_done_and_preexisting_failed_close_without_resume_or_notice() {
+    let db = open_test_db();
+    seed_bot_with_provider(&db, "bot-rt-sync", "grok");
+    for suffix in ["done", "failed", "wf-cancel"] {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_watch_cursors
+                 (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json,
+                  consecutive_errors, watch_disabled, updated_at)
+                 VALUES (?1, 'bot-rt-sync', ?2, 0, 0, '{}', 0, 0, 1000)",
+                params![format!("w-{suffix}"), format!("bot-rt-sync:rt-{suffix}")],
+            )?;
+            Ok(())
+        })
+        .expect("seed routine");
+    }
+
+    let make_routine_pair = |suffix: &str, msg_phase: &str, msg_reason: Option<&str>| {
+        let rid = format!("bot-rt-sync:rt-{suffix}");
+        let run = db
+            .create_bot_run(
+                "bot-rt-sync",
+                &json!({ "domain": "custom", "routineId": rid, "state": "RUNNING" }),
+                af_desk_db::UsageInitiatorKind::OwnerRoutine,
+            )
+            .expect("create run");
+        let run_id = run["runId"].as_str().expect("run id").to_string();
+        let created = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-rt-sync",
+                &json!({
+                    "conversationId": format!("conv-rt-{suffix}"),
+                    "clientMessageId": format!("routine:{rid}:{run_id}"),
+                    "content": format!("run {suffix}"),
+                }),
+                Some("running"),
+            )
+            .expect("create routine message");
+        let mid = created["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid")
+            .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_chat_messages SET phase = ?2, reason_code = ?3 WHERE message_id = ?1",
+                params![mid, msg_phase, msg_reason],
+            )?;
+            Ok(())
+        })
+        .expect("set phase");
+        run_id
+    };
+
+    let done_run = make_routine_pair("done", "done", None);
+    let failed_run = make_routine_pair("failed", "failed", Some("cli_error"));
+    let wf_run = make_routine_pair("wf-cancel", "pending", None);
+    let sha = "b".repeat(64);
+    let wf_state = json!({
+        "botRunId": wf_run,
+        "routineId": "bot-rt-sync:rt-wf-cancel",
+        "workflowId": "wf-c",
+    })
+    .to_string();
+    let wf_state_sha = af_desk_db::write::sha256_lower_hex(wf_state.as_bytes());
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, status, step_count, completed_steps, current_step_index, state_seq, state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at)
+             VALUES ('wfr-c', 'wf-c', 1, ?1, 'bot-rt-sync', 'CANCELLED', 1, 0, 0, 2, ?2, ?3, 0, 1, 1, 1000, 1000)",
+            params![sha, wf_state, wf_state_sha],
+        )?;
+        let payload = json!({
+            "runId": wf_run,
+            "botId": "bot-rt-sync",
+            "routineId": "bot-rt-sync:rt-wf-cancel",
+            "workflowId": "wf-c",
+            "workflowRunId": "wfr-c",
+            "state": "RUNNING"
+        });
+        let p_str = payload.to_string();
+        let genesis = "0".repeat(64);
+        let ev_sha = af_desk_db::write_bots::compute_bot_run_event_sha256(
+            &genesis,
+            1,
+            "bot.run.started",
+            &p_str,
+            1000,
+        );
+        conn.execute(
+            "UPDATE bot_run_events SET payload_json = ?2, sha256 = ?3, at = 1000 WHERE run_id = ?1 AND seq = 1",
+            params![wf_run, p_str, ev_sha],
+        )?;
+        Ok(())
+    })
+    .expect("seed cancelled workflow");
+
+    db.reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile routines");
+    assert_eq!(
+        db.get_bot_run_state(&done_run).unwrap().as_deref(),
+        Some("DONE")
+    );
+    assert_eq!(
+        db.get_bot_run_state(&failed_run).unwrap().as_deref(),
+        Some("FAILED")
+    );
+    assert_eq!(
+        db.get_bot_run_state(&wf_run).unwrap().as_deref(),
+        Some("CANCELLED")
+    );
+    let resumed_count: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM bot_runs WHERE resumed_from IN (?1, ?2, ?3)",
+                params![done_run, failed_run, wf_run],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("resumed count");
+    assert_eq!(resumed_count, 0);
+    let notice_count: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM inbox_items WHERE kind = 'run_failed'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("notice count");
+    assert_eq!(notice_count, 0);
+    let _ = wf_run;
+}
+
+#[test]
+fn bot_restart_continue_start_limit_prefix_isolation_and_stop_guards() {
+    let db = open_test_db();
+    seed_bot_with_provider(&db, "bot-lim", "claude");
+    let created = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-lim",
+            &json!({ "conversationId": "conv-lim", "content": "repeat me" }),
+            Some("pending"),
+        )
+        .expect("create turn");
+    let mut current_mid = created["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid")
+        .to_string();
+
+    for step in 0..3 {
+        db.reconcile_orphaned_bot_messages_on_boot()
+            .expect("reconcile");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_restart_continues SET created_at_ms = created_at_ms - 600000 WHERE kind = 'bot_message' AND cut_id = ?1",
+                [&current_mid],
+            )?;
+            Ok(())
+        })
+        .expect("age row past 5 minutes");
+        let claimed = db
+            .claim_bot_message_continue(&current_mid, "retrying")
+            .unwrap_or_else(|e| panic!("step {step} should claim: {e}"));
+        current_mid = claimed.new_message_id;
+    }
+
+    db.reconcile_orphaned_bot_messages_on_boot()
+        .expect("4th reconcile");
+    let (state, reason): (String, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state, reason FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
+                [&current_mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("read 4th row");
+    assert_eq!(state, "closed");
+    assert_eq!(reason.as_deref(), Some("start_limit"));
+
+    seed_bot_with_provider(&db, "bot-pfx", "codex");
+    let c2 = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-pfx",
+            &json!({ "conversationId": "conv-pfx", "content": "hello" }),
+            Some("pending"),
+        )
+        .expect("create turn");
+    let mid_cut = c2["assistantMessage"]["messageId"].as_str().expect("mid");
+    db.reconcile_orphaned_bot_messages_on_boot()
+        .expect("reconcile");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, unverified_at, created_at, updated_at)
+             VALUES ('conv-pfx', 'other-msg:direct', 99991, 99991, '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed unrelated unverified row");
+    assert_eq!(
+        db.check_bot_restart_continue(
+            af_desk_db::bot_restart_continue::BotRestartKind::BotMessage,
+            mid_cut
+        )
+        .expect("check with unrelated row"),
+        af_desk_db::bot_restart_continue::BotRestartContinueCheck::Ready
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, unverified_at, created_at, updated_at)
+             VALUES ('conv-pfx', ?1, 99992, 99992, '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z')",
+            [format!("{mid_cut}:pass1")],
+        )?;
+        Ok(())
+    })
+    .expect("seed matching unverified row");
+    assert_eq!(
+        db.check_bot_restart_continue(
+            af_desk_db::bot_restart_continue::BotRestartKind::BotMessage,
+            mid_cut
+        )
+        .expect("check with matching row"),
+        af_desk_db::bot_restart_continue::BotRestartContinueCheck::Held
+    );
+}

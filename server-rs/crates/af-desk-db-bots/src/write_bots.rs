@@ -364,16 +364,16 @@ pub fn append_bot_run_event_on_conn(
     Ok((seq, sha256))
 }
 
-struct ScheduleUpdatedEvent<'a> {
-    action: &'a str,
-    bot_id: Option<&'a str>,
-    routine_id: Option<&'a str>,
-    run_id: Option<&'a str>,
-    paused: Option<bool>,
-    estop: Option<bool>,
+pub(crate) struct ScheduleUpdatedEvent<'a> {
+    pub(crate) action: &'a str,
+    pub(crate) bot_id: Option<&'a str>,
+    pub(crate) routine_id: Option<&'a str>,
+    pub(crate) run_id: Option<&'a str>,
+    pub(crate) paused: Option<bool>,
+    pub(crate) estop: Option<bool>,
 }
 
-fn append_schedule_updated_on_conn(
+pub(crate) fn append_schedule_updated_on_conn(
     tx: &Connection,
     ev: &ScheduleUpdatedEvent<'_>,
 ) -> Result<i64, DbError> {
@@ -1166,20 +1166,8 @@ pub(crate) fn load_policy_snapshot_on_conn(
     Ok((snapshot, policy_epoch, binding_generation))
 }
 
-const BOOT_RECONCILE_FAILURE_CONTENT: &str = "실행 실패 · 서버 재시작으로 중단됨";
-
 pub fn reconcile_open_bot_messages_on_conn(conn: &Connection) -> Result<usize, DbError> {
-    let changed = conn.execute(
-        "UPDATE bot_chat_messages
-         SET content = CASE phase WHEN 'pending' THEN ?1 ELSE content END,
-             phase = 'failed',
-             reason_code = 'orphaned_on_boot',
-             content_revision = content_revision + 1
-         WHERE role = 'assistant'
-           AND phase NOT IN ('done', 'failed')",
-        [BOOT_RECONCILE_FAILURE_CONTENT],
-    )?;
-    Ok(changed)
+    crate::bot_restart_continue::reconcile_open_bot_messages_with_restart_on_conn(conn, true)
 }
 
 struct UpdatedBotMessageMeta {
@@ -1227,7 +1215,19 @@ fn update_bot_chat_message_on_conn(
     let (spilled_tool_events, spilled_tools_json) = if tool_events.is_empty() {
         (Vec::new(), None)
     } else {
+        let existing_tools_json: Option<String> = conn
+            .query_row(
+                "SELECT tool_events_json FROM bot_chat_messages WHERE message_id = ?1 LIMIT 1",
+                [message_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         let mut parsed = tool_events.to_vec();
+        crate::bot_restart_continue::preserve_external_mcp_markers(
+            existing_tools_json.as_deref(),
+            &mut parsed,
+        );
         spill_oversized_tool_events(conn, "bot_chat_message", message_id, &mut parsed)?;
         let final_json = serde_json::to_string(&parsed)?;
         inspect_json_str_clean(&final_json)?;
@@ -3143,6 +3143,7 @@ impl BotsDb<'_> {
                          WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
                         [now],
                     )?;
+                    crate::bot_restart_continue::close_open_bot_messages_on_estop_on_conn(tx)?;
                     tx.execute(
                         "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
                         [],
@@ -3446,6 +3447,11 @@ impl BotsDb<'_> {
                         "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
                          WHERE bot_id = ?1 AND status = 'waiting'",
                         params![bid, now],
+                    )?;
+                    crate::bot_restart_continue::close_pending_for_bot_on_conn(
+                        tx,
+                        &bid,
+                        crate::bot_restart_continue::BotRestartContinueReason::Stopped,
                     )?;
                 }
                 settings.persist(tx, &bid, now)?;
@@ -7347,6 +7353,14 @@ impl BotsDb<'_> {
                             disabled,
                             now,
                         )?;
+                        if disabled {
+                            crate::bot_restart_continue::close_pending_for_routine_on_conn(
+                                tx,
+                                &bid,
+                                &routine_id,
+                                crate::bot_restart_continue::BotRestartContinueReason::Stopped,
+                            )?;
+                        }
                     }
                     append_event_on_conn(
                         tx,
@@ -8772,6 +8786,12 @@ impl BotsDb<'_> {
                     "DELETE FROM bot_watch_cursors WHERE bot_id = ?1 AND routine_id = ?2",
                     params![bid, resolved_id],
                 )?;
+                crate::bot_restart_continue::close_pending_for_routine_on_conn(
+                    tx,
+                    &bid,
+                    &resolved_id,
+                    crate::bot_restart_continue::BotRestartContinueReason::Stopped,
+                )?;
                 crate::routine_failure_notice::start_over_on_conn(tx, &bid, &resolved_id)?;
                 tx.execute(
                     "DELETE FROM trigger_routine_state WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL)",
@@ -8861,6 +8881,13 @@ impl BotsDb<'_> {
     }
 
     pub fn reconcile_orphaned_bot_routine_runs_on_boot(&self) -> Result<usize, DbError> {
+        self.reconcile_orphaned_bot_routine_runs_on_boot_with_restart_policy(true)
+    }
+
+    pub fn reconcile_orphaned_bot_routine_runs_on_boot_with_restart_policy(
+        &self,
+        restart_enabled: bool,
+    ) -> Result<usize, DbError> {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -8875,76 +8902,31 @@ impl BotsDb<'_> {
                 drop(stmt);
                 let mut count = 0usize;
                 for (run_id, bot_id, routine_id, prev_state) in orphaned {
-                    let was_precheck = prev_state == "PRECHECK";
-                    let changed = tx.execute(
-                        "UPDATE bot_runs SET state = 'FAILED', finished_at = ?2, updated_at = ?2 \
-                         WHERE run_id = ?1 AND finished_at IS NULL",
-                        params![run_id, now],
+                    let resolution = crate::bot_restart_continue::resolve_routine_run_boot_on_tx(
+                        tx,
+                        &crate::bot_restart_continue::RoutineRunBootInput {
+                            run_id: &run_id,
+                            bot_id: &bot_id,
+                            routine_id: &routine_id,
+                            prev_state: &prev_state,
+                            restart_enabled,
+                            now_ms: now,
+                        },
                     )?;
-                    if changed > 0 {
-                        count += 1;
-                        tx.execute(
-                            "UPDATE bot_approvals SET status = 'void' \
-                             WHERE bot_id = ?1 AND run_id = ?2 AND status = 'pending'",
-                            params![bot_id, run_id],
-                        )?;
-                        crate::document_drafts::cancel_document_drafts_for_run_on_tx(
-                            tx, &bot_id, &run_id, now,
-                        )?;
-                        tx.execute(
-                            "DELETE FROM desk_flags WHERE key = ?1",
-                            params![format!("routine_run_input:{run_id}")],
-                        )?;
-                        if let Some((wf_run_id, _, wf_status, wf_seq)) =
-                            resolve_trusted_linked_workflow_run_on_conn(
-                                tx,
-                                &bot_id,
-                                &run_id,
-                                &["RUNNING", "PENDING"],
-                            )?
-                        {
-                            tx.execute(
-                                "UPDATE workflow_runs SET status = 'FAILED', state_seq = state_seq + 1, updated_at = ?5 \
-                                 WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
-                                params![wf_run_id, bot_id, wf_status, wf_seq, now],
-                            )?;
-                        }
-                        let mut fail_payload = json!({
-                            "runId": run_id,
-                            "botId": bot_id,
-                            "routineId": routine_id,
-                            "reason": "interrupted_by_restart"
-                        });
-                        if was_precheck && let Some(obj) = fail_payload.as_object_mut() {
-                            obj.insert("precheckFailed".to_string(), json!(true));
-                        }
-                        append_bot_run_event_on_conn(
+                    count += 1;
+                    if let crate::bot_restart_continue::RoutineBootResolution::Interrupted {
+                        was_precheck,
+                        resumed_run_id: _,
+                    } = resolution
+                        && !was_precheck
+                    {
+                        crate::routine_failure_notice::notify_on_conn(
                             tx,
-                            &run_id,
-                            "bot.run.failed",
-                            &fail_payload,
-                            Some(now),
+                            &bot_id,
+                            &routine_id,
+                            Some("서버가 다시 켜져서 실행이 끊겼어요."),
+                            self.deps.get_inbox_item,
                         )?;
-                        append_schedule_updated_on_conn(
-                            tx,
-                            &ScheduleUpdatedEvent {
-                                action: "routine_run_failed",
-                                bot_id: Some(&bot_id),
-                                routine_id: Some(&routine_id),
-                                run_id: Some(&run_id),
-                                paused: None,
-                                estop: None,
-                            },
-                        )?;
-                        if !was_precheck {
-                            crate::routine_failure_notice::notify_on_conn(
-                                tx,
-                                &bot_id,
-                                &routine_id,
-                                Some("서버가 다시 켜져서 실행이 끊겼어요."),
-                                self.deps.get_inbox_item,
-                            )?;
-                        }
                     }
                 }
                 Ok(count)
@@ -9030,6 +9012,12 @@ impl BotsDb<'_> {
                        WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
                          AND a.finished_at IS NULL \
                          AND a.state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM bot_restart_continues brc \
+                       WHERE brc.kind = 'routine_run' \
+                         AND brc.resumed_id = r.run_id \
+                         AND brc.state = 'pending' \
                    ) \
                  ORDER BY r.created_at ASC, r.rowid ASC",
             )?;
@@ -11987,7 +11975,7 @@ fn mark_first_chat_triggered_on_conn(
     Ok(changed > 0)
 }
 
-fn resolve_trusted_linked_workflow_run_on_conn(
+pub(crate) fn resolve_trusted_linked_workflow_run_on_conn(
     conn: &Connection,
     bot_id: &str,
     bot_run_id: &str,

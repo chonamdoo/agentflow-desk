@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use af_desk_db::bot_restart_continue::{
+    BotRestartContinue, BotRestartContinueCheck, BotRestartContinueReason, BotRestartKind,
+};
 use af_desk_db::restart_continue::{
     GONE_CODE, RestartContinue, RestartContinueCheck, RestartContinueReason,
 };
@@ -46,13 +49,15 @@ impl RestartLine for ContinueAfterRestart {
         skipped: Vec<(String, String)>,
     ) -> RestartStepFuture<'a> {
         Box::pin(async move {
+            let skipped_for_bots = skipped.clone();
             let next = run_db(&runtime.db, move |db| {
                 db.next_restart_continue_except(&skipped)
             })
             .await;
             match next {
                 Ok(Some(cut)) => continue_cut_turn(runtime, cut).await,
-                Ok(None) | Err(_) => RestartStep::Nothing,
+                Ok(None) => continue_next_bot(runtime, skipped_for_bots).await,
+                Err(_) => RestartStep::Nothing,
             }
         })
     }
@@ -341,4 +346,176 @@ async fn notice(
 
 pub fn line() -> Arc<dyn RestartLine> {
     Arc::new(ContinueAfterRestart)
+}
+
+async fn continue_next_bot(
+    runtime: &LimitResumeRuntime,
+    skipped: Vec<(String, String)>,
+) -> RestartStep {
+    let next = run_db(&runtime.db, move |db| {
+        db.next_bot_restart_continue_except(&skipped)
+    })
+    .await;
+    match next {
+        Ok(Some(cut)) => continue_cut_bot(runtime, cut).await,
+        Ok(None) | Err(_) => RestartStep::Nothing,
+    }
+}
+
+async fn continue_cut_bot(runtime: &LimitResumeRuntime, cut: BotRestartContinue) -> RestartStep {
+    let policy_guard = runtime.state.env.limit_resume_policy_lock.lock().await;
+    let host_mode = runtime.state.current_host_mode();
+    let key_kind = format!("bot:{}", cut.kind.as_str());
+    let later = || RestartStep::Later(key_kind.clone(), cut.cut_id.clone());
+    if host_mode != HostMode::Normal {
+        return later();
+    }
+    if !crate::restart_resume::enabled() {
+        let _ = close_bot(runtime, &cut, BotRestartContinueReason::SettingOff).await;
+        return RestartStep::Settled;
+    }
+    let data_dir = runtime.data_dir.clone();
+    let settings_enabled = run_db(&runtime.db, move |db| {
+        db.provider_settings_for_limit_resume_check(&data_dir)
+            .map(|settings| af_desk_db::settings::read_continue_after_restart(&settings))
+    })
+    .await;
+    match settings_enabled {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = close_bot(runtime, &cut, BotRestartContinueReason::SettingOff).await;
+            return RestartStep::Settled;
+        }
+        Err(_) => return later(),
+    }
+    match cut.kind {
+        BotRestartKind::BotMessage => {
+            if let Some(conv_id) = cut.conversation_id.as_deref() {
+                let _ = crate::session_cli_process::try_refresh_unverified_for_session_turn_prefix(
+                    &runtime.db,
+                    conv_id,
+                    &cut.cut_id,
+                )
+                .await;
+            }
+        }
+        BotRestartKind::RoutineRun => {
+            if let Some(routine_id) = cut.routine_id.clone() {
+                let bot_id = cut.bot_id.clone();
+                let cut_id = cut.cut_id.clone();
+                if let Ok(Some((conv_id, msg_id))) = run_db(&runtime.db, move |db| {
+                    db.linked_routine_assistant_message_target(&bot_id, &routine_id, &cut_id)
+                })
+                .await
+                {
+                    let _ =
+                        crate::session_cli_process::try_refresh_unverified_for_session_turn_prefix(
+                            &runtime.db,
+                            &conv_id,
+                            &msg_id,
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+    let kind = cut.kind;
+    let cut_id_check = cut.cut_id.clone();
+    let checked = run_db(&runtime.db, move |db| {
+        db.check_bot_restart_continue(kind, &cut_id_check)
+    })
+    .await;
+    match checked {
+        Ok(BotRestartContinueCheck::Ready) => {}
+        Ok(BotRestartContinueCheck::Held) => return later(),
+        Ok(BotRestartContinueCheck::Gone) => return RestartStep::Settled,
+        Ok(BotRestartContinueCheck::Refused(reason)) => {
+            let _ = close_bot(runtime, &cut, reason).await;
+            return RestartStep::Settled;
+        }
+        Err(_) => return later(),
+    }
+    let bot_runtime = crate::bot_chat_runner::BotChatRuntime {
+        db: Arc::clone(&runtime.db),
+        state: Arc::clone(&runtime.state.bot),
+        realtime: Arc::clone(&runtime.realtime),
+        data_dir: runtime.data_dir.clone(),
+    };
+    match cut.kind {
+        BotRestartKind::BotMessage => {
+            let cut_id = cut.cut_id.clone();
+            let bot_id = cut.bot_id.clone();
+            let prepared = run_db(&runtime.db, move |db| {
+                crate::bot_chat_runner::claim_and_prepare_resumed_bot_message_turn(
+                    db, &cut_id, &bot_id,
+                )
+            })
+            .await;
+            drop(policy_guard);
+            match prepared {
+                Ok(turn) => {
+                    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                    crate::bot_chat_runner::spawn_bot_chat_turn(bot_runtime, turn);
+                    RestartStep::Started
+                }
+                Err(DbError::Conflict { code, .. })
+                    if code == PREVIOUS_CLI_UNVERIFIED_CODE || code == GONE_CODE =>
+                {
+                    later()
+                }
+                Err(DbError::Forbidden { .. }) => {
+                    let _ = close_bot(runtime, &cut, BotRestartContinueReason::PolicyDenied).await;
+                    RestartStep::Settled
+                }
+                Err(_) => {
+                    let _ = close_bot(runtime, &cut, BotRestartContinueReason::Unavailable).await;
+                    RestartStep::Settled
+                }
+            }
+        }
+        BotRestartKind::RoutineRun => {
+            let Some(resumed_id) = cut.resumed_id.clone() else {
+                let _ = close_bot(runtime, &cut, BotRestartContinueReason::Unavailable).await;
+                return RestartStep::Settled;
+            };
+            drop(policy_guard);
+            match crate::schedule::start_resumed_routine_run(
+                bot_runtime,
+                cut.cut_id.clone(),
+                resumed_id,
+            )
+            .await
+            {
+                Ok(()) => RestartStep::Started,
+                Err(DbError::Conflict { code, .. })
+                    if code == PREVIOUS_CLI_UNVERIFIED_CODE || code == GONE_CODE =>
+                {
+                    later()
+                }
+                Err(DbError::Forbidden { .. }) => {
+                    let _ = close_bot(runtime, &cut, BotRestartContinueReason::PolicyDenied).await;
+                    RestartStep::Settled
+                }
+                Err(_) => {
+                    let _ = close_bot(runtime, &cut, BotRestartContinueReason::Unavailable).await;
+                    RestartStep::Settled
+                }
+            }
+        }
+    }
+}
+
+async fn close_bot(
+    runtime: &LimitResumeRuntime,
+    cut: &BotRestartContinue,
+    reason: BotRestartContinueReason,
+) -> Result<bool, DbError> {
+    let kind = cut.kind;
+    let cut_id = cut.cut_id.clone();
+    let closed = run_db(&runtime.db, move |db| {
+        db.close_bot_restart_continue(kind, &cut_id, reason)
+    })
+    .await?;
+    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    Ok(closed)
 }

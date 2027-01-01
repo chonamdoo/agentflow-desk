@@ -982,7 +982,11 @@ pub async fn handle(
                     && let Err(err) = run_db(ctx.db, |db| {
                         db.close_all_restart_continues(
                             af_desk_db::restart_continue::RestartContinueReason::SettingOff,
-                        )
+                        )?;
+                        let _ = db.close_all_bot_restart_continues(
+                            af_desk_db::bot_restart_continue::BotRestartContinueReason::SettingOff,
+                        )?;
+                        Ok(())
                     })
                     .await
                 {

@@ -1434,8 +1434,9 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **결과물의 출처 (`artifacts.thread_id`·`item_id`, `#3224`).** 턴에서 등록한 결과물은 두 값을 채운다. `NULL`은 사람 첨부, 그 밖의 서버 등록, 이 규칙 전의 자료다. 열을 더하지 않는다.
 - **직접 확인 (`session_human_checks`, `session_human_check_results`, `#3223`).** 확인 항목과 확인 결과를 `<home>/agentflow.db`에 둔다. 결과는 더하기만 한다. 요청 `requestId`와 처리 결과도 함께 저장해 서버를 다시 켜도 한 번만 보낸다. 마이그레이션은 §26.4의 단일 체인을 따른다.
 - **세션 CLI 고아 추적과 재시작 회수 (`session_cli_processes`, #3258).** 서버가 일반 세션 턴을 위해 CLI 프로세스 그룹을 띄울 때마다 `(session_id, turn_id)` 단위로 `cli_pid`, `cli_pgid`, `cli_start_time`, `cli_boot_id`를 `session_cli_processes`에 기록한다. 기록에 실패하거나 기존 `unverified_at` 행과 충돌하면 방금 띄운 프로세스 그룹을 즉시 정리하고 턴을 실패(fail-closed)시킨다. 서버 재시작 시(`HostMode::Normal` 진입 뒤) 남은 행은 부팅 ID·시작 시각·PGID·자기 프로세스 그룹 제외가 모두 일치할 때만 `TERM`→유예→`KILL`로 회수하고, `TERM` 뒤 리더가 먼저 종료돼도 비-좀비 그룹원이 남아 있으면 유예 후 `KILL`까지 확인한다. 불일치나 비-좀비 없음이 확인된 행만 지우며, 생존 여부를 증명할 수 없으면 `unverified_at`으로 남기고 `409 previous_cli_unverified`로 같은 세션의 새 턴·재개·같은 턴 내 재시도·전환·페일오버를 차단한다. 대기가 끝난 뒤의 큐 드레인 대기는 일시 DB 오류에 백오프로 재시도한다.
-- **재시작 뒤 이어 하기의 저장 자리 (`#4952`·`#4835`).** `session_restart_continues`는 구현됐다. 봇·루틴과 팀이 쓰는 나머지 열은 구현 전이다. 모두 `<home>/agentflow.db`다. 규칙은 §30.9와 §54.10이다.
+- **재시작 뒤 이어 하기의 저장 자리 (`#4952`·`#4835`).** `session_restart_continues`, `bot_restart_continues`, `bot_runs.resumed_from`, `bot_chat_messages.resumed_from`는 구현됐다. 팀이 쓰는 나머지 열은 구현 전이다. 모두 `<home>/agentflow.db`다. 규칙은 §30.9와 §54.10이다.
   - `session_restart_continues`: 대화마다 한 행이다. `session_id`(기본 키), `cut_turn_id`, `turn_id`(새 턴), `state`(`pending`·`started`·`closed`), `reason`, `starts`, `provider`, `account_id`, `sender_device_id`, `estop_epoch`, `created_at`. 대화를 삭제하면 함께 지운다.
+  - `bot_restart_continues`: 봇 답과 루틴 실행마다 한 행이다. `(kind, cut_id)`(기본 키, `kind`는 `bot_message`·`routine_run`), `resumed_id`, `bot_id`, `conversation_id`, `routine_id`, `state`(`pending`·`started`·`closed`), `reason`, `starts`, `provider`, `account_id`, `estop_epoch`, `created_at_ms`. 봇을 삭제하면 함께 지운다.
   - `bot_runs.resumed_from`, `bot_chat_messages.resumed_from`: 끊긴 실행의 ID. `NULL`이 아니면 유일하다.
   - `usage_ledger.team_key`, `pm_swarm_slices.team_key`: 상한을 함께 세는 팀. `NULL`이면 팀이 아니다.
   - `usage_ledger.provisional`: 도는 중이거나 정확하지 않은 값이면 `1`, 정확한 확정값이면 `0`이다.
@@ -2918,7 +2919,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 ### 30.9 서버가 꺼져 끊긴 일 이어 하기 (#3210, #4952)
 
-서버가 꺼져 끊긴 일은 서버가 스스로 이어 한다. 사람이 일부러 멈춘 일은 이어 하지 않는다(2027-01-01 소유자 결정). 일반 대화, PM, PM이 맡긴 작업, 봇, 예약, 자동화와 네 제공자에 같은 규칙을 쓴다. 공통 규칙은 이 절에만 적는다. PM과 팀의 다른 점은 §54.7이다. 일반 대화, 자동화 대화, PM, PM이 맡긴 작업의 자동 시작은 구현됐다(`#4952`). 봇의 답과 루틴(⑧), 팀(§54.7)은 구현 전이고, 그 전에는 스스로 이어 하지 않는다. 모델은 `pm_work_tasks_model`의 `RR1`~`RR10`과 `RF1`~`RF5`다.
+서버가 꺼져 끊긴 일은 서버가 스스로 이어 한다. 사람이 일부러 멈춘 일은 이어 하지 않는다(2027-01-01 소유자 결정). 일반 대화, PM, PM이 맡긴 작업, 봇, 예약, 자동화와 네 제공자에 같은 규칙을 쓴다. 공통 규칙은 이 절에만 적는다. PM과 팀의 다른 점은 §54.7이다. 일반 대화, 자동화 대화, PM, PM이 맡긴 작업, 봇의 답과 루틴(⑧)의 자동 시작은 구현됐다(`#4952`). 팀(§54.7)은 구현 전이고, 그 전에는 스스로 이어 하지 않는다. 모델은 `pm_work_tasks_model`의 `RR1`~`RR10`과 `RF1`~`RF5`다.
 
 - **① 기록.** 멈춤의 뜻을 적는 칸은 `turns.stop_reason`이다(§56).
   1. 사람이나 정책이 멈추면 이 칸을 먼저 저장하고 그다음 실행을 끊는다. 멈출 대상이 여럿이면 모두 한 트랜잭션에서 저장한다. 저장하지 못했으면 실행은 끊되 멈췄다고 답하지 않는다.
@@ -2961,13 +2962,13 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **⑤ 권한.** 보낸 사람 확인 → 권한 좁히기 → 정책 재판정을 그대로 쓴다. 마지막 접수 글을 건너뛰고 앞 글을 쓰면 두 보낸 사람의 권한 중 좁은 쪽을 쓴다. 이어 한 턴은 끊긴 턴의 권한을 넘지 않는다. 끊긴 턴에서 받은 도구 승인은 만료이고 다시 쓰지 않는다. 이어 한 턴에서 새로 받은 승인은 쓴다.
 - **⑥ 끄기.** 설정은 `sessions.continueAfterRestart`이고 기본은 켜짐이다(§50.1). 끄면 기다리던 예약을 모두 닫는다. `AFDESK_B_OFF=1`이면 자동 시작과 ②·④를 끈다. ①은 남는다.
 - **⑦ 떼기.** 모든 CLI가 첫 턴 중 끊겨도 한 일을 스스로 알려 주면 ④를 지운다(실측은 소유자 승인 필요).
-- **⑧ 봇, 예약, 자동화.** 대화 턴으로 도는 것은 위와 같다. 대화 턴이 없는 봇의 답과 루틴은 기동 복구가 실행을 닫는 트랜잭션에서 같은 요청의 새 실행을 하나 접수하고, 끊긴 실행의 ID를 `resumed_from`에 적는다(§20.2). 끊긴 실행 하나에 한 번이다. 닫는 까닭, 횟수, 속도, 설정은 ③과 같다. 출처와 무인 상한은 끊긴 실행의 것이다. 지나간 예약 시각을 새로 발화하지 않는다. 루틴은 `bot_runs` 쪽에서만 접수하고 루틴의 답은 따로 접수하지 않는다. 그 답이 이미 `done`이면 실행도 잇지 않는다.
-  1. **멈춤을 먼저 적는다.** 신호를 보내기 전에 한 트랜잭션에서 그 대화의 열린 답을 `bot_chat_messages.phase = 'failed'`, `reason_code = 'turn_cancelled'`로 닫는다. 답에는 `bot_runs` 행이 없을 수 있어서다(§20.2). 루틴이면 `bot_runs.state = 'CANCELLED'`도 함께 적는다. 비상 정지는 실행을 이미 먼저 닫으므로(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3142`) 열린 답도 그 트랜잭션에서 닫는다. 기동 복구는 닫힌 답과 실행을 고르지 않는다(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:1179`, `server-rs/crates/af-desk-db-bots/src/write_bots.rs:8870`). 그래서 멈춘 것은 잇지 않는다. 이어진 `workflow_runs.status`가 `CANCELLED`인 루틴도 잇지 않는다. 지금 멈춤은 신호만 보내고 적지 않는다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:6299`).
-  2. **프로세스.** 봇과 루틴의 CLI도 띄울 때마다 `session_cli_processes`에 적는다. `session_id`에는 봇 대화 ID, `turn_id`에는 답 메시지 ID로 시작하는 그 CLI의 턴 ID를 넣는다. 적지 못하면 §20.2처럼 정리하고 실패로 닫는다. 새 실행은 끊긴 실행의 프로세스가 0개인지 확인한 뒤 시작한다(③ 3). 그 전에는 접수된 채로 기다린다.
+- **⑧ 봇, 예약, 자동화.** 대화 턴으로 도는 것은 위와 같다. 대화 턴이 없는 봇의 답과 루틴은 기동 복구가 실행을 닫는 트랜잭션에서 `bot_restart_continues`에 예약을 남기고, 루틴은 같은 요청의 새 `bot_runs` 행을 `QUEUED`로 접수해 끊긴 실행의 ID를 `resumed_from`에 적는다(§20.2). 봇 답은 공유 복구 줄이 조건과 프로세스를 확인한 뒤 새 답 행에 `resumed_from`을 적어 시작한다. 끊긴 실행 하나에 한 번이다. 닫는 까닭, 횟수, 속도, 설정은 ③과 같다. 출처와 무인 상한은 끊긴 실행의 것이다. 지나간 예약 시각을 새로 발화하지 않는다. 루틴은 `bot_runs` 쪽에서만 접수하고 루틴의 답은 따로 접수하지 않는다. 그 답이 이미 `done`이면 실행도 `DONE`으로 닫고, 기동 복구 전에 이미 `failed`였으면 `FAILED`로 닫는다(둘 다 잇지 않고 끊겼다는 알림도 보내지 않는다).
+  1. **멈춤을 먼저 적는다.** 신호를 보내기 전에 한 트랜잭션에서 그 대화의 열린 답을 `bot_chat_messages.phase = 'failed'`, `reason_code = 'turn_cancelled'`로 닫는다. 답에는 `bot_runs` 행이 없을 수 있어서다(§20.2). 루틴이면 `bot_runs.state = 'CANCELLED'`도 함께 적는다. 비상 정지는 실행을 이미 먼저 닫으므로(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:3142`) 열린 답과 대기 예약도 그 트랜잭션에서 닫는다. 기동 복구는 닫힌 답과 실행을 고르지 않는다. 그래서 멈춘 것은 잇지 않는다. 이어진 `workflow_runs.status`가 `CANCELLED`인 루틴도 잇지 않는다.
+  2. **프로세스.** 봇과 루틴의 CLI도 띄울 때마다 `session_cli_processes`에 적는다. `session_id`에는 봇 대화 ID, `turn_id`에는 답 메시지 ID로 시작하는 그 CLI의 턴 ID를 넣는다. 적지 못하면 §20.2처럼 정리하고 실패로 닫는다. 새 실행은 끊긴 답의 ID로 시작하는 행의 프로세스가 0개인지 확인한 뒤 시작한다(③ 3). 그 전에는 접수된 채로 기다린다.
   3. **밖으로 보낸 일.** 끊긴 실행이 아래 중 하나면 새로 접수하지 않고 `external_effect`로 닫는다. 답의 `reason_code`에 적어 사람에게 보이고, 루틴은 `bot_runs.state = 'NEEDS_YOU'`로 둔다(§26.4의 복원과 같다).
-     - `bot_run_steps.side_effect = 1`인 일의 시도가 `bot_tool_intents`에 있다. 성공했어도 같다. 실행 ID 없이 적는 시도도 있어 `turn_key`가 답 ID인 것도 본다(`server-rs/crates/af-desk-server/src/bot_chat_runner.rs:8362`).
+     - `bot_run_steps.side_effect = 1`인 일의 시도가 `bot_tool_intents`에 있다. 성공했어도 같다. 실행 ID 없이 적는 시도도 있어 `turn_key`가 답 ID인 것도 본다.
      - 그 답의 직접 API 호출이 하나라도 있고 `RELEASED`(보내지 않음)가 아니다(§26.6). `SETTLED`여도 답을 저장하기 전에 꺼졌으면 다시 보내지 않는다.
-     - 변경형 외부 MCP(`mutating_requires_approval`)를 붙여 띄웠다. CLI가 바로 부른 도구는 답이 끝날 때만 저장되어(`server-rs/crates/af-desk-server/src/bot_chat_runner.rs:1645`) 꺼지면 기록이 없다. 그래서 띄우기 전에 붙인 사실을 그 답의 `tool_events_json`에 적는다.
+     - 변경형 외부 MCP(`mutating_requires_approval`)를 붙여 띄웠다. CLI가 바로 부른 도구는 답이 끝날 때만 저장되어 꺼지면 기록이 없다. 그래서 띄우기 전에 붙인 사실을 그 답의 `tool_events_json`에 적고, 이후 `update_bot_chat_message_on_conn`이 다른 도구 이벤트로 덮어써도 이 표시를 보존한다.
 
 ## 31. 프로바이더 깨진 설치와 남은 shim 진단 (`GET /api/setup/status`, #727)
 
@@ -6817,3 +6818,9 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §53.5에 PM 개발 작업이 항상 `pm-specs/<request_id>.md`를 `--spec`으로 넘기는 규칙과 파일 권한, `spec_unavailable` 거절, 정리 시점을 적었다. | `--spec` 없이 시작한 붙이기 run이 `spec_pending`에서 멈췄고, 저장소에 남은 앞 작업의 SPEC을 다시 쓸 수 있었다. | `af-desk-server`(`af-desk-factory`), `af-desk-db-sessions` |
+
+### 2027-01-02 · 봇 답과 루틴의 재시작 자동 이어 하기 (#4952 나)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §20.2와 §30.9 ⑧에 `bot_restart_continues`, `bot_chat_messages.resumed_from`, `bot_runs.resumed_from`, 멈춤 선기록, 답 ID 접두사 한정 프로세스 검사, `tool_events_json` 외부 MCP 첨부 표시 보존, `done`/사전 `failed` 답의 루틴 정합 닫기와 단일 재실행을 구현 반영했다. 팀(§54.7)은 별도 PR로 남긴다. | 서버 재시작 뒤 끊긴 봇 답과 루틴을 외부 부작용·직접 API 이중 실행 없이 1회 안전하게 이어 하기 위함이다. | `af-desk-db-bots`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |

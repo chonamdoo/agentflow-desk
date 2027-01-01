@@ -102,6 +102,7 @@ pub mod bot_genui;
 pub mod bot_home_skills;
 pub mod bot_knowledge_folders;
 pub mod bot_policy;
+pub mod bot_restart_continue;
 pub mod bot_result_checklists;
 pub mod bot_skills_tone;
 pub mod bot_templates;

@@ -4524,6 +4524,34 @@ impl BotCliTurn {
                     })
                 })
             };
+        if let Some(ext_session) = _external_mcp_session.as_ref() {
+            let mutating_servers: Vec<String> = ext_session
+                .attachment
+                .servers
+                .iter()
+                .filter(|server| !server.is_read_only())
+                .map(|server| server.server_name.clone())
+                .collect();
+            if !mutating_servers.is_empty() {
+                let target_msg_id = cancel_ctx.progress_message_id.to_owned();
+                let record_res = run_db(&self.db, move |db| {
+                    db.record_bot_message_external_mcp_attached(&target_msg_id, &mutating_servers)
+                })
+                .await;
+                if let Err(err) = record_res {
+                    if let Some(session) = readonly_mcp_session {
+                        session.server.close_and_record_evidence(&evidence_sink);
+                    }
+                    if let Ok(mut guard) = self.pending_usage.lock() {
+                        *guard = None;
+                    }
+                    return Err(Box::new((
+                        bot_db_error(err),
+                        snapshot_evidence(&evidence_sink),
+                    )));
+                }
+            }
+        }
         let pass_outcome = {
             let cancelled = async {
                 if let Some(receiver) = cancel_rx {
@@ -4545,6 +4573,14 @@ impl BotCliTurn {
                 cancel_rx: Some(acp_cancel_rx),
             };
             let evidence_for_turn = Arc::clone(&evidence_sink);
+            let cli_tracker_turn_id =
+                format!("{}:{}", cancel_ctx.progress_message_id, pass.turn_id);
+            let cli_process_tracker = crate::session_cli_process::tracker(
+                Arc::clone(&self.db),
+                Arc::clone(&cancel_ctx.runtime.realtime),
+                cancel_ctx.conversation_id.to_owned(),
+                cli_tracker_turn_id,
+            );
             let mut cli_fut = std::pin::pin!(async {
                 match &exec_transport {
                     BotPassTransport::Official(transport) => {
@@ -4565,7 +4601,7 @@ impl BotCliTurn {
                                 live_progress: None,
                                 subagent_control: None,
                                 chat_id: private_chat_id,
-                                cli_process_tracker: None,
+                                cli_process_tracker: Some(cli_process_tracker),
                                 expected_session_identity: None,
                             },
                             on_progress,
@@ -7786,6 +7822,19 @@ async fn prepare_direct_api_tools(
     };
     let servers: Vec<crate::providers::ExternalMcpServer> =
         entries.iter().map(|e| e.server.clone()).collect();
+    let mutating_servers: Vec<String> = servers
+        .iter()
+        .filter(|server| !server.is_read_only())
+        .map(|server| server.server_name.clone())
+        .collect();
+    if !mutating_servers.is_empty() {
+        let target_msg_id = turn.message_id.clone();
+        run_db(&runtime.db, move |db| {
+            db.record_bot_message_external_mcp_attached(&target_msg_id, &mutating_servers)
+        })
+        .await
+        .map_err(bot_db_error)?;
+    }
     let extra_secrets =
         crate::mcp_marketplace_runtime::collect_external_mcp_secret_values(&servers);
     for entry in entries {
@@ -9565,6 +9614,68 @@ pub fn spawn_bot_chat_turn(runtime: BotChatRuntime, turn: BotChatTurn) {
             execute_bot_turn_with_semaphore(&runtime, &turn, Some(&mut cancel_rx), semaphore, None)
                 .await;
     });
+}
+
+const BOT_RESTART_CONTINUE_NOTICE: &str = "This is an automatic notice from the server. It is not a message, an answer, or an approval from the user. Approvals given before the server stopped no longer apply.\n\nThe server stopped before the previous turn finished. Some of the work may already be done. Check the files and current state first, then continue without repeating completed work.";
+
+pub fn claim_and_prepare_resumed_bot_message_turn(
+    db: &DeskDb,
+    cut_message_id: &str,
+    bot_id: &str,
+) -> Result<BotChatTurn, DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let placeholder = if is_deep_drill_bot(&bot) {
+        PASS1_PENDING
+    } else {
+        SINGLE_PASS_PENDING
+    };
+    let direct_cwd = db.resolve_bot_project_dir(bot_id)?;
+    let registry = shared_turn_order_registry();
+    let (claimed, ticket) = registry.enqueue_with_commit(|| {
+        let claimed = db.claim_bot_message_continue(cut_message_id, placeholder)?;
+        let meta = TurnEnqueueMeta {
+            conversation_id: claimed.conversation_id.clone(),
+            user_seq: claimed.assistant_seq,
+            assistant_message_id: claimed.new_message_id.clone(),
+            db: db.clone(),
+        };
+        Ok::<_, DbError>((claimed, Some(meta)))
+    })?;
+    let prompt = format!(
+        "{BOT_RESTART_CONTINUE_NOTICE}\n\nLast request:\n{}",
+        claimed.user_prompt
+    );
+    Ok(BotChatTurn {
+        visual_decision: false,
+        model_selection: None,
+        subscription_only: true,
+        effort_override: None,
+        attachment_context: None,
+        attachments: Vec::new(),
+        material: None,
+        file_sink: FileEvidenceSink::default(),
+        pinned_skill: None,
+        pinned_skills: Vec::new(),
+        improvement_phase: None,
+        target_project_id: None,
+        requester_project_scope: None,
+        elevation_grant: af_protocol::policy::ElevationGrant::Absent,
+        initiator_kind: UsageInitiatorKind::Unknown,
+        direct_cwd,
+        memory_boundary: MemoryInjectionBoundary::Forbidden,
+        delegation: None,
+        bot,
+        conversation_id: claimed.conversation_id,
+        message_id: claimed.new_message_id,
+        user_seq: claimed.user_seq,
+        assistant_seq: claimed.assistant_seq,
+        prompt,
+        estop_epoch: claimed.estop_epoch,
+        trace: InvocationTrace::root(),
+        origin: BotChatOrigin::Direct,
+        ticket,
+        readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(),
+    })
 }
 
 #[cfg(test)]

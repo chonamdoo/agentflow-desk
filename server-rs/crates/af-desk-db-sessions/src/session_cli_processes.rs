@@ -50,6 +50,30 @@ pub fn ensure_no_unverified_cli_process_on_conn(
     Ok(())
 }
 
+pub fn ensure_no_unverified_cli_process_for_prefix_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id_prefix: &str,
+) -> Result<(), DbError> {
+    let blocked: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM session_cli_processes \
+             WHERE session_id = ?1 AND unverified_at IS NOT NULL \
+               AND substr(turn_id, 1, length(?2)) = ?2 \
+             LIMIT 1",
+            params![session_id, turn_id_prefix],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if blocked.is_some() {
+        return Err(DbError::Conflict {
+            code: PREVIOUS_CLI_UNVERIFIED_CODE,
+            message: PREVIOUS_CLI_UNVERIFIED_MESSAGE.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionCliProcessRecord> {
     Ok(SessionCliProcessRecord {
         session_id: row.get(0)?,

@@ -570,16 +570,31 @@ impl ServerState {
                     if config.host_mode == HostMode::Normal {
                         crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
                     }
-                    if !crate::restart_resume::enabled()
-                        && let Err(err) = opened.forget_restart_continues()
-                    {
-                        eprintln!("waiting continues were not cleared: {err}");
+                    let restart_enabled = crate::restart_resume::enabled();
+                    let settings_continue_enabled = restart_enabled
+                        && af_desk_db::settings::read_continue_after_restart(
+                            &af_desk_db::read_settings_json(dir),
+                        );
+                    if !restart_enabled {
+                        if let Err(err) = opened.forget_restart_continues() {
+                            eprintln!("waiting continues were not cleared: {err}");
+                        }
+                        if let Err(err) = opened.close_all_bot_restart_continues(
+                            af_desk_db::bot_restart_continue::BotRestartContinueReason::SettingOff,
+                        ) {
+                            eprintln!("waiting bot continues were not cleared: {err}");
+                        }
                     }
-                    let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
+                    let _ = opened
+                        .reconcile_orphaned_bot_routine_runs_on_boot_with_restart_policy(
+                            settings_continue_enabled,
+                        )?;
+                    let _ = opened.reconcile_orphaned_bot_messages_on_boot_with_restart_policy(
+                        settings_continue_enabled,
+                    )?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
-                    let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
                     let _ = af_desk_db::AutomationGuardAdmissionStore::reconcile_orphaned_automation_runs_on_boot(&opened)?;
                     let _ = af_desk_db::DirectApiCallLedger::reconcile_direct_api_calls_on_boot(
                         &opened,

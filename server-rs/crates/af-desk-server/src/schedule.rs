@@ -4693,6 +4693,50 @@ async fn finish_routine_preflight_err(
     finish_routine_run(runtime, run_id, state, Some(err.to_string())).await;
 }
 
+pub async fn start_resumed_routine_run(
+    runtime: BotChatRuntime,
+    cut_run_id: String,
+    resumed_run_id: String,
+) -> Result<(), DbError> {
+    let Some(active_guard) = ActiveRoutineRunGuard::try_register(&runtime.state, &resumed_run_id)
+    else {
+        return Err(DbError::Conflict {
+            code: "restart_continue_gone",
+            message: "Resumed routine run is already active".to_string(),
+        });
+    };
+    let claimed = match run_db(&runtime.db, move |db| {
+        db.claim_routine_run_continue(&cut_run_id)
+    })
+    .await
+    {
+        Ok(claimed) => claimed,
+        Err(err) => {
+            drop(active_guard);
+            return Err(err);
+        }
+    };
+    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    tokio::spawn(execute_dispatched_routine_run(
+        DispatchedRoutineRun {
+            runtime,
+            bot_id: claimed.bot_id,
+            routine_id: claimed.routine_id,
+            run_id: claimed.run_id,
+            prompt: claimed.prompt,
+            deep_drill: claimed.deep_drill,
+            workflow_id: claimed.workflow_id,
+            workflow_run_id: claimed.workflow_run_id,
+            initially_queued: false,
+            authorized_estop_epoch: claimed.estop_epoch,
+            gate: None,
+            initiator_kind: UsageInitiatorKind::parse(&claimed.initiator_kind),
+        },
+        active_guard,
+    ));
+    Ok(())
+}
+
 async fn execute_dispatched_routine_run(
     spec: DispatchedRoutineRun,
     _active_run_guard: ActiveRoutineRunGuard,
