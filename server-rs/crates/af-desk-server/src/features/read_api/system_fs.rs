@@ -383,6 +383,194 @@ pub(crate) fn is_daemon_state_path(resolved: &Path, data_dir: &Path, home: &str)
 
 pub(crate) use crate::policy_shadow::is_forbidden_config_relative_path;
 
+fn resolve_on_disk_path_components(path: &Path) -> Option<PathBuf> {
+    let resolved = resolve_path_for_guard(path)?;
+    #[cfg(not(unix))]
+    {
+        return Some(resolved);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut cursor = PathBuf::new();
+        for comp in resolved.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let seg_str = seg.to_string_lossy();
+                    let next = cursor.join(seg);
+                    if seg_str.is_ascii() {
+                        cursor = next;
+                        continue;
+                    }
+                    let Ok(target_meta) = fs::symlink_metadata(&next) else {
+                        cursor = next;
+                        continue;
+                    };
+                    let target_id = (target_meta.dev(), target_meta.ino());
+                    let mut matched_name = None;
+                    if let Ok(entries) = fs::read_dir(&cursor) {
+                        for entry in entries.flatten() {
+                            if let Ok(meta) = fs::symlink_metadata(entry.path())
+                                && (meta.dev(), meta.ino()) == target_id
+                            {
+                                matched_name = Some(entry.file_name());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(real_name) = matched_name {
+                        cursor.push(real_name);
+                    } else {
+                        cursor = next;
+                    }
+                }
+                _ => cursor.push(comp.as_os_str()),
+            }
+        }
+        Some(cursor)
+    }
+}
+
+fn collect_provider_config_roots(data_dir: &Path, home: &str) -> Vec<PathBuf> {
+    let home_path = PathBuf::from(home);
+    let mut roots = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if let Some(resolved) = resolve_on_disk_path_components(&candidate) {
+            if !roots.contains(&resolved) {
+                roots.push(resolved);
+            }
+        } else if !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    };
+    for provider in SupportedProvider::ALL {
+        let desc = provider.descriptor();
+        if let Some(cr) = desc.config_root {
+            push_unique(home_path.join(cr.dir));
+        }
+        let env_name = desc.account_env.profile_dir.env_var_name();
+        if !env_name.is_empty()
+            && let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            push_unique(PathBuf::from(val.trim()));
+        }
+    }
+    if let Ok(extra) =
+        crate::providers::runtime_settings::configured_config_dirs(data_dir, &home_path)
+    {
+        for dir in extra {
+            push_unique(dir);
+        }
+    }
+    roots
+}
+
+fn fold_full_path_for_prefix(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => {
+                parts.push(af_protocol::policy::fold_provider_path_segment(
+                    &seg.to_string_lossy(),
+                ));
+            }
+            _ => parts.push(af_protocol::policy::fold_provider_path_segment(
+                &comp.as_os_str().to_string_lossy(),
+            )),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn rel_under_provider_root(resolved_target: &Path, provider_root: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(root_meta) = fs::symlink_metadata(provider_root) {
+            let root_id = (root_meta.dev(), root_meta.ino());
+            let mut tail: Vec<String> = Vec::new();
+            let mut cursor = resolved_target;
+            while let Some(name) = cursor.file_name() {
+                tail.push(name.to_string_lossy().to_string());
+                let Some(parent) = cursor.parent() else {
+                    break;
+                };
+                if let Ok(meta) = fs::symlink_metadata(parent)
+                    && (meta.dev(), meta.ino()) == root_id
+                {
+                    tail.reverse();
+                    return Some(tail.join("/"));
+                }
+                cursor = parent;
+            }
+        }
+    }
+    let target_folded = fold_full_path_for_prefix(resolved_target);
+    let root_folded = fold_full_path_for_prefix(provider_root);
+    let root_prefix = format!("{}/", root_folded.trim_end_matches('/'));
+    if !target_folded.starts_with(&root_prefix) {
+        return None;
+    }
+    let root_len = provider_root
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    let tail: Vec<String> = resolved_target
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .skip(root_len)
+        .collect();
+    if tail.is_empty() {
+        None
+    } else {
+        Some(tail.join("/"))
+    }
+}
+
+pub(crate) fn is_forbidden_provider_history_target(
+    base_dir: &Path,
+    normalized_rel: &str,
+    data_dir: &Path,
+    home: &str,
+    allow_claude_auto_memory: bool,
+) -> bool {
+    let Some(resolved_target) = resolve_on_disk_path_components(&base_dir.join(normalized_rel))
+    else {
+        return true;
+    };
+    let roots = collect_provider_config_roots(data_dir, home);
+    for root in roots {
+        let Some(sub_rel) = rel_under_provider_root(&resolved_target, &root) else {
+            continue;
+        };
+        if allow_claude_auto_memory {
+            let parts: Vec<&str> = sub_rel
+                .split('/')
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .collect();
+            if parts.len() >= 4
+                && af_protocol::policy::fold_provider_path_segment(parts[0]) == "projects"
+                && af_protocol::policy::fold_provider_path_segment(parts[2]) == "memory"
+            {
+                let nested = parts[3..].join("/");
+                if af_protocol::policy::is_forbidden_provider_history_rel_path(&nested) {
+                    return true;
+                }
+                continue;
+            }
+        }
+        if af_protocol::policy::is_forbidden_provider_history_rel_path(&sub_rel) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn is_forbidden_read_config_target(
     base_dir: &Path,
     normalized_rel: &str,
@@ -1563,7 +1751,15 @@ async fn read_config_file(
     };
 
     let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");
-    if is_forbidden_read_config_target(&base_dir, &normalized_rel, ctx.data_dir, &home) {
+    if is_forbidden_read_config_target(&base_dir, &normalized_rel, ctx.data_dir, &home)
+        || is_forbidden_provider_history_target(
+            &base_dir,
+            &normalized_rel,
+            ctx.data_dir,
+            &home,
+            false,
+        )
+    {
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
@@ -1613,12 +1809,12 @@ async fn read_config_file(
         );
     }
 
-    let (bytes, snap) = match crate::file_viewer::read_pinned_config_file(
+    let (bytes, snap) = match crate::agent_instructions::read_pinned_config_file(
         &base_dir,
         &normalized_rel,
-        crate::file_viewer::MAX_CONFIG_FILE_BYTES,
+        crate::agent_instructions::MAX_CONFIG_FILE_BYTES,
     ) {
-        Ok(crate::file_viewer::ConfigFileReadOutcome::Missing) => {
+        Ok(crate::agent_instructions::ConfigFileReadOutcome::Missing) => {
             return json_response_opts(
                 StatusCode::OK,
                 &json!({
@@ -1635,7 +1831,9 @@ async fn read_config_file(
                 ctx.skip_csp,
             );
         }
-        Ok(crate::file_viewer::ConfigFileReadOutcome::File(loaded)) => (loaded.bytes, loaded.snap),
+        Ok(crate::agent_instructions::ConfigFileReadOutcome::File(loaded)) => {
+            (loaded.bytes, loaded.snap)
+        }
         Err(err) => {
             return json_error_opts(
                 err.status,

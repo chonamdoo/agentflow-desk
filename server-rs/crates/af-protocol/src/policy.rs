@@ -62,14 +62,6 @@ pub const FORBIDDEN_PROVIDER_HISTORY_DIRS: &[&str] = &[
 pub const FORBIDDEN_PROVIDER_HISTORY_FILES: &[&str] = &[
     "history.jsonl",
     "history.sqlite",
-    "history.sqlite-shm",
-    "history.sqlite-wal",
-    "logs_2.sqlite",
-    "logs_2.sqlite-shm",
-    "logs_2.sqlite-wal",
-    "thread_history_1.sqlite",
-    "thread_history_1.sqlite-shm",
-    "thread_history_1.sqlite-wal",
     "session_index.jsonl",
     "session_index.jsonl.lock",
     "transcription-history.jsonl",
@@ -79,27 +71,92 @@ pub const FORBIDDEN_PROVIDER_HISTORY_FILES: &[&str] = &[
     "cli.log",
 ];
 
+pub fn fold_provider_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        match ch {
+            '\u{017f}' => out.push('s'),
+            '\u{212a}' => out.push('k'),
+            '\u{0130}' | '\u{0131}' => out.push('i'),
+            '\u{2126}' => out.push('\u{03c9}'),
+            '\u{212b}' => out.push('\u{00e5}'),
+            _ => {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_history_backup_suffixes(mut name: String) -> String {
+    loop {
+        if let Some(stripped) = name.strip_suffix('~') {
+            name = stripped.to_string();
+            continue;
+        }
+        let mut changed = false;
+        for suffix in [".bak", ".old", ".orig", ".tmp", ".backup", ".swp", ".lock"] {
+            if let Some(stripped) = name.strip_suffix(suffix) {
+                name = stripped.to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    name
+}
+
+fn has_forbidden_provider_history_extension(leaf_folded: &str) -> bool {
+    if leaf_folded.ends_with(".jsonl") || leaf_folded.ends_with(".log") {
+        return true;
+    }
+    for ext in [".sqlite", ".sqlite3", ".db"] {
+        if leaf_folded.ends_with(ext) {
+            return true;
+        }
+        let mut search_from = 0;
+        while let Some(rel_pos) = leaf_folded[search_from..].find(ext) {
+            let after_idx = search_from + rel_pos + ext.len();
+            let after = &leaf_folded[after_idx..];
+            if after.starts_with('-') || after.starts_with('.') {
+                return true;
+            }
+            search_from = after_idx;
+        }
+    }
+    false
+}
+
 pub fn is_forbidden_provider_history_rel_path(sub_rel: &str) -> bool {
     let norm = normalize_slash_path(sub_rel);
-    let mut parts = norm
+    let parts: Vec<&str> = norm
         .trim_start_matches('/')
         .split('/')
-        .filter(|seg| !seg.is_empty() && *seg != ".");
-    let Some(first) = parts.next() else {
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    let Some(&first) = parts.first() else {
         return false;
     };
-    let first_folded = fold_path_case(first);
+    let first_folded = fold_provider_path_segment(first);
     if FORBIDDEN_PROVIDER_HISTORY_DIRS.contains(&first_folded.as_str()) {
         return true;
     }
-    let Some(leaf) = norm.rsplit('/').next().filter(|seg| !seg.is_empty()) else {
-        return false;
-    };
-    let leaf_folded = fold_path_case(leaf);
+    let leaf = parts.last().copied().unwrap_or(first);
+    let leaf_folded = fold_provider_path_segment(leaf);
     if FORBIDDEN_PROVIDER_HISTORY_FILES.contains(&leaf_folded.as_str()) {
         return true;
     }
-    leaf_folded.ends_with(".jsonl")
+    let leaf_stem = strip_history_backup_suffixes(leaf_folded.clone());
+    if FORBIDDEN_PROVIDER_HISTORY_FILES.contains(&leaf_stem.as_str()) {
+        return true;
+    }
+    has_forbidden_provider_history_extension(&leaf_folded)
+        || has_forbidden_provider_history_extension(&leaf_stem)
 }
 
 pub fn is_allowed_home_config_relative_path(normalized_rel: &str) -> bool {
@@ -704,11 +761,21 @@ mod tests {
         assert!(!is_allowed_home_config_relative_path(".ssh/config"));
         assert!(!is_allowed_home_config_relative_path(".claude"));
         assert!(is_forbidden_provider_history_rel_path("history.jsonl"));
+        assert!(is_forbidden_provider_history_rel_path("history.jsonl/."));
         assert!(is_forbidden_provider_history_rel_path("./HISTORY.JSONL"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "hi\u{017f}tory.jsonl"
+        ));
         assert!(is_forbidden_provider_history_rel_path("log/cli.log"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "log\u{017f}/session.log"
+        ));
         assert!(is_forbidden_provider_history_rel_path("logs/agent.log"));
         assert!(is_forbidden_provider_history_rel_path("brain/state.json"));
         assert!(is_forbidden_provider_history_rel_path("sessions/s1.json"));
+        assert!(is_forbidden_provider_history_rel_path(
+            "\u{017f}essions/s1.json"
+        ));
         assert!(is_forbidden_provider_history_rel_path(
             "conversations/c1.db"
         ));
@@ -717,8 +784,25 @@ mod tests {
         ));
         assert!(is_forbidden_provider_history_rel_path("projects/p1/a.json"));
         assert!(is_forbidden_provider_history_rel_path(
+            "project\u{017f}/p1/a.json"
+        ));
+        assert!(is_forbidden_provider_history_rel_path(
             "skills/my-skill/custom.jsonl"
         ));
+        assert!(is_forbidden_provider_history_rel_path(
+            "skills/my-skill/custom.jsonl/."
+        ));
+        assert!(is_forbidden_provider_history_rel_path("state_5.sqlite"));
+        assert!(is_forbidden_provider_history_rel_path("state_5.sqlite-wal"));
+        assert!(is_forbidden_provider_history_rel_path("queue_1.sqlite-shm"));
+        assert!(is_forbidden_provider_history_rel_path("logs_2.sqlite/."));
+        assert!(is_forbidden_provider_history_rel_path(
+            "memories_v2_1.sqlite.bak"
+        ));
+        assert!(is_forbidden_provider_history_rel_path("app.sqlite3-wal"));
+        assert!(is_forbidden_provider_history_rel_path("worktrees.db-shm"));
+        assert!(is_forbidden_provider_history_rel_path("daemon.log"));
+        assert!(is_forbidden_provider_history_rel_path("daemon.log.bak"));
         assert!(!is_forbidden_provider_history_rel_path("settings.json"));
         assert!(!is_forbidden_provider_history_rel_path("config.toml"));
         assert!(!is_forbidden_provider_history_rel_path("mcp_config.json"));
@@ -726,6 +810,9 @@ mod tests {
         assert!(!is_forbidden_provider_history_rel_path("AGENTS.md"));
         assert!(!is_forbidden_provider_history_rel_path(
             "skills/my-skill/SKILL.md"
+        ));
+        assert!(!is_forbidden_provider_history_rel_path(
+            "skills/sqlite-tips/README.md"
         ));
         assert!(!is_forbidden_provider_history_rel_path(
             "skills/my-skill/references/logs/note.md"

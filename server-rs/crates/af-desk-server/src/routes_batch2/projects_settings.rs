@@ -1228,6 +1228,13 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         .unwrap_or_default();
     let candidate_target = base_dir.join(&normalized_rel);
     if blocked.contains(&file_name)
+        || crate::routes_batch1::system_fs::is_forbidden_provider_history_target(
+            &base_dir,
+            &normalized_rel,
+            ctx.data_dir,
+            &home,
+            false,
+        )
         || crate::policy_shadow::is_protected_config_write_target_for_policy(
             config_root,
             &base_dir,
@@ -1303,72 +1310,82 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
         );
     }
 
-    let write_outcome =
-        super::network_mobile_config::with_config_file_write_lock(&resolved, || {
-            let expected_baseline = if let Some(expected_sha) =
-                body.get("expectedSha256").and_then(Value::as_str)
-            {
-                match crate::file_viewer::read_pinned_config_file(
-                    &base_dir,
-                    &normalized_rel,
-                    crate::file_viewer::MAX_CONFIG_FILE_BYTES,
-                ) {
-                    Ok(crate::file_viewer::ConfigFileReadOutcome::File(loaded)) => {
-                        let cur_sha = sha256_lower_hex(&loaded.bytes);
-                        if cur_sha != expected_sha {
-                            return Err((
-                                StatusCode::CONFLICT,
-                                "file_conflict",
-                                "File changed since it was read".to_string(),
-                            ));
-                        }
-                        super::network_mobile_config::ExpectedConfigBaseline::MatchSnapshotAndSha {
-                            snap: loaded.snap,
-                            sha256: cur_sha,
-                        }
-                    }
-                    Ok(crate::file_viewer::ConfigFileReadOutcome::Missing) => {
-                        super::network_mobile_config::ExpectedConfigBaseline::Missing
-                    }
-                    Err(err) => {
-                        if err.code == "forbidden_file"
-                            && fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_dir())
-                        {
-                            return Err((
-                                StatusCode::FORBIDDEN,
-                                "file_unreadable",
-                                "Cannot read file: target is a directory".to_string(),
-                            ));
-                        }
-                        return Err((err.status, err.code, err.message));
-                    }
-                }
-            } else {
-                super::network_mobile_config::ExpectedConfigBaseline::AnyNonSymlink
-            };
-
-            super::network_mobile_config::write_regular_file_atomic_checked(
+    let write_outcome = crate::agent_instructions::with_config_file_write_lock(&resolved, || {
+        let expected_sha256 = body
+            .get("expectedSha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_baseline = if let Some(expected_sha) = expected_sha256 {
+            match crate::agent_instructions::read_pinned_config_file(
                 &base_dir,
                 &normalized_rel,
-                &resolved,
-                content.as_bytes(),
-                expected_baseline,
-            )
-            .map_err(|err| match err {
-                super::network_mobile_config::ConfigWriteError::Conflict(msg) => {
-                    (StatusCode::CONFLICT, "file_conflict", msg)
+                crate::agent_instructions::MAX_CONFIG_FILE_BYTES,
+            ) {
+                Ok(crate::agent_instructions::ConfigFileReadOutcome::File(loaded)) => {
+                    let cur_sha = sha256_lower_hex(&loaded.bytes);
+                    if !cur_sha.eq_ignore_ascii_case(expected_sha) {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "file_conflict",
+                            "File changed since it was read".to_string(),
+                        ));
+                    }
+                    crate::agent_instructions::ExpectedConfigBaseline::MatchSnapshotAndSha {
+                        snap: loaded.snap,
+                        sha256: cur_sha,
+                    }
                 }
-                super::network_mobile_config::ConfigWriteError::Forbidden(msg) => {
-                    (StatusCode::FORBIDDEN, "forbidden_file", msg)
+                Ok(crate::agent_instructions::ConfigFileReadOutcome::Missing) => {
+                    let empty_sha = sha256_lower_hex(b"");
+                    if !expected_sha.eq_ignore_ascii_case(&empty_sha) {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "file_conflict",
+                            "File changed since it was read".to_string(),
+                        ));
+                    }
+                    crate::agent_instructions::ExpectedConfigBaseline::Missing
                 }
-                super::network_mobile_config::ConfigWriteError::InvalidPath(msg) => {
-                    (StatusCode::BAD_REQUEST, "invalid_path", msg)
+                Err(err) => {
+                    if err.code == "forbidden_file"
+                        && fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_dir())
+                    {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            "file_unreadable",
+                            "Cannot read file: target is a directory".to_string(),
+                        ));
+                    }
+                    return Err((err.status, err.code, err.message));
                 }
-                super::network_mobile_config::ConfigWriteError::Io(msg) => {
-                    (StatusCode::INTERNAL_SERVER_ERROR, "write_failed", msg)
-                }
-            })
-        });
+            }
+        } else {
+            crate::agent_instructions::ExpectedConfigBaseline::AnyNonSymlink
+        };
+
+        crate::agent_instructions::write_regular_file_atomic_checked(
+            &base_dir,
+            &normalized_rel,
+            &resolved,
+            content.as_bytes(),
+            expected_baseline,
+        )
+        .map_err(|err| match err {
+            crate::agent_instructions::ConfigWriteError::Conflict(msg) => {
+                (StatusCode::CONFLICT, "file_conflict", msg)
+            }
+            crate::agent_instructions::ConfigWriteError::Forbidden(msg) => {
+                (StatusCode::FORBIDDEN, "forbidden_file", msg)
+            }
+            crate::agent_instructions::ConfigWriteError::InvalidPath(msg) => {
+                (StatusCode::BAD_REQUEST, "invalid_path", msg)
+            }
+            crate::agent_instructions::ConfigWriteError::Io(msg) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "write_failed", msg)
+            }
+        })
+    });
     if let Err((status, code, msg)) = write_outcome {
         return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
     }

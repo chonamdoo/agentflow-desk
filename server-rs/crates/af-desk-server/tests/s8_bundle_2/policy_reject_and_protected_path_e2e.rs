@@ -2095,6 +2095,82 @@ async fn issue_5092_project_config_hardlink_mode_and_concurrent_save_e2e() {
         0o600
     );
 
+    let (st_cur, cur_body) = http_req(
+        port,
+        Method::GET,
+        "/api/agent-config/file?root=project&projectId=p5092&path=project-config.md",
+        None,
+    )
+    .await;
+    assert_eq!(st_cur, StatusCode::OK, "{cur_body}");
+    let cur_sha_upper = cur_body["sha256"]
+        .as_str()
+        .expect("sha256")
+        .to_ascii_uppercase();
+    let (st_upper, body_upper) = http_req(
+        port,
+        Method::PUT,
+        "/api/files",
+        Some(json!({
+            "root": "project",
+            "projectId": "p5092",
+            "path": "project-config.md",
+            "content": "v2-upper\n",
+            "expectedSha256": cur_sha_upper,
+        })),
+    )
+    .await;
+    assert_eq!(st_upper, StatusCode::OK, "{body_upper}");
+    let deleted_sha = body_upper["sha256"].as_str().expect("sha256").to_string();
+
+    let (st_del, body_del) = http_req(
+        port,
+        Method::DELETE,
+        "/api/agent-config/file?root=project&projectId=p5092&path=project-config.md",
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "{body_del}");
+    assert!(!cfg.exists());
+
+    let (st_stale_missing, body_stale_missing) = http_req(
+        port,
+        Method::PUT,
+        "/api/files",
+        Some(json!({
+            "root": "project",
+            "projectId": "p5092",
+            "path": "project-config.md",
+            "content": "should-not-recreate\n",
+            "expectedSha256": deleted_sha,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_stale_missing,
+        StatusCode::CONFLICT,
+        "stale expectedSha256 after delete must return 409: {body_stale_missing}"
+    );
+    assert_eq!(body_stale_missing["error"]["code"], "file_conflict");
+    assert!(!cfg.exists());
+
+    let empty_sha_upper = af_desk_db::write::sha256_lower_hex(b"").to_ascii_uppercase();
+    let (st_create_empty, body_create_empty) = http_req(
+        port,
+        Method::PUT,
+        "/api/files",
+        Some(json!({
+            "root": "project",
+            "projectId": "p5092",
+            "path": "project-config.md",
+            "content": "recreated-with-empty-sha\n",
+            "expectedSha256": empty_sha_upper,
+        })),
+    )
+    .await;
+    assert_eq!(st_create_empty, StatusCode::OK, "{body_create_empty}");
+    assert!(cfg.exists());
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

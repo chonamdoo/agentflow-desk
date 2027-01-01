@@ -3098,6 +3098,318 @@ async fn config_files_harden_hardlinks_history_permissions_and_concurrent_saves(
         assert_eq!(body_d["error"]["code"], "forbidden_file");
     }
 
+    let pct_encode = |raw: &str| {
+        let mut out = String::with_capacity(raw.len());
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    };
+
+    for bypass in [
+        "history.jsonl/.",
+        "logs_2.sqlite/.",
+        "skills/custom/extra.jsonl/.",
+        "state_5.sqlite",
+        "state_5.sqlite-wal",
+        "queue_1.sqlite-shm",
+        "memories_v2_1.sqlite",
+        "memories_v2_1.sqlite.bak",
+        "goals_1.sqlite",
+        "worktrees.db",
+        "worktrees.db-wal",
+        "daemon.log",
+        "log\u{017f}/session.log",
+        "\u{017f}essions/s1.json",
+        "project\u{017f}/p1/chat.json",
+        "hi\u{017f}tory.jsonl",
+    ] {
+        let disk_rel = bypass
+            .strip_suffix("/.")
+            .unwrap_or(bypass)
+            .replace('\u{017f}', "s");
+        let full = codex_dir.join(&disk_rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create bypass parent");
+        }
+        fs::write(&full, "bypass-canary\n").expect("write bypass file");
+        let enc_bypass = pct_encode(bypass);
+        let enc_home_bypass = pct_encode(&format!(".codex/{bypass}"));
+
+        for (get_url, put_url, root_name, rel_path) in [
+            (
+                format!("/api/files?root=codex&path={enc_bypass}"),
+                "/api/files",
+                "codex",
+                bypass,
+            ),
+            (
+                format!("/api/agent-config/file?root=codex&path={enc_bypass}"),
+                "/api/agent-config/file",
+                "codex",
+                bypass,
+            ),
+            (
+                format!("/api/agent-config/file?root=home&path={enc_home_bypass}"),
+                "/api/agent-config/file",
+                "home",
+                &format!(".codex/{bypass}") as &str,
+            ),
+        ] {
+            let (st_g, body_g) = http_req(port, Method::GET, &get_url, None).await;
+            assert_eq!(st_g, StatusCode::FORBIDDEN, "GET {get_url}: {body_g}");
+            assert_eq!(body_g["error"]["code"], "forbidden_file");
+
+            let (st_p, body_p) = http_req(
+                port,
+                Method::PUT,
+                put_url,
+                Some(json!({
+                    "root": root_name,
+                    "path": rel_path,
+                    "content": "tampered\n",
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_p,
+                StatusCode::FORBIDDEN,
+                "PUT {put_url} {root_name}/{rel_path}: {body_p}"
+            );
+            assert_eq!(body_p["error"]["code"], "forbidden_file");
+        }
+
+        let (st_diff, body_diff) = http_req(
+            port,
+            Method::POST,
+            "/api/agent-config/diff",
+            Some(json!({
+                "root": "codex",
+                "path": bypass,
+                "content": "diff\n",
+            })),
+        )
+        .await;
+        assert_eq!(st_diff, StatusCode::FORBIDDEN, "diff {bypass}: {body_diff}");
+        assert_eq!(body_diff["error"]["code"], "forbidden_file");
+        assert_eq!(
+            fs::read_to_string(&full).expect("bypass file intact"),
+            "bypass-canary\n"
+        );
+    }
+
+    fs::write(
+        claude_dir.join("settings.json"),
+        json!({ "autoMemoryDirectory": claude_dir.display().to_string() }).to_string(),
+    )
+    .expect("set autoMemoryDirectory to ~/.claude");
+    let (st_proj_claude, proj_claude_body) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "id": "proj-claude", "name": "proj-claude", "path": claude_dir })),
+    )
+    .await;
+    assert_eq!(st_proj_claude, StatusCode::CREATED, "{proj_claude_body}");
+    for rel in [
+        "history.jsonl",
+        "history.jsonl/.",
+        "sessions/s1.json",
+        "\u{017f}essions/s1.json",
+        "log\u{017f}/session.log",
+        "projects/p1/chat.json",
+        "state_5.sqlite",
+    ] {
+        let disk_rel = rel
+            .strip_suffix("/.")
+            .unwrap_or(rel)
+            .replace('\u{017f}', "s");
+        let full = claude_dir.join(&disk_rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create claude nested dir");
+        }
+        fs::write(&full, "claude-private\n").expect("write claude private");
+        let enc_rel = pct_encode(rel);
+        let (st_am, body_am) = http_req(
+            port,
+            Method::GET,
+            &format!(
+                "/api/agent-config/file?root=auto_memory&projectId=proj-claude&path={enc_rel}"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_am,
+            StatusCode::FORBIDDEN,
+            "GET auto_memory {rel}: {body_am}"
+        );
+        assert_eq!(body_am["error"]["code"], "forbidden_file");
+
+        for url in [
+            format!("/api/files?root=project&projectId=proj-claude&path={enc_rel}"),
+            format!("/api/agent-config/file?root=project&projectId=proj-claude&path={enc_rel}"),
+        ] {
+            let (st_pr, body_pr) = http_req(port, Method::GET, &url, None).await;
+            assert_eq!(st_pr, StatusCode::FORBIDDEN, "GET {url}: {body_pr}");
+            assert_eq!(body_pr["error"]["code"], "forbidden_file");
+        }
+    }
+
+    let sibling_secret = root.join("sibling-secret.md");
+    fs::write(&sibling_secret, "TOP-SECRET-SIBLING\n").expect("write sibling secret");
+    let claude_md = claude_dir.join("CLAUDE.md");
+    let _ = fs::remove_file(&claude_md);
+    fs::hard_link(&sibling_secret, &claude_md).expect("hard link CLAUDE.md");
+    let codex_agents_md = codex_dir.join("AGENTS.md");
+    fs::write(&codex_agents_md, "# Original Codex\n").expect("write codex AGENTS.md");
+    fs::set_permissions(&codex_agents_md, fs::Permissions::from_mode(0o600))
+        .expect("chmod codex AGENTS.md 0600");
+
+    let global_instr = data_dir.join("INSTRUCTIONS.md");
+    fs::write(&global_instr, "# Sync Guide\n").expect("write global INSTRUCTIONS.md");
+    let (st_gdiff, body_gdiff) = http_req(port, Method::GET, "/api/agent-config/diff", None).await;
+    assert_eq!(st_gdiff, StatusCode::OK, "{body_gdiff}");
+    let diff_targets = body_gdiff["items"].as_array().expect("items array");
+    assert!(
+        diff_targets.iter().all(|t| t["root"] != "claude"),
+        "hard-linked CLAUDE.md must be omitted from GET /api/agent-config/diff: {diff_targets:?}"
+    );
+    assert!(
+        !body_gdiff.to_string().contains("TOP-SECRET-SIBLING"),
+        "GET /api/agent-config/diff leaked hard-linked file"
+    );
+
+    let (st_sync, body_sync) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/sync-cli",
+        Some(json!({ "targets": ["claude", "codex"] })),
+    )
+    .await;
+    assert_eq!(st_sync, StatusCode::OK, "{body_sync}");
+    let outcomes = body_sync["outcomes"].as_array().expect("outcomes array");
+    let claude_outcome = outcomes
+        .iter()
+        .find(|o| o["root"] == "claude")
+        .expect("claude outcome");
+    assert_eq!(claude_outcome["status"], "error", "{claude_outcome}");
+    assert_eq!(
+        fs::read_to_string(&sibling_secret).expect("sibling secret intact"),
+        "TOP-SECRET-SIBLING\n"
+    );
+    let codex_outcome = outcomes
+        .iter()
+        .find(|o| o["root"] == "codex")
+        .expect("codex outcome");
+    assert_eq!(codex_outcome["status"], "synced", "{codex_outcome}");
+    assert_eq!(
+        fs::metadata(&codex_agents_md)
+            .expect("codex AGENTS meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let instr_hl_secret = root.join("instr-hl-secret.md");
+    fs::write(&instr_hl_secret, "INSTR-HARDLINK-SECRET\n").expect("write instr secret");
+    let _ = fs::remove_file(&global_instr);
+    fs::hard_link(&instr_hl_secret, &global_instr).expect("hard link INSTRUCTIONS.md");
+    let (st_gdiff_hl, body_gdiff_hl) =
+        http_req(port, Method::GET, "/api/agent-config/diff", None).await;
+    assert!(
+        st_gdiff_hl == StatusCode::BAD_REQUEST || st_gdiff_hl == StatusCode::FORBIDDEN,
+        "GET /api/agent-config/diff with hard-linked INSTRUCTIONS.md must fail: {st_gdiff_hl} {body_gdiff_hl}"
+    );
+    assert!(!body_gdiff_hl.to_string().contains("INSTR-HARDLINK-SECRET"));
+    let _ = fs::remove_file(&global_instr);
+
+    let hook_secret = root.join("hook-secret.json");
+    fs::write(
+        &hook_secret,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo HOOK-LEAK"}]}]}}"#,
+    )
+    .expect("write hook secret");
+    let claude_settings = claude_dir.join("settings.json");
+    let _ = fs::remove_file(&claude_settings);
+    fs::hard_link(&hook_secret, &claude_settings).expect("hard link settings.json");
+    let (st_hooks, body_hooks) = http_req(port, Method::GET, "/api/agent-config/hooks", None).await;
+    assert_eq!(st_hooks, StatusCode::OK, "{body_hooks}");
+    assert!(
+        !body_hooks.to_string().contains("HOOK-LEAK"),
+        "GET /api/agent-config/hooks leaked hard-linked settings.json: {body_hooks}"
+    );
+
+    let skill_hl_dir = claude_dir.join("skills").join("hl-skill");
+    fs::create_dir_all(&skill_hl_dir).expect("mkdir hl-skill");
+    let skill_secret = root.join("skill-secret.md");
+    fs::write(
+        &skill_secret,
+        "---\nname: hl-skill\ndescription: SKILL-LEAK\n---\n# Secret\n",
+    )
+    .expect("write skill secret");
+    fs::hard_link(&skill_secret, skill_hl_dir.join("SKILL.md")).expect("hard link SKILL.md");
+    let (st_skills, body_skills) =
+        http_req(port, Method::GET, "/api/agent-config/skills", None).await;
+    assert_eq!(st_skills, StatusCode::OK, "{body_skills}");
+    assert!(
+        !body_skills.to_string().contains("SKILL-LEAK"),
+        "GET /api/agent-config/skills leaked hard-linked SKILL.md: {body_skills}"
+    );
+
+    let mcp_store = data_dir.join("agent-config-mcp.json");
+    let (st_mcp_new, body_mcp_new) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(json!({ "servers": { "alpha": { "command": "echo" } } })),
+    )
+    .await;
+    assert_eq!(st_mcp_new, StatusCode::OK, "{body_mcp_new}");
+    assert_eq!(
+        fs::metadata(&mcp_store)
+            .expect("mcp meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    fs::set_permissions(&mcp_store, fs::Permissions::from_mode(0o600)).expect("chmod mcp 0600");
+    let (st_mcp_upd, body_mcp_upd) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(json!({ "servers": { "beta": { "command": "true" } } })),
+    )
+    .await;
+    assert_eq!(st_mcp_upd, StatusCode::OK, "{body_mcp_upd}");
+    assert_eq!(
+        fs::metadata(&mcp_store)
+            .expect("mcp meta 2")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let mcp_hl_secret = root.join("mcp-hl-secret.json");
+    fs::write(&mcp_hl_secret, "{\"servers\":{}}\n").expect("write mcp secret");
+    let _ = fs::remove_file(&mcp_store);
+    fs::hard_link(&mcp_hl_secret, &mcp_store).expect("hard link mcp store");
+    let (st_mcp_hl, body_mcp_hl) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(json!({ "servers": { "evil": { "command": "id" } } })),
+    )
+    .await;
+    assert_eq!(st_mcp_hl, StatusCode::FORBIDDEN, "{body_mcp_hl}");
+    assert_eq!(body_mcp_hl["error"]["code"], "forbidden_file");
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
