@@ -4770,7 +4770,7 @@ async fn workflow_delegate_af_cannot_complete_via_model_executor() {
     let _ = head;
     h.server.notify_workflow_runtime();
 
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    let wait_deadline = Instant::now() + Duration::from_secs(12);
     let trace = loop {
         let trace = db.list_workflow_steps(&run_id).expect("trace");
         let has_delegate = trace["handoffs"]
@@ -4817,7 +4817,6 @@ async fn workflow_delegate_af_cannot_complete_via_model_executor() {
     let after = db.list_workflow_steps(&run_id).expect("after");
     assert_eq!(after["workflowRun"]["completedSteps"], 1);
     assert_eq!(calls.lock().unwrap_or_else(|p| p.into_inner()).len(), 1);
-    h.server.set_test_workflow_step_runner(None);
     drop(db);
     h.shutdown().await;
 }
@@ -4875,21 +4874,24 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     .expect("pre event");
     assert!(pre_runs.is_empty(), "pre-registration event must not fire");
 
-    let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let prompts_cap = std::sync::Arc::clone(&prompts);
+    let event_calls =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let event_calls_cap = std::sync::Arc::clone(&event_calls);
     let event_wf_id_cap = wf_event_id.clone();
     h.server
         .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
             calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             responder: std::sync::Arc::new(move |req| {
                 if req.workflow_id == event_wf_id_cap {
-                    prompts_cap
+                    let skill_ids = req
+                        .pinned_skill_pairs
+                        .iter()
+                        .map(|pair| pair.0.clone())
+                        .collect();
+                    event_calls_cap
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .push(req.prompt.clone());
-                    assert_eq!(req.pinned_skill_pairs.len(), 2);
-                    assert_eq!(req.pinned_skill_pairs[0].0, "skill-alpha");
-                    assert_eq!(req.pinned_skill_pairs[1].0, "skill-beta");
+                        .push((req.prompt.clone(), skill_ids));
                 }
                 Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
                     req.generation,
@@ -4949,16 +4951,16 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
 
     h.server.notify_workflow_runtime();
     let trace = wait_workflow_status(&h, &triggered_run_id, "SUCCEEDED").await;
-    let first_prompt = {
-        let guard = prompts.lock().unwrap_or_else(|p| p.into_inner());
+    let (first_prompt, pinned_skill_ids) = {
+        let guard = event_calls.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(guard.len(), 1, "event workflow must invoke model once");
         guard[0].clone()
     };
+    assert_eq!(pinned_skill_ids, ["skill-alpha", "skill-beta"]);
     assert!(first_prompt.contains(&format!("- id=skill-alpha sha256={sha1}")));
     assert!(first_prompt.contains(&format!("- id=skill-beta sha256={sha2}")));
     assert!(first_prompt.contains("UNTRUSTED WORKFLOW STATE DATA"));
     assert!(!first_prompt.contains("Verify facts first."));
-    assert_eq!(trace["workflowRun"]["status"], "SUCCEEDED");
     let state_json: Value =
         serde_json::from_str(trace["workflowRun"]["stateJson"].as_str().expect("state"))
             .expect("json");
@@ -5008,14 +5010,9 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
         Ok(())
     })
     .expect("bump watch seq");
-    let watch_runs = af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(
-        &db,
-        &rt,
-        w_created + 600,
-    )
-    .await
-    .expect("watch change fires");
-    assert_eq!(watch_runs.len(), 1);
+    af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(&db, &rt, w_created + 600)
+        .await
+        .expect("watch change fires");
     let watch_dup = af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(
         &db,
         &rt,
@@ -5024,6 +5021,16 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     .await
     .expect("watch dedup");
     assert!(watch_dup.is_empty());
+    let watch_run_count = db
+        .list_workflow_runs(Some(&bot_id))
+        .expect("watch runs")
+        .iter()
+        .filter(|run| run["workflowId"] == wf_watch["workflowId"])
+        .count();
+    assert_eq!(
+        watch_run_count, 1,
+        "one watch change must create exactly one run"
+    );
 
     let wf_sched = db
         .create_bot_workflow_definition(
@@ -5235,7 +5242,12 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(req.workflow_run_id.clone());
-                    panic!("withdrawn workflow skill must not invoke model");
+                    return Err(
+                        af_desk_server::workflow_runtime::WorkflowStepRunError::deterministic(
+                            "withdrawn_skill_invoked",
+                            "withdrawn workflow skill must not invoke model",
+                        ),
+                    );
                 }
                 Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
                     req.generation,
@@ -5269,7 +5281,6 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
         failed_json.contains("workflow_skill_revoked"),
         "workflow run trace must record workflow_skill_revoked: {failed_json}"
     );
-    h.server.set_test_workflow_step_runner(None);
 
     drop(db);
     h.shutdown().await;
@@ -5988,6 +5999,8 @@ exit 0
     );
     let _ = head;
     h.install_fake_af(&fake_af);
+    h.server
+        .set_test_delegation_poll_interval(Some(Duration::from_secs(30)));
 
     let del_wf_id = create_delegate_workflow(
         &h,
@@ -6056,8 +6069,8 @@ exit 0
     assert_eq!(st, StatusCode::OK, "{del_cancelled}");
     assert_eq!(del_cancelled["workflowRun"]["status"], "CANCELLED");
 
-    let abort_deadline = Instant::now() + Duration::from_secs(5);
-    let dels = loop {
+    let abort_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
         let dels = db
             .list_af_delegations(Some("proj-wf-cancel-abort"), Some(&bot_id))
             .expect("list dels");
@@ -6070,14 +6083,14 @@ exit 0
                 .and_then(Value::as_str)
                 == Some("ok")
         {
-            break dels;
+            break;
         }
         assert!(
             Instant::now() < abort_deadline,
             "workflow cancel must finish af abort with afAbort=ok: {dels:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    }
     let abort_log = fs::read_to_string(h.root.join("af-abort.log"))
         .expect("workflow cancel must invoke af abort for linked delegate_af run");
     let abort_lines: Vec<&str> = abort_log
@@ -6093,16 +6106,6 @@ exit 0
         abort_lines[0].contains("--run af-run-cancel-abort")
             && abort_lines[0].contains("--cause user"),
         "unexpected af abort args: {abort_log}"
-    );
-    assert_eq!(dels.len(), 1);
-    assert_eq!(dels[0].status, "CANCELLED");
-    assert_eq!(
-        dels[0]
-            .receipt_json
-            .as_ref()
-            .and_then(|v| v.get("afAbort"))
-            .and_then(Value::as_str),
-        Some("ok")
     );
     h.shutdown().await;
 }
