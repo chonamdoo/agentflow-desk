@@ -9,7 +9,7 @@ related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
 
 # ADR-0016: PM 봇 공통 읽기 전용 브리핑 MCP(`afdesk_ro`)와 Codex·Pi Code Mode 실험 경계
 
-> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `qa.read` 판정 `server-rs/crates/af-desk-db-bots/src/skill_release.rs:76`(`is_host_only_capability`)와 `afdesk_ro` 서버 `server-rs/crates/af-desk-server/src/readonly_brief_mcp.rs:39`다. `project-discovery.ts:146-171`이 하던 일의 Rust 대응은 [미확인]. 인용한 마이그레이션은 #219 뒤 `server-rs/crates/af-desk-db/migrations/20261126121645_af_delegation_approvals_run_step/`에 있다. `8c3af9916`(`8c3af991612f0c4ffb5c0e991a74e856040d4421`) 이후 `experiments/pi-codemode-harness/`·`experiments/code-mode-bench/`는 §2.4 Unship 절차에 따라 삭제했고, 계약 골든 픽스처 `afdesk-ro-contract.json`은 `server-rs/crates/af-desk-server/tests/fixtures/afdesk-ro-contract.json`으로 이관해 `shared_contract_snapshot_matches_live_rust_tools_and_output_schemas` 회귀 시험을 유지한다. 아래 본문의 삭제된 경로는 결정 당시 근거로 둔다.
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `qa.read` 판정 `server-rs/crates/af-desk-db-bots/src/skill_release.rs`(`is_host_only_capability`)와 `afdesk_ro` 서버 `server-rs/crates/af-desk-server/src/readonly_brief_mcp.rs`다. `project-discovery.ts`가 하던 프로젝트 읽기 권한 판정은 `server-rs/crates/af-desk-db-base/src/project_brief_read.rs`(`resolve_bot_project_readable_ids_with`)가 한다. 기존 `/mcp` 엔드포인트는 `features/realtime/mcp_endpoint.rs`로 옮겼다. 인용한 마이그레이션은 #219 뒤 `server-rs/crates/af-desk-db/migrations/20261126121645_af_delegation_approvals_run_step/`에 있다. `8c3af9916`(`8c3af991612f0c4ffb5c0e991a74e856040d4421`) 이후 `experiments/pi-codemode-harness/`·`experiments/code-mode-bench/`는 §2.4 Unship 절차에 따라 삭제했고, 계약 골든 픽스처 `afdesk-ro-contract.json`은 `server-rs/crates/af-desk-server/tests/fixtures/afdesk-ro-contract.json`으로 이관해 `shared_contract_snapshot_matches_live_rust_tools_and_output_schemas` 회귀 시험을 유지한다. 아래 본문의 삭제된 경로는 결정 당시 근거로 둔다.
 
 **결정 한 줄:** PM 봇의 프로젝트 브리핑(QA·미완료 작업·AF Core 실행 상태)은 기존 `/mcp`가 아니라 **턴 수명 로컬 루프백 읽기 전용 MCP 서버(`afdesk_ro`)**로 통합 제공한다. 프로바이더 연결·권한·데이터 원천·완료 증거는 **`1A / 2B / 3B / 4A`** 조합으로 고정한다. Code Mode는 기본 기능으로 넣지 않고 P1(Codex 네이티브 `--enable code_mode` 실험)과 P2(격리된 Pi RPC·QuickJS-WASI 하네스)에서 정확도·권한 통과 후 토큰·왕복·지연 이득을 실측해 선택 채택한다. 본 ADR의 모든 실험 하네스·옵트인 플래그·전송 브리지는 [`ADR-0002`](./0002-deletable-harness-working-bots-and-rust-core.md)(삭제 가능한 하네스·Ship & Unship 적합성·Class A/B 경계)의 삭제 전제(Unship) 원칙을 따른다.
 
@@ -64,7 +64,7 @@ related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
 
 ### 2.3 Code Mode 실험 경계 (P1 · P2) 및 선택 채택 경로
 
-- **Desk 코어 비오염**: Pi는 `SupportedProvider` 닫힌 enum(`Claude | Codex | Agy`)에 추가하지 않고 `experiments/pi-codemode-harness/`에 격리한다(`AFDESK_EXPERIMENT_PI=1` 환경변수 게이트).
+- **Desk 코어 비오염**: Pi는 `SupportedProvider` 목록에 추가하지 않는다. 결정 당시에는 `experiments/pi-codemode-harness/`에 격리했고 지금은 그 폴더도 삭제했다(§2.4).
 - **P1 (Codex 네이티브)**: 기존 `codex exec` 격리를 완화하지 않고 옵트인 플래그(`--enable code_mode` / `--enable code_mode_only`, 기본 꺼짐)와 로컬 프로브·4-arm 벤치마크 하네스(`experiments/code-mode-bench/`)로 실측한다.
 - **P2 (Pi RPC 격리 하네스)**:
   - `--mode rpc --no-session --no-mcp --no-skills --no-tools --tools codemode,get_project_brief,get_qa_status,list_incomplete_items,get_af_runs --agent-dir <tmp>`로 기동한다.
@@ -129,5 +129,5 @@ related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
 
 - **실측 기반 기술 결정:**
   - `brief`(`get_project_brief`)는 3개 프로바이더 전 쌍에서 서버 호출을 `3 → 1(-67%)`로 줄이고 입력 토큰을 일관되게 절감했으며 6개 `(provider, cache)` 쌍 중 5개에서 지연을 단축해 P0 기본 브리핑 도구로 확정한다.
-  - `codex_codemode`(`codex-cli 0.173.0`, `--enable code_mode` 및 `--enable code_mode --enable code_mode_only` 추가 프로브)는 중첩 JS Code Mode 호출을 **0회** 실행하고 3회 직접 병렬 `mcp_tool_call`로 폴백해 서버 호출·토큰·지연 모든 면에서 `brief`에 열위였다. 이에 따라 `CodexCodeModeExperiment`는 기본 꺼짐(`None`)을 유지한다.
+  - `codex_codemode`(`codex-cli 0.173.0`, `--enable code_mode` 및 `--enable code_mode --enable code_mode_only` 추가 프로브)는 중첩 JS Code Mode 호출을 **0회** 실행하고 3회 직접 병렬 `mcp_tool_call`로 폴백해 서버 호출·토큰·지연 모든 면에서 `brief`에 열위였다. 이에 따라 `CodexCodeModeExperiment`를 기본 꺼짐으로 두었다가 2026-12-11에 제거했다(§2.4).
   - **`unverifiedScope`:** 로컬 환경에 `pi` 바이너리와 `ANTHROPIC_API_KEY`·`OPENAI_API_KEY`가 없어 `pi_codemode` 실모델 arm은 미실행 상태다(향후 소유자 환경에서 `pi` 설치·키 제공 후 측정).

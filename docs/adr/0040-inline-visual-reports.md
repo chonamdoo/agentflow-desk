@@ -1,35 +1,35 @@
 # ADR-0040: 인라인 시각 보고서 — `render_report` MCP와 고정 A2UI Express 템플릿(B안) 채택
 
-- **상태**: 채택 (Accepted). D17 S0 계약·ADR·공용 fixture 확정.
+- **상태**: 채택 (Accepted). 서버와 네 앱의 구현은 병합했다(#3688, #3699, #3731, #3761, #3716, #3777, #3714, #3711). **기능은 꺼져 있다.** `sessions.inline_reports`는 항상 `disabled`이고, 배포 빌드에 켜는 설정이 없다(`capability/sessions.rs`의 `inline_reports_state`).
 - **날짜**: 2026-12-26
-- **기준 커밋**: `dfe76c5ad3` (`origin/main` 대조)
-- **적용 범위**: `design/SPEC/CONTRACTS.md`(§7.4·§7.6·§26.1·§26.8·§28·§37 제9~10항; `#3226`으로 구 제5~6항에서 번호 이동), `docs/design/nara/PARTS.md`, `design/fixtures/inline-reports/v1/`, 후속 병렬 구현(서버 S1–S4, Mac M1–M2, Web W1–W3, Android A1–A2, iOS I1–I2)
+- **기준 커밋**: 결정 당시 `dfe76c5ad3`
+- **적용 범위**: `design/SPEC/CONTRACTS.md`(§7.4·§7.6·§26.1·§26.8·§28·§37 제9~10항; `#3226`으로 구 제5~6항에서 번호 이동), `docs/design/nara/PARTS.md`, `design/fixtures/inline-reports/v1/`, 구현(서버 S1–S4, Mac M1–M2, Web W1–W3, Android A1–A2, iOS I1–I2)
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md), [`ADR-0029`](0029-end-to-end-wiring-gates.md)
 
 **결정 한 줄:** 대화 안의 KPI·비교 막대·진행률·표 보고서는 B안(`render_report` MCP → Rust 검증·비율 계산 → 고정 A2UI Express 템플릿 → `assistant_message.genuiBlocks` `presentation: "report.v1"`)으로 구현한다. 자유 HTML(A안)과 하이브리드(C안)는 채택하지 않는다.
 
 ---
 
-## 1. 배경 및 현재 확인 사실
+## 1. 배경과 결정 당시 확인한 사실
 
-사용자가 진행률·성능 비교·통계·중간보고를 물으면 에이전트가 글 대신 4개 앱(Web·Mac GPUI·Android·iOS)에서 같은 수치로 보이는 읽기 전용 보고서를 제공해야 한다. 현재 저장소에서 확인한 기준 사실은 아래와 같다.
+사용자가 진행률·성능 비교·통계·중간보고를 물으면 에이전트가 글 대신 4개 앱(Web·Mac GPUI·Android·iOS)에서 같은 수치로 보이는 읽기 전용 보고서를 제공해야 한다. 결정할 때 기댄 사실은 아래와 같다.
 
 | 확인한 사실 | 근거 |
 |---|---|
 | `CONTRACTS.md` §37은 모델 출력과 서버 고정 템플릿 모두 공식 A2UI Express 원본을 쓰도록 규정한다 | `design/SPEC/CONTRACTS.md` §37 |
-| 코어 카탈로그는 공통 컴포넌트 17종, 기본 종류 6종, `catalogId: "agentflow.a2ui.v1"`, `version: "1.0"`이다 | `server-rs/crates/af-protocol/src/a2ui_express.rs:7-63` |
-| 권한 화면·상태 배지·비용 계량·게이트 결과를 흉내 내는 컴포넌트와 금지 문구 목록이 이미 있다 | `server-rs/crates/af-protocol/src/a2ui_express.rs:141-199` |
-| 금지 승인 문구 검사기는 평범한 `"확인"` 단어도 포함한다 | `server-rs/crates/af-protocol/src/a2ui_express.rs:168-181` |
-| 고정 표 템플릿(`compile_table_a2ui_express`)과 진행률 템플릿(`compile_progress_group_a2ui_express`)이 이미 존재한다 | `server-rs/crates/af-protocol/src/a2ui_templates.rs:814`, `server-rs/crates/af-protocol/src/a2ui_templates.rs:1034` |
-| Express 컴파일러(`compile_express_source_surface`)와 세션 인라인 블록 빌더(`build_session_genui_blocks`)가 존재한다 | `server-rs/crates/af-desk-server/src/session_genui.rs:602`, `server-rs/crates/af-desk-server/src/session_genui.rs:817` |
-| DB 저장 시 `stamp_genui_block_ids`가 `{item_id}:{fence_index}`로 `blockId`·`surfaceId`를 찍고 `agent.item.completed` 이벤트를 발행한다 | `server-rs/crates/af-desk-db/src/write_sessions.rs:460`, `server-rs/crates/af-desk-db/src/write_sessions.rs:4492`, `server-rs/crates/af-desk-db/src/write_sessions.rs:4531` |
-| 메시지당 GenUI 블록 상한은 8개·총 256 KiB다 | `server-rs/crates/af-desk-server/src/decision_grounding_scalars.rs:9-10` |
-| 봇 GenUI 제출 경로는 `bot_approvals`에 승인 요청을 기록하고 `approvalId`를 돌려주므로 읽기 전용 보고서에 재사용할 수 없다 | `server-rs/crates/af-desk-server/src/routes_batch3/bot_genui_skills.rs:507`, `server-rs/crates/af-desk-db-bots/src/bot_genui.rs:406` |
-| 로컬 MCP HTTP 처리기(`handle_mcp_request`)가 단일 루프백 `Host`, `Origin` 거절, bearer 토큰 인증을 강제한다 | `server-rs/crates/af-desk-server/src/mcp_http.rs:200`, `server-rs/crates/af-desk-server/src/mcp_http.rs:248` |
-| 공통 MCP 응답 봉투(`envelope_output_schema`, `ok_envelope`, `err_envelope`)가 이미 존재한다 | `server-rs/crates/af-desk-server/src/mcp_contract.rs:109-145` |
-| 일반 세션의 `TurnRequest`는 `routing: None`이며 `TurnRequest`에는 아직 보고서 MCP 첨부 필드가 없다 | `server-rs/crates/af-desk-server/src/session_runner.rs:9269`, `server-rs/crates/af-desk-server/src/providers/mod.rs:2643-2662` |
-| 일상 대화는 기본적으로 자동 스킬 선택이 비활성화되어 있다 | `server-rs/crates/af-desk-server/src/session_runner.rs:3323-3335` |
-| 승인·머지·보내기 확인은 앱만 그리며 AI가 조합할 수 없다 | `docs/design/nara/PARTS.md:168` |
+| 코어 카탈로그는 공통 컴포넌트 17종, 기본 종류 6종, `catalogId: "agentflow.a2ui.v1"`, `version: "1.0"`이다 | `server-rs/crates/af-protocol/src/a2ui_express.rs` |
+| 권한 화면·상태 배지·비용 계량·게이트 결과를 흉내 내는 컴포넌트와 금지 문구 목록이 이미 있다 | `server-rs/crates/af-protocol/src/a2ui_express.rs` |
+| 금지 승인 문구 검사기는 평범한 `"확인"` 단어도 포함한다 | `server-rs/crates/af-protocol/src/a2ui_express.rs` |
+| 고정 표 템플릿(`compile_table_a2ui_express`)과 진행률 템플릿(`compile_progress_group_a2ui_express`)이 이미 존재한다 | `server-rs/crates/af-protocol/src/a2ui_templates.rs` |
+| Express 컴파일러(`compile_express_source_surface`)와 세션 인라인 블록 빌더(`build_session_genui_blocks`)가 존재한다 | `server-rs/crates/af-desk-server/src/session_genui.rs` |
+| DB 저장 시 `stamp_genui_block_ids`가 `{item_id}:{fence_index}`로 `blockId`·`surfaceId`를 찍고 `agent.item.completed` 이벤트를 발행한다 | `server-rs/crates/af-desk-db/src/write_sessions.rs` |
+| 메시지당 GenUI 블록 상한은 8개·총 256 KiB다 | `server-rs/crates/af-desk-server/src/decision_grounding_scalars.rs` |
+| 봇 GenUI 제출 경로는 `bot_approvals`에 승인 요청을 기록하고 `approvalId`를 돌려주므로 읽기 전용 보고서에 재사용할 수 없다 | `server-rs/crates/af-desk-server/src/routes_batch3/bot_genui_skills.rs`, `server-rs/crates/af-desk-db-bots/src/bot_genui.rs` |
+| 로컬 MCP HTTP 처리기(`handle_mcp_request`)가 단일 루프백 `Host`, `Origin` 거절, bearer 토큰 인증을 강제한다 | `server-rs/crates/af-desk-server/src/mcp_http.rs` |
+| 공통 MCP 응답 봉투(`envelope_output_schema`, `ok_envelope`, `err_envelope`)가 이미 존재한다 | `server-rs/crates/af-desk-server/src/mcp_contract.rs` |
+| 보고서 MCP는 `TurnRequest`의 `inline_report_mcp` 필드로 턴에 붙는다(구현하면서 추가) | `server-rs/crates/af-desk-server/src/providers/mod.rs`, `server-rs/crates/af-desk-server/src/inline_report_mcp.rs` |
+| 일상 대화는 기본적으로 자동 스킬 선택이 비활성화되어 있다 | `server-rs/crates/af-desk-server/src/session_runner.rs` |
+| 승인·머지·보내기 확인은 앱만 그리며 AI가 조합할 수 없다 | `docs/design/nara/PARTS.md` |
 | 코딩 실행 완료의 유일한 진실은 `run.done`이다 | `design/SPEC/CONTRACTS.md` §26.1 |
 
 ## 2. 대안 비교
@@ -64,16 +64,12 @@
 
 **Unship 조건:** 프로바이더가 같은 구조화 보고서 데이터 계약을 별도 유도 문구·MCP 연결 보완 없이 기본 출력으로 안정적으로 생성하고, 4개 앱의 공용 fixture 9종 회귀 시험을 모두 통과하면 Class B 항목을 단일 diff로 제거한다.
 
-## 5. 후속 병렬 작업 분할
+## 5. 남은 일
 
-S0(이 ADR·계약·`PARTS.md`·공용 fixture) 확정 후 아래 순서로 파일 중복 없이 진행한다.
-
-- **서버·Mac 트랙**: S1(`af-protocol` 스키마·컴파일) → S2(`inline_report_mcp.rs`·어댑터) · S4(`capabilities`·생성 타입) → S3(`session_runner`·저장 통합), 병행 M1 → M2(Mac GPUI).
-- **Web·모바일 트랙**: W1 → W2 → W3(Web), A1 → A2(Android), I1 → I2(iOS).
-- **게이트**: 4개 앱을 같은 실제 서버에 연결해 통합 검증을 통과한 뒤에만 `sessions.inline_reports`를 연다.
+네 앱을 같은 실제 서버에 연결해 통합 검증을 통과한 뒤에만 `sessions.inline_reports`를 연다. 그 전에는 켜는 설정을 만들지 않는다. 통합 검증 기록은 [미확인]이다.
 
 ## 6. 미확인 사항
 
 - `[미확인]` 프로바이더별 실제 자율 호출률과 모델 간 편차(목표: 보고 질문 90% 이상, 일반 대화 불필요 호출 5% 이하 — 소유자 승인 실측 전).
-- `[미확인]` 최대 크기(6열×12행, 한글 96자 셀 등)에서 기존 Express 컴파일 예산 통과 여부(S1 단위 시험에서 실측).
-- `[미확인]` 4개 앱 실제 화면 렌더링·접근성·성능(M2·W3·A2·I2 및 동일 실제 서버 검증에서 실측).
+- `[미확인]` 최대 크기(6열×12행, 한글 96자 셀 등)에서 기존 Express 컴파일 예산 통과 여부(실측 기록을 찾지 못했다).
+- `[미확인]` 4개 앱 실제 화면 렌더링·접근성·성능(같은 실제 서버로 재야 한다).

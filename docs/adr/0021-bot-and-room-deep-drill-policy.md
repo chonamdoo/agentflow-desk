@@ -26,10 +26,10 @@
   - 일반 봇: 초기값 **OFF**.
   - `executionMode == "rewrite_and_execute"`(전용 `딥 드릴` 프리셋 봇): 초기값 **ON**.
   - 모든 봇에서 사용자가 턴 단위로 ON/OFF를 전환할 수 있으며, 클라이언트는 `POST /api/bots/:id/messages`에 `deepDrill: true | false`를 명시적으로 전달한다.
-  - 서버 `is_deep_drill_bot`은 명시적 `executionMode == "single_pass"` 오버라이드를 `slug == "deep-drill"`보다 우선 적용한다.
+  - 서버는 요청의 `deepDrill` 값을 `deepDrillOverride`로 옮기고, `is_deep_drill_bot`은 이 값을 가장 먼저 본다. 요청에 값이 없을 때만 봇의 `executionMode`와 `slug`를 본다. 봇에 저장된 `executionMode == "single_pass"`만으로는 `deep-drill` 전용 봇이 꺼지지 않는다.
 - **그룹 대화(Room)**: 입력창에 동일한 `딥 드릴` 토글을 제공하며 초기값은 항상 **OFF**다.
 - **1:1 ↔ 그룹 상태 격리**: 1:1 봇 대화에서 켜둔 토글은 해당 1:1 입력창 로컬 상태로만 유지하며 그룹 대화로 전파하지 않는다.
-- **예약 스케줄**: 주기 리포트 성격상 편집/생성 시 기본 **ON**을 유지한다.
+- **예약 스케줄**: 루틴의 `deepDrill` 값을 따른다. 값이 없으면 루틴의 `executionMode`, 그것도 없으면 봇의 실행 방식을 따른다(`schedule.rs`). 새 루틴의 초기값은 앱마다 다르다. Web과 Mac은 꺼진 채로 시작하고, 문장으로 적은 일정에 딥 드릴 요청이 있을 때 켠다.
 
 ### 2.2 그룹 대화(Room) 4-케이스 정책 매트릭스
 
@@ -44,7 +44,7 @@
 
 1. **스케줄·자동화 전용 봇 그룹 초대 차단**
    - `kind ∈ {schedule, scheduler, routine, automation, watch}`, 스케줄/감시 전용 `slug`/`originTemplateId`/`role`, 또는 `state ∈ {archived, estopped}` 봇은 `roomEligible = false`로 분류한다.
-   - 서버(`create_p4_room`, `update_p4_room`)는 `roomEligible == false` 봇이 멤버에 포함되면 `400 room_member_not_eligible`로 거부하고, Mac GPUI·Android·iOS 그룹 멤버 선택 UI에서도 제외한다.
+   - 서버(`rooms.rs`의 `validate_room_members_tx`)는 `roomEligible == false` 봇이 멤버에 포함되면 `400 room_member_not_eligible`로 거부하고, Mac GPUI·Android·iOS 그룹 멤버 선택 UI에서도 제외한다.
    - 일반 대화형 봇에 루틴이 1~2개 연결된 경우는 그룹 초대를 허용하되 스케줄 실행과 그룹 턴을 독립 유지한다.
 2. **체인당 2-pass 총량 상한 = 1회**
    - 딥드릴 봇이 2명 이상 초대되어도 하나의 그룹 체인에서 2-pass(또는 Hop-0 정제)는 최대 1회만 실행한다.
