@@ -39,6 +39,9 @@ async fn main() -> ExitCode {
     if let Some(status) = af_desk_server::qa_mcp::stdio_entry().await {
         return status;
     }
+    if let Some(status) = af_desk_server::scrub_approval_secrets::cli_entry() {
+        return status;
+    }
     let config = match Config::from_args(std::env::args()) {
         Ok(cfg) => cfg,
         Err(err) => {
