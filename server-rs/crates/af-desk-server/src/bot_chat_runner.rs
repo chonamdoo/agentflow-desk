@@ -37,9 +37,9 @@ use crate::project_materials::{
 };
 pub use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
-    JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
-    execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
-    parse_captured_json_output, parse_json_objects_rev, run_turn_with_evidence,
+    JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnExecutionControl,
+    TurnHandles, execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
+    parse_captured_json_output, parse_json_objects_rev, run_turn_with_live_progress_and_control,
 };
 use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
@@ -1202,8 +1202,37 @@ pub fn device_answer_rejection(
     ) {
         return Ok(None);
     }
-    let (provider, _, _) = resolve_bot_provider(db, bot_id)?;
-    Ok(cli_memory_rejection(&provider))
+    let (provider, _, account_id) = resolve_bot_provider(db, bot_id)?;
+    if let Some(rejected) = cli_memory_rejection(&provider) {
+        return Ok(Some(rejected));
+    }
+    let drops_resume = SupportedProvider::from_id(&provider)
+        .is_ok_and(|p| p.descriptor().capabilities.cli_memory.drops_resume());
+    if drops_resume {
+        let matched = match account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(aid) => match db.get_provider_account(aid) {
+                Ok(acc) => Some(acc),
+                Err(DbError::NotFound { .. }) => None,
+                Err(err) => return Err(err),
+            },
+            None => {
+                let accounts = db.list_provider_accounts()?;
+                crate::account_selection::select_active_account_for_provider(
+                    &accounts, &provider, None,
+                )
+            }
+        };
+        if matched.as_ref().is_some_and(|acc| {
+            acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
+        }) {
+            return Ok(Some(crate::providers::cli_memory_not_off()));
+        }
+    }
+    Ok(None)
 }
 
 fn cli_memory_rejection(provider: &str) -> Option<ProviderError> {
@@ -4509,11 +4538,26 @@ impl BotCliTurn {
             let mut cli_fut = std::pin::pin!(async {
                 match &exec_transport {
                     BotPassTransport::Official(transport) => {
-                        run_turn_with_evidence(
+                        let private_chat_id = matches!(pass.pass_context, BotTurnContext::Direct)
+                            .then(|| {
+                                crate::agy_account::bot_private_chat_id(
+                                    &self.bot_id,
+                                    cancel_ctx.conversation_id,
+                                )
+                            });
+                        run_turn_with_live_progress_and_control(
                             &self.cli,
                             transport,
                             handles,
-                            Some(evidence_for_turn),
+                            TurnExecutionControl {
+                                evidence_sink: Some(evidence_for_turn),
+                                tool_approval: None,
+                                live_progress: None,
+                                subagent_control: None,
+                                chat_id: private_chat_id,
+                                cli_process_tracker: None,
+                                expected_session_identity: None,
+                            },
                             on_progress,
                         )
                         .await
@@ -4555,6 +4599,19 @@ impl BotCliTurn {
         };
         if let Some(session) = readonly_mcp_session {
             session.server.close_and_record_evidence(&evidence_sink);
+        }
+        let conv_id_check = cancel_ctx.conversation_id.to_owned();
+        let purging = run_db(&self.db, move |db| {
+            db.is_bot_conversation_purging(&conv_id_check)
+        })
+        .await
+        .unwrap_or(false);
+        if purging {
+            crate::agy_account::remove_private_chat_gemini_dir_for_bot(
+                &cancel_ctx.runtime.data_dir,
+                &self.bot_id,
+                cancel_ctx.conversation_id,
+            );
         }
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
@@ -4623,6 +4680,10 @@ impl BotCliTurn {
                         text: output.parsed.text,
                         resume_token: output.parsed.resume_token.filter(|_| {
                             !has_project_catalog
+                                && !(holds_device_answer
+                                    && SupportedProvider::from_id(&self.provider).is_ok_and(|p| {
+                                        p.descriptor().capabilities.cli_memory.drops_resume()
+                                    }))
                                 && (memory.is_none()
                                     || matches!(
                                         self.bound_memory,
@@ -8671,11 +8732,12 @@ async fn run_bot_passes(
             let bot_id_for_p = turn.bot_id().to_owned();
             let conv_id_for_p = turn.conversation_id.clone();
             let memory_query = DirectMemoryQuery::for_turn(turn, &cli);
-            let (lease, snapshot) = run_db(&runtime.db, move |db| {
+            let (lease, snapshot, holds_device_answer) = run_db(&runtime.db, move |db| {
                 let snapshot = memory_query.map(|q| q.load(db)).transpose()?;
                 let lease =
                     db.consume_bot_conversation_resume_token(&bot_id_for_p, &conv_id_for_p)?;
-                Ok((lease, snapshot))
+                let holds_device_answer = db.conversation_holds_device_answer(&conv_id_for_p)?;
+                Ok((lease, snapshot, holds_device_answer))
             })
             .await
             .map_err(bot_db_error)?;
@@ -8685,32 +8747,38 @@ async fn run_bot_passes(
             };
             lease_epoch = Some(lease.resume_epoch);
 
+            let drops_resume_for_device_answer = holds_device_answer
+                && SupportedProvider::from_id(&cli.provider)
+                    .is_ok_and(|p| p.descriptor().capabilities.cli_memory.drops_resume());
             let can_resume_isolated = SupportedProvider::from_id(&cli.provider)
                 .is_ok_and(SupportedProvider::supports_isolated_bot_resume);
-            let candidate_token =
-                if can_resume_isolated && !turn.is_deep_drill() && merged_extra.is_none() {
-                    let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
-                        build_binding_hash_for_cli(
-                            &cli,
-                            base_inst,
-                            execution_mode,
-                            turn.user_seq - 1,
-                            afdesk_ro_enabled,
-                        )
-                    });
-                    match (
-                        lease.resume_token.as_deref(),
-                        lease.resume_binding_hash.as_deref(),
-                        expected_hash.as_deref(),
-                    ) {
-                        (Some(tok), Some(stored), Some(expected)) if stored == expected => {
-                            Some(tok.to_owned())
-                        }
-                        _ => None,
+            let candidate_token = if can_resume_isolated
+                && !drops_resume_for_device_answer
+                && !turn.is_deep_drill()
+                && merged_extra.is_none()
+            {
+                let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
+                    build_binding_hash_for_cli(
+                        &cli,
+                        base_inst,
+                        execution_mode,
+                        turn.user_seq - 1,
+                        afdesk_ro_enabled,
+                    )
+                });
+                match (
+                    lease.resume_token.as_deref(),
+                    lease.resume_binding_hash.as_deref(),
+                    expected_hash.as_deref(),
+                ) {
+                    (Some(tok), Some(stored), Some(expected)) if stored == expected => {
+                        Some(tok.to_owned())
                     }
-                } else {
-                    None
-                };
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
             let bot_id_for_dec = turn.bot_id().to_owned();
             let conv_id_for_dec = turn.conversation_id.clone();
@@ -12652,17 +12720,19 @@ done
 
     #[test]
     fn a_provider_with_unknown_memory_is_refused_before_phone_text_is_stored() {
-        for provider in [SupportedProvider::Claude, SupportedProvider::Codex] {
+        for provider in [
+            SupportedProvider::Claude,
+            SupportedProvider::Codex,
+            SupportedProvider::Agy,
+        ] {
             assert!(
                 cli_memory_rejection(provider.id()).is_none(),
                 "{}",
                 provider.id()
             );
         }
-        for id in [SupportedProvider::Agy.id(), "first-seen-provider"] {
-            let refused = cli_memory_rejection(id).expect(id);
-            assert_eq!(refused.code(), "capability_unavailable", "{id}");
-        }
+        let refused = cli_memory_rejection("first-seen-provider").expect("first-seen-provider");
+        assert_eq!(refused.code(), "capability_unavailable");
     }
 
     #[cfg(unix)]
