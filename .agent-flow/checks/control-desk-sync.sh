@@ -582,7 +582,7 @@ def modal_close_ids(sources: dict) -> set:
     if not sources:
         return set()
     binary = os.environ.get("AF_ARCH_LINT_BIN")
-    repo = Path(os.environ.get("AF_ARCH_REPO_ROOT", CHECK_SCRIPT.parents[2]))
+    repo = Path(os.environ.get("AF_ARCH_REPO_ROOT") or CHECK_SCRIPT.parents[2])
     cmd = [binary] if binary else [
         "cargo", "run", "--quiet", "--locked", "--manifest-path",
         str(repo / "server-rs/Cargo.toml"),

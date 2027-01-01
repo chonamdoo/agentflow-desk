@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -24,20 +25,30 @@ fn single_condition(input: ParseStream<'_>) -> syn::Result<Condition> {
     Ok(cond)
 }
 
+fn named(path: &syn::Path, name: &str) -> bool {
+    path.get_ident().is_some_and(|id| id.unraw() == name)
+}
+
 fn cfg_value(meta: &Meta) -> Option<bool> {
     match meta {
-        Meta::Path(path) if path.is_ident("test") => Some(false),
+        Meta::Path(path)
+            if path
+                .get_ident()
+                .is_some_and(|ident| ident.unraw() == "test") =>
+        {
+            Some(false)
+        }
         Meta::NameValue(pair)
-            if pair.path.is_ident("feature")
+            if named(&pair.path, "feature")
                 && matches!(&pair.value, Expr::Lit(value) if matches!(&value.lit, Lit::Str(name) if name.value() == "test-support")) =>
         {
             Some(false)
         }
-        Meta::List(list) if list.path.is_ident("not") => {
+        Meta::List(list) if named(&list.path, "not") => {
             list.parse_args_with(single_condition).ok()?.0.map(|v| !v)
         }
-        Meta::List(list) if list.path.is_ident("all") || list.path.is_ident("any") => {
-            let all = list.path.is_ident("all");
+        Meta::List(list) if named(&list.path, "all") || named(&list.path, "any") => {
+            let all = named(&list.path, "all");
             let args = list
                 .parse_args_with(Punctuated::<Condition, Token![,]>::parse_terminated)
                 .ok()?;
@@ -60,25 +71,55 @@ fn excludes_production(meta: &Meta) -> bool {
         .path()
         .segments
         .last()
-        .is_some_and(|end| end.ident == "test")
+        .is_some_and(|end| end.ident.unraw() == "test")
     {
         return true;
     }
     let Meta::List(list) = meta else { return false };
-    if list.path.is_ident("cfg") {
+    if named(&list.path, "cfg") {
         return list
             .parse_args_with(single_condition)
             .is_ok_and(|cond| cond.0 == Some(false));
     }
-    list.path.is_ident("cfg_attr")
-        && list
-            .parse_args_with(|input: ParseStream<'_>| {
-                let guard: Condition = input.parse()?;
-                input.parse::<Token![,]>()?;
-                let args = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
-                Ok(guard.0 == Some(true) && args.iter().any(excludes_production))
-            })
-            .unwrap_or(false)
+    active_attrs(meta).is_some_and(|args| args.iter().any(excludes_production))
+}
+
+fn active_attrs(meta: &Meta) -> Option<Punctuated<Meta, Token![,]>> {
+    let Meta::List(list) = meta else { return None };
+    if !named(&list.path, "cfg_attr") {
+        return None;
+    }
+    list.parse_args_with(|input: ParseStream<'_>| {
+        let guard: Condition = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let args = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
+        Ok((guard.0 == Some(true)).then_some(args))
+    })
+    .ok()?
+}
+
+fn module_path(meta: &Meta) -> Option<String> {
+    if let Meta::NameValue(pair) = meta
+        && named(&pair.path, "path")
+        && let Expr::Lit(expr) = &pair.value
+        && let Lit::Str(value) = &expr.lit
+    {
+        return Some(value.value());
+    }
+    active_attrs(meta)?.iter().find_map(module_path)
+}
+
+fn relative_path(path: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => clean.push(name),
+            Component::CurDir => (),
+            Component::ParentDir if clean.pop() => (),
+            _ => return None,
+        }
+    }
+    Some(clean)
 }
 
 fn unparen(mut expr: &Expr) -> &Expr {
@@ -92,28 +133,39 @@ fn is_close_helper(expr: &Expr) -> bool {
     let Expr::Path(func) = unparen(expr) else {
         return false;
     };
-    let mut segments = func.path.segments.iter().rev();
-    if func.qself.is_some()
-        || !segments
-            .next()
-            .is_some_and(|s| s.ident == "render_modal_close_button")
+    if func.qself.is_some() || func.path.leading_colon.is_some() {
+        return false;
+    }
+    let mut segments = func.path.segments.iter().rev().map(|s| s.ident.unraw());
+    if !segments
+        .next()
+        .is_some_and(|id| id == "render_modal_close_button")
     {
         return false;
     }
-    if let Some(parent) = segments.next()
-        && parent.ident != "ui_components"
-        && parent.ident != "super"
-        && parent.ident != "self"
+    if let Some(id) = segments.next()
+        && id != "ui_components"
+        && id != "crate"
+        && id != "super"
+        && id != "self"
     {
         return false;
     }
-    segments.all(|s| s.ident == "crate" || s.ident == "super" || s.ident == "self")
+    segments.all(|id| id == "crate" || id == "super" || id == "self")
+}
+
+#[derive(Default)]
+struct Module {
+    dir: PathBuf,
+    path_base: PathBuf,
 }
 
 #[derive(Default)]
 struct ModalIds {
     ids: BTreeSet<String>,
     excluded: bool,
+    module: Module,
+    pending: Vec<(PathBuf, PathBuf)>,
 }
 
 macro_rules! scoped {
@@ -140,6 +192,45 @@ impl<'ast> Visit<'ast> for ModalIds {
 
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
         self.excluded |= excludes_production(&attr.meta);
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if self.excluded
+            || item
+                .attrs
+                .iter()
+                .any(|attr| excludes_production(&attr.meta))
+        {
+            return;
+        }
+        let path = item.attrs.iter().find_map(|attr| module_path(&attr.meta));
+        let implicit = || self.module.dir.join(item.ident.unraw().to_string());
+        if let Some((_, items)) = &item.content {
+            let dir = match path {
+                Some(name) => self.module.dir.join(name),
+                None => implicit(),
+            };
+            let parent = std::mem::replace(
+                &mut self.module,
+                Module {
+                    path_base: dir.clone(),
+                    dir,
+                },
+            );
+            for child in items {
+                self.visit_item(child);
+            }
+            self.module = parent;
+        } else if let Some(name) = path {
+            if let Some(file) = relative_path(&self.module.path_base.join(name))
+                && let Some(base) = file.parent()
+            {
+                self.pending.push((file.clone(), base.to_owned()));
+            }
+        } else if let Some(dir) = relative_path(&implicit()) {
+            self.pending.push((dir.join("mod.rs"), dir.clone()));
+            self.pending.push((dir.with_extension("rs"), dir));
+        }
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
@@ -186,62 +277,17 @@ impl<'ast> Visit<'ast> for ModalIds {
     }
 }
 
-fn child_modules(
-    items: &[syn::Item],
-    dir: &Path,
-    path_base: &Path,
-    pending: &mut Vec<(PathBuf, PathBuf)>,
-) {
-    for item in items {
-        let syn::Item::Mod(module) = item else {
-            continue;
-        };
-        if module
-            .attrs
-            .iter()
-            .any(|attr| excludes_production(&attr.meta))
-        {
-            continue;
-        }
-        let custom = module.attrs.iter().find_map(|attr| {
-            let Meta::NameValue(pair) = &attr.meta else {
-                return None;
-            };
-            let Expr::Lit(expr) = &pair.value else {
-                return None;
-            };
-            let Lit::Str(value) = &expr.lit else {
-                return None;
-            };
-            pair.path
-                .is_ident("path")
-                .then(|| path_base.join(value.value()))
-        });
-        let name = module.ident.to_string();
-        let child = dir.join(name.trim_start_matches("r#"));
-        if let Some((_, contents)) = &module.content {
-            let child = custom.as_deref().unwrap_or(&child);
-            child_modules(contents, child, child, pending);
-        } else if let Some(path) = custom {
-            pending.push((path.clone(), path.parent().unwrap_or(dir).to_owned()));
-        } else {
-            pending.push((child.join("mod.rs"), child.clone()));
-            pending.push((child.with_extension("rs"), child));
-        }
-    }
-}
-
 fn entry_point(path: &Path) -> bool {
-    let Some(dir) = path.parent() else {
-        return false;
-    };
-    let source = |dir: &Path| dir.as_os_str().is_empty() || dir.ends_with("src");
-    let name = path.file_name().and_then(|name| name.to_str());
-    if source(dir) {
-        return matches!(name, Some("main.rs" | "lib.rs"));
+    let mut parts = path.iter();
+    match parts.next().and_then(|name| name.to_str()) {
+        Some("lib.rs" | "main.rs") => parts.next().is_none(),
+        Some("bin") => match (parts.next(), parts.next(), parts.next()) {
+            (Some(file), None, None) => Path::new(file).extension().is_some_and(|ext| ext == "rs"),
+            (Some(_), Some(name), None) => name == "main.rs",
+            _ => false,
+        },
+        _ => false,
     }
-    let bin = |dir: &Path| dir.ends_with("bin") && dir.parent().is_some_and(source);
-    bin(dir) || name == Some("main.rs") && dir.parent().is_some_and(bin)
 }
 
 pub fn run() -> ExitCode {
@@ -253,19 +299,29 @@ pub fn run() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+    if let Some(prefix) = input.keys().next().and_then(|path| {
+        path.ancestors()
+            .find(|dir| dir.ends_with("src") && input.keys().all(|path| path.starts_with(dir)))
+    }) {
+        let prefix = prefix.to_owned();
+        input = input
+            .into_iter()
+            .map(|(path, source)| {
+                (
+                    path.strip_prefix(&prefix).unwrap_or(&path).to_owned(),
+                    source,
+                )
+            })
+            .collect();
+    }
     let mut collector = ModalIds::default();
     let has_root = input.keys().any(|path| entry_point(path));
-    let mut pending: Vec<_> = input
-        .keys()
-        .filter(|path| !has_root || entry_point(path))
-        .map(|path| {
-            (
-                path.clone(),
-                path.parent().unwrap_or(Path::new("")).to_owned(),
-            )
-        })
-        .collect();
-    while let Some((path, dir)) = pending.pop() {
+    for path in input.keys().filter(|path| !has_root || entry_point(path)) {
+        if let Some(dir) = path.parent() {
+            collector.pending.push((path.clone(), dir.to_owned()));
+        }
+    }
+    while let Some((path, dir)) = collector.pending.pop() {
         let Some(source) = input.remove(&path) else {
             continue;
         };
@@ -276,19 +332,10 @@ pub fn run() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        if file
-            .attrs
-            .iter()
-            .any(|attr| excludes_production(&attr.meta))
-        {
-            continue;
-        }
-        child_modules(
-            &file.items,
-            &dir,
-            path.parent().unwrap_or(&dir),
-            &mut pending,
-        );
+        collector.module = Module {
+            path_base: path.parent().unwrap_or(&dir).to_owned(),
+            dir,
+        };
         collector.visit_file(&file);
     }
     println!("{}", serde_json::json!(collector.ids));

@@ -483,7 +483,9 @@ fn control_desk_modal_ids_follow_production_calls_only() {
     let src = sample.parent().expect("source directory");
     fs::write(
         src.join("main.rs"),
-        "mod pane; mod modal; #[cfg(test)] mod debug;",
+        r#"mod pane; mod modal; #[cfg(test)] mod debug;
+        #[cfg_attr(not(test), path = "./actual.rs")] mod sample;
+        #[cfg(test)] #[path = "preview/src/lib.rs"] mod preview;"#,
     )
     .expect("crate");
     fs::write(
@@ -491,6 +493,14 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         r#"fn demo() { render_modal_close_button("debug-close", "x", palette); }"#,
     )
     .expect("test module");
+    fs::create_dir_all(src.join("preview/src")).expect("nested sources");
+    for (name, id) in [
+        ("sample.rs", "unused-close"),
+        ("actual.rs", "active-close"),
+        ("preview/src/lib.rs", "preview-close"),
+    ] {
+        fs::write(src.join(name), format!(r#"fn demo() {{ crate::r#ui_components::render_modal_close_button("{id}", "x", palette); }}"#)).expect("module choice");
+    }
     let check = |source: &str| {
         fs::write(&sample, source).expect("write Rust example");
         let out = std::process::Command::new("sh")
@@ -535,6 +545,8 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         "nested-arm-close",
         "other-attribute-close",
         "debug-close",
+        "unused-close",
+        "preview-close",
         "false-close",
         "bool-close",
         "test-arg-close",
@@ -552,6 +564,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
             "vec-close",
             "repeat-close",
             "active-arg-close",
+            "active-close",
         ],
     ]
     .concat();
