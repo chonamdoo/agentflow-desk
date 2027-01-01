@@ -1,0 +1,67 @@
+{
+  "user_instruction": "Stop development, tests and model reviews; preserve/commit/merge records; detailed sole issue12; stop until new explicit user request",
+  "at_utc": "2026-11-04T23:10:07.214924+00:00",
+  "repository": "chonamdoo/agentFlow",
+  "sole_issue": 12,
+  "runtime_main": "62d3f0c2cc4253971ad14637da62b584a40222ec",
+  "unaccepted_N1_candidate": "4834974723ca4e5005a903f16ba7e9100a085852",
+  "N1_active_code_merged": false,
+  "reason": "Latest Opus recheck still has MEDIUM R1 and R2 before connection; preceding user security constraint retained. Full work preserved as inactive patch and Git refs instead of enabling unaccepted entry/relay code.",
+  "N1_patch_sha256": "155ea687bb099c624968cdb905ada82972334b4b3ca51bdd61c0180a151e430e",
+  "preserved_evidence": {
+    "reviews/opus55-managed-n1-primitives.json": {
+      "sha256": "dca8decc57d43ff8e8ea3d149fdf0813a427a2953f72134eb7e9c13b0546a195",
+      "bytes": 26719
+    },
+    "reviews/opus55-managed-n1-primitives.metadata.json": {
+      "sha256": "7bbd41df2c9ef0d4e6e78b3a294402900b2321ffee91c94c81c40c76588f3096",
+      "bytes": 435
+    },
+    "reviews/opus55-managed-prerequisites-recheck.json": {
+      "sha256": "3b79d42ad6ed8e53d6fc565a96c9089bdf22f6e16414ce5711baecdd15453131",
+      "bytes": 17037
+    },
+    "reviews/opus55-managed-prerequisites-recheck.metadata.json": {
+      "sha256": "ed52b9021c43b3a7a12c7d850ae308492bd145d4f9b4a5244b0d0d919e78475c",
+      "bytes": 435
+    },
+    "proxy-reviewed-final-raw-result.json": {
+      "sha256": "7a8d965a213e711fae402ca1b293ace5514d6b7c16ac5303a7d7021e34d7cd01",
+      "bytes": 1905
+    },
+    "integrated-62d3-raw-result.json": {
+      "sha256": "c2a2af181e5a3ad81fa0df00678847255c61f33a97bdac7fb3d4d80e2c71d82a",
+      "bytes": 1152
+    },
+    "managed-worker-actual-result.json": {
+      "sha256": "3473090af03e40182bdfdc0028c5629cdd3abd4261db7d1fee346218fd1ebace",
+      "bytes": 2213
+    },
+    "private-task-planted-kit-native.json": {
+      "sha256": "0967aeb89ec6406e36dcd90b79a8ddfb7031af21c77d77b2304a1bfa40b839c1",
+      "bytes": 1116
+    },
+    "proxy-reviewed-local-merge.json": {
+      "sha256": "6939e08765f0d6797fe5ada22314fd1251217a986677312d99debce2a08e439c",
+      "bytes": 1243
+    },
+    "ci-probe-fixture-local-merge.json": {
+      "sha256": "05cda5647c30801e5b415612c82af65e0ed05187e811bd00a2a879cf5d88ba85",
+      "bytes": 399
+    },
+    "USER_STOP_DIRTY_INVENTORY.json": {
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "bytes": 3
+    }
+  },
+  "original_worktree": "/workspace/agentFlow",
+  "original_head": "2acf052623a0bf4988af75b94a6ea9d268c0a7a7",
+  "original_dirty_files_preserved": 6,
+  "active_process_scan": "no cargo/rustc/pytest/Claude review/QEMU processes at stop",
+  "remote_code_push": false,
+  "deployment": false,
+  "mac_test": "notrun; userlast; no automatic continuation",
+  "retention_gap": "Original managed RED pytest94 fixtures removed by default pytest keep3 during later97; original logs/JUnit/source/binary preserved, partial archive retained. Fresh retained rerun had not been completed before user stop. Do not report lost fixtures as fully preserved.",
+  "N1_patch_base": "299dcbd68ed52b75778ebc0f13c10898cf9a9901",
+  "N1_patch_scope": "N1-only change from common ancestor299dcbd to4834974; does not reverse accepted T13. Prefer isolated Git merge of candidate into currentmain to combine safely. Do not apply automatically."
+}

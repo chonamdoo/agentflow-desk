@@ -1060,6 +1060,38 @@ def literal_inputs(folder, tests=True):
                 yield source, os.path.relpath(target, ROOT)
 
 
+class CoreWorkspace(unittest.TestCase):
+    def test_core_uses_its_own_toolchain_and_build_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root, seen = Path(temp) / "repo", Path(temp) / "seen"
+            (root / "core").mkdir(parents=True)
+            child = ("import json, os, pathlib; pathlib.Path(os.environ['SEEN']).write_text(json.dumps("
+                     "[os.getcwd(), os.environ.get('RUSTUP_TOOLCHAIN'), os.environ.get('CARGO_BUILD_BUILD_DIR')]));"
+                     "print('test result: ok. 1 passed;')")
+            tasks = {"core": ("rust", "core", [sys.executable, "-c", child])}
+            with patch.dict(API, ROOT=root, TASKS=tasks, READS={}, pressure=lambda: 1), \
+                    patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "1.101.0", "SEEN": str(seen)}), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+                    os.environ.pop(name, None)
+                self.assertEqual(RUN("core", ["-p", "af-git", "--lib"], 5, True, folder=Path(temp)), 0)
+            real = os.path.realpath(root / "core")
+            self.assertEqual(json.loads(seen.read_text()), [real, None, f"{real}/target/.af-dev-check"])
+
+    def test_core_changes_select_the_crates_that_use_them(self):
+        changed = ["core/crates/af-git/src/lib.rs", "core/assets/skills/qa/SKILL.md", "core/tests/conftest.py",
+                   "core/assets/schemas/review-verdict.schema.json"]
+        for files, users, others in [(changed[:1], {"af-git", "af-cli"}, {"af-decl"}),
+                                     (changed[1:2], {"af-install", "af-cli"}, {"af-git", "af-review"}),
+                                     (changed[3:], {"af-install", "af-review", "af-cli"}, {"af-git"})]:
+            steps, info = API["select_changed"](files)
+            self.assertEqual(steps[-1][0], "core")
+            self.assertLessEqual(users, set(steps[-1][1]))
+            self.assertFalse(others & set(steps[-1][1]))
+            self.assertEqual(info["full_reasons"], files)
+        self.assertIn(changed[2], API["select_changed"](changed)[1]["full_reasons"])
+
+
 class ReadsMatchBuildInputs(unittest.TestCase):
     def test_compile_time_inputs_are_covered(self):
         reads = API["READS"]

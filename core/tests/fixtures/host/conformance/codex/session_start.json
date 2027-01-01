@@ -1,0 +1,12 @@
+{
+ "_about": "Captured from Codex CLI 0.165.0 on 2026-10-29 (`codex exec --json` against a local Responses stand-in — no model call; design §32.x feat/1b-codex-omp-adapters); ids, paths and the command are placeholders filled by tests/conformance_ld.py. `source` was `startup` and, after `codex exec resume <id>`, `resume` with the same session id.",
+ "payload": {
+  "session_id": "${SESSION}",
+  "transcript_path": "${HOME}/.codex/sessions/2026/10/29/rollout-2026-10-29T20-41-26-${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "hook_event_name": "SessionStart",
+  "model": "mock-model",
+  "permission_mode": "bypassPermissions",
+  "source": "${SOURCE}"
+ }
+}

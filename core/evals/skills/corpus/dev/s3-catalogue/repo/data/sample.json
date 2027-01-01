@@ -1,0 +1,20 @@
+{
+  "format": 2,
+  "books": [
+    {"isbn": "9780547928227", "title": "The Hobbit", "authors": ["J. R. R. Tolkien"], "year": 1937, "tags": ["fantasy", "classic"], "copies": 2},
+    {"isbn": "9780441478125", "title": "The Left Hand of Darkness", "authors": ["Ursula K. Le Guin"], "year": 1969, "tags": ["science-fiction"], "copies": 1},
+    {"isbn": "9780553283686", "title": "Hyperion", "authors": ["Dan Simmons"], "year": 1989, "tags": ["science-fiction"], "copies": 1},
+    {"isbn": "9780141439556", "title": "Wuthering Heights", "authors": ["Emily Brontë"], "year": 1847, "tags": ["classic", "romance"], "copies": 3},
+    {"isbn": "9780547572482", "title": "The Dispossessed", "authors": ["Ursula K. Le Guin"], "year": 1974, "tags": ["science-fiction", "classic"], "copies": 1},
+    {"isbn": "9780060850524", "title": "Brave New World", "authors": ["Aldous Huxley"], "year": 1932, "tags": ["science-fiction", "classic"], "copies": 2},
+    {"isbn": "9780743273565", "title": "The Great Gatsby", "authors": ["F. Scott Fitzgerald"], "year": 1925, "tags": ["classic"], "copies": 1},
+    {"isbn": "9781400033416", "title": "Beloved", "authors": ["Toni Morrison"], "year": 1987, "tags": ["classic"], "copies": 1},
+    {"isbn": "9780262510875", "title": "Structure and Interpretation of Computer Programs", "authors": ["Harold Abelson", "Gerald Jay Sussman"], "year": 1996, "tags": ["programming"], "copies": 1},
+    {"isbn": "9780201633610", "title": "Design Patterns", "authors": ["Erich Gamma", "Richard Helm", "Ralph Johnson", "John Vlissides"], "year": 1994, "tags": ["programming"], "copies": 2}
+  ],
+  "members": [
+    {"member_id": "m1", "name": "Ada", "loans": ["9780441478125", "9780547928227"]},
+    {"member_id": "m2", "name": "Bo", "loans": ["9780547928227"]}
+  ],
+  "since": [["m1", "9780441478125", "2026-09-01"], ["m1", "9780547928227", "2026-10-01"], ["m2", "9780547928227", "2026-10-20"]]
+}

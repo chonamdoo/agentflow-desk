@@ -1,0 +1,19 @@
+# Operator precedence of exprkit. Higher binding power binds tighter.
+# kind    op    bp   assoc
+infix     or    10   left
+infix     and   20   left
+prefix    not   30   -
+infix     ==    40   left
+infix     !=    40   left
+infix     <     40   left
+infix     <=    40   left
+infix     >     40   left
+infix     >=    40   left
+infix     +     50   left
+infix     -     50   left
+infix     *     60   left
+infix     /     60   left
+infix     %     60   left
+infix     **    80   right
+prefix    -     90   -
+prefix    +     90   -

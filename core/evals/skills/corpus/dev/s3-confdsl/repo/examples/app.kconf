@@ -1,0 +1,10 @@
+# demo application
+name = "demo"
+debug = false
+
+[server]
+host = "localhost"
+port = 8080
+
+[log]
+level = "info"

@@ -1,0 +1,300 @@
+id: android
+capabilities: [webview-json-rpc]
+branching:
+  strategy: trunk
+  base: main
+  integration: main
+  worktree: required
+  naming:
+    prefix: "feat/"
+    slug_style: kebab-case
+    slug_source: feature title
+    max_slug_length: 60
+  worktree_setup:
+    # Gradle은 `sdk.dir`을 여기서 읽는다. 없으면 worktree 빌드가 SDK를 못 찾는다.
+    copy:
+      - local.properties
+gates:
+  - id: architecture-lint
+    command: ["agent-flow", "architecture-lint", "--profile", "android"]
+    required: true
+    phase: pre-commit
+  - id: build
+    # `assembleDevDebug`는 `dev` productFlavor를 선언한 저장소에만 있는 태스크다.
+    # flavor 없는 저장소(실측: 대상 Android 저장소는 `productFlavors` 선언 0건)에서는
+    # 태스크 이름 단계에서 exit=1이 되어, 이 gate가 빌드 상태를 한 번도 관측하지 못한
+    # 채 항상 실패했다. `assembleDebug`는 AGP가 flavor 없는 프로젝트에 항상 만들고,
+    # flavor가 있는 프로젝트에서도 모든 flavor의 debug variant를 묶는 anchor 태스크로
+    # 존재한다. flavor 특정 variant만 빌드하려는 저장소는 `<id>.local.yaml`의 gates로
+    # 이 표를 교체한다.
+    command: ["./gradlew", "assembleDebug"]
+    required: true
+    phase: pre-push
+    # 콜드 캐시 gradle assemble은 600s 기본값을 넘긴다. 넘기면 timeout=판정 불가로
+    # 기록되어 빌드 상태를 관측하지 못한 채 run이 error로 라우팅된다.
+    timeout_s: 1800
+  - id: test
+    # `pre-commit`에 두면 gates phase가 아닌 중간 실행에서도 gradle이 뜬다. gate는
+    # 순차 실행이고(`core/gates.py`) workflow의 gates phase는 어차피 `--phase all`을
+    # 요구하므로(`workflows/default.yaml`), `pre-push`로 내려도 최종 검증 강도는
+    # 같고 중간 실행만 gradle을 안 띄운다. 컴파일 확인(`build`)보다 먼저 돌 이유도
+    # 없다.
+    #
+    # 이 gate를 **지우지는** 않는다. `core/command_evidence.py`의
+    # `resolve_test_command_tokens`가 id에 `test`가 든 gate 명령에서 "이 저장소의
+    # 테스트 명령"을 뽑는다. 지우면 `FALLBACK_TEST_TOKENS`로 떨어지고 거기엔
+    # `gradlew`가 단일 토큰으로 있어서 `./gradlew assembleDebug`가 테스트 실행
+    # 증거로 인정된다 — implement/fix-loop의 증거 검사가 조용히 약해진다.
+    command: ["./gradlew", "test"]
+    required: true
+    phase: pre-push
+    timeout_s: 1800
+  # `lint`(`./gradlew lint`, required: false) gate는 뺐다. 실패해도 막지 않으므로
+  # (`core/artifacts.py`의 required 판정) 판정에는 기여하지 않는데 gate 실행마다
+  # gradle을 한 번 더 띄웠다. Android Lint가 보는 자리는 review angle
+  # (`templates/_shared/review/a11y.md`, `android-skills.md`)이 이미 덮는다.
+review_angles:
+  - id: architecture-design
+    prompt: templates/_shared/review/architecture-design.md
+  - id: android-skills
+    prompt: templates/_shared/review/android-skills.md
+  - id: compose-stability
+    prompt: templates/_shared/review/compose-stability.md
+  - id: test-edge
+    prompt: templates/_shared/review/test-edge.md
+  - id: sdui
+    prompt: templates/_shared/review/sdui.md
+  - id: udf
+    prompt: templates/_shared/review/udf.md
+skills:
+  install:
+    - android-appshell-error-handling
+    - android-clean-architecture
+    - android-clean-presentation-architecture
+    - android-code-review
+    - android-guides
+    # 우리가 배포하는 Android skill이다. 이름이 upstream과 겹쳐 보인다는 이유로 표가
+    # 이 둘을 외부 것으로 선언했고, 그 결과 install 대상에서 빠져 있었다.
+    - android-debugging
+    - android-module-creator
+    # 설치와 활성화는 다른 층이다. 여기 없으면 카탈로그에 아예 안 올라가서
+    # frontmatter의 taskTerms/pathGlobs가 무슨 선언을 하든 죽는다.
+    # 설치는 profile이 넓게, 활성화는 선언이 좁게 한다.
+    - android-sdui-architecture
+  required_review:
+    - group: android-appshell-error-handling
+      skills: [android-appshell-error-handling]
+      task_terms: ["공통 에러", "전역 에러", "세션 만료"]
+      concerns: [android-appshell-error-handling]
+      missing: "missing local android-appshell-error-handling: <skill>"
+    - group: android-clean-presentation-architecture
+      skills: [android-clean-presentation-architecture]
+      task_terms: ["상태 홀더", "화면 상태", "프레젠테이션 계층"]
+      concerns: [android-clean-presentation-architecture]
+      missing: "missing local android-clean-presentation-architecture: <skill>"
+    - group: android-debugging
+      skills: [android-debugging]
+      task_terms: ["크래시", "재현", "무한 로딩", "렌더링 오류", "원인 분석"]
+      concerns: [android-debugging]
+      missing: "missing local android-debugging: <skill>"
+    - group: android-module-creator
+      skills: [android-module-creator]
+      task_terms: ["모듈 생성", "새 모듈", "피처 슬라이스", "gradle 모듈"]
+      concerns: [android-module-creator]
+      missing: "missing local android-module-creator: <skill>"
+    - group: android-sdui-architecture
+      skills: [android-sdui-architecture]
+      task_terms: ["서버 드리븐", "서버드리븐", "서버 주도 ui", "동적 화면", "json 렌더링", "컴포넌트 카탈로그"]
+      concerns: [android-sdui-architecture]
+      missing: "missing local android-sdui-architecture: <skill>"
+    # baseline과 architecture를 가른다. 한 group에 두면 문구·색상만 바꾸는 변경에도
+    # 계층 계약 문서가 required가 된다(실측: `.tsx` 한 줄 변경에 required 4개 /
+    # 15,746 B → 2개 / 5,220 B). architecture 문서는 계층 경계 경로가 실제로 바뀔 때만
+    # 요구한다 — 경로 목록은 이 profile의 `architecture.roles`에서 온다.
+    - group: profile
+      skills: [android-code-review]
+      when: Android/Kotlin/Compose/KMP files change
+      missing: "missing local profile: <skill>"
+      path_globs: ["**/*.kt", "**/*.kts", "**/*.java", "**/AndroidManifest.xml"]
+    # app-shell과 native host role은 여기서 뺀다. `app/**`는 App Router 프로젝트의
+    # 소스 대부분이고 Android의 `app` 모듈도 그렇다 — 넣으면 문구만 바꾸는 변경이 다시
+    # 계층 문서를 요구해 축소가 사라진다. 그 자리의 배선 검토는 `--concern`으로 지목한다.
+    # 자리표시자(`<context>`) 아래만 걸면 layer 루트의 파일이 빠지므로 layer 디렉터리
+    # 전체를 잡는다.
+    - group: architecture
+      skills: [android-clean-architecture]
+      when: Android profile architecture role paths change
+      missing: "missing local profile: <skill>"
+      # 배선 자리처럼 경로로 드러나지 않는 계층 검토를 지목하는 유일한 통로다.
+      # 주석이 `--concern`을 가리키므로 id가 여기 선언돼 있어야 오타로 거부되지 않는다.
+      concerns: [architecture]
+      path_globs: ["**/core/domain/**", "**/core/data/**", "**/core/presentation/**", "**/feature/**", "**/core/designsystem/**", "**/core/ui/**", "**/core/resources/**", "**/core/network/**", "**/core/database/**", "**/core/platform/**", "**/core/permission/**", "**/core/navigation/api/**", "**/core/navigation/impl/**"]
+  # 설치된 외부 skill 라우팅. 이름은 여기 적지 않는다 — upstream이 6개월에 이름 35%를
+  # 바꿨고(실측: `camera1-to-camerax` → `camerax`), 이름을 적는 순간 우리 파일이 낡는다.
+  # 대신 스택 어휘를 적고, 판정은 설치된 SKILL.md의 name + description에 대해 한다.
+  external:
+    enabled: true
+    domains:
+      - id: ui-insets-systembars
+        terms: ["edge-to-edge", "insets", "system bar", "status bar", "navigation bar", "cutout", "fullscreen"]
+        phases: [implementation, review]
+      - id: adaptive-formfactor
+        terms: ["adaptive", "window size class", "foldable", "tablet", "large screen", "wear os", "material3"]
+        phases: [implementation, review]
+      - id: navigation
+        terms: ["navigation 3", "navigation3", "nav3", "back stack", "navigation graph", "deep link"]
+        phases: [implementation, review]
+      # `**/*.kt` 같은 광역 glob은 넣지 않는다. Kotlin 한 줄 변경만으로 domain이 켜지고
+      # 실측으로 무관한 skill 20개가 offered를 포화시켰다. task 문구가 근거를 대야 한다.
+      - id: compose-state-performance
+        terms: ["recomposition", "stability", "strong skipping", "deferred read", "state hoisting",
+                "state holder", "launchedeffect", "disposableeffect", "side effect", "slot api",
+                "compose modifier", "modifier chain", "modifier node", "lazy list", "baseline profile"]
+        phases: [implementation, review]
+      - id: kotlin-concurrency
+        terms: ["coroutine", "coroutinescope", "stateflow", "sharedflow", "statein", "cancellation",
+                "runblocking", "expect/actual", "multiplatform", "value class"]
+        phases: [implementation, review]
+      - id: testing
+        terms: ["testing setup", "robolectric", "androidtest", "instrumentation", "screenshot test",
+                "semantics", "compose ui test"]
+        path_globs: ["**/src/test/**", "**/src/androidTest/**"]
+        phases: [implementation, review]
+      - id: release-shrinker
+        terms: ["r8", "proguard", "shrinker", "minify", "obfuscation", "mapping file", "app size"]
+        path_globs: ["**/proguard-rules.pro", "**/*.pro"]
+        phases: [implementation, review]
+      - id: performance-trace
+        terms: ["perfetto", "trace analysis", "jank", "startup time", "frame timing"]
+        phases: [implementation, review]
+      # 리뷰에서 요구할 이유가 없는 통합 작업. phase축은 우리 workflow의 개념이라
+      # upstream이 바뀌어도 낡지 않는다.
+      - id: platform-sdk
+        terms: ["camerax", "camera2", "play billing", "engage sdk", "app functions", "credential manager",
+                "verified email", "glimmer", "display glasses", "intent redirection", "pendingintent"]
+        phases: [implementation]
+      - id: tooling-cli
+        terms: ["adb", "emulator", "sdkmanager", "agp", "gradle plugin", "perfetto sql", "trace query",
+                "xml to compose", "styles api"]
+        phases: [implementation]
+architecture:
+  contract: clean-architecture-core
+  platform: android
+  # 평면 `core/*` 레이아웃(role 표에 없는 형태)에 설치하면 필수 gate가 변경 파일 전량에
+  # 미매핑 finding을 냈다. `core/domain`이 있을 때만 이 계약을 채택한 저장소로 본다.
+  # `android/app`은 별개 이유로 필요하다 — react-native 저장소는 `android/` 변경에
+  # 이 profile이 덧붙는데(`expanded_lint_profile_ids`) 루트 `core/domain`이 없어서,
+  # 이 목록에 없으면 `app-shell` role이 선언한 `android/app` 검사까지 함께 꺼진다.
+  # 맨 `app`은 넣지 않는다 — 평면 Android 저장소의 미매핑 오탐이 되살아난다.
+  strict_when_roots_present: true
+  activation_roots: ["core/domain", "core/presentation", "android/app"]
+  roles:
+    - id: app-shell
+      paths: ["app", "android/app"]
+      modules: [":app"]
+      forbidden: ["ApiService", "RemoteDataSource", "Dto", "Entity"]
+    - id: core-domain
+      paths: ["core/domain/<context>"]
+      modules: [":core:domain:<context>"]
+      package_suffix: "core.domain.<context>"
+      pair_with: core-data
+      forbidden: ["ApiService", "RemoteDataSource", "Dto", "@Composable", "ViewModel"]
+    - id: core-data
+      paths: ["core/data/<context>"]
+      modules: [":core:data:<context>"]
+      package_suffix: "core.data.<context>"
+      pair_with: core-domain
+      forbidden: ["@Composable", "ViewModel"]
+    - id: feature-api
+      paths: ["feature/<feature>/api"]
+      modules: [":feature:<feature>:api"]
+      package_suffix: "feature.<feature>.api"
+      pair_with: feature-presentation
+      forbidden: ["Screen", "ViewModel", "RepositoryImpl", "RemoteDataSource", "ApiService"]
+    - id: feature-presentation
+      paths: ["feature/<feature>/presentation"]
+      modules: [":feature:<feature>:presentation"]
+      package_suffix: "feature.<feature>.presentation"
+      pair_with: feature-api
+      forbidden: ["ApiService", "RemoteDataSource", "Dto", "Entity"]
+    - id: shared-presentation-contract
+      paths: ["core/presentation"]
+      modules: [":core:presentation"]
+      package_suffix: "core.presentation"
+      forbidden: ["ApiService", "RemoteDataSource", "Dto", "Entity", "RepositoryImpl", "@Composable", "ViewModel"]
+    - id: core-design-system
+      paths: ["core/designsystem"]
+      modules: [":core:designsystem"]
+      package_suffix: "core.designsystem"
+    - id: core-ui
+      paths: ["core/ui"]
+      modules: [":core:ui"]
+      package_suffix: "core.ui"
+    - id: core-resources
+      paths: ["core/resources"]
+      modules: [":core:resources"]
+      package_suffix: "core.resources"
+    - id: core-network
+      paths: ["core/network"]
+      modules: [":core:network"]
+      package_suffix: "core.network"
+    - id: core-database
+      paths: ["core/database"]
+      modules: [":core:database"]
+      package_suffix: "core.database"
+      forbidden: ["@Composable", "ViewModel", "ApiService", "Dto"]
+    - id: core-platform
+      paths: ["core/platform"]
+      modules: [":core:platform"]
+      package_suffix: "core.platform"
+    - id: core-platform-adapter
+      paths: ["core/platform/<adapter>"]
+      modules: [":core:platform:<adapter>"]
+      package_suffix: "core.platform.<adapter>"
+    - id: core-permission
+      paths: ["core/permission"]
+      modules: [":core:permission"]
+      package_suffix: "core.permission"
+    - id: navigation-api
+      paths: ["core/navigation/api"]
+      modules: [":core:navigation:api"]
+      package_suffix: "core.navigation.api"
+    - id: navigation-impl
+      paths: ["core/navigation/impl"]
+      modules: [":core:navigation:impl"]
+      package_suffix: "core.navigation.impl"
+skill_sources:
+  # 설치 관리자가 이미 있는 소스는 fetch하지 않는다. 경로만 해석하고, 없으면 install 시점에 1회 안내한다.
+  - id: android-official
+    kind: host-managed
+    install_hint: "android skills add <name>  (https://github.com/android/skills)"
+    roots:
+      - "~/.android/cli/skills/**/{skill}/SKILL.md"
+      - "~/.claude/skills/{skill}/SKILL.md"
+      - "~/.codex/skills/{skill}/SKILL.md"
+  - id: chrisbanes
+    kind: host-managed
+    install_hint: "/plugin marketplace add chrisbanes/skills  (https://github.com/chrisbanes/skills)"
+    roots:
+      - "~/.claude/plugins/marketplaces/*/skills/{skill}/SKILL.md"
+      - "~/.claude/skills/{skill}/SKILL.md"
+      - "~/.codex/skills/{skill}/SKILL.md"
+  # 설치 관리자가 없는 순수 git repo만 머신 공유 캐시로 1회 fetch한다. repo 안에는 넣지 않는다.
+  - id: skydoves-compose-performance
+    kind: fetch
+    url: https://github.com/skydoves/compose-performance-skills
+    ref: main
+    layout: "*/{skill}/SKILL.md"
+artifacts:
+  prd: optional
+  adr: optional
+  slice_plan: required
+vocabulary:
+  prd: PRD
+  adr: ADR
+commit_convention:
+  style: tagged          # [Feat] / [Fix] / [Refactor] / ...
+  co_author: skip
+pr:
+  target_branch: main
+  merge_strategy: merge

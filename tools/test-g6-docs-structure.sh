@@ -35,6 +35,7 @@ const requiredAnchors = [
   "abort_model",
   "docs/qa/regression-scenarios.md",
   "3~6개월",
+  "core/AGENTS.md",
   "server-rs/AGENTS.md",
   "app/AGENTS.md",
   "experiments/desk-gpui/AGENTS.md",
@@ -188,6 +189,7 @@ if (mode === "--self-test-only") {
 }
 
 const fixtureDirs = [
+  "core",
   "app",
   "server-rs",
   "experiments/desk-gpui",
@@ -201,6 +203,7 @@ const fixtureDirs = [
 
 const fixtureFiles = [
   "AGENTS.md", "CLAUDE.md", "README.md", "REVIEW.md",
+  "core/AGENTS.md",
   "app/AGENTS.md", "app/CLAUDE.md",
   "server-rs/AGENTS.md", "server-rs/CLAUDE.md",
   "experiments/desk-gpui/AGENTS.md", "experiments/desk-gpui/CLAUDE.md",

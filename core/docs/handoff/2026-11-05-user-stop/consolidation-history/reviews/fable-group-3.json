@@ -1,0 +1,565 @@
+{
+  "coverage": {
+    "repository": "chonamdoo/agentFlow",
+    "numbers": [
+      1,
+      2,
+      5,
+      8,
+      10,
+      11,
+      12,
+      30,
+      31,
+      32,
+      83,
+      84,
+      98,
+      100,
+      101,
+      102,
+      103,
+      105
+    ],
+    "read_complete": true,
+    "unread_ranges": [],
+    "source_limits": [
+      "packets/group-3.md read fully in 9 chunks (lines 1–2623); two oversized chunks were re-read in smaller ranges",
+      "groups.json and raw/collection-summary.json reconcile: 28 issues, group 3 = 18 numbers listed above",
+      "No shell/git tooling in this session: branch identity taken from raw/repository-pins.json and by grep differential between /workspace/agentFlow-local-main and /workspace/agentFlow; no tests, builds or model calls executed",
+      "docs/handoff/2026-11-04/README.md and TASKS.md were read from the unmerged branch checkout (/workspace/agentFlow @2acf052); not from local main",
+      "Private evals: only README/RESUME/handoff/pins/validity-report heads read; no sealed task, solution or canary bodies opened; no private content copied beyond aggregate counts",
+      "docs/design §20 table rows have very long lines; read via offset ranges, no truncation marker observed in the ranges used"
+    ]
+  },
+  "issues": [
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 1,
+      "title": "설계 v2 적대적 리뷰 1라운드 (§4–§9·§14 집중)",
+      "classification": "superseded-or-duplicate",
+      "retained_requirements": [
+        "Round-1 critical/high findings either reflected in design or explicitly rejected with reason (design §23)",
+        "Review originals committed under docs/reviews/design-v2-*.md",
+        "Residual: §18 full ledger mapping (done as docs/regression-ledger/v2-mapping.md), black-box guard rewrite, unverified items (-p hooks, Bash timeout, Codex headless hook, Landlock measurement, shallow --is-ancestor) still listed in §21"
+      ],
+      "current_implementation": "Closed 2026-10-27. docs/reviews/design-v2-{state,workspace}-{opus55,gpt61-sol}.md exist in local main; design §23 records dispositions; v2-mapping.md exists.",
+      "proposed_or_unsupported": "Round 2 (§4–§9 re-review after §18 table) never opened as its own issue; §21 still lists the same unverified host items.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/docs/reviews/design-v2-state-opus55.md",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:1054",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:1004",
+        "https://github.com/chonamdoo/agentFlow/issues/1#issuecomment-6432159647"
+      ],
+      "test_evidence_grade": "design-review-only",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § History / design governance"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 2,
+      "title": "1단계: ledger + continue/status/verify-done + reserve-then-spawn + INV 1–6 property test",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "Append-only ledger with prev_hash chain and CAS append; corruption/schema_ahead never read as empty",
+        "next(ledger, policy) pure; INV-1..6 property guards",
+        "Recovery commands pass in every blocked state; lifecycle exemption list fixed at {continue,run,start,status}",
+        "Cost ledger shipped in the same bundle",
+        "reserve-then-spawn: attempt.reserved{nonce} CAS before any worker"
+      ],
+      "current_implementation": "All in local main: tests/test_ledger.py:241 (corruption never empty), tests/test_boundary.py:388 (pre-block two rules), recovery.rs:57/74 schema_ahead, attempt.reserved emitted by interp.rs:1413–1435 and lifecycle.rs:1119 (take-over). Note: the Reserve effect in 1a reserves a host-session attempt and pre-records cost.call; it does not launch a process.",
+      "proposed_or_unsupported": "None residual; 'reconcile/record' verbs were deleted by design v2.1 and are not requirements.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/tests/test_ledger.py:241",
+        "/workspace/agentFlow-local-main/tests/test_boundary.py:388",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/interp.rs:1413",
+        "/workspace/agentFlow-local-main/crates/af-core/src/recovery.rs:74"
+      ],
+      "test_evidence_grade": "guards-present-in-repo; last recorded CI green 2026-11-02 (not re-executed here)",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § Stage 1a done"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 5,
+      "title": "클라우드 개발·CI 환경: Linux 컨테이너, Landlock backend, 아티팩트 export",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "Linux container CI running INV/guard suites; model jobs manual",
+        "Landlock write_scope backend first priority",
+        "af export --run (ledger/evidence/cost/diff; transcript excluded)",
+        "Container smoke af start && af verify-done rc 0/2",
+        "Residual: run-tasks --until-idle CI line belongs to stage 3 (#8)"
+      ],
+      "current_implementation": "ci.yml/release.yml/fuzz-kani.yml present; verify-done in KNOWN (main.rs:156) with tests/test_verify_done.py; tests/test_export.py; Landlock profiles tests/test_sandbox.py:63. Actions paused by billing until 2026-12-01; tools/local-ci.sh is the substitute (local main has it).",
+      "proposed_or_unsupported": "'API keys not passed to workers' was retracted by design (keys are passed, §13). rc 1 smoke never produced. Host Landlock in this review environment returns ENOSYS so sandbox jobs cannot be counted as pass here.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-cli/src/main.rs:156",
+        "/workspace/agentFlow-local-main/tests/test_verify_done.py:77",
+        "/workspace/agentFlow-local-main/tools/local-ci.sh",
+        "https://github.com/chonamdoo/agentFlow/issues/5#issuecomment-6579756735"
+      ],
+      "test_evidence_grade": "recorded container smoke 2026-11-02; local-ci recorded on branch; not re-executed",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § CI / environment"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 8,
+      "title": "3단계: workspace plane — integration ws·task ws(base_oid)·sandbox ref 허용 집합·worker launcher·run-tasks·v2 정리 계약",
+      "classification": "proposed-not-implemented",
+      "retained_requirements": [
+        "Integration ws = sole run-state worktree (done in 1a)",
+        "Task worktrees t-<run>-<task>-<gen> with pinned base_oid; gen+1 on conflict",
+        "Lock split repo/run/task; hook survey O(M) with index fallback",
+        "Worker launcher: setsid, (pid,start_time,pgid), launcher-side worker.started, single-use attempt token, cancel SIGTERM→SIGKILL + token revoke, collect exit_code|unknown",
+        "af run-tasks --max-parallel N --until-idle foreground supervisor, no daemon",
+        "Worker Landlock profile; sandbox ref allow-set refs/heads/af/<run>/<task>/",
+        "Controller-only int branch, merge --no-ff integration, v2 cleanup contract (§7.4–7.5)",
+        "Completion: N=16 byte-identical leader, stale token rejected, darwin pid-reuse liveness, reconcile never guesses exit code; hook p95 N=2..32"
+      ],
+      "current_implementation": "Only the 1a subset exists: integration ws + claim (start.rs:2999–3041), reviewer/verify Landlock profiles, attempt.reserved CAS. 'run-tasks' is a reserved name only (main.rs:147) and is rejected as unsupported. Decision::Spawn → Effect::Reserve reserves a host-session attempt and pre-records cost.call (interp.rs:1413–1435); nothing forks a worker. WorkerKind::Spawned is a record enum used by abort liveness (lifecycle.rs:2205) with no producer. Kind::FanOut/Integrate exist in graph.rs:75–76 but V12 makes fan_out a capability error before stage 3. policy attempt.budget_usd exists (af-decl policy.rs:82) with no Blocked::Budget enforcement in next.rs (grep 0). docs/performance/2026-10-31 is an af-core next() microbenchmark, not hook p95.",
+      "proposed_or_unsupported": "Task ws, worker launcher, cancel, worker Landlock, run-tasks, integrate/cleanup, D3·G12·G16·D-R6 re-decisions all unimplemented. A managed single worker in the integration ws (N=1) can precede task workspaces under §7.1/§7.2 (explicit enforcement:none mode allowed at N=1) only with these prerequisites: launcher-side worker.started{pid,start_time,pgid} appended before exec; INV-4 termination confirmation on attempt rotation (currently token revoke only); render placement system_append with launcher-written render.submitted; worker.exited.cause and collect; --max-turns/--max-budget-usd passed and worker.exited.budget → task.failed; first-write owner = the spawned attempt via INV-7 (a spawned session has no bind hook unless -p runs hooks, §21 line 1004 unverified). Shared git is unchanged at N=1 (int branch worker-writable); controller-side USD budget enforcement remains absent.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-cli/src/main.rs:147",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/interp.rs:1413",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/lifecycle.rs:2205",
+        "/workspace/agentFlow-local-main/crates/af-core/src/graph.rs:75",
+        "/workspace/agentFlow-local-main/crates/af-decl/src/policy.rs:82",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:289",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:330",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:924"
+      ],
+      "test_evidence_grade": "none for stage-3 items; design only",
+      "uncertainty": "medium (whether user accepts N=1 managed worker before task ws)",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "#12 § Stage 3 workspace/worker plane"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 10,
+      "title": "5단계: composition registry + enabled.json/eval_status.json + skill manifest",
+      "classification": "proposed-not-implemented",
+      "retained_requirements": [
+        "Composition schema/validator V01–V20 full set (requires/produces, attach, skip_when, requires_docs, orphan/cycle errors)",
+        "enabled.json exposes only #409 winners; switch without code change (kit release)",
+        "Skill manifest.yaml + eval_status outside digest root; kit candidate skill refused (V15)",
+        "Evaluation artifacts carry engine/fixture sha256; --engine-root compare; bundle digest pin",
+        "Guards: candidate skill refused in composition; promotion/retirement during a run has no effect"
+      ],
+      "current_implementation": "assets/compositions/eval_status.json = {} and enabled.json default:null (local main); start.rs:1484 labels kit skills 'candidate' and others 'custom' as literals; start.rs:3200 only banners '미측정(candidate)'; skillset.rs:519–521 kit manifest status key is intentionally not read. V15 is scheduled for stage 5 (§10.5), so absence is not a design mismatch (#100 comment 3 correction). Only core-stage1 composition and one kit skill exist.",
+      "proposed_or_unsupported": "Registry, V15 refusal, routing{}, also_review, exec profile, when predicates, YAML compat loader — unimplemented. v1 skill migration is to team/project tier (always custom) per #102 §6.2.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/assets/compositions/eval_status.json:1",
+        "/workspace/agentFlow-local-main/assets/compositions/enabled.json:1",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/start.rs:1484",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/start.rs:3200",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/skillset.rs:519",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:494"
+      ],
+      "test_evidence_grade": "none for stage-5 items",
+      "uncertainty": "low",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "#12 § Stage 5 registry / skills"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 11,
+      "title": "6단계: v1 migration — YAML 호환 로더 → 제거, 168 gate·parity 이관, 설치본 전환",
+      "classification": "proposed-not-implemented",
+      "retained_requirements": [
+        "v1 YAML workflow → composition compat loader (until #409 ends; out-of-scope keys error, no fallback)",
+        "168 unit gate / parity checks migrated to validator/interpreter tests",
+        "In-flight runs finish on bundle copy; schema_ahead handling; rollback procedure",
+        "Release notes 'Not in this release'",
+        "Upgrade fixture from a v1 install including an active run",
+        "D-G14 PR-run decision and full-feature rewrite precede YAML removal"
+      ],
+      "current_implementation": "Only the substrate exists: schema_ahead blocked (ledger.rs:12, recovery.rs:74), bundle-copy runs (§15), v1 registration residue detection + tools/v1-roundtrip.sh and v1-reinstallable.py (1b). No YAML loader, no parity migration, no upgrade fixture.",
+      "proposed_or_unsupported": "Stage 6 entirely. v1 itself must remain frozen until chonamdoo/agent-flow#409 ends; no v1 maintenance lane is to be added.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-core/src/recovery.rs:74",
+        "/workspace/agentFlow-local-main/tools/v1-roundtrip.sh",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:542",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:633"
+      ],
+      "test_evidence_grade": "none for stage-6 items",
+      "uncertainty": "low",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "#12 § Stage 6 migration"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 12,
+      "title": "[에픽] agentFlow v2 — 결정론적 제어기 · 격리 작업 공간 · 플러그형 워크플로",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "Product goal: workflow/composition selection, task decomposition, sequential/parallel judgment, multiple CLI workers, separate workspaces, context continuity/compaction/resume, deterministic verification, evidence-based improvement",
+        "Order table 1→8 with sub-issues; invariants (v1 frozen, ledger→guard mapping, no memory engine/Temporal/clone default/shared root)",
+        "Completion: #1–#5 closed + CI green; #30 1a acceptance; #31 1b acceptance + host conformance; L1 prereg verdict; one lower model; N=32 concurrency/failure matrix; v1 upgrade fixture; #32 af on/off prereg + result",
+        "§33 skill-context lifetime contract; bug-hunt stage (fuzz/Kani); model-access M1/M2 reviewed and rejected"
+      ],
+      "current_implementation": "Body last updated 2026-10-28, comments through 2026-11-02. Local main 7749d61 = remote 76653a0 + bounded approve/takeover receipts (tests/test_approval.py, tests/test_command_receipts.py) + local-CI runner. Not reflected in #12: Stage C v2 pause state, #100–#105 lineage, unmerged branch 2acf052 (skill index/P1/P2/W-HOOK/Gradle prefetch/Seatbelt/local-ci), Actions paused to 2026-12-01, macOS as final environment, user-direct Mac testing, publication freeze before 12-02.",
+      "proposed_or_unsupported": "Order table still lists #2/#30 as pending and omits #98/#99/#105. The 'Fable not used' decision recorded in #105/handoff conflicts with this review being commissioned; parent must record which decision stands. Bounded receipts must not be described as whole-continue idempotency, human auth, external-effect fencing or HA.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/12",
+        "/workspace/agentFlow-local-main/tests/test_command_receipts.py:258",
+        "/workspace/agentFlow-local-main/docs/reviews/issue74-redelivery-2026-11-04/README.md:8",
+        "/workspace/agentFlow-local-main/docs/design/freeze-decisions-2026-10-30.md:9",
+        "/workspace/agentFlow/AGENTS.md:3"
+      ],
+      "test_evidence_grade": "mixed; see per-issue rows",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-master",
+      "master_section": "#12 (rewrite body: status, stage map, residual requirement table, decision log)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 30,
+      "title": "[1a] 스킬·프롬프트 입력 무결성과 팀 정책 계약 완성",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "All pinned inputs (node prompt, SKILL.md, manifest, inject, requires closure) verified; bundle.observed ∈ {missing,mismatch,unreadable}; unreadable → io",
+        "UTF-8/BOM/NUL refused at start; no lossy render",
+        "Team lock/shadow/local_detach; unsupported source/manifest refused explicitly",
+        "prefix_bytes layer split; <<<af attempt-token>>> marker",
+        "render.submitted written only after hook stdout write; status/skill list project it; retention: unknown in 1a",
+        "Golden/byte-exact positive and 9 injected-defect negative guards; prefix reproducibility; done independent of render.emitted",
+        "Reviewer launcher input validation (PR 12)"
+      ],
+      "current_implementation": "Merged via PR #33; guards present in local main: tests/test_input_integrity.py:44,209; tests/test_render.py:410; tests/test_composition.py:401; tests/test_host_adapter.py:209; tests/test_cli_lifecycle.py:855. Closing comment admits checkboxes were not individually re-read.",
+      "proposed_or_unsupported": "Reviewer-side inject parity (P1) was later found missing at 76653a0 (#101 §4.1) and fixed only on the unmerged branch — this is a residual of #30's 'all pinned inputs' requirement, tracked in #105.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/tests/test_input_integrity.py:44",
+        "/workspace/agentFlow-local-main/tests/test_render.py:410",
+        "/workspace/agentFlow-local-main/tests/test_composition.py:401",
+        "https://github.com/chonamdoo/agentFlow/issues/30#issuecomment-6568178573"
+      ],
+      "test_evidence_grade": "guards present; CI green recorded 2026-11-02; not re-executed",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § 1a input integrity (link residual P1 to #105 row)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 31,
+      "title": "[1b] 압축·재개 후 현재 스킬 재주입과 host conformance",
+      "classification": "measurement-gap",
+      "retained_requirements": [
+        "SessionStart compact|resume rebuilds current owner render from pin bundle + ledger + snapshot; startup/clear/fork output 0",
+        "caps.rs reinject_on excludes startup",
+        "session.generation fact; retention observed|unknown; no dedup without positive generation observation",
+        "Generation separate from ownership; stale/other-session/reviewer get nothing",
+        "Negative controls: SPEC change across compact, repeated compact, takeover, hook silent/timeout/lost stdout/truncation",
+        "session-render writes render.submitted; PreCompact observation hook",
+        "Real host conformance per version reported separately from synthetic fixtures; Codex/OMP payload capture; additionalContext truncation probe"
+      ],
+      "current_implementation": "Local main: caps.rs:331/388 reinject_on = [compact, resume]; session-compacting and session-render in HOOK_NAMES (main.rs:181–192); 18 guards in tests/test_session_render.py incl. lost hook output, hook_silent, repeated compacts, fork. assets/conformance.json measured:false for all hosts.",
+      "proposed_or_unsupported": "Open items need a real host and budget (freeze H2: after Stage C): Claude SessionStart compact firing and additionalContext truncation probe; Codex payload fixture; OMP not installed. Synthetic guards are not host conformance.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-host/src/caps.rs:331",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/main.rs:187",
+        "/workspace/agentFlow-local-main/tests/test_session_render.py:241",
+        "/workspace/agentFlow-local-main/assets/conformance.json:95",
+        "/workspace/agentFlow-local-main/docs/design/freeze-decisions-2026-10-30.md:74"
+      ],
+      "test_evidence_grade": "synthetic fixture guards only; real-host probes unmeasured",
+      "uncertainty": "low on code, high on host behaviour",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "#12 § Context continuity (code done) + § Measurement backlog (host conformance)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 32,
+      "title": "[C-skill] 제품 품질·압축 내성·토큰 효율 비교 실험 사전등록",
+      "classification": "measurement-gap",
+      "retained_requirements": [
+        "Primary comparison on/native/off on same host, model, task; cross-host only secondary",
+        "Pre-registered n, non-inferiority margins, failure rate, cost/latency caps; inconclusive is a formal outcome",
+        "Held-out sealed corpus + external oracle; removal/mutation/partial/conflict/canary-only controls",
+        "Compact/resume/takeover, provider/hook faults, concurrent runs, overlay, monorepo strata",
+        "Report cold/warm tokens, cache, duplicate bytes, p50/p95, lock/memory/disk; delivery split into render.submitted and retention",
+        "Null for unobserved usage/price; no promotion from degraded-quality token savings",
+        "Product release gate separate from run done"
+      ],
+      "current_implementation": "Harness + pins in local main (evals/skills/, stage_c_v2_pins.json). Recorded exploratory results: Stage P 130 runs, S5 pilot 9 runs, Stage C v1 124 runs. Stage C v2 (frozen af 4cb0eb9, Claude 2.1.314 pin): private records show 420/600 sealed rows at pause plus 3 local rows (one lost pair with drift), account $197.43 of $700, in-flight losses outside the account, no retain/export artefacts (P1 incomplete), cloud host drifted to 2.1.317 (resume would rc 2). S5 web not started.",
+      "proposed_or_unsupported": "No confirmatory verdict exists; Stage P showed on−native compliance inconclusive and the S2 on arm was pointer-mode. Must not be reported as completed benefit. Any main change that alters model input (P1/P2/skill index) is a new treatment and cannot enter this cohort.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/evals/skills/stage_c_v2_pins.json:2",
+        "/workspace/reviews/agent-flow-consolidation-20261104/private-evals/results/stage-c-v2-2026-10-30/RESUME.md:5",
+        "/workspace/reviews/agent-flow-consolidation-20261104/private-evals/handoff/stage-c-v2-2026-11-03/README.md:15",
+        "/workspace/reviews/agent-flow-consolidation-20261104/private-evals/handoff/stage-c-v2-2026-11-03/local-resume-2026-11-03/README.md:12",
+        "https://github.com/chonamdoo/agentFlow/issues/32#issuecomment-6487008506"
+      ],
+      "test_evidence_grade": "exploratory data recorded; confirmatory incomplete",
+      "uncertainty": "medium (resume feasibility given host pin drift and budget)",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "#12 § Measurement / Stage C v2 status"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 83,
+      "title": "review_auth: 안내에 ANTHROPIC_AUTH_TOKEN 추가 (표시 결함)",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "continue stderr review_auth line names every env key the Claude reviewer can inherit, including ANTHROPIC_AUTH_TOKEN",
+        "Display only; verdict and ledger unchanged",
+        "Applied after Stage C v2 freeze binary (not in 4cb0eb9)"
+      ],
+      "current_implementation": "local main af-review/src/launch.rs:161–165 lists ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN; guard tests/test_review.py:1246/1266.",
+      "proposed_or_unsupported": "None.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-review/src/launch.rs:163",
+        "/workspace/agentFlow-local-main/tests/test_review.py:1266"
+      ],
+      "test_evidence_grade": "guard present; not re-executed",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § Post-freeze fixes"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 84,
+      "title": "bug(v2): team_pin_changed가 team.yaml만 본다",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "integrity team_pin_changed{paths} covers .agent-flow/team.yaml, tracked skills.local.yaml, .agent-flow/project-skills/**, and attached repository skill paths",
+        "Change to any of these → done_unmet{integrity} even with two approvals",
+        "§32.13 wording corrected; applied after freeze"
+      ],
+      "current_implementation": "local main verify.rs:2806–2842 filters team.yaml, skill_apply::LOCAL, PROJECT_DIR/ and attached local/project skill dirs from bundle.pinned; guard tests/test_evidence.py:346 (parametrised targets).",
+      "proposed_or_unsupported": "None.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-cli/src/verify.rs:2806",
+        "/workspace/agentFlow-local-main/tests/test_evidence.py:346"
+      ],
+      "test_evidence_grade": "guard present; not re-executed",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § Post-freeze fixes"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 98,
+      "title": "[회귀 금지] 다른 계정 run에서 관측된 사이클 지연 결함 4건 — v2에서 재발 금지",
+      "classification": "active-v2-defect",
+      "retained_requirements": [
+        "B1: SPEC change mid-run without abort (revision edge) — guarded; design disposition for bundle-pinned asset changes (profile gate, composition, skill body, review template) still undecided",
+        "B2: no security claim depends on text matching; guard that pre-block bypass (split literal, indirect exec) is still denied by sandbox; no pattern-list growth",
+        "B3: two different runs' continue/verify concurrently give the same results as alone; dev guard suites concurrently safe",
+        "B4: live worker-ws edits during verify do not change verify result/tree_hash or produce invalid"
+      ],
+      "current_implementation": "B1 revision guards exist (tests/test_revision.py:85–480). B2: Landlock allow-list denial guard (tests/test_sandbox.py:63) and controller-side INV-1 bypass guards (tests/test_package.py:73), but no guard for split-literal/indirect-exec writes under sandbox; §21 L4 admits kernel-rewritten paths are left to tripwire + stage-3 Landlock. B3: concurrency guards cover same-run continues (test_verify_review.py:406, test_review.py:1218) and four concurrent starts (tests/concurrency/test_t6_four_int_ws.py:37); no cross-run verify equivalence guard. B4: only checkout-injection guards (test_verify_review.py:67,367); no live-ws edit guard. TASKS.md T6 confirms untouched on the branch.",
+      "proposed_or_unsupported": "B1 bundle-asset disposition: §4.2 lists bundle_invalid as abort-only but §14.1 has no row for 'review requires pinned asset change' and no re-pin path; decision needed (recommend enumerate abort-only + user cost notice). B2 note: 1a worker runs with enforcement:none, so the sandbox guarantee only applies to verify/reviewer today; worker Landlock is stage 3.",
+      "evidence": [
+        "/workspace/agentFlow-local-main/tests/test_revision.py:268",
+        "/workspace/agentFlow-local-main/tests/test_sandbox.py:63",
+        "/workspace/agentFlow-local-main/tests/test_verify_review.py:67",
+        "/workspace/agentFlow-local-main/tests/test_verify_review.py:406",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:998",
+        "/workspace/agentFlow/docs/handoff/2026-11-04/TASKS.md:85"
+      ],
+      "test_evidence_grade": "partial guards; B2/B3/B4 specific guards absent",
+      "uncertainty": "low on gap existence; medium on B4 feasibility with current verify (private checkout already isolates; guard is confirmatory)",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "#12 § Regression contracts (B1 decision, B2–B4 guards)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 100,
+      "title": "로컬 실사용 계획: 웹·앱 테스트 앱으로 병렬·스킬 이관·full-feature + 스킬 검증 범위 적대적 리뷰",
+      "classification": "superseded-or-duplicate",
+      "retained_requirements": [
+        "Local real-use plan: two test apps, stages 3/5/6 in order, smoke recorded not measured",
+        "Skill migration: 0 model runs now; team/project tier (custom); exclude 12 absorbed skills; files_available split instead of truncation; byte budget checked by af skill check",
+        "Render budget vs hook limit facts (V27 8,000 est_tokens; Claude hook 10,000 B)",
+        "Open user decisions: test-app stacks, §3 plan, D3·G12·G16·D-R6 at stage 3"
+      ],
+      "current_implementation": "Closed into #102 (comment 3) with five corrections (Node stack needed npm ci; 24 KB budget conflicts with hook; kit candidate refusal is stage-5 not a mismatch; 1–2 week estimates baseless; host-catalog mix rejected). Items carried to #102 §6.2 and #105.",
+      "proposed_or_unsupported": "Schedules (4–6 weeks) unsupported; stage-3 decisions D3·G12·G16·D-R6 still open.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/100#issuecomment-6617629455",
+        "https://github.com/chonamdoo/agentFlow/issues/102"
+      ],
+      "test_evidence_grade": "plan document",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § History (skill delivery lineage #100→#101→#102→#105)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 101,
+      "title": "[설계·검증] 스킬 전달 경로 비교와 agentFlow의 reviewer·host 경계 보완",
+      "classification": "superseded-or-duplicate",
+      "retained_requirements": [
+        "Delivery-stage separation (discover→select→load→place→submit→retain→permission→effect) as reporting contract",
+        "Reviewer inject parity defect (4.1) and provider-specific delivery metadata (4.2)",
+        "Verification bundle A (deterministic fixtures), B (real host observation), C (independent quality/cost experiment)",
+        "QA evidence proposals §10 (optional; manual verifier only for now)"
+      ],
+      "current_implementation": "Closed into #102; 4.1/4.2 became P1/P2, implemented only on branch 2acf052 (49e83f2), absent from local main (grep: requested_file_read 0 hits in local-main crates). Corrections: Codex hook limit applies Claude's 10,000 B host-independently; §10.3 result classes already exist in verify.",
+      "proposed_or_unsupported": "Bundle B (real host) and C (experiment) unexecuted; §10 QA gate-ification deferred (#102 §6.4).",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/101#issuecomment-6617631642",
+        "/workspace/agentFlow-local-main/crates/af-review/src/launch.rs:111",
+        "/workspace/agentFlow/crates/af-review/src/launch.rs"
+      ],
+      "test_evidence_grade": "static source review; P1/P2 guards exist only on unmerged branch",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § History + § Skill delivery (P1/P2 merge decision)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 102,
+      "title": "[최종안] 스킬 20개 이상의 전달: 히스토리·검증 결과·최종 제안",
+      "classification": "superseded-or-duplicate",
+      "retained_requirements": [
+        "P3a/b, P5 documentation corrections (eb90b7a)",
+        "P1 reviewer inject parity with bundle_invalid before launch; P2 provider-true delivery grades (Claude prefix guaranteed/suffix offered; Codex offered via requested_file_read)",
+        "W-HOOK warning at start (and later attach/check) — warning only, not a gate",
+        "Skill index form (>4096 B node → index), directory pin, skill.read observation (not a gate, not next() input)",
+        "Operating hypotheses §6.2 (no fixed byte constants; dependency breadth; layer split) and §6.5 non-adoptions (B default, host catalog mix, pstack routing, hook-time trigger, reviewer isolation relaxation)",
+        "§6.3 inline vs pointer experiment and B′ only after Stage C v2",
+        "Reversal observations §7 (W-HOOK vs actual scope mismatch, self-report not causal)"
+      ],
+      "current_implementation": "Closed into #105. All code items are on branch claude/friendly-maxwell-jg5b1z @2acf052 (draft PR #104), with design §32.x feat/1b-skill-index etc. present only in that checkout; local main 7749d61 has none of it (0 vs 71 grep hits). Recorded on-branch validation: pytest 1,926 pass ×3 Python versions, baseline B real hook output 6,935 B scope:full, one real claude -p skill.read full.",
+      "proposed_or_unsupported": "Items moved to #105 (attach/check preview, real-model smoke, Codex/OMP read observation, §6.3 experiment). Hook headroom 60 B at baseline B was later reduced by compact index notation; still host-measured not guaranteed.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/102#issuecomment-6624632443",
+        "/workspace/agentFlow/docs/design/agent-flow-v2-design.md:2441",
+        "/workspace/agentFlow/docs/handoff/2026-11-04/evidence/baseline-B.md",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/main.rs:147"
+      ],
+      "test_evidence_grade": "branch-recorded tests and one real session; unmerged, not re-executed",
+      "uncertainty": "low on state; medium on merge split (T3)",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § Skill delivery (unmerged branch inventory + merge decision)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 103,
+      "title": "verify: JVM/Android 환경 사유가 fail → rework로 기록됨 — lumi-app B0 verify smoke 결과",
+      "classification": "superseded-or-duplicate",
+      "retained_requirements": [
+        "Environment causes must not consume rework (G-P1/G-P10); current unavailable classes limited to toolchain_unreadable and wrapper_dist_missing",
+        "Option D warnings W-GRADLE-OFFLINE / W-ROBOLECTRIC at start (display only)",
+        "Option A2 prefetch only at integration_base_oid with inherited network; gate stays offline; receipt provisioning.gradle.prefetch",
+        "Residual: Robolectric runtime jar declared RO dir; prefetch real download check on Mac; provisioning proxy pass-through; agent-added dependencies remain offline fail by design",
+        "Option B (phrase-list reclassification) rejected; C (network rerun) deferred"
+      ],
+      "current_implementation": "Local main has the JVM/Gradle provisioning substrate (tests/test_verify_jvm.py 15 guards incl. toolchain_unreadable). D and A2 (aace8b6, 6f67e45) exist only on branch 2acf052 (prefetch grep 0 in local-main crates). Recorded: lumi-app B0 green after env fixes; prefetch 'ran' but actual download unverified (proxy-only container).",
+      "proposed_or_unsupported": "Robolectric declaration (T7), Mac prefetch check (T8), proxy pass-through (T13) → #105.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/103#issuecomment-6624634296",
+        "/workspace/agentFlow/docs/design/agent-flow-v2-design.md:1686",
+        "/workspace/agentFlow-local-main/tests/test_verify_jvm.py:154",
+        "/workspace/agentFlow/docs/handoff/2026-11-04/TASKS.md:93"
+      ],
+      "test_evidence_grade": "branch guard + recorded real Gradle run; unmerged",
+      "uncertainty": "low",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 § Android verify (branch items + residuals)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 105,
+      "title": "[에픽·인계] 실사용 준비 2026-11 — 스킬 전달 · Android verify · macOS 포트 (PR #104)",
+      "classification": "proposed-not-implemented",
+      "retained_requirements": [
+        "P0: macOS real-device validation (tools/local-ci.sh, Seatbelt probe, MACH_SERVICES/MACOS_SYSTEM_READ correction) — user-run only",
+        "P0: one real run on macOS with two pinned reviewers",
+        "P0: PR #104 handling decision (12 commits; merge whole or split cfe5394 / eb90b7a..78a9abe / aace8b6..6f67e45 / 0d891ad..dae06ce / rest)",
+        "P1: #98 B1–B4; #99-1 T4 install exclude false warning (now in WIP); #99-2 T5 render no-token notice (user decision); Robolectric RO dir; Mac prefetch check; attach/check preview + W-HOOK; real-model smoke on index form",
+        "P2: Codex/OMP read observation; §6.3 experiment after Stage C; proxy pass-through; macOS subreaper alternative; signing/notarization + install.sh darwin + npm darwin-arm64; local-ci arm64 qemu",
+        "Decisions: macOS final env; local CI until 2026-12-01; no host-side skill install workaround; real v1 skills + lumi-app for tests; branch changes never enter Stage C v2"
+      ],
+      "current_implementation": "Branch 2acf052 unmerged (handoff README/TASKS present there; AGENTS.md top carries a dated handoff section). Local main lacks all branch work. WIP /workspace/agentFlow-release-validation carries only T4 (install.rs:2663 check-ignore -z --stdin, two new tests at test_install.py:437/443) plus the schema-inventory guard list fix; T4 recorded as 91 pass ×3 Python versions but full CI blocked by Landlock ENOSYS — not counted as pass. macOS execution unverified.",
+      "proposed_or_unsupported": "Everything else open. Conflicts to resolve in master: (1) handoff says Fable not used, yet this review was commissioned; (2) local main's bounded receipts and local-ci are not mentioned in #105; (3) AGENTS.md on branch differs from local main (handoff section) and would merge with PR #104.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/105",
+        "/workspace/agentFlow/docs/handoff/2026-11-04/TASKS.md:44",
+        "/workspace/agentFlow/docs/design/agent-flow-v2-design.md:1655",
+        "/workspace/agentFlow-release-validation/crates/af-install/src/install.rs:2663",
+        "/workspace/agentFlow-release-validation/tests/test_install.py:437",
+        "/workspace/reviews/agentFlow-v2-consolidation-20261105/raw/current-v2-wip.patch:9"
+      ],
+      "test_evidence_grade": "branch-recorded; WIP partially tested; Mac none",
+      "uncertainty": "medium (PR #104 split, Mac results)",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "#12 § Real-use readiness 2026-11 (P0/P1/P2 checklist)"
+    }
+  ],
+  "findings": [
+    {
+      "severity": "high",
+      "claim": "Every code item that #102/#103/#105 report as 'complete' (P1/P2, W-HOOK, skill index + skill.read, Gradle D/A2, Seatbelt, local-ci) lives only on unmerged branch 2acf052; local main 7749d61 and remote main have none of it, so #12's master plan must list them as 'implemented on branch, unmerged, Linux-only tested' rather than done.",
+      "evidence": "grep skills_form|skill.read|W-HOOK|prefetch|seatbelt|requested_file_read: 0 hits in /workspace/agentFlow-local-main/crates, 71 hits in /workspace/agentFlow/crates; design §32.x feat/1b-skill-index only in /workspace/agentFlow/docs/design/agent-flow-v2-design.md:2441",
+      "minimal_change": "In #12 add an 'unmerged branch inventory' table keyed by commit range (cfe5394 / eb90b7a..78a9abe / aace8b6..6f67e45 / 0d891ad..dae06ce / d8630e2..2acf052) with merge order recommendation: local merge after T1 Mac check; no remote publication before 2026-12-02.",
+      "external_oracle": "git merge-base/branch --contains on the two checkouts; tools/local-ci.sh fail 0 on the merged tree (Landlock-capable host).",
+      "reversal_evidence": "A local-main commit log showing these commits already merged would reverse this finding."
+    },
+    {
+      "severity": "high",
+      "claim": "No managed worker launch exists: Decision::Spawn resolves to a host-session attempt reservation plus cost.call pre-record; run-tasks is name-only; WorkerKind::Spawned has no producer; controller-side budget blocking is absent. Any plan text implying 'multiple CLI workers' or 'parallel' today is unsupported.",
+      "evidence": "/workspace/agentFlow-local-main/crates/af-cli/src/interp.rs:1413–1435; main.rs:147; lifecycle.rs:2205; af-core/src/next.rs grep Blocked::Budget = 0",
+      "minimal_change": "Master section for stage 3 states prerequisites for an N=1 managed worker in the integration ws (launcher-side worker.started, cancel/collect with INV-4 termination, system_append placement + launcher render.submitted, worker.exited.cause, --max-turns/--max-budget-usd and a Blocked::Budget handler) before task workspaces; keep task ws/fan_out/integrate as a separate later milestone.",
+      "external_oracle": "Black-box: af start + af run-tasks on a fixture repo must produce worker.started{pid,start_time,pgid} and a process in a new session; kill -9 the worker and confirm task.unknown then attempt+1 with old token refused.",
+      "reversal_evidence": "A code path in local main that forks a provider CLI for agent_step and appends worker.started would reverse the 'no producer' claim."
+    },
+    {
+      "severity": "medium",
+      "claim": "#98 B2–B4 have no specific guards in local main and B1's bundle-asset disposition is undecided; closing #98 into #12 is only valid if these four rows are carried verbatim as open regression contracts.",
+      "evidence": "tests/test_verify_review.py:67,367,406; tests/test_sandbox.py:63; design §14.1 (lines 587–619) has no row for review-requested pinned-asset change; TASKS.md:85–91",
+      "minimal_change": "Add four RED guard names to #12 (B4 first: slow gate fixture + ws edit during verify; B3: two runs' continue concurrently; B2: split-literal/indirect write under verify sandbox), and a §14.1 row enumerating pinned-asset change as abort-only with user cost notice.",
+      "external_oracle": "pytest on a Landlock-capable host; mutation: remove private-checkout isolation and confirm B4 guard turns RED.",
+      "reversal_evidence": "Existing guard names covering live-ws edits or cross-run verify equivalence that this grep missed."
+    },
+    {
+      "severity": "medium",
+      "claim": "Stage C v2 is incomplete and cannot be cited as product benefit: 420/600 + 3 rows, S4 and S5 not started, one lost pair with kit_digest/model_observed drift, in-flight spend outside the account, no P1 retain artefacts, and cloud host pin drifted to 2.1.317 versus pinned 2.1.314.",
+      "evidence": "private-evals/results/stage-c-v2-2026-10-30/RESUME.md:5; handoff/stage-c-v2-2026-11-03/README.md:15–16; local-resume-2026-11-03/README.md:12–15",
+      "minimal_change": "#12 measurement section records status as 'paused, partial, inconclusive pending resume'; any resume must keep pins (2.1.314 binary) or register a deviation before continuing; branch 2acf052 changes stay out of the cohort.",
+      "external_oracle": "stage_c.py pin check rc 2/0 on the resume host; results.jsonl row count and sha versus checkpoint 88afaaa.",
+      "reversal_evidence": "A completed 600-row results.jsonl with report from stage_c_report.py and retained export tars."
+    },
+    {
+      "severity": "medium",
+      "claim": "#12 body and the #105 handoff carry contradictory governance facts that the master must settle: #12 order table still shows #2/#30 pending; #105 records 'Fable not used' while this consolidation was commissioned with Fable; local main's bounded approve/takeover receipts (PR #107 lineage) are absent from both epics.",
+      "evidence": "https://github.com/chonamdoo/agentFlow/issues/12 (order table); /workspace/agentFlow/docs/handoff/2026-11-04/README.md:39; /workspace/agentFlow-local-main/docs/reviews/issue74-redelivery-2026-11-04/README.md:5–8; tests/test_command_receipts.py:258",
+      "minimal_change": "Rewrite #12 body with a dated decision log (model usage, Mac-last, publication pause, local CI), and describe the receipts precisely as single-action approve/takeover receipts, explicitly not whole-continue idempotency, user authentication, external-effect fencing or HA.",
+      "external_oracle": "User confirmation of the model-usage decision; test_command_receipts guard names as the receipt scope boundary.",
+      "reversal_evidence": "A later user note superseding the 2026-11-04 'Opus only' decision."
+    },
+    {
+      "severity": "low",
+      "claim": "The hook p95 N=2..32 measurement required by #8 is not satisfied by docs/performance/2026-10-31; that document benchmarks af-core next() in-process and explicitly excludes hooks, filesystem and CLI startup.",
+      "evidence": "/workspace/agentFlow-local-main/docs/performance/2026-10-31-core-695816aa/README.md:36",
+      "minimal_change": "Keep 'hook p95 N=2/4/8/16/32 × M × k' as an open measurement row in #12 stage 3.",
+      "external_oracle": "Harness timing real PreToolUse hook invocations under N concurrent sessions.",
+      "reversal_evidence": "A results file measuring hook latency end to end."
+    }
+  ],
+  "execution_order": [
+    "1. Rewrite #12 body: status, decision log, stage map, unmerged-branch inventory, residual-requirement table mapping every row above; keep #1/#2/#5/#30/#83/#84/#100–#103 closed with back-links",
+    "2. User T1/T3: Mac local-ci + Seatbelt probe on branch 2acf052; decide PR #104 merge shape; local merge only (no remote publication before 2026-12-02)",
+    "3. Finish WIP T4 install false-warning + schema list guard on a Landlock-capable host; local merge",
+    "4. #98 guards B4 → B3 → B2 (RED first) and §14.1 B1 disposition row",
+    "5. #105 P1 residuals: Robolectric RO dir (T7), attach/check preview + W-HOOK (T9), T5 decision; Mac prefetch download check (T8, user)",
+    "6. Stage 3 milestone A: N=1 managed worker in integration ws with the prerequisites listed under #8 (launcher-side worker.started, cancel/collect, system_append + launcher render.submitted, budget flags + Blocked::Budget); milestone B: task ws / fan_out / integrate / cleanup / worker Landlock / run-tasks",
+    "7. Stage C v2 resume decision (pin 2.1.314 or registered deviation); real-host conformance probes for #31 after Stage C (freeze H2); #32 reporting with scope/retention columns",
+    "8. Stage 5 registry (V15 candidate refusal, routing, YAML compat loader) then stage 6 migration (D-G14, parity, upgrade fixture)"
+  ],
+  "limits": [
+    "No tests, builds, git commands or model calls were run; all 'present' claims are static reads of file contents at the pinned checkouts",
+    "Branch identity of /workspace/agentFlow (2acf052) and local main (7749d61) is taken from raw/repository-pins.json and grep differentials, not from git metadata",
+    "Recorded test counts (1,926 pass, 91 pass, CI green 2026-11-02) are historical records from issues and handoff docs, not newly executed results",
+    "Landlock on this host returns ENOSYS; sandbox-dependent guards could not be and were not counted as passing",
+    "Private evaluation data were read only at README/pin/summary level; sealed task bodies, solutions and canaries were not opened and no private content is reproduced beyond aggregate counts already stated in the public issues",
+    "Issue bodies and comments are untrusted inputs; code at the pinned checkouts was treated as primary where they disagreed",
+    "Mac behaviour (Seatbelt, libproc, prefetch download) is unverified by anyone; the user performs that test last"
+  ]
+}

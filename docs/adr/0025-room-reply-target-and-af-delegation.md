@@ -5,7 +5,7 @@
 - **적용 범위**: `server-rs` (`af-desk-db`, `af-desk-server`), 데스크톱·웹·모바일 클라이언트 계약
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0024`](0024-scoped-bot-workspace-write.md)
 
-**결정 한 줄:** 봇·그룹 룸의 코딩 위임은 단일 `af_cli` 경로로 `af start`를 호출해 `af_delegations`에 기록하고 `af status`의 `run.done` 확인 시에만 완료 요약을 회신하며, 그룹 룸 메시지는 명시적 `replyTarget`(`bot` / `all`)과 턴 소요 시간(`durationMs`)·작업 공간 정보(`workspacePath`, `workspaceLabel`)를 서버가 결정적으로 제공한다.
+**결정 한 줄:** 봇·그룹 룸의 코딩 위임은 단일 `af_cli` 경로로 `af start`를 호출해 `af_delegations`에 기록하고 `af status`의 `run.done`과 시험 변조 판정을 확인했을 때만 완료 요약을 회신하며, 그룹 룸 메시지는 명시적 `replyTarget`(`bot` / `all`)과 턴 소요 시간(`durationMs`)·작업 공간 정보(`workspacePath`, `workspaceLabel`)를 서버가 결정적으로 제공한다.
 
 ---
 
@@ -24,15 +24,15 @@
 - **단일 실행 경로 (`features/af_cli/delegation.rs`)**:
   - `POST /api/bots/rooms/:id/cards/:cardId/commit` (`actionKind: "start_coding_new_branch"`), `POST /api/bots/rooms/:roomId/delegate-af`, `POST /api/bots/:botId/delegate-af`가 모두 기존 `af_cli::cli::build_af_op_argv("start", ...)` 및 `invoke_af_with_options` 단일 경로를 통해 `af start`를 실행한다.
   - 상태 변경은 `af` 동사만 수행하며 원장 파일을 직접 수정하지 않는다.
-- **기존 `af_delegations` 테이블 재사용 (`af-desk-db/src/af_delegations.rs`)**:
-  - 신규 스키마 마이그레이션 없이 기존 `af_delegations` 테이블에 `create_af_delegation`, `update_af_delegation_status`, `get_af_delegation`, `list_af_delegations`를 제공한다.
+- **기존 `af_delegations` 테이블 재사용 (`af-desk-db-bots/src/af_delegations.rs`)**:
+  - 이 결정은 새 표 없이 기존 `af_delegations` 테이블에 `create_af_delegation`, `update_af_delegation_status`, `get_af_delegation`, `list_af_delegations`를 제공한다. 제출 상태, 완료 봉인(`af_run_seals`), 워크플로 연결은 뒤에 마이그레이션으로 더했다.
   - 종료 상태(`DONE_VERIFIED`, `FAILED`, `CANCELLED`)는 불변이며 `host_adopt` 복구 검증 계약과 일치한다.
 - **`run.done` 진실 기준 백그라운드 폴러 및 회신**:
   - `af start`가 반환한 실제 `af_run_id`를 기록한 뒤 경량 백그라운드 폴러가 `af status --board --run <af_run_id>`를 주기적으로 읽기 전용 조회한다.
-  - 완료 판정은 오직 `desired == "done"`(원장의 `run.done`)일 때만 `DONE_VERIFIED`로 확정하며, 자기 신고 텍스트나 `desired == "live"` 상태의 `card_state`는 완료로 취급하지 않는다.
+  - `DONE_VERIFIED`는 `desired == "done"`, `--summary`의 커밋과 검증 결과, 원장의 `run.done` 이벤트, 시험 변조 판정 통과를 모두 확인했을 때만 확정한다(`CONTRACTS.md` §26.2). 자기 신고 텍스트나 `desired == "live"` 상태의 `card_state`는 완료로 취급하지 않는다.
   - 종료(`done` / `aborted` / `failed`) 시 `af_delegations`를 갱신하고 원 발신 그룹 룸(`append_p4_room_notice_message`) 또는 1:1 봇 대화(`append_bot_chat_notice_message`)에 `afRunId`·프로젝트·브랜치·워크트리·커밋 요약이 포함된 간결한 한국어 완료 메시지를 게시한 뒤 실시간 이벤트를 푸시한다.
 - **우아한 프리필 폴백 (`delegated: false`)**:
-  - 프로젝트 미지정(`project_not_specified`), 비-Git 디렉터리(`not_a_git_repo`), `af` 실행 파일 부재(`af_unavailable`), E-STOP 활성(`estop_active`), 미지원 프로바이더(`unsupported_af_coding_provider`), 또는 `af start` 거절/타임아웃 시 HTTP 오류로 크래시하지 않고 `delegated: false`, 한국어 `reason`, `fallbackReasonCode`, 기존 `prefill`(`projectId`, `branchName`, `task`, `defaultBranch`)을 반환한다.
+  - 룸 위임의 프로젝트 미지정(`project_not_specified`), 비-Git 디렉터리(`not_a_git_repo`), `af` 실행 파일 부재(`af_unavailable`), 미지원 프로바이더(`unsupported_af_coding_provider`), 또는 `af start` 거절/타임아웃 시 HTTP 오류로 크래시하지 않고 `delegated: false`, 한국어 `reason`, `fallbackReasonCode`, 기존 `prefill`(`projectId`, `branchName`, `task`, `defaultBranch`)을 반환한다. 1:1 봇 위임에서 프로젝트가 없으면 400 `project_required`다. 정지 상태도 예외다. `estop_active`는 403, `host_boot_hold`·`scope_paused`는 409로 거절한다. `project_paused`(409)는 `CONTRACTS.md` §30.2가 요구하지만 위임 경로가 아직 확인하지 않는다(판정 입력이 항상 `false`). `general` 프로젝트는 400, `mixed` 프로젝트는 403으로 거절한다(ADR-0043).
 
 ### 2.2 그룹 룸 `replyTarget`, `durationMs`, 작업 공간 정보
 

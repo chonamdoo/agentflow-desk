@@ -1,0 +1,55 @@
+{
+  "source": "c2159901a21056edd46444d4a77871e7ee239a64",
+  "binary_sha256": "3e44a2a2e7cdc995fcea715dd53130f113e00401942134b7404423fa1ae6071c",
+  "execution_origin": "parent launched actual6GiB ABI4 batch; continuation recovered full serial and validated raw files",
+  "observer_scope": "same implementation agent using stdlib script without product imports, not a separate independent reviewer",
+  "ledgers": {
+    "proxy-final": 64,
+    "proxy-marker-mutant": 1,
+    "proxy-raw-mutant": 1,
+    "proxy-uv-mutant": 1
+  },
+  "verified_records": 1824,
+  "verified_receipts": 88,
+  "older_fixture_records_without_receipt": 80,
+  "semantic_pairs": {
+    "prefetch": {
+      "normal": [
+        "ran",
+        "ran",
+        "cached",
+        "ran"
+      ],
+      "mutant": [
+        "ran",
+        "cached"
+      ],
+      "same_pinned_base_per_run": true
+    },
+    "self_import": {
+      "normal": "green",
+      "mutant": "unavailable/self_import"
+    },
+    "uv_provision_env": {
+      "normal_marker": true,
+      "mutant_marker": false
+    }
+  },
+  "negative_hash_controls": [
+    "actual observer rejects changed ledger payload",
+    "actual observer rejects changed raw receipt bytes"
+  ],
+  "semantic_negative_controls": [
+    "baseline observer rejects marker mutant receipt",
+    "baseline observer rejects scrub mutant receipt",
+    "baseline observer rejects UV-env mutant receipt"
+  ],
+  "archive_complete": true,
+  "receipt_tree_hash_scope": "every mapped payload equals actual content-addressed commit tree read directly from loose object; raw receipt full content tree may include allowed generated npm dependencies, and early unavailable receipts omit it",
+  "junit": "97PASS+1optionalJDKskip/0FAIL/0ERROR; three targeted mutants each1intendedFAIL/0ERROR/0SKIP",
+  "limitations": [
+    "not real external downloads/JDK8 runtime",
+    "not Mac runtime",
+    "no powerloss/reboot claim"
+  ]
+}

@@ -57,7 +57,6 @@ pub trait ToolRunner {
         manifest_path: &Path,
         target: Option<&str>,
     ) -> Result<String, String>;
-    fn git_common_dir(&self, repo_root: &Path) -> Result<String, String>;
     fn git_toplevel(&self, cwd: &Path) -> Result<String, String>;
 }
 
@@ -89,18 +88,6 @@ impl ToolRunner for SystemToolRunner {
             args.extend([OsStr::new("--filter-platform"), OsStr::new(target)]);
         }
         run_command_stdout("cargo", &args)
-    }
-
-    fn git_common_dir(&self, repo_root: &Path) -> Result<String, String> {
-        run_command_stdout(
-            "git",
-            &[
-                OsStr::new("-C"),
-                repo_root.as_os_str(),
-                OsStr::new("rev-parse"),
-                OsStr::new("--git-common-dir"),
-            ],
-        )
     }
 
     fn git_toplevel(&self, cwd: &Path) -> Result<String, String> {
@@ -389,26 +376,16 @@ pub fn resolve_default_agentflow_dir_with(
     app_root: &Path,
     cwd: &Path,
     env_core_dir: Option<&OsStr>,
-    runner: &dyn ToolRunner,
 ) -> Result<PathBuf, String> {
     if let Some(raw_env) = env_core_dir.filter(|val| !val.is_empty()) {
         return Ok(resolve_path(cwd, Path::new(raw_env)));
     }
-    let repo_root = resolve_path(app_root, Path::new(".."));
-    let mut candidates = vec![resolve_path(&repo_root, Path::new("../agentFlow"))];
-    if let Ok(common_raw) = runner.git_common_dir(&repo_root) {
-        let common_trimmed = trim_js(&common_raw);
-        if !common_trimmed.is_empty() {
-            let common_path = resolve_path(&repo_root, Path::new(common_trimmed));
-            if let Some(common_parent) = common_path.parent() {
-                candidates.push(resolve_path(common_parent, Path::new("../agentFlow")));
-            }
-        }
+    let core_dir = resolve_path(app_root, Path::new("../core"));
+    if core_dir.join("Cargo.toml").exists() {
+        Ok(core_dir)
+    } else {
+        Err(MISSING_AGENTFLOW_ERR.to_string())
     }
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("Cargo.toml").exists())
-        .ok_or_else(|| MISSING_AGENTFLOW_ERR.to_string())
 }
 
 fn resolve_default_app_root(cwd: &Path, runner: &dyn ToolRunner) -> PathBuf {
@@ -439,7 +416,7 @@ pub fn collect_third_party_notices_with(
     let resolved_app = resolve_path(cwd, &opts.app_root);
     let resolved_core = match &opts.agentflow_dir {
         Some(dir) => resolve_path(cwd, dir),
-        None => resolve_default_agentflow_dir_with(&resolved_app, cwd, env_core_dir, runner)?,
+        None => resolve_default_agentflow_dir_with(&resolved_app, cwd, env_core_dir)?,
     };
 
     let upstream_license_path = resolved_app.join("LICENSE");
@@ -674,7 +651,6 @@ mod tests {
     struct FakeRunner {
         pnpm_result: Result<String, String>,
         cargo_result: Result<String, String>,
-        git_common_dir_result: Result<String, String>,
         git_toplevel_result: Result<String, String>,
     }
 
@@ -683,7 +659,6 @@ mod tests {
             Self {
                 pnpm_result: pnpm.map(str::to_string).map_err(str::to_string),
                 cargo_result: cargo.map(str::to_string).map_err(str::to_string),
-                git_common_dir_result: Err("not a git repo".to_string()),
                 git_toplevel_result: Err("not a git repo".to_string()),
             }
         }
@@ -708,10 +683,6 @@ mod tests {
             _target: Option<&str>,
         ) -> Result<String, String> {
             self.cargo_result.clone()
-        }
-
-        fn git_common_dir(&self, _repo_root: &Path) -> Result<String, String> {
-            self.git_common_dir_result.clone()
         }
 
         fn git_toplevel(&self, _cwd: &Path) -> Result<String, String> {
@@ -849,44 +820,28 @@ mod tests {
     }
 
     #[test]
-    fn resolve_default_agentflow_dir_prefers_env_then_sibling_then_git_common_dir() {
+    fn resolve_default_agentflow_dir_prefers_env_then_the_repository_core() {
         let root = temp_dir("resolve-core");
-        let worktree_app = root.join("wt").join("app");
-        let main_git = root.join("main-workspace").join("desk").join(".git");
-        let common_agentflow = root.join("main-workspace").join("agentFlow");
-        let sibling_agentflow = root.join("agentFlow");
-        fs::create_dir_all(&worktree_app).expect("mkdir worktree_app");
-        fs::create_dir_all(&main_git).expect("mkdir main_git");
-        fs::create_dir_all(&common_agentflow).expect("mkdir common_agentflow");
-        fs::write(common_agentflow.join("Cargo.toml"), "[package]\n").expect("write Cargo.toml");
-
-        let mut runner = FakeRunner::with_outputs(Ok("{}"), Ok(r#"{"packages":[]}"#));
-        runner.git_common_dir_result = Ok(format!("{}\n", main_git.display()));
-
+        let app = root.join("desk").join("app");
+        let core = root.join("desk").join("core");
+        let sibling = root.join("agentFlow");
+        for dir in [&app, &core, &sibling] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        for dir in [&core, &sibling] {
+            fs::write(dir.join("Cargo.toml"), "[package]\n").expect("write Cargo.toml");
+        }
         let env_dir = root.join("explicit-env");
-        assert_eq!(
-            resolve_default_agentflow_dir_with(
-                &worktree_app,
-                &root,
-                Some(env_dir.as_os_str()),
-                &runner
-            )
-            .expect("resolve from env"),
-            env_dir
-        );
-        assert_eq!(
-            resolve_default_agentflow_dir_with(&worktree_app, &root, None, &runner)
-                .expect("resolve from git common dir"),
-            common_agentflow
-        );
-
-        fs::create_dir_all(&sibling_agentflow).expect("mkdir sibling_agentflow");
-        fs::write(sibling_agentflow.join("Cargo.toml"), "[package]\n").expect("write Cargo.toml");
-        assert_eq!(
-            resolve_default_agentflow_dir_with(&worktree_app, &root, Some(OsStr::new("")), &runner)
-                .expect("resolve from sibling"),
-            sibling_agentflow
-        );
+        for (env_core_dir, expected) in [
+            (Some(env_dir.as_os_str()), &env_dir),
+            (Some(OsStr::new("")), &core),
+            (None, &core),
+        ] {
+            assert_eq!(
+                resolve_default_agentflow_dir_with(&app, &root, env_core_dir).as_ref(),
+                Ok(expected)
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -895,8 +850,7 @@ mod tests {
         let root = temp_dir("missing-core");
         let app = root.join("desk").join("app");
         fs::create_dir_all(&app).expect("mkdir app");
-        let runner = FakeRunner::with_outputs(Ok("{}"), Ok(r#"{"packages":[]}"#));
-        let err = resolve_default_agentflow_dir_with(&app, &root, None, &runner)
+        let err = resolve_default_agentflow_dir_with(&app, &root, None)
             .expect_err("must error when checkout missing");
         assert_eq!(err, MISSING_AGENTFLOW_ERR);
         let _ = fs::remove_dir_all(&root);

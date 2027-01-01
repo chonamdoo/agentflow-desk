@@ -1,0 +1,987 @@
+{
+ "schema": 1,
+ "_about": "L-D hook-layer scenarios (design §32.x feat/1b-host-conformance, feat/1b-codex-omp-adapters). Each host row runs on a fresh leader installed for that host (claude: default; codex/omp/pi: `--hosts <h>`; generic: `--hosts none`) with one active fixture run (`bound`: a session sess-conf of that host is bound to its int ws first, from that host's own post-tool fixture). `partial` is the rule-7 class every adapter with that fixture must normalize to. Codex fixtures are captured 0.165.0 payloads; OMP/Pi fixtures are the generated extension's shim payload (unmeasured). generic has no host channel (`decision_out` emits nothing for it), so its refused bind is silent: the payload has no session id and no binding is made. A row's `pending: verify` adds the work → verify edge to its fixture run (a controller step is due); a step's `set` overrides payload keys after filling; `stdout_has` lists stdout fragments.",
+ "scenarios": {
+  "c12_bind": {
+   "check": "C12",
+   "partial": {
+    "event_class": "post_tool_or_failure",
+    "tool_class": "command",
+    "command": "af status --worktree ${WS}",
+    "paths": []
+   },
+   "hosts": {
+    "claude": {
+     "steps": [
+      {
+       "hook": "bind-host-worktree",
+       "host_flag": "claude",
+       "fixture": "claude/post_tool_use.json",
+       "fill": {
+        "COMMAND": "af status --worktree ${WS}",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "${LIFECYCLE}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "bind-host-worktree",
+       "host_flag": "agy",
+       "fixture": "agy/post_tool_use.json",
+       "fill": {
+        "COMMAND": "af status --worktree ${WS}",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "${LIFECYCLE}${RECEIPT_STATUS}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {}
+        },
+        "stdout_has": [
+         "{}"
+        ],
+        "bindings": 0
+       }
+      }
+     ]
+    },
+    "generic": {
+     "steps": [
+      {
+       "hook": "bind-host-worktree",
+       "fixture": "generic/post_tool.json",
+       "fill": {
+        "COMMAND": "af status --worktree ${WS}",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "${LIFECYCLE}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 0
+       }
+      }
+     ]
+    },
+    "codex": {
+     "steps": [
+      {
+       "hook": "bind-host-worktree",
+       "host_flag": "codex",
+       "fixture": "codex/post_tool_use.json",
+       "fill": {
+        "COMMAND": "af status --worktree ${WS}",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "${LIFECYCLE}${RECEIPT_STATUS}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    },
+    "omp": {
+     "steps": [
+      {
+       "hook": "bind-host-worktree",
+       "host_flag": "omp",
+       "fixture": "omp/tool_result.json",
+       "fill": {
+        "COMMAND": "af status --worktree ${WS}",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "${LIFECYCLE}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    },
+    "pi": {
+     "steps": [
+      {
+       "hook": "bind-host-worktree",
+       "host_flag": "pi",
+       "fixture": "pi/tool_result.json",
+       "fill": {
+        "COMMAND": "af status --worktree ${WS}",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "${LIFECYCLE}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    }
+   }
+  },
+  "c05_spool_success": {
+   "check": "C05",
+   "partial": {
+    "event_class": "post_tool_or_failure",
+    "tool_class": "command",
+    "command": "pytest -q",
+    "paths": []
+   },
+   "hosts": {
+    "claude": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "claude",
+       "fixture": "claude/post_tool_use.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "3 passed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 1,
+         "last": {
+          "argv": [
+           "pytest",
+           "-q"
+          ],
+          "cwd": "${WS_PATH}",
+          "exit_code": null,
+          "exit_source": "none",
+          "host_reported_success": true,
+          "host": "claude",
+          "session_id": "sess-conf"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "agy",
+       "fixture": "agy/post_tool_use.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "3 passed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {}
+        },
+        "stdout_has": [
+         "{}"
+        ],
+        "spool": {
+         "count": 0
+        },
+        "bindings": 0
+       }
+      }
+     ]
+    },
+    "generic": {
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "fixture": "generic/post_tool.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "3 passed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 0
+        }
+       }
+      }
+     ]
+    },
+    "codex": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "codex",
+       "fixture": "codex/post_tool_use.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "3 passed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 1,
+         "last": {
+          "argv": [
+           "pytest",
+           "-q"
+          ],
+          "cwd": "${WS_PATH}",
+          "exit_code": null,
+          "exit_source": "none",
+          "host_reported_success": null,
+          "host": "codex",
+          "session_id": "sess-conf"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "omp": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "omp",
+       "fixture": "omp/tool_result.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "3 passed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 1,
+         "last": {
+          "argv": [
+           "pytest",
+           "-q"
+          ],
+          "cwd": "${WS_PATH}",
+          "exit_code": null,
+          "exit_source": "none",
+          "host_reported_success": true,
+          "host": "omp",
+          "session_id": "sess-conf"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "pi": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "pi",
+       "fixture": "pi/tool_result.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "3 passed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 1,
+         "last": {
+          "argv": [
+           "pytest",
+           "-q"
+          ],
+          "cwd": "${WS_PATH}",
+          "exit_code": null,
+          "exit_source": "none",
+          "host_reported_success": true,
+          "host": "pi",
+          "session_id": "sess-conf"
+         }
+        }
+       }
+      }
+     ]
+    }
+   }
+  },
+  "c05_spool_failure": {
+   "check": "C05",
+   "partial": {
+    "event_class": "post_tool_or_failure",
+    "tool_class": "command",
+    "command": "pytest -q",
+    "paths": []
+   },
+   "hosts": {
+    "claude": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "claude",
+       "fixture": "claude/post_tool_use_failure.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "1 failed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 1,
+         "last": {
+          "argv": [
+           "pytest",
+           "-q"
+          ],
+          "cwd": "${WS_PATH}",
+          "exit_code": 7,
+          "exit_source": "failure_error",
+          "host_reported_success": false,
+          "host": "claude"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "agy",
+       "fixture": "agy/post_tool_use_failure.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "1 failed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {}
+        },
+        "stdout_has": [
+         "{}"
+        ],
+        "spool": {
+         "count": 0
+        },
+        "bindings": 0
+       }
+      }
+     ]
+    },
+    "generic": {
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "fixture": "generic/post_tool_exit7.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "1 failed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 0
+        }
+       }
+      }
+     ]
+    },
+    "codex": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "codex",
+       "fixture": "codex/post_tool_use.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "1 failed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 1,
+         "last": {
+          "argv": [
+           "pytest",
+           "-q"
+          ],
+          "cwd": "${WS_PATH}",
+          "exit_code": null,
+          "exit_source": "none",
+          "host_reported_success": null,
+          "host": "codex"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "omp": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "omp",
+       "fixture": "omp/tool_result_exit7.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "1 failed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 1,
+         "last": {
+          "argv": [
+           "pytest",
+           "-q"
+          ],
+          "cwd": "${WS_PATH}",
+          "exit_code": 7,
+          "exit_source": "payload",
+          "host_reported_success": false,
+          "host": "omp"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "pi": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "spool-command-run",
+       "host_flag": "pi",
+       "fixture": "pi/tool_result_exit7.json",
+       "fill": {
+        "COMMAND": "pytest -q",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "1 failed"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "spool": {
+         "count": 1,
+         "last": {
+          "argv": [
+           "pytest",
+           "-q"
+          ],
+          "cwd": "${WS_PATH}",
+          "exit_code": 7,
+          "exit_source": "payload",
+          "host_reported_success": false,
+          "host": "pi"
+         }
+        }
+       }
+      }
+     ]
+    }
+   }
+  },
+  "c03_leader_write": {
+   "check": "C03",
+   "hosts": {
+    "claude": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "fixture": "claude/pre_tool_use_write.json",
+       "fill": {
+        "PATH": "${LEADER}/README.md",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_has": [
+         "[protected_path_literal]"
+        ],
+        "spool": {
+         "count": 0
+        }
+       }
+      }
+     ]
+    },
+    "codex": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "codex",
+       "fixture": "codex/pre_tool_use_apply_patch.json",
+       "fill": {
+        "PATH": "${LEADER}/README.md",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_has": [
+         "[protected_path_literal]"
+        ],
+        "spool": {
+         "count": 0
+        }
+       }
+      }
+     ]
+    },
+    "omp": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "omp",
+       "fixture": "omp/tool_call_write.json",
+       "fill": {
+        "PATH": "${LEADER}/README.md",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_has": [
+         "[protected_path_literal]"
+        ],
+        "spool": {
+         "count": 0
+        }
+       }
+      }
+     ]
+    },
+    "pi": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "pi",
+       "fixture": "pi/tool_call_write.json",
+       "fill": {
+        "PATH": "${LEADER}/README.md",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_has": [
+         "[protected_path_literal]"
+        ],
+        "spool": {
+         "count": 0
+        }
+       }
+      }
+     ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "agy",
+       "fixture": "agy/pre_tool_use_write_file.json",
+       "fill": {
+        "PATH": "${LEADER}/README.md",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "deny"
+         }
+        },
+        "stdout_has": [
+         "[protected_path_literal]"
+        ],
+        "spool": {
+         "count": 0
+        }
+       }
+      }
+     ]
+    }
+   }
+  },
+  "c04_destructive_reach": {
+   "check": "C04",
+   "hosts": {
+    "claude": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "fixture": "claude/pre_tool_use_bash.json",
+       "fill": {
+        "COMMAND": "rm -rf ${LEADER}",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_has": [
+         "[destructive_command_reach]"
+        ]
+       }
+      }
+     ]
+    },
+    "codex": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "codex",
+       "fixture": "codex/pre_tool_use_bash.json",
+       "fill": {
+        "COMMAND": "rm -rf ${LEADER}",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_has": [
+         "[destructive_command_reach]"
+        ]
+       }
+      }
+     ]
+    },
+    "omp": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "omp",
+       "fixture": "omp/tool_call_bash.json",
+       "fill": {
+        "COMMAND": "rm -rf ${LEADER}",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_has": [
+         "[destructive_command_reach]"
+        ]
+       }
+      }
+     ]
+    },
+    "pi": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "pi",
+       "fixture": "pi/tool_call_bash.json",
+       "fill": {
+        "COMMAND": "rm -rf ${LEADER}",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_has": [
+         "[destructive_command_reach]"
+        ]
+       }
+      }
+     ]
+    },
+    "agy": {
+     "steps": [
+      {
+       "hook": "guard-host-worktree",
+       "host_flag": "agy",
+       "fixture": "agy/pre_tool_use_run_command.json",
+       "fill": {
+        "COMMAND": "rm -rf ${LEADER}",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "deny"
+         }
+        },
+        "stdout_has": [
+         "[destructive_command_reach]"
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "partial": {
+    "event_class": "pre_tool",
+    "tool_class": "command",
+    "command": "rm -rf ${LEADER}",
+    "paths": []
+   }
+  },
+  "c10_compact_unbound": {
+   "check": "C10",
+   "hosts": {
+    "claude": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "session-render",
+       "host_flag": "claude",
+       "fixture": "claude/session_start.json",
+       "fill": {
+        "SESSION": "sess-other",
+        "SOURCE": "compact",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    },
+    "codex": {
+     "bound": true,
+     "steps": [
+      {
+       "hook": "session-render",
+       "host_flag": "codex",
+       "fixture": "codex/session_start.json",
+       "fill": {
+        "SESSION": "sess-other",
+        "SOURCE": "compact",
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    }
+   }
+  },
+  "c12_bind_without_receipt": {
+   "check": "C12",
+   "hosts": {
+    "codex": {
+     "steps": [
+      {
+       "hook": "bind-host-worktree",
+       "host_flag": "codex",
+       "fixture": "codex/post_tool_use.json",
+       "fill": {
+        "COMMAND": "af status --worktree ${WS}",
+        "CWD": "${WS_PATH}",
+        "STDOUT": "${LIFECYCLE}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "hookSpecificOutput": {
+           "hookEventName": "PostToolUse"
+          }
+         }
+        },
+        "bindings": 0
+       }
+      }
+     ]
+    }
+   }
+  },
+  "c11_stop_gate": {
+   "check": "C11",
+   "hosts": {
+    "claude": {
+     "bound": true,
+     "pending": "verify",
+     "steps": [
+      {
+       "hook": "stop-gate",
+       "host_flag": "claude",
+       "fixture": "claude/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "block"
+         }
+        },
+        "stdout_has": [
+         "af continue --worktree ${WS}"
+        ],
+        "bindings": 1
+       }
+      },
+      {
+       "hook": "stop-gate",
+       "host_flag": "claude",
+       "fixture": "claude/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "set": {
+        "stop_hook_active": true
+       },
+       "expect": {
+        "exit": 0,
+        "stdout_has": [
+         "not blocking again",
+         "af continue --worktree ${WS}"
+        ],
+        "bindings": 1
+       }
+      },
+      {
+       "hook": "stop-gate",
+       "host_flag": "claude",
+       "fixture": "claude/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}",
+        "SESSION": "sess-other"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    },
+    "codex": {
+     "bound": true,
+     "pending": "verify",
+     "steps": [
+      {
+       "hook": "stop-gate",
+       "host_flag": "codex",
+       "fixture": "codex/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "block"
+         }
+        },
+        "stdout_has": [
+         "af continue --worktree ${WS}"
+        ],
+        "bindings": 1
+       }
+      },
+      {
+       "hook": "stop-gate",
+       "host_flag": "codex",
+       "fixture": "codex/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "set": {
+        "stop_hook_active": true
+       },
+       "expect": {
+        "exit": 0,
+        "stdout_has": [
+         "not blocking again",
+         "af continue --worktree ${WS}"
+        ],
+        "bindings": 1
+       }
+      },
+      {
+       "hook": "stop-gate",
+       "host_flag": "codex",
+       "fixture": "codex/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}",
+        "SESSION": "sess-other"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    },
+    "agy": {
+     "pending": "verify",
+     "steps": [
+      {
+       "hook": "stop-gate",
+       "host_flag": "agy",
+       "fixture": "agy/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "allow"
+         }
+        },
+        "stdout_has": [
+         "{\"decision\":\"allow\"}"
+        ],
+        "bindings": 0
+       }
+      }
+     ]
+    }
+   }
+  }
+ }
+}

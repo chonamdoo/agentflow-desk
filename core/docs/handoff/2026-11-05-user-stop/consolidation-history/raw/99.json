@@ -1,0 +1,28 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/99",
+    "title": "af install: 새 저장소에서 kit 자신의 `!` 예외 줄을 \"exclude hides a team-tracked path\"로 경고(오탐) + af render 무토큰 빈 출력 안내 부재",
+    "issue_number": 99,
+    "body": "로컬 Node 웹앱 smoke(`main` @ `76653a0`, musl release 바이너리, Linux, git 2.43+)에서 발견한 2건이다.\n\n## 1. [버그] `af install` 경고 오탐 — kit 블록의 `!` 예외 줄을 \"숨김\"으로 보고\n\n**재현**\n\n```bash\ngit init -q -b main app && cd app && git commit -q --allow-empty -m init\naf install\n```\n\n**출력** (새 저장소, 사용자 exclude 줄 없음):\n\n```\nwarning: exclude hides a team-tracked path — .git/info/exclude:10:!/.agent-flow/team.yaml\t.agent-flow/team.yaml (remove or narrow that line; …)\nwarning: exclude hides a team-tracked path — .git/info/exclude:11:!/.agent-flow/spec.md\t.agent-flow/spec.md (…)\n```\n\n- 지목된 10·11번 줄은 `af install`이 쓴 kit 블록(`# >>> agent-flow` … `# <<< agent-flow`) 자신의 `!` 예외 줄이다.\n- 두 경로는 실제로 무시되지 않는다. `git check-ignore` 비-verbose 출력은 비어 있고, 파일은 정상적으로 `git add`된다.\n- 설치할 때마다(재설치 포함) 나와서, 사용자가 고칠 수 없는 경고가 된다.\n\n**원인**: `crates/af-install/src/install.rs:2659-2671`은 `git check-ignore --no-index -v -- <TRACKABLE…>`의 stdout 줄을 전부 경고로 낸다. 그런데 `-v`는 **negated pattern(`!`)에 매칭된 경로도 출력한다.** git 문서 원문: \"if the pattern begins with \"!\" then it is a negated pattern and matching it means the path is NOT excluded\".\n\n**수정 방향** (둘 중 하나):\n- 출력 줄의 pattern 필드가 `!`로 시작하면 건너뛴다.\n- `-v` 없이 먼저 실제로 무시되는 경로만 얻은 뒤 그 경로에만 `-v`로 위치를 붙인다.\n\n**guard (RED 먼저)**:\n- [ ] 새 저장소 `af install`의 출력에 `exclude hides a team-tracked path`가 0줄이다.\n- [ ] 음성 대조: 사용자가 kit 블록 **뒤에** `/.agent-flow/spec.md`를 무시하는 줄을 넣으면 그 줄을 지목하는 경고가 정확히 1줄 나온다.\n\n## 2. [UX, 버그 아님] `af render --task <id>` — 토큰이 없으면 아무 안내 없이 빈 출력 + rc 0\n\n**관측**: unbound 세션(`AF_ATTEMPT_TOKEN` 없음)에서 `af render --task t1 --worktree int-<run>`이 stdout·stderr 모두 비어 있고 rc 0이다. 렌더 파일(`runs/<run>/render/i3-1.md`)과 `render.emitted`는 정상이다. 붙인 스킬 본문도 들어 있다.\n\n**판정**: 설계된 동작이다. `crates/af-cli/src/render_cmd.rs:6-9`(#232)에 따라, 유효한 attempt token이 없으면 출력이 비고 rc 0이다. reviewer나 다른 세션의 컨텍스트가 작성자의 render를 받지 않게 하려는 것이다.\n\n**문제**: 사용자나 에이전트 입장에서는 \"render가 비어 있음\"과 \"토큰이 없어 의도적으로 비움\"을 구분할 수 없다. 디버깅 중 시간이 낭비된다.\n\n**검토 항목** (채택은 결정 필요, #232 계약 유지가 전제):\n- [ ] 토큰이 없을 때 stderr 한 줄 안내(예: `render: no attempt token (AF_ATTEMPT_TOKEN) — output withheld (#232)`)를 내도 #232의 비공개 성질이 유지되는지 확인한다. stdout은 계속 비우고 rc 0은 유지한다. 내용·digest는 노출하지 않는다.\n- [ ] 채택한다면 설계 §6 `render` 행을 먼저 고친다(AGENTS.md 절차).",
+    "state": "open",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": null,
+    "milestone": null,
+    "state_reason": null,
+    "comments": 0,
+    "created_at": "2026-11-03T11:07:24Z",
+    "updated_at": "2026-11-03T11:07:24Z",
+    "closed_at": null,
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/99",
+    "display_title": "af install: 새 저장소에서 kit 자신의 `!` 예외 줄을 \"exclude hides a team-tracked path\"로 경고(오탐) + af render 무토큰 빈 출력 안내 부재"
+  },
+  "comments": []
+}

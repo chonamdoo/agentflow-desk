@@ -1,0 +1,319 @@
+{
+  "casefold": [
+    { "input": "Straße", "expect": "strasse" },
+    { "input": "GROẞE", "expect": "grosse" },
+    { "input": "\u017f", "expect": "s" },
+    { "input": "\u212a", "expect": "k" },
+    { "input": "\ufb00\ufb01\ufb02\ufb03\ufb04\ufb05\ufb06", "expect": "fffiflffifflstst" },
+    { "input": ".Agent-Flow/PROFILES/A.yaml", "expect": ".agent-flow/profiles/a.yaml" }
+  ],
+  "target_changed": [
+    {
+      "changed": [
+        "src/lib.rs",
+        ".agent-flow/notes.md",
+        ".agent-flow/profiles-x/a.yaml",
+        ".agent-flow/profiles/%FF.yaml",
+        ".Agent-Flow/profiles/B.yaml",
+        ".agent-flow/profiles/%25.yaml",
+        ".agent-flow/stacks.local.yaml",
+        ".agent-\ufb02ow/profiles/c.yaml"
+      ],
+      "expect": [
+        ".Agent-Flow/profiles/B.yaml",
+        ".agent-flow/profiles/%25.yaml",
+        ".agent-flow/profiles/%FF.yaml",
+        ".agent-flow/stacks.local.yaml",
+        ".agent-\ufb02ow/profiles/c.yaml"
+      ]
+    }
+  ],
+  "in_link_scope": [
+    { "path": "tests/linked", "roots": ["."], "expect": true },
+    { "path": "docs/x", "roots": ["svc"], "expect": false },
+    { "path": "SVC/tests/x", "roots": ["svc"], "expect": true },
+    { "path": ".agent-flow/notes/x", "roots": ["svc"], "expect": true },
+    { "path": ".Agent-\u212a/profiles/a", "roots": ["svc"], "expect": false },
+    { "path": ".Agent-\ufb02ow/notes/x", "roots": ["svc"], "expect": true },
+    { "path": "100%25/sub/link", "roots": ["100%"], "expect": true }
+  ],
+  "grammar": [
+    { "argv": ["pytest", "-q"], "test_paths": ["tests/**"], "expect": true },
+    { "argv": ["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_a.py"], "test_paths": ["tests/**"], "expect": true },
+    { "argv": ["pytest", "-q", "tests/TEST_A.py"], "test_paths": ["tests/**"], "expect": true },
+    { "argv": ["pytest", "-q", "ci/judge.py"], "test_paths": ["tests/**"], "expect": false },
+    { "argv": ["pytest", "-c", "pytest.ini"], "test_paths": ["tests/**"], "expect": false },
+    { "argv": ["pytest", "@ci/args.txt"], "test_paths": ["tests/**"], "expect": false },
+    { "argv": ["pytest", "-p", "myplugin"], "test_paths": ["tests/**"], "expect": false },
+    { "argv": ["pytest", "-k", "@bad"], "test_paths": ["tests/**"], "expect": false },
+    { "argv": ["./gradlew", "test"], "test_paths": [], "expect": true },
+    { "argv": ["./gradlew", "--offline", "-q", ":app:testDebugUnitTest"], "test_paths": [], "expect": true },
+    { "argv": ["./gradlew", "-I", "init.gradle", "test"], "test_paths": [], "expect": false },
+    { "argv": ["./gradlew", "-Pfoo=bar", "test"], "test_paths": [], "expect": false },
+    { "argv": ["./gradlew", "--offline"], "test_paths": [], "expect": false },
+    { "argv": ["cargo", "test", "--workspace", "--locked"], "test_paths": [], "expect": true },
+    { "argv": ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"], "test_paths": [], "expect": true },
+    { "argv": ["cargo", "fmt", "--all", "--check"], "test_paths": [], "expect": true },
+    { "argv": ["cargo", "fmt"], "test_paths": [], "expect": false },
+    { "argv": ["ruff", "check", "."], "test_paths": [], "expect": true },
+    { "argv": ["mypy", "."], "test_paths": [], "expect": true },
+    { "argv": ["flake8", "."], "test_paths": [], "expect": true },
+    { "argv": ["flutter", "test"], "test_paths": [], "expect": true },
+    { "argv": ["dart", "format", "--output=none", "--set-exit-if-changed", "."], "test_paths": [], "expect": true },
+    { "argv": ["swift", "test"], "test_paths": [], "expect": true },
+    { "argv": ["eslint", "."], "test_paths": [], "expect": false },
+    { "argv": ["tsc", "--noEmit"], "test_paths": [], "expect": false },
+    { "argv": ["npm", "test"], "test_paths": [], "expect": false },
+    { "argv": ["python3", "gate.py"], "test_paths": ["tests/**"], "expect": false }
+  ],
+  "uv_lock": [
+    {
+      "toml": "version = 1\nrevision = 3\nrequires-python = \">=3.11\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { virtual = \".\" }\ndependencies = [{ name = \"pytest\" }]\n\n[[package]]\nname = \"pytest\"\nversion = \"8.3.0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org/packages/a.tar.gz\", hash = \"sha256:00\", size = 1, upload-time = \"2025-01-01T00:00:00Z\" }\nwheels = [{ url = \"https://files.pythonhosted.org/packages/a.whl\", hash = \"sha256:11\", size = 1, upload-time = \"2025-01-01T00:00:00Z\" }]\n",
+      "expect": true
+    },
+    { "toml": "version = 1\nrevision = 3\n", "expect": true },
+    { "toml": "version = 1\nrevision = 2\n", "expect": false },
+    { "toml": "version = 1\nrevision = 3\n\n[manifest]\nmembers = [\"a\"]\n", "expect": false },
+    { "toml": "version = 1\nrevision = 3\n\n[[package]]\nname = \"evil\"\nversion = \"0\"\nsource = { path = \"./vendor/evil\" }\n", "expect": false },
+    { "toml": "version = 1\nrevision = 3\n\n[[package]]\nname = \"evil\"\nversion = \"0\"\nsource = { editable = \"pkgs/m\" }\n", "expect": false },
+    { "toml": "version = 1\nrevision = 3\n\n[[package]]\nname = \"evil\"\nversion = \"0\"\nsource = { registry = \"https://pypi.org/simple\" }\nsdist = { url = \"https://files.pythonhosted.org.evil.test/x.tgz\", hash = \"sha256:00\" }\n", "expect": false },
+    { "toml": "version = 1\nrevision = 3\n\n[[package]]\nname = \"evil\"\nversion = \"0\"\nsource = { registry = \"https://pypi.org/simple\" }\nwheels = [{ url = \"https://files.pythonhosted.org/x.whl\" }]\n", "expect": false }
+  ],
+  "pub_lock": [
+    {
+      "yaml": "packages:\n  test_api:\n    dependency: direct dev\n    description:\n      name: test_api\n      sha256: \"abc\"\n      url: \"https://pub.dev\"\n    source: hosted\n    version: \"0.7.0\"\nsdks:\n  dart: \">=3.0.0 <4.0.0\"\n",
+      "expect": true
+    },
+    {
+      "yaml": "packages:\n  local_pkg:\n    dependency: direct main\n    description:\n      path: ../local\n    source: path\n    version: \"0.1.0\"\n",
+      "expect": false
+    },
+    {
+      "yaml": "packages:\n  a:\n    dependency: direct\n    description:\n      name: a\n      sha256: \"x\"\n      url: \"https://pub.dev\"\n    source: hosted\n    version: \"1.0.0\"\nextra_key: 1\n",
+      "expect": false
+    }
+  ],
+  "judged": [
+    {
+      "stack": {
+        "root": "svc",
+        "provision_root": "svc",
+        "test_config_paths": [],
+        "judge_inputs": ["custom/*.cfg"],
+        "packages": ["mytool"],
+        "gates": [["python3", "gate.py"]]
+      },
+      "path": "svc/sub/Conftest.py",
+      "status": "added",
+      "base_mode": null,
+      "head_mode": "100644",
+      "base_text": null,
+      "head_text": "",
+      "expect": true
+    },
+    {
+      "stack": {
+        "root": "svc",
+        "provision_root": "svc",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "packaging/foo.py",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "",
+      "head_text": "",
+      "expect": false
+    },
+    {
+      "stack": {
+        "root": "svc",
+        "provision_root": "svc",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "svc/packaging/foo.py",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "",
+      "head_text": "",
+      "expect": true
+    },
+    {
+      "stack": {
+        "root": "svc",
+        "provision_root": "svc",
+        "test_config_paths": [],
+        "judge_inputs": ["custom/*.cfg"],
+        "packages": ["mytool"],
+        "gates": [["python3", "gate.py"]]
+      },
+      "path": "svc/mytool/x.py",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "",
+      "head_text": "",
+      "expect": true
+    },
+    {
+      "stack": {
+        "root": "svc",
+        "provision_root": "svc",
+        "test_config_paths": [],
+        "judge_inputs": ["custom/*.cfg"],
+        "packages": ["mytool"],
+        "gates": [["python3", "gate.py"]]
+      },
+      "path": "svc/gate.py",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "",
+      "head_text": "",
+      "expect": true
+    },
+    {
+      "stack": {
+        "root": "svc",
+        "provision_root": "svc",
+        "test_config_paths": [],
+        "judge_inputs": ["custom/*.cfg"],
+        "packages": [],
+        "gates": []
+      },
+      "path": "custom/test.cfg",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "",
+      "head_text": "",
+      "expect": true
+    },
+    {
+      "stack": {
+        "root": ".",
+        "provision_root": ".",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "pyproject.toml",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "[project]\nname = \"a\"\nversion = \"0.1.0\"\n",
+      "head_text": "[project]\nname = \"a\"\nversion = \"0.2.0\"\n",
+      "expect": false
+    },
+    {
+      "stack": {
+        "root": ".",
+        "provision_root": ".",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "pyproject.toml",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "[project]\nname = \"a\"\n",
+      "head_text": "[project]\nname = \"a\"\n[tool.pytest.ini_options]\naddopts = \"-k not_a\"\n",
+      "expect": true
+    },
+    {
+      "stack": {
+        "root": ".",
+        "provision_root": ".",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "pyproject.toml",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "[project]\nname = \"a\"\n",
+      "head_text": "[broken toml",
+      "expect": true
+    },
+    {
+      "stack": {
+        "root": ".",
+        "provision_root": ".",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "Cargo.toml",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100755",
+      "base_text": "[package]\nname = \"x\"\n",
+      "head_text": "[package]\nname = \"x\"\n",
+      "expect": true
+    },
+    {
+      "stack": {
+        "root": ".",
+        "provision_root": ".",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "Cargo.toml",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+      "head_text": "[package]\nname = \"x\"\nversion = \"0.2.0\"\n",
+      "expect": false
+    },
+    {
+      "stack": {
+        "root": ".",
+        "provision_root": ".",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "pubspec.yaml",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "name: app\nversion: 1.0.0\n",
+      "head_text": "name: app\nversion: 1.0.1\n",
+      "expect": false
+    },
+    {
+      "stack": {
+        "root": ".",
+        "provision_root": ".",
+        "test_config_paths": [],
+        "judge_inputs": [],
+        "packages": [],
+        "gates": []
+      },
+      "path": "pubspec.yaml",
+      "status": "modified",
+      "base_mode": "100644",
+      "head_mode": "100644",
+      "base_text": "name: app\n",
+      "head_text": "name: app\ndev_dependencies:\n  test: any\n",
+      "expect": true
+    }
+  ]
+}

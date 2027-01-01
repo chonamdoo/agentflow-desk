@@ -654,7 +654,11 @@ elif [ -d "$REPO_ROOT/../agentFlow/.git" ]; then
 fi
 
 mkdir -p "$BUNDLE_ROOT/af-core"
-if [ -n "$RESOLVED_CORE_DIR" ] && git -C "$RESOLVED_CORE_DIR" cat-file -e "${AF_CORE_SHA}^{commit}" 2>/dev/null; then
+if git -C "$REPO_ROOT" cat-file -e "${AF_CORE_SHA}:core/Cargo.toml" 2>/dev/null; then
+  git -C "$REPO_ROOT" archive "${AF_CORE_SHA}:core" | tar -C "$BUNDLE_ROOT/af-core" -xf -
+elif git -C "$REPO_ROOT" cat-file -e "${AF_CORE_SHA}^{commit}" 2>/dev/null; then
+  git -C "$REPO_ROOT" archive "$AF_CORE_SHA" | tar -C "$BUNDLE_ROOT/af-core" -xf -
+elif [ -n "$RESOLVED_CORE_DIR" ] && git -C "$RESOLVED_CORE_DIR" cat-file -e "${AF_CORE_SHA}^{commit}" 2>/dev/null; then
   git -C "$RESOLVED_CORE_DIR" archive "$AF_CORE_SHA" | tar -C "$BUNDLE_ROOT/af-core" -xf -
 else
   core_slug=${AF_CORE_REPO#https://github.com/}
