@@ -12633,14 +12633,18 @@ done
 
     #[test]
     fn a_provider_with_unknown_memory_is_refused_before_phone_text_is_stored() {
-        for provider in [SupportedProvider::Claude, SupportedProvider::Codex] {
+        for provider in [
+            SupportedProvider::Claude,
+            SupportedProvider::Codex,
+            SupportedProvider::Agy,
+        ] {
             assert!(
                 cli_memory_rejection(provider.id()).is_none(),
                 "{}",
                 provider.id()
             );
         }
-        for id in [SupportedProvider::Agy.id(), "first-seen-provider"] {
+        for id in ["first-seen-provider"] {
             let refused = cli_memory_rejection(id).expect(id);
             assert_eq!(refused.code(), "capability_unavailable", "{id}");
         }

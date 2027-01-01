@@ -162,6 +162,24 @@ fn is_agy_orchestration_alias(raw: &str) -> bool {
     raw.eq_ignore_ascii_case("default")
 }
 
+fn turn_off_agy_cli_memory(transport: &mut TurnTransport) -> Result<(), super::ProviderError> {
+    let TurnTransport::AcpSession { plan, .. } = transport else {
+        return Err(super::cli_memory_not_off());
+    };
+    if !super::is_read_only_or_unattended_permission(plan.tool_profile, plan.permission_policy) {
+        return Err(super::cli_memory_not_off());
+    }
+    if plan.resume_session_id.is_some() {
+        let Some(fallback) = plan.fallback_prompt.take() else {
+            return Err(super::cli_memory_not_off());
+        };
+        plan.resume_session_id = None;
+        plan.prompt = fallback;
+    }
+    plan.private_store = true;
+    Ok(())
+}
+
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
@@ -305,7 +323,9 @@ impl ProviderAdapter for AgyAdapter {
             skill_switches: false,
             mcp_sse: false,
             forbids_supervised_mutating_mcp: false,
-            cli_memory: crate::providers::CliMemory::Unknown,
+            cli_memory: crate::providers::CliMemory::AutoSaves {
+                turn_off: turn_off_agy_cli_memory,
+            },
         },
         af_worker: super::AfWorkerSpec {
             exec_args: super::WorkerExecArgs::NONE,
