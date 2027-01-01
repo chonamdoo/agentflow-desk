@@ -239,6 +239,15 @@ function isRichViewerPath(path: string | null): boolean {
   return Boolean(path && RICH_VIEWER_EXT_RE.test(path));
 }
 
+function clearSelectedFileForSession(sessionId: string, keepPath?: string) {
+  useLayoutStore.setState((s) =>
+    s.selectedFile?.sessionId === sessionId &&
+    (keepPath === undefined || s.selectedFile.path !== keepPath)
+      ? { selectedFile: null }
+      : s,
+  );
+}
+
 function repoNameFromPath(path: string | undefined): string | undefined {
   if (!path) return undefined;
   const parts = path.split(/[\\/]/).filter(Boolean);
@@ -621,6 +630,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         ? resolveChangedFileOpenTarget(nextItem, canUseProjectFilesApi)
         : null;
       if (target) {
+        clearSelectedFileForSession(activeAttachTargetRef.current.sessionId, target.path);
         setSelected(target.path);
         setSelectedOrigin(target.origin);
         setConfirmedExecKey(null);
@@ -751,6 +761,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     path: string,
     opts?: { confirmExec?: boolean; origin?: "project" | "session" | null },
   ) => {
+    clearSelectedFileForSession(sessionId, path);
     setSelected(path);
     setSelectedOrigin(opts?.origin ?? null);
     setConfirmedExecKey(opts?.confirmExec ? `${sessionId}:${path}` : null);
@@ -772,6 +783,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   };
 
   const navigateTo = (path: string, line: number) => {
+    clearSelectedFileForSession(sessionId, path);
     setSelected(path);
     setSelectedOrigin(null);
     setConfirmedExecKey(null);
@@ -881,6 +893,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
               if (!selected && galleryMode !== "off") {
                 setGalleryMode("off");
               } else {
+                clearSelectedFileForSession(sessionId);
                 setSelected(null);
                 setSelectedOrigin(null);
                 setConfirmedExecKey(null);
@@ -1177,6 +1190,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                     }
               }
               onCancelExecutable={() => {
+                clearSelectedFileForSession(sessionId);
                 setConfirmedExecKey(null);
                 setSelected(null);
                 setSelectedOrigin(null);
@@ -1201,6 +1215,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
               }}
               allowDownload={false}
               onCancelExecutable={() => {
+                clearSelectedFileForSession(sessionId);
                 setConfirmedExecKey(null);
                 setSelected(null);
                 setSelectedOrigin(null);

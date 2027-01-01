@@ -686,7 +686,14 @@ function Workspace() {
           <Sheet
             open={layout.rightSheetOpen && !rightSheetGuard.blocked && !fullscreenLiveMirrorOpen}
             onOpenChange={(open) => {
-              if (!fullscreenLiveMirrorOpen) togglePanel(open, panel);
+              if (!fullscreenLiveMirrorOpen) {
+                if (!open && layout.rightTab === "files") {
+                  useLayoutStore.setState((s) =>
+                    s.selectedFile?.sessionId === panel ? { selectedFile: null } : s,
+                  );
+                }
+                togglePanel(open, panel);
+              }
             }}
           >
             <SheetContent

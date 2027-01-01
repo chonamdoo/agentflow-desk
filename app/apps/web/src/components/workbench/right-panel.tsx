@@ -631,6 +631,7 @@ export function RightPanel({
   const rightTabSelectedForSessionId = useLayoutStore((s) => s.rightTabSelectedForSessionId);
   const pendingExternalRightTab = useLayoutStore((s) => s.pendingExternalRightTab);
   const child = useLayoutStore((s) => s.childThread);
+  const selectedFile = useLayoutStore((s) => s.selectedFile);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
   const noteClosed = useSideChatClosedNote();
@@ -660,7 +661,15 @@ export function RightPanel({
       (pmWorkTaskCount > 0 ||
         (pmWorkTasksQuery.isError && (hasWorkbench || !showSideChat || tab !== "side-chat"))),
   );
+  const clearSessionSelectedFile = () => {
+    useLayoutStore.setState((s) =>
+      s.selectedFile?.sessionId === sessionId ? { selectedFile: null } : s,
+    );
+  };
   const selectTab = (nextTab: RightTab) => {
+    if (nextTab === "files" || useLayoutStore.getState().rightTab === "files") {
+      clearSessionSelectedFile();
+    }
     openTab(nextTab, sessionId);
   };
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
@@ -928,7 +937,9 @@ export function RightPanel({
     [scrollKey, skipScrollRestore],
   );
 
-  const resultScreen = fullScreenResults && active === "artifacts";
+  const resultScreen =
+    fullScreenResults &&
+    (active === "artifacts" || (active === "files" && selectedFile?.sessionId === sessionId));
   const fullScreen = mobileFullScreen || resultScreen;
   const hasHeaderTabs = showSideChat || showChild || visibleTabs.length > 0;
   const dockStatusLabel = session
@@ -941,7 +952,14 @@ export function RightPanel({
       fill={fill}
       mobileFullScreen={fullScreen}
       onToggleWide={onToggleWide}
-      onClose={fullScreen || allowCloseButton ? () => togglePanel(false, sessionId) : undefined}
+      onClose={
+        fullScreen || allowCloseButton
+          ? () => {
+              if (active === "files") clearSessionSelectedFile();
+              togglePanel(false, sessionId);
+            }
+          : undefined
+      }
       closeLabel={
         resultScreen
           ? t("executionComputer.back")

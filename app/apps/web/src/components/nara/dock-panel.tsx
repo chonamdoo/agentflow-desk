@@ -50,8 +50,13 @@ export function NaraDock({
       data-fill={fill ? "true" : "false"}
       className={cn("nara-dock ds-drawer-enter h-full shrink-0", className)}
     >
-      {mobileFullScreen ? (
-        <>
+      <div
+        className={cn(
+          "flex shrink-0",
+          mobileFullScreen ? "flex-col" : "h-12 items-center gap-1 bg-[var(--sunk)]/60 px-2",
+        )}
+      >
+        {mobileFullScreen ? (
           <div className="flex h-12 shrink-0 items-center gap-1 bg-[var(--bg)] px-2">
             {onClose && (
               <button
@@ -69,50 +74,49 @@ export function NaraDock({
             </b>
             {headerActions}
           </div>
-          {headerContent ? (
-            <div className="flex shrink-0 items-center gap-1 overflow-x-auto bg-[var(--sunk)]/60 px-2 py-1 scroll-thin">
-              {headerContent}
-            </div>
-          ) : null}
-        </>
-      ) : (
-        <div className="flex h-12 shrink-0 items-center gap-1 bg-[var(--sunk)]/60 px-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scroll-thin">
+        ) : null}
+        {headerContent || !mobileFullScreen ? (
+          <div
+            className={cn(
+              "flex min-w-0 items-center gap-1 overflow-x-auto scroll-thin",
+              mobileFullScreen ? "shrink-0 bg-[var(--sunk)]/60 px-2 py-1" : "flex-1",
+            )}
+          >
             {headerContent ??
-              (title ? (
+              (!mobileFullScreen && title ? (
                 <b className="truncate px-2 text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
                   {title}
                 </b>
               ) : null)}
           </div>
-          {headerActions}
-          {onToggleWide && (
-            <button
-              type="button"
-              onClick={onToggleWide}
-              aria-label={wide ? narrowLabel : wideLabel}
-              data-testid="nara-dock-width-toggle"
-              className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-            >
-              {wide ? (
-                <Minimize2 className="size-3.5" aria-hidden="true" />
-              ) : (
-                <Maximize2 className="size-3.5" aria-hidden="true" />
-              )}
-            </button>
-          )}
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={closeLabel}
-              className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-            >
-              <X className="size-4" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-      )}
+        ) : null}
+        {!mobileFullScreen ? headerActions : null}
+        {!mobileFullScreen && onToggleWide ? (
+          <button
+            type="button"
+            onClick={onToggleWide}
+            aria-label={wide ? narrowLabel : wideLabel}
+            data-testid="nara-dock-width-toggle"
+            className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+          >
+            {wide ? (
+              <Minimize2 className="size-3.5" aria-hidden="true" />
+            ) : (
+              <Maximize2 className="size-3.5" aria-hidden="true" />
+            )}
+          </button>
+        ) : null}
+        {!mobileFullScreen && onClose ? (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={closeLabel}
+            className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+          >
+            <X className="size-4" aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
       <div className="relative min-h-0 flex-1">{children}</div>
     </aside>
   );
