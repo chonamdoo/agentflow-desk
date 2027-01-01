@@ -8,6 +8,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
 use super::Batch3Context;
 use super::sessions_inbox_orch::interrupt_work_session;
@@ -24,6 +25,8 @@ use crate::routes_wave0::json_response_opts;
 mod attempts;
 
 type Reply = Response<Full<Bytes>>;
+
+const RESUME_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 pub(crate) fn may_answer(actor: &str) -> bool {
     is_owner_approval_actor(actor) || actor == SCOPE_MOBILE_STANDARD
@@ -78,93 +81,22 @@ fn no_project(ctx: &Batch3Context<'_>, id: &str) -> Reply {
     not_found(ctx, "project_not_found", &format!("No project {id}"))
 }
 
-async fn require_snapshot(
-    ctx: &Batch3Context<'_>,
-    session_id: &str,
-    max_age: Duration,
-) -> Result<WorkSnapshot, Box<Reply>> {
-    match load_snapshot(ctx, session_id, max_age).await {
-        Ok(Some(snapshot)) => Ok(snapshot),
-        Ok(None) => Err(Box::new(not_found(
-            ctx,
-            "work_tasks_not_found",
-            "This session does not hold work tasks",
-        ))),
-        Err(err) => Err(Box::new(db_error_response(err, &ctx.as_batch1()))),
-    }
+fn not_resumable(ctx: &Batch3Context<'_>) -> Reply {
+    ctx.err(
+        StatusCode::CONFLICT,
+        "work_task_not_resumable",
+        "This work task cannot be resumed",
+    )
 }
 
-fn require_task<'a>(
+async fn lock_for_resume(
     ctx: &Batch3Context<'_>,
-    snapshot: &'a WorkSnapshot,
     task_id: &str,
-) -> Result<&'a PmWorkTask, Box<Reply>> {
-    snapshot
-        .tasks
-        .iter()
-        .find(|task| task.slice.slice_id == task_id)
-        .ok_or_else(|| Box::new(not_found(ctx, "work_task_not_found", "Work task not found")))
-}
-
-fn finished_refusal(
-    ctx: &Batch3Context<'_>,
-    snapshot: &WorkSnapshot,
-    task: &PmWorkTask,
-) -> Option<Reply> {
-    if snapshot.is_unfinished(task) {
-        return None;
-    }
-    let (code, message) = if snapshot.is_done(task) {
-        ("task_already_done", "The work task is already complete")
-    } else {
-        ("work_task_not_running", "The work task is not running")
-    };
-    Some(ctx.err(StatusCode::CONFLICT, code, message))
-}
-
-fn resume_refusal(
-    ctx: &Batch3Context<'_>,
-    snapshot: &WorkSnapshot,
-    task: &PmWorkTask,
-) -> Option<Reply> {
-    if snapshot.can_resume_task(task) {
-        return None;
-    }
-    let (code, message) =
-        if let Some(refusal) = snapshot.provider_refusals.get(&task.slice.slice_id) {
-            (refusal.code.as_str(), refusal.message.as_str())
-        } else if snapshot.lacks_session_mcp(task) {
-            (
-                crate::orchestration::pm_work_view::PROVIDER_MCP_UNSUPPORTED,
-                crate::orchestration::pm_work::PROVIDER_MCP_UNSUPPORTED_MESSAGE,
-            )
-        } else if snapshot.estop {
-            ("estop_active", "Emergency stop is active")
-        } else {
-            (
-                "work_task_not_resumable",
-                "This work task cannot be resumed",
-            )
-        };
-    Some(ctx.err(StatusCode::CONFLICT, code, message))
-}
-
-async fn resume_refusal_after_pause(
-    ctx: &Batch3Context<'_>,
-    session_id: &str,
-    task_id: &str,
-) -> Option<Reply> {
+) -> Result<OwnedMutexGuard<()>, Box<Reply>> {
     let task_lock = ctx.state.work_tasks().pause_lock(task_id);
-    let _task_guard = task_lock.lock().await;
-    let snapshot = match require_snapshot(ctx, session_id, Duration::ZERO).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return Some(*reply),
-    };
-    let task = match require_task(ctx, &snapshot, task_id) {
-        Ok(task) => task,
-        Err(reply) => return Some(*reply),
-    };
-    finished_refusal(ctx, &snapshot, task).or_else(|| resume_refusal(ctx, &snapshot, task))
+    tokio::time::timeout(RESUME_LOCK_WAIT, task_lock.lock_owned())
+        .await
+        .map_err(|_| Box::new(not_resumable(ctx)))
 }
 
 pub(crate) async fn handle_work_tasks(
@@ -187,14 +119,30 @@ pub(crate) async fn handle_work_tasks(
         Ok(false) => return Some(no_session(ctx, session_id)),
         Err(reply) => return Some(*reply),
     }
+    let resume_guard = match task_action {
+        Some((task_id, Some(false))) if may_answer(ctx.actor) => {
+            match lock_for_resume(ctx, task_id).await {
+                Ok(guard) => Some(guard),
+                Err(reply) => return Some(*reply),
+            }
+        }
+        _ => None,
+    };
     let max_age = if *method == Method::GET {
         READ_BOARD_MAX_AGE
     } else {
         Duration::ZERO
     };
-    let snapshot = match require_snapshot(ctx, session_id, max_age).await {
-        Ok(snapshot) => snapshot,
-        Err(reply) => return Some(*reply),
+    let snapshot = match load_snapshot(ctx, session_id, max_age).await {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            return Some(not_found(
+                ctx,
+                "work_tasks_not_found",
+                "This session does not hold work tasks",
+            ));
+        }
+        Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
     };
     let Some((task_id, action)) = task_action else {
         return Some(json_response_opts(
@@ -204,9 +152,12 @@ pub(crate) async fn handle_work_tasks(
             ctx.skip_csp,
         ));
     };
-    let task = match require_task(ctx, &snapshot, task_id) {
-        Ok(task) => task,
-        Err(reply) => return Some(*reply),
+    let Some(task) = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.slice.slice_id == task_id)
+    else {
+        return Some(not_found(ctx, "work_task_not_found", "Work task not found"));
     };
     let Some(pause) = action else {
         return Some(task_detail(ctx, &snapshot, task).await);
@@ -214,25 +165,46 @@ pub(crate) async fn handle_work_tasks(
     if !may_answer(ctx.actor) {
         return Some(owner_required(ctx));
     }
-    if let Some(refusal) = finished_refusal(ctx, &snapshot, task) {
-        return Some(refusal);
+    if !snapshot.is_unfinished(task) {
+        let (code, message) = if snapshot.is_done(task) {
+            ("task_already_done", "The work task is already complete")
+        } else {
+            ("work_task_not_running", "The work task is not running")
+        };
+        return Some(ctx.err(StatusCode::CONFLICT, code, message));
     }
     if !pause {
-        let checked_id = task_id.to_string();
-        if let Err(err) = run_db(ctx.db, move |db| {
-            db.check_pm_work_task_resumable(&checked_id)
-        })
-        .await
+        let task_id = task.slice.slice_id.clone();
+        if let Err(err) = run_db(ctx.db, move |db| db.check_pm_work_task_resumable(&task_id)).await
         {
             return Some(db_error_response(err, &ctx.as_batch1()));
         }
-        if !snapshot.can_resume_task(task)
-            && let Some(refusal) = resume_refusal_after_pause(ctx, session_id, task_id).await
-        {
-            return Some(refusal);
+        if !snapshot.can_resume_task(task) {
+            if let Some(refusal) = snapshot.provider_refusals.get(&task.slice.slice_id) {
+                return Some(ctx.err(StatusCode::CONFLICT, &refusal.code, &refusal.message));
+            }
+            if snapshot.lacks_session_mcp(task) {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    crate::orchestration::pm_work_view::PROVIDER_MCP_UNSUPPORTED,
+                    crate::orchestration::pm_work::PROVIDER_MCP_UNSUPPORTED_MESSAGE,
+                ));
+            }
+            if snapshot.estop {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "estop_active",
+                    "Emergency stop is active",
+                ));
+            }
+            return Some(not_resumable(ctx));
         }
     }
-    if let Err(err) = change_pause(ctx, task, pause).await {
+    let changed = match resume_guard {
+        Some(_guard) => change_locked_pause(ctx, task, pause).await,
+        None => change_pause(ctx, task, pause).await,
+    };
+    if let Err(err) = changed {
         return Some(db_error_response(err, &ctx.as_batch1()));
     }
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
@@ -319,7 +291,14 @@ pub(crate) async fn change_pause(
 ) -> Result<(), DbError> {
     let task_lock = ctx.state.work_tasks().pause_lock(&task.slice.slice_id);
     let _task_guard = task_lock.lock().await;
+    change_locked_pause(ctx, task, pause).await
+}
 
+async fn change_locked_pause(
+    ctx: &Batch3Context<'_>,
+    task: &PmWorkTask,
+    pause: bool,
+) -> Result<(), DbError> {
     let task_id = task.slice.slice_id.clone();
     if ctx.state.work_tasks().is_run_done(&task_id) {
         return Err(DbError::Conflict {
@@ -905,6 +884,18 @@ mod tests {
             let body = json!({ "requestId": request["id"], "response": response });
             let (status, reply) = self.call(OWNER, Method::POST, &path, Some(&body)).await;
             assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        }
+
+        async fn wait_for_pause_lock_queue(&self, task_id: &str, requests: usize) {
+            let task_lock = self.b3.work_tasks().pause_lock(task_id);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&task_lock) <= requests {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {requests} requests on the pause lock"
+                );
+                tokio::task::yield_now().await;
+            }
         }
 
         fn finish_send(&self, name: &str, outcome: &WorkSendOutcome) {
@@ -1509,6 +1500,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_pause_sent_after_a_waiting_resume_keeps_the_task_paused() {
+        let bench = Arc::new(Bench::new(vec![planned("copy"), planned("post")]));
+        let held = bench
+            .b3
+            .work_tasks()
+            .pause_lock("slice-copy")
+            .lock_owned()
+            .await;
+        let mut requests = Vec::new();
+        for (earlier, action) in ["pause", "resume", "pause"].into_iter().enumerate() {
+            let sender = Arc::clone(&bench);
+            let path = format!("/api/sessions/{}/work-tasks/slice-copy/{action}", bench.pm);
+            requests.push(tokio::spawn(async move {
+                sender.call(OWNER, Method::POST, &path, None).await
+            }));
+            bench
+                .wait_for_pause_lock_queue("slice-copy", earlier + 2)
+                .await;
+        }
+        drop(held);
+        for request in requests {
+            let (status, reply) = request.await.expect("join request");
+            assert_eq!(status, StatusCode::OK, "{reply}");
+        }
+        let task = bench
+            .db
+            .get_pm_work_task("slice-copy")
+            .expect("get task")
+            .expect("task exists");
+        assert!(task.is_paused_by_user());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn checks_pause_resume_serializes_rolls_back_and_reconciles_drift() {
@@ -1529,7 +1553,6 @@ mod tests {
         let desired_file = bench.dir.join("af.desired");
         let ops_log = bench.dir.join("af.ops.log");
         let human_log = bench.dir.join("af.human.log");
-        let status_log = bench.dir.join("af.status.log");
         let hold_pause = bench.dir.join("hold.pause");
         let pause_entered = bench.dir.join("pause.entered");
         let pause_release = bench.dir.join("pause.release");
@@ -1554,7 +1577,6 @@ mod tests {
                  exit 0\n\
                  ;;\n\
                status)\n\
-                 printf 'status\\n' >> '{}'\n\
                  d=$(cat '{}')\n\
                  if [ \"$d\" = \"paused\" ]; then cs=\"PAUSED\"; else cs=\"WORKING\"; fi\n\
                  printf '{{\"schema\":\"af-board/1\",\"projects\":[{{\"id\":\"{}\",\"board\":{{\"runs\":[{{\"run\":\"run-checks-1\",\"origin\":\"card:slice-checks\",\"desired\":\"%s\",\"card_state\":\"%s\"}}],\"cards\":[]}}}}],\"global\":{{}}}}\\n' \"$d\" \"$cs\"\n\
@@ -1585,7 +1607,6 @@ mod tests {
              esac\n\
              exit 1\n",
             bench.dir.join("state-root").display(),
-            status_log.display(),
             desired_file.display(),
             bench.project_id,
             hold_pause.display(),
@@ -1634,23 +1655,7 @@ mod tests {
         let r_path = resume_path.clone();
         let resume_task =
             tokio::spawn(async move { b2.call(OWNER, Method::POST, &r_path, None).await });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while std::fs::read_to_string(&status_log)
-            .unwrap_or_default()
-            .lines()
-            .count()
-            < 2
-        {
-            assert!(!resume_task.is_finished(), "resume finished before pause");
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for resume board load"
-            );
-            tokio::task::yield_now().await;
-        }
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        bench.wait_for_pause_lock_queue("slice-checks", 2).await;
         assert!(
             !ops_log.exists(),
             "resume must wait on per-task lock before invoking af"
