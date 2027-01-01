@@ -1801,6 +1801,7 @@ pub enum CliMemory {
     NeverSaves,
     AutoSaves {
         turn_off: fn(&mut TurnTransport) -> Result<(), ProviderError>,
+        drops_resume: bool,
     },
     Unknown,
 }
@@ -1809,9 +1810,19 @@ impl CliMemory {
     pub fn turn_off(self, transport: &mut TurnTransport) -> Result<(), ProviderError> {
         match self {
             Self::NeverSaves => Ok(()),
-            Self::AutoSaves { turn_off } => turn_off(transport),
+            Self::AutoSaves { turn_off, .. } => turn_off(transport),
             Self::Unknown => Err(cli_memory_not_off()),
         }
+    }
+
+    pub const fn drops_resume(self) -> bool {
+        matches!(
+            self,
+            Self::AutoSaves {
+                drops_resume: true,
+                ..
+            }
+        )
     }
 }
 

@@ -1832,6 +1832,8 @@ impl Drop for SandboxProfileGuard {
     }
 }
 
+const LEADER_TMP_DIR_PREFIX: &str = "af-agy-pm-tmp-";
+
 #[derive(Debug)]
 pub struct SandboxLeaderTmpGuard {
     path: PathBuf,
@@ -1841,7 +1843,7 @@ impl SandboxLeaderTmpGuard {
     pub fn create() -> Result<Self, AgyPmSandboxError> {
         let base = std::env::temp_dir();
         let dir = base.join(format!(
-            "af-agy-pm-tmp-{}-{}",
+            "{LEADER_TMP_DIR_PREFIX}{}-{}",
             std::process::id(),
             Uuid::new_v4()
         ));
@@ -1879,6 +1881,42 @@ impl Drop for SandboxLeaderTmpGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+pub fn sweep_stale_leader_tmp_dirs_in(base: &Path, is_pid_alive: impl Fn(u32) -> bool) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    let self_pid = std::process::id();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(LEADER_TMP_DIR_PREFIX) else {
+            continue;
+        };
+        let Some((pid_str, uuid_str)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == self_pid || Uuid::parse_str(uuid_str).is_err() || is_pid_alive(pid) {
+            continue;
+        }
+        if fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn is_sandbox_exec_program(program: &OsStr) -> bool {
@@ -2280,6 +2318,29 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_stale_leader_tmp_dirs_removes_only_dead_pid_real_dirs() {
+        let base = make_temp_dir("sweep-leader-tmp");
+        let dead_dir = base.join(format!("{LEADER_TMP_DIR_PREFIX}424242-{}", Uuid::new_v4()));
+        let alive_dir = base.join(format!("{LEADER_TMP_DIR_PREFIX}424243-{}", Uuid::new_v4()));
+        let target_dir = base.join("external-target");
+        let link_path = base.join(format!("{LEADER_TMP_DIR_PREFIX}424242-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dead_dir).expect("dead dir");
+        fs::create_dir_all(&alive_dir).expect("alive dir");
+        fs::create_dir_all(&target_dir).expect("target dir");
+        std::os::unix::fs::symlink(&target_dir, &link_path).expect("symlink");
+
+        let removed = sweep_stale_leader_tmp_dirs_in(&base, |pid| pid == 424243);
+        assert_eq!(removed, 1);
+        assert!(!dead_dir.exists(), "dead PID dir must be removed");
+        assert!(alive_dir.exists(), "alive PID dir must be kept");
+        assert!(link_path.symlink_metadata().is_ok(), "symlink must be kept");
+        assert!(target_dir.exists(), "symlink target must be kept");
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
