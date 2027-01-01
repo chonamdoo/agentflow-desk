@@ -1142,7 +1142,6 @@ for raw in sys.stdin:
         log.flush()
         waiting.discard(rid)
         if not waiting and outcome["outcome"] == "selected":
-            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "both answered"}})
             send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
     elif method == "session/cancel":
         log.write("cancel\n")
@@ -1233,17 +1232,17 @@ async fn agy_acp_shows_parallel_approvals_and_answers_each_request_while_progres
     }
 
     assert_eq!(
-        decide_card(&fx, &sid, &second, "approve").await.0,
+        decide_card(&fx, &sid, &second, "deny").await.0,
         StatusCode::OK
     );
-    wait_acp_replies(&stage, &["202:allow-202"]).await;
+    wait_acp_replies(&stage, &["202:reject-202"]).await;
     assert_eq!(
-        decide_card(&fx, &sid, &first, "deny").await.0,
+        decide_card(&fx, &sid, &first, "approve").await.0,
         StatusCode::OK
     );
     let snap = fx.wait_turn_done(&sid).await;
     assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
-    wait_acp_replies(&stage, &["202:allow-202", "201:reject-201"]).await;
+    wait_acp_replies(&stage, &["202:reject-202", "201:allow-201"]).await;
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);

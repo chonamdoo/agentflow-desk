@@ -2925,9 +2925,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             }
             ToolApprovalVerdict::Cancelled => json!({ "outcome": "cancelled" }),
         };
-        self.last_permission_denied_by_user =
-            matches!(settled.verdict, ToolApprovalVerdict::DeniedByUser { .. })
-                && outcome["outcome"] == "selected";
+        if matches!(settled.verdict, ToolApprovalVerdict::DeniedByUser { .. })
+            && outcome["outcome"] == "selected"
+        {
+            self.last_permission_denied_by_user = true;
+        }
         permission_reply(&settled.request_id, &outcome)
     }
 

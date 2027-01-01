@@ -32,6 +32,7 @@ enum ApprovalRace {
     ApprovedUnconsumed,
     DeniedUnconsumed,
     ConsumedUnsent,
+    QueuedUnrecorded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,7 @@ enum Fault {
     SendAllowOnCancelRace,
     SendConsumedAllowOnCancel,
     SendCancelWithoutSessionId,
+    RecordQueuedAfterStop,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +106,7 @@ struct ResultState {
     close_session_called: bool,
     failure_reported: bool,
     db_pending_left: bool,
+    card_opened_after_stop: bool,
     new_turn_consumed_old_approval: bool,
 }
 
@@ -117,36 +120,22 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
 
     match case.perm_rpc {
         PermRpc::None => {}
-        PermRpc::PendingBeforeCancel => {
+        PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel => {
             if track_pending {
                 rpc_states[SLOT_PENDING_1] = Some(RpcState::Pending);
+                if case.perm_rpc == PermRpc::PendingTwoBeforeCancel {
+                    rpc_states[SLOT_PENDING_2] = Some(RpcState::Pending);
+                }
             }
             let status = match case.race {
-                ApprovalRace::StillPending => ApprovalStatus::Pending,
+                ApprovalRace::StillPending => Some(ApprovalStatus::Pending),
                 ApprovalRace::ApprovedUnconsumed | ApprovalRace::ConsumedUnsent => {
-                    ApprovalStatus::Approved
+                    Some(ApprovalStatus::Approved)
                 }
-                ApprovalRace::DeniedUnconsumed => ApprovalStatus::Denied,
+                ApprovalRace::DeniedUnconsumed => Some(ApprovalStatus::Denied),
+                ApprovalRace::QueuedUnrecorded => None,
             };
-            approval_row = Some(ApprovalRow {
-                turn_id: TURN_1_ID,
-                status,
-                consumed: case.race == ApprovalRace::ConsumedUnsent,
-            });
-        }
-        PermRpc::PendingTwoBeforeCancel => {
-            if track_pending {
-                rpc_states[SLOT_PENDING_1] = Some(RpcState::Pending);
-                rpc_states[SLOT_PENDING_2] = Some(RpcState::Pending);
-            }
-            let status = match case.race {
-                ApprovalRace::StillPending => ApprovalStatus::Pending,
-                ApprovalRace::ApprovedUnconsumed | ApprovalRace::ConsumedUnsent => {
-                    ApprovalStatus::Approved
-                }
-                ApprovalRace::DeniedUnconsumed => ApprovalStatus::Denied,
-            };
-            approval_row = Some(ApprovalRow {
+            approval_row = status.map(|status| ApprovalRow {
                 turn_id: TURN_1_ID,
                 status,
                 consumed: case.race == ApprovalRace::ConsumedUnsent,
@@ -365,6 +354,13 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         elapsed_ms = elapsed_ms.saturating_add(CLOSE_GRACE_MS);
     }
 
+    let card_opened_after_stop = fault == Fault::RecordQueuedAfterStop
+        && case.race == ApprovalRace::QueuedUnrecorded
+        && matches!(
+            case.perm_rpc,
+            PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
+        );
+
     let cancel_notify_before_pending_reply = if cancel_notify_sent
         && (cancelled_sent[SLOT_PENDING_1] > 0 || cancelled_sent[SLOT_PENDING_2] > 0)
     {
@@ -398,6 +394,7 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         close_session_called,
         failure_reported,
         db_pending_left,
+        card_opened_after_stop,
         new_turn_consumed_old_approval,
     }
 }
@@ -405,6 +402,9 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
 fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
     if res.db_pending_left {
         return Some("db_pending_left");
+    }
+    if res.card_opened_after_stop {
+        return Some("card_opened_after_stop");
     }
     if case.io == IoOutcome::NoSessionId && res.cancel_notify_sent {
         return Some("unauth_cancel_notify");
@@ -536,6 +536,7 @@ fn cases(mut check: impl FnMut(Case)) {
                 ApprovalRace::ApprovedUnconsumed,
                 ApprovalRace::DeniedUnconsumed,
                 ApprovalRace::ConsumedUnsent,
+                ApprovalRace::QueuedUnrecorded,
             ] {
                 for io in [
                     IoOutcome::Healthy,
@@ -587,6 +588,7 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::SendAllowOnCancelRace, "late_allow_sent"),
         (Fault::SendConsumedAllowOnCancel, "late_allow_sent"),
         (Fault::SendCancelWithoutSessionId, "unauth_cancel_notify"),
+        (Fault::RecordQueuedAfterStop, "card_opened_after_stop"),
     ];
     let mut detected = 0;
     for (fault, property) in mutations {
