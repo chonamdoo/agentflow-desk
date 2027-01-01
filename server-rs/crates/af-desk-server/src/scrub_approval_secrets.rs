@@ -12,24 +12,33 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::config::{
-    AFDESK_HOME_ENV_VAR, CODEDEN_HOME_ENV_VAR, resolve_user_home_resolution, trim_ecma_whitespace,
+    AFDESK_HOME_ENV_VAR, CODEDEN_HOME_ENV_VAR, LOCK_HOME_ENV_VAR, resolve_user_home_resolution,
+    trim_ecma_whitespace,
 };
-use crate::lock::{is_pid_alive, parse_lock_pid};
+use crate::lock::DeskServerLock;
 use crate::session_runner::{redact_tool_record_text, redact_tool_record_value};
 
 const SUBCOMMAND: &str = "scrub-approval-secrets";
 const AGENTFLOW_DB_FILENAME: &str = "agentflow.db";
-const DESK_LOCK_FILENAME: &str = "desk.server.lock";
 const APPROVAL_EVENT_TYPES: &[&str] = &[
     "session.tool_approval.requested",
     "session.tool_approval.resolved",
     "session.needs_input",
 ];
-const EXISTING_BACKUPS_WARNING: &str = "주의: 예전에 만든 DB 백업 파일에도 토큰·비밀 원문이 남아 있을 수 있습니다. 이 명령은 기존 백업을 삭제하지 않습니다.";
+const EXISTING_BACKUPS_WARNING: &str = "주의: 예전에 만든 DB 백업 파일과 --apply로 방금 만든 정리 전 백업 파일에는 토큰·비밀 원문이 남아 있을 수 있습니다. 이 명령은 기존 백업과 새 백업을 삭제하지 않습니다.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScrubMode {
+    DryRun,
+    Apply {
+        backup_path: Option<PathBuf>,
+        lock_home: Option<PathBuf>,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ScrubMode {
+pub enum ScrubReportMode {
     DryRun,
     Apply,
 }
@@ -44,14 +53,13 @@ pub enum CliAction {
 pub struct ScrubOptions {
     pub mode: ScrubMode,
     pub db_path: PathBuf,
-    pub backup_path: Option<PathBuf>,
     pub json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrubReport {
-    pub mode: ScrubMode,
+    pub mode: ScrubReportMode,
     pub db_path: String,
     pub backup_path: Option<String>,
     pub approvals_table_present: bool,
@@ -59,6 +67,7 @@ pub struct ScrubReport {
     pub approvals_changed: usize,
     pub events_scanned: usize,
     pub events_changed: usize,
+    pub events_skipped_invalid_json: usize,
     pub existing_backups_warning: &'static str,
 }
 
@@ -73,6 +82,12 @@ struct ApprovalRowUpdate {
 struct EventRowUpdate {
     seq: i64,
     new_payload: String,
+}
+
+enum EventScrubOutcome {
+    Unchanged,
+    Updated(String),
+    SkippedInvalidJson,
 }
 
 pub fn cli_entry() -> Option<ExitCode> {
@@ -128,39 +143,40 @@ fn run_cli(args: &[String]) -> ExitCode {
 
 fn usage_text() -> String {
     format!(
-        "사용법: af-desk-server {SUBCOMMAND} [--db <경로> | --home <폴더>] [--dry-run | --apply] [--backup <경로>] [--json]\n\
+        "사용법: af-desk-server {SUBCOMMAND} [--db <경로> | --home <폴더>] [--dry-run | --apply] [--backup <경로>] [--lock-home <폴더>] [--json]\n\
          \n\
          옵션:\n\
-           --db <경로>       정리할 SQLite DB 파일 경로 (생략 시 AFDESK_HOME/agentflow.db)\n\
-           --home <폴더>     데이터 폴더 경로 (<폴더>/agentflow.db 사용)\n\
-           --dry-run         바뀔 건수만 미리 보기 (기본값, DB 수정 없음)\n\
-           --apply           DB를 백업한 뒤 단일 트랜잭션으로 비밀 가리기 적용\n\
-           --backup <경로>   --apply 시 새 백업 파일 경로 (--apply 전용)\n\
-           --json            결과를 JSON으로 출력\n\
-           -h, --help        도움말 출력"
+           --db <경로>          정리할 SQLite DB 파일 경로 (생략 시 AFDESK_HOME/agentflow.db)\n\
+           --home <폴더>        데이터 폴더 경로 (<폴더>/agentflow.db 사용)\n\
+           --dry-run            바뀔 건수만 미리 보기 (기본값, DB 수정 없음)\n\
+           --apply              배타 잠금 확보·백업 후 단일 트랜잭션·체크포인트·VACUUM 적용\n\
+           --backup <경로>      --apply 시 새 백업 파일 경로 (--apply 전용)\n\
+           --lock-home <폴더>   --apply 시 별도 서버 잠금 폴더 (생략 시 AFDESK_LOCK_HOME 또는 DB 폴더)\n\
+           --json               결과를 JSON으로 출력\n\
+           -h, --help           도움말 출력"
     )
 }
 
 fn format_human_report(report: &ScrubReport) -> String {
     let mut out = String::new();
     match report.mode {
-        ScrubMode::DryRun => {
+        ScrubReportMode::DryRun => {
             out.push_str("[미리 보기] DB는 수정하지 않았습니다.\n");
         }
-        ScrubMode::Apply => {
-            out.push_str("[적용 완료] 단일 트랜잭션으로 가리기를 마쳤습니다.\n");
+        ScrubReportMode::Apply => {
+            out.push_str("[적용 완료] 단일 트랜잭션·체크포인트·VACUUM으로 가리기를 마쳤습니다.\n");
         }
     }
     out.push_str(&format!("DB: {}\n", report.db_path));
     if let Some(backup) = &report.backup_path {
         out.push_str(&format!(
-            "새 백업(정리 전 스냅샷, 삭제하지 않음): {backup}\n"
+            "새 백업(정리 전 원문 스냅샷, 삭제하지 않음): {backup}\n"
         ));
     }
     out.push_str(&format!(
         "session_tool_approvals: 검사 {}건 / 변경{} {}건\n",
         report.approvals_scanned,
-        if report.mode == ScrubMode::DryRun {
+        if report.mode == ScrubReportMode::DryRun {
             " 예정"
         } else {
             ""
@@ -168,26 +184,27 @@ fn format_human_report(report: &ScrubReport) -> String {
         report.approvals_changed
     ));
     out.push_str(&format!(
-        "events: 검사 {}건 / 변경{} {}건\n",
+        "events: 검사 {}건 / 변경{} {}건 / JSON 파싱 실패로 건너뜀 {}건\n",
         report.events_scanned,
-        if report.mode == ScrubMode::DryRun {
+        if report.mode == ScrubReportMode::DryRun {
             " 예정"
         } else {
             ""
         },
-        report.events_changed
+        report.events_changed,
+        report.events_skipped_invalid_json
     ));
     let total = report.approvals_changed + report.events_changed;
     out.push_str(&format!(
         "합계: {} {}건\n",
-        if report.mode == ScrubMode::DryRun {
+        if report.mode == ScrubReportMode::DryRun {
             "변경 예정"
         } else {
             "변경 완료"
         },
         total
     ));
-    if report.mode == ScrubMode::DryRun && total > 0 {
+    if report.mode == ScrubReportMode::DryRun && total > 0 {
         out.push_str("실제 적용하려면 --apply 를 붙여 다시 실행하세요.\n");
     }
     out.push_str(report.existing_backups_warning);
@@ -195,11 +212,18 @@ fn format_human_report(report: &ScrubReport) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParsedFlagMode {
+    DryRun,
+    Apply,
+}
+
 pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
-    let mut mode: Option<ScrubMode> = None;
+    let mut mode: Option<ParsedFlagMode> = None;
     let mut db_arg: Option<PathBuf> = None;
     let mut home_arg: Option<PathBuf> = None;
     let mut backup_path: Option<PathBuf> = None;
+    let mut lock_home: Option<PathBuf> = None;
     let mut json = false;
     let mut i = 0;
 
@@ -207,16 +231,16 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
             "--dry-run" => {
-                if mode == Some(ScrubMode::Apply) {
+                if mode == Some(ParsedFlagMode::Apply) {
                     return Err("--dry-run 과 --apply 는 함께 쓸 수 없습니다".to_string());
                 }
-                mode = Some(ScrubMode::DryRun);
+                mode = Some(ParsedFlagMode::DryRun);
             }
             "--apply" => {
-                if mode == Some(ScrubMode::DryRun) {
+                if mode == Some(ParsedFlagMode::DryRun) {
                     return Err("--dry-run 과 --apply 는 함께 쓸 수 없습니다".to_string());
                 }
-                mode = Some(ScrubMode::Apply);
+                mode = Some(ParsedFlagMode::Apply);
             }
             "--json" => json = true,
             "--db" => {
@@ -243,6 +267,14 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     .ok_or_else(|| "--backup 값이 필요합니다".to_string())?;
                 backup_path = Some(PathBuf::from(value));
             }
+            "--lock-home" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "--lock-home 값이 필요합니다".to_string())?;
+                lock_home = Some(PathBuf::from(value));
+            }
             other => {
                 return Err(format!("알 수 없는 인자: {other}"));
             }
@@ -254,10 +286,21 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         return Err("--db 와 --home 은 함께 쓸 수 없습니다".to_string());
     }
 
-    let resolved_mode = mode.unwrap_or(ScrubMode::DryRun);
-    if resolved_mode == ScrubMode::DryRun && backup_path.is_some() {
-        return Err("--backup 은 --apply 와 함께만 쓸 수 있습니다".to_string());
-    }
+    let resolved_mode = match mode.unwrap_or(ParsedFlagMode::DryRun) {
+        ParsedFlagMode::DryRun => {
+            if backup_path.is_some() {
+                return Err("--backup 은 --apply 와 함께만 쓸 수 있습니다".to_string());
+            }
+            if lock_home.is_some() {
+                return Err("--lock-home 은 --apply 와 함께만 쓸 수 있습니다".to_string());
+            }
+            ScrubMode::DryRun
+        }
+        ParsedFlagMode::Apply => ScrubMode::Apply {
+            backup_path,
+            lock_home,
+        },
+    };
 
     let db_path = if let Some(db) = db_arg {
         db
@@ -270,7 +313,6 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     Ok(CliAction::Run(ScrubOptions {
         mode: resolved_mode,
         db_path,
-        backup_path,
         json,
     }))
 }
@@ -289,6 +331,44 @@ fn resolve_default_home_dir() -> PathBuf {
         return user_home.join(".agentflow-desk");
     }
     PathBuf::from(".agentflow-desk")
+}
+
+fn resolve_effective_lock_home(explicit: Option<&Path>, db_home: &Path) -> PathBuf {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return path.to_path_buf();
+    }
+    if let Ok(val) = std::env::var(LOCK_HOME_ENV_VAR) {
+        let trimmed = trim_ecma_whitespace(&val);
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    db_home.to_path_buf()
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn acquire_offline_scrub_locks(
+    lock_home: &Path,
+    db_home: &Path,
+) -> Result<Vec<DeskServerLock>, String> {
+    let mut locks = Vec::with_capacity(2);
+    let primary = DeskServerLock::acquire(lock_home)
+        .map_err(|err| format!("서버 잠금 확보 실패 ({}): {err}", lock_home.display()))?;
+    locks.push(primary);
+    if !paths_refer_to_same_dir(lock_home, db_home) {
+        let secondary = DeskServerLock::acquire(db_home)
+            .map_err(|err| format!("서버 잠금 확보 실패 ({}): {err}", db_home.display()))?;
+        locks.push(secondary);
+    }
+    Ok(locks)
 }
 
 pub fn execute_scrub(opts: &ScrubOptions) -> Result<ScrubReport, String> {
@@ -313,24 +393,15 @@ fn execute_scrub_with_hook(
         ));
     }
 
-    if opts.mode == ScrubMode::Apply {
-        ensure_server_not_running(&opts.db_path)?;
-    }
-
-    let flags = match opts.mode {
-        ScrubMode::DryRun => OpenFlags::SQLITE_OPEN_READ_ONLY,
-        ScrubMode::Apply => OpenFlags::SQLITE_OPEN_READ_WRITE,
-    };
-    let mut conn = Connection::open_with_flags(&opts.db_path, flags)
-        .map_err(|err| format!("DB 열기 실패 ({}): {err}", opts.db_path.display()))?;
-    conn.busy_timeout(Duration::from_secs(5))
-        .map_err(|err| format!("busy_timeout 설정 실패: {err}"))?;
-
-    match opts.mode {
+    match &opts.mode {
         ScrubMode::DryRun => {
+            let conn = Connection::open_with_flags(&opts.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|err| format!("DB 열기 실패 ({}): {err}", opts.db_path.display()))?;
+            conn.busy_timeout(Duration::from_secs(5))
+                .map_err(|err| format!("busy_timeout 설정 실패: {err}"))?;
             let plan = collect_plan(&conn)?;
             Ok(ScrubReport {
-                mode: ScrubMode::DryRun,
+                mode: ScrubReportMode::DryRun,
                 db_path: opts.db_path.display().to_string(),
                 backup_path: None,
                 approvals_table_present: plan.approvals_table_present,
@@ -338,42 +409,41 @@ fn execute_scrub_with_hook(
                 approvals_changed: plan.approval_updates.len(),
                 events_scanned: plan.events_scanned,
                 events_changed: plan.event_updates.len(),
+                events_skipped_invalid_json: plan.events_skipped_invalid_json,
                 existing_backups_warning: EXISTING_BACKUPS_WARNING,
             })
         }
-        ScrubMode::Apply => {
-            let backup_dest = match &opts.backup_path {
+        ScrubMode::Apply {
+            backup_path,
+            lock_home,
+        } => {
+            let db_home = opts
+                .db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let effective_lock_home = resolve_effective_lock_home(lock_home.as_deref(), db_home);
+            let _locks = acquire_offline_scrub_locks(&effective_lock_home, db_home)?;
+
+            let mut conn =
+                Connection::open_with_flags(&opts.db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .map_err(|err| format!("DB 열기 실패 ({}): {err}", opts.db_path.display()))?;
+            conn.busy_timeout(Duration::from_secs(5))
+                .map_err(|err| format!("busy_timeout 설정 실패: {err}"))?;
+
+            let backup_dest = match backup_path {
                 Some(path) => path.clone(),
                 None => default_backup_path(&opts.db_path)?,
             };
             create_sqlite_backup(&conn, &backup_dest)?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| format!("트랜잭션 시작 실패: {err}"))?;
-            let plan = collect_plan(&tx)?;
-            let mut updated = 0usize;
-            for item in &plan.approval_updates {
-                tx.execute(
-                    "UPDATE session_tool_approvals SET tool_name = ?1, tool_input_json = ?2 WHERE approval_id = ?3",
-                    params![item.new_tool_name, item.new_tool_input_json, item.approval_id],
-                )
-                .map_err(|err| format!("session_tool_approvals 갱신 실패: {err}"))?;
-                updated += 1;
-                on_row_updated(updated)?;
-            }
-            for item in &plan.event_updates {
-                tx.execute(
-                    "UPDATE events SET payload = ?1 WHERE seq = ?2",
-                    params![item.new_payload, item.seq],
-                )
-                .map_err(|err| format!("events 갱신 실패: {err}"))?;
-                updated += 1;
-                on_row_updated(updated)?;
-            }
-            tx.commit()
-                .map_err(|err| format!("트랜잭션 커밋 실패: {err}"))?;
+
+            let plan = apply_scrub_transaction(&mut conn, on_row_updated)
+                .map_err(|err| format!("{err} (정리 전 백업 보존됨: {})", backup_dest.display()))?;
+            purge_sqlite_residual_bytes(&conn)
+                .map_err(|err| format!("{err} (정리 전 백업 보존됨: {})", backup_dest.display()))?;
+
             Ok(ScrubReport {
-                mode: ScrubMode::Apply,
+                mode: ScrubReportMode::Apply,
                 db_path: opts.db_path.display().to_string(),
                 backup_path: Some(backup_dest.display().to_string()),
                 approvals_table_present: plan.approvals_table_present,
@@ -381,10 +451,74 @@ fn execute_scrub_with_hook(
                 approvals_changed: plan.approval_updates.len(),
                 events_scanned: plan.events_scanned,
                 events_changed: plan.event_updates.len(),
+                events_skipped_invalid_json: plan.events_skipped_invalid_json,
                 existing_backups_warning: EXISTING_BACKUPS_WARNING,
             })
         }
     }
+}
+
+fn apply_scrub_transaction(
+    conn: &mut Connection,
+    on_row_updated: &mut dyn FnMut(usize) -> Result<(), String>,
+) -> Result<ScrubPlan, String> {
+    conn.execute_batch("PRAGMA secure_delete = ON;")
+        .map_err(|err| format!("secure_delete 설정 실패: {err}"))?;
+    let secure_delete: i64 = conn
+        .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+        .map_err(|err| format!("secure_delete 확인 실패: {err}"))?;
+    if secure_delete == 0 {
+        return Err("PRAGMA secure_delete=ON 적용이 확인되지 않았습니다.".to_string());
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("트랜잭션 시작 실패: {err}"))?;
+    let plan = collect_plan(&tx)?;
+    let mut updated = 0usize;
+    for item in &plan.approval_updates {
+        tx.execute(
+            "UPDATE session_tool_approvals SET tool_name = ?1, tool_input_json = ?2 WHERE approval_id = ?3",
+            params![item.new_tool_name, item.new_tool_input_json, item.approval_id],
+        )
+        .map_err(|err| format!("session_tool_approvals 갱신 실패: {err}"))?;
+        updated += 1;
+        on_row_updated(updated)?;
+    }
+    for item in &plan.event_updates {
+        tx.execute(
+            "UPDATE events SET payload = ?1 WHERE seq = ?2",
+            params![item.new_payload, item.seq],
+        )
+        .map_err(|err| format!("events 갱신 실패: {err}"))?;
+        updated += 1;
+        on_row_updated(updated)?;
+    }
+    tx.commit()
+        .map_err(|err| format!("트랜잭션 커밋 실패: {err}"))?;
+    Ok(plan)
+}
+
+fn verify_wal_checkpoint_truncate(conn: &Connection) -> Result<(), String> {
+    let (busy, log, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|err| format!("WAL 체크포인트 실패: {err}"))?;
+    if busy != 0 || log != checkpointed {
+        return Err(format!(
+            "WAL 체크포인트가 완료되지 않았습니다 (busy={busy}, log={log}, checkpointed={checkpointed})."
+        ));
+    }
+    Ok(())
+}
+
+fn purge_sqlite_residual_bytes(conn: &Connection) -> Result<(), String> {
+    verify_wal_checkpoint_truncate(conn)?;
+    conn.execute_batch("VACUUM;")
+        .map_err(|err| format!("VACUUM 실패: {err}"))?;
+    verify_wal_checkpoint_truncate(conn)?;
+    Ok(())
 }
 
 struct ScrubPlan {
@@ -393,6 +527,7 @@ struct ScrubPlan {
     approval_updates: Vec<ApprovalRowUpdate>,
     events_scanned: usize,
     event_updates: Vec<EventRowUpdate>,
+    events_skipped_invalid_json: usize,
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
@@ -451,6 +586,7 @@ fn collect_plan(conn: &Connection) -> Result<ScrubPlan, String> {
 
     let mut events_scanned = 0usize;
     let mut event_updates = Vec::new();
+    let mut events_skipped_invalid_json = 0usize;
     if events_table_present {
         let mut stmt = conn
             .prepare("SELECT seq, payload FROM events WHERE type IN (?1, ?2, ?3) ORDER BY seq")
@@ -468,8 +604,14 @@ fn collect_plan(conn: &Connection) -> Result<ScrubPlan, String> {
         for row in rows {
             let (seq, payload) = row.map_err(|err| format!("events 행 읽기 실패: {err}"))?;
             events_scanned += 1;
-            if let Some(new_payload) = scrub_event_payload(&payload)? {
-                event_updates.push(EventRowUpdate { seq, new_payload });
+            match scrub_event_payload(&payload)? {
+                EventScrubOutcome::Unchanged => {}
+                EventScrubOutcome::Updated(new_payload) => {
+                    event_updates.push(EventRowUpdate { seq, new_payload });
+                }
+                EventScrubOutcome::SkippedInvalidJson => {
+                    events_skipped_invalid_json += 1;
+                }
             }
         }
     }
@@ -480,6 +622,7 @@ fn collect_plan(conn: &Connection) -> Result<ScrubPlan, String> {
         approval_updates,
         events_scanned,
         event_updates,
+        events_skipped_invalid_json,
     })
 }
 
@@ -497,12 +640,12 @@ fn scrub_json_string(raw: &str) -> Result<String, String> {
     }
 }
 
-fn scrub_event_payload(raw: &str) -> Result<Option<String>, String> {
+fn scrub_event_payload(raw: &str) -> Result<EventScrubOutcome, String> {
     let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
-        return Ok(None);
+        return Ok(EventScrubOutcome::SkippedInvalidJson);
     };
     let Some(obj) = value.as_object_mut() else {
-        return Ok(None);
+        return Ok(EventScrubOutcome::SkippedInvalidJson);
     };
     let mut changed = false;
 
@@ -542,39 +685,11 @@ fn scrub_event_payload(raw: &str) -> Result<Option<String>, String> {
     }
 
     if !changed {
-        return Ok(None);
+        return Ok(EventScrubOutcome::Unchanged);
     }
     serde_json::to_string(&value)
-        .map(Some)
+        .map(EventScrubOutcome::Updated)
         .map_err(|err| format!("이벤트 JSON 직렬화 실패: {err}"))
-}
-
-fn ensure_server_not_running(db_path: &Path) -> Result<(), String> {
-    let Some(parent) = db_path.parent() else {
-        return Ok(());
-    };
-    let lock_path = parent.join(DESK_LOCK_FILENAME);
-    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
-        return Ok(());
-    };
-    if !meta.file_type().is_file() {
-        return Ok(());
-    }
-    let raw = fs::read_to_string(&lock_path).map_err(|err| {
-        format!(
-            "서버 잠금 파일을 읽을 수 없어 중단합니다 ({}): {err}",
-            lock_path.display()
-        )
-    })?;
-    if let Some(pid) = parse_lock_pid(&raw)
-        && is_pid_alive(pid)
-    {
-        return Err(format!(
-            "서버(pid {pid})가 실행 중입니다. 먼저 서버를 종료한 뒤 다시 실행하세요 ({}).",
-            lock_path.display()
-        ));
-    }
-    Ok(())
 }
 
 fn default_backup_path(db_path: &Path) -> Result<PathBuf, String> {
@@ -656,6 +771,8 @@ mod tests {
 
     const TEST_TOKEN: &str = "ghp_1234567890abcdef1234567890abcdef1234";
     const TEST_BEARER: &str = "sk-testsecretvalue9876543210abcdef";
+    const TEST_NESTED_SECRET: &str = "plain-secret-key-value-123";
+    const TEST_FREEPAGE_SECRET: &str = "deleted-freepage-secret-9876543210";
     const TEST_ACTION_HASH: &str =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const CLEAN_ACTION_HASH: &str =
@@ -677,10 +794,16 @@ mod tests {
         }
     }
 
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
     fn seed_test_db(db_path: &Path) {
         let conn = Connection::open(db_path).expect("open seed db");
         conn.execute_batch(
-            "CREATE TABLE session_tool_approvals (
+            "PRAGMA journal_mode = WAL;
+            PRAGMA secure_delete = OFF;
+            CREATE TABLE session_tool_approvals (
                 approval_id TEXT PRIMARY KEY NOT NULL,
                 session_id TEXT NOT NULL,
                 turn_id TEXT NOT NULL,
@@ -714,7 +837,7 @@ mod tests {
         let dirty_input = json!({
             "command": format!("curl -H 'Authorization: Bearer {TEST_BEARER}' https://example.com"),
             "token": TEST_TOKEN,
-            "nested": { "api_key": "plain-secret-key-value-123" }
+            "nested": { "api_key": TEST_NESTED_SECRET }
         });
         let clean_input = "{\"command\": \"ls -la\", \"count\": 2}";
         let already_redacted_input = json!({
@@ -761,7 +884,7 @@ mod tests {
             "toolName": format!("Bash --token {TEST_TOKEN}"),
             "toolInput": dirty_input,
             "actionHash": TEST_ACTION_HASH,
-            "unrelatedNote": format!("keep-{TEST_TOKEN}")
+            "unrelatedNote": "keep-unrelated-note"
         });
         let resolved_dirty = json!({
             "approvalId": "a-dirty",
@@ -773,14 +896,16 @@ mod tests {
             "toolName": format!("Bash --token {TEST_TOKEN}")
         });
         let unrelated_event = json!({
-            "toolName": format!("Bash --token {TEST_TOKEN}"),
-            "toolInput": { "token": TEST_TOKEN }
+            "note": "keep-other-event"
         });
 
         for (event_type, payload) in [
-            ("session.tool_approval.requested", requested_dirty),
-            ("session.tool_approval.resolved", resolved_dirty),
-            ("session.needs_input", needs_input_dirty),
+            (
+                "session.tool_approval.requested",
+                requested_dirty.to_string(),
+            ),
+            ("session.tool_approval.resolved", resolved_dirty.to_string()),
+            ("session.needs_input", needs_input_dirty.to_string()),
             (
                 "session.tool_approval.requested",
                 json!({
@@ -788,20 +913,34 @@ mod tests {
                     "toolName": "Read",
                     "toolInput": already_redacted_input,
                     "actionHash": CLEAN_ACTION_HASH
-                }),
+                })
+                .to_string(),
             ),
-            ("session.other", unrelated_event),
+            ("session.needs_input", "not-valid-json".to_string()),
+            ("session.other", unrelated_event.to_string()),
         ] {
             conn.execute(
                 "INSERT INTO events (session_id, type, payload, ts) VALUES ('s1', ?1, ?2, '2027-01-01T00:00:00Z')",
-                params![event_type, payload.to_string()],
+                params![event_type, payload],
             )
             .expect("insert event");
         }
+        let freepage_pad = format!("{}-{TEST_FREEPAGE_SECRET}", "z".repeat(5000));
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES ('s1', 'session.old', ?1, '2027-01-01T00:00:00Z')",
+            params![freepage_pad],
+        )
+        .expect("insert freepage secret");
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("checkpoint freepage");
+        conn.execute("DELETE FROM events WHERE type = 'session.old'", [])
+            .expect("delete freepage secret");
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .expect("passive checkpoint");
     }
 
     #[test]
-    fn dry_run_apply_idempotency_and_backup_preserve_rows_and_hashes() {
+    fn dry_run_apply_idempotency_backup_and_raw_bytes_purge_preserve_rows_and_hashes() {
         let dir = TempDir::new("apply");
         let db_path = dir.0.join("agentflow.db");
         let backup_path = dir.0.join("manual-backup.db");
@@ -810,36 +949,47 @@ mod tests {
         let dry = execute_scrub(&ScrubOptions {
             mode: ScrubMode::DryRun,
             db_path: db_path.clone(),
-            backup_path: None,
             json: false,
         })
         .expect("dry run");
         assert_eq!(dry.approvals_scanned, 3);
         assert_eq!(dry.approvals_changed, 1);
-        assert_eq!(dry.events_scanned, 4);
+        assert_eq!(dry.events_scanned, 5);
         assert_eq!(dry.events_changed, 3);
+        assert_eq!(dry.events_skipped_invalid_json, 1);
         assert!(dry.backup_path.is_none());
 
-        let conn_before = Connection::open(&db_path).expect("reopen");
-        let raw_before: String = conn_before
-            .query_row(
-                "SELECT tool_input_json FROM session_tool_approvals WHERE approval_id = 'a-dirty'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("select raw before");
-        assert!(raw_before.contains(TEST_TOKEN));
-        drop(conn_before);
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let pre_db_bytes = fs::read(&db_path).expect("read pre db bytes");
+        let pre_wal_bytes = fs::read(&wal_path).unwrap_or_default();
+        for secret in [
+            TEST_TOKEN,
+            TEST_BEARER,
+            TEST_NESTED_SECRET,
+            TEST_FREEPAGE_SECRET,
+        ] {
+            assert!(
+                contains_bytes(&pre_db_bytes, secret.as_bytes())
+                    || contains_bytes(&pre_wal_bytes, secret.as_bytes()),
+                "precondition: expected raw secret before scrub: {secret}"
+            );
+        }
 
         let applied = execute_scrub(&ScrubOptions {
-            mode: ScrubMode::Apply,
+            mode: ScrubMode::Apply {
+                backup_path: Some(backup_path.clone()),
+                lock_home: None,
+            },
             db_path: db_path.clone(),
-            backup_path: Some(backup_path.clone()),
             json: false,
         })
         .expect("apply");
         assert_eq!(applied.approvals_changed, dry.approvals_changed);
         assert_eq!(applied.events_changed, dry.events_changed);
+        assert_eq!(
+            applied.events_skipped_invalid_json,
+            dry.events_skipped_invalid_json
+        );
         assert_eq!(
             applied.backup_path.as_deref(),
             Some(backup_path.to_string_lossy().as_ref())
@@ -855,6 +1005,24 @@ mod tests {
             .expect("select backup");
         assert!(backup_raw.contains(TEST_TOKEN));
 
+        let db_bytes = fs::read(&db_path).expect("read db bytes");
+        let wal_bytes = fs::read(&wal_path).unwrap_or_default();
+        for secret in [
+            TEST_TOKEN,
+            TEST_BEARER,
+            TEST_NESTED_SECRET,
+            TEST_FREEPAGE_SECRET,
+        ] {
+            assert!(
+                !contains_bytes(&db_bytes, secret.as_bytes()),
+                "raw secret remained in .db file: {secret}"
+            );
+            assert!(
+                !contains_bytes(&wal_bytes, secret.as_bytes()),
+                "raw secret remained in -wal file: {secret}"
+            );
+        }
+
         let conn = Connection::open(&db_path).expect("open scrubbed");
         let approval_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session_tool_approvals", [], |r| {
@@ -865,7 +1033,7 @@ mod tests {
         let event_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .expect("count events");
-        assert_eq!(event_count, 5);
+        assert_eq!(event_count, 6);
 
         let (tool_name, tool_input_json, action_hash): (String, String, String) = conn
             .query_row(
@@ -877,7 +1045,7 @@ mod tests {
         assert!(!tool_name.contains(TEST_TOKEN));
         assert!(!tool_input_json.contains(TEST_TOKEN));
         assert!(!tool_input_json.contains(TEST_BEARER));
-        assert!(!tool_input_json.contains("plain-secret-key-value-123"));
+        assert!(!tool_input_json.contains(TEST_NESTED_SECRET));
         assert_eq!(action_hash, TEST_ACTION_HASH);
 
         let clean_raw: String = conn
@@ -897,24 +1065,15 @@ mod tests {
             )
             .expect("select requested event");
         let req_val: Value = serde_json::from_str(&req_payload).expect("parse requested");
-        assert!(
-            !req_val["toolName"]
-                .as_str()
-                .expect("toolName")
-                .contains(TEST_TOKEN)
-        );
-        assert!(!req_val["toolInput"].to_string().contains(TEST_TOKEN));
-        assert!(!req_val["toolInput"].to_string().contains(TEST_BEARER));
         assert_eq!(req_val["actionHash"].as_str(), Some(TEST_ACTION_HASH));
         assert_eq!(
             req_val["unrelatedNote"].as_str(),
-            Some(format!("keep-{TEST_TOKEN}").as_str())
+            Some("keep-unrelated-note")
         );
 
         let second_dry = execute_scrub(&ScrubOptions {
             mode: ScrubMode::DryRun,
             db_path: db_path.clone(),
-            backup_path: None,
             json: false,
         })
         .expect("second dry run");
@@ -922,9 +1081,11 @@ mod tests {
         assert_eq!(second_dry.events_changed, 0);
 
         let second_apply = execute_scrub(&ScrubOptions {
-            mode: ScrubMode::Apply,
+            mode: ScrubMode::Apply {
+                backup_path: Some(dir.0.join("manual-backup-2.db")),
+                lock_home: None,
+            },
             db_path,
-            backup_path: Some(dir.0.join("manual-backup-2.db")),
             json: false,
         })
         .expect("second apply");
@@ -932,13 +1093,15 @@ mod tests {
         assert_eq!(second_apply.events_changed, 0);
 
         let human = format_human_report(&applied);
-        assert!(human.contains("기존 백업을 삭제하지 않습니다"));
+        assert!(human.contains("기존 백업과 새 백업을 삭제하지 않습니다"));
+        assert!(human.contains("정리 전 원문 스냅샷"));
+        assert!(human.contains("JSON 파싱 실패로 건너뜀 1건"));
         assert!(!human.contains(TEST_TOKEN));
         assert!(!human.contains(TEST_BEARER));
     }
 
     #[test]
-    fn mid_transaction_failure_rolls_back_all_changes() {
+    fn mid_transaction_failure_rolls_back_and_reports_backup_path() {
         let dir = TempDir::new("rollback");
         let db_path = dir.0.join("agentflow.db");
         let backup_path = dir.0.join("rollback-backup.db");
@@ -953,15 +1116,18 @@ mod tests {
         };
         let err = execute_scrub_with_hook(
             &ScrubOptions {
-                mode: ScrubMode::Apply,
+                mode: ScrubMode::Apply {
+                    backup_path: Some(backup_path.clone()),
+                    lock_home: None,
+                },
                 db_path: db_path.clone(),
-                backup_path: Some(backup_path),
                 json: false,
             },
             &mut fail_on_second,
         )
         .expect_err("must fail");
         assert!(err.contains("injected_failure"));
+        assert!(err.contains(&backup_path.display().to_string()));
 
         let conn = Connection::open(&db_path).expect("open after rollback");
         let (tool_name, tool_input_json, action_hash): (String, String, String) = conn
@@ -987,14 +1153,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_and_live_lock_reject_unsafe_invocations() {
-        let err =
-            parse_args(&["--dry-run".to_string(), "--apply".to_string()]).expect_err("conflict");
-        assert!(err.contains("--dry-run"));
-
-        let err = parse_args(&["--backup".to_string(), "b.db".to_string()])
-            .expect_err("backup without apply");
-        assert!(err.contains("--apply"));
+    fn parse_args_and_exclusive_locks_reject_unsafe_invocations() {
+        assert!(parse_args(&["--dry-run".to_string(), "--apply".to_string()]).is_err());
+        assert!(parse_args(&["--backup".to_string(), "b.db".to_string()]).is_err());
+        assert!(parse_args(&["--lock-home".to_string(), "lk".to_string()]).is_err());
 
         let parsed = parse_args(&["--db".to_string(), "test.db".to_string()]).expect("default");
         assert_eq!(
@@ -1002,27 +1164,57 @@ mod tests {
             CliAction::Run(ScrubOptions {
                 mode: ScrubMode::DryRun,
                 db_path: PathBuf::from("test.db"),
-                backup_path: None,
                 json: false,
             })
         );
 
         let dir = TempDir::new("lock");
+        let lock_dir = TempDir::new("separate-lock");
         let db_path = dir.0.join("agentflow.db");
         seed_test_db(&db_path);
-        fs::write(
-            dir.0.join(DESK_LOCK_FILENAME),
-            format!("{}\n", std::process::id()),
-        )
-        .expect("write lock");
 
-        let err = execute_scrub(&ScrubOptions {
-            mode: ScrubMode::Apply,
-            db_path,
-            backup_path: Some(dir.0.join("locked-backup.db")),
+        let held_separate = DeskServerLock::acquire(&lock_dir.0).expect("hold separate lock");
+        let err_separate = execute_scrub(&ScrubOptions {
+            mode: ScrubMode::Apply {
+                backup_path: Some(dir.0.join("b1.db")),
+                lock_home: Some(lock_dir.0.clone()),
+            },
+            db_path: db_path.clone(),
             json: false,
         })
-        .expect_err("live lock must block apply");
-        assert!(err.contains("실행 중"));
+        .expect_err("separate live lock must block apply");
+        assert!(err_separate.contains("서버 잠금 확보 실패"));
+        drop(held_separate);
+
+        fs::write(dir.0.join("desk.server.lock"), "not-a-pid\n").expect("corrupt lock");
+        let err_corrupt = execute_scrub(&ScrubOptions {
+            mode: ScrubMode::Apply {
+                backup_path: Some(dir.0.join("b2.db")),
+                lock_home: None,
+            },
+            db_path: db_path.clone(),
+            json: false,
+        })
+        .expect_err("corrupt lock must fail closed");
+        assert!(err_corrupt.contains("서버 잠금 확보 실패"));
+        let _ = fs::remove_file(dir.0.join("desk.server.lock"));
+
+        #[cfg(unix)]
+        {
+            let target = dir.0.join("target.txt");
+            fs::write(&target, "123\n").expect("target");
+            std::os::unix::fs::symlink(&target, dir.0.join("desk.server.lock"))
+                .expect("symlink lock");
+            let err_link = execute_scrub(&ScrubOptions {
+                mode: ScrubMode::Apply {
+                    backup_path: Some(dir.0.join("b3.db")),
+                    lock_home: None,
+                },
+                db_path,
+                json: false,
+            })
+            .expect_err("symlink lock must fail closed");
+            assert!(err_link.contains("서버 잠금 확보 실패"));
+        }
     }
 }

@@ -542,13 +542,25 @@ fn redact_once<'a>(
         .clone()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerPolicy {
+    Rehash,
+    PreserveExisting,
+}
+
 pub fn redact_tool_record_text(raw: &str) -> String {
     redact_text(&KnownSecrets::default(), raw)
 }
 
 pub fn redact_tool_record_value(value: &Value) -> Value {
     let known = KnownSecrets::default();
-    redact_value_inner(&known, &mut HashMap::new(), "", value, true)
+    redact_value_inner(
+        &known,
+        &mut HashMap::new(),
+        "",
+        value,
+        MarkerPolicy::PreserveExisting,
+    )
 }
 
 fn redact_value<'a>(
@@ -557,7 +569,7 @@ fn redact_value<'a>(
     key: &str,
     value: &'a Value,
 ) -> Value {
-    redact_value_inner(known, seen, key, value, false)
+    redact_value_inner(known, seen, key, value, MarkerPolicy::Rehash)
 }
 
 fn redact_value_inner<'a>(
@@ -565,13 +577,15 @@ fn redact_value_inner<'a>(
     seen: &mut HashMap<&'a str, String>,
     key: &str,
     value: &'a Value,
-    preserve_markers: bool,
+    marker_policy: MarkerPolicy,
 ) -> Value {
     let named_secret = is_sensitive_key(key);
     match value {
         Value::Null | Value::Bool(_) => value.clone(),
         Value::String(text) if named_secret => {
-            if preserve_markers && (text == "[REDACTED]" || is_exact_redacted_marker(text)) {
+            if marker_policy == MarkerPolicy::PreserveExisting
+                && (text == "[REDACTED]" || is_exact_redacted_marker(text))
+            {
                 value.clone()
             } else {
                 Value::String(redacted_marker(text))
@@ -588,11 +602,11 @@ fn redact_value_inner<'a>(
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| redact_value_inner(known, seen, "", item, preserve_markers))
+                .map(|item| redact_value_inner(known, seen, "", item, marker_policy))
                 .collect(),
         ),
         Value::Object(fields) => {
-            Value::Object(redact_fields_inner(known, seen, fields, preserve_markers))
+            Value::Object(redact_fields_inner(known, seen, fields, marker_policy))
         }
     }
 }
@@ -602,21 +616,21 @@ fn redact_fields<'a>(
     seen: &mut HashMap<&'a str, String>,
     fields: &'a Map<String, Value>,
 ) -> Map<String, Value> {
-    redact_fields_inner(known, seen, fields, false)
+    redact_fields_inner(known, seen, fields, MarkerPolicy::Rehash)
 }
 
 fn redact_fields_inner<'a>(
     known: &KnownSecrets,
     seen: &mut HashMap<&'a str, String>,
     fields: &'a Map<String, Value>,
-    preserve_markers: bool,
+    marker_policy: MarkerPolicy,
 ) -> Map<String, Value> {
     fields
         .iter()
         .map(|(key, value)| {
             (
                 redact_once(known, seen, key),
-                redact_value_inner(known, seen, key, value, preserve_markers),
+                redact_value_inner(known, seen, key, value, marker_policy),
             )
         })
         .collect()
