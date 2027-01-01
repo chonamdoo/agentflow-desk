@@ -9,6 +9,7 @@ pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_auth;
 pub mod claude_isolation;
+mod claude_team_stdin;
 pub mod codex;
 pub mod codex_auth;
 mod codex_login_dirs;
