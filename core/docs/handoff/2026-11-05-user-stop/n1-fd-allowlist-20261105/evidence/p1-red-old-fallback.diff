@@ -1,0 +1,28 @@
+diff --git a/crates/af-sandbox/src/supervise.rs b/crates/af-sandbox/src/supervise.rs
+index 3575cc0..aaab223 100644
+--- a/crates/af-sandbox/src/supervise.rs
++++ b/crates/af-sandbox/src/supervise.rs
+@@ -563,21 +563,8 @@ fn inherit_only_standard_streams() -> io::Result<()> {
+     {
+         const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+         // SAFETY: close_range only changes descriptor flags of this process.
+-        let rc = unsafe {
+-            libc::syscall(
+-                libc::SYS_close_range,
+-                3 as libc::c_uint,
+-                libc::c_uint::MAX,
+-                CLOSE_RANGE_CLOEXEC,
+-            )
+-        };
+-        if rc == 0 {
+-            return Ok(());
+-        }
+-        let error = io::Error::last_os_error();
+-        if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+-            return Err(error);
+-        }
++        // VARIANT: close_range never called; the old rlimit-bounded fallback runs.
++        let _ = CLOSE_RANGE_CLOEXEC;
+     }
+     // Kernels without close_range(CLOSE_RANGE_CLOEXEC), and Darwin.
+     let mut limit = libc::rlimit {

@@ -1,0 +1,386 @@
+# CI (packaging r1 §6.5, stages 1a and 1b). Every action is pinned to a
+# 40-hex commit (ledger #332; tests/test_ci_policy.py). Required checks: rust,
+# build-linux-x64, python-minimum, landlock, install-smoke, build-linux-arm64,
+# install-smoke-npm, v1-roundtrip. build-darwin-arm64 is not required (design
+# §32.x feat/1b-packaging). Nothing here publishes.
+name: core-ci
+
+on:
+  push:
+    branches: [main]
+    paths: ["core/**", ".github/workflows/core-*.yml"]
+  pull_request:
+    paths: ["core/**", ".github/workflows/core-*.yml"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: core
+
+concurrency:
+  group: core-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  CARGO_DENY_VERSION: 0.20.2
+  UV_VERSION: 0.11.32
+
+jobs:
+  lint-static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.11"
+      - name: Static diff lint
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ -n "$PR_BASE_SHA" ]; then
+            base="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}" > /dev/null 2>&1; then
+            base="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 > /dev/null 2>&1; then
+            base="HEAD~1"
+          else
+            echo "error: unable to resolve base commit for static diff lint" >&2
+            exit 1
+          fi
+          mb=$(git merge-base "$base" HEAD)
+          if ! git cat-file -e "$mb:core" 2> /dev/null; then
+            mb=$(git log -1 --format=%H --grep='^git-subtree-dir: core$' "$mb..HEAD")
+            test -n "$mb"
+          fi
+          sh tools/lint-diff.sh --repo . "${mb}..HEAD"
+      - name: Static lint gate self-tests
+        run: uv run --project tests --locked pytest -q -p no:cacheprovider tests/test_lint_gates.py
+
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The default-off af-cli `test-seams` feature code is not built by the workspace commands: lint and test it too.
+      - run: cargo clippy -p af-cli --all-targets --locked --features test-seams -- -D warnings
+      - name: cargo deny
+        run: |
+          cargo install cargo-deny --locked --version "$CARGO_DENY_VERSION"
+          cargo deny check
+      - run: cargo test --workspace --locked
+      - name: Regression guard suites (non-zero, non-ignored)
+        run: sh tools/check-regression-guards.sh
+      - run: cargo test -p af-cli --locked --features test-seams
+
+  build-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Check static, stripped, record size and startup
+        run: |
+          bin="target/$TARGET/release/af"
+          sh tools/check-release-binary.sh "$bin"
+          echo "size_bytes=$(stat -c %s "$bin")"
+          start=$(date +%s%N); "$bin" --version; end=$(date +%s%N)
+          echo "startup_ms=$(( (end - start) / 1000000 ))"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: af-linux-x64
+          path: core/target/x86_64-unknown-linux-musl/release/af
+          if-no-files-found: error
+          retention-days: 7
+      # Test-only build with the default-off af-cli `test-seams` feature, for the seam e2e in the pytest jobs
+      # (tests/test_managed_timeout_exit0.py, AF_SEAM_BIN). It shares the output path with the default build, so it
+      # runs only AFTER the default binary was checked and uploaded above; the copy is outside target/ and is its own
+      # artifact, so the default artifact (AF_BIN everywhere) is never the feature build. It is never released:
+      # release.yml does not build it and tools/check-release-binary.sh rejects it.
+      - name: Build the test-seams binary (tests only; never released)
+        run: |
+          cargo build --release --locked --target "$TARGET" --features af-cli/test-seams
+          mkdir -p "$RUNNER_TEMP/af-seams"
+          cp "target/$TARGET/release/af" "$RUNNER_TEMP/af-seams/af-seams"
+          grep -aq AF_TEST_MANAGED_TIMEOUT_S "$RUNNER_TEMP/af-seams/af-seams"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: af-linux-x64-seams
+          path: ${{ runner.temp }}/af-seams/af-seams
+          if-no-files-found: error
+          retention-days: 7
+
+  # Cross build on the x86_64 runner: the official aarch64 musl target is
+  # self-contained and Rust's bundled rust-lld links it (no crate builds C
+  # code, so no cross C toolchain). qemu-user from Ubuntu runs --version.
+  build-linux-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ARM64_TARGET: aarch64-unknown-linux-musl
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain from rust-toolchain.toml + aarch64 musl target
+        run: |
+          rustup toolchain install
+          rustup target add "$ARM64_TARGET"
+      - run: cargo build --release --locked --target "$ARM64_TARGET"
+      - name: Check static, stripped, aarch64; --version under qemu-user
+        run: |
+          bin="target/$ARM64_TARGET/release/af"
+          sh tools/check-release-binary.sh "$bin"
+          file -b "$bin" | grep -F "ARM aarch64"
+          echo "size_bytes=$(stat -c %s "$bin")"
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-user-static
+          version=$(awk -F '"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s&&/^version/{print $2;exit}' Cargo.toml)
+          test "$(qemu-aarch64-static "$bin" --version)" = "af $version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: af-linux-arm64
+          path: core/target/aarch64-unknown-linux-musl/release/af
+          if-no-files-found: error
+          retention-days: 7
+
+  # Unsigned native build (ad-hoc signature from the linker only; no
+  # notarization, packaging r1 P4). Not required yet. §32.x feat/1b-darwin-port
+  # builds the workspace for macOS and adds the Seatbelt backend; this job is
+  # where it really runs: the workspace tests (including the Seatbelt
+  # confinement test) and the sandbox probe. continue-on-error is gone so a
+  # darwin regression shows.
+  build-darwin-arm64:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DARWIN_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain from rust-toolchain.toml + aarch64 darwin target
+        run: |
+          rustup toolchain install
+          rustup target add "$DARWIN_TARGET"
+      - run: cargo build --release --locked --target "$DARWIN_TARGET"
+      - name: Workspace tests on macOS (Seatbelt confinement included)
+        run: cargo test --workspace --locked --target "$DARWIN_TARGET"
+      - name: Regression guard suites on macOS (non-zero, non-ignored)
+        run: sh tools/check-regression-guards.sh --target "$DARWIN_TARGET"
+      - name: Test-seams tests on macOS
+        run: cargo test -p af-cli --locked --target "$DARWIN_TARGET" --features test-seams
+      - name: Sandbox probe (Seatbelt expected)
+        run: |
+          out="$(sh tools/sandbox-probe-fixture.sh "target/$DARWIN_TARGET/release/af")"
+          echo "$out"
+          echo "$out" | grep -F '"backend": "seatbelt"'
+      - name: Check arm64 Mach-O, record signature, --version
+        run: |
+          bin="target/$DARWIN_TARGET/release/af"
+          file -b "$bin" | grep -F "arm64"
+          codesign -dv "$bin" 2>&1 || true
+          echo "size_bytes=$(stat -f %z "$bin")"
+          "$bin" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: af-darwin-arm64
+          path: core/target/aarch64-apple-darwin/release/af
+          if-no-files-found: error
+          retention-days: 7
+
+  python-minimum:
+    name: python-minimum
+    needs: [build-linux-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64
+          path: ${{ runner.temp }}/af-bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64-seams
+          path: ${{ runner.temp }}/af-seams
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.11"
+      # ubuntu-24.04 restricts unprivileged user namespaces through AppArmor;
+      # the guards need `unshare -r` like the dev container (design §16.1).
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: pytest (Python 3.11)
+        run: |
+          chmod 0755 "$RUNNER_TEMP/af-bin/af" "$RUNNER_TEMP/af-seams/af-seams"
+          AF_BIN="$RUNNER_TEMP/af-bin/af" AF_SEAM_BIN="$RUNNER_TEMP/af-seams/af-seams" \
+            uv run --project tests --locked pytest -q
+
+  pytest-312:
+    name: pytest-3.12
+    needs: [build-linux-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64
+          path: ${{ runner.temp }}/af-bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64-seams
+          path: ${{ runner.temp }}/af-seams
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: pytest (Python 3.12)
+        run: |
+          chmod 0755 "$RUNNER_TEMP/af-bin/af" "$RUNNER_TEMP/af-seams/af-seams"
+          AF_BIN="$RUNNER_TEMP/af-bin/af" AF_SEAM_BIN="$RUNNER_TEMP/af-seams/af-seams" \
+            uv run --project tests --locked pytest -q
+
+  pytest-313:
+    name: pytest-3.13
+    needs: [build-linux-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64
+          path: ${{ runner.temp }}/af-bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64-seams
+          path: ${{ runner.temp }}/af-seams
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.13"
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: pytest (Python 3.13)
+        run: |
+          chmod 0755 "$RUNNER_TEMP/af-bin/af" "$RUNNER_TEMP/af-seams/af-seams"
+          AF_BIN="$RUNNER_TEMP/af-bin/af" AF_SEAM_BIN="$RUNNER_TEMP/af-seams/af-seams" \
+            uv run --project tests --locked pytest -q
+
+  landlock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # ABI probe only in this PR; the fixture reviewer `done` path joins with
+      # the reviewer-launcher PR (design §20 1a).
+      - name: Landlock ABI probe (>= 2)
+        run: python3 -I tools/landlock-abi-probe.py 2
+
+  install-smoke:
+    needs: [build-linux-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64
+          path: ${{ runner.temp }}/af-bin
+      # release dry run -> install.sh -> installed launcher -> `af install`
+      # into a tmp git repo (packaging r1 §6.5 install-smoke).
+      - name: install.sh from a local release dry run
+        run: |
+          bin="$RUNNER_TEMP/af-bin/af"
+          chmod 0755 "$bin"
+          version=$("$bin" --version | cut -d ' ' -f 2)
+          sh tools/release-dry-run.sh --bin "$bin" --out "$RUNNER_TEMP/dist"
+          (cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS)
+          sh "$RUNNER_TEMP/dist/install.sh" --prefix "$RUNNER_TEMP/prefix" \
+            --base-url "file://$RUNNER_TEMP/dist" "$version"
+          launcher="$RUNNER_TEMP/prefix/bin/agent-flow-kit"
+          test "$("$launcher" --version)" = "af $version"
+          cmp "$bin" "$RUNNER_TEMP/prefix/share/agent-flow/versions/$version/af"
+      - name: af install into a tmp git repo, status, kit.json digest, managed worktree skip
+        run: |
+          launcher="$RUNNER_TEMP/prefix/bin/agent-flow-kit"
+          repo="$RUNNER_TEMP/smoke-repo"
+          git init -q -b main "$repo"
+          git -C "$repo" -c user.name=ci -c user.email=ci@example.invalid commit -q --allow-empty -m init
+          "$launcher" install --root "$repo"
+          (cd "$repo" && "$launcher" kit assets --list > /dev/null)
+          (cd "$repo" && .agent-flow/bin/af status)
+          expected=$(sha256sum "$RUNNER_TEMP/af-bin/af" | cut -d ' ' -f 1)
+          recorded=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary"]["sha256"])' \
+            "$repo/.git/agent-flow/kit/kit.json")
+          test "$recorded" = "$expected"
+          git -C "$repo" worktree add -q -b smoke-wt "$RUNNER_TEMP/smoke-wt"
+          (cd "$RUNNER_TEMP/smoke-wt" && "$launcher" install) | grep -F "worktree install skipped: $repo"
+          test ! -e "$RUNNER_TEMP/smoke-wt/.agent-flow"
+      # 1a exit condition (3): the install.sh-installed binary reaches `done`
+      # with two fixture reviewers under the Landlock backend.
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.11"
+      - name: installed binary reaches done with fixture reviewers (Landlock)
+        run: |
+          version=$("$RUNNER_TEMP/af-bin/af" --version | cut -d ' ' -f 2)
+          installed="$RUNNER_TEMP/prefix/share/agent-flow/versions/$version/af"
+          AF_BIN="$installed" uv run --project tests --locked pytest -q \
+            "tests/test_review.py::test_done_requires_two_independent_reviewer_approvals"
+
+  # npm wrapper + platform package from local tarballs, offline, lifecycle
+  # scripts off (design §32.x feat/1b-packaging). Uses the runner's Node.
+  v1-roundtrip:
+    needs: [build-linux-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64
+          path: ${{ runner.temp }}/af-bin
+      # v1 residue -> refused install -> --remove-v1-registrations -> uninstall
+      # -> the V1–V8 judgement (design §32.x feat/1b-uninstall-v1); v1 is never run.
+      - name: v2 install, uninstall, v1-reinstallable judgement, reinstall
+        run: |
+          chmod 0755 "$RUNNER_TEMP/af-bin/af"
+          sh tools/v1-roundtrip.sh "$RUNNER_TEMP/af-bin/af" "$RUNNER_TEMP/v1-roundtrip"
+
+  install-smoke-npm:
+    needs: [build-linux-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64
+          path: ${{ runner.temp }}/af-bin
+      - name: npm pack dry run (this platform only) and install smoke
+        run: |
+          bin="$RUNNER_TEMP/af-bin/af"
+          chmod 0755 "$bin"
+          node --version
+          npm --version
+          python3 -I tools/npm-pack-dry-run.py --allow-partial \
+            --bin "x86_64-unknown-linux-musl=$bin" --out "$RUNNER_TEMP/npm"
+          sh tools/install-smoke-npm.sh "$RUNNER_TEMP/npm" "$RUNNER_TEMP/npm-smoke"

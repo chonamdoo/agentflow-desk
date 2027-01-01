@@ -1,0 +1,65 @@
+# cargo deny check (packaging r1 §6.1, §6.5 `rust` job).
+# The product binary has no network, async or TLS stack; those crates are
+# banned outright. af-core is #![no_std] + alloc; its dependency allow-list
+# (§6.2, including target-specific tables, default features off) is enforced
+# by tests/test_package.py::test_af_core_has_no_io_access, since cargo-deny
+# has no per-crate dependency allow-list.
+
+[graph]
+targets = ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+confidence-threshold = 0.93
+
+# foldhash (Zlib) only: hashbrown's default hasher under yaml-rust2 → hashlink,
+# the YAML loader decided in feat/1-profile-yaml (packaging r1 P14).
+[[licenses.exceptions]]
+crate = "foldhash"
+allow = ["Zlib"]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+# landlock 0.4.7 → enumflags2_derive 0.7.12 (latest) still builds on syn 2 while
+# serde_derive is on syn 3; proc-macro only, nothing of it reaches the binary.
+skip = [
+    { crate = "syn@2", reason = "enumflags2_derive (via landlock) has no syn 3 release" },
+]
+deny = [
+    # network / async runtimes
+    { crate = "tokio", reason = "no async runtime in af" },
+    { crate = "async-std", reason = "no async runtime in af" },
+    { crate = "smol", reason = "no async runtime in af" },
+    { crate = "futures", reason = "no async runtime in af" },
+    { crate = "mio", reason = "no async runtime in af" },
+    { crate = "reqwest", reason = "af performs no network IO" },
+    { crate = "hyper", reason = "af performs no network IO" },
+    { crate = "h2", reason = "af performs no network IO" },
+    { crate = "ureq", reason = "af performs no network IO" },
+    { crate = "curl", reason = "af performs no network IO" },
+    { crate = "curl-sys", reason = "af performs no network IO" },
+    # TLS
+    { crate = "openssl", reason = "no TLS in af" },
+    { crate = "openssl-sys", reason = "no TLS in af" },
+    { crate = "native-tls", reason = "no TLS in af" },
+    { crate = "rustls", reason = "no TLS in af" },
+    { crate = "ring", reason = "no TLS in af" },
+    # unmaintained YAML crate (packaging r1 §0.1: archived 2024-03-25)
+    { crate = "serde_yaml", reason = "archived; the YAML loader is yaml-rust2 events under af-decl" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,40 @@
+gates:
+  - id: test
+    command: [node, ./node_modules/vitest/vitest.mjs, run]
+    required: true
+    phase: pre-push
+  - id: lint
+    command: [npm, run, lint]
+    required: true
+    phase: pre-commit
+  - id: type
+    command: [npm, run, typecheck]
+    required: true
+    phase: pre-commit
+  - id: build
+    command: [npm, run, build]
+    required: true
+    phase: pre-push
+  - id: e2e
+    command: [npx, playwright, test]
+    mode: observe
+    timeout_s: 900
+test_paths:
+  - "test/**"
+  - "tests/**"
+  - "**/*.test.ts"
+  - "**/*.spec.ts"
+  - "**/*.test.tsx"
+  - "e2e/**"
+test_config_paths:
+  - "playwright.config.*"
+  - "vite.config.*"
+  - "tsconfig.json"
+judge_inputs:
+  - "package.json"
+  - "package-lock.json"
+  - "playwright.config.*"
+  - "vite.config.*"
+  - "tsconfig.json"
+  - "scripts/**"
+  - "e2e/**"

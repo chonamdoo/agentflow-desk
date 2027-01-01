@@ -1,0 +1,6 @@
+# Kit skill manifest (skill-sources r1 §2.2). The entry skill is placed for
+# the host and is never attached to a graph node.
+name: agent-flow
+tier: kit
+role: entry
+status: candidate

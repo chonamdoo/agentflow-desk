@@ -1,0 +1,34 @@
+gates:
+  - id: test
+    command: [npm, test]
+    required: true
+    phase: pre-push
+  - id: lint
+    command: [npm, run, lint]
+    required: true
+    phase: pre-commit
+  - id: type
+    command: [npm, run, typecheck]
+    required: true
+    phase: pre-commit
+  - id: e2e
+    command: [npm, run, "test:screens"]
+    mode: observe
+    timeout_s: 900
+test_paths:
+  - "**/__tests__/**"
+  - "**/*.test.ts"
+  - "**/*.test.tsx"
+  - "**/*.test.js"
+test_config_paths:
+  - "jest.config.*"
+  - "babel.config.*"
+  - "tsconfig.json"
+judge_inputs:
+  - "package.json"
+  - "package-lock.json"
+  - "jest.config.*"
+  - "babel.config.*"
+  - "tsconfig.json"
+  - "scripts/**"
+  - "**/__tests__/**"

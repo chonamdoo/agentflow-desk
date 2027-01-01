@@ -1,0 +1,19 @@
+[package]
+name = "af-core"
+description = "Pure controller core: next(), ledger records, hash chain, projection, render, graph interpreter. No IO (INV-1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+hex = { workspace = true, features = ["alloc"] }
+hmac = { workspace = true }
+serde = { workspace = true, features = ["alloc", "derive"] }
+serde_json = { workspace = true, features = ["alloc"] }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

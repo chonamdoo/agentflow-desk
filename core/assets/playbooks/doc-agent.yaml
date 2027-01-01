@@ -1,0 +1,10 @@
+# Non-coding document authoring playbook (doc-stage1@1; zero coding/architecture skills)
+schema: 1
+architecture: none
+skills:
+  - {name: grilling, source: kit}
+  - {name: domain-modeling, source: kit}
+  - {name: to-prd, source: kit}
+attach:
+  doc-stage1@1:
+    work: [grilling, domain-modeling, to-prd]

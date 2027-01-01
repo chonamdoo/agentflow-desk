@@ -1,0 +1,79 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/4",
+    "title": "1단계: L1-min gate — 커밋 sha clean-checkout verify 재실행 + 미커밋 차단 (V의 gate 스크립트 교체)",
+    "issue_number": 4,
+    "body": "## 범위 (설계 §9, §17 L1)\nStop hook이 다음을 모두 만족할 때만 `EVAL-STATUS: complete` 출력 허용:\n(a) case/profile 고정 verify를 커밋 sha의 임시 clean checkout에서 재실행 exit 0 — 선기록 `incomplete`, 실행 0건=실패, 전후 tree hash 동일\n(b) `git status --porcelain` 빈 상태\n(c) spec.criteria ⊆ evidence(tree hash 키)\n(d) 리뷰 verdict는 advisory, fix round ≤ 3\n(f) 차단 상한 3회 초과 → `run.blocked(stop_unresolved)`, `EVAL-STATUS` 미출력\n\n## 완료 조건\n- [ ] `test_verify_zero_tests_is_failure`, `test_stop_gate_cap_records_blocked_without_eval_status`\n- [ ] `claude -p`에서 Stop/SessionStart hook 실제 동작 smoke(로그 첨부) — 미동작 시 설계 §8.3 수정\n\n",
+    "state": "open",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": [
+      {
+        "name": "stage-1",
+        "color": "BFD4F2",
+        "description": "ledger·af·Stop gate·cost"
+      }
+    ],
+    "milestone": null,
+    "state_reason": null,
+    "comments": 2,
+    "created_at": "2026-10-27T01:34:45Z",
+    "updated_at": "2026-11-02T03:15:51Z",
+    "closed_at": null,
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/4",
+    "display_title": "1단계: L1-min gate — 커밋 sha clean-checkout verify 재실행 + 미커밋 차단 (V의 gate 스크립트 교체)"
+  },
+  "comments": [
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/4#issuecomment-6432209212",
+      "body": "v2.1 반영: L1을 L1-min(V + (a) 커밋 sha 임시 clean checkout에서 case 고정 verify 재실행 + (b) 미커밋 차단, 리뷰·cap은 V 동일)과 L1-crit(V + 2단계에 1단계 SPEC read-only 첨부)로 재정의. (c)(d)(e)(f)는 철회(Stop hook이 `EVAL-STATUS`를 바꿀 수 없음). ledger 불필요 — 이 이슈는 gate 스크립트만 다룬다.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6432209212,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">v2.1 반영: L1을 L1-min(V + (a) 커밋 sha 임시 clean checkout에서 case 고정 verify 재실행 + (b) 미커밋 차단, 리뷰·cap은 V 동일)과 L1-crit(V + 2단계에 1단계 SPEC read-only 첨부)로 재정의. (c)(d)(e)(f)는 철회(Stop hook이 <code class=\"notranslate\">EVAL-STATUS</code>를 바꿀 수 없음). ledger 불필요 — 이 이슈는 gate 스크립트만 다룬다.</p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/4#issuecomment-6568180495",
+      "body": "상태(2026-11-02): 커밋 sha clean-checkout verify 재실행과 실행 0 = fail(`tests/test_verify_zero_executed.py`, 동결 S7)은 구현됐다. 남은 것은 `claude -p`에서 Stop/SessionStart hook 실제 동작 smoke — 모델 호출이 필요해 #31·#32의 host 측정과 함께 한다(동결표 H2). 열어 둔다.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6568180495,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">상태(2026-11-02): 커밋 sha clean-checkout verify 재실행과 실행 0 = fail(<code class=\"notranslate\">tests/test_verify_zero_executed.py</code>, 동결 S7)은 구현됐다. 남은 것은 <code class=\"notranslate\">claude -p</code>에서 Stop/SessionStart hook 실제 동작 smoke — 모델 호출이 필요해 <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078713848\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/31\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/31/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/31\">#31</a>·#32의 host 측정과 함께 한다(동결표 H2). 열어 둔다.</p>"
+    }
+  ]
+}

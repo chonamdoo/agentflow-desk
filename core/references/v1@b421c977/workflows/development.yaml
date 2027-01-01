@@ -1,0 +1,100 @@
+id: development
+description: Personal subagent-first development workflow.
+completion_disposition: local-handoff
+phases:
+  - id: explore
+    description: Inspect the task and existing code before editing.
+    prompt: |
+      Inspect the relevant files and existing patterns. Record the chosen smallest
+      implementation path, assumptions, and verification command.
+      Output: explore.md.
+
+  - id: implement
+    skills:
+      required: [code-generation-discipline]
+    description: Implement the requested change.
+    prompt: |
+      Implement the requested change using the existing project patterns. Keep the
+      diff scoped to the task and update focused regression coverage when needed.
+      Output: implement.md.
+
+  - id: review
+    skills:
+      required: [code-generation-discipline]
+    description: Review the implementation.
+    multi_review: true
+    required_markers:
+      - "must-avoid-check: pass|fail|n/a"
+    required_markers_by_architecture: {}
+    routes:
+      approve: qa
+      request-changes: fix-loop
+    prompt: |
+      agent-flow already ran the reviewers as confined subprocesses on the
+      installed Claude/Codex pool. Do not launch reviewer CLIs yourself:
+      aggregate the per-angle artifacts the runner lists. At least two
+      independent reviewer processes must cover bugs, regressions, missing
+      tests, and contract drift.
+      Each reviewer section must include `reviewer-source: sub-agent` and an
+      independent verdict: approve or request-changes.
+      The selected architecture contract reviewer must record `must-avoid-check: pass|fail`;
+      a missing or failing marker blocks approval. That angle runs when this
+      phase requires an architecture contract — the reviewer list the runner
+      printed is the fact. When it is absent, record `must-avoid-check: n/a`. Any request-changes from any
+      reviewer makes the overall verdict request-changes.
+      End with `## Overall` followed by exactly one verdict line:
+      `verdict: approve` or `verdict: request-changes`.
+      Output: review.md.
+
+  - id: qa
+    skills:
+      required: [qa]
+    description: Run focused verification.
+    required_markers:
+      - "feedback-command:"
+      - "feedback-green-exit:"
+      - "feedback-run-evidence: verified|unavailable"
+    required_markers_by_architecture: {}
+    routes:
+      green: handoff
+      approve: handoff
+      request-changes: fix-loop
+      blocked: block
+      error: block
+      default: block
+    prompt: |
+      Run the verification command recorded in explore.md plus any focused checks
+      needed for the touched stack. The command run is observed, so `status: green`
+      needs that exact command observed with exit 0 in this phase; a green status
+      without it is rejected. Use `status: request-changes` with the exact failure
+      when the change is wrong. Use `status: blocked` or `status: error` only for an
+      external blocker the code cannot fix (a missing tool, device or service),
+      naming it; those stop the run instead of sending the code back to fix-loop.
+      For a non-green status, still record the command when known and the
+      observed exit or `unavailable`.
+
+      End with:
+
+          ## Completion Gate
+          feedback-command: <exact verification command>
+          feedback-green-exit: 0
+          feedback-run-evidence: verified|unavailable
+
+      Output: qa.md.
+
+  - id: fix-loop
+    skills:
+      required: [code-generation-discipline]
+    description: Fix review or QA findings.
+    routes:
+      default: review
+    prompt: |
+      Fix only the findings from review.md or qa.md. Preserve the original scope
+      and update the relevant regression check.
+      Output: fix-loop.md.
+
+  - id: handoff
+    description: Summarize the completed change.
+    prompt: |
+      Summarize the change, verification result, and any follow-up risk.
+      Output: handoff.md.
