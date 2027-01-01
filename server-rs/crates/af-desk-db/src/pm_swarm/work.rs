@@ -35,6 +35,23 @@ impl DeskDb {
         SessionsDb(&self.handle).pm_work_session_notes(session_id)
     }
 
+    pub fn latest_pm_work_skill_telemetry(
+        &self,
+        parent_session_id: &str,
+        project_id: &str,
+        task_id: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<serde_json::Value>, DbError> {
+        SessionsDb(&self.handle).latest_pm_work_skill_telemetry(
+            parent_session_id,
+            project_id,
+            task_id,
+            session_id,
+            turn_id,
+        )
+    }
+
     pub fn pm_answer_summary(&self, session_id: &str) -> Result<PmAnswerSummary, DbError> {
         SessionsDb(&self.handle).pm_answer_summary(session_id)
     }
