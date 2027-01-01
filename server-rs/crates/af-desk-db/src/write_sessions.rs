@@ -696,6 +696,77 @@ pub fn is_unfinished_answer(item: &Value) -> bool {
         .is_some_and(|id| id.starts_with(UNFINISHED_ANSWER_ITEM_PREFIX))
 }
 
+fn reserve_position_for_turn_on_tx(
+    tx: &Connection,
+    session_id: &str,
+    turn_id: &str,
+    exclude_item_id: Option<&str>,
+    fallback_created_at: &str,
+) -> Result<(i64, String), DbError> {
+    let min_turn_pos: Option<i64> = tx.query_row(
+        "SELECT MIN(position) FROM items WHERE session_id = ?1 AND turn_id = ?2",
+        params![session_id, turn_id],
+        |r| r.get(0),
+    )?;
+    let next_other: Option<(i64, String)> = if let Some(min_pos) = min_turn_pos {
+        tx.query_row(
+            "SELECT position, created_at FROM items \
+             WHERE session_id = ?1 AND turn_id <> ?2 AND position > ?3 \
+             ORDER BY position ASC LIMIT 1",
+            params![session_id, turn_id, min_pos],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    if let Some((target_pos, next_created_at)) = next_other {
+        let same_turn_max: Option<i64> = match exclude_item_id {
+            Some(excluded) => tx.query_row(
+                "SELECT MAX(position) FROM items \
+                 WHERE session_id = ?1 AND turn_id = ?2 AND id <> ?3 AND position < ?4",
+                params![session_id, turn_id, excluded, target_pos],
+                |r| r.get(0),
+            )?,
+            None => tx.query_row(
+                "SELECT MAX(position) FROM items \
+                 WHERE session_id = ?1 AND turn_id = ?2 AND position < ?3",
+                params![session_id, turn_id, target_pos],
+                |r| r.get(0),
+            )?,
+        };
+        let insert_pos = same_turn_max.map_or(target_pos, |max_pos| (max_pos + 1).min(target_pos));
+        let needs_shift = match exclude_item_id {
+            Some(excluded) => {
+                let current_pos: Option<i64> = tx
+                    .query_row(
+                        "SELECT position FROM items WHERE session_id = ?1 AND id = ?2",
+                        params![session_id, excluded],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                current_pos != Some(insert_pos)
+            }
+            None => true,
+        };
+        if needs_shift {
+            tx.execute(
+                "UPDATE items SET position = position + 1 WHERE session_id = ?1 AND position >= ?2",
+                params![session_id, insert_pos],
+            )?;
+        }
+        let created_at = if fallback_created_at <= next_created_at.as_str() {
+            fallback_created_at.to_string()
+        } else {
+            next_created_at
+        };
+        Ok((insert_pos, created_at))
+    } else {
+        let next_pos: i64 = tx.query_row(NEXT_ITEM_POSITION_SQL, [session_id], |r| r.get(0))?;
+        Ok((next_pos, fallback_created_at.to_string()))
+    }
+}
+
 pub struct FailSessionTurnParams<'a> {
     pub session_id: &'a str,
     pub thread_id: &'a str,
@@ -6258,16 +6329,19 @@ impl DeskDb {
                     );
                 }
                 let data_json = serde_json::to_string(&item_json)?;
-                let next_pos: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
-                    [&sid],
-                    |r| r.get(0),
-                )?;
+                let (next_pos, item_created_at) = if has_unfinished {
+                    reserve_position_for_turn_on_tx(tx, &sid, &trid, Some(&item_id), &now)?
+                } else {
+                    (
+                        tx.query_row(NEXT_ITEM_POSITION_SQL, [&sid], |r| r.get(0))?,
+                        now.clone(),
+                    )
+                };
                 if has_unfinished {
                     tx.execute(
-                        "UPDATE items SET position = ?5, status = 'completed', data = ?6, created_at = ?7, updated_at = ?7 \
+                        "UPDATE items SET position = ?5, status = 'completed', data = ?6, created_at = ?7, updated_at = ?8 \
                          WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND thread_id = ?4",
-                        params![sid, item_id, trid, tid, next_pos, data_json, now],
+                        params![sid, item_id, trid, tid, next_pos, data_json, item_created_at, now],
                     )?;
                 } else {
                     tx.execute(
@@ -6502,30 +6576,68 @@ impl DeskDb {
                 .optional()?;
             let changed = match existing {
                 Some(prev) if is_unfinished_answer(item) && prev != encoded => {
-                    let next_pos: i64 = tx.query_row(
-                        "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
-                        [session_id],
-                        |r| r.get(0),
-                    )?;
-                    tx.execute(
-                        "UPDATE items SET position=?5, status=?6, data=?7, created_at=?8, updated_at=?8 \
-                         WHERE session_id=?1 AND id=?2 AND turn_id=?3 AND thread_id=?4 \
-                         AND EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND id=?3 AND thread_id=?4 AND status IN (?9,?10))",
-                        params![
+                    let turn_matches: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND id=?2 AND thread_id=?3 AND status IN (?4,?5))",
+                        params![session_id, turn_id, thread_id, status_a, status_b],
+                        |r| r.get::<_, i64>(0),
+                    )? != 0;
+                    if turn_matches {
+                        let (next_pos, item_created_at) = reserve_position_for_turn_on_tx(
+                            tx,
                             session_id,
-                            id,
                             turn_id,
-                            thread_id,
-                            next_pos,
-                            item["status"].as_str(),
-                            encoded,
-                            now,
-                            status_a,
-                            status_b
-                        ],
-                    )? != 0
+                            Some(id),
+                            &now,
+                        )?;
+                        tx.execute(
+                            "UPDATE items SET position=?5, status=?6, data=?7, created_at=?8, updated_at=?9 \
+                             WHERE session_id=?1 AND id=?2 AND turn_id=?3 AND thread_id=?4",
+                            params![
+                                session_id,
+                                id,
+                                turn_id,
+                                thread_id,
+                                next_pos,
+                                item["status"].as_str(),
+                                encoded,
+                                item_created_at,
+                                now
+                            ],
+                        )? != 0
+                    } else {
+                        false
+                    }
                 }
                 Some(_) => false,
+                None if is_unfinished_answer(item) => {
+                    let turn_matches: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND id=?2 AND thread_id=?3 AND status IN (?4,?5))",
+                        params![session_id, turn_id, thread_id, status_a, status_b],
+                        |r| r.get::<_, i64>(0),
+                    )? != 0;
+                    if turn_matches {
+                        let (next_pos, item_created_at) =
+                            reserve_position_for_turn_on_tx(tx, session_id, turn_id, None, &now)?;
+                        tx.execute(
+                            "INSERT INTO items \
+                             (session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at) \
+                             VALUES (?1,?2,?3,?4,?5,'assistant_message',?6,?7,?8,?9)",
+                            params![
+                                session_id,
+                                id,
+                                thread_id,
+                                turn_id,
+                                next_pos,
+                                item["status"].as_str(),
+                                encoded,
+                                item_created_at,
+                                now
+                            ],
+                        )? != 0
+                    } else {
+                        false
+                    }
+                }
                 None => {
                     tx.execute(
                         "INSERT INTO items
