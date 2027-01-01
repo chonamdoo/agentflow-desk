@@ -823,7 +823,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     const turnProgress = TurnProgressEnvelopeSchema.safeParse(raw);
     if (turnProgress.success) {
-      recordTurnProgress(turnProgress.data.payload.sessionId, turnProgress.data.payload.turnId);
+      recordTurnProgress(
+        turnProgress.data.payload.sessionId,
+        turnProgress.data.payload.turnId,
+        turnProgress.data.payload.phase,
+        turnProgress.data.payload.label,
+      );
       return;
     }
     const botChatProgress = BotChatProgressEnvelopeSchema.safeParse(raw);

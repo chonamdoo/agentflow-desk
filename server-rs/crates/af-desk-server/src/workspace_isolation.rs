@@ -15,6 +15,8 @@ static PAUSED_LEASE_LIMITS: LazyLock<watch::Sender<Vec<PathBuf>>> =
     LazyLock::new(watch::Sender::default);
 
 pub const DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const WORKSPACE_WAIT_LABEL: &str = "작업 폴더 대기 중…";
+pub const WORKSPACE_APPROVAL_WAIT_LABEL: &str = "앞 대화의 승인을 기다려요";
 const MAX_STAGED_RO_ATTACHMENT_FILES: usize = 16;
 const MAX_STAGED_RO_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GITDIR_FILE_BYTES: u64 = 8192;
@@ -46,12 +48,44 @@ impl Drop for LeaseLimitPause {
     }
 }
 
-async fn lease_limit_reached(cwd: &Path, limit: Duration) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceWaitState {
+    Busy,
+    WaitingApproval,
+}
+
+impl WorkspaceWaitState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Busy => WORKSPACE_WAIT_LABEL,
+            Self::WaitingApproval => WORKSPACE_APPROVAL_WAIT_LABEL,
+        }
+    }
+}
+
+async fn lease_limit_reached(
+    cwd: &Path,
+    limit: Duration,
+    mut on_state: impl FnMut(WorkspaceWaitState),
+) {
     let key = canonical_workspace_lease_key(cwd);
     let mut paused = PAUSED_LEASE_LIMITS.subscribe();
     let mut left = limit;
+    let mut last_state = None;
     loop {
-        let _ = paused.wait_for(|keys| !keys.contains(&key)).await;
+        let is_paused = paused.borrow().contains(&key);
+        if is_paused {
+            if last_state != Some(WorkspaceWaitState::WaitingApproval) {
+                last_state = Some(WorkspaceWaitState::WaitingApproval);
+                on_state(WorkspaceWaitState::WaitingApproval);
+            }
+            let _ = paused.wait_for(|keys| !keys.contains(&key)).await;
+            continue;
+        }
+        if last_state != Some(WorkspaceWaitState::Busy) {
+            last_state = Some(WorkspaceWaitState::Busy);
+            on_state(WorkspaceWaitState::Busy);
+        }
         let resumed_at = tokio::time::Instant::now();
         tokio::select! {
             _ = paused.wait_for(|keys| keys.contains(&key)) => {
@@ -781,8 +815,26 @@ pub async fn acquire_workspace_write_lease_cancellable<F>(
 where
     F: FnOnce(),
 {
-    let limit = lease_limit_reached(cwd, timeout);
-    acquire_workspace_write_lease_before(cwd, cancel_rx, limit, on_waiting).await
+    let mut on_waiting = Some(on_waiting);
+    acquire_workspace_write_lease_with_state(cwd, cancel_rx, timeout, |_| {
+        if let Some(cb) = on_waiting.take() {
+            cb();
+        }
+    })
+    .await
+}
+
+pub async fn acquire_workspace_write_lease_with_state<F>(
+    cwd: &Path,
+    cancel_rx: Option<&mut oneshot::Receiver<()>>,
+    timeout: Duration,
+    mut on_state: F,
+) -> LeaseAcquireOutcome
+where
+    F: FnMut(WorkspaceWaitState),
+{
+    let limit = lease_limit_reached(cwd, timeout, &mut on_state);
+    wait_for_lease_lock(cwd, cancel_rx, limit).await
 }
 
 pub async fn acquire_workspace_write_lease_for_request(
@@ -790,20 +842,18 @@ pub async fn acquire_workspace_write_lease_for_request(
     cancel_rx: Option<&mut oneshot::Receiver<()>>,
     timeout: Duration,
 ) -> LeaseAcquireOutcome {
-    acquire_workspace_write_lease_before(cwd, cancel_rx, tokio::time::sleep(timeout), || {}).await
+    wait_for_lease_lock(cwd, cancel_rx, tokio::time::sleep(timeout)).await
 }
 
-async fn acquire_workspace_write_lease_before(
+async fn wait_for_lease_lock(
     cwd: &Path,
     cancel_rx: Option<&mut oneshot::Receiver<()>>,
     limit: impl Future<Output = ()>,
-    on_waiting: impl FnOnce(),
 ) -> LeaseAcquireOutcome {
     let lock = get_or_insert_workspace_lock(cwd);
     if let Ok(guard) = lock.clone().try_lock_owned() {
         return LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { _guard: guard });
     }
-    on_waiting();
     let cancel_fut = async {
         match cancel_rx {
             Some(rx) => {
@@ -1265,6 +1315,43 @@ mod tests {
         )
         .await;
         assert!(matches!(timeout_outcome, LeaseAcquireOutcome::TimedOut));
+
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let states_c = Arc::clone(&states);
+        let pause = LeaseLimitPause::while_owner_asks_user(&base);
+        let (state_cancel_tx, mut state_cancel_rx) = oneshot::channel::<()>();
+        let state_handle = tokio::spawn({
+            let base_c = base.clone();
+            async move {
+                acquire_workspace_write_lease_with_state(
+                    &base_c,
+                    Some(&mut state_cancel_rx),
+                    Duration::from_millis(60),
+                    |s| states_c.lock().expect("states").push(s),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(
+            *states.lock().expect("states"),
+            vec![WorkspaceWaitState::WaitingApproval]
+        );
+        assert!(!state_handle.is_finished());
+        drop(pause);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            *states.lock().expect("states"),
+            vec![
+                WorkspaceWaitState::WaitingApproval,
+                WorkspaceWaitState::Busy
+            ]
+        );
+        let _ = state_cancel_tx.send(());
+        assert!(matches!(
+            state_handle.await.expect("state task"),
+            LeaseAcquireOutcome::Cancelled
+        ));
         drop(lease_hold);
 
         let _ = fs::remove_dir_all(&base);

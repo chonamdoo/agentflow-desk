@@ -3757,11 +3757,11 @@ impl BotCliTurn {
         }
         let _write_lease = if effective_permission.is_workspace_writable() {
             let lease_outcome =
-                crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+                crate::workspace_isolation::acquire_workspace_write_lease_with_state(
                     &self.cli.cwd,
                     cancel_rx.as_deref_mut(),
                     crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-                    || {
+                    |wait_state| {
                         cancel_ctx.runtime.realtime.publish_ephemeral_event(
                             "bot.chat.progress",
                             Some(self.bot_id.clone()),
@@ -3771,7 +3771,7 @@ impl BotCliTurn {
                                 "conversationId": thread_id,
                                 "messageId": turn_id,
                                 "phase": "waiting_workspace",
-                                "label": "작업 폴더 대기 중…",
+                                "label": wait_state.label(),
                                 "heartbeat": false,
                                 "hasOutput": false,
                             }),

@@ -2472,11 +2472,11 @@ async fn run_room_cli_pass(
         Arc::new(std::sync::Mutex::new(None));
     let started_at_ms = chrono::Utc::now().timestamp_millis();
     let _write_lease = if effective_permission.is_workspace_writable() {
-        let lease_outcome = crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+        let lease_outcome = crate::workspace_isolation::acquire_workspace_write_lease_with_state(
             &params.cli.cwd,
             Some(cancel_rx),
             crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-            || {
+            |wait_state| {
                 emit_room_progress(
                     params.runtime,
                     &params.snapshot.room_id,
@@ -2488,7 +2488,7 @@ async fn run_room_cli_pass(
                     params.hop_number,
                     params.effective_max_hops,
                     "waiting_workspace",
-                    "작업 폴더 대기 중…",
+                    wait_state.label(),
                     CliProgressSignal::PHASE_START,
                 );
             },
