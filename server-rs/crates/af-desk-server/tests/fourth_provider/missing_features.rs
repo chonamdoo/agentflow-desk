@@ -1,4 +1,10 @@
-use af_desk_server::providers::SupportedProvider;
+use std::collections::BTreeSet;
+
+use af_desk_server::providers::{
+    BotRouting, Capabilities, CliMemory, QuotaRefreshPolicy, SkillTransport, SupportedProvider,
+    VisualDecisionSupport,
+};
+use af_protocol::ProviderAccountCapabilities;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -7,6 +13,168 @@ use super::{Install, by, call, item};
 const LOCAL: SupportedProvider = SupportedProvider::SyntheticLocal;
 const WITH_LOGIN: SupportedProvider = SupportedProvider::Synthetic;
 const NO_LOGIN_COMMAND: &str = "Synthetic Local runs without a login command";
+const CAPABILITY_GAPS: &str = include_str!("../../../../../tools/provider-capability-gaps.txt");
+
+fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
+    let descriptor = provider.descriptor();
+    let Capabilities {
+        room_routing,
+        auto_fallback,
+        af_coding_delegation,
+        text_only_one_shot,
+        supports_session_continuation,
+        live_todo_stream,
+        live_subagent_stream,
+        live_tool_approval,
+        interactive_question,
+        subagents,
+        fork_handoff,
+        images,
+        plan_mode,
+        subagent_stop,
+        history_hide,
+        hooks,
+        skill_switches,
+        mcp_sse,
+        cli_memory,
+        bot_routing: _,
+        auto_fallback_priority: _,
+        supports_isolated_bot_resume: _,
+        read_only: _,
+        usage_mode: _,
+        usage_tokens: _,
+        forbids_supervised_mutating_mcp: _,
+    } = descriptor.capabilities;
+    let ProviderAccountCapabilities {
+        official_login,
+        identity_verification,
+        isolated_multi_profile,
+        individual_logout,
+        concurrent_multi_account,
+        per_account_usage_source,
+        latest_version_check,
+        opt_in_auto_update: _,
+    } = provider.account_capabilities();
+    [
+        ("room_routing", room_routing == BotRouting::DeskMcpTools),
+        ("auto_fallback", auto_fallback),
+        ("af_coding_delegation", af_coding_delegation),
+        ("text_only_one_shot", text_only_one_shot),
+        (
+            "supports_session_continuation",
+            supports_session_continuation,
+        ),
+        ("live_todo_stream", live_todo_stream.is_supported()),
+        ("live_subagent_stream", live_subagent_stream.is_supported()),
+        ("live_tool_approval", live_tool_approval),
+        ("interactive_question", interactive_question),
+        ("subagents", subagents),
+        ("fork_handoff", fork_handoff),
+        ("images", images),
+        ("plan_mode", plan_mode),
+        ("subagent_stop", subagent_stop),
+        ("history_hide", history_hide),
+        ("hooks", hooks),
+        ("skill_switches", skill_switches),
+        ("mcp_sse", mcp_sse),
+        ("cli_memory", !matches!(cli_memory, CliMemory::Unknown)),
+        ("official_login", official_login),
+        ("identity_verification", identity_verification),
+        ("isolated_multi_profile", isolated_multi_profile),
+        ("individual_logout", individual_logout),
+        ("concurrent_multi_account", concurrent_multi_account),
+        ("per_account_usage_source", per_account_usage_source),
+        ("latest_version_check", latest_version_check),
+        ("reasoning_effort", descriptor.models.reasoning_effort),
+        (
+            "visual_decision",
+            descriptor.models.visual_decision == VisualDecisionSupport::EveryModel,
+        ),
+        (
+            "quota_refresh",
+            descriptor.quota_refresh == QuotaRefreshPolicy::AutomaticProbe,
+        ),
+        (
+            "reports_compaction",
+            descriptor.instructions.reports_compaction,
+        ),
+        ("cli_sync", descriptor.cli_sync.is_some()),
+        (
+            "skill_transport",
+            provider.skill_transport() != SkillTransport::Host,
+        ),
+        (
+            "session_work_tools_mcp",
+            provider.supports_session_work_tools_mcp(),
+        ),
+        (
+            "todo_scoped_mcp",
+            provider.todo_tracking_capability().scoped_mcp,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, open)| !open)
+    .map(|(capability, _)| capability)
+    .collect()
+}
+
+fn capability_gap_problems(list: &str) -> Vec<String> {
+    let closed: BTreeSet<(&str, &str)> = SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| {
+            closed_capabilities(provider)
+                .into_iter()
+                .map(move |capability| (provider.id(), capability))
+        })
+        .collect();
+    let mut listed = BTreeSet::new();
+    let mut problems = Vec::new();
+    for line in list.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        match fields[..] {
+            [provider, capability, issue]
+                if issue
+                    .strip_prefix('#')
+                    .is_some_and(|number| number.parse::<u32>().is_ok()) =>
+            {
+                listed.insert((provider, capability));
+            }
+            _ => problems.push(format!("not `<provider> <capability> #<issue>`: {line}")),
+        }
+    }
+    problems.extend(closed.difference(&listed).map(|(provider, capability)| {
+        format!("{provider} {capability} is closed without an issue number")
+    }));
+    problems.extend(listed.difference(&closed).map(|(provider, capability)| {
+        format!("{provider} {capability} is not closed; remove its line")
+    }));
+    problems
+}
+
+#[test]
+fn every_closed_capability_of_every_registered_provider_names_an_issue() {
+    let unlisted: Vec<String> = [WITH_LOGIN, LOCAL]
+        .into_iter()
+        .flat_map(|provider| {
+            closed_capabilities(provider)
+                .into_iter()
+                .map(move |capability| format!("{} {capability}", provider.id()))
+        })
+        .collect();
+    let numbered: String = unlisted.iter().map(|gap| format!("{gap} #1\n")).collect();
+    let complete = format!("{CAPABILITY_GAPS}{numbered}");
+
+    assert_eq!(capability_gap_problems(&complete), Vec::<String>::new());
+
+    let found = capability_gap_problems(CAPABILITY_GAPS);
+    assert_eq!(found.len(), unlisted.len(), "{found:#?}");
+
+    let open = format!("{} supports_session_continuation", WITH_LOGIN.id());
+    assert_eq!(
+        capability_gap_problems(&format!("{complete}{open} #1\n")),
+        [format!("{open} is not closed; remove its line")]
+    );
+}
 
 #[tokio::test]
 async fn a_provider_without_a_login_is_ready_once_installed_and_never_offers_a_login_command() {

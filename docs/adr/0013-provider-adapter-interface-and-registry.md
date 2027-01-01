@@ -145,6 +145,43 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 - 이 규칙은 이름을 센다. 문자열을 이어 붙여 만든 이름, 앞글자만 비교하는 코드, 은퇴한 ID(`gemini`, `cursor`)는 잡지 못한다. 줄어든 목록은 `af-adr-lint --print-provider-name-pending`으로 뽑는다.
 - 출력 형식(`TurnOutput`, `StreamDialect`)은 출력 해석에만 쓴다. 권한 플래그와 실행 인자는 출력 형식으로 고르지 않는다. 형식이 같은 새 프로바이더가 다른 CLI의 권한 우회 플래그를 물려받지 않아야 한다(`fourth_provider_e2e.rs`, `af-arch-lint`의 `agy-forbidden-flags`).
 
+### 2.9 닫힌 능력은 이슈 번호와 함께만 둔다 (2027-01-01, `#5018`)
+
+모든 프로바이더에서 모든 기능이 똑같이 동작해야 한다(소유자 지시, `#5019`). 닫힌 칸은 허용된 차이가 아니라 할 일이다.
+
+- 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/tests/fourth_provider/missing_features.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 번호가 없는 줄이 있으면 실패한다. 이 시험은 `tools/check-adr-ci.sh` Stage 8에서 돈다.
+- 새 프로바이더를 등록하면 시험을 고치지 않아도 그 프로바이더까지 검사한다. `Capabilities`나 `ProviderAccountCapabilities`에 필드를 더하면 이 시험이 컴파일되지 않는다. 그때 기능인지 성질인지 정한다.
+- 칸을 여는 PR은 어댑터 값을 바꾸고 목록에서 그 줄을 뺀다. 이슈를 닫을 때 그 번호가 목록에 남아 있으면 안 된다. 이슈가 열려 있는지는 시험이 확인하지 않는다.
+
+| 능력 | 닫힘의 뜻 |
+| --- | --- |
+| 참·거짓 값(`images`, `hooks`, `mcp_sse`, 계정 능력 등) | `false` |
+| `room_routing` | `DeskMcpTools`가 아니다. 꼬리표 방식에는 방의 지난 글을 찾는 도구가 없다 |
+| `live_todo_stream`, `live_subagent_stream` | `Unsupported` |
+| `cli_memory` | `Unknown`. 휴대폰에서 받은 글을 그 프로바이더에 보내지 않는다 |
+| `visual_decision` | `EveryModel`이 아니다. 일부 모델만 되는 `ListedModels`도 닫힌 칸이다 |
+| `quota_refresh` | `AutomaticProbe`가 아니다. 눌러야만 보이는 `ManualOnly`도 닫힌 칸이다 |
+| `cli_sync` | `None` |
+| `skill_transport` | `Host` |
+| `session_work_tools_mcp`, `todo_scoped_mcp` | 세션별 작업 도구, 할 일 도구를 MCP로 붙이지 못한다 |
+
+아래 값은 기능이 아니라 성질이라 목록에 넣지 않는다.
+
+| 뺀 값 | 까닭 |
+| --- | --- |
+| `bot_routing` | 1:1 봇의 결정을 받는 방법이다. 두 방법 모두 답과 위임을 전달한다 |
+| `auto_fallback_priority` | 후보의 순서다. 후보가 되는지는 `auto_fallback`으로 본다 |
+| `supports_isolated_bot_resume` | 봇의 문맥을 잇는 방법이다. 닫힌 쪽은 대화를 다시 넣는다(`ADR-0015`) |
+| `read_only` | `Locked`는 실행 중에 확인하고 여는 잠금이다. 정적 값만으로는 닫혔는지 모른다 |
+| `usage_mode`, `usage_tokens` | 토큰을 더하는 방식이다 |
+| `forbids_supervised_mutating_mcp` | 승인 없이 쓰는 MCP를 막는 안전 규칙이다 |
+| `opt_in_auto_update` | 공식 근거와 실측 뒤에만 여는 안전 스위치다(`CONTRACTS.md` §32.4). 지금은 모든 프로바이더가 꺼져 있다 |
+| `handoff_on_resume`, `sdk_required`, 전송 방식, 로그인 방식 | CLI를 다루는 방법을 적은 값이다 |
+
+- **못 잡는 것.** 값은 열려 있는데 실제로는 안 되는 칸은 이 시험이 찾지 못한다. 부록 A의 17단계로 실제 CLI에서 확인한다.
+- **끄는 법.** 이 검사는 시험 하나와 목록 하나뿐이고, 제품 코드는 목록을 읽지 않는다. 한 번만 건너뛰려면 시험 명령 끝에 `-- --skip every_closed_capability`를 붙인다. 건너뛴 실행은 통과 근거가 아니다.
+- **지울 조건.** 목록이 비면 목록, 시험, 그 도우미 함수 둘, 이 절을 함께 지운다. 그 뒤 새 프로바이더의 빈칸은 부록 A로만 확인한다.
+
 ### 계약·불변식
 
 - 호출부(`routes_batch*`, `session_runner.rs`, `room_runner.rs`, `setup_status.rs`, `model_discovery.rs`, `agent_instructions.rs`, `bot_chat_runner.rs` 공식 경로)에 프로바이더 ID 문자열 분기(`if id == "agy"` 등)를 두지 않는다.
@@ -187,4 +224,5 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | 14 | 배포 뒤 감시와 되돌리기 확인: 모델을 부르지 않으므로 추가 구현 0건이 목표다. 프로바이더나 모델 이름 분기가 없어야 한다 | 담당 `#2568`, `#2569`(`SupportedProvider::ALL`을 순회해 상태, INBOX, `gh` 인자가 같은지 보는 시험은 두 이슈에서 만든다) |
 | 15 | 처음 보는 프로바이더 경로 확인 | 시험 전용 프로바이더 두 개(기능 `synthetic-provider`, 기본 꺼짐). `synthetic`은 로그인이 있고, `synthetic-local`은 로그인·요금·구독 한도·MCP·도구 호출이 없다. 시험 `server-rs/crates/af-desk-server/tests/fourth_provider_e2e.rs`가 등록, 스냅샷, 허용 목록, 첫 답변과 "없음" 표시를 확인한다. 다른 기능의 시험은 `server-rs/crates/af-desk-server/tests/fourth_provider/`에 파일 하나와 `mod.rs`의 `mod` 한 줄로 더한다. 새 `match` 자리가 생기면 이 기능을 켠 빌드가 먼저 실패한다 |
 | 16 | 통과 기준 확인 | `cargo test -p af-desk-db`, `-p af-desk-server --lib`, `provider_conformance` ①~⑥, 기존 회귀 테스트, `cargo clippy -- -D warnings`, `sh tools/lint-diff.sh --staged` 전부 통과 |
+| 17 | 닫힌 칸마다 이슈를 단다. 값이 열린 칸은 실제 CLI로 한 번씩 확인한다: 팀 실행(팀원 표시, 한 명만 멈추기, 전체 취소), 서버 재시작 뒤 이어 하기, 실시간 승인(허용과 거절), 사용량(팀원까지 더한 토큰과 남은 한도), 도구 없는 실행에서 도구가 실제로 막히는지, 추론 강도 목록이 비어 있지 않은지, 읽기 전용의 웹 검색, `read_only`가 `Locked`이면 잠금이 실제로 열리는지 | 닫힌 칸은 `every_closed_capability_of_every_registered_provider_names_an_issue`(`§2.9`)가 잡는다. 실제 CLI 확인은 자동 시험과 CI에 넣지 않는다. 소유자 승인이 기록된 이슈에서 칸마다 한 번만 하고 결과를 PR에 적는다 |
 | 별도 (직접 API) | 직접 API 런타임(`anthropic-messages`, `openai-responses`, `google-generate-content`)은 `SupportedProvider`가 아니다(`§2.4`, `CONTRACTS.md §26.6`). CLI 종료 훅·읽기 전용 스킬 폴더 대상에서 제외하고, 자동 완료 검사 재시도는 요금이 드는 호출이므로 별도 승인 없이 시작하지 않는다 | 표지 `direct_api_production_capabilities_fail_closed_without_probe_and_open_when_ready`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs`)·`t8_direct_api_runtime_capabilities_track_dependencies_and_vault`(`server-rs/crates/af-desk-server/tests/capability_contract.rs`), 사용량 예약·정산·자동 재시도 금지 `direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_usd`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs`)·`direct_api_redirect_and_post_dispatch_failures_retain_ceiling_without_retry`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs`), 서버 쪽 완료 검사 미재시도는 `#2526`(활성화 순서 `#2420`·`#2421`) |
