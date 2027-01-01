@@ -325,6 +325,7 @@ fn launch_without_tools(provider: SupportedProvider, request: &TurnRequest<'_>) 
             env_remove: request.account_env.env_remove.clone(),
             login_guard: LoginDirGuard::for_turn(provider, request.isolation, true),
             settings_at: None,
+            write_boundary: Default::default(),
         },
         dialect: StreamDialect::ClaudeStreamJson,
         startup_timeout: StartupTimeout::Standard,

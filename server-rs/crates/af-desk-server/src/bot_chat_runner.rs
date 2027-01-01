@@ -195,6 +195,7 @@ fn legacy_readonly_subagent_invocation(
         env_remove: Vec::new(),
         login_guard: LoginDirGuard::Unguarded,
         settings_at: None,
+        write_boundary: Default::default(),
     }
 }
 
@@ -13389,6 +13390,7 @@ done
             env_remove: Vec::new(),
             login_guard: Default::default(),
             settings_at: None,
+            write_boundary: Default::default(),
         };
         let output = run_legacy_readonly_subagent_one_shot(
             &cli,

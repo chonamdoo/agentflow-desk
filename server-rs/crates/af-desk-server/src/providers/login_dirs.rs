@@ -51,6 +51,13 @@ impl LoginDirRule {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WriteBoundary {
+    #[default]
+    Standard,
+    BotWorkspace,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LoginDirGuard {
     #[default]
     Wrapper,
@@ -212,8 +219,19 @@ impl LoginDirs {
     }
 
     pub fn wrapper_command(&self, writable: &[PathBuf]) -> Option<(&'static str, Vec<String>)> {
+        self.wrapper_command_for_boundary(writable, WriteBoundary::Standard, Path::new("/"))
+            .ok()
+            .flatten()
+    }
+
+    pub fn wrapper_command_for_boundary(
+        &self,
+        writable: &[PathBuf],
+        boundary: WriteBoundary,
+        cwd: &Path,
+    ) -> Result<Option<(&'static str, Vec<String>)>, String> {
         if !cfg!(target_os = "macos") {
-            return None;
+            return Ok(None);
         }
         let mut profile = String::from("(version 1)(allow default)");
         let mut params = Vec::new();
@@ -223,7 +241,7 @@ impl LoginDirs {
             params.push(format!("{name}={}", dir.display()));
             name
         };
-        if !writable.is_empty() {
+        if boundary == WriteBoundary::BotWorkspace || !writable.is_empty() {
             profile.push_str("(deny file-write*)");
         }
         for dir in writable {
@@ -249,10 +267,61 @@ impl LoginDirs {
             ));
         }
         profile.push_str(&reopened);
+        if boundary == WriteBoundary::BotWorkspace {
+            let root = resolved(cwd);
+            if !root.is_absolute() {
+                return Err("봇 작업 폴더 경로가 절대 경로가 아닙니다".to_string());
+            }
+            for name in crate::workspace_isolation::BOT_PROTECTED_PATH_NAMES {
+                let regex = sbpl_protected_name_regex(&root, name)?;
+                profile.push_str(&format!("(deny file-write* (regex #\"{regex}\"))"));
+            }
+        }
         params.push("-p".to_string());
         params.push(profile);
-        Some((SANDBOX_EXEC_BIN, params))
+        Ok(Some((SANDBOX_EXEC_BIN, params)))
     }
+}
+
+fn sbpl_protected_name_regex(root: &Path, name: &str) -> Result<String, String> {
+    let raw = root.to_string_lossy();
+    if raw.contains(['"', '\0', '\n', '\r']) {
+        return Err(
+            "봇 작업 폴더 경로에 샌드박스 규칙으로 표현할 수 없는 문자가 있습니다".to_string(),
+        );
+    }
+    let trimmed = raw.trim_end_matches('/');
+    let mut regex = String::from("^");
+    if !trimmed.is_empty() {
+        for ch in trimmed.chars() {
+            if matches!(
+                ch,
+                '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
+            ) {
+                regex.push('\\');
+            }
+            regex.push(ch);
+        }
+    }
+    regex.push_str("(/.*)?/");
+    for ch in name.chars() {
+        if ch.is_ascii_alphabetic() {
+            regex.push('[');
+            regex.push(ch.to_ascii_lowercase());
+            regex.push(ch.to_ascii_uppercase());
+            regex.push(']');
+        } else {
+            if matches!(
+                ch,
+                '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
+            ) {
+                regex.push('\\');
+            }
+            regex.push(ch);
+        }
+    }
+    regex.push_str("(/|$)");
+    Ok(regex)
 }
 
 pub fn registered_provider_home_env_vars() -> Vec<(&'static str, bool)> {
@@ -497,6 +566,7 @@ pub struct LoginDenyRun<'a> {
     pub env_remove: &'a [String],
     pub inherits_env: bool,
     pub cwd: &'a Path,
+    pub write_boundary: WriteBoundary,
 }
 
 pub fn wrapped_binary(command: &std::process::Command) -> Option<PathBuf> {
@@ -521,14 +591,17 @@ impl LoginDenyRun<'_> {
 
     pub fn workspace_write_dirs(&self, config_dir: Option<PathBuf>) -> Vec<PathBuf> {
         let cwd = resolved(self.cwd);
-        let git_dir = cwd
-            .ancestors()
-            .find(|dir| dir.join(".git").exists())
-            .map(|repo| {
-                super::codex_login_dirs::main_checkout(repo)
-                    .unwrap_or_else(|| repo.to_path_buf())
-                    .join(".git")
-            });
+        let git_dir = (self.write_boundary != WriteBoundary::BotWorkspace)
+            .then(|| {
+                cwd.ancestors()
+                    .find(|dir| dir.join(".git").exists())
+                    .map(|repo| {
+                        super::codex_login_dirs::main_checkout(repo)
+                            .unwrap_or_else(|| repo.to_path_buf())
+                            .join(".git")
+                    })
+            })
+            .flatten();
         let temp_dir = self
             .env_value("TMPDIR")
             .map_or_else(std::env::temp_dir, PathBuf::from);
@@ -924,6 +997,7 @@ done
                             env_remove: &spec.env_remove,
                             inherits_env: false,
                             cwd: &cwd,
+                            write_boundary: spec.write_boundary,
                         };
                         let is_acp = matches!(turn, TurnTransport::AcpSession { .. });
                         assert!(closes_by_itself(rule, is_acp, &spec.args, &run), "{label}");
@@ -1117,6 +1191,53 @@ done
                         };
                         assert!(writes("project/inside").await, "{label}");
                         assert!(!writes("outside").await, "{label}");
+                        if policy == TurnPermissionPolicy::BotWorkspaceWrite {
+                            std::fs::create_dir_all(stage.at("project/.git")).expect("mkdir .git");
+                            std::fs::create_dir_all(stage.at("project/.agent-flow"))
+                                .expect("mkdir .agent-flow");
+                            std::fs::create_dir_all(stage.at("project/sub/.git"))
+                                .expect("mkdir sub/.git");
+                            std::fs::create_dir_all(stage.at("project/sub/.agent-flow"))
+                                .expect("mkdir sub/.agent-flow");
+                            assert!(writes("project/.gitignore").await, "{label} .gitignore");
+                            assert!(!writes("project/.git/config").await, "{label} .git/config");
+                            assert!(
+                                !writes("project/.agent-flow/state").await,
+                                "{label} .agent-flow/state"
+                            );
+                            assert!(
+                                !writes("project/sub/.git/HEAD").await,
+                                "{label} sub/.git/HEAD"
+                            );
+                            assert!(
+                                !writes("project/sub/.agent-flow/x").await,
+                                "{label} sub/.agent-flow/x"
+                            );
+                            let dirs = LoginDirs::for_data_dir(&stage.at("data"));
+                            let quoted = stage.at("ws\"quoted");
+                            assert!(
+                                dirs.wrapper_command_for_boundary(
+                                    &[quoted.clone()],
+                                    WriteBoundary::BotWorkspace,
+                                    &quoted,
+                                )
+                                .is_err()
+                                    || !cfg!(target_os = "macos")
+                            );
+                            let repo_ws = stage.at("repo-ws");
+                            std::fs::create_dir_all(repo_ws.join(".git")).expect("mkdir repo .git");
+                            let bot_run = LoginDenyRun {
+                                dirs: &dirs,
+                                settings_at: None,
+                                env: &spec.env,
+                                env_remove: &[],
+                                inherits_env: false,
+                                cwd: &repo_ws,
+                                write_boundary: WriteBoundary::BotWorkspace,
+                            };
+                            let repo_git = resolved(&repo_ws.join(".git"));
+                            assert!(!bot_run.workspace_write_dirs(None).contains(&repo_git));
+                        }
                     }
                     let output = stage
                         .cli
@@ -1383,6 +1504,7 @@ done
                     )]),
                     env_remove: Vec::new(),
                     login_guard: guard,
+                    write_boundary: WriteBoundary::default(),
                 };
                 let output = stage
                     .cli

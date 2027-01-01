@@ -411,6 +411,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         let outcome = if refused {
             select_permission(params, &REJECT_ONCE_ONLY)
         } else if self.asks_user
+            && policy != TurnPermissionPolicy::BotWorkspaceWrite
             && let Some(approval) = &self.state.tool_approval
         {
             let (_, tool_name, _, tool_input) =
@@ -1223,6 +1224,24 @@ where
             )
         })?
         .map(|dir| dir.display().to_string());
+    if plan.permission_policy == TurnPermissionPolicy::BotWorkspaceWrite {
+        if ask_hook_dir.is_none() {
+            return Err(CliTurnError::new(
+                crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                format!(
+                    "{LABEL} 봇 작업 폴더 쓰기 경계를 적용할 승인 질문 훅 경로가 없어 시작하지 않았습니다."
+                ),
+            ));
+        }
+        if cfg!(target_os = "macos") && wrapped.is_none() {
+            return Err(CliTurnError::new(
+                crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                format!(
+                    "{LABEL} 봇 작업 폴더 쓰기 경계 샌드박스가 적용되지 않아 시작하지 않았습니다."
+                ),
+            ));
+        }
+    }
     let reap_grace = pgid_reap_grace_duration();
     let AcpProcess {
         mut child,
@@ -2006,5 +2025,93 @@ mod tests {
             let error = turn.finish(stop).err().expect("nothing was answered");
             assert_eq!(error.code, "tool_denied", "{stop}");
         }
+    }
+
+    #[tokio::test]
+    async fn bot_workspace_write_enforces_boundary_even_with_asks_user_and_fails_closed_without_guard()
+     {
+        let root = std::env::temp_dir().join(format!("af-grok-bww-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(ws.join(".agent-flow")).expect("mkdir .agent-flow");
+        std::fs::create_dir_all(ws.join("sub/.git")).expect("mkdir sub/.git");
+        let (_db, approval, _session_id) =
+            seed_supervised_tool_approval_context("turn-grok-bww", &ws);
+        let (_, _, mut turn) = start(TurnPermissionPolicy::BotWorkspaceWrite, Some(approval), &ws);
+        turn.asks_user = true;
+        turn.state.capture_updates = true;
+        turn.state.session_id = Some("lead".to_string());
+        for (kind, path, expected) in [
+            ("edit", ws.join("ok.txt").display().to_string(), "once"),
+            ("edit", root.join("outside.txt").display().to_string(), "no"),
+            ("edit", ws.join(".git/config").display().to_string(), "no"),
+            (
+                "edit",
+                ws.join(".agent-flow/state").display().to_string(),
+                "no",
+            ),
+            ("edit", ws.join("sub/.git/HEAD").display().to_string(), "no"),
+            ("edit", ws.join(".GIT/config").display().to_string(), "no"),
+            ("execute", ws.join("ok.txt").display().to_string(), "no"),
+        ] {
+            let params = json!({
+                "sessionId": "lead",
+                "toolCall": {
+                    "toolCallId": "call-bww",
+                    "kind": kind,
+                    "title": "tool",
+                    "rawInput": { "file_path": path },
+                },
+                "options": [
+                    { "optionId": "once", "kind": "allow_once" },
+                    { "optionId": "no", "kind": "reject_once" },
+                ],
+            });
+            let reply = turn
+                .judge_permission(&json!(1), &params)
+                .expect("BotWorkspaceWrite must decide without asking a person");
+            assert_eq!(reply["optionId"], expected, "{kind} {path}");
+        }
+
+        let marker = root.join("spawned");
+        let fake = root.join("fake-grok.sh");
+        std::fs::write(&fake, format!("#!/bin/sh\n: > '{}'\n", marker.display())).expect("script");
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        let mut plan = plan(ToolProfile::WriteWorker);
+        plan.permission_policy = TurnPermissionPolicy::BotWorkspaceWrite;
+        let err = run_turn(
+            Command::new(&fake),
+            AcpTurnRequest {
+                plan: &plan,
+                cwd: &ws,
+                heartbeat_interval: Duration::from_secs(60),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                cancel_rx: None,
+                launch_gate: None,
+                tool_approval: None,
+                live_progress: None,
+                sandbox_host: None,
+                clear_inherited_env: false,
+                auth_records: &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(
+                ),
+                chat_id: None,
+                cli_process_tracker: None,
+                expected_session_identity: None,
+                disabled_providers: &[],
+            },
+            SessionRules {
+                system_prompt: None,
+                asks_user: false,
+            },
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("BotWorkspaceWrite without guard must fail closed");
+        assert!(!marker.exists(), "must not spawn without guard: {err:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

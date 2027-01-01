@@ -8211,6 +8211,7 @@ mod file_stream_tests {
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
                 settings_at: None,
+                write_boundary: Default::default(),
             };
             let actual = crate::providers::drivers::run_one_shot(
                 &cli,

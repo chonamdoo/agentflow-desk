@@ -4972,6 +4972,7 @@ async fn record_spawned_conflict_reaps_child_group_and_fails_closed() {
                 false,
             ),
             settings_at: None,
+            write_boundary: Default::default(),
         },
         dialect: StreamDialect::ClaudeStreamJson,
         startup_timeout: StartupTimeout::Standard,

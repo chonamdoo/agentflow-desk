@@ -1526,6 +1526,7 @@ impl TurnLauncher for CodexAdapter {
                     request.permission.policy() != TurnPermissionPolicy::FullBypass,
                 ),
                 settings_at: None,
+                write_boundary: Default::default(),
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -2562,6 +2563,7 @@ pub(crate) async fn unarchive_codex_thread(
         env_remove: account_env.env_remove.clone(),
         login_guard: LoginDirGuard::Unguarded,
         settings_at: None,
+        write_boundary: Default::default(),
     });
     let ids = vec![thread_id.to_string()];
     if let Ok(outcome) =
@@ -2578,6 +2580,7 @@ pub(crate) async fn unarchive_codex_thread(
         env_remove: account_env.env_remove.clone(),
         login_guard: LoginDirGuard::Unguarded,
         settings_at: None,
+        write_boundary: Default::default(),
     });
     let out = tokio::time::timeout(Duration::from_secs(10), unarchive_cmd.output())
         .await
@@ -2609,6 +2612,7 @@ pub(crate) async fn archive_codex_thread(
         env_remove: account_env.env_remove.clone(),
         login_guard: LoginDirGuard::Unguarded,
         settings_at: None,
+        write_boundary: Default::default(),
     });
     let ids = vec![thread_id.to_string()];
     match set_codex_threads_archived(rpc_cmd, &ids, true, CODEX_ARCHIVE_RPC_TIMEOUT).await {

@@ -1137,6 +1137,7 @@ mod tests {
                     env_remove: Vec::new(),
                     login_guard: crate::providers::login_dirs::LoginDirGuard::Unguarded,
                     settings_at: None,
+                    write_boundary: Default::default(),
                 },
                 dialect: crate::providers::StreamDialect::CodexJsonl,
                 startup_timeout: crate::providers::StartupTimeout::Standard,
