@@ -33,6 +33,11 @@ if command -v git >/dev/null 2>&1; then
   fi
 fi
 
+if [ -n "${AF_BIN:-}" ] && { [ ! -f "$AF_BIN" ] || [ ! -x "$AF_BIN" ]; }; then
+  echo "Error: AF_BIN is not an executable file: $AF_BIN" >&2
+  exit 1
+fi
+
 python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$MANIFEST"
 python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --profile dist --manifest-path "$SERVER_MANIFEST" --offline --locked
 if [ -z "${AF_BIN:-}" ]; then

@@ -1078,10 +1078,18 @@ class CoreWorkspace(unittest.TestCase):
             real = os.path.realpath(root / "core")
             self.assertEqual(json.loads(seen.read_text()), [real, None, f"{real}/target/.af-dev-check"])
 
-    def test_core_crate_changes_select_only_those_crates(self):
-        steps, info = API["select_changed"](["core/crates/af-git/src/lib.rs", "core/tests/conftest.py"])
-        self.assertEqual(steps[-1], ("core", ["-p", "af-git"]))
-        self.assertIn("core/tests/conftest.py", info["full_reasons"])
+    def test_core_changes_select_the_crates_that_use_them(self):
+        changed = ["core/crates/af-git/src/lib.rs", "core/assets/skills/qa/SKILL.md", "core/tests/conftest.py",
+                   "core/assets/schemas/review-verdict.schema.json"]
+        for files, users, others in [(changed[:1], {"af-git", "af-cli"}, {"af-decl"}),
+                                     (changed[1:2], {"af-install", "af-cli"}, {"af-git", "af-review"}),
+                                     (changed[3:], {"af-install", "af-review", "af-cli"}, {"af-git"})]:
+            steps, info = API["select_changed"](files)
+            self.assertEqual(steps[-1][0], "core")
+            self.assertLessEqual(users, set(steps[-1][1]))
+            self.assertFalse(others & set(steps[-1][1]))
+            self.assertEqual(info["full_reasons"], files)
+        self.assertIn(changed[2], API["select_changed"](changed)[1]["full_reasons"])
 
 
 class ReadsMatchBuildInputs(unittest.TestCase):

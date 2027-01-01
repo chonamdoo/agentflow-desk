@@ -284,3 +284,15 @@ fn deleting_the_list_fails_on_staged_diff() {
         "{hits:?}"
     );
 }
+
+#[test]
+fn core_files_are_checked_only_by_full_path() {
+    let repo = TempRepo::new();
+    repo.write("core/src/a.rs", "fn core() {}\n");
+    repo.write("core/AGENTS.md", "See `gone.rs:9`.\n");
+    repo.write(DOC, "See `a.rs:2` and `core/src/a.rs:1`.\n");
+    repo.stage();
+    assert_eq!(repo.repo_hits(), Vec::new());
+    repo.write(DOC, "See `core/src/a.rs:5`.\n");
+    assert_eq!(repo.repo_hits().len(), 1);
+}

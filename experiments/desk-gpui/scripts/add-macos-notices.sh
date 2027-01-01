@@ -77,6 +77,7 @@ set -- \
   --require-licenses \
   --target "$TARGET" \
   --app-root "$WEB_APP_ROOT" \
+  --agentflow-dir "$REPO_ROOT/core" \
   --out "$TMP_NOTICES" \
   --cargo-manifest "$REPO_ROOT/experiments/desk-gpui/Cargo.toml" \
   --cargo-manifest "$REPO_ROOT/server-rs/Cargo.toml" \
