@@ -1359,7 +1359,7 @@ fn as_lines(rows: &[Value]) -> String {
 
 #[cfg(unix)]
 const RECORDED_TEAM_CLI: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time, uuid
+import json, os, signal, sys, time, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1370,13 +1370,27 @@ provider = (here / "provider").read_text()
 def send(row):
     print(json.dumps(row), flush=True)
 
-if provider in ("codex", "claude"):
-    for row in team["stream"]:
-        send(row)
-    for name, text in team.get("late", {}).items():
-        time.sleep(0.3)
+def append(rows):
+    for name, text in rows.items():
         with (Path(os.environ["HOME"]) / name).open("a") as out:
             out.write(text)
+
+def write_last_rows(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(0.5)
+    append(team["on_stop"])
+    os._exit(0)
+
+if provider in ("codex", "claude"):
+    if "on_stop" in team:
+        signal.signal(signal.SIGTERM, write_last_rows)
+    for row in team["stream"]:
+        send(row)
+    while "on_stop" in team:
+        signal.pause()
+    for name, text in team.get("late", {}).items():
+        time.sleep(0.3)
+        append({name: text})
     sys.exit(0)
 
 def flag(name, default):
@@ -1498,7 +1512,7 @@ struct RecordedTeam {
 
 #[cfg(unix)]
 impl RecordedTeam {
-    async fn start(provider: &str, recording: &Value, words: &str, env: &[(&str, &str)]) -> Self {
+    fn prepare(provider: &str, recording: &Value) -> PathBuf {
         let root = unique_temp_dir(&format!("team-{provider}"));
         for dir in ["lock", "data", "work", "bin"] {
             fs::create_dir_all(root.join(dir)).expect("server dir");
@@ -1508,15 +1522,22 @@ impl RecordedTeam {
         fs::write(root.join("bin/recording.json"), recording.to_string()).expect("recording");
         fs::write(root.join("bin/provider"), provider).expect("provider");
         write_team_records(&root, provider, recording);
+        root
+    }
+
+    async fn start(provider: &str, recording: &Value, words: &str, env: &[(&str, &str)]) -> Self {
+        let root = Self::prepare(provider, recording);
+        Self::open(root, provider, json!({"text": words}), env).await
+    }
+
+    async fn open(root: PathBuf, provider: &str, mut ask: Value, env: &[(&str, &str)]) -> Self {
+        ask["provider"] = json!(provider);
+        ask["cwd"] = json!(root.join("work"));
+        let cli = root.join("bin/fake-team-cli");
         let (server, port) = spawn_subagent_server_with_env(&root, &cli, env).await;
-        let (status, created) = http_req(
-            port,
-            Method::POST,
-            "/api/sessions",
-            Some(json!({"provider": provider, "text": words, "cwd": root.join("work")})),
-        )
-        .await
-        .expect("start team turn");
+        let (status, created) = http_req(port, Method::POST, "/api/sessions", Some(ask))
+            .await
+            .expect("start team turn");
         assert_eq!(status, StatusCode::CREATED, "{provider}: {created}");
         let sid = created["sessionId"].as_str().expect("session").to_string();
         Self {
@@ -1542,13 +1563,16 @@ impl RecordedTeam {
         }
     }
 
+    async fn post(&self, action: &str, body: Value) {
+        let path = format!("/api/sessions/{}/{action}", self.sid);
+        let (status, answer) = http_req(self.port, Method::POST, &path, Some(body))
+            .await
+            .expect("session action");
+        assert!(status.is_success(), "{action}: {answer}");
+    }
+
     async fn say(&self, words: &str) {
-        let path = format!("/api/sessions/{}/messages", self.sid);
-        let (status, answer) =
-            http_req(self.port, Method::POST, &path, Some(json!({"text": words})))
-                .await
-                .expect("next message");
-        assert!(status.is_success(), "{answer}");
+        self.post("messages", json!({"text": words})).await;
     }
 
     async fn restart(&mut self, env: &[(&str, &str)]) {
@@ -2796,6 +2820,92 @@ async fn each_turn_keeps_its_own_part_of_a_teammate_record() {
             assert_eq!(status, StatusCode::OK);
             let (status, gone) = team.original(&linked[2]).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+        }
+        team.stop().await;
+    }
+
+    let codex = &recorded["codex"];
+    let again = second_answer("codex", "gpt-6.3-astra");
+    let total_tokens = |rows: &str| {
+        rows.lines()
+            .filter_map(|row| {
+                let row: Value = serde_json::from_str(row).expect("record row");
+                row["payload"]["info"]["total_token_usage"]["total_tokens"].as_u64()
+            })
+            .next_back()
+    };
+    let full = team_records("codex", codex);
+    let record_of = |answer: &str| {
+        let found = full.iter().find(|(_, rows)| rows.contains(answer));
+        found.expect("teammate record").clone()
+    };
+    let ((alpha, alpha_rows), (beta, beta_rows)) = (record_of("20195"), record_of("21588"));
+    let seen_rows = alpha_rows
+        .match_indices('\n')
+        .map(|(at, _)| at + 1)
+        .find(|end| total_tokens(&alpha_rows[..*end]).is_some())
+        .expect("first token row");
+    let mut stopped = codex.clone();
+    stopped["rollouts"] = json!({});
+    let stream = stopped["stream"].as_array_mut().expect("stream");
+    let waits = stream.iter().position(|row| row["item"]["id"] == "item_4");
+    stream.truncate(waits.expect("first wait"));
+    let slow_to_read = "{}\n".repeat(3_000_000);
+    let unseen = format!("{slow_to_read}{}", &alpha_rows[seen_rows..]);
+    stopped["on_stop"] = json!({&alpha: unseen, &beta: beta_rows});
+    let mut next = codex.clone();
+    next["late"] = json!({&alpha: as_lines(&again), &beta: as_lines(&again)});
+
+    for (autonomy, stop, message) in [
+        ("full", Some("interrupt"), json!({"text": "next"})),
+        (
+            "read_only",
+            None,
+            json!({"text": "next", "whenBusy": "interrupt"}),
+        ),
+    ] {
+        let team = RecordedTeam::prepare("codex", &stopped);
+        for (path, rows) in [(&alpha, &alpha_rows[..seen_rows]), (&beta, "")] {
+            let path = team.join(path);
+            fs::create_dir_all(path.parent().expect("record dir")).expect("record dir");
+            if !rows.is_empty() {
+                fs::write(path, rows).expect("first rows");
+            }
+        }
+        let ask = json!({"text": "start", "autonomy": autonomy});
+        let patient = [("AFDESK_CANCEL_TIMEOUT_MS", "5000")];
+        let team = RecordedTeam::open(team, "codex", ask, &patient).await;
+        let running = team.wait_until(|snap| team_cards(snap).len() == 2).await;
+        let seen = team_cards(&running);
+        let early = total_tokens(&alpha_rows[..seen_rows]);
+        assert_eq!(seen[0]["stats"]["totalTokens"].as_u64(), early, "{seen:?}");
+        assert_eq!(seen[1]["stats"], Value::Null, "{seen:?}");
+
+        fs::write(team.root.join("bin/recording.json"), next.to_string()).expect("recording");
+        if let Some(action) = stop {
+            team.post(action, json!({})).await;
+        }
+        team.post("messages", message).await;
+        let snap = team.turn_end(2).await;
+        assert_eq!(snap["turns"][0]["status"], "interrupted", "{snap}");
+        let cards = team_cards(&snap);
+        assert_eq!(cards.len(), 4, "{cards:?}");
+        for (at, rows, answer) in [(0, &alpha_rows, "20195"), (1, &beta_rows, "21588")] {
+            let (last, new) = (&cards[at], &cards[at + 2]);
+            let total = total_tokens(rows).expect("last token row");
+            assert_eq!(last["status"], "cancelled", "{last}");
+            assert_eq!(last["stats"]["totalTokens"], total, "{last}");
+            assert_eq!(new["status"], "completed", "{new}");
+            assert_eq!(new["stats"]["totalTokens"], 36_564 - total, "{new}");
+            for (card, own, other) in [
+                (last, answer, "SECOND-ANSWER"),
+                (new, "SECOND-ANSWER", answer),
+            ] {
+                let (status, original) = team.original(card).await;
+                assert_eq!(status, StatusCode::OK, "{original}");
+                let text = original["text"].as_str().expect("original text");
+                assert!(text.contains(own) && !text.contains(other), "{text}");
+            }
         }
         team.stop().await;
     }

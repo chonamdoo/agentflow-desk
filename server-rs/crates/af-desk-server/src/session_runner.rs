@@ -9898,18 +9898,7 @@ async fn run_gated_session_turn_attempt(
             )
         });
     let team_records = match team_records {
-        Some(records) => {
-            match earlier_teammate_records(ctx.db, ctx.session_id, ctx.turn_id).await {
-                Ok(earlier) => Some(records.after(earlier)),
-                Err(err) => {
-                    eprintln!(
-                        "Teammate records stay closed for {}:{}: {err}",
-                        ctx.session_id, ctx.turn_id
-                    );
-                    None
-                }
-            }
-        }
+        Some(records) => follow_after_earlier_turns(ctx, records).await,
         None => None,
     };
     let (live_progress_tx, live_progress_handle, handled) =
@@ -10227,6 +10216,39 @@ fn parse_persisted_subagent_stats(val: &Value) -> Option<NormalizedSubagentStats
         duration_ms: val.get("durationMs").and_then(Value::as_u64),
     };
     if stats.is_empty() { None } else { Some(stats) }
+}
+
+struct FollowedTeam {
+    records: LiveTeamRecords,
+    settling: tokio::sync::OwnedMutexGuard<()>,
+}
+
+async fn follow_after_earlier_turns(
+    ctx: &GatedSessionAttemptCtx<'_>,
+    records: LiveTeamRecords,
+) -> Option<FollowedTeam> {
+    let closed = |reason: &str| {
+        eprintln!(
+            "Teammate records stay closed for {}:{}: {reason}",
+            ctx.session_id, ctx.turn_id
+        );
+    };
+    let earlier_turn_settles = ctx.cancel_timeout + LIVE_PROGRESS_DRAIN_TIMEOUT;
+    let lock = ctx.state.team_record_lock(ctx.session_id);
+    let Ok(settling) = tokio::time::timeout(earlier_turn_settles, lock.lock_owned()).await else {
+        closed("the earlier turn has not settled");
+        return None;
+    };
+    match earlier_teammate_records(ctx.db, ctx.session_id, ctx.turn_id).await {
+        Ok(earlier) => Some(FollowedTeam {
+            records: records.after(earlier),
+            settling,
+        }),
+        Err(err) => {
+            closed(&err.to_string());
+            None
+        }
+    }
 }
 
 async fn earlier_teammate_records(
@@ -10800,27 +10822,31 @@ impl LiveTurnProgressProjector {
         }
     }
 
-    async fn settle_teammate_record(
+    async fn settle_ended_teammate(
         &self,
         db: &Arc<DeskDb>,
-        child_id: &str,
-        record: TeamRecordRef,
+        realtime: &Arc<Batch4State>,
+        event: NormalizedProgressEvent,
         report: &mut LiveProgressDrainReport,
     ) {
-        let child_thread_id =
-            live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, child_id);
-        let item_id = match self.subagents.get(&child_thread_id) {
-            Some(entry) if entry.phase == LiveSubagentPhase::Ended => entry.item_id.clone(),
-            _ => return,
+        let NormalizedProgressEvent::Subagent {
+            child_id,
+            stats,
+            member,
+            ..
+        } = event
+        else {
+            return;
         };
-        let sid = self.session_id.clone();
-        let settled = run_db(db, move |d| {
-            settle_teammate_record_on_db(d, &sid, &item_id, &record)
-        })
-        .await;
-        if let Err(err) = settled {
-            report.db_error_count = report.db_error_count.saturating_add(1);
-            report.last_db_error = Some(err.to_string());
+        let child_thread_id =
+            live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, &child_id);
+        if let Some(entry) = self.subagents.get(&child_thread_id) {
+            let settled = SettledTeammate {
+                item_id: entry.item_id.clone(),
+                record: member.record,
+                stats,
+            };
+            settle_teammate(db, realtime, &self.session_id, settled, report).await;
         }
     }
 
@@ -11128,6 +11154,12 @@ impl LiveTurnProgressProjector {
                     Ok(LivePersistOutcome::TurnClosed) => {
                         report.turn_closed_dropped_count =
                             report.turn_closed_dropped_count.saturating_add(1);
+                        let settled = SettledTeammate {
+                            item_id: entry.item_id.clone(),
+                            record: entry.record.clone(),
+                            stats: entry.stats.clone(),
+                        };
+                        settle_teammate(db, realtime, &self.session_id, settled, report).await;
                     }
                     Err(err) => {
                         report.db_error_count = report.db_error_count.saturating_add(1);
@@ -11139,21 +11171,89 @@ impl LiveTurnProgressProjector {
     }
 }
 
-fn settle_teammate_record_on_db(
+struct SettledTeammate {
+    item_id: String,
+    record: Option<TeamRecordRef>,
+    stats: Option<NormalizedSubagentStats>,
+}
+
+async fn settle_teammate(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    session_id: &str,
+    settled: SettledTeammate,
+    report: &mut LiveProgressDrainReport,
+) {
+    let sid = session_id.to_string();
+    match run_db(db, move |d| settle_teammate_on_db(d, &sid, &settled)).await {
+        Ok(true) => sync_db_events_and_notify(db, realtime).await,
+        Ok(false) => {}
+        Err(err) => {
+            report.db_error_count = report.db_error_count.saturating_add(1);
+            report.last_db_error = Some(err.to_string());
+        }
+    }
+}
+
+fn settle_teammate_on_db(
     db: &DeskDb,
     session_id: &str,
-    item_id: &str,
-    record: &TeamRecordRef,
-) -> Result<(), DbError> {
-    let location = record.to_wire_json().to_string();
+    settled: &SettledTeammate,
+) -> Result<bool, DbError> {
+    use af_desk_db::rusqlite::{OptionalExtension, params};
+
     db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE items SET data = json_set(data, '$.result', json(?3)) \
-             WHERE session_id = ?1 AND id = ?2 AND kind = 'subagent' \
-               AND json_extract(data, '$.result') IS NOT NULL",
-            [session_id, item_id, &location],
+        let tx = conn.unchecked_transaction()?;
+        let stored: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT thread_id, turn_id, status, data FROM items \
+                 WHERE session_id = ?1 AND id = ?2 AND kind = 'subagent' LIMIT 1",
+                params![session_id, settled.item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((thread_id, turn_id, status, data)) = stored else {
+            return Ok(false);
+        };
+        if !is_terminal_item_status_str(&status) {
+            return Ok(false);
+        }
+        let before: Value = serde_json::from_str(&data)?;
+        let mut item = before.clone();
+        if let Some(record) = &settled.record {
+            item["result"] = record.to_wire_json();
+        }
+        if let Some(stats) = settled
+            .stats
+            .as_ref()
+            .and_then(NormalizedSubagentStats::to_wire_json)
+        {
+            item["stats"] = stats;
+        }
+        if item == before {
+            return Ok(false);
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE items SET data = ?3, updated_at = ?4 WHERE session_id = ?1 AND id = ?2",
+            params![session_id, settled.item_id, item.to_string(), now],
         )?;
-        Ok(())
+        let numbers_changed = item["stats"] != before["stats"];
+        if numbers_changed {
+            let payload = json!({
+                "type": "item.completed",
+                "sessionId": session_id,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": item,
+            });
+            tx.execute(
+                "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, "agent.item.completed", payload.to_string(), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(numbers_changed)
     })
 }
 
@@ -11518,7 +11618,7 @@ struct LiveProgressConsumerCfg {
     tool_calls: LiveToolCalls,
     live_control: Option<LiveSubagentControlConfig>,
     todo_plan_config: Option<LiveTodoPlanConfig>,
-    team_records: Option<LiveTeamRecords>,
+    team_records: Option<FollowedTeam>,
 }
 
 fn spawn_live_progress_consumer(
@@ -11537,8 +11637,12 @@ fn spawn_live_progress_consumer(
         tool_calls,
         live_control,
         todo_plan_config,
-        mut team_records,
+        team_records,
     } = cfg;
+    let (mut team_records, settling) = match team_records {
+        Some(team) => (Some(team.records), Some(team.settling)),
+        None => (None, None),
+    };
     let handled = Arc::new(AtomicUsize::new(0));
     let handled_by_task = Arc::clone(&handled);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -11616,11 +11720,12 @@ fn spawn_live_progress_consumer(
         for event in team.changed {
             projector.apply(&db, &realtime, event, &mut report).await;
         }
-        for (child_id, record) in team.records {
+        for event in team.ended {
             projector
-                .settle_teammate_record(&db, &child_id, record, &mut report)
+                .settle_ended_teammate(&db, &realtime, event, &mut report)
                 .await;
         }
+        drop(settling);
         projector.send_waiting_tool_output(&db, &mut report).await;
         projector.announce_tool_calls(&db, &realtime, false).await;
         drop(projector.todo_plan_tx.take());

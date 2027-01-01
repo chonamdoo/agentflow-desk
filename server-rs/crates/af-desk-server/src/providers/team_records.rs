@@ -428,7 +428,7 @@ impl MemberRecord {
 #[derive(Default)]
 pub struct FinishedTeam {
     pub changed: Vec<NormalizedProgressEvent>,
-    pub records: Vec<(String, TeamRecordRef)>,
+    pub ended: Vec<NormalizedProgressEvent>,
 }
 
 pub struct LiveTeamRecords {
@@ -541,21 +541,17 @@ impl LiveTeamRecords {
 
     pub fn finish(mut self) -> FinishedTeam {
         let mut team = FinishedTeam::default();
-        for (child_id, mut record) in std::mem::take(&mut self.members) {
+        for mut record in std::mem::take(&mut self.members).into_values() {
             let mut event = record.last.clone();
             self.fill(&mut record, &mut event);
             let NormalizedProgressEvent::Subagent {
-                status,
-                summary,
-                member,
-                ..
+                status, summary, ..
             } = &mut event
             else {
                 continue;
             };
             if !record.is_open() {
-                team.records
-                    .extend(member.record.take().map(|found| (child_id, found)));
+                team.ended.push(event);
                 continue;
             }
             if let MemberReading::Following(followed) = &record.reading {
