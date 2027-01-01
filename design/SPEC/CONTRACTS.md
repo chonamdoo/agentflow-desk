@@ -2886,7 +2886,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 - **① 기록.** 멈춤의 뜻을 적는 칸은 `turns.stop_reason`이다(§56).
   1. 사람이나 정책이 멈추면 이 칸을 먼저 저장하고 그다음 실행을 끊는다. 멈출 대상이 여럿이면 모두 한 트랜잭션에서 저장한다. 저장하지 못했으면 실행은 끊되 멈췄다고 답하지 않는다.
-  2. 서버를 켤 때 `running`·`starting` 턴을 `interrupted`로 바꾼다. `turns.error`가 비었으면 `{"code":"server_restarted","message":…}`를 저장한다. 이미 값이 있는 `stop_reason`은 덮어쓰지 않는다(`server-rs/crates/af-desk-db/src/write_sessions.rs:2488`). 턴이 정상으로 끝나면 이 칸을 비운다.
+  2. 서버를 켤 때 `running`·`starting` 턴을 `interrupted`로 바꾼다. `turns.error`가 비었으면 `{"code":"server_restarted","message":…}`를 저장한다. 이미 값이 있는 `stop_reason`은 덮어쓰지 않는다(`server-rs/crates/af-desk-db/src/write_sessions.rs:2496`). 턴이 정상으로 끝나면 이 칸을 비운다.
   3. 사용자 중단과 한도 정지에는 `server_restarted`를 붙이지 않는다. 옛 기록은 소급하지 않는다.
 - **② 목록.** `GET /api/sessions/resumable`은 기존 보관·역할·프로젝트 조건에 더해, 실행 중 턴이 없고 `queued`가 아닌 최근 턴이 `server_restarted`인 대화를 한 번 싣는다. 이때 `status`와 `reason`은 `interrupted`다. 이어 하기 접수, 새 턴 시작, 보관이면 빠진다. 시작하지 않고 지운 대기 말은 최근 턴으로 치지 않는다.
 - **③ 예약과 시작.** 예약은 `session_restart_continues`에 대화마다 한 행이다(§20.2).
