@@ -352,6 +352,8 @@ export const enShell = {
   "approval.argsUnavailable": "Arguments unavailable",
   "approval.argsUnavailableBlock":
     "Arguments cannot be displayed, so approval is blocked. Review details or open the conversation, or deny.",
+  "approval.argsUnusedNotice":
+    "This tool does not use some of these arguments. Check the full list.",
   "approval.argsShowAll": "Show full arguments",
   "approval.openConversation": "View in conversation",
   "approval.openDetail": "Review details",

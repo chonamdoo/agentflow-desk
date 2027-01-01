@@ -180,6 +180,8 @@ for step in steps:
     inner = resp.get("response", {}).get("response", {})
     behavior = inner.get("behavior", "deny")
     if behavior == "allow":
+        with open(__ARGV_LOG__ + ".updated", "a", encoding="utf-8") as uf:
+            uf.write(json.dumps(inner.get("updatedInput")) + "\n")
         if marker:
             with open(marker, "w", encoding="utf-8") as mf:
                 mf.write("executed:" + req_id)
@@ -1326,6 +1328,10 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     let bash_denied_marker = markers.join("mobile_bash_denied.marker");
     let bash_desktop_marker = markers.join("desktop_bash_approved.marker");
     let argv_log = stage.join("mobile_argv.json");
+    let fake_secret = "ghp_fixture4951fixture4951fixture4951fix";
+    let secret_input = json!({
+        "command": format!("TOKEN={fake_secret} deploy --key {TEST_TOKEN}; ./after.sh"),
+    });
     let fake_claude = stage.join("bin/claude");
 
     write_fake_claude_stdio_script(
@@ -1347,7 +1353,7 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
             {
                 "request_id": "req-m-bash-2",
                 "tool_name": "Bash",
-                "input": { "command": "echo high-risk-2" },
+                "input": secret_input,
                 "marker_file": bash_desktop_marker.to_str().unwrap(),
             }
         ]),
@@ -1498,6 +1504,49 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     );
     let bash2_aid = bash2["approvalId"].as_str().unwrap();
     let bash2_hash = bash2["actionHash"].as_str().unwrap();
+    let holds_secret = |value: &Value| {
+        let text = value.to_string();
+        text.contains(fake_secret) || text.contains(TEST_TOKEN)
+    };
+    let state = fx.server.state();
+    let db = state.db.as_ref().unwrap();
+    let recorded_secrets = || -> i64 {
+        [fake_secret, TEST_TOKEN]
+            .iter()
+            .map(|secret| -> i64 {
+                db.handle()
+                    .with_conn(|conn| {
+                        Ok(conn.query_row(
+                            "SELECT (SELECT COUNT(*) FROM session_tool_approvals \
+                              WHERE session_id = ?1 AND instr(tool_name || tool_input_json, ?2) > 0) \
+                             + (SELECT COUNT(*) FROM events \
+                              WHERE session_id = ?1 AND instr(payload, ?2) > 0)",
+                            [&sid, *secret],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .unwrap()
+            })
+            .sum()
+    };
+    assert_eq!(recorded_secrets(), 0, "rows and events that hold a secret");
+    assert_eq!(bash2["toolInput"], secret_input);
+    for (token, sees_original) in [(&mobile_std, true), (&mobile_ro, false)] {
+        for path in [
+            "/api/tool-approvals".to_string(),
+            format!("/api/sessions/{sid}/tool-approvals?status=pending"),
+        ] {
+            let (status, list) =
+                send_json(ingress_port, "GET", &path, Some(TS_HOST), Some(token), None).await;
+            assert_eq!(status, StatusCode::OK, "{list}");
+            assert_eq!(list["approvals"][0]["approvalId"], bash2_aid);
+            assert_eq!(
+                list["approvals"][0]["toolInput"] == secret_input,
+                sees_original
+            );
+            assert_eq!(holds_secret(&list), sees_original, "{path}");
+        }
+    }
 
     let (st_w11_2, _) = send_json(
         ingress_port,
@@ -1526,6 +1575,24 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     assert!(
         bash_desktop_marker.exists(),
         "desktop-owner approved high-risk Bash must execute"
+    );
+    let (_, settled) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(settled["approvals"].as_array().unwrap().len(), 3);
+    assert!(!holds_secret(&desk_body) && !holds_secret(&settled));
+    assert_eq!(recorded_secrets(), 0, "rows and events after the decision");
+    let returned = fs::read_to_string(stage.join("mobile_argv.json.updated")).unwrap();
+    let executed: Value = serde_json::from_str(returned.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        executed, secret_input,
+        "the CLI must run the original input"
     );
 
     fx.finish().await;

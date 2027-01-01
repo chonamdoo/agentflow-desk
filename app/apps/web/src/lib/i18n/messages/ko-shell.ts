@@ -357,6 +357,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "approval.argsUnavailable": "인수를 볼 수 없어요",
   "approval.argsUnavailableBlock":
     "인수를 볼 수 없어 승인할 수 없어요. 상세 검토나 대화에서 확인하거나 거절해 주세요.",
+  "approval.argsUnusedNotice": "이 도구가 쓰지 않는 인수가 섞여 있습니다. 전체 인수를 확인하세요.",
   "approval.argsShowAll": "전체 인수 보기",
   "approval.openConversation": "대화에서 보기",
   "approval.openDetail": "상세 검토",
