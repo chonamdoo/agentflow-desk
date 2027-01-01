@@ -26,7 +26,7 @@ pub const READONLY_BRIEF_TOKEN_ENV_VAR: &str = "AFDESK_RO_TOKEN";
 
 pub const MCP_PATH: &str = "/mcp";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
-pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -207,7 +207,21 @@ where
     R: FnOnce(Bytes) -> Fut,
     Fut: Future<Output = McpResponse>,
 {
-    if let Err(status) = admit_request(&request, port, token) {
+    handle_mcp_request_with_limit(request, port, token, MAX_REQUEST_BODY_BYTES, respond).await
+}
+
+pub async fn handle_mcp_request_with_limit<R, Fut>(
+    request: Request<Incoming>,
+    port: u16,
+    token: &str,
+    max_body_bytes: usize,
+    respond: R,
+) -> Result<McpResponse, Infallible>
+where
+    R: FnOnce(Bytes) -> Fut,
+    Fut: Future<Output = McpResponse>,
+{
+    if let Err(status) = admit_request(&request, port, token, max_body_bytes) {
         if status != StatusCode::PAYLOAD_TOO_LARGE {
             discard_body(request.into_body()).await;
         }
@@ -219,12 +233,10 @@ where
         }
         return Ok(rejection);
     }
-    Ok(
-        match read_request_body(request, MAX_REQUEST_BODY_BYTES).await {
-            Ok(body) => respond(body).await,
-            Err(status) => status_response(status),
-        },
-    )
+    Ok(match read_request_body(request, max_body_bytes).await {
+        Ok(body) => respond(body).await,
+        Err(status) => status_response(status),
+    })
 }
 
 pub async fn read_request_body(
@@ -282,7 +294,12 @@ pub fn admit_loopback_caller(
     Ok(())
 }
 
-fn admit_request(request: &Request<Incoming>, port: u16, token: &str) -> Result<(), StatusCode> {
+fn admit_request(
+    request: &Request<Incoming>,
+    port: u16,
+    token: &str,
+    max_body_bytes: usize,
+) -> Result<(), StatusCode> {
     admit_loopback_caller(request, port, token)?;
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
@@ -298,7 +315,7 @@ fn admit_request(request: &Request<Incoming>, port: u16, token: &str) -> Result<
     if unsupported_version {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if request.body().size_hint().lower() > MAX_REQUEST_BODY_BYTES as u64 {
+    if request.body().size_hint().lower() > max_body_bytes as u64 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     Ok(())

@@ -25,6 +25,7 @@ pub trait ReportServerStarter: Send + Sync {
         self: Arc<Self>,
         db: Arc<DeskDb>,
         token: String,
+        scope: crate::work_items::SessionMcpScope,
     ) -> crate::work_items::ReportServerFuture;
 }
 

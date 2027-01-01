@@ -106,7 +106,7 @@ results = []
 record = os.path.join(log, "turn-%020d-%d.json" % (time.time_ns(), os.getpid()))
 
 def save(finished):
-    turn = {"when": rule.get("when"), "finished": finished, "provider": "codex" if codex else "claude", "prompt": prompt, "results": results}
+    turn = {"when": rule.get("when"), "finished": finished, "provider": "codex" if codex else "claude", "prompt": prompt, "results": results, "mcp": {name: server.get("url") for name, server in servers.items()}}
     tmp = os.path.join(log, ".turn-%d.tmp" % os.getpid())
     json.dump(turn, open(tmp, "w"))
     os.replace(tmp, record)
@@ -136,6 +136,79 @@ if codex:
 else:
     emit({"type": "assistant", "message": {"id": "m-" + sid, "content": [{"type": "text", "text": text}]}})
     emit({"type": "result", "subtype": "success", "session_id": sid, "result": text})
+"#;
+
+#[cfg(target_os = "macos")]
+const SANDBOXED_AGY: &str = r#"#!__PY__
+import errno, json, socket, sys, urllib.error, urllib.request
+if sys.argv[1:] == ["--version"]:
+    print("1.6.7", flush=True)
+if "acp" not in sys.argv:
+    sys.exit(0)
+responses = json.loads(r'''__RESPONSES__''')
+servers = {}
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+def rpc(server, token, method, params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    headers = {"Content-Type": "application/json", "Authorization": token}
+    req = urllib.request.Request(server["url"], data=body, method="POST", headers=headers)
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+    except urllib.error.HTTPError as exc:
+        return {"http": exc.code}
+
+def allowed(session_id, name, args):
+    call = {"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": name, "args": args, "status": "pending", "kind": "other", "title": "Run " + name, "rawInput": args}
+    options = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]
+    emit({"jsonrpc": "2.0", "id": "ask-" + name, "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": call, "options": options}})
+    return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId")
+
+def work(session_id):
+    seen = {}
+    try:
+        socket.create_connection(("127.0.0.1", __DESK_PORT__), timeout=5).close()
+        seen["desk"] = "open"
+    except OSError as exc:
+        seen["desk"] = errno.errorcode.get(exc.errno)
+    server = servers.get("afdesk_work_items")
+    if not server:
+        return seen
+    token = server["headers"][0]["value"]
+    seen["url"] = server["url"]
+    seen["tools"] = [tool["name"] for tool in rpc(server, token, "tools/list", {})["result"]["tools"]]
+    seen["otherTool"] = rpc(server, token, "tools/call", {"name": "desk_snapshot", "arguments": {}})["error"]["data"]["code"]
+    seen["otherToken"] = rpc(server, "Bearer __INSTALL_TOKEN__", "tools/list", {})
+    result = {"title": "확인해 주세요", "content": "가" * 60000}
+    seen["asked"] = {name: allowed(session_id, name, {"title": "t"}) for name in ["run_command", "mcp_afdesk_work_items_desk_snapshot", "mcp_afdesk_work_items_desk_session_work_submit_result"]}
+    if seen["asked"]["mcp_afdesk_work_items_desk_session_work_submit_result"] != "allow":
+        return seen
+    seen["submitted"] = "result" in rpc(server, token, "tools/call", {"name": "desk_session_work_submit_result", "arguments": result})
+    return seen
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params", {})
+    if method is None or "id" not in msg:
+        continue
+    result = responses.get(method, {})
+    if method == "session/new":
+        servers = {server["name"]: server for server in params["mcpServers"]}
+    if method == "session/set_mode":
+        result = {"modeId": params["modeId"]}
+    if method == "session/set_config_option":
+        result = {"configOptions": [{"id": params["configId"], "type": "select", "currentValue": params["value"]}]}
+    if method == "session/prompt":
+        text = json.dumps(work(params["sessionId"]))
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": params["sessionId"], "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+        result = {"stopReason": "end_turn"}
+    emit({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+    if method == "session/close":
+        break
 "#;
 
 const FAKE_AF: &str = r#"#!/bin/sh
@@ -7020,4 +7093,127 @@ async fn pm_worker_skill_list_permission_matrix() {
             .expect("check permission");
         assert_eq!(actual, expected, "case {label}");
     }
+}
+
+#[cfg(target_os = "macos")]
+fn port_of(url: &Value) -> u16 {
+    url.as_str()
+        .and_then(|url| url.parse::<http::Uri>().ok())
+        .and_then(|uri| uri.port_u16())
+        .unwrap_or_else(|| panic!("no port in {url}"))
+}
+
+#[cfg(target_os = "macos")]
+async fn until_closed(port: u16) {
+    tokio::time::timeout(TIMEOUT, async {
+        while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("port {port} is still open after its turn"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandboxed_agy_hands_in_its_result_on_a_port_that_closes_with_the_turn() {
+    let agy = SupportedProvider::Agy;
+    let fx = Fx::start("agy-sandbox-result").await;
+    write_exec(
+        &fx.root.join("bin").join(agy.descriptor().binary_name),
+        &SANDBOXED_AGY
+            .replace("__PY__", python3_path())
+            .replace(
+                "__RESPONSES__",
+                &super::support::agy_measured_acp_responses().to_string(),
+            )
+            .replace("__DESK_PORT__", &fx.port().to_string())
+            .replace("__INSTALL_TOKEN__", TEST_TOKEN),
+    );
+    fx.turn_on().await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
+    )
+    .await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# two", json!([{ "hold": "two" }]));
+    fx.run_plan(
+        &desk,
+        json!([
+            slice(
+                "one",
+                agy.id(),
+                json!({ "completion": "human_approval", "model": "gemini-4-neon" })
+            ),
+            slice("two", "claude", json!({ "completion": "human_approval" })),
+        ]),
+    )
+    .await;
+    fx.held("two").await;
+    let view = fx
+        .until(&desk, "agy turn ended", |view| {
+            task(view, "one")["status"] == "needs_review"
+                && task(view, "two")["status"] == "running"
+        })
+        .await;
+    let one = task(&view, "one");
+    let path = format!(
+        "/api/sessions/{}/snapshot",
+        one["sessionId"].as_str().expect("session")
+    );
+    let seen: Value = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let snapshot = fx.ok(Method::GET, &path, None).await;
+            let report = snapshot["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|row| &row["item"])
+                .find(|item| item["kind"] == "assistant_message" && item["status"] == "completed")
+                .and_then(|item| serde_json::from_str(item["text"].as_str()?).ok());
+            if let Some(report) = report {
+                return report;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("agy report");
+    assert_eq!(seen["desk"], "EPERM", "{seen}");
+    assert_eq!(
+        seen["asked"],
+        json!({
+            "run_command": "deny",
+            "mcp_afdesk_work_items_desk_snapshot": "deny",
+            "mcp_afdesk_work_items_desk_session_work_submit_result": "allow",
+        })
+    );
+    assert_eq!(one["reason"], "result", "{seen}");
+    assert_eq!(seen["submitted"], true, "{seen}");
+    assert_eq!(seen["otherTool"], "mcp_tool_not_allowed_for_scope");
+    assert_eq!(seen["otherToken"], json!({ "http": 401 }));
+    assert!(
+        seen["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|name| name.starts_with("desk_session_work_") || name == "report_harness_issue"),
+        "{seen}"
+    );
+    until_closed(port_of(&seen["url"])).await;
+
+    let held = fx.turn_matching("# two", false).await;
+    let port = port_of(&held["mcp"]["afdesk_work_items"]);
+    assert_ne!(port, fx.port());
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+    fx.ok(
+        Method::POST,
+        &desk.action(&task(&view, "two"), "pause"),
+        None,
+    )
+    .await;
+    until_closed(port).await;
 }

@@ -2446,15 +2446,29 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if !self.capture_updates || !self.matches_active_session(params) || !addressable {
             return false;
         }
-        let Some(meta) = tool_call.get("_meta") else {
-            return false;
-        };
+        let meta = tool_call.get("_meta").unwrap_or(&Value::Null);
+        if meta.get("is_mcp_tool_call").is_none() && meta.get("mcp").is_none() {
+            let called = tool_call.get("name").and_then(Value::as_str);
+            return !called.is_some_and(|name| self.may_name_external_mcp_tool(name))
+                && allowed_tool_names
+                    .iter()
+                    .any(|tool| called == Some(format!("mcp_{server_name}_{tool}").as_str()));
+        }
         meta.get("is_mcp_tool_call").and_then(Value::as_bool) == Some(true)
             && meta.pointer("/mcp/server").and_then(Value::as_str) == Some(server_name)
             && meta
                 .pointer("/mcp/tool")
                 .and_then(Value::as_str)
                 .is_some_and(|tool| allowed_tool_names.iter().any(|allowed| allowed == tool))
+    }
+
+    fn may_name_external_mcp_tool(&self, called: &str) -> bool {
+        let plain = |name: &str| name.to_ascii_lowercase().replace('-', "_");
+        self.external_mcp.as_ref().is_some_and(|external| {
+            external.servers.iter().any(|server| {
+                plain(called).starts_with(&format!("mcp_{}_", plain(&server.server_name)))
+            })
+        })
     }
 
     fn pre_connect_pm_mcp_guard(&self, requested_model: Option<&str>) -> PreConnectPmMcpGuard {
@@ -11883,6 +11897,114 @@ done
             json!({ "outcome": "selected", "optionId": "reject-once" }),
             "ReadOnly must reject tool on foreign MCP server"
         );
+
+        let server = crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME;
+        let listed = crate::mcp_contract::MCP_TOOL_WORK_ITEMS_LIST;
+        let called = format!("mcp_{server}_{listed}");
+        for (tool_call, answer) in [
+            (json!({ "name": called }), "allow-once"),
+            (
+                json!({ "name": called, "_meta": { "antigravity": {} } }),
+                "allow-once",
+            ),
+            (
+                json!({ "name": format!("mcp_{server}_desk_bots_estop") }),
+                "reject-once",
+            ),
+            (
+                json!({ "name": format!("mcp_other_{listed}") }),
+                "reject-once",
+            ),
+            (json!({ "name": listed }), "reject-once"),
+            (
+                json!({ "name": "run_command", "title": called, "rawInput": { "name": called } }),
+                "reject-once",
+            ),
+            (
+                json!({ "name": called, "_meta": { "is_mcp_tool_call": false } }),
+                "reject-once",
+            ),
+            (
+                json!({ "name": called, "_meta": { "mcp": { "server": "other", "tool": listed } } }),
+                "reject-once",
+            ),
+        ] {
+            let mut request = make_perm_req(server, listed);
+            request["toolCall"] = tool_call;
+            request["toolCall"]["toolCallId"] = json!("call-1");
+            request["toolCall"]["kind"] = json!("other");
+            let reply: Value = serde_json::from_str(&readonly_state.answer_request(
+                &json!(4),
+                "session/request_permission",
+                &request,
+            ))
+            .expect("json reply");
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": answer }),
+                "{request}"
+            );
+        }
+
+        readonly_state.skill_mcp = Some(crate::providers::SkillMcpAttachment {
+            server_name: crate::skill_mcp::SKILL_MCP_SERVER_NAME.to_string(),
+            command: "af-desk-server".into(),
+            args: Vec::new(),
+            allowed_tool_names: vec!["skills_list".to_string()],
+            mcp_config_path: None,
+        });
+        let labelled = json!({
+            "is_mcp_tool_call": true,
+            "mcp": { "server": "af_skills", "tool": "skills_list" }
+        });
+        for (external, name, meta, answer) in [
+            ("docs", "mcp_af_skills_skills_list", None, "allow-once"),
+            ("af", "mcp_af_skills_skills_list", None, "reject-once"),
+            (
+                "af",
+                "mcp_af_skills_skills_list",
+                Some(&labelled),
+                "allow-once",
+            ),
+            ("afdesk-work", called.as_str(), None, "reject-once"),
+            ("af", called.as_str(), None, "allow-once"),
+        ] {
+            readonly_state.external_mcp = Some(ExternalMcpAttachment {
+                servers: vec![crate::providers::ExternalMcpServer {
+                    install_id: external.to_string(),
+                    server_name: external.to_string(),
+                    display_name: external.to_string(),
+                    risk_tier: "mutating_requires_approval".to_string(),
+                    discovered_tool_names: Vec::new(),
+                    transport: crate::providers::ExternalMcpTransport::Stdio {
+                        command: "npx".to_string(),
+                        args: Vec::new(),
+                        env: Default::default(),
+                        secret_env_keys: Vec::new(),
+                        cwd: None,
+                    },
+                }],
+                mcp_config_path: None,
+            });
+            let mut request = make_perm_req(server, listed);
+            request["toolCall"] = json!({ "toolCallId": "call-1", "kind": "other", "name": name });
+            if let Some(meta) = meta {
+                request["toolCall"]["_meta"] = meta.clone();
+            }
+            let reply: Value = serde_json::from_str(&readonly_state.answer_request(
+                &json!(5),
+                "session/request_permission",
+                &request,
+            ))
+            .expect("json reply");
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": answer }),
+                "{external}: {request}"
+            );
+        }
+        readonly_state.skill_mcp = None;
+        readonly_state.external_mcp = None;
 
         let init_http = json!({
             "agentCapabilities": { "mcpCapabilities": { "http": true } }

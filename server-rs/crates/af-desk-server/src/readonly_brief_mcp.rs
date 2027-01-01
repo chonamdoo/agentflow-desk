@@ -37,7 +37,7 @@ pub use crate::mcp_http::{
 };
 pub use crate::mcp_http::{
     LATEST_PROTOCOL_VERSION, MCP_PATH, McpResponse, PROTOCOL_VERSIONS, accept_connections,
-    handle_mcp_request, status_response,
+    handle_mcp_request, handle_mcp_request_with_limit, status_response,
 };
 use crate::providers::{
     ReadOnlyMcpAttachment, SkillTransport, SupportedProvider, TurnExecutionEvidenceSink,

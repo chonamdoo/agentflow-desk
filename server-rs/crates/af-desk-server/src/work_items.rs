@@ -77,12 +77,13 @@ pub struct ActiveSessionWorkItemsMcp {
     revoked: bool,
     pub attachment: SessionWorkItemsMcpAttachment,
     _claude_config_guard: Option<TempMcpConfigFile>,
-    _report_server: Option<ReportServerGuard>,
+    turn_server: Option<ReportServerGuard>,
 }
 
 impl ActiveSessionWorkItemsMcp {
     /// Revokes the per-turn MCP bearer token asynchronously and drops any temporary config file.
     pub async fn close(mut self) {
+        drop(self.turn_server.take());
         let db = Arc::clone(&self.db);
         let token = self.token.clone();
         if run_db(&db, move |d| d.revoke_mcp_token(&token))
@@ -217,6 +218,17 @@ impl SessionMcpScope {
         }
     }
 
+    pub fn max_request_body_bytes(self) -> usize {
+        match self {
+            Self::WorkItems | Self::WorkItemsAndReport | Self::WorkTask => {
+                crate::body_limit::MCP_BODY_LIMIT_BYTES
+            }
+            Self::Report | Self::SideChatDeliver | Self::SecretRequest => {
+                crate::mcp_http::MAX_REQUEST_BODY_BYTES
+            }
+        }
+    }
+
     pub fn tools(self) -> Vec<&'static str> {
         let mut names = match self {
             Self::Report => Vec::new(),
@@ -303,61 +315,48 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
         return None;
     }
     let token = random_session_mcp_token().ok()?;
-    let (url, server_name, token_env_var, file_prefix, report_server) = match scope {
-        SessionMcpScope::Report => {
-            let host = Arc::clone(state.report_mcp_host.as_ref()?);
-            let (url, server) = host
-                .start_report_server(Arc::clone(db), token.clone())
-                .await?;
-            (
-                url,
-                "afdesk_harness",
-                SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
-                SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
-                Some(server),
-            )
-        }
+    let (server_name, token_env_var, file_prefix) = match scope {
+        SessionMcpScope::Report => (
+            "afdesk_harness",
+            SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
+            SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
+        ),
         SessionMcpScope::WorkItems
         | SessionMcpScope::WorkItemsAndReport
-        | SessionMcpScope::WorkTask => {
+        | SessionMcpScope::WorkTask => (
+            SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+            SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
+            SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
+        ),
+        SessionMcpScope::SideChatDeliver => (
+            SIDE_CHAT_DELIVER_MCP_SERVER_NAME,
+            SIDE_CHAT_DELIVER_TOKEN_ENV_VAR,
+            SIDE_CHAT_DELIVER_MCP_FILE_PREFIX,
+        ),
+        SessionMcpScope::SecretRequest => (
+            SECRET_REQUEST_MCP_SERVER_NAME,
+            SECRET_REQUEST_TOKEN_ENV_VAR,
+            SECRET_REQUEST_MCP_FILE_PREFIX,
+        ),
+    };
+    let (url, turn_server) = match scope {
+        SessionMcpScope::WorkItems | SessionMcpScope::WorkItemsAndReport => {
             let endpoint = state.local_mcp_endpoint()?;
             let url = endpoint.trim();
             if url.is_empty() {
                 return None;
             }
-            (
-                url.to_string(),
-                SESSION_WORK_ITEMS_MCP_SERVER_NAME,
-                SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
-                SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
-                None,
-            )
+            (url.to_string(), None)
         }
-        SessionMcpScope::SideChatDeliver => {
+        SessionMcpScope::Report
+        | SessionMcpScope::WorkTask
+        | SessionMcpScope::SideChatDeliver
+        | SessionMcpScope::SecretRequest => {
             let host = Arc::clone(state.report_mcp_host.as_ref()?);
             let (url, server) = host
-                .start_report_server(Arc::clone(db), token.clone())
+                .start_report_server(Arc::clone(db), token.clone(), scope)
                 .await?;
-            (
-                url,
-                SIDE_CHAT_DELIVER_MCP_SERVER_NAME,
-                SIDE_CHAT_DELIVER_TOKEN_ENV_VAR,
-                SIDE_CHAT_DELIVER_MCP_FILE_PREFIX,
-                Some(server),
-            )
-        }
-        SessionMcpScope::SecretRequest => {
-            let host = Arc::clone(state.report_mcp_host.as_ref()?);
-            let (url, server) = host
-                .start_report_server(Arc::clone(db), token.clone())
-                .await?;
-            (
-                url,
-                SECRET_REQUEST_MCP_SERVER_NAME,
-                SECRET_REQUEST_TOKEN_ENV_VAR,
-                SECRET_REQUEST_MCP_FILE_PREFIX,
-                Some(server),
-            )
+            (url, Some(server))
         }
     };
     let tok_issue = token.clone();
@@ -427,7 +426,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
         revoked: false,
         attachment,
         _claude_config_guard: claude_config_guard,
-        _report_server: report_server,
+        turn_server,
     })
 }
 
@@ -3185,6 +3184,25 @@ mod tests {
         ));
     }
 
+    struct EphemeralTestStarter;
+    impl crate::session_state::ReportServerStarter for EphemeralTestStarter {
+        fn start_report_server(
+            self: std::sync::Arc<Self>,
+            _db: std::sync::Arc<DeskDb>,
+            _token: String,
+            _scope: super::SessionMcpScope,
+        ) -> super::ReportServerFuture {
+            Box::pin(async move {
+                let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .ok()?;
+                let port = listener.local_addr().ok()?.port();
+                let url = format!("http://127.0.0.1:{port}/mcp");
+                Some((url, Box::new(listener) as super::ReportServerGuard))
+            })
+        }
+    }
+
     #[tokio::test]
     async fn side_chat_deliver_mcp_injects_across_all_providers_in_readonly_mode() {
         use crate::providers::{
@@ -3204,24 +3222,6 @@ mod tests {
                 af_desk_db::UsageInitiatorKind::Owner,
             )
             .expect("create session");
-        struct EphemeralTestStarter;
-        impl crate::session_state::ReportServerStarter for EphemeralTestStarter {
-            fn start_report_server(
-                self: std::sync::Arc<Self>,
-                _db: std::sync::Arc<DeskDb>,
-                _token: String,
-            ) -> super::ReportServerFuture {
-                Box::pin(async move {
-                    let listener =
-                        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                            .await
-                            .ok()?;
-                    let port = listener.local_addr().ok()?.port();
-                    let url = format!("http://127.0.0.1:{port}/mcp");
-                    Some((url, Box::new(listener) as super::ReportServerGuard))
-                })
-            }
-        }
         let mut runtime_state = crate::session_state::SessionRuntimeState::new(
             std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
                 std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
@@ -3484,11 +3484,16 @@ mod tests {
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
-        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
-            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
-                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
-            )),
-        ));
+        let new_state = || {
+            crate::session_state::SessionRuntimeState::new(std::sync::Arc::new(
+                crate::runtime_state::BotRuntimeState::new(std::sync::Arc::new(
+                    crate::runtime_state::ExecEnvState::default(),
+                )),
+            ))
+        };
+        let state = std::sync::Arc::new(new_state());
+        let desk_url = "http://127.0.0.1:45123/mcp";
+        state.set_local_mcp_endpoint(Some(desk_url.to_string()));
         let token_count = || -> i64 {
             db.with_conn(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM mcp_tokens", [], |r| r.get(0))
@@ -3543,7 +3548,10 @@ mod tests {
         );
         assert_eq!(token_count(), before);
 
-        state.set_local_mcp_endpoint(Some("http://127.0.0.1:45123/mcp".to_string()));
+        let mut state = new_state();
+        state.report_mcp_host = Some(std::sync::Arc::new(EphemeralTestStarter));
+        let state = std::sync::Arc::new(state);
+        state.set_local_mcp_endpoint(Some(desk_url.to_string()));
         for provider in SupportedProvider::ALL {
             let before_provider = token_count();
             let active = super::maybe_prepare_session_work_items_mcp(
@@ -3558,6 +3566,7 @@ mod tests {
             .await;
             if provider.supports_session_work_tools_mcp() {
                 let active = active.expect("supported work task mcp");
+                assert_ne!(active.attachment.url, desk_url, "{}", provider.id());
                 assert_eq!(
                     active.attachment.allowed_tool_names,
                     super::SessionMcpScope::WorkTask
