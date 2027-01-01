@@ -2502,6 +2502,7 @@ impl SessionsDb<'_> {
         code: &str,
         detail: &str,
     ) -> Result<(), DbError> {
+        let detail = af_redact::redact_sensitive_text_untruncated(detail);
         self.with_write_tx(|conn| {
             conn.execute(
                 "UPDATE pm_swarm_slices SET failure_code = ?2, failure_detail = ?3 \
@@ -2519,6 +2520,7 @@ impl SessionsDb<'_> {
         detail: &str,
         reach: RefusalReach,
     ) -> Result<(), DbError> {
+        let detail = af_redact::redact_sensitive_text_untruncated(detail);
         self.with_write_tx(|conn| {
             let slice = require_slice(conn, slice_id)?;
             if !matches!(slice.state, SliceState::Approved | SliceState::Unknown) {

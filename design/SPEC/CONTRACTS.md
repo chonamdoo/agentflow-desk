@@ -5055,6 +5055,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - 관리형 run의 SPEC과 plan은 제어기가 만든다. 프로바이더 실행은 0회다. 이미 있으면 건드리지 않는다.
 - **SPEC은 `af start`가 만든다.** `--spec`이 없으면 작업 글의 `- <id>: <요구> (verify: …)` 줄을 쓴다. 그런 줄이 없으면 제목을 요구로 한 `manual` 항목 하나다. 기존 해석기에 걸리면 원장을 만들기 전에 2로 끝난다. 그래서 SPEC을 기다리는 관리형 run은 없다.
+- **PM 개발 작업은 Desk가 `--spec`을 항상 넘긴다.** PM이 `af start`를 부를 때마다 Desk가 서버 데이터 폴더에 `pm-specs/<request_id>.md`를 새로 쓰고 그 절대 경로를 넘긴다. 저장소의 `.agent-flow/spec.md`는 쓰지 않는다. 앞 작업의 SPEC이 병합돼 남은 것일 수 있어서다.
+  - 내용: 작업 글의 모든 줄을 `# `로 앞에 적고, 그 아래에 항목을 적는다. 작업 글에서 `- `로 시작하고 `(verify:`가 든 줄이 요구사항 줄이다. 이 줄이 하나 이상이고 모두 코어의 SPEC 항목 문법에 맞으며 id가 겹치지 않으면 그 줄들이 항목이다. 하나라도 어긋나거나 요구사항 줄이 없으면 작업 글 전체를 한 줄로 만든 `- task: <작업 글> (verify: manual)` 하나가 항목이다.
+  - 파일: 폴더는 `0700`, 파일은 `0600`이다. `request_id`가 ASCII `[A-Za-z0-9_-]`로 된 이름이 아니거나, 작업 글이 비었거나, `pm-specs`나 파일이 심볼릭 링크이거나, 파일을 쓰지 못하면 `spec_unavailable`로 거절하고 `af start`를 부르지 않는다. 이때 있던 파일과 링크는 지우지 않는다.
+  - 정리: `af start`를 부르지 않았거나, 코어가 거절했고(종료 코드 2와 `refused`) board에 그 요청의 run도 대기 중인 요청도 없으면 파일을 지운다. `at_capacity`·`on_hold`·`busy` 거절은 요청이 대기열에 남아 같은 `start_args`로 다시 불리므로 파일을 남긴다. 그 요청이 나중에 거절되거나 Desk가 대기 요청을 거두면 지운다. 시작했거나 결과를 모를 때도 남긴다.
 - **plan은 `af continue --run <id>`가 만든다.** plan 차례인데 지금 SPEC 판의 plan이 없을 때다. 모든 항목을 담은 작업 하나다. 이 차례에 board는 `waiting.kind: "controller"`와 그 argv를 낸다(§19). 진행 루프나 사람이 부르면 다음 결정은 작업 턴(`run-tasks`)이다.
 - **채우지 못한 항목은 사람을 기다린다.** 관리형 run의 `spec_check`가 미충족이면 plan으로 되돌리지 않고 `waiting.kind: "human"`으로 기다린다. `manual` 항목은 사람이 승인하면 그 자리에서 이어 간다. 다른 항목이면 사람이 plan을 고쳐 내거나 중단한다. 같은 plan을 다시 만들지 않는다.
 - 붙인 run의 SPEC, plan, `spec_check`와 보호 경로, 리뷰, `run.done` 규칙은 바뀌지 않는다.
@@ -6806,3 +6810,9 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 1 | §54.10에 "빠진 결과"를 더했다. 팀원마다 상태를 두고, 남은 것이 있으면 `team_result_missing` 알림을 적고 그 턴의 결과 요청을 거둔다. §26.7은 대표의 도구가 도는 동안 닫지 않는다고 고쳤다. | 팀 결과 없이 닫힌 턴을 알리지 않았고, 먼저 낸 결과를 승인하면 작업이 완료됐다. | `af-desk-providers`, `af-desk-sessions`, `af-desk-db`, `af-desk-db-sessions`, `app/apps/web` |
 | 2 | §54.10에 `409 team_still_working`을 더했다. 기존 오류 코드의 뜻은 그대로다. | 팀이 도는 동안 승인하면 결과가 빠진 것을 알기 전에 완료된다. | `af-desk-db-sessions` |
 | 3 | §54.10의 작업 요청에 자기를 연 턴(`turnId`)을 더했다. `request_json` 안의 값이라 DB 구조는 바뀌지 않는다. 팀을 띄운 턴이 실패하거나 중단돼도 그 턴의 요청을 거둔다. | 시각으로 짐작하면 줄 선 다음 턴이 앞 턴의 정상 요청을 건드렸다. 시간 초과로 끝난 턴의 요청은 승인하면 완료됐다. | `af-desk-db-sessions`, `af-desk-db` |
+
+### 2027-01-02 · PM 개발 작업의 작업별 SPEC (#5168)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §53.5에 PM 개발 작업이 항상 `pm-specs/<request_id>.md`를 `--spec`으로 넘기는 규칙과 파일 권한, `spec_unavailable` 거절, 정리 시점을 적었다. | `--spec` 없이 시작한 붙이기 run이 `spec_pending`에서 멈췄고, 저장소에 남은 앞 작업의 SPEC을 다시 쓸 수 있었다. | `af-desk-server`(`af-desk-factory`), `af-desk-db-sessions` |

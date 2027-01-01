@@ -27,6 +27,7 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, WORKER_DIGEST_LABEL,
     start_pm_mcp_server,
 };
+use super::pm_spec;
 use super::pm_work_block::PlanWarnings;
 use super::pm_work_plan::{
     PmWorkFields, check_dependencies, check_task_count, new_work_task, stored_slice_json,
@@ -589,6 +590,10 @@ fn af_request_id_for_slice(slice: &PmSwarmSlice) -> &str {
     }
 }
 
+pub(crate) fn discard_slice_spec(data_dir: &Path, slice: &PmSwarmSlice) {
+    pm_spec::discard_spec(data_dir, af_request_id_for_slice(slice));
+}
+
 fn find_board_evidence_for_slice<'a>(
     board: &'a BoardSnapshot,
     project_id: &str,
@@ -710,6 +715,13 @@ impl StartFailure {
             error,
         }
     }
+
+    fn into_reported(self) -> PmToolError {
+        PmToolError::new(
+            self.error.code,
+            af_redact::redact_sensitive_text_untruncated(&self.error.message),
+        )
+    }
 }
 
 impl From<PmToolError> for StartFailure {
@@ -736,7 +748,12 @@ fn invoke_failure(error: AfInvokeError) -> StartFailure {
 
 fn start_exit_certainty(code: Option<i32>, stdout: &str) -> StartCertainty {
     const REFUSED_EXIT: i32 = 2;
-    let stated: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+    let stated = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|line| line["refused"].is_string())
+        .unwrap_or_default();
     match stated["refused"].as_str() {
         Some(refused) if code == Some(REFUSED_EXIT) => StartCertainty::Refused {
             code: refused.to_string(),
@@ -2950,7 +2967,7 @@ impl DeskPmBackend {
                 self.settle_failed_start(slice, &failure)
                     .await
                     .map_err(db_error)?;
-                Err(failure.error)
+                Err(failure.into_reported())
             }
         }
     }
@@ -2960,6 +2977,11 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         failure: &StartFailure,
     ) -> Result<(), DbError> {
+        let was_called = !matches!(failure.certainty, StartCertainty::NotCalled);
+        let owns_spec = failure.error.code != pm_spec::SPEC_UNAVAILABLE;
+        if !was_called && owns_spec {
+            self.discard_start_spec(slice);
+        }
         let id = slice.slice_id.clone();
         if matches!(failure.certainty, StartCertainty::NotCalled)
             && failure.error.code == "project_paused"
@@ -2987,9 +3009,11 @@ impl DeskPmBackend {
         let Some((code, detail)) = refusal else {
             return Ok(());
         };
-        let was_called = !matches!(failure.certainty, StartCertainty::NotCalled);
         if was_called && !self.has_no_run_on_board(slice).await {
             return Ok(());
+        }
+        if owns_spec {
+            self.discard_start_spec(slice);
         }
         let id = slice.slice_id.clone();
         let reach = pm_workflow::refusal_reach(&code);
@@ -2997,6 +3021,10 @@ impl DeskPmBackend {
             db.refuse_pm_slice_start(&id, &code, &detail, reach)
         })
         .await
+    }
+
+    pub(super) fn discard_start_spec(&self, slice: &PmSwarmSlice) {
+        discard_slice_spec(&self.data_dir, slice);
     }
 
     async fn has_no_run_on_board(&self, slice: &PmSwarmSlice) -> bool {
@@ -3027,7 +3055,7 @@ impl DeskPmBackend {
                 self.settle_failed_start(&slice, &failure)
                     .await
                     .map_err(db_error)?;
-                Err(failure.error)
+                Err(failure.into_reported())
             }
         }
     }
@@ -3042,11 +3070,14 @@ impl DeskPmBackend {
         ensure_pm_turn_open(turn_closed)?;
         let project_root = self.project_root().await?;
         let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
+        let request_id = af_request_id_for_slice(slice);
+        let spec = pm_spec::start_spec(&self.data_dir, request_id, prompt)?;
         let mut body = json!({
-            "requestId": af_request_id_for_slice(slice),
+            "requestId": request_id,
             "origin": format!("card:{}", slice.slice_id),
             "provider": slice.pinned_provider,
             "task": prompt,
+            "spec": spec,
             "model": slice.pinned_model,
             "effort": slice.pinned_effort,
         });
@@ -5764,6 +5795,18 @@ mod tests {
                 "missing": "attached",
             })
         );
+    }
+
+    #[test]
+    fn a_reported_start_failure_keeps_its_reason_without_the_secret() {
+        let failure = StartFailure::unclear(PmToolError::new(
+            "af_start_declined",
+            "af start exited with Some(2): dirty_base; password=hunter2hunter2",
+        ));
+        let reported = failure.into_reported();
+        assert_eq!(reported.code, "af_start_declined");
+        assert!(reported.message.contains("dirty_base"), "{reported:?}");
+        assert!(!reported.message.contains("hunter2"), "{reported:?}");
     }
 
     #[tokio::test]

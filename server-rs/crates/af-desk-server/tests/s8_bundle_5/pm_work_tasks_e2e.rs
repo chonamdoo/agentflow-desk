@@ -3201,8 +3201,13 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
     let fx = Fx::start("refused-start").await;
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
-    let refusal = json!({ "refused": "dirty_base", "message": "commit your changes first" });
-    fs::write(fx.root.join("refusal.json"), refusal.to_string()).expect("refusal");
+    let refusal = json!({ "refused": "dirty_base", "message": "commit your changes first; password=hunter2hunter2" });
+    let requested = json!({ "requested": "r", "origin": "card:app", "run": null });
+    fs::write(
+        fx.root.join("refusal.json"),
+        format!("{requested}\n{refusal}\n"),
+    )
+    .expect("refusal");
     let mut with_next = one_run(json!({}));
     with_next
         .as_array_mut()
@@ -3219,6 +3224,34 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
         why.contains("dirty_base") && why.contains("commit your changes first"),
         "{why}"
     );
+    let stored_details = || {
+        fx.db()
+            .with_conn(|conn| {
+                let mut rows = conn.prepare(
+                    "SELECT failure_detail FROM pm_swarm_slices WHERE failure_code = 'dirty_base' ORDER BY rowid",
+                )?;
+                let details = rows.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(details.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("details")
+    };
+    let all_masked = |count: usize| {
+        let details = stored_details();
+        assert_eq!(details.len(), count, "{details:?}");
+        for detail in details {
+            assert!(
+                detail.contains("commit your changes first") && !detail.contains("hunter2"),
+                "{detail}"
+            );
+        }
+    };
+    all_masked(1);
+    let left_specs = || {
+        fs::read_dir(fx.root.join("data/pm-specs"))
+            .expect("specs")
+            .count()
+    };
+    assert_eq!(left_specs(), 0);
 
     let project_row = json!([{
         "id": desk.project_id,
@@ -3237,6 +3270,8 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
             is_second(view, "needs_review", Some("start_unknown"))
         })
         .await;
+    all_masked(2);
+    assert_eq!(left_specs(), 1);
     let reasons = |plan: Value| plan["data"]["rejected"][0]["reasons"].to_string();
     let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
     assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
@@ -3246,6 +3281,7 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
         is_second(view, "failed", Some("start_failed"))
     })
     .await;
+    assert_eq!(left_specs(), 0);
 
     fx.write_board(json!([]));
     fx.run_plan(&desk, one_run(json!({}))).await;
@@ -3263,6 +3299,82 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
     .await;
     let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
     assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
+}
+
+#[tokio::test]
+async fn a_start_left_in_the_queue_keeps_its_spec_until_the_core_refuses_it_for_good() {
+    let fx = Fx::start("queued-refusal").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let full = json!({ "refused": "at_capacity", "message": "project is at live run capacity" });
+    fs::write(fx.root.join("refusal.json"), format!("{full}\n")).expect("refusal");
+    fx.write_board(json!([]));
+    fx.run_plan(&desk, one_run(json!({}))).await;
+    let unknown = [("app", "needs_review", Some("start_unknown"))];
+    let view = fx.until_status(&desk, &unknown).await;
+    let id = task(&view, "app")["id"].as_str().expect("id").to_string();
+    let specs = || {
+        fs::read_dir(fx.root.join("data/pm-specs"))
+            .expect("specs")
+            .count()
+    };
+    let show_request = |state: &str, refused: Value| {
+        fx.write_board(json!([{
+            "id": desk.project_id,
+            "path": desk.dir.display().to_string(),
+            "cards": [],
+            "runs": [],
+            "requests": [{
+                "request_id": id,
+                "origin": format!("card:{id}"),
+                "state": state,
+                "refused": refused,
+            }],
+        }]));
+    };
+
+    show_request("queued", Value::Null);
+    let reads = || fx.af_calls("status").len();
+    let before = reads();
+    fx.until(&desk, "the queued request was read again", |_| {
+        reads() >= before + 4
+    })
+    .await;
+    fx.until_status(&desk, &unknown).await;
+    assert_eq!(specs(), 1);
+
+    show_request("cancelled", json!("dirty_base"));
+    let view = fx
+        .until(&desk, "the last refusal is recorded", |view| {
+            let app = task(view, "app");
+            app["status"] == "failed" && app["activity"].is_string()
+        })
+        .await;
+    let why = task(&view, "app")["activity"].to_string();
+    assert!(
+        why.contains("dirty_base") && !why.contains("capacity"),
+        "{why}"
+    );
+    assert_eq!(specs(), 0);
+}
+
+#[tokio::test]
+async fn a_task_whose_spec_cannot_be_written_says_so_and_never_reaches_the_core() {
+    let fx = Fx::start("linked-specs").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let (outside, link) = (fx.root.join("outside"), fx.root.join("data/pm-specs"));
+    fs::create_dir(&outside).expect("outside");
+    std::os::unix::fs::symlink(&outside, &link).expect("link");
+    fx.run_plan(&desk, one_run(json!({}))).await;
+    let view = fx
+        .until_status(&desk, &[("app", "failed", Some("start_failed"))])
+        .await;
+    let why = task(&view, "app")["activity"].to_string();
+    assert!(why.contains("시작을 거절했어요(spec_unavailable)"), "{why}");
+    assert_eq!(fx.af_calls("start"), Vec::<String>::new());
+    assert!(fs::symlink_metadata(&link).expect("link").is_symlink());
+    assert_eq!(fs::read_dir(&outside).expect("outside").count(), 0);
 }
 
 #[tokio::test]
@@ -4107,6 +4219,8 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
             .to_owned()
     };
     let queued_req_id = value_of(&starts[0], "--request-id");
+    let queued_spec = PathBuf::from(value_of(&starts[0], "--spec"));
+    assert!(queued_spec.is_file(), "{queued_spec:?}");
 
     write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
     fs::remove_file(fx.root.join("full")).expect("free a slot");
@@ -4149,6 +4263,7 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
     .await;
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(!queued_spec.exists(), "{queued_spec:?}");
     let aborts = fx.af_calls("abort");
     assert_eq!(aborts.len(), 1, "{aborts:?}");
     assert!(

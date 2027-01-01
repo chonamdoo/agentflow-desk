@@ -308,6 +308,7 @@ impl QueueRound {
             if !self.release_queued_request(project, start, held).await {
                 return false;
             }
+            crate::orchestration::pm_runtime::discard_slice_spec(&self.home_dir, slice);
             let (db, slice_id) = (Arc::clone(db), slice.slice_id.clone());
             let code = error.code.clone();
             let reach = crate::orchestration::pm_workflow::refusal_reach(&code);

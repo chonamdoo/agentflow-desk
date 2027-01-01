@@ -68,6 +68,21 @@ pub struct BoardRun {
     pub attempt_n: u64,
     pub waiting_kind: Option<String>,
     pub exec_args: Option<Vec<String>>,
+    pub worker_path: Option<WorkerPath>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPath {
+    Attached,
+    Managed,
+}
+
+fn parse_worker_path(run: &Value) -> Option<WorkerPath> {
+    match run.get("worker")?.get("path")?.as_str()? {
+        "attached" => Some(WorkerPath::Attached),
+        "managed" => Some(WorkerPath::Managed),
+        _ => None,
+    }
 }
 
 impl BoardRun {
@@ -179,6 +194,7 @@ pub enum AttachSkipReason {
     NoHost,
     OtherHost,
     NoRun,
+    Managed,
     MissingWorktree,
     AlreadyAttachedLocally,
     NoScope,
@@ -197,6 +213,7 @@ impl AttachSkipReason {
             Self::NoHost => "no_host",
             Self::OtherHost => "other_host",
             Self::NoRun => "no_run",
+            Self::Managed => "managed",
             Self::MissingWorktree => "missing_worktree",
             Self::AlreadyAttachedLocally => "already_attached_locally",
             Self::NoScope => "no_scope",
@@ -323,6 +340,7 @@ fn parse_run(val: &Value) -> Option<BoardRun> {
         attempt_n,
         waiting_kind,
         exec_args: string_vec_field(val, "exec_args"),
+        worker_path: parse_worker_path(val),
     })
 }
 
@@ -492,6 +510,11 @@ pub fn plan_attach(
 
             if run_row.desired.as_deref().is_some_and(|d| d != "live") {
                 decisions.push(skip(AttachSkipReason::NotIdle));
+                continue;
+            }
+
+            if run_row.worker_path == Some(WorkerPath::Managed) {
+                decisions.push(skip(AttachSkipReason::Managed));
                 continue;
             }
 
@@ -714,6 +737,7 @@ mod tests {
             "/wt/agy",
             "/wt/interactive",
             "/wt/ready",
+            "/wt/managed",
         ] {
             local.existing_worktrees.insert(wt.to_string());
         }
@@ -744,6 +768,7 @@ mod tests {
                         Some("interactive"),
                     ),
                     sample_card("card:11-ready", "IDLE", Some(HOST_A), Some("ready")),
+                    sample_card("card:12-managed", "IDLE", Some(HOST_A), Some("managed")),
                 ],
                 runs: vec![
                     sample_run(
@@ -783,6 +808,15 @@ mod tests {
                         "claude",
                         &["--permission-mode", "auto"],
                     ),
+                    BoardRun {
+                        worker_path: Some(WorkerPath::Managed),
+                        ..sample_run(
+                            "managed",
+                            Some(HOST_A),
+                            "claude",
+                            &["--permission-mode", "auto"],
+                        )
+                    },
                 ],
                 requests: vec![],
             }],
@@ -813,6 +847,7 @@ mod tests {
                 ("card:09-agy", "unsupported"),
                 ("card:10-interactive", "needs_interactive_session"),
                 ("card:11-ready", "attach"),
+                ("card:12-managed", "managed"),
             ]
         );
 

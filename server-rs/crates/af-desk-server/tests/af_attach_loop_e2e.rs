@@ -1829,6 +1829,49 @@ async fn attach_idle_and_hosted_here() {
 }
 
 #[tokio::test]
+async fn attach_leaves_managed_runs_to_the_controller() {
+    let mut fx = AttachFixture::start_with(
+        "managed",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let start = |fx: &AttachFixture, origin: &str, path: Option<&str>| {
+        let run = fx.start_fake_run(
+            origin,
+            Some(FAKE_HOST_ID),
+            "claude",
+            &["--permission-mode", "auto"],
+        );
+        if let Some(path) = path {
+            fs::write(
+                fx.af.state.join("runs").join(&run).join("worker_path"),
+                path,
+            )
+            .expect("worker path");
+        }
+        run
+    };
+    let managed = start(&fx, "card:managed", Some("managed"));
+    let attached = start(&fx, "card:attached", Some("attached"));
+    let unrecorded = start(&fx, "card:unrecorded", None);
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let report = attach.tick_once().await;
+    let mut started = report.attached_runs.clone();
+    started.sort();
+    assert_eq!(started, vec![attached, unrecorded]);
+    assert_eq!(
+        report.skipped,
+        vec![("fake:card:managed".to_string(), "managed".to_string())]
+    );
+    assert_eq!(fx.af.board_run(&managed)["turns"], 0);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
 async fn attach_skips_no_host_and_other_host() {
     let mut fx = AttachFixture::start_with(
         "t2",

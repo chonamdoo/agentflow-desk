@@ -87,18 +87,24 @@ pub(super) async fn pm_calls(fx: &Fx, seeded: &Seeded, text: &str, calls: Value)
     fx.pm_turn(seeded, "calls", text).await
 }
 
-pub(super) fn expected_start(slice_id: &str, workflow: Option<&str>) -> String {
+fn task_spec_path(fx: &Fx, request_id: &str) -> PathBuf {
+    fx.sub("data/pm-specs").join(format!("{request_id}.md"))
+}
+
+pub(super) fn expected_start(fx: &Fx, slice_id: &str, workflow: Option<&str>) -> String {
     let head = format!(
         "start --request-id {FIXED_REQUEST} --origin card:{slice_id} --host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d"
     );
     let chosen = workflow.map_or(String::new(), |name| format!(" --composition {name}"));
+    let spec = task_spec_path(fx, FIXED_REQUEST);
+    let spec = spec.display();
     if cfg!(target_os = "macos") {
         format!(
-            "{head} --exec-arg --model --exec-arg claude-sonnet-4-5 --provider claude{chosen} implement the change"
+            "{head} --exec-arg --model --exec-arg claude-sonnet-4-5 --provider claude{chosen} --spec {spec} implement the change"
         )
     } else {
         format!(
-            "{head} --provider claude{chosen} --model worker=claude-sonnet-4-5 implement the change"
+            "{head} --provider claude{chosen} --spec {spec} --model worker=claude-sonnet-4-5 implement the change"
         )
     }
 }
@@ -133,7 +139,7 @@ async fn check_provider_picks_a_user_made_workflow(provider: &str) {
     let slice_id = start["slice_id"].as_str().expect("slice id");
     assert_eq!(
         fx.af_start_lines(),
-        vec![expected_start(slice_id, Some(AD_FLOW))]
+        vec![expected_start(&fx, slice_id, Some(AD_FLOW))]
     );
     assert_eq!(fx.af_start_env_lines(), vec!["unset".to_string()]);
 
@@ -162,7 +168,7 @@ async fn agy_pm_starts_a_user_made_workflow() {
 }
 
 #[tokio::test]
-async fn start_without_a_workflow_sends_the_same_arguments_as_before() {
+async fn start_without_a_workflow_hands_over_the_requirements_of_the_task() {
     let (fx, seeded) = workflow_fixture("wf-none", "claude").await;
     write_team_yaml(
         &fx.sub("alpha"),
@@ -177,7 +183,65 @@ async fn start_without_a_workflow_sends_the_same_arguments_as_before() {
     .await;
     let start = assert_ok_envelope(pm_entry(&record, "start"), "afdesk.pm-start-session/1");
     let slice_id = start["slice_id"].as_str().expect("slice id");
-    assert_eq!(fx.af_start_lines(), vec![expected_start(slice_id, None)]);
+    assert_eq!(
+        fx.af_start_lines(),
+        vec![expected_start(&fx, slice_id, None)]
+    );
+    let spec = fs::read_to_string(task_spec_path(&fx, FIXED_REQUEST)).expect("task spec");
+    assert_eq!(
+        spec,
+        "# implement the change\n\n- task: implement the change (verify: manual)\n"
+    );
+    assert_eq!(git(&fx.sub("alpha"), &["status", "--porcelain", "src"]), "");
+
+    let listed_request = "0190a1b2-c3d4-7e5f-8a9b-000000001235";
+    let mut listed = start_args(listed_request, None);
+    listed["ownedPaths"] = json!(["src/b.rs"]);
+    listed["prompt"] = json!(
+        "Add login.\n- S1: wrong passwords fail (verify: test login_fails)\n- keep it small\n  - S2: wording is clear (verify: manual)"
+    );
+    let own_request = "0190a1b2-c3d4-7e5f-8a9b-000000001236";
+    let mut own = start_args(own_request, None);
+    own["ownedPaths"] = json!(["src/c.rs"]);
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "start with listed requirements",
+        json!([["listed", "start_session", listed]]),
+    )
+    .await;
+    assert_ok_envelope(pm_entry(&record, "listed"), "afdesk.pm-start-session/1");
+    let spec = fs::read_to_string(task_spec_path(&fx, listed_request)).expect("listed spec");
+    assert!(
+        spec.ends_with(
+            "\n\n- S1: wrong passwords fail (verify: test login_fails)\n- S2: wording is clear (verify: manual)\n"
+        ),
+        "{spec}"
+    );
+
+    let project_spec = fx.sub("alpha").join(".agent-flow/spec.md");
+    fs::write(&project_spec, "- P1: project rule (verify: manual)\n").expect("project spec");
+    commit_flows(&fx.sub("alpha"));
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "start beside the project requirements",
+        json!([["own", "start_session", own]]),
+    )
+    .await;
+    assert_ok_envelope(pm_entry(&record, "own"), "afdesk.pm-start-session/1");
+    let own_spec = task_spec_path(&fx, own_request);
+    let starts = fx.af_start_lines();
+    assert!(
+        starts
+            .last()
+            .is_some_and(|start| start.contains(&format!(" --spec {} ", own_spec.display()))),
+        "{starts:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(own_spec).expect("own spec"),
+        "# implement the change\n\n- task: implement the change (verify: manual)\n"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -222,8 +286,10 @@ async fn worker_and_effort_choices_without_a_workflow_keep_the_measured_argument
         .await;
         let start = assert_ok_envelope(pm_entry(&record, "start"), "afdesk.pm-start-session/1");
         let slice_id = start["slice_id"].as_str().expect("slice id");
+        let spec = task_spec_path(&fx, &request_id);
+        let spec = spec.display();
         expected.push(format!(
-            "start --request-id {request_id} --origin card:{slice_id} --host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d {exec_args} --provider {provider} implement the change"
+            "start --request-id {request_id} --origin card:{slice_id} --host 0190a1b2-c3d4-7e5f-8a9b-00000000f00d {exec_args} --provider {provider} --spec {spec} implement the change"
         ));
     }
     assert_eq!(fx.af_start_lines(), expected);
@@ -345,7 +411,7 @@ async fn unusable_workflows_start_nothing_and_leave_the_next_start_free() {
     let slice_id = start["slice_id"].as_str().expect("slice id");
     assert_eq!(
         fx.af_start_lines(),
-        vec![expected_start(slice_id, Some("bugfix"))]
+        vec![expected_start(&fx, slice_id, Some("bugfix"))]
     );
 }
 
@@ -406,7 +472,7 @@ async fn old_project_engine_refuses_user_made_workflows_before_anything_is_saved
     let slice_id = start["slice_id"].as_str().expect("slice id");
     assert_eq!(
         fx.af_start_lines(),
-        vec![expected_start(slice_id, Some("bugfix"))]
+        vec![expected_start(&fx, slice_id, Some("bugfix"))]
     );
 }
 
@@ -814,7 +880,7 @@ async fn never_seen_client_reads_every_page_and_starts_a_user_made_workflow() {
     let slice_id = started["slice_id"].as_str().expect("slice id");
     assert_eq!(
         fx.af_start_lines(),
-        vec![expected_start(slice_id, Some(AD_FLOW))]
+        vec![expected_start(&fx, slice_id, Some(AD_FLOW))]
     );
 
     let planned = |name: &str, workflow: Value| {
@@ -1008,7 +1074,7 @@ async fn check_team_yaml_id_pin(provider: &str) {
     let slice_id = start["slice_id"].as_str().expect("slice id");
     assert_eq!(
         fx.af_start_lines(),
-        vec![expected_start(slice_id, Some("core-stage1"))]
+        vec![expected_start(&fx, slice_id, Some("core-stage1"))]
     );
 }
 
@@ -1272,6 +1338,6 @@ async fn team_yaml_opt_in_pin_blocks_default_start_and_allows_explicit_doc_stage
     let slice_id = start["slice_id"].as_str().expect("slice id");
     assert_eq!(
         fx.af_start_lines(),
-        vec![expected_start(slice_id, Some("doc-stage1"))]
+        vec![expected_start(&fx, slice_id, Some("doc-stage1"))]
     );
 }
