@@ -8,6 +8,7 @@ import { nullableCostText, remainingLimit } from "@/components/usage/format";
 import { mockBreakdown, mockReport } from "@/components/usage/mock-data";
 import { RateLimitMeters } from "@/components/usage/rate-limits";
 import { costIsCurrent } from "@/components/usage/subagent-cost";
+import { UsageTotals } from "@/components/usage/totals";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { useLocaleStore } from "@/stores/locale";
@@ -310,6 +311,30 @@ describe("usage components", () => {
       />,
     );
     expect(screen.getByTestId("af-run-breakdown-error").textContent).toContain("HTTP 500");
+  });
+
+  it("shows no token drop or zero cache write when every turn lacks token counts", () => {
+    const report = mockReport({ from: "2026-12-01", to: "2026-12-07" });
+    const totals = {
+      ...report.totals,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      displayOutputTokens: 0,
+      totalTokens: 0,
+      cacheHitRate: null,
+      unknownTokenTurns: report.totals.turns,
+    };
+    renderWithClient(
+      <UsageTotals
+        report={{ ...report, totals, previousTotals: { ...report.totals, costUsd: 0 } }}
+      />,
+    );
+    expect(screen.queryByTitle(/Compared with the previous period/)).toBeNull();
+    expect(screen.getAllByText("Token counts not reported")).toHaveLength(2);
+    expect(screen.queryByText(/written to cache/)).toBeNull();
   });
 
   it("keeps snapshot refetchable after DailyChart hover when mounted alongside useSnapshot", async () => {

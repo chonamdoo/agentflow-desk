@@ -1525,7 +1525,7 @@ describe("NaraUsageOverlay rendering contract", () => {
             unpricedTurns: 0,
             estimatedCostUsd: 0,
             tokens: 30_000,
-            unknownTokenTurns: 0,
+            unknownTokenTurns: 3,
             turns: 3,
             sessions: 1,
             dailyCostUsd: [1.0],
@@ -1560,6 +1560,7 @@ describe("NaraUsageOverlay rendering contract", () => {
             totalTokens: 10_000,
             costUsd: 1.0,
             turns: 1,
+            unknownTokenTurns: 1,
             costStatus: "reported",
             unpricedTurns: 0,
           },
@@ -1573,6 +1574,12 @@ describe("NaraUsageOverlay rendering contract", () => {
       mode: "cost",
       lang: "ko",
     });
+    expect(
+      res.cards.filter((c) => c.isUnattributed).map((c) => [c.provider, c.unknownTokenTurns]),
+    ).toEqual([
+      ["claude", 2],
+      ["codex", 0],
+    ]);
     const claudeUnattr = res.cards.find((c) => c.provider === "claude" && c.isUnattributed);
     expect(claudeUnattr).toBeTruthy();
     expect(claudeUnattr?.costStatus).not.toBe("unknown");

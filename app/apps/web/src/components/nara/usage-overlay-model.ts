@@ -1058,7 +1058,7 @@ export function computeAccountReportGroups(
   const cards: UsageAccountReportCard[] = [];
   const attributedByProvider = new Map<
     string,
-    { tokens: number; costUsd: number; turns: number }
+    { tokens: number; costUsd: number; turns: number; unknownTokenTurns: number }
   >();
   let hasOtherHostEntries = false;
 
@@ -1086,11 +1086,13 @@ export function computeAccountReportGroups(
       tokens: 0,
       costUsd: 0,
       turns: 0,
+      unknownTokenTurns: 0,
     };
     attributedByProvider.set(bucket.provider, {
       tokens: prevAttr.tokens + tokens,
       costUsd: prevAttr.costUsd + bucket.totals.costUsd,
       turns: prevAttr.turns + bucket.totals.turns,
+      unknownTokenTurns: prevAttr.unknownTokenTurns + bucket.totals.unknownTokenTurns,
     });
     const rawLabel = bucket.label.trim();
     const isInternal =
@@ -1142,11 +1144,13 @@ export function computeAccountReportGroups(
         tokens: 0,
         costUsd: 0,
         turns: 0,
+        unknownTokenTurns: 0,
       };
       attributedByProvider.set(provider, {
         tokens: prevAttr.tokens + s.tokens,
         costUsd: prevAttr.costUsd + s.costUsd,
         turns: prevAttr.turns + s.turns,
+        unknownTokenTurns: prevAttr.unknownTokenTurns + s.unknownTokenTurns,
       });
       const rawLabel = s.label.trim();
       const isInternal =
@@ -1189,7 +1193,12 @@ export function computeAccountReportGroups(
   if (canSubtractProviderTotals) {
     for (const pSeries of report.series.provider ?? []) {
       if (providerFilter && pSeries.key !== providerFilter) continue;
-      const attr = attributedByProvider.get(pSeries.key) ?? { tokens: 0, costUsd: 0, turns: 0 };
+      const attr = attributedByProvider.get(pSeries.key) ?? {
+        tokens: 0,
+        costUsd: 0,
+        turns: 0,
+        unknownTokenTurns: 0,
+      };
       const diffTokens = Math.max(0, pSeries.tokens - attr.tokens);
       const diffTurns = Math.max(0, pSeries.turns - attr.turns);
       const diffCost = Math.max(0, pSeries.costUsd - attr.costUsd);
@@ -1215,7 +1224,7 @@ export function computeAccountReportGroups(
           costStatus: isDiffUnpriced ? "unknown" : null,
           unpricedTurns: isDiffUnpriced ? Math.max(1, diffTurns) : 0,
           tokens: diffTokens,
-          unknownTokenTurns: 0,
+          unknownTokenTurns: Math.max(0, pSeries.unknownTokenTurns - attr.unknownTokenTurns),
           inputTokens: 0,
           outputTokens: 0,
           cacheTokens: 0,
