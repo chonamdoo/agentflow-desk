@@ -6557,6 +6557,10 @@ impl DeskDb {
                     params![sid, item_id, tid, trid, next_pos, data_json, now],
                 )?;
                 upsert_item_search_on_conn(tx, &sid, &item_id, "error", &item_json)?;
+                let keeps_provider_session =
+                    crate::restart_continue::no_answer_keeps_provider_session_on_conn(
+                        tx, &sid, &code,
+                    )?;
                 tx.execute(
                     "UPDATE turns SET status = 'failed', completed_at = ?3, error = ?4 \
                      WHERE session_id = ?1 AND id = ?2",
@@ -6564,7 +6568,10 @@ impl DeskDb {
                 )?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
                 finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
-                let clear_resume = i64::from(is_resume_poisoning_failure_code(Some(code.as_str())));
+                let clear_resume = i64::from(
+                    is_resume_poisoning_failure_code(Some(code.as_str()))
+                        && !keeps_provider_session,
+                );
                 let has_runnable_queued =
                     crate::held_queue::has_runnable_queued_turn_on_conn(tx, &sid)?;
                 tx.execute(
@@ -8679,6 +8686,8 @@ impl DeskDb {
                 if current.provider == exp_provider
                     && current.account_id.as_deref() == exp_account.as_deref()
                     && !compact_blocked
+                    && (current.resume_token.as_deref().is_none_or(|old| old == tok)
+                        || !crate::restart_continue::is_open_automatic_turn_on_conn(tx, &sid)?)
                 {
                     let now = now_iso();
                     tx.execute(

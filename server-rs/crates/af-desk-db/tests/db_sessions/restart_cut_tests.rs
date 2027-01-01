@@ -63,6 +63,40 @@ fn a_user_stop_is_not_a_restart_cut() {
 }
 
 #[test]
+fn an_automatic_continue_without_an_answer_keeps_the_provider_session() {
+    let (db, sid) = chat();
+    let token = || db.get_session(&sid).expect("session").resume_token;
+    let begin = |turn: &Value| {
+        let turn_id = turn["turnId"].as_str().expect("turn").to_string();
+        let thread_id = turn["threadId"].as_str().expect("thread").to_string();
+        db.start_queued_session_turn(&sid, &thread_id, &turn_id)
+            .expect("start");
+        (thread_id, turn_id)
+    };
+    let (thread_id, turn_id) = begin(&send(&db, &sid, "messages"));
+    db.complete_session_turn(&sid, &thread_id, &turn_id, "done", Some("old"), None)
+        .expect("complete");
+    let cut = send(&db, &sid, "messages");
+    restart(&db);
+
+    let automatic = db
+        .continue_session_after_restart(&sid, cut["turnId"].as_str().expect("cut"), None)
+        .expect("continue");
+    let (thread_id, turn_id) = begin(&automatic);
+    db.set_session_resume_token_if_identity_matches(&sid, "new", "codex", None)
+        .expect("empty answer");
+    assert_eq!(token().as_deref(), Some("old"));
+    db.fail_session_turn(&sid, &thread_id, &turn_id, "cli_missing_result", "x", None)
+        .expect("fail");
+    assert_eq!(token().as_deref(), Some("old"));
+
+    let (thread_id, turn_id) = begin(&send(&db, &sid, "messages"));
+    db.fail_session_turn(&sid, &thread_id, &turn_id, "cli_missing_result", "x", None)
+        .expect("fail");
+    assert_eq!(token(), None);
+}
+
+#[test]
 fn waiting_messages_that_never_ran_do_not_hide_the_cut_turn() {
     let (db, sid) = chat();
     send(&db, &sid, "messages");

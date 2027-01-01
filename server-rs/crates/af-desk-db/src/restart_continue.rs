@@ -614,6 +614,31 @@ pub(crate) fn claim_on_tx(
     )?)
 }
 
+pub(crate) fn is_open_automatic_turn_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_restart_continues r \
+         JOIN turns t ON t.session_id = r.session_id AND t.id = r.turn_id \
+         WHERE r.session_id = ?1 AND r.state = 'started' \
+           AND t.status IN ('running', 'starting'))",
+        [session_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn no_answer_keeps_provider_session_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    error_code: &str,
+) -> Result<bool, DbError> {
+    Ok(matches!(
+        error_code,
+        "cli_missing_result" | "cli_startup_timeout" | "cli_wait_failed"
+    ) && is_open_automatic_turn_on_conn(conn, session_id)?)
+}
+
 impl DeskDb {
     pub fn next_restart_continue_except(
         &self,
