@@ -15,7 +15,40 @@ public enum VoiceAuthorizationStatus: Equatable, Sendable {
     case restricted
 }
 
+struct VoiceFirstUse {
+    private var pending: VoiceDestination?
+
+    func alert(for locale: Locale) -> NaraAlertModel? {
+        pending == nil ? nil : VoiceProcessingLocationNotice.alert(for: locale)
+    }
+
+    mutating func request(_ destination: VoiceDestination, acknowledged: Bool) -> Bool {
+        pending = acknowledged ? nil : destination
+        return acknowledged
+    }
+
+    mutating func accept(_ destination: VoiceDestination, enabled: Bool, phase: ScenePhase) -> Bool {
+        defer { cancel() }
+        return pending == destination && enabled && phase == .active
+    }
+
+    mutating func cancel() {
+        pending = nil
+    }
+}
+
 public enum VoiceProcessingLocationNotice {
+    static func alert(for locale: Locale) -> NaraAlertModel {
+        let english = isEnglish(locale: locale)
+        return NaraAlertModel(
+            id: "composer-voice-first-use",
+            title: english ? "Voice input" : "음성 입력",
+            message: text(for: locale),
+            primaryLabel: english ? "Start" : "시작",
+            secondaryLabel: english ? "Cancel" : "취소"
+        )
+    }
+
     public static func text(for locale: Locale = .autoupdatingCurrent) -> String {
         if isEnglish(locale: locale) {
             return "Processing location: iOS speech recognition (on-device-only mode is not set; audio may leave this device)."
@@ -1334,6 +1367,7 @@ struct VoiceStatusBanner: View {
             .padding(.trailing, AgentFlowSpace.u1)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(shape.fill(palette.s2))
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("composer-voice-banner")
         }
     }

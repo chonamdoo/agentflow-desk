@@ -79,7 +79,6 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -92,7 +91,6 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.R
 import com.agentflow.mobile.core.designsystem.components.nara.NaraComposerContainer
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -200,6 +198,11 @@ internal fun UnifiedChatComposer(
         activeVoice.setLocked(!enabled || isSending)
         if (isRunning || isStopping) activeVoice.discardSend()
     }
+    val toggleVoice = voiceInputAction(
+        controller = activeVoice,
+        destination = destination,
+        enabled = showVoiceButton && enabled && !isSending,
+    )
     val speaker = LocalSpeaker.current
     DisposableEffect(speaker, activeVoice.state.isListening) {
         speaker?.listen(activeVoice.state.isListening)
@@ -737,7 +740,7 @@ internal fun UnifiedChatComposer(
                             busy = isRunning || isSending,
                             sending = isSending,
                             attach = onOpenPlus,
-                            voice = if (showVoiceButton) activeVoice::toggleListening else null,
+                            voice = if (showVoiceButton) toggleVoice else null,
                             listening = activeVoice.state.isListening,
                             additionalActions = inputToolsSlot,
                             enabled = enabled,
@@ -791,7 +794,7 @@ internal fun UnifiedChatComposer(
                             VoiceMicButton(
                                 isListening = activeVoice.state.isListening,
                                 enabled = enabled && !isSending,
-                                onClick = activeVoice::toggleListening,
+                                onClick = toggleVoice,
                                 tag = "composer-voice-trigger",
                             )
                         }
@@ -906,18 +909,6 @@ internal fun UnifiedChatComposer(
                 }
             }
             }
-        }
-        if (showVoiceButton && enabled) {
-            Text(
-                text = stringResource(R.string.voice_processing_location_android),
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.fg3,
-                modifier = Modifier
-                    .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
-                    .fillMaxWidth()
-                    .padding(horizontal = AgentFlowSpacing.s2u)
-                    .testTag("composer-inline-voice-processing-location"),
-            )
         }
         footerSlot?.invoke()
     }
