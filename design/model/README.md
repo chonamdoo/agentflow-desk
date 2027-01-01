@@ -570,7 +570,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin server_release
 
 ## PM 작업 세션 모델 (`pm_work_tasks_model`, #2631)
 
-`CONTRACTS.md` §54를 검사한다. 하위 모델은 둘이다. 하나는 작업 세션 둘(뒤 작업은 앞 작업을 기다린다)의 승인, 시작, 턴, 요청, 답, 발송, 멈춤, 정지, 재시작, 끄기를 본다. 다른 하나는 작업 하나의 시작 근거를 본다. 프로바이더의 무인 시작 지원 여부와 코어가 승인 근거를 읽는지 여부를 모두 탐색한다.
+`CONTRACTS.md` §54를 검사한다. 하위 모델의 중심은 둘이다. 하나는 작업 세션 둘(뒤 작업은 앞 작업을 기다린다)의 승인, 시작, 턴, 요청, 답, 발송, 멈춤, 정지, 재시작, 끄기를 본다. 다른 하나는 작업 하나의 시작 근거를 본다. 프로바이더의 무인 시작 지원 여부와 코어가 승인 근거를 읽는지 여부를 모두 탐색한다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_model
@@ -586,7 +586,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_
 | `W5` | 정지로 풀린 승인은 아무것도 시작하지 않는다 | `StaleApprovalStarts`, `StaleApprovalDelivers` |
 | `W6` | 자리 수를 넘지 않는다 | `StartIgnoresCapacity`, `DeliverIgnoresCapacity` |
 | `W7`, `W8` | 멈춘 작업은 턴을 받지 않고, 나머지는 계속한다 | `StartWhilePaused`, `DeliverWhilePaused`, `PauseStopsOthers`, `FailureWithdrawsOthers` |
-| `W9`, `W10`, `W11` | 재시작해도 세션은 하나이고, 대기는 남고, 스스로 다시 돌지 않는다 | `SecondSessionAfterRestart`, `WithdrawWaitingOnRestart`, `WithdrawWhenFull`, `RestartResumesTurn` |
+| `W9`, `W10`, `W11` | 재시작해도 세션은 하나이고, 대기는 남고, 끊긴 일만 스스로 이어 한다. 멈췄거나 기다리던 일과 새 말이 온 일은 이어 하지 않는다 | `SecondSessionAfterRestart`, `WithdrawWaitingOnRestart`, `WithdrawWhenFull`, `RestartResumesWaitingTask`, `RestartResumesStoppedTurn`, `RestartLeavesCutTurn`, `NewMessageKeepsResume` |
 | `W12`, `W13` | 발송마다 승인이 따로 있고 한 번만 보낸다 | `SendWithoutAnswer`, `ApprovalReused`, `ResendAfterUnknown` |
 | `W14`, `W16` | 답 하나로 두 곳이 닫히고, 답이 작업에 닿는다 | `AnswerClosesOnlyInbox`, `SupersedeLeavesInbox`, `AnswerNotDelivered` |
 | `W15`, `W17` | 끄면 시작이 없고, 다른 프로젝트의 부모를 받지 않는다 | `OffStarts`, `OffDelivers`, `ForeignParentAccepted` |
@@ -600,8 +600,9 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_
 | `W25` | 흐름 파일이 바뀌어 닫은 작업은 기다리는 작업도 함께 닫는다 | `RefusalKeepsDependents` |
 
 - **#2631이 요구한 변이 4개**: `UnapprovedCountsAsPerson`, `OldEpochCountsAsPerson`, `ApprovalStartsTwice`, `RevisedPlanKeepsApproval`. 바꾸기 전 계약의 반례는 `ApprovedStaysUnattended`로 남겼다.
-- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 687,088상태·3,295,812전이, 도달 17/17, 변이 34/34. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
-- **팀 턴과 깨우기(`pm_work_tasks_model/team_turn.rs`, #4835)**: 팀 턴은 팀원 둘, 이어지는 턴 둘, 새 말 하나, 사용량 네 단계를 탐색한다(540,848상태·1,024,612전이, 도달 12/12, 변이 22/22). `TT1`·`TT2`는 턴과 입력의 수명, `TT3`~`TT5`는 팀원 항목, `TT6`은 완료, `TT7`~`TT10`·`TT15`·`TT16`은 말 넣기, `TT11`~`TT13`은 상한, `TT14`는 `지금 보내기`다. 깨우기는 상한 6, 중복, 정지와 보관, 재시작, 실제 시작 뒤의 전달 표시를 본다(7,120상태·27,792전이, 도달 3/3, 변이 8/8, `WK1`~`WK5`). 반례 0, 순환 0. 환산 계산, 기록 파일의 형식, 30초 묶기, 재시작 뒤 팀을 잇는 일은 모델에 없다. 구현 전이라 `coverage.tsv`의 파일과 함수는 구현 PR이 더한다.
+- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 697,056상태·3,331,488전이, 도달 18/18, 변이 37/37. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
+- **팀 턴과 깨우기(`pm_work_tasks_model/team_turn.rs`, #4835)**: 팀 턴은 팀원 둘, 이어지는 턴 둘, 새 말 하나, 사용량 네 단계를 탐색한다(540,848상태·1,024,612전이, 도달 12/12, 변이 22/22). `TT1`·`TT2`는 턴과 입력의 수명, `TT3`~`TT5`는 팀원 항목, `TT6`은 완료, `TT7`~`TT10`·`TT15`·`TT16`은 말 넣기, `TT11`~`TT13`은 상한, `TT14`는 `지금 보내기`다. 깨우기는 상한 6, 중복, 정지와 보관, 재시작, 실제 시작 뒤의 전달 표시를 본다(7,120상태·27,792전이, 도달 3/3, 변이 8/8, `WK1`~`WK5`). 반례 0, 순환 0. 환산 계산, 기록 파일의 형식, 30초 묶기는 모델에 없다. 구현 전이라 `coverage.tsv`의 파일과 함수는 구현 PR이 더한다.
+- **재시작 뒤 이어 하기(`pm_work_tasks_model/restart_resume.rs`, #4952)**: 서버 꺼짐 다섯 번, 이전 프로세스의 생존, 확보와 시작 사이의 꺼짐, 제외 조건 일곱 가지, 설정 켜고 끄기, 5분의 경과를 탐색한다(150,912상태·434,960전이, 도달 8/8, 변이 12/12). `RR1`은 멈췄거나 기다리던 일을 잇지 않음, `RR2`는 이전 프로세스 확인, `RR3`은 5분 3번, `RR4`는 끊긴 턴 하나에 한 번, `RR5`는 팀원 알림, `RR6`은 토큰을 이어서 셈, `RR7`은 옛 승인을 다시 쓰지 않음, `RR8`은 깨우기와 겹치지 않음, `RR9`는 설정, `L_RR`은 조건을 채우면 이어짐이다. 반례 0, 순환 0. 동시에 시작하는 수, 안내 글의 내용, 프로세스 확인 방법, 발송 대기는 이 하위 모델에 없다. 발송 대기는 `W11`과 `W13`이 본다.
 - **`swarm_board_model`과의 관계**: 17a의 승인 결속, 정지 재확인, `run` 하나 규칙은 그대로 쓴다. 17a는 이미 재기동 뒤 `APPROVED`를 남긴다. 그래서 17a의 전이를 바꾸지 않았다.
 - **모델이 말하지 않는 것**: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈, 커넥터 상대편의 중복 처리, 자리 계산의 정확성(17b, #2579), `checks` 작업의 진행과 완료, 화면.
 

@@ -1,4 +1,4 @@
-PM 작업 세션 모델  상태 687088  전이 3295812  반례 0  순환 0
+PM 작업 세션 모델  상태 697056  전이 3331488  반례 0  순환 0
   도달 두 작업이 모두 완료
   도달 앞 작업이 끝나 뒤 작업이 시작
   도달 앞 작업을 기다리는 대기
@@ -10,13 +10,14 @@ PM 작업 세션 모델  상태 687088  전이 3295812  반례 0  순환 0
   도달 멈춘 작업을 이어서 진행
   도달 재시작 뒤 대기 작업이 남음
   도달 재시작으로 끊긴 턴
+  도달 재시작으로 끊긴 턴이 사람 없이 이어질 차례
   도달 재시작 전에 저장된 답이 뒤에 반영
   도달 승인한 발송 한 번
   도달 발송 결과를 모름
   도달 정지로 승인이 풀림
   도달 정지 뒤 사람이 다시 이어서 시작
   도달 기능을 끈 뒤 새 시작 없음
-도달 가능성: 17 / 17
+도달 가능성: 18 / 18
   StartBeforeApproval -> W1_no_start_before_approval
   PmApprovesPlan -> W1_no_start_before_approval
   SelfReportCompletes -> W2_only_a_person_completes
@@ -41,7 +42,10 @@ PM 작업 세션 모델  상태 687088  전이 3295812  반례 0  순환 0
   SecondSessionAfterRestart -> W9_one_session_per_task
   WithdrawWaitingOnRestart -> W10_waiting_task_is_kept
   WithdrawWhenFull -> W10_waiting_task_is_kept
-  RestartResumesTurn -> W11_restart_starts_nothing
+  RestartResumesWaitingTask -> W11_restart_resumes_only_cut_work
+  RestartResumesStoppedTurn -> W11_restart_resumes_only_cut_work
+  RestartLeavesCutTurn -> W11_restart_resumes_only_cut_work
+  NewMessageKeepsResume -> W11_restart_resumes_only_cut_work
   SendWithoutAnswer -> W12_send_needs_its_own_approval
   ApprovalReused -> W12_send_needs_its_own_approval
   ResendAfterUnknown -> W13_send_at_most_once
@@ -51,7 +55,7 @@ PM 작업 세션 모델  상태 687088  전이 3295812  반례 0  순환 0
   OffStarts -> W15_off_starts_nothing
   OffDelivers -> W15_off_starts_nothing
   ForeignParentAccepted -> W17_parent_in_same_project
-변이 검출: 34 / 34
+변이 검출: 37 / 37
 시작 근거 모델  상태 1408  전이 3138  반례 0  순환 0
   도달 무인 시작이 막힌 프로바이더도 승인한 계획은 시작
   도달 승인 없는 시작은 프로바이더가 허용할 때만
@@ -144,4 +148,29 @@ PM 깨우기 도달 가능성: 3 / 3
   SeenBeforeSent -> WK5
   ForgetOnRestart -> L_WK
 PM 깨우기 변이 검출: 8 / 8
+
+== #4952: 서버가 꺼져 끊긴 팀과 PM을 이어 하는 모델 ==
+이어 하기 모델  상태 150912  전이 434960  반례 0  순환 0
+  도달 resumed_without_a_person_and_ended
+  도달 resumed_with_team_report
+  도달 crash_during_claim_still_one_turn
+  도달 crash_loop_stops_at_limit
+  도달 stop_then_crash_stays_stopped
+  도달 waiting_approval_kept
+  도달 setting_off_shows_button
+  도달 budget_carried_over
+이어 하기 도달 가능성: 8 / 8
+  ForgetStopIntent -> RR1
+  IgnoreBlocks -> RR1
+  SkipRecheckBeforeStart -> RR1
+  IgnoreOldProcess -> RR2
+  NoLimit -> RR3
+  ClaimTwice -> RR4
+  OmitTeamReport -> RR5
+  ResetBudget -> RR6
+  KeepApproval -> RR7
+  WakeDuringResume -> RR8
+  IgnoreSetting -> RR9
+  NeverResume -> L_RR
+이어 하기 변이 검출: 12 / 12
 결과: 기대대로
