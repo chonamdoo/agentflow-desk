@@ -36,7 +36,7 @@ P0 코드는 병합했지만 제품 연결이 남았다(§5). P1·P2는 제안�
 | 혼합 `mixed` | 같은 조건을 소유자가 정한 코드 범위에만 적용한다. 문서 작업에는 코드 규칙과 `CI=true`를 넣지 않는다. 두 결과를 구분해 보여 준다. |
 | 프로젝트 없는 대화 `projectless` | 프로젝트에 저장하는 값이 아니다. 일반 봇은 격리 공간에서 응답한다. 프로젝트 점검은 대상 선택까지 보류한다. 저장소 필수 봇과 코드 위임에는 “대상 코드 프로젝트를 먼저 골라 주세요.”라고 안내한다. |
 
-- **코딩 전용**은 Git 이력, 테스트, CI, PR·이슈, 불필요한 코드 검사(SLOP), 아키텍처 규칙 검사, `af retro`와 `delegate-af` 코드 위임이다. 앱은 대상 밖의 탭과 버튼을 숨긴다. 서버는 스킬을 불러오거나 명령을 실행하기 전에 직접 요청과 예약도 검사한다. 대상이 아니면 건너뛴 이유를 반환한다. `502 af_retro_failed`와 `400 arch_backtest_failed`를 내지 않는다.
+- **코딩 전용**은 Git 이력, 테스트, CI, PR·이슈, 불필요한 코드 검사(SLOP), 아키텍처 규칙 검사, `af retro`와 `delegate-af` 코드 위임이다. 앱은 대상 밖의 탭과 버튼을 숨긴다. 서버는 스킬을 불러오거나 명령을 실행하기 전에 직접 요청과 예약도 검사한다. 대상이 아니면 건너뛴 이유를 반환한다. `502 af_retro_failed`를 내지 않는다.
 - **범용 점검**은 허용된 기록과 문서만 읽는다. 6개월 기록 보존, 구독·비용·속도 효율, 반복 실패에서 뽑은 평가 사례, 문서·교훈 정돈을 다룬다. 소유자는 교훈 추가, 문서 수정 초안 작성, 봇 지침 갱신 중 한 건을 승인한다. 코드 위임이나 PR을 만들지 않는다.
 - **원본 보호**는 모든 용도에 적용한다. 프로젝트에 연결한 폴더는 봇에 `ReadOnly`로만 제공한다. 서버가 직접 만든 격리 공간임을 확인해야 기존 쓰기 정책을 적용할 수 있다. 읽기 전용을 보장할 수 없으면 실행을 막는다. 소유자가 초안을 승인해도 봇에 원본 쓰기 권한을 주지 않는다.
 
@@ -54,7 +54,7 @@ P0 코드는 병합했지만 제품 연결이 남았다(§5). P1·P2는 제안�
 기준 커밋 `d4d3b7960e`에서 확인한 문제와 처리 결과다. 실제 문서 손상 여부와 오류 발생 횟수는 [미확인]이다. 경로의 `src/`는 `server-rs/crates/af-desk-server/src/`다.
 
 1. **일반 폴더에서 쓰기 권한이 넓어졌다.** `.git`과 `.agent-flow`가 없는 프로젝트 폴더도 `BotCwdKind::Isolated`가 되어 봇이 원본을 덮어쓸 수 있었다. P0-00a(`#4107`)가 이 경로를 닫았다. 지금은 `BotCwdProvenance::Isolated`로 서버가 만든 격리 공간임을 확인한 폴더만 `Isolated`다(`src/workspace_isolation.rs`의 `classify_with_provenance`).
-2. **저장소가 필요한 점검이 먼저 실행될 수 있었다.** 일반 프로젝트에서도 `502 af_retro_failed`와 `400 arch_backtest_failed`가 나올 수 있었다. P0-00b(`#4162`)부터 일반은 `general_project`, 범위를 강제할 수 없는 혼합은 `mixed_scope_unenforceable`로 건너뛴다(`src/self_improvement/mod.rs`). 봇 실행은 P0-04(`#4178`, `#4201`)의 범위 판정이 고정 스킬 버전까지 먼저 검사한다(`src/providers/improvement_scope.rs`). 새 봇의 기본 스킬은 `codebase-gardener` `3.0.0`이다. 일반 프로젝트에서는 두 오류를 내지 않는다.
+2. **저장소가 필요한 점검이 먼저 실행될 수 있었다.** 일반 프로젝트에서도 `502 af_retro_failed`와 `400 arch_backtest_failed`가 나올 수 있었다. P0-00b(`#4162`)부터 일반은 `general_project`, 범위를 강제할 수 없는 혼합은 `mixed_scope_unenforceable`로 건너뛴다(`src/self_improvement/mod.rs`). 봇 실행은 P0-04(`#4178`, `#4201`)의 범위 판정이 고정 스킬 버전까지 먼저 검사한다(`src/providers/improvement_scope.rs`). 새 봇의 기본 스킬은 `codebase-gardener` `3.0.0`이다. 일반 프로젝트에서는 두 오류를 내지 않는다. `arch_backtest_failed`를 내던 경로는 [ADR-0014](0014-declarative-architecture-ci-and-self-improvement-rules.md) §3.4에 따라 제거했다.
 3. **프로젝트 생성과 네 플랫폼의 판단이 달랐다.** 빈 프로젝트는 항상 Git을 초기화했고 `kind`와 `isGitRepo`로는 용도를 구분할 수 없었다. P0-00b가 `projectMode`를 서버(`#4162`)에 저장하고 웹(`#4152`), iOS(`#4154`), Android(`#4155`), Mac(`#4157`)에 반영했다. 정의는 `af-desk-db-core`의 `ProjectMode`, 생성 입력 판정은 `src/routes_batch2/empty_project.rs`의 `parse_empty_project_mode`다.
 4. **문서 작업도 코드 위임으로 보내면 막혔다.** Git이 없으면 `not_a_git_repo`로 코딩 세션 초안을 돌려준다. 이 검사는 유지한다. P0-00b(`#4175`)가 일반 문서 요청용 초안과 비코딩 승인을 서버에 더했다(`af-desk-db-bots`의 `document_drafts.rs`). 이 API를 부르는 앱은 아직 없다.
 
@@ -275,7 +275,7 @@ struct EvalCase {
 1. 문서 초안 API를 부르는 앱이 없다.
 2. 점검 수집기는 `af-desk-tools collect-improvement-signals` 명령에서만 쓴다. 서버와 앱은 부르지 않는다.
 3. 개선 보고서 화면은 웹에만 있다.
-4. Git이 없는 코딩 프로젝트에서 `self_improvement/mod.rs`의 `refresh` 등 세 경로는 `projectMode`만 보고 §1.1의 안내를 내지 않는다. 봇 실행 경로는 안내를 낸다.
+4. Git이 없는 코딩 프로젝트에서 `self_improvement/mod.rs`의 두 경로(`handle_af_retro_proposals_get`, `handle_project_refresh`)는 `projectMode`만 보고 §1.1의 안내를 내지 않는다. 봇 실행 경로는 안내를 낸다.
 
 | 이슈 (병합 PR) | 작업 단위 | 다음 단계로 넘어가는 조건 |
 |---|---|---|

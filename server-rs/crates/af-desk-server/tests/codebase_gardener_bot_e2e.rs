@@ -544,24 +544,6 @@ fn codebase_gardener_routine_turn_always_resolves_read_only_permission() {
 #[tokio::test]
 async fn codebase_gardener_self_improvement_auto_promotion_is_blocked_by_m7_g7() {
     let fixture = GardenerFixture::start("m7-g7").await;
-    let repo_dir = fixture.create_git_repo("gardener-m7-repo");
-
-    let (st_proj, created_proj) = fixture
-        .request(
-            Method::POST,
-            "/api/projects",
-            json!({
-                "name": "Gardener M7 G7 Repo",
-                "path": repo_dir.display().to_string()
-            }),
-        )
-        .await;
-    assert_eq!(st_proj, StatusCode::CREATED, "{created_proj}");
-    let project_id = created_proj["project"]["id"]
-        .as_str()
-        .expect("project id")
-        .to_string();
-
     for blocked_mode in ["staged", "local", "team", "auto_promote"] {
         let (st, err) = fixture
             .request(
@@ -570,30 +552,6 @@ async fn codebase_gardener_self_improvement_auto_promotion_is_blocked_by_m7_g7()
                 json!({ "selfImprovement": { "proposalMode": blocked_mode } }),
             )
             .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
-        assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
-    }
-
-    let (st_enable, enabled) = fixture
-        .request(
-            Method::PATCH,
-            "/api/settings",
-            json!({ "selfImprovement": { "enabled": true, "proposalMode": "draft_only" } }),
-        )
-        .await;
-    assert_eq!(st_enable, StatusCode::OK, "{enabled}");
-
-    let endpoint = format!("/api/projects/{project_id}/self-improvement/arch-proposals");
-    for blocked_body in [
-        json!({ "apply": true }),
-        json!({ "apply": "true" }),
-        json!({ "promote": true }),
-        json!({ "autoApply": true }),
-        json!({ "writeFiles": true }),
-        json!({ "stage": "local" }),
-        json!({ "targetStage": "promote" }),
-    ] {
-        let (st, err) = fixture.request(Method::POST, &endpoint, blocked_body).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
         assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
     }

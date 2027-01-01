@@ -1027,6 +1027,8 @@ export const enPages = {
     "Changes to the permanent core, or to an unknown part, can only be handled as a bug, sent back, or rejected.",
   "improve.err.dismissed": "This draft is already hidden.",
   "improve.err.promotion": "Applying drafts automatically is blocked on this server.",
+  "improve.err.noTools":
+    "Can't gather again because the tool that reads work history (af) isn't set up on this server. Run af tools resolve on the server, then try again.",
   "improve.err.captureDisabled": "Lesson collection is off. Turn it on first.",
   "improve.err.invalidLesson": "Check the lesson text and try again.",
   "improve.err.projectArchived": "This project is archived, so changes can't be saved.",
