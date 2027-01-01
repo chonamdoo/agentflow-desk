@@ -34086,7 +34086,9 @@ impl DeskApp {
                     .id("host-notice-compact-scroll")
                     .w_full()
                     .flex_shrink_0()
-                    .max_h(px(component_size::CONTROL_MD))
+                    .max_h(px(theme::nara_layout::compact_notice_max_height(
+                        self.surface_state.host_alert_menu_open,
+                    )))
                     .overflow_y_scroll()
                     .child(banner)
                     .into_any_element()

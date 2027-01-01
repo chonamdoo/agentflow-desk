@@ -1561,6 +1561,112 @@ async fn assert_pre_send_keyboard_order(
 }
 
 #[cfg(feature = "gallery-observe")]
+async fn assert_compact_host_notice(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    use crate::ui_components::nara::{HostPressureKind, HostResourcesSnapshot};
+
+    let original = window.update(cx, |_, w, _| w.viewport_size()).unwrap();
+    let small = size(px(400.), px(380.));
+    window.update(cx, |_, w, _| w.resize(small)).unwrap();
+    wait_for_ui(cx, app, "compact host notice", |cx| {
+        window
+            .update(cx, |_, w, _| w.viewport_size() == small)
+            .unwrap()
+    })
+    .await;
+    let prior = app
+        .update(cx, |app, cx| {
+            let state = &mut app.surface_state;
+            let prior = (state.host_resources.take(), state.host_alert_menu_open);
+            state.host_alert_menu_open = false;
+            cx.notify();
+            prior
+        })
+        .unwrap();
+    let absent = observe_frame(cx, window);
+    assert!(
+        !absent
+            .iter()
+            .any(|n| n.id.as_deref() == Some("host-notice-compact-scroll"))
+    );
+    visible_center(&absent, "thread-composer-card");
+    let long_name = "사무실 디자인 작업용 공유 컴퓨터 ".repeat(5);
+    for name in [
+        "작업실",
+        "very-long-development-workstation-hostname-01",
+        long_name.as_str(),
+    ] {
+        app.update(cx, |app, cx| {
+            app.surface_state.host_resources = Some(HostResourcesSnapshot {
+                host_name: Some(name.into()),
+                cpu_busy_ratio: Some(0.94),
+                overloaded: true,
+                pressure_kind: Some(HostPressureKind::Cpu),
+                memory_total_bytes: None,
+                memory_used_bytes: None,
+                disk_free_bytes: None,
+                disk_low: false,
+                waiting_tasks_count: Some(2),
+            });
+            cx.notify();
+        })
+        .unwrap();
+        let nodes = observe_frame(cx, window);
+        let title = nodes
+            .iter()
+            .filter_map(|node| node.text.as_ref())
+            .find(|t| t.shown.ends_with("바빠요"))
+            .expect("visible host pressure title");
+        assert!(title.shown.starts_with(name.chars().next().unwrap()));
+        if name == long_name {
+            assert!(title.shown.contains('…'));
+        }
+        let metrics = nodes
+            .iter()
+            .find(|n| n.text.as_ref().is_some_and(|t| t.shown.contains("CPU 94%")))
+            .expect("host metrics");
+        assert!(
+            metrics.bounds.top() >= metrics.clip.top()
+                && metrics.bounds.bottom() <= metrics.clip.bottom(),
+            "host metrics clipped {:?} in {:?}",
+            metrics.bounds,
+            metrics.clip
+        );
+        visible_center(&nodes, "host-alert-more");
+        visible_center(&nodes, "thread-composer-card");
+        if name == long_name {
+            capture_product(cx, app, window, "host-compact").await;
+        }
+        click_node(cx, window, "host-alert-more");
+        let expanded = observe_frame(cx, window);
+        assert!(has_observed_text_under(
+            &expanded,
+            "host-notice-compact-scroll",
+            "기다리고"
+        ));
+        visible_center(&expanded, "host-alert-snooze-hour");
+        visible_center(&expanded, "thread-composer-card");
+        if name == long_name {
+            capture_product(cx, app, window, "host-expanded").await;
+        }
+        click_node(cx, window, "host-alert-more");
+    }
+    app.update(cx, |app, cx| {
+        (
+            app.surface_state.host_resources,
+            app.surface_state.host_alert_menu_open,
+        ) = prior;
+        cx.notify();
+    })
+    .unwrap();
+    window.update(cx, |_, w, _| w.resize(original)).unwrap();
+    settle_and_draw(cx, window).await;
+}
+
+#[cfg(feature = "gallery-observe")]
 async fn reveal_account_preview(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -3337,6 +3443,7 @@ pub fn run() {
                     assert_home_bar_state(cx, any_win, &[], "home-zero");
                     assert_other_add_project_entries(cx, &app_entity, any_win).await;
                     capture_product(cx, &app_entity, any_win, "home-zero").await;
+                    assert_compact_host_notice(cx, &app_entity, any_win).await;
                 }
 
                 trigger_sidebar_add_project(cx, any_win, &ui_tx_flow);

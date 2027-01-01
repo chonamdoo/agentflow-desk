@@ -843,6 +843,19 @@ pub fn nara_host_notice_bar_with_actions(
     compact: bool,
     palette: &ThemePalette,
 ) -> Div {
+    let title = if compact && notice.kind == super::HostPressureKind::Cpu {
+        let name = notice.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let count = name.chars().count();
+        if count > 21 {
+            let head = crate::truncate_utf8_chars(&name, 12).trim_end();
+            let tail: String = name.chars().skip(count - 8).collect();
+            format!("{head}…{}", tail.trim_start())
+        } else {
+            name
+        }
+    } else {
+        notice.title.clone()
+    };
     let title_base = div()
         .min_w(px(nara_layout::ZERO_PX))
         .max_w_full()
@@ -850,9 +863,12 @@ pub fn nara_host_notice_bar_with_actions(
         .line_height(px(type_scale::LH_UI))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg))
-        .child(notice.title.clone());
+        .child(title);
     let title_el = if compact {
-        title_base.w_full()
+        title_base
+            .w_full()
+            .overflow_hidden()
+            .line_clamp(nara_layout::HOST_TITLE_LINES)
     } else {
         title_base.truncate()
     };
