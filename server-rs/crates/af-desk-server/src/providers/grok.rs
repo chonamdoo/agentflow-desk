@@ -1710,7 +1710,13 @@ impl SetupProbe for GrokAdapter {
         check.installed = true;
         check.executable_path = Some(bin.display().to_string());
         let login = fix_cmd("login", desc.setup.login_command, None);
-        let run = run_cli_command(&bin, &["whoami"], env).await;
+        let (ver_run, run) = tokio::join!(
+            run_cli_command(&bin, &["--version"], env),
+            run_cli_command(&bin, &["whoami"], env),
+        );
+        if !ver_run.timed_out && ver_run.code == Some(0) {
+            check.version = crate::setup_status::parse_version(&ver_run.stdout);
+        }
         if run.timed_out {
             check.state = "warning".to_string();
             check.logged_in = None;
@@ -2200,7 +2206,7 @@ mod tests {
         let bin = dir.join("grok");
         fs::write(
             &bin,
-            "#!/bin/sh\ncase \"$1\" in\n  whoami) echo 'Logged in as fake@example.com' ;;\n  models) printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n' ;;\n  usage) printf 'Plan: Pro\\nWeekly limit: 25%%\\nNext reset: 2027-01-01T00:00:00Z\\n' ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'grok 2.0.31 (demo, public 1.0.122) [unified]' ;;\n  whoami) echo 'Logged in as fake@example.com' ;;\n  models) printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n' ;;\n  usage) printf 'Plan: Pro\\nWeekly limit: 25%%\\nNext reset: 2027-01-01T00:00:00Z\\n' ;;\n  *) exit 1 ;;\nesac\n",
         )
         .expect("write fake grok");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -2214,6 +2220,7 @@ mod tests {
         assert_eq!(check.state, "ok");
         assert_eq!(check.logged_in, Some(true));
         assert_eq!(check.message, "로그인됨");
+        assert_eq!(check.version.as_deref(), Some("2.0.31"));
 
         let child_env = crate::model_discovery::ChildDiscoveryEnv {
             path: dir.display().to_string(),
@@ -2248,6 +2255,7 @@ mod tests {
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
         let warn_check = GrokAdapter.probe(&env).await;
         assert_eq!(warn_check.state, "warning");
+        assert_eq!(warn_check.version, None);
         let detail = warn_check.detail.expect("detail");
         assert!(detail.contains("`grok whoami` 종료 코드: 2"));
         assert!(!detail.contains("sk-secret1234567890"));
