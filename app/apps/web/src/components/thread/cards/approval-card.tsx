@@ -560,7 +560,7 @@ function ActionApprovalCard({
             {evidence.files.length > 0 ? (
               <div
                 data-testid="approval-confirm-file-evidence"
-                className="scroll-thin max-h-80 min-w-0 max-w-full overflow-auto"
+                className="scroll-thin max-h-48 min-w-0 max-w-full overflow-auto sm:max-h-80"
               >
                 <ApprovalFileEvidenceList files={evidence.files} initiallyExpanded />
               </div>
