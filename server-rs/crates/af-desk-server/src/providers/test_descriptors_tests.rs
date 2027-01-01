@@ -7,6 +7,7 @@ pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor 
     config_root: Some(ConfigRootSpec {
         dir: ".synthetic",
         blocked_files: &["synthetic-login.json"],
+        editable_files: &[],
         write_root: ConfigWriteRoot::Home,
     }),
     login_store: Some(LoginStoreSpec {

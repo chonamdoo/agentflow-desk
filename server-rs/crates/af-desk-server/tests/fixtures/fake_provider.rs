@@ -234,7 +234,7 @@ fn provider_reply(
                     json!(result.is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied));
             }
             observed["tools"] = tools;
-            observed["denied"] = rpc("tools/call", json!({"name":"desk.snapshot","arguments":{}}))?
+            observed["denied"] = rpc("tools/call", json!({"name":"desk_snapshot","arguments":{}}))?
                 ["error"]["data"]["code"]
                 .clone();
             let args = json!({"category":"environment","summary":"CLI unavailable","tool_name":"provider_probe",

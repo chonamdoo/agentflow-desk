@@ -25,7 +25,7 @@ import { useSession } from "@/lib/queries";
 import { checkRunOf } from "@/lib/transcript/checks";
 import type { TranscriptState, TurnState } from "@/lib/transcript/reducer";
 import type { TimelineRow as Row } from "@/lib/transcript/timeline";
-import { useTurnHeardAt } from "@/lib/turn-progress";
+import { useTurnHeardAt, useTurnWaitingWorkspaceLabel } from "@/lib/turn-progress";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { ApprovalCard } from "./cards/approval-card";
@@ -58,6 +58,11 @@ function Working({
     [transcript, threadId, turn],
   );
   const heardAt = useTurnHeardAt(sessionId, turn.id);
+  const waitingWorkspaceLabel = useTurnWaitingWorkspaceLabel(sessionId, turn.id);
+  const hasOnlyPlaceholderStep =
+    derived.steps.length === 0 ||
+    (derived.steps.length === 1 && derived.steps[0]?.id === `${turn.id}:think`);
+  const waitLabel = hasOnlyPlaceholderStep ? waitingWorkspaceLabel : null;
   const timing = useTurnTiming(sessionId, turn.id);
   const openChildThread = useLayoutStore((s) => s.openChildThread);
   const [subtasksOpen, setSubtasksOpen] = useState(false);
@@ -69,9 +74,11 @@ function Working({
     <>
       <WorkingCard
         stage={derived.stage}
+        status={waitLabel ? "waiting" : undefined}
+        statusText={waitLabel ?? undefined}
         startedAt={timing?.startedAtMs ?? turn.startedAt}
         lastActivityAt={Math.max(Date.parse(derived.lastActivityAt), heardAt ?? 0)}
-        steps={derived.steps}
+        steps={waitLabel ? [] : derived.steps}
         details={derived.details}
         subtaskCount={derived.subtasks.length}
         onOpenSubtasks={() => setSubtasksOpen(true)}

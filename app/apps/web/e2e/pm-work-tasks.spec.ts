@@ -111,7 +111,7 @@ function pmWorkTasksProvider() {
       "  } else {",
       '    console.log(JSON.stringify({ type: "assistant", message: { id: `todo-${sid}`, content: [{ type: "tool_use", id: `tu-${sid}`, name: "TodoWrite", input: { todos: [{ content: "배경 색 구성", status: "completed", activeForm: "배경 색 구성" }, { content: "최종 시안 확인", status: "in_progress", activeForm: "최종 시안 확인" }] } }] } }));',
       '    console.log(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: `tu-${sid}`, is_error: false, content: "Todos updated" }] } }));',
-      '    await callTool(servers.afdesk_work_items, "desk.session.work.submit_result", {',
+      '    await callTool(servers.afdesk_work_items, "desk_session_work_submit_result", {',
       '      title: "시안을 골라 주세요",',
       '      summary: "두 가지 색으로 그렸어요",',
       "      options: [",
@@ -355,6 +355,14 @@ test("enables PM work tasks by default, switches center session with separate dr
     await expect(panel.getByTestId(`pm-work-task-detail-${poster.id}`)).toContainText(
       "두 가지 색으로 그렸어요",
     );
+    await expect(panel.getByTestId("pm-results-total-required")).toContainText("2");
+    await expect(panel.getByTestId("pm-results-total-succeeded")).toContainText("0");
+    await expect(panel.getByTestId("pm-results-total-failed")).toContainText("0");
+    await expect(panel.getByTestId("pm-results-total-deferred")).toContainText("2");
+    await expect(panel.getByTestId("pm-results-total-missing")).toContainText("0");
+    await expect(panel.getByTestId(`pm-result-skill-evidence-${poster.id}`)).toContainText(
+      "미확인",
+    );
 
     const evidenceDir = process.env.AF_EVIDENCE_DIR;
     if (evidenceDir) {
@@ -470,6 +478,84 @@ test("enables PM work tasks by default, switches center session with separate dr
     await expect(page.getByText("포스터 담당에게 요청하신 금요일 일정을 확인했어요.")).toBeVisible({
       timeout: 25_000,
     });
+
+    const listUrl = `**/api/sessions/${pmSessionId}/work-tasks`;
+    const detailUrl = `**/api/sessions/${pmSessionId}/work-tasks/${poster.id}`;
+    await page.route(listUrl, async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.continue();
+        return;
+      }
+      const res = await route.fetch();
+      const body = (await res.json()) as {
+        revision: string;
+        tasks: Array<Record<string, unknown>>;
+      };
+      const earlierTask = {
+        ...body.tasks[0],
+        id: "old-task-1",
+        ref: "old-one",
+        batchId: "plan-old",
+        sessionId: "old-session-1",
+        title: "이전 계획 작업",
+        status: "done",
+        reason: null,
+        request: null,
+        startedAt: "2026-12-01T00:00:00Z",
+        endedAt: "2026-12-01T00:05:00Z",
+      };
+      const doneTask = {
+        ...body.tasks.find((t) => t.id === poster.id),
+        batchId: "plan-cur",
+        status: "done",
+        reason: null,
+        request: null,
+        startedAt: "2027-01-01T01:00:00Z",
+        endedAt: "2027-01-01T01:05:00Z",
+      };
+      const failedTask = {
+        ...body.tasks.find((t) => t.id === copy.id),
+        batchId: "plan-cur",
+        status: "failed",
+        reason: "withdrawn",
+        request: null,
+        startedAt: "2027-01-01T01:00:00Z",
+        endedAt: "2027-01-01T01:02:00Z",
+      };
+      await route.fulfill({
+        response: res,
+        json: { ...body, revision: `${String(body.revision)}-mixed`, tasks: [earlierTask, doneTask, failedTask] },
+      });
+    });
+    await page.route(detailUrl, async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "internal_error", message: "boom" } }),
+      });
+    });
+
+    await page.reload();
+    const mixedPanel = page.getByTestId("pm-work-tasks-panel");
+    await expect(mixedPanel.getByTestId("pm-results-total-required")).toContainText("2");
+    await expect(mixedPanel.getByTestId("pm-results-total-succeeded")).toContainText("1");
+    await expect(mixedPanel.getByTestId("pm-results-total-failed")).toContainText("1");
+    await expect(mixedPanel.getByTestId("pm-results-total-deferred")).toContainText("0");
+    await expect(mixedPanel.getByTestId("pm-results-total-missing")).toContainText("0");
+    await expect(mixedPanel.getByTestId("pm-results-earlier-plans")).toContainText(
+      "성공 1 · 실패 0 · 보류 0 · 누락 0",
+    );
+
+    await mixedPanel.getByTestId(`pm-work-task-open-${poster.id}`).click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${taskSessionId}$`));
+    await expect(page.getByTestId(`pm-result-detail-error-${poster.id}`)).toBeVisible();
+    const failedDetail = page.getByTestId(`pm-result-detail-${poster.id}`);
+    await failedDetail.locator("summary").click();
+    await expect(failedDetail).toContainText("미확인");
+    await expect(failedDetail).not.toContainText("누락");
+    await expect(failedDetail).not.toContainText("결과 없음");
+    await page.unroute(listUrl);
+    await page.unroute(detailUrl);
   } finally {
     await server.stop();
   }

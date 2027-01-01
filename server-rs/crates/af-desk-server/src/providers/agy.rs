@@ -52,13 +52,13 @@ use crate::providers::drivers::{
 use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CliUpdateSpec,
-    DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel, InstructionPolicy,
-    IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer, ModelOrchestrationEntry,
-    ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy, OrchestrationTransport,
-    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor, QuotaProbe,
-    QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec, StartupTimeout,
-    SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
-    TurnTransport, VisualDecisionSupport, resolve_model_orchestration_from_table,
+    ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel,
+    InstructionPolicy, IsolationScope, LoginStoreSpec, LoginVerification, ModelDiscoverer,
+    ModelOrchestrationEntry, ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy,
+    OrchestrationTransport, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
+    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
+    StartupTimeout, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest,
+    TurnSpec, TurnTransport, VisualDecisionSupport, resolve_model_orchestration_from_table,
 };
 use crate::publish_credential::{
     is_publish_credential_isolation_active_in_env, is_stripped_publish_credential_env_key,
@@ -72,6 +72,7 @@ use af_protocol::pm_delegation::{
     ModelOrchestrationMode, NativeControlSupport, OrchestrationCapability,
     OrchestrationEvidenceKind,
 };
+use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 
 const SANDBOX_ARG: &str = "--sandbox";
@@ -241,10 +242,39 @@ impl ProviderAdapter for AgyAdapter {
             file_name: "GEMINI.md",
             project_legacy_file: None,
         }),
-        config_root: None,
+        config_root: Some(ConfigRootSpec {
+            dir: ".gemini/antigravity-cli",
+            blocked_files: &[
+                "oauth_creds.json",
+                "google_accounts.json",
+                "installation_id",
+                "jetski_state.pbtxt",
+                "antigravity_state.pbtxt",
+                "antigravity-unified-session",
+                "antigravity-oauth-token",
+                "antigravity-oauth-token-unified",
+                "mcp_oauth_tokens.json",
+                "mcp-oauth-tokens.json",
+                "gemini-credentials.json",
+                "byok-secrets.json",
+                "plugin-secrets.json",
+            ],
+            editable_files: &["settings.json"],
+            write_root: ConfigWriteRoot::Agy,
+        }),
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".gemini", ".gemini/antigravity-cli", ".config/agy", ".agy"],
-            files: &["oauth_creds.json"],
+            files: &[
+                "oauth_creds.json",
+                "google_accounts.json",
+                "antigravity-oauth-token",
+                "antigravity-oauth-token-unified",
+                "mcp_oauth_tokens.json",
+                "mcp-oauth-tokens.json",
+                "gemini-credentials.json",
+                "byok-secrets.json",
+                "plugin-secrets.json",
+            ],
             data_dirs: &[crate::agy_account::REVIEW_HOME_DIR],
         }),
         login_dir_rule: LoginDirRule::AcpSettings,
@@ -302,6 +332,7 @@ impl ProviderAdapter for AgyAdapter {
             skill_switches: false,
             mcp_sse: false,
             forbids_supervised_mutating_mcp: false,
+            config_dir_override: false,
             cli_memory: crate::providers::CliMemory::Unknown,
         },
         af_worker: super::AfWorkerSpec {
@@ -1323,6 +1354,9 @@ pub fn build_agy_probe_child_env(
     child_env.insert("PATH".to_string(), search_path.to_string());
     child_env.insert("HOME".to_string(), home.display().to_string());
     if let Some((key, value)) = AgyAdapter::DESCRIPTOR.cli_update.disable_auto_update_env {
+        child_env.insert(key.to_string(), value.to_string());
+    }
+    for (key, value) in crate::setup_status::VERSION_MANAGER_OFFLINE_ENV {
         child_env.insert(key.to_string(), value.to_string());
     }
     for (key, value) in account_env {

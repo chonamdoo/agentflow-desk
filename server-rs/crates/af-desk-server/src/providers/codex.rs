@@ -94,6 +94,47 @@ pub const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "--",
 ];
 
+const CODEX_NO_TOOLS_ARGS: &[&str] = &[
+    "-c",
+    "features.view_image=false",
+    "-c",
+    "features.image_generation=false",
+    "-c",
+    "agents.enabled=false",
+    "-c",
+    "features.multi_agent_v2=false",
+];
+
+const CODEX_NO_SHELL_ARGS: &[&str] = &[
+    "-c",
+    "features.shell_tool=false",
+    "-c",
+    "features.unified_exec=false",
+];
+
+const CODEX_NO_WEB_SEARCH_ARGS: &[&str] = &["-c", "web_search=\"disabled\""];
+
+fn codex_no_tools_args(
+    request: &TurnRequest<'_>,
+    web_search_granted: bool,
+) -> impl Iterator<Item = String> {
+    let no_tools = request.permission.profile() == ToolProfile::NoTools;
+    let needs_shell_to_read_attachment = request.permission.policy()
+        != TurnPermissionPolicy::UnattendedReject
+        && request.attachments.iter().any(|att| !att.is_image);
+    [
+        (no_tools, CODEX_NO_TOOLS_ARGS),
+        (
+            no_tools && !needs_shell_to_read_attachment,
+            CODEX_NO_SHELL_ARGS,
+        ),
+        (no_tools && !web_search_granted, CODEX_NO_WEB_SEARCH_ARGS),
+    ]
+    .into_iter()
+    .filter(|(applies, _)| *applies)
+    .flat_map(|(_, args)| args.iter().map(|arg| (*arg).to_string()))
+}
+
 fn read_codex_flag_value<'a>(
     args: &'a [String],
     index: usize,
@@ -309,6 +350,7 @@ impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = true;
+    const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
         OrchestrationTransport::AppServerJsonRpc;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
@@ -393,6 +435,7 @@ impl ProviderAdapter for CodexAdapter {
             dir: ".codex",
             write_root: ConfigWriteRoot::Codex,
             blocked_files: &["auth.json"],
+            editable_files: &[],
         }),
         login_store: None,
         login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
@@ -424,7 +467,7 @@ impl ProviderAdapter for CodexAdapter {
             auto_fallback: true,
             auto_fallback_priority: Some(1),
             af_coding_delegation: true,
-            text_only_one_shot: false,
+            text_only_one_shot: true,
             supports_isolated_bot_resume: REGISTRATION.supports_isolated_bot_resume,
             supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Native,
@@ -444,6 +487,7 @@ impl ProviderAdapter for CodexAdapter {
             skill_switches: true,
             mcp_sse: false,
             forbids_supervised_mutating_mcp: true,
+            config_dir_override: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         af_worker: super::AfWorkerSpec {
@@ -1262,6 +1306,7 @@ impl TurnLauncher for CodexAdapter {
             self.permission_plan_for_scope(request.permission, request.isolation)
                 .into_args(clean_resume.is_some()),
         );
+        args.extend(codex_no_tools_args(request, enable_web_search));
         let mut env = request.account_env.env.clone();
         match request.isolation {
             IsolationScope::AfWorker => {}

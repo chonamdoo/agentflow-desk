@@ -203,6 +203,7 @@ pub struct RoleTurnGuard {
     pub home_relay: Option<HomeRelay>,
     pub estop_epoch: i64,
     pub binding: Option<(String, String)>,
+    pub pm_wake: bool,
 }
 
 pub enum Committed<T> {

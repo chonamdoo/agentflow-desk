@@ -4,6 +4,7 @@ import {
   type JsonValue,
   type SessionToolApprovalRecord,
   SessionToolApprovalRecordSchema,
+  type ToolApprovalTargetCell,
   type Snapshot,
   type UiServerMessage,
 } from "@codeden/contracts";
@@ -467,10 +468,15 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     );
     expect(pathOnlyEv.approvalBlockedReason).toContain("원문이 없어");
 
-    const readLive = (toolName: string, toolInput: JsonValue, actionHash = hash64) => {
+    const readLive = (
+      toolName: string,
+      toolInput: JsonValue,
+      actionHash = hash64,
+      targetCell?: ToolApprovalTargetCell,
+    ) => {
       const live = extractApprovalEvidence(
         toApprovalRequestItem({ ...editRec, toolName, toolInput }),
-        { actionHash },
+        { actionHash, targetCell },
       );
       return {
         allowed: live.approvalBlockedReason === null,
@@ -523,6 +529,21 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
         new_source: "decoy",
       }),
     ).toEqual({ allowed: false, unused: true, shown: [["n.ipynb", null, null, "removed"]] });
+    const deleteCell = (targetCell: ToolApprovalTargetCell) =>
+      readLive(
+        "NotebookEdit",
+        { notebook_path: "n.ipynb", cell_id: "c1", edit_mode: "delete", new_source: "" },
+        hash64,
+        targetCell,
+      );
+    for (const source of ["print(1)", ""]) {
+      expect(deleteCell({ status: "read", cellType: "code", source })).toEqual({
+        allowed: true,
+        unused: false,
+        shown: [["n.ipynb", source, null, "removed"]],
+      });
+    }
+    expect(deleteCell({ status: "unavailable", reason: "cell_not_found" }).allowed).toBe(false);
     expect(readLive("delete", { path: "a.ts", content: "decoy" }).allowed).toBe(false);
     expect(readLive("Edit", { file_path: "a.ts", ...swap }, `sha256:${hash64}`).allowed).toBe(
       false,

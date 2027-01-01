@@ -9,6 +9,7 @@ pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_auth;
 pub mod claude_isolation;
+mod claude_team_stdin;
 pub mod codex;
 pub mod codex_auth;
 mod codex_login_dirs;
@@ -190,6 +191,12 @@ macro_rules! supported_providers {
             pub const fn requires_pm_delegation_isolation_reseed(self) -> bool {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::REQUIRES_PM_DELEGATION_ISOLATION_RESEED),+
+                }
+            }
+
+            pub const fn text_only_one_shot_effort(self) -> Option<&'static str> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TEXT_ONLY_ONE_SHOT_EFFORT),+
                 }
             }
 
@@ -1158,6 +1165,38 @@ impl ProviderDescriptor {
         config_dir.into_iter().chain(sync_dir)
     }
 
+    pub fn allows_config_root_rel_path(&self, normalized_rel: &str) -> bool {
+        let Some(spec) = self.config_root else {
+            return false;
+        };
+        if spec.editable_files.is_empty() {
+            return true;
+        }
+        let clean = normalized_rel.trim_start_matches('/');
+        if clean.is_empty()
+            || Path::new(clean).components().any(|comp| {
+                matches!(
+                    comp,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return false;
+        }
+        if spec.editable_files.contains(&clean) {
+            return true;
+        }
+        self.skills
+            .user_dir
+            .and_then(|dir| dir.strip_prefix(spec.dir))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|skills_sub| {
+                clean.starts_with(&format!("{skills_sub}/")) && clean.len() > skills_sub.len() + 1
+            })
+    }
+
     /// Returns home-relative directories that hold this provider's settings or login.
     pub fn private_home_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
         let settings_dirs: Vec<&str> = self.settings_dirs().collect();
@@ -1559,6 +1598,7 @@ pub struct CliSyncSpec {
 pub struct ConfigRootSpec {
     pub dir: &'static str,
     pub blocked_files: &'static [&'static str],
+    pub editable_files: &'static [&'static str],
     pub write_root: ConfigWriteRoot,
 }
 
@@ -1678,6 +1718,7 @@ pub struct Capabilities {
     pub skill_switches: bool,
     pub mcp_sse: bool,
     pub forbids_supervised_mutating_mcp: bool,
+    pub config_dir_override: bool,
     pub cli_memory: CliMemory,
 }
 
@@ -2003,7 +2044,7 @@ const fn is_guardable_settings_dir(dir: &str) -> bool {
 
 const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
     let config_ok = match descriptor.config_root {
-        Some(spec) => is_guardable_settings_dir(spec.dir),
+        Some(spec) => is_guardable_login_dir(spec.dir),
         None => true,
     };
     let sync_ok = match descriptor.cli_sync {
@@ -2068,7 +2109,7 @@ const _: () = {
         );
         assert!(
             has_guardable_settings_dirs(SupportedProvider::ALL[index].descriptor()),
-            "config_root and cli_sync must use a lowercase single-segment dot directory"
+            "config_root must use a lowercase dot path without empty, `.` or `..` segments, and cli_sync must use a lowercase single-segment dot directory"
         );
         assert!(
             has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
@@ -2264,6 +2305,7 @@ pub trait ProviderAdapter:
     const REQUIRES_EXACT_PROFILE_DIR: bool = false;
     const USES_LEGACY_TOKEN_RESEED: bool = false;
     const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = false;
+    const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = None;
     const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
     const RUNTIME_SAFE_ARGS: &'static [runtime_settings::AllowedArgRule] = &[];
     const DESCRIPTOR: ProviderDescriptor;
@@ -2626,6 +2668,7 @@ pub struct ResolvedPermission {
     policy: TurnPermissionPolicy,
     profile: ToolProfile,
     unattended_non_full: bool,
+    unattended_skill_catalog: bool,
     allows_mutating_external_mcp: bool,
     request_web_url: Option<bool>,
 }
@@ -2767,12 +2810,14 @@ impl ResolvedPermission {
                 policy: TurnPermissionPolicy::ReadOnly,
                 profile: ToolProfile::ReadOnlyExplorer,
                 unattended_non_full: rejects_asks,
+                unattended_skill_catalog: false,
                 allows_mutating_external_mcp: false,
                 request_web_url: self.request_web_url,
             }
         } else {
             Self {
                 unattended_non_full: rejects_asks,
+                unattended_skill_catalog: false,
                 ..self
             }
         }
@@ -2788,6 +2833,7 @@ impl ResolvedPermission {
             policy: TurnPermissionPolicy::ReadOnly,
             profile: clamped_profile,
             unattended_non_full: false,
+            unattended_skill_catalog: false,
             allows_mutating_external_mcp: false,
             request_web_url: None,
         }
@@ -2808,6 +2854,7 @@ impl ResolvedPermission {
                     policy: TurnPermissionPolicy::BotWorkspaceWrite,
                     profile: ToolProfile::WriteWorker,
                     unattended_non_full: false,
+                    unattended_skill_catalog: false,
                     allows_mutating_external_mcp: true,
                     request_web_url: None,
                 },
@@ -2828,6 +2875,7 @@ impl ResolvedPermission {
                         policy: TurnPermissionPolicy::BotWorkspaceWrite,
                         profile: ToolProfile::WriteWorker,
                         unattended_non_full: false,
+                        unattended_skill_catalog: false,
                         allows_mutating_external_mcp: true,
                         request_web_url: None,
                     }
@@ -2844,6 +2892,7 @@ impl ResolvedPermission {
                         policy: TurnPermissionPolicy::BotWorkspaceWrite,
                         profile: ToolProfile::WriteWorker,
                         unattended_non_full: false,
+                        unattended_skill_catalog: false,
                         allows_mutating_external_mcp: true,
                         request_web_url: None,
                     }
@@ -2884,8 +2933,16 @@ impl ResolvedPermission {
             policy,
             profile,
             unattended_non_full,
+            unattended_skill_catalog: false,
             allows_mutating_external_mcp,
             request_web_url: None,
+        }
+    }
+
+    pub const fn with_unattended_skill_catalog(self, pm_work_task: bool) -> Self {
+        Self {
+            unattended_skill_catalog: pm_work_task,
+            ..self
         }
     }
 
@@ -2974,7 +3031,7 @@ impl ResolvedPermission {
             IsolationScope::Session => {
                 !matches!(self.profile, ToolProfile::NoTools)
                     && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
-                    && !self.unattended_non_full
+                    && (!self.unattended_non_full || self.unattended_skill_catalog)
             }
             IsolationScope::Bot => {
                 !matches!(self.profile, ToolProfile::NoTools)
@@ -3280,7 +3337,7 @@ impl ReadOnlyMcpAttachment {
     }
 }
 
-/// Per-turn session-scoped loopback MCP attachment exposing only `desk.session.work_items.*`.
+/// Per-turn session-scoped loopback MCP attachment exposing only `desk_session_work_items_*`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionWorkItemsMcpAttachment {
     pub url: String,
@@ -4008,6 +4065,7 @@ pub(crate) mod tests {
             config_root: Some(ConfigRootSpec {
                 dir: "plain",
                 blocked_files: &[],
+                editable_files: &[],
                 write_root: ConfigWriteRoot::Home,
             }),
             ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
@@ -4545,7 +4603,7 @@ pub(crate) mod tests {
             token: secret.to_string(),
             server_name: "afdesk_work_items".to_string(),
             token_env_var: "AFDESK_WORK_ITEMS_TOKEN".to_string(),
-            allowed_tool_names: vec!["desk.session.work_items.list".to_string()],
+            allowed_tool_names: vec!["desk_session_work_items_list".to_string()],
             mcp_config_path: None,
         };
         let wi_dbg = format!("{wi:?}");
@@ -4570,7 +4628,7 @@ pub(crate) mod tests {
         for (tool, allowed) in [
             (crate::harness_issue_tool::SUBMIT_RESULT, true),
             (crate::harness_issue_tool::REPORT_HARNESS_ISSUE, true),
-            ("desk.session.work_items.list", false),
+            ("desk_session_work_items_list", false),
         ] {
             let attachment = SessionWorkItemsMcpAttachment {
                 url: "http://127.0.0.1:45123/mcp".to_string(),
@@ -4700,6 +4758,40 @@ pub(crate) mod tests {
         assert!(!no_tools.allows_inline_report_mcp(IsolationScope::Session));
         assert!(!unattended_reject.allows_inline_report_mcp(IsolationScope::Session));
         assert!(!unattended_non_full.allows_inline_report_mcp(IsolationScope::Session));
+
+        let catalog_only = unattended_non_full.with_unattended_skill_catalog(true);
+        assert!(catalog_only.allows_skill_mcp(IsolationScope::Session));
+        assert!(!catalog_only.allows_skill_mcp(IsolationScope::AfWorker));
+        assert!(!catalog_only.allows_external_mcp_installs(IsolationScope::Session));
+        assert!(!catalog_only.allows_session_work_items_mcp());
+        assert!(!catalog_only.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(!catalog_only.allows_secret_request_mcp(IsolationScope::Session));
+        assert!(!catalog_only.allows_fallback_todo_mcp(IsolationScope::Session));
+
+        let no_tools_unattended = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            true,
+        )
+        .with_unattended_skill_catalog(true);
+        let reject_unattended = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            true,
+        )
+        .with_unattended_skill_catalog(true);
+        assert!(
+            !no_tools
+                .with_unattended_skill_catalog(true)
+                .allows_skill_mcp(IsolationScope::Session)
+        );
+        assert!(
+            !unattended_reject
+                .with_unattended_skill_catalog(true)
+                .allows_skill_mcp(IsolationScope::Session)
+        );
+        assert!(!no_tools_unattended.allows_skill_mcp(IsolationScope::Session));
+        assert!(!reject_unattended.allows_skill_mcp(IsolationScope::Session));
     }
 
     #[test]

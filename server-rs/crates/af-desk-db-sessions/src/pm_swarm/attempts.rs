@@ -7,7 +7,10 @@ use super::{
 use crate::SessionsDb;
 use af_desk_db_core::DbError;
 
-fn session_is_visible(conn: &Connection, session_id: Option<&str>) -> Result<bool, DbError> {
+pub(crate) fn session_is_visible(
+    conn: &Connection,
+    session_id: Option<&str>,
+) -> Result<bool, DbError> {
     let Some(session_id) = session_id else {
         return Ok(false);
     };

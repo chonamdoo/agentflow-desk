@@ -2424,7 +2424,9 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
 fn wake_turn_origin(provenance: WakeProvenance) -> TurnOrigin {
     match provenance {
         WakeProvenance::User => TurnOrigin::Owner,
-        WakeProvenance::TransitionNotice | WakeProvenance::Relay => TurnOrigin::Host,
+        WakeProvenance::TransitionNotice | WakeProvenance::Relay | WakeProvenance::TaskChange => {
+            TurnOrigin::Host
+        }
     }
 }
 

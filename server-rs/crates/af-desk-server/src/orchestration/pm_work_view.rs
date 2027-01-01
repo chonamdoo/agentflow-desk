@@ -103,9 +103,9 @@ pub enum DeleteHold {
     Run,
 }
 
-struct Standing {
-    status: WorkStatus,
-    reason: Option<String>,
+pub(super) struct Standing {
+    pub(super) status: WorkStatus,
+    pub(super) reason: Option<String>,
 }
 
 impl Standing {
@@ -301,7 +301,7 @@ impl WorkSnapshot {
         !self.estop && task.slice.authorized_estop_epoch == self.estop_epoch
     }
 
-    fn standing(&self, task: &PmWorkTask) -> Standing {
+    pub(super) fn standing(&self, task: &PmWorkTask) -> Standing {
         if self.is_done(task) {
             return Standing::plain(WorkStatus::Done);
         }
@@ -667,6 +667,22 @@ impl WorkSnapshot {
         Some(value)
     }
 
+    pub(super) fn status_line(&self, task: &PmWorkTask, standing: &Standing) -> String {
+        let mut line = format!(
+            "- {} [{}] status={}",
+            one_line(task.title.as_deref().unwrap_or(&task.slice_ref)).unwrap_or_default(),
+            task.slice_ref,
+            standing.status.as_str()
+        );
+        if let Some(reason) = &standing.reason {
+            line.push_str(&format!(" reason={reason}"));
+        }
+        if let Some(activity) = self.activity(task, standing) {
+            line.push_str(&format!(" now=\"{activity}\""));
+        }
+        line
+    }
+
     pub fn digest(
         &self,
         owner_messages: impl Fn(&str, usize) -> Result<ConversationWindow, DbError>,
@@ -674,19 +690,7 @@ impl WorkSnapshot {
         self.tasks
             .iter()
             .map(|task| {
-                let standing = self.standing(task);
-                let mut line = format!(
-                    "- {} [{}] status={}",
-                    one_line(task.title.as_deref().unwrap_or(&task.slice_ref)).unwrap_or_default(),
-                    task.slice_ref,
-                    standing.status.as_str()
-                );
-                if let Some(reason) = &standing.reason {
-                    line.push_str(&format!(" reason={reason}"));
-                }
-                if let Some(activity) = self.activity(task, &standing) {
-                    line.push_str(&format!(" now=\"{activity}\""));
-                }
+                let mut line = self.status_line(task, &self.standing(task));
                 if let (Some(_), Some(session)) = (&task.owner_message, &task.session_id) {
                     let messages = owner_messages(session, MAX_DIRECT_MESSAGES).unwrap_or_default();
                     append_direct_messages(&mut line, messages);

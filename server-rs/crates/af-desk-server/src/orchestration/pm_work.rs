@@ -57,6 +57,22 @@ fn refusal_conflict_code(code: &str) -> &'static str {
     }
 }
 
+impl From<TaskProviderError> for PmToolError {
+    fn from(error: TaskProviderError) -> Self {
+        match error {
+            TaskProviderError::Refused(refusal) => PmToolError {
+                code: refusal.code,
+                message: refusal.message,
+                missing: refusal.missing,
+            },
+            TaskProviderError::McpUnsupported => PmToolError::new(
+                super::pm_work_view::PROVIDER_MCP_UNSUPPORTED,
+                PROVIDER_MCP_UNSUPPORTED_MESSAGE,
+            ),
+        }
+    }
+}
+
 impl TaskProviderError {
     pub fn into_conflict(self) -> DbError {
         match self {
@@ -84,6 +100,15 @@ pub fn check_task_provider(
     } else {
         session_provider.unwrap_or(task.slice.pinned_provider.as_str())
     };
+    check_provider(data_dir, effective_provider, uses_checks, settings)
+}
+
+pub(super) fn check_provider(
+    data_dir: &Path,
+    effective_provider: &str,
+    uses_checks: bool,
+    settings: &Value,
+) -> Result<crate::providers::SupportedProvider, TaskProviderError> {
     let resolved_id =
         super::pm_mcp::require_provider_for_slice(effective_provider, uses_checks, settings)
             .map_err(|err| {
@@ -133,6 +158,15 @@ pub trait WorkTaskActions: Send + Sync {
         data_dir: &'a Path,
         session_id: &'a str,
     ) -> InboxDeliveryFuture<'a>;
+    fn wake_pm<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        project_id: &'a str,
+        session_id: &'a str,
+        text: String,
+    ) -> InboxDeliveryFuture<'a>;
     fn send_approved_work_message<'a>(
         &'a self,
         db: &'a Arc<DeskDb>,
@@ -141,7 +175,7 @@ pub trait WorkTaskActions: Send + Sync {
     ) -> WorkSendFuture<'a>;
 }
 
-const RETRY_LATER: [&str; 6] = [
+pub(super) const RETRY_LATER: [&str; 6] = [
     "turn_running",
     "estop_active",
     "host_boot_hold",
@@ -164,6 +198,7 @@ pub struct WorkTasks {
     running: Mutex<JoinSet<()>>,
     pause_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     attach: Mutex<Option<Arc<dyn AfAttachNotifier>>>,
+    pub(super) wakes: super::pm_work_wake::PmWakes,
 }
 
 pub fn holds_work_tasks(session: &SessionRecord) -> bool {
@@ -513,7 +548,7 @@ pub fn spawn_work_supervisor(supervisor: WorkSupervisor) {
 }
 
 impl WorkSupervisor {
-    fn is_stopping(&self) -> bool {
+    pub(super) fn is_stopping(&self) -> bool {
         *self.shutdown.borrow()
     }
 
@@ -589,10 +624,11 @@ impl WorkSupervisor {
         } else {
             Some(snapshot)
         };
-        if let Some(shown) = shown {
-            self.publish(&shown);
-        }
-        busy
+        let Some(shown) = shown else {
+            return busy;
+        };
+        self.publish(&shown);
+        busy | self.wake_parent(&shown).await
     }
 
     fn publish(&self, snapshot: &WorkSnapshot) {
@@ -1018,7 +1054,7 @@ fn earlier_result(task: &PmWorkTask) -> EarlierResult {
                 "\n\n[불완전한 자료] 앞 작업 \"{label}\"의 확정 결과 본문이 잘렸어요. \
                  전체 {total}자 중 앞 {MAX_EARLIER_RESULT_CHARS}자만 포함됐고 나머지 원문은 생략됐어요. \
                  원문이 모두 필요한 작업이면 일부 본문만으로 결과 제출·승인·발송·완료를 요청하지 말고 \
-                 `desk.session.work.ask_owner`로 사용자에게 확인을 먼저 요청해요.",
+                 `desk_session_work_ask_owner`로 사용자에게 확인을 먼저 요청해요.",
                 label = earlier_result_label(task),
             )
         })
@@ -1032,10 +1068,10 @@ fn earlier_result(task: &PmWorkTask) -> EarlierResult {
 fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Option<String> {
     let finish = match task.completion {
         WorkCompletion::HumanChoice => {
-            "사용자가 고를 수 있게 서로 다른 결과를 2개 이상 만들어 `desk.session.work.submit_result`의 `options`로 내요."
+            "사용자가 고를 수 있게 서로 다른 결과를 2개 이상 만들어 `desk_session_work_submit_result`의 `options`로 내요."
         }
         WorkCompletion::HumanApproval | WorkCompletion::Checks => {
-            "결과 하나를 `desk.session.work.submit_result`의 `content`로 내요."
+            "결과 하나를 `desk_session_work_submit_result`의 `content`로 내요."
         }
     };
     let needed: HashSet<&str> = task.depends_on.iter().map(String::as_str).collect();
@@ -1073,7 +1109,7 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Opti
             "\n- 앞 작업 결과 중 `[불완전한 자료]` 표시가 붙은 본문은 \
              {MAX_EARLIER_RESULT_CHARS}자 한도로 잘린 상태예요. \
              원문이 모두 필요한 작업이면 일부 본문만으로 결과 제출·승인·발송·완료를 \
-             진행하지 말고 `desk.session.work.ask_owner`로 사용자에게 먼저 확인해요."
+             진행하지 말고 `desk_session_work_ask_owner`로 사용자에게 먼저 확인해요."
         )
     } else {
         String::new()
@@ -1083,8 +1119,8 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Opti
          - 이 세션은 작업 하나만 맡아요. 저장소 파일은 읽기만 하고 바꾸지 않아요.\n\
          - {finish}\n\
          - 결과를 냈다고 끝난 것이 아니에요. 사용자가 고르거나 승인해야 끝나요.\n\
-         - 정할 수 없는 것은 `desk.session.work.ask_owner`로 한 번에 하나만 물어요.\n\
-         - 게시나 메일 발송은 `desk.session.work.request_send`로만 요청해요. 직접 보내지 않아요.\n\
+         - 정할 수 없는 것은 `desk_session_work_ask_owner`로 한 번에 하나만 물어요.\n\
+         - 게시나 메일 발송은 `desk_session_work_request_send`로만 요청해요. 직접 보내지 않아요.\n\
          - 도구를 부른 뒤에는 턴을 끝내고 기다려요. 답은 다음 메시지로 와요.{truncated_rule}",
         title = task.title.as_deref().unwrap_or(&task.slice_ref),
     ))
@@ -1152,6 +1188,10 @@ pub async fn work_digest(
     if snapshot.tasks.is_empty() {
         return None;
     }
+    work_tasks
+        .wakes
+        .carried_by_turn(db, session_id, &snapshot)
+        .await;
     let lines = run_db(db, move |db| {
         Ok(snapshot.digest(|session, limit| db.recent_session_owner_messages(session, limit)))
     })

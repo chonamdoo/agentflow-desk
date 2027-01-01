@@ -412,28 +412,26 @@ export function ProviderRuntimeSettings() {
           />
         </SettingRow>
 
-        <SettingRow
-          label="설정 폴더"
-          help={
-            !activeProvider.capabilities.configDirSupported
-              ? (activeProvider.configDirNote ??
-                "이 프로바이더는 별도 설정 폴더를 지원하지 않습니다.")
-              : (issuesFor("configDir")[0]?.message ??
-                `비워 두면 ${projectId && activeProvider.global.configDir ? `전역 값(${activeProvider.global.configDir})` : `기본 폴더(${activeProvider.defaultConfigDir ?? "~/"})`}을 사용합니다.`)
-          }
-        >
-          <Input
-            aria-label="설정 폴더"
-            data-testid="runtime-config-dir-input"
-            spellCheck={false}
-            autoComplete="off"
-            value={draft.configDir}
-            placeholder={configPlaceholder}
-            disabled={!activeProvider.capabilities.configDirSupported}
-            onChange={(e) => updateDraft({ configDir: e.target.value })}
-            className="w-full max-w-xs font-mono text-xs"
-          />
-        </SettingRow>
+        {activeProvider.capabilities.configDirSupported && (
+          <SettingRow
+            label="설정 폴더"
+            help={
+              issuesFor("configDir")[0]?.message ??
+              `비워 두면 ${projectId && activeProvider.global.configDir ? `전역 값(${activeProvider.global.configDir})` : `기본 폴더(${activeProvider.defaultConfigDir ?? "~/"})`}을 사용합니다.`
+            }
+          >
+            <Input
+              aria-label="설정 폴더"
+              data-testid="runtime-config-dir-input"
+              spellCheck={false}
+              autoComplete="off"
+              value={draft.configDir}
+              placeholder={configPlaceholder}
+              onChange={(e) => updateDraft({ configDir: e.target.value })}
+              className="w-full max-w-xs font-mono text-xs"
+            />
+          </SettingRow>
+        )}
 
         <SettingRow
           label="실행 인수"

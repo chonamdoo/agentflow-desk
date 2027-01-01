@@ -1,4 +1,8 @@
-import type { Session } from "@codeden/contracts";
+import {
+  parseWorkTaskSkillEvidence,
+  type Session,
+  type WorkTaskSkillEvidence,
+} from "@codeden/contracts";
 import { z } from "zod";
 import type { HostMode } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
@@ -46,6 +50,11 @@ const WorkTaskWaitTargetSchema = z.object({
   title: z.string(),
 });
 
+const OptionalSkillEvidenceSchema = z
+  .unknown()
+  .optional()
+  .transform((value) => parseWorkTaskSkillEvidence(value) ?? undefined);
+
 const WorkTaskAttemptSchema = z.object({
   attempt: z.number().int().positive(),
   sessionId: z.string().nullable(),
@@ -53,6 +62,7 @@ const WorkTaskAttemptSchema = z.object({
   reason: z.string().nullable(),
   startedAt: z.string().nullable(),
   endedAt: z.string().nullable(),
+  skillEvidence: OptionalSkillEvidenceSchema,
 });
 
 const WorkTaskItemSchema = z.object({
@@ -81,6 +91,7 @@ const WorkTaskItemSchema = z.object({
   canResume: z.boolean(),
   unblock: z.string().nullable().optional(),
   request: WorkTaskRequestSummarySchema.nullable(),
+  skillEvidence: OptionalSkillEvidenceSchema,
 });
 
 export const WorkTaskListResponseSchema = z.object({
@@ -129,7 +140,7 @@ export function isWorkTaskSession(session: Pick<Session, "purpose"> | null | und
 export function resolvePmWorkTasksParentId(
   session: Pick<Session, "id" | "role" | "projectId" | "purpose" | "parentSessionId"> | undefined,
 ): string | null {
-  if (!session || !session.projectId) return null;
+  if (!session?.projectId) return null;
   if (session.role === "pm") return session.id;
   if (isWorkTaskSession(session) && session.parentSessionId) return session.parentSessionId;
   return null;
@@ -434,8 +445,7 @@ export function resolveWorkTaskSessionAccess(input: {
       inlineBlockMessage: "다른 프로젝트의 작업이에요.",
     };
   }
-  const matched =
-    input.listData.tasks.find((task) => task.sessionId === input.session.id) ?? null;
+  const matched = input.listData.tasks.find((task) => task.sessionId === input.session.id) ?? null;
   if (!matched) {
     return {
       verifiedTask: null,
@@ -786,7 +796,8 @@ export function workTaskErrorMessageKo(error: unknown): string {
     if (error.code === "project_archived") return "보관된 프로젝트의 작업은 이어 갈 수 없어요.";
     if (error.code === "provider_mcp_unsupported")
       return "이 프로바이더는 결과 제출 도구를 지원하지 않아 이어 갈 수 없어요.";
-    if (error.code === "work_task_not_resumable") return "지금 상태에서는 작업을 이어 갈 수 없어요.";
+    if (error.code === "work_task_not_resumable")
+      return "지금 상태에서는 작업을 이어 갈 수 없어요.";
     if (error.code === "session_read_only") return "지난 시도의 대화는 읽기만 할 수 있어요.";
     if (error.status === 503) return "작업 세션 기능이 꺼져 있어요.";
   }
@@ -808,6 +819,27 @@ export function workTaskRespondErrorMessageKo(error: unknown): string {
     if (error.status === 503) return "작업 세션 기능이 꺼져 있어요.";
   }
   return "요청을 처리하지 못했어요. 다시 시도해 주세요.";
+}
+
+export function resolveScopedSkillEvidence(input: {
+  readonly evidence: WorkTaskSkillEvidence | undefined;
+  readonly expectedAttempt: number;
+  readonly expectedSessionId: string | null;
+  readonly completion: string;
+  readonly scopeMatches: boolean;
+  readonly connectionStale: boolean;
+}): WorkTaskSkillEvidence | null {
+  if (
+    !input.evidence ||
+    !input.scopeMatches ||
+    input.connectionStale ||
+    input.completion === "checks" ||
+    !input.expectedSessionId ||
+    input.evidence.attempt !== input.expectedAttempt
+  ) {
+    return null;
+  }
+  return input.evidence;
 }
 
 export function formatRequestContentSummary(content: Record<string, unknown>): string | null {

@@ -893,7 +893,7 @@ test("C32-3: HTTP vs MCP policy denial reason parity and zero side effects using
   };
 
   const mcpList = await mcpCall(page, auth(), "tools/call", {
-    name: "desk.bots.skills.list",
+    name: "desk_bots_skills_list",
     arguments: { botId },
   });
   expect(mcpList.status).toBe(200);
@@ -1004,7 +1004,7 @@ test("C32-3: HTTP vs MCP policy denial reason parity and zero side effects using
     readonlyAuth,
     "tools/call",
     {
-      name: "desk.bots.estop",
+      name: "desk_bots_estop",
       arguments: { enabled: false },
     },
     readonlyDevice.baseUrl,
@@ -1012,7 +1012,7 @@ test("C32-3: HTTP vs MCP policy denial reason parity and zero side effects using
   expect(readonlyMcpEstopOff.status).toBe(401);
 
   const mcpEstopStatus = await mcpCall(page, auth(), "tools/call", {
-    name: "desk.bots.estop",
+    name: "desk_bots_estop",
     arguments: {},
   });
   expect(mcpEstopStatus.status).toBe(200);

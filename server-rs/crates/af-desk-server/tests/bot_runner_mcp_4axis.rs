@@ -626,8 +626,8 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert!(tools.iter().any(|t| t["name"] == "desk.bots.memory.pack"));
-    assert!(tools.iter().any(|t| t["name"] == "desk.bots.skills.list"));
+    assert!(tools.iter().any(|t| t["name"] == "desk_bots_memory_pack"));
+    assert!(tools.iter().any(|t| t["name"] == "desk_bots_skills_list"));
 
     let (st, pack_resp) = http_req(
         port,
@@ -639,7 +639,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.memory.pack",
+                "name": "desk_bots_memory_pack",
                 "arguments": { "botId": "bot-mcp-1", "tokenCap": 500 }
             }
         })),
@@ -670,7 +670,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
             "id": 21,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.memory.pack",
+                "name": "desk_bots_memory_pack",
                 "arguments": { "botId": "bot-mcp-slug-1", "tokenCap": 500 }
             }
         })),
@@ -699,7 +699,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.skills.list",
+                "name": "desk_bots_skills_list",
                 "arguments": { "botId": "bot-mcp-1" }
             }
         })),
@@ -725,7 +725,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
             "id": 31,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.memory.pack",
+                "name": "desk_bots_memory_pack",
                 "arguments": { "botId": "bot-mcp-1", "tokenCap": -5 }
             }
         })),
@@ -746,7 +746,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.estop",
+                "name": "desk_bots_estop",
                 "arguments": { "enabled": "yes" }
             }
         })),
@@ -767,7 +767,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
             "id": 5,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.estop",
+                "name": "desk_bots_estop",
                 "arguments": { "enabled": true }
             }
         })),
@@ -796,7 +796,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
             "id": 6,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.skills.list",
+                "name": "desk_bots_skills_list",
                 "arguments": { "botId": "bot-mcp-1" }
             }
         })),

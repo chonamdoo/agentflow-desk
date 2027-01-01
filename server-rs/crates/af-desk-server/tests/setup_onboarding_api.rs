@@ -534,6 +534,37 @@ async fn setup_status_reports_not_ready_when_no_provider_is_installed_and_ready_
     write_fake_bin(
         &bin_dir,
         "agy",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.6.7'; exit 0; fi\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then echo 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2; exit 1; fi\nexit 1\n",
+    );
+    srv.set_test_setup_probe_env(
+        Some(
+            SetupProbeEnv::for_isolated_path(
+                bin_dir.clone(),
+                home_dir.clone(),
+                Duration::from_secs(2),
+            )
+            .with_class_b_off(false),
+        ),
+        Some(Duration::from_secs(60)),
+    );
+    let (st, agy_transient) =
+        http_req(port, Method::GET, "/api/setup/status?refresh=1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(agy_transient["ready"], json!(true));
+    let transient_agy = agy_transient["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["id"] == "agy")
+        .expect("agy");
+    assert_eq!(transient_agy["state"], "unknown");
+    assert_eq!(transient_agy["loggedIn"], Value::Null);
+    assert_eq!(transient_agy["loginDeferredToSession"], json!(true));
+    assert_eq!(transient_agy["message"], "세션 시작 시 확인");
+
+    write_fake_bin(
+        &bin_dir,
+        "agy",
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.5.25'; exit 0; fi\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then echo '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[]}}}'; exit 0; fi\nexit 1\n",
     );
     srv.set_test_setup_probe_env(

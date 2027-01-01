@@ -14,6 +14,7 @@ pub mod pm_work_block;
 pub mod pm_work_plan;
 pub mod pm_work_tools;
 pub mod pm_work_view;
+mod pm_work_wake;
 pub mod pm_workflow;
 pub mod role_wake;
 pub mod run_start;

@@ -299,7 +299,7 @@ async fn mcp_estop(port: u16, bearer: &str, arguments: Value) -> (StatusCode, Va
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": "desk.bots.estop", "arguments": arguments }
+            "params": { "name": "desk_bots_estop", "arguments": arguments }
         })),
     )
     .await
