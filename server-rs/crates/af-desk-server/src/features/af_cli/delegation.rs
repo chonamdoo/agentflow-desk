@@ -1174,12 +1174,16 @@ pub async fn start_af_delegation(
     let prefill = build_prefill_payload(&params);
 
     let start_host_mode = realtime.current_host_mode();
+    let start_project_id = params.project.as_ref().map(|p| p.id.clone());
     let start_stop_check = run_db(db, move |d| {
+        let project_paused = start_project_id
+            .as_deref()
+            .is_some_and(|pid| crate::policy_shadow::is_project_scope_paused(d, pid));
         Ok(crate::policy_shadow::enforce_stop_policy(
             d,
             start_host_mode,
             false,
-            false,
+            project_paused,
         ))
     })
     .await;
@@ -1836,18 +1840,20 @@ async fn submit_persisted_delegation(
             .map(ToString::to_string);
     let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let deleg_bot_id = origin_bot_id.clone();
+    let deleg_project_id = project.id.clone();
     let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
         crate::policy_shadow::seed_provider_policy_logged(d, &deleg_data_dir, "af_delegation");
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
+        let project_paused = crate::policy_shadow::is_project_scope_paused(d, &deleg_project_id);
         Ok(crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
                 scope_paused: bot_paused,
-                project_paused: false,
+                project_paused,
             },
             &deleg_data_dir,
             deleg_explicit_provider.as_deref(),
@@ -1894,17 +1900,19 @@ async fn submit_persisted_delegation(
     };
     let deleg_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
         .map(ToString::to_string);
+    let deleg_project_id = project.id.clone();
     let deleg_stop_check = run_db(db, move |d| {
         crate::policy_shadow::seed_provider_policy_logged(d, &deleg_data_dir, "af_delegation");
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
+        let project_paused = crate::policy_shadow::is_project_scope_paused(d, &deleg_project_id);
         let res = crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
                 scope_paused: bot_paused,
-                project_paused: false,
+                project_paused,
             },
             &deleg_data_dir,
             deleg_explicit_provider.as_deref(),
@@ -1988,6 +1996,7 @@ async fn submit_persisted_delegation(
             .map(ToString::to_string);
     let shadow_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let shadow_origin = format!("{origin:?}");
+    let shadow_project_paused = project.kill_switch;
     crate::policy_shadow::spawn_shadow_task("af_start_delegation", move || {
         let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
             crate::policy_shadow::AfStartShadowParams {
@@ -2001,7 +2010,7 @@ async fn submit_persisted_delegation(
                     reference_id: Some(shadow_origin),
                 },
                 scope_paused: false,
-                project_paused: false,
+                project_paused: shadow_project_paused,
                 explicit_provider: shadow_explicit_provider.as_deref(),
                 explicit_model: shadow_explicit_model.as_deref(),
                 write_target: Some(&shadow_cwd),

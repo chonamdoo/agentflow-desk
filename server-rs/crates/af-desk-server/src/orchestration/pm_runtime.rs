@@ -1658,12 +1658,13 @@ impl DeskPmBackend {
             } else {
                 Ok(Vec::new())
             };
+            let project_paused = crate::policy_shadow::is_project_scope_paused(db, &project_id);
             db.decide_pm_batch(&project_id, &plan_id, &sha, true, |project, estop| {
                 crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
                     host_mode: state.current_host_mode(),
                     estop,
                     scope_paused: false,
-                    project_paused: false,
+                    project_paused,
                 })
                 .map_err(crate::policy_shadow::stop_deny_db_error)?;
                 if state
@@ -2077,13 +2078,16 @@ impl DeskPmBackend {
             None => existing_body.base_oid,
         };
         let host_mode = self.state.current_host_mode();
+        let stop_project_id = self.project_id.clone();
         run_db(&self.db, move |db| {
             let (estop, _, _) = db.get_estop_state()?;
+            let project_paused =
+                crate::policy_shadow::is_project_scope_paused(db, &stop_project_id);
             crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
                 host_mode,
                 estop,
                 scope_paused: false,
-                project_paused: false,
+                project_paused,
             })
             .map_err(crate::policy_shadow::stop_deny_db_error)
         })
@@ -2491,13 +2495,16 @@ impl DeskPmBackend {
             return Err(work_tasks_disabled());
         }
         let host_mode = self.state.current_host_mode();
+        let stop_project_id = self.project_id.clone();
         run_db(&self.db, move |db| {
             let (estop, _, _) = db.get_estop_state()?;
+            let project_paused =
+                crate::policy_shadow::is_project_scope_paused(db, &stop_project_id);
             crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
                 host_mode,
                 estop,
                 scope_paused: false,
-                project_paused: false,
+                project_paused,
             })
             .map_err(crate::policy_shadow::stop_deny_db_error)
         })
@@ -2684,6 +2691,7 @@ impl DeskPmBackend {
             } else {
                 Ok(Vec::new())
             };
+            let project_paused = crate::policy_shadow::is_project_scope_paused(db, &project_id);
             let created = db.prepare_pm_batch_retry(
                 &project_id,
                 &retry_plan_id,
@@ -2695,7 +2703,7 @@ impl DeskPmBackend {
                         host_mode: state.current_host_mode(),
                         estop,
                         scope_paused: false,
-                        project_paused: false,
+                        project_paused,
                     })
                     .map_err(crate::policy_shadow::stop_deny_db_error)?;
                     if state
@@ -3077,15 +3085,17 @@ impl DeskPmBackend {
         };
         let pm_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
             .map(ToString::to_string);
+        let pm_project_id = slice.project_id.clone();
         ensure_pm_turn_open(turn_closed)?;
         let effective_autonomy = run_db(&self.db, move |db| {
+            let project_paused = crate::policy_shadow::is_project_scope_paused(db, &pm_project_id);
             let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
                     db,
                     data_dir: &pm_data_dir,
                     host_mode: pm_host_mode,
                     scope_paused: false,
-                    project_paused: false,
+                    project_paused,
                     explicit_provider: pm_explicit_provider.as_deref(),
                     explicit_model: pm_explicit_model.as_deref(),
                     write_target: Some(&pm_cwd),

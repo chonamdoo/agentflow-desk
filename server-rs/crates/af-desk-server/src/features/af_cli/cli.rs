@@ -578,18 +578,30 @@ pub async fn handle(
                 .flatten()
                 .or(worker_model_before_step_models);
             let start_explicit_model = requested_explicit_model.clone();
+            let start_project_id = body
+                .get("project")
+                .or_else(|| body.get("projectId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let stage_policy_targets: Vec<(String, String)> = stage_overrides
                 .values()
                 .map(|entry| (entry.provider.id().to_string(), entry.model.clone()))
                 .collect();
             let policy_check = run_db(ctx.db, move |db| {
+                let project_paused = crate::policy_shadow::is_project_scope_paused_by_id_or_path(
+                    db,
+                    start_project_id.as_deref(),
+                    Some(&start_cwd),
+                );
                 let first = match crate::policy_shadow::enforce_af_start_policy(
                     crate::policy_shadow::AfStartPolicyParams {
                         db,
                         data_dir: &start_data_dir,
                         host_mode: start_host_mode,
                         scope_paused: false,
-                        project_paused: false,
+                        project_paused,
                         explicit_provider: start_explicit_provider.as_deref(),
                         explicit_model: start_explicit_model.as_deref(),
                         write_target: Some(&start_cwd),
@@ -608,7 +620,7 @@ pub async fn handle(
                             data_dir: &start_data_dir,
                             host_mode: start_host_mode,
                             scope_paused: false,
-                            project_paused: false,
+                            project_paused,
                             explicit_provider: Some(stage_provider.as_str()),
                             explicit_model: Some(stage_model.as_str()),
                             write_target: Some(&start_cwd),

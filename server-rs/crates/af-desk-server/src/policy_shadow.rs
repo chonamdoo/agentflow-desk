@@ -2893,6 +2893,58 @@ pub fn is_bot_scope_paused(db: &DeskDb, bot_id: &str) -> bool {
     }
 }
 
+pub fn is_project_scope_paused(db: &DeskDb, project_id: &str) -> bool {
+    let trimmed = project_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut storage_id = trimmed.to_string();
+    if let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) {
+        aliases.storage_id(&mut storage_id);
+    }
+    match db.get_project(&storage_id) {
+        Ok(project) => project.kill_switch,
+        Err(DbError::NotFound { .. }) => false,
+        Err(_) => true,
+    }
+}
+
+pub fn is_project_scope_paused_by_id_or_path(
+    db: &DeskDb,
+    project_id: Option<&str>,
+    project_path: Option<&Path>,
+) -> bool {
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut storage_id = pid.to_string();
+        if let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) {
+            aliases.storage_id(&mut storage_id);
+        }
+        match db.get_project(&storage_id) {
+            Ok(project) => return project.kill_switch,
+            Err(DbError::NotFound { .. }) => {}
+            Err(_) => return true,
+        }
+    }
+    let Some(path) = project_path else {
+        return false;
+    };
+    match db.list_projects(true) {
+        Ok(projects) => {
+            let canon_target = std::fs::canonicalize(path).ok();
+            projects.into_iter().any(|p| {
+                if !p.kill_switch {
+                    return false;
+                }
+                let p_path = Path::new(&p.path);
+                p_path == path
+                    || (canon_target.is_some()
+                        && std::fs::canonicalize(p_path).ok() == canon_target)
+            })
+        }
+        Err(_) => true,
+    }
+}
+
 pub fn resolve_unattended_automation_stop_flags(
     db: &DeskDb,
     data_dir: &Path,
