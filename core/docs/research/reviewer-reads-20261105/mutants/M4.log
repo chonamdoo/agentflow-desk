@@ -1,0 +1,32 @@
+...F.....                                                                [100%]
+=================================== FAILURES ===================================
+_________________ test_reviewer_has_no_shared_memory_directory _________________
+
+af_bin = PosixPath('/opt/af-c2/af-g-M4')
+tmp_path = PosixPath('/home/afnr/g/pt-mut-M4/test_reviewer_has_no_shared_me0')
+
+    def test_reviewer_has_no_shared_memory_directory(af_bin: Path, tmp_path: Path):
+        """#111 P1 — reviewer profile에는 `/dev/shm`이 없다: 다른 프로세스가 둔 canary를 읽지 못하고(EACCES)
+        거기에 쓰지도 못한다. 장치 파일(/dev/null 등)은 그대로다."""
+        rp, body = _setup(af_bin, tmp_path)
+        canary = Path("/dev/shm") / f"af-reviewer-canary-{uuid.uuid4().hex}"
+        canary.write_text(MARK, encoding="utf-8")
+        try:
+            sha, result = _review(rp, body, {"*": {"probe": [str(canary), "/dev/null"], "marker": MARK,
+                                                   "create": [f"/dev/shm/af-reviewer-made-{uuid.uuid4().hex}"]}})
+            _approved(rp, body, result)
+            for provider in rh.PROVIDERS:
+                [launch] = rh.launches(rp, provider)
+>               assert launch["probes"] == {str(canary): "EACCES", "/dev/null": "read"}, provider
+E               AssertionError: claude
+E               assert {'/dev/shm/af...null': 'read'} == {'/dev/shm/af...null': 'read'}
+E                 
+E                 Omitting 1 identical items, use -vv to show
+E                 Differing items:
+E                 {'/dev/shm/af-reviewer-canary-c49f3e791eb7456eb215de733c9c8264': 'read:marker'} != {'/dev/shm/af-reviewer-canary-c49f3e791eb7456eb215de733c9c8264': 'EACCES'}
+E                 Use -v to get more diff
+
+tests/test_reviewer_reads.py:143: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_reviewer_reads.py::test_reviewer_has_no_shared_memory_directory
+1 failed, 8 passed in 285.30s (0:04:45)

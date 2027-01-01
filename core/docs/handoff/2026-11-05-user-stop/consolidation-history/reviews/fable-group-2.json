@@ -1,0 +1,378 @@
+{
+  "coverage": {
+    "repository": "chonamdoo/agentFlow",
+    "numbers": [
+      3,
+      4,
+      6,
+      7,
+      9,
+      75,
+      90,
+      94,
+      99
+    ],
+    "read_complete": true,
+    "unread_ranges": [],
+    "source_limits": [
+      "packets/group-2.md read in full (lines 1–2177) including all five #94 snapshot comments; raw/3.json and raw/90.json byte-checked against packet; collection-summary.json counts (28 issues, 16 open/12 closed) reconcile with groups.json (group 2 = 9 issues)",
+      "Code read at /workspace/agentFlow-local-main (worktree HEAD = refs/heads/main = 7749d61b305348ef307a2141529e38d4bcc1f534, verified via .git/refs); release-validation worktree branch feat/1b-release-validation-plan also points at 7749d61 with the uncommitted WIP in raw/current-v2-wip.patch; original /workspace/agentFlow HEAD = feat/1b-install-exclude-warning @2acf052 (not read beyond ref)",
+      "No tests, builds, model calls, or git commands executed; test names and docstrings are static evidence only",
+      "#100–#102 packets consulted only by targeted search for corrections/retractions; #103, #105, #12 packets read in full",
+      "Private evals: read only lumi-app/README.md, results/stage-c-v2-2026-10-30/{README,RESUME,pins.json}, handoff READMEs; sealed task/solution/canary bodies and validity-report JSON not opened; no private content copied",
+      "Android Bench official pages not re-fetched; only the preserved snapshots in #94 were read (SHA-256 values not recomputed)",
+      "git history (commit for #90 fix, #79 merge 2726a86) not inspected; evidence is current file content only"
+    ]
+  },
+  "issues": [
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 3,
+      "title": "1단계: 비용 ledger (`cost.call` 레코드, usage wrapper, `agent-flow cost`)",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "cost.call pre-record before spawn and confirm at collect for every controller-spawned model CLI call (worker·reviewer·router)",
+        "host-session usage observed from transcript read-only; unobserved/unpriced = null, never 0",
+        "pricing.json digest pinned at run.created; model_requested vs model_observed separated, no fallback flag",
+        "Claude `--output-format json` usage parsing; Codex usage parsing (actual: stderr `tokens used`, reviewer path only)",
+        "attribution window bounded to the attempt/worker lifetime, tested",
+        "`af cost --run <id>` per call/attempt/task/node aggregation with attribution rate and null ratio; `af cost --since` cross-run comparison",
+        "run budget `--budget` and job budget `AF_JOB_BUDGET_USD` → `blocked(budget)` rc 2",
+        "output comparable in the same unit as the V-arm observation ($4–6/run)"
+      ],
+      "current_implementation": "cost.call pre-record/confirm exists on host attempt (start.rs:3171, interp.rs:169), reviewer (review.rs:990, review.rs:1213), takeover command (command.rs:498) and lifecycle collect (lifecycle.rs:1121); null≠0 contract at record.rs:1567 with guards test_cost.py:79,247,299,336; transcript window dedup at af-host/src/usage.rs; Claude JSON + Codex stderr parsing at af-review/src/usage.rs:8-9,52; pricing table/digest guard test_cost.py:255; cost block only inside `status --summary` (summary.rs:141) and `run.created.cost.coverage: controller_spawned_only` (start.rs:3000). Policy type `budget_usd` (af-core policy.rs:116, af-decl policy.rs:184-191) and `Blocked::Budget/BudgetUnknown` strings (recovery.rs:70-71) exist.",
+      "proposed_or_unsupported": "`af cost` is only a reserved verb name (main.rs:127 KNOWN) with no Command variant or dispatch; `--budget`, `AF_JOB_BUDGET_USD` and any producer of `Blocked::Budget` are absent from af-cli/af-core (grep: no matches outside recovery.rs string table) — budget enforcement is a schema/type only; `kind: worker` usage parsing has no producer (no worker spawn; `worker.started` only read at lifecycle.rs:2205); Stage C cost metric is harness transcript tokens, explicitly 'not af cost.call' (design §17 (e)), so the V-arm-comparable output is a harness report, not a product command.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/3#issuecomment-6568180210",
+        "crates/af-cli/src/main.rs:121-160",
+        "crates/af-core/src/recovery.rs:70-71",
+        "crates/af-core/src/policy.rs:116",
+        "crates/af-review/src/usage.rs:52",
+        "crates/af-cli/src/summary.rs:141",
+        "tests/test_cost.py:299",
+        "docs/design/agent-flow-v2-design.md:654-658",
+        "docs/design/agent-flow-v2-design.md:650"
+      ],
+      "test_evidence_grade": "recorded guards (tests/test_cost.py) for ledger/null/window; none for `af cost` or budget block; no new execution",
+      "uncertainty": "Whether design intends `blocked(budget)` to be controller-enforced before stage 3 (design §6 line 265 says CLI `--budget` loses to pin; §16.2 line 650 says both caps block) — a design-vs-code contradiction the master must resolve",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "Stage 1 ledger/cost (implemented-bounded) + Stage 3 worker accounting and budget enforcement (open)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 4,
+      "title": "1단계: L1-min gate — 커밋 sha clean-checkout verify 재실행 + 미커밋 차단 (V의 gate 스크립트 교체)",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "verify re-executed by the controller at the committed sha in a temporary clean checkout, never the worker tree; incomplete pre-record; zero executed tests = fail; tree hash bracket before/after",
+        "uncommitted changes block completion (clean tree is a done premise)",
+        "stop-gate cap records blocked without an EVAL-STATUS-style self-report (guard test_stop_gate_cap_records_blocked_without_eval_status)",
+        "real-host smoke that Stop/SessionStart hooks fire under `claude -p`, with logs attached; if not, amend design §8.3"
+      ],
+      "current_implementation": "Clean checkout via private GIT_DIR read-tree/checkout-index (design §7.1 line 292, verify.rs tree_hash bracket 2108-2124); zero-executed rule guards tests/test_verify_zero_executed.py:73,87 (freeze S7); stop-gate at stopgate.rs:1-34 with guards test_stop_gate.py:544-670 incl. :627; done requires clean tree (§9). Items (c)(d)(e)(f) retracted in comment 1. SessionStart resume/compact firing under `-p` recorded in §33.13 (2026-10-29 smoke, Claude 2.1.312).",
+      "proposed_or_unsupported": "Stop hook firing under `claude -p` segment boundaries/`/compact` is still marked '미측정' in the Stage C v2 harness checklist (design line 793 `stop_gate_blocks` … dev smoke에서 측정해 여기에 적는다); the issue's own L1-min arm as a v1 GATE_ARMS gate-script replacement was never run (see #6).",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/4#issuecomment-6568180495",
+        "docs/design/agent-flow-v2-design.md:292",
+        "docs/design/agent-flow-v2-design.md:793",
+        "docs/design/agent-flow-v2-design.md:2533-2534",
+        "crates/af-cli/src/stopgate.rs:1-34",
+        "tests/test_stop_gate.py:627",
+        "tests/test_verify_zero_executed.py:73"
+      ],
+      "test_evidence_grade": "recorded pytest guards for gate/stop-gate; Stop hook `-p` behaviour: one recorded smoke (SessionStart) and one explicit unmeasured item (Stop at segment boundaries)",
+      "uncertainty": "Whether the 2026-10-29 §33.13 smoke (hooks fire in print mode: binding + render.submitted) is accepted as the Stop-hook smoke the issue asks for; the Stage C v2 checklist says Stop firing at `--max-turns`/`/compact` boundaries is unmeasured",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "Stage 1 verify/stop-gate (implemented) + measurement backlog item 'Stop hook under claude -p segment boundaries' (H2 group, real host, budget)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 6,
+      "title": "L1-min·L1-crit arm 사전등록 (v1 experiment branch에 `GATE_ARMS` 패턴으로 추가)",
+      "classification": "superseded-or-duplicate",
+      "retained_requirements": [
+        "a preregistered hypothesis with inconclusive condition, n and margin before paid runs (now the C-skill Stage C v2 preregistration, design §17 item 4–9)",
+        "criteria recall audit in the scorer (not implemented anywhere; carried by #7)",
+        "record the L1 hypothesis verdict (pass/inconclusive/reject) in #12 completion criteria"
+      ],
+      "current_implementation": "No `docs/measurement/` directory exists; no L1-prereg.md. The measurement program pivoted to C-skill on/native/off (Stage P, Stage C v1 exploratory 'exhausted', Stage C v2 confirmatory frozen at 4cb0eb9, 420/600 rows recorded, paused). Freeze sheet S1–S11 fixes treatment; design §17 L1-min/L1-crit paragraphs (lines 665-668) remain as unretracted draft text.",
+      "proposed_or_unsupported": "v1 experiment-branch PR (`ARMS`, `GATE_ARMS`) is v1 development, excluded by contract; L1-min/L1-crit arms themselves were never registered or run; '비용 ≤ 1.2×V' survives only as Stage C (d′) on/native ≤1.2 for S5 web.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/6",
+        "docs/design/agent-flow-v2-design.md:665-668",
+        "docs/design/agent-flow-v2-design.md:704-712",
+        "docs/design/freeze-decisions-2026-10-30.md:47",
+        "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6446349084",
+        "/workspace/reviews/agent-flow-consolidation-20261104/private-evals/results/stage-c-v2-2026-10-30/RESUME.md"
+      ],
+      "test_evidence_grade": "none (no measurement artifact for L1 arms); Stage C v2 partial rows are not a verdict",
+      "uncertainty": "Design §17 still lists L1-min/L1-crit as the preregistration draft; the master must say explicitly that these arms are retired in favour of C-skill, or they remain a dangling open requirement",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "Measurement program: C-skill Stage C v2 (supersedes L1-min/L1-crit; record retirement explicitly)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 7,
+      "title": "설계와 별도로 먼저 잴 것: 2단계 누락 분류·criteria recall·세션 kill 장애 주입·하위 모델 축",
+      "classification": "measurement-gap",
+      "retained_requirements": [
+        "criteria recall audit: each hidden check mapped to spec.criteria per run (makes omission rows falsifiable)",
+        "fault-injection sub-arm: mid-task session kill with/without handoff (now partially covered by Stage C S4 take-over stratum and C-multi S-M8 SIGKILL scenario, both preregistration drafts)",
+        "replicate an arm on one lower-tier model to test the 'model-independent' premise (#12 completion criterion; S7 candidate (iii))",
+        "classification of v1 #409 web-chain stage-2 omissions (v1-new / v0-regression / out-of-spec) — v1 historical data, out of v2 scope unless re-registered on a v2 corpus"
+      ],
+      "current_implementation": "Nothing executed; no docs/measurement. S4 stratum (session interruption + take-over) ran inside Stage C v2 (S4 not started at pause per RESUME.md); C-multi S-M8 and S7 (iii) are drafts 'after Stage C v2'.",
+      "proposed_or_unsupported": "Items 1–2 depend on v1 #409 harness outputs (hidden checks per web-chain task) that this repository does not hold; no v2 scorer records criteria recall; lower-tier model axis has no budget or registration.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/7",
+        "docs/design/agent-flow-v2-design.md:670",
+        "docs/design/agent-flow-v2-design.md:674",
+        "docs/design/agent-flow-v2-design.md:698",
+        "docs/epic/origin-agent-flow-468.md:909-911",
+        "https://github.com/chonamdoo/agentFlow/issues/12 (completion criteria '하위 모델 1개에서 같은 arm 측정')"
+      ],
+      "test_evidence_grade": "none",
+      "uncertainty": "Whether the user still wants the v1 #409 omission classification (needs v1 harness data) or accepts S4/S-M8/S7 as the v2 replacement",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "Measurement program backlog (after Stage C v2): criteria-recall audit, fault-injection (S4/S-M8), lower-tier model replication (S7 iii)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 9,
+      "title": "4단계: L2 arm — harness 확장(worker 회계·채점 tree·승인) + 측정",
+      "classification": "proposed-not-implemented",
+      "retained_requirements": [
+        "usage wrapper `kind: worker` with run-HOME transcript fed to pins/integrity/contamination inputs",
+        "integration worktree as the harness scoring checkout",
+        "`run-tasks --until-idle` bounded inside one harness turn, Claude worker only",
+        "approval handled by the driver from `approval_command` output",
+        "preregistration (wall-clock and time-to-success included) and recorded result; only after L1 beats V on S/false-complete"
+      ],
+      "current_implementation": "Only the schema side exists: `Decision::Spawn` (decision.rs:14, next.rs:1255) reserves a host-session attempt, not a process launch; `worker.started` is read (lifecycle.rs:2205) but never written; `run-tasks`/`cancel`/`supervise` are reserved names (main.rs:124,147,154) with no Command variant; `approval_command` output exists on `continue`; `--harness` principal exists (Stage C). Stage C v2 is N=1 single session.",
+      "proposed_or_unsupported": "Whole L2 arm (ledger + decomposition + parallel + separate workspaces) depends on stage 3 (#8) which is unimplemented; the gating condition 'L1 > V' was replaced by C-skill non-inferiority, which is still unresolved (Stage C v2 paused at 420/600).",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/9",
+        "docs/design/agent-flow-v2-design.md:669",
+        "crates/af-core/src/decision.rs:14",
+        "crates/af-core/src/next.rs:1247-1262",
+        "crates/af-cli/src/main.rs:121-160",
+        "docs/design/agent-flow-v2-design.md:242",
+        "docs/design/agent-flow-v2-design.md:288"
+      ],
+      "test_evidence_grade": "none",
+      "uncertainty": "Whether a managed single `claude -p` worker in the int ws (allowed by §7.1 line 288) is accepted as the first L2-lite step before task workspaces; prerequisites listed in findings",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "Stage 3/4: managed worker launch → task workspaces → L2 measurement (ordered after Stage C v2 verdict)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 75,
+      "title": "bug(v2): worktree adopt가 등록 대상 경로를 등록 전에 차단하는 교착 방지",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "no pre-registration deadlock on adoption entry (`start --reuse-existing-worktree`)",
+        "refusals (active run, other repository, symlink/forged .git) change no bytes and leave retry open",
+        "`--allow-dirty` preserves dirty and evidence bytes",
+        "leader/sibling write protection, compound-command bypass block and lifecycle exemption list unchanged after adoption",
+        "`start` from another repository's install refuses with rc 2 and zero writes"
+      ],
+      "current_implementation": "Design §7.1 line 290 contract; guards tests/test_boundary.py:590,628,650,684; adoption record outside checkouts (:603). Closed via PR #79 per comment 1.",
+      "proposed_or_unsupported": "Original v1 app-qa blocking layer never reproduced (no error text/rc in the report) — acknowledged in the closing comment; not a current v2 defect.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/75#issuecomment-6568178053",
+        "docs/design/agent-flow-v2-design.md:290",
+        "tests/test_boundary.py:628",
+        "tests/test_boundary.py:650",
+        "tests/test_boundary.py:684"
+      ],
+      "test_evidence_grade": "recorded black-box guards; not re-executed here",
+      "uncertainty": "merge commit 2726a86 not verified against history in this session",
+      "recommended_disposition": "keep-closed",
+      "master_section": "Workspace plane: adoption contract (done, regression-guarded)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 90,
+      "title": "flaky: test_an_interrupted_continue_kills_its_reviewers… 병렬 부하에서 마지막 continue stdout 비어 JSONDecodeError",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "a reviewer surviving a SIGKILLed supervisor is ended and confirmed gone before the next review job launches (INV-4)",
+        "liveness decided by (pid, start_time) and a zombie (Z/X) counts as ended, because a non-reaping container PID 1 may never reap orphans"
+      ],
+      "current_implementation": "supervise.rs:139-156 `still_running` treats Z/X/x as ended (unit test :518); review.rs:360-390 `end_earlier_reviewers` kills session members and waits ≤5 s; test_review.py:1165-1216 includes a non-reaping adopter scenario citing #90; design §6 line 262 records the rule.",
+      "proposed_or_unsupported": "The original hypothesis (second reviewer still booting at SIGKILL) was not confirmed; the fix targets zombie liveness. Closed without a comment, so the fixing commit is not named in the issue.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/90",
+        "crates/af-sandbox/src/supervise.rs:144-156",
+        "crates/af-cli/src/review.rs:364-390",
+        "tests/test_review.py:1167",
+        "docs/design/agent-flow-v2-design.md:262"
+      ],
+      "test_evidence_grade": "recorded guard + unit test; flake under 4-shard parallel load not re-run here",
+      "uncertainty": "No recorded parallel-load re-run count after the fix; a residual race (second reviewer mid-launch) is unexcluded",
+      "recommended_disposition": "keep-closed",
+      "master_section": "Reliability: process liveness/zombie rule (done); add 'parallel-load rerun evidence' to local-CI notes if flake recurs"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 94,
+      "title": "Android Bench 원문·Astra 적대적 리뷰 전체 보관 — Fable 교차 검토",
+      "classification": "intentional-limit",
+      "retained_requirements": [
+        "preserve the three official snapshots and the Astra input/output verbatim as reference (done in the issue itself)",
+        "Fable cross-review of candidates A–D with covered/already-decided/rejected/out-of-scope/genuine-gap labels (this row)",
+        "re-open condition for D: evidence that an explicit SPEC requirement is unverified by the existing scorer, then a reference-passes/violator-fails oracle with 3-run determinism and mutation kill ≥ 90%",
+        "do not retro-apply new criteria to the frozen Stage C v2 cohort; S5 app stays outside Stage C v2 (report-only appendix at most)"
+      ],
+      "current_implementation": "Cross-review result: A (partial-completion score in core `done`, universal Android gate, LLM visual judge) — rejected, conflicts with §9 done contract and freeze S4/S7/S9; B (Harbor/private 30 tasks/5 repeats) — rejected, dataset private, no power argument; C (failure separation, model/effort/harness pin, partial vs done) — covered by §16.2 model_requested/observed, §14.1 worker.exited.cause table (line 614), §34 rework reasons, §17 E applicability, Stage C drift rules; D (lifecycle/persistence/accessibility oracle) — hold: private lumi-app evaluator README describes hidden checks on screen/testTag and port-call records and states mutant validation is not yet done, so neither 'missing' nor 'sufficient' is established. Agreement with Astra is noted but is not the oracle; the independent observations below are the Fable-specific checks.",
+      "proposed_or_unsupported": "Zero product proposals. Unverified: Google's calibration claim, private scorer coverage of rotation/lifecycle, cause of methodology/leaderboard mismatch.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/94",
+        "https://github.com/chonamdoo/agentFlow/issues/94#issuecomment-6580598839",
+        "https://github.com/chonamdoo/agentFlow/issues/94#issuecomment-6580599648",
+        "docs/design/agent-flow-v2-design.md:744",
+        "docs/design/freeze-decisions-2026-10-30.md:103",
+        "evals/skills/lumi_app_pilot.py:53-59",
+        "evals/skills/lumi_app_pilot.py:181-202",
+        "docs/design/agent-flow-v2-design.md:614"
+      ],
+      "test_evidence_grade": "document review only; no benchmark reproduced",
+      "uncertainty": "Snapshot-internal inconsistencies (see findings) make the leaderboard a moving reference; private scorer coverage unknown",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "Measurement references (Android Bench: reference only; D re-open condition recorded; no new benchmark product)"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 99,
+      "title": "af install: 새 저장소에서 kit 자신의 `!` 예외 줄을 \"exclude hides a team-tracked path\"로 경고(오탐) + af render 무토큰 빈 출력 안내 부재",
+      "classification": "active-v2-defect",
+      "retained_requirements": [
+        "item 1 (defect): `af install` must not warn on the kit block's own `!` negations; warn exactly once for a path git actually ignores, naming the source line (negative control)",
+        "positive control kept: a user `/.agent-flow/` line that defeats the kit negation still warns (test_install_integrity.py:470-483)",
+        "item 2 (UX, decision pending): optional one stderr line when no attempt token, stdout stays empty, rc 0, no content/digest leak; requires design §6 render row change first"
+      ],
+      "current_implementation": "Local main 7749d61 still has the defect: install.rs:2659-2672 emits every `check-ignore -v` line including negated matches. The uncommitted WIP in /workspace/agentFlow-release-validation (raw/current-v2-wip.patch) switches to `-z --stdin`, skips patterns starting with `!`, and adds guards test_install.py:437 and :443 (negative control via tracked .gitignore, chosen because reinstall relocates the kit block so an info/exclude line 'after the block' would not stay after it). Also pins the four schema files by name (command-request.schema.json present at assets/schemas). Not merged; under test by root; #105 records T4 as locally verified on 2acf052 (91 install tests ×3 Pythons), not CI-complete.",
+      "proposed_or_unsupported": "Item 2 remains proposed (render_cmd.rs:92-95 returns empty/rc 0 silently; design §6 line 244 unchanged; no stderr hint in release-validation either). New execution success of the WIP is not claimed here.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/99",
+        "crates/af-install/src/install.rs:2659-2672",
+        "raw/current-v2-wip.patch",
+        "/workspace/agentFlow-release-validation/tests/test_install.py:437-460",
+        "/workspace/agentFlow-release-validation/tests/test_install_integrity.py:481-483",
+        "crates/af-cli/src/render_cmd.rs:92-95",
+        "docs/design/agent-flow-v2-design.md:244",
+        "https://github.com/chonamdoo/agentFlow/issues/105 (P1 #99-1/#99-2)"
+      ],
+      "test_evidence_grade": "RED/GREEN guards written in WIP; recorded local run on 2acf052 per #105; not executed in this review",
+      "uncertainty": "Whether `git check-ignore -v -z --stdin` reports the directory pattern (not the negation) for the positive-control case on git ≥ 2.43 — the existing guard at test_install_integrity.py:483 is the oracle and must stay green",
+      "recommended_disposition": "close-as-consolidated",
+      "master_section": "Install/UX defects: T4 exclude false-warning (local WIP, merge after root test) + T5 render no-token hint (user decision)"
+    }
+  ],
+  "findings": [
+    {
+      "severity": "high",
+      "claim": "Budget enforcement is a type, not a behaviour: `policy.budget_usd`, `Blocked::Budget/BudgetUnknown` and the §16.2 line 650 'blocked(budget) rc 2' text exist, but no code path produces that block and `--budget`/`AF_JOB_BUDGET_USD` do not exist in af-cli. Design §6 line 265 even says a CLI `--budget` is recorded as `effective: false`.",
+      "evidence": [
+        "crates/af-core/src/recovery.rs:70-71",
+        "crates/af-core/src/policy.rs:116",
+        "crates/af-cli/src (grep `--budget|AF_JOB_BUDGET|Blocked::Budget`: no matches)",
+        "docs/design/agent-flow-v2-design.md:650",
+        "docs/design/agent-flow-v2-design.md:265"
+      ],
+      "minimal_change": "Master must pick one: (a) declare host-side caps (`--max-budget-usd`, WorkerExitCause::Budget at af-host/collect.rs:309) as the only stage-1/3 enforcement and reword §16.2 line 650, or (b) add a `next()` producer for `Blocked::Budget` from summed observed `cost.call.usd` vs pinned `budget_usd` with null-run reservation, plus a guard.",
+      "external_oracle": "Black-box: run with `budget_usd` below observed spend → `continue` rc 2 and `run.blocked{reason: budget}`; null-usd calls must not bypass (reserve run cap).",
+      "reversal_evidence": "A producer of Blocked::Budget found in af-core next.rs or lifecycle.rs would reverse this."
+    },
+    {
+      "severity": "high",
+      "claim": "`af cost` and `run-tasks`/`cancel`/`supervise` are reserved verb names only (KNOWN list) with no Command variant; issue comments and design tables read as if `af cost` exists.",
+      "evidence": [
+        "crates/af-cli/src/main.rs:121-160",
+        "crates/af-cli/src/main.rs:371,630 (Command match arms contain no Cost/RunTasks/Cancel)",
+        "docs/design/agent-flow-v2-design.md:254"
+      ],
+      "minimal_change": "Master lists `af cost --run/--since` as not implemented (cost is visible only via `status --summary` for finished runs) and orders it before any L2 cost claim.",
+      "external_oracle": "`af cost --run <id>` on an installed kit returns the usage line/rc 2, not aggregation.",
+      "reversal_evidence": "A `Command::Cost` arm or `cost_cmd.rs` module."
+    },
+    {
+      "severity": "medium",
+      "claim": "A managed single worker before task workspaces is already permitted by design (§7.1 line 288: stage-1 worker may be 'int ws에 띄운 `claude -p` 1개'), but five prerequisites are unmet in code: (1) first-write owner = that worker only (INV-7: one live binding per checkout; a bound host session must be absent or rotated via take-over before spawn), (2) `worker.started{pid,start_time,pgid}` producer + termination by pgid + zombie rule (supervise.rs:144 exists, no caller for workers), (3) `cost.call{kind: worker}` producer reusing af-review/usage.rs Claude JSON parse and §33.13 minimal-env/fresh-HOME launcher rule, (4) sharedGit: none needed for N=1, but int branch stays worker-writable only in stage 1 (§7.4 makes it controller-only from stage 3), (5) budget: only host `--max-budget-usd`/`--max-turns` (collect.rs:309) until the finding above is resolved; no Landlock write profile for a worker (reviewer sandbox is read-only and is not worker write enforcement).",
+      "evidence": [
+        "docs/design/agent-flow-v2-design.md:288",
+        "docs/design/agent-flow-v2-design.md:262",
+        "docs/design/agent-flow-v2-design.md:2532",
+        "crates/af-sandbox/src/supervise.rs:144",
+        "crates/af-host/src/collect.rs:309",
+        "crates/af-cli/src/lifecycle.rs:2205"
+      ],
+      "minimal_change": "Master orders: worker.started/exited + cost.call(kind=worker) producers → single managed `claude -p` in int ws behind the existing binding rules → then task ws/base_oid/run-tasks. No Spawn-enum reinterpretation.",
+      "external_oracle": "OS-level: after `continue` spawns, `/proc/<pid>/stat` matches recorded start_time; after SIGKILL of the controller, next `continue` ends the orphan and ledger has `worker.exited{cause}`; cost.call(kind=worker) non-null when transcript present.",
+      "reversal_evidence": "Evidence that stage-1 host session binding cannot coexist with a spawned worker's AF_ATTEMPT_TOKEN delivery (hooks registered per machine, not per spawned HOME) would push this behind task ws."
+    },
+    {
+      "severity": "medium",
+      "claim": "Android Bench snapshots preserved in #94 are internally inconsistent beyond what the parent/Astra noted: the methodology 'Where models stall' table cites a 'Now in Android: news widget' task that does not appear in the 30-task leaderboard list, the leaderboard's 5 'New feature' rows contain no Wear OS or widget task although the methodology counts 6 features including both, and the 10th 'App creation' row is an OpenLibrary app outside the Food Vibes set. Cause unconfirmed (snapshot/version), consistent with the issue's 'description mismatch / cause unverified' stance.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/94#issuecomment-6580598839 (taskset table, 'Where models stall')",
+        "https://github.com/chonamdoo/agentFlow/issues/94#issuecomment-6580599648 (per-task tables: 2/10/13/5)"
+      ],
+      "minimal_change": "Record Android Bench as reference-only with these mismatches; no agentFlow gate/scorer change; D re-open condition unchanged.",
+      "external_oracle": "Re-fetch both pages at a recorded minute and diff task lists; still not a reason to add a benchmark product.",
+      "reversal_evidence": "A dated changelog entry explaining task replacement."
+    },
+    {
+      "severity": "medium",
+      "claim": "The private lumi-app evaluator README states mutant validation has not been done, while design §17 requires mutation kill ≥ 90% before paid runs; this is an evaluator-validity gap for any S5 app pilot and for re-opening #94 D, not a Stage C v2 issue (app excluded).",
+      "evidence": [
+        "/workspace/reviews/agent-flow-consolidation-20261104/private-evals/lumi-app/README.md (validity section)",
+        "docs/design/agent-flow-v2-design.md:689",
+        "docs/design/agent-flow-v2-design.md:744"
+      ],
+      "minimal_change": "Master's S5-app line gains a precondition 'mutant validation recorded' before any paid app pilot.",
+      "external_oracle": "mutant set with ≥90% kill on hidden checks, reference 3/3, seed fails.",
+      "reversal_evidence": "A newer validity report with mutant results."
+    },
+    {
+      "severity": "low",
+      "claim": "#6/#7/#9 reference v1 harness terms (`GATE_ARMS`, `select_checkout`, `runner_worktrees`, `chonamdoo/agent-flow#409`) and a v1 experiment-branch PR; those parts are outside v2 scope by the user's rule, and design §17 lines 665-668 still carry the unexecuted L1-min/L1-crit draft.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/6",
+        "docs/design/agent-flow-v2-design.md:665-668",
+        "REVIEW_CONTRACT.md (no v1 development)"
+      ],
+      "minimal_change": "Master states L1-min/L1-crit retired in favour of C-skill Stage C v2; keep only criteria-recall, fault-injection and lower-tier-model items as v2 backlog.",
+      "external_oracle": "n/a (scope decision)",
+      "reversal_evidence": "User instruction to keep an L1 gate-script arm."
+    },
+    {
+      "severity": "low",
+      "claim": "#99 item 1 is fixed only in uncommitted WIP; local main 7749d61 still has the false warning. The WIP negative control uses a tracked .gitignore instead of the issue's 'line after the kit block' because install relocates the block; the positive control at test_install_integrity.py:483 must remain the oracle that negation filtering does not hide real ignores.",
+      "evidence": [
+        "crates/af-install/src/install.rs:2659-2672",
+        "raw/current-v2-wip.patch",
+        "/workspace/agentFlow-release-validation/tests/test_install_integrity.py:481-483"
+      ],
+      "minimal_change": "Merge after root's test run; note in master that T5 (render hint) is still a user decision.",
+      "external_oracle": "Fresh repo `af install` ×2 → 0 warning lines; add `/.agent-flow/spec.md` to tracked .gitignore → exactly 1 warning naming `.gitignore:1`; `/.agent-flow/` user line in info/exclude before the block → warning for team.yaml.",
+      "reversal_evidence": "git check-ignore -v reporting the negation line for the directory-excluded case."
+    }
+  ],
+  "execution_order": [
+    "1. Root finishes testing the T4 exclude-warning WIP (release-validation) and local-merges; master records #99-1 done, #99-2 pending decision",
+    "2. Master resolves the budget contradiction (§16.2 line 650 vs §6 line 265) and lists `af cost`, `run-tasks`, `cancel`, `supervise` as unimplemented verbs",
+    "3. Stage C v2 resume/verdict (frozen 4cb0eb9, 420/600 + 3 local rows; S4/S5 not started) — no treatment change; record L1-min/L1-crit retirement and the (c′)/(d′) inconclusive risks",
+    "4. Stage 3 prerequisites: worker.started/exited + cost.call(kind=worker) producers → single managed `claude -p` in int ws under existing binding rules → task ws/base_oid/run-tasks (#8) → L2 arm (#9)",
+    "5. Measurement backlog after Stage C v2: Stop-hook `-p` boundary smoke (#4), criteria-recall/fault-injection/lower-tier model (#7), P1 reviewer calibration (freeze sheet), S5 app only after mutant validation (#94 D condition)",
+    "6. Mac: user-run local-ci and one real run last (per #105), no terminal-mac"
+  ],
+  "limits": [
+    "No execution of tests, builds, git log, or model calls; all 'implemented' claims are static code/guard reads at 7749d61",
+    "#90 fixing commit and #75 merge not verified in history",
+    "#100–#102 read only by targeted search; #74 not in this group",
+    "Android Bench official pages not re-fetched; SHA-256 values not recomputed",
+    "Private evals used only for method/status; sealed bodies and validity JSON not opened",
+    "Stage C v2 420/600 (+3 local rows, 1 lost pair) is not a verdict; account-external losses noted in private README"
+  ]
+}

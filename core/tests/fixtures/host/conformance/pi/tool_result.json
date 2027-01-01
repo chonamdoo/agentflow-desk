@@ -1,0 +1,20 @@
+{
+ "_about": "The payload the generated OMP/Pi extension hands to `af hook` (design §32.x feat/1b-codex-omp-adapters shim contract; the tool event fields follow the v1 v17 `tool_call`/`tool_result` shape). Unmeasured: no OMP or Pi install was available. A finished, successful bash result without `exitCode` (v17 omits it): host success, exit code null (#160 v2 form).",
+ "payload": {
+  "hook_event_name": "tool_result",
+  "tool_name": "bash",
+  "tool_input": {
+   "command": "${COMMAND}"
+  },
+  "cwd": "${CWD}",
+  "session_id": "${SESSION}",
+  "tool_response": {
+   "stdout": "${STDOUT}"
+  },
+  "details": {
+   "timeoutSeconds": 60,
+   "wallTimeMs": 12
+  },
+  "is_error": false
+ }
+}

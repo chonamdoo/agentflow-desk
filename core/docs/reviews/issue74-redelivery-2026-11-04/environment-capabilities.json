@@ -1,0 +1,10 @@
+{
+  "kernel": "Linux-6.18.57-x86_64-with-glibc2.41",
+  "landlock_version_result": -1,
+  "errno": 38,
+  "errno_name": "ENOSYS",
+  "git": "git version 2.52.0",
+  "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)",
+  "python": "3.12.14",
+  "scope": "No sandbox-dependent verify/reviewer calls in experiment. No macOS host available."
+}

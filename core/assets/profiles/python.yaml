@@ -1,0 +1,32 @@
+# Built-in profile `python` (stage 1a catalogue; packaging r1 §4.5, P15: no
+# architecture-lint gate). Project-specific values go in
+# `.agent-flow/profiles/python.local.yaml`, never in this file: install
+# refreshes it. Reviewer model and effort are not pinned here (#282).
+id: python
+branching:
+  strategy: trunk
+  base: main
+  integration: main
+  naming:
+    prefix: "feat/"
+pr:
+  target_branch: main
+  merge_strategy: squash
+gates:
+  - id: test
+    command: [pytest, "-q"]
+    required: true
+    phase: pre-push
+  - id: lint
+    command: [ruff, check, "."]
+    required: false
+    phase: pre-commit
+  - id: type
+    command: [mypy, "."]
+    required: false
+    phase: pre-commit
+test_paths:
+  - "tests/**"
+  - "**/test_*.py"
+  - "**/*_test.py"
+  - "**/conftest.py"

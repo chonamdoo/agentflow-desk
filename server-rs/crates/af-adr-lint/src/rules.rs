@@ -200,7 +200,7 @@ pub fn check_file_diff(
     check_external_ref_names(path, &lexed, &added_lines, violations);
 }
 
-fn check_secret_hygiene(file_diff: &FileDiff, violations: &mut Vec<Violation>) {
+pub(crate) fn check_secret_hygiene(file_diff: &FileDiff, violations: &mut Vec<Violation>) {
     if file_diff.status == FileStatus::Deleted {
         return;
     }

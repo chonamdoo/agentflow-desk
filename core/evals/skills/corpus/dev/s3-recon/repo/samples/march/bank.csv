@@ -1,0 +1,10 @@
+Date,Description,Amount,Reference
+02/03/2026,ACME GMBH  invoice 2001,"1,250.00",REF:INV-2001
+03/03/2026,Office supplies,-89.90,
+05/03/2026,Beta Ltd,310.59,INV-2003
+09/03/2026,Gamma SA,"2,000.00", ref:inv-2004
+12/03/2026,Card terminal fees,(4.35),
+16/03/2026,Delta BV,780.00,
+20/03/2026,Epsilon,99.00,REF:INV-2007
+25/03/2026,Rent March,"-1,800.00",
+30/03/2026,Zeta,15.10,INV-2009

@@ -1,0 +1,17 @@
+plugins {
+    id 'com.android.application' version '9.4.1'
+}
+
+apply from: 'android.gradle'
+
+android {
+    sourceSets {
+        main.kotlin.setSrcDirs(['src/main/java'])
+        test.kotlin.setSrcDirs(['src/test/java'])
+    }
+}
+
+tasks.register('screenTest') {
+    group = 'verification'
+    dependsOn gradle.includedBuild('screen').task(':testDebugUnitTest')
+}

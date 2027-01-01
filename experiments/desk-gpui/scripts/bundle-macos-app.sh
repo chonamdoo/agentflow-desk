@@ -7,6 +7,8 @@ REPO_ROOT="$(CDPATH= cd -- "$ROOT_DIR/../.." && pwd)"
 MANIFEST="$ROOT_DIR/Cargo.toml"
 SERVER_MANIFEST="$REPO_ROOT/server-rs/Cargo.toml"
 BIN_SRC="$ROOT_DIR/target/release/desk-gpui"
+CORE_DIR="$REPO_ROOT/core"
+CORE_AF_BIN_SRC="$CORE_DIR/target/release/af"
 SERVER_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-desk-server"
 SKILLS_MCP_BIN_SRC="$REPO_ROOT/server-rs/target/dist/desk-skills"
 SKILLS_CLI_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-skills"
@@ -31,8 +33,16 @@ if command -v git >/dev/null 2>&1; then
   fi
 fi
 
+if [ -n "${AF_BIN:-}" ] && { [ ! -f "$AF_BIN" ] || [ ! -x "$AF_BIN" ]; }; then
+  echo "Error: AF_BIN is not an executable file: $AF_BIN" >&2
+  exit 1
+fi
+
 python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$MANIFEST"
 python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --profile dist --manifest-path "$SERVER_MANIFEST" --offline --locked
+if [ -z "${AF_BIN:-}" ]; then
+  AF_BUILD_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)" python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 core-build
+fi
 if [ ! -x "$TOOLS_BIN_SRC" ]; then
   echo "Error: missing dist af-desk-tools binary at $TOOLS_BIN_SRC" >&2
   exit 1
@@ -131,35 +141,15 @@ else
   echo "Warning: $WEB_DIST_DIR not found; skipping $RESOURCES_DIR/web" >&2
 fi
 
-ARCH_KEY="darwin-arm64"
-if [ "$(uname -m)" = "x86_64" ]; then
-  ARCH_KEY="darwin-x64"
+AF_SRC="${AF_BIN:-$CORE_AF_BIN_SRC}"
+if [ ! -f "$AF_SRC" ] || [ ! -x "$AF_SRC" ]; then
+  echo "Error: missing af binary at $AF_SRC" >&2
+  exit 1
 fi
-
-AF_SRC=""
-for candidate_af in \
-  "${AF_BIN:-}" \
-  "$REPO_ROOT/vendor/af/$ARCH_KEY/af" \
-  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/vendor/af/$ARCH_KEY/af}" \
-  "$REPO_ROOT/../agentFlow/target/release/af" \
-  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/../agentFlow/target/release/af}" \
-  "/Applications/AgentFlow.app/Contents/Resources/bin/af"
-do
-  if [ -n "$candidate_af" ] && [ -f "$candidate_af" ] && [ -x "$candidate_af" ]; then
-    AF_SRC="$candidate_af"
-    break
-  fi
-done
-
-if [ -n "$AF_SRC" ]; then
-  mkdir -p "$RESOURCES_DIR/bin"
-  cp "$AF_SRC" "$RESOURCES_DIR/bin/af"
-  chmod 755 "$RESOURCES_DIR/bin/af"
-  ln -sf af "$RESOURCES_DIR/bin/afx"
-  echo "Bundled af binary from $AF_SRC"
-else
-  echo "Warning: af binary not found; skipping $RESOURCES_DIR/bin/af" >&2
-fi
+cp "$AF_SRC" "$RESOURCES_DIR/bin/af"
+chmod 755 "$RESOURCES_DIR/bin/af"
+ln -sf af "$RESOURCES_DIR/bin/afx"
+echo "Bundled af binary from $AF_SRC"
 
 COMPUTER_USE_PKG_DIR="$REPO_ROOT/native/computer-use-macos"
 if [ ! -f "$COMPUTER_USE_PKG_DIR/Package.swift" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -f "$PRIMARY_REPO_ROOT/native/computer-use-macos/Package.swift" ]; then

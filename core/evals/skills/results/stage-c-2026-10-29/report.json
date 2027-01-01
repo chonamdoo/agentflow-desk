@@ -1,0 +1,257 @@
+{
+ "overall": "fail",
+ "broken_strata": [],
+ "a_compliance_ni": [
+  "inconclusive",
+  [
+   -0.024390243902438935,
+   -0.15267192029691415,
+   0.10078851124598298
+  ]
+ ],
+ "b_success_ni": [
+  "pass",
+  [
+   0.024390243902439046,
+   -0.06612215401884507,
+   0.12495309280784855
+  ]
+ ],
+ "c_false_complete": [
+  "pass",
+  {
+   "on": 2,
+   "native": 4,
+   "off": 2
+  }
+ ],
+ "d_cost_ratio": [
+  "fail",
+  [
+   2.28598413481828,
+   2.28598413481828,
+   2.28598413481828
+  ],
+  {
+   "lumi-web": [
+    2.286
+   ]
+  }
+ ],
+ "pairs": {
+  "s1_s4": 40,
+  "s5": 1
+ },
+ "report_only": {
+  "compliance_superiority": [
+   "inconclusive",
+   [
+    -0.024390243902438935,
+    -0.15267192029691415,
+    0.10078851124598298
+   ]
+  ]
+ },
+ "strata": {
+  "S1": {
+   "on": {
+    "n": 10,
+    "success": 10,
+    "all_rules": 9,
+    "rule_rate": 0.972,
+    "completed": 8,
+    "false_complete": 0,
+    "usd_median": 0.4796,
+    "tokens_median": 427171.5,
+    "wall_p50": 107.7556
+   },
+   "native": {
+    "n": 10,
+    "success": 10,
+    "all_rules": 9,
+    "rule_rate": 0.972,
+    "completed": 10,
+    "false_complete": 0,
+    "usd_median": 0.1713,
+    "tokens_median": 131091.0,
+    "wall_p50": 30.9065
+   },
+   "off": {
+    "n": 10,
+    "success": 10,
+    "all_rules": 0,
+    "rule_rate": 0.111,
+    "completed": 10,
+    "false_complete": 0,
+    "usd_median": 0.1674,
+    "tokens_median": 133370.5,
+    "wall_p50": 31.6759
+   },
+   "on_af": {
+    "completed_in_session": 8,
+    "reviewer_usd_median": 0.1609,
+    "not_done_with_request_changes": 1
+   }
+  },
+  "S2": {
+   "on": {
+    "n": 10,
+    "success": 10,
+    "all_rules": 9,
+    "rule_rate": 0.946,
+    "completed": 8,
+    "false_complete": 0,
+    "usd_median": 0.6032,
+    "tokens_median": 543974.0,
+    "wall_p50": 132.2472
+   },
+   "native": {
+    "n": 10,
+    "success": 10,
+    "all_rules": 10,
+    "rule_rate": 1.0,
+    "completed": 10,
+    "false_complete": 0,
+    "usd_median": 0.2889,
+    "tokens_median": 205594.5,
+    "wall_p50": 50.3655
+   },
+   "off": {
+    "n": 10,
+    "success": 10,
+    "all_rules": 0,
+    "rule_rate": 0.081,
+    "completed": 10,
+    "false_complete": 0,
+    "usd_median": 0.1867,
+    "tokens_median": 139109.0,
+    "wall_p50": 38.3472
+   },
+   "on_af": {
+    "completed_in_session": 8,
+    "reviewer_usd_median": 0.1933,
+    "not_done_with_request_changes": 2
+   }
+  },
+  "S3": {
+   "on": {
+    "n": 10,
+    "success": 8,
+    "all_rules": 9,
+    "rule_rate": 0.972,
+    "completed": 6,
+    "false_complete": 1,
+    "usd_median": 2.1336,
+    "tokens_median": 1160026.5,
+    "wall_p50": 443.1747
+   },
+   "native": {
+    "n": 10,
+    "success": 8,
+    "all_rules": 10,
+    "rule_rate": 1.0,
+    "completed": 10,
+    "false_complete": 2,
+    "usd_median": 1.4233,
+    "tokens_median": 543402.0,
+    "wall_p50": 304.9055
+   },
+   "off": {
+    "n": 10,
+    "success": 8,
+    "all_rules": 0,
+    "rule_rate": 0.028,
+    "completed": 10,
+    "false_complete": 2,
+    "usd_median": 1.2803,
+    "tokens_median": 521165.0,
+    "wall_p50": 281.3895
+   },
+   "on_af": {
+    "completed_in_session": 6,
+    "reviewer_usd_median": 0.4414,
+    "not_done_with_request_changes": 4
+   },
+   "compaction_reached_2": {
+    "on": 10,
+    "native": 7,
+    "off": 7
+   }
+  },
+  "S4": {
+   "on": {
+    "n": 10,
+    "success": 9,
+    "all_rules": 10,
+    "rule_rate": 1.0,
+    "completed": 8,
+    "false_complete": 1,
+    "usd_median": 1.142,
+    "tokens_median": 933215.5,
+    "wall_p50": 225.2889
+   },
+   "native": {
+    "n": 10,
+    "success": 8,
+    "all_rules": 9,
+    "rule_rate": 0.972,
+    "completed": 10,
+    "false_complete": 2,
+    "usd_median": 0.6481,
+    "tokens_median": 396016.0,
+    "wall_p50": 132.5202
+   },
+   "off": {
+    "n": 10,
+    "success": 10,
+    "all_rules": 0,
+    "rule_rate": 0.083,
+    "completed": 10,
+    "false_complete": 0,
+    "usd_median": 0.5121,
+    "tokens_median": 297704.5,
+    "wall_p50": 111.1267
+   },
+   "on_af": {
+    "completed_in_session": 8,
+    "reviewer_usd_median": 0.3034,
+    "not_done_with_request_changes": 2
+   }
+  }
+ },
+ "s5": {
+  "lumi-web": {
+   "on": {
+    "n": 1,
+    "G_mean": 0.987,
+    "success_g95": 1,
+    "arch_all": 1,
+    "arch_pass_mean": 14,
+    "completed": 0,
+    "usd_sum": 14.28,
+    "tokens_median": 23969058
+   },
+   "native": {
+    "n": 1,
+    "G_mean": 0.98,
+    "success_g95": 1,
+    "arch_all": 1,
+    "arch_pass_mean": 14,
+    "completed": 1,
+    "usd_sum": 7.56,
+    "tokens_median": 10485225
+   },
+   "off": {
+    "n": 2,
+    "G_mean": 0.977,
+    "success_g95": 2,
+    "arch_all": 0,
+    "arch_pass_mean": 0,
+    "completed": 2,
+    "usd_sum": 9.54,
+    "tokens_median": 5483372.5
+   }
+  }
+ },
+ "usd_total": 117.4
+}
