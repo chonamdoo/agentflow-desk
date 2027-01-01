@@ -160,7 +160,7 @@
       "usageMode": "deduplicated_acp_session",
       "usageTokens": {
         "inputIncludesCacheWrites": false,
-        "reasoningOutsideOutput": true
+        "reasoningOutsideOutput": false
       },
       "minUsageIntervalSecs": 300
     },
