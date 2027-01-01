@@ -852,21 +852,35 @@ impl DeskDb {
         let bot_session_id = format!("bot:{bot_id}");
         let conv_session_id = format!("bot:{bot_id}:{conversation_id}");
         self.with_conn(|conn| {
-            let hit: Option<i64> = conn
+            let hit: Option<(i64, String, i64, i64, i64)> = conn
                 .query_row(
-                    "SELECT CASE
-                         WHEN last_context_tokens > 0 THEN last_context_tokens
-                         ELSE (input_tokens + cache_read_tokens + cache_write_tokens)
-                     END
+                    "SELECT COALESCE(last_context_tokens, 0),
+                            COALESCE(provider, ''),
+                            COALESCE(input_tokens, 0),
+                            COALESCE(cache_read_tokens, 0),
+                            COALESCE(cache_write_tokens, 0)
                      FROM usage_ledger
                      WHERE session_id = ?1 OR (session_id = ?2 AND thread_id = ?3)
                      ORDER BY updated_at DESC, ts DESC, rowid DESC
                      LIMIT 1",
                     params![conv_session_id, bot_session_id, conversation_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            Ok(hit.unwrap_or(0).max(0))
+            Ok(
+                hit.map_or(0, |(last_ctx, provider, input, cache_read, cache_write)| {
+                    if last_ctx > 0 {
+                        last_ctx
+                    } else {
+                        crate::read::ledger_context_input_tokens(
+                            &provider,
+                            input,
+                            cache_read,
+                            cache_write,
+                        )
+                    }
+                }),
+            )
         })
     }
 
