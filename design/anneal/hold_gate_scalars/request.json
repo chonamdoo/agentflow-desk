@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "compilation": {
-    "source_root": "../../../server-rs/crates/af-desk-server/src/orchestration",
+    "source_root": "../../../server-rs/crates/af-desk-server/src",
     "crate_root": "hold_gate_scalars.rs",
     "crate_name": "hold_gate_scalars",
     "edition": "2024",

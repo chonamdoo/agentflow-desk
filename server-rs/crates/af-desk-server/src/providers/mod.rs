@@ -3956,6 +3956,9 @@ pub fn should_retry_bot_session_not_found(
 }
 
 #[cfg(any(test, feature = "test-support"))]
+pub mod capability_gaps;
+
+#[cfg(any(test, feature = "test-support"))]
 #[path = "test_descriptors_tests.rs"]
 pub mod test_descriptors;
 
