@@ -315,7 +315,7 @@ impl SwarmReviseEditor {
 
     pub fn can_submit(&self) -> bool {
         !self.submitting
-            && self.slices.len() >= 2
+            && !self.slices.is_empty()
             && self.slices.iter().all(SwarmReviseSliceDraft::is_complete)
     }
 

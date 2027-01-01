@@ -52,6 +52,10 @@ pub fn explain_plan_refusal(
             "계획에 적힌 작업 흐름을 지금은 쓸 수 없어요. 흐름 파일을 원래대로 되돌린 뒤 다시 시도하거나, PM에게 새 계획을 요청해 주세요.",
             "The workflow in this plan cannot be used right now. Restore the workflow file and try again, or ask the PM for a new plan.",
         ),
+        ("composition_required", _) => lang.text(
+            "이 프로젝트에 기본 작업 흐름이 없어 시작할 수 없어요. PM에게 작업 흐름을 골라 새 계획을 내 달라고 해 주세요.",
+            "This project has no default workflow, so nothing can start. Ask the PM to pick a workflow and make a new plan.",
+        ),
         ("composition_needs_managed", _) => lang.text(
             "이 작업 흐름은 관리 모드로만 시작할 수 있어요. PM에게 다른 흐름으로 새 계획을 요청해 주세요.",
             "This workflow can only start as a managed run. Ask the PM for a new plan with another workflow.",

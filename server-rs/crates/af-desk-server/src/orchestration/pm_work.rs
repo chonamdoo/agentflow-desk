@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
-    COMPOSITION_CHANGED, DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion,
-    WorkMessage, WorkRequest, WorkRequestPhase, WorkSendOutcome,
+    DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion, WorkMessage,
+    WorkRequest, WorkRequestPhase, WorkSendOutcome,
 };
 use af_protocol::host_mode::HostMode;
 use serde_json::{Value, json};
@@ -615,6 +615,9 @@ impl WorkSupervisor {
         if !task.plan_approved || task.is_accepted() {
             return false;
         }
+        if task.slice.state == SliceState::Unknown && !task.runs_in_session() {
+            return self.settle_unknown_start(task, snapshot).await;
+        }
         if task.pause().is_some() {
             return self.reconcile_paused_check_run(task, snapshot).await;
         }
@@ -663,14 +666,10 @@ impl WorkSupervisor {
             let started = backend
                 .dispatch_work_run(&task.slice, &work, snapshot.done_checks())
                 .await;
-            if started.as_ref().is_err_and(|error| {
-                error.code == COMPOSITION_CHANGED
-                    || error.code == crate::features::af_cli::team_pin::CONFLICT_CODE
-            }) {
-                let task_id = task.slice.slice_id.clone();
-                return run_db(&self.db, move |db| db.refuse_pm_slice_start(&task_id))
-                    .await
-                    .is_ok();
+            if let Err(error) = &started
+                && super::pm_workflow::refuses_start(&error.code)
+            {
+                return self.refuse_start(task, &error.code, &error.message).await;
             }
             if is_provider_refusal(started.as_ref().err()) {
                 return false;
@@ -732,6 +731,43 @@ impl WorkSupervisor {
         moved
     }
 
+    async fn refuse_start(&self, task: &PmWorkTask, code: &str, detail: &str) -> bool {
+        let (task_id, code, detail) = (
+            task.slice.slice_id.clone(),
+            code.to_string(),
+            detail.to_string(),
+        );
+        run_db(&self.db, move |db| {
+            db.refuse_pm_slice_start(&task_id, &code, &detail)
+        })
+        .await
+        .is_ok()
+    }
+
+    async fn settle_unknown_start(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
+        let Some(facts) = snapshot.runs.get(&task.slice.slice_id) else {
+            return false;
+        };
+        if let Some(run_id) = facts.run_id.clone() {
+            let task_id = task.slice.slice_id.clone();
+            return run_db(&self.db, move |db| {
+                db.record_pm_swarm_slice_run(&task_id, &run_id)
+            })
+            .await
+            .is_ok();
+        }
+        let Some(code) = task
+            .failure_code
+            .as_deref()
+            .or(facts.refusal.as_deref())
+            .filter(|_| facts.has_no_run)
+        else {
+            return false;
+        };
+        let detail = task.failure_detail.as_deref().unwrap_or_default();
+        self.refuse_start(task, code, detail).await
+    }
+
     async fn deliver_next(&self, task: &PmWorkTask) -> bool {
         let (Some(session_id), Some(message)) = (task.session_id.clone(), task.outbox.first())
         else {
@@ -778,8 +814,13 @@ impl WorkSupervisor {
         match rechecked {
             Ok((Some(latest), provider))
                 if latest.pause().is_none()
-                    && check_task_provider(&self.data_dir, &latest, provider.as_deref(), &settings)
-                        .is_ok() => {}
+                    && check_task_provider(
+                        &self.data_dir,
+                        &latest,
+                        provider.as_deref(),
+                        &settings,
+                    )
+                    .is_ok() => {}
             _ => {
                 slot.release().await;
                 return false;

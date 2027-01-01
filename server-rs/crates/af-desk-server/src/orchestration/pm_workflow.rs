@@ -10,8 +10,9 @@ use crate::features::af_cli::compositions;
 use crate::features::af_cli::team_pin::TeamCompositionPin;
 
 const ROW_KIND: &str = "workflow";
+const READY: &str = "ready";
 const CHANGED: &str = "this workflow was changed or removed after the plan was made; choose it again before approval, or ask the PM for a new plan";
-const CHANGED_AFTER_APPROVAL: &str = "the workflow of this approved change was changed or removed, so it was not started; restore the file and retry, or to use the changed workflow: with two or more changes to redo the PM makes a new plan and the person approves it, and with one the person asks the PM again and the PM starts it with `start_session`";
+const CHANGED_AFTER_APPROVAL: &str = "the workflow of this approved change was changed or removed, so it was not started; restore the file and retry, or to use the changed workflow the PM makes a new plan and the person approves it";
 const NOT_SHOWN: &str = "이 화면이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았습니다. 화면을 새로고침하거나 앱을 업데이트한 뒤 다시 승인해 주세요.";
 const NEEDS_MANAGED: &str = "this workflow splits its work and runs only as a managed run (`--managed`, Linux); a PM start does not use managed runs";
 const KIT_TOO_OLD: &str = "this project's Nara kit cannot run workflows made in the project (it needs `afdesk/5`); update the project engine in the start dialog first, or pick a built-in workflow";
@@ -78,7 +79,7 @@ fn row(
 ) -> PmStatusRow {
     let text = |key: &str| item[key].as_str().unwrap_or("-");
     let (state, detail) = match usable(item, kit_support, team_pin) {
-        Usable::Ready => ("ready", text("summary").to_string()),
+        Usable::Ready => (READY, text("summary").to_string()),
         Usable::NeedsManaged => ("needs_managed", NEEDS_MANAGED.to_string()),
         Usable::BlockedByTeamPin(reason) => ("blocked_by_team_pin", reason),
         Usable::Invalid(reason) => ("invalid", reason),
@@ -100,12 +101,38 @@ fn invalid(message: String) -> PmToolError {
     PmToolError::new("composition_invalid", message)
 }
 
-pub(super) fn check_team_pin(root: &Path) -> Result<(), PmToolError> {
+pub(crate) fn refuses_start(code: &str) -> bool {
+    code.starts_with("composition_")
+}
+
+pub(super) fn check_team_pin(root: &Path) -> Result<TeamCompositionPin, PmToolError> {
     let team_pin = compositions::read_team_pin(root);
-    if let Some(conflict) = team_pin.check_default_start(compositions::builtin_pin_catalog()) {
-        return Err(PmToolError::new(conflict.code, conflict.message));
+    match team_pin.check_default_start(compositions::builtin_pin_catalog()) {
+        Some(conflict) => Err(PmToolError::new(conflict.code, conflict.message)),
+        None => Ok(team_pin),
     }
-    Ok(())
+}
+
+pub(super) async fn check_default(
+    data_dir: &Path,
+    project: &(String, PathBuf),
+) -> Result<(), PmToolError> {
+    if !matches!(check_team_pin(&project.1)?, TeamCompositionPin::None) {
+        return Ok(());
+    }
+    let ready: Vec<String> = rows(data_dir, project, None)
+        .await?
+        .into_iter()
+        .filter(|row| row.state == READY)
+        .map(|row| row.id)
+        .collect();
+    Err(PmToolError::new(
+        "composition_required",
+        format!(
+            "this project has no default workflow, so a task with checks needs `composition`; pick the one that fits the task and say why, or ask the person: {}",
+            ready.join(", ")
+        ),
+    ))
 }
 
 pub(super) fn check_team_pin_for_selector(root: &Path, selector: &str) -> Result<(), PmToolError> {

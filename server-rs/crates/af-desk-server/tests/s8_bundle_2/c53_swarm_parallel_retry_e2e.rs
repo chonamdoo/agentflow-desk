@@ -203,6 +203,12 @@ fn make_repo_at(dir: PathBuf) -> PathBuf {
         .expect("seed file");
     }
     fs::write(dir.join("Cargo.lock"), "# lock\n").expect("seed lock");
+    fs::create_dir_all(dir.join(".agent-flow")).expect("team dir");
+    fs::write(
+        dir.join(".agent-flow/team.yaml"),
+        "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+    )
+    .expect("default workflow");
     git(&dir, &["add", "-A"]);
     git(&dir, &["commit", "-q", "-m", "seed"]);
     dir
@@ -656,7 +662,13 @@ async fn c53_plan_zero_one_two_slices_concurrent_approve_and_board_record_parity
         &fx.run_plan_slices(
             &seeded,
             json!([
-                slice_spec("ok1", "src/a.rs", "claude", "claude-sonnet-4-5", "Edit a"),
+                slice_spec(
+                    "ok1",
+                    "src/one.rs",
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "Edit one"
+                ),
                 slice_spec("bad1", "Cargo.lock", "codex", "gpt-5-codex", "Touch lock"),
             ]),
         )
@@ -672,23 +684,9 @@ async fn c53_plan_zero_one_two_slices_concurrent_approve_and_board_record_parity
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(listed["batches"].as_array().unwrap().is_empty(), "{listed}");
+    assert_eq!(listed["batches"].as_array().unwrap().len(), 1, "{listed}");
     let one_plan_id = one["plan_id"].as_str().unwrap();
     let one_plan_sha = one["plan_sha"].as_str().unwrap();
-    let (st, refused_one) = fx
-        .api(
-            Method::POST,
-            &format!(
-                "/api/projects/{}/swarm/batches/{one_plan_id}/approve",
-                seeded.project_id
-            ),
-            Some(json!({ "planSha": one_plan_sha })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{refused_one}");
-    assert_eq!(refused_one["error"]["code"], "batch_not_proposed");
-    assert!(fx.af_start_lines().is_empty());
-
     let multi = ok_plan_data(
         &fx.run_plan_slices(
             &seeded,
@@ -806,6 +804,19 @@ async fn c53_plan_zero_one_two_slices_concurrent_approve_and_board_record_parity
     assert_eq!(view_slices[2]["provider"], "claude");
     assert_eq!(view_slices[2]["observedModel"], "claude-opus-4-6");
     assert_eq!(view_slices[2]["completedAt"], "2026-12-13T10:03:00Z");
+
+    let (st, started_one) = fx
+        .api(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{one_plan_id}/approve",
+                seeded.project_id
+            ),
+            Some(json!({ "planSha": one_plan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{started_one}");
+    assert_eq!(fx.af_start_lines().len(), 4, "{started_one}");
 }
 
 #[tokio::test]
@@ -2110,20 +2121,18 @@ async fn c21_c53_batch_list_state_all_revise_stale_sha_and_realtime_frames_e2e()
     assert_eq!(st, StatusCode::NOT_FOUND, "{mobile_revise_denied}");
     assert_eq!(mobile_revise_denied["error"]["code"], "project_not_found");
 
-    let (st, one_slice_revise) = fx
+    let (st, empty_revise) = fx
         .api(
             Method::PATCH,
             &revise_path,
             Some(json!({
                 "planSha": sha_v1,
-                "slices": [
-                    slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "Only one"),
-                ]
+                "slices": []
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{one_slice_revise}");
-    assert_eq!(one_slice_revise["error"]["code"], "invalid_request");
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{empty_revise}");
+    assert_eq!(empty_revise["error"]["code"], "invalid_request");
 
     let (st, agy_revise) = fx
         .api(

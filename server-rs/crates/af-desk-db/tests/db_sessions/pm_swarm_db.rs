@@ -1089,26 +1089,17 @@ fn c21_list_pm_batches_and_revise_plan_with_scoped_slices_cas() {
     db.create_pm_plan_with_scoped_slices("proj-a", "plan-rev", "sha-v1", "{\"v\":1}", p1_slices)
         .expect("create plan-rev");
 
-    let one_err = db
+    let empty_err = db
         .revise_pm_plan_with_scoped_slices(
             "proj-a",
             "plan-rev",
             Some("sha-v1"),
             "sha-v2-bad",
             "{\"v\":2}",
-            vec![NewPmSwarmSlice {
-                mode: SliceMode::Plan,
-                plan_id: Some("plan-rev".to_string()),
-                plan_sha: Some("sha-v2-bad".to_string()),
-                ..new_slice(
-                    "rev-only-one",
-                    &af_desk_db::plan_slice_request_id("plan-rev", "a", 0),
-                    0,
-                )
-            }],
+            Vec::new(),
         )
-        .expect_err("revision with < 2 slices must fail");
-    assert_eq!(code_of(&one_err), "batch_not_proposed");
+        .expect_err("revision without slices must fail");
+    assert_eq!(code_of(&empty_err), "batch_not_proposed");
 
     let stale_err = db
         .revise_pm_plan_with_scoped_slices(

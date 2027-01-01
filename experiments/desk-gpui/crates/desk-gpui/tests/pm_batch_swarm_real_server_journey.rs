@@ -236,6 +236,9 @@ def pm_tool(tool, args):
     return rpc("afdesk_pm", "tools/call", {"name": tool, "arguments": args})
 
 pm = []
+def with_workflow(slices):
+    return [{"composition": "core-stage1", **item} for item in slices]
+
 if "afdesk_pm" in servers and scenario == "propose_three_slices":
     slices = [
         {
@@ -266,7 +269,7 @@ if "afdesk_pm" in servers and scenario == "propose_three_slices":
             "effort": "medium",
         },
     ]
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "propose_ui_panel_slices":
     slices = [
         {
@@ -297,7 +300,7 @@ elif "afdesk_pm" in servers and scenario == "propose_ui_panel_slices":
             "effort": "medium",
         },
     ]
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "propose_question_slices":
     slices = [
         {
@@ -328,7 +331,7 @@ elif "afdesk_pm" in servers and scenario == "propose_question_slices":
             "effort": "medium",
         },
     ]
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "propose_workflow_slices":
     slices = [
         {
@@ -343,7 +346,7 @@ elif "afdesk_pm" in servers and scenario == "propose_workflow_slices":
         for ref, task in [("w1", "결제 오류 원인 조사"), ("w2", "환불 안내 추가")]
     ]
     slices[0]["composition"] = "figure-out"
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "propose_custom_workflow_slices":
     slices = [
         {
@@ -358,7 +361,7 @@ elif "afdesk_pm" in servers and scenario == "propose_custom_workflow_slices":
         for ref, task in [("r1", "결제 오류 원인 조사"), ("r2", "환불 안내 추가")]
     ]
     slices[0]["composition"] = ".agent-flow/compositions/demo-flow.yaml"
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "read_fleet_status":
     pm.append(["fleet", pm_tool("get_project_status", {"filter": "fleet"})])
 
@@ -5925,7 +5928,7 @@ async fn approve_a_plan_with_a_workflow(
     };
     assert_eq!(started.len(), 2, "{started:?}");
     assert!(arguments_for("결제 오류 원인 조사").contains(" --composition figure-out "));
-    assert!(!arguments_for("환불 안내 추가").contains("--composition"));
+    assert!(arguments_for("환불 안내 추가").contains(" --composition core-stage1 "));
     refuse_and_restore_changed_workflow(cx, ctx).await;
 }
 

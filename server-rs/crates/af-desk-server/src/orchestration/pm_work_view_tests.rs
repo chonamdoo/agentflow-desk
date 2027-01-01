@@ -47,6 +47,7 @@ fn task(slice_ref: &str, completion: WorkCompletion) -> PmWorkTask {
         result: None,
         accepted_at: None,
         failure_code: None,
+        failure_detail: None,
         failure_seen: None,
         plan_approved: true,
         started_at: Some(AT.to_string()),
@@ -109,6 +110,8 @@ fn run(status: RunStatus) -> RunFacts {
     RunFacts {
         status,
         board_paused: None,
+        has_no_run: false,
+        refusal: None,
         run_id: Some("run-1".to_string()),
         changed_files: None,
         activity: None,

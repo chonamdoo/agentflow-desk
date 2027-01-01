@@ -18,7 +18,7 @@ const MAX_ACTIVITY_CHARS: usize = 200;
 const MAX_DIRECT_MESSAGES: usize = 8;
 const MAX_DIRECT_CHARS: usize = 2_000;
 pub const PROVIDER_MCP_UNSUPPORTED: &str = "provider_mcp_unsupported";
-const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면, 다시 할 작업이 둘 이상이면 PM이 새 계획을 내고 다시 승인하고, 하나면 PM에게 다시 시켜 주세요.";
+const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면 PM에게 새 계획을 내 달라고 하고 승인해 주세요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
@@ -47,6 +47,8 @@ impl RunStatus {
 pub struct RunFacts {
     pub status: RunStatus,
     pub board_paused: Option<bool>,
+    pub has_no_run: bool,
+    pub refusal: Option<String>,
     pub run_id: Option<String>,
     pub changed_files: Option<usize>,
     pub activity: Option<String>,
@@ -270,7 +272,7 @@ impl WorkSnapshot {
 
     fn over_reason(&self, task: &PmWorkTask) -> Option<&'static str> {
         if task.slice.state == SliceState::Withdrawn {
-            return Some(if was_refused(task) {
+            return Some(if task.is_start_refused() {
                 START_FAILED
             } else {
                 "withdrawn"
@@ -479,8 +481,8 @@ impl WorkSnapshot {
             return one_line(&refusal.message);
         }
         if !task.runs_in_session() {
-            if was_refused(task) {
-                return one_line(WORKFLOW_REFUSED);
+            if task.is_start_refused() {
+                return start_refusal_text(task);
             }
             return self
                 .run(task)
@@ -723,9 +725,16 @@ fn revision_of(content: &Value) -> String {
     af_redact::sha256_hex(content.to_string().as_bytes())[..16].to_string()
 }
 
-fn was_refused(task: &PmWorkTask) -> bool {
-    task.slice.state == SliceState::Withdrawn
-        && task.failure_code.as_deref() == Some(COMPOSITION_CHANGED)
+fn start_refusal_text(task: &PmWorkTask) -> Option<String> {
+    let code = task.failure_code.as_deref()?;
+    if code == COMPOSITION_CHANGED {
+        return one_line(WORKFLOW_REFUSED);
+    }
+    let detail = task.failure_detail.as_deref().and_then(one_line);
+    one_line(&match detail {
+        Some(detail) => format!("시작을 거절했어요({code}): {detail}"),
+        None => format!("시작을 거절했어요({code})"),
+    })
 }
 
 pub fn one_line(text: &str) -> Option<String> {

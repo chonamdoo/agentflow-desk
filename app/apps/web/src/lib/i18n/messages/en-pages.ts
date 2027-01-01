@@ -187,6 +187,8 @@ export const enPages = {
     "The workflow in this plan cannot be used right now. Restore the workflow file and try again, or ask the PM for a new plan.",
   "role.swarmWorkflowNeedsManaged":
     "This workflow can only start as a managed run. Ask the PM for a new plan with another workflow.",
+  "role.swarmWorkflowRequired":
+    "This project has no default workflow, so nothing can start. Ask the PM to pick a workflow and make a new plan.",
   "role.swarmWorkflowTeamPin":
     "Refused: it differs from the way of working pinned in .agent-flow/team.yaml.",
   "role.swarmRevise": "Edit",

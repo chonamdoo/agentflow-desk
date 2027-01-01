@@ -1,6 +1,6 @@
 use super::workflow_start::{
     AD_FLOW, FIXED_REQUEST, commit_flows, expected_start, pm_calls, stored_slices,
-    workflow_fixture, write_flow, write_kit,
+    workflow_fixture, write_flow, write_kit, write_team_yaml,
 };
 use super::*;
 
@@ -136,7 +136,11 @@ async fn check_planned_workflows_reach_the_start(provider: &str) {
     let plan = propose(
         &fx,
         &seeded,
-        &[slice("a", Some(AD_FLOW)), built_in, slice("c", None)],
+        &[
+            slice("a", Some(AD_FLOW)),
+            built_in,
+            slice("c", Some("core-stage1")),
+        ],
     )
     .await;
 
@@ -152,11 +156,12 @@ async fn check_planned_workflows_reach_the_start(provider: &str) {
         shown[1]["composition"],
         listed_workflow(&fx, &seeded, "bugfix").await
     );
-    assert!(shown[2].get("composition").is_none(), "{}", shown[2]);
+    let core = listed_workflow(&fx, &seeded, "core-stage1").await;
+    assert_eq!(shown[2]["composition"], core);
     let (status, detail) = fx.api(Method::GET, &plan.path, None).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["slices"][0]["composition"], own);
-    assert_eq!(detail["slices"][2].get("composition"), Some(&Value::Null));
+    assert_eq!(detail["slices"][2]["composition"], core);
 
     let (status, result) = decide(&fx, &plan).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -191,10 +196,10 @@ async fn check_planned_workflows_reach_the_start(provider: &str) {
         built_in_start.contains("--provider codex --composition bugfix"),
         "{built_in_start}"
     );
-    let plain_start = start_of("c");
+    let core_start = start_of("c");
     assert_eq!(
-        *plain_start,
-        expected_plan_start(&id_in(plain_start), "c", None)
+        *core_start,
+        expected_plan_start(&id_in(core_start), "c", Some("core-stage1"))
     );
 }
 
@@ -217,6 +222,11 @@ async fn agy_pm_plan_starts_each_change_with_its_workflow() {
 #[tokio::test]
 async fn plan_without_a_workflow_keeps_its_bytes_and_its_sha() {
     let (fx, seeded) = workflow_fixture("wf-plan-none", "claude").await;
+    write_team_yaml(
+        &fx.sub("alpha"),
+        "schema: 1\ncomposition:\n  id: bugfix\n  version: 1\n",
+    );
+    commit_flows(&fx.sub("alpha"));
     let head = git(&fx.sub("alpha"), &["rev-parse", "HEAD"]);
     let body_before = |model: &str| {
         let stored = |name: &str, model: &str| {
@@ -265,6 +275,11 @@ async fn plan_without_a_workflow_keeps_its_bytes_and_its_sha() {
 #[tokio::test]
 async fn plan_with_a_workflow_waits_for_an_app_that_shows_it() {
     let (fx, seeded) = workflow_fixture("wf-plan-shown", "claude").await;
+    write_team_yaml(
+        &fx.sub("alpha"),
+        "schema: 1\ncomposition:\n  id: bugfix\n  version: 1\n",
+    );
+    commit_flows(&fx.sub("alpha"));
     let changes = [slice("a", None), slice("b", Some("bugfix"))];
     let rejected = propose(&fx, &seeded, &changes).await;
     let (status, result) = fx
@@ -316,7 +331,12 @@ async fn workflow_changed_after_the_plan_starts_nothing_until_it_is_chosen_again
     let (fx, seeded) = workflow_fixture("wf-plan-changed", "claude").await;
     let alpha = fx.sub("alpha");
     let flow_file = alpha.join(AD_FLOW);
-    let mut plan = propose(&fx, &seeded, &[slice("a", Some(AD_FLOW)), slice("b", None)]).await;
+    let mut plan = propose(
+        &fx,
+        &seeded,
+        &[slice("a", Some(AD_FLOW)), slice("b", Some("bugfix"))],
+    )
+    .await;
     let refused = |answer: &(StatusCode, Value), code: &str| {
         assert_eq!(answer.0, StatusCode::CONFLICT, "{}", answer.1);
         assert_eq!(answer.1["error"]["code"], code, "{}", answer.1);
@@ -333,12 +353,17 @@ async fn workflow_changed_after_the_plan_starts_nothing_until_it_is_chosen_again
     write_kit(&alpha, &["afdesk/1", "afdesk/5"]);
 
     write_flow(&alpha, "ad-copy", "id: ad-copy\nnew: step\n");
-    let (status, kept) = revise(&fx, &plan, &[slice("a", None), slice("b", None)]).await;
+    let (status, kept) = revise(&fx, &plan, &[slice("a", None), slice("b", Some("bugfix"))]).await;
     assert_eq!(status, StatusCode::OK, "{kept}");
     assert_eq!(kept["planSha"], plan.sha, "leaving the field out keeps it");
     refused(&decide(&fx, &plan).await, "composition_changed");
 
-    let (status, chosen) = revise(&fx, &plan, &[slice("a", Some(AD_FLOW)), slice("b", None)]).await;
+    let (status, chosen) = revise(
+        &fx,
+        &plan,
+        &[slice("a", Some(AD_FLOW)), slice("b", Some("bugfix"))],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{chosen}");
     assert_ne!(chosen["planSha"], plan.sha);
     assert_eq!(
@@ -365,7 +390,12 @@ async fn person_changes_or_clears_the_workflow_before_approval() {
     let alpha = fx.sub("alpha");
     write_flow(&alpha, "too-many", "broken: yes\n");
     commit_flows(&alpha);
-    let mut plan = propose(&fx, &seeded, &[slice("a", Some(AD_FLOW)), slice("b", None)]).await;
+    let mut plan = propose(
+        &fx,
+        &seeded,
+        &[slice("a", Some(AD_FLOW)), slice("b", Some("bugfix"))],
+    )
+    .await;
     for (selector, code) in [
         ("nope", "composition_not_found"),
         ("", "composition_not_found"),
@@ -375,8 +405,12 @@ async fn person_changes_or_clears_the_workflow_before_approval() {
         ),
         ("parallel", "composition_needs_managed"),
     ] {
-        let (status, refused) =
-            revise(&fx, &plan, &[slice("a", Some(selector)), slice("b", None)]).await;
+        let (status, refused) = revise(
+            &fx,
+            &plan,
+            &[slice("a", Some(selector)), slice("b", Some("bugfix"))],
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{selector}: {refused}");
         assert_eq!(refused["error"]["code"], code, "{selector}: {refused}");
     }
@@ -385,7 +419,18 @@ async fn person_changes_or_clears_the_workflow_before_approval() {
 
     let mut cleared = slice("a", None);
     cleared["composition"] = Value::Null;
-    let (status, revised) = revise(&fx, &plan, &[cleared, slice("b", Some("bugfix"))]).await;
+    let changes = [cleared, slice("b", Some("bugfix"))];
+    let (status, refused) = revise(&fx, &plan, &changes).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "composition_required",
+        "{refused}"
+    );
+    write_team_yaml(
+        &alpha,
+        "schema: 1\ncomposition:\n  id: bugfix\n  version: 1\n",
+    );
+    let (status, revised) = revise(&fx, &plan, &changes).await;
     assert_eq!(status, StatusCode::OK, "{revised}");
     let shown = proposed_slices(&fx, &seeded).await;
     assert!(shown[0].get("composition").is_none(), "{}", shown[0]);
@@ -412,7 +457,12 @@ async fn person_changes_or_clears_the_workflow_before_approval() {
 async fn workflow_changed_between_two_starts_stops_the_second_and_its_retry() {
     let (fx, seeded) = workflow_fixture("wf-plan-race", "claude").await;
     let flow_file = fx.sub("alpha").join(AD_FLOW);
-    let plan = propose(&fx, &seeded, &[slice("a", None), slice("b", Some(AD_FLOW))]).await;
+    let plan = propose(
+        &fx,
+        &seeded,
+        &[slice("a", Some("bugfix")), slice("b", Some(AD_FLOW))],
+    )
+    .await;
     fs::write(fx.sub("flow-to-change"), flow_file.display().to_string()).expect("flow path");
     fs::write(fx.sub("change-flow-on-start"), "id: ad-copy\nnew: step\n").expect("new flow");
 

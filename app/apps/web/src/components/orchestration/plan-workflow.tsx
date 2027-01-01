@@ -6,6 +6,7 @@ const REFUSAL_KEYS: ReadonlyMap<string, MessageKey> = new Map([
   ["composition_conflicts_team_pin", "role.swarmWorkflowTeamPin"],
   ["composition_not_shown", "role.swarmWorkflowNotShown"],
   ["composition_not_found", "role.swarmWorkflowNotFound"],
+  ["composition_required", "role.swarmWorkflowRequired"],
   ["composition_invalid", "role.swarmWorkflowInvalid"],
   ["composition_needs_managed", "role.swarmWorkflowNeedsManaged"],
 ]);

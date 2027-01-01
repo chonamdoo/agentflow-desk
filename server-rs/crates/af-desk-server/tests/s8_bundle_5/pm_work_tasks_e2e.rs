@@ -150,6 +150,10 @@ case "${1:-}" in
       printf '%s\n' 'af: at_capacity' >&2
       exit 2
     fi
+    if [ -f "$root/refusal.json" ]; then
+      cat "$root/refusal.json"
+      exit 2
+    fi
     if [ -f "$root/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "$root/af.log")
     printf '%s\000' "$@" > "$root/start-$n.argv"
@@ -521,6 +525,12 @@ impl Fx {
         fs::create_dir_all(dir.join("src")).expect("repo");
         git(&dir, &["init", "-q", "-b", "main"]);
         fs::write(dir.join("src/a.rs"), "fn a() {}\n").expect("seed");
+        fs::create_dir_all(dir.join(".agent-flow")).expect("team dir");
+        fs::write(
+            dir.join(TEAM_YAML),
+            "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+        )
+        .expect("default workflow");
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "seed"]);
         let created = self
@@ -2599,6 +2609,125 @@ async fn a_start_the_core_refused_later_is_shown_as_a_failed_start() {
         .await;
 }
 
+fn one_run(extra: Value) -> Value {
+    json!([slice(
+        "app",
+        "claude",
+        with_fields(
+            json!({
+                "completion": "checks",
+                "ownedPaths": ["src/a.rs"],
+                "acceptanceCommand": "cargo test",
+            }),
+            extra,
+        )
+    )])
+}
+
+#[tokio::test]
+async fn one_small_task_gets_its_workflow_at_planning_and_starts_after_approval() {
+    let fx = Fx::start("one-task").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fs::remove_file(desk.dir.join(TEAM_YAML)).expect("no default workflow");
+
+    let refused = fx.plan(&desk, one_run(json!({}))).await;
+    assert_eq!(
+        refused["error"]["code"], "composition_required",
+        "{refused}"
+    );
+    let choices = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        choices.contains("bugfix") && choices.contains("core-stage1"),
+        "{choices}"
+    );
+    assert!(!choices.contains("parallel"), "{choices}");
+
+    let chosen = one_run(json!({ "composition": "bugfix" }));
+    let plan = fx.run_shown_plan(&desk, chosen).await;
+    fx.until(&desk, "the approved task has its run", |view| {
+        let app = task(view, "app");
+        app["status"] == "running" && app["runId"] == "run-1"
+    })
+    .await;
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(starts[0].contains("--composition bugfix"), "{starts:?}");
+    let batches = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches?state=all", desk.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(
+        batches["batches"][0]["batchId"], plan["data"]["plan_id"],
+        "{batches}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_them() {
+    let fx = Fx::start("refused-start").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let refusal = json!({ "refused": "dirty_base", "message": "commit your changes first" });
+    fs::write(fx.root.join("refusal.json"), refusal.to_string()).expect("refusal");
+    fx.run_plan(&desk, one_run(json!({}))).await;
+    let view = fx
+        .until_status(&desk, &[("app", "failed", Some("start_failed"))])
+        .await;
+    let why = task(&view, "app")["activity"].to_string();
+    assert!(
+        why.contains("dirty_base") && why.contains("commit your changes first"),
+        "{why}"
+    );
+
+    let project_row = json!([{
+        "id": desk.project_id,
+        "path": desk.dir.display().to_string(),
+        "cards": [],
+        "runs": [],
+    }]);
+    fx.write_board(json!([]));
+    fx.run_plan(&desk, one_run(json!({}))).await;
+    let is_second = |view: &Value, status: &str, reason: Option<&str>| {
+        let tasks = view["tasks"].as_array().expect("tasks");
+        tasks.len() == 2 && tasks[1]["status"] == status && tasks[1]["reason"].as_str() == reason
+    };
+    let held = fx
+        .until(&desk, "the second start is unknown", |view| {
+            is_second(view, "needs_review", Some("start_unknown"))
+        })
+        .await;
+    let reasons = |plan: Value| plan["data"]["rejected"][0]["reasons"].to_string();
+    let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
+    assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
+
+    fx.write_board(project_row);
+    fx.until(&desk, "the board shows that nothing started", |view| {
+        is_second(view, "failed", Some("start_failed"))
+    })
+    .await;
+
+    fx.write_board(json!([]));
+    fx.run_plan(&desk, one_run(json!({}))).await;
+    let third = fx
+        .until(&desk, "the third start is unknown", |view| {
+            view["tasks"][2]["reason"] == "start_unknown"
+        })
+        .await;
+    let third = third["tasks"][2]["id"].as_str().expect("id").to_string();
+    assert_ne!(third, held["tasks"][1]["id"].as_str().expect("id"));
+    fx.board(&desk, &third, "run-9", json!({ "card_state": "WORKING" }));
+    fx.until(&desk, "the run that exists is shown", |view| {
+        view["tasks"][2]["status"] == "running" && view["tasks"][2]["runId"] == "run-9"
+    })
+    .await;
+    let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
+    assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
+}
+
 #[tokio::test]
 async fn a_run_of_a_removed_project_is_refused_before_the_core_resumes_it() {
     let fx = Fx::start("removed").await;
@@ -2792,6 +2921,7 @@ async fn a_send_the_provider_does_not_confirm_is_never_repeated_by_itself() {
     }
 }
 
+const TEAM_YAML: &str = ".agent-flow/team.yaml";
 const AD_FLOW: &str = ".agent-flow/compositions/ad-copy.yaml";
 
 fn write_ad_flow(desk: &Desk, yaml: &str) {
@@ -2799,6 +2929,7 @@ fn write_ad_flow(desk: &Desk, yaml: &str) {
 }
 
 fn add_ad_flow(desk: &mut Desk) {
+    fs::remove_file(desk.dir.join(TEAM_YAML)).expect("no default workflow");
     let kit = desk.dir.join(".git/agent-flow/kit");
     fs::create_dir_all(&kit).expect("kit dir");
     let capabilities = json!({ "version": "2.5.0", "capabilities": ["afdesk/1", "afdesk/5"] });
@@ -3143,7 +3274,7 @@ async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_
         .await;
     let why = task(&view, "copy")["activity"].to_string();
     assert!(
-        why.contains("파일을 되돌리고") && why.contains("PM에게 다시"),
+        why.contains("파일을 되돌리고") && why.contains("PM에게 새 계획"),
         "{why}"
     );
     assert!(fx.af_calls("start").is_empty());
@@ -3164,7 +3295,7 @@ async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_
         .await;
     let why = refused["error"]["message"].as_str().expect("message");
     assert!(
-        why.contains("restore the file") && why.contains("`start_session`"),
+        why.contains("restore the file") && why.contains("makes a new plan"),
         "{why}"
     );
 

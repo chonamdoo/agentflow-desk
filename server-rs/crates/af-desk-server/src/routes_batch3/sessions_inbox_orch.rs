@@ -3238,6 +3238,7 @@ pub async fn handle(
                     | "unknown_provider"
                     | "unsupported_af_coding_provider"
                     | "composition_not_found"
+                    | "composition_required"
                     | "composition_invalid"
                     | "composition_needs_managed" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
