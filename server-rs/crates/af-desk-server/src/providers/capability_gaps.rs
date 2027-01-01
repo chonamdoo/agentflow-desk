@@ -143,7 +143,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         ),
         (
             "quota_refresh",
-            quota_refresh == QuotaRefreshPolicy::AutomaticProbe,
+            quota_refresh != QuotaRefreshPolicy::NotTracked,
         ),
         ("reports_compaction", reports_compaction),
         ("cli_sync", cli_sync.is_some()),
@@ -166,6 +166,8 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
     .map(|(capability, _)| capability)
     .collect()
 }
+
+const GAP_LIST_GUIDE: &str = "tools/provider-capability-gaps.txt (ADR-0013 §2.9)";
 
 fn is_issue_number(field: &str) -> bool {
     field.strip_prefix('#').is_some_and(|number| {
@@ -202,10 +204,12 @@ pub fn capability_gap_problems(list: &str) -> Vec<String> {
         }
     }
     problems.extend(closed.difference(&listed).map(|(provider, capability)| {
-        format!("{provider} {capability} is closed without an issue number")
+        format!(
+            "{provider} {capability} is closed without an issue number; add a line to {GAP_LIST_GUIDE}"
+        )
     }));
     problems.extend(listed.difference(&closed).map(|(provider, capability)| {
-        format!("{provider} {capability} is not closed; remove its line")
+        format!("{provider} {capability} is not closed; remove its line from {GAP_LIST_GUIDE}")
     }));
     problems
 }
@@ -215,7 +219,7 @@ mod tests {
     #[cfg(not(feature = "synthetic-provider"))]
     #[test]
     fn every_closed_capability_of_every_registered_provider_names_an_issue() {
-        use super::capability_gap_problems;
+        use super::{GAP_LIST_GUIDE, capability_gap_problems};
 
         let gaps = include_str!("../../../../../tools/provider-capability-gaps.txt");
         assert_eq!(capability_gap_problems(gaps), Vec::<String>::new());
@@ -238,7 +242,7 @@ mod tests {
             ),
             (
                 format!("{no_line_break}\n"),
-                "claude images is not closed; remove its line".to_string(),
+                format!("claude images is not closed; remove its line from {GAP_LIST_GUIDE}"),
             ),
             (no_line_break, "the last line has no line break".to_string()),
         ] {

@@ -13,7 +13,6 @@ agy latest_version_check #5014
 agy live_subagent_stream #4987
 agy mcp_sse #5011
 agy per_account_usage_source #5009
-agy quota_refresh #5009
 agy reports_compaction #5008
 agy skill_switches #5007
 agy skills.subagent_dir #5054

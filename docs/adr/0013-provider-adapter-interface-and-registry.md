@@ -162,7 +162,8 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `live_todo_stream`, `live_subagent_stream` | `Unsupported` |
 | `cli_memory` | `Unknown`. 휴대폰에서 받은 글을 그 프로바이더에 보내지 않는다 |
 | `visual_decision` | `EveryModel`이 아니다. 일부 모델만 되는 `ListedModels`도 닫힌 칸이다 |
-| `quota_refresh` | `AutomaticProbe`가 아니다. 눌러야만 보이는 `ManualOnly`도 닫힌 칸이다 |
+| `quota_refresh` | `NotTracked`. 눌러야 보이는 `ManualOnly`는 열린 값이다. agy의 사용량 조회는 약관 경계 때문에 수동과 `300`초 캐시 하한을 지켜야 한다(`ADR-0028` T5). Claude는 조회하지 않고 대화에서 마지막으로 받은 값과 받은 시각을 보인다(`#5009`). 그때 이 뜻의 새 값을 더해 `NotTracked`에서 옮긴다 |
+| `reports_compaction` | `false`. agy는 CLI 알림이 없어 추정을 "추정"이라고 표시한다(`#5008`). 그때 참·거짓을 "CLI가 알림", "추정이라고 표시함", "없음" 세 값으로 바꾸고 "없음"만 닫힌 값으로 본다. 추정만으로 `true`를 쓰지 않는다. `response_style_delivery`가 `true`를 믿고 응답 방식을 다시 보내지 않기 때문이다 |
 | `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
 | `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못하고 설정 폴더도 지정하지 못한다 |
 | `skill_transport` | `Host` |
@@ -187,6 +188,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 - **못 잡는 것.**
   - 값은 열려 있는데 실제로는 안 되는 칸. 부록 A의 17단계로 실제 CLI에서 확인한다.
   - `ProviderAdapter`에서 기본값이 있는 상수(`RUNTIME_SAFE_ARGS` 등). 새 상수를 더해도 이 시험은 컴파일된다. 기능을 뜻하는 상수를 더하면 `closed_capabilities`에도 손으로 더한다.
+  - `capability_gaps.rs`에서 `필드: _`로 뺀 필드. 기능을 이렇게 빼도 시험은 통과한다. 리뷰에서 위의 "뺀 값" 표와 대조한다.
   - 열려 있던 칸을 닫으면서 이슈 번호를 적는 일. 번호가 맞는지, 그 이슈가 열려 있는지도 확인하지 않는다. 리뷰에서 본다.
 - **끄는 법.** 제품 코드는 목록을 읽지 않는다. 한 번만 건너뛰려면 시험 명령 끝에 `-- --skip capability_gaps`를 붙인다. 건너뛴 실행은 통과 근거가 아니다.
 - **지울 조건.** 프로바이더별 기능 값이 없어질 때 목록, `capability_gaps.rs`, `fourth_provider/missing_features.rs`의 시험 하나, `dev-check.py`의 `CAPABILITY_GAP_*`, 이 절을 함께 지운다. 목록이 비어도 시험은 남긴다. 앞으로 들어올 프로바이더의 빈칸을 막는 것이 목적이기 때문이다.

@@ -1683,8 +1683,10 @@ class RustEditLoopSettings(unittest.TestCase):
 
     def test_changing_any_provider_capability_input_checks_the_gap_list(self):
         adapter = "server-rs/crates/af-desk-server/src/providers/grok.rs"
+        with patch.dict(API, ROOT=self.REPO):
+            crates = API["server_workspace"]()
         for path in (adapter, *API["CAPABILITY_GAP_INPUTS"]):
-            with self.subTest(path=path), patch.dict(API, ROOT=self.REPO):
+            with self.subTest(path=path), patch.dict(API, ROOT=self.REPO, server_workspace=lambda: crates):
                 self.assertTrue((self.REPO / path).exists())
                 filters = [args for task, args in API["select_changed"]([path])[0]
                            if task == "server" and args[:3] == ["-p", "af-desk-providers", "--lib"]]
