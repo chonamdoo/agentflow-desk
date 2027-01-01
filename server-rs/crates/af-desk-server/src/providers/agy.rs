@@ -249,7 +249,8 @@ impl ProviderAdapter for AgyAdapter {
             refresh: ModelRefreshPolicy::ManualOnly,
             reasoning_effort: AGY_ACP_MODEL_DISCOVERY_ENABLED,
             strict_live_effort_validation: true,
-            visual_decision: VisualDecisionSupport::ListedModels,
+            visual_decision: VisualDecisionSupport::EveryModel,
+            boxing_decision: VisualDecisionSupport::ListedModels,
         },
         quota_refresh: QuotaRefreshPolicy::ManualOnly,
         limit_scope: REGISTRATION.limit_scope,
@@ -781,6 +782,7 @@ impl TurnLauncher for AgyAdapter {
             attachments: request.attachments.to_vec(),
             extra_readable_dirs: request.extra_readable_dirs.to_vec(),
             extra_attachment_roots: Vec::new(),
+            require_inline_image: false,
         };
 
         let mut env = request.account_env.env.clone();

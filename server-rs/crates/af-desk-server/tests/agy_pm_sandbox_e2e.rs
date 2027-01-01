@@ -159,6 +159,7 @@ fn read_only_plan(prompt: &str) -> AcpTurnPlan {
         attachments: Vec::new(),
         extra_readable_dirs: Vec::new(),
         extra_attachment_roots: Vec::new(),
+        require_inline_image: false,
     }
 }
 

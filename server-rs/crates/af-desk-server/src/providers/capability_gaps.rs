@@ -41,6 +41,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
     let ModelPolicy {
         reasoning_effort,
         visual_decision,
+        boxing_decision: _,
         refresh: _,
         strict_live_effort_validation: _,
     } = models;

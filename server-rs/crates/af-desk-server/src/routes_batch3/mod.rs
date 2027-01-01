@@ -1021,11 +1021,22 @@ impl<'a> Batch3Context<'a> {
                 && body.get("visualDecision").is_some()
                 && crate::http_primitives::is_owner_approval_actor(self.actor)
             {
+                let mode_for_msg = body
+                    .get("visualDecision")
+                    .and_then(Value::as_str)
+                    .and_then(crate::bot_chat_runner::visual_decision::VisualDecisionMode::parse)
+                    .unwrap_or(
+                        crate::bot_chat_runner::visual_decision::VisualDecisionMode::Horizontal,
+                    );
+                let excluded =
+                    crate::providers::SupportedProvider::from_id(&selected.provider).ok();
                 return Err(DbError::InvalidInput {
                     code: "invalid_visual_decision",
-                    message:
-                        "Expected a matching decision mode, one image and a supported subscription model"
-                            .into(),
+                    message: crate::bot_chat_runner::visual_decision::unsupported_model_message_for(
+                        Some(self.data_dir),
+                        mode_for_msg,
+                        excluded,
+                    ),
                 });
             }
             let agy_class_b_disabled =
