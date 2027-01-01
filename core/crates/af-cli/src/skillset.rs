@@ -882,7 +882,7 @@ fn retired_hint(name: &str) -> String {
         return String::new();
     }
     format!(
-        " — the kit retired {name:?}: `af skill remove {name} --detach` removes its declaration and attach entries; a skill whose `requires_skills` lists it must drop it"
+        " — the kit retired {name:?}: first drop it from every skill whose `requires_skills` lists it, then run `af skill remove {name} --detach` to remove its declaration and attach entries"
     )
 }
 
