@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use af_desk_db::truncate_utf8_chars;
@@ -435,6 +435,53 @@ struct TrackedClaudeSubagent {
     started: bool,
 }
 
+#[derive(Default)]
+struct CodexTeam {
+    children: BTreeMap<String, NormalizedProgressEvent>,
+    finish_notices: HashSet<String>,
+    unproven: bool,
+}
+
+impl CodexTeam {
+    fn observe_tool_call(&mut self, item: &Map<String, Value>, events: &[NormalizedProgressEvent]) {
+        let field = |key| item.get(key).and_then(Value::as_str);
+        self.unproven |= match (field("tool"), field("status")) {
+            (Some("spawn_agent"), Some("completed")) => events.is_empty(),
+            (Some("spawn_agent"), Some("in_progress")) => false,
+            (Some("wait"), Some("in_progress" | "completed")) => false,
+            _ => true,
+        };
+        for event in events {
+            if let NormalizedProgressEvent::Subagent { child_id, .. } = event {
+                self.children.insert(child_id.clone(), event.clone());
+            }
+        }
+    }
+
+    fn observe_activity(&mut self, item: &Map<String, Value>) {
+        let completed = item.get("kind").and_then(Value::as_str) == Some("completed");
+        let notice_id = item.get("id").and_then(value_to_id).filter(|_| completed);
+        self.unproven |= notice_id.is_none();
+        self.finish_notices.extend(notice_id);
+    }
+
+    fn close(self, out: &mut Vec<NormalizedProgressEvent>) {
+        let proven = !self.unproven && self.finish_notices.len() == self.children.len();
+        for mut event in self.children.into_values() {
+            if let NormalizedProgressEvent::Subagent { status, .. } = &mut event
+                && !status.is_terminal()
+            {
+                *status = if proven {
+                    NormalizedItemStatus::Completed
+                } else {
+                    NormalizedItemStatus::Cancelled
+                };
+                out.push(event);
+            }
+        }
+    }
+}
+
 pub struct LiveProgressParser {
     dialect: StreamDialect,
     pending_claude_todos: HashMap<String, PendingClaudeTodoOp>,
@@ -442,6 +489,7 @@ pub struct LiveProgressParser {
     next_claude_task_seq: u64,
     claude_subagents: HashMap<String, TrackedClaudeSubagent>,
     claude_subagent_aliases: HashMap<String, String>,
+    codex_team: CodexTeam,
     tool_calls: StreamToolCalls,
 }
 
@@ -462,6 +510,7 @@ impl LiveProgressParser {
             next_claude_task_seq: 1,
             claude_subagents: HashMap::new(),
             claude_subagent_aliases: HashMap::new(),
+            codex_team: CodexTeam::default(),
             tool_calls: StreamToolCalls::default(),
         };
         parser.bump_task_seq_past_existing();
@@ -620,6 +669,11 @@ impl LiveProgressParser {
             return;
         }
 
+        if matches!(event_type, "turn.completed" | "turn.failed") {
+            std::mem::take(&mut self.codex_team).close(out);
+            return;
+        }
+
         if !matches!(
             event_type,
             "item.started" | "item.updated" | "item.completed"
@@ -720,6 +774,12 @@ impl LiveProgressParser {
             Some("collab_agent_tool_call" | "collabAgentToolCall") => {
                 self.observe_codex_collab_item(item, out);
             }
+            Some("collab_tool_call") => {
+                let first_new = out.len();
+                self.observe_codex_collab_item(item, out);
+                self.codex_team.observe_tool_call(item, &out[first_new..]);
+            }
+            Some("sub_agent_activity") => self.codex_team.observe_activity(item),
             Some("subagent" | "sub_agent") => {
                 let Some(child_id) = extract_child_id(&item_val) else {
                     return;
@@ -2589,6 +2649,76 @@ mod tests {
             | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent")
             }
+        }
+    }
+
+    #[test]
+    fn codex_exec_team_closes_at_turn_end_and_is_completed_only_with_full_proof() {
+        let spawn = |child: &str| json!({"type": "item.completed", "item": {"id": child, "type": "collab_tool_call", "tool": "spawn_agent", "receiver_thread_ids": [child], "agents_states": {}, "status": "completed"}});
+        let notice = |id: Value, kind: &str| json!({"type": "item.completed", "item": {"id": id, "type": "sub_agent_activity", "kind": kind}});
+        let tool = |tool: &str, status: &str| json!({"type": "item.completed", "item": {"id": "call", "type": "collab_tool_call", "tool": tool, "receiver_thread_ids": [], "agents_states": {}, "status": status}});
+        let completed = NormalizedItemStatus::Completed;
+        let cancelled = NormalizedItemStatus::Cancelled;
+        for (extra, turn_end, expected) in [
+            (tool("wait", "completed"), "turn.completed", completed),
+            (notice(json!("n2"), "completed"), "turn.failed", completed),
+            (
+                notice(json!("n3"), "completed"),
+                "turn.completed",
+                cancelled,
+            ),
+            (
+                notice(json!("n3"), "interacted"),
+                "turn.completed",
+                cancelled,
+            ),
+            (notice(json!("n3"), "failed"), "turn.completed", cancelled),
+            (notice(Value::Null, "completed"), "turn.failed", cancelled),
+            (
+                tool("spawn_agent", "completed"),
+                "turn.completed",
+                cancelled,
+            ),
+            (tool("spawn_agent", "failed"), "turn.completed", cancelled),
+            (
+                tool("close_agent", "completed"),
+                "turn.completed",
+                cancelled,
+            ),
+        ] {
+            let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
+            let mut statuses = |value: &Value| -> Vec<(String, NormalizedItemStatus)> {
+                parser
+                    .observe_value(value)
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        NormalizedProgressEvent::Subagent {
+                            child_id, status, ..
+                        } => Some((child_id, status)),
+                        NormalizedProgressEvent::TodoList { .. }
+                        | NormalizedProgressEvent::TodoPlanChange(_)
+                        | NormalizedProgressEvent::ToolCall(_) => None,
+                    })
+                    .collect()
+            };
+            for child in ["alpha", "beta"] {
+                assert_eq!(
+                    statuses(&spawn(child)),
+                    [(child.to_string(), NormalizedItemStatus::InProgress)]
+                );
+            }
+            for running in [
+                notice(json!("n1"), "completed"),
+                notice(json!("n2"), "completed"),
+                extra.clone(),
+            ] {
+                assert_eq!(statuses(&running), [], "{running}");
+            }
+            assert_eq!(
+                statuses(&json!({"type": turn_end})),
+                ["alpha", "beta"].map(|child| (child.to_string(), expected)),
+                "{extra} {turn_end}"
+            );
         }
     }
 

@@ -1020,6 +1020,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "영구 코어나 종류를 모르는 부분은 초안으로 인정할 수 없어요. 결함으로 처리하거나, 근거를 더 요청하거나, 거절하세요.",
   "improve.err.dismissed": "이미 숨긴 제안이에요.",
   "improve.err.promotion": "이 서버는 제안을 자동으로 적용하지 않아요.",
+  "improve.err.noTools":
+    "작업 기록을 읽는 도구(af)가 이 서버에 설정되지 않아 다시 모을 수 없어요. 서버에서 af tools resolve를 실행한 뒤 다시 눌러 주세요.",
   "improve.err.captureDisabled": "리뷰 교훈 모으기가 꺼져 있어요. 먼저 켜세요.",
   "improve.err.invalidLesson": "적은 내용을 확인해 주세요.",
   "improve.err.projectArchived": "보관한 프로젝트라 저장할 수 없어요.",
