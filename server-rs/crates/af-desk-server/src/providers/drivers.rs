@@ -45,7 +45,7 @@ use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
     CLAUDE_SESSION_NOT_FOUND_SIGNATURES, claude_answer_text, ingest_claude_value,
     is_claude_leftover_team_notice, is_claude_terminal_record,
-    matches_claude_session_not_found_signature, parse_claude_output,
+    matches_claude_session_not_found_signature, missing_resume_class_b, parse_claude_output,
 };
 use crate::providers::claude_team_stdin::{ClaudeTeamStdinHold, IDLE_TEAM_ANSWER_FLUSH_DELAY};
 use crate::providers::codex::{
@@ -1511,6 +1511,14 @@ where
                 &stderr_text,
                 resume_requested,
                 CLAUDE_SESSION_NOT_FOUND_SIGNATURES,
+            );
+            err = missing_resume_class_b::annotate_if_matched(
+                provider_label,
+                err,
+                &spawn.args,
+                &stderr_text,
+                resume_requested,
+                crate::mcp_schema_compat::is_class_b_disabled(),
             );
             err.usage = usage.map(Box::new);
             Err(err)
