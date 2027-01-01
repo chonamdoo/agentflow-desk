@@ -3854,6 +3854,9 @@ where
             answer_flushed,
         });
     }
+    if let Ok(record) = serde_json::from_slice::<Value>(&control_line_buf) {
+        team_stdin_hold.observe(&record, tokio::time::Instant::now());
+    }
     let claude_terminal = tracker.claude_terminal.take();
     let stream_terminal = std::mem::take(&mut tracker.stream_terminal);
     let usage = tracker.finish();

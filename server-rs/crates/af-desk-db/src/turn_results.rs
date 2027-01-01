@@ -196,12 +196,7 @@ fn notice_is_recorded(conn: &Connection, sid: &str, item_id: &str) -> Result<boo
     )?)
 }
 
-pub(crate) fn record_turn_notice_on_tx(
-    tx: &Connection,
-    input: &TurnNoticeInput<'_>,
-) -> Result<TurnNoticeRegistration, DbError> {
-    let sid = validate_non_empty(input.session_id, "invalid_session_id", "sessionId")?;
-    let tid = validate_non_empty(input.turn_id, "invalid_turn_id", "turnId")?;
+fn validate_notice_text<'a>(input: &TurnNoticeInput<'a>) -> Result<(&'a str, &'a str), DbError> {
     let code = validate_non_empty(input.code, "invalid_notice_code", "code")?;
     let message = validate_non_empty(input.message, "invalid_notice_message", "message")?;
     if !matches!(input.level, "info" | "warning") {
@@ -210,6 +205,16 @@ pub(crate) fn record_turn_notice_on_tx(
             message: format!("Unsupported notice level: {}", input.level),
         });
     }
+    Ok((code, message))
+}
+
+pub(crate) fn record_turn_notice_on_tx(
+    tx: &Connection,
+    input: &TurnNoticeInput<'_>,
+) -> Result<TurnNoticeRegistration, DbError> {
+    let sid = validate_non_empty(input.session_id, "invalid_session_id", "sessionId")?;
+    let tid = validate_non_empty(input.turn_id, "invalid_turn_id", "turnId")?;
+    let (code, message) = validate_notice_text(input)?;
     let explicit_thread = input
         .thread_id
         .map(str::trim)
@@ -447,7 +452,7 @@ impl DeskDb {
     ) -> Result<TurnNoticeRegistration, DbError> {
         let sid = validate_non_empty(input.session_id, "invalid_session_id", "sessionId")?;
         let tid = validate_non_empty(input.turn_id, "invalid_turn_id", "turnId")?;
-        let code = validate_non_empty(input.code, "invalid_notice_code", "code")?;
+        let (code, _) = validate_notice_text(input)?;
         let item_id = turn_notice_item_id(sid, tid, code);
         self.with_conn(|conn| {
             if notice_is_recorded(conn, sid, &item_id)? {

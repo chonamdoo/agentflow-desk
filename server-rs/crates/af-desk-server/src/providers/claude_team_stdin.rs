@@ -52,6 +52,7 @@ pub(super) struct ClaudeTeamStdinHold {
     release_at: Option<Instant>,
     leader_tools: HashSet<String>,
     next_reply: LeaderReply,
+    members_by_run: HashMap<String, String>,
     results: TeamResultLedger,
 }
 
@@ -126,6 +127,12 @@ impl ClaudeTeamStdinHold {
             self.leader_tools.clear();
             return;
         }
+        if let Some(member) = record["origin"]["runId"]
+            .as_str()
+            .and_then(|run_id| self.members_by_run.get(run_id))
+        {
+            self.results.settled(member);
+        }
         match self.next_reply {
             LeaderReply::First => self.next_reply = LeaderReply::FollowUp,
             LeaderReply::FollowUp => self.results.follow_up_answered(),
@@ -140,8 +147,11 @@ impl ClaudeTeamStdinHold {
                 block["id"].as_str(),
             ) {
                 self.leader_tools.insert(id.to_string());
-            } else if let Some(id) = block["tool_use_id"].as_str() {
-                self.leader_tools.remove(id);
+            } else if let Some(id) = block["tool_use_id"].as_str()
+                && self.leader_tools.remove(id)
+                && !self.leader_is_busy()
+            {
+                self.owed_follow_ups.insert(None);
             }
         }
     }
@@ -211,8 +221,14 @@ impl ClaudeTeamStdinHold {
             );
         }
         self.team_seen |= !live_teams.is_empty();
-        for task_id in live_teams.keys() {
+        for (task_id, state) in &live_teams {
             self.results.started(task_id);
+            if let TeamMemberState::Active {
+                run_id: Some(run_id),
+            } = state
+            {
+                self.members_by_run.insert(run_id.clone(), task_id.clone());
+            }
         }
         let ended_runs = std::mem::replace(&mut self.live_teams, live_teams)
             .into_iter()
@@ -533,6 +549,14 @@ while IFS= read -r ignored; do :; done
             "**세 파일에서 실제 버그를 찾지 못했어요.**"
         );
         assert_eq!(stopped.status.code(), Some(0));
+        let cut_newline = TWO_TEAMS_THEN_TWO_FOLLOW_UP_TURNS
+            .replace("while IFS= read -r ignored; do :; done", "")
+            .rsplit_once(r"printf '%s\n'")
+            .map(|(before, last)| format!("{before}printf '%s'{last}"))
+            .expect("last record");
+        let cut_newline = run_fake_claude(&cut_newline).await;
+        assert_eq!(cut_newline.status.code(), Some(0));
+        assert_eq!(cut_newline.team_results, TeamResults::Collected);
 
         let mut hold = ClaudeTeamStdinHold::default();
         let team_ended_at = Instant::now();
@@ -581,6 +605,31 @@ while IFS= read -r ignored; do :; done
         }
         assert_eq!(hold.team_results(), TeamResults::Collected);
 
+        let mut resting = ClaudeTeamStdinHold::default();
+        let rests = json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [], "waiting_task_ids": ["a6588975c5e5c6341"]});
+        for record in [
+            tasks_changed(json!([first])),
+            json!({"type": "result"}),
+            rests,
+            json!({"type": "system", "subtype": "init"}),
+        ] {
+            resting.observe(&record, at(1.0));
+            assert_eq!(resting.team_results(), missing);
+        }
+        let other_run = json!({"type": "result", "origin": {"runId": "another-run"}});
+        resting.observe(&other_run, at(2.0));
+        assert_eq!(resting.team_results(), missing);
+        let its_run = json!({"type": "result", "origin": {"runId": "0mych78ir-6ef7a086"}});
+        let woken_run = json!({"task_id": "a6588975c5e5c6341", "run_id": "0mych99zz-00000000", "task_type": "local_agent"});
+        for record in [
+            its_run,
+            tasks_changed(json!([woken_run])),
+            tasks_changed(json!([])),
+        ] {
+            resting.observe(&record, at(3.0));
+            assert_eq!(resting.team_results(), TeamResults::Collected);
+        }
+
         let third = json!({"task_id": "cancelled", "task_type": "local_agent"});
         let stopped = json!({"type": "system", "subtype": "task_notification", "task_id": "cancelled", "status": "stopped"});
         for records in [
@@ -607,12 +656,24 @@ while IFS= read -r ignored; do :; done
             content[id_key] = json!("toolu_late");
             json!({"type": kind, "message": {"content": [content]}})
         };
+        let mut hold = ClaudeTeamStdinHold::default();
+        for record in [
+            tasks_changed(json!([first])),
+            json!({"type": "result"}),
+            tasks_changed(json!([])),
+            json!({"type": "system", "subtype": "init"}),
+            json!({"type": "result", "origin": {"runId": "0mych78ir-6ef7a086"}}),
+        ] {
+            hold.observe(&record, at(49.0));
+        }
+        assert!(hold.is_released(at(49.0)));
         hold.observe(&json!({"type": "system", "subtype": "init"}), at(50.0));
         hold.observe(&leader_tool("assistant", "id", "tool_use"), at(51.0));
         hold.observe(&json!({"type": "result"}), at(52.0));
         assert!(!hold.is_released(at(90.0)));
         assert_eq!(hold.release_at(), None);
         hold.observe(&leader_tool("user", "tool_use_id", "tool_result"), at(91.0));
+        assert!(!hold.is_released(at(93.9)));
         assert!(hold.is_released(at(91.0) + FOLLOW_UP_TURN_GRACE));
 
         let mut ambient_hold = ClaudeTeamStdinHold::default();

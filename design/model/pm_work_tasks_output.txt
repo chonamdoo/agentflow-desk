@@ -144,6 +144,17 @@ D22 작업 세션 변이 검출: 10 / 10
   AcceptMissingResult -> TT19
   WaitForUnreadable -> L_TT
 팀 턴 변이 검출: 28 / 28
+결과 요청 모델  상태 135  전이 214  반례 0  순환 0
+  도달 earlier_result_accepted_while_next_team_works
+  도달 earlier_result_outlives_a_lost_later_team
+  도달 lost_result_handed_in_again_and_accepted
+결과 요청 도달 가능성: 3 / 3
+  KeepMissing -> RQ1
+  KeepCut -> RQ1
+  WithdrawAnyTurn -> RQ2
+  AcceptWhileTeamWorks -> RQ3
+  BlockOnAnyTeam -> L_RQ
+결과 요청 변이 검출: 5 / 5
 PM 깨우기 모델  상태 7120  전이 27792  반례 0  순환 0
   도달 limit_reached_and_waits_for_user
   도달 woken_after_restart

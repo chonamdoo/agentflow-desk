@@ -2229,6 +2229,31 @@ async fn a_result_handed_in_without_its_team_is_told_and_not_counted() {
         "팀 결과가 빠졌을 수 있어요. 사용량은 약 12,345토큰이에요."
     );
     assert_eq!(notices[0]["data"]["usageComplete"], false);
+    let answer_id = items_of(&snap, "assistant_message")[0]["id"].clone();
+    let sent: Vec<Value> = fx
+        .db()
+        .with_conn(|conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT payload FROM events WHERE session_id = ?1 \
+                     AND type IN ('agent.item.completed', 'agent.turn.completed') ORDER BY seq",
+                )?
+                .query_map([&lost], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("events")
+        .iter()
+        .map(|payload| serde_json::from_str(payload).expect("event"))
+        .collect();
+    let place = |found: &dyn Fn(&Value) -> bool| sent.iter().position(found).expect("event");
+    let answer_at = place(&|event| event["itemId"] == answer_id);
+    let notice_at = place(&|event| event["item"]["code"] == "team_result_missing");
+    let closed_at = place(&|event| event["type"] == "turn.completed");
+    assert!(
+        answer_at < notice_at && notice_at < closed_at,
+        "{answer_at} {notice_at} {closed_at}"
+    );
 
     let covered = task(&ended, "covered");
     let covered_snap = fx
@@ -2257,6 +2282,154 @@ async fn a_result_handed_in_without_its_team_is_told_and_not_counted() {
     assert_eq!(status, StatusCode::OK, "{accepted}");
     fx.until_status(&desk, &[("lost", "done", None), ("covered", "done", None)])
         .await;
+}
+
+#[tokio::test]
+async fn only_the_turn_that_lost_its_team_loses_its_request() {
+    let mut fx = Fx::start("team-cut").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let result = || {
+        work_tool(
+            "submit_result",
+            json!({ "title": "결과", "content": "본문" }),
+        )
+    };
+    let with_team = || {
+        let agent = json!({ "type": "assistant", "message": { "id": "m-agent", "content": [
+            { "type": "tool_use", "id": "use-mate", "name": "Agent", "input": { "description": "자료 조사" } },
+        ] } });
+        let launched = json!({
+            "type": "system", "subtype": "task_started", "task_id": "mate",
+            "tool_use_id": "use-mate", "task_type": "local_agent",
+        });
+        json!({ "emit": [agent, launched, team(&["mate"])] })
+    };
+    let allow = || json!({ "kind": "approval", "decision": "allow_once" });
+    let wait_for = async |session: &str, kind: &str| {
+        let path = format!("/api/sessions/{session}/snapshot");
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while items_of(&fx.ok(Method::GET, &path, None).await, kind).is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "no {kind} item");
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    fx.rule_with(json!({
+        "when": "# failed",
+        "steps": [with_team(), result(), { "hold": "failed" }],
+        "fail": true,
+    }));
+    fx.rule_with(json!({
+        "when": "# alone",
+        "steps": [result(), { "hold": "alone" }],
+        "fail": true,
+    }));
+    fx.rule("# cut", json!([with_team(), result(), { "hold": "cut" }]));
+    let slices: Vec<Value> = ["failed", "alone", "cut"]
+        .map(|name| slice(name, "claude", json!({ "completion": "human_approval" })))
+        .to_vec();
+    fx.run_plan(&desk, json!(slices)).await;
+    for name in ["failed", "alone", "cut"] {
+        fx.held(name).await;
+    }
+    let view = fx.tasks(&desk).await;
+    let before = |name: &str| task(&view, name);
+    let session = |name: &str| {
+        before(name)["sessionId"]
+            .as_str()
+            .expect("session")
+            .to_string()
+    };
+    for name in ["failed", "cut"] {
+        wait_for(&session(name), "subagent").await;
+    }
+    fx.release("failed");
+    fx.release("alone");
+    let interrupt = format!("/api/sessions/{}/interrupt", session("cut"));
+    fx.ok(Method::POST, &interrupt, Some(json!({}))).await;
+    fx.until_status(
+        &desk,
+        &[
+            ("failed", "failed", Some("turn_failed")),
+            ("alone", "needs_review", Some("result")),
+            ("cut", "paused", Some("turn_interrupted")),
+        ],
+    )
+    .await;
+    for name in ["failed", "cut"] {
+        let (status, late) = fx.answer(&before(name), allow()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {late}");
+        let request = before(name)["request"]["id"]
+            .as_str()
+            .expect("request")
+            .to_string();
+        let row = fx.inbox(&request).await;
+        assert!(row.is_none_or(|row| row["status"] == "dismissed"), "{name}");
+    }
+    let (status, accepted) = fx.answer(&before("alone"), allow()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+
+    for name in ["ahead", "behind"] {
+        fx.rule(&format!("# {name}"), json!([{ "hold": name }, result()]));
+        fx.rule(
+            &format!("{name} 더 찾아 주세요"),
+            json!([with_team(), { "hold": format!("{name}-next") }, { "emit": [team(&[])] }]),
+        );
+    }
+    let slices: Vec<Value> = ["ahead", "behind"]
+        .map(|name| slice(name, "claude", json!({ "completion": "human_approval" })))
+        .to_vec();
+    fx.run_plan(&desk, json!(slices)).await;
+    for name in ["ahead", "behind"] {
+        fx.held(name).await;
+        let session = task(&fx.tasks(&desk).await, name)["sessionId"]
+            .as_str()
+            .expect("session")
+            .to_string();
+        let messages = format!("/api/sessions/{session}/messages");
+        let line_up = json!({ "text": format!("{name} 더 찾아 주세요"), "whenBusy": "queue" });
+        fx.ok(Method::POST, &messages, Some(line_up)).await;
+        fx.release(name);
+        fx.held(&format!("{name}-next")).await;
+        wait_for(&session, "subagent").await;
+    }
+    let view = fx.tasks(&desk).await;
+    let (status, accepted) = fx.answer(&task(&view, "ahead"), allow()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    fx.release("ahead-next");
+    fx.release("behind-next");
+    let behind = task(&view, "behind")["sessionId"]
+        .as_str()
+        .expect("session")
+        .to_string();
+    wait_for(&behind, "notice").await;
+    let ended = fx
+        .until_status(
+            &desk,
+            &[
+                ("ahead", "done", None),
+                ("behind", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let behind = task(&ended, "behind");
+    let (status, accepted) = fx.answer(&behind, allow()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+
+    fx.rule("# down", json!([with_team(), result(), { "hold": "down" }]));
+    let slices: Vec<Value> = ["down", "spare"]
+        .map(|name| slice(name, "claude", json!({ "completion": "human_approval" })))
+        .to_vec();
+    fx.run_plan(&desk, json!(slices)).await;
+    fx.held("down").await;
+    let before = task(&fx.tasks(&desk).await, "down");
+    wait_for(before["sessionId"].as_str().expect("session"), "subagent").await;
+    fx.restart().await;
+    let (status, late) = fx.answer(&before, allow()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+    let request = before["request"]["id"].as_str().expect("request");
+    let row = fx.inbox(request).await;
+    assert!(row.is_none_or(|row| row["status"] == "dismissed"));
 }
 
 fn items_of(snap: &Value, kind: &str) -> Vec<Value> {

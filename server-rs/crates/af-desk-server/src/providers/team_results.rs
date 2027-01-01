@@ -40,8 +40,10 @@ impl TeamResultLedger {
         }
     }
 
-    pub(crate) fn settled_by_tool(&mut self, id: &str) {
-        if let Some(result) = self.members.get_mut(id) {
+    pub(crate) fn settled(&mut self, id: &str) {
+        if let Some(result @ (MemberResult::Pending | MemberResult::Processing)) =
+            self.members.get_mut(id)
+        {
             *result = MemberResult::Settled;
         }
     }

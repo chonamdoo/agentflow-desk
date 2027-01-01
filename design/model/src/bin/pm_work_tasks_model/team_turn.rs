@@ -1123,6 +1123,192 @@ fn run_wake(mutation: WakeMutation) -> ExploreResult<WakeState> {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AskTurn {
+    Lined,
+    Working,
+    Collected,
+    Missing,
+    Cut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Ask {
+    turns: [AskTurn; 2],
+    teams: [bool; 2],
+    request: Option<usize>,
+    done: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AskMutation {
+    None,
+    KeepMissing,
+    KeepCut,
+    WithdrawAnyTurn,
+    AcceptWhileTeamWorks,
+    BlockOnAnyTeam,
+}
+
+const ASK_MUTATIONS: [(AskMutation, &str); 5] = [
+    (AskMutation::KeepMissing, "RQ1"),
+    (AskMutation::KeepCut, "RQ1"),
+    (AskMutation::WithdrawAnyTurn, "RQ2"),
+    (AskMutation::AcceptWhileTeamWorks, "RQ3"),
+    (AskMutation::BlockOnAnyTeam, "L_RQ"),
+];
+
+fn lost_team(s: &Ask, turn: usize) -> bool {
+    s.teams[turn] && matches!(s.turns[turn], AskTurn::Missing | AskTurn::Cut)
+}
+
+fn team_works(s: &Ask, turn: usize) -> bool {
+    s.teams[turn] && s.turns[turn] == AskTurn::Working
+}
+
+fn ask_steps(s: &Ask, m: &AskMutation) -> Vec<Step<Ask>> {
+    let m = *m;
+    let mut out = Vec::new();
+    let mut add = |label: String, kind: StepKind, next: Ask, viol: Option<&'static str>| {
+        out.push(Step {
+            label,
+            kind,
+            target: viol.map_or(Outcome::State(next), Outcome::Viol),
+        });
+    };
+    for turn in 0..2 {
+        let earlier_closed = turn == 0 || !matches!(s.turns[0], AskTurn::Lined | AskTurn::Working);
+        if s.turns[turn] == AskTurn::Lined && earlier_closed {
+            let mut next = *s;
+            next.turns[turn] = AskTurn::Working;
+            add(format!("env:턴 {turn} 시작"), StepKind::Env, next, None);
+        }
+        if s.turns[turn] != AskTurn::Working {
+            continue;
+        }
+        if !s.teams[turn] {
+            let mut next = *s;
+            next.teams[turn] = true;
+            add(format!("env:턴 {turn} 팀 시작"), StepKind::Env, next, None);
+        }
+        if !s.done {
+            let mut next = *s;
+            next.request = Some(turn);
+            add(format!("env:턴 {turn} 결과 냄"), StepKind::Env, next, None);
+        }
+        for end in [AskTurn::Collected, AskTurn::Missing, AskTurn::Cut] {
+            if end == AskTurn::Missing && !s.teams[turn] {
+                continue;
+            }
+            let mut next = *s;
+            next.turns[turn] = end;
+            let kept = match end {
+                AskTurn::Missing => m == AskMutation::KeepMissing,
+                AskTurn::Cut => m == AskMutation::KeepCut,
+                _ => false,
+            };
+            let reaches = s.request == Some(turn) || m == AskMutation::WithdrawAnyTurn;
+            if lost_team(&next, turn) && !kept && reaches {
+                next.request = None;
+            }
+            let viol = (next.request != s.request && s.request != Some(turn))
+                .then_some("RQ2 다른 턴에서 연 요청을 거둠");
+            add(format!("env:턴 {turn} {end:?}"), StepKind::Env, next, viol);
+        }
+    }
+    if let Some(turn) = s.request {
+        let blocked = match m {
+            AskMutation::AcceptWhileTeamWorks => false,
+            AskMutation::BlockOnAnyTeam => team_works(s, 0) || team_works(s, 1),
+            _ => team_works(s, turn),
+        };
+        if !blocked {
+            let mut next = *s;
+            next.request = None;
+            next.done = true;
+            let viol = if lost_team(s, turn) {
+                Some("RQ1 팀 결과가 빠지거나 팀이 끊긴 턴의 요청을 완료로 셈")
+            } else if team_works(s, turn) {
+                Some("RQ3 팀이 도는 턴의 요청을 승인함")
+            } else {
+                None
+            };
+            add(
+                "prog:사람이 결과 승인".to_string(),
+                StepKind::Prog,
+                next,
+                viol,
+            );
+        }
+    }
+    out
+}
+
+fn ask_sinks(s: &Ask) -> Vec<&'static str> {
+    match s.request {
+        Some(turn) if s.turns[turn] == AskTurn::Collected => vec!["L_RQ"],
+        _ => Vec::new(),
+    }
+}
+
+fn run_ask(mutation: AskMutation) -> ExploreResult<Ask> {
+    let no_class: Option<fn(&Ask) -> &'static str> = None;
+    let no_terminal: Option<fn(&Ask) -> bool> = None;
+    explore(
+        Ask {
+            turns: [AskTurn::Working, AskTurn::Lined],
+            teams: [false; 2],
+            request: None,
+            done: false,
+        },
+        &mutation,
+        false,
+        ask_steps,
+        ask_sinks,
+        no_class,
+        no_terminal,
+    )
+}
+
+fn check_requests(show_trace: bool) {
+    let ask = run_ask(AskMutation::None);
+    assert_clean("work request", &ask);
+    println!(
+        "결과 요청 모델  상태 {}  전이 {}  반례 0  순환 0",
+        ask.states, ask.transitions
+    );
+    let goals: [(&str, fn(&Ask) -> bool); 3] = [
+        ("earlier_result_accepted_while_next_team_works", |s| {
+            s.done && team_works(s, 1)
+        }),
+        ("earlier_result_outlives_a_lost_later_team", |s| {
+            s.request == Some(0) && lost_team(s, 1)
+        }),
+        ("lost_result_handed_in_again_and_accepted", |s| {
+            s.done && lost_team(s, 0) && s.turns[1] == AskTurn::Collected
+        }),
+    ];
+    for (name, pred) in goals {
+        assert!(ask.state_table.iter().any(pred), "unreachable: {name}");
+        println!("  도달 {name}");
+    }
+    println!("결과 요청 도달 가능성: {} / {}", goals.len(), goals.len());
+    let mut missed = 0;
+    for (mutation, expected) in ASK_MUTATIONS {
+        println!("  {mutation:?} -> {expected}");
+        if !show_found(&run_ask(mutation), expected, show_trace) {
+            println!("  놓침 {mutation:?} -> {expected}");
+            missed += 1;
+        }
+    }
+    assert_eq!(missed, 0, "missed work request mutation");
+    println!(
+        "결과 요청 변이 검출: {} / {}",
+        ASK_MUTATIONS.len(),
+        ASK_MUTATIONS.len()
+    );
+}
+
 pub(super) fn check(show_trace: bool) {
     println!("== #4835: 팀이 끝날 때까지 여는 턴 모델 ==");
     let bases = [true, false].map(|by_user| run_one(Mutation::None, by_user));
@@ -1212,6 +1398,8 @@ pub(super) fn check(show_trace: bool) {
     }
     assert_eq!(missed, 0, "missed team turn mutation");
     println!("팀 턴 변이 검출: {} / {}", MUTATIONS.len(), MUTATIONS.len());
+
+    check_requests(show_trace);
 
     let wake = run_wake(WakeMutation::None);
     assert_clean("wake", &wake);

@@ -822,7 +822,18 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
     )
 }
 
-pub(crate) use af_desk_db_sessions::tool_call_items::finalize_aborted_subagents_on_conn;
+pub(crate) fn finalize_aborted_subagents_on_conn(
+    conn: &Connection,
+    session_id: Option<&str>,
+    now: &str,
+) -> Result<(), DbError> {
+    af_desk_db_sessions::tool_call_items::finalize_aborted_subagents_on_conn(
+        conn,
+        session_id,
+        now,
+        crate::read::get_inbox_item_on_conn,
+    )
+}
 pub use af_desk_db_sessions::worktree_claims::worktree_path_covers_cwd;
 pub(crate) use af_desk_db_sessions::worktree_claims::{
     has_parent_dir_component, normalize_worktree_path_key, project_path_covers_cwd,
@@ -4315,7 +4326,7 @@ impl DeskDb {
                     params![sid, archived_val, ended_val, status, now, i64::from(archived)],
                 )?;
                 if archived {
-                    crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now)?;
+                    crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now, crate::read::get_inbox_item_on_conn)?;
                     crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
                     if !was_archived {
@@ -6356,9 +6367,6 @@ impl DeskDb {
                     )?;
                 }
                 upsert_item_search_on_conn(tx, &sid, &item_id, "assistant_message", &item_json)?;
-                if let TurnTeamResults::Missing(usage) = team_results {
-                    record_missing_team_results_on_tx(tx, &sid, &tid, &trid, usage)?;
-                }
                 tx.execute(
                     "UPDATE turns SET status = 'completed', completed_at = ?3, stop_reason = NULL \
                      WHERE session_id = ?1 AND id = ?2",
@@ -6440,6 +6448,9 @@ impl DeskDb {
                         "bodyOmitted": true
                     }),
                 )?;
+                if let TurnTeamResults::Missing(usage) = team_results {
+                    record_missing_team_results_on_tx(tx, &sid, &tid, &trid, usage)?;
+                }
                 append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -9201,7 +9212,7 @@ impl DeskDb {
                          status = 'archived', pinned_at = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
                     )?;
-                    crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
+                    crate::archived_turns::end_running_turns_on_conn(tx, sid, &now, crate::read::get_inbox_item_on_conn)?;
                     crate::held_queue::park_queued_for_archive_on_tx(tx, sid, &now)?;
                     close_limit_resume_on_conn(tx, sid, LimitResumeReason::Stopped)?;
                     let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, sid)? {
