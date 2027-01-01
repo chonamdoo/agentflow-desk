@@ -1001,14 +1001,6 @@
     width: 100%;
     height: 100%;
   }
-  .af-bot-head {
-    fill: var(--af-bot-hue, var(--agent-1));
-    transition: fill var(--dur-4) var(--e-out);
-  }
-  .af-bot-eye {
-    fill: var(--af-bot-ground, var(--s1));
-    transition: fill var(--dur-4) var(--e-out);
-  }
   .af-bot-notch {
     fill: var(--af-bot-ground, var(--s1));
   }

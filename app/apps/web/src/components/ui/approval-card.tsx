@@ -1,7 +1,7 @@
 import { cn } from "cn";
 import { AuthoritySummary, BotProse } from "@/components/ui/authority";
 import { CardStateBadge, Chip } from "@/components/ui/badge";
-import { BotCharacter, type BotSilhouette } from "@/components/ui/bot-character";
+import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { DsIcon } from "@/components/ui/ds-icon";
@@ -25,7 +25,6 @@ export type ApprovalDecisionScope = "once" | "session" | "always" | "deny";
 export interface DsApprovalCardProps {
   botName: string;
   botSeed?: string;
-  botSilhouette?: BotSilhouette;
   meta: string;
   tool: string;
   actionClass: ApprovalActionClass;
@@ -53,7 +52,6 @@ const HIGH_RISK_CLASSES = new Set<ApprovalActionClass>([
 export function DsApprovalCard({
   botName,
   botSeed,
-  botSilhouette,
   meta,
   tool,
   actionClass,
@@ -101,13 +99,7 @@ export function DsApprovalCard({
       )}
     >
       <header className="mb-[var(--s4u)] flex items-center gap-2.5">
-        <BotCharacter
-          seed={botSeed ?? botName}
-          silhouette={botSilhouette}
-          state="NEEDS_YOU"
-          size={30}
-          ground="s1"
-        />
+        <BotCharacter seed={botSeed ?? botName} state="NEEDS_YOU" size={30} ground="s1" />
         <div className="grid min-w-0 flex-1 gap-0.5">
           <span className="t-ui text-fg">{botName}</span>
           <span className="t-3xs ink4">{meta}</span>

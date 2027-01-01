@@ -3080,15 +3080,18 @@ async fn probe_update_version_checked(bin: &Path, probe_env: &SetupProbeEnv) -> 
             version: None,
         };
     }
-    let first_line = run
-        .stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty());
-    let version = first_line.and_then(|line| {
-        parse_version(line)
-            .or_else(|| parse_cli_version_from_output(line).map(|v| v.canonical()))
-            .or_else(|| Some(line.to_string()))
+    let version = parse_version(&run.stdout).or_else(|| {
+        let first_line = run
+            .stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())?;
+        if crate::setup_status::is_update_notice_line(first_line) {
+            return None;
+        }
+        parse_cli_version_from_output(first_line)
+            .map(|v| v.canonical())
+            .or_else(|| Some(first_line.to_string()))
     });
     ProbedVersion {
         exit_zero: true,
@@ -3812,7 +3815,7 @@ mod tests {
                     .cli_update
                     .update_argv,
                 probe_env: SetupProbeEnv::for_isolated_path(
-                    bin_dir,
+                    bin_dir.clone(),
                     root.clone(),
                     Duration::from_secs(5),
                 ),
@@ -3845,6 +3848,36 @@ mod tests {
             Some(ProviderCliUpdateFailureClass::Uncertain)
         );
         assert_eq!(last.detail, "estop_active");
+
+        let probe_env =
+            SetupProbeEnv::for_isolated_path(bin_dir.clone(), root.clone(), Duration::from_secs(5));
+        for (body, expected) in [
+            (
+                "#!/bin/sh\necho 'Update available: 1.7.0 (current: 1.6.7)'\necho 'agy 1.6.7'\n",
+                Some("1.6.7"),
+            ),
+            (
+                "#!/bin/sh\necho 'mise WARN 2026.1.0 is outdated'\necho 'agy 1.6.7'\n",
+                Some("1.6.7"),
+            ),
+            (
+                "#!/bin/sh\necho 'A new version 1.7.0 is available.'\n",
+                None,
+            ),
+            ("#!/bin/sh\necho 'mise WARN 2026.1.0 is outdated'\n", None),
+        ] {
+            let ver_bin = bin_dir.join("noisy-cli");
+            fs::write(&ver_bin, body).expect("write noisy cli");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&ver_bin, fs::Permissions::from_mode(0o755))
+                    .expect("chmod noisy cli");
+            }
+            let probed = probe_update_version_checked(&ver_bin, &probe_env).await;
+            assert!(probed.exit_zero);
+            assert_eq!(probed.version.as_deref(), expected, "body={body:?}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -7,7 +7,7 @@
 
 **코딩 점검은 코드 작업을 할 때만 실행한다.** 일반 프로젝트에서는 기록, 비용과 속도, 반복 실패, 문서와 교훈을 점검한다. 한 프로젝트에서 후보를 최대 3건까지 보여 준다. 독립 검토를 거쳐 소유자가 승인한 1건만 처리한다. 기록 보관, PR·이슈 정리, 시험 정리는 전체 목록을 보여 주고 승인한 목록을 묶음으로 처리한다. 첫 코딩 적용 대상은 `agentflow-desk`다.
 
-P0 코드는 병합했지만 제품 연결이 남았다(§5). P1·P2는 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). **`P0-05`·`P0-06`의 `§26`(`/api/projects/{projectId}/self-improvement/reports`·`/{reportId}`·`/{reportId}/refute`·`/{reportId}/select` 및 오류 코드)와 `§28`(`bots.project_improvement`·`bots.project_improvement_handoff`) 확장도 소유자 `design-change` 승인(2026-12-29 07:52 KST)을 기록하고 정본(`CONTRACTS.md`)에 반영했다.** `bots.project_improvement_handoff`는 `P0-06` 구현·검증이 끝날 때까지 `disabled`로 유지한다(`CONTRACTS.md` §28). **남은 차이:** 지금 코드는 이 조건을 확인하지 않고 `selfImprovement.enabled`가 `true`이면 두 표지를 함께 연다(기본 꺼짐, `capability/bots.rs`의 `project_improvement_state`). S1~S5 전체 검증 기록은 [미확인]이다. P0-00a는 현행 계약 안에서 쓰기를 제한하므로 이 승인을 기다리지 않았다. 아래 예시와 기준값은 실측 결과가 아니다.
+P0 코드는 병합했지만 제품 연결이 남았다(§5). P1·P2는 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). **`P0-05`·`P0-06`의 `§26`(`/api/projects/{projectId}/self-improvement/reports`·`/{reportId}`·`/{reportId}/refute`·`/{reportId}/select` 및 오류 코드)와 `§28`(`bots.project_improvement`·`bots.project_improvement_handoff`) 확장도 소유자 `design-change` 승인(2026-12-29 07:52 KST)을 기록하고 정본(`CONTRACTS.md`)에 반영했다.** `bots.project_improvement_handoff`는 `P0-06` 구현·검증이 끝날 때까지 `disabled`로 유지한다(`CONTRACTS.md` §28). S1~S5 전체 검증 기록은 [미확인]이다. P0-00a는 현행 계약 안에서 쓰기를 제한하므로 이 승인을 기다리지 않았다. 아래 예시와 기준값은 실측 결과가 아니다.
 
 ## 1. 사용자가 보는 이름과 동작
 
@@ -270,12 +270,11 @@ struct EvalCase {
 
 ## 5. 구현 순서와 첫 적용
 
-**P0은 원본 보호를 먼저 적용한 뒤 읽기 전용 조사와 소유자가 승인한 한 건까지 연다.** P0-01~03은 로컬 파일만 읽는다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md)에 이슈별 수정 경로와 S1~S5 수락 기준을 적었다. **P0 이슈 8개의 코드는 모두 병합했다. 제품 연결은 네 가지가 남았다.**
+**P0은 원본 보호를 먼저 적용한 뒤 읽기 전용 조사와 소유자가 승인한 한 건까지 연다.** P0-01~03은 로컬 파일만 읽는다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md)에 이슈별 수정 경로와 S1~S5 수락 기준을 적었다. **P0 이슈 8개의 코드는 모두 병합했다. 제품 연결은 세 가지가 남았다.**
 
 1. 문서 초안 API를 부르는 앱이 없다.
 2. 점검 수집기는 `af-desk-tools collect-improvement-signals` 명령에서만 쓴다. 서버와 앱은 부르지 않는다.
 3. 개선 보고서 화면은 웹에만 있다.
-4. Git이 없는 코딩 프로젝트에서 `self_improvement/mod.rs`의 두 경로(`handle_af_retro_proposals_get`, `handle_project_refresh`)는 `projectMode`만 보고 §1.1의 안내를 내지 않는다. 봇 실행 경로는 안내를 낸다.
 
 | 이슈 (병합 PR) | 작업 단위 | 다음 단계로 넘어가는 조건 |
 |---|---|---|

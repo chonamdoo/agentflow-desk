@@ -1161,7 +1161,32 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
                 Err(err) => return db_error_response(err, &b1),
             };
             (PathBuf::from(proj.path), &[], ConfigWriteRoot::Project)
-        } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
+        } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_kind) {
+            let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");
+            if !provider
+                .descriptor()
+                .allows_config_root_rel_path(&normalized_rel)
+            {
+                return json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden_file",
+                    "Writing protected or credential files is not allowed",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+            if let Err(msg) = super::network_mobile_config::ensure_no_symlink_components_under(
+                Path::new(&home),
+                cr.dir,
+            ) {
+                return json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
             (
                 PathBuf::from(&home).join(cr.dir),
                 cr.blocked_files,
@@ -1217,19 +1242,72 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
             return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
         }
     };
-
-    if let Some(expected_sha) = body.get("expectedSha256").and_then(Value::as_str)
-        && let Ok(existing) = fs::read(&resolved)
+    if let Err(msg) =
+        super::network_mobile_config::ensure_no_symlink_components_under(&base_dir, &normalized_rel)
     {
-        let cur_sha = sha256_lower_hex(&existing);
-        if cur_sha != expected_sha {
-            return json_error_opts(
-                StatusCode::CONFLICT,
-                "file_conflict",
-                "File changed since it was read",
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            &msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Some(canon_base) = crate::routes_batch1::system_fs::resolve_path_for_guard(&base_dir)
+    else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes root directory",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(canon_target) =
+        crate::routes_batch1::system_fs::resolve_path_for_guard(&base_dir.join(&normalized_rel))
+    else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes root directory",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    if !canon_target.starts_with(&canon_base) {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Path escapes root directory",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    if let Some(expected_sha) = body.get("expectedSha256").and_then(Value::as_str) {
+        match fs::read(&resolved) {
+            Ok(existing) => {
+                let cur_sha = sha256_lower_hex(&existing);
+                if cur_sha != expected_sha {
+                    return json_error_opts(
+                        StatusCode::CONFLICT,
+                        "file_conflict",
+                        "File changed since it was read",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "file_unreadable",
+                    &format!("Cannot read file: {err}"),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
         }
     }
 

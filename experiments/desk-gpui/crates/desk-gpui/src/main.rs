@@ -7955,6 +7955,11 @@ impl DeskApp {
                     let recovery_changed = app
                         .thread_pane
                         .update(cx, |pane, _| pane.tick_recovery_timer(now_ms));
+                    app.inbox_pane.update(cx, |pane, cx| {
+                        if !pane.tool_approvals.is_empty() {
+                            cx.notify();
+                        }
+                    });
                     if changed || recovery_changed {
                         cx.notify();
                     }

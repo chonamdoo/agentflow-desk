@@ -93,6 +93,7 @@ const WORK_TURN_KIND_ALIASES = new Set([
   "interrupt",
   "stop",
   "resume_recovery",
+  "pm_wake",
   "normal",
 ]);
 

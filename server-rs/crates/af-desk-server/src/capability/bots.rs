@@ -22,6 +22,12 @@ fn project_improvement_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+fn project_improvement_handoff_state(probe: &ProbeCtx<'_>) -> State {
+    probe
+        .project_improvement_handoff_override()
+        .unwrap_or(State::Unavailable(Reason::Disabled))
+}
+
 pub(crate) fn memory_restore_review_enabled_for_settings(
     settings: Option<&serde_json::Value>,
 ) -> bool {
@@ -154,6 +160,6 @@ pub(super) const ROWS: &[Row] = &[
             Verb::Post,
             "/api/projects/*/self-improvement/reports/*/select",
         )],
-        state: project_improvement_state,
+        state: project_improvement_handoff_state,
     },
 ];
