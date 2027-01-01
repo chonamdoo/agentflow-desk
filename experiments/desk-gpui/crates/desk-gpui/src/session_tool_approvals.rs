@@ -636,10 +636,12 @@ pub(crate) fn preview_with_limit(text: &str, expanded: bool) -> (String, usize) 
     (format!("{head}\n… 줄인 {hidden}자"), hidden)
 }
 
+#[cfg(test)]
 pub(crate) fn truncate_preview(text: &str) -> String {
     preview_with_limit(text, false).0
 }
 
+#[cfg(test)]
 pub(crate) fn format_tool_input_preview(value: &Value) -> String {
     let masked = mask_tool_input_value(value);
     let raw = serde_json::to_string(&masked).unwrap_or_default();
