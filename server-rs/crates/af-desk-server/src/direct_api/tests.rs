@@ -174,6 +174,14 @@ fn expected_happy_charge(runtime: DirectApiRuntime) -> i64 {
     }
 }
 
+fn expected_happy_total_tokens(runtime: DirectApiRuntime) -> i64 {
+    match runtime {
+        DirectApiRuntime::AnthropicMessages => 100 + 50 + 200 + 10,
+        DirectApiRuntime::OpenaiResponses => 300 + 60,
+        DirectApiRuntime::GoogleGenerateContent => 300 + 50 + 10 + 20,
+    }
+}
+
 fn header_value<'a>(req: &'a RecordedRequest, name: &str) -> Option<&'a str> {
     req.headers
         .iter()
@@ -560,6 +568,16 @@ async fn direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_u
             })
             .expect("usage_ledger query");
         assert_eq!(ledger_count, 1);
+        let usage = fixture
+            .db
+            .usage_session(&format!("bot:{}", fixture.bot_id))
+            .expect("usage session");
+        assert_eq!(
+            usage.totals.total_tokens,
+            expected_happy_total_tokens(runtime),
+            "{}",
+            runtime.as_str()
+        );
         assert!(!fixture.db_contains_secret(sentinel));
         assert!(!fixture.db_contains_secret(SENTINEL_PROMPT));
         let duplicate = executor
