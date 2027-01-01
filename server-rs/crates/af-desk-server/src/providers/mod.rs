@@ -4712,6 +4712,40 @@ pub(crate) mod tests {
         assert!(!no_tools.allows_inline_report_mcp(IsolationScope::Session));
         assert!(!unattended_reject.allows_inline_report_mcp(IsolationScope::Session));
         assert!(!unattended_non_full.allows_inline_report_mcp(IsolationScope::Session));
+
+        let catalog_only = unattended_non_full.with_unattended_skill_catalog(true);
+        assert!(catalog_only.allows_skill_mcp(IsolationScope::Session));
+        assert!(!catalog_only.allows_skill_mcp(IsolationScope::AfWorker));
+        assert!(!catalog_only.allows_external_mcp_installs(IsolationScope::Session));
+        assert!(!catalog_only.allows_session_work_items_mcp());
+        assert!(!catalog_only.allows_inline_report_mcp(IsolationScope::Session));
+        assert!(!catalog_only.allows_secret_request_mcp(IsolationScope::Session));
+        assert!(!catalog_only.allows_fallback_todo_mcp(IsolationScope::Session));
+
+        let no_tools_unattended = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            true,
+        )
+        .with_unattended_skill_catalog(true);
+        let reject_unattended = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            true,
+        )
+        .with_unattended_skill_catalog(true);
+        assert!(
+            !no_tools
+                .with_unattended_skill_catalog(true)
+                .allows_skill_mcp(IsolationScope::Session)
+        );
+        assert!(
+            !unattended_reject
+                .with_unattended_skill_catalog(true)
+                .allows_skill_mcp(IsolationScope::Session)
+        );
+        assert!(!no_tools_unattended.allows_skill_mcp(IsolationScope::Session));
+        assert!(!reject_unattended.allows_skill_mcp(IsolationScope::Session));
     }
 
     #[test]

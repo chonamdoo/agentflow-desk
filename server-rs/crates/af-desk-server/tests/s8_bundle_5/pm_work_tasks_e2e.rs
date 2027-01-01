@@ -6102,6 +6102,7 @@ async fn pm_worker_skill_list_permission_matrix() {
         ("withdrawn", &worker_sid, false),
         ("completed", &worker_sid, false),
         ("paused", &worker_sid, false),
+        ("estop_active", &worker_sid, false),
         ("estop_released_unresumed", &worker_sid, false),
         ("archived_worker_session", &worker_sid, false),
         ("deleted_worker_session", &worker_sid, false),
@@ -6166,6 +6167,12 @@ async fn pm_worker_skill_list_permission_matrix() {
                     conn.execute(
                         "UPDATE pm_swarm_slices SET stopped_at = '2027-01-01T00:00:00Z', stop_reason = 'user' WHERE slice_id = ?1",
                         [&task_id],
+                    )?;
+                }
+                "estop_active" => {
+                    conn.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', 0)",
+                        [],
                     )?;
                 }
                 "estop_released_unresumed" => {
