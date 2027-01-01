@@ -4763,6 +4763,7 @@ export function BotWorkspace({
         displayName: bot.name,
         slug: bot.botId,
         role: bot.role,
+        avatarKey: bot.avatarSeed,
       })),
     [orderedBots],
   );
@@ -5872,6 +5873,7 @@ export function BotWorkspace({
               <BotCardView
                 key={card.cardId}
                 card={card}
+                avatarSeed={botsById.get(card.botId)?.avatarSeed}
                 gateBlocked={estopActive}
                 submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                 onDispatchTicket={onDispatchTicket}
@@ -6486,6 +6488,12 @@ export function BotWorkspace({
                           label: phaseMeta.label,
                         }
                       : mapRunStateMeta(msg.statusCode ?? "completed");
+                  const avatarState =
+                    phaseMeta.isInProgress || statusMeta.tone === "running"
+                      ? "WORKING"
+                      : statusMeta.tone === "needs"
+                        ? "NEEDS_YOU"
+                        : "IDLE";
                   const showStatusBadge =
                     msg.phase !== undefined
                       ? phaseMeta.isInProgress ||
@@ -6569,17 +6577,12 @@ export function BotWorkspace({
                       }
                     >
                       <BotCharacter
-                        seed={speaker.avatarSeed ?? resolveBotAvatarSeed(activeBot)}
-                        state={
-                          phaseMeta.isInProgress
-                            ? "WORKING"
-                            : statusMeta.tone === "needs"
-                              ? "NEEDS_YOU"
-                              : "IDLE"
-                        }
+                        seed={speaker.avatarSeed}
+                        fallbackKey={speaker.ownerId}
+                        state={avatarState}
                         size={24}
                         ground="var(--s1, var(--card))"
-                        showPip={false}
+                        showPip={avatarState !== "IDLE"}
                         className="mt-0.5 shrink-0"
                       />
                       <div
@@ -6630,7 +6633,7 @@ export function BotWorkspace({
                             사유: {msg.reasonCode}
                           </p>
                         ) : null}
-                        <BotCallCardList items={botCallItems} />
+                        <BotCallCardList items={botCallItems} bots={bots} />
                         {regularToolEvents.length > 0 ? (
                           <details
                             data-testid={`bot-chat-tools-${msg.messageId}`}
@@ -6736,7 +6739,11 @@ export function BotWorkspace({
                     className="flex flex-col"
                   >
                     <WorkingCard
-                      bot={{ id: activeBot.botId, name: activeBot.name }}
+                      bot={{
+                        id: activeBot.botId,
+                        name: activeBot.name,
+                        avatarSeed: activeBot.avatarSeed,
+                      }}
                       stage={scopedStreamingChatMessage.content.length > 0 ? "writing" : "thinking"}
                       status={
                         liveBotProgress?.phase === "waiting_workspace" ? "waiting" : undefined
@@ -6768,7 +6775,11 @@ export function BotWorkspace({
                     className="flex flex-col"
                   >
                     <WorkingCard
-                      bot={{ id: activeBot.botId, name: activeBot.name }}
+                      bot={{
+                        id: activeBot.botId,
+                        name: activeBot.name,
+                        avatarSeed: activeBot.avatarSeed,
+                      }}
                       stage={
                         liveBotProgress.phase === "pass2" || liveBotProgress.hasOutput
                           ? "writing"
@@ -6793,7 +6804,11 @@ export function BotWorkspace({
                     className="flex flex-col"
                   >
                     <WorkingCard
-                      bot={{ id: activeBot.botId, name: activeBot.name }}
+                      bot={{
+                        id: activeBot.botId,
+                        name: activeBot.name,
+                        avatarSeed: activeBot.avatarSeed,
+                      }}
                       stage="thinking"
                       startedAt={runBusyStartedAt ?? roomStartedAt}
                       testId="bot-chat-working-card"
@@ -6908,6 +6923,7 @@ export function BotWorkspace({
                 <BotCardView
                   key={card.cardId}
                   card={card}
+                  avatarSeed={botsById.get(card.botId)?.avatarSeed}
                   gateBlocked={estopActive}
                   submitting={settlingApprovalIds?.includes(card.approvalId) ?? false}
                   onDispatchTicket={onDispatchTicket}
@@ -7710,7 +7726,11 @@ export function BotWorkspace({
                     .filter((bot): bot is BotRosterItem => bot !== undefined)
                     .map((participant) => ({
                       id: participant.botId,
-                      bot: { id: participant.botId, name: participant.name },
+                      bot: {
+                        id: participant.botId,
+                        name: participant.name,
+                        avatarSeed: participant.avatarSeed,
+                      },
                       stage: "thinking",
                       status:
                         participant.status === "paused"

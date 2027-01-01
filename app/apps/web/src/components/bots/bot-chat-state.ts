@@ -640,7 +640,7 @@ export function resolveBotChatSpeaker(
     label,
     ownerId,
     isBot: true,
-    avatarSeed: matched?.avatarSeed ?? `${ownerId}:${label}`,
+    avatarSeed: matched?.avatarSeed?.trim() || ownerId,
   };
 }
 

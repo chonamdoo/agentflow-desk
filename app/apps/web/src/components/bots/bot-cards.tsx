@@ -185,6 +185,7 @@ export function safeAfHref(href?: string): string {
 
 export interface BotCardViewProps {
   card: BotCardItem;
+  avatarSeed?: string | null;
   onDispatchTicket: (ticket: CardTicketDispatch) => void;
   gateBlocked?: boolean;
   submitting?: boolean;
@@ -193,6 +194,7 @@ export interface BotCardViewProps {
 
 export function BotCardView({
   card,
+  avatarSeed,
   onDispatchTicket,
   gateBlocked = false,
   submitting = false,
@@ -247,7 +249,7 @@ export function BotCardView({
       >
         <header className="flex flex-wrap items-start gap-[var(--s2_5u)]">
           <BotAvatar
-            bot={{ botId: card.botId, name: card.botName }}
+            bot={{ botId: card.botId, name: card.botName, avatarSeed }}
             state={meta.characterState}
             size={30}
             ground="var(--s1, var(--card))"
@@ -381,7 +383,7 @@ export function BotCardView({
     >
       <header className="flex flex-wrap items-center gap-2.5">
         <BotAvatar
-          bot={{ botId: card.botId, name: card.botName }}
+          bot={{ botId: card.botId, name: card.botName, avatarSeed }}
           state={meta.characterState}
           size={30}
           ground="var(--s1, var(--card))"

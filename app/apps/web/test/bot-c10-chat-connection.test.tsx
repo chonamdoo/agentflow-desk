@@ -712,6 +712,16 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
         linkedRunId: "run-coding-998877",
         createdAt: t4,
       }),
+      makeMessage({
+        messageId: "m-legacy-running",
+        seq: 6,
+        role: "assistant",
+        botId: "bot-alpha",
+        phase: undefined,
+        isFinal: false,
+        statusCode: "running",
+        createdAt: t4 + 1,
+      }),
     ];
 
     renderWithClient(
@@ -761,6 +771,13 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     expect(
       screen.getByTestId("bot-chat-coding-non-promotion-m-resumed-done").textContent,
     ).toContain("run.done");
+
+    const running = screen.getByTestId("bot-chat-msg-m-legacy-running");
+    expect(running.textContent).toContain("진행 중");
+    expect(running.querySelector('[data-slot="bot-character"]')?.getAttribute("data-state")).toBe(
+      "WORKING",
+    );
+    expect(running.querySelectorAll('[data-slot="bot-character-pip"]')).toHaveLength(1);
 
     const primaryBot = bots[0];
     if (!primaryBot) throw new Error("expected primary bot");

@@ -16,11 +16,7 @@ import { QuestionCard } from "@/components/thread/cards/question-card";
 import { Markdown } from "@/components/thread/markdown";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge, type DsStatusTone } from "@/components/ui/badge";
-import {
-  BotCharacter,
-  type BotCharacterState,
-  type BotSilhouette,
-} from "@/components/ui/bot-character";
+import { BotCharacter, type BotCharacterState } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import type { DsIconName } from "@/components/ui/ds-icon";
@@ -173,7 +169,6 @@ export interface InboxKindMeta {
   opensOn: MessageKey;
   resolvesVia: MessageKey;
   botState: BotCharacterState;
-  silhouette: BotSilhouette;
 }
 
 export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
@@ -184,7 +179,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.pr_review",
     resolvesVia: "inbox.resolvesVia.pr_review",
     botState: "READY_TO_MERGE",
-    silhouette: "hex",
   },
   approval: {
     tone: "needs",
@@ -193,7 +187,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.approval",
     resolvesVia: "inbox.resolvesVia.approval",
     botState: "NEEDS_YOU",
-    silhouette: "hex",
   },
   spec_approval: {
     tone: "needs",
@@ -202,7 +195,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.spec_approval",
     resolvesVia: "inbox.resolvesVia.spec_approval",
     botState: "NEEDS_YOU",
-    silhouette: "circle",
   },
   question: {
     tone: "needs",
@@ -211,7 +203,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.question",
     resolvesVia: "inbox.resolvesVia.question",
     botState: "NEEDS_YOU",
-    silhouette: "circle",
   },
   triage: {
     tone: "needs",
@@ -220,7 +211,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.triage",
     resolvesVia: "inbox.resolvesVia.triage",
     botState: "NEEDS_YOU",
-    silhouette: "circle",
   },
   run_failed: {
     tone: "failed",
@@ -229,7 +219,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.run_failed",
     resolvesVia: "inbox.resolvesVia.run_failed",
     botState: "BLOCKED",
-    silhouette: "shield",
   },
   attach_failed: {
     tone: "failed",
@@ -238,7 +227,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.attach_failed",
     resolvesVia: "inbox.resolvesVia.attach_failed",
     botState: "BLOCKED",
-    silhouette: "shield",
   },
   attach_stalled: {
     tone: "needs",
@@ -247,7 +235,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.attach_stalled",
     resolvesVia: "inbox.resolvesVia.attach_stalled",
     botState: "NEEDS_YOU",
-    silhouette: "shield",
   },
   conflict: {
     tone: "refusal",
@@ -256,7 +243,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.conflict",
     resolvesVia: "inbox.resolvesVia.conflict",
     botState: "PAUSED",
-    silhouette: "tri",
   },
   setup_change: {
     tone: "refusal",
@@ -265,7 +251,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.setup_change",
     resolvesVia: "inbox.resolvesVia.setup_change",
     botState: "PAUSED",
-    silhouette: "tri",
   },
   cleanup_failed: {
     tone: "refusal",
@@ -274,7 +259,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.cleanup_failed",
     resolvesVia: "inbox.resolvesVia.cleanup_failed",
     botState: "PAUSED",
-    silhouette: "tri",
   },
   spot_check: {
     tone: "done",
@@ -283,7 +267,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.spot_check",
     resolvesVia: "inbox.resolvesVia.spot_check",
     botState: "READY_TO_MERGE",
-    silhouette: "hex",
   },
   automation_result: {
     tone: "idle",
@@ -292,7 +275,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.automation_result",
     resolvesVia: "inbox.resolvesVia.automation_result",
     botState: "IDLE",
-    silhouette: "cloud",
   },
   message: {
     tone: "idle",
@@ -301,7 +283,6 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     opensOn: "inbox.opensOn.message",
     resolvesVia: "inbox.resolvesVia.message",
     botState: "IDLE",
-    silhouette: "circle",
   },
 };
 
@@ -409,7 +390,6 @@ export function InboxEntry({
         <BotCharacter
           seed={item.sessionId ?? item.projectId ?? item.id}
           state={kindMeta.botState}
-          silhouette={kindMeta.silhouette}
           size={20}
           ground="bg"
         />
