@@ -311,6 +311,31 @@ fn web_template_testid(text: &str, after_open_brace: usize) -> Option<String> {
     (closed && pattern.contains('*')).then_some(pattern)
 }
 
+fn web_conditional_testids(text: &str, open_brace: usize) -> Vec<String> {
+    let Some(end) = skip_braced(text.as_bytes(), open_brace) else {
+        return Vec::new();
+    };
+    let expr = &text[open_brace + 1..end - 1];
+    let Some((_, choices)) = expr.rsplit_once('?') else {
+        return Vec::new();
+    };
+    let Some((when_true, when_false)) = choices.split_once(':') else {
+        return Vec::new();
+    };
+    let quoted = |choice: &str| {
+        choice
+            .trim()
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .filter(|id| !id.is_empty() && id.bytes().all(is_selector_byte))
+            .map(str::to_string)
+    };
+    match (quoted(when_true), quoted(when_false)) {
+        (Some(when_true), Some(when_false)) => vec![when_true, when_false],
+        _ => Vec::new(),
+    }
+}
+
 pub fn collect_citable_web_testids(repo_root: &Path) -> BTreeSet<String> {
     let web_root = repo_root.join("app").join("apps").join("web").join("src");
     let mut found = collect_web_testids(repo_root);
@@ -324,6 +349,10 @@ pub fn collect_citable_web_testids(repo_root: &Path) -> BTreeSet<String> {
         found.extend(
             text.match_indices("data-testid={")
                 .filter_map(|(at, open)| web_template_testid(&text, at + open.len())),
+        );
+        found.extend(
+            text.match_indices("data-testid={")
+                .flat_map(|(at, open)| web_conditional_testids(&text, at + open.len() - 1)),
         );
     }
     found
@@ -431,7 +460,7 @@ pub fn collect_gpui_ids(repo_root: &Path) -> BTreeSet<String> {
         "desk-pane-chat",
         "desk-pane-ops",
     ];
-    const GPUI_ID_WRAPPERS: [&str; 13] = [
+    const GPUI_ID_WRAPPERS: [&str; 14] = [
         "nara_header_tab",
         "render_work_item_draft_field",
         "render_toolbar_icon_button",
@@ -445,6 +474,7 @@ pub fn collect_gpui_ids(repo_root: &Path) -> BTreeSet<String> {
         "context_menu_scroll_container",
         "context_menu_item_styled",
         "render_page_button",
+        "render_modal_close_button",
     ];
     const GPUI_SECOND_ARG_ID_WRAPPERS: [&str; 2] = ["secondary_btn", "small_btn"];
     let crates_root = repo_root
