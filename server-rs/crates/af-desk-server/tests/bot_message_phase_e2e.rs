@@ -833,6 +833,8 @@ async fn a09_stop_route_and_setting_off_close_bot_restart_continues() {
         .as_str()
         .expect("mid")
         .to_string();
+    db.save_bot_turn_resume_meta(&pending_mid, &json!({ "unsupported": false }))
+        .expect("save resume meta");
     db.reconcile_orphaned_bot_messages_on_boot()
         .expect("reconcile pending");
     let (st, settings_reply) = fixture

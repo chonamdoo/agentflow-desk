@@ -9421,39 +9421,47 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     let mut pass1 = None;
     let mut tool_events = Vec::new();
     let mut awake_guard = None;
-    if matches!(turn.origin, BotChatOrigin::Direct) {
-        let unsupported = turn.visual_decision
-            || turn.delegation.is_some()
-            || turn.improvement_phase.is_some()
-            || turn.pinned_skill.is_some()
-            || !turn.pinned_skills.is_empty()
-            || !turn.attachments.is_empty()
-            || turn.material.is_some();
-        let requester_scope = turn
-            .requester_project_scope
-            .as_ref()
-            .map(|scope| match scope {
-                crate::recall_scope::RecallProjectScope::Unrestricted => {
-                    json!({ "kind": "unrestricted" })
-                }
-                crate::recall_scope::RecallProjectScope::Projects(ids) => {
-                    json!({ "kind": "projects", "ids": ids })
-                }
-            });
-        let meta = json!({
-            "unsupported": unsupported,
-            "targetProjectId": turn.target_project_id,
-            "effortOverride": turn.effort_override,
-            "modelSelection": turn.model_selection,
-            "requesterProjectScope": requester_scope,
-        });
-        let mid = turn.message_id.clone();
-        let _ = run_db(&runtime.db, move |db| {
-            db.save_bot_turn_resume_meta(&mid, &meta)
-        })
-        .await;
-    }
     let mut result: Result<BotTurnOutcome, CliTurnError> = async {
+        if matches!(turn.origin, BotChatOrigin::Direct) {
+            let unsupported = turn.visual_decision
+                || turn.delegation.is_some()
+                || turn.improvement_phase.is_some()
+                || turn.pinned_skill.is_some()
+                || !turn.pinned_skills.is_empty()
+                || turn.attachment_context.is_some()
+                || !turn.attachments.is_empty()
+                || turn.material.is_some();
+            let requester_scope = turn
+                .requester_project_scope
+                .as_ref()
+                .map(|scope| match scope {
+                    crate::recall_scope::RecallProjectScope::Unrestricted => {
+                        json!({ "kind": "unrestricted" })
+                    }
+                    crate::recall_scope::RecallProjectScope::Projects(ids) => {
+                        json!({ "kind": "projects", "ids": ids })
+                    }
+                });
+            let meta = json!({
+                "unsupported": unsupported,
+                "deepDrill": turn.is_deep_drill(),
+                "targetProjectId": turn.target_project_id,
+                "effortOverride": turn.effort_override,
+                "modelSelection": turn.model_selection,
+                "requesterProjectScope": requester_scope,
+            });
+            let mid = turn.message_id.clone();
+            run_db(&runtime.db, move |db| {
+                db.save_bot_turn_resume_meta(&mid, &meta)
+            })
+            .await
+            .map_err(|err| {
+                CliTurnError::new(
+                    "resume_meta_persist_failed",
+                    format!("Failed to persist bot turn resume metadata: {err}"),
+                )
+            })?;
+        }
         wait_for_turn_order(runtime, turn, cancel.as_deref_mut()).await?;
         let _permit =
             acquire_bot_turn_permit(runtime, turn, cancel.as_deref_mut(), &semaphore).await?;
@@ -9680,37 +9688,45 @@ pub fn claim_and_prepare_resumed_bot_message_turn(
     cut_message_id: &str,
     bot_id: &str,
 ) -> Result<BotChatTurn, DbError> {
-    let bot = db.get_bot(bot_id)?;
-    let placeholder = if is_deep_drill_bot(&bot) {
-        PASS1_PENDING
-    } else {
-        SINGLE_PASS_PENDING
+    let mut bot = db.get_bot(bot_id)?;
+    let Some(resume_meta) = db.load_bot_turn_resume_meta(cut_message_id)? else {
+        return Err(DbError::Conflict {
+            code: "unavailable",
+            message: "Missing resume metadata for cut bot turn".to_string(),
+        });
     };
-    let resume_meta = db.load_bot_turn_resume_meta(cut_message_id)?;
-    if resume_meta
-        .as_ref()
-        .and_then(|v| v.get("unsupported"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if resume_meta.get("unsupported").and_then(Value::as_bool) != Some(false) {
         return Err(DbError::Conflict {
             code: "unavailable",
             message: "Turn carries non-resumable context".to_string(),
         });
     }
+    if let Some(dd) = resume_meta.get("deepDrill").and_then(Value::as_bool)
+        && let Some(obj) = bot.as_object_mut()
+    {
+        let next_mode = if dd {
+            REWRITE_AND_EXECUTE
+        } else {
+            "single_pass"
+        };
+        obj.insert("executionMode".to_string(), json!(next_mode));
+        obj.insert("deepDrillOverride".to_string(), json!(dd));
+    }
+    let placeholder = if is_deep_drill_bot(&bot) {
+        PASS1_PENDING
+    } else {
+        SINGLE_PASS_PENDING
+    };
     let target_project_id = resume_meta
-        .as_ref()
-        .and_then(|v| v.get("targetProjectId"))
+        .get("targetProjectId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
     let effort_override = resume_meta
-        .as_ref()
-        .and_then(|v| v.get("effortOverride"))
+        .get("effortOverride")
         .and_then(Value::as_str)
         .map(ToString::to_string);
     let requester_project_scope = match resume_meta
-        .as_ref()
-        .and_then(|v| v.get("requesterProjectScope"))
+        .get("requesterProjectScope")
         .filter(|v| !v.is_null())
     {
         Some(val) => match val.get("kind").and_then(Value::as_str) {
@@ -9737,17 +9753,23 @@ pub fn claim_and_prepare_resumed_bot_message_turn(
         },
         None => None,
     };
-    let model_selection: Option<ChatTurnModel> = match resume_meta
-        .as_ref()
-        .and_then(|v| v.get("modelSelection"))
-        .filter(|v| !v.is_null())
-    {
-        Some(val) => Some(serde_json::from_value(val.clone())?),
-        None => None,
-    };
+    let model_selection: Option<ChatTurnModel> =
+        match resume_meta.get("modelSelection").filter(|v| !v.is_null()) {
+            Some(val) => Some(serde_json::from_value(val.clone())?),
+            None => None,
+        };
     let direct_cwd = match target_project_id.as_deref() {
         Some(pid) => match db.get_project(pid) {
-            Ok(proj) => Some(PathBuf::from(proj.path)).filter(|p| p.is_dir()),
+            Ok(proj) => {
+                if proj.kill_switch || proj.archived_at.is_some() {
+                    return Err(DbError::Conflict {
+                        code: "unavailable",
+                        message: "Target project for resumed bot turn is paused or archived"
+                            .to_string(),
+                    });
+                }
+                Some(PathBuf::from(proj.path)).filter(|p| p.is_dir())
+            }
             Err(DbError::NotFound { .. }) => {
                 return Err(DbError::Conflict {
                     code: "unavailable",
@@ -16051,6 +16073,115 @@ for line in sys.stdin:
         .await
         .expect("resolve projectless session cli");
         assert!(!projectless_session_cli.cli.project_ci_env);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumed_bot_turn_restores_deep_drill_and_rejects_missing_meta_or_paused_project() {
+        let dir = std::env::temp_dir().join(format!("af-bot-resume-r3-{}", uuid::Uuid::new_v4()));
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("open db");
+        let (proj, _) = db
+            .create_project(&json!({
+                "id": "p-r3",
+                "name": "Project R3",
+                "path": proj_dir.display().to_string(),
+                "kind": "local",
+            }))
+            .expect("create project");
+        db.create_bot(&json!({
+            "botId": "bot-r3-dd",
+            "slug": "bot-r3-dd",
+            "displayName": "Deep Bot",
+            "role": "연구 및 코드 분석",
+            "agentHarness": "codex",
+            "executionMode": "single_pass",
+            "projectId": proj.id,
+        }))
+        .expect("create bot");
+
+        let no_meta = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-r3-dd",
+                &json!({ "conversationId": "conv-r3-nometa", "content": "hi" }),
+                Some("생각 중…"),
+            )
+            .expect("turn");
+        let no_meta_mid = no_meta["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid");
+        let err = claim_and_prepare_resumed_bot_message_turn(&db, no_meta_mid, "bot-r3-dd")
+            .err()
+            .expect("missing meta must fail closed");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "unavailable",
+                ..
+            }
+        ));
+
+        let dd_turn = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-r3-dd",
+                &json!({ "conversationId": "conv-r3-dd", "content": "deep check" }),
+                Some("생각 중…"),
+            )
+            .expect("dd turn");
+        let dd_mid = dd_turn["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid");
+        db.save_bot_turn_resume_meta(
+            dd_mid,
+            &json!({
+                "unsupported": false,
+                "deepDrill": true,
+                "targetProjectId": proj.id,
+            }),
+        )
+        .expect("save dd meta");
+        db.reconcile_orphaned_bot_messages_on_boot()
+            .expect("reconcile dd");
+        let resumed = claim_and_prepare_resumed_bot_message_turn(&db, dd_mid, "bot-r3-dd")
+            .expect("claim dd resume");
+        assert!(resumed.is_deep_drill());
+        assert_eq!(resumed.target_project_id.as_deref(), Some(proj.id.as_str()));
+
+        db.save_bot_turn_resume_meta(
+            &resumed.message_id,
+            &json!({
+                "unsupported": false,
+                "deepDrill": true,
+                "targetProjectId": proj.id,
+            }),
+        )
+        .expect("save ks meta");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET kill_switch = 1 WHERE id = ?1",
+                [&proj.id],
+            )?;
+            Ok(())
+        })
+        .expect("pause target project");
+        let ks_err =
+            claim_and_prepare_resumed_bot_message_turn(&db, &resumed.message_id, "bot-r3-dd")
+                .err()
+                .expect("paused project must fail");
+        assert!(
+            matches!(
+                &ks_err,
+                DbError::Conflict {
+                    code: "unavailable",
+                    message,
+                } if message.contains("paused or archived")
+            ),
+            "unexpected error: {ks_err:?}"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

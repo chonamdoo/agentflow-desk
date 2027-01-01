@@ -61,10 +61,15 @@ impl DeskDb {
         cut_id: &str,
         reason: BotRestartContinueReason,
     ) -> Result<bool, DbError> {
+        let get_inbox = self.bots().deps.get_inbox_item;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                af_desk_db_bots::bot_restart_continue::close_pending_item_on_conn(
-                    tx, kind, cut_id, reason,
+                af_desk_db_bots::bot_restart_continue::close_pending_item_with_notice_on_conn(
+                    tx,
+                    kind,
+                    cut_id,
+                    reason,
+                    Some(get_inbox),
                 )
             })
         })
@@ -74,7 +79,16 @@ impl DeskDb {
         &self,
         reason: BotRestartContinueReason,
     ) -> Result<usize, DbError> {
-        self.with_conn(|conn| with_write_tx(conn, |tx| close_all_pending_on_conn(tx, reason)))
+        let get_inbox = self.bots().deps.get_inbox_item;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                af_desk_db_bots::bot_restart_continue::close_all_pending_with_notice_on_conn(
+                    tx,
+                    reason,
+                    Some(get_inbox),
+                )
+            })
+        })
     }
 
     pub fn claim_bot_message_continue(
@@ -142,12 +156,14 @@ impl DeskDb {
         message_id: &str,
         tool_events: &[serde_json::Value],
     ) -> Result<bool, DbError> {
+        let spill = self.bots().deps.spill_oversized_tool_events;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 af_desk_db_bots::bot_restart_continue::merge_tool_events_into_cancelled_bot_message_on_conn(
                     tx,
                     message_id,
                     tool_events,
+                    spill,
                 )
             })
         })

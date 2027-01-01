@@ -831,6 +831,8 @@ fn bot_restart_continue_direct_api_and_side_effect_intents_block_resume() {
         let mid = created["assistantMessage"]["messageId"]
             .as_str()
             .expect("mid");
+        db.save_bot_turn_resume_meta(mid, &json!({ "unsupported": false }))
+            .expect("save resume meta");
         seed_direct_api_reservation(&db, &bot_id, mid, status);
         db.reconcile_orphaned_bot_messages_on_boot()
             .expect("reconcile");
@@ -1056,6 +1058,8 @@ fn bot_restart_continue_start_limit_prefix_isolation_and_stop_guards() {
         .to_string();
 
     for step in 0..3 {
+        db.save_bot_turn_resume_meta(&current_mid, &json!({ "unsupported": false }))
+            .expect("save resume meta");
         db.reconcile_orphaned_bot_messages_on_boot()
             .expect("reconcile");
         db.with_conn(|conn| {
@@ -1095,6 +1099,8 @@ fn bot_restart_continue_start_limit_prefix_isolation_and_stop_guards() {
         )
         .expect("create turn");
     let mid_cut = c2["assistantMessage"]["messageId"].as_str().expect("mid");
+    db.save_bot_turn_resume_meta(mid_cut, &json!({ "unsupported": false }))
+        .expect("save resume meta");
     db.reconcile_orphaned_bot_messages_on_boot()
         .expect("reconcile");
     db.with_conn(|conn| {
@@ -1149,6 +1155,8 @@ fn bot_restart_continue_round2_guards() {
         .as_str()
         .expect("mid")
         .to_string();
+    db.save_bot_turn_resume_meta(&mid, &json!({ "unsupported": false }))
+        .expect("save resume meta");
     db.reconcile_orphaned_bot_messages_on_boot()
         .expect("reconcile");
     let claimed = db
@@ -1343,6 +1351,8 @@ fn bot_restart_continue_round2_guards() {
         Ok(())
     })
     .expect("seed cut-1");
+    db.save_bot_turn_resume_meta("cut-1", &json!({ "unsupported": false }))
+        .expect("save resume meta cut-1");
     db.reconcile_orphaned_bot_messages_on_boot()
         .expect("reconcile cut-1");
     db.with_conn(|conn| {
@@ -1566,6 +1576,8 @@ fn bot_restart_continue_round2_guards() {
         Ok(())
     })
     .expect("seed purge conv");
+    db.save_bot_turn_resume_meta("a-p-1", &json!({ "unsupported": false }))
+        .expect("save resume meta a-p-1");
     db.reconcile_orphaned_bot_messages_on_boot()
         .expect("reconcile purge conv");
     db.enqueue_bot_conversation_purge("bot-r2", "conv-r2-purge")
@@ -1580,4 +1592,409 @@ fn bot_restart_continue_round2_guards() {
         })
         .expect("purge reason");
     assert_eq!(purge_reason.as_deref(), Some("stopped"));
+}
+
+#[test]
+fn bot_restart_continue_round3_guards() {
+    let db = open_test_db();
+    seed_bot_with_provider(&db, "bot-r3", "claude");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_watch_cursors
+             (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json,
+              consecutive_errors, watch_disabled, updated_at)
+             VALUES ('w-r3', 'bot-r3', 'bot-r3:rt-r3', 0, 0, '{\"name\":\"R3\"}', 0, 0, 1000)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed routine r3");
+
+    let done_run = db
+        .create_bot_run(
+            "bot-r3",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r3:rt-r3",
+                "workflowId": "wf-r3-done",
+                "state": "RUNNING",
+                "prompt": "finish workflow",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create done wf run");
+    let done_run_id = done_run["runId"].as_str().expect("runId");
+    let done_wf_id = done_run["workflowRunId"].as_str().expect("wfRunId");
+    let done_msg = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-r3",
+            &json!({
+                "conversationId": "conv-r3-done",
+                "clientMessageId": format!("routine:bot-r3:rt-r3:{done_run_id}"),
+                "content": "finish workflow",
+            }),
+            Some("done text"),
+        )
+        .expect("done msg");
+    let done_mid = done_msg["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_chat_messages SET phase = 'done' WHERE message_id = ?1",
+            [done_mid],
+        )?;
+        Ok(())
+    })
+    .expect("mark msg done");
+    db.reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile done wf routine");
+    let (done_wf_status, done_wf_completed, done_wf_steps, done_wf_seq): (String, i64, i64, i64) =
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status, completed_steps, step_count, state_seq FROM workflow_runs WHERE workflow_run_id = ?1",
+                [done_wf_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .expect("read done wf");
+    assert_eq!(done_wf_status, "SUCCEEDED");
+    assert_eq!(done_wf_completed, done_wf_steps);
+    assert!(done_wf_seq >= 2);
+
+    let ext_run = db
+        .create_bot_run(
+            "bot-r3",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r3:rt-r3",
+                "workflowId": "wf-r3-ext",
+                "state": "RUNNING",
+                "prompt": "ext effect wf",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create ext wf run");
+    let ext_run_id = ext_run["runId"].as_str().expect("runId");
+    let ext_wf_id = ext_run["workflowRunId"].as_str().expect("wfRunId");
+    seed_direct_api_reservation(&db, "bot-r3", ext_run_id, "SETTLED");
+    db.reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile ext wf routine");
+    let ext_wf_status: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM workflow_runs WHERE workflow_run_id = ?1",
+                [ext_wf_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("read ext wf");
+    assert_eq!(ext_wf_status, "NEEDS_YOU");
+
+    let sess_msg = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-r3",
+            &json!({
+                "conversationId": "conv-r3-sess",
+                "clientMessageId": "session-s1-t1",
+                "content": "@bot-r3 check",
+            }),
+            Some("생각 중…"),
+        )
+        .expect("session mention msg");
+    let sess_mid = sess_msg["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid");
+    db.save_bot_turn_resume_meta(sess_mid, &json!({ "unsupported": false }))
+        .expect("save meta even if session");
+    let no_meta_msg = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-r3",
+            &json!({
+                "conversationId": "conv-r3-nometa",
+                "content": "missing meta",
+            }),
+            Some("생각 중…"),
+        )
+        .expect("no meta msg");
+    let no_meta_mid = no_meta_msg["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid");
+    db.reconcile_orphaned_bot_messages_on_boot()
+        .expect("reconcile allowlist");
+    let sess_count: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
+                [sess_mid],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("sess count");
+    assert_eq!(sess_count, 0, "session-% @bot message must be excluded");
+    let (nm_state, nm_reason): (String, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state, reason FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
+                [no_meta_mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("no meta row");
+    assert_eq!(nm_state, "closed");
+    assert_eq!(nm_reason.as_deref(), Some("unavailable"));
+
+    let stop_rt = db
+        .create_bot_run(
+            "bot-r3",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r3:rt-r3",
+                "workflowId": "wf-r3-stop",
+                "state": "RUNNING",
+                "prompt": "stop me",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create stop rt");
+    let stop_rt_id = stop_rt["runId"].as_str().expect("runId");
+    let stop_wf_id = stop_rt["workflowRunId"].as_str().expect("wfRunId");
+    db.upsert_bot_chat_turn_with_initial_content(
+        "bot-r3",
+        &json!({
+            "conversationId": "conv-r3-stop-rt",
+            "clientMessageId": format!("routine:bot-r3:rt-r3:{stop_rt_id}"),
+            "content": "stop me",
+        }),
+        Some("생각 중…"),
+    )
+    .expect("stop rt msg");
+    db.stop_open_bot_conversation_turns("bot-r3", "conv-r3-stop-rt")
+        .expect("stop routine conv");
+    let (stop_wf_st, open_steps, stop_flag): (String, i64, i64) = db
+        .with_conn(|conn| {
+            let wf_st: String = conn.query_row(
+                "SELECT status FROM workflow_runs WHERE workflow_run_id = ?1",
+                [stop_wf_id],
+                |r| r.get(0),
+            )?;
+            let steps: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM bot_run_steps WHERE run_id = ?1 AND ended_at IS NULL",
+                [stop_rt_id],
+                |r| r.get(0),
+            )?;
+            let flag: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                [format!("routine_run_input:{stop_rt_id}")],
+                |r| r.get(0),
+            )?;
+            Ok((wf_st, steps, flag))
+        })
+        .expect("check stop rt cleanup");
+    assert_eq!(stop_wf_st, "CANCELLED");
+    assert_eq!(open_steps, 0);
+    assert_eq!(stop_flag, 0);
+
+    let promo_cut = db
+        .create_bot_run(
+            "bot-r3",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r3:rt-r3",
+                "workflowId": "wf-r3-promo",
+                "state": "RUNNING",
+                "prompt": "promote check",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create promo cut");
+    let promo_cut_id = promo_cut["runId"].as_str().expect("runId");
+    db.reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile promo cut");
+    let promo_resumed_id: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT resumed_id FROM bot_restart_continues WHERE kind = 'routine_run' AND cut_id = ?1",
+                [promo_cut_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("promo resumed id");
+    assert!(
+        !db.try_promote_queued_bot_run("bot-r3", "bot-r3:rt-r3", &promo_resumed_id)
+            .expect("try promote pending restart"),
+        "pending restart routine must not be promoted by generic scheduler"
+    );
+    let (step_se, step_cls): (i64, String) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT side_effect, action_class FROM bot_run_steps WHERE run_id = ?1 AND seq = 1",
+                [&promo_resumed_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("resumed step metadata");
+    assert_eq!(step_se, 1);
+    assert_eq!(step_cls, "write_external");
+    let claimed_promo = db
+        .claim_routine_run_continue(promo_cut_id)
+        .expect("claim promo routine");
+    let (promo_step_st, promo_step_started, promo_wf_st): (String, Option<i64>, String) = db
+        .with_conn(|conn| {
+            let (st, started): (String, Option<i64>) = conn.query_row(
+                "SELECT state, started_at FROM bot_run_steps WHERE run_id = ?1 AND seq = 1",
+                [&claimed_promo.run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let wf_st: String = conn.query_row(
+                "SELECT status FROM workflow_runs WHERE workflow_run_id = ?1",
+                [claimed_promo.workflow_run_id.as_deref().expect("wf id")],
+                |r| r.get(0),
+            )?;
+            Ok((st, started, wf_st))
+        })
+        .expect("check promoted state");
+    assert_eq!(promo_step_st, "gated");
+    assert!(promo_step_started.is_some());
+    assert_eq!(promo_wf_st, "RUNNING");
+    db.finish_bot_run(&claimed_promo.run_id, "DONE", None)
+        .expect("finish promo");
+
+    for _ in 0..2 {
+        let f_run = db
+            .create_bot_run(
+                "bot-r3",
+                &json!({
+                    "domain": "custom",
+                    "routineId": "bot-r3:rt-r3",
+                    "state": "RUNNING",
+                    "prompt": "fail streak",
+                }),
+                af_desk_db::UsageInitiatorKind::OwnerRoutine,
+            )
+            .expect("fail run");
+        let f_id = f_run["runId"].as_str().expect("runId");
+        db.finish_bot_run(f_id, "FAILED", Some("boom"))
+            .expect("finish fail");
+    }
+    let third_cut = db
+        .create_bot_run(
+            "bot-r3",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r3:rt-r3",
+                "workflowId": "wf-r3-close-wait",
+                "state": "RUNNING",
+                "prompt": "third fail cut",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("third cut");
+    let third_cut_id = third_cut["runId"].as_str().expect("runId");
+    db.reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile third cut");
+    let third_resumed_id: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT resumed_id FROM bot_restart_continues WHERE kind = 'routine_run' AND cut_id = ?1",
+                [third_cut_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("third resumed id");
+    let third_wf_id: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT json_extract(payload_json, '$.workflowRunId') FROM bot_run_events WHERE run_id = ?1 AND seq = 1",
+                [&third_resumed_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("third wf id");
+    assert!(
+        db.close_bot_restart_continue(
+            af_desk_db::bot_restart_continue::BotRestartKind::RoutineRun,
+            third_cut_id,
+            af_desk_db::bot_restart_continue::BotRestartContinueReason::AccountChanged,
+        )
+        .expect("close waiting resume with notice")
+    );
+    let (closed_wf_st, closed_steps, closed_flag, inbox_cnt): (String, i64, i64, i64) = db
+        .with_conn(|conn| {
+            let wf_st: String = conn.query_row(
+                "SELECT status FROM workflow_runs WHERE workflow_run_id = ?1",
+                [&third_wf_id],
+                |r| r.get(0),
+            )?;
+            let steps: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM bot_run_steps WHERE run_id = ?1 AND ended_at IS NULL",
+                [&third_resumed_id],
+                |r| r.get(0),
+            )?;
+            let flag: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                [format!("routine_run_input:{third_resumed_id}")],
+                |r| r.get(0),
+            )?;
+            let inbox: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM inbox_items WHERE id LIKE 'routine-failed:%'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((wf_st, steps, flag, inbox))
+        })
+        .expect("check closed waiting run and notice");
+    assert_eq!(closed_wf_st, "CANCELLED");
+    assert_eq!(closed_steps, 0);
+    assert_eq!(closed_flag, 0);
+    assert_eq!(
+        inbox_cnt, 1,
+        "deferred notice must fire when non-user closed"
+    );
+
+    let secret_msg = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-r3",
+            &json!({ "conversationId": "conv-r3-sec", "content": "hi" }),
+            Some("생각 중…"),
+        )
+        .expect("secret msg");
+    let secret_mid = secret_msg["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("mid");
+    db.stop_open_bot_conversation_turns("bot-r3", "conv-r3-sec")
+        .expect("stop secret msg");
+    assert!(
+        db.merge_tool_events_into_cancelled_bot_message(
+            secret_mid,
+            &[json!({ "type": "tool_call", "apiKey": "sk-proj-1234567890abcdefghijklmnop" })],
+        )
+        .is_err(),
+        "merge_tool_events_into_cancelled_bot_message must reject secrets"
+    );
+
+    let estop_rt = db
+        .create_bot_run(
+            "bot-r3",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r3:rt-r3",
+                "state": "RUNNING",
+                "prompt": "estop secret prompt",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("estop rt");
+    let estop_rt_id = estop_rt["runId"].as_str().expect("runId");
+    db.set_estop(true).expect("estop on");
+    let estop_flag: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                [format!("routine_run_input:{estop_rt_id}")],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("estop flag");
+    assert_eq!(estop_flag, 0);
 }

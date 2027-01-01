@@ -288,7 +288,7 @@ fn inspect_opt_text_clean(opt: Option<&str>) -> Result<(), DbError> {
     Ok(())
 }
 
-fn inspect_json_str_clean(raw: &str) -> Result<(), DbError> {
+pub(crate) fn inspect_json_str_clean(raw: &str) -> Result<(), DbError> {
     check_secret_verdict(inspect_json_for_persistence(raw))
 }
 
@@ -3138,11 +3138,25 @@ impl BotsDb<'_> {
                         "UPDATE bots SET state = 'estopped', updated_at = ?1 WHERE state = 'active'",
                         [now],
                     )?;
+                    let mut estop_run_stmt = tx.prepare(
+                        "SELECT run_id FROM bot_runs \
+                         WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
+                    )?;
+                    let estop_run_ids: Vec<String> = estop_run_stmt
+                        .query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    drop(estop_run_stmt);
                     tx.execute(
                         "UPDATE bot_runs SET state = 'ESTOPPED', updated_at = ?1, finished_at = COALESCE(finished_at, ?1) \
                          WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
                         [now],
                     )?;
+                    for run_id in estop_run_ids {
+                        tx.execute(
+                            "DELETE FROM desk_flags WHERE key = ?1",
+                            [format!("routine_run_input:{run_id}")],
+                        )?;
+                    }
                     crate::bot_restart_continue::close_open_bot_messages_on_estop_on_conn(tx)?;
                     tx.execute(
                         "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
@@ -4466,6 +4480,10 @@ impl BotsDb<'_> {
                 "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 WHERE run_id = ?1",
                 params![row_run_id, now],
             );
+            tx.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [format!("routine_run_input:{row_run_id}")],
+            )?;
             let _ = tx.execute(
                 "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 WHERE approval_id = ?1 AND status = 'waiting'",
                 params![aid, now],
@@ -8492,6 +8510,10 @@ impl BotsDb<'_> {
                      WHERE run_id = ?1 AND ended_at IS NULL",
                     params![run_id, now],
                 )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [format!("routine_run_input:{run_id}")],
+                )?;
                 if config_matches {
                     let fallback_state = if watch_disabled { "paused" } else { "enabled" };
                     tx.execute(
@@ -8704,6 +8726,10 @@ impl BotsDb<'_> {
                     "UPDATE bot_run_steps SET state = 'failed', ended_at = COALESCE(ended_at, ?2) \
                      WHERE run_id = ?1 AND ended_at IS NULL",
                     params![run_id, now],
+                )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [format!("routine_run_input:{run_id}")],
                 )?;
                 let (run_state, bot_event_type) = if reach_needs_you {
                     tx.execute(
@@ -8993,6 +9019,12 @@ impl BotsDb<'_> {
                         "SELECT run_id FROM bot_runs \
                          WHERE bot_id = ?1 AND routine_id = ?2 \
                            AND finished_at IS NULL AND state = 'QUEUED' \
+                           AND NOT EXISTS ( \
+                               SELECT 1 FROM bot_restart_continues brc \
+                               WHERE brc.kind = 'routine_run' \
+                                 AND brc.resumed_id = bot_runs.run_id \
+                                 AND brc.state = 'pending' \
+                           ) \
                          ORDER BY created_at ASC, rowid ASC LIMIT 1",
                         params![bot_id, canonical_rid],
                         |r| r.get(0),
@@ -12103,7 +12135,7 @@ pub(crate) fn resolve_trusted_linked_workflow_run_on_conn(
     )))
 }
 
-fn finalize_linked_workflow_runs_on_conn(
+pub(crate) fn finalize_linked_workflow_runs_on_conn(
     conn: &Connection,
     bot_id: &str,
     bot_run_id: &str,

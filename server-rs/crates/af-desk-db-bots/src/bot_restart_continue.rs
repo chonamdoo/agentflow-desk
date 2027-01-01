@@ -5,9 +5,11 @@ use af_desk_db_core::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::GetInboxItemFn;
 use crate::read_bots::stored_provider_preference_on_conn;
 use crate::write_bots::{
     ScheduleUpdatedEvent, append_bot_run_event_on_conn, append_schedule_updated_on_conn,
+    finalize_linked_workflow_runs_on_conn, inspect_json_str_clean,
     load_routine_cursor_meta_on_conn, resolve_trusted_linked_workflow_run_on_conn,
 };
 
@@ -559,6 +561,7 @@ pub(crate) fn is_non_resumable_internal_message_on_conn(
                    u.client_message_id LIKE 'routine:%' \
                    OR u.client_message_id LIKE 'impr:rev:%' \
                    OR u.client_message_id LIKE 'impr:prop:%' \
+                   OR u.client_message_id LIKE 'session-%' \
                ) \
          )",
         params![conversation_id, assistant_seq],
@@ -672,6 +675,7 @@ pub fn merge_tool_events_into_cancelled_bot_message_on_conn(
     conn: &Connection,
     message_id: &str,
     tool_events: &[Value],
+    spill_oversized_tool_events: crate::SpillOversizedToolEventsFn,
 ) -> Result<bool, DbError> {
     if tool_events.is_empty() {
         return Ok(false);
@@ -707,7 +711,9 @@ pub fn merge_tool_events_into_cancelled_bot_message_on_conn(
         }
     }
     preserve_external_mcp_markers(existing_json.as_deref(), &mut merged);
+    spill_oversized_tool_events(conn, "bot_chat_message", message_id, &mut merged)?;
     let encoded = serde_json::to_string(&merged)?;
+    inspect_json_str_clean(&encoded)?;
     let changed = conn.execute(
         "UPDATE bot_chat_messages SET tool_events_json = ?2 \
          WHERE message_id = ?1 AND role = 'assistant' AND phase = 'failed' AND reason_code = ?3",
@@ -734,25 +740,94 @@ pub fn merge_tool_events_into_cancelled_bot_message_on_conn(
     Ok(true)
 }
 
+fn close_routine_run_rows_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    run_id: &str,
+    target_state: &str,
+    reason_code: &str,
+    now_ms: i64,
+) -> Result<bool, DbError> {
+    let changed = conn.execute(
+        "UPDATE bot_runs SET state = ?2, updated_at = ?3, finished_at = COALESCE(finished_at, ?3) \
+         WHERE run_id = ?1 AND bot_id = ?4 AND finished_at IS NULL \
+           AND state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
+        params![run_id, target_state, now_ms, bot_id],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let step_state = if target_state == "NEEDS_YOU" {
+        "failed"
+    } else {
+        "skipped"
+    };
+    conn.execute(
+        "UPDATE bot_run_steps SET state = ?2, ended_at = COALESCE(ended_at, ?3) \
+         WHERE run_id = ?1 AND ended_at IS NULL",
+        params![run_id, step_state, now_ms],
+    )?;
+    finalize_linked_workflow_runs_on_conn(conn, bot_id, run_id, target_state, now_ms)?;
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key = ?1",
+        [format!("routine_run_input:{run_id}")],
+    )?;
+    let bot_event = if target_state == "NEEDS_YOU" {
+        "bot.run.needs_you"
+    } else {
+        "bot.run.cancelled"
+    };
+    append_bot_run_event_on_conn(
+        conn,
+        run_id,
+        bot_event,
+        &json!({
+            "runId": run_id,
+            "botId": bot_id,
+            "state": target_state,
+            "reason": reason_code,
+        }),
+        Some(now_ms),
+    )?;
+    Ok(true)
+}
+
 fn close_waiting_queued_run_on_conn(
     conn: &Connection,
+    bot_id: &str,
+    routine_id: Option<&str>,
     resumed_run_id: &str,
     reason: BotRestartContinueReason,
     now_ms: i64,
+    get_inbox_item: Option<GetInboxItemFn>,
 ) -> Result<(), DbError> {
     let next_state = match reason {
         BotRestartContinueReason::ExternalEffect => "NEEDS_YOU",
         _ => "CANCELLED",
     };
-    conn.execute(
-        "UPDATE bot_runs SET state = ?2, updated_at = ?3, finished_at = ?3 \
-         WHERE run_id = ?1 AND state = 'QUEUED' AND finished_at IS NULL",
-        params![resumed_run_id, next_state, now_ms],
+    close_routine_run_rows_on_conn(
+        conn,
+        bot_id,
+        resumed_run_id,
+        next_state,
+        reason.as_str(),
+        now_ms,
     )?;
-    conn.execute(
-        "DELETE FROM desk_flags WHERE key = ?1",
-        [format!("routine_run_input:{resumed_run_id}")],
-    )?;
+    if let Some(get_inbox) = get_inbox_item
+        && let Some(rid) = routine_id
+        && !matches!(
+            reason,
+            BotRestartContinueReason::Stopped | BotRestartContinueReason::ExternalEffect
+        )
+    {
+        crate::routine_failure_notice::notify_on_conn(
+            conn,
+            bot_id,
+            rid,
+            Some("서버가 다시 켜져서 실행이 끊겼어요."),
+            get_inbox,
+        )?;
+    }
     Ok(())
 }
 
@@ -761,22 +836,25 @@ fn close_matching_pending_on_conn(
     where_sql: &str,
     bind_values: &[&dyn rusqlite::ToSql],
     reason: BotRestartContinueReason,
+    get_inbox_item: Option<GetInboxItemFn>,
 ) -> Result<usize, DbError> {
     if !has_table(conn, "bot_restart_continues")? {
         return Ok(0);
     }
     let now_ms = now_millis();
     let select_sql = format!(
-        "SELECT kind, cut_id, resumed_id FROM bot_restart_continues \
+        "SELECT kind, cut_id, resumed_id, bot_id, routine_id FROM bot_restart_continues \
          WHERE state = 'pending' AND ({where_sql})"
     );
     let mut stmt = conn.prepare(&select_sql)?;
-    let rows: Vec<(String, String, Option<String>)> = stmt
-        .query_map(bind_values, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let rows: Vec<(String, String, Option<String>, String, Option<String>)> = stmt
+        .query_map(bind_values, |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     let mut closed = 0usize;
-    for (kind, cut_id, resumed_id) in rows {
+    for (kind, cut_id, resumed_id, bot_id, routine_id) in rows {
         let changed = conn.execute(
             "UPDATE bot_restart_continues SET state = 'closed', reason = ?3 \
              WHERE kind = ?1 AND cut_id = ?2 AND state = 'pending'",
@@ -787,7 +865,15 @@ fn close_matching_pending_on_conn(
             if kind == BotRestartKind::RoutineRun.as_str()
                 && let Some(rid) = resumed_id.as_deref()
             {
-                close_waiting_queued_run_on_conn(conn, rid, reason, now_ms)?;
+                close_waiting_queued_run_on_conn(
+                    conn,
+                    &bot_id,
+                    routine_id.as_deref(),
+                    rid,
+                    reason,
+                    now_ms,
+                    get_inbox_item,
+                )?;
             }
         }
     }
@@ -799,7 +885,13 @@ pub fn close_pending_for_conversation_on_conn(
     conversation_id: &str,
     reason: BotRestartContinueReason,
 ) -> Result<usize, DbError> {
-    close_matching_pending_on_conn(conn, "conversation_id = ?1", &[&conversation_id], reason)
+    close_matching_pending_on_conn(
+        conn,
+        "conversation_id = ?1",
+        &[&conversation_id],
+        reason,
+        None,
+    )
 }
 
 pub fn close_pending_for_bot_on_conn(
@@ -807,7 +899,7 @@ pub fn close_pending_for_bot_on_conn(
     bot_id: &str,
     reason: BotRestartContinueReason,
 ) -> Result<usize, DbError> {
-    close_matching_pending_on_conn(conn, "bot_id = ?1", &[&bot_id], reason)
+    close_matching_pending_on_conn(conn, "bot_id = ?1", &[&bot_id], reason, None)
 }
 
 pub fn close_pending_for_routine_on_conn(
@@ -821,6 +913,7 @@ pub fn close_pending_for_routine_on_conn(
         "kind = 'routine_run' AND bot_id = ?1 AND routine_id = ?2",
         &[&bot_id, &routine_id],
         reason,
+        None,
     )
 }
 
@@ -836,35 +929,45 @@ pub fn close_pending_for_project_on_conn(
             "EXISTS(SELECT 1 FROM desk_flags f WHERE f.key = 'bot_project_id:' || bot_restart_continues.bot_id AND f.value = ?1)",
             &[&pid],
             reason,
+            None,
         ),
     }
+}
+
+pub fn close_all_pending_with_notice_on_conn(
+    conn: &Connection,
+    reason: BotRestartContinueReason,
+    get_inbox_item: Option<GetInboxItemFn>,
+) -> Result<usize, DbError> {
+    close_matching_pending_on_conn(conn, "1 = 1", &[], reason, get_inbox_item)
 }
 
 pub fn close_all_pending_on_conn(
     conn: &Connection,
     reason: BotRestartContinueReason,
 ) -> Result<usize, DbError> {
-    close_matching_pending_on_conn(conn, "1 = 1", &[], reason)
+    close_all_pending_with_notice_on_conn(conn, reason, None)
 }
 
-pub fn close_pending_item_on_conn(
+pub fn close_pending_item_with_notice_on_conn(
     conn: &Connection,
     kind: BotRestartKind,
     cut_id: &str,
     reason: BotRestartContinueReason,
+    get_inbox_item: Option<GetInboxItemFn>,
 ) -> Result<bool, DbError> {
     if !has_table(conn, "bot_restart_continues")? {
         return Ok(false);
     }
-    let resumed_id: Option<Option<String>> = conn
+    let row: Option<(Option<String>, String, Option<String>)> = conn
         .query_row(
-            "SELECT resumed_id FROM bot_restart_continues \
+            "SELECT resumed_id, bot_id, routine_id FROM bot_restart_continues \
              WHERE kind = ?1 AND cut_id = ?2 AND state = 'pending'",
             params![kind.as_str(), cut_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some(resumed_id) = resumed_id else {
+    let Some((resumed_id, bot_id, routine_id)) = row else {
         return Ok(false);
     };
     let changed = conn.execute(
@@ -876,9 +979,26 @@ pub fn close_pending_item_on_conn(
         && kind == BotRestartKind::RoutineRun
         && let Some(rid) = resumed_id.as_deref()
     {
-        close_waiting_queued_run_on_conn(conn, rid, reason, now_millis())?;
+        close_waiting_queued_run_on_conn(
+            conn,
+            &bot_id,
+            routine_id.as_deref(),
+            rid,
+            reason,
+            now_millis(),
+            get_inbox_item,
+        )?;
     }
     Ok(changed > 0)
+}
+
+pub fn close_pending_item_on_conn(
+    conn: &Connection,
+    kind: BotRestartKind,
+    cut_id: &str,
+    reason: BotRestartContinueReason,
+) -> Result<bool, DbError> {
+    close_pending_item_with_notice_on_conn(conn, kind, cut_id, reason, None)
 }
 
 pub fn close_open_bot_messages_on_estop_on_conn(conn: &Connection) -> Result<usize, DbError> {
@@ -993,22 +1113,20 @@ pub fn stop_open_bot_conversation_turns_on_conn(
                 && let Some((_, run_id)) = rest.rsplit_once(':')
                 && !run_id.trim().is_empty()
             {
-                let updated_run = conn.execute(
-                    "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = COALESCE(finished_at, ?2) \
-                     WHERE run_id = ?1 AND bot_id = ?3 AND finished_at IS NULL \
-                       AND state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
-                    params![run_id, now_ms, bot_id],
-                )?;
-                if updated_run > 0 {
-                    conn.execute(
-                        "DELETE FROM desk_flags WHERE key = ?1",
-                        [format!("routine_run_input:{run_id}")],
-                    )?;
+                if close_routine_run_rows_on_conn(
+                    conn,
+                    bot_id,
+                    run_id,
+                    "CANCELLED",
+                    TURN_CANCELLED_REASON,
+                    now_ms,
+                )? {
                     let _ = close_matching_pending_on_conn(
                         conn,
                         "kind = 'routine_run' AND (cut_id = ?1 OR resumed_id = ?1)",
                         &[&run_id],
                         BotRestartContinueReason::Stopped,
+                        None,
                     )?;
                 }
             }
@@ -1137,11 +1255,9 @@ pub fn reconcile_open_bot_messages_with_restart_on_conn(
             binding_id.as_deref(),
         )?;
         let resume_meta = load_bot_turn_resume_meta_on_conn(conn, &msg_id)?;
-        let unsupported_meta = resume_meta
+        let resumable_meta = resume_meta
             .as_ref()
-            .and_then(|v| v.get("unsupported"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .is_some_and(|v| v.get("unsupported").and_then(Value::as_bool) == Some(false));
         let starts = prior_starts_for_bot_message_on_conn(conn, &msg_id)?;
         let (provider, account_id) = bot_provider_and_account_on_conn(conn, &bot_id)?;
         let estop_epoch = estop_epoch_on_conn(conn)?;
@@ -1159,7 +1275,7 @@ pub fn reconcile_open_bot_messages_with_restart_on_conn(
             Some(BotRestartContinueReason::StartLimit)
         } else if !restart_enabled {
             Some(BotRestartContinueReason::SettingOff)
-        } else if is_direct_api_bot || unsupported_meta {
+        } else if is_direct_api_bot || !resumable_meta {
             Some(BotRestartContinueReason::Unavailable)
         } else {
             None
@@ -1226,20 +1342,7 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
             params![run_id, now_ms],
         )?;
         cleanup_routine_boot_side_rows(tx, bot_id, run_id, now_ms)?;
-        if let Some((wf_run_id, _, wf_status, wf_seq)) =
-            resolve_trusted_linked_workflow_run_on_conn(
-                tx,
-                bot_id,
-                run_id,
-                &["RUNNING", "PENDING"],
-            )?
-        {
-            tx.execute(
-                "UPDATE workflow_runs SET status = 'DONE', state_seq = state_seq + 1, updated_at = ?5 \
-                 WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
-                params![wf_run_id, bot_id, wf_status, wf_seq, now_ms],
-            )?;
-        }
+        finalize_linked_workflow_runs_on_conn(tx, bot_id, run_id, "DONE", now_ms)?;
         append_schedule_updated_on_conn(
             tx,
             &ScheduleUpdatedEvent {
@@ -1266,20 +1369,7 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
             params![run_id, now_ms],
         )?;
         cleanup_routine_boot_side_rows(tx, bot_id, run_id, now_ms)?;
-        if let Some((wf_run_id, _, wf_status, wf_seq)) =
-            resolve_trusted_linked_workflow_run_on_conn(
-                tx,
-                bot_id,
-                run_id,
-                &["RUNNING", "PENDING"],
-            )?
-        {
-            tx.execute(
-                "UPDATE workflow_runs SET status = 'FAILED', state_seq = state_seq + 1, updated_at = ?5 \
-                 WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
-                params![wf_run_id, bot_id, wf_status, wf_seq, now_ms],
-            )?;
-        }
+        finalize_linked_workflow_runs_on_conn(tx, bot_id, run_id, "FAILED", now_ms)?;
         append_schedule_updated_on_conn(
             tx,
             &ScheduleUpdatedEvent {
@@ -1337,20 +1427,7 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
             )?;
         }
         cleanup_routine_boot_side_rows(tx, bot_id, run_id, now_ms)?;
-        if let Some((wf_run_id, _, wf_status, wf_seq)) =
-            resolve_trusted_linked_workflow_run_on_conn(
-                tx,
-                bot_id,
-                run_id,
-                &["RUNNING", "PENDING"],
-            )?
-        {
-            tx.execute(
-                "UPDATE workflow_runs SET status = 'FAILED', state_seq = state_seq + 1, updated_at = ?5 \
-                 WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
-                params![wf_run_id, bot_id, wf_status, wf_seq, now_ms],
-            )?;
-        }
+        finalize_linked_workflow_runs_on_conn(tx, bot_id, run_id, "NEEDS_YOU", now_ms)?;
         if has_table_restart {
             let (provider, account_id) = bot_provider_and_account_on_conn(tx, bot_id)?;
             tx.execute(
@@ -1504,15 +1581,7 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
         )?;
     }
     cleanup_routine_boot_side_rows(tx, bot_id, run_id, now_ms)?;
-    if let Some((wf_run_id, _, wf_status, wf_seq)) =
-        resolve_trusted_linked_workflow_run_on_conn(tx, bot_id, run_id, &["RUNNING", "PENDING"])?
-    {
-        tx.execute(
-            "UPDATE workflow_runs SET status = 'FAILED', state_seq = state_seq + 1, updated_at = ?5 \
-             WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
-            params![wf_run_id, bot_id, wf_status, wf_seq, now_ms],
-        )?;
-    }
+    finalize_linked_workflow_runs_on_conn(tx, bot_id, run_id, "FAILED", now_ms)?;
     let mut fail_payload = json!({
         "runId": run_id,
         "botId": bot_id,
@@ -1624,15 +1693,20 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
                     )?;
                     let step_id = new_uuid();
                     tx.execute(
-                        "INSERT INTO bot_run_steps (step_id, run_id, seq, kind, side_effect, state) \
-                         VALUES (?1, ?2, 1, 'llm_turn', 0, 'planned')",
+                        "INSERT INTO bot_run_steps (step_id, run_id, seq, kind, action_class, side_effect, state) \
+                         VALUES (?1, ?2, 1, 'llm_turn', 'write_external', 1, 'planned')",
                         params![step_id, new_run_id],
                     )?;
                     let new_wf_id = input_payload
                         .get("workflowId")
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
-                        .map(ToString::to_string);
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            linked_wf_before_close
+                                .as_ref()
+                                .map(|(_, actual_wf_id, _, _)| actual_wf_id.clone())
+                        });
                     let mut created_wf_run_id: Option<String> = None;
                     if let Some((_, _, _, _)) = linked_wf_before_close.as_ref()
                         && let Some(wf_id) = new_wf_id.as_deref()
@@ -1852,6 +1926,20 @@ pub fn check_bot_restart_continue_on_conn(
             {
                 return Ok(BotRestartContinueCheck::Refused(
                     BotRestartContinueReason::Stopped,
+                ));
+            }
+            if is_non_resumable_internal_message_on_conn(conn, cid, cut_seq)? {
+                return Ok(BotRestartContinueCheck::Refused(
+                    BotRestartContinueReason::Unavailable,
+                ));
+            }
+            let resume_meta = load_bot_turn_resume_meta_on_conn(conn, cut_id)?;
+            if !resume_meta
+                .as_ref()
+                .is_some_and(|v| v.get("unsupported").and_then(Value::as_bool) == Some(false))
+            {
+                return Ok(BotRestartContinueCheck::Refused(
+                    BotRestartContinueReason::Unavailable,
                 ));
             }
             if has_external_effect_on_conn(conn, &bot_id, None, Some(cut_id))? {
@@ -2145,6 +2233,20 @@ pub fn claim_routine_run_continue_on_conn(
                 code: "restart_continue_gone",
                 message: "Queued resumed routine run is no longer available".to_string(),
             });
+        }
+        tx.execute(
+            "UPDATE bot_run_steps SET state = 'gated', started_at = ?2 \
+             WHERE run_id = ?1 AND state = 'planned'",
+            params![run_id, now_ms],
+        )?;
+        if let Some((wf_run_id_live, _, wf_status, wf_seq)) =
+            resolve_trusted_linked_workflow_run_on_conn(tx, &bot_id, &run_id, &["PENDING"])?
+        {
+            tx.execute(
+                "UPDATE workflow_runs SET status = 'RUNNING', state_seq = state_seq + 1, updated_at = ?5 \
+                 WHERE workflow_run_id = ?1 AND bot_id = ?2 AND status = ?3 AND state_seq = ?4",
+                params![wf_run_id_live, bot_id, wf_status, wf_seq, now_ms],
+            )?;
         }
         tx.execute(
             "UPDATE bot_restart_continues \

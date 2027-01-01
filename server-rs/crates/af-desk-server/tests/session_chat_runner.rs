@@ -5952,6 +5952,8 @@ async fn bot_restart_prefix_scoped_process_check_ignores_other_and_resumed_rows(
             .as_str()
             .expect("mid")
             .to_string();
+        db.save_bot_turn_resume_meta(&mid, &json!({ "unsupported": false }))
+            .expect("save resume meta");
         db.reconcile_orphaned_bot_messages_on_boot()
             .expect("reconcile cut message");
         db.with_conn(|conn| {
