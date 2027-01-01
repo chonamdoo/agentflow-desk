@@ -1184,6 +1184,7 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect(res.cards[1]?.accountId).toBe("acc-2");
     expect(res.cards[2]?.isUnattributed).toBe(true);
     expect(res.cards[2]?.tokens).toBe(20_000);
+    expect(new Set(res.cards.map((card) => card.providerDisplayName))).toEqual(new Set(["Claude"]));
 
     const noAttr = computeAccountReportGroups(makeReport(), [], {
       providerFilter: "",

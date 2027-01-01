@@ -487,6 +487,10 @@ fn direct_api_rejects_unpinned_hosts_downgrades_and_query_keys() {
 #[tokio::test]
 async fn direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_usd() {
     for runtime in DirectApiRuntime::ALL {
+        assert_ne!(
+            af_policy::providers::provider_display_name(runtime.as_str()),
+            runtime.as_str()
+        );
         let fixture = Fixture::new(&format!("happy-{}", runtime.as_str()), runtime, 10_000);
         let stub = StubServer::start(vec![StubAction::Json {
             status: 200,
