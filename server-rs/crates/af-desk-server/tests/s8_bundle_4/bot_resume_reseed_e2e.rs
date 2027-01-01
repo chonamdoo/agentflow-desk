@@ -88,8 +88,7 @@ impl DirectHarness {
         let root = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         let data_dir = root.join("data");
         fs::create_dir_all(&data_dir).expect("create data dir");
-        let db =
-            Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db"));
+        let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
         let cli = root.join("fake-provider.sh");
         write_executable(&cli, script);
         let state = Arc::new(Batch3State::default());

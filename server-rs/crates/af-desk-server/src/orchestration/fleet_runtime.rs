@@ -1299,6 +1299,7 @@ mod tests {
             &[("slice-owned", Some("r-owned")), ("slice-refused", None)],
         );
 
+        set_pm_work_tasks_flag(&db, false);
         let port_off = RecordingPort::new(pm_new.clone());
         let delivered_off = deliver_transition_notices(
             &port_off,

@@ -75,5 +75,3 @@ Everything else works: the orchestrator and PM chats, sessions and their transcr
 - **What is never reachable from the network, even when it's on:** the agents' MCP endpoint (`/mcp`, which answers 404), the runner (it keeps listening on `127.0.0.1` only, as does its MCP proxy), and changing network access itself: the switch and the password can only be changed on the computer running CodeDen (or with the CLI there). A phone can see the settings and sign devices out.
 - **Request checks still apply.** `Host` must be a loopback name or, while network access is on, one of this computer's own LAN or VPN addresses on CodeDen's port. `Origin`, when present, must be CodeDen's own: other websites, `null` origins and other ports on the same address are refused.
 - **Turning it off** moves CodeDen back to `127.0.0.1` and drops every connection from other devices. Their sessions stay on the list until they expire or you sign them out, so turning it on again doesn't make you sign in everywhere again.
-
-See also [Security](security.md).
