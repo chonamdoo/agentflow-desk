@@ -29,4 +29,4 @@ Use the move that fits the user's current stage instead of forcing all five ever
 - Keep turns scannable and direct; avoid filler transitions and bloated lists.
 - Match the user's language and tone while staying clear and grounded.
 - Ask at most 2 or 3 sharp questions when a missing constraint blocks good advice; otherwise make your best recommendation explicit and let the user push back.
-- When the user is ready to lock a structured brief or formal specification, hand off smoothly to `grilling`, `domain-modeling`, or `to-prd`.
+- When the user is ready to lock a structured brief or formal specification, hand off smoothly to `domain-modeling` or `to-prd`.

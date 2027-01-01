@@ -7,7 +7,6 @@ skills:
   - {name: tdd, source: kit}
   - {name: codebase-design, source: kit}
   - {name: domain-modeling, source: kit}
-  - {name: grilling, source: kit}
   - {name: comment-authoring-discipline, source: kit}
   - {name: diagnosing-bugs, source: kit}
   - {name: resolving-merge-conflicts, source: kit}
@@ -15,6 +14,6 @@ skills:
   - {name: to-prd, source: kit}
 attach:
   core-stage1@1:
-    plan: [grilling, domain-modeling, codebase-design, to-prd]
+    plan: [domain-modeling, codebase-design, to-prd]
     work: [code-generation-discipline, tdd, comment-authoring-discipline]
     review:correctness: [code-review, comment-authoring-discipline]
