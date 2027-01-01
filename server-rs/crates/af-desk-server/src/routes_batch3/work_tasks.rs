@@ -1067,6 +1067,7 @@ mod tests {
             content,
             options: Vec::new(),
             created_at: FIXED_TIME.to_string(),
+            turn_id: None,
             approved_epoch: Some(0),
         }
     }

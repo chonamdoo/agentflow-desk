@@ -261,7 +261,12 @@ export function applyAgentEvent(
   const upsertItem = (threadId: string, turnId: string, item: Item) => {
     const ownerTurn = turns[turnId];
     const existing = items[item.id];
-    if (ownerTurn?.status === "interrupted") {
+    const isUnfinishedAnswerCompleted =
+      item.kind === "assistant_message" &&
+      item.id.startsWith("unfinished-answer:") &&
+      item.status === "completed" &&
+      item.text.trim().length > 0;
+    if (ownerTurn?.status === "interrupted" && !isUnfinishedAnswerCompleted) {
       if (!existing || existing.item.status === "cancelled" || item.status !== "cancelled") {
         return;
       }
@@ -280,14 +285,70 @@ export function applyAgentEvent(
       existing.item.text.trim().length > 0
         ? { ...item, text: existing.item.text }
         : item;
+    const owner = threads[threadId];
+    let replacedUnfinished = false;
+    let reorderedItemIds: string[] | undefined;
+    let nextCreatedAt = existing?.createdAt ?? ts;
+    const previousItem = existing?.item;
+    if (isUnfinishedAnswerCompleted && (!previousItem || previousItem.kind === "assistant_message")) {
+      const withoutItem = owner ? owner.itemIds.filter((id) => id !== item.id) : [];
+      const currentIdx = owner ? owner.itemIds.indexOf(item.id) : -1;
+      let lastSameTurnIdx = -1;
+      for (let i = 0; i < withoutItem.length; i += 1) {
+        const otherId = withoutItem[i];
+        if (otherId !== undefined && items[otherId]?.turnId === turnId) {
+          lastSameTurnIdx = i;
+        }
+      }
+      const targetIdx =
+        lastSameTurnIdx >= 0
+          ? lastSameTurnIdx + 1
+          : currentIdx >= 0
+            ? currentIdx
+            : withoutItem.length;
+      const shouldPlace = !previousItem
+        ? targetIdx < withoutItem.length
+        : item.text !== previousItem.text || (owner !== undefined && currentIdx !== targetIdx);
+      if (shouldPlace) {
+        replacedUnfinished = Boolean(existing);
+        const nextOtherTurnId = withoutItem[targetIdx];
+        const nextOtherTurnCreatedAt =
+          nextOtherTurnId !== undefined ? items[nextOtherTurnId]?.createdAt : undefined;
+        nextCreatedAt =
+          nextOtherTurnCreatedAt !== undefined && nextOtherTurnCreatedAt < ts
+            ? nextOtherTurnCreatedAt
+            : ts;
+        if (owner) {
+          const nextItemIds = [...withoutItem];
+          nextItemIds.splice(targetIdx, 0, item.id);
+          reorderedItemIds = nextItemIds;
+        }
+      }
+    }
     mutableItems()[item.id] = {
       item: sanitizeSubagentItem(nextItem),
       threadId,
       turnId,
-      ...(existing?.position !== undefined ? { position: existing.position } : {}),
-      createdAt: existing?.createdAt ?? ts,
+      ...(!replacedUnfinished && existing?.position !== undefined
+        ? { position: existing.position }
+        : {}),
+      createdAt: nextCreatedAt,
     };
-    if (!existing) appendThreadItemId(threadId, item.id);
+    if (!existing) {
+      if (reorderedItemIds && owner) {
+        mutableThreads()[threadId] = {
+          ...owner,
+          itemIds: reorderedItemIds,
+        };
+      } else {
+        appendThreadItemId(threadId, item.id);
+      }
+    } else if (reorderedItemIds && owner) {
+      mutableThreads()[threadId] = {
+        ...owner,
+        itemIds: reorderedItemIds,
+      };
+    }
   };
 
   switch (event.type) {

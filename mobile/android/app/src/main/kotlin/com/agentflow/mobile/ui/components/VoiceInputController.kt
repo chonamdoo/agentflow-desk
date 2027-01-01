@@ -86,6 +86,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.R
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
@@ -668,6 +670,57 @@ internal fun rememberVoiceInputController(
     }
 
     return controller
+}
+
+@Composable
+internal fun voiceInputAction(
+    controller: VoiceInputController,
+    destination: VoiceDestination,
+    enabled: Boolean,
+): () -> Unit {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val preferences = remember(context) {
+        context.getSharedPreferences("voice_input", Context.MODE_PRIVATE)
+    }
+    val key = "processing_location_acknowledged_v1"
+    var pending by remember(controller, destination, enabled) { mutableStateOf(false) }
+    if (pending) {
+        DisposableEffect(lifecycle, destination) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP) pending = false
+            }
+            lifecycle.addObserver(observer)
+            onDispose {
+                lifecycle.removeObserver(observer)
+                pending = false
+            }
+        }
+        val spec = NaraAlertSpec(
+            title = stringResource(R.string.voice_input_label),
+            body = stringResource(R.string.voice_processing_location_android),
+            confirmLabel = stringResource(R.string.voice_start),
+            cancelLabel = stringResource(android.R.string.cancel),
+            onConfirm = {
+                if (pending && enabled && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    pending = false
+                    preferences.edit().putBoolean(key, true).apply()
+                    controller.toggleListening()
+                }
+            },
+            onDismiss = { pending = false },
+        )
+        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
+    }
+    return {
+        if (enabled && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            if (controller.state.isListening || preferences.getBoolean(key, false)) {
+                controller.toggleListening()
+            } else {
+                pending = true
+            }
+        }
+    }
 }
 
 @Composable

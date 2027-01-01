@@ -274,6 +274,8 @@ struct UnifiedChatComposer: View {
     @Environment(\.naraLayoutTier) private var layoutTier
     @State private var attachmentWidth = ComposerLayoutMetrics.maxWidth
     @StateObject private var voiceController = ComposerVoiceController()
+    @AppStorage("voice.processingLocationAcknowledged.v1") private var voiceNoticeAccepted = false
+    @State private var firstVoiceUse = VoiceFirstUse()
     private enum InputTool {
         case camera, photos, file, voice, recall, mention, skills
         case room(String)
@@ -716,16 +718,6 @@ struct UnifiedChatComposer: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("composer-container")
 
-            if !isInputDisabled || isSending {
-                Text(VoiceProcessingLocationNotice.text(for: locale))
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: ComposerLayoutMetrics.maxWidth, alignment: .leading)
-                    .padding(.horizontal, AgentFlowSpace.u2)
-                    .accessibilityIdentifier("composer-inline-voice-processing-location")
-            }
-
             if let cleanFooter = footerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanFooter.isEmpty {
                 HStack(spacing: AgentFlowSpace.u1) {
                     Image(systemName: footerStyle.systemImage)
@@ -776,23 +768,38 @@ struct UnifiedChatComposer: View {
         .composerToolPresentation(isPresented: $showingTools, onDismiss: performTool) {
             inputTools(palette: palette, inRoom: inRoom)
         }
+        .naraManagedAlert(
+            model: firstVoiceUse.alert(for: locale),
+            onPrimary: {
+                guard firstVoiceUse.accept(voiceDestination, enabled: canUseVoice, phase: scenePhase) else { return }
+                voiceNoticeAccepted = true
+                startVoiceInput()
+            },
+            onSecondary: { firstVoiceUse.cancel() }
+        )
         .onChange(of: voiceDestination) { _, current in
+            cancelVoiceNotice()
             voiceController.invalidateIfChanged(current)
         }
         .onChange(of: voiceController.pendingSend) { _, _ in submitFinalDictation() }
         .onChange(of: text) { _, _ in submitFinalDictation() }
         .onChange(of: canEditDraft) { _, enabled in
-            if !enabled { voiceController.stopListening() }
+            if !enabled {
+                cancelVoiceNotice()
+                voiceController.stopListening()
+            }
         }
         .onChange(of: isRunning || isStopping) { _, busy in
             if busy { voiceController.discardSend() }
         }
         .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background { cancelVoiceNotice() }
             if VoiceLifecyclePolicy.shouldStop(for: newPhase, state: voiceController.state) {
                 voiceController.stopListening()
             }
         }
         .onDisappear {
+            cancelVoiceNotice()
             voiceController.stopListening()
         }
         #if os(iOS)
@@ -1296,8 +1303,19 @@ struct UnifiedChatComposer: View {
             && attachments.isEmpty
     }
 
+    private func cancelVoiceNotice() {
+        firstVoiceUse.cancel()
+        if case .voice? = pendingTool { pendingTool = nil }
+    }
+
     private func toggleVoiceDictation() {
-        guard canUseVoice else { return }
+        guard canUseVoice, scenePhase == .active else { return }
+        if voiceController.state.isActive || firstVoiceUse.request(voiceDestination, acknowledged: voiceNoticeAccepted) {
+            startVoiceInput()
+        }
+    }
+
+    private func startVoiceInput() {
         voiceController.startDictation(currentText: text, destination: voiceDestination) { text = $0 }
     }
 

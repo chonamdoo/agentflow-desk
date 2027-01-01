@@ -1,6 +1,7 @@
 import type { AgentEvent, Item, ItemRecord, SessionSnapshot, Turn } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import { MockWorld } from "@/lib/api/mock/world";
+import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
 import {
   activeTurn,
   applyAgentEvent,
@@ -237,5 +238,577 @@ describe("turn order", () => {
       ["c", false],
       ["a", true],
     ]);
+  });
+
+  it("moves a replaced unfinished-answer item below later tool cards in live and snapshot updates", () => {
+    const base = new MockWorld().sessionSnapshot("s-checkout");
+    const earlyId = "unfinished-answer:t1";
+    const initial: SessionSnapshot = {
+      seq: 1,
+      session: { ...base.session, id: "s-early", rootThreadId: T },
+      threads: [
+        {
+          id: T,
+          sessionId: "s-early",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: at(0),
+        },
+      ],
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-early",
+          threadId: T,
+          kind: "work",
+          status: "running",
+          startedAt: at(0),
+          completedAt: null,
+          error: null,
+          forkPoint: null,
+          stopReason: null,
+        },
+      ],
+      items: [
+        {
+          sessionId: "s-early",
+          threadId: T,
+          turnId: "t1",
+          position: 2,
+          item: {
+            id: earlyId,
+            kind: "assistant_message",
+            status: "completed",
+            text: "Early leader answer.",
+          },
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+        {
+          sessionId: "s-early",
+          threadId: T,
+          turnId: "t1",
+          position: 3,
+          item: {
+            id: "tool-1",
+            kind: "tool_call",
+            status: "completed",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
+            input: { command: "echo ok" },
+          },
+          createdAt: at(2),
+          updatedAt: at(2),
+        },
+      ],
+      earlierTurns: 0,
+    };
+
+    const s0 = transcriptFromSnapshot(initial);
+    const live = applyAgentEvent(
+      s0,
+      {
+        type: "item.completed",
+        threadId: T,
+        turnId: "t1",
+        item: {
+          id: earlyId,
+          kind: "assistant_message",
+          status: "completed",
+          text: "Final answer after wake.",
+        },
+      },
+      { seq: 2, ts: at(3) },
+    );
+    expect(live.threads[T]?.itemIds).toEqual(["tool-1", earlyId]);
+    expect(live.items[earlyId]?.createdAt).toBe(at(3));
+    expect(live.items[earlyId]?.position).toBeUndefined();
+
+    const applied = applyTranscriptMessage(s0, {
+      type: "transcript",
+      sessionId: "s-early",
+      seq: 2,
+      threads: [],
+      turns: [],
+      items: [
+        {
+          sessionId: "s-early",
+          threadId: T,
+          turnId: "t1",
+          position: 4,
+          item: {
+            id: earlyId,
+            kind: "assistant_message",
+            status: "completed",
+            text: "Final answer after wake.",
+          },
+          createdAt: at(3),
+          updatedAt: at(3),
+        },
+      ],
+    });
+    expect(applied.threads[T]?.itemIds).toEqual(["tool-1", earlyId]);
+    expect(applied.items[earlyId]?.position).toBe(4);
+  });
+
+  it("moves an unfinished-answer item below later tool cards even when completed text is identical", () => {
+    const base = new MockWorld().sessionSnapshot("s-checkout");
+    const earlyId = "unfinished-answer:t1";
+    const initial: SessionSnapshot = {
+      seq: 1,
+      session: { ...base.session, id: "s-early-same", rootThreadId: T },
+      threads: [
+        {
+          id: T,
+          sessionId: "s-early-same",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: at(0),
+        },
+      ],
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-early-same",
+          threadId: T,
+          kind: "work",
+          status: "running",
+          startedAt: at(0),
+          completedAt: null,
+          error: null,
+          forkPoint: null,
+          stopReason: null,
+        },
+      ],
+      items: [
+        {
+          sessionId: "s-early-same",
+          threadId: T,
+          turnId: "t1",
+          position: 2,
+          item: {
+            id: earlyId,
+            kind: "assistant_message",
+            status: "completed",
+            text: "Same answer A.",
+          },
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+        {
+          sessionId: "s-early-same",
+          threadId: T,
+          turnId: "t1",
+          position: 3,
+          item: {
+            id: "tool-1",
+            kind: "tool_call",
+            status: "completed",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
+            input: { command: "echo ok" },
+          },
+          createdAt: at(2),
+          updatedAt: at(2),
+        },
+      ],
+      earlierTurns: 0,
+    };
+
+    const s0 = transcriptFromSnapshot(initial);
+    const live = applyAgentEvent(
+      s0,
+      {
+        type: "item.completed",
+        threadId: T,
+        turnId: "t1",
+        item: {
+          id: earlyId,
+          kind: "assistant_message",
+          status: "completed",
+          text: "Same answer A.",
+        },
+      },
+      { seq: 2, ts: at(3) },
+    );
+    expect(live.threads[T]?.itemIds).toEqual(["tool-1", earlyId]);
+    expect(live.items[earlyId]?.createdAt).toBe(at(3));
+    expect(live.items[earlyId]?.position).toBeUndefined();
+  });
+
+  it("keeps a reordered unfinished-answer item before items from later turns", () => {
+    const base = new MockWorld().sessionSnapshot("s-checkout");
+    const earlyId = "unfinished-answer:t1";
+    const initial: SessionSnapshot = {
+      seq: 1,
+      session: { ...base.session, id: "s-early-next-turn", rootThreadId: T },
+      threads: [
+        {
+          id: T,
+          sessionId: "s-early-next-turn",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: at(0),
+        },
+      ],
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-early-next-turn",
+          threadId: T,
+          kind: "work",
+          status: "running",
+          startedAt: at(0),
+          completedAt: null,
+          error: null,
+          forkPoint: null,
+          stopReason: null,
+        },
+        {
+          id: "t2",
+          sessionId: "s-early-next-turn",
+          threadId: T,
+          kind: "work",
+          status: "running",
+          startedAt: at(3),
+          completedAt: null,
+          error: null,
+          forkPoint: null,
+          stopReason: null,
+        },
+      ],
+      items: [
+        {
+          sessionId: "s-early-next-turn",
+          threadId: T,
+          turnId: "t1",
+          position: 1,
+          item: {
+            id: "user-1",
+            kind: "user_message",
+            status: "completed",
+            input: { text: "turn 1", attachments: [] },
+          },
+          createdAt: at(0),
+          updatedAt: at(0),
+        },
+        {
+          sessionId: "s-early-next-turn",
+          threadId: T,
+          turnId: "t1",
+          position: 2,
+          item: {
+            id: earlyId,
+            kind: "assistant_message",
+            status: "completed",
+            text: "Same answer A.",
+          },
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+        {
+          sessionId: "s-early-next-turn",
+          threadId: T,
+          turnId: "t1",
+          position: 3,
+          item: {
+            id: "tool-1",
+            kind: "tool_call",
+            status: "completed",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
+            input: { command: "echo ok" },
+          },
+          createdAt: at(2),
+          updatedAt: at(2),
+        },
+        {
+          sessionId: "s-early-next-turn",
+          threadId: T,
+          turnId: "t2",
+          position: 4,
+          item: {
+            id: "user-2",
+            kind: "user_message",
+            status: "completed",
+            input: { text: "turn 2", attachments: [] },
+          },
+          createdAt: at(3),
+          updatedAt: at(3),
+        },
+      ],
+      earlierTurns: 0,
+    };
+
+    const s0 = transcriptFromSnapshot(initial);
+    const live = applyAgentEvent(
+      s0,
+      {
+        type: "item.completed",
+        threadId: T,
+        turnId: "t1",
+        item: {
+          id: earlyId,
+          kind: "assistant_message",
+          status: "completed",
+          text: "Same answer A.",
+        },
+      },
+      { seq: 2, ts: at(4) },
+    );
+    expect(live.threads[T]?.itemIds).toEqual(["user-1", "tool-1", earlyId, "user-2"]);
+    expect(live.items[earlyId]?.createdAt).toBe(at(3));
+    expect(live.items[earlyId]?.position).toBeUndefined();
+  });
+
+  it("updates and reorders an unfinished-answer item on an interrupted turn", () => {
+    const base = new MockWorld().sessionSnapshot("s-checkout");
+    const earlyId = "unfinished-answer:t1";
+    const initial: SessionSnapshot = {
+      seq: 1,
+      session: { ...base.session, id: "s-int-live", rootThreadId: T },
+      threads: [
+        {
+          id: T,
+          sessionId: "s-int-live",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: at(0),
+        },
+      ],
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-int-live",
+          threadId: T,
+          kind: "work",
+          status: "interrupted",
+          startedAt: at(0),
+          completedAt: at(3),
+          error: null,
+          forkPoint: null,
+          stopReason: "user_stop",
+        },
+        {
+          id: "t2",
+          sessionId: "s-int-live",
+          threadId: T,
+          kind: "work",
+          status: "running",
+          startedAt: at(3),
+          completedAt: null,
+          error: null,
+          forkPoint: null,
+          stopReason: null,
+        },
+      ],
+      items: [
+        {
+          sessionId: "s-int-live",
+          threadId: T,
+          turnId: "t1",
+          position: 1,
+          item: {
+            id: "user-1",
+            kind: "user_message",
+            status: "completed",
+            input: { text: "turn 1", attachments: [] },
+          },
+          createdAt: at(0),
+          updatedAt: at(0),
+        },
+        {
+          sessionId: "s-int-live",
+          threadId: T,
+          turnId: "t1",
+          position: 2,
+          item: {
+            id: earlyId,
+            kind: "assistant_message",
+            status: "completed",
+            text: "Early A.",
+          },
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+        {
+          sessionId: "s-int-live",
+          threadId: T,
+          turnId: "t1",
+          position: 3,
+          item: {
+            id: "tool-1",
+            kind: "tool_call",
+            status: "completed",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
+            input: { command: "echo ok" },
+          },
+          createdAt: at(2),
+          updatedAt: at(2),
+        },
+        {
+          sessionId: "s-int-live",
+          threadId: T,
+          turnId: "t2",
+          position: 4,
+          item: {
+            id: "user-2",
+            kind: "user_message",
+            status: "completed",
+            input: { text: "turn 2", attachments: [] },
+          },
+          createdAt: at(3),
+          updatedAt: at(3),
+        },
+      ],
+      earlierTurns: 0,
+    };
+
+    const s0 = transcriptFromSnapshot(initial);
+    const live = applyAgentEvent(
+      s0,
+      {
+        type: "item.completed",
+        threadId: T,
+        turnId: "t1",
+        item: {
+          id: earlyId,
+          kind: "assistant_message",
+          status: "completed",
+          text: "Answer B.",
+        },
+      },
+      { seq: 2, ts: at(4) },
+    );
+    expect(live.threads[T]?.itemIds).toEqual(["user-1", "tool-1", earlyId, "user-2"]);
+    expect(live.items[earlyId]?.item).toMatchObject({ text: "Answer B." });
+    expect(live.items[earlyId]?.createdAt).toBe(at(3));
+    expect(live.items[earlyId]?.position).toBeUndefined();
+  });
+
+  it("inserts a brand-new unfinished-answer item before items from later turns", () => {
+    const base = new MockWorld().sessionSnapshot("s-checkout");
+    const earlyId = "unfinished-answer:t1";
+    const initial: SessionSnapshot = {
+      seq: 1,
+      session: { ...base.session, id: "s-new-before-t2", rootThreadId: T },
+      threads: [
+        {
+          id: T,
+          sessionId: "s-new-before-t2",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: at(0),
+        },
+      ],
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-new-before-t2",
+          threadId: T,
+          kind: "work",
+          status: "interrupted",
+          startedAt: at(0),
+          completedAt: at(2),
+          error: null,
+          forkPoint: null,
+          stopReason: "system_interrupted",
+        },
+        {
+          id: "t2",
+          sessionId: "s-new-before-t2",
+          threadId: T,
+          kind: "work",
+          status: "running",
+          startedAt: at(2),
+          completedAt: null,
+          error: null,
+          forkPoint: null,
+          stopReason: null,
+        },
+      ],
+      items: [
+        {
+          sessionId: "s-new-before-t2",
+          threadId: T,
+          turnId: "t1",
+          position: 1,
+          item: {
+            id: "user-1",
+            kind: "user_message",
+            status: "completed",
+            input: { text: "turn 1", attachments: [] },
+          },
+          createdAt: at(0),
+          updatedAt: at(0),
+        },
+        {
+          sessionId: "s-new-before-t2",
+          threadId: T,
+          turnId: "t1",
+          position: 2,
+          item: {
+            id: "tool-1",
+            kind: "tool_call",
+            status: "completed",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
+            input: { command: "echo ok" },
+          },
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+        {
+          sessionId: "s-new-before-t2",
+          threadId: T,
+          turnId: "t2",
+          position: 3,
+          item: {
+            id: "user-2",
+            kind: "user_message",
+            status: "completed",
+            input: { text: "turn 2", attachments: [] },
+          },
+          createdAt: at(2),
+          updatedAt: at(2),
+        },
+      ],
+      earlierTurns: 0,
+    };
+
+    const s0 = transcriptFromSnapshot(initial);
+    const live = applyAgentEvent(
+      s0,
+      {
+        type: "item.completed",
+        threadId: T,
+        turnId: "t1",
+        item: {
+          id: earlyId,
+          kind: "assistant_message",
+          status: "completed",
+          text: "First save after interrupt.",
+        },
+      },
+      { seq: 2, ts: at(3) },
+    );
+    expect(live.threads[T]?.itemIds).toEqual(["user-1", "tool-1", earlyId, "user-2"]);
+    expect(live.items[earlyId]?.createdAt).toBe(at(2));
   });
 });

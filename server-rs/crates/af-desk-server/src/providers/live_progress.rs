@@ -496,6 +496,7 @@ pub struct LiveProgressParser {
     next_claude_task_seq: u64,
     claude_subagents: HashMap<String, TrackedClaudeSubagent>,
     claude_subagent_aliases: HashMap<String, String>,
+    known_ambient_task_ids: std::collections::HashSet<String>,
     codex_team: CodexTeam,
     tool_calls: StreamToolCalls,
 }
@@ -518,6 +519,7 @@ impl LiveProgressParser {
             next_claude_task_seq: 1,
             claude_subagents: HashMap::new(),
             claude_subagent_aliases: HashMap::new(),
+            known_ambient_task_ids: std::collections::HashSet::new(),
             codex_team: CodexTeam::default(),
             tool_calls: StreamToolCalls::default(),
         };
@@ -1532,6 +1534,18 @@ impl LiveProgressParser {
         if is_explicit_non_subagent_task_type(task_type) {
             return;
         }
+        if val.get("ambient").and_then(Value::as_bool) == Some(true) {
+            if let Some(tid) = task_id.as_deref() {
+                self.known_ambient_task_ids.insert(tid.to_string());
+            }
+            return;
+        }
+        if task_id
+            .as_deref()
+            .is_some_and(|tid| self.known_ambient_task_ids.contains(tid))
+        {
+            return;
+        }
 
         if matches!(subtype, "task_progress" | "task_notification")
             && let Some(team_id) = task_id.as_deref()
@@ -2232,7 +2246,7 @@ fn map_subagent_activity_suffix(suffix: &str) -> Option<NormalizedItemStatus> {
     }
 }
 
-fn map_claude_task_notification_status(raw: &str) -> Option<NormalizedItemStatus> {
+pub(super) fn map_claude_task_notification_status(raw: &str) -> Option<NormalizedItemStatus> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "completed" | "done" => Some(NormalizedItemStatus::Completed),
         "failed" | "error" => Some(NormalizedItemStatus::Failed),
@@ -4233,5 +4247,29 @@ mod tests {
             "todos": parser.claude_todos.iter().map(NormalizedTodoEntry::to_wire_json).collect::<Vec<_>>()
         }));
         assert_eq!(persisted, parser.claude_todos);
+
+        let mut ambient_parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let started = ambient_parser.observe_value(&json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "amb-task-1",
+            "task_type": "local_agent",
+            "ambient": true
+        }));
+        let notified = ambient_parser.observe_value(&json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "amb-task-1",
+            "task_type": "local_agent",
+            "status": "completed"
+        }));
+        assert!(
+            started.is_empty(),
+            "ambient start must be ignored: {started:?}"
+        );
+        assert!(
+            notified.is_empty(),
+            "follow-up notification omitting ambient must also be ignored: {notified:?}"
+        );
     }
 }

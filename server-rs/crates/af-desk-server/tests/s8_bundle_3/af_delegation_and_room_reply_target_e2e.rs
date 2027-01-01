@@ -3871,6 +3871,20 @@ async fn assert_delegate_route_enforces_policy_and_approval(route: HttpRoute) {
     }
     assert_eq!(rig.approval_status(&fresh.0), "approved");
 
+    let starts_before_pause = read_lines(&rig.start_log).len();
+    rig.db
+        .set_project_kill_switch("proj-http", true)
+        .expect("pause proj-http");
+    let (st, paused_proj) = rig
+        .post(&route, "bot-allow", delegate_body("proj-http", task))
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{paused_proj}");
+    assert_eq!(paused_proj["error"]["code"], "project_paused");
+    assert_eq!(read_lines(&rig.start_log).len(), starts_before_pause);
+    rig.db
+        .set_project_kill_switch("proj-http", false)
+        .expect("resume proj-http");
+
     let (st, allowed) = rig
         .post(&route, "bot-allow", delegate_body("proj-http", task))
         .await;

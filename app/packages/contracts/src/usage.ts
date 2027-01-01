@@ -20,7 +20,7 @@ export const BillingMode = z.enum(["api", "subscription", "unknown"]);
 export type BillingMode = z.infer<typeof BillingMode>;
 
 /** Who started the work a ledger row belongs to. `factory`: software- and dark-factory work. */
-export const UsageSource = z.enum(["user", "orchestrator", "pm", "automation", "factory"]);
+export const UsageSource = z.enum(["user", "orchestrator", "pm", "automation", "factory", "utility"]);
 export type UsageSource = z.infer<typeof UsageSource>;
 
 /** Token counts in the four billed categories, plus reasoning. */

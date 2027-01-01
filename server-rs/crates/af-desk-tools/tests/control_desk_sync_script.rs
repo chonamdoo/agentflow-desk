@@ -306,6 +306,32 @@ fn accepts_gpui_wrapper_ids_and_matches_rust_collector() {
         .collect();
     assert_eq!(script_ignored, expected);
     assert_eq!(rust_ignored, expected);
+
+    let repo = tempfile::tempdir().expect("temp dir");
+    let gpui = repo
+        .path()
+        .join("experiments/desk-gpui/crates/desk-gpui/src");
+    fs::create_dir_all(&gpui).expect("gpui dir");
+    let file = gpui.join("modal.rs");
+    let call = r#"fn close() {
+    crate::ui_components::render_modal_close_button("wrapper-close-id", "close-label", palette);
+    render_modal_close_button(dynamic, "close-second-id", palette);
+}
+#[cfg(test)]
+mod tests { fn t() { render_modal_close_button("test-close-id", "x", palette); } }
+"#;
+    for (source, expected) in [
+        (call.to_string(), vec!["wrapper-close-id"]),
+        (
+            call.replace("wrapper-close-id", "renamed-close"),
+            vec!["renamed-close"],
+        ),
+        (String::new(), vec![]),
+    ] {
+        fs::write(&file, source).expect("write gpui");
+        let ids = af_desk_tools::feature_map::collect_gpui_ids(repo.path());
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), expected);
+    }
 }
 
 #[test]

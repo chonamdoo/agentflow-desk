@@ -466,6 +466,33 @@ final class ComposerVoiceTests: XCTestCase {
         XCTAssertFalse(VoiceLifecyclePolicy.shouldStop(for: .inactive, state: .idle(notice: "안내")))
     }
 
+    func testFirstVoiceUseRequiresAnActiveDecisionForTheSameConversation() {
+        let current = VoiceDestination(hostID: "a", pairedGeneration: 1, roomID: "alpha")
+        let changed = VoiceDestination(hostID: "a", pairedGeneration: 2, roomID: "alpha")
+        let other = VoiceDestination(hostID: "a", pairedGeneration: 1, roomID: "beta")
+        let locale = Locale(identifier: "ko_KR")
+        var notice = VoiceFirstUse()
+        XCTAssertNil(notice.alert(for: locale))
+        XCTAssertFalse(notice.request(current, acknowledged: false))
+        XCTAssertEqual(notice.alert(for: locale)?.message, VoiceProcessingLocationNotice.text(for: locale))
+        notice.cancel()
+        XCTAssertFalse(notice.accept(current, enabled: true, phase: .active))
+        for (destination, enabled, phase) in [
+            (other, true, ScenePhase.active), (changed, true, .active),
+            (current, false, .active), (current, true, .background)
+        ] {
+            XCTAssertFalse(notice.request(current, acknowledged: false))
+            XCTAssertFalse(notice.accept(destination, enabled: enabled, phase: phase))
+            XCTAssertNil(notice.alert(for: locale))
+        }
+        XCTAssertFalse(notice.request(current, acknowledged: false))
+        let accepted = notice.accept(current, enabled: true, phase: .active)
+        XCTAssertTrue(accepted)
+        XCTAssertFalse(notice.accept(current, enabled: true, phase: .active))
+        XCTAssertTrue(notice.request(other, acknowledged: accepted))
+        XCTAssertNil(notice.alert(for: locale))
+    }
+
     @MainActor
     func testDeniedMicAndSpeechNeverShowFakeRecordingPreserveDraftAndKeepTtsIndependent() async {
         #if canImport(AVFoundation)

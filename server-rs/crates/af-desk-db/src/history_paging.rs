@@ -860,7 +860,8 @@ impl DeskDb {
                             COALESCE(cache_read_tokens, 0),
                             COALESCE(cache_write_tokens, 0)
                      FROM usage_ledger
-                     WHERE session_id = ?1 OR (session_id = ?2 AND thread_id = ?3)
+                     WHERE (session_id = ?1 OR (session_id = ?2 AND thread_id = ?3))
+                       AND source != 'utility'
                      ORDER BY updated_at DESC, ts DESC, rowid DESC
                      LIMIT 1",
                     params![conv_session_id, bot_session_id, conversation_id],
@@ -902,6 +903,7 @@ impl DeskDb {
                             COALESCE(tokens_observed, 1)
                      FROM usage_ledger
                      WHERE session_id = ?1
+                       AND source != 'utility'
                        AND (?2 IS NULL OR turn_id != ?2)
                      ORDER BY updated_at DESC, ts DESC, rowid DESC
                      LIMIT 1",
@@ -936,6 +938,7 @@ impl DeskDb {
                     "SELECT model
                      FROM usage_ledger
                      WHERE session_id = ?1
+                       AND source != 'utility'
                        AND (?2 IS NULL OR turn_id != ?2)
                        AND TRIM(model) != ''
                        AND LOWER(TRIM(model)) != 'default'

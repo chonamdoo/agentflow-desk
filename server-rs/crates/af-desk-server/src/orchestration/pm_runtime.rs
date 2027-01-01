@@ -1664,12 +1664,13 @@ impl DeskPmBackend {
             } else {
                 Ok(Vec::new())
             };
+            let project_paused = crate::policy_shadow::is_project_scope_paused(db, &project_id);
             db.decide_pm_batch(&project_id, &plan_id, &sha, true, |project, estop| {
                 crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
                     host_mode: state.current_host_mode(),
                     estop,
                     scope_paused: false,
-                    project_paused: false,
+                    project_paused,
                 })
                 .map_err(crate::policy_shadow::stop_deny_db_error)?;
                 if state
@@ -2083,13 +2084,16 @@ impl DeskPmBackend {
             None => existing_body.base_oid,
         };
         let host_mode = self.state.current_host_mode();
+        let stop_project_id = self.project_id.clone();
         run_db(&self.db, move |db| {
             let (estop, _, _) = db.get_estop_state()?;
+            let project_paused =
+                crate::policy_shadow::is_project_scope_paused(db, &stop_project_id);
             crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
                 host_mode,
                 estop,
                 scope_paused: false,
-                project_paused: false,
+                project_paused,
             })
             .map_err(crate::policy_shadow::stop_deny_db_error)
         })
@@ -2497,13 +2501,16 @@ impl DeskPmBackend {
             return Err(work_tasks_disabled());
         }
         let host_mode = self.state.current_host_mode();
+        let stop_project_id = self.project_id.clone();
         run_db(&self.db, move |db| {
             let (estop, _, _) = db.get_estop_state()?;
+            let project_paused =
+                crate::policy_shadow::is_project_scope_paused(db, &stop_project_id);
             crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
                 host_mode,
                 estop,
                 scope_paused: false,
-                project_paused: false,
+                project_paused,
             })
             .map_err(crate::policy_shadow::stop_deny_db_error)
         })
@@ -2690,6 +2697,7 @@ impl DeskPmBackend {
             } else {
                 Ok(Vec::new())
             };
+            let project_paused = crate::policy_shadow::is_project_scope_paused(db, &project_id);
             let created = db.prepare_pm_batch_retry(
                 &project_id,
                 &retry_plan_id,
@@ -2701,7 +2709,7 @@ impl DeskPmBackend {
                         host_mode: state.current_host_mode(),
                         estop,
                         scope_paused: false,
-                        project_paused: false,
+                        project_paused,
                     })
                     .map_err(crate::policy_shadow::stop_deny_db_error)?;
                     if state
@@ -2959,6 +2967,13 @@ impl DeskPmBackend {
         failure: &StartFailure,
     ) -> Result<(), DbError> {
         let id = slice.slice_id.clone();
+        if matches!(failure.certainty, StartCertainty::NotCalled)
+            && failure.error.code == "project_paused"
+            && run_db(&self.db, move |db| db.requeue_pm_slice_after_pause(&id)).await?
+        {
+            return Ok(());
+        }
+        let id = slice.slice_id.clone();
         let refusal = match &failure.certainty {
             StartCertainty::NotCalled => {
                 Some((failure.error.code.clone(), failure.error.message.clone()))
@@ -3086,15 +3101,17 @@ impl DeskPmBackend {
         };
         let pm_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
             .map(ToString::to_string);
+        let pm_project_id = slice.project_id.clone();
         ensure_pm_turn_open(turn_closed)?;
-        let effective_autonomy = run_db(&self.db, move |db| {
+        let (effective_autonomy, shadow_project_paused) = run_db(&self.db, move |db| {
+            let project_paused = crate::policy_shadow::is_project_scope_paused(db, &pm_project_id);
             let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
                     db,
                     data_dir: &pm_data_dir,
                     host_mode: pm_host_mode,
                     scope_paused: false,
-                    project_paused: false,
+                    project_paused,
                     explicit_provider: pm_explicit_provider.as_deref(),
                     explicit_model: pm_explicit_model.as_deref(),
                     write_target: Some(&pm_cwd),
@@ -3112,7 +3129,7 @@ impl DeskPmBackend {
                     outcome.interactive_cause,
                 );
             }
-            Ok(outcome.effective_autonomy)
+            Ok((outcome.effective_autonomy, project_paused))
         })
         .await
         .map_err(db_error)?;
@@ -3145,7 +3162,7 @@ impl DeskPmBackend {
                         reference_id: Some("pm_slice".to_string()),
                     },
                     scope_paused: false,
-                    project_paused: false,
+                    project_paused: shadow_project_paused,
                     explicit_provider: shadow_explicit_provider.as_deref(),
                     explicit_model: shadow_explicit_model.as_deref(),
                     write_target: Some(&shadow_cwd),
@@ -5756,5 +5773,186 @@ mod tests {
                 "missing": "attached",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn settle_failed_start_requeues_paused_not_called_slice_to_approved() {
+        let root = std::env::temp_dir().join(format!("af-pm-requeue-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let mig = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&mig)).expect("db"));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        db.create_project(&json!({
+            "id": "p1",
+            "name": "P1",
+            "path": repo.display().to_string(),
+        }))
+        .expect("project");
+        let (pm_session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "model": "default",
+                    "role": "pm",
+                    "projectId": "p1"
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("pm session");
+        let epoch = db.get_estop_state().expect("estop").2;
+        db.create_pm_work_plan(&af_desk_db::PmWorkPlanInput {
+            parent_session_id: &pm_session.id,
+            project_id: "p1",
+            plan_id: "plan-pause-requeue",
+            plan_sha: "sha-pause-requeue",
+            body_json: "{}",
+            tasks: &[af_desk_db::NewPmWorkTask {
+                slice: af_desk_db::NewPmSwarmSlice {
+                    slice_id: "s-plan-pause".to_string(),
+                    project_id: "p1".to_string(),
+                    mode: af_desk_db::SliceMode::Plan,
+                    provenance: af_desk_db::SliceProvenance::User,
+                    declared_owned_paths_json: r#"["src/plan.rs"]"#.to_string(),
+                    plan_id: Some("plan-pause-requeue".to_string()),
+                    plan_sha: Some("sha-pause-requeue".to_string()),
+                    authorized_estop_epoch: epoch,
+                    request_id: af_desk_db::plan_slice_request_id(
+                        "plan-pause-requeue",
+                        "s-plan-pause",
+                        0,
+                    ),
+                    pinned_provider: "codex".to_string(),
+                    pinned_model: "default".to_string(),
+                    pinned_effort: None,
+                },
+                completion: af_desk_db::WorkCompletion::Checks,
+                kind: Some("code".to_string()),
+                title: Some("plan slice".to_string()),
+                depends_on: Vec::new(),
+            }],
+        })
+        .expect("create plan");
+        db.decide_pm_batch(
+            "p1",
+            "plan-pause-requeue",
+            "sha-pause-requeue",
+            true,
+            |_, _| Ok(()),
+        )
+        .expect("approve plan");
+        let claimed_plan = db
+            .claim_pm_work_run("s-plan-pause", &[])
+            .expect("claim plan");
+        assert_eq!(claimed_plan.state, SliceState::Submitting);
+        assert!(claimed_plan.start_attempted);
+
+        let (_state, backend) = backend_over(&db, OrchestrationRuntime::default(), &root);
+        backend
+            .settle_failed_start(
+                &claimed_plan,
+                &StartFailure {
+                    certainty: StartCertainty::NotCalled,
+                    error: PmToolError::new("project_paused", "Project is paused"),
+                },
+            )
+            .await
+            .expect("settle paused plan");
+        let requeued = db
+            .get_pm_swarm_slice("s-plan-pause")
+            .expect("get plan slice")
+            .expect("present");
+        assert_eq!(requeued.state, SliceState::Approved);
+        assert!(!requeued.start_attempted);
+        let (started_at, failure_code, failure_detail): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT started_at, failure_code, failure_detail FROM pm_swarm_slices WHERE slice_id = 's-plan-pause'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("plan row");
+        assert_eq!(
+            (started_at, failure_code, failure_detail),
+            (None, None, None)
+        );
+        let reclaimed_plan = db
+            .claim_pm_work_run("s-plan-pause", &[])
+            .expect("reclaim plan after pause");
+        assert_eq!(reclaimed_plan.state, SliceState::Submitting);
+
+        db.create_pm_swarm_slice(af_desk_db::NewPmSwarmSlice {
+            slice_id: "s-single-pause".to_string(),
+            project_id: "p1".to_string(),
+            mode: af_desk_db::SliceMode::Single,
+            provenance: af_desk_db::SliceProvenance::User,
+            declared_owned_paths_json: r#"["src/a.rs"]"#.to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: epoch,
+            request_id: "req-s-single-pause".to_string(),
+            pinned_provider: "codex".to_string(),
+            pinned_model: "default".to_string(),
+            pinned_effort: None,
+        })
+        .expect("create single slice");
+        db.transition_pm_swarm_slice("s-single-pause", SliceState::Draft, SliceState::Scoped)
+            .expect("scoped");
+        db.transition_pm_swarm_slice("s-single-pause", SliceState::Scoped, SliceState::Approved)
+            .expect("approved");
+        let claimed_single = db
+            .claim_pm_swarm_single_slice_slot("s-single-pause", "ut-single")
+            .expect("claim single");
+        assert_eq!(claimed_single.state, SliceState::Submitting);
+        assert_eq!(db.count_pm_user_turn_slots("ut-single").expect("slot"), 1);
+
+        backend
+            .settle_failed_start(
+                &claimed_single,
+                &StartFailure {
+                    certainty: StartCertainty::NotCalled,
+                    error: PmToolError::new("project_paused", "Project is paused"),
+                },
+            )
+            .await
+            .expect("settle paused single");
+        let settled_single = db
+            .get_pm_swarm_slice("s-single-pause")
+            .expect("get single slice")
+            .expect("present");
+        assert_eq!(settled_single.state, SliceState::Withdrawn);
+        let single_leases =
+            crate::orchestration::scope_runtime::active_leases_from_slices(&[settled_single]);
+        assert!(
+            single_leases.is_empty(),
+            "withdrawn single must release src/a.rs lease"
+        );
+        let single_only_leases = crate::orchestration::scope_runtime::active_leases_from_slices(
+            &db.list_pm_swarm_slices("p1")
+                .expect("slices")
+                .into_iter()
+                .filter(|s| s.slice_id != "s-plan-pause")
+                .collect::<Vec<_>>(),
+        );
+        let verdicts = crate::swarm_scope_core::plan_slices_scope_check(
+            &[crate::swarm_scope_core::CandidateSliceScope {
+                slice_id: "s-single-retry".to_string(),
+                owned_paths: vec!["src/a.rs".to_string()],
+            }],
+            &single_only_leases,
+            &[],
+            &["src/a.rs".to_string()],
+        );
+        assert!(
+            verdicts[0].accepted,
+            "same owned_paths must not conflict after single withdrawal: {:?}",
+            verdicts[0]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
