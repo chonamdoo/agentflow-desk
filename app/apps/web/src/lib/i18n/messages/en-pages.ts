@@ -1904,7 +1904,7 @@ export const enPages = {
     "Review open PR checks and summarize verified task status across projects.",
   "bots.pack.codebase_gardener.title": "Project improvement",
   "bots.pack.codebase_gardener.summary":
-    "Investigates one of 10 jobs read-only, such as history, speed, cost, CI, tests, unused code or PR cleanup, and reports evidence and a plan. In general projects it checks only documents and records.",
+    "Investigates one of 10 jobs read-only, such as history, speed, cost, CI, tests, unused code or PR cleanup, and reports evidence and a plan. In general projects it runs only the four document and record checks.",
   "bots.pack.codebase_gardener.starter1":
     "Find recurring mistakes and long waits in this project.",
   "bots.pack.codebase_gardener.starter2":

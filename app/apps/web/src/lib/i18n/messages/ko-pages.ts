@@ -1889,7 +1889,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "열린 PR과 CI 상태를 확인하고 검증 완료된 작업만 정리해 주세요.",
   "bots.pack.codebase_gardener.title": "프로젝트 개선",
   "bots.pack.codebase_gardener.summary":
-    "기록, 속도, 비용, CI, 시험, 불필요한 코드, PR 정리 등 10가지 작업 중 하나를 읽기 전용으로 조사하고 근거와 개선 계획을 보고합니다. 일반 프로젝트에서는 문서와 기록만 점검합니다.",
+    "기록, 속도, 비용, CI, 시험, 불필요한 코드, PR 정리 등 10가지 작업 중 하나를 읽기 전용으로 조사하고 근거와 개선 계획을 보고합니다. 일반 프로젝트에서는 문서와 기록 네 가지만 점검합니다.",
   "bots.pack.codebase_gardener.starter1":
     "이 프로젝트에서 반복된 실수와 오래 기다린 작업을 찾아 주세요.",
   "bots.pack.codebase_gardener.starter2":

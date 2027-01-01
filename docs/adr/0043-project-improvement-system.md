@@ -54,7 +54,7 @@ P0 코드는 병합했지만 제품 연결이 남았다(§5). P1·P2는 제안�
 기준 커밋 `d4d3b7960e`에서 확인한 문제와 처리 결과다. 실제 문서 손상 여부와 오류 발생 횟수는 [미확인]이다. 경로의 `src/`는 `server-rs/crates/af-desk-server/src/`다.
 
 1. **일반 폴더에서 쓰기 권한이 넓어졌다.** `.git`과 `.agent-flow`가 없는 프로젝트 폴더도 `BotCwdKind::Isolated`가 되어 봇이 원본을 덮어쓸 수 있었다. P0-00a(`#4107`)가 이 경로를 닫았다. 지금은 `BotCwdProvenance::Isolated`로 서버가 만든 격리 공간임을 확인한 폴더만 `Isolated`다(`src/workspace_isolation.rs`의 `classify_with_provenance`).
-2. **저장소가 필요한 점검이 먼저 실행될 수 있었다.** 일반 프로젝트에서도 `502 af_retro_failed`와 `400 arch_backtest_failed`가 나올 수 있었다. P0-00b(`#4162`)부터 일반은 `general_project`, 범위를 강제할 수 없는 혼합은 `mixed_scope_unenforceable`로 건너뛴다(`src/self_improvement/mod.rs`). 봇 실행은 P0-04(`#4178`, `#4201`)의 범위 판정이 고정 스킬 버전까지 먼저 검사한다(`src/providers/improvement_scope.rs`). 새 봇의 기본 스킬은 `codebase-gardener` `2.0.0`이다. 일반 프로젝트에서는 두 오류를 내지 않는다.
+2. **저장소가 필요한 점검이 먼저 실행될 수 있었다.** 일반 프로젝트에서도 `502 af_retro_failed`와 `400 arch_backtest_failed`가 나올 수 있었다. P0-00b(`#4162`)부터 일반은 `general_project`, 범위를 강제할 수 없는 혼합은 `mixed_scope_unenforceable`로 건너뛴다(`src/self_improvement/mod.rs`). 봇 실행은 P0-04(`#4178`, `#4201`)의 범위 판정이 고정 스킬 버전까지 먼저 검사한다(`src/providers/improvement_scope.rs`). 새 봇의 기본 스킬은 `codebase-gardener` `3.0.0`이다. 일반 프로젝트에서는 두 오류를 내지 않는다.
 3. **프로젝트 생성과 네 플랫폼의 판단이 달랐다.** 빈 프로젝트는 항상 Git을 초기화했고 `kind`와 `isGitRepo`로는 용도를 구분할 수 없었다. P0-00b가 `projectMode`를 서버(`#4162`)에 저장하고 웹(`#4152`), iOS(`#4154`), Android(`#4155`), Mac(`#4157`)에 반영했다. 정의는 `af-desk-db-core`의 `ProjectMode`, 생성 입력 판정은 `src/routes_batch2/empty_project.rs`의 `parse_empty_project_mode`다.
 4. **문서 작업도 코드 위임으로 보내면 막혔다.** Git이 없으면 `not_a_git_repo`로 코딩 세션 초안을 돌려준다. 이 검사는 유지한다. P0-00b(`#4175`)가 일반 문서 요청용 초안과 비코딩 승인을 서버에 더했다(`af-desk-db-bots`의 `document_drafts.rs`). 이 API를 부르는 앱은 아직 없다.
 

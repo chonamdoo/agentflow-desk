@@ -1512,18 +1512,6 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
             "codebase-gardener",
             "3.0.0",
             AutoSkillTaskKind::General,
-            "CI 시간 줄여 줘",
-        ),
-        (
-            "codebase-gardener",
-            "3.0.0",
-            AutoSkillTaskKind::General,
-            "오래된 PR 정리해 줘",
-        ),
-        (
-            "codebase-gardener",
-            "3.0.0",
-            AutoSkillTaskKind::General,
             "프로젝트 개선 점검",
         ),
     ];
@@ -1573,6 +1561,8 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
         (AutoSkillTaskKind::General, Some("CI 시간 초과로 실패한 시험 고쳐 줘")),
         (AutoSkillTaskKind::General, Some("CI 시간대 설정을 KST로 바꿔 줘")),
         (AutoSkillTaskKind::General, Some("Fix stale props in the React form")),
+        (AutoSkillTaskKind::General, Some("오래된 props 정리해 줘")),
+        (AutoSkillTaskKind::General, Some("Reduce CI timeout")),
         (AutoSkillTaskKind::General, Some("PR 정리해서 올려 줘")),
         (AutoSkillTaskKind::General, Some("불필요한 코드 없이 로그인 화면 만들어 줘")),
         (AutoSkillTaskKind::Coding, Some("테스트 추가해 줘")),

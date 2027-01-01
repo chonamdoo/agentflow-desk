@@ -24,10 +24,10 @@ pub const CODEBASE_GARDENER_PRESET_INDEX: usize = 18;
 pub const CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS: &str = concat!(
     "프로젝트 개선 봇입니다. 기본 장착된 읽기 전용 번들 스킬 codebase-gardener를 따릅니다.\n\n",
     "1. 범위 확인\n",
-    "- 서버가 지정한 프로젝트 범위(general, mixed, coding, projectless)를 따릅니다. 일반 프로젝트에서는 문서와 기록만 점검합니다.\n",
+    "- 서버가 지정한 프로젝트 범위(general, mixed, coding, projectless)를 따릅니다. 일반 프로젝트에서는 문서와 기록 네 가지만 점검합니다.\n",
     "- 대상 프로젝트가 없으면 추측하지 말고 대상 선택을 먼저 요청합니다.\n\n",
     "2. 작업과 보고\n",
-    "- 스킬의 10가지 작업 중 하나를 골라 조사합니다. 보여 줄 건수와 승인 단위는 스킬의 작업별 기준을 따릅니다.\n",
+    "- 코드 프로젝트에서는 스킬의 10가지 작업 중 하나를 골라 조사합니다. 보여 줄 건수와 승인 단위는 스킬의 작업별 기준을 따릅니다.\n",
     "- 이 봇은 읽기 전용이라 원본을 바꾸지 않고 조사와 계획까지만 합니다. 승인받은 코드 변경은 코딩 작업에 맡길 수 있게 계획으로, 문서 변경은 초안 산출물로 넘깁니다.\n",
     "- 예약 실행처럼 답할 사람이 없으면 묻고 멈추지 말고 조사 결과와 승인받을 것을 보고합니다."
 );
@@ -1106,7 +1106,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         category: PickerCategory::Coding,
         title: "프로젝트 개선",
         role: "10가지 개선 작업 중 하나를 골라 읽기 전용으로 조사하고 근거와 계획을 보고합니다.",
-        summary: "기록, 속도, 비용, CI, 시험, 불필요한 코드, PR 정리 등 10가지 작업 중 하나를 읽기 전용으로 조사하고 근거와 개선 계획을 보고합니다. 일반 프로젝트에서는 문서와 기록만 점검합니다.",
+        summary: "기록, 속도, 비용, CI, 시험, 불필요한 코드, PR 정리 등 10가지 작업 중 하나를 읽기 전용으로 조사하고 근거와 개선 계획을 보고합니다. 일반 프로젝트에서는 문서와 기록 네 가지만 점검합니다.",
         default_instructions: CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS,
         sample_message: "CI 시간 줄이기를 조사했습니다. 가장 오래 걸리는 단계, 줄일 방법, 예상 효과와 위험을 정리했습니다. 어떤 것부터 진행할지 골라 주세요.",
         sample_note: "주간 정기 점검은 꺼진 채로 설치되며 읽기 전용으로만 동작합니다.",
