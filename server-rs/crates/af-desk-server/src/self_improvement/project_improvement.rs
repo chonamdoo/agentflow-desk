@@ -2525,10 +2525,16 @@ pub(crate) async fn try_handle_improvement_execute(
 
     let host_mode = ctx.host_state.current_mode();
     let bot_paused_check = sel.bot_id.clone();
+    let project_paused_check = sel.project_id.clone();
     let stop_check = run_db(ctx.db, move |db| {
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_paused_check);
+        let project_paused =
+            crate::policy_shadow::is_project_scope_paused(db, &project_paused_check);
         Ok(crate::policy_shadow::enforce_stop_policy(
-            db, host_mode, bot_paused, false,
+            db,
+            host_mode,
+            bot_paused,
+            project_paused,
         ))
     })
     .await;

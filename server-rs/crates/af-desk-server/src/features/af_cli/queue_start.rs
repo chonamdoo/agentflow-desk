@@ -263,6 +263,8 @@ impl QueueRound {
         tokio::task::spawn_blocking(move || {
             let permission = pm_slice_permission(&db, start.origin.as_deref());
             let attended = matches!(permission, StartPermission::Open);
+            let project_paused =
+                crate::policy_shadow::is_project_scope_paused_by_id_or_path(&db, None, Some(&path));
             let is_refused = recorded_providers(&start.start_args)
                 .iter()
                 .any(|provider| {
@@ -271,7 +273,7 @@ impl QueueRound {
                         data_dir: &home_dir,
                         host_mode,
                         scope_paused: false,
-                        project_paused: false,
+                        project_paused,
                         explicit_provider: provider.as_deref(),
                         explicit_model: None,
                         write_target: Some(&path),
