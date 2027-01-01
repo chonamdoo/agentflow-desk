@@ -2472,12 +2472,14 @@ async fn run_room_cli_pass(
         Arc::new(std::sync::Mutex::new(None));
     let started_at_ms = chrono::Utc::now().timestamp_millis();
     let _write_lease = if effective_permission.is_workspace_writable() {
+        let mut waited_for_lease = false;
         let lease_outcome = crate::workspace_isolation::acquire_workspace_write_lease_with_state(
             &params.cli.cwd,
             Some(cancel_rx),
             crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
             Some(heartbeat_interval),
             |wait_update| {
+                waited_for_lease = true;
                 emit_room_progress(
                     params.runtime,
                     &params.snapshot.room_id,
@@ -2499,7 +2501,25 @@ async fn run_room_cli_pass(
         )
         .await;
         match lease_outcome {
-            crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+            crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => {
+                if waited_for_lease {
+                    emit_room_progress(
+                        params.runtime,
+                        &params.snapshot.room_id,
+                        params.snapshot.active_chain_id.as_deref(),
+                        params.bot_id,
+                        params.display_name,
+                        provider_id,
+                        params.model,
+                        params.hop_number,
+                        params.effective_max_hops,
+                        params.phase,
+                        params.label,
+                        CliProgressSignal::PHASE_START,
+                    );
+                }
+                Some(lease)
+            }
             crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
                 return TurnExecutionResult::Cancelled {
                     unsettled_tokens: 0,

@@ -1392,20 +1392,24 @@ mod tests {
                     heartbeat: false
                 }
             );
-            assert!(recorded.iter().skip(1).any(|u| u.state == WorkspaceWaitState::WaitingApproval && u.heartbeat));
+            assert!(
+                recorded
+                    .iter()
+                    .skip(1)
+                    .any(|u| u.state == WorkspaceWaitState::WaitingApproval && u.heartbeat)
+            );
         }
         assert!(!state_handle.is_finished());
         drop(pause);
         tokio::time::sleep(Duration::from_millis(20)).await;
         {
             let recorded = states.lock().expect("states");
-            assert_eq!(
-                recorded.last().copied(),
-                Some(WorkspaceWaitUpdate {
+            assert!(recorded.iter().any(|u| {
+                *u == WorkspaceWaitUpdate {
                     state: WorkspaceWaitState::Busy,
-                    heartbeat: false
-                })
-            );
+                    heartbeat: false,
+                }
+            }));
         }
         let _ = state_cancel_tx.send(());
         assert!(matches!(

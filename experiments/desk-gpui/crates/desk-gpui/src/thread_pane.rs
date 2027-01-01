@@ -23167,7 +23167,10 @@ fn apply_progress_to_working_card(
         let (inferred_stage, _) = classify_progress_step(label, progress.progress_phase.as_deref());
         card.stage = inferred_stage;
     }
-    if card.steps.is_empty() && !progress.is_waiting_workspace() && !progress.recent_steps.is_empty() {
+    if card.steps.is_empty()
+        && !progress.is_waiting_workspace()
+        && !progress.recent_steps.is_empty()
+    {
         let last_ix = progress.recent_steps.len().saturating_sub(1);
         for (ix, (kind, step_label)) in progress.recent_steps.iter().enumerate() {
             let step = if ix == last_ix {
@@ -23266,7 +23269,10 @@ impl ThreadTurnProgressTracker {
         let trimmed_label = label.trim();
         if !trimmed_label.is_empty() {
             self.phase_label = Some(trimmed_label.to_string());
-            if !heartbeat && trimmed_label != "응답 생성 중…" {
+            if !heartbeat
+                && trimmed_label != "응답 생성 중…"
+                && !self.is_waiting_workspace()
+            {
                 let (_, step_kind) =
                     classify_progress_step(trimmed_label, self.progress_phase.as_deref());
                 let should_push = self

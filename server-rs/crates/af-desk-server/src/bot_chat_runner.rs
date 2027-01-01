@@ -3565,7 +3565,7 @@ impl BotCliTurn {
         tool_profile: ToolProfile,
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
         (model_override, context_override): (Option<Option<&str>>, Option<&str>),
-        on_progress: impl FnMut(CliProgressSignal),
+        mut on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<BotPassOutput, Box<(CliTurnError, TurnExecutionEvidence)>> {
         let effective_model = model_override.unwrap_or(self.model.as_deref());
         let effective_context = context_override.or(self.context.as_deref());
@@ -3756,6 +3756,7 @@ impl BotCliTurn {
             Finished(Box<Result<ProviderCliOutput, CliTurnError>>),
         }
         let _write_lease = if effective_permission.is_workspace_writable() {
+            let mut waited_for_lease = false;
             let lease_outcome =
                 crate::workspace_isolation::acquire_workspace_write_lease_with_state(
                     &self.cli.cwd,
@@ -3763,6 +3764,7 @@ impl BotCliTurn {
                     crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
                     Some(cancel_ctx.runtime.state.progress_heartbeat_interval()),
                     |wait_update| {
+                        waited_for_lease = true;
                         cancel_ctx.runtime.realtime.publish_ephemeral_event(
                             "bot.chat.progress",
                             Some(self.bot_id.clone()),
@@ -3781,7 +3783,12 @@ impl BotCliTurn {
                 )
                 .await;
             match lease_outcome {
-                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => {
+                    if waited_for_lease {
+                        on_progress(CliProgressSignal::PHASE_START);
+                    }
+                    Some(lease)
+                }
                 crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
                     if let Ok(mut guard) = self.pending_usage.lock() {
                         *guard = None;

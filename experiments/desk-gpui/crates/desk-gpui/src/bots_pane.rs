@@ -5254,6 +5254,9 @@ impl BotsPane {
         self.working_turns_by_bot
             .entry(bot_id.to_string())
             .and_modify(|turn| {
+                if turn.lifecycle.is_waiting_workspace() {
+                    turn.phase_label = None;
+                }
                 turn.last_activity_ms = now;
                 turn.lifecycle = BotWorkingLifecycle::Running;
                 turn.final_elapsed_ms = None;
@@ -9436,15 +9439,6 @@ impl BotsPane {
     }
 
     fn bot_liveness(&self, bot: &BotListItemView) -> SessionLiveness {
-        if !self.estop_active
-            && !is_bot_paused(bot)
-            && self
-                .working_turns_by_bot
-                .get(&bot.bot_id)
-                .is_some_and(|turn| turn.lifecycle.is_waiting_workspace())
-        {
-            return SessionLiveness::Active;
-        }
         let scope = BotWorkloadScope::classify(&bot.role, false);
         let watcher = self.quiet_watchers.get(&bot.bot_id);
         let recovery = self.recovery_policies.get(&bot.bot_id);
@@ -9587,13 +9581,6 @@ impl BotsPane {
             .collect();
 
         for (bot_id, scope) in bots_snapshot {
-            if self
-                .working_turns_by_bot
-                .get(&bot_id)
-                .is_some_and(|turn| turn.lifecycle.is_waiting_workspace())
-            {
-                continue;
-            }
             let Some(watcher) = self.quiet_watchers.get_mut(&bot_id) else {
                 continue;
             };
@@ -27494,6 +27481,7 @@ fn build_bot_working_card_data(
         && has_streaming_reply
         && !has_real_work
         && !is_late
+        && !is_waiting_workspace
         && liveness != SessionLiveness::NeedsYou
         && turn.and_then(|t| t.error_detail.as_ref()).is_none())
         || (visual_state == WorkingVisualState::Done && !has_real_work)
@@ -27681,14 +27669,17 @@ fn apply_bot_chat_progress_state(
             } else {
                 BotWorkingLifecycle::Running
             };
-            let left_waiting_workspace = working_turns_by_bot
-                .get(bot_id)
-                .is_some_and(|t| t.lifecycle.is_waiting_workspace() && !next_lifecycle.is_waiting_workspace());
+            let left_waiting_workspace = working_turns_by_bot.get(bot_id).is_some_and(|t| {
+                t.lifecycle.is_waiting_workspace() && !next_lifecycle.is_waiting_workspace()
+            });
             chat_passes_by_bot
                 .entry(bot_id.to_string())
                 .or_default()
                 .insert(progress.message_id.clone());
-            if !progress.heartbeat || left_waiting_workspace {
+            if !progress.heartbeat
+                || left_waiting_workspace
+                || next_lifecycle.is_waiting_workspace()
+            {
                 quiet_watchers
                     .entry(bot_id.to_string())
                     .or_default()
@@ -27704,7 +27695,9 @@ fn apply_bot_chat_progress_state(
                 .entry(bot_id.to_string())
                 .and_modify(|turn| {
                     let was_waiting = turn.lifecycle.is_waiting_workspace();
-                    if !progress.heartbeat || (was_waiting && !next_lifecycle.is_waiting_workspace()) {
+                    if !progress.heartbeat
+                        || (was_waiting && !next_lifecycle.is_waiting_workspace())
+                    {
                         turn.last_activity_ms = now_ms;
                     }
                     if turn.lifecycle.finished_outcome().is_some() {
@@ -30165,6 +30158,32 @@ mod tests {
         assert_eq!(wait_card.stage, WorkingStage::Waiting);
         assert!(wait_card.note.is_none());
         assert_eq!(wait_card.header_status_label(), "앞 대화의 승인을 기다려요");
+
+        let pending_placeholder = [BotChatMessageView {
+            message_id: "msg-1".to_string(),
+            conversation_id: Some("conv-bot-dd".to_string()),
+            role: "assistant".to_string(),
+            content: "생각 중…".to_string(),
+            phase: BotMessagePhase::Pending,
+            is_final: Some(false),
+            local_stream_active: true,
+            ..Default::default()
+        }];
+        let wait_card_with_placeholder = build_bot_working_card_data(
+            &bot,
+            &[],
+            &pending_placeholder,
+            &[],
+            SessionLiveness::Active,
+            turns.get("bot-dd"),
+            60_000,
+            palette,
+        )
+        .expect("waiting bot card stays visible with pending placeholder");
+        assert_eq!(
+            wait_card_with_placeholder.header_status_label(),
+            "앞 대화의 승인을 기다려요"
+        );
 
         let resumed_hb = BotChatProgress {
             message_id: "msg-1".to_string(),
