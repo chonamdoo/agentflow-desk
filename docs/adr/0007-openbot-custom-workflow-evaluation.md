@@ -464,7 +464,7 @@ no_v07_forward_dag (V07 forward DAG 검사 끔)    상태      148  전이      
 ### 4.3 운영 제약 준수 및 "확인 안 함" 명시 목록
 
 - **저장소 무변경 확인 (`git status --short` 실측):**
-  - `agentflow-desk`: 읽기 전용 평가 과정에서 수정·생성한 파일 **0건**이었으며, 사용자 승인 후 본 ADR(`docs/adr/0007-openbot-custom-workflow-evaluation.md`)만 추가함 (기존 작업 트리 상태 ` M server-rs/Cargo.lock`, `?? design/SPEC/notes/deletable-cross-provider-boost-teamwork-design.md`, `?? server-rs/target/` 외 변경 없음).
+  - `agentflow-desk`: 읽기 전용 평가 과정에서 수정·생성한 파일 **0건**이었으며, 사용자 승인 후 본 ADR(`docs/adr/0007-openbot-custom-workflow-evaluation.md`)만 추가함 (기존 작업 트리 상태 ` M server-rs/Cargo.lock`, 추적하지 않던 설계 초안 1개, `?? server-rs/target/` 외 변경 없음).
   - `agentFlow`: 수정·생성한 파일 **0건** (clean).
 - **유료 모델 호출 및 GitHub CI 미실행 확인:** Python 표준 라이브러리 기반 `roundtrip_check.py`와 `custom_workflow_model.py` (`python3 -I`)만 실행했고 유료 LLM 호출 시험과 원격 GitHub CI(`2026-12-02` 전 `disabled_manually` 유지 규칙)는 전혀 실행하지 않았다.
 - **"확인 안 함" 명시 항목:**

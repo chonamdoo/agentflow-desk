@@ -8,7 +8,7 @@ scope: agentflow-desk, server-rs, desk-gpui
 
 > `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `af` 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`invoke_af_with_env`), DB 파일명 `af-desk-server/src/host_adopt.rs:17`(`agentflow.db`), 서버 잠금 `af-desk-server/src/host_cli.rs:37`(`desk.server.lock`)이다. Electron 셸(`app/apps/desktop`)은 `c23a631e8`에서 걷어냈고 데스크톱은 `experiments/desk-gpui/`다. `progress-loop.ts`·`run-driver.ts`·`copy-assets.mjs`의 Rust 대응은 [미확인]. `#360` Stage 2(`360-unship-s2`, 2026-12-08)에서 런타임 호출자 0건이 확인된 `crates/af-provider-exec/`, 루트 `Cargo.toml`·`Cargo.lock`, 및 `shim_firings` 테이블(`20261208020000_drop_shim_firings/migration.sql`)을 Unship했고, Gate G1 크기·지연·SHA-256 검증은 [`ADR-0023`](./0023-large-codebase-context-scoping-and-harness-boundaries.md) §2.6에 따라 `af-desk-tools size-speed-gate`로 일원화했으며 `NoStaticExtensionImport` 영구 가드는 유지한다. 아래 본문의 경로는 결정 당시 근거로 둔다.
 
-Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 통합 설계(`design/SPEC/notes/p5-full-design-fable52.md`)와 GPT-6.2-Astra xhigh 갭 리뷰(`design/SPEC/notes/p5-gap-review-astra62.md`)에서 도출된 소유자 승인 아키텍처·계약 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 코딩 계약(`design/SPEC/CONTRACTS.md`), 비코딩 봇 불변식(`design/SPEC/P4-BOT-PLATFORM.md`)과 함께 적용한다.
+Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 통합 설계와 GPT-6.2-Astra xhigh 갭 리뷰에서 도출된 소유자 승인 아키텍처·계약 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 코딩 계약(`design/SPEC/CONTRACTS.md`), 비코딩 봇 불변식(`design/SPEC/P4-BOT-PLATFORM.md`)과 함께 적용한다.
 
 ## 1. 소유자 승인 계약 정합 결정표 (`C-1`–`C-4`, `E4`)
 
