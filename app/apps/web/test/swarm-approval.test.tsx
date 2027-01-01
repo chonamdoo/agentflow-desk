@@ -276,7 +276,7 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     [
       "composition_changed",
       /계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 승인/,
-      /승인한 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 시도.*start_session.*둘 이상/,
+      /승인한 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 시도.*PM에게 새 계획을 받아 승인/,
     ],
     ["composition_not_shown", /작업 흐름을 보여 주지 못해/, /작업 흐름을 보여 주지 못해/],
     [
@@ -332,7 +332,32 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     },
   );
 
-  it("explains post-approval composition_changed recovery and start_session on retry and in English", async () => {
+  it("shows before approval why the work would stop and one link to fix it", async () => {
+    const message = "이 프로젝트에 ‘자동’ 이상 권한이 정해지지 않아 작업자가 혼자 일할 수 없어요.";
+    const warnings = [
+      { code: "worker_permission", message, unblock: "project_permission" },
+      { code: "reviewers_missing", message: "제공자 2곳을 준비해 주세요.", unblock: null },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ batches: [makeBatch({ warnings })] }),
+    );
+    const { listBatches } = httpOrchestrationApi(createFetcher("http://127.0.0.1:4318"));
+    const client = clientWithOrchestration({ listBatches });
+    renderWithClient(<SwarmApproval projectId="project" updatedAt="now" />, client, {
+      withRouter: true,
+    });
+
+    const permission = await screen.findByTestId("swarm-batch-warning-worker_permission");
+    expect(permission.textContent).toContain(message);
+    expect(screen.getByTestId("pm-unblock-project_permission").getAttribute("href")).toBe(
+      "/projects/project?tab=settings",
+    );
+    expect(screen.getByTestId("swarm-batch-warning-reviewers_missing")).toBeTruthy();
+    expect(screen.getAllByTestId(/^pm-unblock-/)).toHaveLength(1);
+    expect((screen.getByTestId("swarm-batch-approve") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("explains post-approval composition_changed recovery and a new plan on retry and in English", async () => {
     const showError = vi.spyOn(toast, "error").mockReturnValue("toast");
     const retryBatch = vi
       .fn<CodeDenClient["orchestration"]["retryBatch"]>()
@@ -365,7 +390,7 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     await waitFor(() => expect(showError).toHaveBeenCalledTimes(1));
     expect(showError).toHaveBeenLastCalledWith(
       expect.stringMatching(
-        /승인한 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 시도.*start_session.*둘 이상/,
+        /승인한 작업 흐름이 바뀌었거나 지워져.*되돌리고 다시 시도.*PM에게 새 계획을 받아 승인/,
       ),
       { description: "재시도 0건, 기존 유지 0건, 미상 0건 · raw retry dispatch reason" },
     );
@@ -377,7 +402,7 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     await waitFor(() => expect(showError).toHaveBeenCalledTimes(2));
     expect(showError).toHaveBeenLastCalledWith(
       expect.stringMatching(
-        /workflow for this approved change was changed or removed.*Restore the file and try again.*single change with start_session.*two or more changes/i,
+        /workflow for this approved change was changed or removed.*Restore the file and try again.*ask the PM for a new plan and approve it/i,
       ),
       { description: "raw retry error reason" },
     );

@@ -27,8 +27,11 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, WORKER_DIGEST_LABEL,
     start_pm_mcp_server,
 };
-use super::pm_work_plan::{PmWorkFields, check_dependencies, new_work_task, stored_slice_json};
-use super::pm_work_view::{RunFacts, RunStatus};
+use super::pm_work_block::PlanWarnings;
+use super::pm_work_plan::{
+    PmWorkFields, check_dependencies, check_task_count, new_work_task, stored_slice_json,
+};
+use super::pm_work_view::{RunEvidence, RunFacts, RunStatus};
 use super::pm_workflow::{self, PlanComposition};
 use super::role_wake::{RoleTarget, SessionInboxHost, TurnWake};
 use super::run_start::run_start_commits;
@@ -36,6 +39,7 @@ use super::scope_runtime::{
     active_leases_from_slices_excluding_runs, compute_project_scope_status_for_board,
     live_dirty_leases, plan_slices_scope_check_for_project_at_oid, scan_run_changes,
 };
+use crate::af_exec::AfInvokeError;
 use crate::event_hub::Batch4State;
 use crate::features::af_cli::attach_plan::{
     BoardCard, BoardProject, BoardRun, BoardSnapshot, parse_all_board_snapshot,
@@ -430,18 +434,6 @@ async fn stored_planned_slice(
         .ok_or_else(invalid)
 }
 
-async fn planned_composition(
-    db: &Arc<DeskDb>,
-    slice: &PmSwarmSlice,
-) -> Result<Option<PlanComposition>, PmToolError> {
-    if slice.plan_id.is_none() {
-        return Ok(None);
-    }
-    stored_planned_slice(db, slice)
-        .await
-        .map(|planned| planned.composition)
-}
-
 async fn confirm_composition(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -453,17 +445,24 @@ async fn confirm_composition(
         .await
         .map_err(db_error)?;
     let Some(composition) = composition else {
-        return pm_workflow::check_team_pin(&project.1);
+        return pm_workflow::check_default(data_dir, &project).await;
     };
     pm_workflow::confirm_unchanged(data_dir, &project, composition, worker_provider).await
 }
 
-pub async fn confirm_queued_slice_workflow(
+pub async fn confirm_slice_workflow(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     slice: &PmSwarmSlice,
-) -> Result<(), PmToolError> {
-    let planned = planned_composition(db, slice).await?;
+) -> Result<Option<PlanComposition>, PmToolError> {
+    if slice.plan_id.is_none() {
+        let project = find_project(db, data_dir, &slice.project_id)
+            .await
+            .map_err(db_error)?;
+        pm_workflow::check_team_pin(&project.1)?;
+        return Ok(None);
+    }
+    let planned = stored_planned_slice(db, slice).await?.composition;
     confirm_composition(
         db,
         data_dir,
@@ -471,7 +470,8 @@ pub async fn confirm_queued_slice_workflow(
         planned.as_ref(),
         &slice.pinned_provider,
     )
-    .await
+    .await?;
+    Ok(planned)
 }
 
 fn deny_reason_text(reason: &GateDenyReason) -> String {
@@ -540,6 +540,26 @@ impl StoredPlanBody {
             .iter()
             .any(|slice| slice.work != PmWorkFields::default())
     }
+}
+
+async fn add_plan_warnings(
+    warnings: &PlanWarnings<'_>,
+    detail: &mut serde_json::Value,
+    body: &StoredPlanBody,
+) {
+    if detail["state"] == "proposed" {
+        detail["warnings"] = json!(warnings.read(&check_providers(&body.slices)).await);
+    }
+}
+
+pub(super) fn check_providers(slices: &[PmPlanSlice]) -> Vec<String> {
+    slices
+        .iter()
+        .filter(|slice| slice.work.uses_checks())
+        .map(|slice| slice.provider.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 enum SliceBoardMatch<'a> {
@@ -660,7 +680,73 @@ fn find_board_evidence_for_slice<'a>(
     SliceBoardMatch::ConfirmedAbsent
 }
 
-fn start_was_refused(board: &BoardSnapshot, project_id: &str, slice: &PmSwarmSlice) -> bool {
+fn has_no_run(board: &BoardSnapshot, project_id: &str, slice: &PmSwarmSlice) -> bool {
+    board
+        .projects
+        .iter()
+        .any(|project| project.id == project_id)
+        && match find_board_evidence_for_slice(board, project_id, slice) {
+            SliceBoardMatch::ConfirmedAbsent => true,
+            SliceBoardMatch::Cancelled => board_refusal(board, project_id, slice).is_some(),
+            SliceBoardMatch::ConfirmedRun { .. } | SliceBoardMatch::QueuedRequest => false,
+        }
+}
+
+enum StartCertainty {
+    NotCalled,
+    Refused { code: String, message: String },
+    Unclear,
+}
+
+struct StartFailure {
+    certainty: StartCertainty,
+    error: PmToolError,
+}
+
+impl StartFailure {
+    fn unclear(error: PmToolError) -> Self {
+        Self {
+            certainty: StartCertainty::Unclear,
+            error,
+        }
+    }
+}
+
+impl From<PmToolError> for StartFailure {
+    fn from(error: PmToolError) -> Self {
+        Self {
+            certainty: StartCertainty::NotCalled,
+            error,
+        }
+    }
+}
+
+fn invoke_failure(error: AfInvokeError) -> StartFailure {
+    let never_ran = matches!(
+        error.code,
+        "tools_lock_invalid" | "af_not_executable" | "state_root_resolution_failed"
+    );
+    let error = PmToolError::new(error.code, error.message);
+    if never_ran {
+        error.into()
+    } else {
+        StartFailure::unclear(error)
+    }
+}
+
+fn start_exit_certainty(code: Option<i32>, stdout: &str) -> StartCertainty {
+    const REFUSED_EXIT: i32 = 2;
+    let stated: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+    match stated["refused"].as_str() {
+        Some(refused) if code == Some(REFUSED_EXIT) => StartCertainty::Refused {
+            code: refused.to_string(),
+            message: stated["message"].as_str().unwrap_or_default().to_string(),
+        },
+        _ => StartCertainty::Unclear,
+    }
+}
+
+fn board_refusal(board: &BoardSnapshot, project_id: &str, slice: &PmSwarmSlice) -> Option<String> {
     let request_id = af_request_id_for_slice(slice);
     let origin = format!("card:{}", slice.slice_id);
     board
@@ -672,7 +758,7 @@ fn start_was_refused(board: &BoardSnapshot, project_id: &str, slice: &PmSwarmSli
             Some(id) => id == request_id,
             None => request.origin.as_deref() == Some(&origin),
         })
-        .any(|request| request.refused.is_some())
+        .find_map(|request| request.refused.clone())
 }
 
 fn board_card_is_aborted(card: &BoardCard) -> bool {
@@ -1094,7 +1180,8 @@ pub async fn read_run_facts(
                     None
                 }
             });
-            let refused = start_was_refused(&board, project_id, slice);
+            let refusal = board_refusal(&board, project_id, slice);
+            let refused = refusal.is_some();
             let facts = RunFacts {
                 status: match status {
                     "done" | "merged" => RunStatus::Done,
@@ -1114,7 +1201,13 @@ pub async fn read_run_facts(
                     .map(Vec::len),
                 activity: run.and_then(|run| run.attempt_task.clone()),
                 ended_at: run.and_then(|run| run.completed_at.clone()),
-                run_id,
+                evidence: match run_id {
+                    Some(run_id) => RunEvidence::Found(run_id),
+                    None if has_no_run(&board, project_id, slice) => {
+                        RunEvidence::Absent { refusal }
+                    }
+                    None => RunEvidence::Unclear,
+                },
             };
             (slice.slice_id.clone(), facts)
         })
@@ -1161,11 +1254,11 @@ impl DeskPmBackend {
         pm_workflow::check(&self.data_dir, &project, selector, worker_provider).await
     }
 
-    async fn check_team_pin(&self) -> Result<(), PmToolError> {
+    async fn check_default_workflow(&self) -> Result<(), PmToolError> {
         let project = find_project(&self.db, &self.data_dir, &self.project_id)
             .await
             .map_err(db_error)?;
-        pm_workflow::check_team_pin(&project.1)
+        pm_workflow::check_default(&self.data_dir, &project).await
     }
 
     async fn check_team_pin_for(&self, selector: &str) -> Result<(), PmToolError> {
@@ -1605,7 +1698,7 @@ impl DeskPmBackend {
                         slice_ref_for_plan(&plan_id, &s.request_id).map(|slice_ref| (slice_ref, *s))
                     })
                     .collect();
-                if plan_slices.len() < 2
+                if plan_slices.is_empty()
                     || batch.len() != plan_slices.len()
                     || batch.len() != body.slices.len()
                     || body.slices.iter().any(|planned| {
@@ -1624,8 +1717,7 @@ impl DeskPmBackend {
                 {
                     return Err(DbError::Conflict {
                         code: "batch_plan_mismatch",
-                        message: "A batch requires at least two slices matching the approved plan"
-                            .into(),
+                        message: "A batch requires slices matching the approved plan".into(),
                     });
                 }
                 let candidates = body
@@ -1801,10 +1893,13 @@ impl DeskPmBackend {
         chosen_workflows: BTreeMap<String, Option<String>>,
         effort_not_sent: BTreeSet<String>,
     ) -> Result<serde_json::Value, PmToolError> {
-        if slices.len() < 2 || slices.len() > 16 {
+        if slices.is_empty() || slices.len() > super::pm_mcp::MAX_PLAN_SLICES {
             return Err(PmToolError::new(
                 "invalid_request",
-                "A revised batch requires 2..=16 slices",
+                format!(
+                    "A revised batch requires 1..={} slices",
+                    super::pm_mcp::MAX_PLAN_SLICES
+                ),
             ));
         }
         let lookup = plan_id.clone();
@@ -1820,6 +1915,7 @@ impl DeskPmBackend {
             }
             Self::keep_work_fields(&existing.body_json, &mut slices)?;
         }
+        check_task_count(&slices)?;
         let settings = self.settings_json();
         let mut seen_refs = BTreeSet::new();
         for slice in &mut slices {
@@ -1933,7 +2029,7 @@ impl DeskPmBackend {
                 Some(Some(selector)) => Some(self.check_workflow(selector, &slice.provider).await?),
                 Some(None) => {
                     if slice.work.uses_checks() {
-                        self.check_team_pin().await?;
+                        self.check_default_workflow().await?;
                     }
                     None
                 }
@@ -1948,7 +2044,7 @@ impl DeskPmBackend {
                             self.check_team_pin_for(&composition.selector).await?;
                         }
                         None if slice.work.uses_checks() => {
-                            self.check_team_pin().await?;
+                            self.check_default_workflow().await?;
                         }
                         None => {}
                     }
@@ -2215,10 +2311,11 @@ impl DeskPmBackend {
         )
         .await
         .map_err(db_error)?;
+        let warnings = PlanWarnings::new(&self.db, &self.data_dir, &self.project_id);
         let mut batches = Vec::with_capacity(effective_limit.min(prepared.len()));
         for (plan, body, slices) in prepared {
             let accepted = self.accepted_slices(&plan.plan_id).await?;
-            let detail = build_batch_detail_view(
+            let mut detail = build_batch_detail_view(
                 &self.project_id,
                 &plan,
                 &body,
@@ -2232,6 +2329,7 @@ impl DeskPmBackend {
             {
                 continue;
             }
+            add_plan_warnings(&warnings, &mut detail, &body).await;
             batches.push(detail);
             if batches.len() >= effective_limit {
                 break;
@@ -2356,6 +2454,8 @@ impl DeskPmBackend {
         {
             self.show_startable(&body.slices, items).await;
         }
+        let warnings = PlanWarnings::new(&self.db, &self.data_dir, &self.project_id);
+        add_plan_warnings(&warnings, &mut detail, &body).await;
         Ok(detail)
     }
 
@@ -2800,16 +2900,9 @@ impl DeskPmBackend {
     ) -> Result<PmSwarmSlice, PmToolError> {
         let settings = self.settings_json();
         super::pm_mcp::require_supported_provider(&slice.pinned_provider, &settings)?;
-        let planned = planned_composition(&self.db, slice).await?;
-        confirm_composition(
-            &self.db,
-            &self.data_dir,
-            &slice.project_id,
-            planned.as_ref(),
-            &slice.pinned_provider,
-        )
-        .await
-        .map_err(pm_workflow::after_approval)?;
+        let planned = confirm_slice_workflow(&self.db, &self.data_dir, slice)
+            .await
+            .map_err(pm_workflow::after_approval)?;
         let (verdict, _permit) = self
             .admit_start(PmAdmission {
                 project_id: slice.project_id.clone(),
@@ -2836,19 +2929,90 @@ impl DeskPmBackend {
         .await
         .map_err(db_error)?;
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, task, composition, None).await {
+        match self
+            .start_pinned_slice(slice, task, composition, None)
+            .await
+        {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
             .await
             .map_err(db_error),
-            Err(err) => {
-                run_db(&self.db, move |db| {
-                    db.transition_pm_swarm_slice(&id, SliceState::Submitting, SliceState::Unknown)
-                })
-                .await
-                .map_err(db_error)?;
-                Err(err)
+            Err(failure) => {
+                self.settle_failed_start(slice, &failure)
+                    .await
+                    .map_err(db_error)?;
+                Err(failure.error)
+            }
+        }
+    }
+
+    async fn settle_failed_start(
+        &self,
+        slice: &PmSwarmSlice,
+        failure: &StartFailure,
+    ) -> Result<(), DbError> {
+        let id = slice.slice_id.clone();
+        let refusal = match &failure.certainty {
+            StartCertainty::NotCalled => {
+                Some((failure.error.code.clone(), failure.error.message.clone()))
+            }
+            StartCertainty::Refused { code, message } => Some((code.clone(), message.clone())),
+            StartCertainty::Unclear => None,
+        };
+        let noted = refusal.clone();
+        run_db(&self.db, move |db| {
+            db.transition_pm_swarm_slice(&id, SliceState::Submitting, SliceState::Unknown)?;
+            match noted {
+                Some((code, detail)) => db.note_pm_slice_start_failure(&id, &code, &detail),
+                None => Ok(()),
+            }
+        })
+        .await?;
+        let Some((code, detail)) = refusal else {
+            return Ok(());
+        };
+        let was_called = !matches!(failure.certainty, StartCertainty::NotCalled);
+        if was_called && !self.has_no_run_on_board(slice).await {
+            return Ok(());
+        }
+        let id = slice.slice_id.clone();
+        let reach = pm_workflow::refusal_reach(&code);
+        run_db(&self.db, move |db| {
+            db.refuse_pm_slice_start(&id, &code, &detail, reach)
+        })
+        .await
+    }
+
+    async fn has_no_run_on_board(&self, slice: &PmSwarmSlice) -> bool {
+        let Ok(root) = self.project_root().await else {
+            return false;
+        };
+        self.read_board(&root)
+            .await
+            .is_ok_and(|board| has_no_run(&board, &slice.project_id, slice))
+    }
+
+    async fn start_claimed_slice(
+        &self,
+        run: &PmStartRun,
+        turn_closed: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<PmStartedRun, PmToolError> {
+        let id = run.slice_id.clone();
+        let slice = run_db(&self.db, move |db| db.get_pm_swarm_slice(&id))
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
+        match self
+            .start_pinned_slice(&slice, &run.prompt, run.composition.as_deref(), turn_closed)
+            .await
+        {
+            Ok(started) => Ok(started),
+            Err(failure) => {
+                self.settle_failed_start(&slice, &failure)
+                    .await
+                    .map_err(db_error)?;
+                Err(failure.error)
             }
         }
     }
@@ -2859,7 +3023,7 @@ impl DeskPmBackend {
         prompt: &str,
         composition: Option<&str>,
         turn_closed: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<PmStartedRun, PmToolError> {
+    ) -> Result<PmStartedRun, StartFailure> {
         ensure_pm_turn_open(turn_closed)?;
         let project_root = self.project_root().await?;
         let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
@@ -2875,12 +3039,9 @@ impl DeskPmBackend {
         let (argv, _) = match build_af_op_argv("start", &body) {
             Ok(Some(pair)) => pair,
             Ok(None) => {
-                return Err(PmToolError::new(
-                    "unknown_af_op",
-                    "af start is not supported",
-                ));
+                return Err(PmToolError::new("unknown_af_op", "af start is not supported").into());
             }
-            Err((code, message)) => return Err(PmToolError::new(code, message)),
+            Err((code, message)) => return Err(PmToolError::new(code, message).into()),
         };
         let worker_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
         let argv = pm_workflow::with_step_models(
@@ -2895,7 +3056,8 @@ impl DeskPmBackend {
             return Err(PmToolError::new(
                 "host_id_unavailable",
                 "af host id could not be resolved; af start was not called",
-            ));
+            )
+            .into());
         };
         let argv = with_host_arg(argv, &host_id);
         let autonomy =
@@ -3019,13 +3181,13 @@ impl DeskPmBackend {
         rt.fair.with_scheduler(|scheduler| {
             scheduler.close_start_call(&slice.project_id, &slice.request_id);
         });
-        let out = result.map_err(|err| PmToolError::new(err.code, err.message))?;
+        let out = result.map_err(invoke_failure)?;
         if out.timed_out {
             settle(None);
-            return Err(PmToolError::new(
+            return Err(StartFailure::unclear(PmToolError::new(
                 "af_start_timeout",
                 "af start did not finish in time",
-            ));
+            )));
         }
         if out.code != Some(0) {
             let detail = if out.stderr.trim().is_empty() {
@@ -3033,17 +3195,20 @@ impl DeskPmBackend {
             } else {
                 out.stderr.trim()
             };
-            return Err(PmToolError::new(
-                "af_start_declined",
-                format!("af start exited with {:?}: {detail}", out.code),
-            ));
+            return Err(StartFailure {
+                certainty: start_exit_certainty(out.code, &out.stdout),
+                error: PmToolError::new(
+                    "af_start_declined",
+                    format!("af start exited with {:?}: {detail}", out.code),
+                ),
+            });
         }
         let Some(meta) = parse_af_start_output(&out.stdout) else {
             settle(None);
-            return Err(PmToolError::new(
+            return Err(StartFailure::unclear(PmToolError::new(
                 "af_run_id_missing",
                 "af start reported no run id",
-            ));
+            )));
         };
         settle(Some(&meta.af_run_id));
         self.state.notify_af_start(Some(&cwd), Some(&host_id));
@@ -3210,14 +3375,7 @@ impl PmMcpBackend for DeskPmBackend {
         &self,
         run: PmStartRun,
     ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>> {
-        Box::pin(async move {
-            let slice = run_db(&self.db, move |db| db.get_pm_swarm_slice(&run.slice_id))
-                .await
-                .map_err(db_error)?
-                .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
-            self.start_pinned_slice(&slice, &run.prompt, run.composition.as_deref(), None)
-                .await
-        })
+        Box::pin(async move { self.start_claimed_slice(&run, None).await })
     }
 
     fn start_af_run_checked(
@@ -3227,17 +3385,8 @@ impl PmMcpBackend for DeskPmBackend {
     ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>> {
         Box::pin(async move {
             ensure_pm_turn_open(Some(turn_closed.as_ref()))?;
-            let slice = run_db(&self.db, move |db| db.get_pm_swarm_slice(&run.slice_id))
+            self.start_claimed_slice(&run, Some(turn_closed.as_ref()))
                 .await
-                .map_err(db_error)?
-                .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
-            self.start_pinned_slice(
-                &slice,
-                &run.prompt,
-                run.composition.as_deref(),
-                Some(turn_closed.as_ref()),
-            )
-            .await
         })
     }
 
@@ -3250,7 +3399,7 @@ impl PmMcpBackend for DeskPmBackend {
     }
 
     fn check_team_composition_pin(&self) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
-        Box::pin(async move { self.check_team_pin().await })
+        Box::pin(async move { self.check_default_workflow().await })
     }
 
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
@@ -3325,6 +3474,17 @@ impl PmMcpBackend for DeskPmBackend {
         state: &'static str,
     ) -> BoxBackendFuture<'a, ()> {
         Box::pin(self.publish_swarm_batch_frame(action, plan_id, plan_sha, state))
+    }
+
+    fn plan_warnings(
+        &self,
+        providers: Vec<String>,
+    ) -> BoxBackendFuture<'_, Vec<serde_json::Value>> {
+        Box::pin(async move {
+            PlanWarnings::new(&self.db, &self.data_dir, &self.project_id)
+                .read(&providers)
+                .await
+        })
     }
 
     fn work_tasks_enabled(&self) -> bool {

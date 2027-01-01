@@ -271,10 +271,11 @@ pub use pm_swarm::coordination::{
 pub use pm_swarm::work::{
     COMPOSITION_CHANGED, DeleteWork, NewPmWorkTask, NewWorkRequest, PAUSED_BY_INTERRUPT,
     PAUSED_BY_RESTART, PAUSED_BY_USER, PmAnswerSummary, PmWorkParentTarget, PmWorkPlanInput,
-    PmWorkRunFailedItem, PmWorkTask, START_FAILED, WORK_REQUEST_PREFIX, WORK_RUN_FAILED_SUFFIX,
-    WORK_SESSION_PURPOSE, WorkCompletion, WorkMessage, WorkOption, WorkOwnerMessage, WorkRequest,
-    WorkRequestPhase, WorkRequestType, WorkRunFailedTarget, WorkSendChannel, WorkSendOutcome,
-    WorkSessionNotes, WorkTurn, parse_work_run_failed_inbox_id, work_run_failed_inbox_id,
+    PmWorkRunFailedItem, PmWorkTask, RefusalReach, START_FAILED, WORK_REQUEST_PREFIX,
+    WORK_RUN_FAILED_SUFFIX, WORK_SESSION_PURPOSE, WorkCompletion, WorkMessage, WorkOption,
+    WorkOwnerMessage, WorkRequest, WorkRequestPhase, WorkRequestType, WorkRunFailedTarget,
+    WorkSendChannel, WorkSendOutcome, WorkSessionNotes, WorkTurn, parse_work_run_failed_inbox_id,
+    work_run_failed_inbox_id,
 };
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,

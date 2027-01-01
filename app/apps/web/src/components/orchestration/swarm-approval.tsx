@@ -28,6 +28,7 @@ import {
   shownWorkflows,
 } from "./plan-workflow";
 import { SwarmReviseForm } from "./swarm-revise";
+import { UnblockLink } from "./unblock-link";
 
 const VISIBLE_BATCH_STATES = new Set<SwarmBatchState>([
   "proposed",
@@ -491,6 +492,20 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                 onClose={() => setRevisingBatchId(null)}
               />
             )}
+
+            {isProposed &&
+              batch.warnings?.map((warning) => (
+                <Well
+                  key={warning.message}
+                  tone="needs"
+                  role="status"
+                  className="space-y-2"
+                  data-testid={`swarm-batch-warning-${warning.code}`}
+                >
+                  <p className="break-words text-xs text-fg">{warning.message}</p>
+                  <UnblockLink unblock={warning.unblock} projectId={projectId} />
+                </Well>
+              ))}
 
             {isProposed && revisingBatchId !== batch.batchId && (
               <div className="flex flex-wrap gap-2">

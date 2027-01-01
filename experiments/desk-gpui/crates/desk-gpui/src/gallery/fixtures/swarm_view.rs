@@ -32,6 +32,13 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SwarmBatches, SOURCES;
         "승인하고 실행",
         "계획 수정",
     ]), None;
+    "blocked", Blocked, blocked, || sv(&[
+        "id:swarm-batches-panel",
+        "설정의 ‘무인 실행 권한 상한’이 낮아 작업자가 혼자 일할 수 없어요. 이 상한을 ‘자동’ 이상으로 올리면 이어서 시작해요.",
+        "id:swarm-batch-unblock-0",
+        "권한 상한 열기",
+        "id:swarm-batch-approve",
+    ]), None;
 );
 
 struct SwarmBatchesPreview {
@@ -51,12 +58,13 @@ impl SwarmBatchesPreview {
     }
 }
 
-fn sample_swarm_presentations() -> Vec<SwarmBatchPresentation> {
+fn sample_swarm_presentations(warnings: serde_json::Value) -> Vec<SwarmBatchPresentation> {
     let batch: SwarmBatchDetail = serde_json::from_value(json!({
         "batchId": "batch-demo",
         "planSha": "abc123def456",
         "state": "proposed",
         "baseOid": "0123456789abcdef",
+        "warnings": warnings,
         "slices": [
             {
                 "sliceId": "s1",
@@ -132,6 +140,7 @@ impl Render for SwarmBatchesPreview {
                 on_toggle_retry_ref: Arc::new(|_, _, _, _| {}),
                 on_retry_selected: Arc::new(|_, _, _, _| {}),
                 on_open_inbox: Arc::new(|_, _| {}),
+                on_unblock: Arc::new(|_, _, _| {}),
             },
             SwarmQuestionCardContext {
                 view: self,
@@ -156,8 +165,23 @@ impl Render for SwarmBatchesPreview {
 }
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
+    preview(fx, json!([]))
+}
+
+fn blocked(fx: &mut FixtureCx) -> GalleryView {
+    preview(
+        fx,
+        json!([{
+            "code": "worker_permission",
+            "message": "설정의 ‘무인 실행 권한 상한’이 낮아 작업자가 혼자 일할 수 없어요. 이 상한을 ‘자동’ 이상으로 올리면 이어서 시작해요.",
+            "unblock": "permission_limits"
+        }]),
+    )
+}
+
+fn preview(fx: &mut FixtureCx, warnings: serde_json::Value) -> GalleryView {
     let theme = fx.theme;
-    let batches = sample_swarm_presentations();
+    let batches = sample_swarm_presentations(warnings);
     let entity = fx.app.new(|cx| SwarmBatchesPreview {
         theme,
         batches,

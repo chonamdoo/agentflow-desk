@@ -63,6 +63,7 @@ pub(super) async fn workflow_fixture(tag: &str, provider: &str) -> (Fx, Seeded) 
     );
     write_kit(&fx.sub("alpha"), &["afdesk/1", "afdesk/5"]);
     write_flow(&fx.sub("alpha"), "ad-copy", "id: ad-copy\n");
+    fs::remove_file(fx.sub("alpha").join(".agent-flow/team.yaml")).expect("no default workflow");
     commit_flows(&fx.sub("alpha"));
     (fx, seeded)
 }
@@ -163,6 +164,10 @@ async fn agy_pm_starts_a_user_made_workflow() {
 #[tokio::test]
 async fn start_without_a_workflow_sends_the_same_arguments_as_before() {
     let (fx, seeded) = workflow_fixture("wf-none", "claude").await;
+    write_team_yaml(
+        &fx.sub("alpha"),
+        "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+    );
     let record = pm_calls(
         &fx,
         &seeded,
@@ -179,6 +184,10 @@ async fn start_without_a_workflow_sends_the_same_arguments_as_before() {
 #[tokio::test]
 async fn worker_and_effort_choices_without_a_workflow_keep_the_measured_arguments() {
     let (fx, seeded) = workflow_fixture("wf-same", "claude").await;
+    write_team_yaml(
+        &fx.sub("alpha"),
+        "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+    );
     let workers = [
         (
             "claude",
@@ -843,7 +852,7 @@ async fn never_seen_client_reads_every_page_and_starts_a_user_made_workflow() {
     fx.wait_idle(&seeded.pm_session, 2).await;
 }
 
-fn write_team_yaml(project: &Path, yaml: &str) {
+pub(super) fn write_team_yaml(project: &Path, yaml: &str) {
     let dir = project.join(".agent-flow");
     fs::create_dir_all(&dir).expect("af dir");
     fs::write(dir.join("team.yaml"), yaml).expect("team.yaml");

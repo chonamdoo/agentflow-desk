@@ -5,8 +5,8 @@ use desk_protocol::{
     ApprovalDecision, Capabilities, DeskError, HostMode, RuntimeResponse, Session,
     UserQuestionPrompt, WORK_TASK_SESSION_PURPOSE, WorkTaskAttempt, WorkTaskDetailResponse,
     WorkTaskItem, WorkTaskListResponse, WorkTaskMutationResponse, WorkTaskRequestDetail,
-    WorkTaskStatus, WorkTasksRealtimeEvent, is_pm_work_tasks_available,
-    validate_session_question_identifier,
+    WorkTaskStatus, WorkTasksRealtimeEvent, is_blocked_work_task_reason,
+    is_pm_work_tasks_available, validate_session_question_identifier,
 };
 use gpui::{
     App, Div, FontWeight, Hsla, MouseButton, ParentElement, SharedString, Stateful, Styled, Window,
@@ -265,6 +265,9 @@ pub fn status_meta(
     lang: NaraDisplayLang,
 ) -> (&'static str, StatusTone) {
     match WorkTaskStatus::from_wire(status, reason) {
+        WorkTaskStatus::NeedsReview if reason.is_some_and(is_blocked_work_task_reason) => {
+            (lang.text("막힘", "Blocked"), StatusTone::Needs)
+        }
         WorkTaskStatus::NotStarted => (lang.text("시작 전", "Not started"), StatusTone::Idle),
         WorkTaskStatus::Waiting => (lang.text("대기", "Waiting"), StatusTone::Idle),
         WorkTaskStatus::Running => (lang.text("진행 중", "Running"), StatusTone::Running),
@@ -272,6 +275,15 @@ pub fn status_meta(
         WorkTaskStatus::Paused => (lang.text("멈춤", "Paused"), StatusTone::Idle),
         WorkTaskStatus::Failed => (lang.text("실패", "Failed"), StatusTone::Failed),
         WorkTaskStatus::Done => (lang.text("완료", "Done"), StatusTone::Done),
+    }
+}
+
+pub fn unblock_label(unblock: Option<&str>, lang: NaraDisplayLang) -> Option<&'static str> {
+    match unblock? {
+        "project_permission" => Some(lang.text("프로젝트 권한 열기", "Open project permissions")),
+        "permission_limits" => Some(lang.text("권한 상한 열기", "Open permission limits")),
+        "inbox" => Some(lang.text("확인함 열기", "Open inbox")),
+        _ => None,
     }
 }
 
@@ -1020,6 +1032,7 @@ pub struct PmWorkTaskListCallbacks {
     pub on_select_filter: Arc<dyn Fn(PmWorkTaskFilter, &mut Window, &mut App) + 'static>,
     pub on_open_task: Arc<dyn Fn(String, String, &mut Window, &mut App) + 'static>,
     pub on_retry: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
+    pub on_unblock: Arc<dyn Fn(String, &mut Window, &mut App) + 'static>,
 }
 
 pub fn render_pm_work_task_list_panel(
@@ -1261,6 +1274,39 @@ pub fn render_pm_work_task_list_panel(
                     .line_height(px(type_scale::LH_XS2))
                     .text_color(rgb(palette.fg3))
                     .child(meta_parts.join(" · ")),
+            )
+            .when(
+                task.reason
+                    .as_deref()
+                    .is_some_and(is_blocked_work_task_reason),
+                |d| {
+                    let on_unblock = Arc::clone(&callbacks.on_unblock);
+                    let action = task
+                        .unblock
+                        .clone()
+                        .zip(unblock_label(task.unblock.as_deref(), lang));
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(task.activity.clone().unwrap_or_default()),
+                    )
+                    .when_some(action, |d, (target, label)| {
+                        d.child(div().flex().items_center().child(action_button(
+                            format!("pm-work-task-unblock-{}", task.id),
+                            label,
+                            false,
+                            true,
+                            palette,
+                            move |window, cx| {
+                                cx.stop_propagation();
+                                on_unblock(target.clone(), window, cx);
+                            },
+                        )))
+                    })
+                },
             );
         list_col = list_col.child(row);
     }

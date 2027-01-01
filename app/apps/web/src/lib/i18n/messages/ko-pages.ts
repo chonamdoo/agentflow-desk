@@ -174,7 +174,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "role.swarmWorkflowChanged":
     "계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져 시작하지 않았습니다. 흐름 파일을 되돌리고 다시 승인하거나, PM에게 새 계획을 요청해 주세요.",
   "role.swarmWorkflowChangedAfterApproval":
-    "승인한 작업 흐름이 바뀌었거나 지워져 시작하지 않았습니다. 흐름 파일을 되돌리고 다시 시도해 주세요. 바뀐 흐름을 쓰려면 변경이 하나일 때는 PM에게 다시 요청해 start_session으로 시작하고, 둘 이상일 때는 PM에게 새 계획을 받아 승인해 주세요.",
+    "승인한 작업 흐름이 바뀌었거나 지워져 시작하지 않았습니다. 흐름 파일을 되돌리고 다시 시도해 주세요. 바뀐 흐름을 쓰려면 PM에게 새 계획을 받아 승인해 주세요. 작업이 하나여도 같습니다.",
   "role.swarmWorkflowNotShown":
     "이 앱이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았습니다. 앱을 새로고침하거나 업데이트한 뒤 다시 승인해 주세요.",
   "role.swarmWorkflowNotFound":
@@ -183,8 +183,12 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "계획에 적힌 작업 흐름을 지금은 쓸 수 없습니다. 흐름 파일을 원래대로 되돌린 뒤 다시 시도하거나, PM에게 새 계획을 요청해 주세요.",
   "role.swarmWorkflowNeedsManaged":
     "이 작업 흐름은 관리 모드로만 시작할 수 있습니다. PM에게 다른 흐름으로 새 계획을 요청해 주세요.",
+  "role.swarmWorkflowRequired":
+    "이 프로젝트에 기본 작업 흐름이 없어 시작할 수 없습니다. PM에게 작업 흐름을 골라 새 계획을 내 달라고 해 주세요.",
   "role.swarmWorkflowTeamPin":
     "팀 설정(.agent-flow/team.yaml)이 고정한 작업 흐름과 달라서 거절됐어요.",
+  "role.unblockProjectPermission": "프로젝트 권한 열기",
+  "role.unblockPermissionLimits": "권한 상한 열기",
   "role.swarmRevise": "수정",
   "role.swarmReviseTask": "할 일",
   "role.swarmRevisePaths": "고칠 파일·폴더 (한 줄에 하나)",

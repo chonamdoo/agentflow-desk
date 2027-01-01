@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::DeskDb;
 use af_desk_db::pm_swarm::{PmSwarmSlice, SliceState, slice_ref_for_plan};
-use af_desk_db::{COMPOSITION_CHANGED, DeskDb};
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
@@ -19,7 +19,7 @@ use crate::config::HostMode;
 use crate::factory::af_port::classify_start_result;
 use crate::factory::ports::StartOutcome as FactoryStartOutcome;
 use crate::orchestration::fleet_runtime::OrchestrationRuntime;
-use crate::orchestration::pm_runtime::{admit_queued_slice, confirm_queued_slice_workflow};
+use crate::orchestration::pm_runtime::{admit_queued_slice, confirm_slice_workflow};
 use crate::policy_shadow::{
     AfStartPolicyParams, enforce_af_start_policy, extract_explicit_flag_value,
 };
@@ -299,23 +299,22 @@ impl QueueRound {
         db: &Arc<DeskDb>,
         slice: &PmSwarmSlice,
     ) -> bool {
-        let Err(error) = confirm_queued_slice_workflow(db, &self.home_dir, slice).await else {
+        let Err(error) = confirm_slice_workflow(db, &self.home_dir, slice).await else {
             return true;
         };
-        if error.code == COMPOSITION_CHANGED || error.code == super::team_pin::CONFLICT_CODE {
+        if crate::orchestration::pm_workflow::refuses_start(&error.code) {
             if !self.release_queued_request(project, start, held).await {
                 return false;
             }
             let (db, slice_id) = (Arc::clone(db), slice.slice_id.clone());
-            let reason_label = if error.code == COMPOSITION_CHANGED {
-                "changed workflow"
-            } else {
-                "team pin conflict"
-            };
-            let refused =
-                tokio::task::spawn_blocking(move || db.refuse_pm_slice_start(&slice_id)).await;
+            let code = error.code.clone();
+            let reach = crate::orchestration::pm_workflow::refusal_reach(&code);
+            let refused = tokio::task::spawn_blocking(move || {
+                db.refuse_pm_slice_start(&slice_id, &error.code, &error.message, reach)
+            })
+            .await;
             if let Ok(Err(err)) = refused {
-                eprintln!("af_queue: a PM slice with a {reason_label} was not closed: {err}");
+                eprintln!("af_queue: a PM slice refused with {code} was not closed: {err}");
             }
         }
         false
@@ -757,6 +756,11 @@ esac
         }
 
         fn store_plan(&self, plan_id: &str) {
+            std::fs::create_dir_all(self.root.join("repo/.agent-flow")).expect("team dir");
+            self.write(
+                "repo/.agent-flow/team.yaml",
+                "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+            );
             let body = json!({"baseOid": "base", "slices": [{
                 "ref": "ref-1",
                 "task": "task",

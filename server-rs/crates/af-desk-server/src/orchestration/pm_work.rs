@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use af_desk_db::{
-    COMPOSITION_CHANGED, DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion,
-    WorkMessage, WorkRequest, WorkRequestPhase, WorkSendOutcome,
+    DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion, WorkMessage,
+    WorkRequest, WorkRequestPhase, WorkSendOutcome,
 };
 use af_protocol::host_mode::HostMode;
 use serde_json::{Value, json};
@@ -15,7 +15,8 @@ use tokio::task::JoinSet;
 
 use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
-use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
+use super::pm_work_block::{WorkBlock, attach_block, start_block};
+use super::pm_work_view::{RunEvidence, RunFacts, RunStatus, WorkSnapshot};
 use super::role_wake::{InboxDeliveryFuture, SessionInboxHost};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
@@ -23,6 +24,7 @@ use crate::features::af_cli::cli::{
 };
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
+use crate::session_extensions::AfAttachNotifier;
 use crate::session_state::{
     SessionRuntimeState, WorkDigestFuture, WorkTasksHost, WorkTasksViewFuture,
 };
@@ -195,6 +197,7 @@ pub struct WorkTasks {
     published: Mutex<HashMap<String, String>>,
     running: Mutex<JoinSet<()>>,
     pause_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    attach: Mutex<Option<Arc<dyn AfAttachNotifier>>>,
     pub(super) wakes: super::pm_work_wake::PmWakes,
 }
 
@@ -227,6 +230,47 @@ impl WorkTasks {
             .unwrap_or_else(PoisonError::into_inner)
             .get(task_id)
             .is_some_and(|facts| facts.status == RunStatus::Done)
+    }
+
+    pub fn follow_attach(&self, attach: Option<Arc<dyn AfAttachNotifier>>) {
+        *self.attach.lock().unwrap_or_else(PoisonError::into_inner) = attach;
+    }
+
+    async fn blocks(
+        &self,
+        db: &Arc<DeskDb>,
+        data_dir: &Path,
+        snapshot: &WorkSnapshot,
+    ) -> HashMap<String, WorkBlock> {
+        let attach = self
+            .attach
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let blocked_runs = attach
+            .map(|attach| attach.blocked_runs())
+            .unwrap_or_default();
+        let mut by_provider: HashMap<(&str, &str), Option<WorkBlock>> = HashMap::new();
+        let mut blocks = HashMap::new();
+        for task in snapshot.tasks.iter().filter(|task| !task.runs_in_session()) {
+            let slice = &task.slice;
+            let block = if slice.state == SliceState::Approved && task.plan_approved {
+                let key = (slice.project_id.as_str(), slice.pinned_provider.as_str());
+                if !by_provider.contains_key(&key) {
+                    by_provider.insert(key, start_block(db, data_dir, key.0, key.1).await);
+                }
+                by_provider.get(&key).cloned().flatten()
+            } else {
+                snapshot
+                    .run_id(task)
+                    .and_then(|run_id| blocked_runs.iter().find(|blocked| blocked.run == run_id))
+                    .map(|blocked| attach_block(blocked, &slice.pinned_provider))
+            };
+            if let Some(block) = block {
+                blocks.insert(slice.slice_id.clone(), block);
+            }
+        }
+        blocks
     }
 
     pub async fn invalidate_board(&self, project_id: &str) {
@@ -363,6 +407,7 @@ impl WorkTasks {
                 provider_refusals: HashMap::new(),
                 read_only_blocked_providers: HashSet::new(),
                 runs: HashMap::new(),
+                blocks: HashMap::new(),
                 answers: db.pm_answer_summary(&parent)?,
                 estop,
                 estop_epoch,
@@ -402,6 +447,7 @@ impl WorkTasks {
             }
         }
         snapshot.runs = self.runs(db, data_dir, &snapshot.tasks, max_age).await;
+        snapshot.blocks = self.blocks(db, data_dir, &snapshot).await;
         Ok(Some(snapshot))
     }
 }
@@ -651,6 +697,9 @@ impl WorkSupervisor {
         if !task.plan_approved || task.is_accepted() {
             return false;
         }
+        if task.slice.state == SliceState::Unknown && !task.runs_in_session() {
+            return self.settle_unknown_start(task, snapshot).await;
+        }
         if task.pause().is_some() {
             return self.reconcile_paused_check_run(task, snapshot).await;
         }
@@ -693,20 +742,25 @@ impl WorkSupervisor {
             if snapshot
                 .provider_refusals
                 .contains_key(&task.slice.slice_id)
+                || snapshot.blocks.contains_key(&task.slice.slice_id)
+                || start_block(
+                    &self.db,
+                    &self.data_dir,
+                    &task.slice.project_id,
+                    &task.slice.pinned_provider,
+                )
+                .await
+                .is_some()
             {
                 return false;
             }
             let started = backend
                 .dispatch_work_run(&task.slice, &work, snapshot.done_checks())
                 .await;
-            if started.as_ref().is_err_and(|error| {
-                error.code == COMPOSITION_CHANGED
-                    || error.code == crate::features::af_cli::team_pin::CONFLICT_CODE
-            }) {
-                let task_id = task.slice.slice_id.clone();
-                return run_db(&self.db, move |db| db.refuse_pm_slice_start(&task_id))
-                    .await
-                    .is_ok();
+            if let Err(error) = &started
+                && super::pm_workflow::refuses_start(&error.code)
+            {
+                return self.refuse_start(task, &error.code, &error.message).await;
             }
             if is_provider_refusal(started.as_ref().err()) {
                 return false;
@@ -768,6 +822,43 @@ impl WorkSupervisor {
         moved
     }
 
+    async fn refuse_start(&self, task: &PmWorkTask, code: &str, detail: &str) -> bool {
+        let (task_id, code, detail) = (
+            task.slice.slice_id.clone(),
+            code.to_string(),
+            detail.to_string(),
+        );
+        let reach = super::pm_workflow::refusal_reach(&code);
+        run_db(&self.db, move |db| {
+            db.refuse_pm_slice_start(&task_id, &code, &detail, reach)
+        })
+        .await
+        .is_ok()
+    }
+
+    async fn settle_unknown_start(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
+        let Some(facts) = snapshot.runs.get(&task.slice.slice_id) else {
+            return false;
+        };
+        let refusal = match &facts.evidence {
+            RunEvidence::Found(run_id) => {
+                let (task_id, run_id) = (task.slice.slice_id.clone(), run_id.clone());
+                return run_db(&self.db, move |db| {
+                    db.record_pm_swarm_slice_run(&task_id, &run_id)
+                })
+                .await
+                .is_ok();
+            }
+            RunEvidence::Absent { refusal } => refusal.as_deref(),
+            RunEvidence::Unclear => return false,
+        };
+        let Some(code) = task.failure_code.as_deref().or(refusal) else {
+            return false;
+        };
+        let detail = task.failure_detail.as_deref().unwrap_or_default();
+        self.refuse_start(task, code, detail).await
+    }
+
     async fn deliver_next(&self, task: &PmWorkTask) -> bool {
         let (Some(session_id), Some(message)) = (task.session_id.clone(), task.outbox.first())
         else {
@@ -814,8 +905,13 @@ impl WorkSupervisor {
         match rechecked {
             Ok((Some(latest), provider))
                 if latest.pause().is_none()
-                    && check_task_provider(&self.data_dir, &latest, provider.as_deref(), &settings)
-                        .is_ok() => {}
+                    && check_task_provider(
+                        &self.data_dir,
+                        &latest,
+                        provider.as_deref(),
+                        &settings,
+                    )
+                    .is_ok() => {}
             _ => {
                 slot.release().await;
                 return false;
@@ -912,7 +1008,12 @@ pub fn updated_frame(
 }
 
 fn is_deferred(error: Option<&PmToolError>) -> bool {
-    error.is_some_and(|error| error.code == "admission_deferred")
+    error.is_some_and(|error| {
+        matches!(
+            error.code.as_str(),
+            "admission_deferred" | super::pm_workflow::CHECK_UNAVAILABLE
+        )
+    })
 }
 
 fn is_provider_refusal(error: Option<&PmToolError>) -> bool {

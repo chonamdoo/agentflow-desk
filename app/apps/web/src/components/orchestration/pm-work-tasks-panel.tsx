@@ -48,6 +48,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useResponsiveSnapshot, useVirtualViewport } from "@/lib/viewport";
 import { draftsLocked, type SocketState, useConnectionStore } from "@/stores/connection";
+import { UnblockLink } from "./unblock-link";
 
 type ResultBucket = "succeeded" | "failed" | "deferred" | "missing";
 type PanelWorkTaskFilter = WorkTaskFilter | ResultBucket;
@@ -261,6 +262,10 @@ function resolveWorkTaskEvidence(
     nextAction = "계획 승인 대기";
   } else if (task.reason === "run_needs_you" || task.reason === "run_blocked") {
     nextAction = "직접 확인 필요";
+  } else if (task.reason === "worker_permission") {
+    nextAction = "권한 확인 필요 · 고치면 이어서 시작";
+  } else if (task.reason === "worker_not_attached") {
+    nextAction = "작업자가 붙지 못한 이유 확인 필요";
   } else if (bucket === "succeeded") {
     nextAction = "완료 기준 충족 · 실제 사용 여부는 별도 확인";
   } else if (meta.tone === "running") {
@@ -874,6 +879,7 @@ function WorkTaskDetailBody({
 
 function WorkTaskRow({
   sessionId,
+  projectId,
   task,
   active,
   compact,
@@ -888,6 +894,7 @@ function WorkTaskRow({
   onResume,
 }: {
   sessionId: string;
+  projectId: string;
   task: WorkTaskItem;
   active: boolean;
   compact: boolean;
@@ -995,6 +1002,7 @@ function WorkTaskRow({
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
+          <UnblockLink unblock={task.unblock} projectId={projectId} />
           {task.canPause ? (
             <Button
               type="button"
@@ -1382,6 +1390,7 @@ function PmWorkTasksPanelEnabled({
                 <WorkTaskRow
                   key={task.id}
                   sessionId={sessionId}
+                  projectId={data.projectId}
                   task={task}
                   active={Boolean(activeTaskSessionId && task.sessionId === activeTaskSessionId)}
                   compact={isCompact}

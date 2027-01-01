@@ -68,7 +68,8 @@ pub(crate) async fn resolve_composition_step_ids(
     }
     let item = read_custom_item(data_dir, project_root, &norm, false)
         .await
-        .ok()?;
+        .ok()?
+        .into_item();
     if item.get("valid").and_then(Value::as_bool) != Some(true) {
         return None;
     }
@@ -1317,12 +1318,25 @@ fn build_custom_summary(nodes: Option<&Value>, disposition: Option<&str>) -> Str
     format!("{count}단계 사용자 정의 작업 흐름 ({suffix})")
 }
 
+enum CustomItem {
+    Checked(Value),
+    Unchecked { item: Value, reason: String },
+}
+
+impl CustomItem {
+    fn into_item(self) -> Value {
+        match self {
+            Self::Checked(item) | Self::Unchecked { item, .. } => item,
+        }
+    }
+}
+
 async fn read_custom_item(
     data_dir: &Path,
     real_project_root: &Path,
     id: &str,
     has_live_runs: bool,
-) -> std::io::Result<Value> {
+) -> std::io::Result<CustomItem> {
     let rel_path = format!(".agent-flow/compositions/{id}.yaml");
     let abs_path = real_project_root
         .join(".agent-flow")
@@ -1330,7 +1344,7 @@ async fn read_custom_item(
         .join(format!("{id}.yaml"));
     let meta = fs::symlink_metadata(&abs_path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(json!({
+        return Ok(CustomItem::Checked(json!({
             "id": id,
             "selector": rel_path,
             "source": "custom",
@@ -1347,10 +1361,10 @@ async fn read_custom_item(
                 "message": "Symbolic links and non-regular files are not supported",
             }],
             "hasActiveRun": has_live_runs,
-        }));
+        })));
     }
     if meta.len() > AF_COMPOSITION_MAX_BYTES as u64 {
-        return Ok(json!({
+        return Ok(CustomItem::Checked(json!({
             "id": id,
             "selector": rel_path,
             "source": "custom",
@@ -1367,7 +1381,7 @@ async fn read_custom_item(
                 "message": format!("Composition file exceeds maximum size of {AF_COMPOSITION_MAX_BYTES} bytes"),
             }],
             "hasActiveRun": has_live_runs,
-        }));
+        })));
     }
 
     let yaml = fs::read_to_string(&abs_path)?;
@@ -1416,26 +1430,29 @@ async fn read_custom_item(
                 obj.insert("nodesSummary".to_string(), ns);
             }
             obj.insert("hasActiveRun".to_string(), Value::Bool(has_live_runs));
-            Ok(Value::Object(obj))
+            Ok(CustomItem::Checked(Value::Object(obj)))
         }
-        Err((_, _, msg)) => Ok(json!({
-            "id": id,
-            "selector": rel_path,
-            "source": "custom",
-            "readOnly": false,
-            "cloneable": false,
-            "label": id,
-            "summary": "유효하지 않은 작업 흐름 파일",
-            "relPath": rel_path,
-            "yaml": yaml,
-            "sha256": digest,
-            "valid": false,
-            "errors": [{
-                "code": "V01",
-                "message": msg,
-            }],
-            "hasActiveRun": has_live_runs,
-        })),
+        Err((_, _, reason)) => Ok(CustomItem::Unchecked {
+            item: json!({
+                "id": id,
+                "selector": rel_path,
+                "source": "custom",
+                "readOnly": false,
+                "cloneable": false,
+                "label": id,
+                "summary": "유효하지 않은 작업 흐름 파일",
+                "relPath": rel_path,
+                "yaml": yaml,
+                "sha256": digest,
+                "valid": false,
+                "errors": [{
+                    "code": "V01",
+                    "message": reason.as_str(),
+                }],
+                "hasActiveRun": has_live_runs,
+            }),
+            reason,
+        }),
     }
 }
 
@@ -1517,7 +1534,7 @@ pub(crate) async fn list_items(
             if let Ok(item) =
                 read_custom_item(data_dir, real_project_root, &id, has_live_runs).await
             {
-                customs.push(item);
+                customs.push(item.into_item());
             }
         }
     }
@@ -1543,7 +1560,8 @@ pub(crate) async fn find_item(
         return Ok(None);
     }
     match read_custom_item(data_dir, real_project_root, id, false).await {
-        Ok(item) => Ok(Some(item)),
+        Ok(CustomItem::Checked(item)) => Ok(Some(item)),
+        Ok(CustomItem::Unchecked { reason, .. }) => Err(("check_unavailable", reason)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(("read_failed", format!("Failed to read composition: {err}"))),
     }
@@ -1636,7 +1654,8 @@ async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Resp
     }
 
     match read_custom_item(ctx.data_dir, &real_root, id, has_live_runs).await {
-        Ok(mut item) => {
+        Ok(item) => {
+            let mut item = item.into_item();
             team_pin.annotate_item(&mut item, catalog);
             json_response_opts(
                 StatusCode::OK,

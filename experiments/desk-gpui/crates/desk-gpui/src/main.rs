@@ -29032,8 +29032,47 @@ impl DeskApp {
                         cx.notify();
                     });
                 }),
+                on_unblock: Arc::new(Self::unblock_action(
+                    self.pm_work_tasks_state.project_id.clone(),
+                    cx,
+                )),
             },
         )
+    }
+
+    fn unblock_action(
+        project_id: Option<String>,
+        cx: &Context<Self>,
+    ) -> impl Fn(String, &mut Window, &mut App) + Send + Sync + use<> {
+        let app = cx.entity();
+        move |target, _, cx| {
+            app.update(cx, |this, cx| {
+                this.open_unblock_target(project_id.as_deref(), &target, cx);
+            });
+        }
+    }
+
+    fn open_unblock_target(
+        &mut self,
+        project_id: Option<&str>,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            "project_permission" => {
+                if let Some(project_id) = project_id {
+                    self.open_project_environment(project_id, cx);
+                }
+            }
+            "permission_limits" => self.open_settings_overlay(
+                Some(SettingsPage::Native(SettingsTab::Environment)),
+                cx,
+            ),
+            "inbox" => {
+                let _ = self.backend.ui_tx.try_send(BackendMsg::NavigateConfirm);
+            }
+            _ => {}
+        }
     }
 
     fn render_pm_work_tasks_rail_section(
@@ -30268,6 +30307,12 @@ impl DeskApp {
                                             .try_send(BackendMsg::NavigateConfirm);
                                     });
                                 }),
+                                on_unblock: Arc::new(Self::unblock_action(
+                                    self.swarm_batches_state
+                                        .active_project_id()
+                                        .map(str::to_owned),
+                                    cx,
+                                )),
                             },
                             swarm_view::SwarmQuestionCardContext {
                                 view: self,
@@ -44643,6 +44688,7 @@ mod tests {
             }],
             scope: None,
             integration: None,
+            warnings: Vec::new(),
         };
         let inbox = vec![inbox_item.clone()];
 

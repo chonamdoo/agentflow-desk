@@ -10,6 +10,7 @@ pub mod home_binding;
 pub mod pm_mcp;
 pub mod pm_runtime;
 pub mod pm_work;
+pub mod pm_work_block;
 pub mod pm_work_plan;
 pub mod pm_work_tools;
 pub mod pm_work_view;

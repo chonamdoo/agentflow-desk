@@ -10,6 +10,8 @@ use crate::types::{Capabilities, CapabilityId, is_capability_available};
 pub const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 pub const WORK_TASK_SESSION_PURPOSE: &str = "work_task";
 
+const BLOCKED_WORK_TASK_REASONS: &[&str] = &["worker_permission", "worker_not_attached"];
+
 const KNOWN_WORK_TASK_REASONS: &[&str] = &[
     "plan_not_approved",
     "dependency",
@@ -38,6 +40,10 @@ const KNOWN_WORK_TASK_REASONS: &[&str] = &[
     "provider_not_selected",
     "provider_mcp_unsupported",
 ];
+
+pub fn is_blocked_work_task_reason(reason: &str) -> bool {
+    BLOCKED_WORK_TASK_REASONS.contains(&reason)
+}
 
 pub fn is_pm_work_tasks_available(caps: Option<&Capabilities>) -> bool {
     is_capability_available(caps, CapabilityId::SessionsPmWorkTasks)
@@ -69,6 +75,7 @@ impl WorkTaskStatus {
         };
         if let Some(reason) = reason
             && !KNOWN_WORK_TASK_REASONS.contains(&reason)
+            && !is_blocked_work_task_reason(reason)
         {
             return Self::NeedsReview;
         }
@@ -223,6 +230,8 @@ pub struct WorkTaskItem {
     pub elapsed_ms: Option<i64>,
     pub can_pause: bool,
     pub can_resume: bool,
+    #[serde(default)]
+    pub unblock: Option<String>,
     #[serde(default)]
     pub request: Option<WorkTaskRequestSummary>,
 }

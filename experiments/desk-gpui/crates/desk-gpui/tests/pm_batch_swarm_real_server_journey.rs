@@ -35,10 +35,11 @@ use crate::session_question_card::{
     session_question_custom_toggle_id, session_question_error_id, session_question_option_id,
     session_question_submit_id,
 };
+use crate::settings_pane::SettingsTab;
 use crate::swarm_batches::{SwarmActionGuardInput, SwarmBatchesState};
 use crate::{
     CenterMode, DeskApp, FocusInbox, FocusThread, ProjectTab, SelectNextProject, SelectPrevProject,
-    build_app_keybindings,
+    SettingsPage, build_app_keybindings,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(25);
@@ -236,6 +237,9 @@ def pm_tool(tool, args):
     return rpc("afdesk_pm", "tools/call", {"name": tool, "arguments": args})
 
 pm = []
+def with_workflow(slices):
+    return [{"composition": "core-stage1", **item} for item in slices]
+
 if "afdesk_pm" in servers and scenario == "propose_three_slices":
     slices = [
         {
@@ -266,7 +270,7 @@ if "afdesk_pm" in servers and scenario == "propose_three_slices":
             "effort": "medium",
         },
     ]
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "propose_ui_panel_slices":
     slices = [
         {
@@ -297,7 +301,7 @@ elif "afdesk_pm" in servers and scenario == "propose_ui_panel_slices":
             "effort": "medium",
         },
     ]
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "propose_question_slices":
     slices = [
         {
@@ -328,7 +332,7 @@ elif "afdesk_pm" in servers and scenario == "propose_question_slices":
             "effort": "medium",
         },
     ]
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "propose_workflow_slices":
     slices = [
         {
@@ -343,7 +347,23 @@ elif "afdesk_pm" in servers and scenario == "propose_workflow_slices":
         for ref, task in [("w1", "결제 오류 원인 조사"), ("w2", "환불 안내 추가")]
     ]
     slices[0]["composition"] = "figure-out"
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
+elif "afdesk_pm" in servers and scenario == "propose_work_tasks":
+    slices = [
+        {
+            "ref": ref,
+            "title": task,
+            "task": task,
+            "completion": "checks",
+            "ownedPaths": ["tests/" + ref + "_test.rs"],
+            "acceptanceCommand": "true",
+            "provider": "claude",
+            "model": "claude-sonnet-5",
+            "effort": "medium",
+        }
+        for ref, task in [("t1", "결제 화면 정리"), ("t2", "환불 화면 정리")]
+    ]
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "propose_custom_workflow_slices":
     slices = [
         {
@@ -358,7 +378,7 @@ elif "afdesk_pm" in servers and scenario == "propose_custom_workflow_slices":
         for ref, task in [("r1", "결제 오류 원인 조사"), ("r2", "환불 안내 추가")]
     ]
     slices[0]["composition"] = ".agent-flow/compositions/demo-flow.yaml"
-    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": with_workflow(slices)})])
 elif "afdesk_pm" in servers and scenario == "read_fleet_status":
     pm.append(["fleet", pm_tool("get_project_status", {"filter": "fleet"})])
 
@@ -2945,11 +2965,12 @@ async fn run_swarm_third_task_question_journey(
                 "propose fourth three-slice batch for live third-task questions",
             );
             let approve_resp = rt_plan
-                .block_on(client.decide_swarm_batch(
+                .block_on(client.decide_shown_swarm_batch(
                     &proj_a_plan,
                     &plan_q_id,
                     &sha_q,
                     SwarmBatchDecisionAction::Approve,
+                    true,
                 ))
                 .expect("approve plan_q_id");
             assert!(
@@ -5802,6 +5823,248 @@ async fn run_swarm_third_task_question_journey(
     assert_eq!(read_log_lines(&ctx.start_log).len(), 7);
     assert_eq!(read_act_records(&ctx.act_log).len(), 6);
     approve_a_plan_with_a_workflow(cx, &ctx).await;
+    open_the_environment_of_the_blocked_project(cx, &ctx).await;
+}
+
+async fn open_the_environment_of_the_blocked_project(
+    cx: &mut gpui::AsyncApp,
+    ctx: &SwarmQuestionJourneyContext,
+) {
+    let started_before = read_log_lines(&ctx.start_log).len();
+    finish_live_runs(&ctx.board_file, &ctx.board_seq_file);
+    let runtime = Arc::clone(&ctx.runtime);
+    let config = DeskConfig::new(ctx.base_url.clone(), ctx.token.clone())
+        .expect("blocked plan client config");
+    let logs_dir = ctx.logs_dir.clone();
+    let pm_session_id = ctx.pm_session_id.clone();
+    let (batch_id, plan_sha) = cx
+        .background_executor()
+        .spawn(async move {
+            let client = DeskClient::new(config).expect("blocked plan client");
+            wait_until_server_counts_no_live_run(&runtime, &client, &logs_dir, &pm_session_id);
+            propose_plan_for_scenario(
+                &runtime,
+                &client,
+                &logs_dir,
+                &pm_session_id,
+                "propose_work_tasks",
+                "propose two development tasks",
+                2,
+            )
+        })
+        .await;
+    resize_window_and_draw(
+        cx,
+        ctx.any_win,
+        1440.0,
+        1100.0,
+        "show the plan and the work tasks side by side",
+    )
+    .await;
+    refresh_plans(cx, ctx);
+    wait_for_ui(cx, "DeskApp warns about the plan before approval", |cx| {
+        ctx.app_entity
+            .read_with(cx, |app, _| {
+                !app.swarm_batches_state.is_loading()
+                    && app
+                        .swarm_batches_state
+                        .visible_batches()
+                        .iter()
+                        .any(|batch| {
+                            batch.batch_id == batch_id
+                                && batch.state == SwarmBatchState::Proposed
+                                && batch.warnings.iter().any(|warning| {
+                                    warning.code == "worker_permission"
+                                        && warning.unblock.as_deref() == Some("project_permission")
+                                })
+                        })
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            app.swarm_batches_state.select_batch(&batch_id);
+            cx.notify();
+        })
+        .expect("select the blocked plan");
+    press_unblock(cx, ctx, "swarm-batch-unblock-0", |app| {
+        app.swarm_batches_state.active_project_id()
+    })
+    .await;
+
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            app.decide_swarm_plan(&batch_id, &plan_sha, SwarmBatchDecisionAction::Approve, cx);
+        })
+        .expect("approve the blocked plan from DeskApp");
+    let mut blocked_task = None;
+    wait_for_ui_with_diag(
+        cx,
+        "DeskApp shows the approved tasks as blocked",
+        |cx| {
+            blocked_task = ctx
+                .app_entity
+                .read_with(cx, |app, _| {
+                    let list = app.pm_work_tasks_state.list.as_ref()?;
+                    let blocked: Vec<_> = list
+                        .tasks
+                        .iter()
+                        .filter(|task| {
+                            task.reason.as_deref() == Some("worker_permission")
+                                && task.unblock.as_deref() == Some("project_permission")
+                        })
+                        .collect();
+                    (blocked.len() == 2).then(|| blocked[0].id.clone())
+                })
+                .ok()
+                .flatten();
+            blocked_task.is_some()
+        },
+        |cx| {
+            ctx.app_entity
+                .read_with(cx, |app, _| {
+                    format!(
+                        "tasks={:?} error={:?} notice={:?}",
+                        app.pm_work_tasks_state.list,
+                        app.pm_work_tasks_state.error,
+                        app.swarm_batches_state
+                            .action_notice()
+                            .map(|notice| &notice.message)
+                    )
+                })
+                .unwrap_or_default()
+        },
+    )
+    .await;
+    let blocked_task = blocked_task.expect("blocked task id");
+    press_unblock(
+        cx,
+        ctx,
+        &format!("pm-work-task-unblock-{blocked_task}"),
+        |app| app.pm_work_tasks_state.project_id.as_deref(),
+    )
+    .await;
+    assert_eq!(
+        read_log_lines(&ctx.start_log).len(),
+        started_before,
+        "a task without permission must not call af start"
+    );
+}
+
+fn refresh_plans(cx: &mut gpui::AsyncApp, ctx: &SwarmQuestionJourneyContext) {
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            let (project_id, generation, epoch) = app
+                .swarm_batches_state
+                .begin_refresh_active()
+                .expect("begin refresh of the plans");
+            app.backend
+                .load_swarm_batches(project_id, generation, epoch);
+            cx.notify();
+        })
+        .expect("refresh plans in DeskApp");
+}
+
+async fn press_unblock(
+    cx: &mut gpui::AsyncApp,
+    ctx: &SwarmQuestionJourneyContext,
+    button: &str,
+    shown_project: fn(&DeskApp) -> Option<&str>,
+) {
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            assert_eq!(shown_project(app), Some(ctx.proj_a.as_str()), "{button}");
+            app.settings_pane.update(cx, |pane, cx| {
+                pane.select_project(Some(ctx.proj_b.clone()), cx);
+            });
+        })
+        .expect("leave the other project selected in settings");
+    ctx.any_win
+        .update(cx, |_, window, cx| {
+            #[cfg(feature = "gallery-observe")]
+            click_observed(window, button, cx);
+            #[cfg(not(feature = "gallery-observe"))]
+            {
+                window.draw(cx).clear();
+                let press = ctx.app_entity.update(cx, |app, cx| {
+                    DeskApp::unblock_action(shown_project(app).map(str::to_owned), cx)
+                });
+                press("project_permission".to_string(), window, cx);
+            }
+        })
+        .expect("press the unblock button");
+    wait_for_ui(cx, "the environment of the blocked project opens", |cx| {
+        ctx.app_entity
+            .read_with(cx, |app, cx| {
+                app.settings_open
+                    && app.settings_page == SettingsPage::Native(SettingsTab::Environment)
+                    && app.settings_pane.read(cx).selected_project_id.as_deref()
+                        == Some(ctx.proj_a.as_str())
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    ctx.any_win
+        .update(cx, |_, window, cx| {
+            ctx.app_entity.update(cx, |app, cx| {
+                app.close_settings_overlay(Some(window), cx);
+            });
+            window.draw(cx).clear();
+        })
+        .expect("close settings");
+}
+
+#[cfg(feature = "gallery-observe")]
+fn scroll_to_observed(window: &mut Window, id: &str, cx: &mut App) -> gpui::Point<gpui::Pixels> {
+    for _ in 0..8 {
+        window.refresh();
+        window.observe_begin();
+        window.draw(cx).clear();
+        let nodes = window.observe_take();
+        let node = nodes
+            .iter()
+            .find(|node| node.id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("{id} is not on the screen"));
+        let (target, view) = (node.bounds.center(), node.clip);
+        if target.y > view.top() && target.y < view.bottom() {
+            return target;
+        }
+        window.observe_dispatch_event(
+            gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                position: view.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.0), view.center().y - target.y)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            }),
+            cx,
+        );
+    }
+    panic!("{id} never scrolled into view");
+}
+
+#[cfg(feature = "gallery-observe")]
+fn click_observed(window: &mut Window, id: &str, cx: &mut App) {
+    let position = scroll_to_observed(window, id, cx);
+    window.observe_dispatch_event(
+        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.observe_dispatch_event(
+        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }),
+        cx,
+    );
 }
 
 async fn approve_a_plan_with_a_workflow(
@@ -5890,7 +6153,10 @@ async fn approve_a_plan_with_a_workflow(
                 .collect();
             assert_eq!(
                 named,
-                [Some("작업 흐름: 조사 보고서 · 보고서로 끝남"), None]
+                [
+                    Some("작업 흐름: 조사 보고서 · 보고서로 끝남"),
+                    Some("작업 흐름: 기본 개발 흐름 · PR로 끝남")
+                ]
             );
             assert!(plan.can_approve);
             app.decide_swarm_plan(&batch_id, &plan_sha, SwarmBatchDecisionAction::Approve, cx);
@@ -5925,7 +6191,7 @@ async fn approve_a_plan_with_a_workflow(
     };
     assert_eq!(started.len(), 2, "{started:?}");
     assert!(arguments_for("결제 오류 원인 조사").contains(" --composition figure-out "));
-    assert!(!arguments_for("환불 안내 추가").contains("--composition"));
+    assert!(arguments_for("환불 안내 추가").contains(" --composition core-stage1 "));
     refuse_and_restore_changed_workflow(cx, ctx).await;
 }
 
@@ -6309,11 +6575,12 @@ pub fn run() {
     assert_eq!(read_log_lines(&start_log).len(), 0);
 
     let stale_err = runtime
-        .block_on(client.decide_swarm_batch(
+        .block_on(client.decide_shown_swarm_batch(
             &proj_a,
             &plan_approve_id,
             "stale-sha-0000",
             SwarmBatchDecisionAction::Approve,
+            true,
         ))
         .expect_err("stale planSha must be rejected");
     assert!(matches!(
@@ -6324,11 +6591,12 @@ pub fn run() {
 
     let mobile_client = create_project_mobile_client(&base_url, &token, &proj_b);
     let other_project_err = runtime
-        .block_on(mobile_client.decide_swarm_batch(
+        .block_on(mobile_client.decide_shown_swarm_batch(
             &proj_a,
             &plan_approve_id,
             &sha_approve,
             SwarmBatchDecisionAction::Approve,
+            true,
         ))
         .expect_err("a phone limited to another project must not decide this plan");
     assert!(matches!(
@@ -6363,11 +6631,12 @@ pub fn run() {
     assert_eq!(read_log_lines(&start_log).len(), 0);
 
     let approve_rejected_err = runtime
-        .block_on(client.decide_swarm_batch(
+        .block_on(client.decide_shown_swarm_batch(
             &proj_a,
             &plan_reject_id,
             &sha_reject,
             SwarmBatchDecisionAction::Approve,
+            true,
         ))
         .expect_err("rejected batch can never start");
     assert!(matches!(
@@ -6404,17 +6673,19 @@ pub fn run() {
     );
     let (first_approve, second_approve) = runtime.block_on(async {
         tokio::join!(
-            client.decide_swarm_batch(
+            client.decide_shown_swarm_batch(
                 &approve_req.project_id,
                 &approve_req.batch_id,
                 &approve_req.plan_sha,
                 approve_req.action,
+                true,
             ),
-            client.decide_swarm_batch(
+            client.decide_shown_swarm_batch(
                 &approve_req.project_id,
                 &approve_req.batch_id,
                 &approve_req.plan_sha,
                 approve_req.action,
+                true,
             ),
         )
     });
@@ -6487,11 +6758,12 @@ pub fn run() {
     );
 
     let dup_approve_err = runtime
-        .block_on(client.decide_swarm_batch(
+        .block_on(client.decide_shown_swarm_batch(
             &proj_a,
             &plan_approve_id,
             &sha_approve,
             SwarmBatchDecisionAction::Approve,
+            true,
         ))
         .expect_err("duplicate approve must fail");
     assert!(matches!(
@@ -8010,7 +8282,7 @@ pub fn run() {
                     drop(guard.take());
                 }
                 println!(
-                    "pm_batch_swarm_real_server_journey: PASSED reject_zero_starts=true approve_once=true producer_question=true selective_retry=true stale_project_discard=true desk_app_pm_panel=true swarm_question_keep=true swarm_question_change=true swarm_question_custom=true swarm_question_multi=true unlinked_controls_preserved=true af_run_forgery_rejected=true batch_completed=true plan_workflow_approved=true"
+                    "pm_batch_swarm_real_server_journey: PASSED reject_zero_starts=true approve_once=true producer_question=true selective_retry=true stale_project_discard=true desk_app_pm_panel=true swarm_question_keep=true swarm_question_change=true swarm_question_custom=true swarm_question_multi=true unlinked_controls_preserved=true af_run_forgery_rejected=true batch_completed=true plan_workflow_approved=true blocked_project_environment=true"
                 );
                 cx.update(|cx| cx.quit()).ok();
                 std::process::exit(0);

@@ -142,6 +142,19 @@ const SwarmBatchDetailSchema = z.object({
       unknownSliceIds: z.array(z.string()),
     })
     .optional(),
+  warnings: z
+    .array(
+      z.object({
+        code: z.string(),
+        message: z.string(),
+        unblock: z
+          .string()
+          .nullable()
+          .optional()
+          .transform((v) => v ?? null),
+      }),
+    )
+    .optional(),
 });
 
 const SwarmBatchListResponseSchema = z.object({

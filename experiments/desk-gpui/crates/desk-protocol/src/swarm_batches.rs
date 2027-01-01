@@ -584,6 +584,17 @@ pub struct SwarmBatchDetail {
     pub scope: Option<SwarmBatchScope>,
     #[serde(default)]
     pub integration: Option<SwarmBatchIntegration>,
+    #[serde(default)]
+    pub warnings: Vec<SwarmBatchWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmBatchWarning {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub unblock: Option<String>,
 }
 
 impl SwarmBatchDetail {
@@ -1205,9 +1216,9 @@ impl DeskClient {
         let clean_project = validate_swarm_segment(project_id, "project_id")?;
         let clean_batch = validate_swarm_segment(batch_id, "batch_id")?;
         let _ = validate_plan_sha(&req.plan_sha)?;
-        if req.slices.len() < 2 {
+        if req.slices.is_empty() {
             return Err(DeskError::InvalidConfig(
-                "A revised batch requires at least two slices".to_string(),
+                "A revised batch requires at least one slice".to_string(),
             ));
         }
         let mut url = self.config().http_url("api/projects")?;

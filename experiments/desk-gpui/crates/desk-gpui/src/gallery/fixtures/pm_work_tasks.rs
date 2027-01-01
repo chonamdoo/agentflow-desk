@@ -55,6 +55,13 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(PmWorkTasks, SOURCES;
         "지난 시도",
         "읽기 전용 열기",
     ]), None;
+    "blocked", Blocked, blocked, || sv(&[
+        "id:pm-work-tasks-panel",
+        "막힘",
+        "이 프로젝트에 ‘자동’ 이상 권한이 정해지지 않아 작업자가 혼자 일할 수 없어요. 프로젝트 권한을 ‘자동’ 이상으로 고르면 이어서 시작해요.",
+        "id:pm-work-task-unblock-slice-poster",
+        "프로젝트 권한 열기",
+    ]), None;
     "sheet-overlay", Dense, sheet_overlay, || sv(&[
         "id:pm-work-tasks-sheet-backdrop",
         "id:pm-work-tasks-sheet-panel",
@@ -77,6 +84,7 @@ fn list_callbacks() -> PmWorkTaskListCallbacks {
         on_select_filter: Arc::new(|_, _, _| {}),
         on_open_task: Arc::new(|_, _, _, _| {}),
         on_retry: Arc::new(|_, _| {}),
+        on_unblock: Arc::new(|_, _, _| {}),
     }
 }
 
@@ -417,6 +425,32 @@ fn empty(fx: &mut FixtureCx) -> GalleryView {
             list_callbacks(),
         );
         centered_scroll("gallery-pm-work-tasks-empty", &scroll, theme, panel)
+    })
+}
+
+fn blocked(fx: &mut FixtureCx) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    let scroll = ScrollHandle::new();
+    let theme = fx.theme;
+    Box::new(move || {
+        let mut list = sample_list();
+        let task = &mut list.tasks[1];
+        task.status = "needs_review".to_string();
+        task.reason = Some("worker_permission".to_string());
+        task.activity = Some(
+            "이 프로젝트에 ‘자동’ 이상 권한이 정해지지 않아 작업자가 혼자 일할 수 없어요. 프로젝트 권한을 ‘자동’ 이상으로 고르면 이어서 시작해요."
+                .to_string(),
+        );
+        task.unblock = Some("project_permission".to_string());
+        let state = loaded_state(list);
+        let panel = render_pm_work_task_list_panel(
+            &state,
+            None,
+            NaraDisplayLang::Ko,
+            palette,
+            list_callbacks(),
+        );
+        centered_scroll("gallery-pm-work-tasks-blocked", &scroll, theme, panel)
     })
 }
 

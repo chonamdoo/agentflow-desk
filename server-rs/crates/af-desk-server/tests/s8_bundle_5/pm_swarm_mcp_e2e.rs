@@ -365,7 +365,7 @@ fn seed_repo_template() -> PathBuf {
     let git_cache = super::test_cache::shared_cache_subdir("git");
     let key = format!(
         "{:x}",
-        Sha256::digest(b"pm-mcp-seed-v1\0main\0src/a.rs\0fn a() {}\n")
+        Sha256::digest(b"pm-mcp-seed-v2\0main\0src/a.rs\0fn a() {}\n")
     );
     let target = git_cache.join(&key);
     if !target.is_dir() {
@@ -374,6 +374,12 @@ fn seed_repo_template() -> PathBuf {
         fs::create_dir_all(tmp.join("src")).expect("seed repo dir");
         git(&tmp, &["init", "-q", "-b", "main"]);
         fs::write(tmp.join("src").join("a.rs"), "fn a() {}\n").expect("seed");
+        fs::create_dir_all(tmp.join(".agent-flow")).expect("team dir");
+        fs::write(
+            tmp.join(".agent-flow/team.yaml"),
+            "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+        )
+        .expect("default workflow");
         git(&tmp, &["add", "-A"]);
         git(&tmp, &["commit", "-q", "-m", "seed"]);
         if let Err(err) = fs::rename(&tmp, &target) {

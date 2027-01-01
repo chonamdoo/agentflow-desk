@@ -1321,9 +1321,10 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
     - 고를 수 있는 목록은 `get_project_status`에 `filter: "workflow"`를 주어 읽는다. 도구 수 5개는 그대로다. 다른 조회의 결과는 바뀌지 않는다.
     - `plan_slices`가 받은 흐름은 `{selector, label, disposition, sha256}`으로 계획 본문에 저장하고 `plan_sha`에 포함한다. 승인 카드는 이 값을 표시한다. 승인할 때와 시작 직전에 파일의 `sha256`이 다르면 `composition_changed`이고 시작 0이다.
     - 흐름이 든 계획은 승인 요청에 `compositionsShown: true`가 없으면 `composition_not_shown`이고 승인되지 않는다. 앱은 승인 카드에 그 계획의 흐름을 보여 줄 때만 이 값을 보낸다. 흐름이 없는 계획의 승인 요청은 전과 같다.
-    - 흐름은 조각마다 고른다. 고르지 않은 조각은 계획 본문에 `composition`이 없고 `plan_sha`가 전과 같다. 승인이 `409 composition_changed`면 계획은 승인되지 않고 남는다. 수정(`PATCH`)에서 `composition`을 보내지 않은 조각은 지금 값을 그대로 두고, `null`은 값을 지우고, `selector`는 지금 파일 내용으로 다시 묶는다. 다시 시도도 시작하기 전에 같은 `sha256`을 확인한다.
-    - **팀 흐름 고정(`.agent-flow/team.yaml`의 `composition`, #2874).** `GET /api/af/compositions`와 `GET /api/af/compositions/:id`는 기존 필드를 유지한 채 최상위 `pinnedComposition`(`null` 또는 `{kind: "id" | "path" | "invalid", label, routable, reason, source, ...}`)과 항목별 `pinned`, `selectable`, 충돌 시 `blockedReason` 및 `teamPinConflict`(`code: "composition_conflicts_team_pin"`)를 더한다. PM의 `get_project_status(filter: "workflow")`는 고정된 내장 흐름을 `(pinned)`로 표시하고, 핀과 어긋나는 흐름·`path` 핀·손상되거나 심볼릭 링크인 `team.yaml`을 `blocked_by_team_pin` 상태와 까닭으로 표시한다. `id` 핀이 opt-in 흐름(`parallel@1`, `orchestrate@1`, `doc-stage1@1`)이거나 저장소에 없는 판이면 `routable: false`이고 `composition`을 생략한 시작은 거절한다(명시 `doc-stage1`만 핀과 같으면 허용). `start_session`·`plan_slices`·`revise_batch`·`dispatch_slice`는 슬라이스 생성·슬롯 예약 전에 `composition_conflicts_team_pin`(`409 Conflict`)으로 거절하며, 수정 시 기존 명시 `composition`도 현재 핀으로 다시 검사한다. 승인 뒤 `pm_work`와 `queue_start`에서 `composition_conflicts_team_pin`이 나면 `composition_changed`와 똑같이 `refuse_pm_slice_start`로 조각을 닫고 대기 요청을 해제한다.
-  - **작업 세션(`#2631`, `#4710`, §54, 표지 `sessions.pm_work_tasks`).** 표지는 정상 설정 파일·새 설치의 부재 시 기본 켜짐이다(명시 `false`·손상·읽기 실패·`data_dir` 부재 시 꺼짐). 표지가 켜져 있으면 `plan_slices`의 항목은 `kind`, `title`, `completion`, `dependsOn`을 더 받는다. 검사 명령이 없는 항목은 부모 대화에 묶인 작업 세션으로 실행하고 사람만 완료로 만든다. 앞 작업과 자리를 기다리는 `approved`는 닫지 않고 남긴다. `composition_changed`일 때는 예외(§54.2). 도구 수(5), `K >= 2` 사람 승인, `plan_sha` 결속은 바뀌지 않는다. 표지가 꺼져 있으면 이 절의 나머지 규칙 그대로다.
+    - 흐름은 조각마다 고른다. 고르지 않은 조각은 계획 본문에 `composition`이 없고 `plan_sha`가 전과 같다. 이때는 프로젝트의 기본 흐름(`team.yaml`의 `composition`)으로 시작한다. 기본 흐름도 없으면 계획을 낼 때와 수정할 때 `composition_required`(`400`)로 거절하고 쓰기 0이다. 메시지에 고를 수 있는 `selector`를 적는다. 서버가 대신 고르지 않는다(#5041). 승인이 `409 composition_changed`면 계획은 승인되지 않고 남는다. 수정(`PATCH`)에서 `composition`을 보내지 않은 조각은 지금 값을 그대로 두고, `null`은 값을 지우고, `selector`는 지금 파일 내용으로 다시 묶는다. 다시 시도도 시작하기 전에 같은 `sha256`을 확인한다. 흐름을 고르지 않은 조각도 승인, 다시 시도, 시작 직전에 프로젝트의 기본 흐름을 같은 검사로 확인한다.
+    - **거절과 검사 실패를 가른다(#5041).** `composition_`으로 시작하는 코드는 흐름을 확인한 뒤의 분명한 거절이다. 검사를 끝내지 못한 경우(`af decl check`의 10초 시간 초과나 실행 실패, 흐름 파일이나 목록 읽기 실패)는 거절이 아니라 `workflow_check_unavailable`이다. 계획을 낼 때는 쓰기 0이다. 승인·수정·다시 시도는 `503`이고 계획과 작업은 그대로다. 승인 뒤 시작 직전이면 작업을 닫지 않고 `approved`로 둔다. 호스트는 다음 차례에 다시 확인한다.
+    - **팀 흐름 고정(`.agent-flow/team.yaml`의 `composition`, #2874).** `GET /api/af/compositions`와 `GET /api/af/compositions/:id`는 기존 필드를 유지한 채 최상위 `pinnedComposition`(`null` 또는 `{kind: "id" | "path" | "invalid", label, routable, reason, source, ...}`)과 항목별 `pinned`, `selectable`, 충돌 시 `blockedReason` 및 `teamPinConflict`(`code: "composition_conflicts_team_pin"`)를 더한다. PM의 `get_project_status(filter: "workflow")`는 고정된 내장 흐름을 `(pinned)`로 표시하고, 핀과 어긋나는 흐름·`path` 핀·손상되거나 심볼릭 링크인 `team.yaml`을 `blocked_by_team_pin` 상태와 까닭으로 표시한다. `id` 핀이 opt-in 흐름(`parallel@1`, `orchestrate@1`, `doc-stage1@1`)이거나 저장소에 없는 판이면 `routable: false`이고 `composition`을 생략한 시작은 거절한다(명시 `doc-stage1`만 핀과 같으면 허용). `start_session`·`plan_slices`·`revise_batch`·`dispatch_slice`는 슬라이스 생성·슬롯 예약 전에 `composition_conflicts_team_pin`(`409 Conflict`)으로 거절하며, 수정 시 기존 명시 `composition`도 현재 핀으로 다시 검사한다. 승인 뒤 `pm_work`와 `queue_start`에서 `composition_`으로 시작하는 거절이 나면 모두 `composition_changed`와 똑같이 `refuse_pm_slice_start`로 조각을 닫고 대기 요청을 해제한다. `workflow_check_unavailable`은 여기에 들지 않는다.
+  - **작업 세션(`#2631`, `#4710`, §54, 표지 `sessions.pm_work_tasks`).** 표지는 정상 설정 파일·새 설치의 부재 시 기본 켜짐이다(명시 `false`·손상·읽기 실패·`data_dir` 부재 시 꺼짐). 표지가 켜져 있으면 `plan_slices`의 항목은 `kind`, `title`, `completion`, `dependsOn`을 더 받는다. 검사 명령이 없는 항목은 부모 대화에 묶인 작업 세션으로 실행하고 사람만 완료로 만든다. 앞 작업과 자리를 기다리는 `approved`는 닫지 않고 남긴다. `composition_changed`일 때는 예외(§54.2). 도구 수(5), 계획의 사람 승인, `plan_sha` 결속은 바뀌지 않는다. 표지가 꺼져 있으면 이 절의 나머지 규칙 그대로다.
   - **같은 계획의 선택 결과와 개발 작업(`#4833`, 구현 전 설계).** 개발 작업(`checks`)에서 `dependsOn`은 실행 순서만 정한다. 일반 작업(`human_choice`, `human_approval`)은 지금처럼 선행 결과를 받는다(§54.2). 현재 `af start` 호출은 승인된 `task`를 그대로 유지한다.
   - **정직한 4-힌트 `annotations`:** 읽기 2종(`get_project_status`, `read_worker_digest`)은 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`, 쓰기 3종(`start_session`, `message_session`, `plan_slices`)은 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`를 선언한다.
   - **단일 봉투 및 이중 응답:** 모든 도구 응답은 `{schema, ok, error, data}` 단일 봉투를 사용하며 `structuredContent`와 `content[0].text`를 함께 반환한다.
@@ -5146,13 +5147,13 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   - **도입 조건.** 구현 전에 `pm_work_tasks_model`로 무효화와 늦은 완료를 검증해 반례가 없음을 확인한다. 중단 절차를 변경할 경우 `abort_model`도 먼저 검증한다. 별도 자료 입력, 지원 표지, 본문 검사, 표시 확인, 승인·철회 검사를 함께 연결한다. 도입 후에는 해당 자료를 요구하는 작업을 미지원 실행기에서 시작하지 않는다.
 - `checks` 항목은 §18.4의 규칙을 그대로 지킨다. 다른 항목은 `ownedPaths`와 `acceptanceCommand`를 받지 않는다. 값이 있으면 `invalid_params`다.
 - `composition`(§18.4)은 `checks` 항목만 받는다. `human_choice`나 `human_approval` 항목에 `composition`이 있으면 `invalid_params`로 거절하고 쓰기 0이다. 이유에 그 항목의 `ref`와, 이 작업은 `af` run 없이 작업 세션에서 하므로 작업 흐름을 쓸 수 없다는 것을 적는다. 흐름 파일은 읽지 않는다. 계획을 수정할 때(`PATCH`)도 수정한 뒤의 항목에 같은 규칙을 적용한다.
-- `K`는 `completion`과 상관없이 항목 전체의 수다. `K >= 2`의 사람 승인은 그대로다. `checks`가 아닌 항목이 하나뿐인 계획은 `plan_needs_two_tasks`로 거절한다. 그 일은 지금 대화에서 한다. 서버가 팀 명령으로 만든 작업(§54.10)은 하나여도 된다.
+- `K`는 `completion`과 상관없이 항목 전체의 수다. 계획은 `K`와 상관없이 사람이 승인해야 시작한다. `checks` 항목은 하나뿐이어도 계획으로 내고 승인하고 시작할 수 있다(#5041). 등록, 목록, 수정, 승인이 같은 수 규칙을 쓴다. "둘 이상"은 `K=1`을 `start_session`이 바로 시작하던 때의 규칙이었다(`M2.md` C16). 그 길은 그대로 있다. `checks`가 아닌 항목이 하나뿐인 계획은 `plan_needs_two_tasks`로 거절한다. 그 일은 지금 대화에서 한다. 서버가 팀 명령으로 만든 작업(§54.10)은 하나여도 된다.
 - `dependsOn`은 없는 `ref`, 자기 자신, 순환이면 `invalid_dependency`다. 겹치는 파일 등으로 거절된 항목을 기다리는 항목은 `dependency_rejected`로 함께 거절한다.
 - `baseOid`는 `checks` 항목이 하나라도 있을 때만 필수다.
 - 이 필드는 계획 본문에 들어가고 `plan_sha`에 포함된다. 승인 뒤 바뀌면 다시 승인받는다.
-- 승인한 계획의 작업은 앞 작업이 모두 완료됐고, 자리가 있고, 멈추지 않았을 때 시작한다. 그 전에는 `approved`로 기다린다. 하나가 실패하거나 멈춰도 나머지를 닫지 않는다. `composition_changed`일 때는 예외(아래 항목).
-- 흐름이 든 `checks` 작업은 시작하기 직전에 흐름 파일의 `sha256`을 다시 확인한다. 다르면 `composition_changed`이고 `af start`는 0회다. 그 작업을 `failed`(`start_failed`)로 끝내고 스스로 다시 시작하지 않는다. 그 작업을 직접 또는 거쳐서 기다리는, 아직 시작하지 않은 작업도 함께 `failed`(`withdrawn`)로 끝내 파일 자리를 놓는다. 나머지 작업은 그대로 둔다.
-- 파일이 원래 내용으로 돌아오면 사람이 다시 시도할 수 있다. 바뀐 흐름으로 하려면, 다시 할 작업이 둘 이상이면 PM이 계획을 새로 내고 사람이 다시 승인한다. 하나면 사람이 PM에게 다시 시키고 PM이 `start_session`으로 시작한다. 이유에 이 두 가지 길을 적는다.
+- 승인한 계획의 작업은 앞 작업이 모두 완료됐고, 자리가 있고, 멈추지 않았을 때 시작한다. 그 전에는 `approved`로 기다린다. 하나가 실패하거나 멈춰도 나머지를 닫지 않는다. 흐름의 분명한 거절(`composition_`으로 시작하는 코드)일 때만 예외다(아래 항목).
+- 흐름이 든 `checks` 작업은 시작하기 직전에 흐름 파일의 `sha256`을 다시 확인한다. 다르면 `composition_changed`이고 `af start`는 0회다. 이 코드와 `composition_`으로 시작하는 다른 거절은 그 작업을 `failed`(`start_failed`)로 끝내고 스스로 다시 시작하지 않는다. 그 작업을 직접 또는 거쳐서 기다리는, 아직 시작하지 않은 작업도 함께 `failed`(`withdrawn`)로 끝내 파일 자리를 놓는다. 나머지 작업은 그대로 둔다. 검사를 끝내지 못했으면(`workflow_check_unavailable`, §18.4) 어느 작업도 닫지 않고 기다린다.
+- 파일이 원래 내용으로 돌아오면 사람이 다시 시도할 수 있다. 바뀐 흐름으로 하려면 PM이 계획을 새로 내고 사람이 다시 승인한다. 작업이 하나여도 같다. 이유에 이 길을 적는다.
 
 ### 54.3 시작 근거
 
@@ -5170,6 +5171,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - `approved_plan`은 시작 자리를 확보하는 트랜잭션 안에서 판정하고, `af start` 직전에 `estop_epoch`를 다시 본다. 다르면 시작 0회다.
 - 승인 하나로 작업 하나를 한 번만 시작한다. `approved → submitting` 전이가 승인을 쓴다. 결과를 모르면 `unknown`이고 스스로 다시 시작하지 않는다. 다시 시작은 사람의 새 조작이다.
+- **거절과 모름을 가른다(#5041).** 아래 둘만 거절이다. 거절이면 `failure_code`와 `failure_detail`을 남기고 `withdrawn`으로 끝내 파일 자리를 놓는다. 화면에는 `failed`(`start_failed`)와 그 이유가 보인다. 그 작업 하나만 닫는다. 그 작업을 기다리는 작업은 닫지 않고 `waiting`(`dependency`)으로 둔다. 기다리는 작업까지 닫는 것은 §54.2의 흐름 거절뿐이다.
+  - `af start`를 부르기 전에 호스트가 멈춘 경우.
+  - `af start`가 종료 코드 `2`로 끝났고 표준 출력 JSON에 `refused`가 있으며, 보드에 그 작업의 run이 없는 경우.
+  - 그 밖의 실패(연결 끊김, 시간 초과, 이유 없는 종료)는 `unknown`이다. 파일 자리를 놓지 않는다. 호스트는 `af` 보드만 다시 읽는다. run이 있으면 그 run을 기록한다. 보드에 그 프로젝트가 있고 run이 없으며 거절 이유를 아는 때만 거절로 바꾼다. run이 있는 작업의 파일 자리를 놓는 쪽이 더 위험하기 때문이다.
+- **작업자가 혼자 일할 권한이 없으면 시작하지 않는다(#5042).** `checks` 작업의 작업자는 사람이 지켜보지 않는 실행이다. 유효 권한(프로젝트 권한, `ownerCap`, `unattendedCap` 가운데 가장 낮은 것)으로 그 프로바이더가 묻지 않고 일할 수 없으면 `af start`는 0회다. 화면에는 §54.4의 `worker_permission`이 보인다. 승인은 쓰지 않은 채 남는다. 사람이 권한을 올리면 같은 작업을 시작한다.
+  - 서버는 권한을 스스로 올리지 않는다. 샌드박스와 승인도 끄지 않는다.
+  - 판정은 모든 프로바이더에 같다. 프로바이더 이름으로 가르지 않는다.
+  - 대가: 낮은 권한으로 먼저 시작하고 터미널에서 사람이 잇던 흐름은 이 계획의 작업에는 없다. 그 일은 `af start`나 `start_session`으로 한다.
 - 정지로 풀린 승인은 사람이 `이어서`를 눌러 지금 `estop_epoch`로 다시 묶는다. 그 조작이 같은 `plan_sha`에 대한 새 승인이다.
 - **시작할 수 있는가만 정한다.** 유효 권한, 무인 상한, 승인 질문의 처리(§30.5)는 바꾸지 않는다. PM이 시작한 실행은 계속 사람이 지켜보지 않는 실행이다.
 - **§53.3의 5번.** `approved_plan`이면 `owner_start_required`가 아니다. 1–3번은 모든 작업에 적용한다. 코딩 시작에는 4번을 적용한다. 작업 세션에는 4번 대신 §54.3의 결과 제출·격리 확인을 적용한다. 6–10번의 적용 조건과 각 실행 경로의 기존 보호 규칙은 그대로 유지한다.
@@ -5196,6 +5205,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `waiting` | 대기 | `dependency`, `slot`, `host_hold` |
 | `running` | 진행 중 | `null` |
 | `needs_review` | 확인 필요 | `result`, `question`, `send`, `send_check`, `no_result`, `provider_mcp_unsupported`, `start_unknown`, `run_needs_you`, `run_blocked` |
+| `needs_review` | 막힘 | `worker_permission`, `worker_not_attached` |
 | `paused` | 멈춤 | `user`, `estop`, `server_restarted`, `turn_interrupted`, `provider_disabled`, `unknown_provider`, `unsupported_af_coding_provider`, `provider_not_selected` |
 | `failed` | 실패 | `turn_failed`, `start_failed`, `run_failed`, `cancelled`, `withdrawn` |
 | `done` | 완료 | `null` |
@@ -5204,6 +5214,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 결과 제출 또는 격리를 확인할 수 없어 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
 - `server_restarted`는 서버가 꺼져 끊겼고 자동으로 이어 하지 않는 작업이다(§30.9 ③). 자동으로 이어 할 작업은 시작할 때까지 `waiting`과 `slot`이다.
 - `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
+- `worker_permission`은 권한이 낮아 시작을 미룬 작업이다(§54.3). `worker_not_attached`는 run은 있는데 붙이기 루프(§7.3)가 작업자를 붙이지 못한다고 답한 작업이다. 둘 다 `activity`에 이유를 적고, 사람이 누를 곳이 있으면 `unblock`(§54.8)에 적는다. 완료 판정은 바꾸지 않는다.
 - 모르는 `status`나 `reason`을 받은 클라이언트는 `확인 필요`로 보인다.
 
 ### 54.5 요청
@@ -5300,10 +5311,21 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
    "provider":"<id>","model":"<모델>","effort":null,"attempt":1,
    "sessionId":"<작업 세션>","runId":null,"changedFiles":0,
    "startedAt":"2026-12-23T05:00:00.000Z","endedAt":null,"elapsedMs":600000,
-   "canPause":true,"canResume":false,
+   "canPause":true,"canResume":false,"unblock":null,
    "request":{"id":"wreq-…","type":"result","sessionId":"<작업 세션>","title":"시안을 골라 주세요",
      "options":[{"id":"option-1","title":"따뜻한 색"}],"createdAt":"2026-12-23T05:09:00.000Z"}}]}
 ```
+
+`unblock`은 막힌 작업을 풀려고 사람이 열 화면 하나다. 클라이언트는 그 화면을 여는 단추 하나를 보인다. 모르는 값이면 단추를 그리지 않는다.
+
+| `unblock` | 여는 화면 |
+|---|---|
+| `project_permission` | 그 프로젝트의 권한 설정 |
+| `permission_limits` | 설정의 권한 상한 |
+| `inbox` | `확인`(INBOX) |
+| `null` | 없음. `activity`에 적힌 대로 고친다 |
+
+승인 전에도 같은 이유를 보인다. `checks` 작업이 있는 `proposed` 계획은 `plan_slices`의 답과 `GET /api/projects/:id/swarm/batches`, `GET …/batches/:batchId`에 `warnings: [{"code","message","unblock"}]`을 담는다. `code`는 `worker_permission`과 `reviewers_missing`(`af doctor`의 `host.reviewers` 경고)이다. 경고는 승인을 막지 않는다. 검토자 수를 낮추지 않는다. `af doctor`는 호스트와 프로젝트마다 60초에 한 번만 읽는다. 답은 3초까지만 기다린다. 요청 하나에 계획이 여러 개여도 한 번만 확인하고 그 결과를 함께 쓴다. 더 늦으면 이번 답에는 넣지 않고, 읽기는 30초까지 이어서 다음 답에 넣는다.
 
 작업 하나를 읽으면 `{"task":<위 목록의 한 줄>,"request":<요청 또는 null>,"result":<결과 또는 null>}`가 온다. `request`는 그 줄의 `request`에 `content`를 더한 것이다. 열린 요청이 없으면 `null`이다. `content`의 모양은 `request.type`이 정한다.
 
@@ -6674,6 +6696,23 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 4 | §54.10의 수명에서 Claude의 닫는 조건을 지우고 원칙 둘을 적었다. 닫는 조건은 `#4944`와 `#4946`이 적는다. Grok의 불완전한 사용량은 어림값으로 두고 생각 토큰의 뜻을 채웠다. | 팀이 일하는 중에 요청이 먼저 끝났고, 후속 답 하나가 팀원 둘을 함께 처리했다. | `af-desk-server` |
 | 5 | §54.10의 팀 명령 6에서 Claude `Workflow`를 잴 때까지 닫고, 열리면 사용자가 친 명령에만 열기로 했다. | `dontAsk`가 도구를 거절했다. | `af-desk-server` |
 | 6 | §33.3에 이어 한 Claude의 빈 `result`, `agy` 팀원의 호출 ID와 `wake_mode`를 적고 확인된 `[미확인]`을 지웠다. | 실측으로 확인했다. | `af-desk-server` |
+
+### 2027-01-01 · 작업 하나인 계획과 시작 거절 (#5041)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §54.2에 `checks` 항목이 하나뿐인 계획도 승인하고 시작할 수 있다고 적었다. 등록만 1개를 받고 목록·수정·승인은 2개를 요구하던 차이를 없앴다. | 작은 개발 작업 하나가 등록된 뒤 승인되지 않았다. | `af-desk-db-sessions`, `af-desk-server`, `experiments/desk-gpui` |
+| 2 | §18.4에 `composition_required`를 더했다. | 흐름이 없는 계획이 승인된 뒤에야 `af start`에서 거절됐다. | `af-desk-server`, `app`, `experiments/desk-gpui` |
+| 3 | §54.3에 거절과 모름을 가르는 기준을 더했다. `pm_swarm_slices.failure_detail` 열을 더했다. | 분명한 거절도 `unknown`으로 남아 같은 파일의 새 계획을 막았다. | `af-desk-db`, `af-desk-db-sessions`, `af-desk-server` |
+| 4 | §18.4에 `workflow_check_unavailable`을 더했다. §54.2와 §54.3에 기다리는 작업까지 닫는 것은 흐름의 분명한 거절뿐이라고 적었다. | 잠깐의 시간 초과나 `dirty_base`가 기다리는 작업까지 모두 닫았다. | 위와 같다. |
+
+### 2027-01-01 · 막힌 개발 작업의 이유와 푸는 화면 (#5042)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §54.3에 작업자가 혼자 일할 권한이 없으면 시작을 미룬다고 적었다. | 기본 권한에서 run만 생기고 작업자가 붙지 않은 채 `진행 중`으로 보였다. | `af-desk-server` |
+| 2 | §54.4에 `막힘`(`worker_permission`, `worker_not_attached`)을 더했다. | 이유가 작업 목록에 없었다. | `af-desk-server`, `app`, `experiments/desk-gpui` |
+| 3 | §54.8에 `unblock`과 계획의 `warnings`를 더했다. | 승인하기 전과 막힌 뒤에 누를 곳 하나를 보여야 한다. | 위와 같다. |
 
 ### 2027-01-01 · 보여 줄 출력 값과 모르는 토큰 (#5097)
 

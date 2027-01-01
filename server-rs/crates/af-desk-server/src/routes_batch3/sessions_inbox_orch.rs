@@ -3069,7 +3069,8 @@ pub async fn handle(
                 let clamped = af_desk_db::clamp_page_limit(limit);
                 let result = run_db(ctx.db, move |db| {
                     Registry::aliases(db)?.storage_id(&mut id);
-                    db.proposed_pm_batches(&id)?
+                    let batches = db
+                        .proposed_pm_batches(&id)?
                         .into_iter()
                         .take(clamped)
                         .map(|plan| {
@@ -3082,16 +3083,28 @@ pub async fn handle(
                                 "slices": body["slices"]
                             }))
                         })
-                        .collect::<Result<Vec<_>, DbError>>()
+                        .collect::<Result<Vec<_>, DbError>>()?;
+                    Ok((id, batches))
                 })
                 .await;
                 return Some(match result {
-                    Ok(batches) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({"batches": batches}),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok((id, mut batches)) => {
+                        let warnings = crate::orchestration::pm_work_block::PlanWarnings::new(
+                            ctx.db,
+                            ctx.data_dir,
+                            &id,
+                        );
+                        for batch in &mut batches {
+                            let found = warnings.read_stored(&batch["slices"]).await;
+                            batch["warnings"] = json!(found);
+                        }
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({"batches": batches}),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
@@ -3270,6 +3283,7 @@ pub async fn handle(
                     | "unknown_provider"
                     | "unsupported_af_coding_provider"
                     | "composition_not_found"
+                    | "composition_required"
                     | "composition_invalid"
                     | "composition_needs_managed" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
@@ -3277,7 +3291,10 @@ pub async fn handle(
                     | "boot_hold_active"
                     | "safe_read_only"
                     | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+                    | "scope_measurement_degraded"
+                    | crate::orchestration::pm_workflow::CHECK_UNAVAILABLE => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 };
@@ -3409,7 +3426,10 @@ pub async fn handle(
                     | "boot_hold_active"
                     | "safe_read_only"
                     | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+                    | "scope_measurement_degraded"
+                    | crate::orchestration::pm_workflow::CHECK_UNAVAILABLE => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 };
@@ -3508,7 +3528,10 @@ pub async fn handle(
                     | "boot_hold_active"
                     | "safe_read_only"
                     | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+                    | "scope_measurement_degraded"
+                    | crate::orchestration::pm_workflow::CHECK_UNAVAILABLE => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 };

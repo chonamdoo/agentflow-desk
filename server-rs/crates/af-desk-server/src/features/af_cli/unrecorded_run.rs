@@ -23,32 +23,40 @@ pub fn observed_run_provider(
 
 pub fn unrecorded_run_notice(provider: SupportedProvider, blocked: Option<&str>) -> String {
     let name = provider.descriptor().display_name;
-    let reason = match blocked {
+    let code = match blocked {
         None | Some("backed_off" | "stalled") => {
             return format!("프로바이더 기록이 없는 작업이라 {name}이(가) 이어서 해요.");
         }
-        Some("no_scope") => {
-            "실행 범위가 없어요. 이 작업을 중단한 뒤 다시 시도해 주세요.".to_string()
+        Some(code) => code,
+    };
+    let reason = blocked_run_reason(name, code);
+    format!("프로바이더 기록이 없는 작업을 {name}이(가) 이어 갈 수 없어요. {reason}")
+}
+
+pub fn blocked_run_reason(name: &str, code: &str) -> String {
+    match code {
+        "no_scope" => {
+            "실행 범위가 없어요. 컴퓨터에서 af scope init을 실행한 뒤, 이 작업을 중단하고 다시 시도해 주세요."
+                .to_string()
         }
-        Some("needs_interactive_session") => {
+        "needs_interactive_session" => {
             "자동 권한 설정이 없어요. 터미널에서 이어 가거나, 중단한 뒤 다시 시도해 주세요."
                 .to_string()
         }
-        Some("missing_worktree") => {
+        "missing_worktree" => {
             "작업 폴더가 없어요. 이 작업을 중단한 뒤 다시 시도해 주세요.".to_string()
         }
-        Some("other_host") => "다른 컴퓨터의 작업이에요. 그 컴퓨터에서 확인해 주세요.".to_string(),
-        Some("no_host") => {
+        "other_host" => "다른 컴퓨터의 작업이에요. 그 컴퓨터에서 확인해 주세요.".to_string(),
+        "no_host" => {
             "실행한 컴퓨터 기록이 없어요. 이 작업을 중단한 뒤 다시 시도해 주세요.".to_string()
         }
-        Some("provider_not_locked") => {
+        "provider_not_locked" => {
             format!("{name} 실행 파일을 다시 등록해 주세요: af tools resolve")
         }
-        Some(code) => {
+        _ => {
             format!("작업자를 붙이지 못했어요({code}). 이 작업을 중단한 뒤 다시 시도해 주세요.")
         }
-    };
-    format!("프로바이더 기록이 없는 작업을 {name}이(가) 이어 갈 수 없어요. {reason}")
+    }
 }
 
 #[cfg(test)]

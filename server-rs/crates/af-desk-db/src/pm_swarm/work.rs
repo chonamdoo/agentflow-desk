@@ -119,8 +119,23 @@ impl DeskDb {
         SessionsDb(&self.handle).is_open_approved_pm_work_session(session_id)
     }
 
-    pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
-        SessionsDb(&self.handle).refuse_pm_slice_start(slice_id)
+    pub fn note_pm_slice_start_failure(
+        &self,
+        slice_id: &str,
+        code: &str,
+        detail: &str,
+    ) -> Result<(), DbError> {
+        SessionsDb(&self.handle).note_pm_slice_start_failure(slice_id, code, detail)
+    }
+
+    pub fn refuse_pm_slice_start(
+        &self,
+        slice_id: &str,
+        code: &str,
+        detail: &str,
+        reach: RefusalReach,
+    ) -> Result<(), DbError> {
+        SessionsDb(&self.handle).refuse_pm_slice_start(slice_id, code, detail, reach)
     }
 
     pub fn claim_pm_work_run(

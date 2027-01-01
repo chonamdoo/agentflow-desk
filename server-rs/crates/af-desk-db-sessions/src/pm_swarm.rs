@@ -831,10 +831,10 @@ fn revise_plan_on_conn(
         body_json,
         slices,
     } = args;
-    if slices.len() < 2 {
+    if slices.is_empty() {
         return Err(conflict(
             "batch_not_proposed",
-            "A revised batch requires at least two slices",
+            "A revised batch requires at least one slice",
         ));
     }
     for slice in &slices {
@@ -877,7 +877,7 @@ fn revise_plan_on_conn(
     let existing = stmt
         .query_map(params![project_id, plan_id], row_to_slice)?
         .collect::<Result<Vec<_>, _>>()?;
-    if existing.len() < 2
+    if existing.is_empty()
         || existing.iter().any(|s| {
             s.mode != SliceMode::Plan
                 || s.state != SliceState::Scoped
@@ -1346,7 +1346,7 @@ impl SessionsDb<'_> {
             let mut stmt = conn.prepare(&format!("SELECT {PLAN_COLUMNS} FROM pm_swarm_notes AS n
                 WHERE n.project_id = ?1 AND n.kind = 'plan' AND n.consumed_at IS NULL
                 AND (SELECT count(*) FROM pm_swarm_slices s WHERE s.project_id = n.project_id AND s.plan_id = n.plan_id
-                    AND s.plan_sha = n.plan_sha AND s.state = 'scoped' AND s.provenance = 'user') >= 2
+                    AND s.plan_sha = n.plan_sha AND s.state = 'scoped' AND s.provenance = 'user') >= 1
                 ORDER BY n.created_at, n.plan_id"))?;
             Ok(stmt.query_map([project],row_to_plan)?.collect::<Result<Vec<_>,_>>()?)
         })
@@ -1364,7 +1364,7 @@ impl SessionsDb<'_> {
                  WHERE n.project_id = ?1 AND n.kind = 'plan' \
                  AND (SELECT count(*) FROM pm_swarm_slices s \
                       WHERE s.project_id = n.project_id AND s.plan_id = n.plan_id \
-                      AND s.provenance = 'user') >= 2 \
+                      AND s.provenance = 'user') >= 1 \
                  ORDER BY n.updated_at DESC, n.created_at DESC, n.plan_id DESC LIMIT ?2"
             ))?;
             Ok(stmt
@@ -1449,7 +1449,7 @@ impl SessionsDb<'_> {
                 .iter()
                 .filter(|s| s.plan_id.as_deref() == Some(plan_id))
                 .collect();
-            if batch.len() < 2
+            if batch.is_empty()
                 || batch.iter().any(|s| {
                     s.mode != SliceMode::Plan
                         || s.state != SliceState::Scoped

@@ -33,8 +33,8 @@ pub fn explain_plan_refusal(
 ) -> Option<String> {
     let text = match (code, after_approval) {
         ("composition_changed", true) => lang.text(
-            "승인한 작업 흐름이 바뀌었거나 지워져 시작하지 않았어요. 흐름 파일을 되돌리고 다시 시도해 주세요. 바뀐 흐름을 쓰려면 변경이 하나일 때는 PM에게 다시 요청해 start_session으로 시작하고, 둘 이상일 때는 PM에게 새 계획을 받아 승인해 주세요.",
-            "The workflow for this approved change was changed or removed, so it was not started. Restore the file and try again. To use the changed workflow, ask the PM again to start a single change with start_session, or ask the PM for a new plan to approve for two or more changes.",
+            "승인한 작업 흐름이 바뀌었거나 지워져 시작하지 않았어요. 흐름 파일을 되돌리고 다시 시도해 주세요. 바뀐 흐름을 쓰려면 PM에게 새 계획을 받아 승인해 주세요. 작업이 하나여도 같아요.",
+            "The workflow for this approved change was changed or removed, so it was not started. Restore the file and try again. To use the changed workflow, ask the PM for a new plan and approve it, even for a single task.",
         ),
         ("composition_changed", false) => lang.text(
             "계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져 시작하지 않았어요. 흐름 파일을 되돌리고 다시 승인하거나, PM에게 새 계획을 요청해 주세요.",
@@ -51,6 +51,10 @@ pub fn explain_plan_refusal(
         ("composition_invalid", _) => lang.text(
             "계획에 적힌 작업 흐름을 지금은 쓸 수 없어요. 흐름 파일을 원래대로 되돌린 뒤 다시 시도하거나, PM에게 새 계획을 요청해 주세요.",
             "The workflow in this plan cannot be used right now. Restore the workflow file and try again, or ask the PM for a new plan.",
+        ),
+        ("composition_required", _) => lang.text(
+            "이 프로젝트에 기본 작업 흐름이 없어 시작할 수 없어요. PM에게 작업 흐름을 골라 새 계획을 내 달라고 해 주세요.",
+            "This project has no default workflow, so nothing can start. Ask the PM to pick a workflow and make a new plan.",
         ),
         ("composition_needs_managed", _) => lang.text(
             "이 작업 흐름은 관리 모드로만 시작할 수 있어요. PM에게 다른 흐름으로 새 계획을 요청해 주세요.",
@@ -284,8 +288,8 @@ mod tests {
         assert!(after_approval.contains("시작됨 1건"), "{after_approval}");
         for text in [after_approval, after_retry] {
             assert!(text.contains("되돌리고 다시 시도"), "{text}");
-            assert!(text.contains("start_session"), "{text}");
-            assert!(text.contains("둘 이상일 때는 PM에게 새 계획"), "{text}");
+            assert!(!text.contains("start_session"), "{text}");
+            assert!(text.contains("PM에게 새 계획을 받아 승인"), "{text}");
             assert!(text.contains("자세히: raw server reason"), "{text}");
         }
     }
@@ -335,8 +339,8 @@ mod tests {
             retry_en.contains("Restore the file and try again"),
             "{retry_en}"
         );
-        assert!(retry_en.contains("start_session"), "{retry_en}");
-        assert!(retry_en.contains("two or more changes"), "{retry_en}");
+        assert!(!retry_en.contains("start_session"), "{retry_en}");
+        assert!(retry_en.contains("a new plan and approve it"), "{retry_en}");
         assert!(
             retry_en.ends_with("Details: changed on retry"),
             "{retry_en}"
@@ -345,7 +349,7 @@ mod tests {
         assert!(state.set_display_lang(NaraDisplayLang::Ko));
         let retry_ko = state.action_notice().expect("retry ko").message.clone();
         assert!(retry_ko.contains("되돌리고 다시 시도"), "{retry_ko}");
-        assert!(retry_ko.contains("start_session"), "{retry_ko}");
+        assert!(!retry_ko.contains("start_session"), "{retry_ko}");
         assert!(retry_ko.ends_with("자세히: changed on retry"), "{retry_ko}");
 
         let _ = state.finish_decision(

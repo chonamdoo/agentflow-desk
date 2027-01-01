@@ -187,6 +187,7 @@ pub struct PmWorkTask {
     pub result: Option<Value>,
     pub accepted_at: Option<String>,
     pub failure_code: Option<String>,
+    pub failure_detail: Option<String>,
     pub failure_seen: Option<String>,
     pub plan_approved: bool,
     pub started_at: Option<String>,
@@ -197,6 +198,12 @@ pub struct PmWorkTask {
 impl PmWorkTask {
     pub fn runs_in_session(&self) -> bool {
         self.completion != WorkCompletion::Checks
+    }
+
+    pub fn is_start_refused(&self) -> bool {
+        self.slice.state == SliceState::Withdrawn
+            && !self.runs_in_session()
+            && self.failure_code.is_some()
     }
 
     pub fn is_accepted(&self) -> bool {
@@ -278,7 +285,8 @@ fn work_columns() -> String {
         "{slice}, s.completion_kind, s.task_kind, s.title, s.depends_on_json, \
          s.parent_session_id, s.session_id, s.stopped_at, s.stop_reason, s.outbox_json, \
          s.request_json, s.result_json, s.accepted_at, s.failure_code, \
-         n.approved_at IS NOT NULL AND n.consumed_at IS NOT NULL, s.started_at, s.failure_seen, n.body_json"
+         n.approved_at IS NOT NULL AND n.consumed_at IS NOT NULL, s.started_at, s.failure_seen, n.body_json, \
+         s.failure_detail"
     )
 }
 
@@ -318,6 +326,7 @@ fn row_to_work_task(row: &Row<'_>) -> rusqlite::Result<PmWorkTask> {
         result: json_column(row, 28)?,
         accepted_at: row.get(29)?,
         failure_code: row.get(30)?,
+        failure_detail: row.get(35)?,
         plan_approved: row.get(31)?,
         started_at: row.get(32)?,
         failure_seen: row.get(33)?,
@@ -474,6 +483,12 @@ fn list_on_conn(conn: &Connection, parent_session_id: &str) -> Result<Vec<PmWork
         attach_session_facts(conn, task)?;
     }
     Ok(tasks)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReach {
+    ThisTask,
+    WaitingTasks,
 }
 
 fn withdraw_waiting_on_conn(conn: &Connection, refused: &PmWorkTask) -> Result<(), DbError> {
@@ -1674,7 +1689,7 @@ fn compute_pm_work_failure(
         return None;
     }
     if task.slice.state == SliceState::Withdrawn {
-        if task.failure_code.as_deref() == Some(COMPOSITION_CHANGED) {
+        if task.is_start_refused() {
             return Some(PmWorkFailure {
                 reason: START_FAILED.to_string(),
                 token: format!(
@@ -2387,7 +2402,29 @@ impl SessionsDb<'_> {
         })
     }
 
-    pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
+    pub fn note_pm_slice_start_failure(
+        &self,
+        slice_id: &str,
+        code: &str,
+        detail: &str,
+    ) -> Result<(), DbError> {
+        self.with_write_tx(|conn| {
+            conn.execute(
+                "UPDATE pm_swarm_slices SET failure_code = ?2, failure_detail = ?3 \
+                 WHERE slice_id = ?1 AND state = 'unknown'",
+                params![slice_id, code, detail],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn refuse_pm_slice_start(
+        &self,
+        slice_id: &str,
+        code: &str,
+        detail: &str,
+        reach: RefusalReach,
+    ) -> Result<(), DbError> {
         self.with_write_tx(|conn| {
             let slice = require_slice(conn, slice_id)?;
             if !matches!(slice.state, SliceState::Approved | SliceState::Unknown) {
@@ -2395,12 +2432,15 @@ impl SessionsDb<'_> {
             }
             transition_slice_on_conn(conn, slice_id, slice.state, SliceState::Withdrawn)?;
             conn.execute(
-                "UPDATE pm_swarm_slices SET failure_code = ?2 WHERE slice_id = ?1",
-                params![slice_id, COMPOSITION_CHANGED],
+                "UPDATE pm_swarm_slices SET failure_code = ?2, failure_detail = ?3 \
+                 WHERE slice_id = ?1",
+                params![slice_id, code, detail],
             )?;
             match load_work_task(conn, "slice_id", slice_id)? {
-                Some(task) => withdraw_waiting_on_conn(conn, &task),
-                None => Ok(()),
+                Some(task) if reach == RefusalReach::WaitingTasks => {
+                    withdraw_waiting_on_conn(conn, &task)
+                }
+                _ => Ok(()),
             }
         })
     }

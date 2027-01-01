@@ -177,7 +177,7 @@ export const enPages = {
   "role.swarmWorkflowChanged":
     "The workflow was changed or removed after this plan was made, so nothing was started. Restore the workflow file and approve again, or ask the PM for a new plan.",
   "role.swarmWorkflowChangedAfterApproval":
-    "The workflow for this approved change was changed or removed, so it was not started. Restore the file and try again. To use the changed workflow, ask the PM again to start a single change with start_session, or ask the PM for a new plan to approve for two or more changes.",
+    "The workflow for this approved change was changed or removed, so it was not started. Restore the file and try again. To use the changed workflow, ask the PM for a new plan and approve it, even for a single task.",
   "role.swarmWorkflowNotShown":
     "This app did not show the workflow in this plan, so it was not approved. Reload or update the app, then approve again.",
   "role.swarmWorkflowNotFound":
@@ -186,8 +186,12 @@ export const enPages = {
     "The workflow in this plan cannot be used right now. Restore the workflow file and try again, or ask the PM for a new plan.",
   "role.swarmWorkflowNeedsManaged":
     "This workflow can only start as a managed run. Ask the PM for a new plan with another workflow.",
+  "role.swarmWorkflowRequired":
+    "This project has no default workflow, so nothing can start. Ask the PM to pick a workflow and make a new plan.",
   "role.swarmWorkflowTeamPin":
     "Refused: it differs from the way of working pinned in .agent-flow/team.yaml.",
+  "role.unblockProjectPermission": "Open project permissions",
+  "role.unblockPermissionLimits": "Open permission limits",
   "role.swarmRevise": "Edit",
   "role.swarmReviseTask": "Task",
   "role.swarmRevisePaths": "Files and folders to change (one per line)",

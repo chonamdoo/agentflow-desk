@@ -77,7 +77,7 @@ pub const WORKER_DIGEST_LABEL: &str = "[에이전트 보고(미검증)]";
 
 const MAX_DIGEST_LINES: usize = 200;
 const DEFAULT_DIGEST_LINES: usize = 20;
-const MAX_PLAN_SLICES: usize = 16;
+pub(super) const MAX_PLAN_SLICES: usize = 16;
 const MAX_OWNED_PATHS: usize = 64;
 const MAX_ID_LEN: usize = 128;
 const MAX_PROMPT_LEN: usize = 8000;
@@ -320,6 +320,10 @@ pub trait PmMcpBackend: Send + Sync {
         _state: &'static str,
     ) -> BoxBackendFuture<'a, ()> {
         Box::pin(async {})
+    }
+
+    fn plan_warnings(&self, _providers: Vec<String>) -> BoxBackendFuture<'_, Vec<Value>> {
+        Box::pin(async { Vec::new() })
     }
 
     fn work_tasks_enabled(&self) -> bool {
@@ -671,7 +675,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                 "provider": coding_provider_schema(),
                 "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                 "effort": string_schema("Optional pinned reasoning effort.", 32),
-                "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. Omit it to start as usual.", MAX_ID_LEN),
+                "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. Omit it only when the project has a default workflow.", MAX_ID_LEN),
                 "ownedPaths": string_array_schema("Paths the worker owns.", MAX_OWNED_PATHS, 512),
                 "prompt": string_schema("Task prompt for the worker.", MAX_PROMPT_LEN),
             }),
@@ -736,7 +740,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                             "provider": coding_provider_schema(),
                             "model": string_schema("Pinned worker model.", MAX_ID_LEN),
                             "effort": string_schema("Optional pinned reasoning effort.", 32),
-                            "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. The person who approves the plan sees it.", MAX_ID_LEN),
+                            "composition": string_schema("Optional workflow: the `id` of a `ready` row from `get_project_status` with filter `workflow`. Omit it only when the project has a default workflow. The person who approves the plan sees it.", MAX_ID_LEN),
                         }),
                         &["ref", "task", "ownedPaths", "acceptanceCommand", "provider", "model"],
                     ),
@@ -770,9 +774,20 @@ pub fn pm_tool_definitions() -> Vec<Value> {
                 },
                 "started": { "type": "boolean" },
                 "stage": out_string(),
+                "warnings": {
+                    "type": "array",
+                    "items": object_schema(
+                        json!({
+                            "code": out_string(),
+                            "message": out_string(),
+                            "unblock": out_nullable_string(),
+                        }),
+                        &["code", "message", "unblock"],
+                    ),
+                },
             }),
             &[
-                "plan_id", "plan_sha", "accepted", "rejected", "started", "stage",
+                "plan_id", "plan_sha", "accepted", "rejected", "started", "stage", "warnings",
             ],
         ),
     );
@@ -1992,6 +2007,7 @@ impl PmShared {
         self.ensure_open()?;
         self.record_decision(&decision).await?;
 
+        let check_providers = super::pm_runtime::check_providers(&accepted);
         if let Some(existing_plan_id) = target_plan_id {
             let project_id = self.turn.project_id.clone();
             let check_plan_id = existing_plan_id.clone();
@@ -2011,10 +2027,10 @@ impl PmShared {
             {
                 return Err(PmToolError::new("plan_sha_mismatch", "Plan hash differs"));
             }
-            if accepted.len() < 2 {
+            if accepted.is_empty() {
                 return Err(PmToolError::new(
                     "batch_not_proposed",
-                    "A revised batch requires at least two accepted slices",
+                    "A revised batch requires at least one accepted slice",
                 ));
             }
             let lookup = existing_plan_id.clone();
@@ -2081,6 +2097,7 @@ impl PmShared {
                 "rejected": rejected_json,
                 "started": false,
                 "stage": decision.stage.as_str(),
+                "warnings": self.turn.backend.plan_warnings(check_providers).await,
             })));
         }
 
@@ -2092,6 +2109,7 @@ impl PmShared {
                 "rejected": rejected_json,
                 "started": false,
                 "stage": decision.stage.as_str(),
+                "warnings": [],
             })));
         }
 
@@ -2124,12 +2142,10 @@ impl PmShared {
                 ),
             })
             .await?;
-        if created.len() >= 2 {
-            self.turn
-                .backend
-                .notify_swarm_batch("proposed", &plan_id, &plan_sha, "proposed")
-                .await;
-        }
+        self.turn
+            .backend
+            .notify_swarm_batch("proposed", &plan_id, &plan_sha, "proposed")
+            .await;
         let stored: Vec<(String, String)> = refs
             .into_iter()
             .zip(created.into_iter().map(|slice| slice.slice_id))
@@ -2145,6 +2161,7 @@ impl PmShared {
             "rejected": rejected_json,
             "started": false,
             "stage": decision.stage.as_str(),
+            "warnings": self.turn.backend.plan_warnings(check_providers).await,
         })))
     }
 }

@@ -37,6 +37,7 @@
         "status": "done",
         "title": "광고 문구",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -87,6 +88,7 @@
         "status": "needs_review",
         "title": "광고 문구",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -142,6 +144,7 @@
         "status": "done",
         "title": "포스터 시안",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -222,6 +225,7 @@
         "status": "needs_review",
         "title": "포스터 시안",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -288,6 +292,7 @@
         "status": "needs_review",
         "title": "경쟁 상품 조사",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -345,6 +350,7 @@
         "status": "done",
         "title": "광고 문구",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -392,6 +398,7 @@
         "status": "done",
         "title": "채널 공지",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -467,6 +474,7 @@
         "status": "needs_review",
         "title": "채널 공지",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -515,6 +523,7 @@
         "status": "done",
         "title": "안내 메일",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     },
@@ -573,6 +582,7 @@
         "status": "needs_review",
         "title": "안내 메일",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       }
     }
@@ -635,6 +645,7 @@
         "status": "needs_review",
         "title": "포스터 시안",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       },
       {
@@ -668,6 +679,7 @@
         "status": "needs_review",
         "title": "광고 문구",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       },
       {
@@ -710,6 +722,7 @@
         "status": "needs_review",
         "title": "경쟁 상품 조사",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       },
       {
@@ -743,6 +756,7 @@
         "status": "needs_review",
         "title": "안내 메일",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       },
       {
@@ -776,6 +790,7 @@
         "status": "needs_review",
         "title": "채널 공지",
         "todo": null,
+        "unblock": null,
         "waitingFor": []
       },
       {
@@ -802,6 +817,7 @@
         "status": "waiting",
         "title": "신청 화면",
         "todo": null,
+        "unblock": null,
         "waitingFor": [
           {
             "ref": "poster",

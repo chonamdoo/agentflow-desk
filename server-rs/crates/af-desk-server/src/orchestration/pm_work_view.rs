@@ -9,6 +9,7 @@ use af_desk_db::{
 use af_protocol::FactoryWorkerRefusal;
 use serde_json::{Value, json};
 
+use super::pm_work_block::WorkBlock;
 use crate::providers::SupportedProvider;
 use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
 
@@ -18,7 +19,7 @@ const MAX_ACTIVITY_CHARS: usize = 200;
 const MAX_DIRECT_MESSAGES: usize = 8;
 const MAX_DIRECT_CHARS: usize = 2_000;
 pub const PROVIDER_MCP_UNSUPPORTED: &str = "provider_mcp_unsupported";
-const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면, 다시 할 작업이 둘 이상이면 PM이 새 계획을 내고 다시 승인하고, 하나면 PM에게 다시 시켜 주세요.";
+const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면 PM에게 새 계획을 내 달라고 하고 승인해 주세요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
@@ -44,10 +45,26 @@ impl RunStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunEvidence {
+    Found(String),
+    Absent { refusal: Option<String> },
+    Unclear,
+}
+
+impl RunEvidence {
+    pub fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Found(run_id) => Some(run_id),
+            Self::Absent { .. } | Self::Unclear => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunFacts {
     pub status: RunStatus,
     pub board_paused: Option<bool>,
-    pub run_id: Option<String>,
+    pub evidence: RunEvidence,
     pub changed_files: Option<usize>,
     pub activity: Option<String>,
     pub ended_at: Option<String>,
@@ -62,6 +79,7 @@ pub struct WorkSnapshot {
     pub provider_refusals: HashMap<String, FactoryWorkerRefusal>,
     pub read_only_blocked_providers: HashSet<String>,
     pub runs: HashMap<String, RunFacts>,
+    pub blocks: HashMap<String, WorkBlock>,
     pub answers: PmAnswerSummary,
     pub estop: bool,
     pub estop_epoch: i64,
@@ -163,6 +181,18 @@ impl WorkSnapshot {
         self.runs.get(&task.slice.slice_id)
     }
 
+    pub fn run_id<'a>(&'a self, task: &'a PmWorkTask) -> Option<&'a str> {
+        self.run(task)
+            .and_then(|run| run.evidence.run_id())
+            .or(task.slice.af_run_id.as_deref())
+    }
+
+    fn block(&self, task: &PmWorkTask, standing: &Standing) -> Option<&WorkBlock> {
+        self.blocks
+            .get(&task.slice.slice_id)
+            .filter(|block| standing.is(WorkStatus::NeedsReview, block.reason))
+    }
+
     pub fn is_done(&self, task: &PmWorkTask) -> bool {
         if task.runs_in_session() {
             task.is_accepted()
@@ -213,6 +243,7 @@ impl WorkSnapshot {
             provider_refusals: HashMap::new(),
             read_only_blocked_providers: HashSet::new(),
             runs,
+            blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
             estop,
             estop_epoch,
@@ -235,6 +266,7 @@ impl WorkSnapshot {
             provider_refusals: HashMap::new(),
             read_only_blocked_providers: self.read_only_blocked_providers.clone(),
             runs,
+            blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
             estop: false,
             estop_epoch,
@@ -270,7 +302,7 @@ impl WorkSnapshot {
 
     fn over_reason(&self, task: &PmWorkTask) -> Option<&'static str> {
         if task.slice.state == SliceState::Withdrawn {
-            return Some(if was_refused(task) {
+            return Some(if task.is_start_refused() {
                 START_FAILED
             } else {
                 "withdrawn"
@@ -330,6 +362,8 @@ impl WorkSnapshot {
             Standing::new(WorkStatus::Waiting, "dependency")
         } else if self.host_hold {
             Standing::new(WorkStatus::Waiting, "host_hold")
+        } else if let Some(block) = self.blocks.get(&task.slice.slice_id) {
+            Standing::new(WorkStatus::NeedsReview, block.reason)
         } else {
             Standing::new(WorkStatus::Waiting, "slot")
         }
@@ -458,7 +492,10 @@ impl WorkSnapshot {
             (_, Some(RunStatus::Unknown)) | (SliceState::Unknown, None) => {
                 Standing::new(WorkStatus::NeedsReview, "start_unknown")
             }
-            _ => Standing::plain(WorkStatus::Running),
+            _ => match self.blocks.get(&task.slice.slice_id) {
+                Some(block) => Standing::new(WorkStatus::NeedsReview, block.reason),
+                None => Standing::plain(WorkStatus::Running),
+            },
         }
     }
 
@@ -478,9 +515,12 @@ impl WorkSnapshot {
         {
             return one_line(&refusal.message);
         }
+        if let Some(block) = self.block(task, standing) {
+            return one_line(&block.text);
+        }
         if !task.runs_in_session() {
-            if was_refused(task) {
-                return one_line(WORKFLOW_REFUSED);
+            if task.is_start_refused() {
+                return start_refusal_text(task);
             }
             return self
                 .run(task)
@@ -586,10 +626,7 @@ impl WorkSnapshot {
             "effort": task.slice.pinned_effort,
             "attempt": task.attempt + 1,
             "sessionId": task.session_id,
-            "runId": self
-                .run(task)
-                .and_then(|run| run.run_id.clone())
-                .or_else(|| task.slice.af_run_id.clone()),
+            "runId": self.run_id(task),
             "changedFiles": match task.completion {
                 WorkCompletion::Checks => self.run(task).and_then(|run| run.changed_files),
                 WorkCompletion::HumanChoice | WorkCompletion::HumanApproval => Some(0),
@@ -598,6 +635,7 @@ impl WorkSnapshot {
             "endedAt": ended_at,
             "canPause": can_pause,
             "canResume": can_resume,
+            "unblock": self.block(task, &standing).and_then(|block| block.unblock),
             "request": task.open_request().map(|request| json!({
                 "id": request.id,
                 "type": request.request_type,
@@ -727,9 +765,16 @@ fn revision_of(content: &Value) -> String {
     af_redact::sha256_hex(content.to_string().as_bytes())[..16].to_string()
 }
 
-fn was_refused(task: &PmWorkTask) -> bool {
-    task.slice.state == SliceState::Withdrawn
-        && task.failure_code.as_deref() == Some(COMPOSITION_CHANGED)
+fn start_refusal_text(task: &PmWorkTask) -> Option<String> {
+    let code = task.failure_code.as_deref()?;
+    if code == COMPOSITION_CHANGED {
+        return one_line(WORKFLOW_REFUSED);
+    }
+    let detail = task.failure_detail.as_deref().and_then(one_line);
+    one_line(&match detail {
+        Some(detail) => format!("시작을 거절했어요({code}): {detail}"),
+        None => format!("시작을 거절했어요({code})"),
+    })
 }
 
 pub fn one_line(text: &str) -> Option<String> {

@@ -150,6 +150,10 @@ case "${1:-}" in
       printf '%s\n' 'af: at_capacity' >&2
       exit 2
     fi
+    if [ -f "$root/refusal.json" ]; then
+      cat "$root/refusal.json"
+      exit 2
+    fi
     if [ -f "$root/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "$root/af.log")
     printf '%s\000' "$@" > "$root/start-$n.argv"
@@ -204,7 +208,17 @@ PY
     fi
     ;;
   --version) printf '%s\n' 'af 2.5.0' ;;
+  doctor)
+    if [ -f "$root/slow-doctor.json" ]; then
+      sleep 4
+      cat "$root/slow-doctor.json"
+    fi
+    ;;
   decl)
+    if [ -f "$root/decl-down" ]; then
+      printf '%s\n' 'decl check crashed' >&2
+      exit 1
+    fi
     printf '%s\n' '{"ok":true,"expanded":{"nodes":[{"name":"work","kind":"agent_step"},{"name":"done","kind":"done","params":{"disposition":"pr"}}],"edges":[]},"errors":[]}'
     ;;
 esac
@@ -524,10 +538,31 @@ impl Fx {
     }
 
     async fn project(&self, name: &str) -> Desk {
+        let desk = self.project_without_permission(name).await;
+        self.allow_project(&desk, "auto").await;
+        desk
+    }
+
+    async fn allow_project(&self, desk: &Desk, autonomy: &str) {
+        self.ok(
+            Method::PATCH,
+            &format!("/api/projects/{}", desk.project_id),
+            Some(json!({ "autonomy": autonomy })),
+        )
+        .await;
+    }
+
+    async fn project_without_permission(&self, name: &str) -> Desk {
         let dir = self.root.join(name);
         fs::create_dir_all(dir.join("src")).expect("repo");
         git(&dir, &["init", "-q", "-b", "main"]);
         fs::write(dir.join("src/a.rs"), "fn a() {}\n").expect("seed");
+        fs::create_dir_all(dir.join(".agent-flow")).expect("team dir");
+        fs::write(
+            dir.join(TEAM_YAML),
+            "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+        )
+        .expect("default workflow");
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "seed"]);
         let created = self
@@ -2709,6 +2744,242 @@ async fn a_start_the_core_refused_later_is_shown_as_a_failed_start() {
         .await;
 }
 
+fn one_run(extra: Value) -> Value {
+    json!([slice(
+        "app",
+        "claude",
+        with_fields(
+            json!({
+                "completion": "checks",
+                "ownedPaths": ["src/a.rs"],
+                "acceptanceCommand": "cargo test",
+            }),
+            extra,
+        )
+    )])
+}
+
+#[tokio::test]
+async fn one_small_task_gets_its_workflow_at_planning_and_starts_after_approval() {
+    let fx = Fx::start("one-task").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fs::remove_file(desk.dir.join(TEAM_YAML)).expect("no default workflow");
+
+    let refused = fx.plan(&desk, one_run(json!({}))).await;
+    assert_eq!(
+        refused["error"]["code"], "composition_required",
+        "{refused}"
+    );
+    let choices = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        choices.contains("bugfix") && choices.contains("core-stage1"),
+        "{choices}"
+    );
+    assert!(!choices.contains("parallel"), "{choices}");
+
+    let chosen = one_run(json!({ "composition": "bugfix" }));
+    let plan = fx.run_shown_plan(&desk, chosen).await;
+    fx.until(&desk, "the approved task has its run", |view| {
+        let app = task(view, "app");
+        app["status"] == "running" && app["runId"] == "run-1"
+    })
+    .await;
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(starts[0].contains("--composition bugfix"), "{starts:?}");
+    let batches = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches?state=all", desk.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(
+        batches["batches"][0]["batchId"], plan["data"]["plan_id"],
+        "{batches}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_them() {
+    let fx = Fx::start("refused-start").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let refusal = json!({ "refused": "dirty_base", "message": "commit your changes first" });
+    fs::write(fx.root.join("refusal.json"), refusal.to_string()).expect("refusal");
+    let mut with_next = one_run(json!({}));
+    with_next
+        .as_array_mut()
+        .expect("slices")
+        .push(approval_task("next", json!({ "dependsOn": ["app"] })));
+    fx.run_plan(&desk, with_next).await;
+    let behind = [
+        ("app", "failed", Some("start_failed")),
+        ("next", "waiting", Some("dependency")),
+    ];
+    let view = fx.until_status(&desk, &behind).await;
+    let why = task(&view, "app")["activity"].to_string();
+    assert!(
+        why.contains("dirty_base") && why.contains("commit your changes first"),
+        "{why}"
+    );
+
+    let project_row = json!([{
+        "id": desk.project_id,
+        "path": desk.dir.display().to_string(),
+        "cards": [],
+        "runs": [],
+    }]);
+    fx.write_board(json!([]));
+    fx.run_plan(&desk, one_run(json!({}))).await;
+    let is_second = |view: &Value, status: &str, reason: Option<&str>| {
+        let tasks = view["tasks"].as_array().expect("tasks");
+        tasks.len() == 3 && tasks[2]["status"] == status && tasks[2]["reason"].as_str() == reason
+    };
+    let held = fx
+        .until(&desk, "the second start is unknown", |view| {
+            is_second(view, "needs_review", Some("start_unknown"))
+        })
+        .await;
+    let reasons = |plan: Value| plan["data"]["rejected"][0]["reasons"].to_string();
+    let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
+    assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
+
+    fx.write_board(project_row);
+    fx.until(&desk, "the board shows that nothing started", |view| {
+        is_second(view, "failed", Some("start_failed"))
+    })
+    .await;
+
+    fx.write_board(json!([]));
+    fx.run_plan(&desk, one_run(json!({}))).await;
+    let third = fx
+        .until(&desk, "the third start is unknown", |view| {
+            view["tasks"][3]["reason"] == "start_unknown"
+        })
+        .await;
+    let third = third["tasks"][3]["id"].as_str().expect("id").to_string();
+    assert_ne!(third, held["tasks"][2]["id"].as_str().expect("id"));
+    fx.board(&desk, &third, "run-9", json!({ "card_state": "WORKING" }));
+    fx.until(&desk, "the run that exists is shown", |view| {
+        view["tasks"][3]["status"] == "running" && view["tasks"][3]["runId"] == "run-9"
+    })
+    .await;
+    let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
+    assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
+}
+
+#[tokio::test]
+async fn an_approved_task_waits_for_the_worker_permission_and_goes_on_when_the_owner_raises_it() {
+    let fx = Fx::start("permission").await;
+    fx.turn_on().await;
+    let desk = fx.project_without_permission("alpha").await;
+    let providers = ["claude", "codex"];
+    fs::write(
+        fx.root.join("slow-doctor.json"),
+        json!({ "doctor": { "checks": [{ "id": "host.reviewers", "fix": "af install" }] } })
+            .to_string(),
+    )
+    .expect("doctor");
+    let plan = fx
+        .plan(
+            &desk,
+            Value::Array(
+                providers
+                    .iter()
+                    .map(|provider| {
+                        slice(
+                            provider,
+                            provider,
+                            json!({
+                                "completion": "checks",
+                                "ownedPaths": [format!("src/{provider}.rs")],
+                                "acceptanceCommand": "cargo test",
+                            }),
+                        )
+                    })
+                    .collect(),
+            ),
+        )
+        .await;
+    let batches = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    let proposed = fx.ok(Method::GET, &batches, None).await;
+    let all = format!("{batches}?state=all");
+    let all = fx.ok(Method::GET, &all, None).await;
+    for (warnings, codes) in [
+        (&plan["data"]["warnings"], &["worker_permission"][..]),
+        (
+            &proposed["batches"][0]["warnings"],
+            &["worker_permission", "reviewers_missing"],
+        ),
+        (
+            &all["batches"][0]["warnings"],
+            &["worker_permission", "reviewers_missing"],
+        ),
+    ] {
+        let shown: Vec<&str> = warnings
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .filter_map(|warning| warning["code"].as_str())
+            .collect();
+        assert_eq!(shown, codes, "{plan} {proposed} {all}");
+        assert_eq!(warnings[0]["unblock"], "project_permission");
+    }
+
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let blocked = Some("worker_permission");
+    let view = fx
+        .until_status(
+            &desk,
+            &providers.map(|provider| (provider, "needs_review", blocked)),
+        )
+        .await;
+    for provider in providers {
+        let shown = task(&view, provider);
+        assert_eq!(shown["unblock"], "project_permission", "{shown}");
+        assert_eq!(shown["activity"], plan["data"]["warnings"][0]["message"]);
+    }
+    assert!(fx.af_calls("start").is_empty());
+
+    let cap = async |level: &str| {
+        fx.ok(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "autonomy": { "unattendedCap": level } })),
+        )
+        .await
+    };
+    cap("supervised").await;
+    fx.allow_project(&desk, "auto").await;
+    fx.until(&desk, "the unattended limit is named", |view| {
+        let shown = task(view, "claude");
+        shown["reason"].as_str() == blocked && shown["unblock"] == "permission_limits"
+    })
+    .await;
+    assert!(fx.af_calls("start").is_empty());
+
+    cap("auto").await;
+    let view = fx
+        .until(&desk, "the same task starts", |view| {
+            let shown = task(view, "claude");
+            shown["status"] == "running" && shown["runId"].is_string()
+        })
+        .await;
+    let started = task(&view, "claude");
+    assert_eq!(started["attempt"], 1);
+    assert_eq!(started["unblock"], Value::Null);
+    fx.board(
+        &desk,
+        started["id"].as_str().expect("id"),
+        started["runId"].as_str().expect("run"),
+        json!({ "card_state": "DONE", "desired": "done", "completed_at": "2026-12-23T06:00:00.000Z" }),
+    );
+    fx.until_status(&desk, &[("claude", "done", None)]).await;
+}
+
 #[tokio::test]
 async fn a_run_of_a_removed_project_is_refused_before_the_core_resumes_it() {
     let fx = Fx::start("removed").await;
@@ -2994,6 +3265,7 @@ async fn a_send_the_provider_does_not_confirm_is_never_repeated_by_itself() {
     }
 }
 
+const TEAM_YAML: &str = ".agent-flow/team.yaml";
 const AD_FLOW: &str = ".agent-flow/compositions/ad-copy.yaml";
 
 fn write_ad_flow(desk: &Desk, yaml: &str) {
@@ -3001,6 +3273,7 @@ fn write_ad_flow(desk: &Desk, yaml: &str) {
 }
 
 fn add_ad_flow(desk: &mut Desk) {
+    fs::remove_file(desk.dir.join(TEAM_YAML)).expect("no default workflow");
     let kit = desk.dir.join(".git/agent-flow/kit");
     fs::create_dir_all(&kit).expect("kit dir");
     let capabilities = json!({ "version": "2.5.0", "capabilities": ["afdesk/1", "afdesk/5"] });
@@ -3327,10 +3600,28 @@ async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_
         )
         .await;
 
-    write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
+    fs::write(fx.root.join("decl-down"), "1").expect("decl down");
+    let checked = fx.af_calls("decl").len();
     let allow = json!({ "kind": "approval", "decision": "allow_once" });
     let (status, answered) = fx.answer(&task(&view, "gate"), allow).await;
     assert_eq!(status, StatusCode::OK, "{answered}");
+    fx.until(&desk, "the workflow check fails twice", |_| {
+        fx.af_calls("decl").len() >= checked + 2
+    })
+    .await;
+    fx.until_status(
+        &desk,
+        &[
+            ("gate", "done", None),
+            ("copy", "waiting", Some("slot")),
+            ("after", "waiting", Some("dependency")),
+            ("chain", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+
+    write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
+    fs::remove_file(fx.root.join("decl-down")).expect("decl up");
     let view = fx
         .until_status(
             &desk,
@@ -3345,7 +3636,7 @@ async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_
         .await;
     let why = task(&view, "copy")["activity"].to_string();
     assert!(
-        why.contains("파일을 되돌리고") && why.contains("PM에게 다시"),
+        why.contains("파일을 되돌리고") && why.contains("PM에게 새 계획"),
         "{why}"
     );
     assert!(fx.af_calls("start").is_empty());
@@ -3366,7 +3657,7 @@ async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_
         .await;
     let why = refused["error"]["message"].as_str().expect("message");
     assert!(
-        why.contains("restore the file") && why.contains("`start_session`"),
+        why.contains("restore the file") && why.contains("makes a new plan"),
         "{why}"
     );
 

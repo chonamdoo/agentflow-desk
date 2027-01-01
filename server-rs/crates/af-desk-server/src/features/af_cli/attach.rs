@@ -2391,6 +2391,18 @@ impl crate::session_extensions::AfAttachNotifier for AfAttachSupervisor {
     fn notify_start(&self, cwd: Option<&Path>, host_id: Option<&str>) {
         AfAttachSupervisor::notify_start(self, cwd, host_id);
     }
+
+    fn blocked_runs(&self) -> Vec<crate::session_extensions::BlockedRun> {
+        self.attach_report()
+            .blocked
+            .into_iter()
+            .map(|card| crate::session_extensions::BlockedRun {
+                run: card.run,
+                code: card.code,
+                count: card.count,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
