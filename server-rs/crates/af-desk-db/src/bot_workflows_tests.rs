@@ -1512,44 +1512,15 @@ mod handoff_guard_tests {
                         params![run_id, status],
                     )?;
                 }
-                c.execute(
+                let queued = c.execute(
                     "UPDATE workflow_handoffs SET state = 'queued', updated_at = ?2 \
                      WHERE workflow_run_id = ?1",
                     params![run_id, now],
                 )?;
+                assert_eq!(queued, 1, "{label}");
                 Ok(())
             })
             .expect("set terminal status and queued handoff");
-            let had_handoff: i64 = db
-                .with_conn(|c| {
-                    Ok(c.query_row(
-                        "SELECT COUNT(*) FROM workflow_handoffs \
-                         WHERE workflow_run_id = ?1 AND state IN ('queued', 'dispatched')",
-                        [&run_id],
-                        |r| r.get(0),
-                    )?)
-                })
-                .expect("count queued handoffs");
-            if had_handoff == 0 {
-                db.with_conn(|c| {
-                    c.execute(
-                        "INSERT INTO workflow_handoffs \
-                         (handoff_id, workflow_run_id, step_index, generation, kind, token_sha256, \
-                          goal_json, deadline_at, state, escalation_card_id, result_json, created_at, updated_at) \
-                         VALUES (?1, ?2, 0, 1, 'ask_owner', ?3, '{}', ?4, 'queued', NULL, NULL, ?5, ?5)",
-                        params![
-                            format!("c15-hoff-{label}"),
-                            run_id,
-                            sha256_lower_hex(format!("tok-{label}").as_bytes()),
-                            now + 60_000,
-                            now,
-                        ],
-                    )?;
-                    Ok(())
-                })
-                .expect("seed queued handoff");
-            }
-
             let resp = db.cancel_workflow_run(&run_id).expect("late cancel");
             assert_eq!(resp["workflowRunId"], run_id, "{label}");
             assert_eq!(resp["status"], status, "{label}");
@@ -1568,7 +1539,12 @@ mod handoff_guard_tests {
             assert_eq!(active_handoffs, 0, "{label}");
         }
 
-        for (label, status) in [("running", "RUNNING"), ("pending", "PENDING")] {
+        for (label, status) in [
+            ("running", "RUNNING"),
+            ("pending", "PENDING"),
+            ("waiting", "WAITING_HANDOFF"),
+            ("needs-you", "NEEDS_YOU"),
+        ] {
             let run_id = format!("c15-active-{label}");
             db.start_bot_workflow_run("c15-bot", "c15-wf", &json!({ "workflowRunId": run_id }))
                 .expect("start active run");
