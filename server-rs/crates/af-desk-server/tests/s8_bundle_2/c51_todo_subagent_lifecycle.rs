@@ -1750,6 +1750,8 @@ while [ ! -f "{}" ]; do
   sleep 0.05
 done
 printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"resting","run_id":"run-wake","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"tu-wake-1","name":"Bash","input":{{"command":"echo wake-check"}}}}]}}}}'
+printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu-wake-1","is_error":false,"content":"wake-check"}}]}}}}'
 printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}'
 printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
 printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Final answer after wake.","origin":{{"kind":"task-notification","runId":"run-wake"}}}}'
@@ -1817,18 +1819,32 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     let _ = fs::remove_dir_all(&root);
 
     assert_eq!(final_snap["turns"][0]["status"], "completed");
-    let assistant_texts: Vec<&str> = final_snap["items"]
-        .as_array()
-        .expect("items")
+    let items = final_snap["items"].as_array().expect("items");
+    let assistant_entries: Vec<&Value> = items
         .iter()
-        .map(|entry| &entry["item"])
-        .filter(|item| item["kind"] == "assistant_message")
-        .filter_map(|item| item["text"].as_str())
+        .filter(|entry| entry["item"]["kind"] == "assistant_message")
+        .collect();
+    let assistant_texts: Vec<&str> = assistant_entries
+        .iter()
+        .filter_map(|entry| entry["item"]["text"].as_str())
         .collect();
     assert_eq!(
         assistant_texts,
         vec!["Final answer after wake."],
         "normal completion must replace the early answer with zero duplicates"
+    );
+    let final_entry = assistant_entries[0];
+    let tool_entry = items
+        .iter()
+        .find(|entry| entry["item"]["kind"] == "tool_call")
+        .expect("wake-up tool call must be recorded");
+    assert!(
+        final_entry["position"].as_i64().unwrap() > tool_entry["position"].as_i64().unwrap(),
+        "final answer must move after wake-up tool card: final={final_entry:?}, tool={tool_entry:?}"
+    );
+    assert!(
+        final_entry["createdAt"].as_str().unwrap() >= tool_entry["createdAt"].as_str().unwrap(),
+        "final answer createdAt must reflect completion after tool card: final={final_entry:?}, tool={tool_entry:?}"
     );
 }
 

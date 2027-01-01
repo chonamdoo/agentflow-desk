@@ -280,14 +280,32 @@ export function applyAgentEvent(
       existing.item.text.trim().length > 0
         ? { ...item, text: existing.item.text }
         : item;
+    const replacedUnfinished =
+      existing?.item.kind === "assistant_message" &&
+      item.kind === "assistant_message" &&
+      item.id.startsWith("unfinished-answer:") &&
+      item.text.trim().length > 0 &&
+      item.text !== existing.item.text;
     mutableItems()[item.id] = {
       item: sanitizeSubagentItem(nextItem),
       threadId,
       turnId,
-      ...(existing?.position !== undefined ? { position: existing.position } : {}),
-      createdAt: existing?.createdAt ?? ts,
+      ...(!replacedUnfinished && existing?.position !== undefined
+        ? { position: existing.position }
+        : {}),
+      createdAt: replacedUnfinished ? ts : (existing?.createdAt ?? ts),
     };
-    if (!existing) appendThreadItemId(threadId, item.id);
+    if (!existing) {
+      appendThreadItemId(threadId, item.id);
+    } else if (replacedUnfinished) {
+      const owner = threads[threadId];
+      if (owner) {
+        mutableThreads()[threadId] = {
+          ...owner,
+          itemIds: [...owner.itemIds.filter((id) => id !== item.id), item.id],
+        };
+      }
+    }
   };
 
   switch (event.type) {

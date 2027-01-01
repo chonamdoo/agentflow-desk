@@ -3831,9 +3831,16 @@ where
     tracker.flush_remaining();
     if cancelled {
         let usage = tracker.finish();
+        let latest_answer = cancel_answer_sink
+            .as_ref()
+            .and_then(|s| s.lock().ok().and_then(|g| g.clone()));
+        let answer_flushed = match latest_answer.as_deref() {
+            Some(latest) => last_flushed_answer.as_deref() == Some(latest),
+            None => true,
+        };
         return Ok(ChildCollectOutcome::Cancelled {
             usage,
-            answer_flushed: last_flushed_answer.is_some(),
+            answer_flushed,
         });
     }
     let claude_terminal = tracker.claude_terminal.take();

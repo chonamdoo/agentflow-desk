@@ -6258,18 +6258,18 @@ impl DeskDb {
                     );
                 }
                 let data_json = serde_json::to_string(&item_json)?;
+                let next_pos: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+                    [&sid],
+                    |r| r.get(0),
+                )?;
                 if has_unfinished {
                     tx.execute(
-                        "UPDATE items SET status = 'completed', data = ?5, updated_at = ?6 \
+                        "UPDATE items SET position = ?5, status = 'completed', data = ?6, created_at = ?7, updated_at = ?7 \
                          WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND thread_id = ?4",
-                        params![sid, item_id, trid, tid, data_json, now],
+                        params![sid, item_id, trid, tid, next_pos, data_json, now],
                     )?;
                 } else {
-                    let next_pos: i64 = tx.query_row(
-                        "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
-                        [&sid],
-                        |r| r.get(0),
-                    )?;
                     tx.execute(
                         "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
                          VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7, ?7)",

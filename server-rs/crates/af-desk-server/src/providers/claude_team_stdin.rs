@@ -99,7 +99,9 @@ impl ClaudeTeamStdinHold {
                 self.known_ambient_task_ids.insert(task_id.to_string());
                 continue;
             }
-            self.known_ambient_task_ids.remove(task_id);
+            if self.known_ambient_task_ids.contains(task_id) {
+                continue;
+            }
             if matches!(
                 task["task_type"].as_str(),
                 Some("local_workflow" | "local_agent")
@@ -507,6 +509,16 @@ while IFS= read -r ignored; do :; done
         assert!(
             ambient_hold.is_released(t0),
             "known ambient task must stay excluded even in waiting_task_ids"
+        );
+        ambient_hold.observe(
+            &tasks_changed(
+                json!([{"task_id": "amb1", "run_id": "r-amb-2", "task_type": "local_agent"}]),
+            ),
+            t0,
+        );
+        assert!(
+            ambient_hold.is_released(t0),
+            "known ambient task omitting ambient field must stay excluded"
         );
         assert!(IDLE_TEAM_ANSWER_FLUSH_DELAY <= Duration::from_secs(30));
     }
