@@ -6594,6 +6594,12 @@ export function BotWorkspace({
                       status={
                         liveBotProgress?.phase === "waiting_workspace" ? "waiting" : undefined
                       }
+                      statusText={
+                        liveBotProgress?.phase === "waiting_workspace"
+                          ? liveBotProgress.label
+                          : undefined
+                      }
+                      steps={liveBotProgress?.phase === "waiting_workspace" ? [] : undefined}
                       startedAt={
                         scopedStreamingChatMessage.startedAt ??
                         liveBotProgress?.startedAt ??
@@ -6628,6 +6634,7 @@ export function BotWorkspace({
                       lastActivityAt={liveBotProgress.updatedAt}
                       liveText={liveBotProgress.label}
                       statusText={liveBotProgress.label}
+                      steps={liveBotProgress.phase === "waiting_workspace" ? [] : undefined}
                       testId="bot-chat-working-card"
                     />
                   </li>

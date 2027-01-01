@@ -2476,7 +2476,8 @@ async fn run_room_cli_pass(
             &params.cli.cwd,
             Some(cancel_rx),
             crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-            |wait_state| {
+            Some(heartbeat_interval),
+            |wait_update| {
                 emit_room_progress(
                     params.runtime,
                     &params.snapshot.room_id,
@@ -2488,8 +2489,11 @@ async fn run_room_cli_pass(
                     params.hop_number,
                     params.effective_max_hops,
                     "waiting_workspace",
-                    wait_state.label(),
-                    CliProgressSignal::PHASE_START,
+                    wait_update.label(),
+                    CliProgressSignal {
+                        heartbeat: wait_update.heartbeat,
+                        has_output: false,
+                    },
                 );
             },
         )

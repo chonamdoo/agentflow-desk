@@ -3761,7 +3761,8 @@ impl BotCliTurn {
                     &self.cli.cwd,
                     cancel_rx.as_deref_mut(),
                     crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-                    |wait_state| {
+                    Some(cancel_ctx.runtime.state.progress_heartbeat_interval()),
+                    |wait_update| {
                         cancel_ctx.runtime.realtime.publish_ephemeral_event(
                             "bot.chat.progress",
                             Some(self.bot_id.clone()),
@@ -3771,8 +3772,8 @@ impl BotCliTurn {
                                 "conversationId": thread_id,
                                 "messageId": turn_id,
                                 "phase": "waiting_workspace",
-                                "label": wait_state.label(),
-                                "heartbeat": false,
+                                "label": wait_update.label(),
+                                "heartbeat": wait_update.heartbeat,
                                 "hasOutput": false,
                             }),
                         );

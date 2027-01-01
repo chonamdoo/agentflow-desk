@@ -63,35 +63,83 @@ impl WorkspaceWaitState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceWaitUpdate {
+    pub state: WorkspaceWaitState,
+    pub heartbeat: bool,
+}
+
+impl WorkspaceWaitUpdate {
+    pub const fn label(self) -> &'static str {
+        self.state.label()
+    }
+}
+
 async fn lease_limit_reached(
     cwd: &Path,
     limit: Duration,
-    mut on_state: impl FnMut(WorkspaceWaitState),
+    heartbeat_interval: Option<Duration>,
+    mut on_update: impl FnMut(WorkspaceWaitUpdate),
 ) {
     let key = canonical_workspace_lease_key(cwd);
     let mut paused = PAUSED_LEASE_LIMITS.subscribe();
     let mut left = limit;
     let mut last_state = None;
+    let hb_dur = heartbeat_interval.filter(|d| !d.is_zero());
     loop {
         let is_paused = paused.borrow().contains(&key);
+        let state = if is_paused {
+            WorkspaceWaitState::WaitingApproval
+        } else {
+            WorkspaceWaitState::Busy
+        };
+        if last_state != Some(state) {
+            last_state = Some(state);
+            on_update(WorkspaceWaitUpdate {
+                state,
+                heartbeat: false,
+            });
+        }
         if is_paused {
-            if last_state != Some(WorkspaceWaitState::WaitingApproval) {
-                last_state = Some(WorkspaceWaitState::WaitingApproval);
-                on_state(WorkspaceWaitState::WaitingApproval);
+            match hb_dur {
+                Some(hb) => {
+                    tokio::select! {
+                        _ = paused.wait_for(|keys| !keys.contains(&key)) => {}
+                        _ = tokio::time::sleep(hb) => {
+                            on_update(WorkspaceWaitUpdate {
+                                state: WorkspaceWaitState::WaitingApproval,
+                                heartbeat: true,
+                            });
+                        }
+                    }
+                }
+                None => {
+                    let _ = paused.wait_for(|keys| !keys.contains(&key)).await;
+                }
             }
-            let _ = paused.wait_for(|keys| !keys.contains(&key)).await;
             continue;
         }
-        if last_state != Some(WorkspaceWaitState::Busy) {
-            last_state = Some(WorkspaceWaitState::Busy);
-            on_state(WorkspaceWaitState::Busy);
-        }
         let resumed_at = tokio::time::Instant::now();
+        let next_tick = hb_dur.map(|hb| hb.min(left)).unwrap_or(left);
+        let is_hb = hb_dur.is_some_and(|hb| hb < left);
         tokio::select! {
             _ = paused.wait_for(|keys| keys.contains(&key)) => {
                 left = left.saturating_sub(resumed_at.elapsed());
             }
-            _ = tokio::time::sleep(left) => return,
+            _ = tokio::time::sleep(next_tick) => {
+                if is_hb {
+                    left = left.saturating_sub(resumed_at.elapsed());
+                    if left.is_zero() {
+                        return;
+                    }
+                    on_update(WorkspaceWaitUpdate {
+                        state: WorkspaceWaitState::Busy,
+                        heartbeat: true,
+                    });
+                } else {
+                    return;
+                }
+            }
         }
     }
 }
@@ -816,7 +864,7 @@ where
     F: FnOnce(),
 {
     let mut on_waiting = Some(on_waiting);
-    acquire_workspace_write_lease_with_state(cwd, cancel_rx, timeout, |_| {
+    acquire_workspace_write_lease_with_state(cwd, cancel_rx, timeout, None, |_| {
         if let Some(cb) = on_waiting.take() {
             cb();
         }
@@ -828,12 +876,13 @@ pub async fn acquire_workspace_write_lease_with_state<F>(
     cwd: &Path,
     cancel_rx: Option<&mut oneshot::Receiver<()>>,
     timeout: Duration,
-    mut on_state: F,
+    heartbeat_interval: Option<Duration>,
+    mut on_update: F,
 ) -> LeaseAcquireOutcome
 where
-    F: FnMut(WorkspaceWaitState),
+    F: FnMut(WorkspaceWaitUpdate),
 {
-    let limit = lease_limit_reached(cwd, timeout, &mut on_state);
+    let limit = lease_limit_reached(cwd, timeout, heartbeat_interval, &mut on_update);
     wait_for_lease_lock(cwd, cancel_rx, limit).await
 }
 
@@ -1327,26 +1376,37 @@ mod tests {
                     &base_c,
                     Some(&mut state_cancel_rx),
                     Duration::from_millis(60),
-                    |s| states_c.lock().expect("states").push(s),
+                    Some(Duration::from_millis(35)),
+                    |u| states_c.lock().expect("states").push(u),
                 )
                 .await
             }
         });
         tokio::time::sleep(Duration::from_millis(90)).await;
-        assert_eq!(
-            *states.lock().expect("states"),
-            vec![WorkspaceWaitState::WaitingApproval]
-        );
+        {
+            let recorded = states.lock().expect("states");
+            assert_eq!(
+                recorded[0],
+                WorkspaceWaitUpdate {
+                    state: WorkspaceWaitState::WaitingApproval,
+                    heartbeat: false
+                }
+            );
+            assert!(recorded.iter().skip(1).any(|u| u.state == WorkspaceWaitState::WaitingApproval && u.heartbeat));
+        }
         assert!(!state_handle.is_finished());
         drop(pause);
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            *states.lock().expect("states"),
-            vec![
-                WorkspaceWaitState::WaitingApproval,
-                WorkspaceWaitState::Busy
-            ]
-        );
+        {
+            let recorded = states.lock().expect("states");
+            assert_eq!(
+                recorded.last().copied(),
+                Some(WorkspaceWaitUpdate {
+                    state: WorkspaceWaitState::Busy,
+                    heartbeat: false
+                })
+            );
+        }
         let _ = state_cancel_tx.send(());
         assert!(matches!(
             state_handle.await.expect("state task"),

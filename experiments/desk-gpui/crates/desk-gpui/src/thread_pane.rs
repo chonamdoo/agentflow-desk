@@ -23167,7 +23167,7 @@ fn apply_progress_to_working_card(
         let (inferred_stage, _) = classify_progress_step(label, progress.progress_phase.as_deref());
         card.stage = inferred_stage;
     }
-    if card.steps.is_empty() && !progress.recent_steps.is_empty() {
+    if card.steps.is_empty() && !progress.is_waiting_workspace() && !progress.recent_steps.is_empty() {
         let last_ix = progress.recent_steps.len().saturating_sub(1);
         for (ix, (kind, step_label)) in progress.recent_steps.iter().enumerate() {
             let step = if ix == last_ix {
@@ -23257,6 +23257,9 @@ impl ThreadTurnProgressTracker {
             self.progress_phase = clean_phase;
         }
         let left_waiting_workspace = was_waiting_workspace && !self.is_waiting_workspace();
+        if left_waiting_workspace {
+            self.recent_steps.clear();
+        }
         if !heartbeat || left_waiting_workspace {
             *working_last_activity_at = Some(now);
         }
@@ -27949,6 +27952,7 @@ mod tests {
             at_26s,
         ));
         assert_eq!(wait_last, Some(at_26s));
+        assert!(wait_tracker.recent_steps.is_empty());
 
         let at_28s = base + Duration::from_secs(28);
         assert!(tracker.apply_progress(

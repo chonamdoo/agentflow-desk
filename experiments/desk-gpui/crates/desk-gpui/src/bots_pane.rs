@@ -2722,19 +2722,42 @@ fn short_run_id(run_id: &str) -> String {
     format!("#{prefix}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotWorkingLifecycle {
+    Running,
+    WaitingWorkspace,
+    Finished(WorkingVisualState),
+}
+
+impl BotWorkingLifecycle {
+    const fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::WaitingWorkspace)
+    }
+
+    const fn is_waiting_workspace(self) -> bool {
+        matches!(self, Self::WaitingWorkspace)
+    }
+
+    const fn finished_outcome(self) -> Option<WorkingVisualState> {
+        match self {
+            Self::Finished(state) => Some(state),
+            Self::Running | Self::WaitingWorkspace => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BotWorkingTurnState {
     started_at_ms: u64,
     last_activity_ms: u64,
     final_elapsed_ms: Option<u64>,
-    outcome: Option<WorkingVisualState>,
+    lifecycle: BotWorkingLifecycle,
     details_expanded: bool,
     last_prompt: Option<String>,
     attachment_only: bool,
     streaming_message_id: Option<String>,
     error_detail: Option<String>,
     phase_label: Option<String>,
-    waiting_workspace: bool,
 }
 
 #[cfg(test)]
@@ -5232,7 +5255,7 @@ impl BotsPane {
             .entry(bot_id.to_string())
             .and_modify(|turn| {
                 turn.last_activity_ms = now;
-                turn.outcome = None;
+                turn.lifecycle = BotWorkingLifecycle::Running;
                 turn.final_elapsed_ms = None;
                 turn.streaming_message_id = Some(message_id.to_string());
                 turn.error_detail = None;
@@ -5241,14 +5264,13 @@ impl BotsPane {
                 started_at_ms: now,
                 last_activity_ms: now,
                 final_elapsed_ms: None,
-                outcome: None,
+                lifecycle: BotWorkingLifecycle::Running,
                 details_expanded: false,
                 last_prompt: None,
                 attachment_only: false,
                 streaming_message_id: Some(message_id.to_string()),
                 error_detail: None,
                 phase_label: None,
-                waiting_workspace: false,
             });
         if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
             policy.reset();
@@ -5369,11 +5391,10 @@ impl BotsPane {
         if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
             turn.last_activity_ms = now;
             turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
-            turn.outcome = Some(outcome);
+            turn.lifecycle = BotWorkingLifecycle::Finished(outcome);
             turn.streaming_message_id = None;
             turn.error_detail = None;
             turn.phase_label = None;
-            turn.waiting_workspace = false;
         }
         if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
             watcher.stop();
@@ -9365,10 +9386,10 @@ impl BotsPane {
         let now = self.now_ms();
         if let Some(bot_id) = &latest
             && let Some(turn) = self.working_turns_by_bot.get_mut(bot_id)
-            && turn.outcome.is_none()
+            && turn.lifecycle.is_active()
         {
             turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
-            turn.outcome = Some(WorkingVisualState::Failed);
+            turn.lifecycle = BotWorkingLifecycle::Finished(WorkingVisualState::Failed);
             turn.error_detail = Some(err_text.clone());
         }
         let visible = latest.is_some() && owns_composer;
@@ -9415,6 +9436,15 @@ impl BotsPane {
     }
 
     fn bot_liveness(&self, bot: &BotListItemView) -> SessionLiveness {
+        if !self.estop_active
+            && !is_bot_paused(bot)
+            && self
+                .working_turns_by_bot
+                .get(&bot.bot_id)
+                .is_some_and(|turn| turn.lifecycle.is_waiting_workspace())
+        {
+            return SessionLiveness::Active;
+        }
         let scope = BotWorkloadScope::classify(&bot.role, false);
         let watcher = self.quiet_watchers.get(&bot.bot_id);
         let recovery = self.recovery_policies.get(&bot.bot_id);
@@ -9442,29 +9472,27 @@ impl BotsPane {
                 self.working_turns_by_bot
                     .entry(bot.bot_id.clone())
                     .and_modify(|turn| {
-                        if turn.outcome.is_some() {
+                        if turn.lifecycle.finished_outcome().is_some() {
                             turn.started_at_ms = now;
                             turn.last_activity_ms = now;
                             turn.final_elapsed_ms = None;
-                            turn.outcome = None;
+                            turn.lifecycle = BotWorkingLifecycle::Running;
                             turn.details_expanded = false;
                             turn.error_detail = None;
                             turn.phase_label = None;
-                            turn.waiting_workspace = false;
                         }
                     })
                     .or_insert_with(|| BotWorkingTurnState {
                         started_at_ms: now,
                         last_activity_ms: now,
                         final_elapsed_ms: None,
-                        outcome: None,
+                        lifecycle: BotWorkingLifecycle::Running,
                         details_expanded: false,
                         last_prompt: runs.first().map(|r| r.prompt.clone()),
                         attachment_only: false,
                         streaming_message_id: None,
                         error_detail: None,
                         phase_label: None,
-                        waiting_workspace: false,
                     });
             } else {
                 if let Some(watcher) = self.quiet_watchers.get_mut(&bot.bot_id) {
@@ -9479,7 +9507,7 @@ impl BotsPane {
                     }
                 }
                 if let Some(turn) = self.working_turns_by_bot.get_mut(&bot.bot_id)
-                    && turn.outcome.is_none()
+                    && turn.lifecycle.is_active()
                 {
                     turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
                     let next_outcome = if self.estop_active || is_bot_paused(bot) {
@@ -9494,10 +9522,9 @@ impl BotsPane {
                     } else {
                         WorkingVisualState::Done
                     };
-                    turn.outcome = Some(next_outcome);
+                    turn.lifecycle = BotWorkingLifecycle::Finished(next_outcome);
                     turn.streaming_message_id = None;
                     turn.phase_label = None;
-                    turn.waiting_workspace = false;
                 }
             }
         }
@@ -9560,6 +9587,13 @@ impl BotsPane {
             .collect();
 
         for (bot_id, scope) in bots_snapshot {
+            if self
+                .working_turns_by_bot
+                .get(&bot_id)
+                .is_some_and(|turn| turn.lifecycle.is_waiting_workspace())
+            {
+                continue;
+            }
             let Some(watcher) = self.quiet_watchers.get_mut(&bot_id) else {
                 continue;
             };
@@ -11015,14 +11049,13 @@ impl BotsPane {
                 started_at_ms: now,
                 last_activity_ms: now,
                 final_elapsed_ms: None,
-                outcome: None,
+                lifecycle: BotWorkingLifecycle::Running,
                 details_expanded: false,
                 last_prompt: (!outgoing.is_empty()).then(|| outgoing.clone()),
                 attachment_only: is_attachment_only,
                 streaming_message_id: None,
                 error_detail: None,
                 phase_label: None,
-                waiting_workspace: false,
             },
         );
         if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
@@ -11067,10 +11100,9 @@ impl BotsPane {
         let now = self.now_ms();
         if let Some(turn) = self.working_turns_by_bot.get_mut(bot_id) {
             turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
-            turn.outcome = Some(WorkingVisualState::Stopped);
+            turn.lifecycle = BotWorkingLifecycle::Finished(WorkingVisualState::Stopped);
             turn.streaming_message_id = None;
             turn.phase_label = None;
-            turn.waiting_workspace = false;
         }
         if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
             watcher.stop();
@@ -11174,14 +11206,13 @@ impl BotsPane {
                 started_at_ms: now,
                 last_activity_ms: now,
                 final_elapsed_ms: None,
-                outcome: None,
+                lifecycle: BotWorkingLifecycle::Running,
                 details_expanded: false,
                 last_prompt: (!send_text.trim().is_empty()).then(|| send_text.clone()),
                 attachment_only: is_attachment_only,
                 streaming_message_id: None,
                 error_detail: None,
                 phase_label: None,
-                waiting_workspace: false,
             },
         );
         if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
@@ -27344,7 +27375,7 @@ fn is_bot_working_active(
         liveness,
         SessionLiveness::Active | SessionLiveness::QuietProbing | SessionLiveness::Stalled
     );
-    let turn_outcome = turn.and_then(|t| t.outcome);
+    let turn_outcome = turn.and_then(|t| t.lifecycle.finished_outcome());
     turn_outcome.is_none()
         && (streaming_msg.is_some()
             || running_run.is_some()
@@ -27373,7 +27404,7 @@ fn build_bot_working_card_data(
             "RUNNING" | "WORKING" | "ACTIVE" | "PRECHECK" | "VERIFYING" | "QUEUED"
         )
     });
-    let turn_outcome = turn.and_then(|t| t.outcome);
+    let turn_outcome = turn.and_then(|t| t.lifecycle.finished_outcome());
     let is_active = is_bot_working_active(runs, messages, liveness, turn);
 
     if !is_active && turn_outcome.is_none() {
@@ -27441,7 +27472,7 @@ fn build_bot_working_card_data(
         ));
     }
 
-    let is_waiting_workspace = turn.is_some_and(|t| t.waiting_workspace);
+    let is_waiting_workspace = turn.is_some_and(|t| t.lifecycle.is_waiting_workspace());
     let is_late = is_active
         && !is_waiting_workspace
         && (silent_ms >= WORKING_LATE_THRESHOLD_MS
@@ -27645,10 +27676,14 @@ fn apply_bot_chat_progress_state(
             if already_finished {
                 return BotChatProgressOutcome::Ignored;
             }
-            let is_waiting_workspace = progress.phase == BotChatPhase::WaitingWorkspace;
+            let next_lifecycle = if progress.phase == BotChatPhase::WaitingWorkspace {
+                BotWorkingLifecycle::WaitingWorkspace
+            } else {
+                BotWorkingLifecycle::Running
+            };
             let left_waiting_workspace = working_turns_by_bot
                 .get(bot_id)
-                .is_some_and(|t| t.waiting_workspace && !is_waiting_workspace);
+                .is_some_and(|t| t.lifecycle.is_waiting_workspace() && !next_lifecycle.is_waiting_workspace());
             chat_passes_by_bot
                 .entry(bot_id.to_string())
                 .or_default()
@@ -27668,15 +27703,14 @@ fn apply_bot_chat_progress_state(
             working_turns_by_bot
                 .entry(bot_id.to_string())
                 .and_modify(|turn| {
-                    let was_waiting = turn.waiting_workspace;
-                    if !progress.heartbeat || (was_waiting && !is_waiting_workspace) {
+                    let was_waiting = turn.lifecycle.is_waiting_workspace();
+                    if !progress.heartbeat || (was_waiting && !next_lifecycle.is_waiting_workspace()) {
                         turn.last_activity_ms = now_ms;
                     }
-                    if turn.outcome.is_some() {
+                    if turn.lifecycle.finished_outcome().is_some() {
                         turn.started_at_ms = now_ms;
                         turn.last_activity_ms = now_ms;
                         turn.final_elapsed_ms = None;
-                        turn.outcome = None;
                         turn.error_detail = None;
                     }
                     if turn.streaming_message_id.is_none() {
@@ -27685,20 +27719,19 @@ fn apply_bot_chat_progress_state(
                     if let Some(label) = next_label.clone() {
                         turn.phase_label = Some(label);
                     }
-                    turn.waiting_workspace = is_waiting_workspace;
+                    turn.lifecycle = next_lifecycle;
                 })
                 .or_insert_with(|| BotWorkingTurnState {
                     started_at_ms: now_ms,
                     last_activity_ms: now_ms,
                     final_elapsed_ms: None,
-                    outcome: None,
+                    lifecycle: next_lifecycle,
                     details_expanded: false,
                     last_prompt: None,
                     attachment_only: false,
                     streaming_message_id: Some(progress.message_id.clone()),
                     error_detail: None,
                     phase_label: next_label,
-                    waiting_workspace: is_waiting_workspace,
                 });
             BotChatProgressOutcome::Updated
         }
@@ -27717,7 +27750,7 @@ fn apply_bot_chat_progress_state(
             }
             let active_stream_id = working_turns_by_bot
                 .get(bot_id)
-                .filter(|t| t.outcome.is_none())
+                .filter(|t| t.lifecycle.is_active())
                 .and_then(|t| t.streaming_message_id.as_deref());
             let matches_active_stream = match active_stream_id {
                 Some(stream_id) => should_release_bot_stream(
@@ -27808,7 +27841,7 @@ fn reconcile_bot_messages_progress_state(
     }
     let active_turn = working_turns_by_bot
         .get(bot_id)
-        .filter(|t| t.outcome.is_none());
+        .filter(|t| t.lifecycle.is_active());
     let has_active_turn_or_watcher = active_turn.is_some()
         || quiet_watchers
             .get(bot_id)
@@ -29767,14 +29800,13 @@ mod tests {
             started_at_ms: 1_000,
             last_activity_ms: 4_000,
             final_elapsed_ms: None,
-            outcome: None,
+            lifecycle: BotWorkingLifecycle::Running,
             details_expanded: false,
             last_prompt: Some("릴리스 노트 작성".to_string()),
             attachment_only: false,
             streaming_message_id: Some("m-1".to_string()),
             error_detail: None,
             phase_label: None,
-            waiting_workspace: false,
         };
 
         assert!(
@@ -29835,14 +29867,13 @@ mod tests {
             started_at_ms: 1_000,
             last_activity_ms: 5_200,
             final_elapsed_ms: Some(4_200),
-            outcome: Some(WorkingVisualState::Done),
+            lifecycle: BotWorkingLifecycle::Finished(WorkingVisualState::Done),
             details_expanded: false,
             last_prompt: Some("릴리스 노트 작성".to_string()),
             attachment_only: false,
             streaming_message_id: None,
             error_detail: None,
             phase_label: None,
-            waiting_workspace: false,
         };
         assert!(
             build_bot_working_card_data(
@@ -29892,17 +29923,16 @@ mod tests {
             started_at_ms: 1_000,
             last_activity_ms: 2_000,
             final_elapsed_ms: None,
-            outcome: None,
+            lifecycle: BotWorkingLifecycle::Running,
             details_expanded: false,
             last_prompt: Some("요약".to_string()),
             attachment_only: false,
             streaming_message_id: Some("m-1".to_string()),
             error_detail: None,
             phase_label: None,
-            waiting_workspace: false,
         };
         let stopped_turn = BotWorkingTurnState {
-            outcome: Some(WorkingVisualState::Stopped),
+            lifecycle: BotWorkingLifecycle::Finished(WorkingVisualState::Stopped),
             final_elapsed_ms: Some(1_000),
             ..active_turn.clone()
         };
@@ -30160,7 +30190,7 @@ mod tests {
             ),
             BotChatProgressOutcome::Updated
         );
-        assert!(!turns["bot-dd"].waiting_workspace);
+        assert!(!turns["bot-dd"].lifecycle.is_waiting_workspace());
         assert_eq!(turns["bot-dd"].last_activity_ms, 61_000);
 
         let room_speaker = RoomLiveSpeakerState {
@@ -30254,14 +30284,13 @@ mod tests {
                 started_at_ms: 1_000,
                 last_activity_ms: 1_000,
                 final_elapsed_ms: None,
-                outcome: None,
+                lifecycle: BotWorkingLifecycle::Running,
                 details_expanded: false,
                 last_prompt: None,
                 attachment_only: false,
                 streaming_message_id: Some("msg-2".to_string()),
                 error_detail: None,
                 phase_label: Some("1단계 심화 프롬프트 재작성 중…".to_string()),
-                waiting_workspace: false,
             },
         );
 
@@ -32157,14 +32186,13 @@ mod tests {
                     started_at_ms: 1_000,
                     last_activity_ms: 2_000,
                     final_elapsed_ms: None,
-                    outcome: None,
+                    lifecycle: BotWorkingLifecycle::Running,
                     details_expanded: false,
                     last_prompt: None,
                     attachment_only: false,
                     streaming_message_id: Some("m-pass".to_string()),
                     error_detail: None,
                     phase_label: None,
-                    waiting_workspace: false,
                 },
             );
             assert_eq!(
@@ -32671,14 +32699,13 @@ mod tests {
                 started_at_ms: 1_000,
                 last_activity_ms: 1_000,
                 final_elapsed_ms: None,
-                outcome: None,
+                lifecycle: BotWorkingLifecycle::Running,
                 details_expanded: false,
                 last_prompt: Some("새 질문".to_string()),
                 attachment_only: false,
                 streaming_message_id: None,
                 error_detail: None,
                 phase_label: None,
-                waiting_workspace: false,
             },
         );
 
@@ -33200,14 +33227,13 @@ mod tests {
             started_at_ms: 1_000,
             last_activity_ms: 1_000,
             final_elapsed_ms: Some(500),
-            outcome: Some(WorkingVisualState::Failed),
+            lifecycle: BotWorkingLifecycle::Finished(WorkingVisualState::Failed),
             details_expanded: false,
             last_prompt: None,
             attachment_only: true,
             streaming_message_id: None,
             error_detail: None,
             phase_label: None,
-            waiting_workspace: false,
         };
         let (retry_text, retry_flag, retry_atts) =
             resolve_bot_retry_payload(Some(&att_only_turn), &kept_list, &older_user_msg, &[])
@@ -34924,17 +34950,16 @@ mod bot_tone_picker_tests {
             started_at_ms: 1_000,
             last_activity_ms: 1_500,
             final_elapsed_ms: None,
-            outcome: None,
+            lifecycle: BotWorkingLifecycle::Running,
             details_expanded: false,
             last_prompt: Some("점검".to_string()),
             attachment_only: false,
             streaming_message_id: Some("m-stream".to_string()),
             error_detail: None,
             phase_label: None,
-            waiting_workspace: false,
         };
         let completed_turn = BotWorkingTurnState {
-            outcome: Some(WorkingVisualState::Done),
+            lifecycle: BotWorkingLifecycle::Finished(WorkingVisualState::Done),
             final_elapsed_ms: Some(2_000),
             ..active_turn.clone()
         };
