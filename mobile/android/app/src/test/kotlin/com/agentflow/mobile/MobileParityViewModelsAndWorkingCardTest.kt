@@ -570,9 +570,15 @@ class MobileParityViewModelsAndWorkingCardTest {
         )
 
         var fetchedRoom = initialRoom
+        var nextRead: CompletableDeferred<RoomSummary>? = null
+        var updates = 0
         val repo = object : TestRoomRepository {
             override suspend fun listRooms() = Result.success(listOf(initialRoom))
-            override suspend fun getRoom(roomId: String) = Result.success(fetchedRoom.copy(roomId = roomId))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> {
+                val gate = nextRead
+                nextRead = null
+                return Result.success((gate?.await() ?: fetchedRoom).copy(roomId = roomId))
+            }
             override suspend fun createRoom(
                 name: String,
                 botIds: List<String>,
@@ -604,6 +610,7 @@ class MobileParityViewModelsAndWorkingCardTest {
                 coordinatorBotId: String?,
                 turnSeq: Int,
             ): Result<RoomSummary> {
+                updates++
                 lastUpdatedMembers = botIds
                 return Result.success(
                     initialRoom.copy(
@@ -763,8 +770,37 @@ class MobileParityViewModelsAndWorkingCardTest {
         vm.updateRoom(edit)
         runCurrent()
         assertNull(lastUpdatedMembers)
+        val delayed = CompletableDeferred<RoomSummary>()
+        nextRead = delayed
         vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
         runCurrent()
+        assertTrue(vm.state.value.isUpdating)
+        realtimeFlow.emit(
+            DeskRealtimeEvent.RoomUpdated(
+                roomId = beforeEdit.roomId,
+                members = beforeEdit.members + "bot-other",
+                timestampEpochMs = 180_000L,
+            ),
+        )
+        runCurrent()
+        assertTrue(requireNotNull(vm.state.value.memberRead).changed)
+        vm.editMembers(false)
+        delayed.complete(beforeEdit)
+        runCurrent()
+        assertEquals(0, updates)
+        assertFalse(vm.state.value.isUpdating)
+
+        vm.editMembers(true)
+        runCurrent()
+        val closing = CompletableDeferred<RoomSummary>()
+        nextRead = closing
+        vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
+        runCurrent()
+        vm.editMembers(false)
+        assertEquals(0, updates)
+        closing.complete(beforeEdit)
+        runCurrent()
+        assertEquals(1, updates)
         assertEquals(listOf("bot-a", "bot-b", "bot-c"), lastUpdatedMembers)
         assertEquals(3, vm.state.value.room!!.members.size)
 

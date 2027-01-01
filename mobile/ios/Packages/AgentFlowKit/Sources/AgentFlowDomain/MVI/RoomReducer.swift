@@ -72,12 +72,24 @@ public struct RoomDetailState: Sendable, Equatable {
     public var pendingByRoomId: [String: PendingRoomDelivery] = [:]
     public var canStartDelivery: Bool { delivery != nil && pending == nil && !isSending }
     public fileprivate(set) var memberRead: RoomMemberRead?
-    public fileprivate(set) var memberSaveRequest: UUID?
+    public fileprivate(set) var memberSaves: [String: RoomMemberRead] = [:]
+
+    public func canReplaceMembers(request: UUID, snapshot: RoomSummary) -> Bool {
+        guard let save = memberSaves[snapshot.id], save.id == request, !save.changed,
+              let source = save.source, snapshot.matchesMemberEdit(source) else { return false }
+        guard roomId == snapshot.id, let room else { return true }
+        return room.matchesMemberEdit(source)
+    }
+
     public var room: RoomSummary? {
         didSet {
             if let read = memberRead, !read.changed, !read.failed,
                room?.matchesMemberEdit(read.source ?? read.opening) != true {
                 memberRead?.changed = true
+            }
+            if let room, let save = memberSaves[room.id], !save.changed,
+               let source = save.source, !room.matchesMemberEdit(source) {
+                memberSaves[room.id]?.changed = true
             }
         }
     }
@@ -386,9 +398,8 @@ public struct RoomDetailReducer: MviReducer {
                 next.isSending = next.sendingRoomIds.contains(roomId)
                 next.sendingAttachmentCount = next.inFlightSendDraftsByRoomId[roomId]?.attachments.count ?? 0
                 next.isStopping = next.stoppingRoomIds.contains(roomId)
-                next.isUpdatingMembers = false
+                next.isUpdatingMembers = next.memberSaves[roomId] != nil
                 next.memberRead = nil
-                next.memberSaveRequest = nil
                 next.memberSaveError = nil
                 next.needsMemberRefresh = false
                 next.committingCardIds = next.committingCardIdsByRoomId[roomId] ?? []
@@ -1246,7 +1257,7 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             guard let incoming, incoming.id == live.id, incoming.turnSeq >= live.turnSeq,
-                  !read.changed || live.matchesMemberEdit(incoming) else {
+                  incoming.turnSeq > live.turnSeq || !read.changed || live.matchesMemberEdit(incoming) else {
                 next.memberRead?.failed = true
                 return ReduceResult(state: next)
             }
@@ -1292,7 +1303,7 @@ public struct RoomDetailReducer: MviReducer {
             }
             let membersChanged = uniqueBots != source.editableMemberIds
             next.isUpdatingMembers = true
-            next.memberSaveRequest = request
+            next.memberSaves[roomId] = read
             next.memberSaveError = nil
             next.errorMessage = nil
             return ReduceResult(
@@ -1311,11 +1322,13 @@ public struct RoomDetailReducer: MviReducer {
 
         case .roomUpdated(let updatedRoom, let request):
             let targetRoomId = updatedRoom.id
-            guard next.roomId == targetRoomId, next.memberSaveRequest == request else {
-                return ReduceResult(state: next)
-            }
+            guard next.memberSaves[targetRoomId]?.id == request else { return ReduceResult(state: next) }
+            next.memberSaves.removeValue(forKey: targetRoomId)
+            guard next.roomId == targetRoomId else { return ReduceResult(state: next) }
             next.isUpdatingMembers = false
-            next.memberSaveRequest = nil
+            if let request, next.memberRead?.id != request {
+                return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
+            }
             next.memberSaveRevision += 1
             next.memberSaveError = nil
             if request != nil, let live = next.room, live.id == updatedRoom.id,
@@ -1341,10 +1354,17 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .updateFailed(let message, let request, let conflict):
-            guard next.memberSaveRequest == request else { return ReduceResult(state: next) }
+            guard let roomId = next.memberSaves.first(where: { $0.value.id == request })?.key else {
+                return ReduceResult(state: next)
+            }
+            next.memberSaves.removeValue(forKey: roomId)
+            guard roomId == next.roomId else { return ReduceResult(state: next) }
             next.isUpdatingMembers = false
-            next.memberSaveRequest = nil
-            if conflict, next.memberRead?.id == request { next.memberRead?.changed = true }
+            guard next.memberRead?.id == request else {
+                if next.memberRead == nil { next.errorMessage = message }
+                return ReduceResult(state: next)
+            }
+            if conflict { next.memberRead?.changed = true }
             next.memberSaveRevision += 1
             next.memberSaveError = message
             next.errorMessage = message

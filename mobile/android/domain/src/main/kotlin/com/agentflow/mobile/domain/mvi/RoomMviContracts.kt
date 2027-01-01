@@ -68,6 +68,12 @@ data class RoomMemberRead(
     }
 }
 
+data class RoomMemberSave(
+    val request: Long?,
+    val source: RoomEditSource,
+    val changed: Boolean = false,
+)
+
 data class RoomMemberEdit(
     val source: RoomEditSource,
     val request: Long,
@@ -103,7 +109,7 @@ data class RoomThreadUiState(
     val sendingRoomIds: ImmutableSet<String> = persistentSetOf(),
     val sendingAttachmentCountByRoom: ImmutableMap<String, Int> = persistentMapOf(),
     val committingCardIdsByRoom: ImmutableMap<String, ImmutableSet<String>> = persistentMapOf(),
-    val updatingRoomIds: ImmutableSet<String> = persistentSetOf(),
+    val memberSaves: ImmutableMap<String, RoomMemberSave> = persistentMapOf(),
     val stoppingRoomIds: ImmutableSet<String> = persistentSetOf(),
     val pendingCommitHandoff: RoomCardCommitExecution? = null,
     val errorMessage: String? = null,
@@ -118,9 +124,30 @@ data class RoomThreadUiState(
     val draftsByRoomId: ImmutableMap<String, RoomComposerDraft> = persistentMapOf(),
     val terminalChainIds: ImmutableSet<String> = persistentSetOf(),
     val terminalMessageIds: ImmutableSet<String> = persistentSetOf(),
-)
+) {
+    val updatingRoomIds get() = memberSaves.keys
+
+    fun canReplaceMembers(edit: RoomMemberEdit, snapshot: RoomSummary): Boolean {
+        val save = memberSaves[edit.source.roomId] ?: return false
+        if (save.changed || save.request != edit.request || save.source != edit.source || snapshot.editSource() != edit.source) return false
+        return roomId != edit.source.roomId || (!isAccessForbidden && (room == null || room.editSource() == edit.source))
+    }
+}
 
 object RoomThreadReducer {
+    private fun RoomThreadUiState.observeMembers(incoming: RoomSummary?): RoomThreadUiState {
+        if (incoming == null) return this
+        val read = memberRead?.takeIf { it.opening.roomId == incoming.roomId }?.observe(incoming) ?: memberRead
+        val save = memberSaves[incoming.roomId]
+        if (save == null || save.changed || save.source == incoming.editSource()) {
+            return if (read === memberRead) this else copy(memberRead = read)
+        }
+        return copy(
+            memberRead = read,
+            memberSaves = (memberSaves + (incoming.roomId to save.copy(changed = true))).toPersistentMap(),
+        )
+    }
+
     private const val MAX_TERMINAL_IDS: Int = 256
     const val AWAITING_REPLY_CAP_MS: Long = 10 * 60_000L
 
@@ -161,7 +188,7 @@ object RoomThreadReducer {
             sendingRoomIds = state.sendingRoomIds,
             sendingAttachmentCountByRoom = state.sendingAttachmentCountByRoom,
             committingCardIdsByRoom = state.committingCardIdsByRoom,
-            updatingRoomIds = state.updatingRoomIds,
+            memberSaves = state.memberSaves,
             stoppingRoomIds = state.stoppingRoomIds,
             draftsByRoomId = savedDrafts,
         )
@@ -239,10 +266,9 @@ object RoomThreadReducer {
         } else {
             state.draftsByRoomId
         }
-        return state.copy(
+        return state.observeMembers(room).copy(
             roomId = room.roomId,
             room = room.copy(messages = mergedMessages),
-            memberRead = state.memberRead?.observe(room),
             needsMemberRefresh = false,
             isLoading = false,
             isUpdating = room.roomId in state.updatingRoomIds,
@@ -625,9 +651,8 @@ object RoomThreadReducer {
             replyTarget = nextReplyTarget,
             attachments = remainingAttachments,
         )
-        return state.copy(
+        return state.observeMembers(mergedRoom).copy(
             room = mergedRoom,
-            memberRead = state.memberRead?.observe(mergedRoom),
             isSending = false,
             sendingAttachmentCount = 0,
             sendingRoomIds = nextSendingIds,
@@ -701,7 +726,7 @@ object RoomThreadReducer {
         ) return state
         if (result == null || result.roomId != live.roomId || result.turnSeq < live.turnSeq ||
             result.turnSeq == state.conflictingTurnSeq || state.isAccessForbidden ||
-            (read.observe(live).changed && result.editSource() != live.editSource())
+            (result.turnSeq == live.turnSeq && read.observe(live).changed && result.editSource() != live.editSource())
         ) return state.copy(memberRead = read.copy(failed = true))
         val latest = if (result.editSource() == live.editSource()) state else loaded(state, result)
         return latest.copy(
@@ -716,16 +741,13 @@ object RoomThreadReducer {
         roomId: String? = state.roomId,
     ): RoomThreadUiState {
         val targetRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: state.roomId
-        val nextUpdatingIds = if (targetRoomId != null) {
-            (state.updatingRoomIds + targetRoomId).toImmutableSet()
-        } else {
-            state.updatingRoomIds
-        }
-        val isActive = targetRoomId == null || state.roomId == targetRoomId
+        val room = state.room?.takeIf { it.roomId == targetRoomId } ?: return state
+        val read = state.memberRead
+        val save = RoomMemberSave(read?.request, room.editSource(), changed = read?.changed == true)
         return state.copy(
-            isUpdating = if (isActive) true else state.isUpdating,
-            updatingRoomIds = nextUpdatingIds,
-            errorMessage = if (isActive) null else state.errorMessage,
+            isUpdating = true,
+            memberSaves = (state.memberSaves + (room.roomId to save)).toPersistentMap(),
+            errorMessage = null,
         )
     }
 
@@ -734,18 +756,18 @@ object RoomThreadReducer {
         updatedRoom: RoomSummary,
         roomId: String = updatedRoom.roomId,
     ): RoomThreadUiState {
-        val nextUpdatingIds = (state.updatingRoomIds - roomId).toImmutableSet()
+        val remaining = (state.memberSaves - roomId).toPersistentMap()
         if (state.roomId != null && state.roomId != roomId) {
             return state.copy(
-                updatingRoomIds = nextUpdatingIds,
-                isUpdating = state.roomId in nextUpdatingIds,
+                memberSaves = remaining,
+                isUpdating = state.roomId in remaining,
             )
         }
         val current = state.room?.takeIf { it.roomId == roomId }
         val ambiguous = current != null && current.turnSeq == updatedRoom.turnSeq &&
             current.editSource() != updatedRoom.editSource()
         val latest = current?.takeIf { ambiguous || it.turnSeq > updatedRoom.turnSeq } ?: updatedRoom
-        return loaded(state.copy(updatingRoomIds = nextUpdatingIds), latest).copy(
+        return loaded(state.copy(memberSaves = remaining), latest).copy(
             needsMemberRefresh = ambiguous,
             memberSaveRevision = state.memberSaveRevision + 1,
             memberSaveError = null,
@@ -761,16 +783,12 @@ object RoomThreadReducer {
         conflictingTurnSeq: Int? = null,
     ): RoomThreadUiState {
         val targetRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: state.roomId
-        val nextUpdatingIds = if (targetRoomId != null) {
-            (state.updatingRoomIds - targetRoomId).toImmutableSet()
-        } else {
-            state.updatingRoomIds
-        }
-        if (targetRoomId != null && state.roomId != targetRoomId) {
-            return state.copy(
-                updatingRoomIds = nextUpdatingIds,
-                isUpdating = state.roomId in nextUpdatingIds,
-            )
+        val remaining = targetRoomId?.let { (state.memberSaves - it).toPersistentMap() } ?: state.memberSaves
+        val request = state.memberSaves[targetRoomId]?.request
+        if ((targetRoomId != null && state.roomId != targetRoomId) ||
+            (request != null && state.memberRead?.request != request)
+        ) {
+            return state.copy(memberSaves = remaining, isUpdating = state.roomId in remaining)
         }
         return state.copy(
             isUpdating = false,
@@ -778,7 +796,7 @@ object RoomThreadReducer {
             memberSaveError = message,
             conflictingTurnSeq = conflictingTurnSeq,
             memberRead = if (conflictingTurnSeq == null) state.memberRead else state.memberRead?.copy(changed = true),
-            updatingRoomIds = nextUpdatingIds,
+            memberSaves = remaining,
             errorMessage = message,
             isConnectionLost = isConnectionLost,
         )
@@ -848,10 +866,21 @@ object RoomThreadReducer {
     }
 
     fun applyRealtime(state: RoomThreadUiState, event: DeskRealtimeEvent): RoomThreadUiState {
+        if (event is DeskRealtimeEvent.RoomUpdated) {
+            val save = state.memberSaves[event.roomId]
+            if (save != null && !save.changed && event.members != null && event.members != save.source.members) {
+                val changed = (state.memberSaves + (event.roomId to save.copy(changed = true))).toPersistentMap()
+                return applyRoomEvent(state.copy(memberSaves = changed), event)
+            }
+        }
+        return applyRoomEvent(state, event)
+    }
+
+    private fun applyRoomEvent(state: RoomThreadUiState, event: DeskRealtimeEvent): RoomThreadUiState {
         val currentRoom = state.room
         val targetRoomId = state.roomId ?: currentRoom?.roomId ?: return state
 
-        return when (event) {
+        val next = when (event) {
             is DeskRealtimeEvent.Reconnected -> state.copy(
                 isConnectionLost = false,
                 room = currentRoom?.copy(replyProgress = null),
@@ -1012,6 +1041,7 @@ object RoomThreadReducer {
 
             else -> state
         }
+        return if (next.room !== currentRoom) next.observeMembers(next.room) else next
     }
 
     fun extractAtMentionQuery(input: String): String? {

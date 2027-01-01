@@ -148,7 +148,7 @@ class RoomThreadViewModel @Inject constructor(
                             pending = if (clean.isSending) clean.pending else thread.pending,
                             heldExecutions = if (clean.delivery == context) clean.heldExecutions else kotlinx.collections.immutable.persistentMapOf(),
                         ),
-                        room = thread.room,
+                        room = clean.room?.takeIf { it.roomId == roomId && it.turnSeq > thread.room.turnSeq } ?: thread.room,
                         initialPage = pageResult.getOrNull(),
                         pageLoadFailed = transientPageFailure,
                     ).let { next ->
@@ -629,6 +629,7 @@ class RoomThreadViewModel @Inject constructor(
             if (active.memberRead?.request != request || active.roomId != roomId) return@launch
             val error = result.exceptionOrNull()
             val next = RoomThreadReducer.finishMemberRead(active, request, result.getOrNull())
+            if (next.memberRead?.source != null) deliveryRevision++
             mutableState.value = if (error is AccessForbiddenException || error is SecurityException) {
                 next.copy(isAccessForbidden = true)
             } else {
@@ -663,11 +664,8 @@ class RoomThreadViewModel @Inject constructor(
         viewModelScope.launch {
             val checked = if (botIds != null) roomRepository.getRoom(roomId) else null
             if (connection != activeConnection) return@launch
-            val active = mutableState.value
-            val conflict = checked?.getOrNull()?.let {
-                it.editSource() != edit.source || active.room?.editSource() != edit.source ||
-                    active.memberRead?.request != edit.request || active.memberRead?.changed == true || active.isAccessForbidden
-            } == true
+            ensureActive()
+            val conflict = checked?.getOrNull()?.let { !mutableState.value.canReplaceMembers(edit, it) } == true
             val failure = checked?.exceptionOrNull()
             val result = when {
                 failure != null -> Result.failure(failure)
@@ -692,8 +690,10 @@ class RoomThreadViewModel @Inject constructor(
                 .onFailure { error ->
                     if (connection != activeConnection) return@launch
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화 설정을 변경하지 못했습니다")
+                    val active = mutableState.value
+                    val ownsRead = active.memberRead?.request == edit.request
                     mutableState.value = RoomThreadReducer.updateFailed(
-                        state = if (conflict && active.memberRead?.request == edit.request) {
+                        state = if (conflict && ownsRead) {
                             active.copy(memberRead = active.memberRead?.copy(changed = true))
                         } else {
                             mutableState.value
@@ -703,7 +703,7 @@ class RoomThreadViewModel @Inject constructor(
                         roomId = roomId,
                         isConnectionLost = mutableState.value.isConnectionLost || isOfflineError(error, msg),
                     )
-                    if (mutableState.value.roomId == roomId) {
+                    if (active.roomId == roomId && (ownsRead || active.memberRead == null)) {
                         messageChannel.trySend(msg)
                         if (error is RoomEditConflict || msg.contains("다른 기기") || msg.contains("순서가 바뀌")) {
                             refresh()

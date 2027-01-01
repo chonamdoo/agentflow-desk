@@ -2,6 +2,7 @@
 @testable import AgentFlowData
 import AgentFlowDomain
 @testable import AgentFlowFeatures
+import Factory
 import Foundation
 import XCTest
 
@@ -76,16 +77,57 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
             )
             XCTAssertEqual(createdRoom.name, "Nara 4봇 점검실")
 
-            let updatedRoom = try await repo.updateRoom(
+            let opening = try await repo.loadRoom(roomId: createdRoom.id).room
+            let second = try await desk.pair(.standard)
+            let updatedRoom = try await second.repository().updateRoom(
                 roomId: createdRoom.id,
                 name: "Nara 4봇 점검실 (확장)",
                 botIds: botIds,
                 mode: "pipeline",
                 maxHops: 4,
-                coordinatorBotId: botA
+                coordinatorBotId: botA,
+                turnSeq: opening.turnSeq
             )
             XCTAssertEqual(updatedRoom.name, "Nara 4봇 점검실 (확장)")
             XCTAssertEqual(Set(updatedRoom.members), Set(botIds))
+            XCTAssertGreaterThan(updatedRoom.turnSeq, opening.turnSeq)
+            await assertRefused("오래된 구성원 교체", codes: ["turn_seq_conflict"]) {
+                _ = try await repo.updateRoom(
+                    roomId: createdRoom.id, name: nil, botIds: Array(botIds.prefix(2)), mode: nil,
+                    maxHops: nil, coordinatorBotId: nil, turnSeq: opening.turnSeq
+                )
+            }
+            let afterConflict = try await repo.loadRoom(roomId: createdRoom.id).room
+            XCTAssertEqual(Set(afterConflict.members), Set(botIds))
+            XCTAssertEqual(afterConflict.turnSeq, updatedRoom.turnSeq)
+            Container.shared.manager.reset()
+            Scope.singleton.reset()
+            defer {
+                Container.shared.manager.reset()
+                Scope.singleton.reset()
+            }
+            Container.shared.apiClient.register { phone.api }
+            Container.shared.remoteProfileStore.register { phone.profiles }
+            Container.shared.biometricSigner.register { RealServerStubSigner() }
+            let stores = AppStores(receivesSystemNotifications: false)
+            let detail = stores.roomDetail
+            detail.send(.open(roomId: createdRoom.id))
+            try await desk.wait("편집할 그룹 로드") { detail.state.room?.turnSeq == afterConflict.turnSeq }
+            let request = UUID()
+            detail.send(.readMembers(roomId: createdRoom.id, request: request))
+            try await desk.wait("편집 원본") { detail.state.memberRead?.source != nil }
+            let draft = try XCTUnwrap(detail.state.memberRead?.source)
+            XCTAssertEqual(Set(draft.members), Set(botIds))
+            let selected = Array(botIds.prefix(3))
+            detail.send(.updateMembers(name: draft.name, botIds: selected, mode: draft.mode, request: request))
+            XCTAssertTrue(detail.state.isUpdatingMembers)
+            detail.send(.closeMembers(request: request))
+            try await desk.wait("편집창 닫은 후 저장") { !detail.state.isUpdatingMembers && detail.state.room?.members.count == selected.count }
+            let saved = try await second.repository().loadRoom(roomId: createdRoom.id).room
+            XCTAssertEqual(Set(saved.members), Set(selected))
+            XCTAssertEqual(saved.turnSeq, draft.turnSeq + 1)
+            XCTAssertNil(detail.state.errorMessage)
+            XCTAssertNil(detail.state.memberRead)
 
             let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
             let formatter = ISO8601DateFormatter()

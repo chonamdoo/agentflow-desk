@@ -1141,7 +1141,8 @@ public struct RoomDetailView: View {
             ),
             onDismiss: { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
         ) {
-            memberEditor
+            VStack(spacing: 0) { memberEditor }
+                .onDisappear { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
         }
         .onAppear {
             store.send(.open(roomId: roomId))

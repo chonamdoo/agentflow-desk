@@ -147,7 +147,10 @@ final class RoomReadOrder {
 
     func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
         guard acceptsDetail(ticket), store?.state.roomId == incoming.id else { return nil }
-        guard current.usage != ticket.usage else { return incoming }
+        if current.usage == ticket.usage {
+            if let live = store?.state.room, live.id == incoming.id, live.turnSeq > incoming.turnSeq { return live }
+            return incoming
+        }
         guard let completed = store?.state.room else { return nil }
         return incoming.preservingCompletion(from: completed, usageReceived: receivedUsage == current)
     }
@@ -1028,6 +1031,10 @@ public final class AppStores {
                         guard scope.isCurrent, connection == selfRoomConnection.current,
                               roomReads.store?.state.memberRead?.id == request else { return }
                         dispatch(.receivedMembers(request: request, room: incoming))
+                        if roomReads.store?.state.memberRead?.source != nil {
+                            deliveryChanges[roomId, default: 0] += 1
+                            updateRoomList(incoming)
+                        }
                     } catch {
                         guard scope.isCurrent, connection == selfRoomConnection.current,
                               roomReads.store?.state.memberRead?.id == request else { return }
@@ -1213,14 +1220,13 @@ public final class AppStores {
                     }
                 case .patchRoom(let request, let source, let name, let botIds, let mode, let coordinatorBotId):
                     let roomId = source.id
-                    guard roomReads.store?.state.memberSaveRequest == request else { return }
+                    guard roomReads.store?.state.memberSaves[roomId]?.id == request else { return }
                     do {
                         if botIds != nil {
                             let snapshot = try await roomRepo.loadRoom(roomId: roomId).room
                             guard scope.isCurrent, connection == selfRoomConnection.current,
-                                  let current = roomReads.store?.state, current.memberSaveRequest == request else { return }
-                            guard current.memberRead?.id == request, current.memberRead?.changed == false,
-                                  current.room?.matchesMemberEdit(source) == true, snapshot.matchesMemberEdit(source) else {
+                                  let current = roomReads.store?.state, current.memberSaves[roomId]?.id == request else { return }
+                            guard current.canReplaceMembers(request: request, snapshot: snapshot) else {
                                 dispatch(.updateFailed("편집 중 그룹 대화가 바뀌었어요.", request: request, conflict: true))
                                 return
                             }
@@ -1235,15 +1241,17 @@ public final class AppStores {
                             turnSeq: source.turnSeq
                         )
                         guard scope.isCurrent, connection == selfRoomConnection.current,
-                              roomReads.store?.state.memberSaveRequest == request else { return }
+                              roomReads.store?.state.memberSaves[roomId]?.id == request else { return }
                         deliveryChanges[roomId, default: 0] += 1
                         dispatch(.roomUpdated(room, request: request))
                         if let latest = roomReads.store?.state.room, latest.id == roomId {
                             updateRoomList(latest)
+                        } else if botsStore.state.rooms.first(where: { $0.id == roomId }).map({ $0.turnSeq < room.turnSeq }) ?? true {
+                            updateRoomList(room)
                         }
                     } catch {
                         guard scope.isCurrent, connection == selfRoomConnection.current,
-                              roomReads.store?.state.memberSaveRequest == request else { return }
+                              roomReads.store?.state.memberSaves[roomId]?.id == request else { return }
                         notifyIfUnauthorized(error)
                         let conflict = Self.refusal(error).code == "turn_seq_conflict"
                         dispatch(.updateFailed(Self.roomErrorMessage(error), request: request, conflict: conflict))
