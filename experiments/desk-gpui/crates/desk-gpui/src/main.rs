@@ -28995,7 +28995,6 @@ impl DeskApp {
         let app_filter = cx.entity();
         let app_open = cx.entity();
         let app_retry = cx.entity();
-        let app_unblock = cx.entity();
         pm_work_tasks::render_pm_work_task_list_panel(
             &self.pm_work_tasks_state,
             self.active_session_id.as_deref(),
@@ -29033,16 +29032,39 @@ impl DeskApp {
                         cx.notify();
                     });
                 }),
-                on_unblock: Arc::new(move |target, _, cx| {
-                    app_unblock.update(cx, |this, cx| this.open_unblock_target(&target, cx));
-                }),
+                on_unblock: Arc::new(Self::unblock_action(
+                    self.pm_work_tasks_state.project_id.clone(),
+                    cx,
+                )),
             },
         )
     }
 
-    fn open_unblock_target(&mut self, target: &str, cx: &mut Context<Self>) {
+    fn unblock_action(
+        project_id: Option<String>,
+        cx: &Context<Self>,
+    ) -> impl Fn(String, &mut Window, &mut App) + Send + Sync + use<> {
+        let app = cx.entity();
+        move |target, _, cx| {
+            app.update(cx, |this, cx| {
+                this.open_unblock_target(project_id.as_deref(), &target, cx);
+            });
+        }
+    }
+
+    fn open_unblock_target(
+        &mut self,
+        project_id: Option<&str>,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
         match target {
-            "project_permission" | "permission_limits" => self.open_settings_overlay(
+            "project_permission" => {
+                if let Some(project_id) = project_id {
+                    self.open_project_environment(project_id, cx);
+                }
+            }
+            "permission_limits" => self.open_settings_overlay(
                 Some(SettingsPage::Native(SettingsTab::Environment)),
                 cx,
             ),
@@ -30170,7 +30192,6 @@ impl DeskApp {
                         let app_swarm_toggle = cx.entity();
                         let app_swarm_retry = cx.entity();
                         let app_swarm_inbox = cx.entity();
-                        let app_swarm_unblock = cx.entity();
                         if let Some(swarm_panel) = swarm_view::render_swarm_batches_panel(
                             swarm_view::SwarmPanelProps {
                                 batches: &swarm_presentations,
@@ -30286,11 +30307,12 @@ impl DeskApp {
                                             .try_send(BackendMsg::NavigateConfirm);
                                     });
                                 }),
-                                on_unblock: Arc::new(move |target, _, cx| {
-                                    app_swarm_unblock.update(cx, |this, cx| {
-                                        this.open_unblock_target(&target, cx);
-                                    });
-                                }),
+                                on_unblock: Arc::new(Self::unblock_action(
+                                    self.swarm_batches_state
+                                        .active_project_id()
+                                        .map(str::to_owned),
+                                    cx,
+                                )),
                             },
                             swarm_view::SwarmQuestionCardContext {
                                 view: self,
