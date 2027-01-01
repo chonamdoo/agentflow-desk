@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::TokenCells;
 use af_desk_db::validation::truncate_utf8_chars;
 use af_redact::redact_sensitive_text_untruncated;
 use futures_util::StreamExt;
@@ -26,9 +27,9 @@ use super::{
 use crate::chat_attachments::collect_attachment_parent_dirs;
 use crate::cli_output::{classify_cli_turn_error, inactivity_timeout_duration};
 use crate::cli_turn_types::{
-    CliProgressSignal, CliTurnError, ParsedCliOutput, ProviderCliOutput, TeamResults, ToolProfile,
-    TurnPermissionPolicy, TurnReply, UsagePrecision, pgid_reap_grace_duration,
-    turn_timeout_duration,
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, ParsedCliOutput, ProviderCliOutput,
+    TeamResults, ToolProfile, TurnPermissionPolicy, TurnReply, UsagePrecision, UsageReport,
+    pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::process_group::{DescendantGroups, reap_child_process_group};
 use crate::providers::acp_todos::AcpTodoReader;
@@ -195,6 +196,7 @@ impl Team {
                         lead: lead.map(str::to_string),
                         record_id: None,
                         record: None,
+                        usage: crate::providers::team_usage::MemberUsage::Unread,
                     }),
                     spawn_call: works_for_lead.then(|| self.spawn_call()).flatten(),
                 };
@@ -385,6 +387,34 @@ impl Answers {
     }
 }
 
+#[derive(Default)]
+struct UsageEstimate {
+    leader_context: i64,
+    answered: BTreeSet<String>,
+    later_answers: i64,
+}
+
+impl UsageEstimate {
+    fn saw_context(&mut self, tokens: i64) {
+        self.leader_context = self.leader_context.max(tokens);
+    }
+
+    fn saw_answer(&mut self, session: String) {
+        if !self.answered.insert(session) {
+            self.later_answers += 1;
+        }
+    }
+
+    fn cells(&self) -> TokenCells {
+        let first_answers = i64::try_from(self.answered.len()).unwrap_or(i64::MAX);
+        TokenCells {
+            input_tokens: self.leader_context.saturating_mul(first_answers),
+            cache_read_tokens: self.leader_context.saturating_mul(self.later_answers),
+            ..TokenCells::default()
+        }
+    }
+}
+
 struct GrokTurn<F> {
     state: TurnState<F>,
     team: Team,
@@ -395,6 +425,7 @@ struct GrokTurn<F> {
     answers: Answers,
     usage_is_partial: bool,
     usage_precision: UsagePrecision,
+    estimate: UsageEstimate,
 }
 
 impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
@@ -409,7 +440,46 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             answers: Answers::default(),
             usage_is_partial: false,
             usage_precision: UsagePrecision::Exact,
+            estimate: UsageEstimate::default(),
         }
+    }
+
+    fn observe_estimate(&mut self, method: &str, about_lead: bool, params: &Value) {
+        let before = self.estimate.cells();
+        if method == "_x.ai/session_notification"
+            && params
+                .pointer("/update/sessionUpdate")
+                .and_then(Value::as_str)
+                == Some("response_completed")
+            && let Some(session) = text_field(params, "sessionId")
+        {
+            self.estimate.saw_answer(session);
+        } else if method == "session/update"
+            && about_lead
+            && let Some(context) = params.pointer("/_meta/totalTokens").and_then(Value::as_i64)
+        {
+            self.estimate.saw_context(context);
+        }
+        if self.estimate.cells() != before
+            && let Some(so_far) = self.unconfirmed_usage()
+        {
+            *self
+                .state
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(so_far);
+        }
+    }
+
+    fn unconfirmed_usage(&self) -> Option<CliUsageSnapshot> {
+        let estimate = self.estimate.cells();
+        let mut so_far = self.state.usage.clone();
+        if estimate.total() > so_far.cells().total() {
+            so_far.set_cells(estimate);
+        }
+        so_far.precision = UsagePrecision::Approximate;
+        so_far.report = UsageReport::SoFar;
+        so_far.has_usage().then_some(so_far)
     }
 
     fn take_answer(&mut self) {
@@ -453,6 +523,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         let update = params.get("update").unwrap_or(&Value::Null);
         if self.state.capture_updates {
             self.team.observe(self.state.session_id.as_deref(), message);
+            self.observe_estimate(method, about_lead, params);
         }
         if !about_lead {
             self.observe_teammate_tool(method, params, update);
@@ -650,6 +721,11 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         known.cache_write_tokens = cache_write;
         known.reasoning_tokens = reasoning;
         known.usage_observed = true;
+        known.report = if is_partial {
+            UsageReport::SoFar
+        } else {
+            UsageReport::Final
+        };
         let calls = count("modelCalls");
         if calls > 0 {
             known.cache_metrics_mut().api_request_count = Some(calls);
@@ -696,6 +772,11 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         }
     }
 
+    fn attach_unconfirmed_usage(&self, mut error: CliTurnError) -> CliTurnError {
+        error.usage = self.unconfirmed_usage().map(Box::new);
+        error
+    }
+
     fn finish(mut self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
         self.take_answer();
         let denied_by_user = self.denied.iter().any(|denial| denial.by_user);
@@ -706,6 +787,14 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             .collect::<Vec<_>>()
             .join(", ");
         let answered = !self.said.is_empty();
+        let usage = match self.usage_precision {
+            UsagePrecision::Exact
+                if !self.usage_is_partial && (stop_reason != "cancelled" || denied_by_user) =>
+            {
+                self.state.usage_snapshot()
+            }
+            _ => self.unconfirmed_usage(),
+        };
         let error = match stop_reason {
             "end_turn" | "cancelled"
                 if self.state.permission_policy == TurnPermissionPolicy::UnattendedReject
@@ -741,7 +830,9 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             )),
         };
         if let Some((code, message)) = error {
-            return Err(self.state.attach_usage(CliTurnError::new(code, message)));
+            let mut error = CliTurnError::new(code, message);
+            error.usage = usage.map(Box::new);
+            return Err(error);
         }
         if denied_by_user {
             self.said
@@ -761,7 +852,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         };
         Ok(ProviderCliOutput {
             reply: TurnReply::blank_when(text.is_empty()),
-            usage: self.state.usage_snapshot(),
+            usage,
             parsed: ParsedCliOutput {
                 text,
                 resume_token: self.state.session_id,
@@ -1588,7 +1679,7 @@ where
         ),
         Err(_) => CliTurnError::new("turn_cancelled", format!("{LABEL} 응답이 취소되었습니다.")),
     };
-    Err(turn.state.attach_usage(error))
+    Err(turn.attach_unconfirmed_usage(error))
 }
 
 #[cfg(test)]

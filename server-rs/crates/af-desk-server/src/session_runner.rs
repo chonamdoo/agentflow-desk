@@ -16,7 +16,7 @@ use af_desk_db::write_sessions::{
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
-    SessionRecord, UsageInitiatorKind, is_placeholder_session_cwd,
+    SessionRecord, UsageInitiatorKind, UsageStage, is_placeholder_session_cwd,
     is_resume_poisoning_failure_code, is_retryable_failure_code, normalize_autonomy_level,
     normalize_provider_id, read_settings_json, resolve_session_cwd_from_project,
     worktree_path_covers_cwd,
@@ -73,6 +73,7 @@ use crate::providers::live_progress::{
     parse_persisted_todo_entries,
 };
 use crate::providers::team_records::{LiveTeamRecords, TeamRecordRef};
+use crate::providers::team_usage::TeamUsageSink;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ResolvedPermission,
     StreamDialect, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
@@ -96,11 +97,11 @@ pub(crate) use crate::cli_output::{
 pub(crate) use crate::cli_turn_types::turn_timeout_duration;
 pub use crate::cli_turn_types::{
     CliCacheMetrics, CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, SessionCostSpan,
-    SessionCostTotal, ToolProfile, TurnPermissionPolicy,
+    SessionCostTotal, TeamCells, ToolProfile, TurnPermissionPolicy,
 };
 pub use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, TeamResults, TurnReply,
-    UsagePrecision, UsageSnapshotSink,
+    UsagePrecision, UsageReport, UsageSnapshotSink,
 };
 pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
@@ -110,10 +111,13 @@ pub use crate::providers::drivers::{
 mod bracket_fallback;
 mod known_secrets;
 mod live_tool_calls;
+mod running_usage;
 
 use known_secrets::KnownSecrets;
 use live_tool_calls::{LiveToolCalls, queued_tool_calls, record_redactor, redact_text};
 pub use live_tool_calls::{redact_tool_record_text, redact_tool_record_value};
+pub use running_usage::stage_of_error;
+use running_usage::{AttemptSinks, RunningUsage, RunningUsageCfg, move_running_usage};
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
 const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
@@ -3445,19 +3449,23 @@ fn reset_retry_sinks(
 async fn persist_superseded_retry_attempt_usage(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
+    turn_id: &str,
     meta: SessionTurnUsageMeta<'_>,
     outcome: Option<&Result<ProviderCliOutput, CliTurnError>>,
     usage_sink: &UsageSnapshotSink,
 ) {
+    move_running_usage(db, &session.id, turn_id, meta.turn_id).await;
     let snapshot = match outcome {
         Some(Ok(out)) => out.usage.clone(),
         Some(Err(err)) => err.usage.as_deref().cloned(),
         None => None,
     }
     .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
-    if snapshot.is_some() {
-        persist_session_turn_usage(db, session, meta, snapshot.as_ref()).await;
-    }
+    let stage = match outcome {
+        Some(Ok(_)) => UsageStage::Confirmed,
+        Some(Err(_)) | None => stage_of_error(snapshot.as_ref()),
+    };
+    persist_session_turn_usage(db, session, meta, snapshot.as_ref(), stage).await;
 }
 
 pub(crate) fn emit_turn_progress(
@@ -9120,9 +9128,23 @@ pub async fn persist_usage_snapshot(
     db: &Arc<DeskDb>,
     target: UsagePersistenceTarget,
     snapshot: Option<&CliUsageSnapshot>,
+    stage: UsageStage,
 ) {
     let Some(snapshot) = snapshot.cloned() else {
         return;
+    };
+    let stage = match snapshot.precision {
+        UsagePrecision::Exact => stage,
+        UsagePrecision::Approximate => stage.or_estimated(),
+    };
+    let (cells, leader_context, team_threads) = match &snapshot.team {
+        TeamCells::NoTeam => (snapshot.cells(), None, Vec::new()),
+        TeamCells::Added(_) => (
+            snapshot.cells_with_team(),
+            Some(snapshot.cells().context()),
+            Vec::new(),
+        ),
+        TeamCells::Threads(threads) => (snapshot.cells(), None, threads.clone()),
     };
     let norm_provider =
         normalize_provider_id(&target.provider.trim().to_ascii_lowercase()).to_string();
@@ -9172,7 +9194,7 @@ pub async fn persist_usage_snapshot(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or(&thread_id)
+        .unwrap_or_default()
         .to_string();
     let codex_is_resumed = target.codex_is_resumed;
     let prefix_sha256 = target.prefix_sha256;
@@ -9209,16 +9231,16 @@ pub async fn persist_usage_snapshot(
                 role,
                 source,
                 automation_id,
-                input_tokens: snapshot.input_tokens,
-                output_tokens: snapshot.output_tokens,
-                cache_read_tokens: snapshot.cache_read_tokens,
-                cache_write_tokens: snapshot.cache_write_tokens,
-                reasoning_tokens: snapshot.reasoning_tokens,
+                input_tokens: cells.input_tokens,
+                output_tokens: cells.output_tokens,
+                cache_read_tokens: cells.cache_read_tokens,
+                cache_write_tokens: cells.cache_write_tokens,
+                reasoning_tokens: cells.reasoning_tokens,
                 reported_cost_usd,
                 ts: None,
                 turn_kind: usage_turn_kind,
                 api_request_count: snapshot.api_request_count(),
-                last_context_tokens: snapshot.last_context_tokens(),
+                last_context_tokens: snapshot.last_context_tokens().or(leader_context),
                 cache_write_5m_tokens: snapshot.cache_write_5m_tokens(),
                 cache_write_1h_tokens: snapshot.cache_write_1h_tokens(),
                 idle_gap_ms: None,
@@ -9227,10 +9249,10 @@ pub async fn persist_usage_snapshot(
                 started_at,
                 usage_observed: snapshot.usage_observed,
                 initiator_kind,
+                stage,
+                team_threads,
             });
-            let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
-                && !codex_thread_id.trim().is_empty())
-            .then_some(CodexCumulativeContext {
+            let codex_ctx = matches!(usage_mode, UsageMode::CumulativeThread).then_some(CodexCumulativeContext {
                 codex_thread_id,
                 is_resumed: codex_is_resumed,
                 is_cumulative: snapshot.is_cumulative,
@@ -9331,6 +9353,7 @@ fn classify_usage_snapshot_limit_scope(
     )
 }
 
+#[derive(Clone, Copy)]
 struct SessionTurnUsageMeta<'a> {
     resolved_account_id: Option<&'a str>,
     auth_generation: Option<i64>,
@@ -9347,10 +9370,37 @@ async fn persist_session_turn_usage(
     session: &SessionRecord,
     meta: SessionTurnUsageMeta<'_>,
     snapshot: Option<&CliUsageSnapshot>,
+    stage: UsageStage,
 ) {
-    let Some(snapshot) = snapshot else {
-        return;
-    };
+    if let Some(snapshot) = snapshot {
+        let mut target = session_usage_target(db, session, meta).await;
+        if let Some(observed) = snapshot.codex_thread_id.as_deref() {
+            target.codex_is_resumed &= session.resume_token.as_deref() == Some(observed.trim());
+        }
+        let mut snapshot = snapshot.clone();
+        if let Some(total) = snapshot.session_cost_total.as_mut() {
+            let is_resumed =
+                session.resume_token.as_deref().map(str::trim) == Some(total.session_id.as_str());
+            total.span = if is_resumed {
+                SessionCostSpan::ResumedSession
+            } else {
+                SessionCostSpan::NewSession
+            };
+        }
+        persist_usage_snapshot(db, target, Some(&snapshot), stage).await;
+    }
+    if stage == UsageStage::Cut {
+        crate::cut_turn_usage::recover_cut_turns(db, Some(&session.id)).await;
+    } else {
+        crate::cut_turn_usage::close_open_turn(db, &session.id, meta.turn_id).await;
+    }
+}
+
+async fn session_usage_target(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    meta: SessionTurnUsageMeta<'_>,
+) -> UsagePersistenceTarget {
     let sid = session.id.clone();
     let attr = run_db(db, move |d| d.session_usage_attribution(&sid))
         .await
@@ -9374,7 +9424,7 @@ async fn persist_session_turn_usage(
         .map(ToString::to_string);
     let prefix_sha256 = meta.prefix_sha256.map(ToString::to_string);
     let executed_model_override = normalize_optional_model(meta.executed_model);
-    let target = match attr {
+    match attr {
         Some(a) => UsagePersistenceTarget {
             session_id: session.id.clone(),
             turn_id: meta.turn_id.to_string(),
@@ -9414,18 +9464,7 @@ async fn persist_session_turn_usage(
             prefix_sha256,
             started_at: meta.started_at,
         },
-    };
-    let mut snapshot = snapshot.clone();
-    if let Some(total) = snapshot.session_cost_total.as_mut() {
-        let is_resumed =
-            session.resume_token.as_deref().map(str::trim) == Some(total.session_id.as_str());
-        total.span = if is_resumed {
-            SessionCostSpan::ResumedSession
-        } else {
-            SessionCostSpan::NewSession
-        };
     }
-    persist_usage_snapshot(db, target, Some(&snapshot)).await;
 }
 
 async fn emit_session_usage_updated(
@@ -9597,6 +9636,8 @@ struct GatedSessionAttemptCtx<'a> {
     expected_ask: af_protocol::policy::ApprovalAskPolicy,
     heartbeat_interval: Duration,
     cancel_timeout: Duration,
+    session: &'a SessionRecord,
+    usage_meta: SessionTurnUsageMeta<'a>,
     usage_sink: &'a UsageSnapshotSink,
     file_sink: &'a FileEvidenceSink,
     pub activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
@@ -9751,6 +9792,7 @@ async fn run_gated_session_turn_attempt(
             af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
         ))));
     }
+    crate::cut_turn_usage::recover_cut_turns(ctx.db, Some(ctx.session_id)).await;
     let host_mode = ctx.state.current_host_mode();
     let gate_data_dir = ctx.data_dir.to_path_buf();
     let gate_provider = ctx.provider_label.to_string();
@@ -9944,10 +9986,15 @@ async fn run_gated_session_turn_attempt(
                 ctx.data_dir,
             )
         });
+    let record_root = team_records
+        .as_ref()
+        .map(|records| records.root().to_path_buf());
     let team_records = match team_records {
         Some(records) => follow_after_earlier_turns(ctx, records).await,
         None => None,
     };
+    *ctx.usage_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let team_usage = TeamUsageSink::default();
     let (live_progress_tx, live_progress_handle, handled) =
         spawn_live_progress_consumer(LiveProgressConsumerCfg {
             db: Arc::clone(ctx.db),
@@ -9959,6 +10006,7 @@ async fn run_gated_session_turn_attempt(
             live_control: live_subagent_control,
             todo_plan_config,
             team_records,
+            team_usage: Arc::clone(&team_usage),
         });
     let expected_session_identity = match transport {
         TurnTransport::AcpSession { plan, .. } => {
@@ -9991,7 +10039,22 @@ async fn run_gated_session_turn_attempt(
         ctx.turn_id.to_string(),
     );
     let cancel_answer_sink = cli_tracker.shared_answer_sink();
-    let outcome = {
+    let running_usage = RunningUsage::start(RunningUsageCfg {
+        db: Arc::clone(ctx.db),
+        realtime: Arc::clone(ctx.realtime),
+        turn_id: ctx.turn_id.to_string(),
+        target: session_usage_target(ctx.db, ctx.session, ctx.usage_meta).await,
+        sinks: AttemptSinks {
+            usage: Arc::clone(ctx.usage_sink),
+            team: team_usage,
+            evidence: Arc::clone(evidence_sink),
+        },
+        spec: SupportedProvider::from_id(ctx.provider_label)
+            .ok()
+            .and_then(|provider| provider.descriptor().team.records),
+        record_root,
+    });
+    let mut outcome = {
         let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
             transport,
@@ -10065,6 +10128,14 @@ async fn run_gated_session_turn_attempt(
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, &handled, LIVE_PROGRESS_DRAIN_TIMEOUT)
             .await;
+    if let Some(usage) = running_usage.finish().await {
+        match &mut outcome {
+            GatedSessionAttemptOutcome::Finished(result) => usage.settle(result),
+            GatedSessionAttemptOutcome::Cancelled | GatedSessionAttemptOutcome::PolicyDenied(_) => {
+                usage.settle_cancelled();
+            }
+        }
+    }
     let answered =
         matches!(&outcome, GatedSessionAttemptOutcome::Finished(result) if result.is_ok());
     if !answered && let Some(material) = ctx.material {
@@ -11666,6 +11737,7 @@ struct LiveProgressConsumerCfg {
     live_control: Option<LiveSubagentControlConfig>,
     todo_plan_config: Option<LiveTodoPlanConfig>,
     team_records: Option<FollowedTeam>,
+    team_usage: TeamUsageSink,
 }
 
 fn spawn_live_progress_consumer(
@@ -11685,7 +11757,14 @@ fn spawn_live_progress_consumer(
         live_control,
         todo_plan_config,
         team_records,
+        team_usage,
     } = cfg;
+    let count_team_usage = move |event: &NormalizedProgressEvent| {
+        team_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .absorb(event);
+    };
     let (mut team_records, settling) = match team_records {
         Some(team) => (Some(team.records), Some(team.settling)),
         None => (None, None),
@@ -11722,6 +11801,7 @@ fn spawn_live_progress_consumer(
             let team_poll_at = team_records.as_ref().and_then(LiveTeamRecords::next_poll);
             if team_poll_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
                 for event in team_records.iter_mut().flat_map(LiveTeamRecords::poll) {
+                    count_team_usage(&event);
                     projector.apply(&db, &realtime, event, &mut report).await;
                 }
                 continue;
@@ -11747,6 +11827,7 @@ fn spawn_live_progress_consumer(
                     if let Some(records) = &mut team_records {
                         records.observe(&mut event);
                     }
+                    count_team_usage(&event);
                     projector.apply(&db, &realtime, event, &mut report).await;
                     handled_by_task.fetch_add(1, Ordering::Relaxed);
                 }
@@ -11765,9 +11846,11 @@ fn spawn_live_progress_consumer(
             .map(LiveTeamRecords::finish)
             .unwrap_or_default();
         for event in team.changed {
+            count_team_usage(&event);
             projector.apply(&db, &realtime, event, &mut report).await;
         }
         for event in team.ended {
+            count_team_usage(&event);
             projector
                 .settle_ended_teammate(&db, &realtime, event, &mut report)
                 .await;
@@ -14265,6 +14348,7 @@ pub fn spawn_session_turn_with_provenance(
             });
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
+        let first_prefix_sha256 = prefix_sha256.clone();
         let attempt_ctx = GatedSessionAttemptCtx {
             db: &db,
             state: &state,
@@ -14283,6 +14367,17 @@ pub fn spawn_session_turn_with_provenance(
             expected_ask: enforced_ask,
             heartbeat_interval,
             cancel_timeout,
+            session: &session,
+            usage_meta: SessionTurnUsageMeta {
+                resolved_account_id: resolved_account_id.as_deref(),
+                auth_generation: turn_auth_generation,
+                thread_id: turn.thread_id,
+                turn_id: &turn_id,
+                parsed_resume_token: None,
+                prefix_sha256: first_prefix_sha256.as_deref(),
+                started_at: Some(turn_started_at_ms),
+                executed_model: model_executed.as_deref(),
+            },
             usage_sink: &usage_sink,
             file_sink: &file_sink,
             activity_sink: &activity_sink,
@@ -14474,6 +14569,7 @@ pub fn spawn_session_turn_with_provenance(
                     persist_superseded_retry_attempt_usage(
                         &db,
                         &session,
+                        &turn_id,
                         SessionTurnUsageMeta {
                             resolved_account_id: resolved_account_id.as_deref(),
                             auth_generation: turn_auth_generation,
@@ -15019,6 +15115,7 @@ pub fn spawn_session_turn_with_provenance(
                 persist_superseded_retry_attempt_usage(
                     &db,
                     &session,
+                    &turn_id,
                     SessionTurnUsageMeta {
                         resolved_account_id: resolved_account_id.as_deref(),
                         auth_generation: turn_auth_generation,
@@ -15152,6 +15249,7 @@ pub fn spawn_session_turn_with_provenance(
                         executed_model: model_executed.as_deref(),
                     },
                     last_usage.as_ref(),
+                    UsageStage::Cut,
                 )
                 .await;
                 emit_session_usage_updated(
@@ -15237,7 +15335,8 @@ pub fn spawn_session_turn_with_provenance(
                 started_at: Some(turn_started_at_ms),
                 executed_model: model_executed.as_deref(),
             };
-            persist_session_turn_usage(&db, &session, meta, first_fallback.as_ref()).await;
+            let stage = stage_of_error(first_fallback.as_ref());
+            persist_session_turn_usage(&db, &session, meta, first_fallback.as_ref(), stage).await;
             limit_usage_persisted = true;
             let first_reset = crate::account_failover::extract_reset_hint(
                 first_err.resets_at.as_deref(),
@@ -15756,8 +15855,16 @@ pub fn spawn_session_turn_with_provenance(
                             let b_ev_sink = Arc::new(std::sync::Mutex::new(
                                 TurnExecutionEvidence::for_turn(false),
                             ));
+                            let retry_turn_id = format!("{turn_id}:retry:{_attempt_idx}");
                             let b_attempt_ctx = GatedSessionAttemptCtx {
                                 requested_account: b_resolved_id.as_deref(),
+                                session: active_session,
+                                usage_meta: SessionTurnUsageMeta {
+                                    resolved_account_id: b_resolved_id.as_deref(),
+                                    auth_generation: b_auth_gen,
+                                    turn_id: &retry_turn_id,
+                                    ..attempt_ctx.usage_meta
+                                },
                                 ..attempt_ctx
                             };
                             let b_res = run_gated_session_turn_attempt(
@@ -15780,6 +15887,13 @@ pub fn spawn_session_turn_with_provenance(
                                     let res = *boxed_res;
                                     match res {
                                         Ok(ok_out) => {
+                                            move_running_usage(
+                                                &db,
+                                                &active_session.id,
+                                                &retry_turn_id,
+                                                &turn_id,
+                                            )
+                                            .await;
                                             if let (Ok(mut dst), Ok(src)) =
                                                 (evidence_sink.lock(), b_ev_sink.lock())
                                             {
@@ -15795,8 +15909,6 @@ pub fn spawn_session_turn_with_provenance(
                                             break;
                                         }
                                         Err(b_err) => {
-                                            let retry_turn_id =
-                                                format!("{turn_id}:retry:{_attempt_idx}");
                                             if crate::account_auth_runtime::is_client_access_disabled_error(&b_err.message) {
                                                 let b_usage =
                                                     b_err.usage.as_deref().cloned().or_else(|| {
@@ -15817,6 +15929,7 @@ pub fn spawn_session_turn_with_provenance(
                                                         executed_model: model_executed.as_deref(),
                                                     },
                                                     b_usage.as_ref(),
+                                                stage_of_error(b_usage.as_ref()),
                                                 )
                                                 .await;
                                                 backup_usage_persisted = true;
@@ -15842,6 +15955,7 @@ pub fn spawn_session_turn_with_provenance(
                                                     executed_model: model_executed.as_deref(),
                                                 },
                                                 b_usage.as_ref(),
+                                                stage_of_error(b_usage.as_ref()),
                                             )
                                             .await;
                                             backup_usage_persisted = true;
@@ -16073,6 +16187,7 @@ pub fn spawn_session_turn_with_provenance(
                             executed_model: model_executed.as_deref(),
                         },
                         last_usage.as_ref(),
+                        UsageStage::Cut,
                     )
                     .await;
                     backup_usage_persisted = true;
@@ -16339,6 +16454,11 @@ pub fn spawn_session_turn_with_provenance(
                         executed_model: model_executed.as_deref(),
                     },
                     fallback.as_ref(),
+                    if outcome.is_ok() {
+                        UsageStage::Confirmed
+                    } else {
+                        stage_of_error(fallback.as_ref())
+                    },
                 )
                 .await;
                 emit_session_usage_updated(
@@ -16471,6 +16591,7 @@ pub fn spawn_session_turn_with_provenance(
                         executed_model: model_executed.as_deref(),
                     },
                     output.usage.as_ref(),
+                    UsageStage::Confirmed,
                 )
                 .await;
                 let login_sid = session.id.clone();
@@ -17001,7 +17122,8 @@ pub fn spawn_session_turn_with_provenance(
                         started_at: Some(turn_started_at_ms),
                         executed_model: model_executed.as_deref(),
                     };
-                    persist_session_turn_usage(&db, &session, meta, fallback.as_ref()).await;
+                    let stage = stage_of_error(fallback.as_ref());
+                    persist_session_turn_usage(&db, &session, meta, fallback.as_ref(), stage).await;
                 }
                 handle_non_success_compaction_boundary(
                     &db,
@@ -19597,6 +19719,7 @@ done
                 acp_is_resumed: false,
                 ..Default::default()
             }),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
 
@@ -19611,6 +19734,7 @@ done
                 acp_is_resumed: true,
                 ..Default::default()
             }),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
 
@@ -19625,6 +19749,7 @@ done
                 acp_is_resumed: true,
                 ..Default::default()
             }),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
 
@@ -19637,6 +19762,7 @@ done
                 acp_is_resumed: true,
                 ..Default::default()
             }),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
 
@@ -19651,6 +19777,7 @@ done
                 acp_is_resumed: true,
                 ..Default::default()
             }),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
 
@@ -19665,6 +19792,7 @@ done
                 acp_is_resumed: true,
                 ..Default::default()
             }),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
 
@@ -19743,6 +19871,7 @@ done
                     }),
                     ..Default::default()
                 }),
+                af_desk_db::UsageStage::Confirmed,
             )
             .await;
         }
@@ -20034,6 +20163,7 @@ done
                     acp_is_resumed: is_resumed,
                     ..Default::default()
                 }),
+                af_desk_db::UsageStage::Confirmed,
             )
             .await;
         }
@@ -20122,6 +20252,7 @@ done
                     acp_is_resumed: is_resumed,
                     ..Default::default()
                 }),
+                af_desk_db::UsageStage::Confirmed,
             )
             .await;
         }
@@ -20419,6 +20550,7 @@ done
                 started_at: Some(1_796_292_500_000),
             },
             Some(&snap),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
 
@@ -20497,6 +20629,7 @@ done
                 started_at: None,
             },
             Some(&snap),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
 
@@ -20534,6 +20667,7 @@ done
                 started_at: None,
             },
             Some(&snap),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
         let windows = db.usage_limits().expect("limits after gen 2").windows;
@@ -20562,6 +20696,7 @@ done
                 started_at: None,
             },
             Some(&snap),
+            af_desk_db::UsageStage::Confirmed,
         )
         .await;
         let mismatch_tokens: i64 = db
@@ -26965,6 +27100,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         super::persist_superseded_retry_attempt_usage(
             &db,
             &session,
+            "turn-1",
             super::SessionTurnUsageMeta {
                 resolved_account_id: None,
                 auth_generation: None,

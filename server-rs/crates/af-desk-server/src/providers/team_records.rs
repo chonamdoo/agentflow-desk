@@ -5,11 +5,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::live_progress::{NormalizedProgressEvent, SubagentState, SubagentWait};
+use super::team_usage::{MemberUsage, RecoverCutTurn, TeamShare};
 use super::{AccountRuntimeEnv, ProviderDescriptor, SupportedProvider};
+use af_desk_db::TokenCells;
 
 pub const TEAM_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
@@ -242,6 +245,26 @@ pub fn child_dirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+pub fn read_whole_record(
+    root: &Path,
+    path: &Path,
+    each: impl FnMut(&Value),
+) -> Result<(), RecordError> {
+    let end = open_record(root, path)?
+        .metadata()
+        .map_err(|_| RecordError::Unreadable)?
+        .len();
+    for_each_record(root, path, RecordRange { start: 0, end }, each)
+}
+
+pub fn recorded_at(record: &Value) -> Option<DateTime<Utc>> {
+    ["timestamp", "created_at"]
+        .iter()
+        .find_map(|key| record[*key].as_str())
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|at| at.with_timezone(&Utc))
+}
+
 fn for_each_record(
     root: &Path,
     path: &Path,
@@ -282,6 +305,29 @@ impl RecordCursor {
         let mut cursor = Self::default();
         while !cursor.read_growth(root, path)?.is_empty() {}
         Ok(cursor)
+    }
+
+    pub fn after_last_line(root: &Path, path: &Path) -> Result<Self, RecordError> {
+        let mut file = open_record(root, path)?;
+        let size = file.metadata().map_err(|_| RecordError::Unreadable)?.len();
+        let tail_start = size.saturating_sub(MAX_GROWTH_BYTES);
+        file.seek(SeekFrom::Start(tail_start))
+            .map_err(|_| RecordError::Unreadable)?;
+        let mut tail = Vec::new();
+        file.take(size - tail_start)
+            .read_to_end(&mut tail)
+            .map_err(|_| RecordError::Unreadable)?;
+        let after_line = tail
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|at| at + 1);
+        match after_line {
+            Some(at) => Ok(Self {
+                offset: tail_start + at as u64,
+            }),
+            None if tail_start == 0 => Ok(Self::default()),
+            None => Err(RecordError::Unreadable),
+        }
     }
 
     pub fn offset(&self) -> u64 {
@@ -346,6 +392,7 @@ pub struct RecordSummary {
     pub duration_ms: Option<u64>,
     pub text: Option<String>,
     pub end: RecordedEnd,
+    pub usage: Option<TokenCells>,
 }
 
 pub trait RecordDigest: Send {
@@ -358,6 +405,8 @@ pub trait RecordDigest: Send {
 pub struct TeamRecordSpec {
     pub locate: fn(root: &Path, lead: Option<&str>, member: &str) -> Option<PathBuf>,
     pub digest: fn() -> Box<dyn RecordDigest>,
+    pub share: TeamShare,
+    pub recover: Option<RecoverCutTurn>,
 }
 
 impl TeamRecordSpec {
@@ -475,6 +524,14 @@ impl LiveTeamRecords {
             members: BTreeMap::new(),
             next_poll: None,
         })
+    }
+
+    pub fn spec(&self) -> TeamRecordSpec {
+        self.spec
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn after(mut self, earlier: Vec<TeamRecordRef>) -> Self {
@@ -631,6 +688,7 @@ impl LiveTeamRecords {
             Err(RecordError::Missing) => return,
             Err(RecordError::Unreadable) => {
                 record.reading = MemberReading::Lost;
+                member.usage = MemberUsage::Unread;
                 return;
             }
         }
@@ -640,6 +698,7 @@ impl LiveTeamRecords {
             end: followed.cursor.offset(),
         };
         member.record = self.record_of(record, turn);
+        member.usage = found.usage.map_or(MemberUsage::Unread, MemberUsage::Read);
         if member.model.is_none() {
             member.model = found.model;
         }

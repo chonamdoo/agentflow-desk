@@ -21,6 +21,7 @@ interface SessionUsageWire {
     costStatus?: string;
   };
   turns: number;
+  usageComplete?: boolean;
   contextUsage?: {
     model: string;
     usageStatus: "unknown" | "observed";
@@ -80,6 +81,18 @@ function createFakeUsageProvider(baseDir: string): {
     "      },",
     '    }) + "\\n",',
     "  );",
+    '} else if (joined.includes("[USAGE:cut]")) {',
+    "  process.stdout.write(",
+    "    JSON.stringify({",
+    '      type: "assistant",',
+    "      message: {",
+    '        id: "msg-c37-cut",',
+    '        model: "claude-opus-4-6",',
+    "        usage: { input_tokens: 140000, output_tokens: 10000 },",
+    "      },",
+    '    }) + "\\n",',
+    "  );",
+    "  process.exitCode = 1;",
     '} else if (joined.includes("[USAGE:positive]")) {',
     "  const positiveUsage = {",
     "    input_tokens: 140000,",
@@ -271,11 +284,12 @@ async function openSessionDetailsOnce(page: Page): Promise<void> {
   await expect(reading).toBeVisible({ timeout: 15_000 });
 }
 
-async function waitForTurnCompleted(
+async function waitForTurnEnd(
   page: Page,
   serverUrl: string,
   authHeaders: Record<string, string>,
   sessionId: string,
+  ending: "completed" | "failed",
 ): Promise<void> {
   await expect
     .poll(
@@ -303,7 +317,7 @@ async function waitForTurnCompleted(
       },
       { timeout: 25_000, intervals: [150, 250, 500] },
     )
-    .toBe("completed");
+    .toBe(ending);
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -373,6 +387,7 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
         purpose: string,
         model: string,
         promptText: string,
+        ending: "completed" | "failed" = "completed",
       ): Promise<{ sessionId: string; usage: SessionUsageWire }> => {
         const res = await page.request.fetch(`${server.url}/api/sessions`, {
           method: "POST",
@@ -402,7 +417,7 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
         );
         expect(msgRes.status(), await msgRes.text()).toBeLessThan(300);
 
-        await waitForTurnCompleted(page, server.url, authHeaders, sessionId);
+        await waitForTurnEnd(page, server.url, authHeaders, sessionId, ending);
 
         const usageRes = await page.request.fetch(
           `${server.url}/api/usage/sessions/${encodeURIComponent(sessionId)}`,
@@ -441,6 +456,16 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       expect(positiveRun.usage.contextUsage?.usedPercent).toBeGreaterThan(0);
       expect(positiveRun.usage.totals.inputTokens).toBe(140_000);
       expect(positiveRun.usage.totals.outputTokens).toBe(10_000);
+
+      expect(positiveRun.usage.usageComplete).toBe(true);
+
+      const cutRun = await createSessionAndRunTurn(
+        "usage-cut",
+        "claude-opus-4-6",
+        "[USAGE:cut] verify a turn that ends before its final usage",
+        "failed",
+      );
+      expect(cutRun.usage.usageComplete).toBe(false);
 
       await page.setViewportSize({ width: 1440, height: 900 });
       await authenticateAndVerifyHydration(page, uiOrigin, server.token, project.id);
@@ -511,7 +536,13 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       await expect(positiveReading).toHaveText(positiveExpected);
       await expect(positiveReading).toHaveAttribute("data-usage-status", "observed");
       await expect(page.getByTestId("details-cost")).toContainText("$0.42");
-      await expect(page.getByTestId("details-total-tokens")).toContainText("150k tok");
+      await expect(page.getByTestId("details-total-tokens")).toHaveText(/^150k tok/);
+
+      await page.goto(`${uiOrigin}/sessions/${encodeURIComponent(cutRun.sessionId)}`, {
+        waitUntil: "networkidle",
+      });
+      await openSessionDetailsOnce(page);
+      await expect(page.getByTestId("details-total-tokens")).toHaveText(/^(약 |~)150k tok/);
 
       expect(pageErrors).toEqual([]);
     } catch (err) {

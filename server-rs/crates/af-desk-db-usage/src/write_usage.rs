@@ -8,8 +8,131 @@ use af_protocol::providers::ProviderId;
 use af_desk_db_core::{DbError, DbHandle, normalize_provider_id, now_iso, with_write_tx};
 
 const SAME_RESET_MS: i64 = 120_000;
+const CACHE_READ_DISCOUNT: i64 = 10;
 
 pub use af_desk_db_core::UsageInitiatorKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageStage {
+    Running,
+    Cut,
+    Estimated,
+    #[default]
+    Confirmed,
+}
+
+impl UsageStage {
+    const fn is_provisional(self) -> bool {
+        !matches!(self, Self::Confirmed)
+    }
+
+    const fn is_turn_over(self) -> bool {
+        matches!(self, Self::Estimated | Self::Confirmed)
+    }
+
+    pub const fn or_estimated(self) -> Self {
+        match self {
+            Self::Confirmed => Self::Estimated,
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenCells {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    #[serde(default)]
+    pub cache_write_1h_tokens: i64,
+    pub reasoning_tokens: i64,
+}
+
+impl TokenCells {
+    fn zip(self, other: Self, each: impl Fn(i64, i64) -> i64) -> Self {
+        Self {
+            input_tokens: each(self.input_tokens, other.input_tokens),
+            output_tokens: each(self.output_tokens, other.output_tokens),
+            cache_read_tokens: each(self.cache_read_tokens, other.cache_read_tokens),
+            cache_write_tokens: each(self.cache_write_tokens, other.cache_write_tokens),
+            cache_write_1h_tokens: each(self.cache_write_1h_tokens, other.cache_write_1h_tokens),
+            reasoning_tokens: each(self.reasoning_tokens, other.reasoning_tokens),
+        }
+    }
+
+    pub fn plus(self, other: Self) -> Self {
+        self.zip(other, i64::saturating_add)
+    }
+
+    pub fn weighted(self) -> i64 {
+        self.input_tokens
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_read_tokens / CACHE_READ_DISCOUNT)
+    }
+
+    pub fn max_each(self, other: Self) -> Self {
+        self.zip(other, i64::max)
+    }
+
+    pub fn minus(self, earlier: Self) -> Self {
+        self.zip(earlier, |now, then| now.saturating_sub(then).max(0))
+    }
+
+    fn non_negative(self) -> Self {
+        self.max_each(Self::default())
+    }
+
+    pub fn context(self) -> i64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    pub fn total(self) -> i64 {
+        self.context().saturating_add(self.output_tokens)
+    }
+
+    fn cached_input(self) -> i64 {
+        self.input_tokens.saturating_add(self.cache_read_tokens)
+    }
+
+    fn reaches(self, earlier: Self) -> bool {
+        self.cached_input() >= earlier.cached_input() && self.output_tokens >= earlier.output_tokens
+    }
+
+    fn grown_from(self, base: Self) -> Self {
+        let input = self
+            .cached_input()
+            .saturating_sub(base.cached_input())
+            .max(0);
+        let cache_read = self
+            .cache_read_tokens
+            .saturating_sub(base.cache_read_tokens)
+            .clamp(0, input);
+        Self {
+            input_tokens: input - cache_read,
+            cache_read_tokens: cache_read,
+            ..self.minus(base)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThreadOrigin {
+    #[default]
+    Started,
+    Resumed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadTotal {
+    pub thread_id: String,
+    pub origin: ThreadOrigin,
+    pub total: TokenCells,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RecordTurnUsageInput {
@@ -41,6 +164,30 @@ pub struct RecordTurnUsageInput {
     pub started_at: Option<i64>,
     pub usage_observed: bool,
     pub initiator_kind: UsageInitiatorKind,
+    pub stage: UsageStage,
+    pub team_threads: Vec<ThreadTotal>,
+}
+
+impl RecordTurnUsageInput {
+    fn cells(&self) -> TokenCells {
+        TokenCells {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            cache_write_1h_tokens: self.cache_write_1h_tokens.unwrap_or(0),
+            reasoning_tokens: self.reasoning_tokens,
+        }
+        .non_negative()
+    }
+
+    fn set_cells(&mut self, cells: TokenCells) {
+        self.input_tokens = cells.input_tokens;
+        self.output_tokens = cells.output_tokens;
+        self.cache_read_tokens = cells.cache_read_tokens;
+        self.cache_write_tokens = cells.cache_write_tokens;
+        self.reasoning_tokens = cells.reasoning_tokens;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -245,24 +392,26 @@ pub struct CodexCumulativeContext {
     pub is_cumulative: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CumulativeTokenCounts {
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    reasoning_tokens: i64,
+enum ThreadBaseline {
+    #[default]
+    Known,
+    Missing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredCodexCumulativeState {
-    prev: CumulativeTokenCounts,
+    prev: TokenCells,
     last_turn_id: String,
-    last: CumulativeTokenCounts,
+    last: TokenCells,
     #[serde(default)]
     last_model: Option<String>,
+    #[serde(default)]
+    confirmed: Option<TokenCells>,
+    #[serde(default)]
+    baseline: ThreadBaseline,
 }
 
 fn load_codex_cumulative_state(
@@ -279,187 +428,236 @@ fn load_codex_cumulative_state(
     Ok(raw.and_then(|s| serde_json::from_str::<StoredCodexCumulativeState>(&s).ok()))
 }
 
-fn load_legacy_codex_prior_totals(
-    conn: &Connection,
-    session_id: &str,
-    exclude_turn_id: &str,
-    thread_id: &str,
-    provider: &str,
-) -> Result<CumulativeTokenCounts, DbError> {
-    conn.query_row(
-        "SELECT input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                reasoning_tokens
-         FROM usage_ledger
-         WHERE session_id = ?1 AND provider = ?4 AND source != 'bot' AND source != 'utility' AND turn_id != ?2
-         ORDER BY (thread_id = ?3) DESC, ts DESC, rowid DESC
-         LIMIT 1",
-        params![session_id, exclude_turn_id, thread_id.trim(), provider],
-        |r| {
-            Ok(CumulativeTokenCounts {
-                input_tokens: r.get::<_, i64>(0)?.max(0),
-                output_tokens: r.get::<_, i64>(1)?.max(0),
-                cache_read_tokens: r.get::<_, i64>(2)?.max(0),
-                cache_write_tokens: r.get::<_, i64>(3)?.max(0),
-                reasoning_tokens: r.get::<_, i64>(4)?.max(0),
-            })
-        },
-    )
-    .optional()
-    .map(Option::unwrap_or_default)
-    .map_err(DbError::from)
+fn same_model(stored: Option<&str>, now: &str) -> bool {
+    let named = |raw: &str| Some(raw.trim().to_ascii_lowercase()).filter(|name| !name.is_empty());
+    stored.and_then(named) == named(now)
 }
 
-fn non_neg_delta(cur: i64, base: i64) -> i64 {
-    cur.saturating_sub(base).max(0)
+fn codex_thread_key(turn: &RecordTurnUsageInput, thread_id: &str) -> String {
+    format!("codex_cum:{}:{thread_id}", turn.session_id.trim())
+}
+
+fn keep_codex_thread(
+    conn: &Connection,
+    key: &str,
+    state: &StoredCodexCumulativeState,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            key,
+            serde_json::to_string(state)?,
+            Utc::now().timestamp_millis()
+        ],
+    )?;
+    Ok(())
+}
+
+struct ThreadShare {
+    grown: TokenCells,
+    this_turn: TokenCells,
+    before: TokenCells,
+    baseline: ThreadBaseline,
+}
+
+fn advance_codex_thread(
+    conn: &Connection,
+    turn: &RecordTurnUsageInput,
+    thread: &ThreadTotal,
+) -> Result<ThreadShare, DbError> {
+    let turn_id = turn.turn_id.trim();
+    let flag_key = codex_thread_key(turn, &thread.thread_id);
+    let now = thread.total.non_negative();
+    let stored = load_codex_cumulative_state(conn, &flag_key)?;
+    let seen = stored.as_ref().map_or_else(TokenCells::default, |s| s.last);
+    let confirmed = stored.as_ref().and_then(|s| s.confirmed).unwrap_or(seen);
+    let earlier_in_turn = stored.as_ref().filter(|s| s.last_turn_id == turn_id);
+    let counted_again = earlier_in_turn.is_none()
+        && now == seen
+        && now.total() > 0
+        && stored
+            .as_ref()
+            .is_some_and(|s| !same_model(s.last_model.as_deref(), &turn.model));
+    if now == seen && earlier_in_turn.is_none() && !turn.stage.is_turn_over() {
+        return Ok(ThreadShare {
+            grown: TokenCells::default(),
+            this_turn: TokenCells::default(),
+            before: seen,
+            baseline: ThreadBaseline::Known,
+        });
+    }
+    let (last, base, confirmed) = if now.reaches(seen) && !counted_again {
+        (now, seen, confirmed)
+    } else if earlier_in_turn.is_some() {
+        (seen, seen, confirmed)
+    } else if now.reaches(confirmed) && !counted_again {
+        (now, confirmed, confirmed)
+    } else {
+        (now, TokenCells::default(), TokenCells::default())
+    };
+    let baseline = match (earlier_in_turn, &stored, thread.origin) {
+        (Some(earlier), _, _) => earlier.baseline,
+        (None, None, ThreadOrigin::Resumed) => ThreadBaseline::Missing,
+        (None, _, _) => ThreadBaseline::Known,
+    };
+    let prev = earlier_in_turn.map_or(base, |earlier| earlier.prev);
+    let next = StoredCodexCumulativeState {
+        prev,
+        last_turn_id: turn_id.to_string(),
+        last,
+        last_model: non_empty_trimmed(Some(&turn.model)),
+        confirmed: Some(if turn.stage.is_turn_over() {
+            last
+        } else {
+            confirmed
+        }),
+        baseline,
+    };
+    keep_codex_thread(conn, &flag_key, &next)?;
+    Ok(ThreadShare {
+        grown: last.grown_from(base),
+        this_turn: last.grown_from(prev),
+        before: prev,
+        baseline,
+    })
+}
+
+fn move_codex_thread_past_share(
+    conn: &Connection,
+    turn: &RecordTurnUsageInput,
+    ctx: &CodexCumulativeContext,
+) -> Result<(), DbError> {
+    let turn_id = turn.turn_id.trim();
+    let key = codex_thread_key(turn, ctx.codex_thread_id.trim());
+    let stored = load_codex_cumulative_state(conn, &key)?;
+    if stored.is_none() && ctx.is_resumed {
+        return Ok(());
+    }
+    let seen = stored.as_ref().map_or_else(TokenCells::default, |s| s.last);
+    let confirmed = stored.as_ref().and_then(|s| s.confirmed).unwrap_or(seen);
+    let earlier_in_turn = stored.as_ref().filter(|s| s.last_turn_id == turn_id);
+    let prev = earlier_in_turn.map_or(seen, |earlier| earlier.prev);
+    let last = prev.plus(turn.cells()).max_each(seen);
+    let next = StoredCodexCumulativeState {
+        prev,
+        last_turn_id: turn_id.to_string(),
+        last,
+        last_model: non_empty_trimmed(Some(&turn.model)),
+        confirmed: Some(if turn.stage.is_turn_over() {
+            last
+        } else {
+            confirmed
+        }),
+        baseline: earlier_in_turn.map_or(ThreadBaseline::Known, |earlier| earlier.baseline),
+    };
+    keep_codex_thread(conn, &key, &next)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LedgerRow {
+    Absent,
+    Provisional(TokenCells),
+    Confirmed(TokenCells),
+}
+
+impl LedgerRow {
+    fn load(conn: &Connection, turn: &RecordTurnUsageInput) -> Result<Self, DbError> {
+        let row = conn
+            .query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                        cache_write_1h_tokens, reasoning_tokens, provisional
+                 FROM usage_ledger WHERE session_id = ?1 AND turn_id = ?2",
+                params![turn.session_id.trim(), turn.turn_id.trim()],
+                |r| {
+                    let cells = TokenCells {
+                        input_tokens: r.get(0)?,
+                        output_tokens: r.get(1)?,
+                        cache_read_tokens: r.get(2)?,
+                        cache_write_tokens: r.get(3)?,
+                        cache_write_1h_tokens: r.get(4)?,
+                        reasoning_tokens: r.get(5)?,
+                    };
+                    Ok(if r.get::<_, i64>(6)? == 0 {
+                        Self::Confirmed(cells)
+                    } else {
+                        Self::Provisional(cells)
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or(Self::Absent))
+    }
+
+    const fn cells(self) -> Option<TokenCells> {
+        match self {
+            Self::Absent => None,
+            Self::Provisional(cells) | Self::Confirmed(cells) => Some(cells),
+        }
+    }
+
+    fn larger_until_over(self, stage: UsageStage, now: TokenCells) -> TokenCells {
+        match self {
+            Self::Provisional(kept) if !stage.is_turn_over() && kept.total() > now.total() => kept,
+            _ => now,
+        }
+    }
+}
+
+fn has_new_usage(input: &RecordTurnUsageInput, grown: TokenCells) -> bool {
+    grown.total() > 0 || grown.reasoning_tokens > 0 || input.reported_cost_usd.is_some()
 }
 
 fn apply_codex_cumulative_delta(
     conn: &Connection,
     input: &mut RecordTurnUsageInput,
     ctx: &CodexCumulativeContext,
+    row: LedgerRow,
 ) -> Result<bool, DbError> {
-    let tid = ctx.codex_thread_id.trim();
-    if tid.is_empty() {
-        let total = input.input_tokens.max(0)
-            + input.output_tokens.max(0)
-            + input.cache_read_tokens.max(0)
-            + input.cache_write_tokens.max(0)
-            + input.reasoning_tokens.max(0);
-        return Ok(total > 0 || input.reported_cost_usd.is_some() || input.usage_observed);
+    let thread_id = ctx.codex_thread_id.trim();
+    if thread_id.is_empty() || !ctx.is_cumulative {
+        if !thread_id.is_empty() {
+            move_codex_thread_past_share(conn, input, ctx)?;
+        }
+        let mut spent = input.cells();
+        for thread in &input.team_threads {
+            spent = spent.plus(advance_codex_thread(conn, input, thread)?.this_turn);
+        }
+        input.set_cells(row.larger_until_over(input.stage, spent));
+        input.stage = input.stage.or_estimated();
+        return Ok(has_new_usage(input, input.cells()) || input.usage_observed);
     }
-    let session_id = input.session_id.trim();
-    let turn_id = input.turn_id.trim();
-    let flag_key = format!("codex_cum:{session_id}:{tid}");
-    let cur = CumulativeTokenCounts {
-        input_tokens: input.input_tokens.max(0),
-        output_tokens: input.output_tokens.max(0),
-        cache_read_tokens: input.cache_read_tokens.max(0),
-        cache_write_tokens: input.cache_write_tokens.max(0),
-        reasoning_tokens: input.reasoning_tokens.max(0),
-    };
-    let stored = load_codex_cumulative_state(conn, &flag_key)?;
-    let mut baseline = if !ctx.is_resumed {
-        if let Some(ref state) = stored
-            && state.last_turn_id == turn_id
-        {
-            state.prev.clone()
+    let lead = ThreadTotal {
+        thread_id: thread_id.to_string(),
+        origin: if ctx.is_resumed {
+            ThreadOrigin::Resumed
         } else {
-            CumulativeTokenCounts::default()
-        }
-    } else if let Some(ref state) = stored {
-        if state.last_turn_id == turn_id {
-            state.prev.clone()
-        } else {
-            state.last.clone()
-        }
-    } else {
-        load_legacy_codex_prior_totals(
-            conn,
-            session_id,
-            turn_id,
-            &input.thread_id,
-            &normalize_ledger_provider(&input.provider),
-        )?
+            ThreadOrigin::Started
+        },
+        total: input.cells(),
     };
-    let (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last) = if ctx.is_cumulative {
-        let cur_raw_in = cur.input_tokens + cur.cache_read_tokens;
-        let base_raw_in = baseline.input_tokens + baseline.cache_read_tokens;
-        let cur_model = non_empty_trimmed(Some(&input.model));
-        let model_changed = stored.as_ref().is_some_and(|s| {
-            let prev = s
-                .last_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(str::to_ascii_lowercase);
-            let next = cur_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(str::to_ascii_lowercase);
-            prev != next
-        });
-        if ctx.is_resumed
-            && (cur_raw_in < base_raw_in
-                || cur.output_tokens < baseline.output_tokens
-                || (model_changed
-                    && cur_raw_in == base_raw_in
-                    && cur.output_tokens == baseline.output_tokens
-                    && (cur_raw_in > 0 || cur.output_tokens > 0)))
-        {
-            baseline = CumulativeTokenCounts::default();
+    let lead = advance_codex_thread(conn, input, &lead)?;
+    let mut grown = lead.grown;
+    let mut baseline = lead.baseline;
+    for thread in &input.team_threads {
+        let share = advance_codex_thread(conn, input, thread)?;
+        grown = grown.plus(share.grown);
+        if share.baseline == ThreadBaseline::Missing {
+            baseline = ThreadBaseline::Missing;
         }
-        let delta_raw_in = non_neg_delta(
-            cur_raw_in,
-            baseline.input_tokens + baseline.cache_read_tokens,
-        );
-        let delta_cr =
-            non_neg_delta(cur.cache_read_tokens, baseline.cache_read_tokens).min(delta_raw_in);
-        let delta_inp = delta_raw_in - delta_cr;
-        let delta_outp = non_neg_delta(cur.output_tokens, baseline.output_tokens);
-        let delta_cw = non_neg_delta(cur.cache_write_tokens, baseline.cache_write_tokens);
-        let delta_reas = non_neg_delta(cur.reasoning_tokens, baseline.reasoning_tokens);
-        let next_cache_read = baseline.cache_read_tokens.max(cur.cache_read_tokens);
-        let next_input = cur_raw_in.saturating_sub(next_cache_read).max(0);
-        let next_last = CumulativeTokenCounts {
-            input_tokens: next_input,
-            output_tokens: cur.output_tokens,
-            cache_read_tokens: next_cache_read,
-            cache_write_tokens: baseline.cache_write_tokens.max(cur.cache_write_tokens),
-            reasoning_tokens: baseline.reasoning_tokens.max(cur.reasoning_tokens),
-        };
-        (
-            delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last,
-        )
-    } else {
-        let next_last = CumulativeTokenCounts {
-            input_tokens: baseline.input_tokens + cur.input_tokens,
-            output_tokens: baseline.output_tokens + cur.output_tokens,
-            cache_read_tokens: baseline.cache_read_tokens + cur.cache_read_tokens,
-            cache_write_tokens: baseline.cache_write_tokens + cur.cache_write_tokens,
-            reasoning_tokens: baseline.reasoning_tokens + cur.reasoning_tokens,
-        };
-        (
-            cur.input_tokens,
-            cur.output_tokens,
-            cur.cache_read_tokens,
-            cur.cache_write_tokens,
-            cur.reasoning_tokens,
-            next_last,
-        )
-    };
-
-    let base_total = baseline.input_tokens
-        + baseline.output_tokens
-        + baseline.cache_read_tokens
-        + baseline.cache_write_tokens
-        + baseline.reasoning_tokens;
-    let next_state = StoredCodexCumulativeState {
-        prev: baseline,
-        last_turn_id: turn_id.to_string(),
-        last: next_last,
-        last_model: non_empty_trimmed(Some(&input.model)),
-    };
-    let encoded = serde_json::to_string(&next_state)?;
-    let updated_ms = Utc::now().timestamp_millis();
-    conn.execute(
-        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        params![flag_key, encoded, updated_ms],
-    )?;
-
-    input.input_tokens = delta_inp;
-    input.output_tokens = delta_outp;
-    input.cache_read_tokens = delta_cr;
-    input.cache_write_tokens = delta_cw;
-    input.reasoning_tokens = delta_reas;
-    let delta_total = delta_inp + delta_outp + delta_cr + delta_cw + delta_reas;
-    Ok(delta_total > 0
-        || input.reported_cost_usd.is_some()
-        || (input.usage_observed && (!ctx.is_resumed || !ctx.is_cumulative || base_total == 0)))
+    }
+    if !input.team_threads.is_empty() && input.last_context_tokens.is_none() {
+        input.last_context_tokens = Some(lead.this_turn.context());
+    }
+    if baseline == ThreadBaseline::Missing {
+        input.stage = input.stage.or_estimated();
+    }
+    let starts_from_zero = !ctx.is_resumed || lead.before == TokenCells::default();
+    let is_worth_a_row = has_new_usage(input, grown)
+        || row != LedgerRow::Absent
+        || (input.usage_observed && starts_from_zero);
+    input.set_cells(row.cells().unwrap_or_default().plus(grown));
+    Ok(is_worth_a_row)
 }
 
 fn resolve_turn_idle_gap_ms(
@@ -581,8 +779,9 @@ pub fn record_turn_usage_on_conn(
             reported_cost_usd, ts, updated_at,
             turn_kind, api_request_count, last_context_tokens,
             cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms,
-            prefix_sha256, peak_context_tokens, started_at, tokens_observed, initiator_kind
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+            prefix_sha256, peak_context_tokens, started_at, tokens_observed, initiator_kind,
+            provisional
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
             thread_id = excluded.thread_id,
             project_id = excluded.project_id,
@@ -608,7 +807,8 @@ pub fn record_turn_usage_on_conn(
             prefix_sha256 = COALESCE(excluded.prefix_sha256, usage_ledger.prefix_sha256),
             peak_context_tokens = COALESCE(excluded.peak_context_tokens, usage_ledger.peak_context_tokens),
             started_at = COALESCE(excluded.started_at, usage_ledger.started_at),
-            tokens_observed = excluded.tokens_observed",
+            tokens_observed = excluded.tokens_observed,
+            provisional = excluded.provisional",
         params![
             session_id,
             turn_id,
@@ -638,6 +838,7 @@ pub fn record_turn_usage_on_conn(
             started_at,
             i64::from(tokens_observed),
             input.initiator_kind.as_str(),
+            i64::from(input.stage.is_provisional()),
         ],
     )?;
     Ok(())
@@ -932,16 +1133,125 @@ fn record_turn_usage_with_delta_on_conn(
     usage: Option<RecordTurnUsageInput>,
     codex_cumulative: Option<CodexCumulativeContext>,
 ) -> Result<(), DbError> {
-    if let Some(mut usage_input) = usage {
-        let should_write = if let Some(ref ctx) = codex_cumulative {
-            apply_codex_cumulative_delta(tx, &mut usage_input, ctx)?
-        } else {
-            true
-        };
-        if should_write {
-            record_turn_usage_on_conn(tx, &usage_input)?;
-        }
+    let Some(mut usage) = usage else {
+        return Ok(());
+    };
+    let row = LedgerRow::load(tx, &usage)?;
+    let is_confirmed = matches!(row, LedgerRow::Confirmed(_));
+    if usage.stage == UsageStage::Running && is_confirmed {
+        return Ok(());
     }
+    let should_write = match &codex_cumulative {
+        Some(ctx) => apply_codex_cumulative_delta(tx, &mut usage, ctx, row)?,
+        None => {
+            usage.set_cells(row.larger_until_over(usage.stage, usage.cells()));
+            true
+        }
+    };
+    if should_write {
+        record_turn_usage_on_conn(tx, &usage)?;
+    }
+    Ok(())
+}
+
+pub fn usage_open_turn_key_prefix(session_id: Option<&str>) -> String {
+    match session_id {
+        Some(session_id) => format!("usage_open_turn:{session_id}:"),
+        None => "usage_open_turn:".to_string(),
+    }
+}
+
+pub fn usage_open_turn_key(session_id: &str, turn_id: &str) -> String {
+    format!("{}{turn_id}", usage_open_turn_key_prefix(Some(session_id)))
+}
+
+pub fn move_running_usage_on_conn(
+    tx: &Connection,
+    session_id: &str,
+    from_turn_id: &str,
+    to_turn_id: &str,
+) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE OR REPLACE usage_ledger SET turn_id = ?3
+         WHERE session_id = ?1 AND turn_id = ?2 AND provisional = 1",
+        params![session_id, from_turn_id, to_turn_id],
+    )?;
+    tx.execute(
+        "UPDATE OR REPLACE desk_flags SET key = ?2 WHERE key = ?1",
+        params![
+            usage_open_turn_key(session_id, from_turn_id),
+            usage_open_turn_key(session_id, to_turn_id)
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveredUsage {
+    AtLeast(TokenCells),
+    Threads {
+        totals: Vec<ThreadTotal>,
+        turn: Option<TokenCells>,
+    },
+}
+
+pub fn recover_cut_turn_usage_on_conn(
+    tx: &Connection,
+    mut turn: RecordTurnUsageInput,
+    recovered: &RecoveredUsage,
+) -> Result<(), DbError> {
+    turn.stage = UsageStage::Cut;
+    let row = LedgerRow::load(tx, &turn)?;
+    if matches!(row, LedgerRow::Confirmed(_)) {
+        return Ok(());
+    }
+    let counted = row.cells().unwrap_or_default();
+    let cells = match recovered {
+        RecoveredUsage::AtLeast(cells) => {
+            if cells.total() > counted.total() {
+                *cells
+            } else {
+                counted
+            }
+        }
+        RecoveredUsage::Threads {
+            totals,
+            turn: whole,
+        } => {
+            let mut sum = counted;
+            for thread in totals {
+                sum = sum.plus(advance_codex_thread(tx, &turn, thread)?.grown);
+            }
+            whole.unwrap_or(sum)
+        }
+    };
+    if cells.total() == 0 {
+        return Ok(());
+    }
+    if row == LedgerRow::Absent {
+        turn.set_cells(cells);
+        turn.cache_write_1h_tokens = Some(cells.cache_write_1h_tokens);
+        return record_turn_usage_on_conn(tx, &turn);
+    }
+    tx.execute(
+        "UPDATE usage_ledger
+         SET input_tokens = ?3, output_tokens = ?4, cache_read_tokens = ?5,
+             cache_write_tokens = ?6, cache_write_1h_tokens = ?7,
+             cache_write_5m_tokens = CASE WHEN cache_write_5m_tokens + cache_write_1h_tokens > 0
+                                          THEN MAX(?6 - ?7, 0) ELSE 0 END,
+             reasoning_tokens = ?8, tokens_observed = 1
+         WHERE session_id = ?1 AND turn_id = ?2",
+        params![
+            turn.session_id.trim(),
+            turn.turn_id.trim(),
+            cells.input_tokens,
+            cells.output_tokens,
+            cells.cache_read_tokens,
+            cells.cache_write_tokens,
+            cells.cache_write_1h_tokens,
+            cells.reasoning_tokens,
+        ],
+    )?;
     Ok(())
 }
 

@@ -40,6 +40,8 @@ mod personal_browser_read;
 mod personal_calendar_create;
 #[path = "s8_bundle_2/personal_reply_send.rs"]
 mod personal_reply_send;
+#[path = "s8_bundle_2/pm_team_usage_e2e.rs"]
+mod pm_team_usage_e2e;
 #[path = "s8_bundle_2/policy_reject_and_protected_path_e2e.rs"]
 mod policy_reject_and_protected_path_e2e;
 #[path = "s8_bundle_2/provider_cli_update_e2e.rs"]

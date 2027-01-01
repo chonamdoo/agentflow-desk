@@ -248,9 +248,6 @@ pub async fn spawn_boot_reconcile_when_normal(db: Arc<DeskDb>, state: Arc<Sessio
             return;
         }
     };
-    if rows.is_empty() {
-        return;
-    }
     tokio::spawn(async move {
         while state.current_host_mode() != af_protocol::host_mode::HostMode::Normal {
             let Some(mut shutdown) = state.subscribe_shutdown() else {
@@ -269,6 +266,7 @@ pub async fn spawn_boot_reconcile_when_normal(db: Arc<DeskDb>, state: Arc<Sessio
             }
         }
         reconcile_boot_records(&db, rows).await;
+        crate::cut_turn_usage::recover_cut_turns(&db, None).await;
     });
 }
 

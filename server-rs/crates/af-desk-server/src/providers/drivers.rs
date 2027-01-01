@@ -60,8 +60,8 @@ use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirs};
 use crate::providers::tool_calls::named_tool_approval_kind;
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
-    ProviderError, StartupTimeout, StreamDialect, SupportedProvider, TurnExecutionEvidence,
-    TurnExecutionEvidenceSink, TurnTransport,
+    ProviderError, ProviderSession, StartupTimeout, StreamDialect, SupportedProvider,
+    TurnExecutionEvidence, TurnExecutionEvidenceSink, TurnTransport,
 };
 use crate::runtime_state::ExecEnvState;
 use crate::setup_status::{ProbeRules, probe_executable};
@@ -1269,7 +1269,7 @@ where
             let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
             cli_err.usage = usage
                 .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()))
-                .map(Box::new);
+                .map(|usage| Box::new(usage.cut_off()));
             return Err(cli_err);
         }
         Ok(Err(err)) => {
@@ -1302,7 +1302,11 @@ where
                         format!("Failed waiting on provider CLI: {err}"),
                     )
                 };
-            cli_err.usage = usage_sink.lock().ok().and_then(|g| g.clone()).map(Box::new);
+            cli_err.usage = usage_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|usage| Box::new(usage.cut_off()));
             return Err(cli_err);
         }
         Err(_) => {
@@ -1317,7 +1321,11 @@ where
                 "turn_timeout",
                 format!("Turn timed out after {}s", timeout.as_secs()),
             );
-            cli_err.usage = usage_sink.lock().ok().and_then(|g| g.clone()).map(Box::new);
+            cli_err.usage = usage_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|usage| Box::new(usage.cut_off()));
             return Err(cli_err);
         }
     };
@@ -1758,6 +1766,11 @@ fn observe_claude_value_evidence(val: &Value, evidence: &mut TurnExecutionEviden
         return;
     };
     evidence.claude_permission.observe(val);
+    if obj.get("type").and_then(Value::as_str) == Some("system")
+        && obj.get("subtype").and_then(Value::as_str) == Some("init")
+    {
+        evidence.provider_session = ProviderSession::named(obj.get("session_id"));
+    }
     if obj.get("type").and_then(Value::as_str) == Some("stream_event") {
         if let Some(inner) = obj.get("event") {
             observe_claude_stream_event_evidence(inner, evidence);
@@ -1835,6 +1848,9 @@ fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidenc
     let Some(obj) = val.as_object() else {
         return;
     };
+    if obj.get("type").and_then(Value::as_str) == Some("thread.started") {
+        evidence.provider_session = ProviderSession::named(obj.get("thread_id"));
+    }
     if let Some(item) = obj.get("item") {
         if item.is_object() {
             match item.get("type").and_then(Value::as_str) {

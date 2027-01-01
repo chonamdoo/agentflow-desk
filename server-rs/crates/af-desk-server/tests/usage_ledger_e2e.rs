@@ -3537,6 +3537,7 @@ async fn usage_report_includes_utility_rows_and_preserves_conversation_metadata(
                 started_at: None,
                 usage_observed: true,
                 initiator_kind: af_desk_db::UsageInitiatorKind::Agent,
+                ..Default::default()
             },
         )?;
         record_turn_usage_on_conn(
@@ -3570,6 +3571,7 @@ async fn usage_report_includes_utility_rows_and_preserves_conversation_metadata(
                 started_at: None,
                 usage_observed: true,
                 initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
+                ..Default::default()
             },
         )?;
         Ok(())

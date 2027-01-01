@@ -649,6 +649,7 @@ pub async fn record_auxiliary_usage_best_effort(
             started_at: Some(started_at),
             usage_observed,
             initiator_kind,
+            ..Default::default()
         };
         d.with_write_tx(|tx| record_turn_usage_on_conn(tx, &input))
     })

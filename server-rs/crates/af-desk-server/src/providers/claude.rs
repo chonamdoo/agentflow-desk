@@ -9,9 +9,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 pub use crate::cli_output::extract_claude_or_agy_tool_events;
+use af_desk_db::TokenCells;
+
 use crate::cli_turn_types::{
-    CliUsageSnapshot, CountedResultUsage, ParsedCliOutput, SessionCostSpan, SessionCostTotal,
-    ToolProfile, TurnPermissionPolicy,
+    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, StreamSpeaker,
+    ToolProfile, TurnPermissionPolicy, UsageReport,
 };
 use crate::model_discovery::{
     ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env, non_empty_str,
@@ -3054,6 +3056,22 @@ fn apply_claude_message_usage_record(
                     Some(metrics.cache_write_1h_tokens.unwrap_or(0) + w1h);
             }
         }
+        metrics.stream_usage.count(
+            if is_sidechain {
+                StreamSpeaker::Teammate
+            } else {
+                StreamSpeaker::Leader
+            },
+            msg_id.as_deref(),
+            TokenCells {
+                input_tokens: inp,
+                output_tokens: out,
+                cache_read_tokens: cr,
+                cache_write_tokens: effective_cw,
+                cache_write_1h_tokens: w1h,
+                reasoning_tokens: reas,
+            },
+        );
         if saw_result {
             (0, 0, 0, 0, 0)
         } else if let Some(id) = msg_id {
@@ -3081,7 +3099,9 @@ fn apply_claude_message_usage_record(
             (inp, out, cr, effective_cw, reas)
         }
     };
-    if !saw_result {
+    if saw_result {
+        snapshot.report = UsageReport::SoFar;
+    } else {
         snapshot.input_tokens = snapshot.input_tokens.saturating_add(delta_inp);
         snapshot.output_tokens = snapshot.output_tokens.saturating_add(delta_out);
         snapshot.cache_read_tokens = snapshot.cache_read_tokens.saturating_add(delta_cr);
@@ -3300,7 +3320,7 @@ fn count_claude_usage_since_last_result(res: &Value, snapshot: &mut CliUsageSnap
         total.cache_write_1h_tokens += count("cacheCreationEphemeral1hInputTokens");
     }
     snapshot.cache_metrics_mut().counted_result_usage = Some(total);
-    if total == CountedResultUsage::default() {
+    if total == TokenCells::default() {
         return;
     }
     snapshot.input_tokens = total.input_tokens;
@@ -3356,6 +3376,10 @@ pub fn ingest_claude_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_res
         *saw_result = true;
         apply_claude_result_object(val, snapshot);
         count_claude_usage_since_last_result(val, snapshot);
+        if let Some(metrics) = snapshot.cache_metrics.as_deref_mut() {
+            metrics.stream_usage.close_result();
+        }
+        snapshot.report = UsageReport::Final;
     } else if !*saw_result && ev_type != Some("system") && has_usage_fields {
         apply_claude_result_object(val, snapshot);
     }

@@ -39,8 +39,8 @@ use crate::cli_output::{
 };
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
-    ProviderCliOutput, TeamResults, ToolProfile, TurnPermissionPolicy, TurnReply,
-    UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
+    ProviderCliOutput, TeamResults, ToolProfile, TurnPermissionPolicy, TurnReply, UsagePrecision,
+    UsageReport, UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::acp_tool_calls::AcpToolCallReader;
@@ -55,8 +55,9 @@ use crate::providers::login_dirs::LoginDirs;
 use crate::providers::team_records::TEAM_POLL_INTERVAL;
 use crate::providers::{
     ExternalMcpAttachment, ModelOrchestrationQuery, ObservedNativeOrchestrationSignal,
-    OrchestrationTransport, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
-    SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
+    OrchestrationTransport, ProviderError, ProviderSession, ReadOnlyMcpAttachment,
+    SessionWorkItemsMcpAttachment, SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence,
+    TurnExecutionEvidenceSink,
 };
 use crate::tool_approvals::{
     CliPatience, LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext,
@@ -2222,6 +2223,7 @@ struct TurnState<F> {
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
     team: TeamWatch,
+    record_root: Option<PathBuf>,
     permission_rpcs: Vec<(Value, PermissionRpcState)>,
     waiting_approvals: FuturesUnordered<ApprovalWait>,
     waiting_tool_calls: Vec<WaitingToolCall>,
@@ -2298,6 +2300,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_approval: None,
             last_permission_denied_by_user: false,
             team: TeamWatch::Off,
+            record_root: None,
             permission_rpcs: Vec::new(),
             waiting_approvals: FuturesUnordered::new(),
             waiting_tool_calls: Vec::new(),
@@ -3362,6 +3365,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn absorb_usage_update(&mut self, update: &Value) {
+        if let Some(so_far) = update.pointer("/_meta/antigravity/turnUsage") {
+            self.absorb_turn_usage(so_far);
+            self.publish_usage();
+        }
         let Some(cost) = update.get("cost") else {
             return;
         };
@@ -3389,6 +3396,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let Some(usage) = result.get("usage").filter(|usage| usage.is_object()) else {
             return;
         };
+        self.absorb_turn_usage(usage);
+        self.usage.report = UsageReport::Final;
+        self.record_evidence(|ev| ev.absorb_usage(&self.usage));
+        self.publish_usage();
+    }
+
+    fn absorb_turn_usage(&mut self, usage: &Value) {
         let inp_opt = json_i64_field_opt(usage, &["inputTokens", "input_tokens"]);
         let out_opt = json_i64_field_opt(usage, &["outputTokens", "output_tokens"]);
         let reas_opt = json_i64_field_opt(usage, &["thoughtTokens", "reasoning_tokens"]);
@@ -3409,8 +3423,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         self.usage.cache_write_tokens = cw_opt.unwrap_or(0);
         self.usage.acp_session_id = self.session_id.clone();
         self.usage.acp_is_resumed = self.resumed_session;
-        self.record_evidence(|ev| ev.absorb_usage(&self.usage));
-        self.publish_usage();
+    }
+
+    fn team_usage_precision(&self) -> UsagePrecision {
+        match (&self.team, self.asked_for) {
+            (TeamWatch::Watching(team), _) => team.usage_precision(),
+            (TeamWatch::Off | TeamWatch::Ready { .. }, AskedFor::Team) => {
+                UsagePrecision::Approximate
+            }
+            (TeamWatch::Off | TeamWatch::Ready { .. }, AskedFor::Answer) => UsagePrecision::Exact,
+        }
     }
 
     fn publish_usage(&self) {
@@ -3423,7 +3445,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn usage_snapshot(&self) -> Option<CliUsageSnapshot> {
-        self.usage.has_usage().then(|| self.usage.clone())
+        self.usage.has_usage().then(|| CliUsageSnapshot {
+            precision: self.team_usage_precision(),
+            ..self.usage.clone()
+        })
     }
 
     fn attach_usage(&self, mut error: CliTurnError) -> CliTurnError {
@@ -5128,6 +5153,12 @@ where
         "prompt": prompt_blocks,
     });
     state.capture_updates = true;
+    state.record_evidence(|ev| {
+        ev.provider_session = Some(ProviderSession {
+            id: opened.session_id.clone(),
+            record_root: state.record_root.clone(),
+        });
+    });
     state.watch_team(&opened.session_id);
     let result = match conn.send_request("session/prompt", prompt_params).await {
         Ok(prompt_id) => {
@@ -6320,6 +6351,7 @@ where
     {
         state.asked_for = AskedFor::Team;
     }
+    state.record_root = team_brain.clone();
     if let Some(live) = request.live_progress {
         if let Some(brain) = team_brain {
             state.team = TeamWatch::Ready {

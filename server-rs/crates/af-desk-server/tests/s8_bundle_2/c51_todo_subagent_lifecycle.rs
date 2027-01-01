@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TEST_TOKEN: &str = "c51-todo-subagent-test-token-1746";
 
-fn unique_temp_dir(label: &str) -> PathBuf {
+pub(super) fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -29,7 +29,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn migrations_dir() -> PathBuf {
+pub(super) fn migrations_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../af-desk-db/migrations")
         .canonicalize()
@@ -37,7 +37,7 @@ fn migrations_dir() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn write_executable(path: &Path, body: &str) {
+pub(super) fn write_executable(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     fs::write(path, body).expect("write script");
@@ -46,7 +46,7 @@ fn write_executable(path: &Path, body: &str) {
     fs::set_permissions(path, perms).expect("chmod");
 }
 
-async fn http_req(
+pub(super) async fn http_req(
     port: u16,
     method: Method,
     path: &str,
@@ -1805,7 +1805,7 @@ async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Chil
 }
 
 #[cfg(unix)]
-async fn spawn_subagent_server_with_env(
+pub(super) async fn spawn_subagent_server_with_env(
     root: &Path,
     cli: &Path,
     extra_env: &[(&str, &str)],
@@ -1842,7 +1842,7 @@ async fn spawn_subagent_server_with_env(
 }
 
 #[cfg(unix)]
-async fn shutdown_subagent_server(child: &mut tokio::process::Child) {
+pub(super) async fn shutdown_subagent_server(child: &mut tokio::process::Child) {
     let pid = child.id().expect("server pid");
     let term = std::process::Command::new("/bin/kill")
         .args(["-TERM", &pid.to_string()])

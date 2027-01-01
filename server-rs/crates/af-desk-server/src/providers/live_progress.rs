@@ -16,6 +16,7 @@ use crate::providers::StreamDialect;
 
 use super::stream_tool_calls::StreamToolCalls;
 use super::team_records::TeamRecordRef;
+use super::team_usage::MemberUsage;
 use super::tool_calls::NormalizedToolCall;
 
 const MAX_ID_CHARS: usize = 200;
@@ -455,6 +456,7 @@ pub struct SubagentMember {
     pub lead: Option<String>,
     pub record_id: Option<String>,
     pub record: Option<TeamRecordRef>,
+    pub usage: MemberUsage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1869,6 +1871,7 @@ impl LiveProgressParser {
                     lead: lead.clone(),
                     record_id: None,
                     record: None,
+                    usage: MemberUsage::Unread,
                 }),
             });
         }

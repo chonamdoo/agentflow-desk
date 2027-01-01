@@ -13,7 +13,7 @@ use af_desk_db::rooms::{
 };
 use af_desk_db::validation::truncate_utf8_bytes;
 use af_desk_db::write::{new_uuid, now_millis};
-use af_desk_db::{DbError, DeskDb, UsageInitiatorKind};
+use af_desk_db::{DbError, DeskDb, UsageInitiatorKind, UsageStage};
 use af_redact::{
     RedactedText, SecretVerdict, inspect_chat_markdown_for_persistence,
     redact_sensitive_text_untruncated, redacted_marker, strip_untrusted_control_and_bidi_chars,
@@ -50,7 +50,7 @@ use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ToolProfile,
     UsagePersistenceTarget, UsageSnapshotSink, compute_static_prefix_sha256,
     current_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
-    resolve_agy_env_for_session, usage_total_tokens,
+    resolve_agy_env_for_session, stage_of_error, usage_total_tokens,
 };
 
 pub(crate) use crate::bot_shared::ROOM_RESPONSE_GUIDANCE;
@@ -1796,6 +1796,7 @@ async fn persist_room_pass_usage(
     snapshot: Option<&CliUsageSnapshot>,
     prefix_sha256: Option<&str>,
     started_at: Option<i64>,
+    stage: UsageStage,
 ) {
     if snapshot.is_none() {
         return;
@@ -1832,6 +1833,7 @@ async fn persist_room_pass_usage(
             started_at,
         },
         snapshot,
+        stage,
     )
     .await;
 }
@@ -3292,6 +3294,7 @@ async fn run_room_cli_pass(
                 last_usage.as_ref(),
                 prefix_sha256.as_deref(),
                 Some(started_at_ms),
+                UsageStage::Cut,
             )
             .await;
             record_partial_chain_tokens(params, last_usage.as_ref()).await;
@@ -3306,6 +3309,7 @@ async fn run_room_cli_pass(
                 last_usage.as_ref(),
                 prefix_sha256.as_deref(),
                 Some(started_at_ms),
+                UsageStage::Cut,
             )
             .await;
             record_partial_chain_tokens(params, last_usage.as_ref()).await;
@@ -3347,6 +3351,7 @@ async fn run_room_cli_pass(
                     out.usage.as_ref(),
                     prefix_sha256.as_deref(),
                     Some(started_at_ms),
+                    UsageStage::Confirmed,
                 )
                 .await;
                 let tokens_used = out
@@ -3409,6 +3414,7 @@ async fn run_room_cli_pass(
                     fallback.as_ref(),
                     prefix_sha256.as_deref(),
                     Some(started_at_ms),
+                    stage_of_error(fallback.as_ref()),
                 )
                 .await;
                 let tokens_used = fallback

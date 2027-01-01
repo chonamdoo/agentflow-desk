@@ -1019,6 +1019,10 @@ impl ServerState {
                     notify_db,
                 )
                 .await;
+                let usage_db = Arc::clone(notify_db);
+                tokio::spawn(async move {
+                    crate::cut_turn_usage::recover_cut_turns(&usage_db, None).await;
+                });
                 crate::routes_batch3::mobile_parity::spawn_push_dispatcher(
                     Arc::clone(notify_db),
                     Arc::clone(&batch2_state),

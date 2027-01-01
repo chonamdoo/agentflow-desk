@@ -1274,6 +1274,7 @@ pub struct UsageSessionSummary {
     pub session_id: String,
     pub totals: TokenCountsSummary,
     pub turns: i64,
+    pub usage_complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_turn_context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -39,6 +39,7 @@ pub use af_desk_factory::computer_use;
 pub use af_desk_factory::config;
 pub use af_desk_factory::conversation_grounding;
 pub use af_desk_factory::conversation_recall;
+pub use af_desk_factory::cut_turn_usage;
 pub use af_desk_factory::decision_evidence;
 pub use af_desk_factory::decision_grounding;
 pub use af_desk_factory::decision_grounding_scalars;

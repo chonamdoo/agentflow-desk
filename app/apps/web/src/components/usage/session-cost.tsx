@@ -87,11 +87,19 @@ export function SessionCostText({
   );
 }
 
-function totalTokensText(totals: UsageTotals): string {
+function totalTokensText({ totals, usageComplete }: SessionUsage): string {
   if (areTokensUnknown(totals.totalTokens, totals.unknownTokenTurns)) {
     return translateCurrent("usage.cost.tokensUnknown");
   }
-  return `${tokens(totals.totalTokens)} tok`;
+  const count = `${tokens(totals.totalTokens)} tok`;
+  return usageComplete === false ? translateCurrent("usage.cost.approximate", { count }) : count;
+}
+
+function tokenLines(usage: SessionUsage): string[] {
+  const parts = tokenPartLines(usage.totals);
+  return usage.usageComplete === false
+    ? [...parts, translateCurrent("usage.cost.approximateReason")]
+    : parts;
 }
 
 function tokenPartLines(totals: UsageTotals): string[] {
@@ -130,9 +138,10 @@ export function SessionTotalTokensText({
     <span
       data-testid="details-total-tokens"
       className="tabular-nums"
-      title={tokenPartLines(t).join(" · ")}
+      title={tokenLines(data).join(" · ")}
     >
-      {totalTokensText(t)} · {t.turns} {tr(t.turns === 1 ? "usage.cost.turn" : "usage.cost.turns")}
+      {totalTokensText(data)} · {t.turns}{" "}
+      {tr(t.turns === 1 ? "usage.cost.turn" : "usage.cost.turns")}
     </span>
   );
 }
@@ -162,12 +171,12 @@ export function SessionCostChip({
           <Coins className="size-3 shrink-0" />
           <span className="hidden text-foreground/90 @[32rem]:inline">{costLabel(data)}</span>
           <span className="hidden text-muted-foreground/60 @[32rem]:inline">·</span>
-          {totalTokensText(t)}
+          {totalTokensText(data)}
         </span>
       </TooltipTrigger>
       <TooltipContent className="space-y-1 text-2xs">
         <div className="font-medium">{costHeading(data)}</div>
-        {tokenPartLines(t).map((line) => (
+        {tokenLines(data).map((line) => (
           <div key={line} className="tabular-nums">
             {line}
           </div>
