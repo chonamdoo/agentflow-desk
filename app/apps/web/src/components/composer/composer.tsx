@@ -114,7 +114,6 @@ export function Composer({
   toolItems,
   pinnedBanner,
   followup,
-  footer,
   focusOnMount,
   newConversation = false,
   running = false,
@@ -135,7 +134,6 @@ export function Composer({
   toolItems?: ReactNode;
   pinnedBanner?: ReactNode;
   followup?: FollowupControl;
-  footer?: ReactNode;
   focusOnMount?: boolean;
   newConversation?: boolean;
   running?: boolean;
@@ -344,7 +342,6 @@ export function Composer({
           />
         ) : undefined
       }
-      footer={footer}
       menu={
         <>
           {suggestions.open && (

@@ -176,11 +176,6 @@ touchTest(
       }
     }
     await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
-    const footer = page.locator(".message-footer");
-    const outer = await requireBox(box, "composer");
-    const strip = await requireBox(footer, "workspace");
-    expect(strip.y).toBeCloseTo(outer.y + outer.height, 1);
-    expect(strip.width).toBeCloseTo(outer.width, 1);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(input).toBeFocused();
     await expectComposerValue(input, "/초안 그대로 @");
