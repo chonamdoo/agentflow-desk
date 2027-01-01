@@ -3861,21 +3861,19 @@ impl BotsDb<'_> {
                 )?;
                 append_event_on_conn(tx, None, "bot.run.created", &event_payload)?;
                 if resolved_routine_id.is_some() {
-                    if effective_state == "QUEUED" {
-                        let saved_input = json!({
-                            "prompt": prompt,
-                            "deepDrill": explicit_deep_drill,
-                            "workflowId": resolved_workflow_id,
-                            "triggerSource": trigger_source,
-                            "initiatorKind": initiator_kind.as_str(),
-                        });
-                        if let Ok(encoded) = serde_json::to_string(&saved_input) {
-                            tx.execute(
-                                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
-                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                                params![format!("routine_run_input:{run_id}"), encoded, now],
-                            )?;
-                        }
+                    let saved_input = json!({
+                        "prompt": prompt,
+                        "deepDrill": explicit_deep_drill,
+                        "workflowId": resolved_workflow_id,
+                        "triggerSource": trigger_source,
+                        "initiatorKind": initiator_kind.as_str(),
+                    });
+                    if let Ok(encoded) = serde_json::to_string(&saved_input) {
+                        tx.execute(
+                            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                            params![format!("routine_run_input:{run_id}"), encoded, now],
+                        )?;
                     }
                     let schedule_action = if effective_state == "QUEUED" {
                         "routine_run_queued"
@@ -4005,6 +4003,10 @@ impl BotsDb<'_> {
                     "UPDATE bot_run_steps SET state = ?2, ended_at = COALESCE(ended_at, ?3) \
                      WHERE run_id = ?1 AND ended_at IS NULL",
                     params![run_id, step_state, now],
+                )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [format!("routine_run_input:{run_id}")],
                 )?;
                 let bot_event_type = match target_state {
                     "DONE" => "bot.run.completed",
@@ -7214,6 +7216,11 @@ impl BotsDb<'_> {
                      WHERE workflow_run_id = ?1 AND state IN ('queued', 'dispatched')",
                     params![rid, now],
                 )?;
+                crate::bot_restart_continue::close_pending_for_workflow_run_on_conn(
+                    tx,
+                    &rid,
+                    crate::bot_restart_continue::BotRestartContinueReason::Stopped,
+                )?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -8287,6 +8294,14 @@ impl BotsDb<'_> {
                         now,
                     )?;
                 }
+                if new_disabled {
+                    crate::bot_restart_continue::close_pending_for_routine_on_conn(
+                        tx,
+                        &bid,
+                        &resolved,
+                        crate::bot_restart_continue::BotRestartContinueReason::Stopped,
+                    )?;
+                }
                 let next_state = if new_disabled { "paused" } else { "enabled" };
                 if precheck_changed {
                     tx.execute(
@@ -8916,9 +8931,10 @@ impl BotsDb<'_> {
                     count += 1;
                     if let crate::bot_restart_continue::RoutineBootResolution::Interrupted {
                         was_precheck,
-                        resumed_run_id: _,
+                        resumed_run_id,
                     } = resolution
                         && !was_precheck
+                        && resumed_run_id.is_none()
                     {
                         crate::routine_failure_notice::notify_on_conn(
                             tx,
@@ -12183,10 +12199,6 @@ fn promote_queued_run_on_conn(
     if changed == 0 {
         return Ok(false);
     }
-    conn.execute(
-        "DELETE FROM desk_flags WHERE key = ?1",
-        params![format!("routine_run_input:{run_id}")],
-    )?;
     conn.execute(
         "UPDATE bot_run_steps SET state = 'gated', started_at = ?2 \
          WHERE run_id = ?1 AND state = 'planned'",

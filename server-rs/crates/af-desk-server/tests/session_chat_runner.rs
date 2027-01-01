@@ -5335,6 +5335,9 @@ for line in sys.stdin:
     );
 
     drop(srv);
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn bot_restart_fake_cli_script(root: &Path) -> String {
     format!(
         r#"#!/bin/sh
@@ -5472,9 +5475,27 @@ async fn a_cut_bot_reply_continues_once_after_force_kill_restart() {
                     .optional()?)
             })
             .expect("query resumed bot message");
-        if let Some((_, phase)) = resumed
+        if let Some((resumed_mid, phase)) = resumed
             && phase == "done"
         {
+            let pending_is_final: Option<i64> = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT json_extract(payload, '$.isFinal') FROM events \
+                         WHERE type = 'bot.chat.message' \
+                           AND json_extract(payload, '$.messageId') = ?1 \
+                           AND json_extract(payload, '$.phase') = 'pending' \
+                         ORDER BY seq ASC LIMIT 1",
+                        [&resumed_mid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("read pending event isFinal");
+            assert_eq!(
+                pending_is_final,
+                Some(0),
+                "resumed pending event must carry isFinal = false"
+            );
             let user_count: i64 = db
                 .with_conn(|conn| {
                     Ok(conn.query_row(
@@ -5595,6 +5616,12 @@ async fn a_cut_routine_run_restarts_once_without_duplicate_message_intake() {
                 .expect("resumed count");
             assert_eq!(resumed_count, 1);
             assert_eq!(count_bot_cli_calls(&root), 1);
+            let first_input = fs::read_to_string(root.join("calls").join("1")).expect("call 1");
+            assert!(
+                first_input.contains("This is an automatic notice from the server"),
+                "resumed routine prompt must carry duplicate-avoidance notice: {first_input}"
+            );
+            assert!(first_input.contains("daily digest"), "{first_input}");
             break;
         }
         assert!(
@@ -5619,7 +5646,7 @@ async fn bot_restart_blocks_external_effects_done_failed_routines_user_stop_and_
         &bot_restart_fake_cli_script(&root),
     );
 
-    let (done_run, failed_run, ext_run, mcp_mid, settled_mid, stopped_mid, pending_off_mid) = {
+    let (done_run, failed_run, ext_run, mcp_mid, settled_mid, stopped_mid) = {
         let db = open_bot_restart_db(&root);
         db.create_bot(&json!({
             "botId": "bot-guard",
@@ -5762,32 +5789,6 @@ async fn bot_restart_blocks_external_effects_done_failed_routines_user_stop_and_
         db.stop_open_bot_conversation_turns("bot-guard", "conv-g-stop")
             .expect("stop turn");
 
-        let off_msg = db
-            .upsert_bot_chat_turn_with_initial_content(
-                "bot-guard",
-                &json!({ "conversationId": "conv-g-off", "content": "off" }),
-                Some("pending"),
-            )
-            .expect("off msg");
-        let pending_off_mid = off_msg["assistantMessage"]["messageId"]
-            .as_str()
-            .expect("mid")
-            .to_string();
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE bot_chat_messages SET phase = 'failed', reason_code = 'orphaned_on_boot' WHERE message_id = ?1",
-                [&pending_off_mid],
-            )?;
-            conn.execute(
-                "INSERT INTO bot_restart_continues
-                 (kind, cut_id, resumed_id, bot_id, conversation_id, routine_id, state, reason, starts, provider, account_id, estop_epoch, created_at_ms)
-                 VALUES ('bot_message', ?1, NULL, 'bot-guard', 'conv-g-off', NULL, 'pending', NULL, 0, 'claude', NULL, 0, 1000)",
-                [&pending_off_mid],
-            )?;
-            Ok(())
-        })
-        .expect("seed pending row for class b off");
-
         (
             done_run,
             failed_run,
@@ -5795,11 +5796,10 @@ async fn bot_restart_blocks_external_effects_done_failed_routines_user_stop_and_
             mcp_mid,
             settled_mid,
             stopped_mid,
-            pending_off_mid,
         )
     };
 
-    let mut server = boot_bot_restart_server(&root, true).await;
+    let mut server = boot_bot_restart_server(&root, false).await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let db = open_bot_restart_db(&root);
     assert_eq!(
@@ -5830,17 +5830,6 @@ async fn bot_restart_blocks_external_effects_done_failed_routines_user_stop_and_
             .expect("reason");
         assert_eq!(reason, expected, "{mid}");
     }
-    let (off_state, off_reason): (String, Option<String>) = db
-        .with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT state, reason FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
-                [&pending_off_mid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .expect("off row");
-    assert_eq!(off_state, "closed");
-    assert_eq!(off_reason.as_deref(), Some("setting_off"));
     let notices: i64 = db
         .with_conn(|conn| {
             Ok(conn.query_row(
@@ -5852,9 +5841,77 @@ async fn bot_restart_blocks_external_effects_done_failed_routines_user_stop_and_
         .expect("notices");
     assert_eq!(notices, 0);
     assert_eq!(count_bot_cli_calls(&root), 0);
-
     kill_child_server(&mut server);
     let _ = fs::remove_dir_all(&root);
+
+    let off_root = unique_temp_dir("bot-restart-af-b-off");
+    for dir in ["calls", "home", "data"] {
+        fs::create_dir_all(off_root.join(dir)).expect("off case dir");
+    }
+    write_executable(
+        &off_root.join("fake-bot-cli"),
+        &bot_restart_fake_cli_script(&off_root),
+    );
+    let pending_off_mid = {
+        let db = open_bot_restart_db(&off_root);
+        db.create_bot(&json!({
+            "botId": "bot-af-b-off",
+            "displayName": "Off Bot",
+            "role": "researcher",
+            "harness": "claude"
+        }))
+        .expect("create bot");
+        let off_msg = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-af-b-off",
+                &json!({ "conversationId": "conv-af-b-off", "content": "off" }),
+                Some("pending"),
+            )
+            .expect("off msg");
+        let mid = off_msg["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid")
+            .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_chat_messages SET phase = 'failed', reason_code = 'orphaned_on_boot' WHERE message_id = ?1",
+                [&mid],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_restart_continues
+                 (kind, cut_id, resumed_id, bot_id, conversation_id, routine_id, state, reason, starts, provider, account_id, estop_epoch, created_at_ms)
+                 VALUES ('bot_message', ?1, NULL, 'bot-af-b-off', 'conv-af-b-off', NULL, 'pending', NULL, 0, 'claude', NULL, 0, 1000)",
+                [&mid],
+            )?;
+            Ok(())
+        })
+        .expect("seed pending row for AF_B_OFF");
+        mid
+    };
+    let home = off_root.join("home");
+    let envs = vec![
+        ("HOME", home.as_path()),
+        ("PATH", Path::new("/usr/bin:/bin")),
+        ("AF_B_OFF", Path::new("1")),
+    ];
+    let mut off_server =
+        spawn_server_subprocess_with_env(&off_root, &off_root.join("fake-bot-cli"), &envs).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let off_db = open_bot_restart_db(&off_root);
+    let (off_state, off_reason): (String, Option<String>) = off_db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state, reason FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
+                [&pending_off_mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("off row");
+    assert_eq!(off_state, "closed");
+    assert_eq!(off_reason.as_deref(), Some("setting_off"));
+    assert_eq!(count_bot_cli_calls(&off_root), 0);
+    kill_child_server(&mut off_server);
+    let _ = fs::remove_dir_all(&off_root);
 }
 
 #[tokio::test]

@@ -55,13 +55,20 @@ pub fn ensure_no_unverified_cli_process_for_prefix_on_conn(
     session_id: &str,
     turn_id_prefix: &str,
 ) -> Result<(), DbError> {
+    if turn_id_prefix.is_empty() {
+        return Err(DbError::Conflict {
+            code: PREVIOUS_CLI_UNVERIFIED_CODE,
+            message: PREVIOUS_CLI_UNVERIFIED_MESSAGE.to_string(),
+        });
+    }
+    let prefix = format!("{turn_id_prefix}:");
     let blocked: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM session_cli_processes \
-             WHERE session_id = ?1 AND unverified_at IS NOT NULL \
+             WHERE session_id = ?1 \
                AND substr(turn_id, 1, length(?2)) = ?2 \
              LIMIT 1",
-            params![session_id, turn_id_prefix],
+            params![session_id, prefix],
             |r| r.get(0),
         )
         .optional()?;

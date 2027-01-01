@@ -10,9 +10,23 @@ pub use af_desk_db_bots::bot_restart_continue::{
     tool_events_have_mutating_external_mcp,
 };
 use af_desk_db_core::{DbError, now_millis, with_write_tx};
-use af_desk_db_sessions::session_cli_processes::ensure_no_unverified_cli_process_for_prefix_on_conn;
+use af_desk_db_sessions::session_cli_processes::{
+    PREVIOUS_CLI_UNVERIFIED_CODE, ensure_no_unverified_cli_process_for_prefix_on_conn,
+};
 
 use crate::migrate::DeskDb;
+
+fn check_prefix_clear(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    prefix: &str,
+) -> Result<bool, DbError> {
+    match ensure_no_unverified_cli_process_for_prefix_on_conn(conn, session_id, prefix) {
+        Ok(()) => Ok(true),
+        Err(DbError::Conflict { code, .. }) if code == PREVIOUS_CLI_UNVERIFIED_CODE => Ok(false),
+        Err(err) => Err(err),
+    }
+}
 
 impl DeskDb {
     pub fn next_bot_restart_continue_except(
@@ -36,12 +50,7 @@ impl DeskDb {
                 conn,
                 kind,
                 cut_id,
-                |c, session_id, prefix| {
-                    Ok(
-                        ensure_no_unverified_cli_process_for_prefix_on_conn(c, session_id, prefix)
-                            .is_ok(),
-                    )
-                },
+                check_prefix_clear,
             )
         })
     }
@@ -78,12 +87,7 @@ impl DeskDb {
                 conn,
                 cut_id,
                 placeholder,
-                |c, session_id, prefix| {
-                    Ok(
-                        ensure_no_unverified_cli_process_for_prefix_on_conn(c, session_id, prefix)
-                            .is_ok(),
-                    )
-                },
+                check_prefix_clear,
             )
         })
     }
@@ -93,13 +97,59 @@ impl DeskDb {
             af_desk_db_bots::bot_restart_continue::claim_routine_run_continue_on_conn(
                 conn,
                 cut_id,
-                |c, session_id, prefix| {
-                    Ok(
-                        ensure_no_unverified_cli_process_for_prefix_on_conn(c, session_id, prefix)
-                            .is_ok(),
-                    )
-                },
+                check_prefix_clear,
             )
+        })
+    }
+
+    pub fn save_bot_turn_resume_meta(
+        &self,
+        message_id: &str,
+        meta: &serde_json::Value,
+    ) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                af_desk_db_bots::bot_restart_continue::save_bot_turn_resume_meta_on_conn(
+                    tx, message_id, meta,
+                )
+            })
+        })
+    }
+
+    pub fn load_bot_turn_resume_meta(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<serde_json::Value>, DbError> {
+        self.with_conn(|conn| {
+            af_desk_db_bots::bot_restart_continue::load_bot_turn_resume_meta_on_conn(
+                conn, message_id,
+            )
+        })
+    }
+
+    pub fn delete_bot_turn_resume_meta(&self, message_id: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                af_desk_db_bots::bot_restart_continue::delete_bot_turn_resume_meta_on_conn(
+                    tx, message_id,
+                )
+            })
+        })
+    }
+
+    pub fn merge_tool_events_into_cancelled_bot_message(
+        &self,
+        message_id: &str,
+        tool_events: &[serde_json::Value],
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                af_desk_db_bots::bot_restart_continue::merge_tool_events_into_cancelled_bot_message_on_conn(
+                    tx,
+                    message_id,
+                    tool_events,
+                )
+            })
         })
     }
 

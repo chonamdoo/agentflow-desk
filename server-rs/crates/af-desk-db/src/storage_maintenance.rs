@@ -105,13 +105,6 @@ impl DeskDb {
         }
         let bot = self.get_bot(bot_id)?;
         let canonical_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
-        let _ = self.with_conn(|conn| {
-            crate::bot_restart_continue::close_pending_for_conversation_on_conn(
-                conn,
-                conversation_id,
-                crate::bot_restart_continue::BotRestartContinueReason::Stopped,
-            )
-        });
         BaseDb(&self.handle)
             .enqueue_bot_conversation_purge_for_canonical(&canonical_bot_id, conversation_id)
     }

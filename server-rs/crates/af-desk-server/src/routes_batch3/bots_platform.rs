@@ -6331,15 +6331,16 @@ async fn handle_bot_subroute(
         }
         let bid_stop = bot_id.clone();
         let cid_stop = conv_id.to_string();
-        if let Err(err) = run_db(ctx.db, move |db| {
+        let stop_err = run_db(ctx.db, move |db| {
             db.stop_open_bot_conversation_turns(&bid_stop, &cid_stop)
         })
         .await
-        {
+        .err();
+        crate::bot_chat_runner::cancel_active_bot_conversation_turns(&ctx.state.bot, conv_id);
+        if let Some(err) = stop_err {
             return Some(db_error_response(err, &b1));
         }
         crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-        crate::bot_chat_runner::cancel_active_bot_conversation_turns(&ctx.state.bot, conv_id);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true, "botId": bot_id, "conversationId": conv_id }),

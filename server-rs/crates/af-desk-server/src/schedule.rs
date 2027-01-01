@@ -4717,13 +4717,17 @@ pub async fn start_resumed_routine_run(
         }
     };
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    let prompt = format!(
+        "This is an automatic notice from the server. It is not a message, an answer, or an approval from the user. Approvals given before the server stopped no longer apply.\n\nThe server stopped before the previous run finished. Some of the work may already be done. Check the current state first, then continue without repeating completed work.\n\nLast request:\n{}",
+        claimed.prompt
+    );
     tokio::spawn(execute_dispatched_routine_run(
         DispatchedRoutineRun {
             runtime,
             bot_id: claimed.bot_id,
             routine_id: claimed.routine_id,
             run_id: claimed.run_id,
-            prompt: claimed.prompt,
+            prompt,
             deep_drill: claimed.deep_drill,
             workflow_id: claimed.workflow_id,
             workflow_run_id: claimed.workflow_run_id,

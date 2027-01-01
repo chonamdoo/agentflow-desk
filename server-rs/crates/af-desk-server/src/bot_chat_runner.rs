@@ -38,9 +38,10 @@ use crate::project_materials::{
 };
 pub use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
-    JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnExecutionControl,
-    TurnHandles, execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
-    parse_captured_json_output, parse_json_objects_rev, run_turn_with_live_progress_and_control,
+    CliProcessTracker, JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker,
+    TurnExecutionControl, TurnHandles, execute_managed_one_shot_with_tracker, frame_prompt,
+    json_f64, json_i64, non_empty_trimmed, parse_captured_json_output, parse_json_objects_rev,
+    run_turn_with_live_progress_and_control,
 };
 use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
@@ -418,6 +419,7 @@ async fn run_legacy_readonly_subagent_one_shot<F>(
     spawn: &ProcessSpec,
     harness: LegacySubagentHarness,
     handles: TurnHandles<'_>,
+    cli_process_tracker: Option<CliProcessTracker>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -427,12 +429,13 @@ where
     let disabled_providers = handles.disabled_providers;
     let tracker =
         StreamingUsageTracker::with_ingestor(Box::new(LegacySubagentIngestor::new(harness)), None);
-    let out = execute_managed_one_shot(
+    let out = execute_managed_one_shot_with_tracker(
         cli,
         spawn,
         StartupTimeout::Standard,
         handles,
         tracker,
+        cli_process_tracker,
         on_progress,
     )
     .await?;
@@ -4614,6 +4617,7 @@ impl BotCliTurn {
                             spawn,
                             *harness,
                             handles,
+                            Some(cli_process_tracker),
                             on_progress,
                         )
                         .await
@@ -9361,6 +9365,17 @@ async fn persist_terminal_failure_with_retries(
                         | "conversation_not_found"
                 ) =>
             {
+                if error.code == "bot_message_phase_conflict" && !active_tool_events.is_empty() {
+                    let mid = turn.message_id.clone();
+                    let events = active_tool_events.clone();
+                    if let Ok(true) = run_db(&runtime.db, move |db| {
+                        db.merge_tool_events_into_cancelled_bot_message(&mid, &events)
+                    })
+                    .await
+                    {
+                        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                    }
+                }
                 return true;
             }
             Err(error) => {
@@ -9406,6 +9421,38 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
     let mut pass1 = None;
     let mut tool_events = Vec::new();
     let mut awake_guard = None;
+    if matches!(turn.origin, BotChatOrigin::Direct) {
+        let unsupported = turn.visual_decision
+            || turn.delegation.is_some()
+            || turn.improvement_phase.is_some()
+            || turn.pinned_skill.is_some()
+            || !turn.pinned_skills.is_empty()
+            || !turn.attachments.is_empty()
+            || turn.material.is_some();
+        let requester_scope = turn
+            .requester_project_scope
+            .as_ref()
+            .map(|scope| match scope {
+                crate::recall_scope::RecallProjectScope::Unrestricted => {
+                    json!({ "kind": "unrestricted" })
+                }
+                crate::recall_scope::RecallProjectScope::Projects(ids) => {
+                    json!({ "kind": "projects", "ids": ids })
+                }
+            });
+        let meta = json!({
+            "unsupported": unsupported,
+            "targetProjectId": turn.target_project_id,
+            "effortOverride": turn.effort_override,
+            "modelSelection": turn.model_selection,
+            "requesterProjectScope": requester_scope,
+        });
+        let mid = turn.message_id.clone();
+        let _ = run_db(&runtime.db, move |db| {
+            db.save_bot_turn_resume_meta(&mid, &meta)
+        })
+        .await;
+    }
     let mut result: Result<BotTurnOutcome, CliTurnError> = async {
         wait_for_turn_order(runtime, turn, cancel.as_deref_mut()).await?;
         let _permit =
@@ -9447,6 +9494,11 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
         if let Some(ticket) = turn.ticket.as_ref() {
             ticket.mark_terminal_committed();
         }
+        let meta_mid = turn.message_id.clone();
+        let _ = run_db(&runtime.db, move |db| {
+            db.delete_bot_turn_resume_meta(&meta_mid)
+        })
+        .await;
         Ok(BotTurnOutcome::Completed(pass_result.text))
     }
     .await;
@@ -9474,6 +9526,11 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
         {
             ticket.mark_terminal_committed();
         }
+        let meta_mid = turn.message_id.clone();
+        let _ = run_db(&runtime.db, move |db| {
+            db.delete_bot_turn_resume_meta(&meta_mid)
+        })
+        .await;
     }
     let readonly_audit = turn.readonly_mcp_audit_snapshot();
     if (turn.readonly_mcp_was_attached() || !readonly_audit.is_empty())
@@ -9629,7 +9686,78 @@ pub fn claim_and_prepare_resumed_bot_message_turn(
     } else {
         SINGLE_PASS_PENDING
     };
-    let direct_cwd = db.resolve_bot_project_dir(bot_id)?;
+    let resume_meta = db.load_bot_turn_resume_meta(cut_message_id)?;
+    if resume_meta
+        .as_ref()
+        .and_then(|v| v.get("unsupported"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(DbError::Conflict {
+            code: "unavailable",
+            message: "Turn carries non-resumable context".to_string(),
+        });
+    }
+    let target_project_id = resume_meta
+        .as_ref()
+        .and_then(|v| v.get("targetProjectId"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let effort_override = resume_meta
+        .as_ref()
+        .and_then(|v| v.get("effortOverride"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let requester_project_scope = match resume_meta
+        .as_ref()
+        .and_then(|v| v.get("requesterProjectScope"))
+        .filter(|v| !v.is_null())
+    {
+        Some(val) => match val.get("kind").and_then(Value::as_str) {
+            Some("unrestricted") => Some(crate::recall_scope::RecallProjectScope::Unrestricted),
+            Some("projects") => {
+                let ids: Vec<String> = val
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(crate::recall_scope::RecallProjectScope::Projects(ids))
+            }
+            _ => {
+                return Err(DbError::Conflict {
+                    code: "unavailable",
+                    message: "Invalid requesterProjectScope in resume metadata".to_string(),
+                });
+            }
+        },
+        None => None,
+    };
+    let model_selection: Option<ChatTurnModel> = match resume_meta
+        .as_ref()
+        .and_then(|v| v.get("modelSelection"))
+        .filter(|v| !v.is_null())
+    {
+        Some(val) => Some(serde_json::from_value(val.clone())?),
+        None => None,
+    };
+    let direct_cwd = match target_project_id.as_deref() {
+        Some(pid) => match db.get_project(pid) {
+            Ok(proj) => Some(PathBuf::from(proj.path)).filter(|p| p.is_dir()),
+            Err(DbError::NotFound { .. }) => {
+                return Err(DbError::Conflict {
+                    code: "unavailable",
+                    message: "Target project for resumed bot turn no longer exists".to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        },
+        None => db.resolve_bot_project_dir(bot_id)?,
+    };
     let registry = shared_turn_order_registry();
     let (claimed, ticket) = registry.enqueue_with_commit(|| {
         let claimed = db.claim_bot_message_continue(cut_message_id, placeholder)?;
@@ -9641,15 +9769,16 @@ pub fn claim_and_prepare_resumed_bot_message_turn(
         };
         Ok::<_, DbError>((claimed, Some(meta)))
     })?;
+    let _ = db.delete_bot_turn_resume_meta(cut_message_id);
     let prompt = format!(
         "{BOT_RESTART_CONTINUE_NOTICE}\n\nLast request:\n{}",
         claimed.user_prompt
     );
     Ok(BotChatTurn {
         visual_decision: false,
-        model_selection: None,
+        model_selection,
         subscription_only: true,
-        effort_override: None,
+        effort_override,
         attachment_context: None,
         attachments: Vec::new(),
         material: None,
@@ -9657,8 +9786,8 @@ pub fn claim_and_prepare_resumed_bot_message_turn(
         pinned_skill: None,
         pinned_skills: Vec::new(),
         improvement_phase: None,
-        target_project_id: None,
-        requester_project_scope: None,
+        target_project_id,
+        requester_project_scope,
         elevation_grant: af_protocol::policy::ElevationGrant::Absent,
         initiator_kind: UsageInitiatorKind::Unknown,
         direct_cwd,
@@ -13525,6 +13654,7 @@ done
                 launch_gate: None,
                 cancel_rx: None,
             },
+            None,
             |_| {},
         )
         .await;

@@ -799,17 +799,21 @@ async fn a09_stop_route_and_setting_off_close_bot_restart_continues() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{reply}");
-    let (phase, reason): (String, Option<String>) = db
+    let (phase, reason, content): (String, Option<String>, String) = db
         .with_conn(|conn| {
             Ok(conn.query_row(
-                "SELECT phase, reason_code FROM bot_chat_messages WHERE message_id = ?1",
+                "SELECT phase, reason_code, content FROM bot_chat_messages WHERE message_id = ?1",
                 [&open_mid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?)
         })
         .expect("read stopped msg");
     assert_eq!(phase, "failed");
     assert_eq!(reason.as_deref(), Some("turn_cancelled"));
+    assert_eq!(
+        content,
+        af_desk_db::bot_restart_continue::USER_STOP_FAILURE_CONTENT
+    );
     db.reconcile_orphaned_bot_messages_on_boot()
         .expect("reconcile after stop");
     assert!(

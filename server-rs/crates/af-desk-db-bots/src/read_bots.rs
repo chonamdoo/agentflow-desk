@@ -722,7 +722,7 @@ fn runtime_ref_is_direct_api_on_conn(
     }
 }
 
-fn bot_references_direct_api_on_conn(
+pub(crate) fn bot_references_direct_api_on_conn(
     conn: &Connection,
     canonical_id: &str,
     binding_id: Option<&str>,

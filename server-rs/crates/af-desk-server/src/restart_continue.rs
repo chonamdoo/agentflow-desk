@@ -475,17 +475,18 @@ async fn continue_cut_bot(runtime: &LimitResumeRuntime, cut: BotRestartContinue)
         }
         BotRestartKind::RoutineRun => {
             let Some(resumed_id) = cut.resumed_id.clone() else {
+                drop(policy_guard);
                 let _ = close_bot(runtime, &cut, BotRestartContinueReason::Unavailable).await;
                 return RestartStep::Settled;
             };
-            drop(policy_guard);
-            match crate::schedule::start_resumed_routine_run(
+            let result = crate::schedule::start_resumed_routine_run(
                 bot_runtime,
                 cut.cut_id.clone(),
                 resumed_id,
             )
-            .await
-            {
+            .await;
+            drop(policy_guard);
+            match result {
                 Ok(()) => RestartStep::Started,
                 Err(DbError::Conflict { code, .. })
                     if code == PREVIOUS_CLI_UNVERIFIED_CODE || code == GONE_CODE =>
