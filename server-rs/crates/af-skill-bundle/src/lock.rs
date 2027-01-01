@@ -88,13 +88,7 @@ pub struct SkillReleaseProvenance {
     pub upstream: Option<String>,
 }
 
-pub const CORE_OWNED_SKILLS: &[&str] = &[
-    "agent-flow",
-    "code-generation-discipline",
-    "comment-authoring-discipline",
-    "ideation-partner",
-    "tdd",
-];
+include!("core_owned_skills.rs");
 
 pub(crate) fn allows_purge_without_active_successor(entry: &SkillLockEntry) -> bool {
     CORE_OWNED_SKILLS.contains(&entry.id.as_str())
@@ -589,9 +583,7 @@ pub fn verify_base_lock_immutability(
             if CORE_OWNED_SKILLS.contains(id) {
                 return Err(SkillBundleError::rejected(
                     "core_skill_readded_to_desk",
-                    format!(
-                        "Skill {id}@{version} cannot be re-added as a new skills/desk release"
-                    ),
+                    format!("Skill {id}@{version} cannot be re-added as a new skills/desk release"),
                 ));
             }
             if rel.purged {

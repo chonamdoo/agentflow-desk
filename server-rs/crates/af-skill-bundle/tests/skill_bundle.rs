@@ -1408,13 +1408,24 @@ fn codebase_gardener_bundle_is_non_executable_self_contained_and_matches_lock() 
         .find("## (B) 코딩·혼합 프로젝트 보고서 형식")
         .expect("section B");
     let sec_a_lower = tpl_v2_text[sec_a_start..sec_b_start].to_ascii_lowercase();
-    for forbidden_a in ["codescopeglobs", "theo-10", "delegate-af", "git", "cargo", "npm", "pytest", "ci=true"] {
+    for forbidden_a in [
+        "codescopeglobs",
+        "theo-10",
+        "delegate-af",
+        "git",
+        "cargo",
+        "npm",
+        "pytest",
+        "ci=true",
+    ] {
         assert!(
             !sec_a_lower.contains(forbidden_a),
             "report-template.md section (A) must not contain {forbidden_a}"
         );
     }
-    assert!(tpl_v2_text[sec_a_start..sec_b_start].contains("이번 점검에서 바꿀 만한 항목이 없어요."));
+    assert!(
+        tpl_v2_text[sec_a_start..sec_b_start].contains("이번 점검에서 바꿀 만한 항목이 없어요.")
+    );
     assert!(tpl_v2_text[sec_b_start..].contains("이번 점검에서 바꿀 만한 항목이 없어요."));
     let mut cursor = 0usize;
     let mut html_blocks = 0usize;
@@ -1433,7 +1444,10 @@ fn codebase_gardener_bundle_is_non_executable_self_contained_and_matches_lock() 
         html_blocks += 1;
         cursor = end;
     }
-    assert_eq!(html_blocks, 2, "report-template.md must provide both general and coding HTML templates");
+    assert_eq!(
+        html_blocks, 2,
+        "report-template.md must provide both general and coding HTML templates"
+    );
     assert!(tpl_v2_text.contains("Strong"));
     assert!(tpl_v2_text.contains("Worth exploring"));
     assert!(tpl_v2_text.contains("Speculative"));
