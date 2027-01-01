@@ -336,13 +336,6 @@ pub enum MetaRequestTarget {
     LightboxSlide { lightbox_generation: u64 },
 }
 
-#[derive(Debug, Clone)]
-pub struct CreatedProviderAccountInfo {
-    pub id: String,
-    pub provider_kind: String,
-    pub auth_mode: desk_protocol::ProviderAccountAuthMode,
-}
-
 pub enum BackendMsg {
     ServerReady {
         generation: u64,
@@ -1511,7 +1504,7 @@ pub enum BackendMsg {
         connection: u64,
     },
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
-    ProviderAccountCreated(u64, Result<CreatedProviderAccountInfo, String>),
+    ProviderAccountCreated(u64, Result<(), String>),
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     ProviderSettingsTabSelected(crate::provider_accounts_view::ProviderSettingsTab),
@@ -3156,6 +3149,7 @@ pub struct BackendController {
     resolved_inbox_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
+    account_checks: Mutex<(u64, crate::remote_login_modal::FirstLoginChecks)>,
     composition_lists: Mutex<CompositionListRequests>,
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     managed_supervisor_gen: Arc<AtomicU64>,
@@ -3539,6 +3533,7 @@ impl BackendController {
             resolved_inbox_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
+            account_checks: Default::default(),
             composition_lists: Default::default(),
             managed_server_slot,
             managed_supervisor_gen,
@@ -7681,6 +7676,20 @@ impl BackendController {
         });
     }
 
+    pub(crate) fn first_login_checks(
+        &self,
+        generation: u64,
+    ) -> crate::remote_login_modal::FirstLoginChecks {
+        let mut scoped = self.account_checks.lock().expect("first login checks");
+        if scoped.0 != generation {
+            if self.connection_generation() != generation {
+                return Default::default();
+            }
+            *scoped = (generation, Default::default());
+        }
+        scoped.1.clone()
+    }
+
     pub fn refresh_provider_accounts(&self) {
         let generation = self.connection_generation();
         let Some((request, client)) = self.quota_request(generation, &self.quota_requests.accounts)
@@ -7688,11 +7697,9 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let checks = self.first_login_checks(generation);
         self.runtime.spawn(async move {
-            let res = client
-                .list_provider_accounts()
-                .await
-                .map_err(|e| e.to_string());
+            let res = checks.list(&client).await.map_err(|e| e.to_string());
             let _ = tx
                 .send(BackendMsg::ProviderAccountsLoaded(generation, request, res))
                 .await;
@@ -7749,28 +7756,14 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            match client.create_provider_account(&req).await {
-                Ok(created) => {
-                    let _ = tx
-                        .send(BackendMsg::ProviderAccountCreated(
-                            generation,
-                            Ok(CreatedProviderAccountInfo {
-                                id: created.account.id,
-                                provider_kind: created.account.provider_kind,
-                                auth_mode: created.account.auth_mode,
-                            }),
-                        ))
-                        .await;
-                }
-                Err(err) => {
-                    let _ = tx
-                        .send(BackendMsg::ProviderAccountCreated(
-                            generation,
-                            Err(err.to_string()),
-                        ))
-                        .await;
-                }
-            }
+            let result = client
+                .create_provider_account(&req)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = tx
+                .send(BackendMsg::ProviderAccountCreated(generation, result))
+                .await;
         });
     }
 
@@ -8035,11 +8028,11 @@ impl BackendController {
             request,
             account_id.clone(),
         ));
+        let checks = self.first_login_checks(generation);
         self.runtime.spawn(async move {
-            let res = client
-                .probe_provider_account_manual(&account_id)
+            let res = checks
+                .probe(&client, &account_id)
                 .await
-                .map(|_| ())
                 .map_err(|e| e.to_string());
             let _ = tx
                 .send(BackendMsg::ProviderAccountActionResult(

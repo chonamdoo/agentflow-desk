@@ -781,7 +781,6 @@ async fn composer_readiness(client: &DeskClient) -> StartReadiness {
     start_readiness(
         &HostAccounts {
             accounts: &list.accounts,
-            awaiting_first_login: &Default::default(),
             capabilities: &list.account_capabilities_by_provider,
             checks: Some(&setup.checks),
             live_without_login: false,
@@ -854,6 +853,7 @@ async fn remote_login_unlocks_a_new_conversation_without_pasting() {
     let begin = |account: LoginAccount| {
         let (tx, rx) = async_channel::unbounded();
         let spec = LoginRunSpec {
+            first_login: Default::default(),
             client: client.clone(),
             account,
             is_remote: true,

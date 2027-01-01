@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -27,17 +26,11 @@ const NO_LOGIN_PROVIDER_NOTICE: &str =
 const LOGIN_UNSUPPORTED_NOTICE: &str = "이 컴퓨터의 Nara 버전에서는 여기서 로그인할 수 없어요. 그 컴퓨터에서 직접 로그인하거나 Nara를 업데이트해 주세요.";
 const LOCAL_HOST_LABEL: &str = "이 Mac";
 
-pub(crate) struct PendingLoginAfterCreate {
-    pub(crate) origin: LoginOrigin,
-}
-
 pub(crate) struct RemoteAccess {
     pub(crate) login: Entity<RemoteLoginModal>,
     pub(crate) onboarding: Entity<HostOnboardingModal>,
     pub(crate) login_session_supported: Option<bool>,
     pub(crate) keeps_new_draft: bool,
-    pub(crate) pending_login_after_create: Option<PendingLoginAfterCreate>,
-    pub(crate) awaiting_first_login: HashSet<String>,
     pending_focus: bool,
     modal_open: bool,
     carried: Option<CarriedDraft>,
@@ -155,8 +148,6 @@ impl RemoteAccess {
             onboarding,
             login_session_supported: None,
             keeps_new_draft: false,
-            pending_login_after_create: None,
-            awaiting_first_login: HashSet::new(),
             pending_focus: false,
             modal_open: false,
             carried: None,
@@ -329,6 +320,7 @@ impl DeskApp {
             host: self.login_host(),
             choices,
             registry_path: self.cloud_registry_path.clone(),
+            first_login: self.backend.first_login_checks(connection),
             client,
             runtime: self.backend.runtime.handle().clone(),
         };
@@ -402,7 +394,37 @@ impl DeskApp {
             .account_capabilities_by_provider
             .clone();
         let theme_mode = self.theme_mode;
-        self.remote_access.pending_login_after_create = Some(PendingLoginAfterCreate { origin });
+        cx.subscribe(
+            &self.add_account_modal,
+            move |app, modal, named: &crate::add_account_modal::NamedLogin, cx| {
+                if !app.show_add_account_modal
+                    || app.add_account_modal != modal
+                    || app.quota_connection_generation.load(Ordering::Acquire) != connection
+                {
+                    return;
+                }
+                let provider_id = app
+                    .provider_registry
+                    .normalize_or_raw(&named.0.provider_kind);
+                let choice = LoginChoice {
+                    display_name: app.provider_registry.display_name(&provider_id),
+                    provider_id,
+                    account: LoginAccount::Create(named.0.clone()),
+                };
+                if app.login_sessions_available() && app.open_login(origin, vec![choice], cx) {
+                    app.show_add_account_modal = false;
+                    app.pending_add_account_focus = false;
+                } else {
+                    modal.update(cx, |m, cx| {
+                        m.state.submitting = false;
+                        m.state.error_message = Some(LOGIN_INTERRUPTED_NOTICE.to_string());
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            },
+        )
+        .detach();
         self.show_add_account_modal = true;
         self.pending_add_account_focus = true;
         self.add_account_modal.update(cx, |m, cx| {
@@ -464,7 +486,6 @@ impl DeskApp {
                 self.open_named_account_for_login(provider_id.clone(), *origin, cx);
             }
             RemoteLoginEvent::Connected(account_id) => {
-                self.remote_access.awaiting_first_login.remove(account_id);
                 self.provider_accounts_state
                     .clear_account_auth_expired(account_id);
                 self.pending_account_reauth_recheck = Some(account_id.clone());
@@ -649,7 +670,6 @@ impl DeskApp {
             start_readiness(
                 &HostAccounts {
                     accounts: &state.accounts,
-                    awaiting_first_login: &self.remote_access.awaiting_first_login,
                     capabilities,
                     checks: self
                         .setup_state

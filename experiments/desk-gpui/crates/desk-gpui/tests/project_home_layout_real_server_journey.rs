@@ -2786,6 +2786,32 @@ fn open_only_claude_login(app: &mut DeskApp, cx: &mut gpui::Context<DeskApp>) {
     app.open_composer_login(cx);
 }
 
+async fn submit_login_name(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    wait_for_drawn_app(cx, app, window, "account name", |app, cx| {
+        app.show_add_account_modal && app.add_account_modal.read(cx).state.login_mode
+    })
+    .await;
+    app.update(cx, |app, cx| {
+        app.add_account_modal.update(cx, |modal, cx| {
+            modal
+                .state
+                .label_composer
+                .replace_text_in_range(None, "첫 계정");
+            cx.notify();
+        });
+    })
+    .expect("name the first account");
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("confirm name"), cx);
+        })
+        .expect("submit the account name");
+}
+
 async fn assert_first_login_unlocks_new_conversation(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -2857,25 +2883,49 @@ async fn assert_first_login_unlocks_new_conversation(
         open_only_claude_login(app, cx);
     })
     .expect("send without an account, then open login");
-    wait_for_drawn_app(cx, app, window, "account name", |app, cx| {
-        app.show_add_account_modal && app.add_account_modal.read(cx).state.login_mode
-    })
+    let local = app
+        .update(cx, |app, _| {
+            std::mem::replace(
+                &mut app.connection_mode,
+                ConnectionMode::Remote {
+                    destination: "fixture.invalid".to_string(),
+                    instance_id: "terms".to_string(),
+                    local_port: 1,
+                },
+            )
+        })
+        .expect("show remote terms with the isolated client");
+    submit_login_name(cx, app, window).await;
+    wait_for_drawn_app(
+        cx,
+        app,
+        window,
+        "terms before account creation",
+        |app, cx| app.remote_access.login.read(cx).view() == Some(LoginView::Terms),
+    )
     .await;
     app.update(cx, |app, cx| {
-        app.add_account_modal.update(cx, |modal, cx| {
-            modal
-                .state
-                .label_composer
-                .replace_text_in_range(None, "첫 계정");
-            cx.notify();
-        });
+        app.remote_access
+            .login
+            .update(cx, |modal, cx| modal.run_action(LoginAction::Cancel, cx));
+        app.connection_mode = local;
     })
-    .expect("name the first account");
-    window
-        .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("confirm name"), cx);
-        })
-        .expect("submit the account name");
+    .expect("cancel before accepting terms");
+    settle_and_draw(cx, window).await;
+    assert!(
+        ctx.runtime
+            .block_on(ctx.client.list_provider_accounts())
+            .expect("cancelled before creation")
+            .accounts
+            .is_empty()
+    );
+    assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+    app.update(cx, |app, cx| {
+        assert!(!app.thread_pane.read(cx).can_send());
+        open_only_claude_login(app, cx);
+    })
+    .expect("return to local login");
+    submit_login_name(cx, app, window).await;
     wait_for_drawn_app(cx, app, window, "login page", |app, cx| {
         app.remote_access.login.read(cx).view() == Some(LoginView::Authorize)
     })
@@ -2887,23 +2937,25 @@ async fn assert_first_login_unlocks_new_conversation(
     login
         .update(cx, |modal, cx| modal.run_action(LoginAction::Cancel, cx))
         .expect("cancel login");
-    let account_id = ctx
+    let after_cancel = ctx
         .runtime
         .block_on(ctx.client.list_provider_accounts())
         .expect("accounts after cancel")
-        .accounts
-        .first()
-        .expect("account made by the first attempt")
-        .account
-        .id
-        .clone();
+        .accounts;
+    assert_eq!(after_cancel.len(), 1);
+    let created = &after_cancel[0];
+    assert_eq!(created.account.display_alias.as_deref(), Some("첫 계정"));
+    assert_eq!(
+        created.status.auth_state,
+        desk_protocol::AccountAuthState::NeedsLogin
+    );
+    let account_id = created.account.id.clone();
     wait_for_drawn_app(cx, app, window, "still locked after cancel", |app, cx| {
         let pane = app.thread_pane.read(cx);
-        app.provider_accounts_state
-            .accounts
-            .iter()
-            .any(|item| item.account.id == account_id)
-            && app.remote_access.login.read(cx).view().is_none()
+        app.provider_accounts_state.accounts.iter().any(|item| {
+            item.account.id == account_id
+                && item.status.auth_state == desk_protocol::AccountAuthState::NeedsLogin
+        }) && app.remote_access.login.read(cx).view().is_none()
             && pane.start.as_ref().is_some_and(|start| start.locks_send())
     })
     .await;
@@ -2915,9 +2967,47 @@ async fn assert_first_login_unlocks_new_conversation(
         assert_eq!(read_thread_draft(cx, app).0, DRAFT);
         app.read_with(cx, |app, cx| {
             assert!(!app.thread_pane.read(cx).can_send());
-            assert!(app.remote_access.awaiting_first_login.contains(&account_id));
         })
         .expect("first login remains unconfirmed");
+    }
+    let external = ctx
+        .root
+        .join("data")
+        .join("profiles")
+        .join(&account_id)
+        .join("authenticated");
+    for signed_in in [true, false] {
+        if signed_in {
+            std::fs::write(&external, "1").expect("sign in elsewhere");
+        } else {
+            std::fs::remove_file(&external).expect("sign out elsewhere");
+        }
+        let status = ctx
+            .runtime
+            .block_on(ctx.client.probe_provider_account_manual(&account_id))
+            .expect("external account check")
+            .status
+            .auth_state;
+        assert_eq!(
+            status,
+            if signed_in {
+                desk_protocol::AccountAuthState::Ready
+            } else {
+                desk_protocol::AccountAuthState::NeedsLogin
+            }
+        );
+        app.update(cx, |app, _| app.backend.refresh_provider_accounts())
+            .expect("refresh only the account list");
+        wait_for_drawn_app(cx, app, window, "external change", |app, cx| {
+            app.provider_accounts_state
+                .accounts
+                .iter()
+                .any(|item| item.account.id == account_id && item.status.auth_state == status)
+                && app.thread_pane.read(cx).can_send() == signed_in
+        })
+        .await;
+        assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+        assert_eq!(sent(), before, "refresh must not send the draft");
     }
     app.update(cx, |app, cx| {
         app.set_theme_mode(original_mode, cx);
@@ -2940,7 +3030,6 @@ async fn assert_first_login_unlocks_new_conversation(
                 .is_some_and(|start| !start.shows_banner() && !start.locks_send())
             && pane.can_send()
             && app.pending_account_reauth_recheck.is_none()
-            && !app.remote_access.awaiting_first_login.contains(&account_id)
             && !app
                 .provider_accounts_state
                 .is_account_auth_expired(&account_id)
