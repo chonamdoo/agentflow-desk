@@ -4,9 +4,9 @@ date: 2026-12-02
 scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-lint, server-rs/crates/af-desk-server)
 ---
 
-# ADR-0014: 선언형 아키텍처·개발패턴 CI 자동 검증 및 자가개선 규칙 제안 (`af-arch-lint`)
+# ADR-0014: 선언형 아키텍처·개발패턴 CI 자동 검증 (`af-arch-lint`)
 
-에이전트나 개발자가 프로젝트에서 작업할 때 아키텍처 경계 위반과 반복되는 개발 패턴 결함을 결정론적 CI 게이트로 승격하고, 저장소 이력 기반 0-LLM 역추적(backtest) 결과를 `Class J` 텍스트 제안(`maxAllowedStage = "proposed"`)으로 자가개선 루프에 연결하는 **언어 중립 검증 코어(`af-arch-lint`) + 프로젝트 로컬 어댑터 프로토콜(`af-arch-graph/1`, `af-arch-check/1`)** 아키텍처를 본 ADR로 확정한다.
+에이전트나 개발자가 프로젝트에서 작업할 때 아키텍처 경계 위반과 반복되는 개발 패턴 결함을 결정론적 CI 게이트로 승격하는 **언어 중립 검증 코어(`af-arch-lint`) + 프로젝트 로컬 어댑터 프로토콜(`af-arch-graph/1`, `af-arch-check/1`)** 아키텍처를 본 ADR로 확정한다.
 
 ## 1. 맥락
 
@@ -30,7 +30,7 @@ scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-li
 | 언어별 그래프/린트 분석 | 프로젝트 로컬 어댑터 프로토콜(`af-arch-graph/1`, `af-arch-check/1`) + 언어 중립 코어 평가기 | Desk 내부에 5개 언어 파서 하드코딩 | 모든 언어(Go·Dart·Kotlin·Swift·Rust·TS·Python·.NET 등)에 즉시 확장 가능. 단, 어댑터 품질 보증을 위해 4단계 하드 신뢰 게이트(쌍 픽스처 증명·메타 약화 차단·단조 베이스라인·보안 격리)를 코어에서 강제한다. |
 | AI/프로젝트 생성 어댑터 신뢰성 | **Stage 1 쌍 픽스처 증명(fail-closed `exit 2`, `AF_ARCH_MODE` 분기 제거)** + **Stage 2 메타 정책 약화 감시** + **프로세스 그룹 격리·경로 격리·심볼릭 링크 차단·환경변수 스크럽·타임아웃** | 어댑터 출력을 검증 없이 신뢰 | 빈 출력(vacuous) 어댑터나 오탐 어댑터, 명시적 모드 분기(`AF_ARCH_MODE`) 변조를 `exit 2` 또는 `ARCH-META-POLICY-WEAKENED`로 기계 차단. |
 | 기존 부채 도입 | **Stage 3 단조 감소 베이스라인 래칫(`.agent-flow/arch-baseline.json`, SHA-256 무결성 검증 + `meta_guard`의 base git ref 대비 단조성 강제)** | 기존 저장소 전체를 즉시 `blocking` | 기존 레거시 저장소도 도입 당일 기본 브랜치 차단 0건으로 시작하고, 부채가 늘어나거나 `baseline_file` 경로를 바꿔 우회하면 `meta_guard`가 즉시 차단하며 `baseline --prune`으로만 줄인다. |
-| 자가개선 브리지 | **Stage 4 0-LLM 결정론적 역추적(`N=100`, 결정론적 총 16 MiB / 커밋당 2 MiB diff 예산, `fpRatio <= 0.05`, `max_dismissal_rate = 0.25`)** + `Class J` 읽기 전용 투영(`403 promotion_gated_by_m7_g7`) | 월클락 타임아웃 또는 LLM 호출 기반 자동 규칙 적용 | `design/SPEC/CONTRACTS.md` (§0, §5.3, §5.4, §18.1) 준수. CPU 부하와 무관한 100% 바이트 동일 결정론, 0-LLM, 사용자 저장소 무쓰기(0 disk writes) 보장. |
+| 이력 역추적 | **0-LLM 결정론적 역추적 명령(`af-arch-lint backtest`, `N=100`, 결정론적 총 16 MiB / 커밋당 2 MiB diff 예산, `fpRatio <= 0.05`, `max_dismissal_rate = 0.25`)**. 사람이 직접 실행한다. Desk 자가개선 연결은 §3.4에서 제거했다. | 월클락 타임아웃 또는 LLM 호출 기반 자동 규칙 적용 | CPU 부하와 무관한 100% 바이트 동일 결정론, 0-LLM, 사용자 저장소 무쓰기(0 disk writes) 보장. |
 
 ## 3. 확정 설계
 
@@ -64,12 +64,16 @@ scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-li
    - `env_clear()` 후 최소 안전 환경(`PATH`, `HOME`, `LC_ALL=C`, `LANG=C`, `TZ=UTC`, `AF_ARCH_REPO_ROOT`, `AF_ARCH_TARGET_DIR`, `AF_ARCH_RULE_ID`)만 주입해 비밀 환경변수 유출을 차단한다.
    - Unix 프로세스 그룹(`process_group(0)`)과 비차단 파이프 타임아웃(`mpsc::recv_timeout`)을 적용해 백그라운드 손자 프로세스가 파이프를 열어 둔 채 타임아웃을 우회하지 못하도록 전체 프로세스 그룹을 회수한다.
 
-### 3.4 자가개선 브리지 (`POST /api/projects/:id/self-improvement/arch-proposals`)
+### 3.4 자가개선 브리지 제거 (2027-01-01, 소유자 승인)
 
-- `settings.selfImprovement.enabled == false`이면 `409 self_improvement_disabled`를 반환한다.
-- `apply`, `promote`, `autoApply`, `writeFiles`(및 snake_case 별칭)에 `false`/`null`/`0` 외 어떤 값이든 전달되거나, `stage`/`status`/`targetStage`/`requestedStage`에 승격 단계가 포함되면 `403 promotion_gated_by_m7_g7`로 즉시 거부한다.
-- `branch` 인자는 `-` 시작·`..`·공백·제어문자를 `400 invalid_branch`로 차단하고 `git rev-parse --verify --end-of-options <branch>^{commit}`로 확정된 40자리 SHA만 `git rev-list`에 전달한다.
-- 사용자 저장소에는 단 하나의 파일도 쓰지 않으며(0 disk writes), 결정론적 바이트 예산(`maxTotalDiffBytes`, `maxPerCommitDiffBytes`)으로 백테스트를 수행해 `Class J` (`deviceClass: "J"`, `applyCandidate: false`, `maxAllowedStage: "proposed"`, `provenance: "git_history"`, `llmCallsUsed: 0`)로만 DB에 영속화한다. 어댑터 규칙은 백테스트 요약에 `skippedReason: "adapter_rule_not_replayed"`를 명시한다.
+Desk는 사용자 프로젝트에 아키텍처 규칙을 제안하지 않는다. 소유자가 개발 중에 자동으로 나오는 규칙 제안이 필요 없다고 판단해 제거를 승인했다.
+
+- `POST /api/projects/:id/self-improvement/arch-proposals`를 제거했다. 이 경로를 부르던 앱은 없다.
+- `POST /api/projects/:id/self-improvement/refresh`는 `af retro` 기록만 읽는다. `tools_lock_missing`이면 `502`로 끝나며 이력 역추적으로 넘어가지 않는다. 웹과 Mac은 `af` 도구 설정이 필요하다고 안내한다.
+- `mode`는 `retro`(기본)와 `auto`를 받는다. `auto`는 이미 설치된 앱을 위한 호환 값이며 `retro`와 똑같이 동작한다. `local`과 `arch`는 `400 invalid_refresh_mode`로 거절한다.
+- 저장된 `arch_rule_proposal`, `subtract_arch_rule` 행은 DB에 그대로 둔다. 목록, 단건 조회, 수정, 검토, 내보내기에서는 제외한다.
+- `codebase-gardener` 스킬의 `1.0.0`, `2.0.0`에는 규칙 초안 안내가 남아 있다. 배포한 스킬은 바꾸지 않는다. #4936이 이 안내를 뺀 `3.0.0`을 만들고, 병합되면 새 봇은 `3.0.0`을 쓴다. 이미 만든 봇은 고정한 버전을 유지한다.
+- `af-arch-lint`의 `bootstrap`, `check`, `backtest`, `baseline` 명령과 이 저장소의 `.agent-flow/arch-rules.toml`은 그대로 쓴다.
 
 ### 3.5 무인 실행의 하네스 오류 보고 (#754)
 
@@ -103,4 +107,4 @@ scope: agentflow-desk (server-rs/crates/af-arch-lint, server-rs/crates/af-adr-li
 
 - **장점**: 어떤 언어·빌드 시스템의 프로젝트라도 에이전트가 프로젝트 로컬 어댑터(`.agent-flow/checks/*`)를 생성해 즉시 연결할 수 있으며, `af-arch-lint`가 쌍 픽스처 증명·메타 약화 차단·단조 베이스라인·프로세스 그룹/경로 격리·0-LLM 결정론적 백테스트를 단일 바이너리로 일관 강제한다.
 - **제약**: 프로젝트 로컬 어댑터가 `af-arch-graph/1` 또는 `af-arch-check/1` 계약을 지키지 않거나 쌍 픽스처를 통과하지 못하면 CI가 `exit 2`로 실패하므로, 어댑터 작성 시 반드시 양/음성 픽스처를 함께 작성해야 한다.
-- **보안 경계**: Desk 자가개선 엔드포인트는 `M7/G7` 해제 전까지 `proposed` 이상으로 승격하거나 사용자 저장소에 파일을 쓸 수 없다.
+- **보안 경계**: 남은 Desk 자가개선 엔드포인트는 `M7/G7` 해제 전까지 `proposed` 이상으로 승격하거나 사용자 저장소에 파일을 쓸 수 없다.

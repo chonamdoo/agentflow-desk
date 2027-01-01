@@ -909,7 +909,7 @@ where
             first
         }
         TurnTransport::AcpSession { spawn, plan } => {
-            run_agy_acp_turn(
+            Box::pin(run_agy_acp_turn(
                 cli.command_from_spec(spawn),
                 AcpTurnRequest {
                     plan,
@@ -931,7 +931,7 @@ where
                     disabled_providers: handles.disabled_providers,
                 },
                 on_progress,
-            )
+            ))
             .await
         }
     }
@@ -1111,7 +1111,7 @@ where
     tracker.live_progress_tx = live_progress_tx;
     let collected = tokio::time::timeout(
         timeout,
-        collect_child_output_with_limits_and_control(
+        Box::pin(collect_child_output_with_limits_and_control(
             &mut child,
             ChildCollectConfig {
                 child_pgid,
@@ -1126,7 +1126,7 @@ where
             control,
             handles.cancel_rx,
             on_progress,
-        ),
+        )),
     )
     .await;
 
@@ -1699,6 +1699,8 @@ fn observe_codex_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidenc
                     | "custom_tool_call"
                     | "collab_agent_tool_call"
                     | "collabAgentToolCall"
+                    | "collab_tool_call"
+                    | "sub_agent_activity"
                     | "subagent"
                     | "sub_agent",
                 ) => {
@@ -3766,9 +3768,13 @@ fn codex_item_activity_label(item: &serde_json::Map<String, Value>) -> Option<St
         Some("reasoning") => Some("생각 중…".to_string()),
         Some("todo_list") => Some("할 일 정리 중…".to_string()),
         Some("plan") => Some("계획 정리 중…".to_string()),
-        Some("collab_agent_tool_call" | "collabAgentToolCall" | "subagent" | "sub_agent") => {
-            Some("하위 작업 실행 중…".to_string())
-        }
+        Some(
+            "collab_agent_tool_call"
+            | "collabAgentToolCall"
+            | "collab_tool_call"
+            | "subagent"
+            | "sub_agent",
+        ) => Some("하위 작업 실행 중…".to_string()),
         Some("agent_message" | "assistant_message") => Some("답변 작성 중…".to_string()),
         _ => None,
     }

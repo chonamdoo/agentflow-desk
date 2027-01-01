@@ -1190,6 +1190,16 @@ pub fn output_in_new_session(mut cmd: Command) -> io::Result<std::process::Outpu
     cmd.output()
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn enter_directory(cmd: &mut Command, dir: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    let dir = rustix::io::fcntl_dupfd_cloexec(dir, 3)?;
+    // SAFETY: `fchdir` is async-signal-safe and the closure owns the descriptor it reads.
+    unsafe {
+        cmd.pre_exec(move || rustix::process::fchdir(&dir).map_err(io::Error::from));
+    }
+    Ok(())
+}
+
 /// Terminate an entire process group (`kill(-pid, SIGKILL)`) when `pid > 1` (#168 M2).
 pub fn kill_pgrp(pid: u32) {
     if pid <= 1 {

@@ -9,7 +9,11 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(not(target_os = "linux"))]
+use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -119,12 +123,12 @@ impl Dir {
         }
         Ok(())
     }
-    fn cwd(&self) -> PathBuf {
+    fn enter(&self, command: &mut Command) -> Result<()> {
         #[cfg(target_os = "linux")]
-        let path = format!("/proc/self/fd/{}", self.fd.as_raw_fd());
+        command.current_dir(format!("/proc/self/fd/{}", self.fd.as_raw_fd()));
         #[cfg(not(target_os = "linux"))]
-        let path = format!("/dev/fd/{}", self.fd.as_raw_fd());
-        path.into()
+        af_sandbox::supervise::enter_directory(command, self.fd.as_fd())?;
+        Ok(())
     }
     fn names(&self, max_entries: u64) -> Result<Vec<String>> {
         let mut out = Vec::new();
@@ -339,7 +343,9 @@ impl Git {
         output: Option<(File, u64)>,
     ) -> Result<Vec<u8>> {
         dir.verify()?;
-        let mut child = Command::new(&self.binary)
+        let mut command = Command::new(&self.binary);
+        dir.enter(&mut command)?;
+        let mut child = command
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
@@ -365,7 +371,6 @@ impl Git {
                 "user.email=agent-flow@invalid",
             ])
             .args(args)
-            .current_dir(dir.cwd())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")

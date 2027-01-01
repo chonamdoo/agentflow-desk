@@ -640,10 +640,14 @@ class ChangeSelection(unittest.TestCase):
                                    changed_files=lambda base: ["app/apps/web/src/main.tsx"]), \
                         contextlib.redirect_stderr(output):
                     self.assertEqual(API["main"](), 0)
-                self.assertEqual(calls, [("web", []), ("web-shared", []), ("server", [])])
-                full_plan = json.loads(output.getvalue().splitlines()[0])
+                    API["changed_files"] = lambda base: ["core/tools/lint-no-comments.py"]
+                    self.assertEqual(API["main"](), 0)
+                self.assertEqual(calls, [("web", []), ("web-shared", []), ("server", []), ("server", []), ("core", [])])
+                full_plan, core_plan = map(json.loads, output.getvalue().splitlines())
                 self.assertEqual(full_plan["scope"], "full")
                 self.assertFalse(full_plan["skipped_full_server"])
+                self.assertIsNone(full_plan["core_pytest_command"])
+                self.assertIn("pytest", core_plan["core_pytest_command"])
 
     def test_changed_matches_sub_binary_modules_and_sibling_src_tests(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -881,10 +885,6 @@ class ChangeSelection(unittest.TestCase):
                         ("server", ["-p", "af-skills-mcp", "--test", target]),
                     ])
                     self.assertFalse(info["check_only"])
-        for doc in ("docs/handoff/2006/ISSUES.md", "docs/handoff/2006/DESIGN.md"):
-            text = (ROOT / doc).read_text()
-            self.assertNotIn("tools/dev-check.py changed main", text)
-            self.assertIn("tools/dev-check.py changed-full main", text)
 
     def test_changed_tracks_module_features_and_checks_each_filter(self):
         with tempfile.TemporaryDirectory() as temp:

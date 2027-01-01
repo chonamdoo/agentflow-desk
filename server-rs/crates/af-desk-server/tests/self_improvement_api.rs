@@ -685,225 +685,6 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     let _ = fs::remove_dir_all(&project_dir);
 }
 
-#[tokio::test]
-async fn arch_proposals_endpoint_is_readonly_deterministic_zero_llm_and_g7_gated() {
-    let data_dir = unique_temp_dir("arch-data");
-    let lock_dir = unique_temp_dir("arch-lock");
-    let repo_dir = unique_temp_dir("arch-repo");
-
-    let run_git = |args: &[&str]| {
-        let out = af_desk_server::git_env::git_std_command()
-            .arg("-C")
-            .arg(&repo_dir)
-            .args(args)
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_git(&["init", "-b", "main"]);
-    run_git(&["config", "user.name", "Test"]);
-    run_git(&["config", "user.email", "test@example.com"]);
-    fs::write(
-        repo_dir.join("Cargo.toml"),
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )
-    .expect("write");
-    fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "feat: initial"]);
-    fs::write(
-        repo_dir.join("lib.rs"),
-        "pub fn bad() -> i32 { LEGACY_HACK }\n",
-    )
-    .expect("write");
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "feat: add hack"]);
-    fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "fix: remove hack"]);
-
-    fs::write(
-        data_dir.join("settings.json"),
-        serde_json::to_string(&json!({
-            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] }
-        }))
-        .expect("serialize"),
-    )
-    .expect("write settings");
-
-    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
-        .await
-        .expect("spawn server");
-    let port = handle.port();
-
-    let (st_proj, created_proj) = http_req(
-        port,
-        Method::POST,
-        "/api/projects",
-        Some(json!({
-            "name": "Arch Proposal Test",
-            "path": repo_dir.display().to_string()
-        })),
-    )
-    .await;
-    assert_eq!(st_proj, StatusCode::CREATED);
-    let project_id = created_proj["project"]["id"]
-        .as_str()
-        .expect("project id")
-        .to_string();
-
-    let endpoint = format!("/api/projects/{project_id}/self-improvement/arch-proposals");
-
-    let (st_disabled, err_disabled) =
-        http_req(port, Method::POST, &endpoint, Some(json!({}))).await;
-    assert_eq!(st_disabled, StatusCode::CONFLICT);
-    assert_eq!(err_disabled["error"]["code"], "self_improvement_disabled");
-
-    let (st_enable, _) = http_req(
-        port,
-        Method::PATCH,
-        "/api/settings",
-        Some(json!({
-            "selfImprovement": { "enabled": true, "proposalMode": "draft_only" }
-        })),
-    )
-    .await;
-    assert_eq!(st_enable, StatusCode::OK);
-
-    for blocked_body in [
-        json!({ "apply": true }),
-        json!({ "apply": "true" }),
-        json!({ "promote": true }),
-        json!({ "promote": 1 }),
-        json!({ "autoApply": true }),
-        json!({ "auto_apply": "yes" }),
-        json!({ "writeFiles": true }),
-        json!({ "write_files": {} }),
-        json!({ "stage": "local" }),
-        json!({ "targetStage": "promote" }),
-        json!({ "requestedStage": "team" }),
-    ] {
-        let (st, err) = http_req(port, Method::POST, &endpoint, Some(blocked_body)).await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-        assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
-    }
-
-    let evil_output = repo_dir.join("should-not-exist");
-    let (st_bad_branch, err_bad_branch) = http_req(
-        port,
-        Method::POST,
-        &endpoint,
-        Some(json!({ "branch": format!("--output={}", evil_output.display()) })),
-    )
-    .await;
-    assert_eq!(st_bad_branch, StatusCode::BAD_REQUEST);
-    assert_eq!(err_bad_branch["error"]["code"], "invalid_branch");
-    assert!(
-        !evil_output.exists(),
-        "git option injection must be rejected without creating files"
-    );
-
-    let shadow_toml = r#"schema_version = "af-arch-rules/1"
-
-[repo]
-default_branch = "main"
-baseline_file = ".agent-flow/arch-baseline.json"
-exclude_globs = []
-
-[[rules]]
-id = "shadow-no-legacy-hack"
-kind = "diff_token_ratchet"
-mode = "shadow"
-enabled = true
-tokens = ["LEGACY_HACK"]
-net_delta = false
-origin = "test"
-max_dismissal_rate = 0.25
-min_eval_samples = 10
-"#;
-
-    let (st1, resp1) = http_req(
-        port,
-        Method::POST,
-        &endpoint,
-        Some(json!({ "commits": 20, "configToml": shadow_toml })),
-    )
-    .await;
-    assert_eq!(st1, StatusCode::OK);
-    assert_eq!(resp1["g7PromotionBlocked"], true);
-    assert_eq!(resp1["maxAllowedStage"], "proposed");
-    assert_eq!(resp1["applyCandidate"], false);
-    assert_eq!(resp1["llmCallsUsed"], 0);
-    assert_eq!(resp1["provenance"], "git_history");
-    assert_eq!(resp1["discovery"]["schemaVersion"], "af-arch-discovery/1");
-    assert!(
-        !repo_dir.join(".agent-flow").exists(),
-        "arch-proposals must never write files into user repo"
-    );
-
-    let (st2, resp2) = http_req(
-        port,
-        Method::POST,
-        &endpoint,
-        Some(json!({ "commits": 20, "configToml": shadow_toml })),
-    )
-    .await;
-    assert_eq!(st2, StatusCode::OK);
-    assert_eq!(resp1["backtest"], resp2["backtest"]);
-    assert_eq!(resp1["discovery"], resp2["discovery"]);
-
-    let proposals = resp1["proposals"].as_array().expect("proposals");
-    let arch_prop = proposals
-        .iter()
-        .find(|p| p["kind"] == "arch_rule_proposal")
-        .expect("persisted arch_rule_proposal");
-    assert_eq!(arch_prop["deviceClass"], "J");
-    assert_eq!(arch_prop["status"], "proposed");
-    assert_eq!(arch_prop["maxAllowedStage"], "proposed");
-    assert_eq!(arch_prop["provenance"], "git_history");
-
-    let prop_id = arch_prop["id"].as_str().expect("id");
-    let (st_prom, err_prom) = http_req(
-        port,
-        Method::PATCH,
-        &format!("/api/projects/{project_id}/self-improvement/proposals/{prop_id}"),
-        Some(json!({ "stage": "promote" })),
-    )
-    .await;
-    assert_eq!(st_prom, StatusCode::FORBIDDEN);
-    assert_eq!(err_prom["error"]["code"], "promotion_gated_by_m7_g7");
-
-    let (st_bad_dism, err_bad_dism) = http_req(
-        port,
-        Method::POST,
-        &endpoint,
-        Some(json!({ "dismissals": "not-an-object" })),
-    )
-    .await;
-    assert_eq!(st_bad_dism, StatusCode::BAD_REQUEST);
-    assert_eq!(err_bad_dism["error"]["code"], "invalid_dismissals");
-
-    let (st_bad_toml, err_bad_toml) = http_req(
-        port,
-        Method::POST,
-        &endpoint,
-        Some(json!({ "configToml": "not = valid [ toml" })),
-    )
-    .await;
-    assert_eq!(st_bad_toml, StatusCode::BAD_REQUEST);
-    assert_eq!(err_bad_toml["error"]["code"], "arch_backtest_failed");
-
-    handle.shutdown().await;
-    let _ = fs::remove_dir_all(&data_dir);
-    let _ = fs::remove_dir_all(&lock_dir);
-    let _ = fs::remove_dir_all(&repo_dir);
-}
-
 struct ChildServer {
     child: Child,
     port: u16,
@@ -937,6 +718,7 @@ async fn spawn_isolated_server(
         .env_remove("AGENT_FLOW_STATE_ROOT")
         .env_remove("AFDESK_B_OFF")
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .args([
             "--host",
             "127.0.0.1",
@@ -1381,7 +1163,7 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
         Method::POST,
         "/api/projects",
         Some(json!({
-            "name": "No AF Mode Fallback",
+            "name": "No AF Refresh",
             "path": no_af_proj_dir.display().to_string(),
             "projectMode": "coding"
         })),
@@ -1413,19 +1195,15 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     assert_eq!(st_missing_retro, StatusCode::BAD_GATEWAY);
     assert_eq!(missing_retro["error"]["code"], "tools_lock_missing");
 
-    let (st_auto_fallback, auto_fallback) = http_req(
+    let (st_missing_auto, missing_auto) = http_req(
         no_af_port,
         Method::POST,
         &format!("/api/projects/{pid2}/self-improvement/refresh"),
         Some(json!({ "mode": "auto" })),
     )
     .await;
-    assert_eq!(st_auto_fallback, StatusCode::OK);
-    assert_eq!(auto_fallback["projection"]["provenance"], "local");
-    assert_eq!(
-        auto_fallback["projection"]["fallbackReason"],
-        "tools_lock_missing"
-    );
+    assert_eq!(st_missing_auto, StatusCode::BAD_GATEWAY);
+    assert_eq!(missing_auto["error"]["code"], "tools_lock_missing");
 
     let (st_local, local_resp) = http_req(
         no_af_port,
@@ -1434,8 +1212,8 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
         Some(json!({ "mode": "local" })),
     )
     .await;
-    assert_eq!(st_local, StatusCode::OK);
-    assert_eq!(local_resp["projection"]["provenance"], "local");
+    assert_eq!(st_local, StatusCode::BAD_REQUEST);
+    assert_eq!(local_resp["error"]["code"], "invalid_refresh_mode");
 
     let (st_invalid_mode, invalid_mode) = http_req(
         no_af_port,
@@ -1463,48 +1241,11 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     let fail_af_data = fail_af_root.join("data");
     let fail_af_lock = fail_af_root.join("lock");
     let fail_af_home = fail_af_root.join("home");
-    let fail_af_repo = fail_af_root.join("git-repo");
+    let fail_af_repo = fail_af_root.join("repo");
     fs::create_dir_all(&fail_af_data).expect("fail-af data dir");
     fs::create_dir_all(&fail_af_lock).expect("fail-af lock dir");
     fs::create_dir_all(&fail_af_home).expect("fail-af home dir");
     fs::create_dir_all(&fail_af_repo).expect("fail-af repo dir");
-    let run_git = |args: &[&str]| {
-        let out = af_desk_server::git_env::git_std_command()
-            .arg("-C")
-            .arg(&fail_af_repo)
-            .args(args)
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_git(&["init", "-b", "main"]);
-    run_git(&["config", "user.name", "Test"]);
-    run_git(&["config", "user.email", "test@example.com"]);
-    fs::create_dir_all(fail_af_repo.join(".agent-flow")).expect("create .agent-flow");
-    fs::write(
-        fail_af_repo.join(".agent-flow/arch-rules.toml"),
-        "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-no-legacy-hack\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"LEGACY_HACK\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
-    )
-    .expect("write rules");
-    fs::write(fail_af_repo.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "feat: initial"]);
-    fs::write(
-        fail_af_repo.join("lib.rs"),
-        "pub fn bad() -> i32 { LEGACY_HACK }\n",
-    )
-    .expect("write");
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "feat: add hack"]);
-    fs::write(fail_af_repo.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "fix: remove hack"]);
-
     fs::write(
         fail_af_data.join("settings.json"),
         serde_json::to_string(&json!({
@@ -1542,8 +1283,9 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
         Method::POST,
         "/api/projects",
         Some(json!({
-            "name": "Fail AF & Local Git Backtest",
-            "path": fail_af_repo.display().to_string()
+            "name": "Fail AF",
+            "path": fail_af_repo.display().to_string(),
+            "projectMode": "coding"
         })),
     )
     .await;
@@ -1562,87 +1304,6 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     .await;
     assert_eq!(st_auto_err, StatusCode::BAD_GATEWAY);
     assert_eq!(auto_err["error"]["code"], "af_retro_failed");
-
-    let (st_local_git, local_git) = http_req(
-        fail_af_port,
-        Method::POST,
-        &format!("/api/projects/{pid3}/self-improvement/refresh"),
-        Some(json!({ "mode": "local" })),
-    )
-    .await;
-    assert_eq!(st_local_git, StatusCode::OK);
-    assert_eq!(local_git["projection"]["provenance"], "local");
-    assert!(
-        !local_git["proposals"]
-            .as_array()
-            .expect("proposals")
-            .is_empty()
-    );
-    assert!(
-        !local_git["projection"]["proposals"]
-            .as_array()
-            .expect("projection proposals")
-            .is_empty()
-    );
-
-    fs::write(
-        fail_af_repo.join(".agent-flow/arch-rules.toml"),
-        "invalid = [toml",
-    )
-    .expect("write invalid arch-rules.toml");
-    let (st_bad_toml, bad_toml) = http_req(
-        fail_af_port,
-        Method::POST,
-        &format!("/api/projects/{pid3}/self-improvement/refresh"),
-        Some(json!({ "mode": "local" })),
-    )
-    .await;
-    assert_eq!(st_bad_toml, StatusCode::BAD_REQUEST);
-    assert_eq!(bad_toml["error"]["code"], "arch_backtest_failed");
-
-    fs::write(
-        fail_af_repo.join(".agent-flow/arch-rules.toml"),
-        "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-empty\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"NEVER_MATCHES_ANYTHING_HERE\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
-    )
-    .expect("write empty-match arch-rules.toml");
-    let (st_empty_local, empty_local) = http_req(
-        fail_af_port,
-        Method::POST,
-        &format!("/api/projects/{pid3}/self-improvement/refresh"),
-        Some(json!({ "mode": "local" })),
-    )
-    .await;
-    assert_eq!(st_empty_local, StatusCode::OK);
-    assert_eq!(empty_local["projection"]["provenance"], "local");
-    assert_eq!(
-        empty_local["projection"]["proposals"]
-            .as_array()
-            .expect("projection proposals")
-            .len(),
-        0
-    );
-    assert_eq!(
-        empty_local["proposals"]
-            .as_array()
-            .expect("persisted proposals")
-            .len(),
-        1
-    );
-
-    fs::write(
-        fail_af_repo.join(".git/HEAD"),
-        "ref: refs/heads/missing-branch\n",
-    )
-    .expect("point HEAD to missing branch");
-    let (st_bad_backtest, bad_backtest) = http_req(
-        fail_af_port,
-        Method::POST,
-        &format!("/api/projects/{pid3}/self-improvement/refresh"),
-        Some(json!({ "mode": "local" })),
-    )
-    .await;
-    assert_eq!(st_bad_backtest, StatusCode::BAD_REQUEST);
-    assert_eq!(bad_backtest["error"]["code"], "arch_backtest_failed");
 
     drop(fail_af_srv);
     let _ = fs::remove_dir_all(&root);
