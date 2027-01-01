@@ -2494,6 +2494,7 @@ pub fn ensure_limit_resume_policy_for_initial_seed(
 }
 
 fn apply_projected_sessions_limit_policy(view: &mut Value, policy: EffectiveSessionsLimitPolicy) {
+    let continues_after_restart = read_continue_after_restart(view);
     let Some(root) = view.as_object_mut() else {
         return;
     };
@@ -2513,6 +2514,10 @@ fn apply_projected_sessions_limit_policy(view: &mut Value, policy: EffectiveSess
                     .as_str()
                     .to_string(),
             ),
+        );
+        sessions.insert(
+            "continueAfterRestart".to_string(),
+            Value::Bool(continues_after_restart),
         );
     }
 }

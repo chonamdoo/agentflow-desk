@@ -902,3 +902,21 @@ describe("useSettings mutation sequence", () => {
     expect(document.documentElement.lang).toBe("ko");
   });
 });
+
+it("shows the continue-after-restart switch only when the server answers it, and saves a change", async () => {
+  const row = "settings-continue-after-restart-row";
+  const first = renderWithClient(<GeneralSettings />, createMockClient(), { withRouter: true });
+  await screen.findAllByRole("switch");
+  expect(screen.queryByTestId(row)).toBeNull();
+  first.unmount();
+
+  const client = createMockClient();
+  await client.updateSettings({ sessions: { continueAfterRestart: true } });
+  renderWithClient(<GeneralSettings />, client, { withRouter: true });
+  const toggle = within(await screen.findByTestId(row)).getByRole("switch");
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(toggle);
+  await waitFor(async () =>
+    expect((await client.getSnapshot()).settings.sessions.continueAfterRestart).toBe(false),
+  );
+});
