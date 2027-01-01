@@ -2060,7 +2060,7 @@ impl SessionsDb<'_> {
                 return Ok(None);
             }
             let mut stmt = conn.prepare(
-                "SELECT payload FROM events \
+                "SELECT payload FROM events INDEXED BY events_session_seq \
                  WHERE session_id = ?1 AND type = 'provider.model_telemetry' \
                  ORDER BY seq DESC LIMIT 64",
             )?;

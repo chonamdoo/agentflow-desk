@@ -355,6 +355,14 @@ test("enables PM work tasks by default, switches center session with separate dr
     await expect(panel.getByTestId(`pm-work-task-detail-${poster.id}`)).toContainText(
       "두 가지 색으로 그렸어요",
     );
+    await expect(panel.getByTestId("pm-results-total-required")).toContainText("2");
+    await expect(panel.getByTestId("pm-results-total-succeeded")).toContainText("0");
+    await expect(panel.getByTestId("pm-results-total-failed")).toContainText("0");
+    await expect(panel.getByTestId("pm-results-total-deferred")).toContainText("2");
+    await expect(panel.getByTestId("pm-results-total-missing")).toContainText("0");
+    await expect(panel.getByTestId(`pm-result-skill-evidence-${poster.id}`)).toContainText(
+      "미확인",
+    );
 
     const evidenceDir = process.env.AF_EVIDENCE_DIR;
     if (evidenceDir) {
