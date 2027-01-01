@@ -1677,6 +1677,13 @@ select:not(.select select) {
   .phone .phoneMain:has(.replyScroll) .phonewrite {
     margin-block: var(--s1u) var(--s0_5u);
   }
+  .phone .phoneMain:has(.replyScroll) > .netline:not(:has(button)) {
+    min-height: var(--sz-control-sm);
+  }
+  .phone .phoneMain:has(.replyScroll):has(> .netline) [data-part="input"].phonewrite {
+    padding-block: 0;
+    margin-block: var(--s0_5u);
+  }
   .stage:has(.replyScroll) .titlebar,
   .phone .phoneMain:has(.replyScroll) .phoneheader {
     display: none;

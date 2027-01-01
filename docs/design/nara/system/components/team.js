@@ -325,6 +325,51 @@ const TeamWork = (() => {
     n.append(...children.filter(value=>value!=null));
     return n;
   }
+  function permissionDemo(demo, state) {
+    if(!["permission","blocked","allowed"].includes(demo))return null;
+    const task = {
+      ...state.tasks[0], title:"신청 페이지 확인", waitingFor:[], todos:[], turns:[],
+      status:demo==="allowed"?"running":"blocked",
+    };
+    state.planApproved=demo!=="permission";
+    state.tasks=[task];
+    state.activeTaskId=null;
+    state.pmTurns=[
+      {role:"user",text:"신청 페이지 점검을 부탁해.",at:"14:01"},
+      {role:"assistant",text:"신청 양식과 입력 오류를 확인하는 작업을 계획했어요.",at:"14:02",links:true},
+    ];
+    let choosing=false;
+    function view(render) {
+      if(task.status!=="blocked")return null;
+      const toggle=(open,focus)=>{
+        choosing=open;
+        render();
+        requestAnimationFrame(()=>document.querySelector('[data-part="pm-permission"] [data-choice="'+focus+'"]')?.focus());
+      };
+      const action=(key,label,press)=>node("button",{type:"button",className:"b","data-choice":key,onClick:press},label);
+      const before=!state.planApproved;
+      const controls=node("div",{className:"naraPmCardActions"});
+      if(choosing){
+        const confirm=action("auto","자동",()=>{
+          choosing=false;
+          task.status="running";
+          render();
+          requestAnimationFrame(()=>document.querySelector(before?'[data-testid="pm-plan-approve-btn"]':'[data-testid="pm-work-task-row-'+task.id+'"]')?.focus());
+        });
+        controls.append(action("cancel","취소",()=>toggle(false,"open")),confirm);
+      }else{
+        const open=action("open","프로젝트 권한 열기",()=>toggle(true,"cancel"));
+        open.dataset.testid="pm-unblock-project_permission";
+        controls.append(open);
+      }
+      return node("div",{className:"naraPmCard","data-part":"pm-permission",
+        "data-testid":before?"swarm-batch-warning-worker_permission":"pm-task-blocked-project_permission"},
+        node("p",{className:"naraPmCardDesc",role:"status"},
+          choosing?"프로젝트 권한을 ‘자동’으로 바꿀까요?":"프로젝트 권한을 ‘자동’ 이상으로 고르면 이어서 시작해요."),
+        controls);
+    }
+    return {task,view};
+  }
   function Phone({model}) {
     const {sample,present,setPresent}=model;
     const opener=React.useRef(null);
@@ -337,5 +382,5 @@ const TeamWork = (() => {
       present&&h(ModalDialog,{label:"팀 작업",cls:"taskSheetFrame",dismiss},
         sheet(compose,"팀 작업",h(Board,{model,inSheet:true}),dismiss,h(Label,{value:sample.state}))));
   }
-  return { status, cases, initial, topic, aggregate, useExample, Chat, Board, Phone, sheet, line, node, deliveryDetails };
+  return { status, cases, initial, topic, aggregate, useExample, Chat, Board, Phone, sheet, line, node, deliveryDetails, permissionDemo };
 })();

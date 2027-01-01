@@ -693,6 +693,12 @@ map.push(
   ["일부 확인 · 13.54 · 1407행","채널 연결 해제","버튼을 누르면 연결 해제 확인 창이 열린다. 비활성·권한 없음·오프라인·식별자 없음 상태에서는 눌리지 않는다.",["+action212"],"","일부 확인","연결 해제 확인 창과 비활성 조건은 제품에서 따로 확인한다.","Nara-설정-비교.html?screen=action212&platform=web&layout=b&theme=THEME"],
   ["일부 확인 · 13.54 · 1408행","상태 바 계정 한도","한도 항목을 누르면 팝오버가 열려 계정 이름·상세 안내와 사용량 리포트(`/reports`), 계정·전환 설정(`/settings`) 링크를 보여 준다.",["+action651"],"","일부 확인","계정 전환이 있는 상태 바를 연결했다. 한도 팝오버와 두 이동 경로는 제품에서 확인한다.","Nara-설정-비교.html?screen=action651&platform=web&layout=b&theme=THEME"]
 )
+for(const row of map)row[0]=NaraScreens.sourceLabel(row[0])
+for(const step of steps)step[2]=NaraScreens.sourceLabel(step[2])
+const permissionShot=["웹","PM 계획과 프로젝트 권한","PM 작업 세션","+pmProjectPermission","Nara-설정-비교.html?screen=pmWorkTasks&platform=web&layout=b&pmDemo=permission&theme=THEME","pmProjectPermission-THEME",false]
+shots.push(permissionShot)
+labels.set(permissionShot[3],permissionShot)
+map.push(["보완 시안 · 13.17 · "+NaraScreens.sourceLine("pmPermission")+"행","PM 막힌 작업과 계획 경고 (unblock-link.tsx, swarm-approval.tsx)","승인 전 계획 카드에 이유와 단추 하나가 보인다. 승인하면 작업 줄이 `막힘`이고 같은 이유와 단추가 보인다. 단추를 눌러 프로젝트 권한을 `자동`으로 올리면 같은 작업이 `진행 중`이 된다. 올리기 전에는 `af start`가 0회다.",["+pmProjectPermission"],"","보완 시안","프로젝트 권한을 정하지 않은 프로젝트에서 `checks` 작업이 있는 계획을 낸다.","Nara-설정-비교.html?screen=pmWorkTasks&platform=web&layout=b&pmDemo=permission&theme=THEME"])
 const associatedRows=map.filter(row=>row[7])
 const resultsByState=new Map()
 for(const row of map)resultsByState.set(row[5],(resultsByState.get(row[5])||0)+1)

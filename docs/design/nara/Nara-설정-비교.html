@@ -416,6 +416,8 @@ function draw(){
  if(current==="permissions"&&platform.value==="web")setRow(1216)
  if(current==="botHeader"&&stateParams.get("botState")==="offline")setRow(1294)
  if(["action484","action826","botHeader"].includes(current)&&boardPicker.value==="review")setRow(827)
+ if(current==="pmWorkTasks"&&["permission","blocked","allowed"].includes(params.get("pmDemo")))setRow("pmPermission")
+ if(featureUrl.searchParams.has("row"))setRow(NaraScreens.sourceLine(featureUrl.searchParams.get("row")))
  if(current===params.get('screen')&&/^[1-9]\d{0,4}$/.test(originRow))featureUrl.searchParams.set("row",originRow)
  if(current===params.get('screen')&&/^\d{1,5}$/.test(originAudit)){
   featureUrl.searchParams.delete('row')

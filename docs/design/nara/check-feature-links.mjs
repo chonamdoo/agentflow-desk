@@ -1212,7 +1212,8 @@ try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.on("pageerror", error => errors.push(error.message));
     try {
-      for (const [screen, platform, expectedRow, expectedTitle, returnScreen] of entries) {
+      for (const [screen, platform, key, expectedTitle, returnScreen] of entries) {
+        const expectedRow = documentLines[key];
         const url = new URL(target);
         url.search = new URLSearchParams({ screen, platform, layout: "b", theme: "dark" }).toString();
         await page.goto(url.href);
@@ -2005,6 +2006,25 @@ try {
         assert.equal(await pf.getByTestId("pm-plan-approval-card").count(), 1, `pm plan reopen:${theme}`);
         await pf.getByTestId("pm-plan-approve-btn").click();
         assert.equal(await pf.getByTestId("pm-work-task-row-slice-mail").count(), 1);
+        const gate = await openPm("screen=pmWorkTasks&platform=web&layout=b&pmDemo=permission", 1440, 900, theme);
+        const gatedTask = gate.getByTestId("pm-work-task-status-slice-page");
+        const action = gate.getByTestId("pm-unblock-project_permission");
+        const panel = gate.locator('[data-part="pm-permission"]');
+        assert.equal(await gatedTask.count(), 0);
+        assert.equal(await action.count(), 1);
+        const reason = await panel.getByRole("status").innerText();
+        await gate.getByTestId("pm-plan-approve-btn").click();
+        assert.equal(await gatedTask.innerText(), "막힘");
+        assert.equal(await action.count(), 1);
+        assert.equal(await panel.getByRole("status").innerText(), reason);
+        await action.click();
+        await panel.getByRole("button", {name:"취소",exact:true}).click();
+        assert.equal(await gatedTask.innerText(), "막힘");
+        await action.click();
+        await panel.getByRole("button", {name:"자동",exact:true}).click();
+        assert.equal(await gatedTask.innerText(), "진행 중");
+        assert.equal(await panel.count(), 0);
+        checks++;
         const af = await openPm("screen=pmWorkTaskDetail&platform=mac&layout=b&pmDemo=acked", 1440, 900, theme);
         assert.equal(await af.getByTestId("pm-relay-status-slice-poster").innerText(), "PM 응답에 포함");
         assert.equal(await af.getByTestId("work-task-back-to-pm-count").innerText(), "+1");
@@ -2084,6 +2104,8 @@ try {
   };
   await index.goto(new URL("index.html", import.meta.url).href);
   await index.waitForURL(catalog.href);
+  const documentLines = await index.evaluate(length =>
+    Array.from({length: length + 1}, (_, key) => NaraScreens.sourceLine(key)), source.length);
   let dimensions;
   if (mode === "all" || mode === "approvals") {
     const target = new URL("Nara-설정-비교.html", catalog);
@@ -2654,11 +2676,12 @@ try {
       keys:[...shots,...steps,...details].map(row=>row[3]), links:map.filter(row=>row[7]).length, labels:labels.size,
       mismatchedSteps:steps.flatMap(step=>{
         const id=step[3].slice(1);
-        const alias={action58:58,action916:917}[id];
+        const key={action58:58,action916:917}[id];
+        const alias=key && NaraScreens.sourceLine(key);
         const entry=map.find(row=>alias?row[0].endsWith(" · "+alias+"행"):row[3].includes(step[3]));
         const number=Number(entry?.[0].match(/(\d+)행$/)?.[1]);
         const target=screenFrom(step[4]);
-        const linked=alias?target==="answerOne":NaraScreens.featureRows[id]===number&&NaraScreens.surfaces.get(id)?.title.startsWith(number+" · ");
+        const linked=alias?target==="answerOne":NaraScreens.sourceLine(NaraScreens.featureRows[id])===number&&NaraScreens.surfaces.get(id)?.title.startsWith(number+" · ");
         return linked&&step[2].endsWith(" · "+number+"행")?[]:[{id,number,title:step[2],target}];
       }),
       lost:[...NaraScreens.surfaces.keys()].filter(id=>!rowsByScreen.has(id) && !shots.some(row=>screenFrom(row[4])===id))
@@ -2911,7 +2934,7 @@ try {
         await voice.waitFor();
         await voice.getByText("취소", { exact: true }).click();
         await composerTool(body, "말하기");
-        const prompt = platform === "phone" ? "시작" : "마이크 사용 권한";
+        const prompt = platform === "phone" && device !== "web" ? "시작" : "마이크 사용 권한";
         await body.getByText(prompt, { exact: true }).waitFor();
         assert.equal(await voice.count(), 0);
         await index.click("#reset");
@@ -2988,7 +3011,7 @@ try {
           if (plat === "mac" && w === 1100 && h === 800) {
             const fmHref = await p.locator("#featureMap").getAttribute("href");
             const fmUrl = new URL(fmHref, p.url());
-            assert.equal(fmUrl.searchParams.get("row"), "936", `dp:${theme} featureMap row 936`);
+            assert.equal(fmUrl.searchParams.get("row"), String(documentLines[936]), `dp:${theme} featureMap row 936`);
             assert.equal(fmUrl.searchParams.get("theme"), theme, `dp:${theme} featureMap theme`);
           }
           const f = currentPreview(p);
@@ -3415,7 +3438,8 @@ try {
   if (mode === "focused" && query === "pair") {
     const target = new URL("Nara-설정-비교.html", catalog);
     const { rows } = await index.evaluate(() => ({ rows: map }));
-    for (const [line, dev, layout] of [[1032, "iPhone", "b"], [1033, "Android", "a"]]) {
+    for (const [key, dev, layout] of [[1032, "iPhone", "b"], [1033, "Android", "a"]]) {
+      const line = documentLines[key];
       const row = rows.find(item => item[0].endsWith(" " + line + "행"));
       assert.ok(row, line + "행 누락");
       assert.equal(row[0].split(" · ")[1], "13.30", line + "행 절 불일치");
@@ -3810,7 +3834,7 @@ try {
     }
     const jobs = [];
     const noScreen = new Set(["서버", "정책", "노출 제한", "제외"]);
-    const retired = new Set([64, 457, 459, 473, 474, 576, 648, 649, 653]);
+    const retired = new Set([64, 457, 459, 473, 474, 576, 648, 649, 653].map(key => documentLines[key]));
     const linkedStates = new Set(["시안 동작 확인", "일부 확인", "시안 연결", "설계만 있음", "보완 시안", "코드 경로 확인",
       "웹 설정 · 시안 보완", "화면 보완", "일부 연결 · 설계 보완", "시안 보완", "추가 경로 보완 시안", "정책 차이 확인",
       "기존 설정 · 문구와 실패 시안", "속도 표시 경로 확인 · 추가 모드 시안", "현재 제한과 다음 설계", "전달 단계 시안",
@@ -4782,7 +4806,7 @@ try {
         const link = new URL(byId.get(label), catalog);
         assert.equal(link.searchParams.get("screen"), target, label);
         if (target.startsWith("update")) {
-          for (const line of [221, 229, 704]) assert.ok(rows.find(row => row[0].endsWith(" " + line + "행"))[3].includes(label), label);
+          for (const key of [221, 229, 704]) assert.ok(rows.find(row => row[0].endsWith(" " + documentLines[key] + "행"))[3].includes(label), label);
         }
         for (const theme of themes) {
           link.searchParams.set("theme", theme);

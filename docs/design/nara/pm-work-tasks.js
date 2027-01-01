@@ -285,6 +285,8 @@
     scrollToBottom: false,
   };
 
+  const permission = TeamWork.permissionDemo(demo,state);
+
   if (isResultsDemo) {
     const persisted = loadPersistedResults();
     applyResultsDemoFixture(state.tasks, persisted);
@@ -799,7 +801,10 @@
       renderAll();
     });
     acts.append(ok, no);
-    card.append(head, ul, acts);
+    card.append(head, ul);
+    const warning = permission?.view(renderAll);
+    if (warning) card.append(warning);
+    card.append(acts);
     return card;
   };
 
@@ -1159,6 +1164,10 @@
         openTask(t.id, inSheet, focusSpec);
       });
       list.append(row);
+      if (t === permission?.task) {
+        const warning = permission.view(renderAll);
+        if (warning) list.append(warning);
+      }
     }
     root.append(list);
     return root;
