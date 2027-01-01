@@ -313,7 +313,7 @@ try {
               ];
             });
             assert.deepEqual(sizes, [
-              [label.startsWith("+android-") ? 48 : 44, 40, 14, "padding-box"],
+              [label.startsWith("+ios-") ? 44 : 48, 40, 14, "padding-box"],
               [48, 44, 16, "padding-box"],
               ...Array(3).fill([53, 49, 20, "padding-box"]),
             ], label);
