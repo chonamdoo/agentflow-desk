@@ -3086,6 +3086,9 @@ async fn probe_update_version_checked(bin: &Path, probe_env: &SetupProbeEnv) -> 
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())?;
+        if crate::setup_status::is_update_notice_line(first_line) {
+            return None;
+        }
         parse_cli_version_from_output(first_line)
             .map(|v| v.canonical())
             .or_else(|| Some(first_line.to_string()))
@@ -3859,8 +3862,9 @@ mod tests {
             ),
             (
                 "#!/bin/sh\necho 'A new version 1.7.0 is available.'\n",
-                Some("1.7.0"),
+                None,
             ),
+            ("#!/bin/sh\necho 'mise WARN 2026.1.0 is outdated'\n", None),
         ] {
             let ver_bin = bin_dir.join("noisy-cli");
             fs::write(&ver_bin, body).expect("write noisy cli");

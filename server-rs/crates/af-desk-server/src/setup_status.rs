@@ -1195,8 +1195,8 @@ pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
         .contains(&needle.to_ascii_lowercase())
 }
 
-fn is_update_notice_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
+pub(crate) fn is_update_notice_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
     lower.contains("update available")
         || lower.contains("new version")
         || lower.contains("is available")
@@ -1207,17 +1207,46 @@ fn is_update_notice_line(line: &str) -> bool {
         || lower.contains("outdated")
         || lower.contains("downloading")
         || lower.contains("installing")
+        || lower.starts_with("update ")
+        || lower.starts_with("latest ")
         || lower.starts_with("mise ")
         || lower.starts_with("mise:")
         || lower.starts_with("aqua ")
         || lower.starts_with("aqua:")
 }
 
+fn is_notice_name_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "update"
+            | "updated"
+            | "latest"
+            | "current"
+            | "new"
+            | "available"
+            | "upgrade"
+            | "outdated"
+            | "notice"
+            | "warn"
+            | "warning"
+            | "info"
+            | "downloading"
+            | "installing"
+            | "mise"
+            | "aqua"
+    )
+}
+
 fn is_cli_name_token(token: &str) -> bool {
     !token.is_empty()
+        && !is_notice_name_token(token)
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_version_trailing_sep(token: &str) -> bool {
+    matches!(token, "-" | "--" | "–" | "—" | "|" | ":" | ",")
 }
 
 fn parse_exact_semver(token: &str) -> Option<String> {
@@ -1234,7 +1263,7 @@ fn parse_standalone_version_line(line: &str) -> Option<String> {
         .split_once('(')
         .map_or(line, |(before, _)| before)
         .trim();
-    if head.is_empty() || is_update_notice_line(head) {
+    if head.is_empty() {
         return None;
     }
     let mut parts = head.split_whitespace();
@@ -1247,12 +1276,14 @@ fn parse_standalone_version_line(line: &str) -> Option<String> {
             .then(|| parse_exact_semver(second))
             .flatten();
     };
-    if parts.next().is_some() {
-        return None;
+    if is_cli_name_token(first) && second.eq_ignore_ascii_case("version") && parts.next().is_none()
+    {
+        return parse_exact_semver(third);
     }
-    (is_cli_name_token(first) && second.eq_ignore_ascii_case("version"))
-        .then(|| parse_exact_semver(third))
-        .flatten()
+    if is_cli_name_token(first) && is_version_trailing_sep(third) {
+        return parse_exact_semver(second);
+    }
+    None
 }
 
 pub fn parse_version(output: &str) -> Option<String> {
@@ -1511,6 +1542,11 @@ mod tests {
             ("2.1.300 (Claude Code)", Some("2.1.300")),
             ("gh version 2.60.0 (2024-10-01)", Some("2.60.0")),
             ("agy 1.6.7 (new version 1.7.0 is available)", Some("1.6.7")),
+            ("Latest 1.7.0 (update available)\nagy 1.6.7", Some("1.6.7")),
+            ("Update 1.7.0 (current: 1.6.7)\nagy 1.6.7", Some("1.6.7")),
+            ("agy 1.6.7 - update available: 1.7.0", Some("1.6.7")),
+            ("mise WARN 2026.1.0 is outdated", None),
+            ("Latest 1.7.0", None),
         ] {
             assert_eq!(
                 parse_version(raw).as_deref(),
