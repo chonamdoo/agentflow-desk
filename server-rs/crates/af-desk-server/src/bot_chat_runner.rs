@@ -1202,8 +1202,29 @@ pub fn device_answer_rejection(
     ) {
         return Ok(None);
     }
-    let (provider, _, _) = resolve_bot_provider(db, bot_id)?;
-    Ok(cli_memory_rejection(&provider))
+    let (provider, _, account_id) = resolve_bot_provider(db, bot_id)?;
+    if let Some(rejected) = cli_memory_rejection(&provider) {
+        return Ok(Some(rejected));
+    }
+    let drops_resume = SupportedProvider::from_id(&provider)
+        .is_ok_and(|p| p.descriptor().capabilities.cli_memory.drops_resume());
+    if drops_resume
+        && let Some(aid) = account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let isolated =
+            crate::bot_account_gate::load_usable_account_on_db(db, db.data_dir(), aid, &provider)
+                .ok()
+                .is_some_and(|acc| {
+                    acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
+                });
+        if isolated {
+            return Ok(Some(crate::providers::cli_memory_not_off()));
+        }
+    }
+    Ok(None)
 }
 
 fn cli_memory_rejection(provider: &str) -> Option<ProviderError> {

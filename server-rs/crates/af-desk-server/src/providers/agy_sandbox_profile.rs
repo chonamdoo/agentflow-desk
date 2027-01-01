@@ -2321,6 +2321,29 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn sweep_stale_leader_tmp_dirs_removes_only_dead_pid_real_dirs() {
+        let base = make_temp_dir("sweep-leader-tmp");
+        let dead_dir = base.join(format!("{LEADER_TMP_DIR_PREFIX}424242-{}", Uuid::new_v4()));
+        let alive_dir = base.join(format!("{LEADER_TMP_DIR_PREFIX}424243-{}", Uuid::new_v4()));
+        let target_dir = base.join("external-target");
+        let link_path = base.join(format!("{LEADER_TMP_DIR_PREFIX}424242-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dead_dir).expect("dead dir");
+        fs::create_dir_all(&alive_dir).expect("alive dir");
+        fs::create_dir_all(&target_dir).expect("target dir");
+        std::os::unix::fs::symlink(&target_dir, &link_path).expect("symlink");
+
+        let removed = sweep_stale_leader_tmp_dirs_in(&base, |pid| pid == 424243);
+        assert_eq!(removed, 1);
+        assert!(!dead_dir.exists(), "dead PID dir must be removed");
+        assert!(alive_dir.exists(), "alive PID dir must be kept");
+        assert!(link_path.symlink_metadata().is_ok(), "symlink must be kept");
+        assert!(target_dir.exists(), "symlink target must be kept");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
     fn create_dangling_link_fixture(target: &Path, link: &Path) {
         std::os::unix::fs::symlink(target, link).expect("dangling link fixture");
     }

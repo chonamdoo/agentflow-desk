@@ -5630,6 +5630,13 @@ where
         }
     }
     let effective_identity_guard = identity_guard.or(derived_identity_guard.as_ref());
+    if request.plan.private_store && profile.is_some() {
+        return Err(CliTurnError::new(
+            crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+            "격리 계정에서는 임시 전용 저장소로 Antigravity CLI 기억 저장을 끌 수 없어 실행하지 않습니다"
+                .to_string(),
+        ));
+    }
     if let Some(profile) = profile.as_deref() {
         let data_dir = request
             .sandbox_host
@@ -5844,13 +5851,6 @@ where
     }
     let _ephemeral_private_store_guard = if sandbox_session.is_none() && request.plan.private_store
     {
-        if profile.is_some() {
-            return Err(CliTurnError::new(
-                crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                "격리 계정에서는 임시 전용 저장소로 Antigravity CLI 기억 저장을 끌 수 없어 실행하지 않습니다"
-                    .to_string(),
-            ));
-        }
         let settings = if needs_server_review_home(request.plan.permission_policy) {
             let data_dir = sandbox_data_dir.ok_or_else(|| {
                 CliTurnError::new(
@@ -15721,13 +15721,6 @@ for line in sys.stdin:
         assert!(err.message.contains("데이터 폴더"), "{}", err.message);
         assert!(!marker.exists());
 
-        let mut cmd_isolated = Command::new(&script);
-        cmd_isolated.args(AGY_ACP_ARGS);
-        cmd_isolated.env(
-            crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
-            "1",
-        );
-        cmd_isolated.env("AGY_HOME", &profile_dir);
         let host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
             data_dir: Some(data_dir.clone()),
             lock_home: None,
@@ -15735,37 +15728,55 @@ for line in sys.stdin:
             desk_port: None,
             attach_port: None,
         };
-        let err = run_agy_acp_turn_with_sandbox(
-            cmd_isolated,
-            AcpTurnRequest {
-                plan: &turn_plan,
-                cwd: &work_dir,
-                heartbeat_interval: Duration::from_secs(5),
-                usage_sink: None,
-                file_sink: None,
-                evidence_sink: None,
-                launch_gate: None,
-                cancel_rx: None,
-                tool_approval: None,
-                live_progress: None,
-                sandbox_host: Some(&host),
-                clear_inherited_env: false,
-                auth_records: &AgyProvenanceUsageCache::default(),
-                chat_id: None,
-                cli_process_tracker: None,
-                expected_session_identity: None,
-                disabled_providers: &[],
-            },
-            None,
-            crate::providers::agy_sandbox_profile::AgyPmSandboxSupport::Supported,
-            |_| {},
-        )
-        .await
-        .err()
-        .expect("isolated account private_store must fail closed");
-        assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
-        assert!(err.message.contains("격리 계정"), "{}", err.message);
-        assert!(!marker.exists());
+        for (tool_profile, policy) in [
+            (ToolProfile::WriteWorker, TurnPermissionPolicy::Supervised),
+            (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+            ),
+        ] {
+            let mut iso_plan = plan(tool_profile);
+            iso_plan.permission_policy = policy;
+            iso_plan.private_store = true;
+            let mut cmd_isolated = Command::new(&script);
+            cmd_isolated.args(AGY_ACP_ARGS);
+            cmd_isolated.env(
+                crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
+                "1",
+            );
+            cmd_isolated.env("AGY_HOME", &profile_dir);
+            let err = run_agy_acp_turn_with_sandbox(
+                cmd_isolated,
+                AcpTurnRequest {
+                    plan: &iso_plan,
+                    cwd: &work_dir,
+                    heartbeat_interval: Duration::from_secs(5),
+                    usage_sink: None,
+                    file_sink: None,
+                    evidence_sink: None,
+                    launch_gate: None,
+                    cancel_rx: None,
+                    tool_approval: None,
+                    live_progress: None,
+                    sandbox_host: Some(&host),
+                    clear_inherited_env: false,
+                    auth_records: &AgyProvenanceUsageCache::default(),
+                    chat_id: None,
+                    cli_process_tracker: None,
+                    expected_session_identity: None,
+                    disabled_providers: &[],
+                },
+                None,
+                crate::providers::agy_sandbox_profile::AgyPmSandboxSupport::Supported,
+                |_| {},
+            )
+            .await
+            .err()
+            .expect("isolated account private_store must fail closed");
+            assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
+            assert!(err.message.contains("격리 계정"), "{}", err.message);
+            assert!(!marker.exists(), "{policy:?}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

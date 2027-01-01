@@ -2424,6 +2424,48 @@ async fn an_answer_is_not_stored_for_an_unknown_provider() {
 }
 
 #[tokio::test]
+async fn an_answer_is_not_stored_for_an_isolated_agy_account_bot() {
+    let mut fx = InsertFx::start("device-insert-agy-iso", "agy").await;
+    let db = fx.server.state().db.clone().unwrap();
+    let profile_dir = fx.root.join("data").join("profiles").join("acc-agy-iso");
+    fs::create_dir_all(profile_dir.join(".gemini").join("antigravity-cli")).unwrap();
+    fs::write(
+        profile_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json"),
+        "{}",
+    )
+    .unwrap();
+    db.create_provider_account(&json!({
+        "id": "acc-agy-iso",
+        "providerKind": "agy",
+        "label": "AGY Isolated",
+        "authMode": "subscription_cli",
+        "profileIsolation": "isolated_dir",
+        "profileDir": "profiles/acc-agy-iso",
+        "enabled": true,
+    }))
+    .unwrap();
+    db.update_bot(BOT_ID, &json!({ "accountId": "acc-agy-iso" }))
+        .unwrap();
+    let (st, allowed) =
+        set_permission(&fx.server, &fx.phone.id, CONV_ID, "calendar_busy", true).await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+    fx.version = allowed["permissionVersion"].as_i64().unwrap();
+    let answer = fx.ask_calendar("req-agy-iso").await;
+    fx.expect_refused(
+        &answer,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "capability_unavailable",
+    )
+    .await;
+    assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new());
+    assert_eq!(fx.calls(), Vec::<Value>::new());
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn an_answer_waits_until_its_bot_can_run_and_no_message_can_pose_as_one() {
     let fx = InsertFx::start("device-insert-waits", "codex").await;
     let answer = fx.ask_calendar("req-waits").await;

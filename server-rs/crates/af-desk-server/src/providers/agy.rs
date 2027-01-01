@@ -167,11 +167,7 @@ fn turn_off_agy_cli_memory(transport: &mut TurnTransport) -> Result<(), super::P
         return Err(super::cli_memory_not_off());
     };
     if plan.resume_session_id.is_some() {
-        let Some(fallback) = plan.fallback_prompt.take() else {
-            return Err(super::cli_memory_not_off());
-        };
-        plan.resume_session_id = None;
-        plan.prompt = fallback;
+        return Err(super::cli_memory_not_off());
     }
     plan.private_store = true;
     Ok(())
