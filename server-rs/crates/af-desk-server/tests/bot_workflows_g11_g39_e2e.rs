@@ -6541,3 +6541,542 @@ async fn workflow_schedule_skips_missed_slots_beyond_ten_minutes() {
     drop(db);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn workflow_schedule_uses_local_timezone_and_server_default() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "af-wf-tz-sched-{}-{}-{nanos}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).expect("create temp root");
+    let db = std::sync::Arc::new(
+        DeskDb::open(
+            &root.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db"),
+    );
+    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let bot = db
+        .create_bot(&json!({
+            "slug": "bot-wf-tz",
+            "displayName": "Workflow Timezone Bot",
+            "role": "ops",
+            "autonomyLevel": 2
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+    let ts = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .expect("rfc3339")
+            .timestamp_millis()
+    };
+    let set_timestamps = |wf_id: &str, created_ms: i64, updated_ms: i64| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workflow_definitions SET created_at = ?1, updated_at = ?2 WHERE workflow_id = ?3",
+                af_desk_db::rusqlite::params![created_ms, updated_ms, wf_id],
+            )?;
+            Ok(())
+        })
+        .expect("update timestamps");
+    };
+    let disable_wf = |wf_id: &str| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workflow_definitions SET enabled = 0 WHERE workflow_id = ?1",
+                [wf_id],
+            )?;
+            Ok(())
+        })
+        .expect("disable workflow");
+    };
+    let run_trigger_state = |run_id: &str| -> Value {
+        db.with_conn(|conn| {
+            let raw: String = conn.query_row(
+                "SELECT state_json FROM workflow_runs WHERE workflow_run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )?;
+            let parsed: Value = serde_json::from_str(&raw).expect("state json");
+            Ok(parsed["trigger"].clone())
+        })
+        .expect("load run trigger state")
+    };
+    let insert_raw_wf = |wf_id: &str,
+                         name: &str,
+                         trigger: Value,
+                         created_ms: i64|
+     -> (String, String) {
+        let def_v = json!({
+            "workflowId": wf_id,
+            "version": 1,
+            "botId": bot_id,
+            "name": name,
+            "description": "",
+            "enabled": true,
+            "trigger": trigger,
+            "skillIds": [],
+            "steps": [{ "kind": "ai", "stepName": "s1", "goalPrompt": "Run", "outputKey": "out" }]
+        });
+        let ds = serde_json::to_string(&def_v).expect("def json");
+        let ts_json = serde_json::to_string(&trigger).expect("trigger json");
+        let sha = sha256_lower_hex(ds.as_bytes());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workflow_definitions (workflow_id,bot_id,version,definition_sha256,name,description,enabled,trigger_json,skill_ids_json,definition_json,created_at,updated_at) VALUES (?1,?2,1,?3,?4,'',1,?5,'[]',?6,?7,?7)",
+                af_desk_db::rusqlite::params![wf_id, bot_id, sha, name, ts_json, ds, created_ms],
+            )?;
+            Ok(())
+        })
+        .expect("insert raw wf");
+        (wf_id.to_string(), sha)
+    };
+    let create_wf = |name: &str, trigger: Value, created_ms: i64| -> String {
+        let wf = db
+            .create_bot_workflow_definition(
+                &bot_id,
+                &json!({
+                    "name": name,
+                    "enabled": true,
+                    "trigger": trigger,
+                    "skillIds": [],
+                    "steps": [{ "kind": "ai", "stepName": "s1", "goalPrompt": "Run", "outputKey": "out" }]
+                }),
+            )
+            .expect("create wf");
+        assert!(wf["trigger"].get("timezoneRule").is_none());
+        let wf_id = wf["workflowId"].as_str().expect("workflowId").to_string();
+        set_timestamps(&wf_id, created_ms, created_ms);
+        wf_id
+    };
+
+    let past = ts("2026-12-01T00:00:00Z");
+
+    let wf_seoul = create_wf(
+        "Seoul 9am",
+        json!({ "type": "schedule", "cron": "0 9 * * 1-5", "timezone": "Asia/Seoul" }),
+        past,
+    );
+    let mut c = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c,
+            ts("2027-01-03T00:00:00Z"),
+            Some("UTC"),
+        )
+        .await
+        .expect("seoul sunday")
+        .is_empty()
+    );
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c,
+        ts("2027-01-04T00:00:00Z"),
+        Some("UTC"),
+    )
+    .await
+    .expect("seoul monday 09:00 KST");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-01-04T00:00:00Z")
+    );
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c,
+            ts("2027-01-04T09:00:00Z"),
+            Some("UTC"),
+        )
+        .await
+        .expect("seoul must not run at UTC 09:00")
+        .is_empty()
+    );
+    disable_wf(&wf_seoul);
+
+    let wf_kolkata = create_wf(
+        "Kolkata 9am",
+        json!({ "type": "schedule", "cron": "0 9 * * 1-5", "timezone": "Asia/Kolkata" }),
+        past,
+    );
+    let mut c = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c,
+            ts("2027-01-04T00:00:00Z"),
+            Some("UTC"),
+        )
+        .await
+        .expect("kolkata 00:00Z")
+        .is_empty()
+    );
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c,
+        ts("2027-01-04T03:30:00Z"),
+        Some("UTC"),
+    )
+    .await
+    .expect("kolkata 03:30Z");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-01-04T03:30:00Z")
+    );
+    disable_wf(&wf_kolkata);
+
+    let wf_ny = create_wf(
+        "New York 9am",
+        json!({ "type": "schedule", "cron": "0 9 * * 1-5", "timezone": "America/New_York" }),
+        past,
+    );
+    let mut c = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c,
+            ts("2027-01-04T13:00:00Z"),
+            Some("UTC"),
+        )
+        .await
+        .expect("ny winter 13:00Z")
+        .is_empty()
+    );
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c,
+        ts("2027-01-04T14:00:00Z"),
+        Some("UTC"),
+    )
+    .await
+    .expect("ny winter 14:00Z");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-01-04T14:00:00Z")
+    );
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c,
+        ts("2027-07-05T13:00:00Z"),
+        Some("UTC"),
+    )
+    .await
+    .expect("ny summer 13:00Z");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-07-05T13:00:00Z")
+    );
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c,
+            ts("2027-07-05T14:00:00Z"),
+            Some("UTC"),
+        )
+        .await
+        .expect("ny summer 14:00Z")
+        .is_empty()
+    );
+    disable_wf(&wf_ny);
+
+    let wf_ny_spring = create_wf(
+        "NY Spring DST",
+        json!({ "type": "schedule", "cron": "30 2 * * *", "timezone": "America/New_York" }),
+        past,
+    );
+    let mut c = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c,
+            ts("2027-03-14T06:30:00Z"),
+            Some("UTC"),
+        )
+        .await
+        .expect("spring 06:30Z")
+        .is_empty()
+    );
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c,
+        ts("2027-03-14T07:00:00Z"),
+        Some("UTC"),
+    )
+    .await
+    .expect("spring 07:00Z");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-03-14T07:00:00Z")
+    );
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c,
+            ts("2027-03-14T07:30:00Z"),
+            Some("UTC"),
+        )
+        .await
+        .expect("spring 07:30Z")
+        .is_empty()
+    );
+    disable_wf(&wf_ny_spring);
+
+    let wf_ny_fall = create_wf(
+        "NY Fall DST",
+        json!({ "type": "schedule", "cron": "30 1 * * *", "timezone": "America/New_York" }),
+        past,
+    );
+    let mut c = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c,
+        ts("2027-11-07T05:30:00Z"),
+        Some("UTC"),
+    )
+    .await
+    .expect("fall first 05:30Z");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-11-07T05:30:00Z")
+    );
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c,
+            ts("2027-11-07T06:30:00Z"),
+            Some("UTC"),
+        )
+        .await
+        .expect("fall second 06:30Z skipped")
+        .is_empty()
+    );
+    disable_wf(&wf_ny_fall);
+
+    let (wf_unset, sha_unset) = insert_raw_wf(
+        "wf_unset_server_tz",
+        "Existing Unset TZ",
+        json!({ "type": "schedule", "cron": "0 9 * * 1-5" }),
+        past,
+    );
+    let read_unset = db
+        .get_bot_workflow_definition(&bot_id, &wf_unset)
+        .expect("read unset");
+    assert_eq!(read_unset["definitionSha256"], sha_unset);
+    assert!(read_unset["trigger"].get("timezone").is_none());
+    assert!(read_unset["trigger"].get("timezoneRule").is_none());
+    let noop_unset = db
+        .update_bot_workflow_definition(&bot_id, &wf_unset, &json!({ "name": "Existing Unset TZ" }))
+        .expect("noop update unset");
+    assert_eq!(noop_unset["version"], 1);
+    assert_eq!(noop_unset["definitionSha256"], sha_unset);
+    let renamed_unset = db
+        .update_bot_workflow_definition(
+            &bot_id,
+            &wf_unset,
+            &json!({ "name": "Existing Unset Renamed" }),
+        )
+        .expect("rename unset");
+    assert_eq!(renamed_unset["version"], 1);
+    assert_eq!(
+        renamed_unset["trigger"],
+        json!({ "type": "schedule", "cron": "0 9 * * 1-5" })
+    );
+    set_timestamps(&wf_unset, past, past);
+
+    let mut c_seoul = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c_seoul,
+        ts("2027-01-04T00:00:00Z"),
+        Some("Asia/Seoul"),
+    )
+    .await
+    .expect("unset with server tz Seoul");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-01-04T00:00:00Z")
+    );
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c_seoul,
+            ts("2027-01-04T09:00:00Z"),
+            Some("Asia/Seoul"),
+        )
+        .await
+        .expect("unset Seoul must not fire at UTC 09:00")
+        .is_empty()
+    );
+
+    let mut c_ny = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c_ny,
+        ts("2027-07-05T13:00:00Z"),
+        Some("America/New_York"),
+    )
+    .await
+    .expect("unset with server tz NY summer");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-07-05T13:00:00Z")
+    );
+    disable_wf(&wf_unset);
+
+    let (wf_bad_stored, _) = insert_raw_wf(
+        "wf_bad_stored_tz",
+        "Stored Bad TZ",
+        json!({ "type": "schedule", "cron": "0 9 * * 1-5", "timezone": "Mars/Olympus" }),
+        past,
+    );
+    let mut c_bad = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let r = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+        &db,
+        &rt,
+        &mut c_bad,
+        ts("2027-01-04T00:00:00Z"),
+        Some("Asia/Seoul"),
+    )
+    .await
+    .expect("bad stored tz falls back to server tz");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        run_trigger_state(&r[0])["slotMs"],
+        ts("2027-01-04T00:00:00Z")
+    );
+    let renamed_bad = db
+        .update_bot_workflow_definition(
+            &bot_id,
+            &wf_bad_stored,
+            &json!({ "name": "Bad TZ Renamed" }),
+        )
+        .expect("rename bad tz without trigger");
+    assert_eq!(
+        renamed_bad["trigger"],
+        json!({ "type": "schedule", "cron": "0 9 * * 1-5", "timezone": "Mars/Olympus" })
+    );
+    disable_wf(&wf_bad_stored);
+
+    let (wf_no_catchup, _) = insert_raw_wf(
+        "wf_no_catchup_after_update",
+        "No Catchup",
+        json!({ "type": "schedule", "cron": "0 9 * * *" }),
+        ts("2027-01-04T00:05:00Z"),
+    );
+    let mut c_nc = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    assert!(
+        af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers_with_default_tz(
+            &db,
+            &rt,
+            &mut c_nc,
+            ts("2027-01-04T00:06:00Z"),
+            Some("Asia/Seoul"),
+        )
+        .await
+        .expect("past slot before registration must not catch up")
+        .is_empty()
+    );
+    disable_wf(&wf_no_catchup);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+
+    let h = TestHarness::start("tz-http", HostMode::Normal).await;
+    let http_bot = create_test_bot(&h, "bot-wf-tz-http").await;
+    let steps =
+        json!([{ "kind": "ai", "stepName": "s1", "goalPrompt": "Run", "outputKey": "out" }]);
+
+    let (st, bad_post) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{http_bot}/workflows"),
+            Some(json!({
+                "name": "Bad TZ",
+                "trigger": { "type": "schedule", "cron": "0 9 * * *", "timezone": "Mars/Olympus" },
+                "steps": steps
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_post}");
+    assert_eq!(bad_post["error"]["code"], "invalid_timezone");
+
+    let (st, ok_post) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{http_bot}/workflows"),
+            Some(json!({
+                "name": "Valid Local",
+                "trigger": { "type": "schedule", "cron": "0 9 * * *", "timezone": "Asia/Seoul" },
+                "steps": steps
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ok_post}");
+    assert_eq!(
+        ok_post["workflow"]["trigger"],
+        json!({ "type": "schedule", "cron": "0 9 * * *", "timezone": "Asia/Seoul" })
+    );
+    let wf_id = ok_post["workflow"]["workflowId"]
+        .as_str()
+        .expect("wf id")
+        .to_string();
+
+    let (st, bad_patch) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{http_bot}/workflows/{wf_id}"),
+            Some(json!({
+                "trigger": { "type": "schedule", "cron": "0 9 * * *", "timezone": "Mars/Olympus" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_patch}");
+    assert_eq!(bad_patch["error"]["code"], "invalid_timezone");
+
+    let (st, rename_patch) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{http_bot}/workflows/{wf_id}"),
+            Some(json!({ "name": "Valid Local Renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{rename_patch}");
+    assert_eq!(
+        rename_patch["workflow"]["trigger"],
+        json!({ "type": "schedule", "cron": "0 9 * * *", "timezone": "Asia/Seoul" })
+    );
+
+    h.shutdown().await;
+}

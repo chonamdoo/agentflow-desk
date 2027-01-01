@@ -121,6 +121,10 @@ fn parse_def(ctx: &Batch3Context<'_>) -> Result<Value, Box<Response<Full<Bytes>>
                 &m,
             )));
         }
+        if let Err((code, msg)) = crate::timezone::validate_local_timezone_value(tr.get("timezone"))
+        {
+            return Err(Box::new(ctx.err(StatusCode::BAD_REQUEST, code, &msg)));
+        }
     }
     Ok(body)
 }

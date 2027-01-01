@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutineEditor } from "@/components/bots/routine-editor";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
+import { createMockClient } from "@/lib/api/mock";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -958,5 +959,221 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     }>;
     expect(savedSteps[1]?.thenNextIndex).toBe(3);
     expect(savedSteps[1]?.elseNextIndex).toBe(3);
+  });
+
+  it("saves new workflow schedules with browser timezone and no timezoneRule (#5226)", async () => {
+    const definitions: unknown[] = [];
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const previewRequests: Array<Record<string, unknown>> = [];
+    const expectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/bots/bot-1/workflows" && method === "GET") {
+        return Response.json({ workflows: definitions });
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return Response.json({ workflows: [] });
+      }
+      if (url.pathname === "/api/schedules/preview" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        previewRequests.push(body);
+        return Response.json({
+          timezone: body.timezone,
+          timezoneRule: "local",
+          nextRunsMs: [
+            Date.parse("2027-01-04T00:00:00Z"),
+            Date.parse("2027-01-05T00:00:00Z"),
+            Date.parse("2027-01-06T00:00:00Z"),
+          ],
+          dstNote: false,
+        });
+      }
+      if (url.pathname === "/api/bots/bot-1/workflows" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        savedBodies.push(body);
+        const created = {
+          workflowId: "wf_tz_new",
+          botId: "bot-1",
+          version: 1,
+          definitionSha256: "e".repeat(64),
+          name: body.name,
+          description: "",
+          enabled: false,
+          trigger: body.trigger,
+          skillIds: [],
+          definition: {
+            workflowId: "wf_tz_new",
+            version: 1,
+            botId: "bot-1",
+            steps: body.steps,
+          },
+          createdAt: 1,
+          updatedAt: 1,
+        };
+        definitions.push(created);
+        return Response.json({ workflow: created }, { status: 201 });
+      }
+      return Response.json({});
+    });
+
+    const base = createMockClient();
+    const baseSnapshot = await base.getSnapshot();
+    const client = {
+      ...base,
+      getSnapshot: async () => ({
+        ...baseSnapshot,
+        capabilities: {
+          schema: 1 as const,
+          items: { "bots.workflow_triggers_skills": { state: "available" as const } },
+        },
+      }),
+    };
+    renderWithClient(
+      <WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />,
+      client,
+    );
+    fireEvent.click(screen.getByTestId("workflow-create-btn"));
+    fireEvent.change(screen.getByTestId("workflow-name-input"), {
+      target: { value: "Weekday Local Flow" },
+    });
+    const triggerSection = await screen.findByTestId("workflow-trigger-section");
+    fireEvent.change(within(triggerSection).getAllByRole("combobox")[0] as HTMLSelectElement, {
+      target: { value: "schedule" },
+    });
+    const tzSelect = screen.getByTestId("workflow-timezone-select") as HTMLSelectElement;
+    expect(tzSelect.value).toBe(expectedTz);
+    expect(screen.queryByTestId("workflow-timezone-rule-select")).toBeNull();
+    expect(screen.getByTestId("workflow-schedule-preview")).toBeTruthy();
+
+    fireEvent.change(tzSelect, { target: { value: "America/New_York" } });
+    expect(screen.getByTestId("workflow-schedule-dst-note")).toBeTruthy();
+    await waitFor(() =>
+      expect(previewRequests.some((r) => r.timezone === "America/New_York")).toBe(true),
+    );
+    fireEvent.change(tzSelect, { target: { value: expectedTz } });
+
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await screen.findByTestId("workflow-card-wf_tz_new");
+    expect(savedBodies).toHaveLength(1);
+    expect(savedBodies[0]?.trigger).toEqual({
+      type: "schedule",
+      cron: "0 9 * * 1-5",
+      timezone: expectedTz,
+    });
+  });
+
+  it("shows server timezone notice for unset schedules without wrong preview, omits trigger on rename, and saves chosen timezone (#5226)", async () => {
+    const patchBodies: Array<Record<string, unknown>> = [];
+    let currentDef: Record<string, unknown> = {
+      workflowId: "wf_tz_unset",
+      botId: "bot-1",
+      version: 1,
+      definitionSha256: "f".repeat(64),
+      name: "Unset Schedule",
+      description: "",
+      enabled: false,
+      trigger: { type: "schedule", cron: "0 9 * * 1-5" },
+      skillIds: [],
+      definition: {
+        workflowId: "wf_tz_unset",
+        version: 1,
+        botId: "bot-1",
+        steps: [
+          {
+            kind: "check",
+            stepName: "ready_check",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "c1",
+          },
+        ],
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/bots/bot-1/workflows" && method === "GET") {
+        return Response.json({ workflows: [currentDef] });
+      }
+      if (url.pathname === "/api/bots/workflows" && method === "GET") {
+        return Response.json({ workflows: [] });
+      }
+      if (url.pathname === "/api/schedules/preview" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({
+          timezone: body.timezone,
+          timezoneRule: "local",
+          nextRunsMs: [
+            Date.parse("2027-01-04T00:00:00Z"),
+            Date.parse("2027-01-05T00:00:00Z"),
+            Date.parse("2027-01-06T00:00:00Z"),
+          ],
+          dstNote: false,
+        });
+      }
+      if (method === "PATCH") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        patchBodies.push(body);
+        currentDef = {
+          ...currentDef,
+          ...(body.name ? { name: body.name } : {}),
+          ...(body.trigger ? { trigger: body.trigger, version: 2 } : {}),
+        };
+        return Response.json({ workflow: currentDef }, { status: 200 });
+      }
+      return Response.json({});
+    });
+
+    const base = createMockClient();
+    const baseSnapshot = await base.getSnapshot();
+    const client = {
+      ...base,
+      getSnapshot: async () => ({
+        ...baseSnapshot,
+        capabilities: {
+          schema: 1 as const,
+          items: { "bots.workflow_triggers_skills": { state: "available" as const } },
+        },
+      }),
+    };
+    renderWithClient(
+      <WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />,
+      client,
+    );
+    await screen.findByTestId("workflow-card-wf_tz_unset");
+    fireEvent.click(screen.getByRole("button", { name: "편집" }));
+    await screen.findByTestId("workflow-trigger-section");
+
+    expect((screen.getByTestId("workflow-timezone-select") as HTMLSelectElement).value).toBe("");
+    expect(screen.queryByTestId("workflow-timezone-rule-select")).toBeNull();
+    expect(screen.getByTestId("workflow-schedule-server-tz-note")).toBeTruthy();
+    expect(screen.getByTestId("workflow-schedule-preview").textContent).toContain(
+      "server timezone",
+    );
+    expect(screen.getByTestId("workflow-schedule-preview").textContent).not.toContain("09:00");
+
+    fireEvent.change(screen.getByTestId("workflow-name-input"), {
+      target: { value: "Unset Schedule Renamed" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(Object.hasOwn(patchBodies[0] ?? {}, "trigger")).toBe(false);
+    expect(patchBodies[0]).toEqual({ name: "Unset Schedule Renamed" });
+
+    fireEvent.click(screen.getByRole("button", { name: "편집" }));
+    fireEvent.change(screen.getByTestId("workflow-timezone-select"), {
+      target: { value: "Asia/Seoul" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-save-btn"));
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]?.trigger).toEqual({
+      type: "schedule",
+      cron: "0 9 * * 1-5",
+      timezone: "Asia/Seoul",
+    });
   });
 });

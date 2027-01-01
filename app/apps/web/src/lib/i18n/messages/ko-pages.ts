@@ -2525,6 +2525,15 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.workflows.delegation.unsupportedStepBlocked": "미지원 단계가 포함되어 실행할 수 없습니다.",
   "bots.workflows.skills.unpinnedNote": "고정돼 있지 않아 실행되지 않아요. 눌러서 빼 주세요.",
   "bots.workflows.skills.unpinnedBadge": "미고정",
+  "bots.workflows.schedule.timezone": "시간대",
+  "bots.workflows.schedule.serverTzOption": "서버 시간대 (미지정)",
+  "bots.workflows.schedule.serverTzNote":
+    "저장된 시간대가 없어 서버 컴퓨터의 시간대로 실행됩니다.",
+  "bots.workflows.schedule.serverTzPreviewUnavailable":
+    "다음 3회: 서버 시간대를 알 수 없어 미리보기를 표시하지 않습니다. 시간대를 고르면 정확한 시각을 볼 수 있습니다.",
+  "bots.workflows.schedule.nextRunsLoading": "다음 3회: 서버에서 계산 중...",
+  "bots.workflows.schedule.nextRunsEmpty": "다음 3회: 예정된 실행 시각 없음",
+  "bots.workflows.schedule.nextRunsLabel": "다음 3회: {runs}",
   "thread.turn.worked": "{duration} 동안 작업했어요",
   "thread.turn.fileChanged": "파일 {count}개 변경",
   "thread.turn.filesChanged": "파일 {count}개 변경",

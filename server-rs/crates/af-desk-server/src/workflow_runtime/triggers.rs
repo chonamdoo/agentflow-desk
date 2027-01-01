@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
-use crate::schedule::{ParsedCron, resolve_timezone_offset};
+use crate::schedule::ParsedCron;
 
 #[derive(Debug, Clone)]
 pub struct WorkflowTriggerEvent {
@@ -322,7 +322,18 @@ pub async fn evaluate_workflow_schedule_triggers(
     cursors: &mut WorkflowTriggerCursors,
     now_ms: i64,
 ) -> Result<Vec<String>, DbError> {
+    evaluate_workflow_schedule_triggers_with_default_tz(db, realtime, cursors, now_ms, None).await
+}
+
+pub async fn evaluate_workflow_schedule_triggers_with_default_tz(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    cursors: &mut WorkflowTriggerCursors,
+    now_ms: i64,
+    default_tz: Option<&str>,
+) -> Result<Vec<String>, DbError> {
     let prev_map = cursors.last_schedule_eval_ms.clone();
+    let default_tz_owned = default_tz.map(ToString::to_string);
     let db_run = Arc::clone(db);
     let (next_map, started) = run_db(&db_run, move |d| {
         let defs = list_enabled_workflow_definitions(d)?;
@@ -338,8 +349,13 @@ pub async fn evaluate_workflow_schedule_triggers(
             let Ok(parsed) = ParsedCron::parse(cron_expr) else {
                 continue;
             };
-            let offset =
-                resolve_timezone_offset(def.trigger.get("timezone").and_then(Value::as_str), 0);
+            let tz_name = def.trigger.get("timezone").and_then(Value::as_str);
+            let effective_tz = tz_name
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty() && crate::timezone::CronTimezone::resolve_local(Some(s)).is_some()
+                })
+                .or(default_tz_owned.as_deref());
             let watermark = registration_watermark_ms(&def);
             let key = format!("{}:{}", def.workflow_id, def.version);
             let since = updated_map
@@ -354,7 +370,10 @@ pub async fn evaluate_workflow_schedule_triggers(
             let scan_start_ms = since
                 .saturating_add(1)
                 .max(now_ms.saturating_sub(WORKFLOW_SCHEDULE_MAX_LATENESS_MS));
-            if let Some(slot_ms) = parsed.latest_in_range(scan_start_ms, now_ms, offset) {
+            if let Some(slot_ms) = parsed
+                .latest_due_in_range_tz_local(scan_start_ms.saturating_sub(1), now_ms, effective_tz)
+                .0
+            {
                 let dedup_key = sha256_lower_hex(
                     format!("schedule:{}:{}:{slot_ms}", def.workflow_id, def.version).as_bytes(),
                 );

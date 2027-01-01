@@ -82,6 +82,45 @@ export type LocalPreviewDraftInput =
       readonly cron: string;
     };
 
+export const COMMON_TIMEZONES = [
+  "Asia/Seoul",
+  "UTC",
+  "America/New_York",
+  "Europe/London",
+  "Asia/Kolkata",
+  "America/Los_Angeles",
+  "Asia/Tokyo",
+] as const;
+
+export function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
+  if (lang === "en") {
+    switch (tz) {
+      case "Asia/Seoul":
+        return "Korea Time (Seoul)";
+      case "America/New_York":
+        return "US Eastern (New York)";
+      case "Europe/London":
+        return "UK (London)";
+      case "Asia/Kolkata":
+        return "India (Kolkata)";
+      default:
+        return tz;
+    }
+  }
+  switch (tz) {
+    case "Asia/Seoul":
+      return "한국 시간(서울)";
+    case "America/New_York":
+      return "미국 동부(뉴욕)";
+    case "Europe/London":
+      return "영국(런던)";
+    case "Asia/Kolkata":
+      return "인도(콜카타)";
+    default:
+      return tz;
+  }
+}
+
 export function isValidLocalIanaTimezone(raw: string): boolean {
   const canonical = canonicalizeTimezoneAlias(raw);
   return SchedulePreviewTimezoneSchema.safeParse(canonical).success;

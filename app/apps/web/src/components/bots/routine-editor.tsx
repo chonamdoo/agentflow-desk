@@ -23,6 +23,7 @@ import { useOptionalSnapshotData } from "@/lib/queries";
 import { scheduleCalendarKey } from "@/lib/schedule-calendar";
 import {
   buildLocalPreviewRequest,
+  COMMON_TIMEZONES,
   dstTransitionNote,
   isValidLocalIanaTimezone,
   LOCAL_MAX_INTERVAL_HOURS,
@@ -34,6 +35,7 @@ import {
   type SchedulePreviewState,
   schedulePreviewStatusNotice,
   scheduleValidationMessage,
+  timezoneDisplayLabel,
   timezoneRuleOptions,
   useSchedulePreview,
 } from "@/lib/schedule-preview";
@@ -118,45 +120,6 @@ const WEEKDAY_TO_CRON: Record<string, string> = {
   fri: "5",
   sat: "6",
 };
-
-const COMMON_TIMEZONES = [
-  "Asia/Seoul",
-  "UTC",
-  "America/New_York",
-  "Europe/London",
-  "Asia/Kolkata",
-  "America/Los_Angeles",
-  "Asia/Tokyo",
-] as const;
-
-function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
-  if (lang === "en") {
-    switch (tz) {
-      case "Asia/Seoul":
-        return "Korea Time (Seoul)";
-      case "America/New_York":
-        return "US Eastern (New York)";
-      case "Europe/London":
-        return "UK (London)";
-      case "Asia/Kolkata":
-        return "India (Kolkata)";
-      default:
-        return tz;
-    }
-  }
-  switch (tz) {
-    case "Asia/Seoul":
-      return "한국 시간(서울)";
-    case "America/New_York":
-      return "미국 동부(뉴욕)";
-    case "Europe/London":
-      return "영국(런던)";
-    case "Asia/Kolkata":
-      return "인도(콜카타)";
-    default:
-      return tz;
-  }
-}
 
 const UTC_OFFSET_RE = /^UTC([+-])(\d{2}):(\d{2})$/i;
 const MAX_INTERVAL_MINUTES = 365 * 24 * 60;
