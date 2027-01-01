@@ -9,7 +9,7 @@ import {
 } from "@/components/ui/table";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { nullableCostText, tokens } from "./format";
+import { nullableCostText, tokens, tokensOrUnknown } from "./format";
 
 export type AfRunGroupBy = "af_run" | "af_task";
 
@@ -89,7 +89,9 @@ function RunRows({ rows }: { rows: AfRunUsageRow[] }) {
                 {t(runStateKey(row))}
               </span>
             </TableCell>
-            <TableCell className="num text-fg2">{tokens(row.totalTokens)}</TableCell>
+            <TableCell className="num text-fg2">
+              {tokensOrUnknown(row.totalTokens, row.unknownTokenTurns)}
+            </TableCell>
             <TableCell className="num font-medium">
               {nullableCostText(row.costUsd, row.knownCostUsd, row.estimatedCostUsd)}
             </TableCell>
@@ -148,7 +150,9 @@ function TaskRows({ rows }: { rows: AfTaskUsageRow[] }) {
             <TableCell className="num text-fg2">
               {row.completedRuns}/{row.runs}
             </TableCell>
-            <TableCell className="num text-fg2">{tokens(row.totalTokens)}</TableCell>
+            <TableCell className="num text-fg2">
+              {tokensOrUnknown(row.totalTokens, row.unknownTokenTurns)}
+            </TableCell>
             <TableCell className="num font-medium">
               {nullableCostText(row.costUsd, row.knownCostUsd, row.estimatedCostUsd)}
             </TableCell>
@@ -245,7 +249,7 @@ export function AfRunBreakdownCard({
           <SummaryStat
             testId="af-run-total-tokens"
             label="Tracked run tokens"
-            value={tokens(summary.totalTokens)}
+            value={tokensOrUnknown(summary.totalTokens, summary.unknownTokenTurns)}
             sub={`${summary.turns.toLocaleString("en-US")} turns · ${summary.sessions.toLocaleString("en-US")} sessions`}
           />
           <SummaryStat

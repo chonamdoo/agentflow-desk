@@ -103,6 +103,8 @@ pub struct AfRunUsageRow {
     #[serde(default)]
     pub total_tokens: i64,
     #[serde(default)]
+    pub unknown_token_turns: i64,
+    #[serde(default)]
     pub cost_usd: Option<f64>,
     #[serde(default)]
     pub known_cost_usd: f64,
@@ -152,6 +154,8 @@ pub struct AfTaskUsageRow {
     #[serde(default)]
     pub total_tokens: i64,
     #[serde(default)]
+    pub unknown_token_turns: i64,
+    #[serde(default)]
     pub cost_usd: Option<f64>,
     #[serde(default)]
     pub known_cost_usd: f64,
@@ -182,6 +186,8 @@ pub struct AfRunUsageSummary {
     pub completed_tasks: i64,
     #[serde(default)]
     pub total_tokens: i64,
+    #[serde(default)]
+    pub unknown_token_turns: i64,
     #[serde(default)]
     pub completed_run_tokens: i64,
     #[serde(default)]

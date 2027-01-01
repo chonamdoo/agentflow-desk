@@ -337,8 +337,12 @@ pub struct TokenCountsSummary {
     pub cache_write_tokens: i64,
     #[serde(default, deserialize_with = "null_to_default")]
     pub reasoning_tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_output_tokens: Option<i64>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub total_tokens: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub unknown_token_turns: i64,
     #[serde(default, deserialize_with = "null_to_default")]
     pub cost_usd: f64,
     #[serde(default)]
@@ -354,6 +358,14 @@ pub struct TokenCountsSummary {
 }
 
 impl TokenCountsSummary {
+    pub fn shown_output_tokens(&self) -> i64 {
+        self.display_output_tokens.unwrap_or(self.output_tokens)
+    }
+
+    pub fn are_tokens_unknown(&self) -> bool {
+        self.total_tokens <= 0 && self.unknown_token_turns > 0
+    }
+
     /// Computes cache hit fraction `cache_read / (cache_read + cache_write + input)` if denominator > 0.
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let denom = self
@@ -518,6 +530,8 @@ pub struct UsageSeriesRecord {
     #[serde(default, deserialize_with = "null_to_default")]
     pub tokens: i64,
     #[serde(default, deserialize_with = "null_to_default")]
+    pub unknown_token_turns: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub turns: i64,
     #[serde(default, deserialize_with = "null_to_default")]
     pub daily_cost_usd: Vec<f64>,
@@ -540,6 +554,8 @@ pub struct UsageReportSessionRow {
     pub model: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub tokens: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub unknown_token_turns: i64,
     #[serde(default, deserialize_with = "null_to_default")]
     pub cost_usd: f64,
     #[serde(default)]
