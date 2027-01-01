@@ -1527,6 +1527,7 @@ fn usage_total_tokens(provider: SupportedProvider, snapshot: &CliUsageSnapshot) 
         cr: snapshot.cache_read_tokens.max(0),
         cw: cache_writes,
         reas: snapshot.reasoning_tokens,
+        tokens_observed: true,
         cost: None,
         cost_source: "unpriced",
     })

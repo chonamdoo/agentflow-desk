@@ -861,6 +861,13 @@ struct StatusBarUsagePillContent {
     has_data: bool,
 }
 
+fn format_status_bar_tokens(totals: &TokenCountsSummary, lang: NaraDisplayLang) -> String {
+    if totals.are_tokens_unknown() {
+        return lang.text("토큰 모름", "Tokens unknown").to_string();
+    }
+    format_tokens_compact(totals.total_tokens)
+}
+
 fn format_status_bar_usage_pill(
     center_mode: CenterMode,
     active_session_id: Option<&str>,
@@ -871,7 +878,7 @@ fn format_status_bar_usage_pill(
 ) -> StatusBarUsagePillContent {
     if center_mode == CenterMode::Project && active_session_id.is_some() {
         if let Some(su) = session_usage {
-            let tokens = format_tokens_compact(su.totals.total_tokens);
+            let tokens = format_status_bar_tokens(&su.totals, lang);
             let cost = format_usd(su.totals.cost_usd);
             let label = if width_tier == StatusBarWidthTier::Narrow {
                 format!("{tokens} · {cost}")
@@ -894,7 +901,7 @@ fn format_status_bar_usage_pill(
     }
 
     if let Some(totals) = today_usage {
-        let tokens = format_tokens_compact(totals.total_tokens);
+        let tokens = format_status_bar_tokens(totals, lang);
         let cost = format_usd(totals.cost_usd);
         let label = if width_tier == StatusBarWidthTier::Narrow {
             lang_format!(lang, "오늘 {cost}", "Today {cost}")

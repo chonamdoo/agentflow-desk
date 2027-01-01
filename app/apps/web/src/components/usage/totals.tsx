@@ -3,12 +3,12 @@ import { ArrowDownRight, ArrowUpRight } from "lucide-react";
 import { NaraNum } from "@/components/nara";
 import { cn } from "@/lib/utils";
 import {
+  areTokensUnknown,
   isApiEquivalent,
   money,
   percent,
-  resolveOutputTokens,
-  resolveTotalsTokens,
   tokens,
+  tokensOrUnknown,
   trend,
 } from "./format";
 
@@ -95,9 +95,13 @@ export function UsageTotals({ report }: { report: UsageReport }) {
       <Tile
         testId="usage-tokens"
         label="Tokens"
-        value={tokens(resolveTotalsTokens(t))}
-        delta={trend(resolveTotalsTokens(t), resolveTotalsTokens(p))}
-        sub={`${tokens(t.inputTokens)} in · ${tokens(resolveOutputTokens(t))} out · ${tokens(t.cacheReadTokens)} cached`}
+        value={tokensOrUnknown(t.totalTokens, t.unknownTokenTurns)}
+        delta={trend(t.totalTokens, p.totalTokens)}
+        sub={
+          areTokensUnknown(t.totalTokens, t.unknownTokenTurns)
+            ? "Token counts not reported"
+            : `${tokens(t.inputTokens)} in · ${tokens(t.displayOutputTokens)} out · ${tokens(t.cacheReadTokens)} cached`
+        }
       />
       <Tile
         label="Cache hit rate"

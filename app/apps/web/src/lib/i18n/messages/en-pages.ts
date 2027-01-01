@@ -1907,8 +1907,7 @@ export const enPages = {
   "bots.pack.codebase_gardener.title": "Project improvement",
   "bots.pack.codebase_gardener.summary":
     "Investigates one of 10 jobs read-only, such as history, speed, cost, CI, tests, unused code or PR cleanup, and reports evidence and a plan. In general projects it runs only the four document and record checks.",
-  "bots.pack.codebase_gardener.starter1":
-    "Find recurring mistakes and long waits in this project.",
+  "bots.pack.codebase_gardener.starter1": "Find recurring mistakes and long waits in this project.",
   "bots.pack.codebase_gardener.starter2":
     "Investigate how to cut CI time and report the expected gain and risk.",
   "bots.pack.tinkerbot.title": "TinkerBot (Draft Tool Spec Builder)",
@@ -2704,6 +2703,9 @@ export const enPages = {
   "usage.cost.cacheReads": "{count} cache reads",
   "usage.cost.cacheWrites": "{count} cache writes",
   "usage.cost.cacheHitRate": "{turns} turns · cache hit rate {rate}",
+  "usage.cost.unknown": "Unknown",
+  "usage.cost.tokensUnknown": "Tokens unknown",
+  "usage.cost.unknownTokenTurns": "{count} turns without token counts",
   "usage.cost.turnFooter": "{cost} · {tokens} tokens",
   "usage.cost.ofCap": "{spent} of {cap}",
   "usage.cost.ofTokensCap": "{spent} of {cap} tokens",

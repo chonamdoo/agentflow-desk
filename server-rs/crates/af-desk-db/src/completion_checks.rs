@@ -801,6 +801,7 @@ pub(crate) fn session_check_usage_on_conn(
                 cr: turn.cache_read,
                 cw: turn.cache_write,
                 reas: turn.reasoning,
+                tokens_observed: turn.observed,
                 cost,
                 cost_source,
             },

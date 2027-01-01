@@ -20,12 +20,12 @@ import { ProviderMark } from "@/components/common/bits";
 import { useNow } from "@/components/factory-view/hooks";
 import { useRateLimits, useRefreshHostRateLimits, useUsageReport } from "@/components/usage/api";
 import {
+  areTokensUnknown,
   isApiEquivalent,
   localToday,
   localTzOffsetMinutes,
   money,
   resetCountdown,
-  resolveTotalsTokens,
 } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { probeHostHealth } from "@/lib/host-connection";
@@ -51,6 +51,7 @@ import {
   computeTokenBreakdown,
   flattenUsageLimitAccounts,
   formatCompactTokens,
+  formatCompactTokensOrUnknown,
   formatShortClock,
   formatUsageRangeDates,
   groupUsageLimitProviders,
@@ -1161,7 +1162,11 @@ function AccountDetailView({
           <>
             <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
               <strong className="text-[length:var(--t-hero)] font-semibold text-[var(--fg)] tabular-nums">
-                {formatCompactTokens(reportCard.tokens, lang)}
+                {formatCompactTokensOrUnknown(
+                  reportCard.tokens,
+                  reportCard.unknownTokenTurns,
+                  lang,
+                )}
               </strong>
               <span className="text-[length:var(--t-ui)] text-[var(--fg2)] tabular-nums">
                 {reportUnpriced
@@ -1871,8 +1876,10 @@ export function NaraUsageOverlay({
     const unpricedShortLabel = lang === "ko" ? "가격 모름" : "Unpriced";
     const totalCostValue = report.totals.resolvedCostUsd ?? report.totals.costUsd;
     const prevCostValue = report.previousTotals.resolvedCostUsd ?? report.previousTotals.costUsd;
-    const totalTokValue = resolveTotalsTokens(report.totals);
-    const prevTokValue = resolveTotalsTokens(report.previousTotals);
+    const tokensUnknown = areTokensUnknown(
+      report.totals.totalTokens,
+      report.totals.unknownTokenTurns,
+    );
     const tokenSplit = computeTokenBreakdown(report.totals);
     const prevLabel =
       range === "day"
@@ -1895,7 +1902,11 @@ export function NaraUsageOverlay({
                 ? "가격을 몰라요"
                 : "Unpriced"
               : mode === "tokens"
-                ? formatCompactTokens(totalTokValue, lang)
+                ? formatCompactTokensOrUnknown(
+                    report.totals.totalTokens,
+                    report.totals.unknownTokenTurns,
+                    lang,
+                  )
                 : money(totalCostValue, report.totals.estimatedCostUsd > 0)}
           </strong>
           {!allUnpriced && (
@@ -1904,7 +1915,11 @@ export function NaraUsageOverlay({
                 ? prevLabel
                 : `${prevLabel} ${
                     mode === "tokens"
-                      ? formatCompactTokens(prevTokValue, lang)
+                      ? formatCompactTokensOrUnknown(
+                          report.previousTotals.totalTokens,
+                          report.previousTotals.unknownTokenTurns,
+                          lang,
+                        )
                       : prevAllUnpriced
                         ? unpricedShortLabel
                         : money(prevCostValue, report.previousTotals.estimatedCostUsd > 0)
@@ -1913,7 +1928,7 @@ export function NaraUsageOverlay({
           )}
         </div>
 
-        {mode === "tokens" && (
+        {mode === "tokens" && !tokensUnknown && (
           <dl className="grid grid-cols-3 gap-2 rounded-[var(--r-lg)] bg-[var(--lift)] px-4 py-3 text-[length:var(--t-2xs)]">
             <div>
               <dt className="text-[var(--fg3)]">{lang === "ko" ? "입력" : "Input"}</dt>
@@ -1980,7 +1995,7 @@ export function NaraUsageOverlay({
                     <div className="mt-1 mb-2 flex items-baseline justify-between gap-2">
                       <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
                         {mode === "tokens"
-                          ? formatCompactTokens(card.tokens, lang)
+                          ? formatCompactTokensOrUnknown(card.tokens, card.unknownTokenTurns, lang)
                           : cardUnpriced
                             ? unpricedShortLabel
                             : money(card.costUsd, card.estimatedCostUsd > 0)}
@@ -2027,7 +2042,7 @@ export function NaraUsageOverlay({
                   <div className="mt-1 mb-2">
                     <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
                       {mode === "tokens"
-                        ? formatCompactTokens(card.tokens, lang)
+                        ? formatCompactTokensOrUnknown(card.tokens, card.unknownTokenTurns, lang)
                         : cardUnpriced
                           ? unpricedShortLabel
                           : money(card.costUsd, card.estimatedCostUsd > 0)}
@@ -2049,7 +2064,7 @@ export function NaraUsageOverlay({
                           <dt className="truncate text-[var(--fg3)]">{m.label}</dt>
                           <dd className="text-right text-[var(--fg2)] tabular-nums">
                             {mode === "tokens"
-                              ? formatCompactTokens(m.tokens, lang)
+                              ? formatCompactTokensOrUnknown(m.tokens, m.unknownTokenTurns, lang)
                               : isSeriesUnpriced(m)
                                 ? unpricedShortLabel
                                 : money(m.costUsd, m.estimatedCostUsd > 0)}
@@ -2075,7 +2090,7 @@ export function NaraUsageOverlay({
                   <dt className="truncate text-[var(--fg2)]">{m.label}</dt>
                   <dd className="text-right text-[var(--fg)] tabular-nums">
                     {mode === "tokens"
-                      ? formatCompactTokens(m.tokens, lang)
+                      ? formatCompactTokensOrUnknown(m.tokens, m.unknownTokenTurns, lang)
                       : isSeriesUnpriced(m)
                         ? unpricedShortLabel
                         : money(m.costUsd, m.estimatedCostUsd > 0)}

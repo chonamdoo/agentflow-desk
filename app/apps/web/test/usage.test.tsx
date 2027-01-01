@@ -280,6 +280,7 @@ describe("usage components", () => {
             totalTasks: 0,
             completedTasks: 0,
             totalTokens: 0,
+            unknownTokenTurns: 0,
             completedRunTokens: 0,
             completedTaskTokens: 0,
             tokensPerCompletedRun: null,

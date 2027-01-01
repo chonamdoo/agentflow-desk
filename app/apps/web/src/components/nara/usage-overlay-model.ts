@@ -14,13 +14,12 @@ import type {
   UsageTotals,
 } from "@codeden/contracts";
 import {
+  areTokensUnknown,
   currentLimit,
   localToday,
   quotaHeading,
   remainingLimit,
-  resolveOutputTokens,
   resolveProviderDisplayName,
-  resolveTotalsTokens,
   shiftDay,
 } from "@/components/usage/format";
 import { accountStatusKey } from "@/components/usage/summary-services";
@@ -123,6 +122,7 @@ export interface UsageReportProviderCard {
   readonly costUsd: number;
   readonly estimatedCostUsd: number;
   readonly tokens: number;
+  readonly unknownTokenTurns: number;
   readonly turns: number;
   readonly ratio: number;
   readonly models: readonly UsageSeries[];
@@ -143,6 +143,7 @@ export interface UsageAccountReportCard {
   readonly costStatus: UsageCostStatus | null;
   readonly unpricedTurns: number;
   readonly tokens: number;
+  readonly unknownTokenTurns: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cacheTokens: number;
@@ -971,6 +972,15 @@ export function formatCompactTokens(n: number, lang: UiLanguage = "ko"): string 
   return String(Math.round(n));
 }
 
+export function formatCompactTokensOrUnknown(
+  count: number,
+  unknownTokenTurns: number,
+  lang: UiLanguage,
+): string {
+  if (areTokensUnknown(count, unknownTokenTurns)) return lang === "ko" ? "모름" : "Unknown";
+  return formatCompactTokens(count, lang);
+}
+
 export function isAllUsageUnpriced(totals: UsageTotals): boolean {
   if (totals.costStatus === "unknown") return true;
   return (
@@ -983,7 +993,7 @@ export function isAllUsageUnpriced(totals: UsageTotals): boolean {
 export function computeTokenBreakdown(totals: UsageTotals) {
   return {
     input: totals.inputTokens,
-    output: resolveOutputTokens(totals),
+    output: totals.displayOutputTokens,
     cache: totals.cacheReadTokens + totals.cacheWriteTokens,
   };
 }
@@ -1007,6 +1017,7 @@ export function computeProviderReportGroups(
     costUsd: entry.costUsd,
     estimatedCostUsd: entry.estimatedCostUsd,
     tokens: entry.tokens,
+    unknownTokenTurns: entry.unknownTokenTurns,
     turns: entry.turns,
     ratio:
       mode === "tokens"
@@ -1064,13 +1075,13 @@ export function computeAccountReportGroups(
     for (const r of dailyRows) byDay.set(r.date, r);
     const dailyTokens = days.map((d) => {
       const t = byDay.get(d)?.totals;
-      return t ? resolveTotalsTokens(t) : 0;
+      return t ? t.totalTokens : 0;
     });
     const dailyCostUsd = days.map((d) => {
       const t = byDay.get(d)?.totals;
       return t ? (t.resolvedCostUsd ?? t.costUsd) : 0;
     });
-    const tokens = resolveTotalsTokens(bucket.totals);
+    const tokens = bucket.totals.totalTokens;
     const prevAttr = attributedByProvider.get(bucket.provider) ?? {
       tokens: 0,
       costUsd: 0,
@@ -1102,8 +1113,9 @@ export function computeAccountReportGroups(
       costStatus: bucket.totals.costStatus ?? null,
       unpricedTurns: bucket.totals.unpricedTurns,
       tokens,
+      unknownTokenTurns: bucket.totals.unknownTokenTurns,
       inputTokens: bucket.totals.inputTokens,
-      outputTokens: resolveOutputTokens(bucket.totals),
+      outputTokens: bucket.totals.displayOutputTokens,
       cacheTokens: bucket.totals.cacheReadTokens + bucket.totals.cacheWriteTokens,
       turns: bucket.totals.turns,
       ratio: 0,
@@ -1157,6 +1169,7 @@ export function computeAccountReportGroups(
         costStatus: s.costStatus ?? null,
         unpricedTurns: s.unpricedTurns ?? 0,
         tokens: s.tokens,
+        unknownTokenTurns: s.unknownTokenTurns,
         inputTokens: 0,
         outputTokens: 0,
         cacheTokens: 0,
@@ -1202,6 +1215,7 @@ export function computeAccountReportGroups(
           costStatus: isDiffUnpriced ? "unknown" : null,
           unpricedTurns: isDiffUnpriced ? Math.max(1, diffTurns) : 0,
           tokens: diffTokens,
+          unknownTokenTurns: 0,
           inputTokens: 0,
           outputTokens: 0,
           cacheTokens: 0,
