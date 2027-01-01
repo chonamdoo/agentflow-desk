@@ -1586,7 +1586,7 @@ mod tests {
             let caps = provider.descriptor().capabilities;
             let expected_scoped = matches!(caps.room_routing, BotRouting::DeskMcpTools)
                 || matches!(caps.bot_routing, BotRouting::DeskMcpTools)
-                || caps.mcp_sse.is_native();
+                || provider.supports_session_work_tools_mcp();
             assert_eq!(
                 todo_tracking_capability_for_provider(provider.id()).scoped_mcp,
                 expected_scoped,

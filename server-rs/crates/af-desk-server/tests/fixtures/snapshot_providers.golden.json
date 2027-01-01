@@ -200,8 +200,8 @@
         "historyHide": false,
         "hooks": false,
         "skillSwitches": false,
-        "mcpSse": false,
-        "mcpSseInstalls": false,
+        "mcpSse": true,
+        "mcpSseInstalls": true,
         "visualDecision": "unsupported"
       },
       "skillsDir": null,

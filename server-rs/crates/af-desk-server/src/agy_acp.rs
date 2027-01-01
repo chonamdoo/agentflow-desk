@@ -2666,6 +2666,28 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         self.build_session_mcp_fields_inner(init, pm_guard, false)
     }
 
+    fn should_attach_external_mcp(&self) -> bool {
+        self.tool_profile != ToolProfile::NoTools
+            && !matches!(
+                self.permission_policy,
+                TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::ReadOnly
+            )
+    }
+
+    fn external_mcp_server_entries(
+        &self,
+        http_supported: bool,
+        sse_supported: bool,
+    ) -> Vec<(String, Value)> {
+        let Some(ext) = &self.external_mcp else {
+            return Vec::new();
+        };
+        if !self.should_attach_external_mcp() {
+            return Vec::new();
+        }
+        ext.acp_server_entries(http_supported, sse_supported)
+    }
+
     fn build_session_mcp_fields_inner(
         &self,
         init: &Value,
@@ -2686,14 +2708,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 eager.extend(arr.iter().cloned());
             }
         }
-        let http_supported = init
-            .pointer("/agentCapabilities/mcpCapabilities/http")
-            .and_then(Value::as_bool)
-            == Some(true);
-        let sse_supported = init
-            .pointer("/agentCapabilities/mcpCapabilities/sse")
-            .and_then(Value::as_bool)
-            == Some(true);
+        let (http_supported, sse_supported) = mcp_capabilities(init);
         if let Some(ro) = &self.readonly_mcp
             && http_supported
         {
@@ -2764,17 +2779,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(sm.acp_server_entry());
             eager.push(Value::String(sm.server_name.clone()));
         }
-        if let Some(ext) = &self.external_mcp
-            && self.tool_profile != ToolProfile::NoTools
-            && !matches!(
-                self.permission_policy,
-                TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::ReadOnly
-            )
-        {
-            for (name, entry) in ext.acp_server_entries(http_supported, sse_supported) {
-                servers.push(entry);
-                eager.push(Value::String(name));
-            }
+        for (name, entry) in self.external_mcp_server_entries(http_supported, sse_supported) {
+            servers.push(entry);
+            eager.push(Value::String(name));
         }
         if eager.is_empty() {
             Ok(json!({ "mcpServers": servers }))
@@ -4716,6 +4723,18 @@ async fn build_acp_prompt_blocks(
 
 fn has_one_inline_image(blocks: &[Value]) -> bool {
     matches!(blocks,[text,image] if text["type"]=="text" && image["type"]=="image" && image["data"].as_str().is_some_and(|data|!data.is_empty()))
+}
+
+fn mcp_capabilities(init: &Value) -> (bool, bool) {
+    let http_supported = init
+        .pointer("/agentCapabilities/mcpCapabilities/http")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let sse_supported = init
+        .pointer("/agentCapabilities/mcpCapabilities/sse")
+        .and_then(Value::as_bool)
+        == Some(true);
+    (http_supported, sse_supported)
 }
 
 fn acp_initialize_params() -> Value {
