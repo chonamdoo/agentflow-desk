@@ -33,25 +33,25 @@ pub struct DerivedSourceSnapshot {
 }
 
 fn collect_edited_paths_from_item(item: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
-    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-    if kind == "file_edit"
-        && let Some(changes) = item.get("changes").and_then(Value::as_array)
-    {
-        for change in changes {
-            if let Some(p) = change.get("path").and_then(Value::as_str)
-                && !p.trim().is_empty()
-                && seen.insert(p.to_string())
-            {
-                out.push(p.to_string());
-            }
-        }
+    let completed_edit = [
+        ("kind", "tool_call"),
+        ("toolKind", "file_edit"),
+        ("status", "completed"),
+    ]
+    .into_iter()
+    .all(|(key, value)| item.get(key).and_then(Value::as_str) == Some(value));
+    if !completed_edit {
+        return;
     }
-    if kind == "file_edit"
-        && let Some(p) = item.get("path").and_then(Value::as_str)
-        && !p.trim().is_empty()
-        && seen.insert(p.to_string())
+    let changes = item.get("changes").and_then(Value::as_array);
+    for path in changes
+        .into_iter()
+        .flatten()
+        .filter_map(|change| change.get("path")?.as_str())
     {
-        out.push(p.to_string());
+        if !path.trim().is_empty() && seen.insert(path.to_string()) {
+            out.push(path.to_string());
+        }
     }
 }
 
@@ -94,8 +94,9 @@ impl SessionsDb<'_> {
                 "SELECT DISTINCT i.session_id, edited.value
                  FROM items i, json_tree(i.data, '$.changes') edited
                  WHERE i.session_id IN (SELECT value FROM json_each(?1))
-                   AND i.kind = 'file_edit'
-                   AND json_extract(i.data, '$.status') = 'completed'
+                   AND i.kind = 'tool_call'
+                   AND i.status = 'completed'
+                   AND json_extract(i.data, '$.toolKind') = 'file_edit'
                    AND edited.key IN ('path', 'previousPath')
                    AND edited.type = 'text'",
             )?;

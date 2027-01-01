@@ -961,7 +961,11 @@ fn paths_in_worktree(paths: &BTreeSet<String>, root: &Path) -> BTreeSet<String> 
         .iter()
         .filter_map(|path| {
             let path = Path::new(path);
-            let real = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
+            let (folder, real_folder) = path
+                .ancestors()
+                .skip(1)
+                .find_map(|folder| Some((folder, folder.canonicalize().ok()?)))?;
+            let real = real_folder.join(path.strip_prefix(folder).ok()?);
             Some(real.strip_prefix(root).ok()?.to_str()?.to_string())
         })
         .collect()
@@ -1194,12 +1198,17 @@ fn compute_project_worktree_conflicts_uncached(
                 ) else {
                     continue;
                 };
+                let uncommitted = |path: &&String| uncomm_a.contains(*path);
                 let shared = edited_a
                     .intersection(edited_b)
-                    .filter(|path| uncomm_a.contains(*path))
+                    .filter(uncommitted)
                     .map(|path| get_or_sanitize_conflict_path(&mut sanitized_paths, path))
                     .collect();
-                (edited_a.len(), edited_b.len(), take_overlap_page(shared))
+                (
+                    edited_a.iter().filter(uncommitted).count(),
+                    edited_b.iter().filter(uncommitted).count(),
+                    take_overlap_page(shared),
+                )
             } else {
                 let (head_b, uncomm_b, trunc_ub) = match cache.get(root_b) {
                     Some(Ok(m)) => (m.head_oid.clone(), m.uncommitted.clone(), m.truncated),
@@ -2381,6 +2390,11 @@ mod tests {
     #[test]
     fn same_worktree_dirty_sessions_report_same_worktree_flag() {
         let fx = RepoFixture::new();
+        fs::create_dir(fx.repo().join("gone")).expect("mkdir gone");
+        fx.edit(&fx.repo(), "gone/old.rs", "old\n");
+        git(&fx.repo(), &["add", "."]);
+        git(&fx.repo(), &["commit", "-q", "-m", "add gone"]);
+        fs::remove_dir_all(fx.repo().join("gone")).expect("remove gone");
         fx.edit(&fx.repo(), SHARED, "dirty\n");
         let sessions = vec![
             make_session("s-1", "One", "codex", &fx.repo(), "running", None),
@@ -2392,14 +2406,23 @@ mod tests {
             &fx.repo(),
             Some("main"),
             &sessions,
-            &recorded(&["s-1", "s-2"], &fx.repo(), &[SHARED, "clean.rs"]),
+            &recorded(
+                &["s-1", "s-2"],
+                &fx.repo(),
+                &[SHARED, "gone/old.rs", "src/a.rs"],
+            ),
             true,
         );
         assert_eq!(report.conflicts.len(), 1);
         assert!(report.conflicts[0].same_worktree);
         assert_eq!(report.conflicts[0].session_a.id, "s-1");
         assert_eq!(report.conflicts[0].session_b.id, "s-2");
-        assert_eq!(report.conflicts[0].overlapping_paths, vec![SHARED]);
+        assert_eq!(
+            report.conflicts[0].overlapping_paths,
+            vec!["gone/old.rs", SHARED]
+        );
+        assert_eq!(report.conflicts[0].session_a.modified_count, 2);
+        assert_eq!(report.conflicts[0].session_b.modified_count, 2);
     }
 
     #[test]

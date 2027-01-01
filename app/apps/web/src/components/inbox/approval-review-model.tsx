@@ -77,6 +77,11 @@ const CELL_BLOCKED_REASON: Readonly<
     "셀이 너무 커서 지워질 내용을 모두 보여 줄 수 없습니다. 승인을 진행할 수 없습니다.",
 };
 
+const NO_EVIDENCE_REASON =
+  "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
+const NO_CONTENT_REASON =
+  "이 수정 요청에는 파일에 쓸 내용이 없어 무엇이 바뀌는지 확인할 수 없습니다. 승인을 진행할 수 없습니다.";
+
 const CELL_TYPE_NAMES: ReadonlyMap<string, string> = new Map([
   ["code", "코드"],
   ["markdown", "마크다운"],
@@ -306,7 +311,9 @@ export function extractApprovalEvidence(
     approvalBlockedReason =
       toolChanges && targetCell?.status === "unavailable"
         ? CELL_BLOCKED_REASON[targetCell.reason]
-        : "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
+        : given?.complete === false
+          ? NO_CONTENT_REASON
+          : NO_EVIDENCE_REASON;
   } else if (requiresStrictEvidenceGate && !hasConfirmedFileVersion && !live) {
     approvalBlockedReason =
       "최신 파일·요청 버전을 확인할 수 없어 승인을 차단했습니다 (actionHash는 파일 버전이 아닙니다).";
@@ -412,6 +419,11 @@ function FileChangeView({
       {change.outcome === "empty" ? (
         <p data-testid="approval-file-change-empty">
           빈 파일을 만들어요. 같은 이름의 파일이 이미 있으면 그 내용이 모두 지워져요.
+        </p>
+      ) : null}
+      {change.lacksDestination ? (
+        <p data-testid="approval-move-destination-missing" className="font-semibold">
+          옮길 곳이 어디인지 확인하지 못했습니다. 파일 경로와 요청 인수를 확인하세요.
         </p>
       ) : null}
       {change.given?.map((argument) => (

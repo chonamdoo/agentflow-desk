@@ -10,6 +10,7 @@ export interface ApprovalFileChange {
   readonly replacesAll: boolean;
   readonly cell?: ToolApprovalTargetCell;
   readonly given?: readonly { readonly name: string; readonly text: string }[];
+  readonly lacksDestination?: boolean;
 }
 
 export interface ToolFileChanges {
@@ -40,6 +41,18 @@ const EMPTY_CHANGE: ApprovalFileChange = {
   outcome: null,
   replacesAll: false,
 };
+const DESTINATION_KEYS: readonly string[] = [
+  "destination",
+  "destination_path",
+  "destinationpath",
+  "dest",
+  "to",
+  "target",
+  "new_path",
+  "newpath",
+  "move_path",
+  "movepath",
+];
 const SWAP_FIELDS = ["old_string", "new_string", "replace_all"];
 
 export function isToolInput(value: unknown): value is ToolInput {
@@ -175,9 +188,15 @@ export function readGivenArguments(
       text: typeof value === "string" ? value : JSON.stringify(value, null, 2),
     }));
   const removed = kind === "delete";
+  const moved = kind === "move";
+  const lacksDestination =
+    moved &&
+    !given.some(
+      ({ name, text }) => DESTINATION_KEYS.includes(name.toLowerCase()) && isVisibleText(text),
+    );
   return {
-    changes: [{ ...EMPTY_CHANGE, outcome: removed ? "removed" : null, given }],
-    complete: removed || kind === "move" || given.length > 0,
+    changes: [{ ...EMPTY_CHANGE, outcome: removed ? "removed" : null, given, lacksDestination }],
+    complete: removed || moved || given.length > 0,
     hasUnusedFields: false,
   };
 }

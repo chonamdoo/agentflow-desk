@@ -566,16 +566,31 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
         toApprovalRequestItem(toolApproval),
         { actionHash: hash64, toolApproval },
       );
-      return [approvalBlockedReason === null, needsAllArguments, files[0]?.changes[0]?.given];
+      const change = files[0]?.changes[0];
+      return {
+        shown: [approvalBlockedReason === null, needsAllArguments, change?.given],
+        reason: approvalBlockedReason,
+        lacksDestination: change?.lacksDestination,
+      };
     };
     const located = { Path: "a.ts", locations: [{ path: "a.ts" }] };
-    expect(readGiven({ ...located, Content: "new", Overwrite: true }, "edit")).toEqual([
+    expect(readGiven({ ...located, Content: "new", Overwrite: true }, "edit").shown).toEqual([
       true,
       true,
       [{ name: "Content", text: "new" }],
     ]);
-    expect(readGiven({ ...located, Overwrite: true }, "edit")[0]).toBe(false);
-    expect(readGiven(located, "delete")[0]).toBe(true);
+    expect(readGiven({ ...located, Overwrite: true }, "edit").reason).toContain("쓸 내용이 없어");
+    expect(readGiven(located, "delete").reason).toBeNull();
+    for (const [destination, lacksDestination] of [
+      [{}, true],
+      [{ Destination: " " }, true],
+      [{ Destination: "b.ts" }, false],
+    ] as const) {
+      expect(readGiven({ ...located, ...destination }, "move")).toMatchObject({
+        reason: null,
+        lacksDestination,
+      });
+    }
     expect(readLive("Edit", { file_path: "a.ts", ...swap }, `sha256:${hash64}`).allowed).toBe(
       false,
     );
