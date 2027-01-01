@@ -781,6 +781,7 @@ async fn composer_readiness(client: &DeskClient) -> StartReadiness {
     start_readiness(
         &HostAccounts {
             accounts: &list.accounts,
+            awaiting_first_login: &Default::default(),
             capabilities: &list.account_capabilities_by_provider,
             checks: Some(&setup.checks),
             live_without_login: false,

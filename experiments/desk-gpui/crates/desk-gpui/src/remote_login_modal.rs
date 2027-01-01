@@ -88,6 +88,7 @@ impl LoginHost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginAccount {
     Existing(String),
+    Created(String),
     Create(CreateProviderAccountRequest),
 }
 
@@ -442,6 +443,7 @@ impl StartReadiness {
 
 pub struct HostAccounts<'a> {
     pub accounts: &'a [ProviderAccountWithStatus],
+    pub awaiting_first_login: &'a HashSet<String>,
     pub capabilities: &'a BTreeMap<String, ProviderAccountCapabilities>,
     pub checks: Option<&'a [SetupCheck]>,
     pub live_without_login: bool,
@@ -451,10 +453,13 @@ pub fn start_readiness(
     host: &HostAccounts<'_>,
     normalize: impl Fn(&str) -> String,
 ) -> StartReadiness {
+    let mut accounts = host
+        .accounts
+        .iter()
+        .filter(|item| !host.awaiting_first_login.contains(&item.account.id));
     if host.live_without_login
-        || host
-            .accounts
-            .iter()
+        || accounts
+            .clone()
             .any(ProviderAccountsViewState::is_account_usable)
     {
         return StartReadiness::Ready;
@@ -475,7 +480,7 @@ pub fn start_readiness(
     {
         return StartReadiness::Ready;
     }
-    let unknown_account = host.accounts.iter().any(|item| {
+    let unknown_account = accounts.any(|item| {
         item.account.enabled
             && item.account.archived_at.is_none()
             && item.status.auth_state == AccountAuthState::Unknown
@@ -629,8 +634,9 @@ async fn run_login(
     if *stop.borrow() {
         return;
     }
+    let needs_probe = !matches!(account, LoginAccount::Existing(_));
     let account_id = match account {
-        LoginAccount::Existing(id) => id,
+        LoginAccount::Existing(id) | LoginAccount::Created(id) => id,
         LoginAccount::Create(request) => {
             let candidate = request
                 .display_alias
@@ -648,12 +654,7 @@ async fn run_login(
                 return;
             }
             match client.create_provider_account(&request).await {
-                Ok(created) => {
-                    let id = created.account.id;
-                    let _ = updates.send(LoginUpdate::Account(id.clone())).await;
-                    let _ = client.probe_provider_account_manual(&id).await;
-                    id
-                }
+                Ok(created) => created.account.id,
                 Err(_) => {
                     let _ = updates.send(LoginUpdate::StartFailed).await;
                     return;
@@ -661,6 +662,10 @@ async fn run_login(
             }
         }
     };
+    if needs_probe {
+        let _ = updates.send(LoginUpdate::Account(account_id.clone())).await;
+        let _ = client.probe_provider_account_manual(&account_id).await;
+    }
     if *stop.borrow() {
         return;
     }
@@ -972,7 +977,7 @@ impl RemoteLoginModal {
 
     fn pick(&mut self, choice: LoginChoice, cx: &mut Context<Self>) {
         let needs_name = match &choice.account {
-            LoginAccount::Existing(_) => false,
+            LoginAccount::Existing(_) | LoginAccount::Created(_) => false,
             LoginAccount::Create(request) => {
                 let candidate = request
                     .display_alias
@@ -1838,6 +1843,7 @@ mod tests {
                 start_readiness(
                     &HostAccounts {
                         accounts,
+                        awaiting_first_login: &HashSet::new(),
                         capabilities: &capabilities,
                         checks,
                         live_without_login: false,
@@ -1846,6 +1852,27 @@ mod tests {
                 )
             };
             let signed_out = checks(json!(false));
+            let first = account(provider, "ready", "subscription_cli");
+            let pending = HashSet::from([first.account.id.clone()]);
+            let while_signing_in = |accounts: &[ProviderAccountWithStatus]| {
+                start_readiness(
+                    &HostAccounts {
+                        accounts,
+                        awaiting_first_login: &pending,
+                        capabilities: &capabilities,
+                        checks: Some(&signed_out),
+                        live_without_login: false,
+                    },
+                    same,
+                )
+            };
+            assert_eq!(
+                while_signing_in(std::slice::from_ref(&first)),
+                StartReadiness::Missing
+            );
+            let mut other = account(provider, "ready", "api_key");
+            other.account.id = "earlier-account".into();
+            assert_eq!(while_signing_in(&[first, other]), StartReadiness::Ready);
             assert_eq!(read(&[], None), StartReadiness::Checking);
             assert_eq!(read(&[], Some(&signed_out)), StartReadiness::Missing);
             assert_eq!(

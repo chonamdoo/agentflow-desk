@@ -13354,6 +13354,7 @@ impl DeskApp {
             self.provider_accounts_ever_loaded = false;
             self.host_login_recheck_state = None;
             self.host_login_unconfirmed.clear();
+            self.remote_access.awaiting_first_login.clear();
             self.last_desk_state_stamp = RevisionStamp::default();
             self.open_subscription = None;
             self.pending_auth_expired_sessions.clear();
@@ -21833,6 +21834,7 @@ impl DeskApp {
                     self.sync_picker_auth_needed(cx);
                     self.sync_thread_model_picker(cx);
                     if let Some((account_id, provider_kind)) = signed_in_account {
+                        self.remote_access.awaiting_first_login.remove(&account_id);
                         self.confirm_session_logins(&provider_kind, Some(&account_id), cx);
                     }
                     cx.notify();
@@ -22090,7 +22092,8 @@ impl DeskApp {
                         self.backend.load_usage_server_limits();
                     }
                     if let Some(pending) = pending_login
-                        && created_auth_mode == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
+                        && created_auth_mode
+                            == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
                         && crate::remote_login_modal::login_session_available(
                             self.remote_access.login_session_supported,
                             self.connection_mode.is_remote(),
@@ -22099,10 +22102,13 @@ impl DeskApp {
                         let provider_id = self
                             .provider_registry
                             .normalize_or_raw(&created_provider);
+                        self.remote_access
+                            .awaiting_first_login
+                            .insert(account_id.clone());
                         let choice = crate::remote_login_modal::LoginChoice {
                             display_name: self.provider_registry.display_name(&provider_id),
                             provider_id,
-                            account: crate::remote_login_modal::LoginAccount::Existing(account_id),
+                            account: crate::remote_login_modal::LoginAccount::Created(account_id),
                         };
                         self.open_login(pending.origin, vec![choice], cx);
                     }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -36,6 +37,7 @@ pub(crate) struct RemoteAccess {
     pub(crate) login_session_supported: Option<bool>,
     pub(crate) keeps_new_draft: bool,
     pub(crate) pending_login_after_create: Option<PendingLoginAfterCreate>,
+    pub(crate) awaiting_first_login: HashSet<String>,
     pending_focus: bool,
     modal_open: bool,
     carried: Option<CarriedDraft>,
@@ -154,6 +156,7 @@ impl RemoteAccess {
             login_session_supported: None,
             keeps_new_draft: false,
             pending_login_after_create: None,
+            awaiting_first_login: HashSet::new(),
             pending_focus: false,
             modal_open: false,
             carried: None,
@@ -461,6 +464,7 @@ impl DeskApp {
                 self.open_named_account_for_login(provider_id.clone(), *origin, cx);
             }
             RemoteLoginEvent::Connected(account_id) => {
+                self.remote_access.awaiting_first_login.remove(account_id);
                 self.provider_accounts_state
                     .clear_account_auth_expired(account_id);
                 self.pending_account_reauth_recheck = Some(account_id.clone());
@@ -645,6 +649,7 @@ impl DeskApp {
             start_readiness(
                 &HostAccounts {
                     accounts: &state.accounts,
+                    awaiting_first_login: &self.remote_access.awaiting_first_login,
                     capabilities,
                     checks: self
                         .setup_state

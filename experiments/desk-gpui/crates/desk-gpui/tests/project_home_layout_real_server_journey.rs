@@ -2676,6 +2676,15 @@ async fn assert_home_fits_the_login_banner(
             && app.thread_pane.read(cx).shows_login_banner()
     })
     .await;
+    assert_home_login_banner_geometry(cx, app, window).await;
+}
+
+async fn assert_home_login_banner_geometry(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    let mode = app.read_with(cx, |app, _| app.theme_mode).expect("theme");
     let probe: crate::bots_pane::LayoutProbe = Default::default();
     app.update(cx, |app, cx| {
         app.thread_pane.update(cx, |pane, cx| {
@@ -2695,7 +2704,9 @@ async fn assert_home_fits_the_login_banner(
         let geometry = probe.lock().expect("read geometry");
         let banner = geometry["composer-login-banner"];
         let composer = geometry["thread-composer-card"];
-        println!("LOGIN_BANNER_HOME {width}x{height} banner={banner:?} composer={composer:?}");
+        println!(
+            "LOGIN_BANNER_HOME {width}x{height} theme={mode:?} banner={banner:?} composer={composer:?}"
+        );
         assert!(
             banner.size.height > px(0.)
                 && banner.bottom() <= composer.top()
@@ -2846,6 +2857,25 @@ async fn assert_first_login_unlocks_new_conversation(
         open_only_claude_login(app, cx);
     })
     .expect("send without an account, then open login");
+    wait_for_drawn_app(cx, app, window, "account name", |app, cx| {
+        app.show_add_account_modal && app.add_account_modal.read(cx).state.login_mode
+    })
+    .await;
+    app.update(cx, |app, cx| {
+        app.add_account_modal.update(cx, |modal, cx| {
+            modal
+                .state
+                .label_composer
+                .replace_text_in_range(None, "첫 계정");
+            cx.notify();
+        });
+    })
+    .expect("name the first account");
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("confirm name"), cx);
+        })
+        .expect("submit the account name");
     wait_for_drawn_app(cx, app, window, "login page", |app, cx| {
         app.remote_access.login.read(cx).view() == Some(LoginView::Authorize)
     })
@@ -2877,7 +2907,20 @@ async fn assert_first_login_unlocks_new_conversation(
             && pane.start.as_ref().is_some_and(|start| start.locks_send())
     })
     .await;
+    let original_mode = app.read_with(cx, |app, _| app.theme_mode).expect("theme");
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.update(cx, |app, cx| app.set_theme_mode(mode, cx))
+            .expect("switch theme after cancelling login");
+        assert_home_login_banner_geometry(cx, app, window).await;
+        assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+        app.read_with(cx, |app, cx| {
+            assert!(!app.thread_pane.read(cx).can_send());
+            assert!(app.remote_access.awaiting_first_login.contains(&account_id));
+        })
+        .expect("first login remains unconfirmed");
+    }
     app.update(cx, |app, cx| {
+        app.set_theme_mode(original_mode, cx);
         app.provider_accounts_state
             .mark_account_auth_expired(&account_id);
         open_only_claude_login(app, cx);
@@ -2897,6 +2940,7 @@ async fn assert_first_login_unlocks_new_conversation(
                 .is_some_and(|start| !start.shows_banner() && !start.locks_send())
             && pane.can_send()
             && app.pending_account_reauth_recheck.is_none()
+            && !app.remote_access.awaiting_first_login.contains(&account_id)
             && !app
                 .provider_accounts_state
                 .is_account_auth_expired(&account_id)
