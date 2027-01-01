@@ -172,8 +172,8 @@ public struct ThreadsView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = bots.state
-        let canCreateRoom = connection.state.activeProfile != nil && MobileBotActionGate.canMutateRoom(
-            scope: connection.state.activeProfile?.scope,
+        let canCreateRoom = MobileBotActionGate.canMutateRoom(
+            scope: connection.state.roomActionScope,
             estopActive: estopActive
         )
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -481,7 +481,7 @@ public struct ThreadsView: View {
                 isCreating: state.isCreatingRoom,
                 errorMessage: state.roomActionError,
                 estopActive: estopActive,
-                scope: connection.state.activeProfile?.scope
+                scope: connection.state.roomActionScope
             ) { roomName, mode, botIds, starterPrompt in
                 bots.send(
                     .createRoom(

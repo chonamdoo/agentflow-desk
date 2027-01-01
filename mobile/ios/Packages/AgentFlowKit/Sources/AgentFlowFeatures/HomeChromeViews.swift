@@ -914,6 +914,7 @@ struct HomeQuickAccessSheet: View {
     var unreadCount = 0
     var confirmationsCount = 0
     var estopActive = false
+    var groupScope: MobileScope? = nil
     var onOpenBot: ((BotSummary) -> Void)?
     var onCreateBot: (() -> Void)?
     var onCreateGroup: (() -> Void)?
@@ -1417,7 +1418,7 @@ struct HomeQuickAccessSheet: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("그룹 대화 만들기")
-                .disabled(estopActive)
+                .disabled(onCreateGroup != nil && !MobileBotActionGate.canMutateRoom(scope: groupScope, estopActive: estopActive))
                 .accessibilityIdentifier("home-drawer-new-group")
             }
             .padding(.top, AgentFlowSpace.u1)

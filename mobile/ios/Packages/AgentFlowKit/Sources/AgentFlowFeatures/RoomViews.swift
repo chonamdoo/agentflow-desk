@@ -33,6 +33,10 @@ private func isRoomEligibleBot(_ bot: BotSummary) -> Bool {
     return !isScheduleOnly
 }
 
+extension ConnectionState {
+    var roomActionScope: MobileScope? { requiresRepair ? nil : activeProfile?.scope }
+}
+
 struct RoomBotDisplay {
     let state: BotCharacterState
     let isSpeaking: Bool
@@ -564,7 +568,7 @@ public struct RoomDetailView: View {
     }
 
     private var botById: [String: BotSummary] {
-        Dictionary(uniqueKeysWithValues: allBots.map { ($0.id, $0) })
+        Dictionary(allBots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     static func turnJumpRailItems(

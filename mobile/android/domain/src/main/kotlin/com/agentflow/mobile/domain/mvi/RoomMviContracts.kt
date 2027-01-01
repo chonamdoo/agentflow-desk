@@ -48,6 +48,8 @@ data class RoomThreadUiState(
     val isSending: Boolean = false,
     val sendingAttachmentCount: Int = 0,
     val isUpdating: Boolean = false,
+    val memberSaveRevision: Long = 0,
+    val memberSaveError: String? = null,
     val isStopping: Boolean = false,
     val isCreating: Boolean = false,
     val composerInput: String = "",
@@ -667,7 +669,10 @@ object RoomThreadReducer {
                 isUpdating = state.roomId in nextUpdatingIds,
             )
         }
-        return loaded(state.copy(updatingRoomIds = nextUpdatingIds), updatedRoom)
+        return loaded(state.copy(updatingRoomIds = nextUpdatingIds), updatedRoom).copy(
+            memberSaveRevision = state.memberSaveRevision + 1,
+            memberSaveError = null,
+        )
     }
 
     fun updateFailed(
@@ -690,6 +695,8 @@ object RoomThreadReducer {
         }
         return state.copy(
             isUpdating = false,
+            memberSaveRevision = state.memberSaveRevision + 1,
+            memberSaveError = message,
             updatingRoomIds = nextUpdatingIds,
             errorMessage = message,
             isConnectionLost = isConnectionLost,

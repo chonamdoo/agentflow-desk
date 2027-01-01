@@ -89,7 +89,7 @@ public struct BotCharacterView: View {
                     state: state,
                     compact: isSmallOpticalMaster,
                     scale: s,
-                    ground: ground
+                    ground: ground == .clear ? palette.s1 : ground
                 )
             }
 

@@ -44,6 +44,7 @@ import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
@@ -72,6 +73,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.RoomMemberDetail
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.ProjectQuery
@@ -501,10 +503,11 @@ class NaraProjectsAndBotsTest {
             members = bots.map { it.botId },
         )
         var stopped by mutableStateOf(false)
+        var thread by mutableStateOf(RoomThreadUiState(roomId = "r1", room = room))
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 RoomThreadScreen(
-                    state = RoomThreadUiState(roomId = "r1", room = room),
+                    state = thread,
                     installedBots = bots.dropLast(1).toImmutableList(),
                     scope = MobileScope.MOBILE_STANDARD.wire,
                     estopActive = stopped,
@@ -515,7 +518,10 @@ class NaraProjectsAndBotsTest {
                     onSendMessage = {},
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
-                    onUpdateRoom = { _, _, _ -> },
+                    onUpdateRoom = { _, ids, _ ->
+                        assertTrue(ids.orEmpty().contains("b12"))
+                        thread = RoomThreadReducer.updateStarted(thread)
+                    },
                     onStopRoom = {},
                     onRetry = {},
                     onBack = {},
@@ -543,6 +549,38 @@ class NaraProjectsAndBotsTest {
         val bounds = submit.assertIsEnabled().assertIsDisplayed().getUnclippedBoundsInRoot()
         val height = bounds.bottom - bounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
+        val draft = compose.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("nara-part-sheet")))
+        draft.performTextReplacement("이름 초안")
+        submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle { assertTrue(thread.isUpdating) }
+        compose.runOnIdle {
+            val rejected = RoomThreadReducer.updateFailed(thread, "다른 기기에서 먼저 변경했어요")
+            thread = RoomThreadReducer.loaded(rejected, room.copy(name = "다른 이름", turnSeq = 2))
+        }
+        compose.runOnIdle { assertEquals("다른 기기에서 먼저 변경했어요", thread.memberSaveError) }
+        compose.onNodeWithText("그룹 대화를 저장하지 못했어요").assertExists().assertIsDisplayed()
+        compose.onNodeWithText("이름 초안").assertIsDisplayed()
+        submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle { assertTrue(thread.isUpdating) }
+        compose.onNodeWithContentDescription("닫기").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+        compose.onNodeWithContentDescription("멤버 편집").performSemanticsAction(SemanticsActions.OnClick)
+        draft.assertIsDisplayed().performTextReplacement("새 창 초안")
+        compose.onNodeWithText("새 창 초안").assertIsDisplayed()
+        compose.runOnIdle { thread = RoomThreadReducer.updateSucceeded(thread, room.copy(name = "이름 초안")) }
+        compose.onNodeWithText("새 창 초안").assertIsDisplayed()
+        submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle { assertTrue(thread.isUpdating) }
+        draft.performTextReplacement("저장 뒤 추가한 내용")
+        compose.runOnIdle { thread = RoomThreadReducer.updateSucceeded(thread, room.copy(name = "새 창 초안")) }
+        compose.onNodeWithText("저장 뒤 추가한 내용").assertIsDisplayed()
+        submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle {
+            assertTrue(thread.isUpdating)
+            stopped = true
+            thread = RoomThreadReducer.updateSucceeded(thread, room.copy(name = "저장 뒤 추가한 내용"))
+        }
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
     }
 
     @Test

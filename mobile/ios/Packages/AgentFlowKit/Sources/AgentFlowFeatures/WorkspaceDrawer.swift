@@ -145,6 +145,7 @@ struct WorkspaceDrawer: ViewModifier {
                     unreadCount: unreadCount,
                     confirmationsCount: confirmationsCount,
                     estopActive: estopActive,
+                    groupScope: connection.state.roomActionScope,
                     onOpenBot: { bot in
                         quickAccessPresented = false
                         if let onOpenBot { onOpenBot(bot) } else { onOpenBots() }

@@ -745,6 +745,10 @@ final class WorkspaceNavigationTests: XCTestCase {
         defer { screen.close() }
         XCTAssertNotNil(screen.element("threads-estop-note"))
         XCTAssertFalse(screen.isEnabled("threads-create-room-button"))
+        XCTAssertEqual(connection.state.roomActionScope, .standard)
+        connection.send(.sessionUnauthorized)
+        XCTAssertTrue(connection.state.requiresRepair)
+        XCTAssertNil(connection.state.roomActionScope)
         #endif
     }
 

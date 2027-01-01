@@ -815,7 +815,8 @@ fun RoomThreadScreen(
             estopActive = estopActive,
             canEdit = canMutate && !authExpired,
             isSaving = state.isUpdating,
-            saveError = state.errorMessage,
+            saveRevision = state.memberSaveRevision,
+            saveError = state.memberSaveError,
             onDismiss = { showEditMembersSheet = false },
             onSave = onUpdateRoom,
         )
@@ -2035,31 +2036,30 @@ private fun RoomMembersEditSheet(
     estopActive: Boolean,
     canEdit: Boolean,
     isSaving: Boolean,
+    saveRevision: Long,
     saveError: String?,
     onDismiss: () -> Unit,
     onSave: (name: String?, botIds: List<String>, mode: String?) -> Unit,
 ) {
-    val tokens = AgentFlowTokens.colors
-    var roomName by remember(room.roomId, room.name) { mutableStateOf(room.name) }
-    val initialCanonicalMode = remember(room.roomId, room.mode) {
-        CANONICAL_ROOM_MODE_OPTIONS.firstOrNull { it.first == room.mode }?.first
+    var roomName by remember(room.roomId) { mutableStateOf(room.name) }
+    var selectedMode by remember(room.roomId) {
+        mutableStateOf(CANONICAL_ROOM_MODE_OPTIONS.firstOrNull { it.first == room.mode }?.first.orEmpty())
     }
-    var selectedMode by remember(room.roomId, room.mode) {
-        mutableStateOf(initialCanonicalMode ?: "")
+    var selectedBotIds by remember(room.roomId) { mutableStateOf(room.members.toSet()) }
+    var submittedRevision by remember(room.roomId) { mutableStateOf<Long?>(null) }
+    var unchangedSinceSubmit by remember(room.roomId, roomName, selectedMode, selectedBotIds) {
+        mutableStateOf(false)
     }
-    var selectedBotIds by remember(room.roomId, room.members) {
-        mutableStateOf(room.members.toSet())
+    val completed = submittedRevision?.let { it != saveRevision } == true
+    val saved = completed && saveError == null && unchangedSinceSubmit
+    LaunchedEffect(saved) {
+        if (saved) onDismiss()
     }
-    val canSubmit = canEdit && selectedBotIds.size >= 2 && !isSaving
-    var wasSaving by remember(room.roomId) { mutableStateOf(false) }
-    LaunchedEffect(isSaving) {
-        if (wasSaving && !isSaving && saveError == null && canEdit) onDismiss()
-        wasSaving = isSaving
-    }
-
     val eligibleBots = remember(installedBots) {
         installedBots.filter(::isRoomEligibleBot)
     }
+    val ordered = (room.members + eligibleBots.map { it.botId }).distinct().filter { it in selectedBotIds }
+    val canSubmit = canEdit && ordered.size >= 2 && !isSaving && !saved
     NaraSheet(
         title = "그룹 멤버 편집",
         sheetId = "room-members:${room.roomId}",
@@ -2068,13 +2068,21 @@ private fun RoomMembersEditSheet(
         primaryEnabled = canSubmit,
         onPrimary = {
             if (!canSubmit) return@NaraSheet
-            val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
             val modeToSend = selectedMode.takeIf { mode ->
                 CANONICAL_ROOM_MODE_OPTIONS.any { it.first == mode }
             }
+            submittedRevision = saveRevision
+            unchangedSinceSubmit = true
             onSave(roomName.trim().takeIf { it.isNotEmpty() }, ordered, modeToSend)
         },
     ) {
+        if (completed && saveError != null) {
+            NoticeBox(
+                title = "그룹 대화를 저장하지 못했어요",
+                body = formatUserFacingNetworkError(saveError),
+                tone = NoticeTone.DANGER,
+            )
+        }
         RoomEditorSheetBody(
             subtitle = "참여 봇은 최소 2명 이상 유지해야 합니다.",
             roomName = roomName,
