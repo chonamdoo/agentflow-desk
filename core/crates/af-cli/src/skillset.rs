@@ -875,6 +875,17 @@ fn from_dir(
     })
 }
 
+const RETIRED_KIT_SKILLS: [&str; 2] = ["grilling", "solid-architecture-review"];
+
+fn retired_hint(name: &str) -> String {
+    if !RETIRED_KIT_SKILLS.contains(&name) {
+        return String::new();
+    }
+    format!(
+        " — the kit retired {name:?}: `af skill remove {name} --detach` removes its declaration and attach entries; a skill whose `requires_skills` lists it must drop it"
+    )
+}
+
 fn kit_has(name: &str) -> bool {
     af_install::asset_bytes(&format!("skills/{name}/SKILL.md")).is_some()
 }
@@ -1062,7 +1073,8 @@ pub fn resolve(
                     finding(
                         "V22",
                         format!(
-                            "skill {name:?} is declared `source: kit` but the kit has no such skill"
+                            "skill {name:?} is declared `source: kit` but the kit has no such skill{}",
+                            retired_hint(name)
                         ),
                     )
                 }),
@@ -1171,7 +1183,8 @@ pub fn resolve(
             finding(
                 "V22",
                 format!(
-                    "skill {name:?} is attached but registered nowhere (kit, .agent-flow/team.yaml, skills.local.yaml, {LOCAL_DIR}/, {PROJECT_DIR}/, `af skill add`)"
+                    "skill {name:?} is attached but registered nowhere (kit, .agent-flow/team.yaml, skills.local.yaml, {LOCAL_DIR}/, {PROJECT_DIR}/, `af skill add`){}",
+                    retired_hint(name)
                 ),
             )
         })?,
