@@ -78,6 +78,95 @@ fn no_project(ctx: &Batch3Context<'_>, id: &str) -> Reply {
     not_found(ctx, "project_not_found", &format!("No project {id}"))
 }
 
+async fn require_snapshot(
+    ctx: &Batch3Context<'_>,
+    session_id: &str,
+    max_age: Duration,
+) -> Result<WorkSnapshot, Box<Reply>> {
+    match load_snapshot(ctx, session_id, max_age).await {
+        Ok(Some(snapshot)) => Ok(snapshot),
+        Ok(None) => Err(Box::new(not_found(
+            ctx,
+            "work_tasks_not_found",
+            "This session does not hold work tasks",
+        ))),
+        Err(err) => Err(Box::new(db_error_response(err, &ctx.as_batch1()))),
+    }
+}
+
+fn require_task<'a>(
+    ctx: &Batch3Context<'_>,
+    snapshot: &'a WorkSnapshot,
+    task_id: &str,
+) -> Result<&'a PmWorkTask, Box<Reply>> {
+    snapshot
+        .tasks
+        .iter()
+        .find(|task| task.slice.slice_id == task_id)
+        .ok_or_else(|| Box::new(not_found(ctx, "work_task_not_found", "Work task not found")))
+}
+
+fn finished_refusal(
+    ctx: &Batch3Context<'_>,
+    snapshot: &WorkSnapshot,
+    task: &PmWorkTask,
+) -> Option<Reply> {
+    if snapshot.is_unfinished(task) {
+        return None;
+    }
+    let (code, message) = if snapshot.is_done(task) {
+        ("task_already_done", "The work task is already complete")
+    } else {
+        ("work_task_not_running", "The work task is not running")
+    };
+    Some(ctx.err(StatusCode::CONFLICT, code, message))
+}
+
+fn resume_refusal(
+    ctx: &Batch3Context<'_>,
+    snapshot: &WorkSnapshot,
+    task: &PmWorkTask,
+) -> Option<Reply> {
+    if snapshot.can_resume_task(task) {
+        return None;
+    }
+    let (code, message) =
+        if let Some(refusal) = snapshot.provider_refusals.get(&task.slice.slice_id) {
+            (refusal.code.as_str(), refusal.message.as_str())
+        } else if snapshot.lacks_session_mcp(task) {
+            (
+                crate::orchestration::pm_work_view::PROVIDER_MCP_UNSUPPORTED,
+                crate::orchestration::pm_work::PROVIDER_MCP_UNSUPPORTED_MESSAGE,
+            )
+        } else if snapshot.estop {
+            ("estop_active", "Emergency stop is active")
+        } else {
+            (
+                "work_task_not_resumable",
+                "This work task cannot be resumed",
+            )
+        };
+    Some(ctx.err(StatusCode::CONFLICT, code, message))
+}
+
+async fn resume_refusal_after_pause(
+    ctx: &Batch3Context<'_>,
+    session_id: &str,
+    task_id: &str,
+) -> Option<Reply> {
+    let task_lock = ctx.state.work_tasks().pause_lock(task_id);
+    let _task_guard = task_lock.lock().await;
+    let snapshot = match require_snapshot(ctx, session_id, Duration::ZERO).await {
+        Ok(snapshot) => snapshot,
+        Err(reply) => return Some(*reply),
+    };
+    let task = match require_task(ctx, &snapshot, task_id) {
+        Ok(task) => task,
+        Err(reply) => return Some(*reply),
+    };
+    finished_refusal(ctx, &snapshot, task).or_else(|| resume_refusal(ctx, &snapshot, task))
+}
+
 pub(crate) async fn handle_work_tasks(
     method: &Method,
     session_id: &str,
@@ -103,16 +192,9 @@ pub(crate) async fn handle_work_tasks(
     } else {
         Duration::ZERO
     };
-    let snapshot = match load_snapshot(ctx, session_id, max_age).await {
-        Ok(Some(snapshot)) => snapshot,
-        Ok(None) => {
-            return Some(not_found(
-                ctx,
-                "work_tasks_not_found",
-                "This session does not hold work tasks",
-            ));
-        }
-        Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+    let snapshot = match require_snapshot(ctx, session_id, max_age).await {
+        Ok(snapshot) => snapshot,
+        Err(reply) => return Some(*reply),
     };
     let Some((task_id, action)) = task_action else {
         return Some(json_response_opts(
@@ -122,12 +204,9 @@ pub(crate) async fn handle_work_tasks(
             ctx.skip_csp,
         ));
     };
-    let Some(task) = snapshot
-        .tasks
-        .iter()
-        .find(|task| task.slice.slice_id == task_id)
-    else {
-        return Some(not_found(ctx, "work_task_not_found", "Work task not found"));
+    let task = match require_task(ctx, &snapshot, task_id) {
+        Ok(task) => task,
+        Err(reply) => return Some(*reply),
     };
     let Some(pause) = action else {
         return Some(task_detail(ctx, &snapshot, task).await);
@@ -135,43 +214,22 @@ pub(crate) async fn handle_work_tasks(
     if !may_answer(ctx.actor) {
         return Some(owner_required(ctx));
     }
-    if !snapshot.is_unfinished(task) {
-        let (code, message) = if snapshot.is_done(task) {
-            ("task_already_done", "The work task is already complete")
-        } else {
-            ("work_task_not_running", "The work task is not running")
-        };
-        return Some(ctx.err(StatusCode::CONFLICT, code, message));
+    if let Some(refusal) = finished_refusal(ctx, &snapshot, task) {
+        return Some(refusal);
     }
     if !pause {
-        let task_id = task.slice.slice_id.clone();
-        if let Err(err) = run_db(ctx.db, move |db| db.check_pm_work_task_resumable(&task_id)).await
+        let checked_id = task_id.to_string();
+        if let Err(err) = run_db(ctx.db, move |db| {
+            db.check_pm_work_task_resumable(&checked_id)
+        })
+        .await
         {
             return Some(db_error_response(err, &ctx.as_batch1()));
         }
-        if !snapshot.can_resume_task(task) {
-            if let Some(refusal) = snapshot.provider_refusals.get(&task.slice.slice_id) {
-                return Some(ctx.err(StatusCode::CONFLICT, &refusal.code, &refusal.message));
-            }
-            if snapshot.lacks_session_mcp(task) {
-                return Some(ctx.err(
-                    StatusCode::CONFLICT,
-                    crate::orchestration::pm_work_view::PROVIDER_MCP_UNSUPPORTED,
-                    crate::orchestration::pm_work::PROVIDER_MCP_UNSUPPORTED_MESSAGE,
-                ));
-            }
-            if snapshot.estop {
-                return Some(ctx.err(
-                    StatusCode::CONFLICT,
-                    "estop_active",
-                    "Emergency stop is active",
-                ));
-            }
-            return Some(ctx.err(
-                StatusCode::CONFLICT,
-                "work_task_not_resumable",
-                "This work task cannot be resumed",
-            ));
+        if !snapshot.can_resume_task(task)
+            && let Some(refusal) = resume_refusal_after_pause(ctx, session_id, task_id).await
+        {
+            return Some(refusal);
         }
     }
     if let Err(err) = change_pause(ctx, task, pause).await {
