@@ -83,6 +83,7 @@ pub use af_desk_sessions::network_config_file;
 pub use af_desk_sessions::oncall_repro_switch;
 pub mod orchestration;
 pub use af_desk_sessions::attachment_mcp;
+pub use af_desk_sessions::mcp_env_exec;
 pub use af_desk_sessions::p256_verify;
 pub use af_desk_sessions::personal_release;
 pub use af_desk_sessions::phone_send;

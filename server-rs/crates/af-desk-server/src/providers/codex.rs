@@ -1124,13 +1124,8 @@ fn is_safe_codex_bare_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_safe_shell_var_name(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    !bytes.is_empty()
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+fn is_valid_env_var_name(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
 
 fn append_codex_external_stdio_mcp_server(
@@ -1155,9 +1150,9 @@ fn append_codex_external_stdio_mcp_server(
     for (k, v) in srv_env {
         let is_secret = secret_env_keys.iter().any(|sk| sk == k) || af_redact::is_sensitive_key(k);
         if is_secret || !is_safe_codex_bare_key(k) {
-            if !is_safe_shell_var_name(k) {
+            if !is_valid_env_var_name(k) {
                 eprintln!(
-                    "MCP server {} left out of the turn: environment variable name is not safe for shell export",
+                    "MCP server {} left out of the turn: invalid environment variable name",
                     srv.install_id
                 );
                 return false;
@@ -1175,26 +1170,31 @@ fn append_codex_external_stdio_mcp_server(
         args.push("-c".to_string());
         args.push(format!("mcp_servers.{server_name}.args={args_toml}"));
     } else {
-        let mut script = String::new();
+        let Some(host_path) = crate::attachment_mcp::stdio_host_path()
+            .and_then(|path| path.into_os_string().into_string().ok())
+        else {
+            eprintln!(
+                "MCP server {} left out of the turn: helper executable path unavailable",
+                srv.install_id
+            );
+            return false;
+        };
+        let mut wrapper_args = Vec::with_capacity(2 + forwarded.len() * 2 + 1 + srv_args.len());
+        wrapper_args.push(crate::mcp_env_exec::SUBCOMMAND.to_string());
         let mut env_vars_to_forward = Vec::with_capacity(forwarded.len());
         for (env_idx, (k, v)) in forwarded.into_iter().enumerate() {
-            let alias = format!(
-                "AFDESK_EXT_MCP_ENV_{idx}_{env_idx}_{}",
-                sanitize_codex_env_suffix(k)
-            );
-            script.push_str(&format!("{k}=${{{alias}?}}; export {k}; unset {alias}; "));
+            let alias = format!("AFDESK_EXT_MCP_SECRET_{idx}_{env_idx}");
+            wrapper_args.push(crate::mcp_env_exec::ENV_FLAG.to_string());
+            wrapper_args.push(format!("{alias}={k}"));
             env.insert(alias.clone(), v.to_string());
             env_vars_to_forward.push(alias);
         }
-        script.push_str("exec \"$@\"");
-        let mut wrapper_args = Vec::with_capacity(srv_args.len() + 4);
-        wrapper_args.push("-c".to_string());
-        wrapper_args.push(script);
-        wrapper_args.push("sh".to_string());
+        wrapper_args.push("--".to_string());
         wrapper_args.push(command.clone());
         wrapper_args.extend(srv_args.iter().cloned());
+        let quoted_host = serde_json::to_string(&host_path).unwrap_or_else(|_| "\"\"".to_string());
         args.push("-c".to_string());
-        args.push(format!("mcp_servers.{server_name}.command=\"/bin/sh\""));
+        args.push(format!("mcp_servers.{server_name}.command={quoted_host}"));
         let args_toml = serde_json::to_string(&wrapper_args).unwrap_or_else(|_| "[]".to_string());
         args.push("-c".to_string());
         args.push(format!("mcp_servers.{server_name}.args={args_toml}"));

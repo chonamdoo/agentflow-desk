@@ -72,15 +72,19 @@ pub fn stdio_entry() -> Option<ExitCode> {
     None
 }
 
+pub(crate) fn stdio_host_path() -> Option<PathBuf> {
+    STDIO_HOST
+        .get()
+        .cloned()
+        .or_else(|| std::env::current_exe().ok())
+}
+
 pub fn codex_mcp_spec(attachments: &[SavedChatAttachment]) -> Option<AttachmentMcpSpec> {
     let allowed = collect_allowed_files(attachments);
     if allowed.is_empty() {
         return None;
     }
-    let command = STDIO_HOST
-        .get()
-        .cloned()
-        .or_else(|| std::env::current_exe().ok())?;
+    let command = stdio_host_path()?;
     let mut args = Vec::with_capacity(1 + allowed.len() * 2);
     args.push(SUBCOMMAND.to_string());
     for entry in allowed {

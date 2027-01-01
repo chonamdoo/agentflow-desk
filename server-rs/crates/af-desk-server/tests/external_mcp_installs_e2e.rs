@@ -493,6 +493,10 @@ done
         .position(|a| a == "mcp_servers.ext-bot-http.url=\"https://mcp.example.com/bot-a\"")
         .expect("ext-bot-http url");
     assert!(http_url_pos < sep_pos);
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .display()
+        .to_string();
     let global_env_vars_arg = codex_spec
         .args
         .iter()
@@ -507,8 +511,8 @@ done
     assert_eq!(global_aliases.len(), 1);
     let global_alias = &global_aliases[0];
     assert!(
-        global_alias.starts_with("AFDESK_EXT_MCP_ENV_")
-            && global_alias.ends_with("_GLOBAL_MCP_TOKEN"),
+        global_alias.starts_with("AFDESK_EXT_MCP_SECRET_")
+            && af_redact::is_sensitive_key(global_alias),
         "unexpected alias: {global_alias}"
     );
     assert_eq!(
@@ -520,14 +524,25 @@ done
         codex_spec
             .args
             .iter()
-            .any(|a| a == "mcp_servers.ext-global.command=\"/bin/sh\"")
+            .any(|a| a == &format!("mcp_servers.ext-global.command={}", json!(current_exe)))
     );
-    assert!(
-        codex_spec.args.iter().any(|a| {
-            a.starts_with("mcp_servers.ext-global.args=")
-                && a.contains(&format!("GLOBAL_MCP_TOKEN=${{{global_alias}?}}; export GLOBAL_MCP_TOKEN; unset {global_alias};"))
-                && a.contains("exec \\\"$@\\\"")
-        })
+    let global_args_raw = codex_spec
+        .args
+        .iter()
+        .find_map(|a| a.strip_prefix("mcp_servers.ext-global.args="))
+        .expect("ext-global args");
+    let global_args: Vec<String> = serde_json::from_str(global_args_raw).expect("args json");
+    assert_eq!(
+        global_args,
+        vec![
+            "mcp-env-exec".to_string(),
+            "--env".to_string(),
+            format!("{global_alias}=GLOBAL_MCP_TOKEN"),
+            "--".to_string(),
+            good_stdio.display().to_string(),
+            "--mode".to_string(),
+            "ro".to_string(),
+        ]
     );
     assert!(
         !codex_spec
@@ -1217,6 +1232,10 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
     }
     let codex_argv = fs::read_to_string(&codex_argv_log).expect("codex argv");
     let codex_env_raw = fs::read_to_string(&codex_env_log).expect("codex env");
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .display()
+        .to_string();
     let e2e_env_vars_line = codex_argv
         .lines()
         .find(|l| l.starts_with("mcp_servers.ext-e2e.env_vars="))
@@ -1230,13 +1249,29 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
     assert_eq!(e2e_aliases.len(), 1);
     let e2e_alias = &e2e_aliases[0];
     assert!(
-        e2e_alias.starts_with("AFDESK_EXT_MCP_ENV_") && e2e_alias.ends_with("_E2E_TOKEN"),
+        e2e_alias.starts_with("AFDESK_EXT_MCP_SECRET_") && af_redact::is_sensitive_key(e2e_alias),
         "unexpected alias: {e2e_alias}"
     );
-    assert!(codex_argv.contains("mcp_servers.ext-e2e.command=\"/bin/sh\""));
     assert!(codex_argv.contains(&format!(
-        "E2E_TOKEN=${{{e2e_alias}?}}; export E2E_TOKEN; unset {e2e_alias};"
+        "mcp_servers.ext-e2e.command={}",
+        json!(current_exe)
     )));
+    let e2e_args_raw = codex_argv
+        .lines()
+        .find_map(|l| l.strip_prefix("mcp_servers.ext-e2e.args="))
+        .expect("ext-e2e args");
+    let e2e_args: Vec<String> = serde_json::from_str(e2e_args_raw).expect("args json");
+    assert_eq!(
+        e2e_args,
+        vec![
+            "mcp-env-exec".to_string(),
+            "--env".to_string(),
+            format!("{e2e_alias}=E2E_TOKEN"),
+            "--".to_string(),
+            "echo".to_string(),
+            "ok".to_string(),
+        ]
+    );
     assert!(!codex_argv.contains("live-turn-vault-secret-999"));
     assert!(!codex_env_raw.lines().any(|l| l.starts_with("E2E_TOKEN=")));
     assert!(
@@ -4314,18 +4349,25 @@ async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_re
 }
 
 #[tokio::test]
-async fn codex_stdio_secret_env_is_isolated_per_server_and_rejects_unsafe_names() {
+async fn codex_stdio_secret_env_is_isolated_via_mcp_env_exec_and_rejects_invalid_names() {
     use af_desk_server::providers::{EffectiveInstructions, ExternalMcpAttachment, TurnLauncher};
     use std::collections::BTreeMap;
+
+    const SERVER_BIN: &str = env!("CARGO_BIN_EXE_af-desk-server");
+    let current_exe = std::env::current_exe()
+        .expect("current_exe")
+        .display()
+        .to_string();
 
     fn parse_codex_server_cfg(
         argv_lines: &[String],
         server_name: &str,
-    ) -> (String, Vec<String>, Vec<String>) {
+    ) -> (String, Vec<String>, Vec<String>, BTreeMap<String, String>) {
         let prefix = format!("mcp_servers.{server_name}.");
         let mut command = None;
         let mut args = None;
         let mut env_vars = Vec::new();
+        let mut inline_env = BTreeMap::new();
         for line in argv_lines {
             let Some(rest) = line.strip_prefix(&prefix) else {
                 continue;
@@ -4336,22 +4378,70 @@ async fn codex_stdio_secret_env_is_isolated_per_server_and_rejects_unsafe_names(
                 args = Some(serde_json::from_str::<Vec<String>>(raw).expect("args json"));
             } else if let Some(raw) = rest.strip_prefix("env_vars=") {
                 env_vars = serde_json::from_str::<Vec<String>>(raw).expect("env_vars json");
+            } else if let Some(kv) = rest.strip_prefix("env.")
+                && let Some((k, raw_v)) = kv.split_once('=')
+            {
+                let v = serde_json::from_str::<String>(raw_v).expect("env val json");
+                inline_env.insert(k.to_string(), v);
             }
         }
-        (command.expect("command"), args.expect("args"), env_vars)
+        (
+            command.expect("command"),
+            args.expect("args"),
+            env_vars,
+            inline_env,
+        )
     }
 
-    fn parse_env_dump(raw: &str) -> BTreeMap<String, String> {
+    fn parse_env_nul(raw: &[u8]) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
-        for line in raw.lines() {
-            if let Some((k, v)) = line.split_once('=') {
+        for entry in raw.split(|b| *b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(entry);
+            if let Some((k, v)) = text.split_once('=') {
                 map.insert(k.to_string(), v.to_string());
             }
         }
         map
     }
 
-    async fn run_order(label: &str, order: &[(&str, &str, &str)]) {
+    let exec_helper = |cmd: &str,
+                       args: &[String],
+                       env_vars: &[String],
+                       inline_env: &BTreeMap<String, String>,
+                       source_env: &BTreeMap<String, String>| {
+        assert_eq!(
+            cmd, current_exe,
+            "expected helper command to match current_exe"
+        );
+        let mut child_cmd = std::process::Command::new(SERVER_BIN);
+        child_cmd.args(args).env_clear();
+        for var in env_vars {
+            let val = source_env
+                .get(var)
+                .unwrap_or_else(|| panic!("missing alias {var}"));
+            child_cmd.env(var, val);
+        }
+        for (k, v) in inline_env {
+            child_cmd.env(k, v);
+        }
+        child_cmd.output().expect("run mcp-env-exec")
+    };
+
+    async fn run_order(
+        label: &str,
+        order: &[(&str, &str, &str)],
+        current_exe: &str,
+        exec_helper: &dyn Fn(
+            &str,
+            &[String],
+            &[String],
+            &BTreeMap<String, String>,
+            &BTreeMap<String, String>,
+        ) -> std::process::Output,
+    ) {
         let dir = temp_dir(label);
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(
@@ -4362,7 +4452,7 @@ async fn codex_stdio_secret_env_is_isolated_per_server_and_rejects_unsafe_names(
             dir.clone(),
         )));
         let dump_env_script =
-            write_executable_script(&dir, "dump-mcp-env", "#!/bin/sh\n/usr/bin/env\n");
+            write_executable_script(&dir, "dump-mcp-env", "#!/bin/sh\nexec /usr/bin/env -0\n");
 
         for (idx, (install_id, env_key, env_val)) in order.iter().enumerate() {
             let mut refs = serde_json::Map::new();
@@ -4433,7 +4523,7 @@ async fn codex_stdio_secret_env_is_isolated_per_server_and_rejects_unsafe_names(
         state.set_vault(Some(vault));
         let realtime = Arc::new(af_desk_server::event_hub::Batch4State::default());
         let codex_argv_log = dir.join("codex-argv.log");
-        let codex_env_log = dir.join("codex-env.log");
+        let codex_env_log = dir.join("codex-env.bin");
         let codex_cli = write_executable_script(
             &dir,
             "fake-codex",
@@ -4444,7 +4534,7 @@ set -eu
 for a in "$@"; do
   printf '%s\n' "$a" >> "{}"
 done
-/usr/bin/env > "{}"
+/usr/bin/env -0 > "{}"
 printf '%s\n' '{{"type":"thread.started","thread_id":"cx-5205"}}'
 printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"codex ok"}}}}'
 "#,
@@ -4492,7 +4582,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
 
         let argv_raw = fs::read_to_string(&codex_argv_log).expect("argv");
         let argv_lines: Vec<String> = argv_raw.lines().map(ToString::to_string).collect();
-        let codex_env = parse_env_dump(&fs::read_to_string(&codex_env_log).expect("env"));
+        let codex_env = parse_env_nul(&fs::read(&codex_env_log).expect("env"));
 
         assert!(
             !codex_env.contains_key("API_KEY"),
@@ -4510,7 +4600,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
         }
 
         for (install_id, env_key, env_val) in order {
-            let (cmd, args, env_vars) = parse_codex_server_cfg(&argv_lines, install_id);
+            let (cmd, args, env_vars, inline_env) = parse_codex_server_cfg(&argv_lines, install_id);
             if env_key.is_empty() {
                 assert_eq!(
                     cmd,
@@ -4525,23 +4615,21 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
                 assert!(env_vars.is_empty(), "{label}: {install_id}");
                 continue;
             }
-            assert_eq!(cmd, "/bin/sh", "{label}: {install_id}");
+            assert_eq!(cmd, current_exe, "{label}: {install_id}");
             assert!(!env_vars.is_empty(), "{label}: {install_id}");
-            let mut child_cmd = std::process::Command::new(&cmd);
-            child_cmd.args(&args).env_clear();
             for var in &env_vars {
-                let val = codex_env
-                    .get(var)
-                    .unwrap_or_else(|| panic!("{label}: missing alias {var}"));
-                child_cmd.env(var, val);
+                assert!(
+                    var.starts_with("AFDESK_EXT_MCP_SECRET_") && af_redact::is_sensitive_key(var),
+                    "{label}: alias not sensitive: {var}"
+                );
             }
-            let out = child_cmd.output().expect("run wrapper");
+            let out = exec_helper(&cmd, &args, &env_vars, &inline_env, &codex_env);
             assert!(
                 out.status.success(),
-                "{label}: {install_id} wrapper failed: {}",
+                "{label}: {install_id} helper failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let child_env = parse_env_dump(&String::from_utf8_lossy(&out.stdout));
+            let child_env = parse_env_nul(&out.stdout);
             assert_eq!(
                 child_env.get(*env_key).map(String::as_str),
                 Some(*env_val),
@@ -4550,7 +4638,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
             assert!(
                 !child_env
                     .keys()
-                    .any(|k| k.starts_with("AFDESK_EXT_MCP_ENV_")),
+                    .any(|k| k.starts_with("AFDESK_EXT_MCP_SECRET_")),
                 "{label}: {install_id} leaked alias to child: {child_env:?}"
             );
         }
@@ -4567,6 +4655,8 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
             ("srv-alpha", "API_KEY", "MARK_ALPHA_111"),
             ("srv-openai", "OPENAI_API_KEY", "MARK_OPENAI_333"),
         ],
+        &current_exe,
+        &exec_helper,
     )
     .await;
     run_order(
@@ -4577,58 +4667,106 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
             ("srv-beta", "API_KEY", "MARK_BETA_222"),
             ("srv-openai", "OPENAI_API_KEY", "MARK_OPENAI_333"),
         ],
+        &current_exe,
+        &exec_helper,
     )
     .await;
 
-    let inj_dir = temp_dir("5205-inject");
-    let sentinel = inj_dir.join("pwned");
-    let unsafe_key = format!("X;touch {}", sentinel.display());
-    let mut bad_env = BTreeMap::new();
-    bad_env.insert(unsafe_key.clone(), "SECRET_INJECT_1".to_string());
-    let mut hyphen_env = BTreeMap::new();
-    hyphen_env.insert("MY-KEY".to_string(), "SECRET_HYPHEN_2".to_string());
-    let mut ok_env = BTreeMap::new();
-    ok_env.insert("API_KEY".to_string(), "MARK_OK_999".to_string());
+    let edge_dir = temp_dir("5205-edges");
+    let touch_sentinel = edge_dir.join("key-touched");
+    let ps4_sentinel = edge_dir.join("ps4-touched");
+    let missing_sentinel = edge_dir.join("missing-touched");
+    let shell_key = format!("X;touch {}", touch_sentinel.display());
+    let long_key = "MY_CLOUD_PROVIDER_PRODUCTION_API_KEY";
+
+    let mut special_env = BTreeMap::new();
+    let mut special_secrets = Vec::new();
+    for (k, v) in [
+        ("MY-KEY", "val-hyphen"),
+        ("UID", "val-uid"),
+        ("OPTIND", "a[$(echo NO)]"),
+        ("PS4", "val-ps4"),
+        (long_key, "val-long-secret"),
+        (shell_key.as_str(), "val-shell-key"),
+        ("EMPTY_VAL", ""),
+        ("SPACE_VAL", "a b"),
+        ("QUOTE_VAL", "'\"q"),
+        ("NEWLINE_VAL", "line1\nline2"),
+        ("SUBST_VAL", "$(echo NO)"),
+    ] {
+        special_env.insert(k.to_string(), v.to_string());
+        special_secrets.push(k.to_string());
+    }
+    special_env.insert("SHELLOPTS".to_string(), "xtrace".to_string());
+
+    let mut xtrace_env = BTreeMap::new();
+    xtrace_env.insert("API_KEY".to_string(), "SECRET_XTRACE_888".to_string());
+    xtrace_env.insert("SHELLOPTS".to_string(), "xtrace".to_string());
+    xtrace_env.insert(
+        "PS4".to_string(),
+        format!("$(touch {} >&2)+ ", ps4_sentinel.display()),
+    );
+
+    let mut bad_eq_env = BTreeMap::new();
+    bad_eq_env.insert("BAD=KEY".to_string(), "SECRET_EQ_DROP".to_string());
+
+    let mut dash_cmd_env = BTreeMap::new();
+    dash_cmd_env.insert("API_KEY".to_string(), "SECRET_DASH_CMD_777".to_string());
+
     let attachment = ExternalMcpAttachment {
         servers: vec![
             ExternalMcpServer {
-                install_id: "srv-inject".to_string(),
-                server_name: "srv-inject".to_string(),
-                display_name: "Inject".to_string(),
+                install_id: "srv-special".to_string(),
+                server_name: "srv-special".to_string(),
+                display_name: "Special".to_string(),
                 risk_tier: "read_only".to_string(),
-                discovered_tool_names: vec!["bad_tool".to_string()],
-                transport: ExternalMcpTransport::Stdio {
-                    command: "/usr/bin/true".to_string(),
-                    args: vec![],
-                    env: bad_env,
-                    secret_env_keys: vec![unsafe_key],
-                    cwd: None,
-                },
-            },
-            ExternalMcpServer {
-                install_id: "srv-hyphen".to_string(),
-                server_name: "srv-hyphen".to_string(),
-                display_name: "Hyphen".to_string(),
-                risk_tier: "read_only".to_string(),
-                discovered_tool_names: vec!["hyphen_tool".to_string()],
-                transport: ExternalMcpTransport::Stdio {
-                    command: "/usr/bin/true".to_string(),
-                    args: vec![],
-                    env: hyphen_env,
-                    secret_env_keys: vec!["MY-KEY".to_string()],
-                    cwd: None,
-                },
-            },
-            ExternalMcpServer {
-                install_id: "srv-ok".to_string(),
-                server_name: "srv-ok".to_string(),
-                display_name: "Ok".to_string(),
-                risk_tier: "read_only".to_string(),
-                discovered_tool_names: vec!["ok_tool".to_string()],
+                discovered_tool_names: vec!["special_tool".to_string()],
                 transport: ExternalMcpTransport::Stdio {
                     command: "/usr/bin/env".to_string(),
+                    args: vec!["-0".to_string()],
+                    env: special_env.clone(),
+                    secret_env_keys: special_secrets.clone(),
+                    cwd: None,
+                },
+            },
+            ExternalMcpServer {
+                install_id: "srv-eq".to_string(),
+                server_name: "srv-eq".to_string(),
+                display_name: "BadEq".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["eq_tool".to_string()],
+                transport: ExternalMcpTransport::Stdio {
+                    command: "/usr/bin/true".to_string(),
                     args: vec![],
-                    env: ok_env,
+                    env: bad_eq_env,
+                    secret_env_keys: vec!["BAD=KEY".to_string()],
+                    cwd: None,
+                },
+            },
+            ExternalMcpServer {
+                install_id: "srv-dash".to_string(),
+                server_name: "srv-dash".to_string(),
+                display_name: "DashCmd".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["dash_tool".to_string()],
+                transport: ExternalMcpTransport::Stdio {
+                    command: "-c".to_string(),
+                    args: vec!["/usr/bin/env".to_string()],
+                    env: dash_cmd_env,
+                    secret_env_keys: vec!["API_KEY".to_string()],
+                    cwd: None,
+                },
+            },
+            ExternalMcpServer {
+                install_id: "srv-xtrace".to_string(),
+                server_name: "srv-xtrace".to_string(),
+                display_name: "Xtrace".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["xtrace_tool".to_string()],
+                transport: ExternalMcpTransport::Stdio {
+                    command: "/usr/bin/env".to_string(),
+                    args: vec!["-0".to_string()],
+                    env: xtrace_env,
                     secret_env_keys: vec!["API_KEY".to_string()],
                     cwd: None,
                 },
@@ -4671,44 +4809,121 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
         !spec
             .args
             .iter()
-            .any(|a| a.starts_with("mcp_servers.srv-inject.")),
-        "srv-inject must be omitted: {:?}",
+            .any(|a| a.starts_with("mcp_servers.srv-eq.")),
+        "srv-eq must be omitted: {:?}",
         spec.args
     );
-    assert!(
-        !spec
-            .args
-            .iter()
-            .any(|a| a.starts_with("mcp_servers.srv-hyphen.")),
-        "srv-hyphen must be omitted: {:?}",
-        spec.args
-    );
-    assert!(
-        !spec
-            .env
-            .values()
-            .any(|v| v == "SECRET_INJECT_1" || v == "SECRET_HYPHEN_2")
-    );
-    assert!(!sentinel.exists(), "injection sentinel must not exist");
-    let (ok_cmd, ok_args, ok_vars) = parse_codex_server_cfg(&spec.args, "srv-ok");
-    let mut ok_child = std::process::Command::new(&ok_cmd);
-    ok_child.args(&ok_args).env_clear();
-    for var in &ok_vars {
-        ok_child.env(var, spec.env.get(var).expect("ok alias"));
+    assert!(!spec.env.values().any(|v| v == "SECRET_EQ_DROP"));
+
+    let (sp_cmd, sp_args, sp_vars, sp_inline) = parse_codex_server_cfg(&spec.args, "srv-special");
+    for var in &sp_vars {
+        assert!(
+            var.starts_with("AFDESK_EXT_MCP_SECRET_") && af_redact::is_sensitive_key(var),
+            "alias not sensitive: {var}"
+        );
     }
-    let ok_out = ok_child.output().expect("run srv-ok wrapper");
-    assert!(ok_out.status.success());
-    let ok_child_env = parse_env_dump(&String::from_utf8_lossy(&ok_out.stdout));
-    assert_eq!(
-        ok_child_env.get("API_KEY").map(String::as_str),
-        Some("MARK_OK_999")
+    let sp_out = exec_helper(&sp_cmd, &sp_args, &sp_vars, &sp_inline, &spec.env);
+    assert!(
+        sp_out.status.success(),
+        "srv-special failed: {}",
+        String::from_utf8_lossy(&sp_out.stderr)
+    );
+    let sp_stderr = String::from_utf8_lossy(&sp_out.stderr);
+    assert!(
+        !sp_stderr.contains("val-long-secret") && !sp_stderr.contains("val-hyphen"),
+        "stderr leaked secret: {sp_stderr}"
+    );
+    let sp_child = parse_env_nul(&sp_out.stdout);
+    for (k, v) in &special_env {
+        assert_eq!(
+            sp_child.get(k).map(String::as_str),
+            Some(v.as_str()),
+            "key {k} mismatch in {sp_child:?}"
+        );
+    }
+    assert!(
+        !sp_child
+            .keys()
+            .any(|k| k.starts_with("AFDESK_EXT_MCP_SECRET_"))
+    );
+    assert!(!touch_sentinel.exists(), "shell metachar in key executed");
+
+    let (xt_cmd, xt_args, xt_vars, xt_inline) = parse_codex_server_cfg(&spec.args, "srv-xtrace");
+    let xt_out = exec_helper(&xt_cmd, &xt_args, &xt_vars, &xt_inline, &spec.env);
+    assert!(
+        xt_out.status.success(),
+        "srv-xtrace failed: {}",
+        String::from_utf8_lossy(&xt_out.stderr)
+    );
+    let xt_stderr = String::from_utf8_lossy(&xt_out.stderr);
+    assert!(
+        !xt_stderr.contains("SECRET_XTRACE_888"),
+        "xtrace stderr leaked secret: {xt_stderr}"
+    );
+    assert!(!ps4_sentinel.exists(), "PS4 command substitution executed");
+
+    let (ds_cmd, ds_args, ds_vars, ds_inline) = parse_codex_server_cfg(&spec.args, "srv-dash");
+    let ds_out = exec_helper(&ds_cmd, &ds_args, &ds_vars, &ds_inline, &spec.env);
+    assert!(
+        !ds_out.status.success(),
+        "dash command must fail without option parsing"
     );
     assert!(
-        !ok_child_env
-            .keys()
-            .any(|k| k.starts_with("AFDESK_EXT_MCP_ENV_"))
+        !String::from_utf8_lossy(&ds_out.stderr).contains("SECRET_DASH_CMD_777"),
+        "dash error leaked secret"
     );
-    let _ = fs::remove_dir_all(&inj_dir);
+
+    let missing_out = std::process::Command::new(SERVER_BIN)
+        .args([
+            "mcp-env-exec",
+            "--env",
+            "AFDESK_EXT_MCP_SECRET_99_0=API_KEY",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch {}", missing_sentinel.display()),
+        ])
+        .env_clear()
+        .output()
+        .expect("run missing alias");
+    assert!(!missing_out.status.success(), "missing alias must fail");
+    assert!(
+        !missing_sentinel.exists(),
+        "command must not run when alias is missing"
+    );
+
+    let swap_out = std::process::Command::new(SERVER_BIN)
+        .args([
+            "mcp-env-exec",
+            "--env",
+            "OVERLAP_A=OVERLAP_B",
+            "--env",
+            "OVERLAP_B=OVERLAP_A",
+            "--",
+            "/usr/bin/env",
+            "-0",
+        ])
+        .env_clear()
+        .env("OVERLAP_A", "VAL_FROM_A")
+        .env("OVERLAP_B", "VAL_FROM_B")
+        .output()
+        .expect("run overlap swap");
+    assert!(
+        swap_out.status.success(),
+        "overlap swap failed: {}",
+        String::from_utf8_lossy(&swap_out.stderr)
+    );
+    let swap_env = parse_env_nul(&swap_out.stdout);
+    assert_eq!(
+        swap_env.get("OVERLAP_B").map(String::as_str),
+        Some("VAL_FROM_A")
+    );
+    assert_eq!(
+        swap_env.get("OVERLAP_A").map(String::as_str),
+        Some("VAL_FROM_B")
+    );
+
+    let _ = fs::remove_dir_all(&edge_dir);
 }
 
 #[tokio::test]
