@@ -1088,6 +1088,197 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     let _ = fs::remove_dir_all(&stage);
 }
 
+const PARALLEL_ACP_REQUEST_IDS: [i64; 2] = [201, 202];
+
+fn write_fake_agy_acp_parallel_script(path: &Path) {
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+log = open(sys.argv[0] + ".replies", "a", encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def update(body):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-par", "update": body}})
+
+def ask(rid):
+    send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
+        "sessionId": "agy-par",
+        "toolCall": {"toolCallId": f"call-{rid}", "title": f"Edit {rid}", "kind": "edit", "rawInput": {"file_path": f"{rid}.txt"}},
+        "options": [
+            {"optionId": f"allow-{rid}", "kind": "allow_once"},
+            {"optionId": f"reject-{rid}", "kind": "reject_once"},
+        ],
+    }})
+
+prompt_id = None
+waiting = {201, 202}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "agy-par",
+            "modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]},
+            "models": {
+                "currentModelId": "claude-sonnet-5-5-high",
+                "availableModels": [{"modelId": "claude-sonnet-5-5-high"}],
+            },
+            "configOptions": [],
+        }})
+    elif method == "session/prompt":
+        prompt_id = rid
+        ask(201)
+        ask(202)
+        update({"sessionUpdate": "tool_call", "toolCallId": "call-bg", "title": "Background check", "kind": "execute", "status": "in_progress", "rawInput": {"command": "true"}})
+        update({"sessionUpdate": "tool_call_update", "toolCallId": "call-bg", "status": "completed"})
+    elif method is None and rid in (201, 202):
+        outcome = msg["result"]["outcome"]
+        log.write(f"{rid}:{outcome.get('optionId', outcome['outcome'])}\n")
+        log.flush()
+        waiting.discard(rid)
+        if not waiting and outcome["outcome"] == "selected":
+            update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "both answered"}})
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+    elif method == "session/cancel":
+        log.write("cancel\n")
+        log.flush()
+    elif method is not None and rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+    write_executable(path, script);
+}
+
+async fn start_parallel_acp_turn(
+    label: &str,
+    stage: &Path,
+) -> (ApprovalFixture, String, [Value; 2]) {
+    let fake_agy = stage.join("agy");
+    write_fake_agy_acp_parallel_script(&fake_agy);
+    let fx = ApprovalFixture::start(label, fake_agy, None).await;
+    let sid = fx.create_supervised_session("agy").await;
+    fx.send_message(&sid, "run two tools at once").await;
+    let [first, second] = PARALLEL_ACP_REQUEST_IDS.map(|id| format!("Edit {id}"));
+    let second_card = fx.wait_pending_approval(&sid, &second).await;
+    let first_card = fx.wait_pending_approval(&sid, &first).await;
+    (fx, sid, [first_card, second_card])
+}
+
+async fn decide_card(
+    fx: &ApprovalFixture,
+    sid: &str,
+    card: &Value,
+    decision: &str,
+) -> (StatusCode, Value) {
+    let aid = card["approvalId"].as_str().expect("approvalId");
+    send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{aid}/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": decision, "actionHash": card["actionHash"] })),
+    )
+    .await
+}
+
+async fn wait_acp_replies(stage: &Path, expected: &[&str]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let log = fs::read_to_string(stage.join("agy.replies")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        if lines == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected ACP replies {expected:?}, got {lines:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn agy_acp_shows_parallel_approvals_and_answers_each_request_while_progress_continues() {
+    let stage = temp_dir("agy-parallel-stage");
+    let (fx, sid, [first, second]) = start_parallel_acp_turn("agy-parallel", &stage).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let (_, snap) = send_json(
+            fx.port,
+            "GET",
+            &format!("/api/sessions/{sid}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        if snap["items"].as_array().is_some_and(|items| {
+            items.iter().any(|row| {
+                row["item"]["title"] == "Background check" && row["item"]["status"] == "completed"
+            })
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "progress and completion must arrive while approvals wait: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        decide_card(&fx, &sid, &second, "approve").await.0,
+        StatusCode::OK
+    );
+    wait_acp_replies(&stage, &["202:allow-202"]).await;
+    assert_eq!(
+        decide_card(&fx, &sid, &first, "deny").await.0,
+        StatusCode::OK
+    );
+    let snap = fx.wait_turn_done(&sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    wait_acp_replies(&stage, &["202:allow-202", "201:reject-201"]).await;
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn agy_acp_stop_closes_every_waiting_approval_without_a_late_allow() {
+    let stage = temp_dir("agy-parallel-stop-stage");
+    let (fx, sid, cards) = start_parallel_acp_turn("agy-parallel-stop", &stage).await;
+
+    let (st, body) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/interrupt"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({})),
+    )
+    .await;
+    assert!(st.is_success(), "interrupt: {st} {body}");
+    let closed = ["cancel", "201:cancelled", "202:cancelled"];
+    wait_acp_replies(&stage, &closed).await;
+
+    for card in &cards {
+        let (st, body) = decide_card(&fx, &sid, card, "approve").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    }
+    let snap = wait_turns_terminal(&fx, &sid, 1).await;
+    assert_eq!(snap["turns"][0]["status"], "interrupted", "{snap}");
+    wait_acp_replies(&stage, &closed).await;
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
 #[tokio::test]
 async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly_scope() {
     let stage = temp_dir("mobile-journey-stage");

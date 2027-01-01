@@ -31,9 +31,9 @@ pub use crate::turn_control_wire::{
     parse_claude_can_use_tool_request,
 };
 
-pub const DEFAULT_TOOL_APPROVAL_TTL_MS: u64 = 120_000;
+pub const DEFAULT_TOOL_APPROVAL_TTL_MS: u64 = 900_000;
 pub const MIN_TOOL_APPROVAL_TTL_MS: u64 = 100;
-pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 600_000;
+pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 900_000;
 pub const TOOL_APPROVAL_TTL_ENV_VAR: &str = "AFDESK_TOOL_APPROVAL_TTL_MS";
 
 const MAX_USER_QUESTIONS: usize = 16;
