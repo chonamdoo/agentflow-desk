@@ -2202,6 +2202,654 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
 #[cfg(unix)]
 #[tokio::test]
+async fn unfinished_answer_second_save_on_interrupt_moves_after_wake_tool() {
+    let root = unique_temp_dir("unfinished-answer-second-save-order");
+    for dir in ["lock", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("server dir");
+    }
+    let cli = root.join("fake-claude");
+    let gate = root.join("wake-gate");
+    let ready = root.join("second-answer-emitted");
+    write_executable(
+        &cli,
+        &format!(
+            r#"#!/bin/sh
+trap 'exit 0' TERM
+IFS= read -r prompt
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"resting","run_id":"run-resting","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Answer A before wake."}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}}],"waiting_task_ids":["resting"]}}'
+while [ ! -f "{}" ]; do
+  printf '%s\n' '{{"type":"system","subtype":"task_progress","task_id":"shell","task_type":"local_bash"}}'
+  sleep 0.05
+done
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"tu-wake-2","name":"Bash","input":{{"command":"echo wake-second"}}}}]}}}}'
+printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu-wake-2","is_error":false,"content":"wake-second"}}]}}}}'
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Answer B after wake."}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}}],"waiting_task_ids":["resting"]}}'
+touch "{}"
+while true; do sleep 0.2; done
+"#,
+            gate.display(),
+            ready.display()
+        ),
+    );
+    let (mut server, port) = spawn_subagent_server_with_env(
+        &root,
+        &cli,
+        &[
+            ("AFDESK_IDLE_TEAM_FLUSH_MS", "200"),
+            ("AFDESK_INACTIVITY_TIMEOUT_SECS", "15"),
+        ],
+    )
+    .await;
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({"provider":"claude","autonomy":"supervised","text":"start second save order","cwd":root})),
+    )
+    .await
+    .expect("start turn");
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("session id");
+
+    let mut saw_early_a = false;
+    let mut last_snap = Value::Null;
+    for _ in 0..80 {
+        let (st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await
+        .expect("poll early answer");
+        if st == StatusCode::OK {
+            let turn_running = snap["turns"]
+                .as_array()
+                .and_then(|turns| turns.first())
+                .and_then(|t| t["status"].as_str())
+                == Some("running");
+            let has_a = snap["items"].as_array().into_iter().flatten().any(|entry| {
+                entry["item"]["kind"] == "assistant_message"
+                    && entry["item"]["text"] == "Answer A before wake."
+            });
+            last_snap = snap;
+            if turn_running && has_a {
+                saw_early_a = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_early_a,
+        "answer A must be saved while the turn is still running: {last_snap:#}"
+    );
+
+    fs::write(&gate, "wake").expect("release gate");
+    let mut saw_tool_and_ready = false;
+    for _ in 0..100 {
+        if ready.exists() {
+            let (st, snap) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await
+            .expect("poll wake tool");
+            if st == StatusCode::OK
+                && snap["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry["item"]["kind"] == "tool_call")
+            {
+                saw_tool_and_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        saw_tool_and_ready,
+        "wake tool call and answer B must arrive before interrupt"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (int_st, int_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/interrupt"),
+        None,
+    )
+    .await
+    .expect("interrupt");
+    assert_eq!(int_st, StatusCode::OK, "{int_body}");
+
+    let final_snap = wait_for_session_idle(port, sid).await;
+    shutdown_subagent_server(&mut server).await;
+    let _ = fs::remove_dir_all(&root);
+
+    assert_eq!(final_snap["turns"][0]["status"], "interrupted");
+    let items = final_snap["items"].as_array().expect("items");
+    let assistant_entries: Vec<&Value> = items
+        .iter()
+        .filter(|entry| entry["item"]["kind"] == "assistant_message")
+        .collect();
+    let assistant_texts: Vec<&str> = assistant_entries
+        .iter()
+        .filter_map(|entry| entry["item"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        assistant_texts,
+        vec!["Answer B after wake."],
+        "second save on interrupt must update the unfinished answer row in place"
+    );
+    let answer_b = assistant_entries[0];
+    let tool_entry = items
+        .iter()
+        .find(|entry| entry["item"]["kind"] == "tool_call")
+        .expect("wake tool call must be recorded");
+    assert!(
+        answer_b["position"].as_i64().unwrap() > tool_entry["position"].as_i64().unwrap(),
+        "answer B must move after wake tool card: answer_b={answer_b:?}, tool={tool_entry:?}"
+    );
+    assert!(
+        answer_b["createdAt"].as_str().unwrap() >= tool_entry["createdAt"].as_str().unwrap(),
+        "answer B createdAt must advance to >= tool createdAt: answer_b={answer_b:?}, tool={tool_entry:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unfinished_answer_second_save_before_when_busy_interrupt_stays_in_handoff() {
+    let root = unique_temp_dir("unfinished-answer-interrupt-handoff");
+    for dir in ["lock", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("server dir");
+    }
+    let cli = root.join("fake-claude");
+    let gate = root.join("wake-gate");
+    let ready = root.join("second-answer-emitted");
+    let t2_prompt_file = root.join("t2-prompt.txt");
+    write_executable(
+        &cli,
+        &format!(
+            r#"#!/bin/sh
+trap 'sleep 0.3; exit 0' TERM
+IFS= read -r prompt
+case "$prompt" in
+  *"next steer question"*)
+    printf '%s\n' "$prompt" > "{}"
+    printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Turn 2 done."}}'
+    exit 0
+    ;;
+esac
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"resting","run_id":"run-resting","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Answer A before wake."}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}}],"waiting_task_ids":["resting"]}}'
+while [ ! -f "{}" ]; do
+  printf '%s\n' '{{"type":"system","subtype":"task_progress","task_id":"shell","task_type":"local_bash"}}'
+  sleep 0.05
+done
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"tu-wake-3","name":"Bash","input":{{"command":"echo wake-steer"}}}}]}}}}'
+printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu-wake-3","is_error":false,"content":"wake-steer"}}]}}}}'
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Answer B before steer."}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}}],"waiting_task_ids":["resting"]}}'
+touch "{}"
+while true; do sleep 0.2; done
+"#,
+            t2_prompt_file.display(),
+            gate.display(),
+            ready.display()
+        ),
+    );
+    let (mut server, port) = spawn_subagent_server_with_env(
+        &root,
+        &cli,
+        &[
+            ("AFDESK_IDLE_TEAM_FLUSH_MS", "600"),
+            ("AFDESK_INACTIVITY_TIMEOUT_SECS", "15"),
+        ],
+    )
+    .await;
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({"provider":"claude","autonomy":"supervised","text":"start steer order","cwd":root})),
+    )
+    .await
+    .expect("start turn");
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("session id");
+
+    let mut saw_early_a = false;
+    let mut last_snap = Value::Null;
+    for _ in 0..80 {
+        let (st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await
+        .expect("poll early answer");
+        if st == StatusCode::OK {
+            let turn_running = snap["turns"]
+                .as_array()
+                .and_then(|turns| turns.first())
+                .and_then(|t| t["status"].as_str())
+                == Some("running");
+            let has_a = snap["items"].as_array().into_iter().flatten().any(|entry| {
+                entry["item"]["kind"] == "assistant_message"
+                    && entry["item"]["text"] == "Answer A before wake."
+            });
+            last_snap = snap;
+            if turn_running && has_a {
+                saw_early_a = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_early_a,
+        "answer A must be saved while turn 1 is still running: {last_snap:#}"
+    );
+
+    fs::write(&gate, "wake").expect("release gate");
+    let mut saw_tool_and_ready = false;
+    for _ in 0..150 {
+        if ready.exists() {
+            let (st, snap) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await
+            .expect("poll wake tool");
+            if st == StatusCode::OK
+                && snap["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry["item"]["kind"] == "tool_call")
+            {
+                saw_tool_and_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_tool_and_ready,
+        "wake tool call and answer B must arrive before whenBusy=interrupt"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (msg_st, msg_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"text": "next steer question", "whenBusy": "interrupt"})),
+    )
+    .await
+    .expect("send whenBusy=interrupt message");
+    assert_eq!(msg_st, StatusCode::OK, "{msg_body}");
+
+    let final_snap = wait_for_session_idle(port, sid).await;
+    let t2_prompt = fs::read_to_string(&t2_prompt_file).unwrap_or_default();
+    shutdown_subagent_server(&mut server).await;
+    let _ = fs::remove_dir_all(&root);
+
+    let items = final_snap["items"].as_array().expect("items");
+    let tool_entry = items
+        .iter()
+        .find(|entry| entry["item"]["kind"] == "tool_call")
+        .expect("wake tool call must be recorded");
+    let t1_id = tool_entry["turnId"].as_str().expect("turn 1 id");
+    let answer_b = items
+        .iter()
+        .find(|entry| {
+            entry["turnId"].as_str() == Some(t1_id) && entry["item"]["kind"] == "assistant_message"
+        })
+        .expect("turn 1 answer B must exist");
+    let next_user_msg = items
+        .iter()
+        .find(|entry| {
+            entry["item"]["kind"] == "user_message"
+                && entry["item"]["input"]["text"] == "next steer question"
+        })
+        .expect("turn 2 user message must exist");
+    assert_eq!(answer_b["item"]["text"], "Answer B before steer.");
+    let tool_pos = tool_entry["position"].as_i64().unwrap();
+    let answer_pos = answer_b["position"].as_i64().unwrap();
+    let next_pos = next_user_msg["position"].as_i64().unwrap();
+    assert!(
+        tool_pos < answer_pos && answer_pos < next_pos,
+        "answer B must sit strictly between wake tool and next user message: tool={tool_pos}, answer_b={answer_pos}, next_user={next_pos}, snap={final_snap:#}"
+    );
+    let tool_at = tool_entry["createdAt"].as_str().unwrap();
+    let answer_at = answer_b["createdAt"].as_str().unwrap();
+    let next_at = next_user_msg["createdAt"].as_str().unwrap();
+    assert!(
+        tool_at <= answer_at && answer_at <= next_at,
+        "createdAt must stay ordered: tool={tool_at}, answer_b={answer_at}, next_user={next_at}"
+    );
+    assert!(
+        t2_prompt.contains("Assistant: Answer B before steer."),
+        "turn 2 handoff prompt must include answer B, got: {t2_prompt}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unfinished_answer_with_queued_message_before_wake_tool_completes_after_tool() {
+    let root = unique_temp_dir("unfinished-answer-queue-complete");
+    for dir in ["lock", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("server dir");
+    }
+    let cli = root.join("fake-claude");
+    let gate = root.join("wake-gate");
+    write_executable(
+        &cli,
+        &format!(
+            r#"#!/bin/sh
+IFS= read -r prompt
+case "$prompt" in
+  *"queued follow-up"*)
+    printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Queued turn done."}}'
+    exit 0
+    ;;
+esac
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"resting","run_id":"run-resting","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Early answer before queue."}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}}],"waiting_task_ids":["resting"]}}'
+while [ ! -f "{}" ]; do
+  printf '%s\n' '{{"type":"system","subtype":"task_progress","task_id":"shell","task_type":"local_bash"}}'
+  sleep 0.05
+done
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"resting","run_id":"run-wake","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"tu-wake-q1","name":"Bash","input":{{"command":"echo wake-queue-complete"}}}}]}}}}'
+printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu-wake-q1","is_error":false,"content":"wake-queue-complete"}}]}}}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}'
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Final answer after queue.","origin":{{"kind":"task-notification","runId":"run-wake"}}}}'
+"#,
+            gate.display()
+        ),
+    );
+    let (mut server, port) = spawn_subagent_server_with_env(
+        &root,
+        &cli,
+        &[
+            ("AFDESK_IDLE_TEAM_FLUSH_MS", "200"),
+            ("AFDESK_INACTIVITY_TIMEOUT_SECS", "15"),
+        ],
+    )
+    .await;
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({"provider":"claude","autonomy":"supervised","text":"start queue complete","cwd":root})),
+    )
+    .await
+    .expect("start turn");
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("session id");
+
+    let mut saw_early = false;
+    for _ in 0..80 {
+        let (st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await
+        .expect("poll early");
+        if st == StatusCode::OK
+            && snap["turns"][0]["status"] == "running"
+            && snap["items"].as_array().into_iter().flatten().any(|entry| {
+                entry["item"]["kind"] == "assistant_message"
+                    && entry["item"]["text"] == "Early answer before queue."
+            })
+        {
+            saw_early = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_early, "early answer must be saved while running");
+
+    let (q_st, q_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"text": "queued follow-up", "whenBusy": "queue"})),
+    )
+    .await
+    .expect("queue follow-up");
+    assert!(
+        q_st == StatusCode::OK || q_st == StatusCode::CREATED,
+        "queue status={q_st}, body={q_body}"
+    );
+
+    fs::write(&gate, "wake").expect("release gate");
+    let final_snap = wait_for_session_idle(port, sid).await;
+    shutdown_subagent_server(&mut server).await;
+    let _ = fs::remove_dir_all(&root);
+
+    let items = final_snap["items"].as_array().expect("items");
+    let tool_entry = items
+        .iter()
+        .find(|entry| entry["item"]["kind"] == "tool_call")
+        .expect("wake tool call must exist");
+    let t1_id = tool_entry["turnId"].as_str().expect("turn 1 id");
+    let final_answer = items
+        .iter()
+        .find(|entry| {
+            entry["turnId"].as_str() == Some(t1_id) && entry["item"]["kind"] == "assistant_message"
+        })
+        .expect("turn 1 final answer must exist");
+    assert_eq!(final_answer["item"]["text"], "Final answer after queue.");
+    let tool_pos = tool_entry["position"].as_i64().unwrap();
+    let final_pos = final_answer["position"].as_i64().unwrap();
+    assert!(
+        final_pos > tool_pos,
+        "final answer must move after wake tool even with a queued message ahead: tool={tool_pos}, final={final_pos}, snap={final_snap:#}"
+    );
+    assert!(
+        final_answer["createdAt"].as_str().unwrap() >= tool_entry["createdAt"].as_str().unwrap(),
+        "final answer createdAt must advance past tool card: final={final_answer:?}, tool={tool_entry:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unfinished_answer_with_queued_message_before_wake_tool_interrupt_stays_after_tool() {
+    let root = unique_temp_dir("unfinished-answer-queue-interrupt");
+    for dir in ["lock", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("server dir");
+    }
+    let cli = root.join("fake-claude");
+    let gate = root.join("wake-gate");
+    let ready = root.join("second-answer-emitted");
+    write_executable(
+        &cli,
+        &format!(
+            r#"#!/bin/sh
+trap 'sleep 0.3; exit 0' TERM
+IFS= read -r prompt
+case "$prompt" in
+  *"queued before interrupt"*|*"urgent interrupt question"*)
+    printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Urgent turn done."}}'
+    exit 0
+    ;;
+esac
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"resting","run_id":"run-resting","task_type":"local_agent"}}]}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Early answer before queue."}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}}],"waiting_task_ids":["resting"]}}'
+while [ ! -f "{}" ]; do
+  printf '%s\n' '{{"type":"system","subtype":"task_progress","task_id":"shell","task_type":"local_bash"}}'
+  sleep 0.05
+done
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"tu-wake-q2","name":"Bash","input":{{"command":"echo wake-queue-int"}}}}]}}}}'
+printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu-wake-q2","is_error":false,"content":"wake-queue-int"}}]}}}}'
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.358"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Answer B after queue tool."}}'
+printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"shell","task_type":"local_bash","parent_task_id":"resting"}}],"waiting_task_ids":["resting"]}}'
+touch "{}"
+while true; do sleep 0.2; done
+"#,
+            gate.display(),
+            ready.display()
+        ),
+    );
+    let (mut server, port) = spawn_subagent_server_with_env(
+        &root,
+        &cli,
+        &[
+            ("AFDESK_IDLE_TEAM_FLUSH_MS", "600"),
+            ("AFDESK_INACTIVITY_TIMEOUT_SECS", "15"),
+        ],
+    )
+    .await;
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({"provider":"claude","autonomy":"supervised","text":"start queue interrupt","cwd":root})),
+    )
+    .await
+    .expect("start turn");
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("session id");
+
+    let mut saw_early = false;
+    for _ in 0..80 {
+        let (st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await
+        .expect("poll early");
+        if st == StatusCode::OK
+            && snap["turns"][0]["status"] == "running"
+            && snap["items"].as_array().into_iter().flatten().any(|entry| {
+                entry["item"]["kind"] == "assistant_message"
+                    && entry["item"]["text"] == "Early answer before queue."
+            })
+        {
+            saw_early = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_early, "early answer must be saved while running");
+
+    let (q_st, q_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"text": "queued before interrupt", "whenBusy": "queue"})),
+    )
+    .await
+    .expect("queue follow-up");
+    assert!(
+        q_st == StatusCode::OK || q_st == StatusCode::CREATED,
+        "queue status={q_st}, body={q_body}"
+    );
+
+    fs::write(&gate, "wake").expect("release gate");
+    let mut saw_tool_and_ready = false;
+    for _ in 0..150 {
+        if ready.exists() {
+            let (st, snap) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await
+            .expect("poll wake tool");
+            if st == StatusCode::OK
+                && snap["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry["item"]["kind"] == "tool_call")
+            {
+                saw_tool_and_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_tool_and_ready, "wake tool and answer B must arrive");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (int_st, int_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"text": "urgent interrupt question", "whenBusy": "interrupt"})),
+    )
+    .await
+    .expect("send urgent interrupt");
+    assert_eq!(int_st, StatusCode::OK, "{int_body}");
+
+    let final_snap = wait_for_session_idle(port, sid).await;
+    shutdown_subagent_server(&mut server).await;
+    let _ = fs::remove_dir_all(&root);
+
+    let items = final_snap["items"].as_array().expect("items");
+    let tool_entry = items
+        .iter()
+        .find(|entry| entry["item"]["kind"] == "tool_call")
+        .expect("wake tool call must exist");
+    let t1_id = tool_entry["turnId"].as_str().expect("turn 1 id");
+    let answer_b = items
+        .iter()
+        .find(|entry| {
+            entry["turnId"].as_str() == Some(t1_id) && entry["item"]["kind"] == "assistant_message"
+        })
+        .expect("turn 1 answer B must exist");
+    let urgent_msg = items
+        .iter()
+        .find(|entry| {
+            entry["item"]["kind"] == "user_message"
+                && entry["item"]["input"]["text"] == "urgent interrupt question"
+        })
+        .expect("urgent user message must exist");
+    assert_eq!(answer_b["item"]["text"], "Answer B after queue tool.");
+    let tool_pos = tool_entry["position"].as_i64().unwrap();
+    let answer_pos = answer_b["position"].as_i64().unwrap();
+    let urgent_pos = urgent_msg["position"].as_i64().unwrap();
+    assert!(
+        tool_pos < answer_pos && answer_pos < urgent_pos,
+        "answer B must sit strictly between wake tool and urgent message even after a dropped queued turn: tool={tool_pos}, answer_b={answer_pos}, urgent={urgent_pos}, snap={final_snap:#}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn interrupt_after_leader_answer_with_slow_term_preserves_answer_for_next_turn() {
     let root = unique_temp_dir("interrupt-slow-term-answer");
     for dir in ["lock", "data"] {
