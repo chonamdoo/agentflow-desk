@@ -1535,9 +1535,44 @@ mod tests {
                 vec!["{\"command\": \"sh -c \\\"deploy --token=\\\" && echo \\\"ok\\\"\"}"],
             ),
             (
-                "run --token \"`vault login --password hunter2Secret`\"\n".to_string(),
-                vec!["hunter2Secret"],
-                vec!["run --token \"`vault login --password "],
+                "run --token \"`vault login --password hunter2Secret`\" && x --password=\" realSecret1\"\n".to_string(),
+                vec!["hunter2Secret", "realSecret1"],
+                vec!["run --token \"`vault login --password ", "&& x --password=\""],
+            ),
+            (
+                "sh -c \"mysql --password='&x9Kfoo7' -e 1\"\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["--password='", "' -e 1\""],
+            ),
+            (
+                "bash -lc 'deploy --token=\";Ab1secret\" && make'\n".to_string(),
+                vec![";Ab1secret"],
+                vec!["--token=\"", "\" && make'"],
+            ),
+            (
+                "bash -lc \"deploy --token=' realSecret123'\"\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--token='", "'\""],
+            ),
+            (
+                "sh -c 'deploy --password \" realSecret123\"'\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--password \"", "\"'"],
+            ),
+            (
+                "{\"command\": \"sh -c 'deploy --password \\\" realSecret123\\\"'\"}\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--password \\\"", "\\\"'\"}"],
+            ),
+            (
+                "java -jar a.jar --spring.datasource.password='&x9Kfoo7'\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["--spring.datasource.password='"],
+            ),
+            (
+                "ARGS=--password='&x9Kfoo7' make\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["ARGS=", "' make"],
             ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -1241,25 +1241,39 @@ fn is_closing_quote_delimiter(text: &str, after: usize) -> bool {
     })
 }
 
-fn is_empty_flag_closing_quote(text: &str, pos: usize) -> bool {
+fn is_empty_flag_closing_quote(text: &str, pos: usize, outer: OuterQuoteContext) -> bool {
     let bytes = text.as_bytes();
     if pos >= bytes.len() {
         return false;
     }
     let first = bytes[pos];
-    if first == b'\\' && bytes.get(pos + 1) == Some(&b'"') {
-        return is_closing_quote_delimiter(text, pos + 2);
+    match outer {
+        OuterQuoteContext::None => false,
+        OuterQuoteContext::Single => first == b'\'' && is_closing_quote_delimiter(text, pos + 1),
+        OuterQuoteContext::Double => {
+            if first == b'\\' && bytes.get(pos + 1) == Some(&b'"') {
+                is_closing_quote_delimiter(text, pos + 2)
+            } else {
+                first == b'"' && is_closing_quote_delimiter(text, pos + 1)
+            }
+        }
+        OuterQuoteContext::DoubleThenSingle => {
+            if matches!(first, b'\'' | b'"') && is_closing_quote_delimiter(text, pos + 1) {
+                true
+            } else {
+                first == b'\''
+                    && bytes.get(pos + 1) == Some(&b'"')
+                    && is_closing_quote_delimiter(text, pos + 2)
+            }
+        }
     }
-    if !matches!(first, b'"' | b'\'') {
-        return false;
-    }
-    if is_closing_quote_delimiter(text, pos + 1) {
-        return true;
-    }
-    first == b'\'' && bytes.get(pos + 1) == Some(&b'"') && is_closing_quote_delimiter(text, pos + 2)
 }
 
-fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+fn scan_unquoted_eq_kv_spans(
+    text: &str,
+    empty_eq_val_starts: &HashSet<usize>,
+    spans: &mut Vec<SecretSpan>,
+) {
     if !text.contains('=') {
         return;
     }
@@ -1304,7 +1318,7 @@ fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                         let first = bytes[v_start];
                         let is_escaped_quote =
                             first == b'\\' && bytes.get(v_start + 1) == Some(&b'"');
-                        if raw_key.starts_with("--") && is_empty_flag_closing_quote(text, v_start) {
+                        if empty_eq_val_starts.contains(&v_start) {
                             i += 1;
                             continue;
                         }
@@ -2597,9 +2611,6 @@ fn scan_flag_value_forward(
     let mut pieces = 0usize;
     let mut single_inner: Option<(usize, usize, ShellWordQuote)> = None;
     let active_outer = outer.active_byte();
-    if active_outer.is_some() && is_empty_flag_closing_quote(line, v_start) {
-        return None;
-    }
 
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -2612,15 +2623,10 @@ fn scan_flag_value_forward(
             pos += elen;
             continue;
         }
-        if active_outer == Some(b) || (outer == OuterQuoteContext::DoubleThenSingle && b == b'"') {
-            if pos == v_start
-                && sensitive_flag
-                && active_outer == Some(b)
-                && !is_empty_flag_closing_quote(line, pos)
-            {
-            } else {
-                break;
-            }
+        if (active_outer == Some(b) || (outer == OuterQuoteContext::DoubleThenSingle && b == b'"'))
+            && !(pos == v_start && sensitive_flag && active_outer == Some(b))
+        {
+            break;
         }
         let is_escaped_quote = b == b'\\' && bytes.get(pos + 1) == Some(&b'"');
         if is_escaped_quote || matches!(b, b'"' | b'\'') {
@@ -2702,7 +2708,12 @@ fn scan_flag_value_forward(
     })
 }
 
-fn scan_cli_flag_line(line: &str, line_offset: usize, spans: &mut Vec<SecretSpan>) {
+fn scan_cli_flag_line(
+    line: &str,
+    line_offset: usize,
+    empty_eq_val_starts: &mut HashSet<usize>,
+    spans: &mut Vec<SecretSpan>,
+) {
     if !line.contains("--") {
         return;
     }
@@ -2825,6 +2836,13 @@ fn scan_cli_flag_line(line: &str, line_offset: usize, spans: &mut Vec<SecretSpan
                         pos = v_start;
                         continue;
                     }
+                    if is_empty_flag_closing_quote(line, v_start, outer) {
+                        if is_eq {
+                            empty_eq_val_starts.insert(line_offset + v_start);
+                        }
+                        pos = v_start;
+                        continue;
+                    }
                     let first = bytes[v_start];
                     if first == b'$'
                         && bytes.get(v_start + 1) == Some(&b'(')
@@ -2886,16 +2904,30 @@ fn scan_cli_flag_line(line: &str, line_offset: usize, spans: &mut Vec<SecretSpan
                             });
                             pos = word.next_pos;
                         } else {
-                            let sub = line[v_start..word.next_pos].find("$(").map(|idx| idx + 2);
-                            let bt = line[v_start..word.next_pos].find('`').map(|idx| idx + 1);
-                            let next_inner = match (sub, bt) {
-                                (Some(a), Some(b)) => Some(a.min(b)),
-                                (a, b) => a.or(b),
-                            };
-                            pos = match next_inner {
-                                Some(rel) => v_start + rel,
-                                None => word.next_pos,
-                            };
+                            let mut scan = v_start;
+                            let mut next_pos = word.next_pos;
+                            while scan < word.next_pos {
+                                if bytes[scan] == b'$' && bytes.get(scan + 1) == Some(&b'(') {
+                                    next_pos = scan + 2;
+                                    break;
+                                }
+                                if bytes[scan] == b'`' {
+                                    next_pos = scan + 1;
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                            if next_pos < word.next_pos
+                                && outer == OuterQuoteContext::None
+                                && matches!(bytes[v_start], b'"' | b'\'')
+                            {
+                                outer = if bytes[v_start] == b'"' {
+                                    OuterQuoteContext::Double
+                                } else {
+                                    OuterQuoteContext::Single
+                                };
+                            }
+                            pos = next_pos;
                         }
                         continue;
                     }
@@ -2911,9 +2943,10 @@ fn scan_cli_flag_line(line: &str, line_offset: usize, spans: &mut Vec<SecretSpan
     }
 }
 
-fn scan_cli_flag_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+fn scan_cli_flag_spans(text: &str, spans: &mut Vec<SecretSpan>) -> HashSet<usize> {
+    let mut empty_eq_val_starts = HashSet::new();
     if !text.contains("--") {
-        return;
+        return empty_eq_val_starts;
     }
     let bytes = text.as_bytes();
     let mut start = 0usize;
@@ -2923,10 +2956,11 @@ fn scan_cli_flag_spans(text: &str, spans: &mut Vec<SecretSpan>) {
             end += 1;
         }
         if end > start {
-            scan_cli_flag_line(&text[start..end], start, spans);
+            scan_cli_flag_line(&text[start..end], start, &mut empty_eq_val_starts, spans);
         }
         start = end + 1;
     }
+    empty_eq_val_starts
 }
 
 pub(crate) fn scan_plain_text_spans(text: &str) -> Vec<SecretSpan> {
@@ -2937,9 +2971,9 @@ pub(crate) fn scan_plain_text_spans(text: &str) -> Vec<SecretSpan> {
     scan_bearer_spans(text, &mut spans);
     scan_debug_endpoint_spans(text, &mut spans);
     scan_quoted_kv_spans(text, &mut spans);
-    scan_unquoted_eq_kv_spans(text, &mut spans);
+    let empty_eq_val_starts = scan_cli_flag_spans(text, &mut spans);
+    scan_unquoted_eq_kv_spans(text, &empty_eq_val_starts, &mut spans);
     scan_unquoted_colon_kv_spans(text, &mut spans);
-    scan_cli_flag_spans(text, &mut spans);
     scan_url_userinfo_spans(text, &mut spans);
     scan_query_secret_spans(text, &mut spans);
     scan_remote_image_spans(text, &mut spans);
