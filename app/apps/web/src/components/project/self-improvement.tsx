@@ -48,6 +48,7 @@ const ERRORS = {
   class_a_or_unknown_must_route_to_defect: "improve.err.mustBeDefect",
   proposal_dismissed: "improve.err.dismissed",
   promotion_gated_by_m7_g7: "improve.err.promotion",
+  tools_lock_missing: "improve.err.noTools",
 } as const satisfies Record<string, MessageKey>;
 
 const DECISION: Readonly<Record<SelfImprovementDecision, MessageKey>> = {

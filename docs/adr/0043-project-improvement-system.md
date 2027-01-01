@@ -36,7 +36,7 @@
 | 혼합 `mixed` | 같은 조건을 소유자가 정한 코드 범위에만 적용한다. 문서 작업에는 코드 규칙과 `CI=true`를 넣지 않는다. 두 결과를 구분해 보여 준다. |
 | 프로젝트 없는 대화 `projectless` | 프로젝트에 저장하는 값이 아니다. 일반 봇은 격리 공간에서 응답한다. 프로젝트 점검은 대상 선택까지 보류한다. 저장소 필수 봇과 코드 위임에는 “대상 코드 프로젝트를 먼저 골라 주세요.”라고 안내한다. |
 
-- **코딩 전용**은 Git 이력, 테스트, CI, PR·이슈, 불필요한 코드 검사(SLOP), 아키텍처 규칙 검사, `af retro`와 `delegate-af` 코드 위임이다. 앱은 대상 밖의 탭과 버튼을 숨긴다. 서버는 스킬을 불러오거나 명령을 실행하기 전에 직접 요청과 예약도 검사한다. 대상이 아니면 건너뛴 이유를 반환한다. `502 af_retro_failed`와 `400 arch_backtest_failed`를 내지 않는다.
+- **코딩 전용**은 Git 이력, 테스트, CI, PR·이슈, 불필요한 코드 검사(SLOP), 아키텍처 규칙 검사, `af retro`와 `delegate-af` 코드 위임이다. 앱은 대상 밖의 탭과 버튼을 숨긴다. 서버는 스킬을 불러오거나 명령을 실행하기 전에 직접 요청과 예약도 검사한다. 대상이 아니면 건너뛴 이유를 반환한다. `502 af_retro_failed`를 내지 않는다.
 - **범용 점검**은 허용된 기록과 문서만 읽는다. 6개월 기록 보존, 구독·비용·속도 효율, 반복 실패에서 뽑은 평가 사례, 문서·교훈 정돈을 다룬다. 소유자는 교훈 추가, 문서 수정 초안 작성, 봇 지침 갱신 중 한 건을 승인한다. 코드 위임이나 PR을 만들지 않는다.
 - **원본 보호**는 모든 용도에 적용한다. 프로젝트에 연결한 폴더는 봇에 `ReadOnly`로만 제공한다. 서버가 직접 만든 격리 공간임을 확인해야 기존 쓰기 정책을 적용할 수 있다. 읽기 전용을 보장할 수 없으면 실행을 막는다. 소유자가 초안을 승인해도 봇에 원본 쓰기 권한을 주지 않는다.
 
@@ -56,8 +56,8 @@
 1. **일반 폴더에서 쓰기 권한이 넓어진다.** 경로를 확인할 수 있고 현재 폴더에 `.agent-flow`가 없으며 자신과 조상 폴더에 `.git`이 없으면 일반 폴더도 `BotCwdKind::Isolated`가 된다. 쓰기가 허용된 봇(1:1 대화와 쓰기 가능 세션의 @봇 호출)은 `BotWorkspaceWrite`를 유지한다. Git으로 복구할 수 없는 원본을 덮어쓸 위험이 있다. P0-00a에서 이 경로부터 닫는다.
    - 폴더 판정과 세션 호출은 `server-rs/crates/af-desk-server/src/workspace_isolation.rs:436-456,480-499`와 `server-rs/crates/af-desk-server/src/session_runner.rs:7363-7377`에 있다.
    - 쓰기 조건과 권한 판정은 `server-rs/crates/af-desk-server/src/providers/mod.rs:710-724,2664-2693`에 있다.
-2. **저장소가 필요한 점검이 먼저 실행될 수 있다.** `refresh`에서 `af retro`가 실패하면 `502 af_retro_failed`가 나온다. 로컬 경로는 `.git`이 없으면 새 제안을 만들지 않는다. `arch-proposals`의 규칙 검증이 실패하면 `400 arch_backtest_failed`가 나온다.
-   - `GET /api/af/retro/proposals?project=<id>`도 프로젝트를 조회한 뒤 `af retro`를 호출한다. 요청별 분기는 `server-rs/crates/af-desk-server/src/self_improvement/mod.rs:169-196,243-278,1371,1400-1408,1493-1518,2312-2330`에 있다.
+2. **저장소가 필요한 점검이 먼저 실행될 수 있다.** `refresh`에서 `af retro`가 실패하면 `502 af_retro_failed`가 나온다. 로컬 이력 역추적과 `arch-proposals` 경로는 [ADR-0014](0014-declarative-architecture-ci-and-self-improvement-rules.md) §3.4에 따라 제거했다.
+   - `GET /api/af/retro/proposals?project=<id>`도 프로젝트를 조회한 뒤 `af retro`를 호출한다. 요청별 분기는 `server-rs/crates/af-desk-server/src/self_improvement/mod.rs`의 `handle_af_retro_proposals_get`과 `handle_project_refresh`에 있다.
    - 서버는 `코드 정원사`의 기본 스킬로 `1.0.0`을 지정한다. 이 스킬은 대상 확인 없이 `git log -n 100 --stat`를 지시한다. 고정 버전에도 서버가 실행 전에 같은 제한을 적용해야 한다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:66-67,137-138`, `skills/desk/codebase-gardener/1.0.0/SKILL.md:24-30`).
 3. **프로젝트 생성과 네 플랫폼의 판단이 다르다.** 빈 프로젝트를 만들면 항상 Git을 초기화하고 빈 커밋을 만든다. 기존 `kind`와 `isGitRepo`로는 프로젝트 용도를 구분할 수 없다(`server-rs/crates/af-desk-server/src/routes_batch2/empty_project.rs:25-42,101-106`, `server-rs/crates/af-desk-db-core/src/models.rs:84-119`, `app/packages/contracts/src/entities/project.ts:40,118-123`).
    - 웹은 `orchestrator`가 아닌 프로젝트 세션에서 봇 자동완성을 숨긴다. 서버는 직접 입력한 `@봇`을 처리한다(`app/apps/web/src/components/composer/composer.tsx:523-525`, `app/apps/web/src/components/composer/use-suggestions.ts:115-116`, `server-rs/crates/af-desk-server/src/session_runner.rs:7585-7589`).
@@ -274,7 +274,7 @@ struct EvalCase {
 | 제안 | 보호 대상, 승인 원문과 1회 소비, 완료 판정 | 점수와 정렬 | 기존 확인 목록에서 같은 후보 순서와 묶음 미리보기를 제공한다. |
 | 평가 | 사례 출처, 버전과 결과, 비용 승인 | 실패 묶기와 초안 작성 | 기본 평가기가 같은 실패를 한 번만 묶고 수정 이력과 회귀 결과를 보존한다. |
 
-보조 기능은 `self_improvement`의 단일 진입점에서 끈다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:33`). `AFDESK_B_OFF=1`이면 새 탐색과 권유를 중단한다. 프로젝트 범위 검사와 원본 쓰기 차단은 Class A에 두고 계속 적용한다. 기존 근거 조회, 정지, 삭제, 승인 재검증과 차단 시험도 유지한다. Class A가 추천 기준값을 읽지 않는다. 3~6개월마다 또는 주요 도구 출시 때 같은 고정 입력으로 대조한다. 조건을 충족하면 보조 코드와 중복 시험만 함께 제거한다.
+보조 기능은 `self_improvement`의 단일 진입점에서 끈다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:26`). `AFDESK_B_OFF=1`이면 새 탐색과 권유를 중단한다. 프로젝트 범위 검사와 원본 쓰기 차단은 Class A에 두고 계속 적용한다. 기존 근거 조회, 정지, 삭제, 승인 재검증과 차단 시험도 유지한다. Class A가 추천 기준값을 읽지 않는다. 3~6개월마다 또는 주요 도구 출시 때 같은 고정 입력으로 대조한다. 조건을 충족하면 보조 코드와 중복 시험만 함께 제거한다.
 
 ## 5. 구현 순서와 첫 적용
 

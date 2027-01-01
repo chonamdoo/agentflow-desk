@@ -8656,9 +8656,9 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .refresh_self_improvement_with_mode(&project_id, "auto")
+                .refresh_self_improvement(&project_id)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| format_self_improvement_refresh_error(&e));
             let _ = tx
                 .send(BackendMsg::SelfImprovementProjectLoaded {
                     connection,
@@ -16252,6 +16252,9 @@ fn format_self_improvement_refresh_error(err: &DeskError) -> String {
     if matches!(err, DeskError::SessionRevoked) {
         return "세션이 만료되었습니다. 다시 연결한 뒤 새로고침해 주세요.".to_string();
     }
+    if err.api_error_code().as_deref() == Some("tools_lock_missing") {
+        return "작업 기록을 읽는 도구(af)가 이 서버에 설정되지 않아 새로고침할 수 없습니다. 서버에서 af tools resolve를 실행한 뒤 다시 시도해 주세요.".to_string();
+    }
     match err {
         DeskError::Transport(_) => {
             "서버와 통신하지 못했습니다. 연결을 확인한 뒤 새로고침해 주세요.".to_string()
@@ -22775,7 +22778,7 @@ Idle: 2
                 let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
                 let body_json: serde_json::Value =
                     serde_json::from_str(body_str).expect("parse request body");
-                assert_eq!(body_json, serde_json::json!({ "mode": "auto" }));
+                assert_eq!(body_json, serde_json::json!({ "mode": "retro" }));
                 let resp_body = serde_json::json!({
                     "projectId": "proj-1",
                     "settings": {
@@ -23027,45 +23030,9 @@ Idle: 2
 
         let (no_af_root, no_af_srv) = spawn_srv("no-af", None);
         wait_healthy(no_af_srv.port);
-        let no_af_repo = no_af_root.join("git-repo");
-        fs::create_dir_all(no_af_repo.join(".agent-flow")).expect("create .agent-flow");
-        let run_git = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&no_af_repo)
-                .args(args)
-                .output()
-                .expect("spawn git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run_git(&["init", "-b", "main"]);
-        run_git(&["config", "user.name", "Test"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        fs::write(
-            no_af_repo.join(".agent-flow/arch-rules.toml"),
-            "schema_version = \"af-arch-rules/1\"\n\n[repo]\ndefault_branch = \"main\"\nbaseline_file = \".agent-flow/arch-baseline.json\"\nexclude_globs = []\n\n[[rules]]\nid = \"shadow-no-legacy-hack\"\nkind = \"diff_token_ratchet\"\nmode = \"shadow\"\nenabled = true\ntokens = [\"LEGACY_HACK\"]\nnet_delta = false\norigin = \"test\"\nmax_dismissal_rate = 0.25\nmin_eval_samples = 10\n",
-        )
-        .expect("write arch-rules.toml");
-        fs::write(no_af_repo.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-m", "feat: initial"]);
-        fs::write(
-            no_af_repo.join("lib.rs"),
-            "pub fn bad() -> i32 { LEGACY_HACK }\n",
-        )
-        .expect("write");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-m", "feat: add hack"]);
-        fs::write(no_af_repo.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-m", "fix: remove hack"]);
-
-        let pid_local = create_project(no_af_srv.port, "GPUI Local Git", &no_af_repo);
+        let no_af_repo = no_af_root.join("repo");
+        fs::create_dir_all(&no_af_repo).expect("no-af repo");
+        let pid_no_af = create_project(no_af_srv.port, "GPUI No AF", &no_af_repo);
         let (tx, rx) = async_channel::bounded(8);
         let backend = BackendController::new(rt.clone(), tx);
         let cfg = DeskConfig::new(format!("http://127.0.0.1:{}", no_af_srv.port), TEST_TOKEN)
@@ -23074,46 +23041,21 @@ Idle: 2
         *backend.client_slot.lock().expect("client slot") = Some(client);
 
         let conn = backend.connection_generation();
-        backend.refresh_self_improvement_proposals(conn, pid_local.clone());
-        let local_msg = rt
+        backend.refresh_self_improvement_proposals(conn, pid_no_af.clone());
+        let no_af_msg = rt
             .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
-            .expect("local refresh timeout")
-            .expect("local refresh msg");
-        match local_msg {
-            BackendMsg::SelfImprovementProjectLoaded {
-                project_id,
-                result: Ok(state),
-                ..
-            } => {
-                assert_eq!(project_id, pid_local);
-                assert!(!state.proposals.is_empty());
-            }
-            BackendMsg::SelfImprovementProjectLoaded {
-                result: Err(err), ..
-            } => panic!("expected Ok SelfImprovementProjectLoaded, got Err: {err}"),
-            _ => panic!("expected SelfImprovementProjectLoaded"),
-        }
-
-        fs::write(
-            no_af_repo.join(".agent-flow/arch-rules.toml"),
-            "invalid = [toml",
-        )
-        .expect("write broken arch-rules.toml");
-        backend.refresh_self_improvement_proposals(conn, pid_local.clone());
-        let bad_msg = rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
-            .expect("bad toml timeout")
-            .expect("bad toml msg");
-        match bad_msg {
+            .expect("no-af refresh timeout")
+            .expect("no-af refresh msg");
+        match no_af_msg {
             BackendMsg::SelfImprovementProjectLoaded {
                 project_id,
                 result: Err(err_msg),
                 ..
             } => {
-                assert_eq!(project_id, pid_local);
+                assert_eq!(project_id, pid_no_af);
                 assert!(
-                    err_msg.contains("arch_backtest_failed"),
-                    "expected arch_backtest_failed in UI error, got {err_msg}"
+                    err_msg.contains("af tools resolve"),
+                    "expected setup guidance in UI error, got {err_msg}"
                 );
             }
             BackendMsg::SelfImprovementProjectLoaded { result: Ok(_), .. } => {

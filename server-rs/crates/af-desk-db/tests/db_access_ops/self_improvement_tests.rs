@@ -88,6 +88,59 @@ fn proposals_preserve_dismissed_and_reject_promotion_stages() {
 }
 
 #[test]
+fn retired_arch_rule_proposals_stay_stored_but_are_not_served() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let served = db
+        .upsert_self_improvement_proposals(
+            "proj-1",
+            &[
+                "arch_rule_proposal",
+                "subtract_arch_rule",
+                "gate_first_note",
+            ]
+            .map(|kind| {
+                json!({
+                    "proposalId": kind,
+                    "kind": kind,
+                    "deviceClass": "J",
+                    "proposalStatus": "proposed",
+                    "cue": "When editing",
+                    "lesson": "Keep the boundary"
+                })
+            }),
+        )
+        .expect("seed proposals");
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0]["kind"], "gate_first_note");
+
+    for kind in ["arch_rule_proposal", "subtract_arch_rule"] {
+        let read = db.get_self_improvement_proposal("proj-1", kind);
+        assert!(matches!(read, Err(DbError::NotFound { .. })));
+        let changed = db.update_self_improvement_proposal(
+            "proj-1",
+            kind,
+            &ProposalAuditUpdate {
+                status: Some("dismissed"),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(changed, Err(DbError::NotFound { .. })));
+    }
+
+    let stored: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM self_improvement_proposals
+                 WHERE project_id = 'proj-1' AND status = 'proposed'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("count stored rows");
+    assert_eq!(stored, 3);
+}
+
+#[test]
 fn proposal_composite_pk_isolates_projects_with_same_proposal_id() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
     db.upsert_self_improvement_proposals(
