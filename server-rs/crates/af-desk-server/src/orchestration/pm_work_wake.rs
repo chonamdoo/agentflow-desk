@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use af_desk_db::pm_wake::{PM_WAKE_NOT_NOW, PmTurnHearing, PmWakeMark};
+use af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE;
 use af_desk_db::{DeskDb, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmWorkTask, SliceState};
 use serde_json::Value;
 
@@ -11,8 +12,10 @@ use super::pm_work_view::{PROVIDER_MCP_UNSUPPORTED, Standing, WorkSnapshot, Work
 use crate::fleet_projector::truncate_utf8_with_ellipsis;
 use crate::http_primitives::run_db;
 
-const NOT_STARTED: [&str; 6] = [
+const NOT_STARTED: [&str; 8] = [
     PM_WAKE_NOT_NOW,
+    PREVIOUS_CLI_UNVERIFIED_CODE,
+    "db_error",
     "estop_epoch_changed",
     "role_session_archived",
     "session_archived",

@@ -698,13 +698,17 @@ impl Fx {
             .expect("pm wakes")
     }
 
+    async fn settled_wakes(&self, desk: &Desk) -> Vec<(String, String)> {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        self.pm_wakes(desk)
+    }
+
     async fn woken(&self, desk: &Desk, times: usize, status: &str) -> Vec<(String, String)> {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
             let wakes = self.pm_wakes(desk);
             if wakes.len() >= times && wakes.iter().all(|(now, _)| now == status) {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                let settled = self.pm_wakes(desk);
+                let settled = self.settled_wakes(desk).await;
                 assert_eq!(settled.len(), times, "{settled:#?}");
                 return settled;
             }
@@ -5904,7 +5908,7 @@ async fn task_changes_wake_their_pm_once_and_a_restart_gathers_the_missed_ones()
 #[tokio::test]
 async fn a_failed_wake_about_failures_is_not_repeated_and_other_wakes_stop_at_six() {
     let fx = Fx::start("wake-limit").await;
-    fx.gather_for(Duration::from_millis(100));
+    fx.gather_for(Duration::from_secs(60));
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
     for failing in ["# bad", "[Worker transition]"] {
@@ -5918,6 +5922,38 @@ async fn a_failed_wake_about_failures_is_not_repeated_and_other_wakes_stop_at_si
         ]),
     )
     .await;
+    fx.until(&desk, "bad fails", |view| {
+        task(view, "bad")["status"] == "failed"
+    })
+    .await;
+    let change = |sql: String| {
+        fx.db()
+            .with_conn(|conn| Ok(conn.execute_batch(&sql)?))
+            .expect("change what refuses the wake");
+    };
+    let mut other_cli = Command::new("/bin/sleep")
+        .arg("120")
+        .spawn()
+        .expect("another live process");
+    change(format!(
+        "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, \
+         cli_start_time, unverified_at, created_at, updated_at) \
+         VALUES ('{0}', 'old', {1}, {1}, 'another start', 'now', 'now', 'now')",
+        desk.pm,
+        other_cli.id()
+    ));
+    fx.gather_for(Duration::from_millis(100));
+    let unverified = fx.settled_wakes(&desk).await;
+    change(format!(
+        "CREATE TRIGGER no_wake BEFORE INSERT ON items WHEN NEW.session_id = '{}' \
+         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END; DELETE FROM session_cli_processes",
+        desk.pm
+    ));
+    other_cli.kill().expect("stop the other process");
+    other_cli.wait().expect("reap the other process");
+    let unwritten = fx.settled_wakes(&desk).await;
+    assert_eq!((unverified, unwritten), (Vec::new(), Vec::new()));
+    change("DROP TRIGGER no_wake".to_string());
     let wakes = fx.woken(&desk, 1, "failed").await;
     assert!(wakes[0].1.contains("[bad] status=failed"), "{wakes:#?}");
     fx.rule("어떻게 됐어", json!([]));
