@@ -1,5 +1,7 @@
 #[path = "pm_work_tasks_model/d22_work_tasks.rs"]
 mod d22_work_tasks;
+#[path = "pm_work_tasks_model/team_turn.rs"]
+mod team_turn;
 
 use std::thread;
 
@@ -1427,5 +1429,7 @@ fn main() {
     check_start_authority(show_trace);
     println!();
     d22_work_tasks::check(show_trace);
+    println!();
+    team_turn::check(show_trace);
     println!("결과: 기대대로");
 }

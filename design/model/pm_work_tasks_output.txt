@@ -91,4 +91,57 @@ D22 작업 세션 도달 가능성: 6 / 6
   DeskClaimWhenClassBOff -> D22W8
   DeskClaimsNativeResearchTask -> D22W9
 D22 작업 세션 변이 검출: 10 / 10
+
+== #4835: 팀이 끝날 때까지 여는 턴 모델 ==
+팀 턴 모델  상태 540848  전이 1024612  반례 0  순환 0
+  도달 team_answer_collected
+  도달 unreadable_member_marked
+  도달 message_injected_and_answered_with_team_alive
+  도달 injected_message_then_team_collected
+  도달 narrow_message_sent_as_next_turn
+  도달 budget_stop_keeps_finished_result
+  도달 person_continues_after_budget_stop
+  도달 same_member_gets_new_item_next_turn
+  도달 send_now_stops_team_first
+  도달 revoked_sender_message_held
+  도달 unsure_message_waits_for_person
+  도달 person_accepts_result
+팀 턴 도달 가능성: 12 / 12
+  CloseOnFirstAnswer -> TT1
+  CloseOnStaleAnswer -> TT1
+  CloseInputEarly -> TT2
+  LeaveItemsOnNormalClose -> TT3
+  ReuseItemKeepsFirstTurn -> TT3
+  ReuseItemAndRevive -> TT4
+  DropResultsOnBudgetStop -> TT4
+  GuessUnreadableAsDone -> TT5
+  TeamEndCompletesCard -> TT6
+  InjectStopsTeam -> TT7
+  InjectNarrowSender -> TT8
+  InjectWithoutRecheck -> TT8
+  StartWithoutRecheck -> TT8
+  InjectGrantsStart -> TT9
+  LoseInjectedMessage -> TT10
+  NoticeTwice -> TT11
+  IgnoreFullBudget -> TT12
+  ContinueWithoutPerson -> TT13
+  SendNowOverlapsTeam -> TT14
+  MarkDeliveredBeforeAck -> TT15
+  ResendUnsureMessage -> TT16
+  WaitForUnreadable -> L_TT
+팀 턴 변이 검출: 22 / 22
+PM 깨우기 모델  상태 7120  전이 27792  반례 0  순환 0
+  도달 limit_reached_and_waits_for_user
+  도달 woken_after_restart
+  도달 many_changes_told_once
+PM 깨우기 도달 가능성: 3 / 3
+  NoLimit -> WK1
+  LimitResetsOnWake -> WK1
+  WakeTwice -> WK2
+  WakeDuringStop -> WK3
+  WakeArchived -> WK3
+  WakeOnUserStop -> WK4
+  SeenBeforeSent -> WK5
+  ForgetOnRestart -> L_WK
+PM 깨우기 변이 검출: 8 / 8
 결과: 기대대로
