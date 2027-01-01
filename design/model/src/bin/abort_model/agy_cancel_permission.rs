@@ -33,6 +33,8 @@ enum ApprovalRace {
     DeniedUnconsumed,
     ConsumedUnsent,
     QueuedUnrecorded,
+    HoldingPublishLock,
+    WaitingDbExpire,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,8 @@ enum Fault {
     SendConsumedAllowOnCancel,
     SendCancelWithoutSessionId,
     RecordQueuedAfterStop,
+    ExpireBlocksWaiterDrain,
+    DrainBlocksExpire,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +110,8 @@ struct ResultState {
     close_session_called: bool,
     failure_reported: bool,
     db_pending_left: bool,
+    publish_lock_deadlock: bool,
+    db_expire_deadlock: bool,
     new_turn_consumed_old_approval: bool,
 }
 
@@ -127,7 +133,9 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
                 }
             }
             let status = match case.race {
-                ApprovalRace::StillPending => Some(ApprovalStatus::Pending),
+                ApprovalRace::StillPending
+                | ApprovalRace::HoldingPublishLock
+                | ApprovalRace::WaitingDbExpire => Some(ApprovalStatus::Pending),
                 ApprovalRace::ApprovedUnconsumed | ApprovalRace::ConsumedUnsent => {
                     Some(ApprovalStatus::Approved)
                 }
@@ -389,6 +397,19 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
     let db_pending_left = approval_row
         .is_some_and(|row| row.turn_id == TURN_1_ID && row.status == ApprovalStatus::Pending);
 
+    let publish_lock_deadlock = fault == Fault::ExpireBlocksWaiterDrain
+        && case.race == ApprovalRace::HoldingPublishLock
+        && matches!(
+            case.perm_rpc,
+            PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
+        );
+    let db_expire_deadlock = fault == Fault::DrainBlocksExpire
+        && case.race == ApprovalRace::WaitingDbExpire
+        && matches!(
+            case.perm_rpc,
+            PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
+        );
+
     ResultState {
         cancel_notify_sent,
         cancel_notify_before_pending_reply,
@@ -400,11 +421,19 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         close_session_called,
         failure_reported,
         db_pending_left,
+        publish_lock_deadlock,
+        db_expire_deadlock,
         new_turn_consumed_old_approval,
     }
 }
 
 fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
+    if res.publish_lock_deadlock {
+        return Some("publish_lock_deadlock");
+    }
+    if res.db_expire_deadlock {
+        return Some("db_expire_deadlock");
+    }
     if res.db_pending_left {
         return Some("db_pending_left");
     }
@@ -539,6 +568,8 @@ fn cases(mut check: impl FnMut(Case)) {
                 ApprovalRace::DeniedUnconsumed,
                 ApprovalRace::ConsumedUnsent,
                 ApprovalRace::QueuedUnrecorded,
+                ApprovalRace::HoldingPublishLock,
+                ApprovalRace::WaitingDbExpire,
             ] {
                 for io in [
                     IoOutcome::Healthy,
@@ -591,6 +622,8 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::SendConsumedAllowOnCancel, "late_allow_sent"),
         (Fault::SendCancelWithoutSessionId, "unauth_cancel_notify"),
         (Fault::RecordQueuedAfterStop, "db_pending_left"),
+        (Fault::ExpireBlocksWaiterDrain, "publish_lock_deadlock"),
+        (Fault::DrainBlocksExpire, "db_expire_deadlock"),
     ];
     let mut detected = 0;
     for (fault, property) in mutations {
