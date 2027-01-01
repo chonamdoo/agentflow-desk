@@ -166,6 +166,6 @@
   - 프로젝트 정지: `set_project_kill_switch`와 `update_project`가 같은 트랜잭션에서 `project_paused`를 기록한다.
   - 설정 우회: `PATCH /api/settings`의 `completionChecks` 변경과 부모 객체를 통한 삭제를 `invalid_settings_patch`로 거절한다.
   - 대기 턴 소비자 차단: 범용 승격 함수 `start_queued_turn_on_tx`는 `completion_check` 턴을 `running`으로 바꾸지 않는다. `resume-recovery`가 이 턴을 가져가지 않는지는 `resume_recovery_never_takes_a_queued_retry_turn`이 확인한다.
-  - 거부 코드 보존: `invariant_t1_descriptor_driven_no_provider_name_branching`이 §30.2 거부 코드별 대응을 확인한다. DB의 `stop_detail`까지 확인한 시험은 `model_not_allowed` 하나다. 나머지 코드의 저장 시험은 찾지 못해 [미확인]이다.
+  - 거부 코드 보존: `invariant_t1_descriptor_driven_no_provider_name_branching`이 §30.2 거부 코드별 대응을 확인한다. DB의 `stop_detail`까지 확인한 시험은 `model_not_allowed`(정책 거부 경로)와 `project_paused`(`killSwitch` 경로)다. 나머지 코드의 저장 시험은 찾지 못해 [미확인]이다.
   - 이어 보내기: `can_auto_retry_provider`는 직접 API를 뺀 뒤 `supports_session_continuation`만 본다.
 - **남은 위험**: 검사 프로세스를 띄운 직후 신원 4열을 저장하기 전에 서버가 죽는 창은 §51.9의 잔여 위험으로 남는다.
