@@ -11,8 +11,8 @@ use syn::{
 };
 
 use super::rust_extract::{
-    FixedBindings, LiteralArgs, collect_rust_consts, extract_pat_ident, extract_rust_block_calls,
-    has_test_or_cfg_test_attr,
+    FixedBindings, LiteralArgs, collect_rust_consts, collect_token_idents, extract_pat_ident,
+    extract_rust_block_calls, has_test_or_cfg_test_attr,
 };
 use super::web_cap_guards::analyze_web_sources;
 use super::{ClientHttpCall, collect_repo_sources, is_skipped_rust_path, is_skipped_web_path};
@@ -236,6 +236,7 @@ pub struct ClientGuardInventory {
     pub(super) rust_terminals: BTreeSet<FnKey>,
     pub(super) rust_gates: BTreeMap<String, GateFn>,
     pub(super) rust_definitions: BTreeMap<String, usize>,
+    pub(super) rust_macro_idents: BTreeSet<String>,
     pub(super) web_fns: BTreeMap<FnKey, Vec<Site>>,
 }
 
@@ -363,7 +364,9 @@ impl ClientGuardInventory {
         let mut name = gate;
         for _ in 0..=self.rust_gates.len() {
             let method = name.rsplit("::").next()?.split('#').next()?;
-            if self.rust_definitions.get(method) != Some(&1) {
+            if self.rust_definitions.get(method) != Some(&1)
+                || self.rust_macro_idents.contains(method)
+            {
                 return None;
             }
             match self.rust_gates.get(name)? {
@@ -638,6 +641,7 @@ pub(super) fn merge_rust_guard_part(inv: &mut ClientGuardInventory, part: Client
     for (name, count) in part.rust_definitions {
         *inv.rust_definitions.entry(name).or_insert(0) += count;
     }
+    inv.rust_macro_idents.extend(part.rust_macro_idents);
 }
 
 pub(super) fn analyze_rust_ast_local(
@@ -780,8 +784,8 @@ impl RsFileV<'_> {
             local_handlers: BTreeSet::new(),
             extra_fns: vec![],
         };
-        v.visit_block(block);
         let gates = v.gate_results(&sym, block);
+        v.visit_block(block);
         let sites = v.tr.finish();
         add_sites(&mut self.inv.rust_fns, &self.file, sym, sites);
         for (ss, st) in v.extra_fns {
@@ -829,20 +833,30 @@ impl<'ast> Visit<'ast> for RsFileV<'_> {
                     last_ident(p).is_some_and(|s| s == "Render" || s == "RenderOnce")
                 });
                 for item in &imp.items {
-                    if let syn::ImplItem::Fn(m) = item
-                        && !has_test_or_cfg_test_attr(&m.attrs)
-                    {
-                        let env = self.literal_args.method_env(&self.consts, imp, m);
-                        self.scan_fn(
-                            Some(&ty),
-                            &m.sig.ident.to_string(),
-                            &m.sig,
-                            &m.block,
-                            is_render,
-                            &env,
-                        );
+                    match item {
+                        syn::ImplItem::Fn(m) if !has_test_or_cfg_test_attr(&m.attrs) => {
+                            let env = self.literal_args.method_env(&self.consts, imp, m);
+                            self.scan_fn(
+                                Some(&ty),
+                                &m.sig.ident.to_string(),
+                                &m.sig,
+                                &m.block,
+                                is_render,
+                                &env,
+                            );
+                        }
+                        syn::ImplItem::Macro(m) if !has_test_or_cfg_test_attr(&m.attrs) => {
+                            collect_token_idents(
+                                m.mac.tokens.clone(),
+                                &mut self.inv.rust_macro_idents,
+                            );
+                        }
+                        _ => {}
                     }
                 }
+            }
+            Item::Macro(m) if !has_test_or_cfg_test_attr(&m.attrs) => {
+                collect_token_idents(m.mac.tokens.clone(), &mut self.inv.rust_macro_idents);
             }
             Item::Mod(_) | Item::Fn(_) | Item::Impl(_) => {}
             _ => visit::visit_item(self, item),
@@ -1252,6 +1266,9 @@ impl<'ast> Visit<'ast> for EarlyExit {
         self.found = true;
     }
     fn visit_expr_try(&mut self, _: &'ast syn::ExprTry) {
+        self.found = true;
+    }
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
         self.found = true;
     }
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
