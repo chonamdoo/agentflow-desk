@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use url::{Host, Url};
 
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -13,7 +13,7 @@ pub const MAX_PENDING_REQUESTS: usize = 16;
 pub const ENDPOINT_WAIT: Duration = Duration::from_secs(10);
 pub const REPLY_WAIT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const POST_TIMEOUT: Duration = Duration::from_secs(10);
+const LARGE_EVENT_TAIL_BYTES: usize = 1024;
 const METHOD_NOT_FOUND: i64 = -32601;
 const EXTRA_CA_ENV_VARS: [&str; 2] = ["SSL_CERT_FILE", "CURL_CA_BUNDLE"];
 
@@ -49,7 +49,7 @@ impl Link {
             .post(self.post_url.clone())
             .headers(self.headers.clone())
             .header(CONTENT_TYPE, "application/json")
-            .timeout(POST_TIMEOUT)
+            .timeout(REPLY_WAIT)
             .body(message.to_string())
             .send()
             .await
@@ -61,7 +61,7 @@ impl Link {
 #[derive(Default)]
 struct Replies {
     closed: Option<String>,
-    waiting: HashMap<String, oneshot::Sender<Value>>,
+    waiting: HashMap<String, oneshot::Sender<Result<Value, SseMcpError>>>,
 }
 
 #[derive(Default)]
@@ -102,7 +102,28 @@ impl ReplyBook {
             return;
         };
         if let Some(sender) = self.lock().waiting.remove(&key) {
-            let _ = sender.send(reply);
+            let _ = sender.send(Ok(reply));
+        }
+    }
+
+    fn refuse_large(&self, event: &LargeEvent) {
+        let fields = event.outer_fields();
+        if event.name() != "message" || fields.contains_key("method") {
+            return;
+        }
+        let mut replies = self.lock();
+        let refused: Vec<_> = match fields.get("id") {
+            Some(id) => replies
+                .waiting
+                .remove(&id.to_string())
+                .into_iter()
+                .collect(),
+            None => replies.waiting.drain().map(|(_, sender)| sender).collect(),
+        };
+        for sender in refused {
+            let _ = sender.send(Err(SseMcpError::failed(format!(
+                "SSE MCP server sent a message larger than {MAX_MESSAGE_BYTES} bytes"
+            ))));
         }
     }
 
@@ -123,7 +144,7 @@ impl ReplyBook {
 struct Expected {
     book: Arc<ReplyBook>,
     key: String,
-    receiver: oneshot::Receiver<Value>,
+    receiver: oneshot::Receiver<Result<Value, SseMcpError>>,
 }
 
 impl Drop for Expected {
@@ -181,15 +202,30 @@ impl SseMcpClient {
             .filter(|id| !id.is_null())
             .ok_or_else(|| SseMcpError::failed("MCP request has no id"))?;
         let mut expected = self.replies.expect(id)?;
-        self.link.post(message).await?;
-        match tokio::time::timeout(REPLY_WAIT, &mut expected.receiver).await {
-            Ok(Ok(reply)) => Ok(reply),
+        let answered = async {
+            tokio::select! {
+                biased;
+                reply = &mut expected.receiver => return reply,
+                posted = self.link.post(message) => {
+                    if let Err(err) = posted {
+                        return Ok(Err(err));
+                    }
+                }
+            }
+            (&mut expected.receiver).await
+        };
+        match tokio::time::timeout(REPLY_WAIT, answered).await {
+            Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err(SseMcpError::failed(self.replies.closed_reason())),
             Err(_) => Err(SseMcpError::failed(format!(
                 "SSE MCP server did not answer within {}s",
                 REPLY_WAIT.as_secs()
             ))),
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.replies.lock().closed.is_some()
     }
 
     pub async fn notify(&self, message: &Value) -> Result<(), SseMcpError> {
@@ -287,13 +323,16 @@ async fn open_stream(
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"));
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"));
     if !is_event_stream {
         return Err(SseMcpError::failed("MCP server did not answer with SSE"));
     }
     let mut events = EventStream::new(response);
     loop {
-        let event = events.next().await?;
+        let Incoming::Event(event) = events.next().await? else {
+            continue;
+        };
         if event.name == "endpoint" {
             let post_url = resolve_endpoint(url, &event.data)?;
             return Ok((events, post_url));
@@ -315,9 +354,14 @@ fn resolve_endpoint(registered: &Url, raw: &str) -> Result<Url, SseMcpError> {
 }
 
 async fn read_messages(mut events: EventStream, link: Arc<Link>, replies: Arc<ReplyBook>) {
+    let mut answers = JoinSet::new();
     loop {
         let event = match events.next().await {
-            Ok(event) => event,
+            Ok(Incoming::Event(event)) => event,
+            Ok(Incoming::TooLarge(event)) => {
+                replies.refuse_large(&event);
+                continue;
+            }
             Err(err) => return replies.close(err.to_message()),
         };
         if event.name != "message" {
@@ -329,7 +373,11 @@ async fn read_messages(mut events: EventStream, link: Arc<Link>, replies: Arc<Re
         if message.get("method").is_none() {
             replies.deliver(message);
         } else if let Some(answer) = answer_server_request(&message) {
-            let _ = link.post(&answer).await;
+            while answers.try_join_next().is_some() {}
+            if answers.len() < MAX_PENDING_REQUESTS {
+                let link = Arc::clone(&link);
+                answers.spawn(async move { link.post(&answer).await });
+            }
         }
     }
 }
@@ -351,10 +399,47 @@ struct SseEvent {
     data: String,
 }
 
+struct LargeEvent {
+    head: String,
+    tail: String,
+}
+
+impl LargeEvent {
+    fn name(&self) -> String {
+        parse_event(&self.head).map_or_else(String::new, |event| event.name)
+    }
+
+    fn outer_fields(&self) -> Map<String, Value> {
+        let data = parse_event(&self.head).map_or_else(String::new, |event| event.data);
+        let before_payload = ["\"result\"", "\"error\"", "\"params\""]
+            .iter()
+            .filter_map(|key| data.find(key))
+            .min()
+            .map(|end| format!("{}}}", data[..end].trim_end().trim_end_matches(',')));
+        let tail = self.tail.trim_end();
+        let after_payload = ["\"jsonrpc\"", "\"id\"", "\"method\""]
+            .iter()
+            .filter_map(|key| tail.rfind(key))
+            .map(|start| format!("{{{}", &tail[start..]));
+        before_payload
+            .into_iter()
+            .chain(after_payload)
+            .filter_map(|object| serde_json::from_str::<Map<String, Value>>(&object).ok())
+            .flatten()
+            .collect()
+    }
+}
+
+enum Incoming {
+    Event(SseEvent),
+    TooLarge(LargeEvent),
+}
+
 struct EventStream {
     response: reqwest::Response,
     buffer: Vec<u8>,
     scanned: usize,
+    large_head: Option<String>,
 }
 
 impl EventStream {
@@ -363,21 +448,27 @@ impl EventStream {
             response,
             buffer: Vec::new(),
             scanned: 0,
+            large_head: None,
         }
     }
 
-    async fn next(&mut self) -> Result<SseEvent, SseMcpError> {
+    async fn next(&mut self) -> Result<Incoming, SseMcpError> {
         loop {
             while let Some(block) = self.take_block() {
+                if let Some(head) = self.large_head.take() {
+                    return Ok(Incoming::TooLarge(LargeEvent { head, tail: block }));
+                }
+                if block.len() > MAX_MESSAGE_BYTES {
+                    return Ok(Incoming::TooLarge(LargeEvent {
+                        head: block.clone(),
+                        tail: block,
+                    }));
+                }
                 if let Some(event) = parse_event(&block) {
-                    return Ok(event);
+                    return Ok(Incoming::Event(event));
                 }
             }
-            if self.buffer.len() > MAX_MESSAGE_BYTES {
-                return Err(SseMcpError::failed(format!(
-                    "SSE MCP server sent a message larger than {MAX_MESSAGE_BYTES} bytes"
-                )));
-            }
+            self.forget_large_event();
             let chunk = self
                 .response
                 .chunk()
@@ -388,6 +479,18 @@ impl EventStream {
             self.buffer
                 .extend(chunk.iter().copied().filter(|byte| *byte != b'\r'));
         }
+    }
+
+    fn forget_large_event(&mut self) {
+        if self.large_head.is_none() {
+            if self.buffer.len() <= MAX_MESSAGE_BYTES {
+                return;
+            }
+            self.large_head = Some(String::from_utf8_lossy(&self.buffer).into_owned());
+        }
+        let dropped = self.buffer.len().saturating_sub(LARGE_EVENT_TAIL_BYTES);
+        self.buffer.drain(..dropped);
+        self.scanned = self.buffer.len().saturating_sub(1);
     }
 
     fn take_block(&mut self) -> Option<String> {
@@ -412,6 +515,7 @@ fn parse_event(block: &str) -> Option<SseEvent> {
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
+            "event" if value.is_empty() => name = "message",
             "event" => name = value,
             "data" => data.push(value),
             _ => {}

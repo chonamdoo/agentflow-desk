@@ -23,6 +23,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
+import { useOptionalSnapshotData } from "@/lib/queries";
+import { McpBlockedNotice } from "./McpBlockedNotice";
 
 const TRANSPORT_LABELS = {
   stdio: "mcp.custom.stdio",
@@ -82,7 +84,14 @@ export function McpCustomDialog({
   const providerChoices = useProviderChoices({});
   const [form, setForm] = useState<CustomForm>(EMPTY_FORM);
   const [confirmed, setConfirmed] = useState(false);
+  const snapshotProviders = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const providers = form.providers ?? [providerChoices.first];
+  const sseBlocked =
+    form.transport === "sse"
+      ? snapshotProviders
+          .filter((p) => providers.includes(p.id) && p.capabilities?.mcpSseInstalls === false)
+          .map((p) => p.id)
+      : [];
   const secrets = Object.fromEntries(
     form.secrets
       .map((row) => [row.name.trim(), row.value.trim()] as const)
@@ -342,6 +351,7 @@ export function McpCustomDialog({
                 );
               })}
             </div>
+            <McpBlockedNotice providers={sseBlocked} />
           </fieldset>
           <label className="well flex cursor-pointer items-center gap-[var(--s2u)] p-[var(--s3u)] text-xs font-semibold text-fg">
             <input

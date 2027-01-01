@@ -1335,6 +1335,8 @@ export const enSettings = {
   "mcp.custom.envName": "Environment variable",
   "mcp.custom.headerName": "Header name",
   "mcp.custom.providers": "Coding agents to connect",
+  "mcp.custom.sseBlocked":
+    "SSE servers do not connect to {providers}. If the server has an HTTP address, add it as Remote URL (HTTP).",
   "mcp.custom.confirm": "I checked the command or URL above and approve running it.",
   "mcp.custom.test": "Test connection",
   "mcp.custom.testing": "Testing…",

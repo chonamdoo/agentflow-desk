@@ -406,6 +406,9 @@ export const McpMarketplaceInstallView = z.object({
   updatedAt: z.number().int().nonnegative(),
   ownerConfirmed: z.boolean().optional(),
   oauth: McpOAuthStatus.optional(),
+  blockedProviders: z
+    .array(z.object({ provider: z.string(), code: z.string(), reason: z.string() }))
+    .optional(),
 });
 export type McpMarketplaceInstallView = z.infer<typeof McpMarketplaceInstallView>;
 

@@ -201,6 +201,7 @@ impl RelayShared {
         let Some(session_id) = session_id else {
             return status_response(StatusCode::BAD_REQUEST);
         };
+        self.forget_closed_sessions();
         let Some(session) = self.sessions().get(session_id).cloned() else {
             return status_response(StatusCode::NOT_FOUND);
         };
@@ -216,7 +217,13 @@ impl RelayShared {
         }
     }
 
+    fn forget_closed_sessions(&self) {
+        self.sessions()
+            .retain(|_, session| !session.upstream.is_closed());
+    }
+
     async fn open_session(&self, initialize: &Value) -> Result<McpResponse, SseMcpError> {
+        self.forget_closed_sessions();
         let slot = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
             SseMcpError::Failed(format!(
                 "This turn already has {MAX_RELAY_SESSIONS} connections to the SSE MCP server"
@@ -240,10 +247,13 @@ impl RelayShared {
     }
 
     fn without_secrets(&self, mut reply: Value) -> Value {
-        for field in ["result", "error"] {
-            if let Some(value) = reply.get_mut(field) {
-                mask_secrets(value, &self.secrets);
-            }
+        let Some(fields) = reply.as_object_mut() else {
+            return reply;
+        };
+        let envelope = ["jsonrpc", "id"].map(|name| fields.remove_entry(name));
+        mask_secrets(&mut reply, &self.secrets);
+        if let Some(fields) = reply.as_object_mut() {
+            fields.extend(envelope.into_iter().flatten());
         }
         reply
     }
@@ -272,9 +282,16 @@ fn mask_secrets(value: &mut Value, secrets: &[String]) {
         Value::Array(items) => items
             .iter_mut()
             .for_each(|item| mask_secrets(item, secrets)),
-        Value::Object(fields) => fields
-            .values_mut()
-            .for_each(|field| mask_secrets(field, secrets)),
+        Value::Object(fields) => {
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(name, mut field)| {
+                    mask_secrets(&mut field, secrets);
+                    let name = crate::mcp_marketplace_runtime::redact_exact_secrets(&name, secrets);
+                    (name, field)
+                })
+                .collect();
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }

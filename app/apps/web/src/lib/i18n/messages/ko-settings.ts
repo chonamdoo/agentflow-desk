@@ -1311,6 +1311,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "mcp.custom.envName": "환경 변수 이름",
   "mcp.custom.headerName": "헤더 이름",
   "mcp.custom.providers": "연결할 코딩 에이전트",
+  "mcp.custom.sseBlocked":
+    "{providers}에는 SSE 서버가 연결되지 않아요. HTTP 주소가 있으면 원격 주소(HTTP)로 등록해 주세요.",
   "mcp.custom.confirm": "위 명령·주소를 확인했고 실행을 승인해요.",
   "mcp.custom.test": "연결 시험",
   "mcp.custom.testing": "시험 중…",

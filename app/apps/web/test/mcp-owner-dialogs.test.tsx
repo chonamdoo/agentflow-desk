@@ -1,5 +1,5 @@
 import type { McpMarketplaceInstallView } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { McpMarketplaceView } from "@/components/mcp-marketplace/McpMarketplaceView";
 import {
@@ -80,6 +80,32 @@ describe("custom MCP server and OAuth token dialogs", () => {
     expect((await screen.findByTestId("mcp-vault-warnings")).textContent).toContain(
       "kept in memory only",
     );
+  });
+
+  it("says which coding agents an SSE server will not reach", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      providers: [
+        { id: "claude", displayName: "Claude", capabilities: { mcpSseInstalls: true } },
+        { id: "grok", displayName: "Grok Build", capabilities: { mcpSseInstalls: false } },
+      ],
+    });
+    const blockedProviders = [{ provider: "grok", code: "sse_unsupported", reason: "not yet" }];
+    vi.spyOn(client.mcpMarketplace, "installs").mockResolvedValue({
+      installs: [{ ...REMOTE, transport: "sse", blockedProviders }],
+    });
+    renderWithClient(<McpMarketplaceView />, client);
+    const notice = /SSE.*Grok Build|Grok Build.*SSE/;
+    const row = await screen.findByTestId("mcp-installed-row-remote-notes");
+    await waitFor(() => expect(within(row).getByRole("status").textContent).toMatch(notice));
+    await openCustom("files");
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Grok Build" }));
+    expect(dialog.queryByRole("status")).toBeNull();
+    fireEvent.click(button(/^(Remote URL \(SSE\)|원격 주소\(SSE\))$/));
+    expect(dialog.getByRole("status").textContent).toMatch(notice);
   });
 
   it("does not add over an install ID that already exists", async () => {

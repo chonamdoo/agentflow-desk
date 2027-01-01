@@ -30,6 +30,7 @@ import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
+import { McpBlockedNotice } from "./McpBlockedNotice";
 import { McpCustomDialog } from "./McpCustomDialog";
 import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
 import { McpOAuthActions, McpOAuthBadge } from "./McpOAuthControls";
@@ -566,6 +567,11 @@ export function McpMarketplaceView({
                         {evaluation.unusableReason}
                       </div>
                     ) : null}
+                    <McpBlockedNotice
+                      providers={(install.blockedProviders ?? []).map(
+                        (blocked) => blocked.provider,
+                      )}
+                    />
                     {install.lastTestError ? (
                       <div
                         className="mt-1 text-2xs text-[var(--failed)]"

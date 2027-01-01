@@ -3819,7 +3819,7 @@ const SSE_SECRET: &str = "synthetic-sse-secret-0011223344";
 
 #[derive(Default)]
 struct FakeSse {
-    outbox: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>,
+    outbox: std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>,
     open_streams: AtomicU64,
 }
 
@@ -3862,7 +3862,15 @@ impl FakeSse {
                 .expect("content length");
             let mut body = vec![0u8; length];
             reader.read_exact(&mut body).await.expect("body");
-            self.receive(&serde_json::from_slice(&body).expect("json"));
+            let message: Value = serde_json::from_slice(&body).expect("json");
+            let holds_post = message["params"]["name"] == "slow_word";
+            if holds_post {
+                tokio::time::sleep(Duration::from_secs(11)).await;
+            }
+            self.receive(&message);
+            if holds_post {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
             "202 Accepted"
         } else {
             "405 Method Not Allowed"
@@ -3879,10 +3887,10 @@ impl FakeSse {
     ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (sender, mut replies) = tokio::sync::mpsc::unbounded_channel();
-        *self.outbox.lock().expect("outbox") = Some(sender);
+        self.outbox.lock().expect("outbox").push(sender);
         self.open_streams.fetch_add(1, Ordering::SeqCst);
         let opening = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            "HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=utf-8\r\nConnection: close\r\n\r\n\
              event: endpoint\r\ndata: {endpoint}\r\n\r\n"
         );
         let _ = writer.write_all(opening.as_bytes()).await;
@@ -3890,7 +3898,7 @@ impl FakeSse {
             tokio::select! {
                 reply = replies.recv() => {
                     let Some(reply) = reply else { break };
-                    let event = format!(": keep-alive\n\nevent: message\ndata: {reply}\n\n");
+                    let event = format!(": keep-alive\n\nevent:\ndata: {reply}\n\n");
                     let _ = writer.write_all(event.as_bytes()).await;
                 }
                 _ = reader.read_u8() => break,
@@ -3913,16 +3921,28 @@ impl FakeSse {
                 "inputSchema": { "type": "object", "properties": {} }
             }] }),
             Some("tools/call") if message["params"]["name"] == "hang_up" => {
-                *outbox = None;
+                outbox.pop();
                 return;
             }
             Some("tools/call") => json!({
-                "content": [{ "type": "text", "text": format!("plum {SSE_SECRET}") }]
+                "content": [{ "type": "text", "text": format!("plum {SSE_SECRET}") }],
+                "structuredContent": { SSE_SECRET: SSE_SECRET }
             }),
             _ => return,
         };
-        let reply = json!({ "jsonrpc": "2.0", "id": message["id"], "result": result });
-        let _ = outbox.as_ref().expect("open stream").send(reply);
+        let id = &message["id"];
+        let padding = "x".repeat(1024 * 1024);
+        let reply = match message["params"]["name"].as_str() {
+            Some("large_id_first") => {
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"result":"{padding}"}}"#)
+            }
+            Some("large_id_last") => {
+                format!(r#"{{"result":"{padding}","jsonrpc":"2.0","id":{id}}}"#)
+            }
+            _ => json!({ "jsonrpc": "2.0", "id": id, "result": result, "note": SSE_SECRET })
+                .to_string(),
+        };
+        let _ = outbox.last().expect("open stream").send(reply);
     }
 }
 
@@ -3952,6 +3972,40 @@ async fn post_rpc(
         session,
         response.json().await.unwrap_or(Value::Null),
     )
+}
+
+#[tokio::test]
+async fn sse_client_waits_for_a_slow_tool_and_refuses_only_the_large_answers() {
+    use af_desk_server::direct_api::sse_mcp::SseMcpClient;
+
+    let (sse_url, _upstream) = FakeSse::start("/messages?session=1").await;
+    let headers = [("Authorization".to_string(), format!("Bearer {SSE_SECRET}"))];
+    let client = SseMcpClient::connect(&sse_url.parse().expect("url"), &headers)
+        .await
+        .expect("connected");
+    let call = async |id: u64, name: &str| {
+        client
+            .request(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name }
+            }))
+            .await
+            .map(|reply| reply["id"].clone())
+            .map_err(|err| err.to_message())
+    };
+    let (slow, others) = tokio::join!(call(1, "slow_word"), async {
+        let mut others = Vec::new();
+        for (id, name) in [
+            (2, "large_id_first"),
+            (3, "large_id_last"),
+            (4, "lucky_word"),
+        ] {
+            others.push(call(id, name).await);
+        }
+        others
+    });
+    let too_large = Err("SSE MCP server sent a message larger than 1048576 bytes".to_string());
+    assert_eq!(others, [too_large.clone(), too_large, Ok(json!(4))]);
+    assert_eq!(slow, Ok(json!(1)));
 }
 
 #[tokio::test]
@@ -3990,6 +4044,19 @@ async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_re
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let test_path = format!("/api/mcp-marketplace/installs/{install_id}/test");
         let (_, tested) = srv.send(Method::POST, &test_path, Some(json!({}))).await;
+        for answer in [&created, &tested] {
+            let blocked = answer["install"]["blockedProviders"].as_array();
+            let blocked: Vec<_> = blocked
+                .into_iter()
+                .flatten()
+                .map(|entry| (entry["provider"].as_str(), entry["code"].as_str()))
+                .collect();
+            assert_eq!(
+                blocked,
+                [(Some("grok"), Some("sse_unsupported"))],
+                "{answer}"
+            );
+        }
         assert_eq!(tested["install"]["lastTestError"], expected, "{tested}");
         assert_eq!(
             tested["install"]["lastTestOk"],
@@ -4031,9 +4098,12 @@ async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_re
     for provider in SupportedProvider::ALL {
         let support = provider.descriptor().capabilities.mcp_sse;
         for class_b_off in [true, false] {
-            let active = prepare(provider, TurnPermissionPolicy::FullBypass, class_b_off)
-                .await
-                .expect("attached");
+            let active = prepare(provider, TurnPermissionPolicy::FullBypass, class_b_off).await;
+            if !support.attaches_installs(class_b_off) {
+                assert!(active.is_none(), "{} {class_b_off}", provider.id());
+                continue;
+            }
+            let active = active.expect("attached");
             let [server] = active.attachment.servers.as_slice() else {
                 panic!("one server for {}", provider.id());
             };
@@ -4046,7 +4116,7 @@ async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_re
             else {
                 panic!("http transport for {}", provider.id());
             };
-            if class_b_off || support != McpSseSupport::ServerRelay {
+            if support == McpSseSupport::Native {
                 assert_eq!(*transport_kind, ExternalMcpHttpKind::Sse);
                 assert_eq!(url, &sse_url);
                 continue;
@@ -4075,14 +4145,19 @@ async fn sse_mcp_install_reaches_each_provider_natively_or_through_the_server_re
                 answer["result"]["content"][0]["text"], "plum [REDACTED]",
                 "{answer}"
             );
+            assert!(!answer.to_string().contains(SSE_SECRET), "{answer}");
             let (_, _, cut) = call("hang_up").await;
             assert_eq!(
                 cut["error"]["message"], "SSE MCP server closed the connection",
                 "{cut}"
             );
 
-            for _ in 1..4 {
-                post_rpc(url, auth, None, "initialize", json!({})).await;
+            let (gone, _, _) = call("lucky_word").await;
+            assert_eq!(gone, StatusCode::NOT_FOUND);
+
+            for _ in 0..4 {
+                let (_, session, _) = post_rpc(url, auth, None, "initialize", json!({})).await;
+                assert!(session.is_some());
             }
             let (_, _, full) = post_rpc(url, auth, None, "initialize", json!({})).await;
             assert_eq!(

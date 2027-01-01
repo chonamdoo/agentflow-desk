@@ -1280,6 +1280,10 @@ impl ProviderDescriptor {
                 hooks: self.capabilities.hooks,
                 skill_switches: self.capabilities.skill_switches,
                 mcp_sse: self.capabilities.mcp_sse.is_native(),
+                mcp_sse_installs: self
+                    .capabilities
+                    .mcp_sse
+                    .attaches_installs(crate::mcp_schema_compat::is_class_b_off()),
                 visual_decision: self.models.visual_decision,
             },
             skills_dir: self.skills.user_dir.map(ToString::to_string),
@@ -1956,6 +1960,7 @@ pub struct ProviderCapabilitiesDto {
     pub skill_switches: bool,
     #[serde(default)]
     pub mcp_sse: bool,
+    pub mcp_sse_installs: bool,
     pub visual_decision: VisualDecisionSupport,
 }
 
@@ -3392,6 +3397,14 @@ pub enum McpSseSupport {
 impl McpSseSupport {
     pub const fn is_native(self) -> bool {
         matches!(self, Self::Native)
+    }
+
+    pub const fn attaches_installs(self, class_b_off: bool) -> bool {
+        match self {
+            Self::Native => true,
+            Self::ServerRelay => !class_b_off,
+            Self::Unsupported => false,
+        }
     }
 }
 

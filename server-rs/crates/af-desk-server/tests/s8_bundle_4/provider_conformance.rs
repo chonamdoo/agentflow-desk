@@ -1716,6 +1716,10 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             ("hooks", desc.capabilities.hooks),
             ("skillSwitches", desc.capabilities.skill_switches),
             ("mcpSse", desc.capabilities.mcp_sse.is_native()),
+            (
+                "mcpSseInstalls",
+                desc.capabilities.mcp_sse.attaches_installs(false),
+            ),
         ] {
             assert_eq!(
                 dto["capabilities"][field],

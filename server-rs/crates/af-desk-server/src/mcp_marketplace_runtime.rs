@@ -611,6 +611,51 @@ pub fn enrich_install_with_oauth_metadata(install: &mut Value, vault: Option<&Se
     }
 }
 
+pub fn enrich_install_view(install: &mut Value, vault: Option<&ServerVault>) {
+    enrich_install_with_oauth_metadata(install, vault);
+    add_blocked_providers(install, crate::mcp_schema_compat::is_class_b_off());
+}
+
+pub fn add_blocked_providers(install: &mut Value, class_b_off: bool) {
+    let transport = install.get("transport").and_then(Value::as_str);
+    if transport.and_then(canonical_mcp_transport) != Some("sse") {
+        return;
+    }
+    let blocked: Vec<Value> = crate::providers::SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| {
+            install_targets_provider(install, ExternalMcpTarget::Installed(*provider))
+        })
+        .filter_map(|provider| {
+            let (code, reason) = sse_block_reason(provider, class_b_off)?;
+            Some(json!({ "provider": provider.id(), "code": code, "reason": reason }))
+        })
+        .collect();
+    if let Some(fields) = install.as_object_mut()
+        && !blocked.is_empty()
+    {
+        fields.insert("blockedProviders".to_string(), Value::Array(blocked));
+    }
+}
+
+fn sse_block_reason(
+    provider: crate::providers::SupportedProvider,
+    class_b_off: bool,
+) -> Option<(&'static str, &'static str)> {
+    let support = provider.descriptor().capabilities.mcp_sse;
+    if support.attaches_installs(class_b_off) {
+        return None;
+    }
+    Some(if support == McpSseSupport::ServerRelay {
+        ("sse_relay_off", "The server's SSE relay is turned off")
+    } else {
+        (
+            "sse_unsupported",
+            "This provider cannot use SSE MCP servers yet",
+        )
+    })
+}
+
 fn build_oauth_refresh_request(
     bundle: &McpOAuthTokenBundle,
     refresh_token: &str,
@@ -5360,20 +5405,24 @@ impl ExternalMcpTarget {
     }
 }
 
+fn install_targets_provider(install: &Value, target: ExternalMcpTarget) -> bool {
+    install
+        .get("targetProviders")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|entry| target.matches_provider_entry(entry))
+        })
+}
+
 fn install_matches_target_allowlist(
     install: &Value,
     target: ExternalMcpTarget,
     bot_id: Option<&str>,
 ) -> bool {
-    let Some(providers) = install.get("targetProviders").and_then(Value::as_array) else {
-        return false;
-    };
-    let provider_ok = providers.iter().any(|entry| {
-        entry
-            .as_str()
-            .is_some_and(|s| target.matches_provider_entry(s))
-    });
-    if !provider_ok {
+    if !install_targets_provider(install, target) {
         return false;
     }
     let target_bots: Vec<&str> = install
@@ -6340,6 +6389,41 @@ pub async fn maybe_prepare_external_mcp_installs(
     .await
 }
 
+async fn prepare_sse_servers(
+    servers: &mut Vec<crate::providers::ExternalMcpServer>,
+    provider: crate::providers::SupportedProvider,
+    class_b_off: bool,
+) -> Vec<crate::mcp_sse_relay::SseMcpRelay> {
+    if provider.descriptor().capabilities.mcp_sse.is_native() {
+        return Vec::new();
+    }
+    let blocked = sse_block_reason(provider, class_b_off);
+    let relays = if blocked.is_none() {
+        crate::mcp_sse_relay::relay_sse_servers(servers).await
+    } else {
+        Vec::new()
+    };
+    let reason = blocked.map_or("The server's SSE relay did not start", |(_, reason)| reason);
+    servers.retain(|server| {
+        let still_sse = matches!(
+            server.transport,
+            crate::providers::ExternalMcpTransport::Http {
+                transport_kind: crate::providers::ExternalMcpHttpKind::Sse,
+                ..
+            }
+        );
+        if still_sse {
+            eprintln!(
+                "MCP server {} left out of the {} turn: {reason}",
+                server.install_id,
+                provider.id()
+            );
+        }
+        !still_sse
+    });
+    relays
+}
+
 /// Filters and prepares allowlisted external `mcp_installs` with an explicit Class B off toggle.
 pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     db: &Arc<DeskDb>,
@@ -6420,15 +6504,10 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
         class_b_off,
     );
     servers.extend(crate::qa_mcp::attachment(&scope, class_b_off));
+    let sse_relays = prepare_sse_servers(&mut servers, scope.provider, class_b_off).await;
     if servers.is_empty() {
         return None;
     }
-    let relays_sse = scope.provider.descriptor().capabilities.mcp_sse == McpSseSupport::ServerRelay;
-    let sse_relays = if relays_sse && !class_b_off {
-        crate::mcp_sse_relay::relay_sse_servers(&mut servers).await
-    } else {
-        Vec::new()
-    };
     let claude_config_guard = match scope.provider.skill_transport() {
         crate::providers::SkillTransport::StdioConfig => {
             let mut servers_obj = Map::new();
