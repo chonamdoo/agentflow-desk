@@ -5054,7 +5054,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - **PM 개발 작업은 Desk가 `--spec`을 항상 넘긴다.** PM이 `af start`를 부를 때마다 Desk가 서버 데이터 폴더에 `pm-specs/<request_id>.md`를 새로 쓰고 그 절대 경로를 넘긴다. 저장소의 `.agent-flow/spec.md`는 쓰지 않는다. 앞 작업의 SPEC이 병합돼 남은 것일 수 있어서다.
   - 내용: 작업 글의 모든 줄을 `# `로 앞에 적고, 그 아래에 항목을 적는다. 작업 글에서 `- `로 시작하고 `(verify:`가 든 줄이 요구사항 줄이다. 이 줄이 하나 이상이고 모두 코어의 SPEC 항목 문법에 맞으며 id가 겹치지 않으면 그 줄들이 항목이다. 하나라도 어긋나거나 요구사항 줄이 없으면 작업 글 전체를 한 줄로 만든 `- task: <작업 글> (verify: manual)` 하나가 항목이다.
   - 파일: 폴더는 `0700`, 파일은 `0600`이다. `request_id`가 ASCII `[A-Za-z0-9_-]`로 된 이름이 아니거나, 작업 글이 비었거나, 파일을 쓰지 못하면 `spec_unavailable`로 거절하고 `af start`를 부르지 않는다.
-  - 정리: `af start`를 부르지 않았거나 코어가 거절했으면(종료 코드 2와 `refused`) 파일을 지운다. 시작했거나 결과를 모르면 남긴다.
+  - 정리: `af start`를 부르지 않았거나, 코어가 거절했고(종료 코드 2와 `refused`) board에 그 요청의 run도 대기 중인 요청도 없으면 파일을 지운다. `at_capacity`·`on_hold`·`busy` 거절은 요청이 대기열에 남아 같은 `start_args`로 다시 불리므로 파일을 남긴다. 시작했거나 결과를 모를 때도 남긴다.
 - **plan은 `af continue --run <id>`가 만든다.** plan 차례인데 지금 SPEC 판의 plan이 없을 때다. 모든 항목을 담은 작업 하나다. 이 차례에 board는 `waiting.kind: "controller"`와 그 argv를 낸다(§19). 진행 루프나 사람이 부르면 다음 결정은 작업 턴(`run-tasks`)이다.
 - **채우지 못한 항목은 사람을 기다린다.** 관리형 run의 `spec_check`가 미충족이면 plan으로 되돌리지 않고 `waiting.kind: "human"`으로 기다린다. `manual` 항목은 사람이 승인하면 그 자리에서 이어 간다. 다른 항목이면 사람이 plan을 고쳐 내거나 중단한다. 같은 plan을 다시 만들지 않는다.
 - 붙인 run의 SPEC, plan, `spec_check`와 보호 경로, 리뷰, `run.done` 규칙은 바뀌지 않는다.

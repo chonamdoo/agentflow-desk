@@ -3271,7 +3271,7 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
         })
         .await;
     all_masked(2);
-    assert_eq!(left_specs(), 0);
+    assert_eq!(left_specs(), 1);
     let reasons = |plan: Value| plan["data"]["rejected"][0]["reasons"].to_string();
     let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
     assert!(same_file.contains("overlaps_active_lease"), "{same_file}");
@@ -3281,6 +3281,7 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
         is_second(view, "failed", Some("start_failed"))
     })
     .await;
+    assert_eq!(left_specs(), 0);
 
     fx.write_board(json!([]));
     fx.run_plan(&desk, one_run(json!({}))).await;

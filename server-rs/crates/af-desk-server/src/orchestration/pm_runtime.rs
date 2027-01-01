@@ -2973,8 +2973,9 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         failure: &StartFailure,
     ) -> Result<(), DbError> {
-        if !matches!(failure.certainty, StartCertainty::Unclear) {
-            pm_spec::discard_spec(&self.data_dir, af_request_id_for_slice(slice));
+        let was_called = !matches!(failure.certainty, StartCertainty::NotCalled);
+        if !was_called {
+            self.discard_start_spec(slice);
         }
         let id = slice.slice_id.clone();
         if matches!(failure.certainty, StartCertainty::NotCalled)
@@ -3004,16 +3005,20 @@ impl DeskPmBackend {
         let Some((code, detail)) = refusal else {
             return Ok(());
         };
-        let was_called = !matches!(failure.certainty, StartCertainty::NotCalled);
         if was_called && !self.has_no_run_on_board(slice).await {
             return Ok(());
         }
+        self.discard_start_spec(slice);
         let id = slice.slice_id.clone();
         let reach = pm_workflow::refusal_reach(&code);
         run_db(&self.db, move |db| {
             db.refuse_pm_slice_start(&id, &code, &detail, reach)
         })
         .await
+    }
+
+    pub(super) fn discard_start_spec(&self, slice: &PmSwarmSlice) {
+        pm_spec::discard_spec(&self.data_dir, af_request_id_for_slice(slice));
     }
 
     async fn has_no_run_on_board(&self, slice: &PmSwarmSlice) -> bool {

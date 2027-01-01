@@ -846,7 +846,7 @@ impl WorkSupervisor {
         let (task_id, code, detail) = (
             task.slice.slice_id.clone(),
             code.to_string(),
-            detail.to_string(),
+            af_redact::redact_sensitive_text_untruncated(detail),
         );
         let reach = super::pm_workflow::refusal_reach(&code);
         run_db(&self.db, move |db| {
@@ -876,6 +876,8 @@ impl WorkSupervisor {
             return false;
         };
         let detail = task.failure_detail.as_deref().unwrap_or_default();
+        self.backend(&task.slice.project_id)
+            .discard_start_spec(&task.slice);
         self.refuse_start(task, code, detail).await
     }
 
