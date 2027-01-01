@@ -12133,7 +12133,7 @@ pub fn spawn_session_turn_with_provenance(
         let effective_session_model =
             crate::policy_shadow::resolved_model_for_cli(&enforced_policy.resolved_model);
         let effective_autonomy = enforced_autonomy.as_str().to_string();
-        let permission = ResolvedPermission::from_session_policy_with_input(
+        let mut permission = ResolvedPermission::from_session_policy_with_input(
             &session,
             &session_autonomy_input,
             enforced_autonomy,
@@ -14117,7 +14117,7 @@ pub fn spawn_session_turn_with_provenance(
                     ev_snapshot.prompt_dispatched,
                 );
                 let reseed_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
-                let reseed_permission = permission.with_unattended_skill_catalog(
+                permission = permission.with_unattended_skill_catalog(
                     crate::work_items::is_open_approved_pm_work_session(
                         &db,
                         &data_dir,
@@ -14133,7 +14133,7 @@ pub fn spawn_session_turn_with_provenance(
                     &prompt,
                     chrono::Utc::now().date_naive(),
                     permission_turn_options(
-                        reseed_permission,
+                        permission,
                         session_host_counter(&state, &db, &data_dir, &session).await,
                         reseed_home_dir,
                         Some(turn_id.clone()),

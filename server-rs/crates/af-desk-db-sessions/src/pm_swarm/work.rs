@@ -2361,7 +2361,13 @@ impl SessionsDb<'_> {
             let Some(task) = load_work_task(conn, "session_id", session_id)? else {
                 return Ok(false);
             };
+            let is_project_active: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+                [&task.slice.project_id],
+                |r| r.get(0),
+            )?;
             Ok(task.plan_approved
+                && is_project_active
                 && attempts::session_is_visible(conn, Some(session_id))?
                 && !is_work_task_closed_on_conn(conn, session_id)?)
         })
