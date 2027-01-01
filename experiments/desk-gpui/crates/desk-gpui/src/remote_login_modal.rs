@@ -726,15 +726,34 @@ impl FirstLoginChecks {
         }
     }
 
-    pub(crate) async fn probe(&self, client: &DeskClient, id: &str) -> Result<(), DeskError> {
-        self.0.lock().await.probe(client, id).await.map(|_| ())
+    pub(crate) async fn probe(
+        &self,
+        client: &DeskClient,
+        id: &str,
+    ) -> Result<ProviderAccountWithStatus, DeskError> {
+        let item = client.probe_provider_account_manual(id).await?;
+        let mut state = self.0.lock().await;
+        state.observe(id);
+        state.unchecked.remove(id);
+        Ok(item)
     }
 
-    pub(crate) async fn disconnect(&self, client: &DeskClient, id: &str) -> Result<(), DeskError> {
-        let mut state = self.0.lock().await;
-        state.attempts.retain(|_, attempt| attempt.id != id);
+    pub(crate) async fn begin_disconnect(&self) -> AccountDisconnect<'_> {
+        AccountDisconnect(self.0.lock().await)
+    }
+}
+
+pub(crate) struct AccountDisconnect<'a>(tokio::sync::MutexGuard<'a, FirstLoginState>);
+
+impl AccountDisconnect<'_> {
+    pub(crate) async fn disconnect(
+        mut self,
+        client: &DeskClient,
+        id: &str,
+    ) -> Result<(), DeskError> {
+        self.0.attempts.retain(|_, attempt| attempt.id != id);
         client.delete_provider_account(id).await?;
-        state.unchecked.remove(id);
+        self.0.unchecked.remove(id);
         Ok(())
     }
 }
@@ -812,12 +831,15 @@ async fn run_login(
     }
     let account_id = match account {
         LoginAccount::Existing(id) => {
-            let mut state = first_login.0.lock().await;
-            state.observe(&id);
+            let retry = {
+                let mut state = first_login.0.lock().await;
+                state.observe(&id);
+                state.unchecked.contains(&id)
+            };
             if *stop.borrow() {
                 return;
             }
-            if state.unchecked.contains(&id) && state.probe(&client, &id).await.is_err() {
+            if retry && first_login.probe(&client, &id).await.is_err() {
                 let _ = updates.send(LoginUpdate::StartFailed).await;
                 return;
             }
@@ -1013,9 +1035,6 @@ async fn follow_attempt(
 
 async fn recheck_account(checks: FirstLoginChecks, client: DeskClient, account_id: String) -> bool {
     checks
-        .0
-        .lock()
-        .await
         .probe(&client, &account_id)
         .await
         .is_ok_and(|item| item.status.auth_state == AccountAuthState::Ready)
@@ -1992,10 +2011,16 @@ mod tests {
                 &loaded.accounts[1]
             ));
             if matches!(interruption, Interruption::Disconnected) {
-                let (reply, ()) = tokio::join!(checks.disconnect(&server.client, &id), async {
-                    let (socket, _) = server.request("DELETE", &format!("{base}/{id}")).await;
-                    drop(socket);
-                });
+                let (reply, ()) = tokio::join!(
+                    checks
+                        .begin_disconnect()
+                        .await
+                        .disconnect(&server.client, &id),
+                    async {
+                        let (socket, _) = server.request("DELETE", &format!("{base}/{id}")).await;
+                        drop(socket);
+                    }
+                );
                 assert!(reply.is_err());
                 let (retry, updates) = start(None);
                 let (fresh, next) = server.post(base).await;

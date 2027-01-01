@@ -7820,6 +7820,8 @@ impl BackendController {
         let checks = self.first_login_checks(generation);
         self.runtime.spawn(async move {
             let res = checks
+                .begin_disconnect()
+                .await
                 .disconnect(&client, &account_id)
                 .await
                 .map_err(|e| e.to_string());
@@ -7881,6 +7883,12 @@ impl BackendController {
             mode,
         ));
         self.runtime.spawn(async move {
+            let disconnect = match mode {
+                crate::provider_accounts_view::AccountImpactActionMode::Logout => None,
+                crate::provider_accounts_view::AccountImpactActionMode::Disconnect => {
+                    Some(checks.begin_disconnect().await)
+                }
+            };
             let fresh = match client.get_provider_account_impact(&account_id).await {
                 Ok(impact) => impact,
                 Err(err) => {
@@ -7942,13 +7950,13 @@ impl BackendController {
                     .await;
                 return;
             }
-            let res = match mode {
-                crate::provider_accounts_view::AccountImpactActionMode::Logout => client
+            let res = match disconnect {
+                None => client
                     .logout_provider_account(&account_id)
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string()),
-                crate::provider_accounts_view::AccountImpactActionMode::Disconnect => checks
+                Some(action) => action
                     .disconnect(&client, &account_id)
                     .await
                     .map_err(|e| e.to_string()),
@@ -8035,6 +8043,7 @@ impl BackendController {
             let res = checks
                 .probe(&client, &account_id)
                 .await
+                .map(|_| ())
                 .map_err(|e| e.to_string());
             let _ = tx
                 .send(BackendMsg::ProviderAccountActionResult(
@@ -19418,6 +19427,92 @@ mod tests {
         first_task.await.unwrap();
         second_task.await.unwrap();
         assert_eq!(*log.lock().expect("order log"), vec![1, 2]);
+    }
+
+    #[test]
+    fn disconnect_checks_current_impact_without_waiting_after_consent() {
+        use crate::provider_accounts_view::AccountImpactActionMode::Disconnect;
+        use crate::test_http::{Server, respond};
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let server = Server::new().await;
+                let gen_id = install_desk_client(
+                    &backend.client_slot,
+                    &backend.realtime_gen,
+                    &server.client,
+                );
+                let checks = backend.first_login_checks(gen_id);
+                let client = server.client.clone();
+                let slow = tokio::spawn(async move { checks.probe(&client, "other").await });
+                let (probe, _) = server
+                    .post("/api/provider-accounts/other/probe?refresh=manual")
+                    .await;
+                let impact = serde_json::json!({
+                    "accountId": "selected", "provider": "fourth",
+                    "capabilities": { "disconnectSupported": true },
+                });
+                let expected: desk_protocol::ProviderAccountImpactResponse =
+                    serde_json::from_value(impact.clone()).unwrap();
+                let confirm = || {
+                    backend.confirm_account_impact_action(
+                        gen_id,
+                        "selected".into(),
+                        Disconnect,
+                        expected.clone(),
+                    )
+                };
+                confirm();
+                let (fresh, _) = server
+                    .request("GET", "/api/provider-accounts/selected/impact")
+                    .await;
+                let mut changed = impact.clone();
+                changed["blockingWork"] = serde_json::json!({"pendingApprovals": 1});
+                respond(fresh, "200 OK", &changed.to_string()).await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ProviderAccountImpactSubmitting(_, 1, _, Disconnect)
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ProviderAccountImpactLoaded(_, 1, _, Disconnect, Ok(_))
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ProviderAccountActionResult(_, 1, Err(_))
+                ));
+
+                confirm();
+                let (fresh, _) = server
+                    .request("GET", "/api/provider-accounts/selected/impact")
+                    .await;
+                respond(fresh, "200 OK", &impact.to_string()).await;
+                let (delete, _) = server
+                    .request("DELETE", "/api/provider-accounts/selected")
+                    .await;
+                respond(delete, "200 OK", "{}").await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ProviderAccountImpactSubmitting(_, 2, _, Disconnect)
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ProviderAccountActionResult(_, 2, Ok(()))
+                ));
+                respond(probe, "503 Unavailable", "{}").await;
+                assert!(slow.await.unwrap().is_err());
+                server.no_more();
+            })
+            .await
+            .expect("unrelated probe must not pause an already confirmed disconnect");
+        });
     }
 
     #[test]
