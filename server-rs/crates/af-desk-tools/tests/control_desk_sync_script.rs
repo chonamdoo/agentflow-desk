@@ -12,10 +12,21 @@ const SCREEN: &str = concat!(
     "    <div data-testid=\"sidebar-projects\" />\n",
     "    <Ask testId=\"device-ask-phone\" />\n",
     "    <div data-testid={`send-preview-target-${id}`} />\n",
+    "    <button data-testid={id ? \"cond-a\" : \"cond-b\"} />\n",
+    "    <button data-testid={id ? \"cond-partial\" : id} />\n",
+    "    <button data-testid={id ? `cond-tmpl-a-${id}` : `cond-tmpl-b-${id}`} />\n",
     "  </>\n",
     ");\n",
 );
-const CITED: &str = "- `testid:device-ask-phone`\n- `testid:send-preview-target-*`\n";
+const CITED: &str = concat!(
+    "- `testid:device-ask-phone`\n",
+    "- `testid:send-preview-target-*`\n",
+    "- `testid:cond-a`\n",
+    "- `testid:cond-b`\n",
+    "- `testid:cond-partial`\n",
+    "- `testid:cond-tmpl-a-*`\n",
+    "- `testid:cond-tmpl-b-*`\n",
+);
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
