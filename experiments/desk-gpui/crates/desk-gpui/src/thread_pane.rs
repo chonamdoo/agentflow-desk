@@ -5781,6 +5781,12 @@ impl ThreadPane {
         self.tool_approvals.retry_failed_load()
     }
 
+    pub fn toggle_tool_approval_expanded(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if self.tool_approvals.toggle_expanded(item_id) {
+            cx.notify();
+        }
+    }
+
     pub fn tool_approvals_loaded(
         &mut self,
         load: &ToolApprovalLoad,
@@ -17578,6 +17584,12 @@ impl Render for ThreadPane {
                         );
                     }
                     if !item.body.trim().is_empty() {
+                        let is_tool = is_tool_approval_item(&item.id);
+                        let body_text = if is_tool {
+                            item.body.clone()
+                        } else {
+                            humanize_approval_reason_ko(&item.body)
+                        };
                         ask_body = ask_body.child(
                             div()
                                 .w_full()
@@ -17586,8 +17598,30 @@ impl Render for ThreadPane {
                                 .text_size(px(type_scale::legacy::T12))
                                 .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
-                                .child(humanize_approval_reason_ko(&item.body)),
+                                .child(body_text),
                         );
+                        if is_tool && (card_state.truncated_chars > 0 || card_state.expanded) {
+                            let toggle_id = item.id.clone();
+                            let label = if card_state.expanded {
+                                "줄여 보기"
+                            } else {
+                                "전체 보기"
+                            };
+                            ask_body = ask_body.child(
+                                div().w_full().flex_shrink_0().flex().justify_start().child(
+                                    crate::ui_components::render_secondary_button(
+                                        ("thread-inline-approval-expand", ix),
+                                        label,
+                                        palette,
+                                    )
+                                    .flex_shrink_0()
+                                    .text_size(px(type_scale::XS2))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_tool_approval_expanded(&toggle_id, cx);
+                                    })),
+                                ),
+                            );
+                        }
                     }
                     let ask_actions = div()
                         .w_full()
