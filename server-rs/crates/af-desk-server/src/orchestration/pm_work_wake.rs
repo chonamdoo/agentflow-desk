@@ -174,10 +174,10 @@ impl PmWakes {
         snapshot: &WorkSnapshot,
     ) {
         let lookup = session_id.to_string();
-        let pending_restart = run_db(db, move |db| Ok(db.pm_wake_state(&lookup)?.pending_restart))
-            .await
-            .unwrap_or_default();
-        let changes = work_changes(snapshot, &HashSet::new(), &pending_restart);
+        let Ok(state) = run_db(db, move |db| db.pm_wake_state(&lookup)).await else {
+            return;
+        };
+        let changes = work_changes(snapshot, &state.stopped_by_user, &state.pending_restart);
         if changes.is_empty() {
             return;
         }
