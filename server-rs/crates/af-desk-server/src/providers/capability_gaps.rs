@@ -85,6 +85,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         read_only: _,
         usage_mode: _,
         usage_tokens: _,
+        display_only_text: _,
     } = capabilities;
     let ProviderAccountCapabilities {
         official_login,
