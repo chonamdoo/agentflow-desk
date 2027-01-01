@@ -3,7 +3,6 @@ import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { expectComposerValue } from "./support/composer";
 import { makeTempRepo, startE2eServer } from "./support/server";
-import { openSidebarActions } from "./support/sidebar-actions";
 
 function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   mkdirSync(binDir, { recursive: true });
@@ -61,6 +60,11 @@ function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
     '        diff: "@@ -1 +1 @@\\n-const phase = 1;\\n+const phase = 2;"',
     "      });",
     '      if (editBehavior === "allow") appendFileSync(editMarker, "executed:edit\\n");',
+    '      const requests = [["allow", "Write", { file_path: "docs/p2-allow.md", content: "허용할 글" }], ["deny", "Write", { file_path: "docs/p2-deny.md", content: "거절할 글" }], ["edit-deny", "Edit", { file_path: "docs/p2-edit.md", old_string: "지워질 줄", new_string: "" }], ["empty", "Write", { file_path: "docs/p2-empty.md" }]];',
+    "      for (const [key, toolName, input] of requests) {",
+    '        const behavior = await askApproval("req-p2-write-" + key, toolName, input);',
+    '        if (behavior === "allow") writeFileSync(join(markerDir, "write_" + key + ".marker"), input.content ?? "");',
+    "      }",
     '      const bashBehavior = await askApproval("req-p2-bash-" + tag, "Bash", {',
     '        command: "git status --short"',
     "      });",
@@ -133,11 +137,13 @@ async function switchProductTheme(
     document.documentElement.classList.contains("dark"),
   );
   if ((target === "dark" && !isDarkNow) || (target === "light" && isDarkNow)) {
-    const toggleBtn = (await openSidebarActions(widePage))
-      .getByRole("button", { name: /^(라이트 테마|다크 테마|Light theme|Dark theme)$/i })
-      .first();
-    await expect(toggleBtn).toBeVisible({ timeout: 10_000 });
-    await toggleBtn.click();
+    const more = widePage.getByRole("button", { name: /^(추가 작업|More actions)$/ });
+    await expect(async () => {
+      if (!(await more.isVisible())) await widePage.getByTestId("sidebar-tools-btn").click();
+      await more.click({ timeout: 2_000 });
+      await widePage.getByLabel(/^(라이트|다크) 테마$/).click({ timeout: 2_000 });
+    }).toPass({ timeout: 20_000 });
+    await widePage.keyboard.press("Escape");
   }
   await expect
     .poll(() => widePage.evaluate(() => document.documentElement.classList.contains("dark")), {
@@ -155,6 +161,12 @@ async function switchProductTheme(
       { timeout: 10_000 },
     )
     .toBe(target);
+  const tools = widePage.getByTestId("sidebar-tools-btn");
+  await expect(async () => {
+    if ((await tools.getAttribute("aria-expanded")) === "true")
+      await widePage.keyboard.press("Escape");
+    await expect(tools).toHaveAttribute("aria-expanded", "false", { timeout: 500 });
+  }).toPass({ timeout: 10_000 });
   await waitForAnimationsSettled(widePage);
 }
 
@@ -176,6 +188,7 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
       return {
         ...env,
         PATH: `${binDir}${delimiter}${env.PATH ?? "/usr/bin:/bin"}`,
+        AFDESK_ISOLATED_BIN_DIR: binDir,
       };
     },
   });
@@ -186,6 +199,13 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
       authorization: `Bearer ${server.token}`,
       "content-type": "application/json",
     };
+
+    const setup = await (
+      await fetch(`${server.url}/api/setup/status`, { headers: authHeaders })
+    ).json();
+    expect(
+      setup.checks.find((entry: { id: string }) => entry.id === "claude")?.executablePath,
+    ).toContain("/stub-bin/claude");
 
     expect(
       (
@@ -378,12 +398,12 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     const wideDetail = widePage.getByTestId("approval-review-detail");
     await expect(wideDetail).toBeVisible({ timeout: 15_000 });
     const filterBar = widePage.getByTestId("inbox-filter-bar");
-    await filterBar.getByRole("button", { name: /^(리뷰|Reviews)/ }).click();
+    await filterBar.getByRole("button", { name: /^(머지|Merge)/ }).click();
     await expect(widePage.getByTestId("inbox-inspector")).toHaveCount(0);
-    await filterBar.getByRole("button", { name: /^(응답 필요|Needs an answer)/ }).click();
+    await filterBar.getByRole("button", { name: /^(승인|Approve)/ }).click();
     await expect(wideDetail).toBeVisible();
     const allowBtn = wideDetail.getByTestId("approval-allow-once-btn");
-    await expect(allowBtn).toBeDisabled();
+    await expect(allowBtn).toBeEnabled();
 
     const revInput = wideDetail.getByTestId("approval-revision-input");
     await revInput.fill("코드 수정 제외하고 문서만 반영해 주세요");
@@ -399,7 +419,31 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
       waitUntil: "domcontentloaded",
     });
     await expect(widePage.getByTestId("approval-review-detail")).toBeVisible({ timeout: 15_000 });
-    await widePage.getByTestId("approval-review-detail").getByTestId("approval-deny-btn").click();
+    await wideDetail.getByTestId("approval-allow-once-btn").click();
+    const confirmEvidence = widePage.getByTestId("approval-confirm-file-evidence");
+    await expect(confirmEvidence).toContainText("const phase = 1;");
+    await expect(confirmEvidence).toContainText("const phase = 2;");
+    await widePage.getByTestId("approval-confirm-once-btn").click();
+    await expect.poll(() => existsSync(join(markerDir, "main_edit.marker"))).toBe(true);
+
+    await widePage.goto(`${server.url}/sessions/${encodeURIComponent(primarySid)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    const writeCard = (key: string) => widePage.getByTestId(`approval-card-req-p2-write-${key}`);
+    await writeCard("allow").getByTestId("approval-allow-once-btn").click();
+    await expect(confirmEvidence).toContainText("허용할 글");
+    await widePage.getByTestId("approval-confirm-once-btn").click();
+    await writeCard("deny").getByTestId("approval-file-toggle-docs/p2-deny.md").click();
+    await expect(writeCard("deny")).toContainText("거절할 글");
+    await expect(writeCard("deny").getByTestId("approval-allow-once-btn")).toBeEnabled();
+    await writeCard("deny").getByTestId("approval-deny-btn").click();
+    await writeCard("edit-deny").getByTestId("approval-file-toggle-docs/p2-edit.md").click();
+    await expect(writeCard("edit-deny")).toContainText("지워질 줄");
+    await expect(writeCard("edit-deny").getByTestId("approval-file-change-removed")).toBeVisible();
+    await writeCard("edit-deny").getByTestId("approval-deny-btn").click();
+    await expect(writeCard("empty").getByTestId("approval-blocked-reason")).toBeVisible();
+    await expect(writeCard("empty").getByTestId("approval-allow-once-btn")).toBeDisabled();
+    await writeCard("empty").getByTestId("approval-deny-btn").click();
 
     let bashRow: ToolApprovalRow | undefined;
     await expect
@@ -412,6 +456,11 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
         { timeout: 25_000 },
       )
       .toBeTruthy();
+
+    expect(existsSync(join(markerDir, "write_allow.marker"))).toBe(true);
+    for (const key of ["deny", "edit-deny", "empty"]) {
+      expect(existsSync(join(markerDir, `write_${key}.marker`))).toBe(false);
+    }
 
     const bashInboxId = `tool-approval:${bashRow?.approvalId ?? ""}`;
     await widePage.goto(`${server.url}/sessions/${encodeURIComponent(primarySid)}`, {
@@ -489,7 +538,7 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
             otherSid,
             narrowOverflowX,
             narrowBackBtnHeight: backBox?.height ?? 0,
-            editFailClosedVerified: true,
+            editApprovedAfterOriginalShown: true,
             revisionDraftHandoffVerified: true,
             inboxApproveStatus: inboxApproveResp.status(),
             competing409Status: competingResp.status,

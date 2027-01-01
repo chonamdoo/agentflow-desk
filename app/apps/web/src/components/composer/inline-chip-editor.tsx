@@ -611,6 +611,14 @@ function segmentsSignature(
     .join("|");
 }
 
+function lineBreakInput(event: InputEvent): string | null {
+  if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") return "\n";
+  if (event.inputType === "insertText" && event.data && /[\r\n]/.test(event.data)) {
+    return event.data.replace(/\r\n?/g, "\n");
+  }
+  return null;
+}
+
 export function ComposerInlineEditor({
   doc,
   onDocChange,
@@ -712,16 +720,17 @@ export function ComposerInlineEditor({
   useLayoutEffect(() => {
     const root = internalRef.current;
     if (!root || disabled || readOnly) return;
-    const insertBreak = (event: InputEvent) => {
-      if (event.inputType !== "insertParagraph" && event.inputType !== "insertLineBreak") return;
+    const insertLines = (event: InputEvent) => {
+      const text = lineBreakInput(event);
+      if (text === null) return;
       if (!event.cancelable || event.defaultPrevented || event.isComposing || composingRef.current)
         return;
       event.preventDefault();
       const { anchor, focus } = readSelectionFromDom(root, doc.segments);
-      emitDoc(replaceRangeAtomic(doc, anchor, focus, "\n"), true);
+      emitDoc(replaceRangeAtomic(doc, anchor, focus, text), true);
     };
-    root.addEventListener("beforeinput", insertBreak);
-    return () => root.removeEventListener("beforeinput", insertBreak);
+    root.addEventListener("beforeinput", insertLines);
+    return () => root.removeEventListener("beforeinput", insertLines);
   }, [disabled, doc, emitDoc, readOnly]);
 
   const syncFromDom = useCallback(

@@ -1,6 +1,7 @@
 import {
   type InboxItem,
   type ItemOf,
+  type JsonValue,
   type SessionToolApprovalRecord,
   SessionToolApprovalRecordSchema,
   type Snapshot,
@@ -417,7 +418,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     expect(onFallback).toHaveBeenCalledWith("ambiguous_identifier");
   });
 
-  it("maps live session_tool_approvals: blocks Edit without file version (actionHash != version) while allowing Bash approve via onDecide", async () => {
+  it("maps live session_tool_approvals: opens Edit approval on the server action hash after showing the change, and keeps an Edit without content blocked", async () => {
     const hash64 = "a".repeat(64);
     const editRec: SessionToolApprovalRecord = SessionToolApprovalRecordSchema.parse({
       approvalId: "tapp-edit-1",
@@ -459,7 +460,77 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     expect(editItem.paths).toEqual(["docs/approval-guide.md"]);
     const editEv = extractApprovalEvidence(editItem, { actionHash: editRec.actionHash });
     expect(editEv.hasConfirmedFileVersion).toBe(false);
-    expect(editEv.approvalBlockedReason).toContain("actionHash");
+    expect(editEv.approvalBlockedReason).toBeNull();
+    const pathOnlyEv = extractApprovalEvidence(
+      toApprovalRequestItem({ ...editRec, toolInput: { file_path: "docs/approval-guide.md" } }),
+      { actionHash: editRec.actionHash },
+    );
+    expect(pathOnlyEv.approvalBlockedReason).toContain("원문이 없어");
+
+    const readLive = (toolName: string, toolInput: JsonValue, actionHash = hash64) => {
+      const live = extractApprovalEvidence(
+        toApprovalRequestItem({ ...editRec, toolName, toolInput }),
+        { actionHash },
+      );
+      return {
+        allowed: live.approvalBlockedReason === null,
+        unused: live.hasUnusedArguments,
+        shown: live.files.flatMap((file) =>
+          file.changes.map((change) => [file.path, change.before, change.after, change.outcome]),
+        ),
+      };
+    };
+    const swap = { old_string: "old", new_string: "new" };
+    expect(readLive("Edit", { file_path: "a.ts", old_string: "gone", new_string: "" })).toEqual({
+      allowed: true,
+      unused: false,
+      shown: [["a.ts", "gone", null, "removed"]],
+    });
+    expect(
+      readLive("Edit", { file_path: "a.ts", path: "decoy.ts", after: "decoy", ...swap }),
+    ).toEqual({ allowed: true, unused: true, shown: [["a.ts", "old", "new", null]] });
+    expect(readLive("Edit", { file_path: "a.ts", command: "decoy", diff: "decoy" })).toEqual({
+      allowed: false,
+      unused: true,
+      shown: [],
+    });
+    expect(
+      readLive("MultiEdit", {
+        file_path: "a.ts",
+        edits: [swap, { old_string: "gone", new_string: "" }],
+      }),
+    ).toEqual({
+      allowed: true,
+      unused: false,
+      shown: [
+        ["a.ts", "old", "new", null],
+        ["a.ts", "gone", null, "removed"],
+      ],
+    });
+    for (const edits of [[], [swap, "text"], [swap, { old_string: "old", new_string: 1 }]]) {
+      expect(readLive("MultiEdit", { file_path: "a.ts", edits }).allowed).toBe(false);
+    }
+    expect(readLive("NotebookEdit", { notebook_path: "n.ipynb", new_source: "x = 1" })).toEqual({
+      allowed: true,
+      unused: false,
+      shown: [["n.ipynb", null, "x = 1", null]],
+    });
+    expect(
+      readLive("NotebookEdit", {
+        notebook_path: "n.ipynb",
+        cell_id: "c1",
+        edit_mode: "delete",
+        new_source: "decoy",
+      }),
+    ).toEqual({ allowed: false, unused: true, shown: [["n.ipynb", null, null, "removed"]] });
+    expect(readLive("delete", { path: "a.ts", content: "decoy" }).allowed).toBe(false);
+    expect(readLive("Edit", { file_path: "a.ts", ...swap }, `sha256:${hash64}`).allowed).toBe(
+      false,
+    );
+    expect(
+      extractApprovalEvidence({ ...editItem, requestId: " " }, { actionHash: hash64 })
+        .approvalBlockedReason,
+    ).not.toBeNull();
 
     const bashItem = toApprovalRequestItem(bashRec);
     expect(bashItem.action).toBe("command");
@@ -492,13 +563,18 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     const editApprove = editCard.querySelector(
       '[data-testid="approval-allow-once-btn"]',
     ) as HTMLButtonElement;
-    expect(editApprove.disabled).toBe(true);
-    const editDeny = editCard.querySelector(
-      '[data-testid="approval-deny-btn"]',
-    ) as HTMLButtonElement;
-    expect(editDeny.disabled).toBe(false);
-    fireEvent.click(editDeny);
-    await waitFor(() => expect(onDecide).toHaveBeenCalledWith("deny"));
+    expect(editApprove.disabled).toBe(false);
+    fireEvent.click(editApprove);
+    expect(onDecide).not.toHaveBeenCalled();
+    const evidence = await screen.findByTestId("approval-confirm-file-evidence");
+    expect(evidence.textContent).toContain("docs/approval-guide.md");
+    expect(evidence.textContent).toContain("before");
+    expect(evidence.textContent).toContain("after");
+    const dialog = screen.getByTestId("approval-confirm-dialog");
+    expect(dialog.querySelector('[data-testid="approval-args-unused-notice"]')).not.toBeNull();
+    fireEvent.click(screen.getByTestId("approval-confirm-once-btn"));
+    await waitFor(() => expect(onDecide).toHaveBeenCalledWith("allow_once"));
+    onDecide.mockClear();
 
     const bashCard = screen.getByTestId("approval-card-req-bash-1");
     const bashApprove = bashCard.querySelector(

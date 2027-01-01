@@ -9,6 +9,7 @@ const FORBIDDEN_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
 const WINDOWS_RESERVED_STEMS: &[&str] = &["con", "prn", "aux", "nul"];
 const MAX_SEGMENT_BYTES: usize = 100;
 const MAX_PATH_BYTES: usize = 240;
+include!("src/core_owned_skills.rs");
 
 fn is_windows_reserved(segment: &str) -> bool {
     let stem = segment
@@ -181,6 +182,11 @@ fn main() {
     let repo_root = manifest_dir.join("../../..");
     let lock_path = verify_regular_file_no_symlinks(&repo_root, "skills/skills.lock.json");
     println!("cargo:rerun-if-changed={}", lock_path.display());
+    let core_owned_path = verify_regular_file_no_symlinks(
+        &repo_root,
+        "server-rs/crates/af-skill-bundle/src/core_owned_skills.rs",
+    );
+    println!("cargo:rerun-if-changed={}", core_owned_path.display());
 
     let raw = fs::read_to_string(&lock_path).expect("read skills/skills.lock.json");
     let lock: Value = serde_json::from_str(&raw).expect("parse skills/skills.lock.json");
@@ -201,6 +207,11 @@ fn main() {
                 .unwrap_or(false);
             !revoked && !purged
         });
+        let all_revoked = !releases.is_empty()
+            && releases
+                .iter()
+                .all(|rel| rel["revoked"].as_bool().expect("release revoked"));
+        let allow_purge_without_successor = CORE_OWNED_SKILLS.contains(&id) && all_revoked;
         for release in releases {
             let version = release["version"].as_str().expect("release version");
             assert_valid_version(version);
@@ -222,7 +233,7 @@ fn main() {
                     "Purged release {id}@{version} must also be revoked in skills.lock.json"
                 );
                 assert!(
-                    has_active_release,
+                    has_active_release || allow_purge_without_successor,
                     "Purged release {id}@{version} requires an active non-revoked successor in skills.lock.json"
                 );
                 for file in files {
