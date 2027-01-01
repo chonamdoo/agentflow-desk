@@ -784,11 +784,11 @@ fn reviewer_checks(
         }
         let keys = af_review::launch::auth_env(&reviewer.provider).join(" or ");
         out.push(check(
-            "host.reviewers",
-            Warning,
+            "host.reviewer_auth",
+            Info,
             reviewer.provider.clone(),
             format!(
-                "the {} reviewer has no credential in this environment — reviewers run in an isolated HOME without login files, so the review node is likely to block review_unavailable",
+                "the {} reviewer has no credential in this environment — reviewers run in an isolated HOME without login files, so a review started from it is likely to block review_unavailable",
                 reviewer.provider
             ),
             format!("set {keys} in the environment `af continue` runs in"),

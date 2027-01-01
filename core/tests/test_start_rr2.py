@@ -112,6 +112,40 @@ def test_abort_quarantines_the_spec_of_an_adopted_checkout_and_start_spec_works_
     sh.ok_start(rp, "--reuse-existing-worktree", "--spec", str(spec), cwd=wt)
 
 
+def test_an_interrupted_start_that_replaced_a_committed_spec_is_undone_as_its_own(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지(잔류 0) — 설계 §6(개정 2027-01-02, agentflow-desk#5168): 새 int ws의 커밋된 spec을 `--spec`으로 바꾼 뒤 중단된 start는 자기 것이라 `abort --run`이 ws를 지운다; 사용자가 그 뒤 고친 spec은 격리한다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    sh.write(rp.leader / sh.SPEC_PATH, "- S1: the first work (verify: manual)\n")
+    sh.commit_all(rp, "the first run's spec")
+    spec = sh.write(tmp_path / "spec.md", sh.SPEC)
+    for edited in (False, True):
+        killed = sh.start(rp, "--spec", str(spec), extra_env={"AF_TEST_START_FAULT": "kill_after_spec"})
+        assert killed.returncode not in (0, 1, 2), killed.returncode
+        [row] = _interrupted(rp)
+        ws = Path(row["ws"])
+        assert (ws / sh.SPEC_PATH).read_text() == sh.SPEC
+        if edited:
+            (ws / sh.SPEC_PATH).write_text("- S9: the user's own (verify: manual)\n")
+        assert sh.af(rp, "abort", "--run", row["run"]).returncode == 0
+        assert not ws.exists()
+        aside = ws.parent / ".aborted"
+        assert (aside.exists() and bool(list(aside.iterdir()))) is edited
+
+
+def test_a_committed_spec_symlink_is_never_replaced(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6·INV-3: 새 int ws라도 커밋된 `.agent-flow/spec.md`가 symlink면 교체하지 않고 거부한다; 가리키는 파일은 바이트 불변, 잔류 0."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    outside = sh.write(tmp_path / "outside.md", "kept\n")
+    (rp.leader / ".agent-flow").mkdir(exist_ok=True)
+    (rp.leader / sh.SPEC_PATH).symlink_to(outside)
+    rp.git("add", "-f", "--", sh.SPEC_PATH)
+    sh.commit_all(rp, "a linked spec")
+    spec = sh.write(tmp_path / "spec.md", sh.SPEC)
+    before = sh.residue(rp)
+    assert sh.start(rp, "--spec", str(spec)).returncode in (1, 2)
+    assert sh.residue(rp) == before and outside.read_text() == "kept\n"
+
+
 def test_an_edited_spec_is_kept_and_start_spec_names_a_product_way_forward(af_bin: Path, tmp_path: Path):
     """원장 #81 — 유지 — 설계 §6 v2.10.11 격리 개정: 사용자가 고친 SPEC(digest 불일치)은 그대로 두고, 그 checkout의 `start --spec`은 `rm` 없이 제품 경로를 안내한다."""
     rp = sh.setup(af_bin, tmp_path, files=PY)

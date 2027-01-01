@@ -1128,8 +1128,6 @@ fn collector_submissions_maps_all_17_branches_and_flushes_outside_lock() {
         bound_at: "t".into(),
         leader_snapshot: empty_snapshot(),
         transcript_path: None,
-        process: None,
-        succeeds: None,
     };
     let mut b_bytes = serde_json::to_vec(&b).unwrap();
     b_bytes.push(b'\n');
@@ -1740,8 +1738,6 @@ fn hook_world_unbound_total_order_and_spool_error_classification() {
         bound_at: "t".into(),
         leader_snapshot: empty_snapshot(),
         transcript_path: None,
-        process: None,
-        succeeds: None,
     };
 
     let b1 = serde_json::to_string(&mk_b(run1, 1, 1)).unwrap();
@@ -1906,8 +1902,6 @@ fn fixture_stale_ledger_read_preserves_world_snapshot_seq_under_concurrent_appen
         bound_at: "t".into(),
         leader_snapshot: empty_snapshot(),
         transcript_path: None,
-        process: None,
-        succeeds: None,
     };
     let mut b_line = serde_json::to_vec(&b).unwrap();
     b_line.push(b'\n');

@@ -3226,20 +3226,18 @@ fn continue_run_in(
                 }
                 // §21 2026-10-29: a reviewer's HOME has no login files; say
                 // which provider failed to authenticate and from which env.
-                for provider in &ran.unauthenticated {
-                    eprintln!(
-                        "review_auth: the {provider} reviewer could not authenticate — reviewers run \
-                         in an isolated HOME without login files; set {} in the environment \
-                         `af continue` runs in",
-                        af_review::launch::auth_env(provider).join(" or ")
-                    );
-                }
-                for diagnosis in ran
-                    .diagnoses
-                    .iter()
-                    .filter(|d| d.cause != crate::review_unavailable::Cause::NotAuthenticated)
-                {
-                    eprintln!("review_unavailable: {}", diagnosis.summary());
+                for diagnosis in &ran.diagnoses {
+                    if diagnosis.cause == crate::review_unavailable::Cause::NotAuthenticated {
+                        eprintln!(
+                            "review_auth: the {} reviewer could not authenticate — reviewers run \
+                             in an isolated HOME without login files; set {} in the environment \
+                             `af continue` runs in",
+                            diagnosis.reviewer,
+                            af_review::launch::auth_env(&diagnosis.reviewer).join(" or ")
+                        );
+                    } else {
+                        eprintln!("review_unavailable: {}", diagnosis.summary());
+                    }
                 }
                 let seen = if ran.busy {
                     "in_progress"

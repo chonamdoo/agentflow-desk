@@ -584,22 +584,24 @@ def test_the_exemption_is_derived_from_existing_records_and_adds_no_ledger_field
 
 
 @pytest.mark.parametrize("stage", (False, True), ids=("modified", "staged"))
-def test_a_tracked_spec_edit_passes_the_dirty_check_and_stops_at_the_workspace_guard(af_bin: Path, tmp_path: Path,
-                                                                                    stage: bool):
-    """원장 해당 없음 — 제안 auto-assemble §3.8(도출 시험의 ` M`·`M ` 경우의 한계): 커밋된 `.agent-flow/spec.md`를 고친(추적 수정 ` M`, 또는 `git add`로
-    staged `M `) leader는 더러움 검사를 지난다(같은 고정 경로 하나) — 그러나 int workspace에 이미 있는 커밋된 spec은 덮어쓰지 않는다는 기존
-    보호가 뒤에서 rc 1로 멈추고(`spec.md already exists and is never overwritten`) run은 만들어지지 않는다. 그래서 이 두 경우에는 면제된
-    run이 생기지 않아 원장 도출을 시험할 수 없다(잔류 0이 시험 대상)."""
+def test_a_tracked_spec_edit_passes_the_dirty_check_and_becomes_the_baseline(af_bin: Path, tmp_path: Path,
+                                                                            stage: bool):
+    """원장 #162 — 유지(초기 SPEC 무승인 baseline) — 제안 auto-assemble §3.8·설계 §6(개정 2027-01-02, agentflow-desk#5168): 커밋된
+    `.agent-flow/spec.md`를 고친(추적 수정 ` M`, 또는 `git add`로 staged `M `) leader는 더러움 검사를 지나고, 새로 만든 int workspace는 커밋된
+    옛 spec 대신 명시한 `--spec` 바이트를 rev 1 baseline으로 쓴다. leader의 파일은 그대로다."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     sh.write(rp.leader / SPEC_PATH, "- S1: the change works (verify: manual)\n")
     sh.commit_all(rp, "an earlier spec")
     sh.write(rp.leader / SPEC_PATH, sh.SPEC)
     if stage:
         rp.git("add", SPEC_PATH)
-    before = sh.residue(rp)
     result = sh.af(rp, "start", *_flow_args("bugfix@1"))
-    assert result.returncode == 1 and "never overwritten" in result.stdout + result.stderr, result
-    _no_residue(rp, before)
+    assert result.returncode == 0, result.stdout + result.stderr
+    body = sh.report(result)
+    assert (sh.ws_of(body) / SPEC_PATH).read_text() == sh.SPEC
+    base = sh.one(rp, body["run"], "spec.baselined")
+    assert base["artifact_digest"] == hashlib.sha256(sh.SPEC.encode()).hexdigest()
+    assert (rp.leader / SPEC_PATH).read_text() == sh.SPEC
 
 
 def test_an_oversize_spec_is_not_exempt(af_bin: Path, tmp_path: Path):

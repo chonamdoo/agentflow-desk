@@ -52,27 +52,6 @@ pub struct Binding {
     /// confirmed, never copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub process: Option<OwnerProcess>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub succeeds: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct OwnerProcess {
-    pub pid: u32,
-    pub start_time: u64,
-    pub boot: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid_ns: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OwnerLiveness {
-    Running,
-    Gone,
-    Unknown,
 }
 
 /// The controller-owned binding log of a run.
@@ -342,37 +321,11 @@ pub fn ended(records: &[Record]) -> bool {
 /// The session that owns `(run, ws)` at `attempt`: the earliest binding
 /// recorded for that attempt (the first binder under the lock wins; a later
 /// forged line cannot steal it, and ownership of a new attempt belongs to
-/// the take-over that reserved it), followed through the lines that name the
-/// owner they succeed.
+/// the take-over that reserved it).
 pub fn owner<'a>(all: &'a [Binding], run: &str, ws: &str, attempt: u64) -> Option<&'a Binding> {
-    owners(all, run, ws, attempt).pop()
-}
-
-pub fn owners<'a>(all: &'a [Binding], run: &str, ws: &str, attempt: u64) -> Vec<&'a Binding> {
-    let mine: Vec<&Binding> = all
-        .iter()
-        .filter(|b| b.run == run && b.ws == ws && b.attempt == attempt)
-        .collect();
-    let mut next = mine.iter().copied().min_by_key(|b| b.seq);
-    let mut chain = Vec::new();
-    while let Some(current) = next {
-        chain.push(current);
-        next = mine
-            .iter()
-            .copied()
-            .filter(|b| {
-                current.process.is_some() && b.seq > current.seq && b.succeeds == Some(current.seq)
-            })
-            .min_by_key(|b| b.seq);
-    }
-    chain
-}
-
-pub fn first_ws(all: &[Binding], run: &str, attempt: u64) -> Option<String> {
     all.iter()
-        .filter(|b| b.run == run && b.attempt == attempt)
+        .filter(|b| b.run == run && b.ws == ws && b.attempt == attempt)
         .min_by_key(|b| b.seq)
-        .map(|b| b.ws.clone())
 }
 
 /// Why `binding` is not live (`None` = live). `records` is `None` when the
@@ -524,8 +477,6 @@ mod tests {
                 raw_status: Default::default(),
             },
             transcript_path: None,
-            process: None,
-            succeeds: None,
         }
     }
 
@@ -609,43 +560,6 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
-
-    #[test]
-    fn ownership_follows_only_the_line_that_succeeds_an_owner_with_a_recorded_process() {
-        let root = std::env::temp_dir().join(format!("af-binding-chain-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (path, reg) = checkout(&root, "ws1");
-        let process = OwnerProcess {
-            pid: 7,
-            start_time: 9,
-            boot: "b".into(),
-            pid_ns: None,
-        };
-        let line = |session: &str, seq: u64, succeeds: Option<u64>, known: bool| Binding {
-            process: known.then(|| process.clone()),
-            succeeds,
-            ..bind(session, "ws1", &path, &reg, 1, "n", seq)
-        };
-        let sessions = |all: &[Binding]| -> Vec<String> {
-            owners(all, RUN, "ws1", 1)
-                .iter()
-                .map(|b| b.session_id.clone())
-                .collect()
-        };
-        let first = line("S1", 1, None, true);
-        let plain = line("S2", 2, None, true);
-        let next = line("S3", 3, Some(1), true);
-        let late = line("S4", 4, Some(1), true);
-        let last = line("S5", 5, Some(3), true);
-        assert_eq!(sessions(&[first.clone(), plain]), ["S1"]);
-        assert_eq!(
-            sessions(&[first, next.clone(), late, last]),
-            ["S1", "S3", "S5"]
-        );
-        assert_eq!(sessions(&[line("S1", 1, None, false), next]), ["S1"]);
-        let _ = fs::remove_dir_all(&root);
-    }
-
     #[test]
     fn the_session_attempt_is_its_own_tasks_latest_and_a_slice_never_supersedes_it() {
         // orchestrate@1 (unit brief O9): `start` reserves `_run` 1, the fan-out

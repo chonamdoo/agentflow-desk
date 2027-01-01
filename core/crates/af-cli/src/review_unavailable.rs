@@ -26,6 +26,7 @@ pub enum Cause {
     OutputWithheld,
     OutputTruncated,
     Exited,
+    LeftProcesses,
     NoVerdict,
 }
 
@@ -40,6 +41,7 @@ impl Cause {
             Cause::OutputWithheld => "output_withheld",
             Cause::OutputTruncated => "output_truncated",
             Cause::Exited => "exited",
+            Cause::LeftProcesses => "left_processes",
             Cause::NoVerdict => "no_verdict",
         }
     }
@@ -60,6 +62,29 @@ pub struct Observed<'a> {
     pub refusal: Option<&'static str>,
     pub leaked: bool,
     pub secrets: &'a [String],
+}
+
+pub fn ended_cleanly(o: &Outcome) -> bool {
+    o.exit_code == Some(0)
+        && o.signal.is_none()
+        && !o.timed_out
+        && !o.unreaped
+        && !o.escaped
+        && !o.output_truncated
+        && o.spawn_errno.is_none()
+}
+
+pub fn login_secrets(auth_json: &[u8]) -> Vec<String> {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(auth_json) else {
+        return Vec::new();
+    };
+    let tokens = doc["tokens"].as_object().into_iter().flatten();
+    tokens
+        .map(|(_, value)| value)
+        .chain([&doc["OPENAI_API_KEY"]])
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn line_with(bytes: &[u8], signature: &str) -> Option<String> {
@@ -95,8 +120,15 @@ pub fn diagnose(reviewer: &str, observed: &Observed<'_>) -> Diagnosis {
     let Some(o) = observed.outcome else {
         return of(Cause::LaunchRefused, observed.refusal.map(str::to_owned));
     };
+    let clean = ended_cleanly(o);
+    if !clean && launch::unauthenticated(reviewer, &o.stdout, &o.stderr) {
+        return of(Cause::NotAuthenticated, None);
+    }
     if observed.leaked {
         return of(Cause::OutputWithheld, None);
+    }
+    if clean {
+        return of(Cause::NoVerdict, None);
     }
     if let Some(errno) = o.spawn_errno {
         return of(Cause::LaunchRefused, Some(format!("errno {errno}")));
@@ -108,10 +140,7 @@ pub fn diagnose(reviewer: &str, observed: &Observed<'_>) -> Diagnosis {
         return of(Cause::OutputTruncated, None);
     }
     if o.exit_code == Some(0) {
-        return of(Cause::NoVerdict, None);
-    }
-    if launch::unauthenticated(reviewer, &o.stdout, &o.stderr) {
-        return of(Cause::NotAuthenticated, None);
+        return of(Cause::LeftProcesses, None);
     }
     if let Some(line) = DENIED.iter().find_map(|s| line_with(&o.stderr, s)) {
         return of(Cause::AccessDenied, Some(line));
@@ -229,6 +258,18 @@ mod tests {
         assert!(d.summary().contains("CLAUDE_CODE_OAUTH_TOKEN"));
         let d = diagnosis(&ended(3, "some review text", ""), &[]);
         assert_eq!((d.cause, d.evidence), (Cause::Exited, None));
+        for (escaped, unreaped) in [(true, false), (false, true)] {
+            let left = Outcome {
+                escaped,
+                unreaped,
+                ..ended(0, "a review of permission denied", "")
+            };
+            assert_eq!(diagnosis(&left, &[]).cause, Cause::LeftProcesses);
+        }
+        assert_eq!(
+            diagnosis(&ended(0, "Not logged in", ""), &[]).cause,
+            Cause::NoVerdict
+        );
     }
 
     #[test]
@@ -238,5 +279,11 @@ mod tests {
         let d = diagnosis(&ended(1, "", &line), std::slice::from_ref(&secret));
         assert_eq!(d.evidence.as_deref(), Some(REDACTED));
         assert!(!String::from_utf8(d.bytes()).unwrap().contains(&secret));
+    }
+
+    #[test]
+    fn the_tokens_of_a_copied_login_are_secrets() {
+        let auth = br#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"at","refresh_token":"rt"}}"#;
+        assert_eq!(login_secrets(auth), ["at", "rt"]);
     }
 }

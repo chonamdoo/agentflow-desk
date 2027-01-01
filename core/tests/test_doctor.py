@@ -29,7 +29,7 @@ import verify_helpers as vh
 
 IDS = {
     "kit.installed", "kit.moved", "kit.binary", "kit.stale_origin", "kit.records", "kit.links", "kit.asset",
-    "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
+    "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "host.reviewer_auth", "sandbox.backend",
     "sandbox.verify_network", "sandbox.managed_worker", "sandbox.macos_xcode_shim", "sandbox.macos_toolchain_rpath",
     "scope.unregistered_live_scopes", "scope.systemd_oomd_drift",
     "toolchain.pin", "toolchain.provider", "pricing.retirement", "stack.declaration", "stack.banner",
@@ -209,12 +209,18 @@ def test_doctor_reports_sandbox_backend_and_reviewer_availability(af_bin: Path, 
     ih.ok_install(af_bin, rp.leader, rp.home, "--hosts", "none", *rh.install_args(paths))
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     if probe["backend"] is not None:
-        rows = {row["subject"]: row for row in _rows(body, "host.reviewers")}
+        assert not _rows(body, "host.reviewers")
+        rows = {row["subject"]: row for row in _rows(body, "host.reviewer_auth")}
         assert set(rows) == {"claude", "codex"}
+        assert {row["severity"] for row in rows.values()} == {"info"}
         assert "CLAUDE_CODE_OAUTH_TOKEN" in rows["claude"]["fix"] and "CODEX_API_KEY" in rows["codex"]["fix"]
         ready = {"ANTHROPIC_API_KEY": "fixture", "OPENAI_API_KEY": "fixture"}
         _, body, _ = _doctor(af_bin, rp.leader, rp.home, ready)
-        assert not _rows(body, "host.reviewers")
+        assert not _rows(body, "host.reviewer_auth")
+        codex_home = tmp_path / "codex-home"
+        (codex_home / "auth.json").mkdir(parents=True)
+        _, body, _ = _doctor(af_bin, rp.leader, rp.home, {"CODEX_HOME": str(codex_home)})
+        assert "codex" in {row["subject"] for row in _rows(body, "host.reviewer_auth")}
     absent = {"AF_TEST_CONTINUE_FAULT": "sandbox_backend_absent"}
     _, body, _ = _doctor(af_bin, rp.leader, rp.home, absent)
     [backend] = _rows(body, "sandbox.backend")
