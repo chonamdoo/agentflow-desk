@@ -62,6 +62,16 @@ CHANGED_READS = {
 }
 
 SHARED_FULL_PREFIXES = ("design", "skills", "tests")
+CAPABILITY_GAP_CRATE = "af-desk-providers"
+CAPABILITY_GAP_FILTER = "providers::capability_gaps::"
+CAPABILITY_GAP_INPUTS = (
+    "tools/provider-capability-gaps.txt",
+    "server-rs/crates/af-desk-server/src/providers",
+    "server-rs/crates/af-desk-server/src/agy_account.rs",
+    "server-rs/crates/af-protocol/src/provider_login.rs",
+    "server-rs/crates/af-protocol/src/session_todos.rs",
+    "server-rs/crates/af-policy/src/providers.rs",
+)
 MOD_DECL_RE = re.compile(
     r'(?P<attrs>(?:^[ \t]*#\[[^\]]+\]\s*)*)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z0-9_]+)\s*;',
     re.MULTILINE,
@@ -1345,7 +1355,8 @@ def match_stem_tests(crates, candidates, stem):
 
 def select_server_steps(files):
     server_files = [path for path in files if covers("server-rs", path)]
-    if not server_files:
+    checks_gaps = any(covers(prefix, path) for prefix in CAPABILITY_GAP_INPUTS for path in files)
+    if not server_files and not checks_gaps:
         return {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
     crates = server_workspace()
     by_rel = sorted(((info["rel"], name) for name, info in crates.items()), key=lambda item: -len(item[0]))
@@ -1450,6 +1461,9 @@ def select_server_steps(files):
             src_stems.append((path, name, stem, matched_unit))
             continue
         unmatched.append(path)
+    if checks_gaps and CAPABILITY_GAP_CRATE in crates:
+        direct.add(CAPABILITY_GAP_CRATE)
+        lib_filters.setdefault((CAPABILITY_GAP_CRATE, ()), set()).add(CAPABILITY_GAP_FILTER)
     check_crates = set(crates) if check_all else reverse_dependents(crates, direct)
     for path, name, stem, matched_unit in src_stems:
         candidates = reverse_dependents(crates, {name})

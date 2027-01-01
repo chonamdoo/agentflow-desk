@@ -134,7 +134,7 @@ fn feature_map_cli_passes_main_bundle_json_and_self_test() {
     let self_test_stdout = String::from_utf8_lossy(&self_test.stdout);
     assert!(self_test_stdout.contains("7/7 disable-to-fail drift probes"));
     assert!(
-        self_test_stdout.contains("9/9 web-control probes"),
+        self_test_stdout.contains("10/10 web-control probes"),
         "{self_test_stdout}"
     );
 
@@ -190,6 +190,42 @@ fn reverse_check_rejects_new_unmapped_action_until_feature_map_cites_it() {
     let mapped = fx.run(&[]);
     assert!(mapped.status.success(), "stderr: {}", stderr_of(&mapped));
     assert!(stdout_of(&mapped).contains("PASS [web-controls]: testids=5 user_action=3"));
+
+    let cond_src = r#"export const C = ({ flag, dyn }: { flag: boolean; dyn: string }) => (
+  <>
+    <button data-testid={flag ? "probe-cond-a" : "probe-cond-b"} />
+    <button data-testid={flag ? "probe-cond-partial" : dyn} />
+    <span data-testid={dyn} />
+  </>
+);
+"#;
+    fx.rewrite(cond_src, "", CLEAN_BASELINE);
+    let cond_unmapped = fx.run(&["--format", "json"]);
+    assert_eq!(cond_unmapped.status.code(), Some(1));
+    let cond_json: Value = serde_json::from_slice(&cond_unmapped.stdout).expect("json");
+    let cond_web = &cond_json["webControls"];
+    assert_eq!(
+        cond_web["newUnmapped"],
+        serde_json::json!(["probe-cond-a", "probe-cond-b", "probe-cond-partial"])
+    );
+    assert_eq!(cond_web["unparsedDynamicTestids"], 2);
+
+    fx.rewrite(
+        cond_src,
+        "`testid:probe-cond-a` `testid:probe-cond-b` `testid:probe-cond-partial`\n",
+        CLEAN_BASELINE,
+    );
+    let cond_mapped = fx.run(&[]);
+    assert!(
+        cond_mapped.status.success(),
+        "stderr: {}",
+        stderr_of(&cond_mapped)
+    );
+    assert!(
+        stdout_of(&cond_mapped).contains("unparsed_dynamic=2"),
+        "{}",
+        stdout_of(&cond_mapped)
+    );
 }
 
 #[test]
