@@ -2857,13 +2857,19 @@ async fn an_approved_task_waits_for_the_worker_permission_and_goes_on_when_the_o
             ),
         )
         .await;
-    let batches = format!("/api/projects/{}/swarm/batches?state=all", desk.project_id);
-    let listed = fx.ok(Method::GET, &batches, None).await;
-    for warnings in [&plan["data"]["warnings"], &listed["batches"][0]["warnings"]] {
+    let batches = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    let proposed = fx.ok(Method::GET, &batches, None).await;
+    let all = format!("{batches}?state=all");
+    let all = fx.ok(Method::GET, &all, None).await;
+    for warnings in [
+        &plan["data"]["warnings"],
+        &proposed["batches"][0]["warnings"],
+        &all["batches"][0]["warnings"],
+    ] {
         assert_eq!(
             warnings.as_array().map(Vec::len),
             Some(1),
-            "{plan} {listed}"
+            "{plan} {proposed} {all}"
         );
         assert_eq!(warnings[0]["code"], "worker_permission");
         assert_eq!(warnings[0]["unblock"], "project_permission");

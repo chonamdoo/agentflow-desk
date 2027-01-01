@@ -334,18 +334,15 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
 
   it("shows before approval why the work would stop and one link to fix it", async () => {
     const message = "이 프로젝트에 ‘자동’ 이상 권한이 정해지지 않아 작업자가 혼자 일할 수 없어요.";
-    const client = clientWithOrchestration({
-      listBatches: vi.fn(async () => ({
-        batches: [
-          makeBatch({
-            warnings: [
-              { code: "worker_permission", message, unblock: "project_permission" },
-              { code: "reviewers_missing", message: "제공자 2곳을 준비해 주세요.", unblock: null },
-            ],
-          }),
-        ],
-      })),
-    });
+    const warnings = [
+      { code: "worker_permission", message, unblock: "project_permission" },
+      { code: "reviewers_missing", message: "제공자 2곳을 준비해 주세요.", unblock: null },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ batches: [makeBatch({ warnings })] }),
+    );
+    const { listBatches } = httpOrchestrationApi(createFetcher("http://127.0.0.1:4318"));
+    const client = clientWithOrchestration({ listBatches });
     renderWithClient(<SwarmApproval projectId="project" updatedAt="now" />, client, {
       withRouter: true,
     });

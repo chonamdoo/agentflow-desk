@@ -2948,11 +2948,12 @@ async fn run_swarm_third_task_question_journey(
                 "propose fourth three-slice batch for live third-task questions",
             );
             let approve_resp = rt_plan
-                .block_on(client.decide_swarm_batch(
+                .block_on(client.decide_shown_swarm_batch(
                     &proj_a_plan,
                     &plan_q_id,
                     &sha_q,
                     SwarmBatchDecisionAction::Approve,
+                    true,
                 ))
                 .expect("approve plan_q_id");
             assert!(
@@ -6312,11 +6313,12 @@ pub fn run() {
     assert_eq!(read_log_lines(&start_log).len(), 0);
 
     let stale_err = runtime
-        .block_on(client.decide_swarm_batch(
+        .block_on(client.decide_shown_swarm_batch(
             &proj_a,
             &plan_approve_id,
             "stale-sha-0000",
             SwarmBatchDecisionAction::Approve,
+            true,
         ))
         .expect_err("stale planSha must be rejected");
     assert!(matches!(
@@ -6327,11 +6329,12 @@ pub fn run() {
 
     let mobile_client = create_project_mobile_client(&base_url, &token, &proj_b);
     let other_project_err = runtime
-        .block_on(mobile_client.decide_swarm_batch(
+        .block_on(mobile_client.decide_shown_swarm_batch(
             &proj_a,
             &plan_approve_id,
             &sha_approve,
             SwarmBatchDecisionAction::Approve,
+            true,
         ))
         .expect_err("a phone limited to another project must not decide this plan");
     assert!(matches!(
@@ -6366,11 +6369,12 @@ pub fn run() {
     assert_eq!(read_log_lines(&start_log).len(), 0);
 
     let approve_rejected_err = runtime
-        .block_on(client.decide_swarm_batch(
+        .block_on(client.decide_shown_swarm_batch(
             &proj_a,
             &plan_reject_id,
             &sha_reject,
             SwarmBatchDecisionAction::Approve,
+            true,
         ))
         .expect_err("rejected batch can never start");
     assert!(matches!(
@@ -6407,17 +6411,19 @@ pub fn run() {
     );
     let (first_approve, second_approve) = runtime.block_on(async {
         tokio::join!(
-            client.decide_swarm_batch(
+            client.decide_shown_swarm_batch(
                 &approve_req.project_id,
                 &approve_req.batch_id,
                 &approve_req.plan_sha,
                 approve_req.action,
+                true,
             ),
-            client.decide_swarm_batch(
+            client.decide_shown_swarm_batch(
                 &approve_req.project_id,
                 &approve_req.batch_id,
                 &approve_req.plan_sha,
                 approve_req.action,
+                true,
             ),
         )
     });
@@ -6490,11 +6496,12 @@ pub fn run() {
     );
 
     let dup_approve_err = runtime
-        .block_on(client.decide_swarm_batch(
+        .block_on(client.decide_shown_swarm_batch(
             &proj_a,
             &plan_approve_id,
             &sha_approve,
             SwarmBatchDecisionAction::Approve,
+            true,
         ))
         .expect_err("duplicate approve must fail");
     assert!(matches!(

@@ -3039,7 +3039,8 @@ pub async fn handle(
                 let clamped = af_desk_db::clamp_page_limit(limit);
                 let result = run_db(ctx.db, move |db| {
                     Registry::aliases(db)?.storage_id(&mut id);
-                    db.proposed_pm_batches(&id)?
+                    let batches = db
+                        .proposed_pm_batches(&id)?
                         .into_iter()
                         .take(clamped)
                         .map(|plan| {
@@ -3052,16 +3053,30 @@ pub async fn handle(
                                 "slices": body["slices"]
                             }))
                         })
-                        .collect::<Result<Vec<_>, DbError>>()
+                        .collect::<Result<Vec<_>, DbError>>()?;
+                    Ok((id, batches))
                 })
                 .await;
                 return Some(match result {
-                    Ok(batches) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({"batches": batches}),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok((id, mut batches)) => {
+                        for batch in &mut batches {
+                            let warnings =
+                                crate::orchestration::pm_work_block::proposed_plan_warnings(
+                                    ctx.db,
+                                    ctx.data_dir,
+                                    &id,
+                                    &batch["slices"],
+                                )
+                                .await;
+                            batch["warnings"] = json!(warnings);
+                        }
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({"batches": batches}),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }

@@ -5,9 +5,12 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_protocol::policy::{PolicyDenyReason, StopInput};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use super::pm_mcp::PmPlanSlice;
+use super::pm_runtime::check_providers;
 use crate::features::af_cli::attach_plan::{
     AttachSkipReason, exec_args_has_non_interactive_permission,
 };
@@ -151,6 +154,16 @@ pub fn attach_block(blocked: &BlockedRun, provider_id: &str) -> WorkBlock {
         text,
         unblock,
     }
+}
+
+pub async fn proposed_plan_warnings(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_id: &str,
+    slices: &Value,
+) -> Vec<Value> {
+    let slices = Vec::<PmPlanSlice>::deserialize(slices).unwrap_or_default();
+    plan_warnings(db, data_dir, project_id, &check_providers(&slices)).await
 }
 
 pub async fn plan_warnings(
