@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 const PLUGIN_NAME: &str = "desk-ask-first";
 const PLUGIN_DIR: &str = "grok-ask-first";
 const SHELL_TOOL: &str = "^Bash$";
-const OTHER_ASKED_TOOLS: &str = "^(Edit|Write|Delete|WebFetch|Task|mcp__.*)$";
+const OTHER_ASKED_TOOLS: &str = "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$";
 const PLAIN_READ_COMMAND: &str = concat!(
     r#""cwd":"([^"]*)","workspaceRoot":"\1",.*"#,
     r#""toolName":"run_terminal_command","toolUseId":"[^"]*","toolInput":\{"command":"#,

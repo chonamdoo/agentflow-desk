@@ -272,7 +272,6 @@ struct GrokTurn<F> {
     running_prompt: Option<u64>,
     answers: Answers,
     usage_is_partial: bool,
-    went_silent: bool,
 }
 
 impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
@@ -286,7 +285,6 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             running_prompt: None,
             answers: Answers::default(),
             usage_is_partial: false,
-            went_silent: false,
         }
     }
 
@@ -553,14 +551,6 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         }
     }
 
-    fn silent_too_long(&mut self) -> AcpFailure {
-        self.went_silent = true;
-        AcpFailure::Protocol(format!(
-            "{LABEL} 응답이 {}초 동안 출력 없이 멈췄습니다",
-            inactivity_timeout_duration().as_secs()
-        ))
-    }
-
     async fn keep_answer(&mut self, tracker: Option<&CliProcessTracker>) {
         self.take_answer();
         if let Some(tracker) = tracker
@@ -795,7 +785,7 @@ where
 {
     loop {
         match next_frame(conn, turn, inactivity_timeout_duration()).await? {
-            Frame::Silent => return Err(turn.silent_too_long()),
+            Frame::Silent => return Err(silent_too_long()),
             Frame::Approval(settled) => {
                 let outcome = turn.settle_approval(&settled);
                 send_permission(conn, turn, &settled.request_id, &outcome).await?;
@@ -1010,7 +1000,7 @@ where
             frame => frame?,
         };
         match frame {
-            Frame::Silent if busy => return Err(turn.silent_too_long()),
+            Frame::Silent if busy => return Err(silent_too_long()),
             Frame::Silent => break,
             Frame::Approval(settled) => {
                 let outcome = turn.settle_approval(&settled);
@@ -1088,6 +1078,13 @@ where
     }
 }
 
+fn silent_too_long() -> AcpFailure {
+    AcpFailure::Silent(format!(
+        "{LABEL} 응답이 {}초 동안 출력 없이 멈췄습니다",
+        inactivity_timeout_duration().as_secs()
+    ))
+}
+
 fn classify(
     failure: &AcpFailure,
     provider: SupportedProvider,
@@ -1149,7 +1146,9 @@ fn classify(
             "cli_failed",
             format!("{LABEL} CLI가 응답을 끝내기 전에 종료되었습니다"),
         ),
-        AcpFailure::Protocol(message) => CliTurnError::new("cli_failed", message.clone()),
+        AcpFailure::Silent(message) | AcpFailure::Protocol(message) => {
+            CliTurnError::new("cli_failed", message.clone())
+        }
         AcpFailure::Io(err) => CliTurnError::new(
             "cli_failed",
             format!("{LABEL} CLI 출력을 읽지 못했습니다: {err}"),
@@ -1162,8 +1161,8 @@ fn classify(
 
 async fn watch_child_groups(groups: &mut DescendantGroups) {
     loop {
-        tokio::time::sleep(CHILD_GROUP_CHECK_INTERVAL).await;
         groups.refresh().await;
+        tokio::time::sleep(CHILD_GROUP_CHECK_INTERVAL).await;
     }
 }
 
@@ -1177,6 +1176,7 @@ async fn end_process(
         .await
         .is_ok();
     let hold = if exited {
+        groups.root_ended();
         grace / 2
     } else {
         groups.refresh().await;
@@ -1310,7 +1310,10 @@ where
     end_process(&mut child, child_pgid, groups, reap_grace).await;
     pgid_guard.disarm();
     clear_spawned_cli_process_if_gone(tracked_process).await;
-    if turn.went_silent || matches!(outcome, Err(TurnInterrupt::TimedOut)) {
+    if matches!(
+        outcome,
+        Ok(Err(Stop::Agent(AcpFailure::Silent(_)))) | Err(TurnInterrupt::TimedOut)
+    ) {
         turn.keep_answer(turn_request.cli_process_tracker.as_ref())
             .await;
     }
@@ -1411,7 +1414,7 @@ mod tests {
                 },
                 {
                     "name": "plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]",
-                    "matcher": "^(Edit|Write|Delete|WebFetch|Task|mcp__.*)$",
+                    "matcher": "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$",
                     "disabled": !ours_is_on,
                 },
             ]);
@@ -1887,8 +1890,7 @@ mod tests {
                 .await;
         };
         let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
-        assert!(stop.is_err());
-        assert!(turn.went_silent);
+        assert!(matches!(stop, Err(Stop::Agent(AcpFailure::Silent(_)))));
         let kept = Arc::new(KeptAnswer::default());
         turn.keep_answer(Some(&CliProcessTracker::new(kept.clone())))
             .await;

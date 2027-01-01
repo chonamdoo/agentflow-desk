@@ -238,6 +238,7 @@ enum AcpFailure {
         reason: AgyIdentityBlockReason,
     },
     Exited,
+    Silent(String),
     Protocol(String),
     Io(std::io::Error),
 }
@@ -283,7 +284,7 @@ impl AcpFailure {
                     format!("agy acp 프로세스가 응답 전에 종료되었습니다: {tail}")
                 }
             }
-            Self::Protocol(message) => message.clone(),
+            Self::Silent(message) | Self::Protocol(message) => message.clone(),
             Self::Io(err) => format!("agy acp 통신 오류: {err}"),
         }
     }

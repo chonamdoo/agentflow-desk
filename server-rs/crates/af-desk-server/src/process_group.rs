@@ -199,9 +199,16 @@ async fn list_processes() -> Option<Vec<ProcessRow>> {
 }
 
 #[derive(Debug)]
+enum RootProcess {
+    NotSeen,
+    Started(String),
+    Ended,
+}
+
+#[derive(Debug)]
 pub struct DescendantGroups {
     root: u32,
-    root_started: Option<String>,
+    root_process: RootProcess,
     members: BTreeMap<u32, BTreeSet<(u32, String)>>,
 }
 
@@ -209,9 +216,13 @@ impl DescendantGroups {
     pub fn of(root: u32) -> Self {
         Self {
             root,
-            root_started: None,
+            root_process: RootProcess::NotSeen,
             members: BTreeMap::new(),
         }
+    }
+
+    pub fn root_ended(&mut self) {
+        self.root_process = RootProcess::Ended;
     }
 
     pub async fn refresh(&mut self) -> bool {
@@ -238,15 +249,15 @@ impl DescendantGroups {
         let root_now = rows
             .iter()
             .find(|row| row.pid == self.root && !row.ended && is_safe_child_pgid(row.pid));
-        let Some(root_now) = root_now else {
-            return;
-        };
-        if self
-            .root_started
-            .get_or_insert_with(|| root_now.started.clone())
-            != &root_now.started
-        {
-            return;
+        match (&self.root_process, root_now) {
+            (RootProcess::NotSeen, Some(now)) => {
+                self.root_process = RootProcess::Started(now.started.clone());
+            }
+            (RootProcess::Started(started), Some(now)) if *started == now.started => {}
+            _ => {
+                self.root_process = RootProcess::Ended;
+                return;
+            }
         }
         let mut family = BTreeSet::from([self.root]);
         loop {
@@ -401,5 +412,15 @@ mod tests {
         assert_eq!(owned_after(root_gone), [902]);
         let numbers_reused = "900 1 900 S tue 9\n906 900 906 S tue 9\n902 1 902 S tue 9\n";
         assert!(owned_after(numbers_reused).is_empty());
+    }
+
+    #[test]
+    fn a_root_that_ended_before_it_was_seen_is_not_taken_from_a_reused_number() {
+        let reused = "900 1 900 S tue 9\n906 900 906 S tue 9\n";
+        let rows: Vec<_> = reused.lines().filter_map(parse_process_row).collect();
+        let mut groups = DescendantGroups::of(900);
+        groups.root_ended();
+        groups.absorb(&rows);
+        assert!(groups.members.is_empty());
     }
 }

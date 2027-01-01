@@ -1627,7 +1627,7 @@ def ask(rid, requester, kind, title, raw, meta={}):
     return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId", "closed")
 
 ON = [{"name": "plugin/desk-ask-first/", "matcher": matcher, "disabled": False}
-    for matcher in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|mcp__.*)$")]
+    for matcher in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$")]
 if "--no-memory" not in sys.argv:
     sys.exit(0)
 for raw in sys.stdin:
