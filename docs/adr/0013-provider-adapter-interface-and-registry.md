@@ -157,6 +157,8 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | 능력 | 닫힘의 뜻 |
 | --- | --- |
 | 참·거짓 값(`images`, `hooks`, 계정 능력 등) | `false` |
+| `text_only_one_shot` | `false`. 답 글을 해석해 쓰는 짧은 호출(후속 제안, 인수인계 요약, QA 요약)을 부르지 못한다 |
+| `display_text` | `text_only_one_shot`이 `false`이고 `display_only_text`도 `None`이다. 화면에 보일 짧은 글(대화 제목, 알림 요약, 개인 초안)도 만들지 못한다(`ADR-0028` §2.7) |
 | `forbids_supervised_mutating_mcp` | `true`. 승인을 물을 수 없어 쓰는 MCP를 막은 상태다. 막는 규칙은 승인이 될 때까지 그대로 둔다 |
 | `room_routing` | `DeskMcpTools`가 아니다. 꼬리표 방식에는 방의 지난 글을 찾는 도구가 없다 |
 | `live_todo_stream`, `live_subagent_stream` | `Unsupported` |
@@ -185,6 +187,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `native_availability`, `capture_kind`, `can_disable_native` | CLI가 만드는 할 일의 모양이다. 화면에 보이는지는 `live_todo_stream`으로 본다 |
 | `subagent_format`, `override_store`, `af_worker`, `cli_update` | 각각 `skills.subagent_dir`, `skill_switches`, `af_coding_delegation`, `latest_version_check`를 구현하는 값이다 |
 | `extra_user_dirs`, `user_command_dirs`, `project_command_dirs` | 그 CLI가 더 읽는 폴더의 위치다 |
+| `display_only_text` | `text_only_one_shot`을 구현하는 값이다(화면 표시 전용 짧은 글의 추론 강도). 닫힘 여부는 `text_only_one_shot`으로 본다 |
 | `teammate_approval_limit` | CLI가 팀원의 승인을 기다리는 시간이다. 승인 기능이 있는지를 뜻하지 않는다. 값이 없으면 Desk의 승인 기한만 쓴다(`#5056`) |
 | `handoff_on_resume`, `sdk_required`, 그 밖의 이름·로그인·격리·전송 값 | CLI를 다루는 방법을 적은 값이다 |
 

@@ -9,7 +9,7 @@ use af_desk_db::DbError;
 use af_desk_db::models::{SessionRecord, TurnRecord};
 use af_desk_db::worktree_claims::{CreatedWorktree, is_registered_fingerprint};
 use af_desk_db::write::new_uuid;
-use af_desk_db::write_sessions::TurnOrigin;
+use af_desk_db::write_sessions::{TurnOrigin, derive_first_line_title};
 use af_desk_db::{DeskDb, is_provider_disabled, read_disabled_providers};
 use af_redact::{SecretVerdict, inspect_text_for_persistence, redact_sensitive_text_untruncated};
 use bytes::Bytes;
@@ -488,12 +488,6 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
     let edited_paths = p.edited_paths;
     let extra_user_text = p.extra_user_text;
     let install_token = p.install_token;
-    let title = source
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&source.purpose);
     let model_suffix = source
         .model
         .as_deref()
@@ -506,44 +500,6 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
     } else {
         ""
     };
-
-    let mut head_lines = vec![
-        match kind {
-            DerivedKind::Handoff => format!(
-                "You are taking over a coding task from another Nara session, \"{}\" ({source_provider_name}{model_suffix}). You don't have its conversation: this brief is what it did.",
-                one_line(title)
-            ),
-            DerivedKind::Review => format!(
-                "You are reviewing changes from another Nara session, \"{}\" ({source_provider_name}{model_suffix}), with read-only permissions. You don't have its conversation: this brief is what it did.",
-                one_line(title)
-            ),
-        },
-        format!(
-            "Its code is already in this worktree: your branch starts from its branch `{source_branch}`{changes_note}. Work here only, not in its folder (`{}`).",
-            source_workdir.display()
-        ),
-    ];
-    if let Some(issue) = source.issue.as_ref()
-        && let Some(num) = issue.get("number").and_then(Value::as_i64)
-    {
-        let ititle = issue
-            .get("title")
-            .and_then(Value::as_str)
-            .map(one_line)
-            .unwrap_or_default();
-        let url = issue.get("url").and_then(Value::as_str).unwrap_or("");
-        head_lines.push(format!("Issue: #{num} {ititle} ({url})"));
-    }
-    let non_user = source
-        .started_by
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("user")
-        != "user";
-    if source.issue.is_some() || non_user {
-        head_lines.push(UNTRUSTED_INPUT_GUARD.to_string());
-    }
-    let head = head_lines.join("\n");
 
     let mut requests = Vec::new();
     let mut last_reply: Option<String> = None;
@@ -576,6 +532,49 @@ fn build_derived_brief(p: DerivedBriefParams<'_>) -> String {
             last_reply = Some(sanitize_redacted_text(text, install_token));
         }
     }
+
+    let work_name = requests
+        .first()
+        .and_then(|text| derive_first_line_title(text))
+        .unwrap_or_else(|| source.purpose.clone());
+
+    let mut head_lines = vec![
+        match kind {
+            DerivedKind::Handoff => format!(
+                "You are taking over a coding task from another Nara session, \"{}\" ({source_provider_name}{model_suffix}). You don't have its conversation: this brief is what it did.",
+                one_line(&work_name)
+            ),
+            DerivedKind::Review => format!(
+                "You are reviewing changes from another Nara session, \"{}\" ({source_provider_name}{model_suffix}), with read-only permissions. You don't have its conversation: this brief is what it did.",
+                one_line(&work_name)
+            ),
+        },
+        format!(
+            "Its code is already in this worktree: your branch starts from its branch `{source_branch}`{changes_note}. Work here only, not in its folder (`{}`).",
+            source_workdir.display()
+        ),
+    ];
+    if let Some(issue) = source.issue.as_ref()
+        && let Some(num) = issue.get("number").and_then(Value::as_i64)
+    {
+        let ititle = issue
+            .get("title")
+            .and_then(Value::as_str)
+            .map(one_line)
+            .unwrap_or_default();
+        let url = issue.get("url").and_then(Value::as_str).unwrap_or("");
+        head_lines.push(format!("Issue: #{num} {ititle} ({url})"));
+    }
+    let non_user = source
+        .started_by
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("user")
+        != "user";
+    if source.issue.is_some() || non_user {
+        head_lines.push(UNTRUSTED_INPUT_GUARD.to_string());
+    }
+    let head = head_lines.join("\n");
 
     let mut sections = Vec::new();
     if let Some(first) = requests.first() {

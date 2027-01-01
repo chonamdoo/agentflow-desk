@@ -290,6 +290,9 @@ describe("CompletionCheckCard & timeline deduplication (#2547)", () => {
         outputTokens: 0,
         cacheReadTokens: 0,
         cacheWriteTokens: 0,
+        displayOutputTokens: 0,
+        totalTokens: 0,
+        unknownTokenTurns: 0,
         costUsd: 0,
         costStatus: "unknown",
         usageStatus: "no_data",
@@ -339,6 +342,9 @@ describe("CompletionCheckCard & timeline deduplication (#2547)", () => {
         outputTokens: 1000,
         cacheReadTokens: 500,
         cacheWriteTokens: 250,
+        displayOutputTokens: 1000,
+        totalTokens: 10_750,
+        unknownTokenTurns: 0,
         costUsd: 0,
       },
       completionChecks: {
@@ -351,13 +357,16 @@ describe("CompletionCheckCard & timeline deduplication (#2547)", () => {
           outputTokens: 1000,
           cacheReadTokens: 500,
           cacheWriteTokens: 250,
+          displayOutputTokens: 3000,
+          totalTokens: 12_750,
+          unknownTokenTurns: 0,
           costUsd: 0,
         },
       },
     });
     await waitFor(() => {
       expect(screen.getByTestId("completion-check-usage").textContent).toBe(
-        "이 대화의 자동 턴 전체 사용량: 10,750 tok",
+        "이 대화의 자동 턴 전체 사용량: 12,750 tok",
       );
     });
     vTokens.unmount();

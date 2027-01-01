@@ -885,4 +885,47 @@ fn usage_report_preserves_account_daily_dates_and_avoids_double_counting() {
     assert_eq!(alias_report.totals.total_tokens, 200);
     assert_eq!(alias_report.by_account.len(), 1);
     assert_eq!(alias_report.by_account[0].account_id, "default:claude");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-cost-only".to_string(),
+        turn_id: "t-cost-only".to_string(),
+        thread_id: "th-cost-only".to_string(),
+        provider: "claude".to_string(),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        reported_cost_usd: Some(0.25),
+        ts: Some("2026-12-05T03:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record cost without tokens");
+    let cost_only_report = db
+        .usage_report_with_filters("2026-12-05", "2026-12-05", 0, UsageReportFilters::default())
+        .expect("cost only report");
+    assert_eq!(cost_only_report.totals.total_tokens, 0);
+    assert_eq!(cost_only_report.totals.unknown_token_turns, 1);
+    assert_eq!(cost_only_report.top_sessions[0].unknown_token_turns, 1);
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-reasoning-outside".to_string(),
+        turn_id: "t-reasoning-outside".to_string(),
+        thread_id: "th-reasoning-outside".to_string(),
+        provider: "openai-responses".to_string(),
+        model: "gpt-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 1_000,
+        output_tokens: 500,
+        reasoning_tokens: 300,
+        ts: Some("2026-12-06T03:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record reasoning outside output");
+    let outside_totals = db
+        .usage_report_with_filters("2026-12-06", "2026-12-06", 0, UsageReportFilters::default())
+        .expect("reasoning outside report")
+        .totals;
+    assert_eq!(outside_totals.output_tokens, 500);
+    assert_eq!(outside_totals.display_output_tokens, 800);
+    assert_eq!(outside_totals.total_tokens, 1_800);
 }

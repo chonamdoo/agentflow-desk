@@ -2053,6 +2053,10 @@ gates:
   - **영속 `hostId`.** 서버는 `resolve_environment_id(data_dir, instance_id)`(`env-<해시>` 형식)를 `hostId`로 고정해 재시작과 모바일 페어링에서 같은 컴퓨터를 가리킨다. `hostId` 필터가 현재 서버와 다르면 `200`과 함께 `totals.turns = 0`, `usageStatus = "no_data"`, 빈 5개 `series` 키, 빈 `accountSeries`/`byAccount`/`dailyByAccount`, 요청 `query.hostId`, 서버 `hostId`를 반환한다.
   - **일별·계정별 집계.** `GET /api/usage/report`는 `hostId`·`accountId` 필터를 지원하고 `hostId`, `query.hostId`, `query.accountId`, `byAccount`, `dailyByAccount`, `accountSeries`, `topSessions[].accountId`를 반환한다. `GET`/`POST /api/usage/breakdown`은 `hostId`·`accountId` 필터와 `groupBy: "account"`(별칭 `by_account`), `groupBy: "account_day"`(별칭 `by_account_day`)를 지원한다. 등록 계정과 일치하지 않는 호스트 별칭(`default`, `host`, `default:<alias>`, `host:<alias>`, 등록된 `legacy_account_aliases`)은 표준 호스트 ID로 정규화한다.
   - **한도 출처와 공유 풀.** `GET /api/usage/limits`(및 `headroom=new_task`)는 최상위 `hostId`(없을 때 생략), 각 창과 요약 항목의 `hostId`, `quotaOrigin`(`measured` | `shared` | `stale` | `zero` | `unknown`), `quotaScope`(`account` | `shared_host` | `shared_account_pool` | `unknown`), `sharedPoolId`, `sharedAccountCount`(요약 항목), `remainingIsZero`를 반환한다. `quotaScope`·`sharedPoolId`는 풀 소속(호스트 로그인·`host_default`·`host_shared`·검증된 동일 `(subject, org)`를 하나로 병합)을 나타내며, 수치를 계정 수로 나누거나 복제하지 않는다. `quotaOrigin`은 미검증(`unknown`) → 만료/오래됨/잘못된 시각(`stale`) → 실측 `0.0%`(`zero`) → 신선한 공유 풀 실측(`shared`) → 신선한 단독 실측(`measured`) 순으로 판정한다. 창 판정과 요약 판정은 같은 시각·미측정 활성 제한(`limited`/`restricted` + `used_percent_at < observed_at`) 규칙을 쓴다. `remainingIsZero`는 신선한 실측이 `0.0%`일 때만 `true`, `0.4%`처럼 `0`으로 반올림된 양수는 `false`, 미측정·만료·오래됨은 `null`이다.
+- **보여 줄 출력 값과 모르는 토큰 (`#5097`).** 서버가 계산하고 화면은 그대로 보여 준다. 화면은 제공자 이름을 비교하거나 합계를 다시 계산하지 않는다.
+  - **`displayOutputTokens`.** 사용량 `totals`(보고서, 묶음, 대화, 프로젝트)에 싣는다. 생각 토큰이 `outputTokens` 밖에 있는 기록에서만 생각 토큰을 더한 값이다. 그래서 `inputTokens + cacheReadTokens + cacheWriteTokens + displayOutputTokens`는 언제나 `totalTokens`다. `outputTokens`와 `reasoningTokens`의 뜻은 바뀌지 않는다.
+  - **`unknownTokenTurns`.** 토큰 수를 받지 못한 턴 수다(`usage_ledger.tokens_observed = 0`). `totals`와 `series`, `accountSeries`, `topSessions`, `afRuns`, `afTasks`, `afRunSummary`에 싣는다. 이 값이 0보다 크고 토큰 합계가 0이면 화면은 `0`이 아니라 `모름`으로 적는다. 제공자가 0이라고 알려 준 턴은 세지 않는다. 이 열이 생기기 전의 기록은 받은 것으로 본다.
+  - **예전 서버.** 두 값을 보내지 않는 서버에 연결한 Mac은 `outputTokens`를 보여 주고 모르는 턴을 0으로 센다. CSV 내보내기의 열은 바뀌지 않는다.
 - **공유 기능의 범위.** 한 사용자의 구독을 여러 사용자에게 내보내는 기능(초대, 팀 공유, 공용 호스트의 대리 실행)은 API 키 인증 바인딩에서만 켠다. 직접 API 런타임 바인딩은 이 예외에 들어가지 않는다. 직접 API의 다중 사용자 공유(운영자 키를 여러 사용자가 쓰는 경우 포함)는 별도 사용자 결정 전까지 닫혀 있다.
 - **계정 전환 및 구독 자동 순환 전면 금지 (`#1981`, `#1982`).** 같은 프로바이더(`claude`, `codex`, `agy` 및 능력 표로 등록된 구독 CLI)의 구독 계정 사이 자동 전환·자동 순환과 사용자 동의 없는 API 과금 경로 대체는 세션·1:1 봇·룸·워크플로·루틴·자동화·예약·재시도 전 경로에서 **예외 없이 금지**한다(2026-12-06 `s26-7-amendment`의 프로바이더별 opt-in 자동 전환 예외는 이 개정으로 폐기하고 이력으로만 보존한다).
   - **한도·인증 실패 시 동작:** 구독 한도 도달이나 인증 실패 시 요청을 즉시 멈춘다. 다른 구독 계정이나 API 과금 경로로 자동 재전송하지 않는다(대체 CLI 실행 `0`건, 다른 계정 원문 전달 `0`건). 화면에는 공급자 초기화 시각(`resetsAt`, 미확인 시 미제공 표기)과 **같은 계정**에서의 재시도 또는 새 대화의 수동 계정 선택만 안내한다.
@@ -2229,7 +2233,7 @@ gates:
 - **모델별 사용 한도 선택적 강등 및 요청/관측 모델 보존 (G4 1단계, `#428`).** 같은 계정 안의 모델 강등(`settings.providers.accountFailover.<provider>.autoDowngradeModelOnLimit`, 기본값 `false` Class A 영구 OFF; 허용 목록 `fallbackModels`, 기본 `[]`, 최대 `8`개 공백·제어문자 없는 비어 있지 않은 모델 식별자; 원래 1단계 범위 `session_runner.rs` 전용)은 `#649`(§30.4)에서 "대체 금지"와 맞추어 `false`로 고정했고 `#1982`로 `autoSwitchOnLimit` 구독 계정 자동 전환도 전면 금지한다. 이에 따라 `provider.failover` 이벤트는 신규 발행을 중단하되 과거 기록 재생·스키마 호환은 유지하며, 요청/관측 모델 분리 기록 규칙(`provider.model_telemetry`·`provider.limit_reached`에 `modelRequested`와 CLI가 실제로 보고한 `modelObserved`, 미관측 시 `null` 유지 및 요청·실행 모델 위조 금지)은 그대로 유지한다.
 - **스킬 전달 기록 (#4781).** `provider.model_telemetry`의 선택 필드 `skillObservation`(schema 1)은 같은 턴의 `attempts`에 시도 순서·사유·결과, 재개·압축, 프롬프트 전송·잘림, 전달 방식과 확인된 목록·본문·참고 파일 응답을 구분해 담는다. 실제 호출 전 시작 실패·취소 시에도 해당 이벤트에 실패 또는 취소를 기록하고 실행·관측 모델을 채우지 않는다. 취소 전 이루어진 전송은 유지한다. 준비만 하고 실행하지 않은 재시도는 직전 실행의 결과를 덮지 않는다. 목록 조회만으로 본문 전달로 보지 않는다. 인라인 전송은 모델의 열람 확인이 아니며, 잘림은 프롬프트 단위로 명시한다. 읽음을 입증할 수 없을 때는 `workerReadConfirmed: false`, `workerReadStatus: "unobservable"`로 기록한다. 관측 필드에는 본문·원문 경로·인증 정보·모델의 내부 추론을 넣지 않는다. `#4900`이 추가한 카탈로그 요약의 출처·버전·바이트·해시·승인 버전(`approvalVersion`)은 허용된 전달(`Allowed`의 `Read`/`Delivered` 및 `body_status == delivered`/`reference_status == delivered`)에서만 남긴다. 오프라인 평가 도구(`#4901`, `skill_eval/ablation.rs`)의 결과는 런타임 스킬 근거로 섞지 않는다. PM 작업별 조회 투영은 §54.8을 따른다.
 - **`provider.model_telemetry` 선택적 지연 측정 필드 (D18 P2).** 기존 필드를 바꾸지 않고 선택적으로 `invocationId`(문자열), `parentInvocationId`(문자열, 없을 때 생략), `latency` 객체를 추가할 수 있다. `latency`는 `totalMs`(필수 정수)와 선택적 `queueWaitMs`(대기열 진입 `turns.started_at`부터 시작까지, 음수면 `0`으로 고정)·`workspaceWaitMs`·`promptAssemblyMs`·`spawnMs`·`firstOutputMs`(첫 출력 신호 즉시 기록)·`executionMs`(재시도·전환·강등 포함, 사후 체크포인트 이전 경계)로 구성하며, 값이 없는 필드는 생략한다.
-- **실행 방식 (`agy`).** `agy` 실행 파일은 수정하지 않고 공식 인터페이스로만 부른다. `agy`의 로그인 파일, 키체인 항목, 토큰을 읽거나 옮기거나 복사하지 않는다. `agy`를 도구 없는 모델로 부려 응답 글을 다음 실행으로 해석하는 경로를 두지 않는다. `claude`, `codex`의 응답 태그 경로(`BotRouting::ResponseTags`, ADR-0011)는 이 항목의 대상이 아니다.
+- **실행 방식 (`agy`).** `agy` 실행 파일은 수정하지 않고 공식 인터페이스로만 부른다. `agy`의 로그인 파일, 키체인 항목, 토큰을 읽거나 옮기거나 복사하지 않는다. `agy`를 도구 없는 모델로 부려 응답 글을 다음 실행으로 해석하는 경로를 두지 않는다. 예외로 화면에 보일 짧은 글(대화 제목, 알림 요약, 개인 초안)만 도구 없이 한 번 물어 받을 수 있고, 그 글은 다음 실행·위임·봇을 정하거나 다음 턴의 지시문에 들어가지 않는다(`ADR-0028` §2.7, `#4943`). `claude`, `codex`의 응답 태그 경로(`BotRouting::ResponseTags`, ADR-0011)는 이 항목의 대상이 아니다.
 - **범위.** 이 절은 Desk가 띄우는 프로바이더 턴(세션, 봇, 룸, 워크플로, 루틴, 자동화, 예약, 재시도) 전부에 적용한다. `af` 코딩 워커와 리뷰어의 실행과 호출자 규칙(§3.4, §5.3) 및 같은 프로바이더 복수 계정의 단일 독립 리뷰어 계산(§15.2)은 이 절로 바뀌지 않는다. 소유자 전용, 공유 기능의 범위, 구독 자동 전환 전면 금지와 신원·격리 경계는 `agy`만이 아니라 `authMode: "host_cli_login"`(DB `subscription_cli`)으로 도는 구독 프로바이더 전부에 적용하며, API 키·직접 API(§26.6)·로컬 모델에 구독 정책을 임의로 확장하지 않는다. 실행 방식(`agy acp` 단일 경로, 응답 태그 금지)은 `agy`에만 적용한다(사람 결정 5, 설계 노트 §8의 T3). 이 절의 불변식(소유자 전용, 구독 계정 자동 전환·순환 전면 금지 및 구형 opt-in 무효화, 신원·격리 검증, 자격 증명·CLI 파일 비접근, 기기 권한 차단, `af` 제외)은 영구 코어(Class A)이며, 2026-12-06 `s26-7-amendment`에서 도입했던 Class B `B9` 자동 백업 순환 하네스는 `ADR-0028` §4의 약관·정책 차단 조건에 따라 `#1982`에서 폐기(Unship)한다.
 - **Supervised 세션 도구 단위 실시간 승인 (G1, `#427`).** Desk `Supervised` 세션은 Claude(`--input-format stream-json --permission-prompt-tool stdio`, `--settings`의 `permissions.ask`와 기존 `permissions.deny` 병행)와 `agy` ACP(`session/request_permission`, `allow_once`만 허용·`allow_always` 금지) 모두에서 실시간 사람 승인 관문을 거치며 다음 Class A 영구 불변식을 지킨다: (1) **기본 거절(W6):** 브로커 부재·입력 오류·DB 오류·무응답 기한 만료(`status = "expired"`, `decision = "deny"`)·턴 중단 시 항상 거절(fail-closed)하며 기본값을 허용으로 두지 않는다. (2) **하드 deny 우선(`deny -> ask -> allow`):** 민감 자격·시스템 경로(`~/.ssh`, `~/.aws`, `.credentials.json`, `/etc/*` 등)·상위 경로 탈출(`..`)·심볼릭 링크 탈출은 승인 카드를 띄우기 전에 즉시 거절한다. (3) **`action_hash` 단일 사용 CAS:** 각 요청은 `(sessionId, turnId, provider, requestId, toolName, canonical(toolInput))`의 64자 SHA-256 `action_hash`로 `session_tool_approvals` 표(§9 금지 이름 0건)에 묶이며, 결정(`POST /api/sessions/:id/tool-approvals/:approvalId/decision`)과 실행 직전 소비(`status = "consumed"`, `consumed_at`) 모두 `IMMEDIATE` 트랜잭션 단일 사용 CAS로 검증해 변조(`409 approval_action_hash_mismatch`)와 재사용(`409 approval_already_decided`·소비 실패)을 차단한다. (4) **모바일 위험도 필터(W11)와 이벤트:** `mobile:readonly`는 조회만 가능하고 결정을 내릴 수 없으며(`403`), `mobile:standard`는 모든 위험도를 거절할 수 있으나 승인은 `low`·`medium`까지만 허용한다(`high`·`critical` 승인 시 `403 mobile_tool_risk_blocked`, 로컬 `desktop_owner`·`ssh_attach` 승인 필요). 요청·확정 시 `session.tool_approval.requested`와 `session.tool_approval.resolved` 이벤트를 발행한다. `codex`는 단발 `codex exec --json` 경로를 쓰므로 `claude`·`agy`와 같은 실시간 사람 승인 질문 경로가 없으며, 대화형 `supervised` 세션은 §30.5에 따라 읽기 전용 샌드박스·`approval_policy="never"`·변경형 외부 MCP 제외로 실행한다(`#676`).
 
@@ -3272,14 +3276,14 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **`agy`의 `phase`와 `KILLED`는 쓰지 않는다.** `phase`만으로 끝을 판단하지 않는다. `phase`는 끝나도 `RUNNING`이고, 리더는 일을 마친 팀원도 `KILLED`로 바꾼다. 마지막 답이 있으면 완료다. 강제로 끝난 뒤에는 `members.json`의 `wake_mode`도 계속 `working`이라 일하는 중이나 끝의 근거로 쓰지 않는다.
 - **종료 이유만으로 성공이라고 하지 않는다.** 팀 명령을 보낸 턴에서 본 팀원이 0명이면 `팀원 없이 끝났어요.`를 보이고 팀 결과로 적지 않는다. `agy`는 팀을 만들지 못해도 `end_turn`을 보낸다.
 - **이어 한 Claude의 첫 신호는 답이 아니다.** 끊긴 팀은 `task_notification`의 `status: stopped`, `reason: unfinished_at_resume`로 온다. 그 작업의 팀원을 `cancelled`로 둔다. 바로 뒤에 `num_turns: 0`이고 사용량이 0인 빈 `result`가 하나 온다. 이것을 새 턴의 답, 사용량, 입력을 닫는 신호로 쓰지 않는다.
-- **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 지금 읽기 전용 턴은 빈 글을 성공으로 돌려준다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3377`).
+- **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 지금 읽기 전용 턴은 빈 글을 성공으로 돌려준다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3379`).
 - 리더(`coordinator`)는 팀원 수에 넣지 않는다. `monitor`와 `narrator`는 역할을 적어 카드에 보이고 사용량에 넣되 팀원 수에는 넣지 않는다.
 - 팀이 있을 때만 5초마다 늘어난 부분을 읽는다. 끝나지 않은 줄은 다음에 읽는다. 턴을 닫기 전에 마지막으로 한 번 읽는다.
 - 그 턴의 리더와 명단에 있는 팀원의 기록만 연다. ID의 모양을 검사하고 심볼릭 링크를 따라가지 않는다.
 - **결과는 요약과 위치만 저장한다.** DB에는 가린 요약 240자(§33.2)와 결과 위치를 적는다. 원문은 `GET /api/sessions/:id/items/:itemId/output`이 권한을 확인하고 CLI 기록에서 읽어 비밀을 가린 뒤 준다. 지금 이 경로는 `tool_call`만 받으므로 `subagent`를 더한다. 기록이 지워졌으면 없다고 답한다.
 - 게시판 글과 팀의 계획 파일은 저장하지 않는다(§33.2).
 
-**읽기 전용 `agy` 턴의 기록 폴더.** 지금 샌드박스는 팀 폴더를 만들지 못하게 막아 팀원이 0명이 된다. 샌드박스를 더 열지 않고, 승인도 건너뛰지 않는다. `--gemini-dir`로 `agy`의 데이터 폴더만 그 턴의 임시 폴더로 옮긴다. 승인 검토 턴이 이미 같은 인자를 쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:6003`).
+**읽기 전용 `agy` 턴의 기록 폴더.** 지금 샌드박스는 팀 폴더를 만들지 못하게 막아 팀원이 0명이 된다. 샌드박스를 더 열지 않고, 승인도 건너뛰지 않는다. `--gemini-dir`로 `agy`의 데이터 폴더만 그 턴의 임시 폴더로 옮긴다. 승인 검토 턴이 이미 같은 인자를 쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:6079`).
 
 1. 턴이 끝나면 명단, 상태, 토큰, 결과를 DB에 적고 폴더를 지운다. 강제 종료로 남은 폴더는 서버가 시작할 때 먼저 읽어 같은 값을 적는다. `이어 하기` 단추가 남은 동안에는 폴더를 지우지 않는다. 새 말을 보내거나 대화를 보관하거나 삭제하면 지운다. 이어 한 턴은 같은 폴더를 쓴다. 리더의 대화는 이 폴더로 이어진다(ADR-0041 §7.2).
 2. 이 턴의 지침에 셸 명령 대신 파일 읽기 도구를 쓰라고 적는다(Class B). 읽기 전용은 셸 명령을 내용과 상관없이 거절하고, 거절 한 번에 턴이 끝난다.
@@ -5380,7 +5384,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   - 끝난 실행은 `result`의 `origin.runId`로 지운다. 모두 지워지면 그 `result`에서 닫는다. 남은 것이 있으면 후속 답을 3초 더 기다렸다가 닫는다. 그사이 답이 시작하면 기다림을 없애고, 다른 신호로는 늘리지 않는다. 후속 답 하나가 팀원 여럿의 결과를 함께 다룰 수 있으므로 3초가 지난 것만으로 결과가 빠졌다고 보지 않는다.
   - 팀원이 끝난 뒤에 끝난 후속 답이 하나도 없으면 결과가 빠진 것이다. 이때 `팀 결과가 빠졌을 수 있어요`로 알리는 일은 `#5062`가 맡는다.
   - 끊긴 팀을 이어 한 대화에서는 빈 `result`가 먼저 온다(`num_turns: 0`, `origin.kind: task-notification`). 답이나 닫는 신호로 쓰지 않는다.
-- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3637`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3637`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`). Claude는 그전에 받은 마지막 답을 대화와 다음 턴에 넘겨줄 기록에 남긴다. Grok은 그전에 받은 답을 이어 붙여 같은 기록에 남긴다. `resume_token`은 전처럼 지운다.
+- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3637`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3639`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`). Claude는 그전에 받은 마지막 답을 대화와 다음 턴에 넘겨줄 기록에 남긴다. Grok은 그전에 받은 답을 이어 붙여 같은 기록에 남긴다. `resume_token`은 전처럼 지운다.
 - 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 이어 한다(§54.7).
 - Grok의 닫는 조건은 §26.7 "언제 닫나"다(`#4946`). 결과가 빠졌을 때 알리고 완료에서 빼는 일은 `#5062`가 맡는다. 그전에는 말없이 닫으므로 `TT1`을 다 지키지 못한다.
 
@@ -5395,12 +5399,12 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 **승인은 함께 받는다.** 한 승인의 답을 기다리는 동안에도 다른 팀원의 승인과 진행 소식을 계속 받는다. 답은 요청마다 따로 보낸다.
 
-- `agy`는 승인을 여러 개 함께 기다리고 답은 요청 `id`별로 보낸다(`server-rs/crates/af-desk-server/src/agy_acp.rs:2957`). 한 턴에 동시에 기다리는 승인은 32개까지이고 넘으면 카드 없이 거절한다. 서버의 기한은 기본값도 최댓값도 15분이고 지나면 거절한다(`server-rs/crates/af-desk-server/src/tool_approvals.rs:37`). Grok의 ACP 연결(`#4946`)도 이렇게 한다. Claude는 이미 함께 받는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3325`). `agy` 팀원의 승인은 CLI가 60초에 먼저 포기한다(`#5056`).
+- `agy`는 승인을 여러 개 함께 기다리고 답은 요청 `id`별로 보낸다(`server-rs/crates/af-desk-server/src/agy_acp.rs:2959`). 한 턴에 동시에 기다리는 승인은 32개까지이고 넘으면 카드 없이 거절한다. 서버의 기한은 기본값도 최댓값도 15분이고 지나면 거절한다(`server-rs/crates/af-desk-server/src/tool_approvals.rs:37`). Grok의 ACP 연결(`#4946`)도 이렇게 한다. Claude는 이미 함께 받는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3325`). `agy` 팀원의 승인은 CLI가 60초에 먼저 포기한다(`#5056`).
 - `agy`의 승인 번호는 숫자가 아니라 글자다. Codex `app-server`의 승인 번호는 프로세스마다 0부터다. 프로세스 구분값을 붙여 저장하고 답한다. 깨진 출력 한 줄은 건너뛰고 다음 줄을 읽는다.
 
 **결과와 완료.** 리더의 마지막 답이 작업의 결과다. 서버가 그 답으로 확인 요청(`result`)을 낸다. 팀원의 결과는 카드의 요약으로 보인다(§33.3). 결과 제출 도구와 `[done]` 같은 글은 제공자 팀의 완료 근거로 쓰지 않는다. 그래서 팀 명령으로 만든 작업에는 §54.3의 제출 능력 검사를 걸지 않는다.
 
-**사용량.** `usage_ledger`에 턴마다 한 줄, 리더와 팀원을 합친 전체를 적는다. 한 턴에 요청이 여럿이면 더한다. 지금 `agy`는 마지막 요청으로 덮어쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3317`). 팀원 몫은 카드에만 보이고 부모에 다시 더하지 않는다.
+**사용량.** `usage_ledger`에 턴마다 한 줄, 리더와 팀원을 합친 전체를 적는다. 한 턴에 요청이 여럿이면 더한다. 지금 `agy`는 마지막 요청으로 덮어쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3319`). 팀원 몫은 카드에만 보이고 부모에 다시 더하지 않는다.
 
 **도는 값과 확정값.** 네 제공자 모두 도는 중의 환산값이 1만 늘 때마다 그 턴의 행에 `provisional = 1`로 적는다. 확정값이 오면 같은 행의 도는 값을 대신한다. 더하지 않는다. Codex만 누적값을 보내므로 아래처럼 늘어난 만큼씩 더한다.
 
@@ -6670,6 +6674,12 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 4 | §54.10의 수명에서 Claude의 닫는 조건을 지우고 원칙 둘을 적었다. 닫는 조건은 `#4944`와 `#4946`이 적는다. Grok의 불완전한 사용량은 어림값으로 두고 생각 토큰의 뜻을 채웠다. | 팀이 일하는 중에 요청이 먼저 끝났고, 후속 답 하나가 팀원 둘을 함께 처리했다. | `af-desk-server` |
 | 5 | §54.10의 팀 명령 6에서 Claude `Workflow`를 잴 때까지 닫고, 열리면 사용자가 친 명령에만 열기로 했다. | `dontAsk`가 도구를 거절했다. | `af-desk-server` |
 | 6 | §33.3에 이어 한 Claude의 빈 `result`, `agy` 팀원의 호출 ID와 `wake_mode`를 적고 확인된 `[미확인]`을 지웠다. | 실측으로 확인했다. | `af-desk-server` |
+
+### 2027-01-01 · 보여 줄 출력 값과 모르는 토큰 (#5097)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.7에 사용량 응답의 `displayOutputTokens`와 `unknownTokenTurns`를 더했다. 기존 필드의 뜻은 그대로다. | 같은 기록의 출력이 웹과 Mac에서 달랐고, 토큰을 받지 못한 턴이 `0`으로 보일 수 있었다. | `af-desk-db`, `af-desk-server`, `desk-gpui`, `app/apps/web` |
 
 ### 2027-01-01 · 대기 중인 셸 요청의 안내 글 (#5057)
 

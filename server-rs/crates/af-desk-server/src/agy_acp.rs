@@ -93,7 +93,6 @@ const SESSION_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
-const REVIEW_SETTINGS_FILE: &str = "settings.json";
 const GEMINI_DIR_FLAG: &str = "--gemini-dir";
 const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
 const PLAN_MODE_ID: &str = "plan";
@@ -168,6 +167,7 @@ pub enum AcpDialect {
 pub struct AcpTurnPlan {
     pub dialect: AcpDialect,
     pub provider: SupportedProvider,
+    pub private_store: bool,
     pub prompt: String,
     pub fallback_prompt: Option<String>,
     pub resume_session_id: Option<String>,
@@ -2200,6 +2200,7 @@ struct TurnState<F> {
     session_id: Option<String>,
     observed_identity: Option<AgyAccountIdentity>,
     pending_identity_rejection: PendingIdentityRejection,
+    missing_private_chat_dir: bool,
     resumed_session: bool,
     active_mode: Option<String>,
     active_model: Option<String>,
@@ -2272,6 +2273,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             session_id: None,
             observed_identity: None,
             pending_identity_rejection: PendingIdentityRejection::None,
+            missing_private_chat_dir: false,
             resumed_session: false,
             active_mode: None,
             active_model: None,
@@ -4894,6 +4896,34 @@ where
         .request("initialize", acp_initialize_params(), state)
         .await?;
     verify_protocol_version(&init)?;
+    if state.missing_private_chat_dir {
+        let expected = pending_resume_identity
+            .or_else(|| identity_guard.and_then(|guard| guard.expected_identity.as_ref()));
+        if let Some(expected_id) = expected {
+            let init_identity = extract_acp_non_secret_identity(&init);
+            let matches = init_identity.as_ref().is_some_and(|actual| {
+                actual.subject == expected_id.subject
+                    && actual.organization == expected_id.organization
+            });
+            if !matches {
+                state.pending_identity_rejection = if init_identity.is_some() {
+                    PendingIdentityRejection::ConfirmedDifferent
+                } else {
+                    PendingIdentityRejection::MissingUnverified
+                };
+                return Err(AcpFailure::IdentityUnverified {
+                    reason: if init_identity.is_some() {
+                        AgyIdentityBlockReason::IdentityMismatchAfterReconnect
+                    } else {
+                        AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect
+                    },
+                });
+            }
+        }
+        return Err(AcpFailure::SessionNotFound {
+            detail: "previous private conversation directory not found".to_string(),
+        });
+    }
     let mut resolved_plan;
     let pending_guard;
     let (effective_plan, effective_history_needed, effective_identity_guard) =
@@ -5460,35 +5490,10 @@ fn prepare_review_home(data_dir: &Path, profile: Option<&Path>) -> std::io::Resu
         })
         .transpose()?;
     let home = isolated.as_ref().unwrap_or(&base);
-    let app_dir = home.join(REVIEW_APP_DATA_DIR);
+    let settings = review_settings(&review_login_dirs(data_dir, profile));
     std::fs::create_dir_all(data_dir)?;
-    for dir in std::iter::once(&base).chain(&isolated).chain([&app_dir]) {
-        match std::fs::create_dir(dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
-        }
-        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} must be a real directory", dir.display()),
-            ));
-        }
-    }
-    let staged = app_dir.join(format!(
-        "{REVIEW_SETTINGS_FILE}.{}.tmp",
-        uuid::Uuid::new_v4()
-    ));
-    let written = std::fs::write(
-        &staged,
-        review_settings(&review_login_dirs(data_dir, profile)).to_string(),
-    )
-    .and_then(|()| std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE)));
-    if let Err(err) = written {
-        let _ = std::fs::remove_file(&staged);
-        return Err(err);
-    }
-    std::fs::canonicalize(home)
+    crate::agy_account::ensure_real_private_dir(&base)?;
+    crate::agy_account::prepare_private_gemini_dir(home, Some(&settings))
 }
 
 fn filter_sandbox_work_items_mcp(
@@ -5854,10 +5859,60 @@ where
             })?;
         command.args(args);
     }
-    let sandbox_session = if crate::providers::is_read_only_or_unattended_permission(
+    let is_sandboxed = crate::providers::is_read_only_or_unattended_permission(
         request.plan.tool_profile,
         request.plan.permission_policy,
-    ) {
+    );
+    let sandbox_data_dir = request
+        .sandbox_host
+        .and_then(|host| host.data_dir.as_deref());
+    let mut persistent_private_gemini_dir: Option<PathBuf> = None;
+    let mut missing_private_chat_dir = false;
+    if is_sandboxed
+        && profile.is_none()
+        && !request.plan.private_store
+        && let (Some(cid), Some(data_dir)) = (chat_id.as_deref(), sandbox_data_dir)
+    {
+        let settings = review_settings(&review_login_dirs(data_dir, None));
+        let prepared = if effective_plan.resume_session_id.is_some() {
+            match crate::agy_account::existing_private_chat_gemini_dir(data_dir, cid) {
+                Ok(Some(existing)) => {
+                    crate::agy_account::prepare_private_gemini_dir(&existing, Some(&settings))
+                        .map(Some)
+                }
+                Ok(None) => {
+                    let needs_identity_check = pending_resume_identity.is_some()
+                        || effective_identity_guard
+                            .is_some_and(|guard| guard.require_verified_on_reconnect);
+                    if needs_identity_check {
+                        missing_private_chat_dir = true;
+                        Ok(None)
+                    } else {
+                        let provider_err = ProviderError::SessionNotFound {
+                            provider: ACP_PROVIDER,
+                            detail: "previous private conversation directory not found".to_string(),
+                        };
+                        return Err(CliTurnError::new(
+                            "session_not_found",
+                            provider_err.to_string(),
+                        ));
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            crate::agy_account::prepare_private_chat_gemini_dir(data_dir, cid, Some(&settings))
+                .map(Some)
+        }
+        .map_err(|err| {
+            CliTurnError::new(
+                crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                format!("Antigravity 대화 전용 폴더를 준비하지 못했습니다: {err}"),
+            )
+        })?;
+        persistent_private_gemini_dir = prepared;
+    }
+    let sandbox_session = if is_sandboxed {
         let mut allowed_loopback_ports = Vec::new();
         if let Some(server) = routing_server.as_ref() {
             allowed_loopback_ports.push(server.port());
@@ -5955,6 +6010,7 @@ where
                 SupportedProvider::Agy,
             )
             .collect(),
+            private_state_dir: persistent_private_gemini_dir.clone(),
         };
         let (wrapped, session) =
             crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
@@ -5973,6 +6029,26 @@ where
                 )
             })?;
         command = wrapped;
+        if profile.is_none() {
+            if let Some(dir) = persistent_private_gemini_dir.as_deref() {
+                command.args(crate::agy_account::private_gemini_dir_args(dir));
+            } else if let Some(tmp_root) = session.private_dir() {
+                let settings = sandbox_data_dir
+                    .map(|data_dir| review_settings(&review_login_dirs(data_dir, None)))
+                    .unwrap_or_else(|| json!({ "toolPermission": "request-review" }));
+                let ephemeral_dir = crate::agy_account::prepare_private_gemini_dir(
+                    &tmp_root.join(REVIEW_HOME_DIR),
+                    Some(&settings),
+                )
+                .map_err(|err| {
+                    CliTurnError::new(
+                        crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        format!("Antigravity 임시 전용 폴더를 준비하지 못했습니다: {err}"),
+                    )
+                })?;
+                command.args(crate::agy_account::private_gemini_dir_args(&ephemeral_dir));
+            }
+        }
         Some(session)
     } else {
         None
@@ -6090,6 +6166,8 @@ where
         request.plan.secret_request_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
+    state.pending_identity_rejection = PendingIdentityRejection::None;
+    state.missing_private_chat_dir = missing_private_chat_dir;
     state.tool_approval = request.tool_approval.clone();
     if let Some(context) = &mut state.tool_approval {
         context.execution_cwd = Some(abs_cwd.clone());
@@ -6321,6 +6399,7 @@ mod tests {
     pub(super) fn plan(profile: ToolProfile) -> AcpTurnPlan {
         AcpTurnPlan {
             dialect: AcpDialect::Antigravity,
+            private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "hello".to_string(),
             fallback_prompt: None,
@@ -7054,6 +7133,7 @@ mod tests {
         let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
         let turn_plan = AcpTurnPlan {
             dialect: AcpDialect::Antigravity,
+            private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "후속 질문".to_string(),
             fallback_prompt: Some(
@@ -9126,7 +9206,7 @@ done
                 &std::fs::read_to_string(
                     review_home
                         .join(REVIEW_APP_DATA_DIR)
-                        .join(REVIEW_SETTINGS_FILE),
+                        .join(crate::agy_account::REVIEW_SETTINGS_FILE),
                 )
                 .expect("review settings"),
             )
@@ -9231,7 +9311,10 @@ done
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(leftovers, vec![REVIEW_SETTINGS_FILE.to_string()]);
+        assert_eq!(
+            leftovers,
+            vec![crate::agy_account::REVIEW_SETTINGS_FILE.to_string()]
+        );
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -14269,6 +14352,7 @@ for line in sys.stdin:
         );
         let plan = AcpTurnPlan {
             dialect: AcpDialect::Antigravity,
+            private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "hi".to_string(),
             resume_session_id: None,
@@ -15637,6 +15721,105 @@ for line in sys.stdin:
                 } else {
                     assert!(state.has_side_effect_evidence(), "{}", case.label);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_private_chat_dir_verifies_identity_before_returning_session_not_found() {
+        let expected = AgyAccountIdentity {
+            subject: "acct-expected".to_string(),
+            organization: Some("org-one".to_string()),
+            source: AgyIdentitySource::AcpSession,
+        };
+        for (init_subject, expect_mismatch) in [("acct-other", true), ("acct-expected", false)] {
+            let (client_read, mut agent_write) = tokio::io::duplex(4096);
+            let (mut agent_read, client_write) = tokio::io::duplex(4096);
+            let saw_session_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_flag = Arc::clone(&saw_session_open);
+            let init_subject = init_subject.to_string();
+            let agent = tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut agent_read);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let msg: Value = serde_json::from_str(&line).expect("jsonrpc");
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    if matches!(
+                        method,
+                        "session/new" | "session/resume" | "session/load" | "session/prompt"
+                    ) {
+                        saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    let resp = if method == "initialize" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "_meta": {
+                                    "antigravity": {
+                                        "account": {
+                                            "subject": init_subject,
+                                            "organization": "org-one"
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                    };
+                    let mut buf = resp.to_string();
+                    buf.push('\n');
+                    if agent_write.write_all(buf.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+            let mut turn_plan = plan(ToolProfile::ReadOnlyExplorer);
+            turn_plan.permission_policy = TurnPermissionPolicy::ReadOnly;
+            turn_plan.resume_session_id = Some("old-sid".to_string());
+            turn_plan.fallback_prompt = Some("handoff".to_string());
+            let mut state = TurnState::new(
+                turn_plan.tool_profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(5),
+                |_| {},
+            );
+            state.missing_private_chat_dir = true;
+            let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(5));
+            let res = drive_turn_with_identity_guard(
+                &mut conn,
+                &mut state,
+                &turn_plan,
+                "/tmp/work",
+                None,
+                false,
+                Some(&expected),
+            )
+            .await;
+            drop(conn);
+            let _ = agent.await;
+            assert!(
+                !saw_session_open.load(std::sync::atomic::Ordering::SeqCst),
+                "must never open session or send prompt when private chat dir is missing"
+            );
+            if expect_mismatch {
+                assert!(
+                    matches!(res, Err(AcpFailure::IdentityUnverified { .. })),
+                    "expected IdentityUnverified, got {res:?}"
+                );
+                assert_eq!(
+                    state.pending_identity_rejection,
+                    PendingIdentityRejection::ConfirmedDifferent
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(AcpFailure::SessionNotFound { .. })),
+                    "expected SessionNotFound, got {res:?}"
+                );
             }
         }
     }

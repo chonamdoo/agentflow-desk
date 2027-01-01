@@ -964,3 +964,298 @@ async fn isolated_login_and_turn_refuse_redirected_state_dirs() {
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage.root);
 }
+
+#[tokio::test]
+async fn private_chat_dir_enforces_0700_rejects_symlinks_traversal_and_isolates_read_only_turns() {
+    let stage = Stage::new("private-chat");
+    let private_agy = stage.root.join("bin").join("agy-private");
+    let private_script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+argv = sys.argv[1:]
+def flag(name, default):
+    if name in argv:
+        idx = argv.index(name)
+        if idx + 1 < len(argv):
+            return argv[idx + 1]
+    return default
+
+gemini_dir = flag("--gemini-dir", "")
+app_dir = os.path.join(gemini_dir, flag("--app-data-dir", "antigravity-cli"))
+os.makedirs(app_dir, exist_ok=True)
+with open(os.path.join(app_dir, "private-argv.log"), "a", encoding="utf-8") as f:
+    f.write(json.dumps(argv) + "\n")
+store = os.path.join(app_dir, "fake-sessions.txt")
+known = set()
+if os.path.exists(store):
+    with open(store, encoding="utf-8") as f:
+        known = {line.strip() for line in f if line.strip()}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def log_rpc(entry):
+    with open(os.path.join(app_dir, "private-rpc.log"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+setup = {
+    "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "plan"}]},
+    "models": {"currentModelId": "gemini-4-neon", "availableModels": [{"modelId": "gemini-4-neon"}]},
+    "configOptions": [],
+}
+session_id = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}, "close": {}}}}})
+    elif method in ("session/load", "session/resume"):
+        wanted = msg["params"]["sessionId"]
+        log_rpc({"method": method, "sessionId": wanted, "known": wanted in known})
+        if wanted in known:
+            session_id = wanted
+            send({"jsonrpc": "2.0", "id": rid, "result": dict(setup)})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Session not found: " + wanted}})
+    elif method == "session/new":
+        session_id = "agy-priv-%d" % time.time_ns()
+        with open(store, "a", encoding="utf-8") as f:
+            f.write(session_id + "\n")
+        log_rpc({"method": method, "sessionId": session_id})
+        result = dict(setup)
+        result["sessionId"] = session_id
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "session/set_mode":
+        mode_id = msg.get("params", {}).get("modeId", "default")
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "current_mode_update", "currentModeId": mode_id},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": []}})
+    elif method == "session/prompt":
+        log_rpc({"method": method, "sessionId": session_id})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok-private"}},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        break
+"#;
+    fs::write(&private_agy, private_script).expect("write private fake agy");
+    let mut perms = fs::metadata(&private_agy).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&private_agy, perms).expect("chmod");
+    let fx = Fixture::start("private-chat", private_agy).await;
+    let outside = fx.root.join("outside-private");
+    fs::create_dir_all(&outside).unwrap();
+
+    assert!(af_desk_server::agy_account::private_chat_gemini_dir(&fx.data_dir, "..").is_none());
+    assert!(af_desk_server::agy_account::private_chat_gemini_dir(&fx.data_dir, "bad/id").is_none());
+    assert!(
+        af_desk_server::agy_account::private_chat_gemini_dir(Path::new("rel/data"), "ok-id")
+            .is_none()
+    );
+    let created =
+        af_desk_server::agy_account::prepare_private_chat_gemini_dir(&fx.data_dir, "ok-id", None)
+            .expect("prepare private chat dir");
+    let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "private chat dir must be 0700");
+    af_desk_server::agy_account::remove_private_chat_gemini_dir(&fx.data_dir, "ok-id");
+    assert!(!created.exists());
+
+    let sym_id = "sym-id";
+    let sym_path = af_desk_server::agy_account::private_chat_gemini_dir(&fx.data_dir, sym_id)
+        .expect("sym target");
+    fs::create_dir_all(sym_path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &sym_path).unwrap();
+    assert!(
+        af_desk_server::agy_account::existing_private_chat_gemini_dir(&fx.data_dir, sym_id)
+            .is_err()
+    );
+    assert!(
+        af_desk_server::agy_account::prepare_private_chat_gemini_dir(&fx.data_dir, sym_id, None)
+            .is_err()
+    );
+    fs::remove_file(&sym_path).unwrap();
+
+    let (st, _) = send_json(
+        fx.port,
+        "POST",
+        "/api/bots",
+        Some(&json!({
+            "botId": "bot-ro-priv",
+            "slug": "bot-ro-priv",
+            "displayName": "bot-ro-priv",
+            "role": "assistant",
+            "agentHarness": "agy",
+            "writeMode": "read_only",
+            "subagentConfig": {"mode": "off"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let db = fx.server.state().db.clone().unwrap();
+    let settings_path = fx.data_dir.join("settings.json");
+    fs::write(
+        &settings_path,
+        r#"{"providers":{"agyReadOnlySandbox":true}}"#,
+    )
+    .unwrap();
+    let bot_chat_key =
+        af_desk_server::agy_account::bot_private_chat_id("bot-ro-priv", "conv-bot-ro-priv");
+    let bot_dir = af_desk_server::agy_account::private_chat_gemini_dir(&fx.data_dir, &bot_chat_key)
+        .expect("bot private dir");
+    let other_bot_dir = af_desk_server::agy_account::private_chat_gemini_dir(
+        &fx.data_dir,
+        &af_desk_server::agy_account::bot_private_chat_id("other-bot", "conv-bot-ro-priv"),
+    )
+    .expect("other bot dir");
+    assert_ne!(bot_dir, other_bot_dir);
+
+    for (prompt, expected_count) in [("first private turn", 1usize), ("second private turn", 2)] {
+        let (st_msg, _) = send_json(
+            fx.port,
+            "POST",
+            "/api/bots/bot-ro-priv/messages",
+            Some(&json!({"content": prompt})),
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::CREATED);
+        let mut finished = false;
+        for _ in 0..80 {
+            let msgs = db.list_bot_chat_messages("bot-ro-priv", None).unwrap();
+            let finals = msgs
+                .iter()
+                .filter(|m| m["role"] == "assistant" && m["isFinal"].as_bool() == Some(true))
+                .count();
+            if finals >= expected_count {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(finished, "bot turn {expected_count} did not finish");
+    }
+    assert!(
+        bot_dir.exists(),
+        "read_only direct bot must create persistent private dir"
+    );
+    assert_eq!(
+        fs::metadata(&bot_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let finals: Vec<Value> = db
+        .list_bot_chat_messages("bot-ro-priv", None)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m["role"] == "assistant" && m["isFinal"].as_bool() == Some(true))
+        .collect();
+    assert_eq!(finals.len(), 2, "{finals:?}");
+    for msg in &finals {
+        assert_eq!(msg["content"], "ok-private", "{msg:?}");
+    }
+    let private_app_dir = bot_dir.join("review");
+    let runs: Vec<Vec<String>> = fs::read_to_string(private_app_dir.join("private-argv.log"))
+        .expect("read private argv log")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let canon_bot_dir = fs::canonicalize(&bot_dir).expect("canonical bot dir");
+    for run in &runs {
+        assert_eq!(
+            flag_value(run, "--gemini-dir"),
+            Some(canon_bot_dir.display().to_string()),
+            "{run:?}"
+        );
+        assert_eq!(
+            flag_value(run, "--app-data-dir").as_deref(),
+            Some("review"),
+            "{run:?}"
+        );
+    }
+    let rpcs: Vec<Value> = fs::read_to_string(private_app_dir.join("private-rpc.log"))
+        .expect("read private rpc log")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let created_sid = rpcs
+        .iter()
+        .find(|r| r["method"] == "session/new")
+        .and_then(|r| r["sessionId"].as_str())
+        .expect("turn 1 must create session");
+    assert!(
+        rpcs.iter().any(|r| {
+            matches!(
+                r["method"].as_str(),
+                Some("session/resume" | "session/load")
+            ) && r["sessionId"].as_str() == Some(created_sid)
+                && r["known"].as_bool() == Some(true)
+        }),
+        "turn 2 must resume turn 1 session {created_sid}: {rpcs:?}"
+    );
+    assert!(
+        !bot_dir.join("config").join("mcp_config.json").exists(),
+        "private chat dir must not contain global mcp_config.json"
+    );
+    assert_eq!(stage.user_settings(), USER_SETTINGS);
+
+    let (st_del, _) = send_json(
+        fx.port,
+        "DELETE",
+        "/api/bots/bot-ro-priv/conversations/conv-bot-ro-priv",
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK);
+    assert!(
+        !bot_dir.exists(),
+        "deleted bot conversation must remove dir"
+    );
+
+    let pending = db
+        .pending_bot_conversation_purges(0)
+        .expect("pending bot purges");
+    assert!(
+        pending
+            .iter()
+            .any(|(cid, bid)| cid == "conv-bot-ro-priv" && bid == "bot-ro-priv"),
+        "{pending:?}"
+    );
+    af_desk_server::agy_account::prepare_private_chat_gemini_dir(&fx.data_dir, &bot_chat_key, None)
+        .expect("simulate leftover recreated dir");
+    assert!(bot_dir.exists());
+    for (cid, bid) in pending {
+        af_desk_server::agy_account::remove_private_chat_gemini_dir_for_bot(
+            &fx.data_dir,
+            &bid,
+            &cid,
+        );
+    }
+    assert!(
+        !bot_dir.exists(),
+        "maintenance sweep must remove leftover dir"
+    );
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage.root);
+}

@@ -569,6 +569,10 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     assert_eq!(report["totals"]["cacheWriteTokens"], 100, "{report}");
     assert_eq!(report["totals"]["reasoningTokens"], 100, "{report}");
     assert_eq!(report["totals"]["totalTokens"], 5000, "{report}");
+    assert_eq!(
+        report["totals"]["displayOutputTokens"], report["totals"]["outputTokens"],
+        "{report}"
+    );
     let total_cost = report["totals"]["costUsd"].as_f64().expect("costUsd");
     assert!(
         (total_cost - 0.136425).abs() < 1e-6,

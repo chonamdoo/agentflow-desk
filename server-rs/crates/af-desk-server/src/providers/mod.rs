@@ -14,6 +14,7 @@ pub mod codex;
 pub mod codex_auth;
 mod codex_login_dirs;
 pub mod contract;
+pub mod display_text;
 pub mod drivers;
 pub mod feature_flags;
 pub mod grok;
@@ -648,6 +649,15 @@ pub fn read_only_supported(data_dir: Option<&Path>, provider: SupportedProvider)
         provider.descriptor().capabilities.read_only,
         data_dir,
     ))
+}
+
+pub fn display_text_supported(provider: SupportedProvider, settings: &Value) -> bool {
+    let capabilities = &provider.descriptor().capabilities;
+    let read_only = read_only_supported_for_lock(lock_state_for_probe(
+        capabilities.read_only,
+        &crate::capability::ProbeCtx::default().with_settings(settings),
+    ));
+    capabilities.supports_display_text(read_only)
 }
 
 pub fn lock_state_for_row(row_state: Option<crate::capability::State>) -> crate::capability::State {
@@ -1716,6 +1726,7 @@ pub struct Capabilities {
     pub auto_fallback_priority: Option<u8>,
     pub af_coding_delegation: bool,
     pub text_only_one_shot: bool,
+    pub display_only_text: Option<display_text::DisplayOnlyText>,
     pub supports_isolated_bot_resume: bool,
     pub supports_session_continuation: bool,
     pub read_only: ReadOnlySupport,
@@ -1738,6 +1749,12 @@ pub struct Capabilities {
     pub forbids_supervised_mutating_mcp: bool,
     pub config_dir_override: bool,
     pub cli_memory: CliMemory,
+}
+
+impl Capabilities {
+    pub const fn supports_display_text(&self, read_only: bool) -> bool {
+        self.text_only_one_shot || (self.display_only_text.is_some() && read_only)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

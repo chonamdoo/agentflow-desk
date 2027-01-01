@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/table";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { money, tokens } from "./format";
+import { money, tokensOrUnknown } from "./format";
 
 const SOURCE_LABELS: Record<UsageSessionRow["source"], string> = {
   user: "You",
@@ -84,7 +84,9 @@ export function TopSessionsTable({
             </TableCell>
             <TableCell className="text-fg3">{SOURCE_LABELS[s.source]}</TableCell>
             <TableCell className="num text-fg2">{s.turns}</TableCell>
-            <TableCell className="num text-fg2">{tokens(s.tokens)}</TableCell>
+            <TableCell className="num text-fg2">
+              {tokensOrUnknown(s.tokens, s.unknownTokenTurns)}
+            </TableCell>
             <TableCell className="num font-medium">{money(s.costUsd, s.estimated)}</TableCell>
           </TableRow>
         ))}

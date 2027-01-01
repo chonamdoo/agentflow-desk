@@ -37,9 +37,9 @@ use crate::project_materials::{
 };
 pub use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
-    JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
-    execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
-    parse_captured_json_output, parse_json_objects_rev, run_turn_with_evidence,
+    JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnExecutionControl,
+    TurnHandles, execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
+    parse_captured_json_output, parse_json_objects_rev, run_turn_with_live_progress_and_control,
 };
 use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
@@ -4509,11 +4509,26 @@ impl BotCliTurn {
             let mut cli_fut = std::pin::pin!(async {
                 match &exec_transport {
                     BotPassTransport::Official(transport) => {
-                        run_turn_with_evidence(
+                        let private_chat_id = matches!(pass.pass_context, BotTurnContext::Direct)
+                            .then(|| {
+                                crate::agy_account::bot_private_chat_id(
+                                    &self.bot_id,
+                                    cancel_ctx.conversation_id,
+                                )
+                            });
+                        run_turn_with_live_progress_and_control(
                             &self.cli,
                             transport,
                             handles,
-                            Some(evidence_for_turn),
+                            TurnExecutionControl {
+                                evidence_sink: Some(evidence_for_turn),
+                                tool_approval: None,
+                                live_progress: None,
+                                subagent_control: None,
+                                chat_id: private_chat_id,
+                                cli_process_tracker: None,
+                                expected_session_identity: None,
+                            },
                             on_progress,
                         )
                         .await
@@ -4555,6 +4570,19 @@ impl BotCliTurn {
         };
         if let Some(session) = readonly_mcp_session {
             session.server.close_and_record_evidence(&evidence_sink);
+        }
+        let conv_id_check = cancel_ctx.conversation_id.to_owned();
+        let purging = run_db(&self.db, move |db| {
+            db.is_bot_conversation_purging(&conv_id_check)
+        })
+        .await
+        .unwrap_or(false);
+        if purging {
+            crate::agy_account::remove_private_chat_gemini_dir_for_bot(
+                &cancel_ctx.runtime.data_dir,
+                &self.bot_id,
+                cancel_ctx.conversation_id,
+            );
         }
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;

@@ -23,14 +23,17 @@ export type BillingMode = z.infer<typeof BillingMode>;
 export const UsageSource = z.enum(["user", "orchestrator", "pm", "automation", "factory"]);
 export type UsageSource = z.infer<typeof UsageSource>;
 
-/** Token counts in the four billed categories, plus reasoning (a subset of output). */
+/** Token counts in the four billed categories, plus reasoning. */
 export const TokenCounts = z.object({
   /** Uncached input tokens (excludes cache reads and writes). */
   inputTokens: z.int().nonnegative(),
   outputTokens: z.int().nonnegative(),
   cacheReadTokens: z.int().nonnegative(),
   cacheWriteTokens: z.int().nonnegative(),
-  /** Reasoning/thinking tokens where reported; already counted in `outputTokens`. */
+  /**
+   * Reasoning/thinking tokens where reported. Installed CLIs count them in `outputTokens`; direct
+   * API runtimes report them outside it.
+   */
   reasoningTokens: z.int().nonnegative(),
 });
 export type TokenCounts = z.infer<typeof TokenCounts>;
@@ -157,7 +160,12 @@ export type CompactionCountStatus = z.infer<typeof CompactionCountStatus>;
 
 export const UsageTotals = z.object({
   ...TokenCounts.shape,
-  totalTokens: z.int().nonnegative().optional(),
+  /** Output to show: `outputTokens` plus any reasoning reported outside it. */
+  displayOutputTokens: z.int().nonnegative(),
+  /** Input, cache reads, cache writes and `displayOutputTokens` together. */
+  totalTokens: z.int().nonnegative(),
+  /** Turns whose provider reported no token counts; their tokens are unknown, not zero. */
+  unknownTokenTurns: z.int().nonnegative(),
   costUsd: z.number().nonnegative(),
   resolvedCostUsd: z.number().nonnegative().nullable().optional(),
   costStatus: UsageCostStatus.optional(),
@@ -187,6 +195,7 @@ export const UsageSeries = z.object({
   unpricedTurns: z.int().nonnegative().optional(),
   estimatedCostUsd: z.number().nonnegative(),
   tokens: z.int().nonnegative(),
+  unknownTokenTurns: z.int().nonnegative(),
   turns: z.int().nonnegative(),
   sessions: z.int().nonnegative(),
   dailyCostUsd: z.array(z.number().nonnegative()),
@@ -231,6 +240,7 @@ export const UsageSessionRow = z.object({
   costUsd: z.number().nonnegative(),
   estimated: z.boolean(),
   tokens: z.int().nonnegative(),
+  unknownTokenTurns: z.int().nonnegative(),
   turns: z.int().nonnegative(),
   lastAt: Timestamp,
   pr: GitHubPrRef.nullable(),
@@ -921,6 +931,7 @@ export const AfRunUsageRow = z.object({
   cacheWriteTokens: z.int().nonnegative(),
   reasoningTokens: z.int().nonnegative(),
   totalTokens: z.int().nonnegative(),
+  unknownTokenTurns: z.int().nonnegative(),
   costUsd: z.number().nonnegative().nullable(),
   knownCostUsd: z.number().nonnegative(),
   estimatedCostUsd: z.number().nonnegative(),
@@ -946,6 +957,7 @@ export const AfTaskUsageRow = z.object({
   cacheWriteTokens: z.int().nonnegative(),
   reasoningTokens: z.int().nonnegative(),
   totalTokens: z.int().nonnegative(),
+  unknownTokenTurns: z.int().nonnegative(),
   costUsd: z.number().nonnegative().nullable(),
   knownCostUsd: z.number().nonnegative(),
   estimatedCostUsd: z.number().nonnegative(),
@@ -962,6 +974,7 @@ export const AfRunUsageSummary = z.object({
   totalTasks: z.int().nonnegative(),
   completedTasks: z.int().nonnegative(),
   totalTokens: z.int().nonnegative(),
+  unknownTokenTurns: z.int().nonnegative(),
   completedRunTokens: z.int().nonnegative(),
   completedTaskTokens: z.int().nonnegative(),
   tokensPerCompletedRun: z.number().nonnegative().nullable(),
