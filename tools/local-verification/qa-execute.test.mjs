@@ -544,6 +544,25 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
   return { vitestLog, playwrightLog, viteLog }
 }
 
+test('official design assets select the catalog and require the feature and its pair',async()=>{
+  const {catalogFiles,planQa}=await import('./qa-scope.mjs')
+  const dir='docs/design/nara/'
+  const sources=['system/index.js','Nara-피처맵.html','Nara-설정-비교.html','index.html']
+  const assets=new Set(sources)
+  for (const file of sources) {
+    const text=readFileSync(join(source,dir,file),'utf8')
+    for (const [,path] of text.matchAll(/["']((?:[\w-]+\/)*[\w-]+\.(?:js|css))["']/g)) assets.add(path)
+  }
+  const missing=[]
+  for (const file of assets) {
+    const path=dir+file
+    const plan=planQa({changes:[{path,status:'M',oldMode:'100644',newMode:'100644'}]})
+    if (!catalogFiles.includes(path)||plan.blocked||!plan.extra.includes('focused')||!plan.extra.includes('pair')) missing.push(path)
+    assert.ok(existsSync(join(source,path)),path)
+  }
+  assert.deepEqual(missing,[])
+})
+
 test('catalog changes run the current screens and hold a broken prototype independently of components',async t=>{
   const {cwd,commit,run}=setup(t)
   const dir='docs/design/nara/'
@@ -605,8 +624,17 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   assert.deepEqual([composerRun.result.state,composerRun.result.targets],['passed',['design-catalog']])
   assert.deepEqual(actions(),[['focused','attach']])
   resetCalls()
+  const control=commit(dir+'system/components/selection.css','.switch { width: 32px }\n')
+  const absent=run(control,{base:script})
+  assert.equal(absent.result.state,'held')
+  assert.deepEqual(actions(),[])
+  const targeted=run(control,{base:script,screens:'updates'})
+  assert.deepEqual([targeted.result.state,targeted.result.targets],['passed',['design-catalog']])
+  assert.deepEqual(actions(),[['focused','updates']])
+  assert.ok(readCalls().some(([mode,query])=>mode==='pair'&&query==='updates'))
+  resetCalls()
   const approvalsScript=commit(dir+'thread-approvals.js','const panel = true\n')
-  const approvalsRun=run(approvalsScript,{base:script})
+  const approvalsRun=run(approvalsScript,{base:control})
   assert.deepEqual(approvalsRun.result.targets,['design-catalog'])
   assert.ok(approvalsRun.result.reasons.includes('uncovered:property:'+dir+'thread-approvals.js'))
   assert.ok(!approvalsRun.result.reasons.includes('failed:focused'))

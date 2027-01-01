@@ -21,6 +21,30 @@ export const catalogScreens = {
 }
 
 export const catalogFiles = [
+  ...[
+    'menu-examples.js','model-handoff.js','status.js'
+  ].map(file => `docs/design/nara/gallery/${file}`),
+  'docs/design/nara/message-actions.css',
+  'docs/design/nara/message-actions.js',
+  ...[
+    'catalog.css','catalog.js','feature-checks.js','index.js','layout.js','screens.js','specimens.js'
+  ].map(file => `docs/design/nara/system/${file}`),
+  ...[
+    'account-flow.js','actions.css','actions.js','agent-skills.js','bot-face.js','bot-guidance.js',
+    'bot-loop.js','bot-workspace.css','bot-workspace.js','button.js','completion.js','composer.js',
+    'computer-access.css','computer-access.js','controls.css','controls.js','conversation-settings.js',
+    'device-settings.js','dialog.js','flows.css','flows.js','form.js','group-members.js','improvement.js',
+    'model-handoff.css','model-handoff.js','model-modes.css','model-modes.js','navigation-footer.js',
+    'navigation.js','notification-save.js','preferences.js','project-review.js','project-study.js',
+    'provider-logo.js','provider-setup.js','recovery.js','search.js','selection.css','selection.js',
+    'sent-message.css','sent-message.js','settings-cases.js','settings-detail.css','settings-detail.js',
+    'settings-row.js','shell.css','shell.js','sidebar.js','skill-access.js','skill-evaluation.js',
+    'skill-evidence.js','skill-samples.js','skill-selection.js','study-data.js','study-plans.js',
+    'surfaces.js','team-cases.js','team.css','team.js','text.css','text.js','thread-panel.js',
+    'thread-tools.js','tool-approval.js','update-status.css','update-status.js','usage-status.css',
+    'usage-status.js','voice-input.js'
+  ].map(file => `docs/design/nara/system/components/${file}`),
+  'docs/design/nara/system/tokens/components.js',
   'docs/design/nara/system/tokens/color.css',
   'docs/design/nara/system/tokens/type.css',
   'docs/design/nara/system/tokens/radius.css',
@@ -74,6 +98,8 @@ export const catalogFiles = [
   'docs/design/nara/Nara-설정-비교.html'
 ]
 
+const catalogStyles = catalogFiles.filter(path=>path.endsWith('.css')).map(path=>path.slice('docs/design/nara/'.length,-4))
+
 export const table = {
   checks:{doc:[],copy:['focused'],code:['focused','pair'],guard:['focused','pair','mutation'],
     access:['focused','pair','property','mutation'],data:['focused','pair','property','mutation'],ordering:order,policy:order},
@@ -84,7 +110,7 @@ export const table = {
     ['guard',String.raw`^(?!(?:docs/)?evidence/)(?:.*/)?(?:tests?|\w*Tests?|e2e|__\w+__)/.*\.(?:md|mdx|txt)$`,null,''],
     ['doc',String.raw`^(?!app/docs/factory-loop\.md$)(?:docs|app/docs|app/changes|evidence)/.*\.(?:md|txt|png|jpe?g|svg|webp|gif)$|(?:^|/)(?:readme|changelog|third_party_notices)\.md$|^design/(?:design|research)\.md$`],
     ['guard',fixtureSource],
-    ['code',String.raw`^docs/design/nara/(?:composer|common-parts|ui|${Object.keys(catalogScreens).join('|')})\.css$`,null,''],
+    ['code',String.raw`^docs/design/nara/(?:ui|${catalogStyles.join('|')})\.css$`,null,''],
     ['guard',String.raw`(?:^|/)(?:tests?|\w*Tests?|e2e|__\w+__)/|[._/-](?:test|spec)s?\.\w+$`,null,''],
     ['ordering',String.raw`^design/(?:model|anneal)/|\.tla$`],
     ['copy',String.raw`^(?:app|design|experiments|mobile)/.*\.(?:css|scss|png|jpe?g|svg|webp|gif|ico)$|(?:^|/)values(?:-[\w-]+)?/strings\.xml$|(?:^|/)(?:i18n|locales?|l10n)/[^/]+\.(?:json|ya?ml|strings|po)$|\.(?:xcstrings|strings)$`]

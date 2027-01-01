@@ -107,6 +107,12 @@ const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
 const designInputs = [
+  ...catalogFiles,
+  'docs/design/nara/README.md',
+  'docs/design/nara/REQUESTS.md',
+  'docs/qa/desk-feature-map.md',
+  'design/tokens/colors.json',
+  'design/tokens/shared-parts.json',
   'app/apps/web/src/styles/generated-tokens.css',
   'app/apps/web/src/styles/generated-spacing.css'
 ]
