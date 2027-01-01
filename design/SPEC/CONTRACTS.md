@@ -3509,6 +3509,20 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
     - **호스트 신뢰 발행 경계.** `surfaceTrust` 같은 페이로드 데이터 필드만 보고 신뢰를 판정하지 않는다. 비밀 값 입력 카드는 서버 내부의 고정 Express 템플릿(`af.secret.request`, `A2UiSurfaceIssuer::HostTemplate`)으로만 발행하며, 4개 앱(Web·Mac GPUI·Android·iOS)은 서버가 준 `fields[]` 메타데이터로 마스킹된 네이티브 입력란을 그린다.
     - **암호화 보관(`ServerVault` / `af-vault` AES-256-GCM).** 제출된 비밀 값은 OS 키체인 마스터 키 또는 `AFDESK_VAULT_KEY`로 `af-vault` AES-256-GCM AEAD 암호화해 `secret-requests.enc.json`에 저장한다(전용 AAD `desk.vault.secret_requests.v1|<vaultKey>`, 네임스페이스 `sr.<sha256(session:request:field)[..24]>`, 심볼릭 링크 거부, `0o600` 원자적 쓰기, `PersistenceMode::Remember`, 24시간 TTL, 1회 소비 후 즉시 삭제, 기동·주기 만료 정리). 디스크나 보호 키 저장소를 쓸 수 없으면 평문을 디스크에 쓰지 않고 `MemoryOnly`로 폴백한다. `delivery: "file"`은 `0o700` 디렉터리 안 `0o600` 원자적 임시 파일을 만들고 만료·세션 종료·정리 시 즉시 삭제한다. 자식 프로세스 환경에서 `AFDESK_VAULT_KEY`를 항상 제거하고, 제출된 값은 런타임 마스킹 목록(`KnownSecrets`)에 즉시 등록한다. 기존 `secrets.json` 이전은 범위 밖이다.
     - **턴 범위 로컬 MCP 도구 `request_secret` · `materialize_secret_ref` (`ADR-0013` 공통).** 모든 프로바이더에 독립된 턴별 로컬 루프백 MCP 서버(`afdesk_secret`, 턴별 난수 Bearer 토큰, `work_items`·`fallback_todo`·사이드챗과 병행 부착)로 도구 `request_secret`과 `materialize_secret_ref`를 제공한다. `request_secret` 입력은 `label`, `reason`, 선택 `url`(`https://`만 허용, `javascript:`·`file:`·사설/로컬 호스트·자격증명·제어문자 거절), 선택 `placeholder`, `delivery`(`"secretRef" | "file"`, 기본 `"secretRef"`), 선택 `fields[1..8]{name, label, placeholder, secret, optional}`, 선택 `timeoutMs`(상한 적용), 선택 `clientRequestId`(세션 내 멱등)다. 대기 행은 `(session_id, project_id, turn_id)`에 묶이며, 완료 시 불투명 핸들 `secret-ref:<32 hex>`(1회 소비·24시간 TTL·세션/프로젝트/요청 결합) 또는 `delivery: "file"` 경로를 반환한다. `materialize_secret_ref({ secretRef })`는 같은 세션·프로젝트에 묶인 미소비 `secret-ref:<32 hex>`를 `resolve_secret_ref`로 1회 복호화·소비해 `0o700` 디렉터리 안 `0o600` 원자적 임시 파일로 실체화한다(`resolve_secret_ref` 단일 소비·세션/프로젝트 일치·만료 검사·소비 시 볼트 삭제 강제).
+    - **전송 기한과 카드 만료 (`#5109`).** 카드는 CLI가 `request_secret` 호출을 끊기 전에 먼저 만료한다. 기한의 종류는 어댑터가 `MCP_CALL_DEADLINE`으로 선언하며, 서버는 프로바이더 이름으로 갈라 판단하지 않는다.
+
+      | 기한의 종류 | 뜻 | 서버가 쓰는 한도 | 지금 해당하는 CLI |
+      |---|---|---|---|
+      | 설정(`Configured`) | Desk가 CLI 설정으로 기한을 정한다. | 설정한 값(630초) | Codex `tool_timeout_sec = 630`, Claude Code `timeout = 630000` |
+      | 고정(`Fixed`) | 진행 알림을 보내도 늘지 않는다. | CLI의 값 | `agy` 180초(추정, 실측 전 `[미확인]`) |
+      | 무응답(`Idle`) | 응답도 진행 알림도 없으면 끊는다. | CLI의 값 | 없음 |
+      | 미확인(`Unverified`) | 기한을 모른다. | 60초 | 위에 없는 CLI |
+
+      - **설정하지 않았을 때의 기한.** 응답 없는 호출을 Codex `0.180.0`은 300초에, Claude Code `2.1.358`은 60초에 끊었다(로컬 모델 대역과 MCP 대역으로 잰 값). 그래서 두 CLI에는 기한을 항상 적어 준다.
+      - **카드 수명.** `min(timeoutMs, 한도 - 여유)`다. 여유는 한도의 1/12이고 15초를 넘지 않는다(630초→615초, 180초→165초, 120초→110초, 60초→55초). `timeoutMs`의 기본값 300초와 최댓값 600초는 그대로다. 수명이 줄면 줄어든 시각을 `expiresAtMs`로 내보낸다. 시간이 다 되면 CLI가 끊기 전에 `timed_out`을 돌려준다.
+      - **재합류.** 같은 `clientRequestId`로 다시 부르면 처음 정한 `expiresAtMs`까지만 기다린다. 만료 시각을 뒤로 미루지 않는다.
+      - **연결 종료.** 다음 중 하나가 일어나면 그 호출은 끝난 것으로 본다: HTTP 연결이 닫힘, 같은 세션의 `notifications/cancelled`가 그 호출의 `requestId`를 가리킴, 턴별 MCP 서버가 내려감. 같은 카드를 기다리는 다른 호출이 없으면 서버가 즉시 CAS로 `pending` → `cancelled`(`closeReason: "transport_closed"`)로 닫고 `session.secret_request.updated`를 보낸다. 카드를 저장하는 도중에 끊겨도 같다. 그 뒤의 답은 기존 `409 agent_stopped`로 거절하며 값과 핸들을 남기지 않는다. 진행 중인 호출 둘이 같은 세션에서 같은 `requestId`를 쓰면 어느 쪽인지 알 수 없으므로 `notifications/cancelled`로는 닫지 않고, 연결 종료와 카드 만료로 닫는다.
+      - **진행 알림.** 무응답 기한이 진행 알림으로 늘어나는 것을 확인한 전송에만, 요청이 준 `progressToken`(숫자 `0` 포함)을 그대로 실어 보낸다. 고정·미확인 기한에는 보내지 않는다. 카드가 닫힌 뒤에는 보내지 않으며, 알림에 비밀 값을 넣지 않는다. 지금은 해당하는 CLI가 없어 서버가 진행 알림을 보내지 않는다. 이때 무응답 기한은 고정 기한과 똑같이 다룬다.
     - **HTTP·WS 계약 (4앱 공통).**
       - `GET /api/sessions/:id/secret-requests`: 요청 목록의 메타데이터와 상태만 반환한다(비밀 값 0건).
       - `POST /api/sessions/:id/secret-requests/:requestId/answer`: 본문 `{ "answer": { "type": "save", "secret": "..." } | { "type": "save", "values": { "<name>": "..." } } | { "type": "decline" } }`, 응답 `{ "status": "saved" | "declined", "answeredAt": "<RFC3339>" }`. 상태 전이는 DB 원자적 CAS(`pending` → `saved` | `declined` | `cancelled` | `timed_out`)로 수행해 동시 응답은 `409 already_answered`로 거절한다.
@@ -3518,7 +3532,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
       - `mobile:readonly` 및 재생(`replayed`) 표면: 영구 차단(`403` / `409`)한다.
       - `mobile:standard`: `settings.mobile.allowSecretRequests == true`(기본 `false`, 비활성 시 `403 owner_required`)이고 세션 프로젝트가 `allowed_project_ids` 범위 안일 때만(범위 밖이면 `403 forbidden`) 허용한다. 기존 `/api/secrets` 차단은 그대로 유지한다.
       - 닫힌 오류 코드: `not_found`(404), `already_answered`(409), `agent_stopped`(409), `expired`(409), `fields_mismatch`(400), `invalid_value`(400), `owner_required`(403), `forbidden`(403), `store_failed`(500).
-    - **Class A / Class B 분리 (`ADR-0002` §2.3).** 영구 코어(Class A)는 프로토콜, AES-256-GCM 암호화·TTL·1회 소비, 권한 행렬, CAS 전이, HTTP/WS·4앱 카드 계약이다. 삭제 가능 보완(Class B, `AFDESK_B_OFF=1`)은 모델용 `request_secret` 자율 호출 안내 문구다.
+    - **Class A / Class B 분리 (`ADR-0002` §2.3).** 영구 코어(Class A)는 프로토콜, AES-256-GCM 암호화·TTL·1회 소비, 권한 행렬, CAS 전이, HTTP/WS·4앱 카드 계약이다. 연결 종료 때 카드를 닫는 것과 재합류가 만료를 늘리지 않는 것도 Class A다. 삭제 가능 보완(Class B, `AFDESK_B_OFF=1`)은 모델용 `request_secret` 자율 호출 안내 문구와 전송 기한 맞춤(CLI 기한 설정, 카드 수명 줄이기)이다. 전송 기한 맞춤은 지원하는 모든 CLI가 최대 대기 시간(600초) 또는 끊김의 원자적 정산을 스스로 보장하면 삭제(Unship)한다.
 
 ---
 
@@ -6738,3 +6752,10 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §26.7 Grok 대화 연결의 **샌드박스** 항목에서 `BotWorkspaceWrite` 봇 턴은 `.git`·`.agent-flow` 쓰기를 차단하고(저장소 `.git` 제외, 임시 쓰기 경로 포함) 경계·훅·macOS 래핑 미비 시 `capability_unavailable`로 무실행 거절함을 명시했다. | PR `#5148` 이후 Grok 봇 쓰기 턴에도 `ADR-0024` 작업 폴더 경계를 일관되게 강제하기 위함(`#5020`). | `af-desk-providers`(`login_dirs`, `drivers`, `grok`, `grok_session`), `af-desk-server`(`s8_bundle_3`). |
+
+### 2027-01-01 · 비밀 값 요청의 전송 기한과 카드 만료 (#5109)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | 비밀 값 요청 계약(11번)에 전송 기한의 네 종류와 카드 수명 계산을 더했다. Codex와 Claude Code에는 630초를 설정한다. 상태 값, 오류 코드, `timeoutMs` 범위는 바뀌지 않는다. | CLI가 먼저 끊으면 답을 받을 곳이 없는 카드가 남았다. | `af-desk-providers`, `af-desk-sessions`, `af-desk-server` |
+| 2 | 연결이 끝나면 카드를 즉시 `cancelled`로 닫는다. `closeReason`에 `transport_closed`를 더했다. 재합류는 처음 만료 시각을 지킨다. | 끊긴 뒤의 저장을 막고, 다시 부를 때마다 만료가 늘어나는 것을 막는다. | 1과 같다. 원장과 중단 절차는 바뀌지 않는다. |

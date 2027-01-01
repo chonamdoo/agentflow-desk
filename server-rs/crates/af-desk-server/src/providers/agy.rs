@@ -177,6 +177,8 @@ fn turn_off_agy_cli_memory(transport: &mut TurnTransport) -> Result<(), super::P
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = Some(Duration::from_secs(60));
+    const MCP_CALL_DEADLINE: super::McpCallDeadline =
+        super::McpCallDeadline::Fixed(Duration::from_secs(180));
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::AcpStdio;
     const SUPERVISED_SHELL_NOTICE: Option<&'static str> = Some(

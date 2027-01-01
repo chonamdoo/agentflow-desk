@@ -8,20 +8,24 @@ use std::time::Duration;
 use af_desk_db::DeskDb;
 use af_desk_db::secret_requests::{
     CreateSecretRequestInput, SECRET_REQUEST_EVENT_UPDATED, SECRET_REQUEST_STATUS_CANCELLED,
-    SECRET_REQUEST_STATUS_DECLINED, SECRET_REQUEST_STATUS_SAVED, SecretRequestFieldSpec,
+    SECRET_REQUEST_STATUS_DECLINED, SECRET_REQUEST_STATUS_PENDING, SECRET_REQUEST_STATUS_SAVED,
+    SECRET_REQUEST_STATUS_TIMED_OUT, SecretRequestFieldSpec, SecretRequestRecord,
 };
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::mcp_call_deadline::CallDeadlineFitting;
+use af_desk_server::providers::{McpCallDeadline, SupportedProvider};
 use af_desk_server::secret_requests::{
     AF_SECRET_REQUEST_TEMPLATE_ID, CreateAndWaitSecretRequestParams,
     cleanup_session_secret_request_files, compile_secret_request_card,
     execute_materialize_secret_ref_mcp_tool, execute_request_secret_mcp_tool,
-    request_secret_tool_descriptor_with_class_b, resolve_secret_ref, sweep_expired_secret_requests,
-    validate_secret_request_url,
+    request_secret_tool_descriptor_with_class_b, resolve_secret_ref, session_call_deadline,
+    sweep_expired_secret_requests, validate_secret_request_url,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::vault::{
     InMemoryKeyStore, MapEnvLookup, SECRET_REQUESTS_VAULT_FILE_NAME, ServerVault,
 };
+use af_desk_server::work_items::SessionMcpScope;
 use af_protocol::a2ui_express::{A2UiCompileOptions, A2UiRejectionCode, compile_a2ui_express};
 use bytes::Bytes;
 use chrono::Utc;
@@ -29,6 +33,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
@@ -642,6 +647,7 @@ async fn secret_request_end_to_end_encryption_cas_permissions_file_and_single_us
             broker: &broker_wait,
             session_id: "sess-a",
             turn_id: "turn-file",
+            deadline: None,
             args: &mcp_args,
         })
         .await
@@ -731,6 +737,7 @@ async fn secret_request_end_to_end_encryption_cas_permissions_file_and_single_us
             broker: &br_i1,
             session_id: "sess-a",
             turn_id: "turn-idemp",
+            deadline: None,
             args: &idemp_args_1,
         })
         .await
@@ -771,6 +778,7 @@ async fn secret_request_end_to_end_encryption_cas_permissions_file_and_single_us
         broker: &srv.batch3_state().session.secret_requests,
         session_id: "sess-a",
         turn_id: "turn-idemp",
+        deadline: None,
         args: &idemp_args,
     })
     .await;
@@ -1338,6 +1346,7 @@ async fn secret_request_r3_http_mcp_restart_redaction_stop_delete_and_class_b() 
             broker: &br_t1,
             session_id: "sess-a",
             turn_id: "turn-to",
+            deadline: None,
             args: &t1_args,
         })
         .await
@@ -1352,6 +1361,7 @@ async fn secret_request_r3_http_mcp_restart_redaction_stop_delete_and_class_b() 
             broker: &br_t2,
             session_id: "sess-a",
             turn_id: "turn-to",
+            deadline: None,
             args: &timeout_args,
         })
         .await
@@ -1363,6 +1373,320 @@ async fn secret_request_r3_http_mcp_restart_redaction_stop_delete_and_class_b() 
     .expect("both duplicate waiters wake promptly on timeout");
     assert_eq!(r1["structuredContent"]["data"]["status"], "timed_out");
     assert_eq!(r2["structuredContent"]["data"]["status"], "timed_out");
+
+    srv.shutdown().await;
+}
+
+async fn open_secret_call(url_str: &str, token: &str, rpc_id: u64, arguments: Value) -> TcpStream {
+    let url = url::Url::parse(url_str).expect("parse url");
+    let host = url.host_str().expect("host");
+    let port = url.port().expect("port");
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "tools/call",
+        "params": {
+            "name": "request_secret",
+            "arguments": arguments,
+            "_meta": { "progressToken": 0 }
+        }
+    })
+    .to_string();
+    let mut stream = TcpStream::connect((host, port)).await.expect("connect");
+    stream
+        .write_all(
+            format!(
+                "POST {} HTTP/1.1\r\nhost: {host}:{port}\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\ncontent-length: {}\r\n\r\n{body}",
+                url.path(),
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write call");
+    stream
+}
+
+async fn cancel_rpc_call(url: &str, token: &str, rpc_id: u64) {
+    let (status, body) = send_http_url(
+        url,
+        Method::POST,
+        &[("authorization", &format!("Bearer {token}"))],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": rpc_id, "reason": "timed out" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+async fn wait_for_card(
+    db: &DeskDb,
+    session_id: &str,
+    client_request_id: &str,
+    ready: impl Fn(&SecretRequestRecord) -> bool,
+) -> SecretRequestRecord {
+    let mut last = None;
+    for _ in 0..250 {
+        last = db
+            .list_secret_requests(session_id)
+            .expect("list")
+            .into_iter()
+            .find(|r| r.client_request_id.as_deref() == Some(client_request_id));
+        if last.as_ref().is_some_and(&ready) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    last.filter(|rec| ready(rec))
+        .unwrap_or_else(|| panic!("card {client_request_id} never reached the expected state"))
+}
+
+fn card_lifetime_ms(rec: &SecretRequestRecord) -> i64 {
+    let created = chrono::DateTime::parse_from_rfc3339(&rec.created_at).expect("created_at");
+    rec.expires_at_ms - created.timestamp_millis()
+}
+
+async fn assert_late_save_is_refused(
+    srv: &RunningServer,
+    db: &DeskDb,
+    rec: &SecretRequestRecord,
+    code: &str,
+) {
+    let (status, body) = send_http(
+        srv.port(),
+        Method::POST,
+        &format!(
+            "/api/sessions/{}/secret-requests/{}/answer",
+            rec.session_id, rec.request_id
+        ),
+        &[("authorization", &format!("Bearer {OWNER_TOKEN}"))],
+        Some(json!({ "answer": { "type": "save", "secret": "late-secret-5109-value" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], code, "{body}");
+    assert!(
+        db.list_secret_refs_for_request(&rec.session_id, &rec.request_id)
+            .expect("refs")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn secret_request_card_closes_with_its_transport_and_refuses_late_saves() {
+    let dir = TempDirGuard::new("af-secret-req-transport");
+    let srv = spawn_test_server(dir.path()).await;
+    let (db_opt, realtime, _) = srv.test_secret_request_deps();
+    let db = db_opt.expect("db");
+    create_project_and_session(&db, "proj-a", "sess-agy", dir.path());
+    create_project_and_session(&db, "proj-a", "sess-direct", dir.path());
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET provider = 'agy' WHERE id = 'sess-agy'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("set provider");
+    let is_pending = |r: &SecretRequestRecord| r.status == SECRET_REQUEST_STATUS_PENDING;
+    let is_closed = |r: &SecretRequestRecord| r.status != SECRET_REQUEST_STATUS_PENDING;
+
+    let active = af_desk_server::work_items::test_prepare_session_work_items_mcp(
+        &db,
+        dir.path(),
+        &srv.batch3_state().session,
+        "sess-agy",
+        Some("proj-a"),
+        SupportedProvider::Agy,
+        SessionMcpScope::SecretRequest,
+    )
+    .await
+    .expect("secret request MCP attached");
+    let url = active.attachment.url.clone();
+    let token = active.attachment.token.clone();
+    let args = |cid: &str| json!({ "label": "Key", "reason": "Transport", "clientRequestId": cid });
+
+    let dropped = open_secret_call(&url, &token, 1, args("cid-dropped")).await;
+    let open = wait_for_card(&db, "sess-agy", "cid-dropped", is_pending).await;
+    let lifetime = card_lifetime_ms(&open);
+    assert!((164_000..=165_500).contains(&lifetime), "{lifetime}");
+    drop(dropped);
+    let closed = wait_for_card(&db, "sess-agy", "cid-dropped", is_closed).await;
+    assert_eq!(closed.status, SECRET_REQUEST_STATUS_CANCELLED);
+    assert_eq!(closed.close_reason.as_deref(), Some("transport_closed"));
+    assert_late_save_is_refused(&srv, &db, &closed, "agent_stopped").await;
+
+    let _kept_open = open_secret_call(&url, &token, 2, args("cid-cancelled")).await;
+    let _unrelated = open_secret_call(&url, &token, 3, args("cid-turn-end")).await;
+    wait_for_card(&db, "sess-agy", "cid-cancelled", is_pending).await;
+    wait_for_card(&db, "sess-agy", "cid-turn-end", is_pending).await;
+    let _same_id = [
+        open_secret_call(&url, &token, 4, args("cid-same-id-a")).await,
+        open_secret_call(&url, &token, 4, args("cid-same-id-b")).await,
+    ];
+    wait_for_card(&db, "sess-agy", "cid-same-id-a", is_pending).await;
+    wait_for_card(&db, "sess-agy", "cid-same-id-b", is_pending).await;
+    let attach = |session_id: &'static str, scope: SessionMcpScope| {
+        af_desk_server::work_items::test_prepare_session_work_items_mcp(
+            &db,
+            dir.path(),
+            &srv.batch3_state().session,
+            session_id,
+            Some("proj-a"),
+            SupportedProvider::Agy,
+            scope,
+        )
+    };
+    let other_session = attach("sess-direct", SessionMcpScope::SecretRequest)
+        .await
+        .expect("other session MCP attached");
+    let other_scope = attach("sess-agy", SessionMcpScope::WorkItems)
+        .await
+        .expect("work items MCP attached");
+    let desk_url = format!("http://127.0.0.1:{}/mcp", srv.port());
+    for (from_url, from_token) in [
+        (
+            &other_session.attachment.url,
+            other_session.attachment.token.as_str(),
+        ),
+        (&desk_url, other_session.attachment.token.as_str()),
+        (
+            &other_scope.attachment.url,
+            other_scope.attachment.token.as_str(),
+        ),
+        (&desk_url, OWNER_TOKEN),
+    ] {
+        cancel_rpc_call(from_url, from_token, 2).await;
+    }
+    cancel_rpc_call(&url, &token, 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for cid in ["cid-cancelled", "cid-same-id-a", "cid-same-id-b"] {
+        let held = db
+            .list_secret_requests("sess-agy")
+            .expect("list")
+            .into_iter()
+            .find(|r| r.client_request_id.as_deref() == Some(cid))
+            .expect("card");
+        assert_eq!(held.status, SECRET_REQUEST_STATUS_PENDING, "{cid}");
+    }
+    other_session.close().await;
+    other_scope.close().await;
+    cancel_rpc_call(&url, &token, 2).await;
+    let closed = wait_for_card(&db, "sess-agy", "cid-cancelled", is_closed).await;
+    assert_eq!(closed.close_reason.as_deref(), Some("transport_closed"));
+    assert_late_save_is_refused(&srv, &db, &closed, "agent_stopped").await;
+    wait_for_card(&db, "sess-agy", "cid-turn-end", is_pending).await;
+    active.close().await;
+    let closed = wait_for_card(&db, "sess-agy", "cid-turn-end", is_closed).await;
+    assert_eq!(closed.close_reason.as_deref(), Some("transport_closed"));
+    assert_late_save_is_refused(&srv, &db, &closed, "agent_stopped").await;
+
+    let call = |cid: &'static str, timeout_ms: u64, deadline: Option<McpCallDeadline>| {
+        let db = Arc::clone(&db);
+        let realtime = Arc::clone(&realtime);
+        let broker = Arc::clone(&srv.batch3_state().session.secret_requests);
+        async move {
+            execute_request_secret_mcp_tool(CreateAndWaitSecretRequestParams {
+                db: &db,
+                realtime: &realtime,
+                broker: &broker,
+                session_id: "sess-direct",
+                turn_id: "turn-direct",
+                deadline,
+                args: &json!({
+                    "label": "Key",
+                    "reason": "Transport",
+                    "clientRequestId": cid,
+                    "timeoutMs": timeout_ms
+                }),
+            })
+            .await
+        }
+    };
+    let secs = Duration::from_secs;
+    let unknown = "sess-without-provider";
+    assert_eq!(
+        session_call_deadline(&db, unknown, CallDeadlineFitting::Active).await,
+        Some(McpCallDeadline::Unverified)
+    );
+    let fitting_off = session_call_deadline(&db, unknown, CallDeadlineFitting::Off).await;
+    for (cid, timeout_ms, deadline, expected_ms) in [
+        (
+            "cid-configured",
+            600_000,
+            Some(McpCallDeadline::Configured(secs(630))),
+            600_000,
+        ),
+        (
+            "cid-fixed-180",
+            300_000,
+            Some(McpCallDeadline::Fixed(secs(180))),
+            165_000,
+        ),
+        (
+            "cid-idle-120",
+            300_000,
+            Some(McpCallDeadline::Idle(secs(120))),
+            110_000,
+        ),
+        (
+            "cid-unverified",
+            300_000,
+            Some(McpCallDeadline::Unverified),
+            55_000,
+        ),
+        ("cid-class-b-off", 300_000, fitting_off, 300_000),
+    ] {
+        let waiting = tokio::spawn(call(cid, timeout_ms, deadline));
+        let open = wait_for_card(&db, "sess-direct", cid, is_pending).await;
+        let lifetime = card_lifetime_ms(&open);
+        assert!(
+            (expected_ms - 1_000..=expected_ms + 500).contains(&lifetime),
+            "{cid}: {lifetime}"
+        );
+        waiting.abort();
+        let closed = wait_for_card(&db, "sess-direct", cid, is_closed).await;
+        assert_eq!(closed.close_reason.as_deref(), Some("transport_closed"));
+    }
+
+    let cut_off_after = |cid: &'static str, limit: Duration, deadline: McpCallDeadline| {
+        tokio::time::timeout(limit, call(cid, 300_000, Some(deadline)))
+    };
+    let rejoined = async {
+        let first = tokio::spawn(call("cid-rejoin", 3_000, None));
+        let original = wait_for_card(&db, "sess-direct", "cid-rejoin", is_pending).await;
+        let second = tokio::spawn(call("cid-rejoin", 300_000, None));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        first.abort();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let held = wait_for_card(&db, "sess-direct", "cid-rejoin", is_pending).await;
+        assert_eq!(held.expires_at_ms, original.expires_at_ms);
+        tokio::time::timeout(secs(10), second)
+            .await
+            .expect("rejoin keeps the original expiry")
+            .expect("rejoin task")
+    };
+    let (fixed, idle, rejoined) = tokio::join!(
+        cut_off_after("cid-fixed", secs(6), McpCallDeadline::Fixed(secs(6))),
+        cut_off_after("cid-idle", secs(5), McpCallDeadline::Idle(secs(5))),
+        rejoined,
+    );
+    for (cid, result) in [
+        ("cid-fixed", fixed.expect("answered before the fixed limit")),
+        ("cid-idle", idle.expect("answered before the idle limit")),
+        ("cid-rejoin", rejoined),
+    ] {
+        assert_eq!(
+            result["structuredContent"]["data"]["status"],
+            SECRET_REQUEST_STATUS_TIMED_OUT
+        );
+        let closed = wait_for_card(&db, "sess-direct", cid, is_closed).await;
+        assert_eq!(closed.close_reason.as_deref(), Some("expired"));
+        assert_late_save_is_refused(&srv, &db, &closed, "expired").await;
+    }
 
     srv.shutdown().await;
 }
