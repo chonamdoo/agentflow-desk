@@ -155,6 +155,22 @@ final class RoomReadOrder {
         store.send(.observedRooms([incoming]))
     }
 
+    func listAfterDetail(_ incoming: RoomSummary, atReceipt: RoomSummary?, current: RoomSummary?) -> RoomSummary? {
+        if let current {
+            if current.turnSeq > incoming.turnSeq { return nil }
+            if current.turnSeq == incoming.turnSeq, atReceipt?.matchesMemberEdit(current) != true {
+                return incoming.preservingMembers(from: current)
+            }
+        } else if atReceipt != nil {
+            return nil
+        }
+        if let live = store?.state.room, live.id == incoming.id {
+            if live.turnSeq > incoming.turnSeq { return nil }
+            if live.turnSeq == incoming.turnSeq { return incoming.preservingMembers(from: live) }
+        }
+        return incoming
+    }
+
     func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
         guard acceptsDetail(ticket), store?.state.roomId == incoming.id else { return nil }
         let live = store?.state.room
@@ -993,9 +1009,23 @@ public final class AppStores {
                 if let latest = botsStore.state.rooms.first(where: { $0.id == room.id }), latest.turnSeq > room.turnSeq { return }
                 botsStore.send(.roomUpserted(room))
             }
+            var receivedDetail: RoomSummary?
+            var listedAtReceipt: RoomSummary?
             let observeDetail: @MainActor @Sendable (RoomSummary) -> Void = { incoming in
                 guard scope.isCurrent, connection == selfRoomConnection.current else { return }
+                receivedDetail = incoming
+                listedAtReceipt = botsStore.state.rooms.first { $0.id == incoming.id }
                 roomReads.observe(incoming)
+            }
+            @MainActor func updateActionRoom(_ room: RoomSummary) {
+                guard receivedDetail?.matchesMemberEdit(room) == true else {
+                    updateRoomList(room)
+                    return
+                }
+                let current = botsStore.state.rooms.first { $0.id == room.id }
+                if let listed = roomReads.listAfterDetail(room, atReceipt: listedAtReceipt, current: current) {
+                    updateRoomList(listed)
+                }
             }
             let read = roomReads.start(effect)
             Task {
@@ -1025,13 +1055,16 @@ public final class AppStores {
                             context, request: request, retry: retry, onDetail: observeDetail
                         )
                         guard await current(context) else { return }
-                        dispatch(.messageSent(room, roomId: id))
-                        updateRoomList(room)
+                        dispatch(.messageSent(room, roomId: id, detailObserved: receivedDetail?.matchesMemberEdit(room) == true))
+                        updateActionRoom(room)
                     } catch {
                         guard await current(context) else { return }
                         if let confirmed = error as? RoomDeliveryConfirmed {
-                            dispatch(.deliveryConfirmed(context, confirmed.room, confirmed.record))
-                            updateRoomList(confirmed.room)
+                            dispatch(.deliveryConfirmed(
+                            context, confirmed.room, confirmed.record,
+                            detailObserved: receivedDetail?.matchesMemberEdit(confirmed.room) == true
+                        ))
+                            updateActionRoom(confirmed.room)
                         } else if let rejected = error as? RoomRetryRejected, let retry {
                             dispatch(.retryRejected(
                                 context, retry, rejected.draft,
@@ -1210,6 +1243,7 @@ public final class AppStores {
                         dispatch(.roomStopped(room, roomId: roomId))
                         updateRoomList(room)
                     } catch {
+                        guard scope.isCurrent, connection == selfRoomConnection.current else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
                     }
@@ -1220,6 +1254,7 @@ public final class AppStores {
                         dispatch(.roomStopped(room, roomId: roomId))
                         updateRoomList(room)
                     } catch {
+                        guard scope.isCurrent, connection == selfRoomConnection.current else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
                     }
@@ -1234,9 +1269,13 @@ public final class AppStores {
                             onDetail: observeDetail
                         )
                         guard scope.isCurrent, connection == selfRoomConnection.current else { return }
-                        dispatch(.ownerCardCommitted(cardId: cardId, result: result, roomId: roomId))
-                        updateRoomList(result.room)
+                        dispatch(.ownerCardCommitted(
+                        cardId: cardId, result: result, roomId: roomId,
+                        detailObserved: receivedDetail?.matchesMemberEdit(result.room) == true
+                    ))
+                        updateActionRoom(result.room)
                     } catch {
+                        guard scope.isCurrent, connection == selfRoomConnection.current else { return }
                         notifyIfUnauthorized(error)
                         if case DomainError.serverRefused(let code, _) = error {
                             if code == "card_already_settled" || code == "http_409" {

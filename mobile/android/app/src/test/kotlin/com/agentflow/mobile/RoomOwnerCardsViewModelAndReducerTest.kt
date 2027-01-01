@@ -1454,10 +1454,37 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertFalse(card.canReplaceMembers(edit, room1))
         val listed = RoomThreadReducer.observeRoomList(away, listOf(sameTurn))
         assertFalse(listed.canReplaceMembers(edit, room1))
-        val latestRead = RoomThreadReducer.finishMemberRead(reopened, 12, sameTurn)
+        val duringRead = RoomThreadReducer.observeRoomList(reopened, listOf(sameTurn))
+        val reconnect = RoomThreadReducer.applyRealtime(
+            duringRead,
+            DeskRealtimeEvent.Reconnected(reason = "ws", timestampEpochMs = 1_000L),
+        )
+        val latestRead = RoomThreadReducer.finishMemberRead(reconnect, 12, sameTurn)
+        assertEquals(sameTurn, latestRead.memberRead?.source)
         val slowPage = RoomThreadReducer.displayDetail(latestRead, room1, preserveMembers = true)
         assertFalse(requireNotNull(slowPage.memberRead).changed)
         assertEquals(sameTurn.members, slowPage.room?.members)
+        val lateCard = RoomThreadReducer.cardCommitSucceeded(
+            latestRead,
+            "approval",
+            RoomCardCommitResult(room1),
+            detailObserved = true,
+        )
+        assertEquals(sameTurn.members, lateCard.room?.members)
+        assertFalse(requireNotNull(lateCard.memberRead).changed)
+        val retry = RoomThreadReducer.sendSucceeded(latestRead, room1, null, detailObserved = true)
+        assertEquals(sameTurn.members, retry.room?.members)
+        assertFalse(requireNotNull(retry.memberRead).changed)
+        val freshSave = RoomThreadReducer.updateStarted(latestRead)
+        val movedAway = RoomThreadReducer.switchRoom(freshSave, "room-2")
+        val staleCard = RoomThreadReducer.cardCommitSucceeded(
+            movedAway,
+            "approval",
+            RoomCardCommitResult(room1),
+            detailObserved = true,
+        )
+        val freshEdit = edit.copy(source = sameTurn.editSource(), request = 12)
+        assertTrue(staleCard.canReplaceMembers(freshEdit, sameTurn))
         val listedDuringRead = RoomThreadReducer.observeRoomList(reopened, listOf(newer))
         assertNull(RoomThreadReducer.finishMemberRead(listedDuringRead, 12, saved).memberRead?.source)
         assertEquals(newer, RoomThreadReducer.finishMemberRead(listedDuringRead, 12, newer).memberRead?.source)
@@ -1472,6 +1499,10 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertNull(oldConflict.memberSaveError)
         assertNull(oldConflict.conflictingTurnSeq)
         assertFalse(oldConflict.isUpdating)
+        val olderSuccess = RoomThreadReducer.updateSucceeded(ready, saved)
+        assertEquals(ready.memberRead, olderSuccess.memberRead)
+        assertFalse(olderSuccess.needsMemberRefresh)
+        assertEquals(newer.members, olderSuccess.room?.members)
         val received = RoomThreadReducer.loaded(afterConcurrentLoaded, otherDevice)
         val delayed = RoomThreadReducer.updateSucceeded(received, saved)
         assertEquals(otherDevice.members, delayed.room?.members)

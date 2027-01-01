@@ -522,9 +522,19 @@ interface DeskRealtimeRepository {
 
 class RoomEditConflict : IllegalStateException("편집 중 그룹 대화가 바뀌었어요.")
 
-class RoomDetailObserver(val receive: (RoomSummary) -> Unit) :
+class RoomDetailObserver(onDetail: (RoomSummary) -> Unit) :
     kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<RoomDetailObserver>
+
+    var received: RoomSummary? = null
+        private set
+
+    val receive: (RoomSummary) -> Unit = { room ->
+        if (received == null) {
+            received = room
+            onDetail(room)
+        }
+    }
 }
 
 interface RoomRepository {

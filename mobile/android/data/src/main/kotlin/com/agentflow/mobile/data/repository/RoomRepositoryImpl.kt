@@ -47,6 +47,7 @@ import com.agentflow.mobile.domain.repository.isForbiddenScopeCode
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
@@ -56,6 +57,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @Singleton
@@ -553,7 +555,18 @@ class RoomRepositoryImpl @Inject constructor(
             deepDrill = deepDrill,
             replyTarget = toReplyTargetDto(replyTarget),
         )
-        outbox.deliver(key(context), request, null) { post(context, it) }
+        val caller = kotlin.coroutines.coroutineContext
+        val observer = caller[RoomDetailObserver]
+        outbox.deliver(key(context), request, null) { body ->
+            val result = post(context, body)
+            val room = result.room
+            if (room != null && observer != null) {
+                withContext(caller.minusKey(Job)) {
+                    if (isCurrentDelivery(context)) observer.receive(room)
+                }
+            }
+            result
+        }
     }
 
     override suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runSuspendCatching {

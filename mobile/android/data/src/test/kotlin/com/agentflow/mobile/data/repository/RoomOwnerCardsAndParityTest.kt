@@ -282,7 +282,12 @@ class RoomOwnerCardsAndParityTest {
         val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
 
         val delivery = requireNotNull(repo.openThread("room-1").getOrThrow().context)
-        repo.submit(delivery, RoomSubmission("조향 지시", 2, sendMode = RoomSendMode.STEER)).getOrThrow()
+        val caller = Thread.currentThread()
+        var observed: Pair<String, Thread>? = null
+        kotlinx.coroutines.withContext(RoomDetailObserver { observed = it.roomId to Thread.currentThread() }) {
+            repo.submit(delivery, RoomSubmission("조향 지시", 2, sendMode = RoomSendMode.STEER)).getOrThrow()
+        }
+        assertEquals("room-1" to caller, observed)
         repo.submit(delivery, RoomSubmission("이어서 진행", null, resume = true)).getOrThrow()
         assertEquals("steer", sentMessages[0].sendMode)
         assertEquals("a".repeat(64), sentMessages[0].roomSendScope)

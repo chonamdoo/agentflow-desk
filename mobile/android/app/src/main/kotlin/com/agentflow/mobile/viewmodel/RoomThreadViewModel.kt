@@ -458,7 +458,8 @@ class RoomThreadViewModel @Inject constructor(
         val sentIds = attachments.mapTo(mutableSetOf()) { it.id }
         val clearedHeld = if (retry != null) current.heldExecutions.toPersistentMap().removing(retry.id) else current.heldExecutions
         mutableState.value = RoomThreadReducer.sendStarted(current.copy(heldExecutions = clearedHeld), attachments.size, roomId)
-        viewModelScope.launch(detailObserver(roomId)) {
+        val observer = detailObserver(roomId)
+        viewModelScope.launch(observer) {
             val result = when {
                 submission != null -> roomRepository.submit(context, submission)
                 confirmedResumeToken != null -> roomRepository.resumePendingDelivery(context, requireNotNull(retry), confirmedResumeToken)
@@ -478,6 +479,7 @@ class RoomThreadViewModel @Inject constructor(
                     sentContent = submission?.content,
                     clearComposerInput = consumeText,
                     resetReplyTarget = submission?.resume == false,
+                    detailObserved = observer.observed(delivered?.room),
                 )
             }
             if (error != null) {
@@ -539,7 +541,8 @@ class RoomThreadViewModel @Inject constructor(
         if (cleanCardId.isEmpty() || !RoomThreadReducer.canCommitCard(current, card, nowEpochMs)) return
         mutableState.value = RoomThreadReducer.cardCommitStarted(current, cleanCardId, roomId = roomId)
         val epoch = connection
-        viewModelScope.launch(detailObserver(roomId)) {
+        val observer = detailObserver(roomId)
+        viewModelScope.launch(observer) {
             roomRepository.commitRoomCard(
                 roomId = roomId,
                 cardId = cleanCardId,
@@ -554,6 +557,7 @@ class RoomThreadViewModel @Inject constructor(
                         cardId = cleanCardId,
                         result = result,
                         roomId = roomId,
+                        detailObserved = observer.observed(result.room),
                     )
                     mutatedChannel.trySend(roomId)
                     val execution = result.execution
@@ -633,14 +637,15 @@ class RoomThreadViewModel @Inject constructor(
 
     private fun detailObserver(roomId: String): RoomDetailObserver {
         val epoch = connection
-        var received = false
         return RoomDetailObserver { incoming ->
-            if (!received && connection == epoch && incoming.roomId == roomId) {
-                received = true
+            if (connection == epoch && incoming.roomId == roomId) {
                 observeRoomList(listOf(incoming))
             }
         }
     }
+
+    private fun RoomDetailObserver.observed(detail: RoomSummary?): Boolean =
+        detail != null && received?.editSource() == detail.editSource()
 
     private suspend fun readRoom(roomId: String): Result<RoomSummary> {
         val observer = detailObserver(roomId)
