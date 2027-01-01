@@ -204,6 +204,7 @@ impl ProviderAdapter for SyntheticAdapter {
             live_todo_stream: StructuredProgressSupport::Unsupported,
             live_subagent_stream: StructuredProgressSupport::Unsupported,
             live_tool_approval: false,
+            auto_edit_tool_approval: false,
             interactive_question: false,
             subagents: false,
             fork_handoff: true,

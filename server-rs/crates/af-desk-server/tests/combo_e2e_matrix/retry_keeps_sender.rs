@@ -131,7 +131,13 @@ impl Chat {
     }
 
     async fn answers(&self) -> Vec<(String, String, String)> {
-        answers_when_idle(&self.harness, &self.sid).await
+        let mut answers = answers_when_idle(&self.harness, &self.sid).await;
+        for (_, _, text) in &mut answers {
+            if let Some((reply, _refused_tools)) = text.split_once("\n\n") {
+                *text = reply.to_string();
+            }
+        }
+        answers
     }
 
     async fn full_access_after_retry(&self) -> Vec<bool> {
@@ -155,12 +161,7 @@ impl Chat {
             .iter()
             .map(|run| {
                 if self.provider == SupportedProvider::Grok {
-                    let args: Vec<&str> = run.split_whitespace().collect();
-                    args.windows(2)
-                        .any(|w| w == ["--permission-mode", "bypassPermissions"])
-                        && !args.contains(&"--tools")
-                        && !args.contains(&"--disallowed-tools")
-                        && !args.windows(2).any(|w| w == ["--deny", "MCPTool"])
+                    run.contains("allowed-at-once")
                 } else {
                     !LIMITED_ACCESS.iter().any(|limit| run.contains(limit))
                 }

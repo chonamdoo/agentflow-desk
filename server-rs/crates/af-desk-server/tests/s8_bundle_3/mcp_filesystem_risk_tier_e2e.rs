@@ -350,16 +350,13 @@ fn assert_launch_excludes_filesystem(
             TurnTransport::OneShotCli { .. } => panic!("agy must use AcpSession"),
         },
         SupportedProvider::Grok => {
-            let TurnTransport::OneShotCli { spawn, .. } = transport else {
-                panic!("grok must use OneShotCli");
+            let TurnTransport::AcpSession { plan, .. } = transport else {
+                panic!("grok must use AcpSession");
             };
             assert!(
-                !spawn
-                    .args
-                    .iter()
-                    .any(|a| a == "--mcp-config" || a.contains("mcp_servers.filesystem")),
-                "grok {isolation:?} must not attach filesystem mcp: {:?}",
-                spawn.args
+                plan.external_mcp.is_none(),
+                "grok {isolation:?} must not attach filesystem external_mcp: {:?}",
+                plan.external_mcp
             );
         }
         #[cfg(feature = "synthetic-provider")]

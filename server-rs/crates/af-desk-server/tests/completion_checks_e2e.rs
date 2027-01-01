@@ -1346,13 +1346,13 @@ fn write_working_cli(root: &Path, repo: &Path, work: &str) -> PathBuf {
 case "$*" in
   *--version*) echo '1.0.0'; exit 0 ;;
 esac
-if [ "${1:-}" = "acp" ]; then
+if [ "${1:-}" = "acp" ] || [ "${1:-}" = "--no-memory" ]; then
   while IFS= read -r line; do
     id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
     case "$line" in
       *'"method":"initialize"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}\n' "$id" ;;
-      *'"method":"session/new"'*)
+      *'"method":"session/new"'*|*'"method":"session/resume"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-s-1"}}\n' "$id" ;;
       *'"method":"session/prompt"'*)
         WORK </dev/null >/dev/null

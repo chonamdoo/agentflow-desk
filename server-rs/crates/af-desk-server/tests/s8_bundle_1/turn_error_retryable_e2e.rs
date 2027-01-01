@@ -366,13 +366,13 @@ impl FailOnceCli {
         let script = format!(
             r#"#!/bin/sh
 afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
-if [ "${{1:-}}" = "acp" ]; then
+if [ "${{1:-}}" = "acp" ] || [ "${{1:-}}" = "--no-memory" ]; then
   while IFS= read -r line; do
     id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
     case "$line" in
       *'"method":"initialize"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id" ;;
-      *'"method":"session/new"'*)
+      *'"method":"session/new"'*|*'"method":"session/resume"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-s-1"}}}}\n' "$id" ;;
       *'"method":"session/prompt"'*)
         echo 1 >> '{calls}'

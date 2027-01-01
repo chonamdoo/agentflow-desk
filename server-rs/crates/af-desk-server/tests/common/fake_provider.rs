@@ -62,13 +62,13 @@ set -eu
 if [ -f "$0.pid_out" ]; then printf '%s\n' "$$" > "$(cat "$0.pid_out")"; fi
 if [ -f "$0.env_out" ]; then env | sed -n 's/=.*//p' > "$(cat "$0.env_out")"; fi
 if [ -f "$0.sandbox_out" ]; then printf 'HOME=%s\nPATH=%s\nAFDESK_DATA_DIR=%s\nHTTP_PROXY=%s\nHTTPS_PROXY=%s\nALL_PROXY=%s\n' "${{HOME:-}}" "${{PATH:-}}" "${{AFDESK_DATA_DIR:-}}" "${{HTTP_PROXY:-}}" "${{HTTPS_PROXY:-}}" "${{ALL_PROXY:-}}" > "$(cat "$0.sandbox_out")"; fi
-if [ "${{1:-}}" = "acp" ]; then
+if [ "${{1:-}}" = "acp" ] || [ "${{1:-}}" = "--no-memory" ]; then
   while IFS= read -r line; do
     id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
     case "$line" in
       *'"method":"initialize"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id" ;;
-      *'"method":"session/new"'*)
+      *'"method":"session/new"'*|*'"method":"session/resume"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-s-1"}}}}\n' "$id" ;;
       *'"method":"session/prompt"'*)
         {agy_prompt_body} ;;

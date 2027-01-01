@@ -14,13 +14,13 @@ case "${1:-}" in
   --version|-v) echo '9.9.9'; exit 0 ;;
   auth|login) printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0 ;;
 esac
-if [ "${1:-}" = "acp" ]; then
+if [ "${1:-}" = "acp" ] || [ "${1:-}" = "--no-memory" ]; then
   while IFS= read -r line; do
     id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
     case "$line" in
       *'"method":"initialize"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}\n' "$id" ;;
-      *'"method":"session/new"'*)
+      *'"method":"session/new"'*|*'"method":"session/resume"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"limit-s-1"}}\n' "$id" ;;
       *'"method":"session/prompt"'*)
         printf '%s\n' "$(env | grep -o 'profiles/acc-[A-Za-z0-9_-]*' | head -n 1)" >> "$dir/logins"

@@ -15,7 +15,7 @@ use af_desk_server::agent_instructions::{
     RESPONSE_STYLE_SECTION_HEADER, global_instructions_path, project_instructions_path,
     sync_instructions_to_installed_clis,
 };
-use af_desk_server::agy_acp::permission_outcome_for_policy;
+use af_desk_server::agy_acp::{AcpDialect, permission_outcome_for_policy};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
     AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, LoginVerification,
@@ -244,7 +244,7 @@ fn all_policies() -> [TurnPermissionPolicy; 5] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedInstructionDelivery {
     FlagAppendSystemPromptEveryTurn,
-    FlagSystemPromptEveryTurn,
+    SessionSystemPromptEveryTurn,
     FirstTurnPromptOnly,
     FirstTurnPromptWithFallback,
 }
@@ -252,7 +252,7 @@ enum ExpectedInstructionDelivery {
 fn expected_instruction_delivery(provider: SupportedProvider) -> ExpectedInstructionDelivery {
     match provider {
         SupportedProvider::Claude => ExpectedInstructionDelivery::FlagAppendSystemPromptEveryTurn,
-        SupportedProvider::Grok => ExpectedInstructionDelivery::FlagSystemPromptEveryTurn,
+        SupportedProvider::Grok => ExpectedInstructionDelivery::SessionSystemPromptEveryTurn,
         SupportedProvider::Codex => ExpectedInstructionDelivery::FirstTurnPromptOnly,
         SupportedProvider::Agy => ExpectedInstructionDelivery::FirstTurnPromptWithFallback,
         #[cfg(feature = "synthetic-provider")]
@@ -281,16 +281,18 @@ fn assert_instructions_delivered(
                 "claude --append-system-prompt must contain {needle}"
             );
         }
-        ExpectedInstructionDelivery::FlagSystemPromptEveryTurn => {
-            let spec = transport.spawn_spec();
-            let flag_idx = spec
-                .args
-                .iter()
-                .position(|a| a == "--system-prompt")
-                .expect("grok must pass --system-prompt");
+        ExpectedInstructionDelivery::SessionSystemPromptEveryTurn => {
+            let TurnTransport::AcpSession { plan, .. } = transport else {
+                panic!("grok must use AcpSession");
+            };
+            let AcpDialect::Grok { system_prompt, .. } = &plan.dialect else {
+                panic!("grok must use its own ACP dialect");
+            };
             assert!(
-                spec.args[flag_idx + 1].contains(needle),
-                "grok --system-prompt must contain {needle}"
+                system_prompt
+                    .as_deref()
+                    .is_some_and(|text| text.contains(needle)),
+                "grok system prompt must contain {needle}"
             );
         }
         ExpectedInstructionDelivery::FirstTurnPromptOnly => {
@@ -718,72 +720,33 @@ fn assert_provider_permission_flags(
             assert_eq!(has_sandbox, expect_sandbox);
         }
         SupportedProvider::Grok => {
-            let expected_sandbox = if cfg!(target_os = "macos") {
-                "disabled"
-            } else {
-                "enabled"
-            };
-            assert!(
-                spec.args
-                    .windows(2)
-                    .any(|w| w == ["--sandbox", expected_sandbox]),
-                "grok {profile:?} {policy:?} args={:?}",
-                spec.args
-            );
-            let expected_mode = match policy {
-                TurnPermissionPolicy::ReadOnly => "plan",
-                TurnPermissionPolicy::UnattendedReject => "dontAsk",
-                TurnPermissionPolicy::Supervised => "default",
-                TurnPermissionPolicy::WorkspaceAutoEdit
-                | TurnPermissionPolicy::BotWorkspaceWrite => "acceptEdits",
-                TurnPermissionPolicy::FullBypass => "bypassPermissions",
-            };
-            assert!(
-                spec.args
-                    .windows(2)
-                    .any(|w| w == ["--permission-mode", expected_mode]),
-                "grok {profile:?} {policy:?} args={:?}",
-                spec.args
-            );
-            let expected_tools = if profile == ToolProfile::NoTools
-                || policy == TurnPermissionPolicy::UnattendedReject
-            {
-                Some("")
-            } else if profile == ToolProfile::ReadOnlyExplorer
-                || policy == TurnPermissionPolicy::ReadOnly
-            {
-                Some("read_file,grep,list_dir")
-            } else {
-                None
-            };
-            if let Some(tools) = expected_tools {
+            for pair in [["--permission-mode", "default"], ["--sandbox", "workspace"]] {
                 assert!(
-                    spec.args.windows(2).any(|w| w == ["--tools", tools]),
-                    "grok {profile:?} {policy:?} args={:?}",
-                    spec.args
-                );
-                assert!(
-                    spec.args.windows(2).any(|w| {
-                        w == [
-                            "--disallowed-tools",
-                            "CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources",
-                        ]
-                    }),
-                    "grok {profile:?} {policy:?} args={:?}",
-                    spec.args
-                );
-                assert!(
-                    spec.args.windows(2).any(|w| w == ["--deny", "MCPTool"]),
-                    "grok {profile:?} {policy:?} args={:?}",
-                    spec.args
-                );
-            } else {
-                assert!(
-                    !spec.args.windows(2).any(|w| w == ["--deny", "MCPTool"]),
+                    spec.args.windows(2).any(|w| w == pair),
                     "grok {profile:?} {policy:?} args={:?}",
                     spec.args
                 );
             }
+            let denied: Vec<&str> = spec
+                .args
+                .windows(2)
+                .filter(|w| w[0] == "--deny")
+                .map(|w| w[1].as_str())
+                .collect();
+            let expected: &[&str] = if profile == ToolProfile::NoTools
+                || policy == TurnPermissionPolicy::UnattendedReject
+            {
+                &["*"]
+            } else if profile == ToolProfile::ReadOnlyExplorer
+                || policy == TurnPermissionPolicy::ReadOnly
+            {
+                &["Bash", "Edit", "MCPTool", "WebFetch", "WebSearch"]
+            } else if policy == TurnPermissionPolicy::BotWorkspaceWrite {
+                &["Bash", "MCPTool"]
+            } else {
+                &[]
+            };
+            assert_eq!(denied, expected, "grok {profile:?} {policy:?}");
         }
         #[cfg(feature = "synthetic-provider")]
         SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
@@ -1239,8 +1202,8 @@ fn unattended_non_full_never_prompts() {
                     assert!(
                         spec.args
                             .windows(2)
-                            .any(|w| w == ["--permission-mode", "dontAsk"]),
-                        "unattended grok must include --permission-mode dontAsk"
+                            .any(|w| w == ["--deny", "Bash"] || w == ["--deny", "*"]),
+                        "unattended grok must deny shell commands"
                     );
                 }
                 #[cfg(feature = "synthetic-provider")]
@@ -2031,7 +1994,7 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                         .spawn_spec()
                         .args
                         .windows(2)
-                        .any(|w| w == ["--permission-mode", "plan"])
+                        .any(|w| w == ["--deny", "Edit"])
                 );
             }
             #[cfg(feature = "synthetic-provider")]

@@ -127,7 +127,8 @@ fn read_action(
                 ToolAction::Command {
                     command,
                     cwd: text_at(input, &["cwd", "workdir", "Cwd"]),
-                    exit_code: extract_tool_call_exit_code(merged),
+                    exit_code: extract_tool_call_exit_code(merged)
+                        .filter(|code| *code >= 0 && merged["status"] != "in_progress"),
                 },
             )
         }
@@ -374,7 +375,11 @@ mod tests {
                 "`./run`",
                 json!({ "command": "./run", "cwd": "/w/sub" }),
             ),
-            end("1", "in_progress", json!({ "_meta": { "a": 1 } })),
+            end(
+                "1",
+                "in_progress",
+                json!({ "_meta": { "a": 1 }, "rawOutput": { "exit_code": 0 } }),
+            ),
             end(
                 "1",
                 "completed",
@@ -383,6 +388,13 @@ mod tests {
             end("1", "completed", json!({})),
         ]);
         assert_eq!(calls.len(), 3);
+        assert!(matches!(
+            calls[1].action,
+            ToolAction::Command {
+                exit_code: None,
+                ..
+            }
+        ));
         let last = &calls[2];
         assert_eq!(last.status, NormalizedItemStatus::Failed);
         assert_eq!(last.title, "Run ./run");

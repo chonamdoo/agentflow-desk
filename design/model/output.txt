@@ -297,6 +297,24 @@ agy 취소 대기 승인 #4187  경로 490  반례 0
   RecordQueuedAfterStop -> db_pending_left
 agy 취소 대기 승인 변이 검출: 13 / 13
 
+Grok ACP 취소 #4946  경로 2035  반례 0
+  LeaveApprovalRowPending -> approval_row_pending
+  AnswerApprovalBeforeCancel -> approval_answered_before_cancel
+  SkipPendingApprovalReply -> waiting_approval_not_answered
+  SendAllowAfterCancel -> allow_after_cancel
+  AnswerStartedApprovalAgain -> duplicate_reply
+  AnswerOnlyFirstApproval -> waiting_approval_not_answered
+  AnswerEveryApprovalWithFirstId -> duplicate_reply
+  ReviveConsumedApproval -> consumed_approval_revived
+  KillGroupBeforeEof -> process_left
+  ReapOnlyAgentGroup -> process_left
+  LeaveChildRowOpen -> child_row_open
+  FinishTurnBeforeExit -> finished_while_agent_alive
+  WaitForReplyWithoutDeadline -> deadline_exceeded
+  WaitForReplyWithoutRunningPrompt -> waited_for_finished_prompt
+  ReportCancelAsSuccess -> cancel_reported_as_success
+Grok ACP 취소 변이 검출: 15 / 15
+
 == #4835: 팀 전체 멈춤과 남은 수 확인 모델 ==
 팀 전체 멈춤 모델  상태 12595  전이 33734  반례 0  순환 0
   도달 both_members_stopped

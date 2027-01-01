@@ -2231,6 +2231,19 @@ gates:
 - **범위.** 이 절은 Desk가 띄우는 프로바이더 턴(세션, 봇, 룸, 워크플로, 루틴, 자동화, 예약, 재시도) 전부에 적용한다. `af` 코딩 워커와 리뷰어의 실행과 호출자 규칙(§3.4, §5.3) 및 같은 프로바이더 복수 계정의 단일 독립 리뷰어 계산(§15.2)은 이 절로 바뀌지 않는다. 소유자 전용, 공유 기능의 범위, 구독 자동 전환 전면 금지와 신원·격리 경계는 `agy`만이 아니라 `authMode: "host_cli_login"`(DB `subscription_cli`)으로 도는 구독 프로바이더 전부에 적용하며, API 키·직접 API(§26.6)·로컬 모델에 구독 정책을 임의로 확장하지 않는다. 실행 방식(`agy acp` 단일 경로, 응답 태그 금지)은 `agy`에만 적용한다(사람 결정 5, 설계 노트 §8의 T3). 이 절의 불변식(소유자 전용, 구독 계정 자동 전환·순환 전면 금지 및 구형 opt-in 무효화, 신원·격리 검증, 자격 증명·CLI 파일 비접근, 기기 권한 차단, `af` 제외)은 영구 코어(Class A)이며, 2026-12-06 `s26-7-amendment`에서 도입했던 Class B `B9` 자동 백업 순환 하네스는 `ADR-0028` §4의 약관·정책 차단 조건에 따라 `#1982`에서 폐기(Unship)한다.
 - **Supervised 세션 도구 단위 실시간 승인 (G1, `#427`).** Desk `Supervised` 세션은 Claude(`--input-format stream-json --permission-prompt-tool stdio`, `--settings`의 `permissions.ask`와 기존 `permissions.deny` 병행)와 `agy` ACP(`session/request_permission`, `allow_once`만 허용·`allow_always` 금지) 모두에서 실시간 사람 승인 관문을 거치며 다음 Class A 영구 불변식을 지킨다: (1) **기본 거절(W6):** 브로커 부재·입력 오류·DB 오류·무응답 기한 만료(`status = "expired"`, `decision = "deny"`)·턴 중단 시 항상 거절(fail-closed)하며 기본값을 허용으로 두지 않는다. (2) **하드 deny 우선(`deny -> ask -> allow`):** 민감 자격·시스템 경로(`~/.ssh`, `~/.aws`, `.credentials.json`, `/etc/*` 등)·상위 경로 탈출(`..`)·심볼릭 링크 탈출은 승인 카드를 띄우기 전에 즉시 거절한다. (3) **`action_hash` 단일 사용 CAS:** 각 요청은 `(sessionId, turnId, provider, requestId, toolName, canonical(toolInput))`의 64자 SHA-256 `action_hash`로 `session_tool_approvals` 표(§9 금지 이름 0건)에 묶이며, 결정(`POST /api/sessions/:id/tool-approvals/:approvalId/decision`)과 실행 직전 소비(`status = "consumed"`, `consumed_at`) 모두 `IMMEDIATE` 트랜잭션 단일 사용 CAS로 검증해 변조(`409 approval_action_hash_mismatch`)와 재사용(`409 approval_already_decided`·소비 실패)을 차단한다. (4) **모바일 위험도 필터(W11)와 이벤트:** `mobile:readonly`는 조회만 가능하고 결정을 내릴 수 없으며(`403`), `mobile:standard`는 모든 위험도를 거절할 수 있으나 승인은 `low`·`medium`까지만 허용한다(`high`·`critical` 승인 시 `403 mobile_tool_risk_blocked`, 로컬 `desktop_owner`·`ssh_attach` 승인 필요). 요청·확정 시 `session.tool_approval.requested`와 `session.tool_approval.resolved` 이벤트를 발행한다. `codex`는 단발 `codex exec --json` 경로를 쓰므로 `claude`·`agy`와 같은 실시간 사람 승인 질문 경로가 없으며, 대화형 `supervised` 세션은 §30.5에 따라 읽기 전용 샌드박스·`approval_policy="never"`·변경형 외부 MCP 제외로 실행한다(`#676`).
 
+- **Grok 대화 연결 (`#4946`).** Grok 턴은 `grok agent --no-leader stdio`(ACP)로 실행한다. 프로세스는 턴마다 새로 띄운다.
+  - **권한.** 실행 인자로 `--permission-mode default`를 항상 넘긴다. 사용자 설정의 상시 허용을 물려받지 않기 위해서다. 다른 권한 방식과 상시 허용 인자는 쓰지 않는다. CLI가 보내는 권한 상태 통지는 판단에 쓰지 않는다. 승인 답은 `FullBypass`에서도 `allow_once`만 고른다. `allow_always`는 CLI가 프로젝트 권한 파일에 저장하므로 고르지 않는다. 요청에 `allow_once`가 없으면 거절한다.
+  - **샌드박스.** 모든 권한에서 쓰기를 작업 폴더, 그 저장소의 `.git`, 임시 폴더, Grok 홈으로 제한한다. 리눅스는 CLI에 `--sandbox workspace`를 넘긴다. macOS는 서버가 로그인 폴더를 막으려고 이미 `sandbox-exec`로 감싸고, 그 안에서는 CLI가 자기 샌드박스를 켜지 못해 시작을 거절한다. 그래서 macOS는 서버의 `sandbox-exec` 프로필이 같은 쓰기 범위를 막고, 감싼 실행에만 `--sandbox off`를 넘긴다. 감싸지 않은 실행에는 `off`를 넘기지 않는다.
+  - **승인 질문.** 대화형 `Supervised`는 CLI가 묻는 요청을 모두 사람에게 보여 준다. `WorkspaceAutoEdit`는 `BotWorkspaceWrite`의 편집 판정을 통과한 `edit` 요청에 서버가 `allow_once`로 답하고, 나머지는 사람에게 보여 준다. 위 `#427`의 불변식 (1)–(4)를 그대로 따른다. 승인 질문을 거절하는 실행은 셸·편집·MCP·웹 가져오기를 거부 규칙으로 막는다. `NoTools`와 `UnattendedReject`는 `--deny '*'`로 모든 도구를 막는다(`#4998`). 거부 규칙을 쓰는 실행은 `--no-subagents`와 `GROK_WORKFLOWS=0`을 함께 넘긴다. 앞의 것만으로는 CLI의 스크립트 도구가 하위 에이전트를 띄울 수 있다.
+  - **동시 승인.** 답을 기다리는 동안에도 ACP 줄을 계속 읽는다. 답은 사람이 정한 순서대로 요청 `id`에 맞춰 보낸다. 동시에 기다리는 승인은 최대 32개이고, 넘으면 거절한다. 기다리는 승인이 있으면 무출력 제한을 적용하지 않는다. 이미 쓴 승인은 전송이 실패해도 되살리지 않는다. 승인을 기다리는 채로 턴이 끝나면 남은 승인을 만료한다.
+  - **요청한 세션.** 대표 세션과 시작 알림으로 확인한 팀원 세션의 승인 요청만 받는다. 다른 세션의 요청은 거절하고 거절 표시에 적는다.
+  - **거절 표시.** CLI는 거절을 받으면 턴을 `cancelled`로 끝낸다. 사람이 거절한 턴에 답이 있으면 그 답과 거절한 도구를 답변에 적는다. 답이 없으면 `tool_denied`로 실패 처리하고 `명령이 거절되어 멈췄어요.`와 도구 이름을 적는다(§33.3). 서버 규칙이 거절한 턴이 `cancelled`로 끝나거나 답이 없으면 `tool_denied`로 실패 처리하고 도구 이름을 적는다. 답이 있으면 답 아래에 실행하지 않은 도구를 적는다. CLI의 거부 규칙이 막은 도구는 실패한 도구 항목으로 보인다.
+  - **끝 판정.** `end_turn`만 성공이다. `max_tokens`, `max_turn_requests`, `refusal`, 알 수 없는 사유, 응답 전 종료는 실패다. HTTP 429는 글에 한도 소진이 적혀 있을 때만 `usage_limit_reached`이고, 아니면 요청이 몰린 `overloaded`다.
+  - **팀원.** 팀원 시작과 끝을 `subagent` 항목으로 보낸다. 시작 알림의 부모가 대표이거나 확인한 팀원일 때만 추적한다. 팀원 세션의 `session/update`는 대표의 답이나 사용자 지시로 읽지 않는다. 백그라운드 셸은 기다리지 않는다. 연결을 닫으면 CLI가 셸을 끝낸다.
+  - **언제 닫나.** 팀원을 띄운 턴은 첫 답이 `end_turn`으로 끝나도 닫지 않는다. 팀원이 끝나면 대표가 후속 답을 스스로 시작한다. 일하는 팀원, 도는 답, 기다리는 승인이 모두 없고 3초 안에 새 답이 시작하지 않으면 닫는다. 3초는 새 답이나 팀원이 시작할 때만 없애고, 다른 신호로는 늘리지 않는다. 답의 시작은 `_x.ai/queue/changed`의 `runningPromptId`나 `session/update`의 `params._meta.promptId`이고, 끝은 `turn_completed`의 `update.prompt_id`다. 후속 답의 시작이 그 팀원의 `subagent_finished`보다 먼저 올 수 있다. 후속 답 하나가 팀원 여럿의 완료를 함께 담을 수 있어 팀원 수만큼 답을 기다리지 않는다. 이어 하면 옛 팀원의 신호가 다시 오므로, 이번 말을 보낸 뒤 시작한 팀원만 센다. 후속 답은 첫 답 뒤에 붙인다. 마지막 후속 답이 `end_turn`이 아니면 그 이유로 끝 판정을 한다. 후속 답 없이 닫힌 턴을 알리고 완료로 세지 않는 일은 `#5062`가 맡는다.
+  - **사용량.** 응답의 `_meta.usage`를 이번 턴 전체 값으로 쓴다. 첫 답 뒤에 팀원이나 후속 답을 기다렸으면 `_x.ai/session/usage`로 다시 읽는다. `inputTokens`에는 캐시가 들어 있으므로 `cachedReadTokens`를 빼고 저장한다. `_meta.totalTokens`는 팀 사용량이 아니라 마지막 문맥 크기다. `usageIsIncomplete`가 있으면 부분값으로 보고, 이미 아는 더 큰 값을 덮지 않으며 진단 기록에 남긴다. 모두 0이거나 값이 없으면 확인하지 못한 것으로 둔다.
+  - **재개.** `session/resume`을 쓴다. 대화를 찾지 못하거나, 대화를 만든 샌드박스 값이 달라 CLI가 `sandbox_mismatch`로 거절하면 `session_not_found`로 알리고 기존 재시드 규칙을 따른다. 다른 프로세스가 대화를 쓰고 있으면 새 대화로 바꾸지 않고 실패로 알린다.
+  - **중단.** 순서는 대기 승인 모두 만료, `session/cancel`, 아직 답하지 않은 요청 `id`마다 `cancelled` 답 1회, 응답 대기(최대 2초), 열린 팀원 항목을 `cancelled`로 닫기, 표준 입력 닫기, 종료 대기(최대 2초), 남은 프로세스 회수다. 첫 응답이 끝난 뒤의 중단은 응답을 기다리지 않는다. 셸은 CLI와 다른 프로세스 그룹에서 돌기 때문에, 종료 대기를 넘기면 CLI가 살아 있을 때 확인한 자식 그룹까지 회수한다. 회수가 끝난 뒤에 턴을 끝낸다.
 - **대기 중인 도구 요청의 작업 위치.** 기존 도구 승인 목록을 조회할 권한이 있는 주체는 대기 중인 요청에서 `projectId`(턴을 시작할 때 등록부에서 확인한 공개 프로젝트 ID. 같은 턴 안의 별칭 변경과 등록부 제거는 다음 턴부터 반영한다)와 `executionCwd`(프로바이더를 시작한 작업 폴더, ACP는 세션에 전달한 작업 폴더)를 읽을 수 있다. 턴을 시작할 때 등록부가 없거나 공개 ID를 확인할 수 없으면 `projectId`를 생략한다. 승인 요청을 만들 때 등록부를 다시 읽지 않는다. 작업 폴더를 확인할 수 없으면 `executionCwd`를 생략한다. 처리가 끝난 요청, 결정 응답, 실시간 이벤트에는 두 값을 추가하지 않는다. 결정 입력과 `action_hash`는 바뀌지 않는다.
 
 - **도구 요청의 저장 글과 승인 화면 글 (#4951).** `session_tool_approvals`의 `tool_name`·`tool_input_json`과 `session.tool_approval.*`·`session.needs_input` 이벤트에는 대화의 도구 호출 기록과 같은 함수로 가린 글만 넣는다. 원문은 승인을 기다리는 동안 서버 메모리에만 두고, 로그·이벤트·오류 글에 남기지 않는다. 목록 조회는 대기 중인 요청이고 조회한 주체가 결정할 수 있을 때만(`desktop_owner`, `ssh_attach`, `mobile:standard`) `toolName`과 `toolInput`을 원문으로 돌려준다. 승인하는 글과 실행되는 글이 같아야 하기 때문이다. `mobile:readonly`, 처리가 끝난 요청, 결정 응답은 저장된 가린 글을 받는다. 서버가 다시 켜지면 원문은 없다. 하드 거절, 위험도, `action_hash`, CLI에 돌려주는 입력은 원문을 쓴다.
@@ -3133,6 +3146,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    | `claude` | `true` (설명자 값) | `true` | `true` |
    | `codex` | `true` (설명자 값) | `true` | `true` |
    | `agy` | `false` (설명자 값) | `true` | `false` |
+   | `grok` | `true` (설명자 값) | `false` | `true` |
 
    - 두 필드는 "해당 프로바이더 어댑터가 구조화된 TODO·자식 이벤트를 실시간 스트림·재생·스냅샷 계약(`todo_list`·`subagent` 항목)으로 연결하는가"만 선언한다.
    - `read_only` 세션에서 도구가 거절되거나 모델이 도구를 호출하지 않아도 스트림 지원(`true`)과 실제 실행 0건은 충돌하지 않는다.
@@ -3144,6 +3158,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    | 필드 부재(`undefined` / `None` / `null`, 구버전 서버) | 무관 | **구버전 미확인 (`unknown`)** |
    | `false` / `false` (두 신호를 모두 잇지 않은 프로바이더) | `todo_list` 0건, `subagent` 0건 | **미지원 (`unsupported`)** |
    | `true` / `false` (`agy`) | `subagent` 0건 | 할 일은 **지원**(0건이면 미발행), 자식 작업은 **미지원** |
+   | `false` / `true` (`grok`) | `todo_list` 0건 | 할 일은 **미지원**(실제 확인과 여는 일은 `#5002`), 자식 작업은 **지원**(0건이면 미발행) |
    | `true` / `true` (`claude`·`codex`) | `todo_list` 0건, `subagent` 0건 | **지원 · 미발행/실제 0건 (`supported`, 0 observed)** |
    | `true` / `true` (`claude`·`codex`) | `todo_list` 1건(`todos: []`), `subagent` 0건 | **지원 · 명시적 빈 목록 (`supported`, explicit 0)** |
    | `true` / `true` (`claude`·`codex`) | 관측된 항목 1건 이상 | **지원 · 관측 상태 반영** |
@@ -6555,6 +6570,12 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §18.4와 §54.2에 자료를 받을 작업과 승인 범위, 무효화 조건을 명시했다. | 개발 작업에서 순서 지정만으로 자료를 읽거나 승인한 지시를 바꾸는 일을 막도록 설계한다. | 설계 문서만 반영한다. 현재 실행기와 요청 형식은 유지한다. |
+
+### 2027-01-01 · #4946 Grok 대화를 ACP로 연결
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.7에 Grok ACP의 권한, 샌드박스, 승인 질문, 거절 표시, 끝 판정, 팀원, 언제 닫나, 사용량, 재개, 중단 순서를 추가했다. §33 표에 `grok` 줄을 추가했다. | 단발 출력 방식에서는 자동 편집 중 승인 질문을 사람에게 보여 주지 못하고 팀원 상태와 전체 사용량도 받지 못했다. | `design/model`(`grok_acp_cancel`), `af-desk-server` |
 
 ### 2027-01-01 · #4835 제공자가 달라도 같은 팀
 

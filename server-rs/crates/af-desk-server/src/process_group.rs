@@ -150,6 +150,61 @@ async fn has_running_group_member(pgid: u32) -> bool {
     true
 }
 
+pub async fn descendant_process_groups(root: u32) -> Vec<u32> {
+    let mut groups = Vec::new();
+    #[cfg(unix)]
+    for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
+        let Ok(listed) = tokio::process::Command::new(ps_bin)
+            .args(["-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await
+        else {
+            continue;
+        };
+        groups = own_descendant_groups(root, &String::from_utf8_lossy(&listed.stdout));
+        break;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    groups
+}
+
+#[cfg(unix)]
+fn own_descendant_groups(root: u32, listing: &str) -> Vec<u32> {
+    let rows: Vec<[u32; 3]> = listing
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace().map(str::parse::<u32>);
+            Some([
+                columns.next()?.ok()?,
+                columns.next()?.ok()?,
+                columns.next()?.ok()?,
+            ])
+        })
+        .collect();
+    let mut family = std::collections::BTreeSet::from([root]);
+    loop {
+        let before = family.len();
+        family.extend(
+            rows.iter()
+                .filter(|[_, parent, _]| family.contains(parent))
+                .map(|[pid, _, _]| *pid)
+                .collect::<Vec<_>>(),
+        );
+        if family.len() == before {
+            break;
+        }
+    }
+    rows.iter()
+        .filter(|[pid, _, group]| pid == group && *pid != root && family.contains(pid))
+        .map(|[_, _, group]| *group)
+        .filter(|group| is_safe_child_pgid(*group))
+        .collect()
+}
+
 #[cfg(unix)]
 async fn group_ends_within(pgid: u32, wait: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + wait;
@@ -227,5 +282,16 @@ impl Drop for ProcessGroupGuard {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::own_descendant_groups;
+
+    #[test]
+    fn finds_only_groups_led_by_descendants() {
+        let listing = "900 1 900\n901 900 900\n902 901 902\n903 902 902\n904 1 904\n";
+        assert_eq!(own_descendant_groups(900, listing), [902]);
     }
 }

@@ -39,9 +39,7 @@ grok hooks #5006
 grok images #5003
 grok interactive_question #5001
 grok latest_version_check #5014
-grok live_subagent_stream #4946
 grok live_todo_stream #5002
-grok live_tool_approval #4946
 grok mcp_sse #5011
 grok per_account_usage_source #5009
 grok plan_mode #5003
@@ -55,7 +53,6 @@ grok skills.project_dir #5054
 grok skills.subagent_dir #5054
 grok skills.user_dir #5054
 grok subagent_stop #5016
-grok subagents #4946
 grok text_only_one_shot #4943
 grok todo_scoped_mcp #5002
 grok visual_decision #5005

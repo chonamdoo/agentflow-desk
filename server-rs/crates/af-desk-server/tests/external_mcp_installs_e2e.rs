@@ -1736,7 +1736,7 @@ done
 if [ "$HAS_MCP" -eq 1 ]; then
   /bin/mv -f "$MCP_TMP" "$ROOT/call-$N.mcp.json"
 fi
-if [ "${{1:-}}" = "acp" ]; then
+if [ "${{1:-}}" = "acp" ] || [ "${{1:-}}" = "--no-memory" ]; then
   while IFS= read -r line; do
     case "$line" in
       *'"id":'*)

@@ -79,6 +79,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         mcp_sse,
         forbids_supervised_mutating_mcp,
         cli_memory,
+        auto_edit_tool_approval: _,
         bot_routing: _,
         auto_fallback_priority: _,
         supports_isolated_bot_resume: _,

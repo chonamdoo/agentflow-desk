@@ -764,9 +764,7 @@ async fn assert_a_split_secret_reaches_nobody(name: &str, secret: &str, stored: 
                         .collect();
                     if matches!(
                         provider,
-                        SupportedProvider::Claude
-                            | SupportedProvider::Codex
-                            | SupportedProvider::Grok
+                        SupportedProvider::Claude | SupportedProvider::Codex
                     ) {
                         assert!(running.is_empty(), "{label}: {running:?}");
                     } else {

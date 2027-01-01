@@ -54,6 +54,8 @@ use crate::providers::{
 };
 use crate::tool_approvals::{LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext};
 
+mod grok_session;
+
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
 pub const AGY_ACP_ARGS: [&str; 3] = ["acp", "--stdio", "--process-per-session"];
 /// Environment keys removed from the agy ACP child so it uses the user's cached subscription login.
@@ -148,9 +150,20 @@ const RPC_ERROR_REASON_KEYS: [&str; 7] = [
     "error",
 ];
 
-/// One agy turn executed over ACP: the prompt, optional resume target, and session settings.
+/// Which agent's session rules an ACP turn follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpDialect {
+    Antigravity,
+    Grok {
+        system_prompt: Option<String>,
+        asks_user: bool,
+    },
+}
+
+/// One turn executed over ACP: the prompt, optional resume target, and session settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpTurnPlan {
+    pub dialect: AcpDialect,
     pub provider: SupportedProvider,
     pub prompt: String,
     pub fallback_prompt: Option<String>,
@@ -2101,6 +2114,7 @@ fn wait_for_approval(
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
         let (approval_request_id, tool_name, acp_kind, tool_input) =
             extract_acp_tool_approval_fields(&request_id, tool_call);
+        let approval_request_id = approval_request_id.replace(char::is_control, ":");
         let verdict = ctx
             .request_approval(
                 LiveToolApprovalInput {
@@ -3248,6 +3262,15 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         error
     }
 
+    fn answer_text(&self) -> String {
+        let (bytes, truncated) = if self.saw_tool_activity && self.post_tool_text_has_content {
+            (&self.post_tool_text_bytes, self.post_tool_text_truncated)
+        } else {
+            (&self.text_bytes, self.text_truncated)
+        };
+        finalize_capped_stream_bytes(bytes, MAX_CLI_STDOUT_BYTES, truncated, "stdout")
+    }
+
     pub fn finish(
         self,
         stop_reason: &str,
@@ -3278,20 +3301,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     "도구 사용이 거부되어 멈췄습니다.".to_string()
                 } else if machine_fallback {
                     String::new()
-                } else if self.saw_tool_activity && self.post_tool_text_has_content {
-                    finalize_capped_stream_bytes(
-                        &self.post_tool_text_bytes,
-                        MAX_CLI_STDOUT_BYTES,
-                        self.post_tool_text_truncated,
-                        "stdout",
-                    )
                 } else {
-                    finalize_capped_stream_bytes(
-                        &self.text_bytes,
-                        MAX_CLI_STDOUT_BYTES,
-                        self.text_truncated,
-                        "stdout",
-                    )
+                    self.answer_text()
                 };
                 Ok(ProviderCliOutput {
                     parsed: ParsedCliOutput {
@@ -3389,7 +3400,7 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
             partial.clear();
             *partial_started_during_history_load = false;
             return Err(AcpFailure::Protocol(format!(
-                "agy acp가 {MAX_ACP_LINE_BYTES}바이트를 넘는 메시지를 보냈습니다"
+                "CLI가 {MAX_ACP_LINE_BYTES}바이트를 넘는 메시지를 보냈습니다"
             )));
         }
         if partial.is_empty() {
@@ -3440,7 +3451,7 @@ fn finish_cancel_report<F: FnMut(CliProgressSignal)>(
         unreplied_permission_ids,
     };
     if let Some(detail) = report.format_unreplied_detail() {
-        state.record_diagnostic(format!("Antigravity 취소 실패: {detail}"));
+        state.record_diagnostic(format!("취소 중 승인 응답 실패: {detail}"));
     }
     report
 }
@@ -3691,6 +3702,18 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         grace: Duration,
     ) -> CancelSessionReport {
+        let prompt_id = self.next_id.saturating_sub(1);
+        self.cancel_prompt(state, Some(prompt_id), grace, |_| {})
+            .await
+    }
+
+    async fn cancel_prompt<F: FnMut(CliProgressSignal)>(
+        &mut self,
+        state: &mut TurnState<F>,
+        running_prompt: Option<u64>,
+        grace: Duration,
+        mut observe: impl FnMut(&Value),
+    ) -> CancelSessionReport {
         state.cancelling = true;
         // Cancellation drains for the RPC acknowledgement, not for new prompt
         // events. Any pending frame can no longer supply complete attribution.
@@ -3701,7 +3724,6 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         if session_id.is_none() && state.pending_permission_ids().is_empty() {
             return finish_cancel_report(state, true, false, None);
         }
-        let prompt_id = self.next_id.saturating_sub(1);
         let mut io_ok = true;
         let mut failure_reason: Option<&'static str> = None;
         let wait_result = tokio::time::timeout(grace, async {
@@ -3723,6 +3745,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             if session_id.is_none() {
                 return;
             }
+            let Some(prompt_id) = running_prompt else {
+                return;
+            };
             loop {
                 let raw = match read_bounded_line(
                     &mut self.reader,
@@ -3751,6 +3776,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                     }
                     continue;
                 };
+                observe(&message);
                 if let Some(method) = message.get("method").and_then(Value::as_str) {
                     if let Some(request_id) = message.get("id").filter(|id| !id.is_null()) {
                         let is_permission = method == "session/request_permission";
@@ -5240,6 +5266,29 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
     }
 }
 
+pub(crate) async fn run_acp_turn<F>(
+    command: Command,
+    request: AcpTurnRequest<'_, '_>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    match &request.plan.dialect {
+        AcpDialect::Antigravity => run_agy_acp_turn(command, request, on_progress).await,
+        AcpDialect::Grok {
+            system_prompt,
+            asks_user,
+        } => {
+            let rules = grok_session::SessionRules {
+                system_prompt: system_prompt.as_deref(),
+                asks_user: *asks_user,
+            };
+            grok_session::run_turn(command, request, rules, on_progress).await
+        }
+    }
+}
+
 pub(crate) async fn run_agy_acp_turn<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
@@ -5501,6 +5550,78 @@ fn binding_from_acp_command(
         profile_fingerprint,
         identity: None,
     }
+}
+
+struct AcpProcess {
+    child: tokio::process::Child,
+    child_pgid: Option<u32>,
+    pgid_guard: ProcessGroupGuard,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    tracked_process: Option<crate::providers::drivers::TrackedCliProcess>,
+}
+
+async fn spawn_acp_process(
+    mut command: Command,
+    launch_gate: Option<&crate::providers::drivers::LaunchGate<'_>>,
+    tracker: Option<&crate::providers::drivers::CliProcessTracker>,
+    reap_grace: Duration,
+    label: &str,
+) -> Result<AcpProcess, CliTurnError> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+    let mut child = match launch_gate {
+        Some(launch) => launch(command).await?,
+        None => command.spawn().map_err(|err| {
+            CliTurnError::new(
+                "cli_spawn_failed",
+                format!("Failed to start {label}: {err}"),
+            )
+        })?,
+    };
+    let child_pgid = child.id();
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(CliTurnError::new(
+            "cli_failed",
+            format!("{label} 표준 입출력을 열 수 없습니다"),
+        ));
+    };
+    let tracked_process =
+        match crate::providers::drivers::record_spawned_cli_process(tracker, child_pgid).await {
+            Ok(tracked) => tracked,
+            Err(err) => {
+                drop(stdin);
+                drop(stdout);
+                let wait_limit = reap_grace + Duration::from_secs(1);
+                tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+                });
+                pgid_guard.disarm();
+                return Err(err);
+            }
+        };
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(drain_bounded_stderr(pipe)));
+    Ok(AcpProcess {
+        child,
+        child_pgid,
+        pgid_guard,
+        stdin,
+        stdout,
+        stderr_task,
+        tracked_process,
+    })
 }
 
 async fn run_agy_acp_turn_inner<F>(
@@ -5792,56 +5913,24 @@ where
                 .arg(REVIEW_APP_DATA_DIR);
         }
     }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        command.process_group(0);
-    }
     let child_home = child_home(&command, request.clear_inherited_env);
-    let mut child = match request.launch_gate {
-        Some(launch) => launch(command).await?,
-        None => command.spawn().map_err(|err| {
-            CliTurnError::new(
-                "cli_spawn_failed",
-                format!("Failed to start agy acp: {err}"),
-            )
-        })?,
-    };
-    let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
-    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        return Err(CliTurnError::new(
-            "cli_failed",
-            "agy acp 표준 입출력을 열 수 없습니다",
-        ));
-    };
-    let tracked_process = match crate::providers::drivers::record_spawned_cli_process(
-        request.cli_process_tracker.as_ref(),
+    let AcpProcess {
+        mut child,
         child_pgid,
+        mut pgid_guard,
+        stdin,
+        stdout,
+        stderr_task,
+        tracked_process,
+    } = spawn_acp_process(
+        command,
+        request.launch_gate,
+        request.cli_process_tracker.as_ref(),
+        reap_grace,
+        "agy acp",
     )
-    .await
-    {
-        Ok(tracked) => tracked,
-        Err(err) => {
-            drop(stdin);
-            drop(stdout);
-            let wait_limit = reap_grace + Duration::from_secs(1);
-            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
-                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
-            });
-            pgid_guard.disarm();
-            return Err(err);
-        }
-    };
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|pipe| tokio::spawn(drain_bounded_stderr(pipe)));
+    .await?;
     let sink = request
         .usage_sink
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
@@ -6139,8 +6228,9 @@ mod tests {
         }
     }
 
-    fn plan(profile: ToolProfile) -> AcpTurnPlan {
+    pub(super) fn plan(profile: ToolProfile) -> AcpTurnPlan {
         AcpTurnPlan {
+            dialect: AcpDialect::Antigravity,
             provider: SupportedProvider::Agy,
             prompt: "hello".to_string(),
             fallback_prompt: None,
@@ -6873,6 +6963,7 @@ mod tests {
         );
         let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
         let turn_plan = AcpTurnPlan {
+            dialect: AcpDialect::Antigravity,
             provider: SupportedProvider::Agy,
             prompt: "후속 질문".to_string(),
             fallback_prompt: Some(
@@ -7913,7 +8004,7 @@ done
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
-    fn seed_supervised_tool_approval_context(
+    pub(super) fn seed_supervised_tool_approval_context(
         turn_id: &str,
         cwd: &Path,
     ) -> (
@@ -14053,6 +14144,7 @@ for line in sys.stdin:
             |_| {},
         );
         let plan = AcpTurnPlan {
+            dialect: AcpDialect::Antigravity,
             provider: SupportedProvider::Agy,
             prompt: "hi".to_string(),
             resume_session_id: None,

@@ -433,6 +433,7 @@ impl ProviderAdapter for CodexAdapter {
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
             live_tool_approval: false,
+            auto_edit_tool_approval: false,
             interactive_question: false,
             subagents: true,
             fork_handoff: true,
