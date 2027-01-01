@@ -7809,17 +7809,34 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         .plan(
             &desk,
             json!([
-                slice("src", "claude", json!({})),
-                slice(
-                    "dst",
-                    "codex",
-                    json!({ "dependsOn": ["src"], "requiresFullResults": ["src"] })
-                ),
+                {
+                    "ref": "src",
+                    "task": "src 작업을 해요",
+                    "ownedPaths": ["src/a.rs"],
+                    "acceptanceCommand": "cargo test",
+                    "provider": "claude",
+                    "model": "claude-sonnet-4-5"
+                },
+                {
+                    "ref": "dst",
+                    "task": "dst 작업을 해요",
+                    "ownedPaths": ["src/b.rs"],
+                    "acceptanceCommand": "cargo test",
+                    "provider": "codex",
+                    "model": "gpt-5.5",
+                    "requiresFullResults": ["src"]
+                }
             ]),
         )
         .await;
     assert_eq!(flag_off["ok"], false, "{flag_off:#}");
     assert_eq!(flag_off["error"]["code"], "invalid_params", "{flag_off:#}");
+    assert!(
+        flag_off["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("requiresFullResults")),
+        "{flag_off:#}"
+    );
     fx.turn_on().await;
 
     let checks_decl = fx
@@ -8618,6 +8635,25 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         );
     }
 
+    let guarded_exact_id = guarded_exact_task["id"]
+        .as_str()
+        .expect("guarded_exact id")
+        .to_string();
+    let guarded_send_session = guarded_send_task["sessionId"]
+        .as_str()
+        .expect("guarded_send session")
+        .to_string();
+    let turn_count_for = |session_id: &str| -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("count session turns")
+    };
+    let exact_turns_before = fx.turns().len();
     let (deny_status, deny_body) = fx
         .answer(
             &guarded_exact_task,
@@ -8634,13 +8670,30 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
     .await;
     let denied_exact = task_in(&denied_view, &plan_id, "guarded_exact");
     assert_eq!(denied_exact["canResume"], false, "{denied_exact:#}");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
-        fx.turns()
-            .iter()
-            .filter(|turn| turn["when"] == "# guarded_exact")
-            .count(),
-        1
+        fx.turns().len(),
+        exact_turns_before,
+        "guarded_exact must not run another turn"
+    );
+    assert_eq!(turn_count_for(&guarded_exact_session), 1);
+    let exact_after_wait = task_in(&fx.tasks(&desk).await, &plan_id, "guarded_exact");
+    assert_eq!(
+        exact_after_wait["status"], "waiting",
+        "{exact_after_wait:#}"
+    );
+    assert_eq!(
+        exact_after_wait["reason"], "dependency",
+        "{exact_after_wait:#}"
+    );
+    assert_eq!(exact_after_wait["canResume"], false, "{exact_after_wait:#}");
+    let exact_stored = db
+        .get_pm_work_task(&guarded_exact_id)
+        .expect("get guarded_exact")
+        .expect("present");
+    assert!(
+        !exact_stored.outbox.is_empty(),
+        "guarded_exact outbox feedback must remain queued"
     );
     fx.refused(
         Method::POST,
@@ -8714,6 +8767,7 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
     approved_send["phase"] = json!("approved");
     approved_send["approvedEpoch"] = json!(0);
     let approved_send_raw = serde_json::to_string(&approved_send).expect("serialize send");
+    let send_turns_before = fx.turns().len();
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE pm_swarm_slices SET request_json = ?2 WHERE slice_id = ?1",
@@ -8742,10 +8796,28 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
     })
     .await
     .expect("live WorkSupervisor::begin_send must stop truncated send");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(
         fx.outbox.bodies.lock().expect("outbox").is_empty(),
         "external connector must not be called"
+    );
+    assert_eq!(
+        fx.turns().len(),
+        send_turns_before,
+        "guarded_send must not run another turn"
+    );
+    assert_eq!(turn_count_for(&guarded_send_session), 1);
+    let send_stored = db
+        .get_pm_work_task(&guarded_send_id)
+        .expect("get send task after wait")
+        .expect("present");
+    assert!(
+        send_stored.outbox.iter().any(|msg| {
+            msg.text
+                .contains(af_desk_db::pm_swarm::work::MISSING_FULL_RESULT_BEFORE_SEND)
+        }),
+        "guarded_send outbox notice must remain queued: {:#?}",
+        send_stored.outbox
     );
     let send_view = until_in(
         &fx,
@@ -8757,12 +8829,5 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
     assert_eq!(
         task_in(&send_view, &plan_id, "guarded_send")["canResume"],
         false
-    );
-    assert_eq!(
-        fx.turns()
-            .iter()
-            .filter(|turn| turn["when"] == "# guarded_send")
-            .count(),
-        1
     );
 }
