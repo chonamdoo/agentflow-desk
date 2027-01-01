@@ -590,6 +590,10 @@ fn af_request_id_for_slice(slice: &PmSwarmSlice) -> &str {
     }
 }
 
+pub(crate) fn discard_slice_spec(data_dir: &Path, slice: &PmSwarmSlice) {
+    pm_spec::discard_spec(data_dir, af_request_id_for_slice(slice));
+}
+
 fn find_board_evidence_for_slice<'a>(
     board: &'a BoardSnapshot,
     project_id: &str,
@@ -2974,7 +2978,8 @@ impl DeskPmBackend {
         failure: &StartFailure,
     ) -> Result<(), DbError> {
         let was_called = !matches!(failure.certainty, StartCertainty::NotCalled);
-        if !was_called {
+        let owns_spec = failure.error.code != pm_spec::SPEC_UNAVAILABLE;
+        if !was_called && owns_spec {
             self.discard_start_spec(slice);
         }
         let id = slice.slice_id.clone();
@@ -2991,8 +2996,7 @@ impl DeskPmBackend {
             }
             StartCertainty::Refused { code, message } => Some((code.clone(), message.clone())),
             StartCertainty::Unclear => None,
-        }
-        .map(|(code, detail)| (code, af_redact::redact_sensitive_text_untruncated(&detail)));
+        };
         let noted = refusal.clone();
         run_db(&self.db, move |db| {
             db.transition_pm_swarm_slice(&id, SliceState::Submitting, SliceState::Unknown)?;
@@ -3008,7 +3012,9 @@ impl DeskPmBackend {
         if was_called && !self.has_no_run_on_board(slice).await {
             return Ok(());
         }
-        self.discard_start_spec(slice);
+        if owns_spec {
+            self.discard_start_spec(slice);
+        }
         let id = slice.slice_id.clone();
         let reach = pm_workflow::refusal_reach(&code);
         run_db(&self.db, move |db| {
@@ -3018,7 +3024,7 @@ impl DeskPmBackend {
     }
 
     pub(super) fn discard_start_spec(&self, slice: &PmSwarmSlice) {
-        pm_spec::discard_spec(&self.data_dir, af_request_id_for_slice(slice));
+        discard_slice_spec(&self.data_dir, slice);
     }
 
     async fn has_no_run_on_board(&self, slice: &PmSwarmSlice) -> bool {

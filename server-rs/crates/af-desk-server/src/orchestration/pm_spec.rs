@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::pm_mcp::PmToolError;
 
+pub(super) const SPEC_UNAVAILABLE: &str = "spec_unavailable";
 const TASK_SPEC_DIR: &str = "pm-specs";
 const SPEC_ID_MAX: usize = 64;
 const VERIFY_OPEN: &str = " (verify: ";
@@ -73,23 +74,50 @@ fn spec_path(data_dir: &Path, request_id: &str) -> io::Result<PathBuf> {
         .join(format!("{request_id}.md")))
 }
 
+fn open_spec_dir(path: &Path) -> io::Result<std::fs::File> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+}
+
 fn write_owner_only(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    open_spec_dir(path)?.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_a_regular_file());
+    }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
     file.write_all(text.as_bytes())
+}
+
+fn not_a_regular_file() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the SPEC path is not a regular file",
+    )
+}
+
+fn remove_spec(path: &Path) -> io::Result<()> {
+    open_spec_dir(path)?;
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(not_a_regular_file());
+    }
+    std::fs::remove_file(path)
 }
 
 pub(super) fn start_spec(
@@ -106,14 +134,14 @@ pub(super) fn start_spec(
     };
     prepare().map_err(|error| {
         PmToolError::new(
-            "spec_unavailable",
+            SPEC_UNAVAILABLE,
             format!("the task's SPEC could not be prepared, so af start was not called: {error}"),
         )
     })
 }
 
 pub(super) fn discard_spec(data_dir: &Path, request_id: &str) {
-    let removed = spec_path(data_dir, request_id).and_then(std::fs::remove_file);
+    let removed = spec_path(data_dir, request_id).and_then(|path| remove_spec(&path));
     if let Err(error) = removed
         && error.kind() != io::ErrorKind::NotFound
     {
@@ -189,6 +217,46 @@ mod tests {
         assert_eq!(files(), 1);
         discard_spec(&root, "req-1_A");
         assert_eq!(files(), 0);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_linked_spec_folder_or_file_is_refused_and_left_as_it_was() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("af-pm-spec-{}", uuid::Uuid::new_v4()));
+        let outside = root.join("outside");
+        let kept = outside.join("req-1.md");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(&kept, "keep").expect("kept");
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        let dir = root.join(TASK_SPEC_DIR);
+        let file = dir.join("req-1.md");
+        let assert_untouched = |link: &Path| {
+            for id in ["req-1", "req-2"] {
+                if id == "req-1" || link == dir {
+                    let refused = start_spec(&root, id, "Add login").expect_err(id);
+                    assert_eq!(refused.code, "spec_unavailable");
+                }
+                discard_spec(&root, id);
+            }
+            let mode = |path: &Path| {
+                let meta = std::fs::metadata(path).expect("metadata");
+                meta.permissions().mode() & 0o777
+            };
+            assert!(std::fs::symlink_metadata(link).expect("link").is_symlink());
+            assert_eq!(std::fs::read_to_string(&kept).expect("kept"), "keep");
+            assert_eq!((mode(&outside), mode(&kept)), (0o755, 0o644));
+            assert_eq!(std::fs::read_dir(&outside).expect("list").count(), 1);
+        };
+
+        symlink(&outside, &dir).expect("link the folder");
+        assert_untouched(&dir);
+        std::fs::remove_file(&dir).expect("unlink");
+        std::fs::create_dir(&dir).expect("dir");
+        symlink(&kept, &file).expect("link the file");
+        assert_untouched(&file);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }

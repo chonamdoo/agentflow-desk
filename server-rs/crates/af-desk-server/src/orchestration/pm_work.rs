@@ -846,7 +846,7 @@ impl WorkSupervisor {
         let (task_id, code, detail) = (
             task.slice.slice_id.clone(),
             code.to_string(),
-            af_redact::redact_sensitive_text_untruncated(detail),
+            detail.to_string(),
         );
         let reach = super::pm_workflow::refusal_reach(&code);
         run_db(&self.db, move |db| {
@@ -872,10 +872,12 @@ impl WorkSupervisor {
             RunEvidence::Absent { refusal } => refusal.as_deref(),
             RunEvidence::Unclear => return false,
         };
-        let Some(code) = task.failure_code.as_deref().or(refusal) else {
-            return false;
+        let noted = task.failure_code.as_deref();
+        let (code, detail) = match (refusal, noted) {
+            (Some(last), noted) if noted != Some(last) => (last, ""),
+            (_, Some(code)) => (code, task.failure_detail.as_deref().unwrap_or_default()),
+            (_, None) => return false,
         };
-        let detail = task.failure_detail.as_deref().unwrap_or_default();
         self.backend(&task.slice.project_id)
             .discard_start_spec(&task.slice);
         self.refuse_start(task, code, detail).await
