@@ -429,8 +429,9 @@ test("1:1 bot target project picker sends selected projectId on first and follow
     };
     await page.goto(server.launchUrl);
     await call("POST", "/setup/complete", {});
-    const createdProj = (await call("POST", "/projects/empty", {
+    const createdProj = (await call("POST", "/projects", {
       name: "Picker Target",
+      path: server.repo,
       projectMode: "coding",
     })) as { project: { id: string; name: string } };
     const projectId = createdProj.project.id;

@@ -7026,7 +7026,7 @@ export function BotWorkspace({
                 botMaterialRef || botMaterialBlocked || selectableBotProjects.length > 0 ? (
                   <div className="flex flex-col gap-1.5">
                     {selectableBotProjects.length > 0 ? (
-                      <div className="flex items-center gap-2 px-1 text-xs">
+                      <div className="flex items-center gap-2 px-3 pt-2 pb-1 text-xs">
                         <span className="shrink-0 text-[length:var(--t-2xs)] font-medium text-muted-foreground">
                           {t("bots.project.aria")}
                         </span>
