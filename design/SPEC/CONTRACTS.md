@@ -5188,7 +5188,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `approved_plan`은 시작 자리를 확보하는 트랜잭션 안에서 판정하고, `af start` 직전에 `estop_epoch`를 다시 본다. 다르면 시작 0회다.
 - 승인 하나로 작업 하나를 한 번만 시작한다. `approved → submitting` 전이가 승인을 쓴다. 결과를 모르면 `unknown`이고 스스로 다시 시작하지 않는다. 다시 시작은 사람의 새 조작이다.
 - **거절과 모름을 가른다(#5041).** 아래 둘만 거절이다. 거절이면 `failure_code`와 `failure_detail`을 남기고 `withdrawn`으로 끝내 파일 자리를 놓는다. 화면에는 `failed`(`start_failed`)와 그 이유가 보인다. 그 작업 하나만 닫는다. 그 작업을 기다리는 작업은 닫지 않고 `waiting`(`dependency`)으로 둔다. 기다리는 작업까지 닫는 것은 §54.2의 흐름 거절뿐이다.
-  - `af start`를 부르기 전에 호스트가 멈춘 경우.
+  - `af start`를 부르기 전에 호스트가 멈춘 경우. 단, `project_paused`로 막힌 계획 작업(`parent_session_id IS NOT NULL`이고 부모 세션이 삭제되지 않은 작업)은 `withdrawn` 대신 `approved`로 되돌려 일시 정지를 풀면 감시 루프가 재개한다(#5178).
   - `af start`가 종료 코드 `2`로 끝났고 표준 출력 JSON에 `refused`가 있으며, 보드에 그 작업의 run이 없는 경우.
   - 그 밖의 실패(연결 끊김, 시간 초과, 이유 없는 종료)는 `unknown`이다. 파일 자리를 놓지 않는다. 호스트는 `af` 보드만 다시 읽는다. run이 있으면 그 run을 기록한다. 보드에 그 프로젝트가 있고 run이 없으며 거절 이유를 아는 때만 거절로 바꾼다. run이 있는 작업의 파일 자리를 놓는 쪽이 더 위험하기 때문이다.
 - **작업자가 혼자 일할 권한이 없으면 시작하지 않는다(#5042).** `checks` 작업의 작업자는 사람이 지켜보지 않는 실행이다. 유효 권한(프로젝트 권한, `ownerCap`, `unattendedCap` 가운데 가장 낮은 것)으로 그 프로바이더가 묻지 않고 일할 수 없으면 `af start`는 0회다. 화면에는 §54.4의 `worker_permission`이 보인다. 승인은 쓰지 않은 채 남는다. 사람이 권한을 올리면 같은 작업을 시작한다.

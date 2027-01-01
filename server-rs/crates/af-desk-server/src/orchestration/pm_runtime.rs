@@ -2963,10 +2963,11 @@ impl DeskPmBackend {
         let id = slice.slice_id.clone();
         if matches!(failure.certainty, StartCertainty::NotCalled)
             && failure.error.code == "project_paused"
+            && run_db(&self.db, move |db| db.requeue_pm_slice_after_pause(&id)).await?
         {
-            run_db(&self.db, move |db| db.requeue_pm_slice_after_pause(&id)).await?;
             return Ok(());
         }
+        let id = slice.slice_id.clone();
         let refusal = match &failure.certainty {
             StartCertainty::NotCalled => {
                 Some((failure.error.code.clone(), failure.error.message.clone()))
@@ -5779,52 +5780,81 @@ mod tests {
             "path": repo.display().to_string(),
         }))
         .expect("project");
+        let (pm_session, _) = db
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "model": "default",
+                    "role": "pm",
+                    "projectId": "p1"
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("pm session");
         let epoch = db.get_estop_state().expect("estop").2;
-        db.create_pm_swarm_slice(af_desk_db::NewPmSwarmSlice {
-            slice_id: "s-pause".to_string(),
-            project_id: "p1".to_string(),
-            mode: af_desk_db::SliceMode::Single,
-            provenance: af_desk_db::SliceProvenance::User,
-            declared_owned_paths_json: "[]".to_string(),
-            plan_id: None,
-            plan_sha: None,
-            authorized_estop_epoch: epoch,
-            request_id: "req-s-pause".to_string(),
-            pinned_provider: "codex".to_string(),
-            pinned_model: "default".to_string(),
-            pinned_effort: None,
+        db.create_pm_work_plan(&af_desk_db::PmWorkPlanInput {
+            parent_session_id: &pm_session.id,
+            project_id: "p1",
+            plan_id: "plan-pause-requeue",
+            plan_sha: "sha-pause-requeue",
+            body_json: "{}",
+            tasks: &[af_desk_db::NewPmWorkTask {
+                slice: af_desk_db::NewPmSwarmSlice {
+                    slice_id: "s-plan-pause".to_string(),
+                    project_id: "p1".to_string(),
+                    mode: af_desk_db::SliceMode::Plan,
+                    provenance: af_desk_db::SliceProvenance::User,
+                    declared_owned_paths_json: r#"["src/plan.rs"]"#.to_string(),
+                    plan_id: Some("plan-pause-requeue".to_string()),
+                    plan_sha: Some("sha-pause-requeue".to_string()),
+                    authorized_estop_epoch: epoch,
+                    request_id: af_desk_db::plan_slice_request_id(
+                        "plan-pause-requeue",
+                        "s-plan-pause",
+                        0,
+                    ),
+                    pinned_provider: "codex".to_string(),
+                    pinned_model: "default".to_string(),
+                    pinned_effort: None,
+                },
+                completion: af_desk_db::WorkCompletion::Checks,
+                kind: Some("code".to_string()),
+                title: Some("plan slice".to_string()),
+                depends_on: Vec::new(),
+            }],
         })
-        .expect("create slice");
-        db.transition_pm_swarm_slice("s-pause", SliceState::Draft, SliceState::Scoped)
-            .expect("scoped");
-        db.transition_pm_swarm_slice("s-pause", SliceState::Scoped, SliceState::Approved)
-            .expect("approved");
-        let claimed = db
-            .claim_pm_swarm_single_slice_slot("s-pause", "ut-1")
-            .expect("claim");
-        assert_eq!(claimed.state, SliceState::Submitting);
-        assert!(claimed.start_attempted);
-        assert_eq!(db.count_pm_user_turn_slots("ut-1").expect("slot"), 1);
+        .expect("create plan");
+        db.decide_pm_batch(
+            "p1",
+            "plan-pause-requeue",
+            "sha-pause-requeue",
+            true,
+            |_, _| Ok(()),
+        )
+        .expect("approve plan");
+        let claimed_plan = db
+            .claim_pm_work_run("s-plan-pause", &[])
+            .expect("claim plan");
+        assert_eq!(claimed_plan.state, SliceState::Submitting);
+        assert!(claimed_plan.start_attempted);
 
         let (_state, backend) = backend_over(&db, OrchestrationRuntime::default(), &root);
         backend
             .settle_failed_start(
-                &claimed,
+                &claimed_plan,
                 &StartFailure {
                     certainty: StartCertainty::NotCalled,
                     error: PmToolError::new("project_paused", "Project is paused"),
                 },
             )
             .await
-            .expect("settle paused");
-
+            .expect("settle paused plan");
         let requeued = db
-            .get_pm_swarm_slice("s-pause")
-            .expect("get slice")
+            .get_pm_swarm_slice("s-plan-pause")
+            .expect("get plan slice")
             .expect("present");
         assert_eq!(requeued.state, SliceState::Approved);
         assert!(!requeued.start_attempted);
-        assert_eq!(db.count_pm_user_turn_slots("ut-1").expect("slot"), 0);
         let (started_at, failure_code, failure_detail): (
             Option<String>,
             Option<String>,
@@ -5832,21 +5862,88 @@ mod tests {
         ) = db
             .with_conn(|conn| {
                 Ok(conn.query_row(
-                    "SELECT started_at, failure_code, failure_detail FROM pm_swarm_slices WHERE slice_id = 's-pause'",
+                    "SELECT started_at, failure_code, failure_detail FROM pm_swarm_slices WHERE slice_id = 's-plan-pause'",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?)
             })
-            .expect("row");
+            .expect("plan row");
         assert_eq!(
             (started_at, failure_code, failure_detail),
             (None, None, None)
         );
+        let reclaimed_plan = db
+            .claim_pm_work_run("s-plan-pause", &[])
+            .expect("reclaim plan after pause");
+        assert_eq!(reclaimed_plan.state, SliceState::Submitting);
 
-        let reclaimed = db
-            .claim_pm_swarm_single_slice_slot("s-pause", "ut-1")
-            .expect("reclaim after pause");
-        assert_eq!(reclaimed.state, SliceState::Submitting);
+        db.create_pm_swarm_slice(af_desk_db::NewPmSwarmSlice {
+            slice_id: "s-single-pause".to_string(),
+            project_id: "p1".to_string(),
+            mode: af_desk_db::SliceMode::Single,
+            provenance: af_desk_db::SliceProvenance::User,
+            declared_owned_paths_json: r#"["src/a.rs"]"#.to_string(),
+            plan_id: None,
+            plan_sha: None,
+            authorized_estop_epoch: epoch,
+            request_id: "req-s-single-pause".to_string(),
+            pinned_provider: "codex".to_string(),
+            pinned_model: "default".to_string(),
+            pinned_effort: None,
+        })
+        .expect("create single slice");
+        db.transition_pm_swarm_slice("s-single-pause", SliceState::Draft, SliceState::Scoped)
+            .expect("scoped");
+        db.transition_pm_swarm_slice("s-single-pause", SliceState::Scoped, SliceState::Approved)
+            .expect("approved");
+        let claimed_single = db
+            .claim_pm_swarm_single_slice_slot("s-single-pause", "ut-single")
+            .expect("claim single");
+        assert_eq!(claimed_single.state, SliceState::Submitting);
+        assert_eq!(db.count_pm_user_turn_slots("ut-single").expect("slot"), 1);
+
+        backend
+            .settle_failed_start(
+                &claimed_single,
+                &StartFailure {
+                    certainty: StartCertainty::NotCalled,
+                    error: PmToolError::new("project_paused", "Project is paused"),
+                },
+            )
+            .await
+            .expect("settle paused single");
+        let settled_single = db
+            .get_pm_swarm_slice("s-single-pause")
+            .expect("get single slice")
+            .expect("present");
+        assert_eq!(settled_single.state, SliceState::Withdrawn);
+        let single_leases =
+            crate::orchestration::scope_runtime::active_leases_from_slices(&[settled_single]);
+        assert!(
+            single_leases.is_empty(),
+            "withdrawn single must release src/a.rs lease"
+        );
+        let single_only_leases = crate::orchestration::scope_runtime::active_leases_from_slices(
+            &db.list_pm_swarm_slices("p1")
+                .expect("slices")
+                .into_iter()
+                .filter(|s| s.slice_id != "s-plan-pause")
+                .collect::<Vec<_>>(),
+        );
+        let verdicts = crate::swarm_scope_core::plan_slices_scope_check(
+            &[crate::swarm_scope_core::CandidateSliceScope {
+                slice_id: "s-single-retry".to_string(),
+                owned_paths: vec!["src/a.rs".to_string()],
+            }],
+            &single_only_leases,
+            &[],
+            &["src/a.rs".to_string()],
+        );
+        assert!(
+            verdicts[0].accepted,
+            "same owned_paths must not conflict after single withdrawal: {:?}",
+            verdicts[0]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
