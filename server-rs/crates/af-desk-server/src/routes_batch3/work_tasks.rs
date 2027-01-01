@@ -1011,7 +1011,7 @@ mod tests {
                 &bench.pm,
                 "messages",
                 &json!({ "text": "go" }),
-                af_desk_db::TurnOrigin::Owner,
+                af_desk_db::write_sessions::TurnOrigin::Owner,
             )
             .expect("the PM is answering");
         let archive = format!("/api/sessions/{}/archive", bench.pm);

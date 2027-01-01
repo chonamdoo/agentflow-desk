@@ -81,6 +81,7 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
         look(db, &data_dir, host_mode, &looked_at)
     })
     .await
+    .inspect_err(|err| eprintln!("{} was not checked: {err}", cut.session_id))
     .unwrap_or(Verdict::Held {
         waits_for_old_run: false,
     });
@@ -104,7 +105,6 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
                     None,
                 )
                 .await;
-                return RestartStep::OldRunEnding(cut.session_id, cut.cut_turn_id);
             }
             return later();
         }
@@ -163,7 +163,10 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
         Err(DbError::Conflict { .. } | DbError::NotFound { .. } | DbError::InvalidInput { .. }) => {
             return settle(close(runtime, &cut, RestartContinueReason::Unavailable).await);
         }
-        Err(_) => return later(),
+        Err(err) => {
+            eprintln!("{} was not started: {err}", cut.session_id);
+            return later();
+        }
     };
     notice(
         runtime,
