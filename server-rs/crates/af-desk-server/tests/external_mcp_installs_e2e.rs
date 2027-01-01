@@ -4527,7 +4527,14 @@ for line in sys.stdin:
             .is_some_and(|text| text.starts_with("plum ")),
         "{captured}"
     );
-    assert_eq!(upstream.open_streams.load(Ordering::SeqCst), 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while upstream.open_streams.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grok SSE stream stayed open"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let fake_grok_no_sse = write_executable_script(
         &srv.data_dir,

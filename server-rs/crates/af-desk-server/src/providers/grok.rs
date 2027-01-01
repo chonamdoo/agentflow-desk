@@ -1090,6 +1090,23 @@ impl TurnLauncher for GrokAdapter {
             handoff_context,
             request.attachments,
         );
+        let has_external_mcp = request
+            .external_mcp
+            .as_ref()
+            .is_some_and(|ext| !ext.servers.is_empty());
+        let mcp_tool_denied = plan.denied_tools.contains(&"MCPTool");
+        if is_bot_write
+            && has_external_mcp
+            && mcp_tool_denied
+            && request
+                .permission
+                .allows_external_mcp_installs(request.isolation)
+        {
+            eprintln!(
+                "MCP servers left out of the {} turn: MCPTool is denied for this permission policy",
+                SupportedProvider::Grok.id()
+            );
+        }
         TurnTransport::AcpSession {
             spawn: ProcessSpec {
                 input: None,

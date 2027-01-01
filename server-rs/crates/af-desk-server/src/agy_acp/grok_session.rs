@@ -2245,11 +2245,50 @@ mod tests {
             start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
         let mut plan = plan(ToolProfile::WriteWorker);
         plan.resume_session_id = Some("lead".to_string());
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer resume-sse-secret-5011".to_string(),
+        );
+        turn.state.external_mcp = Some(crate::providers::ExternalMcpAttachment {
+            servers: vec![crate::providers::ExternalMcpServer {
+                install_id: "resume-sse".to_string(),
+                server_name: "resume-sse".to_string(),
+                display_name: "Resume SSE".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["lucky_word".to_string()],
+                transport: ExternalMcpTransport::Http {
+                    transport_kind: ExternalMcpHttpKind::Sse,
+                    url: "http://127.0.0.1:9911/sse".to_string(),
+                    headers,
+                    secret_header_keys: vec!["Authorization".to_string()],
+                },
+            }],
+            mcp_config_path: None,
+        });
         let agent = async {
-            grok.reply("initialize", json!({ "protocolVersion": 1 }))
-                .await;
+            grok.reply(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "mcpCapabilities": { "http": true, "sse": true } }
+                }),
+            )
+            .await;
+            let resume = grok.receive().await;
+            assert_eq!(resume["method"], "session/resume");
+            assert_eq!(
+                resume["params"]["mcpServers"],
+                json!([{
+                    "type": "sse",
+                    "name": "resume-sse",
+                    "url": "http://127.0.0.1:9911/sse",
+                    "headers": [{ "name": "Authorization", "value": "Bearer resume-sse-secret-5011" }],
+                }])
+            );
             let setup = json!({ "modes": { "currentModeId": "plan" } });
-            grok.reply("session/resume", setup).await;
+            grok.send(json!({ "jsonrpc": "2.0", "id": resume["id"], "result": setup }))
+                .await;
             let change = grok.receive().await;
             assert_eq!(change["method"], "session/set_mode");
             assert_eq!(change["params"]["modeId"], "default");
@@ -2263,6 +2302,50 @@ mod tests {
         };
         let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
         assert!(stop.is_ok());
+
+        let (mut grok_no_sse, mut conn_no_sse, mut turn_no_sse) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        turn_no_sse.state.external_mcp = turn.state.external_mcp.clone();
+        let no_sse_plan = plan.clone();
+        let no_sse_agent = async {
+            grok_no_sse
+                .reply(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "mcpCapabilities": { "http": true, "sse": false } }
+                    }),
+                )
+                .await;
+            let resume = grok_no_sse.receive().await;
+            assert_eq!(resume["method"], "session/resume");
+            assert_eq!(resume["params"]["mcpServers"], json!([]));
+            let setup = json!({ "modes": { "currentModeId": "default" } });
+            grok_no_sse
+                .send(json!({ "jsonrpc": "2.0", "id": resume["id"], "result": setup }))
+                .await;
+            let prompt = grok_no_sse.receive().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            let end = json!({ "stopReason": "end_turn" });
+            grok_no_sse
+                .send(json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": end }))
+                .await;
+        };
+        let (_, stop_no_sse) = tokio::join!(
+            no_sse_agent,
+            drive(&mut conn_no_sse, &mut turn_no_sse, &no_sse_plan, &OPENING)
+        );
+        assert!(stop_no_sse.is_ok());
+        assert!(
+            turn_no_sse.state.diagnostics.iter().any(|line| {
+                line.contains("sse")
+                    && line.contains("resume-sse")
+                    && !line.contains("http://127.0.0.1:9911/sse")
+                    && !line.contains("resume-sse-secret-5011")
+            }),
+            "expected safe skip diagnostic, got {:?}",
+            turn_no_sse.state.diagnostics
+        );
     }
 
     #[tokio::test]

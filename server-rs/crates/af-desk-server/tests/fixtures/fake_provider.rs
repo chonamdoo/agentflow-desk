@@ -19,7 +19,7 @@ fn emit(value: Value) {
 
 fn server_entry(provider: &str, record: &Value, name: &str) -> Result<Value> {
     match provider {
-        "agy" => {
+        "agy" | "grok" => {
             for line in record["stdin"].as_array().unwrap().iter().rev() {
                 let message: Value = serde_json::from_str(line.as_str().unwrap())?;
                 if message["method"] == "session/new" {
@@ -248,7 +248,7 @@ fn provider_reply(
     Ok(observed.to_string())
 }
 
-fn agy(config: &Value, record: &mut Value) -> Result<()> {
+fn agy(config: &Value, provider: &str, record: &mut Value) -> Result<()> {
     for line in io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -270,8 +270,12 @@ fn agy(config: &Value, record: &mut Value) -> Result<()> {
                 "id":msg["params"]["configId"], "type":"select", "currentValue":msg["params"]["value"]
             }]}),
             "session/prompt" => {
-                let reply =
-                    provider_reply(config, "agy", record, &msg["params"]["prompt"].to_string())?;
+                let reply = provider_reply(
+                    config,
+                    provider,
+                    record,
+                    &msg["params"]["prompt"].to_string(),
+                )?;
                 emit(json!({"jsonrpc":"2.0","method":"session/update","params":{
                     "sessionId":msg["params"]["sessionId"],"update":{"sessionUpdate":"agent_message_chunk",
                     "content":{"type":"text","text":reply}}}}));
@@ -351,8 +355,8 @@ fn main() -> Result<()> {
     if provider == "planner" {
         provider = "claude";
     }
-    if provider == "agy" {
-        return agy(&config, &mut record);
+    if provider == "agy" || provider == "grok" {
+        return agy(&config, provider, &mut record);
     }
     let value_after = |flag| {
         argv.windows(2)

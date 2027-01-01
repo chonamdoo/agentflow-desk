@@ -211,13 +211,47 @@ pub fn agy_measured_acp_responses() -> Value {
     })
 }
 
+pub fn grok_fake_acp_responses() -> Value {
+    json!({
+        "initialize": {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "mcpCapabilities": { "http": true, "sse": true }
+            }
+        },
+        "session/new": {
+            "sessionId": "grok-qa-1"
+        },
+        "_x.ai/hooks/list": {
+            "result": {
+                "hooks": [
+                    {
+                        "name": "plugin/desk-ask-first/shell",
+                        "matcher": "^Bash$",
+                        "disabled": false
+                    },
+                    {
+                        "name": "plugin/desk-ask-first/other",
+                        "matcher": "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$",
+                        "disabled": false
+                    }
+                ]
+            }
+        }
+    })
+}
+
 pub fn write_recording_fake_provider(
     root: &Path,
     provider: &str,
     fetch_skill: bool,
 ) -> (PathBuf, PathBuf) {
     let record_path = root.join(format!("{provider}-record.json"));
-    let responses = (provider == "agy").then(agy_measured_acp_responses);
+    let responses = match provider {
+        "agy" => Some(agy_measured_acp_responses()),
+        "grok" => Some(grok_fake_acp_responses()),
+        _ => None,
+    };
     let path = root.join("bin").join(provider);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_fake_provider"), &path).unwrap();
