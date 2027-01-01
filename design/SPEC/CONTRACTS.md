@@ -5334,7 +5334,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - 팀원이 하나라도 일하면 턴을 정상 종료로 닫지 않고 작업도 끝난 것으로 보지 않는다.
 - 팀이 일하는 중에 첫 답이 끝나도 턴과 입력을 닫지 않는다(Claude `#4944`, Grok `#4946`). 팀 결과가 빠졌으면 완료로 세지 않고 사용자에게 알린다. 받은 답과 대화의 기억은 남긴다. 닫는 조건은 두 이슈가 모델의 `TT1`을 먼저 고치고 적는다. 지금은 첫 답에서 입력을 닫아 팀원의 승인이 모두 실패한다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3529`). `agy`와 Codex는 팀이 끝나야 요청이 끝난다.
-- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`).
+- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3598`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3533`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`).
 - 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 이어 한다(§54.7).
 
 **말 걸기.** PM 대화는 팀이 도는 작업 세션과 따로다. 그래서 PM은 팀이 도는 동안에도 보드를 읽고 바로 답한다. 팀에게 직접 말하려면 작업 세션에 쓴다. 줄 서기, `지금 전하기`, `지금 보내기`는 §7.4다.
@@ -5348,7 +5348,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 **승인은 함께 받는다.** 한 승인의 답을 기다리는 동안에도 다른 팀원의 승인과 진행 소식을 계속 받는다. 답은 요청마다 따로 보낸다.
 
-- `agy`는 승인을 여러 개 함께 기다리고 답은 요청 `id`별로 보낸다(`server-rs/crates/af-desk-server/src/agy_acp.rs:2904`). 한 턴에 32개까지이고 넘으면 카드 없이 거절한다. 기한은 15분이고 지나면 거절한다(`server-rs/crates/af-desk-server/src/tool_approvals.rs:35`). Grok의 ACP 연결(`#4946`)도 이렇게 한다. Claude는 이미 함께 받는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3285`).
+- `agy`는 승인을 여러 개 함께 기다리고 답은 요청 `id`별로 보낸다(`server-rs/crates/af-desk-server/src/agy_acp.rs:2904`). 한 턴에 동시에 기다리는 승인은 32개까지이고 넘으면 카드 없이 거절한다. 서버의 기한은 기본값도 최댓값도 15분이고 지나면 거절한다(`server-rs/crates/af-desk-server/src/tool_approvals.rs:35`). `agy` 팀원의 승인은 CLI가 60초에 먼저 포기한다(`#5056`). Grok의 ACP 연결(`#4946`)도 이렇게 한다. Claude는 이미 함께 받는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3285`).
 - `agy`의 승인 번호는 숫자가 아니라 글자다. Codex `app-server`의 승인 번호는 프로세스마다 0부터다. 프로세스 구분값을 붙여 저장하고 답한다. 깨진 출력 한 줄은 건너뛰고 다음 줄을 읽는다.
 
 **결과와 완료.** 리더의 마지막 답이 작업의 결과다. 서버가 그 답으로 확인 요청(`result`)을 낸다. 팀원의 결과는 카드의 요약으로 보인다(§33.3). 결과 제출 도구와 `[done]` 같은 글은 제공자 팀의 완료 근거로 쓰지 않는다. 그래서 팀 명령으로 만든 작업에는 §54.3의 제출 능력 검사를 걸지 않는다.
@@ -5362,7 +5362,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | | 읽는 곳 | 고치는 법 |
 |---|---|---|
 | `agy` | 리더와 팀원의 `transcript.jsonl` | 도는 값을 대신한다 |
-| Claude | 팀원은 `subagents/**/agent-*.jsonl` | 도는 값의 팀원 몫을 대신한다 |
+| Claude | 팀원은 `subagents/**/agent-*.jsonl`. 리더의 기록 파일은 `[미확인]` | 리더 몫과 팀원 몫을 칸별로 구별할 수 있을 때만 팀원 기록으로 바로잡는다. 구별할 수 없으면 더하지 않고 그 행을 정확하지 않은 값(`약`)으로 둔다. 첫 `result`의 값에 팀원 몫이 이미 들어 있다. 구별하는 법은 `#4988`이 정한다 |
 | Codex | 리더와 팀원 세션 기록의 `token_usage_record` | 도는 값을 대신한다. 순서는 아래 "빠진 응답" |
 | Grok | 없음 | 마지막 어림값을 둔다 |
 
