@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.domain.mvi.RoomMemberEdit
+import com.agentflow.mobile.domain.mvi.editSource
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
@@ -608,15 +609,16 @@ class RoomThreadViewModel @Inject constructor(
 
     fun updateRoom(edit: RoomMemberEdit) {
         val current = mutableState.value
-        val roomId = edit.roomId
+        val roomId = edit.source.roomId
         if (current.roomId != roomId || current.room?.roomId != roomId) return
         if (roomId in current.updatingRoomIds || current.isUpdating) return
-        if (edit.expectedTurnSeq != current.room?.turnSeq || edit.expectedTurnSeq == current.conflictingTurnSeq) {
+        if (current.room?.editSource() != edit.source || edit.source.turnSeq == current.conflictingTurnSeq) {
             mutableState.value = RoomThreadReducer.updateFailed(
                 current,
                 RoomEditConflict().message.orEmpty(),
-                conflictingTurnSeq = edit.expectedTurnSeq,
+                conflictingTurnSeq = current.conflictingTurnSeq,
             )
+            refresh()
             return
         }
         val botIds = edit.botIds
@@ -632,7 +634,7 @@ class RoomThreadViewModel @Inject constructor(
                 name = edit.name,
                 botIds = botIds,
                 mode = edit.mode,
-                turnSeq = edit.expectedTurnSeq,
+                turnSeq = edit.source.turnSeq,
             )
                 .onSuccess { updated ->
                     if (connection != activeConnection) return@launch
@@ -646,7 +648,7 @@ class RoomThreadViewModel @Inject constructor(
                     mutableState.value = RoomThreadReducer.updateFailed(
                         state = mutableState.value,
                         message = msg,
-                        conflictingTurnSeq = edit.expectedTurnSeq.takeIf { error is RoomEditConflict },
+                        conflictingTurnSeq = edit.source.turnSeq.takeIf { error is RoomEditConflict },
                         roomId = roomId,
                         isConnectionLost = mutableState.value.isConnectionLost || isOfflineError(error, msg),
                     )

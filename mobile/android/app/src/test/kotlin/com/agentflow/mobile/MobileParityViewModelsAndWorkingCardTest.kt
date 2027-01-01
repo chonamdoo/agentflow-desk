@@ -44,6 +44,7 @@ import com.agentflow.mobile.domain.mvi.HomeReducer
 import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.RoomMemberEdit
+import com.agentflow.mobile.domain.mvi.editSource
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
@@ -744,7 +745,7 @@ class MobileParityViewModelsAndWorkingCardTest {
 
         val beforeEdit = requireNotNull(vm.state.value.room)
         vm.updateRoom(
-            RoomMemberEdit(beforeEdit.roomId, beforeEdit.turnSeq, name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c")),
+            RoomMemberEdit(beforeEdit.editSource(), name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c")),
         )
         runCurrent()
         assertEquals(listOf("bot-a", "bot-b", "bot-c"), lastUpdatedMembers)

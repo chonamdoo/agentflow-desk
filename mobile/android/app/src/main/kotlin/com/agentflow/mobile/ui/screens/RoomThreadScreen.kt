@@ -165,6 +165,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.formatProviderModelBadge
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomMemberEdit
+import com.agentflow.mobile.domain.mvi.editSource
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
@@ -267,6 +268,14 @@ fun RoomThreadScreen(
     val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
     val connectionLost = state.isConnectionLost || HomeBriefingHelpers.isConnectivityError(state.errorMessage)
     var showEditMembersSheet by remember(state.roomId) { mutableStateOf(false) }
+    var reopenAfterRefresh by remember(state.roomId) { mutableStateOf(false) }
+    val waitingForGroup = room != null && room.turnSeq == state.conflictingTurnSeq
+    LaunchedEffect(reopenAfterRefresh, waitingForGroup, state.isLoading, canMutate, authExpired) {
+        if (reopenAfterRefresh && !state.isLoading) {
+            reopenAfterRefresh = false
+            if (!waitingForGroup && canMutate && !authExpired) showEditMembersSheet = true
+        }
+    }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
@@ -470,7 +479,14 @@ fun RoomThreadScreen(
                             NaraHeadAction(
                                 contentDescription = "멤버 편집",
                                 icon = DsIcons.EditNote,
-                                onClick = { showEditMembersSheet = true },
+                                onClick = {
+                                    if (waitingForGroup) {
+                                        reopenAfterRefresh = true
+                                        if (!state.isLoading) onRetry()
+                                    } else {
+                                        showEditMembersSheet = true
+                                    }
+                                },
                             ),
                         )
                     } else {
@@ -1985,7 +2001,8 @@ fun CreateRoomSheet(
             botSelectionInitialized = true
         }
     }
-    val canSubmit = allowEdit && !estopActive && !authExpired && !isCreating && eligibleBots.count { it.botId in selectedBotIds } >= 2
+    val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
+    val canSubmit = allowEdit && !estopActive && !authExpired && !isCreating && ordered.size >= 2
 
     NaraSheet(
         title = "새 그룹 대화",
@@ -1995,7 +2012,6 @@ fun CreateRoomSheet(
         primaryEnabled = canSubmit,
         onPrimary = {
             if (!canSubmit) return@NaraSheet
-            val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
             val fallbackName = eligibleBots
                 .filter { it.botId in selectedBotIds }
                 .take(2)
@@ -2017,12 +2033,12 @@ fun CreateRoomSheet(
             selectedMode = selectedMode,
             onSelectMode = { selectedMode = it },
             participants = eligibleBots.map { roomParticipant(it.botId, it, null, estopActive) },
-            selectedBotIds = selectedBotIds,
+            selectedBotIds = if (authExpired) selectedBotIds else ordered.toSet(),
             showRecommendedPresets = true,
             onApplyPreset = { preset ->
                 roomName = preset.title
                 selectedMode = preset.mode
-                if (selectedBotIds.size < 2) {
+                if (ordered.size < 2) {
                     selectedBotIds = eligibleBots.take(4).map { it.botId }.toSet()
                 }
             },
@@ -2052,8 +2068,8 @@ private fun RoomMembersEditSheet(
     onDismiss: () -> Unit,
     onSave: (RoomMemberEdit) -> Unit,
 ) {
-    val expectedTurnSeq = remember(room.roomId) { room.turnSeq }
-    val initialMembers = remember(room.roomId) { room.members.ifEmpty { room.memberDetails.map { it.botId } } }
+    val source = remember(room.roomId) { room.editSource() }
+    val initialMembers = source.members
     var roomName by remember(room.roomId) { mutableStateOf(room.name) }
     var selectedMode by remember(room.roomId) {
         mutableStateOf(CANONICAL_ROOM_MODE_OPTIONS.firstOrNull { it.first == room.mode }?.first.orEmpty())
@@ -2068,7 +2084,7 @@ private fun RoomMembersEditSheet(
     LaunchedEffect(saved) {
         if (saved) onDismiss()
     }
-    val stale = expectedTurnSeq != room.turnSeq || conflictingTurnSeq == expectedTurnSeq
+    val stale = source != room.editSource() || conflictingTurnSeq == source.turnSeq
     val byId = installedBots.associateBy { it.botId }
     val eligibleIds = installedBots.filter(::isRoomEligibleBot).map { it.botId }
     val visibleIds = (initialMembers + eligibleIds + selectedBotIds).distinct()
@@ -2076,7 +2092,7 @@ private fun RoomMembersEditSheet(
     val unavailable = ordered.filter { id ->
         val bot = byId[id]
         val detail = room.memberDetails.firstOrNull { it.botId == id }
-        (bot != null && !isRoomEligibleBot(bot)) || !isRoomEligible(bot?.slug ?: id, detail?.role.orEmpty())
+        (bot != null && !isRoomEligibleBot(bot)) || !isRoomEligible(bot?.slug.orEmpty(), detail?.role.orEmpty())
     }
     val canSubmit = canEdit && !stale && unavailable.isEmpty() && ordered.size >= 2 && !isSaving && !saved
     NaraSheet(
@@ -2094,22 +2110,21 @@ private fun RoomMembersEditSheet(
             unchangedSinceSubmit = true
             onSave(
                 RoomMemberEdit(
-                    roomId = room.roomId,
-                    expectedTurnSeq = expectedTurnSeq,
-                    name = roomName.trim().takeIf { it.isNotEmpty() },
-                    botIds = ordered,
-                    mode = modeToSend,
+                    source = source,
+                    name = roomName.trim().takeIf { it.isNotEmpty() && it != source.name },
+                    botIds = ordered.takeIf { it != source.members },
+                    mode = modeToSend?.takeIf { it != source.mode },
                 ),
             )
         },
     ) {
-        if (!saved && stale) {
+        if (!isSaving && !saved && stale) {
             NoticeBox(
                 title = if (completed && saveError != null) "그룹 대화를 저장하지 못했어요" else "편집 중 그룹 대화가 바뀌었어요",
                 body = "입력한 내용은 이 창에 남아 있어요. 필요한 내용을 복사한 뒤 닫고 다시 열어 최신 내용을 확인해 주세요.",
                 tone = NoticeTone.WARN,
             )
-        } else if (completed && saveError != null) {
+        } else if (!isSaving && completed && saveError != null) {
             NoticeBox(
                 title = "그룹 대화를 저장하지 못했어요",
                 body = formatUserFacingNetworkError(saveError),

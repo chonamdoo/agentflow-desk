@@ -37,9 +37,26 @@ data class RoomComposerDraft(
         get() = composerInput.isEmpty() && replyTarget is RoomReplyTarget.Auto && attachments.isEmpty()
 }
 
-data class RoomMemberEdit(
+data class RoomEditSource(
     val roomId: String,
-    val expectedTurnSeq: Int,
+    val turnSeq: Int,
+    val name: String,
+    val mode: String,
+    val members: ImmutableList<String>,
+    val coordinatorBotId: String?,
+)
+
+fun RoomSummary.editSource() = RoomEditSource(
+    roomId,
+    turnSeq,
+    name,
+    mode,
+    members.ifEmpty { memberDetails.map { it.botId } }.distinct().toImmutableList(),
+    coordinatorBotId,
+)
+
+data class RoomMemberEdit(
+    val source: RoomEditSource,
     val name: String? = null,
     val botIds: List<String>? = null,
     val mode: String? = null,

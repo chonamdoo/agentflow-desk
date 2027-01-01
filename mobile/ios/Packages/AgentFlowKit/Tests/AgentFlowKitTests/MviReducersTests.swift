@@ -889,6 +889,13 @@ final class MviReducersTests: XCTestCase {
         )
         let initialIds = EditRoomMembersSheetView.initialMemberIds(for: room)
         XCTAssertEqual(initialIds, ["bot-a", "bot-sched-existing"])
+        let changed = RoomSummary(
+            id: room.id, name: room.name, mode: room.mode, state: room.state, memberCount: 2,
+            maxHops: room.maxHops, coordinatorBotId: room.coordinatorBotId, turnSeq: room.turnSeq,
+            members: ["bot-a", "bot-b"]
+        )
+        XCTAssertFalse(EditRoomMembersSheetView.changedSinceOpening(room, live: room))
+        XCTAssertTrue(EditRoomMembersSheetView.changedSinceOpening(room, live: changed))
 
         let selectable = EditRoomMembersSheetView.selectableBots(
             from: [existingScheduleBot, newScheduleBot, regularBotA, regularBotB],

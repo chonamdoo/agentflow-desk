@@ -286,7 +286,28 @@ public struct EditRoomMembersSheetView: View {
     @State private var selectedMode: RoomMode
     @State private var expectedTurnSeq: Int
     @State private var preservedMemberIds: Set<String>
-    @State private var didSubmitSave = false
+    @State private var submittedDraft: Draft?
+
+    private struct Draft: Equatable {
+        let name: String
+        let members: [String]
+        let mode: RoomMode
+    }
+
+    private var currentDraft: Draft {
+        Draft(name: name, members: selectedBotIds, mode: selectedMode)
+    }
+
+    nonisolated static func changedSinceOpening(_ original: RoomSummary, live: RoomSummary) -> Bool {
+        original.id != live.id || original.turnSeq != live.turnSeq ||
+            original.name != live.name || original.mode != live.mode ||
+            original.coordinatorBotId != live.coordinatorBotId ||
+            initialMemberIds(for: original) != initialMemberIds(for: live)
+    }
+
+    private var needsRefresh: Bool {
+        Self.changedSinceOpening(room, live: liveRoom) || expectedTurnSeq != liveRoom.turnSeq
+    }
 
     nonisolated public static func initialMemberIds(for room: RoomSummary) -> [String] {
         let raw = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
@@ -353,7 +374,7 @@ public struct EditRoomMembersSheetView: View {
         MobileBotActionGate.canMutateRoom(scope: scope, estopActive: estopActive)
             && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && selectedBotIds.count >= 2
-            && !isUpdating
+            && !isUpdating && !needsRefresh
     }
 
     public var body: some View {
@@ -377,7 +398,12 @@ public struct EditRoomMembersSheetView: View {
             )
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if let errorMessage {
+                    if !isUpdating && needsRefresh {
+                        RefusalNoticeBanner(
+                            title: "편집 중 그룹 대화가 바뀌었어요",
+                            detail: "입력한 내용은 이 창에 남아 있어요. 필요한 내용을 복사한 뒤 닫고 다시 열어 최신 내용을 확인해 주세요."
+                        )
+                    } else if let errorMessage {
                         RefusalNoticeBanner(title: "그룹 대화를 저장하지 못했어요", detail: errorMessage)
                     }
                     Text("그룹 이름")
@@ -450,7 +476,7 @@ public struct EditRoomMembersSheetView: View {
                 Divider().overlay(palette.line)
                 Button {
                     guard canSave else { return }
-                    didSubmitSave = true
+                    submittedDraft = currentDraft
                     onSave(
                         name.trimmingCharacters(in: .whitespacesAndNewlines),
                         selectedBotIds,
@@ -473,9 +499,9 @@ public struct EditRoomMembersSheetView: View {
         .background(palette.sheetBg.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
         .onChange(of: isUpdating) { wasUpdating, nowUpdating in
-            if didSubmitSave && wasUpdating && !nowUpdating {
-                didSubmitSave = false
-                if errorMessage == nil {
+            if let submitted = submittedDraft, wasUpdating && !nowUpdating {
+                submittedDraft = nil
+                if errorMessage == nil && submitted == currentDraft {
                     dismiss()
                 }
             }

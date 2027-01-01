@@ -519,9 +519,10 @@ class NaraProjectsAndBotsTest {
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
                     onUpdateRoom = { edit ->
-                        assertEquals(thread.room!!.roomId, edit.roomId)
-                        assertEquals(thread.room!!.turnSeq, edit.expectedTurnSeq)
-                        assertEquals(thread.room!!.members, edit.botIds)
+                        assertEquals(thread.room!!.roomId, edit.source.roomId)
+                        assertEquals(thread.room!!.turnSeq, edit.source.turnSeq)
+                        assertEquals(thread.room!!.members, edit.source.members)
+                        assertEquals(null, edit.botIds)
                         thread = RoomThreadReducer.updateStarted(thread)
                     },
                     onStopRoom = {},
@@ -553,9 +554,15 @@ class NaraProjectsAndBotsTest {
         assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
         val draft = compose.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("nara-part-sheet")))
         draft.performTextReplacement("이름 초안")
+        val changed = room.copy(members = room.members.dropLast(1), memberCount = 11)
+        compose.runOnIdle { thread = RoomThreadReducer.loaded(thread, changed) }
+        submit.assertIsNotEnabled()
+        compose.onNodeWithText("이름 초안").assertIsDisplayed()
+        compose.onNodeWithText("편집 중 그룹 대화가 바뀌었어요").assertIsDisplayed()
+        compose.runOnIdle { thread = RoomThreadReducer.loaded(thread, room) }
         submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle { assertTrue(thread.isUpdating) }
-        val updated = room.copy(name = "다른 이름", turnSeq = 2, members = room.members + "b13", memberCount = 13)
+        val updated = room.copy(name = "다른 이름", turnSeq = 2, members = room.members + "cron-13", memberCount = 13)
         compose.runOnIdle {
             val rejected = RoomThreadReducer.updateFailed(thread, "다른 기기에서 먼저 변경했어요")
             thread = RoomThreadReducer.loaded(rejected, updated)
@@ -571,7 +578,7 @@ class NaraProjectsAndBotsTest {
         }
         reopen()
         compose.onNodeWithText("참여 봇 선택 (13명 선택됨 · 최소 2명)").assertExists()
-        compose.onNode(hasText("b13") and hasAnyAncestor(hasTestTag("nara-part-sheet"))).assertExists()
+        compose.onNode(hasText("cron-13") and hasAnyAncestor(hasTestTag("nara-part-sheet"))).assertExists()
         draft.performTextReplacement("이름 초안")
         submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle { assertTrue(thread.isUpdating) }
@@ -648,6 +655,11 @@ class NaraProjectsAndBotsTest {
         submit.assertIsEnabled()
         compose.onNodeWithText("참여 봇 선택 (2명 선택됨 · 최소 2명)").assertIsDisplayed()
         compose.onNodeWithTag("nara-reconnection-note").assertDoesNotExist()
+        compose.runOnIdle { bots = initialBots.take(1).toImmutableList() }
+        compose.onNodeWithText("참여 봇 선택 (1명 선택됨 · 최소 2명)").assertExists()
+        submit.assertIsNotEnabled()
+        compose.runOnIdle { bots = initialBots }
+        submit.assertIsEnabled()
 
         compose.runOnIdle {
             authExpired = true
