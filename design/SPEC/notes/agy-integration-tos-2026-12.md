@@ -46,6 +46,11 @@ related: design/SPEC/notes/af-review-parallel-subscription-aware.md (H5의 출�
 - `/terms`에는 발효일이 인쇄돼 있지 않다. 개정 시점은 `[인계]`의 2차 보도(11/30~12/01)와 `docs/adr/0011-agy-routing-through-per-turn-desk-mcp-tools.md` §1(2026-12-01 확인, 2026-11-26 판과 비교)에 기댄다.
 - FAQ에는 한 사용자의 여러 계정이나 계정 자동 전환을 다루는 항목이 없다. `native-cli-mobile-evidence.md` C5가 인용한 예전 FAQ 주소에는 "automate account switching"이 들어 있었다. 지금 판의 태도는 `[미확인]`이다.
 
+**2027-01-01 다시 읽음 (`#4943`).** 두 주소 모두 HTTP 200으로 열렸다. 위 표의 허용과 금지 (a), (b), (c)는 그대로다. 대화 제목 같은 짧은 글을 만드는 일을 금지한다고 분명히 적은 문구는 찾지 못했다. 아래는 뜻이 분명하지 않은 문구다. 법률 판단이 아니라 읽은 사실만 적는다.
+
+- "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend": 화면에 보일 글을 한 번 받는 호출이 "inference backend"에 드는지는 설명이 없다.
+- 그래서 ADR-0028 §2.7은 받은 글을 화면에만 쓰고, 다음 실행과 지시문에는 넣지 않고, 밖에 내주지 않는다.
+
 ### 1.2 Desk의 현재 상태와 인계 주장의 검증
 
 | 인계의 주장 | 확인 결과 | 근거 |
@@ -64,7 +69,7 @@ related: design/SPEC/notes/af-review-parallel-subscription-aware.md (H5의 출�
 - **세션 수준 코딩은 이미 된다.** `WriteWorker` 프로필에 `WorkspaceAutoEdit`나 `FullBypass` 정책이면 `--sandbox` 없이 돈다(`providers/agy.rs:120-125`). 빠져 있는 것은 af run(원장, 검사, `run.done`) 수준의 코딩이다. Desk는 agy의 `af start`를 `unsupported_af_coding_provider`로 거절한다(`features/af_cli/cli.rs:836-847`, `providers/agy.rs:103`).
 - **구독 봇의 채널 연결은 이미 소유자 전용이다.** 구독 로그인을 쓰는 봇의 채널 바인딩은 `ownerOnlyChat=true`가 아니면 DB 층에서 `subscription_owner_only_required`로 거절된다(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:1455-1486`, `server-rs/crates/af-desk-db-bots/src/read_bots.rs:585-656`).
 - **계정은 명시로만 고른다.** 확인한 두 경로(`session_runner.rs:2775-2820`, `bot_chat_runner.rs:1989-2035`)는 지정한 계정을 못 찾거나 바뀌었으면 실패한다. 다른 경로에 자동 전환이 있는지는 `[미확인]`이다. agy의 프로바이더 자동 대체는 꺼져 있다(`providers/agy.rs:101`).
-- **한 번 묻고 글만 받는 호출은 agy에 없다.** `text_only_one_shot: false`(`providers/agy.rs:104`).
+- **한 번 묻고 글만 받는 호출은 agy에 없다.** `text_only_one_shot: false`. 2027-01-01부터 화면에 보일 짧은 글만 예외다(ADR-0028 §2.7).
 - **`FullBypass`는 `allow_always`를 고를 수 있다.** 후보 순서가 `allow_once`, `allow_always`, `reject_once`라서 `allow_once`가 제시되면 그것을 고르고, 없을 때만 `allow_always`로 간다(`agy_acp.rs:79`, `:680-687`, `:1050`). af 코어는 어떤 경우에도 `allow_always`를 고르지 않는다(af 정본 `:411`).
 
 ### 1.3 af 코어의 현재 상태 (선행 설계를 바로잡는다)
@@ -308,7 +313,7 @@ ADR-0023의 원칙대로 결정적 규칙은 코드, CI, 원장이 강제한다.
 |---|---|---|---|
 | T1 | 토큰과 로그인 파일을 읽지도 옮기지도 복사하지도 않는다 (a) | Desk는 agy 디렉터리에 `exists()`만 부른다(`agy_account.rs:24-26`). 자식에 넘기는 환경은 닫힌 목록이다(`agy_acp.rs:38-46`). af는 허용 목록 환경만 넘긴다(`af:crates/af-host/src/agy_acp.rs:117-140`) | 새 규칙 `agy-no-credential-io` `[제안]`: `server-rs/crates/**`에서 `.gemini`나 `antigravity-cli`가 든 경로에 파일 읽기, 복사, 이름 바꾸기 호출이 있으면 실패. 키체인 조회 API와 `security` 명령 호출도 실패. 허용 목록은 `is_agy_dir_initialized` 하나. 기존 시험 `agy_acp.rs:3293`(환경 제거와 `AGY_HOME` 보존) |
 | T2 | 수정하지 않은 실행 파일을 공식 인터페이스로만 부른다 (b) | agy를 띄우는 argv를 한 곳에서만 만든다(§11.2로 중복을 지운 뒤). 하위 명령은 `acp`, `usage`, `models`, `conversations`, `--version`으로 닫는다. Google의 엔드포인트를 Desk가 직접 부르지 않는다 | 새 규칙 `agy-argv-allowlist` `[제안]`: agy 실행 파일을 띄우는 곳이 허용된 모듈 밖에 있으면 실패. 금지 플래그가 소스에 있으면 실패: `--dangerously-skip-permissions`, `--override_user_agent_name`, `--cloud_code_endpoint`, `--use_stubby_auth`, `--worker`, `--remote-agent`, `--remote-control`, `--json-schema`. af는 kit CI의 금지 플래그 시험이 이미 있다(`af:crates/af-host/src/agy_acp.rs:33-46`, `:83-113`) |
-| T3 | agy를 모델 프록시로 쓰지 않는다 (b) | agy 턴의 응답 글로 위임이나 다음 봇을 정하지 않는다. 결정은 MCP 도구 호출로만 받는다(ADR-0011). 한 번 묻고 글만 받는 호출은 agy에 없다(`providers/agy.rs:104`). Desk의 HTTP API와 `/mcp`는 agy를 "프롬프트를 넣으면 글이 나오는 모델"로 밖에 내주지 않는다. af는 핵심 도구를 끄지 않고 `--json-schema`를 쓰지 않는다(정본 `:671`) | `tests/provider_conformance.rs`에 줄을 더한다 `[제안]`: agy의 `text_only_one_shot`이 거짓이고, agy 응답에 태그가 있어도 위임과 전달이 일어나지 않는다. 새 규칙 `agy-no-text-driven-loop` `[제안]`: `parse_subagent_plan`, `parse_room_response`를 부르는 곳이 agy 분기에 닿으면 실패 |
+| T3 | agy를 모델 프록시로 쓰지 않는다 (b) | agy 턴의 응답 글로 위임이나 다음 봇을 정하지 않는다. 결정은 MCP 도구 호출로만 받는다(ADR-0011). 한 번 묻고 글만 받는 호출은 agy에 없다(예외: ADR-0028 §2.7). Desk의 HTTP API와 `/mcp`는 agy를 "프롬프트를 넣으면 글이 나오는 모델"로 밖에 내주지 않는다. af는 핵심 도구를 끄지 않고 `--json-schema`를 쓰지 않는다(정본 `:671`) | `tests/provider_conformance.rs`에 줄을 더한다 `[제안]`: agy의 `text_only_one_shot`이 거짓이고, agy 응답에 태그가 있어도 위임과 전달이 일어나지 않는다. 새 규칙 `agy-no-text-driven-loop` `[제안]`: `parse_subagent_plan`, `parse_room_response`를 부르는 곳이 agy 분기에 닿으면 실패 |
 | T4 | 한 사람의 구독을 여러 사람에게 내주지 않는다 (c) | (1) 구독 봇의 채널 바인딩은 소유자 전용(§1.2). (2) 실행 시점에도 본다 `[결정 5]`: 턴을 시작한 쪽이 소유자가 아니면 구독 로그인 계정으로 풀리지 않고 `subscription_owner_only_required`로 끝난다. 대상은 채널로 들어온 다른 사람의 메시지와 소유자 승인이 없는 외부 이벤트다. (3) 원격과 모바일: LAN 비밀번호 방식은 꺼져 있고, 헤드리스 호스트의 진입은 소유자가 짝지은 기기 세션뿐이다(계약 §7.6). 초대나 팀 공유 기능을 구독 프로바이더에 잇지 않는다. (4) 같은 프로바이더의 계정 사이 자동 전환을 하지 않는다. (5) af: agy 실행은 호출한 사람의 로그인만 쓰고 주체가 `ci`면 거절한다(정본 `:671`의 규범 줄을 코드 검사로) | DB 시험(이미 있음). 실행 시점 시험 `[결정 5]`: 소유자가 아닌 발신자의 채널 메시지가 agy 구독 봇을 깨우지 못한다. 사용량 원장에 시작한 쪽의 종류를 적고 `[제안]`, "agy 구독 행 가운데 소유자가 아닌 것 0건"을 시험으로 고정한다. 자동 전환 금지: 한도 오류 뒤 다른 agy 계정으로 다시 시도하지 않는다는 시험 |
 | T5 | 자동 호출을 묶는다 | `agy usage`는 수동과 300초 캐시(§7.1). 모델 목록은 수동. 자동 갱신은 상수로 끈다(`agy_acp.rs:46`) | 프로브가 캐시 수명 안에서 한 번만 실행된다는 시험(가짜 `agy`의 호출 횟수 파일) |
 | T6 | 정체를 속이지 않는다 | `clientInfo`는 `agentflow-desk`(`agy_acp.rs:51-53`), af는 `agentflow` | 상수 시험. `--override_user_agent_name` 금지(T2) |

@@ -87,6 +87,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         read_only: _,
         usage_mode: _,
         usage_tokens: _,
+        display_only_text: _,
     } = capabilities;
     let ProviderAccountCapabilities {
         official_login,
@@ -109,6 +110,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         ("auto_fallback", auto_fallback),
         ("af_coding_delegation", af_coding_delegation),
         ("text_only_one_shot", text_only_one_shot),
+        ("display_text", capabilities.supports_display_text(true)),
         (
             "supports_session_continuation",
             supports_session_continuation,

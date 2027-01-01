@@ -7943,12 +7943,9 @@ impl DeskDb {
         let title = question
             .and_then(derive_first_line_title)
             .unwrap_or_else(|| "Side chat".to_string());
-        let purpose = question.map(ToString::to_string).unwrap_or_else(|| {
-            format!(
-                "Side chat: {}",
-                source.title.as_deref().unwrap_or(&source.purpose)
-            )
-        });
+        let purpose = question
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Side chat: {}", source.purpose));
         let cwd = if source.worktree_removed_at.is_none()
             && let Some(wt) = source
                 .worktree_path

@@ -187,7 +187,7 @@ function followupHelpKey(
   showFollowups: boolean,
   jobEnabled: boolean,
   utilityProvider: string,
-  providers: readonly { id: string; capabilities: { oneShot?: boolean } }[],
+  providers: readonly { id: string; capabilities: { oneShot?: boolean; followups?: boolean } }[],
   disabledProviders: readonly string[],
 ) {
   if (!showFollowups && !jobEnabled) return "settings.general.followupsOffBothHelp" as const;
@@ -208,7 +208,7 @@ function followupHelpKey(
   }
   const selected = providers.find((p) => p.id.trim().toLowerCase() === normalized);
   if (!selected) return "settings.general.followupsUnconfirmedHelp" as const;
-  return selected.capabilities.oneShot === true
+  return selected.capabilities.oneShot === true && selected.capabilities.followups !== false
     ? ("settings.general.followupsReadyHelp" as const)
     : ("settings.general.followupsUnsupportedHelp" as const);
 }

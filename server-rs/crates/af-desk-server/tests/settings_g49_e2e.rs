@@ -2278,7 +2278,11 @@ async fn utility_model_accepts_only_providers_that_declare_the_one_shot_capabili
             Some(json!({ "utilityModel": { "provider": provider.id(), "model": null } })),
         )
         .await;
-        if provider.descriptor().capabilities.text_only_one_shot {
+        if provider
+            .descriptor()
+            .capabilities
+            .supports_display_text(false)
+        {
             assert_eq!(status, StatusCode::OK, "{body}");
             saved = json!(provider.id());
             accepted += 1;
@@ -2287,13 +2291,25 @@ async fn utility_model_accepts_only_providers_that_declare_the_one_shot_capabili
             assert_eq!(body["error"]["code"], "capability_unavailable");
             let message = body["error"]["message"].as_str().expect("message");
             assert!(message.contains(provider.id()), "{message}");
-            assert!(message.contains("text_only_one_shot"), "{message}");
+            assert!(message.contains("display_text"), "{message}");
             refused += 1;
         }
         let (_, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
         assert_eq!(snap["settings"]["utilityModel"]["provider"], saved);
     }
     assert!(accepted > 0 && refused > 0, "{accepted} {refused}");
+    let (status, body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": { "agyReadOnlySandbox": true },
+            "utilityModel": { "provider": "agy", "model": null }
+        })),
+    )
+    .await;
+    let sandbox_host = cfg!(target_os = "macos");
+    assert_eq!(status == StatusCode::OK, sandbox_host, "{status} {body}");
 
     let (status, body) = http_req(
         port,

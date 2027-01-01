@@ -1830,6 +1830,7 @@ pub struct SettingsPane {
     pub setup_status_error: Option<String>,
     pub raw_providers: Vec<PickerProvider>,
     one_shot_provider_ids: Vec<String>,
+    followup_provider_ids: Vec<String>,
     pub role_providers: Vec<PickerProvider>,
     pub projects: Vec<Project>,
     pub project_ci_env: HashMap<String, bool>,
@@ -2117,6 +2118,7 @@ impl SettingsPane {
             setup_status_error: None,
             raw_providers: Vec::new(),
             one_shot_provider_ids: Vec::new(),
+            followup_provider_ids: Vec::new(),
             role_providers: Vec::new(),
             projects: Vec::new(),
             project_ci_env: HashMap::new(),
@@ -2735,6 +2737,7 @@ impl SettingsPane {
         }
         self.raw_providers = parse_picker_providers(raw_providers);
         self.one_shot_provider_ids = Self::one_shot_provider_ids(raw_providers);
+        self.followup_provider_ids = Self::followup_provider_ids(raw_providers);
         self.role_providers = crate::model_picker::parse_picker_providers_with_settings(
             raw_providers,
             &self.settings.models,
@@ -4581,6 +4584,19 @@ impl SettingsPane {
             .collect()
     }
 
+    fn followup_provider_ids(providers: &[ProviderInfo]) -> Vec<String> {
+        let allowed = |p: &&ProviderInfo| {
+            p.capabilities.get("followups").and_then(Value::as_bool) != Some(false)
+        };
+        Self::one_shot_provider_ids(
+            &providers
+                .iter()
+                .filter(allowed)
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    }
+
     fn normalize_utility_provider_key(raw: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -4597,7 +4613,7 @@ impl SettingsPane {
         utility_provider: &str,
         raw_providers: &[PickerProvider],
         enabled_providers: &[&PickerProvider],
-        one_shot_provider_ids: &[String],
+        followup_provider_ids: &[String],
     ) -> &'static str {
         if !show_followups && !job_enabled {
             return lang.text(
@@ -4645,15 +4661,15 @@ impl SettingsPane {
                 "Off: the selected provider is disabled, so new suggestion calls are 0, no reply is sent for suggestions, and it does not switch to the main model.",
             );
         }
-        if one_shot_provider_ids.contains(&selected.id) {
+        if followup_provider_ids.contains(&selected.id) {
             lang.text(
                 "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 서버가 허용한 모델일 때만 호출하며, 제안 수로 요청 수나 요금은 알 수 없어요.",
                 "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. It runs only for server-allowed models, and suggestion count does not show request count or cost.",
             )
         } else {
             lang.text(
-                "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않아 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
-                "Setup needed: the selected provider does not support one-shot text calls, so new suggestion calls are 0 and it does not switch to the main model.",
+                "준비 필요: 선택한 제공자로는 후속 제안을 만들 수 없어 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
+                "Setup needed: the selected provider can't create follow-up suggestions, so new suggestion calls are 0 and it does not switch to the main model.",
             )
         }
     }
@@ -5917,7 +5933,7 @@ impl SettingsPane {
                 &self.settings.utility_model.provider,
                 &self.raw_providers,
                 &enabled_providers,
-                &self.one_shot_provider_ids,
+                &self.followup_provider_ids,
             )
             .to_string()
         } else if !followups_enabled {
@@ -7249,7 +7265,7 @@ impl SettingsPane {
                     &util_prov,
                     &self.raw_providers,
                     &enabled_providers,
-                    &self.one_shot_provider_ids,
+                    &self.followup_provider_ids,
                 );
                 let detail = if matches!(normalized_util_prov.as_str(), "none" | "off" | "disabled")
                 {
@@ -7279,8 +7295,8 @@ impl SettingsPane {
                     } else if !self.one_shot_provider_ids.contains(&p.id) {
                         lang_format!(
                             lang,
-                            "현재: {} · 단발 글 호출을 지원하지 않아 보조 모델을 부르지 않습니다. 본문 모델로 바꾸지 않습니다.",
-                            "Current: {} · It doesn't support one-shot text calls, so no utility model is called. It does not switch to the main model.",
+                            "현재: {} · 지금 단발 글 호출을 쓸 수 없어 보조 모델을 부르지 않습니다. 읽기 전용 샌드박스가 필요한 제공자라면 켜야 합니다. 본문 모델로 바꾸지 않습니다.",
+                            "Current: {} · One-shot text calls are not available now, so no utility model is called. If it needs the read-only sandbox, turn that on. It does not switch to the main model.",
                             p.display_name
                         )
                     } else {
@@ -12467,6 +12483,11 @@ mod tests {
             info("future-a", json!({ "oneShot": true })),
         ];
         let one_shot = SettingsPane::one_shot_provider_ids(&infos);
+        let display_only = info("future-d", json!({ "oneShot": true, "followups": false }));
+        assert_eq!(
+            SettingsPane::followup_provider_ids(&[infos[2].clone(), display_only]),
+            ["future-a"]
+        );
         let providers = crate::model_picker::parse_picker_providers(&infos);
         let refs: Vec<&PickerProvider> = providers.iter().collect();
 

@@ -846,6 +846,8 @@ async fn multi_account_login_gate_concurrent_guard_and_new_session_switch() {
     assert_eq!(sw_body["accountId"], "acc-m2");
     assert_eq!(sw_body["preservedSourceSessionId"], sid_a);
     assert_ne!(sw_body["session"]["id"], sid_a);
+    assert_eq!(sw_body["session"]["purpose"], "multi-account retention e2e");
+    assert_ne!(sw_body["session"]["title"], sw_body["session"]["purpose"]);
     assert_eq!(sw_body["autoSwitchOnLimit"], false);
     assert!(sw_body["turn"].is_null());
 }

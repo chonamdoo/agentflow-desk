@@ -29,7 +29,7 @@ pub use crate::isolated_git::{git_resolve_commit, run_isolated_git};
 use crate::session_state::SessionRuntimeState;
 use crate::utility_model::{
     UtilityModelExecutor, digest_hex, global_notice_dedup, make_utility_executor,
-    resolve_notice_summary_with_executor,
+    resolve_notice_summary_with_executor, utility_text_is_display_only,
 };
 
 const DEFAULT_PR_FEEDBACK_POLL_INTERVAL_SECS: u64 = 300;
@@ -1721,6 +1721,7 @@ pub fn enrich_created_open_delivery_summary(
     head_sha: &str,
     inbox_item_id: &str,
     wrapped_summary: &str,
+    reuse_in_prompts: bool,
 ) -> Result<bool, DbError> {
     let repo_lower = repository.to_ascii_lowercase();
     let enriched = db.with_write_tx(|tx| {
@@ -1737,7 +1738,9 @@ pub fn enrich_created_open_delivery_summary(
         let now = af_desk_db::write::now_iso();
         let updated = tx.execute(
             "UPDATE session_pr_feedback_deliveries
-             SET summary_json = json_set(summary_json, '$.summary', ?1), updated_at = ?2
+             SET summary_json = CASE WHEN ?8 THEN json_set(summary_json, '$.summary', ?1)
+                                     ELSE summary_json END,
+                 updated_at = ?2
              WHERE session_id = ?3 AND repository = ?4 AND pr_number = ?5 AND head_sha = ?6 AND inbox_item_id = ?7",
             af_desk_db::rusqlite::params![
                 wrapped_summary,
@@ -1747,6 +1750,7 @@ pub fn enrich_created_open_delivery_summary(
                 pr_number,
                 head_sha,
                 inbox_item_id,
+                reuse_in_prompts,
             ],
         )?;
         if updated > 0 {
@@ -2335,6 +2339,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
         )
         .await;
         if let Some(summary) = notice_summary {
+            let reuse_in_prompts = !utility_text_is_display_only(&settings);
             for (sid, _, inbox_item_id) in &created {
                 let db_enrich = Arc::clone(runtime.db());
                 let sid_en = sid.clone();
@@ -2352,6 +2357,7 @@ pub async fn poll_session_pr_feedback_once_with_executor(
                         &head_en,
                         &inbox_en,
                         &wrap_untrusted_block(&sum_en, &url_en, 200),
+                        reuse_in_prompts,
                     )
                 })
                 .await;

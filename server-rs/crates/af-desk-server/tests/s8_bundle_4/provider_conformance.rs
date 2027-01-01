@@ -1704,6 +1704,14 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             }
         };
         assert_eq!(desc.capabilities.bot_routing, expected_routing);
+        assert!(
+            !(desc.capabilities.text_only_one_shot
+                && desc.capabilities.display_only_text.is_some())
+        );
+        if provider == SupportedProvider::Agy {
+            assert!(desc.capabilities.supports_display_text(true));
+            assert!(!desc.capabilities.text_only_one_shot);
+        }
         assert_eq!(desc.capabilities.room_routing, expected_room_routing);
         assert_eq!(
             dto["capabilities"]["routingTools"],

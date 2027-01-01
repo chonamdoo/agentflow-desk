@@ -157,6 +157,8 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | 능력 | 닫힘의 뜻 |
 | --- | --- |
 | 참·거짓 값(`images`, `hooks`, 계정 능력 등) | `false` |
+| `text_only_one_shot` | `false`. 답 글을 해석해 쓰는 짧은 호출(후속 제안, 인수인계 요약, QA 요약)을 부르지 못한다 |
+| `display_text` | `text_only_one_shot`이 `false`이고 `display_only_text`도 `None`이다. 화면에 보일 짧은 글(대화 제목, 알림 요약, 개인 초안)도 만들지 못한다(`ADR-0028` §2.7) |
 | `forbids_supervised_mutating_mcp` | `true`. 승인을 물을 수 없어 쓰는 MCP를 막은 상태다. 막는 규칙은 승인이 될 때까지 그대로 둔다 |
 | `room_routing` | `DeskMcpTools`가 아니다. 꼬리표 방식에는 방의 지난 글을 찾는 도구가 없다 |
 | `live_todo_stream`, `live_subagent_stream` | `Unsupported` |
