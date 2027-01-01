@@ -125,7 +125,7 @@ impl JsxOpeningTag {
             return vec![lit.to_string()];
         }
         if let Some(expr) = attr.expr.as_deref()
-            && let DynamicTestid::Conditional(ids) = parse_dynamic_testid_expr(expr)
+            && let DynamicTestid::Conditional { ids, .. } = parse_dynamic_testid_expr(expr)
         {
             return ids;
         }
@@ -450,6 +450,12 @@ pub fn is_canonical_feature_map(repo_root: &Path, feature_map_path: &Path) -> bo
     }
 }
 
+fn is_baseline_entry(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.starts_with('*')
+        && entry.bytes().all(|b| is_selector_byte(b) || b == b'*')
+}
+
 pub fn parse_baseline(raw: &str, label: &str, errors: &mut Vec<String>) -> BTreeSet<String> {
     let mut entries = BTreeSet::new();
     let mut prev: Option<String> = None;
@@ -459,7 +465,7 @@ pub fn parse_baseline(raw: &str, label: &str, errors: &mut Vec<String>) -> BTree
             continue;
         }
         let line_no = idx + 1;
-        if !entry.bytes().all(is_selector_byte) {
+        if !is_baseline_entry(entry) {
             errors.push(format!("{label}:{line_no}: invalid testid `{entry}`"));
             continue;
         }
@@ -623,7 +629,7 @@ const WEB_CONTROL_FIXTURE_SOURCE: &str = r#"export function Probe() {
 const WEB_CONTROL_FIXTURE_MAP: &str =
     "`testid:probe-mapped-action` `gpui-id:probe-gpui` `ios-id:probe-ios` `api:/api/probe`\n";
 
-const WEB_CONTROL_PROBES: [WebControlProbe; 9] = [
+const WEB_CONTROL_PROBES: [WebControlProbe; 10] = [
     WebControlProbe {
         name: "clean-fixture",
         extra_source: "",
@@ -703,6 +709,15 @@ const WEB_CONTROL_PROBES: [WebControlProbe; 9] = [
         baseline: "probe-legacy-action\n",
         expect_ok: false,
         expect_new: &["probe-partial"],
+        expect_stale: &[],
+    },
+    WebControlProbe {
+        name: "conditional-unmapped-action",
+        extra_source: "export const C = ({ flag }: { flag: boolean }) => <Button data-testid={flag ? \"probe-cond-a\" : \"probe-cond-b\"} />;\n",
+        extra_map: "",
+        baseline: "probe-legacy-action\n",
+        expect_ok: false,
+        expect_new: &["probe-cond-a", "probe-cond-b"],
         expect_stale: &[],
     },
 ];
@@ -848,9 +863,10 @@ mod tests {
     #[test]
     fn baseline_rejects_unsorted_duplicate_and_invalid() {
         let mut errors = Vec::new();
-        let parsed = parse_baseline("b\na\na\nbad id\n", "x", &mut errors);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(errors.len(), 3, "{errors:?}");
+        let parsed = parse_baseline("b\na\na\nbad id\n*-bad\nfoo-*\n", "x", &mut errors);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains("foo-*"));
+        assert_eq!(errors.len(), 4, "{errors:?}");
     }
 
     #[test]

@@ -279,7 +279,7 @@ pub(crate) fn web_testids_in_text(text: &str) -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DynamicTestid {
-    Conditional(Vec<String>),
+    Conditional { ids: Vec<String>, unparsed: usize },
     Template(String),
     Unparsed,
 }
@@ -458,34 +458,38 @@ fn parse_quoted_selector(expr: &str) -> Option<String> {
     (!id.is_empty() && id.bytes().all(is_selector_byte)).then(|| id.to_string())
 }
 
-fn parse_branch_testids(expr: &str) -> Option<Vec<String>> {
+fn parse_branch_testids(expr: &str) -> (Vec<String>, usize) {
     let trimmed = strip_outer_parens(expr);
     if matches!(trimmed, "undefined" | "null") {
-        return Some(Vec::new());
+        return (Vec::new(), 0);
     }
     if let Some((when_true, when_false)) = find_top_level_ternary(trimmed) {
-        let mut ids = parse_branch_testids(when_true)?;
-        ids.extend(parse_branch_testids(when_false)?);
-        return Some(ids);
+        let (mut ids, mut unparsed) = parse_branch_testids(when_true);
+        let (false_ids, false_unparsed) = parse_branch_testids(when_false);
+        ids.extend(false_ids);
+        unparsed += false_unparsed;
+        return (ids, unparsed);
     }
     if let Some(id) = parse_quoted_selector(trimmed) {
-        return Some(vec![id]);
+        return (vec![id], 0);
     }
-    web_template_testid_expr(trimmed).map(|pattern| vec![pattern])
+    match web_template_testid_expr(trimmed) {
+        Some(pattern) => (vec![pattern], 0),
+        None => (Vec::new(), 1),
+    }
 }
 
 pub(crate) fn parse_dynamic_testid_expr(expr: &str) -> DynamicTestid {
     let trimmed = strip_outer_parens(expr);
     if let Some((when_true, when_false)) = find_top_level_ternary(trimmed) {
-        return match (
-            parse_branch_testids(when_true),
-            parse_branch_testids(when_false),
-        ) {
-            (Some(mut a), Some(b)) if !a.is_empty() || !b.is_empty() => {
-                a.extend(b);
-                DynamicTestid::Conditional(a)
-            }
-            _ => DynamicTestid::Unparsed,
+        let (mut ids, mut unparsed) = parse_branch_testids(when_true);
+        let (false_ids, false_unparsed) = parse_branch_testids(when_false);
+        ids.extend(false_ids);
+        unparsed += false_unparsed;
+        return if ids.is_empty() {
+            DynamicTestid::Unparsed
+        } else {
+            DynamicTestid::Conditional { ids, unparsed }
         };
     }
     if let Some(pattern) = web_template_testid_expr(trimmed) {
@@ -506,7 +510,13 @@ pub(crate) fn web_dynamic_testids_in_text(text: &str) -> (Vec<String>, Vec<Strin
         };
         let expr = &text[open_brace + 1..end - 1];
         match parse_dynamic_testid_expr(expr) {
-            DynamicTestid::Conditional(ids) => conditional.extend(ids),
+            DynamicTestid::Conditional {
+                ids,
+                unparsed: branch_unparsed,
+            } => {
+                conditional.extend(ids);
+                unparsed += branch_unparsed;
+            }
             DynamicTestid::Template(pattern) => templates.push(pattern),
             DynamicTestid::Unparsed => unparsed += 1,
         }
