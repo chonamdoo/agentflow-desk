@@ -716,6 +716,8 @@ pub fn assess_agy_account_profile(
 
 pub const REVIEW_HOME_DIR: &str = "agy-gated";
 pub const REVIEW_APP_DATA_DIR: &str = "review";
+pub const PRIVATE_CHAT_DIRS_SUBDIR: &str = "chats";
+pub const REVIEW_SETTINGS_FILE: &str = "settings.json";
 
 pub fn isolated_acp_home(profile: &Path) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
@@ -738,13 +740,162 @@ pub fn isolated_acp_home(profile: &Path) -> Option<PathBuf> {
     )
 }
 
-pub fn isolated_acp_args(profile: &Path) -> Option<[String; 4]> {
-    Some([
+pub fn private_gemini_dir_args(gemini_dir: &Path) -> [String; 4] {
+    [
         "--gemini-dir".to_string(),
-        isolated_acp_home(profile)?.display().to_string(),
+        gemini_dir.display().to_string(),
         "--app-data-dir".to_string(),
         REVIEW_APP_DATA_DIR.to_string(),
-    ])
+    ]
+}
+
+pub fn isolated_acp_args(profile: &Path) -> Option<[String; 4]> {
+    Some(private_gemini_dir_args(&isolated_acp_home(profile)?))
+}
+
+pub fn is_valid_private_chat_gemini_dir_name(name: &str) -> bool {
+    name.strip_prefix("chat-").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+pub fn private_chat_gemini_dir(data_dir: &Path, chat_id: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    let trimmed = chat_id.trim();
+    if !data_dir.is_absolute()
+        || data_dir
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        || trimmed.is_empty()
+        || trimmed != chat_id
+        || trimmed.contains(['/', '\\', '\0'])
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    Some(
+        data_dir
+            .join(REVIEW_HOME_DIR)
+            .join(PRIVATE_CHAT_DIRS_SUBDIR)
+            .join(format!("chat-{digest:x}")),
+    )
+}
+
+pub fn ensure_real_private_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} must be a real directory", dir.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub fn prepare_private_gemini_dir(
+    gemini_dir: &Path,
+    settings: Option<&Value>,
+) -> std::io::Result<PathBuf> {
+    if !gemini_dir.is_absolute()
+        || gemini_dir
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "private gemini dir must be an absolute path without '..'",
+        ));
+    }
+    if let Some(parent) = gemini_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    ensure_real_private_dir(gemini_dir)?;
+    let app_dir = gemini_dir.join(REVIEW_APP_DATA_DIR);
+    ensure_real_private_dir(&app_dir)?;
+    if let Some(value) = settings {
+        let staged = app_dir.join(format!(
+            "{REVIEW_SETTINGS_FILE}.{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        let written = std::fs::write(&staged, value.to_string())
+            .and_then(|()| std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE)));
+        if let Err(err) = written {
+            let _ = std::fs::remove_file(&staged);
+            return Err(err);
+        }
+    }
+    std::fs::canonicalize(gemini_dir)
+}
+
+pub fn prepare_private_chat_gemini_dir(
+    data_dir: &Path,
+    chat_id: &str,
+    settings: Option<&Value>,
+) -> std::io::Result<PathBuf> {
+    let target = private_chat_gemini_dir(data_dir, chat_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid server data dir or chat id",
+        )
+    })?;
+    let base = data_dir.join(REVIEW_HOME_DIR);
+    let chats = base.join(PRIVATE_CHAT_DIRS_SUBDIR);
+    std::fs::create_dir_all(data_dir)?;
+    ensure_real_private_dir(&base)?;
+    ensure_real_private_dir(&chats)?;
+    prepare_private_gemini_dir(&target, settings)
+}
+
+pub fn existing_private_chat_gemini_dir(
+    data_dir: &Path,
+    chat_id: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    let target = private_chat_gemini_dir(data_dir, chat_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid server data dir or chat id",
+        )
+    })?;
+    let base = data_dir.join(REVIEW_HOME_DIR);
+    let chats = base.join(PRIVATE_CHAT_DIRS_SUBDIR);
+    for dir in [&base, &chats, &target] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{} must be a real directory", dir.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    std::fs::canonicalize(&target).map(Some)
+}
+
+pub fn remove_private_chat_gemini_dir(data_dir: &Path, chat_id: &str) {
+    if let Ok(Some(dir)) = existing_private_chat_gemini_dir(data_dir, chat_id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 pub fn bind_isolated_home(

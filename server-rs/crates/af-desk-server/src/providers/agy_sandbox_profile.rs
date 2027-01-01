@@ -111,6 +111,7 @@ pub struct AgyPmSandboxTurnInputs {
     pub staged_skills_dir_name: Option<String>,
     pub allowed_loopback_ports: Vec<u16>,
     pub denied_home_dirs: Vec<&'static str>,
+    pub private_state_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,12 +660,13 @@ fn collect_metadata_ancestors(denied_paths: &[PathBuf], allowed_paths: &[PathBuf
 fn build_seatbelt_profile_with_leader(
     config: &AgyPmSandboxConfig,
 ) -> Result<(String, PathBuf), AgyPmSandboxError> {
-    build_seatbelt_profile_with_leader_and_socket(config, None)
+    build_seatbelt_profile_with_leader_and_socket(config, None, None)
 }
 
 fn build_seatbelt_profile_with_leader_and_socket(
     config: &AgyPmSandboxConfig,
     allowed_unix_socket: Option<&Path>,
+    writable_private_state_dir: Option<&Path>,
 ) -> Result<(String, PathBuf), AgyPmSandboxError> {
     let canon_leader_tmp =
         validate_leader_tmp_dir(&config.leader_tmp_dir, config.workspace_root.as_deref())?;
@@ -772,8 +774,23 @@ fn build_seatbelt_profile_with_leader_and_socket(
             detail: "validated path is not UTF-8".to_string(),
         })?;
     let leader_str = escape_seatbelt_string(leader_raw, "leader_tmp_dir")?;
+    let private_write_str = writable_private_state_dir
+        .map(|dir| {
+            let resolved = validate_leader_tmp_dir(dir, config.workspace_root.as_deref())?;
+            let raw = resolved
+                .to_str()
+                .ok_or_else(|| AgyPmSandboxError::InvalidPath {
+                    field: "private_state_dir",
+                    detail: "validated path is not UTF-8".to_string(),
+                })?;
+            escape_seatbelt_string(raw, "private_state_dir")
+        })
+        .transpose()?;
     out.push_str("(allow file-write*\n");
     out.push_str(&format!("  (subpath \"{leader_str}\")\n"));
+    if let Some(private_str) = private_write_str {
+        out.push_str(&format!("  (subpath \"{private_str}\")\n"));
+    }
     out.push_str("  (literal \"/dev/null\")\n");
     out.push_str("  (literal \"/dev/tty\")\n");
     out.push_str("  (literal \"/dev/urandom\")\n");
@@ -1167,6 +1184,20 @@ fn is_direct_profile_leaf_ci(candidate: &Path, desk_dir: &Path) -> bool {
             .is_some_and(|name| !name.is_empty())
 }
 
+fn is_private_chat_state_dir_ci(candidate: &Path, desk_dir: &Path) -> bool {
+    let chats_dir = desk_dir
+        .join(crate::agy_account::REVIEW_HOME_DIR)
+        .join(crate::agy_account::PRIVATE_CHAT_DIRS_SUBDIR);
+    let Some(parent) = candidate.parent() else {
+        return false;
+    };
+    path_eq_ci(parent, &chats_dir)
+        && candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(crate::agy_account::is_valid_private_chat_gemini_dir_name)
+}
+
 fn is_scoped_attachment_leaf_ci(candidate: &Path, desk_dir: &Path) -> bool {
     let attachments_root = desk_dir.join("chat-attachments");
     let Some(rel) = strip_prefix_ci_components(candidate, &attachments_root) else {
@@ -1550,6 +1581,15 @@ pub fn collect_default_read_policy_for(
         }
     }
 
+    if let Some(private_dir) = turn_inputs.and_then(|inputs| inputs.private_state_dir.as_deref())
+        && let Some(resolved) = resolve_default_allowed_read_subpath(private_dir)
+        && resolved_desk_dirs
+            .iter()
+            .any(|desk_dir| is_private_chat_state_dir_ci(&resolved, desk_dir))
+    {
+        push_checked_allowed_subpath(&mut allowed_read_subpaths, &resolved, &denied_read_paths);
+    }
+
     if let Some(resolved_cwd) = resolve_default_allowed_read_subpath(&abs_cwd)
         && resolved_desk_dirs
             .iter()
@@ -1691,12 +1731,40 @@ pub fn prepare_agy_pm_sandbox_command(
     let effective_ports = effective_allowed_loopback_ports(&config);
     let allowed_unix_socket =
         resolve_verified_skill_catalog_socket(turn_inputs, leader_guard.path());
+    let writable_private_state_dir = turn_inputs
+        .and_then(|inputs| inputs.private_state_dir.as_deref())
+        .map(|dir| {
+            let resolved = resolve_checked_path(
+                &normalize_lexical_absolute(dir, "private_state_dir")?,
+                "private_state_dir",
+                true,
+                true,
+            )?;
+            let allowed = config
+                .allowed_read_subpaths
+                .iter()
+                .any(|entry| path_eq_ci(entry, &resolved));
+            if !allowed {
+                return Err(AgyPmSandboxError::InvalidPath {
+                    field: "private_state_dir",
+                    detail: format!(
+                        "private_state_dir ({}) must be a valid chat directory under data_dir/{}/{}",
+                        resolved.display(),
+                        crate::agy_account::REVIEW_HOME_DIR,
+                        crate::agy_account::PRIVATE_CHAT_DIRS_SUBDIR
+                    ),
+                });
+            }
+            Ok(resolved)
+        })
+        .transpose()?;
     let (wrapped, profile_guard) = wrap_tokio_command_with_options_and_socket(
         command,
         &config,
         support,
         clear_inherited_env,
         allowed_unix_socket.as_deref(),
+        writable_private_state_dir.as_deref(),
     )?;
     Ok((
         wrapped,
@@ -1890,7 +1958,14 @@ pub fn wrap_tokio_command_with_options(
     support: AgyPmSandboxSupport,
     clear_inherited_env: bool,
 ) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
-    wrap_tokio_command_with_options_and_socket(command, config, support, clear_inherited_env, None)
+    wrap_tokio_command_with_options_and_socket(
+        command,
+        config,
+        support,
+        clear_inherited_env,
+        None,
+        None,
+    )
 }
 
 fn wrap_tokio_command_with_options_and_socket(
@@ -1899,10 +1974,14 @@ fn wrap_tokio_command_with_options_and_socket(
     support: AgyPmSandboxSupport,
     clear_inherited_env: bool,
     allowed_unix_socket: Option<&Path>,
+    writable_private_state_dir: Option<&Path>,
 ) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
     require_sandbox_support(support)?;
-    let (profile_text, canon_leader_tmp) =
-        build_seatbelt_profile_with_leader_and_socket(config, allowed_unix_socket)?;
+    let (profile_text, canon_leader_tmp) = build_seatbelt_profile_with_leader_and_socket(
+        config,
+        allowed_unix_socket,
+        writable_private_state_dir,
+    )?;
     let std_cmd = command.as_std();
     let program = std_cmd.get_program().to_os_string();
     let args: Vec<OsString> = std_cmd.get_args().map(OsStr::to_os_string).collect();
@@ -2274,6 +2353,7 @@ mod tests {
             staged_skills_dir_name: Some("skills-readonly".to_string()),
             allowed_loopback_ports: vec![45679],
             denied_home_dirs: other_provider_dirs(),
+            private_state_dir: None,
         };
 
         let host = AgyPmSandboxHostContext {

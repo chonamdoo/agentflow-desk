@@ -6322,6 +6322,7 @@ async fn handle_bot_subroute(
                 &ctx.state.bot,
                 &cid_cancel,
             );
+            crate::agy_account::remove_private_chat_gemini_dir(ctx.data_dir, &cid_cancel);
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {

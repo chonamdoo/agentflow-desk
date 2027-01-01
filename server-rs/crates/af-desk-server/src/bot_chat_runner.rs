@@ -37,9 +37,9 @@ use crate::project_materials::{
 };
 pub use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
-    JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
-    execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
-    parse_captured_json_output, parse_json_objects_rev, run_turn_with_evidence,
+    JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnExecutionControl,
+    TurnHandles, execute_managed_one_shot, frame_prompt, json_f64, json_i64, non_empty_trimmed,
+    parse_captured_json_output, parse_json_objects_rev, run_turn_with_live_progress_and_control,
 };
 use crate::providers::login_dirs::LoginDirGuard;
 use crate::providers::{
@@ -4501,11 +4501,19 @@ impl BotCliTurn {
             let mut cli_fut = std::pin::pin!(async {
                 match &exec_transport {
                     BotPassTransport::Official(transport) => {
-                        run_turn_with_evidence(
+                        run_turn_with_live_progress_and_control(
                             &self.cli,
                             transport,
                             handles,
-                            Some(evidence_for_turn),
+                            TurnExecutionControl {
+                                evidence_sink: Some(evidence_for_turn),
+                                tool_approval: None,
+                                live_progress: None,
+                                subagent_control: None,
+                                chat_id: Some(cancel_ctx.conversation_id.to_owned()),
+                                cli_process_tracker: None,
+                                expected_session_identity: None,
+                            },
                             on_progress,
                         )
                         .await

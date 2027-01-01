@@ -5248,35 +5248,10 @@ fn prepare_review_home(data_dir: &Path, profile: Option<&Path>) -> std::io::Resu
         })
         .transpose()?;
     let home = isolated.as_ref().unwrap_or(&base);
-    let app_dir = home.join(REVIEW_APP_DATA_DIR);
+    let settings = review_settings(&review_login_dirs(data_dir, profile));
     std::fs::create_dir_all(data_dir)?;
-    for dir in std::iter::once(&base).chain(&isolated).chain([&app_dir]) {
-        match std::fs::create_dir(dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
-        }
-        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} must be a real directory", dir.display()),
-            ));
-        }
-    }
-    let staged = app_dir.join(format!(
-        "{REVIEW_SETTINGS_FILE}.{}.tmp",
-        uuid::Uuid::new_v4()
-    ));
-    let written = std::fs::write(
-        &staged,
-        review_settings(&review_login_dirs(data_dir, profile)).to_string(),
-    )
-    .and_then(|()| std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE)));
-    if let Err(err) = written {
-        let _ = std::fs::remove_file(&staged);
-        return Err(err);
-    }
-    std::fs::canonicalize(home)
+    crate::agy_account::ensure_real_private_dir(&base)?;
+    crate::agy_account::prepare_private_gemini_dir(home, Some(&settings))
 }
 
 fn filter_sandbox_work_items_mcp(
@@ -5570,10 +5545,49 @@ where
             })?;
         command.args(args);
     }
-    let sandbox_session = if crate::providers::is_read_only_or_unattended_permission(
+    let is_sandboxed = crate::providers::is_read_only_or_unattended_permission(
         request.plan.tool_profile,
         request.plan.permission_policy,
-    ) {
+    );
+    let sandbox_data_dir = request
+        .sandbox_host
+        .and_then(|host| host.data_dir.as_deref());
+    let mut persistent_private_gemini_dir: Option<PathBuf> = None;
+    if is_sandboxed
+        && profile.is_none()
+        && !request.plan.private_store
+        && let (Some(cid), Some(data_dir)) = (chat_id.as_deref(), sandbox_data_dir)
+    {
+        let settings = review_settings(&review_login_dirs(data_dir, None));
+        let prepared = if effective_plan.resume_session_id.is_some() {
+            match crate::agy_account::existing_private_chat_gemini_dir(data_dir, cid) {
+                Ok(Some(existing)) => {
+                    crate::agy_account::prepare_private_gemini_dir(&existing, Some(&settings))
+                }
+                Ok(None) => {
+                    let provider_err = ProviderError::SessionNotFound {
+                        provider: ACP_PROVIDER,
+                        detail: "previous private conversation directory not found".to_string(),
+                    };
+                    return Err(CliTurnError::new(
+                        "session_not_found",
+                        provider_err.to_string(),
+                    ));
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            crate::agy_account::prepare_private_chat_gemini_dir(data_dir, cid, Some(&settings))
+        }
+        .map_err(|err| {
+            CliTurnError::new(
+                crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                format!("Antigravity 대화 전용 폴더를 준비하지 못했습니다: {err}"),
+            )
+        })?;
+        persistent_private_gemini_dir = Some(prepared);
+    }
+    let sandbox_session = if is_sandboxed {
         let mut allowed_loopback_ports = Vec::new();
         if let Some(server) = routing_server.as_ref() {
             allowed_loopback_ports.push(server.port());
@@ -5671,6 +5685,7 @@ where
                 SupportedProvider::Agy,
             )
             .collect(),
+            private_state_dir: persistent_private_gemini_dir.clone(),
         };
         let (wrapped, session) =
             crate::providers::agy_sandbox_profile::prepare_agy_pm_sandbox_command(
@@ -5689,15 +5704,25 @@ where
                 )
             })?;
         command = wrapped;
-        if request.plan.private_store
-            && profile.is_none()
-            && let Some(dir) = session.private_dir()
-        {
-            command
-                .arg(GEMINI_DIR_FLAG)
-                .arg(dir.join(REVIEW_HOME_DIR))
-                .arg(APP_DATA_DIR_FLAG)
-                .arg(REVIEW_APP_DATA_DIR);
+        if profile.is_none() {
+            if let Some(dir) = persistent_private_gemini_dir.as_deref() {
+                command.args(crate::agy_account::private_gemini_dir_args(dir));
+            } else if let Some(tmp_root) = session.private_dir() {
+                let settings = sandbox_data_dir
+                    .map(|data_dir| review_settings(&review_login_dirs(data_dir, None)))
+                    .unwrap_or_else(|| json!({ "toolPermission": "request-review" }));
+                let ephemeral_dir = crate::agy_account::prepare_private_gemini_dir(
+                    &tmp_root.join(REVIEW_HOME_DIR),
+                    Some(&settings),
+                )
+                .map_err(|err| {
+                    CliTurnError::new(
+                        crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        format!("Antigravity 임시 전용 폴더를 준비하지 못했습니다: {err}"),
+                    )
+                })?;
+                command.args(crate::agy_account::private_gemini_dir_args(&ephemeral_dir));
+            }
         }
         Some(session)
     } else {
