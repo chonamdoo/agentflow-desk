@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use af_desk_db::truncate_utf8_chars;
@@ -427,6 +427,12 @@ enum PendingClaudeTodoOp {
     },
 }
 
+struct ClaudeWorkflowMember {
+    team_id: String,
+    status: NormalizedItemStatus,
+    tool_uses: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct TrackedClaudeSubagent {
     parent_child_id: Option<String>,
@@ -435,20 +441,14 @@ struct TrackedClaudeSubagent {
     started: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WorkflowMemberProgress {
-    status: NormalizedItemStatus,
-    tool_uses: Option<u64>,
-}
-
 pub struct LiveProgressParser {
     dialect: StreamDialect,
+    claude_workflow_members: BTreeMap<String, ClaudeWorkflowMember>,
     pending_claude_todos: HashMap<String, PendingClaudeTodoOp>,
     claude_todos: Vec<NormalizedTodoEntry>,
     next_claude_task_seq: u64,
     claude_subagents: HashMap<String, TrackedClaudeSubagent>,
     claude_subagent_aliases: HashMap<String, String>,
-    claude_workflow_members: HashMap<String, WorkflowMemberProgress>,
     tool_calls: StreamToolCalls,
 }
 
@@ -464,12 +464,12 @@ impl LiveProgressParser {
     ) -> Self {
         let mut parser = Self {
             dialect,
+            claude_workflow_members: BTreeMap::new(),
             pending_claude_todos: HashMap::new(),
             claude_todos: initial_todos,
             next_claude_task_seq: 1,
             claude_subagents: HashMap::new(),
             claude_subagent_aliases: HashMap::new(),
-            claude_workflow_members: HashMap::new(),
             tool_calls: StreamToolCalls::default(),
         };
         parser.bump_task_seq_past_existing();
@@ -1474,9 +1474,10 @@ impl LiveProgressParser {
         }
 
         if matches!(subtype, "task_progress" | "task_notification")
+            && let Some(team_id) = task_id.as_deref()
             && let Some(entries) = val.get("workflow_progress").and_then(Value::as_array)
         {
-            self.observe_claude_workflow_members(entries, out);
+            self.observe_claude_workflow_members(team_id, entries, out);
         }
 
         match subtype {
@@ -1584,6 +1585,9 @@ impl LiveProgressParser {
                 else {
                     return;
                 };
+                if let Some(team_id) = task_id.as_deref() {
+                    self.close_claude_workflow_members(team_id, status, out);
+                }
                 let child_id = match self
                     .resolve_claude_subagent_key(tool_use_id.as_deref(), task_id.as_deref())
                 {
@@ -1625,6 +1629,7 @@ impl LiveProgressParser {
 
     fn observe_claude_workflow_members(
         &mut self,
+        team_id: &str,
         entries: &[Value],
         out: &mut Vec<NormalizedProgressEvent>,
     ) {
@@ -1635,19 +1640,28 @@ impl LiveProgressParser {
             let Some(status) = workflow_member_status(entry) else {
                 continue;
             };
-            let progress = WorkflowMemberProgress {
-                status,
-                tool_uses: entry.get("toolCalls").and_then(Value::as_u64),
-            };
-            let previous = self
+            let tool_uses = entry.get("toolCalls").and_then(Value::as_u64);
+            if self
                 .claude_workflow_members
-                .insert(child_id.clone(), progress);
-            if previous == Some(progress) {
+                .get(&child_id)
+                .is_some_and(|known| {
+                    known.status.is_terminal()
+                        || (known.status == status && known.tool_uses == tool_uses)
+                })
+            {
                 continue;
             }
+            self.claude_workflow_members.insert(
+                child_id.clone(),
+                ClaudeWorkflowMember {
+                    team_id: team_id.to_string(),
+                    status,
+                    tool_uses,
+                },
+            );
             let stats = NormalizedSubagentStats {
                 total_tokens: None,
-                tool_uses: progress.tool_uses,
+                tool_uses,
                 duration_ms: entry.get("durationMs").and_then(Value::as_u64),
             };
             out.push(NormalizedProgressEvent::Subagent {
@@ -1659,6 +1673,36 @@ impl LiveProgressParser {
                 description: first_raw_text(entry, &["label"]),
                 summary: first_raw_text(entry, &["error", "resultPreview"]),
                 stats: (!stats.is_empty()).then_some(stats),
+                claude_stop_task_id: None,
+            });
+        }
+    }
+
+    fn close_claude_workflow_members(
+        &mut self,
+        team_id: &str,
+        team_status: NormalizedItemStatus,
+        out: &mut Vec<NormalizedProgressEvent>,
+    ) {
+        let unfinished_status = if team_status == NormalizedItemStatus::Completed {
+            NormalizedItemStatus::Cancelled
+        } else {
+            team_status
+        };
+        for (child_id, member) in &mut self.claude_workflow_members {
+            if member.team_id != team_id || member.status.is_terminal() {
+                continue;
+            }
+            member.status = unfinished_status;
+            out.push(NormalizedProgressEvent::Subagent {
+                child_id: child_id.clone(),
+                parent_child_id: None,
+                status: unfinished_status,
+                child_started: true,
+                agent_type: None,
+                description: None,
+                summary: None,
+                stats: None,
                 claude_stop_task_id: None,
             });
         }
@@ -2879,20 +2923,23 @@ mod tests {
             parser
                 .observe_value(&record)
                 .into_iter()
-                .map(|event| match event {
-                    NormalizedProgressEvent::Subagent {
+                .map(|event| {
+                    let NormalizedProgressEvent::Subagent {
                         description,
                         status,
                         summary,
                         stats,
                         ..
-                    } => (
+                    } = event
+                    else {
+                        panic!("unexpected event: {event:?}");
+                    };
+                    (
                         description.unwrap_or_default().to_string(),
                         status,
                         summary.map(|text| text.to_string()),
                         stats.and_then(|stats| stats.total_tokens),
-                    ),
-                    other => panic!("unexpected event: {other:?}"),
+                    )
                 })
                 .collect::<Vec<_>>()
         };
@@ -2922,6 +2969,54 @@ mod tests {
             )]
         );
         assert!(rows_after("task_progress", json!([beta("not_seen_yet")])).is_empty());
+
+        for (team_status, unfinished) in [
+            ("completed", Cancelled),
+            ("failed", NormalizedItemStatus::Failed),
+            ("stopped", Cancelled),
+        ] {
+            let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+            let mut statuses_after = |record: serde_json::Value| {
+                parser
+                    .observe_value(&record)
+                    .into_iter()
+                    .map(|event| {
+                        let NormalizedProgressEvent::Subagent {
+                            child_id, status, ..
+                        } = event
+                        else {
+                            panic!("unexpected event: {event:?}");
+                        };
+                        (child_id, status)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let progress = |team: &str, members: serde_json::Value| {
+                json!({"type": "system", "subtype": "task_progress", "task_id": team,
+                    "workflow_progress": members})
+            };
+            let member = |index: u64, agent: &str, attempt: u64, state: &str| {
+                json!({"type": "workflow_agent", "index": index, "label": "sum",
+                    "agentId": agent, "attempt": attempt, "state": state})
+            };
+            let end = json!({"type": "system", "subtype": "task_notification",
+                "task_id": "team", "status": team_status});
+            statuses_after(progress("other-team", json!([member(1, "d", 1, "start")])));
+            statuses_after(progress(
+                "team",
+                json!([member(1, "a", 1, "done"), member(2, "b", 1, "progress")]),
+            ));
+            statuses_after(progress("team", json!([member(2, "c", 2, "start")])));
+            assert_eq!(
+                statuses_after(end.clone()),
+                [("b".to_string(), unfinished), ("c".to_string(), unfinished)],
+                "{team_status}"
+            );
+            assert!(statuses_after(end).is_empty());
+            assert!(
+                statuses_after(progress("team", json!([member(2, "b", 1, "done")]))).is_empty()
+            );
+        }
     }
 
     #[test]

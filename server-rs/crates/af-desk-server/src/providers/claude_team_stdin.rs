@@ -35,7 +35,10 @@ impl ClaudeTeamStdinHold {
         }
         let waits_for_follow_up =
             self.follow_up_owed && self.live_teams.is_empty() && !self.turn_open;
-        self.release_at = waits_for_follow_up.then(|| now + FOLLOW_UP_TURN_GRACE);
+        self.release_at = waits_for_follow_up.then(|| {
+            self.release_at
+                .unwrap_or_else(|| now + FOLLOW_UP_TURN_GRACE)
+        });
     }
 
     pub(super) fn release_at(&self) -> Option<Instant> {
@@ -69,6 +72,8 @@ impl ClaudeTeamStdinHold {
 #[cfg(all(test, unix))]
 mod tests {
     use std::process::Stdio;
+
+    use serde_json::json;
 
     use super::*;
     use crate::providers::drivers::{
@@ -162,5 +167,22 @@ while IFS= read -r ignored; do :; done
             "**세 파일에서 실제 버그를 찾지 못했어요.**"
         );
         assert_eq!(stopped.status.code(), Some(0));
+
+        let mut hold = ClaudeTeamStdinHold::default();
+        let team_ended_at = Instant::now();
+        let tasks_changed = |tasks: Value| json!({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks});
+        hold.observe(
+            &tasks_changed(json!([{"task_id": "wlqrwhhdx", "task_type": "local_workflow"}])),
+            team_ended_at,
+        );
+        hold.observe(&tasks_changed(json!([])), team_ended_at);
+        hold.observe(
+            &tasks_changed(json!([{"task_id": "b7f31c9e2", "task_type": "local_bash"}])),
+            team_ended_at + Duration::from_secs(2),
+        );
+        assert_eq!(
+            hold.release_at(),
+            Some(team_ended_at + FOLLOW_UP_TURN_GRACE)
+        );
     }
 }
