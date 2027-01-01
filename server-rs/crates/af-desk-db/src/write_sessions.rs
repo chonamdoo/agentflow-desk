@@ -2496,7 +2496,7 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
             cols.iter().any(|col| col == "held_state"),
         )
     };
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let now = now_iso();
     let cut_turns = crate::restart_continue::cut_turns_on_conn(&tx)?;
     let turns_changed =
