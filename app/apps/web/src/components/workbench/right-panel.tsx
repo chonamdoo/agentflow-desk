@@ -631,7 +631,9 @@ export function RightPanel({
   const rightTabSelectedForSessionId = useLayoutStore((s) => s.rightTabSelectedForSessionId);
   const pendingExternalRightTab = useLayoutStore((s) => s.pendingExternalRightTab);
   const child = useLayoutStore((s) => s.childThread);
-  const selectedFile = useLayoutStore((s) => s.selectedFile);
+  const fileFullScreenHere = useLayoutStore(
+    (s) => s.fileFullScreen && s.selectedFile?.sessionId === sessionId,
+  );
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
   const noteClosed = useSideChatClosedNote();
@@ -661,15 +663,7 @@ export function RightPanel({
       (pmWorkTaskCount > 0 ||
         (pmWorkTasksQuery.isError && (hasWorkbench || !showSideChat || tab !== "side-chat"))),
   );
-  const clearSessionSelectedFile = () => {
-    useLayoutStore.setState((s) =>
-      s.selectedFile?.sessionId === sessionId ? { selectedFile: null } : s,
-    );
-  };
   const selectTab = (nextTab: RightTab) => {
-    if (nextTab === "files" || useLayoutStore.getState().rightTab === "files") {
-      clearSessionSelectedFile();
-    }
     openTab(nextTab, sessionId);
   };
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
@@ -938,8 +932,7 @@ export function RightPanel({
   );
 
   const resultScreen =
-    fullScreenResults &&
-    (active === "artifacts" || (active === "files" && selectedFile?.sessionId === sessionId));
+    fullScreenResults && (active === "artifacts" || (active === "files" && fileFullScreenHere));
   const fullScreen = mobileFullScreen || resultScreen;
   const hasHeaderTabs = showSideChat || showChild || visibleTabs.length > 0;
   const dockStatusLabel = session
@@ -952,14 +945,7 @@ export function RightPanel({
       fill={fill}
       mobileFullScreen={fullScreen}
       onToggleWide={onToggleWide}
-      onClose={
-        fullScreen || allowCloseButton
-          ? () => {
-              if (active === "files") clearSessionSelectedFile();
-              togglePanel(false, sessionId);
-            }
-          : undefined
-      }
+      onClose={fullScreen || allowCloseButton ? () => togglePanel(false, sessionId) : undefined}
       closeLabel={
         resultScreen
           ? t("executionComputer.back")
