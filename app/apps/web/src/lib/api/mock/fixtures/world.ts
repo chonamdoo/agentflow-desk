@@ -313,6 +313,7 @@ export const providers: ProviderInfo[] = [
     displayName: "Codex",
     capabilities: {
       ...caps,
+      approvals: false,
       officialLogin: true,
       systemPrompt: true,
       mcpStatus: true,
