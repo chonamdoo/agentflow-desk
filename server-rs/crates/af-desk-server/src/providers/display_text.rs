@@ -118,7 +118,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*) result='{"protocolVersion":1}' ;;
-    *'"method":"session/new"'*)
+    *'"method":"session/new"'*'"mcpServers":[]'*)
       result='{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]},"configOptions":[{"id":"thought_level","type":"select","currentValue":"high","options":[{"value":"low"},{"value":"high"}]}]}' ;;
     *'"method":"session/set_config_option"'*'"low"'*) level=low; result='{"configOptions":[]}' ;;
     *'"method":"session/set_mode"'*) result='{"modeId":"plan"}' ;;

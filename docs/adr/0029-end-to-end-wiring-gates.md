@@ -47,7 +47,7 @@
 - **유일한 통과 예외 (`ADR-0027` 기능 표지 재사용 의무 + `ADR-0026` 화면 증명):** 서버가 미구현·비활성으로 거절하는 경로가 통과할 수 있는 유일한 경우는 UI가 해당 호출 진입점을 `GET /api/snapshot`의 `capabilities` 뒤로 가렸을 때다.
   - **새 기능 표지 체계 신설 금지:** UI 진입점 차단은 반드시 [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md)에 정의된 기존 기능 표지(`server-rs/crates/af-desk-server/src/capability/`의 `Capability`, `server-rs/crates/af-protocol/src/capabilities.rs`의 `CapabilityId`, `app/packages/contracts/src/capabilities.ts`의 `capabilityState()`)를 그대로 재사용한다. G1을 위해 별도의 기능 플래그 체계나 클라이언트 독자 표지 집합을 새로 만들지 않는다.
   - **숨김·비활성화 증명:** 해당 `CapabilityId`가 `unavailable`일 때 UI 컨트롤이 실제로 숨겨지거나 비활성화됨을 GPUI에서는 [`ADR-0026`](0026-gpui-screen-gallery-and-layout-gate.md)의 화면 갤러리 게이트(`tools/gallery-gate.sh`, `experiments/desk-gpui/crates/desk-gpui/src/gallery/`) 또는 단위 시험으로, 웹에서는 단위·컴포넌트 시험으로 증명해야 한다.
-- **초기 시드:** 현재 감사에서 확인된 배선 실패는 `G-id`를 키로 하는 축소 전용 허용목록으로 시작한다(§3).
+- **허용목록:** 도입 때 확인된 배선 실패를 `G-id` 키의 축소 전용 허용목록으로 시작했고 지금은 0줄이다(§3).
 
 ### 2.2 G2: 단일 계약 원천 (원인 2 차단)
 
@@ -61,7 +61,7 @@
 
 - **영속 설정·옵션 등록부:** DB나 설정 파일에 저장되는 모든 설정·옵션 필드(봇, 루틴, 팩토리, 계정, MCP, 자동화)를 등록부에 올리고, 각 필드에 ① 런타임 소비자 위치, ② 값을 변경했을 때 실제 동작이 달라짐을 입증하는 시험(예: 루틴 `dryRun` 활성화 시 `bot_runs` 0건, 일일 예산 도달 시 신규 투입 차단, 보호 경로 변경 시 거부)을 연결한다.
 - **결정론적 누락 검사기:** 검사 도구가 영속 설정 스키마와 등록부를 대조해 런타임 소비자나 동작 변화 시험이 없는 필드가 있으면 실패시킨다.
-- **초기 시드:** 감사에서 미소비로 확인된 기존 필드는 `G-id` 키 기반 축소 전용 허용목록으로 시드한다(§3).
+- **허용목록:** 도입 때 미소비로 확인된 필드를 `G-id` 키의 축소 전용 허용목록으로 시작했고 지금은 0줄이다(§3).
 
 ### 2.4 G4: 완료 정의 갱신 (원인 4 차단)
 
@@ -83,7 +83,7 @@ G1(배선 실패)과 G3(미소비 설정 필드)의 초기 허용목록은 [`ADR
 1. **키 규칙:** 모든 허용목록 항목은 감사 항목 키(`G-id`)로 식별한다.
 2. **추가·우회 금지:** 허용목록에 항목을 새로 추가하면 관문과 diff 린트가 즉시 실패한다. 허용목록 파일을 통째로 삭제하거나, 이름을 바꾸거나, 바이너리 diff로 교체하는 우회도 실패 처리한다.
 3. **수정 시 동시 제거:** 어떤 `G-id` 결함을 수정하면 같은 PR에서 해당 `G-id`를 허용목록에서 제거해야 한다. 이미 통과하는 항목이 허용목록에 남아 있어도 실패한다.
-4. **종료 목표 (0건):** 병행 유령 기능 해소 작업이 마무리되는 시점의 최종 감사에서 G1·G3 허용목록 모두 **0건**이 되어야 한다.
+4. **0건 유지:** 2027-01-01 기준 `tools/g1-wiring-pending.txt`, `g2-contract-pending.txt`, `g3-settings-pending.txt`, `g5-release-pending.txt`는 모두 0줄이다. 규칙 2 때문에 다시 늘릴 수 없다.
 
 ### 3.1 CI에서 돌지 않는 시험 목록 (`unrun-tests-shrink-only`)
 
@@ -149,11 +149,10 @@ CI가 도는 시험의 집합은 `bash tools/check-adr-ci.sh --print-ssot`의 `T
 | `G1`·`G3` 축소 전용 허용목록 파일의 항목 목록 | **임시 (이행기)** | 유령 기능 해소 완료 시 0건으로 비운다. 단, "허용목록 추가 금지·미등록 항목 0건" 규칙 자체는 Class A 영구 검사로 유지한다 |
 | CI에서 돌지 않는 시험 축소 전용 목록 파일의 항목 (`tools/ci-unrun-tests-pending.txt`) | **임시 (이행기)** | 목록의 모든 시험이 CI 단계에 붙으면 0줄로 비운다. `unrun-tests-shrink-only` 규칙 자체는 Class A 영구 검사로 유지한다 |
 
-### 로컬 실행 우선과 향후 CI 배선
+### 실행 위치
 
-- 현재 CI 워크플로 동결 기간에는 `.github/workflows/` 파일을 수정하지 않는다.
-- 각 관문(`G1`–`G5`)은 먼저 로컬 실행 명령(`cargo run --manifest-path server-rs/Cargo.toml -p <도구>` 또는 `tools/` 스크립트)으로 제공하고, 모든 PR의 검증 증거에 실행 명령과 결과를 첨부한다.
-- 워크플로 동결이 해제되면 동일한 로컬 명령을 CI 파이프라인(및 `tools/check-adr-ci.sh` 단계)에 그대로 배선한다.
+- `G1`·`G3`·`G5`의 릴리스 검사는 `tools/check-adr-ci.sh` Stage 11, `G2`의 생성 계약 대조는 Stage 10, `G4`의 여정은 Stage 12가 돌린다.
+- 2027-01-01 기준 저장소의 GitHub Actions는 꺼져 있다. 그동안은 같은 단계를 로컬에서 돌리고, PR의 검증 증거에 명령과 결과를 첨부한다.
 
 ---
 
@@ -180,4 +179,4 @@ CI가 도는 시험의 집합은 `bash tools/check-adr-ci.sh --print-ssot`의 `T
 | **A. 프롬프트·`AGENTS.md` 산문 규칙만 추가** | `AGENTS.md`, 스킬 문서 | 코드·도구 작성 비용이 없다 | 기계 강제력이 없어 병렬 개발·리팩터링 시 UI–서버 불일치와 모의 시험이 재발한다(`ADR-0001`, `ADR-0023` 위배) | 기각 |
 | **B. 수동 감사 반복 + 수기 엔드포인트 목록 유지** | 감사 문서, 수기 목록 파일 | 초기 구현 없이 바로 쓸 수 있다 | 경로·설정이 늘어날수록 목록이 낡아 누락이 발생하고, 릴리스마다 수동 점검 비용이 반복된다 | 기각 |
 | **C. G1 전용 새 기능 표지 체계 신설** | `af-desk-server`, 클라이언트 전역 | 기존 `capability` 모듈과 분리해 구현할 수 있다 | [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md)과 이중 진실 공급원이 되어 "된다고 알리고 거절"하는 불일치를 재유발한다 | 기각 |
-| **D. `G1`–`G5` 결정론적 관문 + `ADR-0027`/`ADR-0026` 재사용 + 축소 전용 허용목록** | `server-rs`, `experiments/desk-gpui`, `app/packages/contracts`, `app/apps/web`, `REVIEW.md` | 4대 원인을 1~2단계 기계 검증으로 차단하고, 기존 기능 표지·갤러리·`af-protocol` `ts-gen`·`af-journey-runner`를 그대로 재사용하며, 축소 전용 허용목록으로 기존 결함을 0건까지 안전하게 줄인다 | 초기 관문 도구·계약 이관 비용이 들고, 동결 해제 전까지는 로컬 명령 실행 증거로 집행해야 한다 | **채택** |
+| **D. `G1`–`G5` 결정론적 관문 + `ADR-0027`/`ADR-0026` 재사용 + 축소 전용 허용목록** | `server-rs`, `experiments/desk-gpui`, `app/packages/contracts`, `app/apps/web`, `REVIEW.md` | 4대 원인을 1~2단계 기계 검증으로 차단하고, 기존 기능 표지·갤러리·`af-protocol` `ts-gen`·`af-journey-runner`를 그대로 재사용하며, 축소 전용 허용목록으로 기존 결함을 0건까지 안전하게 줄인다 | 초기 관문 도구·계약 이관 비용이 들고, GitHub Actions가 꺼져 있는 동안은 로컬 명령 실행 증거로 집행해야 한다 | **채택** |

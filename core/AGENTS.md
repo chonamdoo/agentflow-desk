@@ -2,7 +2,7 @@
 
 ## 위치 (2027-01-01)
 
-- 이 폴더는 `agentflow-desk` 저장소의 `core/`다(#4933). 새 변경은 여기서만 한다. 옛 저장소 `chonamdoo/agentflow-core`는 이력 보관용이다. 아래에 나오는 #12 같은 이슈 번호는 옛 저장소의 번호다.
+- 이 폴더는 `agentflow-desk` 저장소의 `core/`다([ADR-0045](../docs/adr/0045-core-workspace-in-one-repository.md)). 새 변경은 여기서만 한다. 옛 저장소 `chonamdoo/agentflow-core`는 이력 보관용이다. 아래에 나오는 #12 같은 이슈 번호는 옛 저장소의 번호다.
 - 루트 [`AGENTS.md`](../AGENTS.md)의 공통 규칙도 적용한다. 아래의 상대 경로와 `tools/` 명령은 `core/`에서 실행한다.
 - 선별 시험은 저장소 루트에서 `python3 tools/dev-check.py --parallel --wait 60 core -p <크레이트> --lib`로 한다.
 
