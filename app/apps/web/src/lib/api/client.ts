@@ -289,7 +289,11 @@ export interface CodeDenClient extends AfCompositionsApi {
    * A session's transcript: the whole session, or with `query.turns` its latest root turns
    * (`before` pages back, `item` reaches back to an item).
    */
-  getSessionSnapshot(sessionId: string, query?: SessionSnapshotQuery): Promise<SessionSnapshot>;
+  getSessionSnapshot(
+    sessionId: string,
+    query?: SessionSnapshotQuery,
+    opts?: { signal?: AbortSignal },
+  ): Promise<SessionSnapshot>;
   /**
    * Subscribe to the live event stream (domain events; the mock also sends agent events).
    * Calling it again replaces the subscription. Returns an unsubscribe function.

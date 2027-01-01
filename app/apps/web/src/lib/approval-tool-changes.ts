@@ -1,3 +1,5 @@
+import type { ToolApprovalTargetCell } from "@codeden/contracts";
+
 export interface ApprovalFileChange {
   readonly position: number;
   readonly before: string | null;
@@ -5,6 +7,7 @@ export interface ApprovalFileChange {
   readonly diff: string | null;
   readonly outcome: "removed" | "blank" | null;
   readonly replacesAll: boolean;
+  readonly cell?: ToolApprovalTargetCell;
 }
 
 export interface ToolFileChanges {
@@ -20,7 +23,10 @@ type ChangeReading = Omit<ToolFileChanges, "path">;
 interface FileToolReader {
   readonly pathKey: string;
   readonly fields: readonly string[];
-  readonly read: (input: ToolInput) => ChangeReading;
+  readonly read: (
+    input: ToolInput,
+    targetCell: ToolApprovalTargetCell | undefined,
+  ) => ChangeReading;
 }
 
 const UNREADABLE: ChangeReading = { changes: [], complete: false, hasUnusedFields: false };
@@ -91,25 +97,30 @@ function readWrite(input: ToolInput): ChangeReading {
   return isVisibleText(input.content) ? writtenText(input.content) : UNREADABLE;
 }
 
-function readNotebookCell(input: ToolInput): ChangeReading {
+function readNotebookCell(
+  input: ToolInput,
+  targetCell: ToolApprovalTargetCell | undefined,
+): ChangeReading {
   const mode = input.edit_mode ?? "replace";
-  if (mode === "delete" || (mode === "replace" && input.new_source === "")) {
-    const change = {
-      position: 1,
-      before: null,
-      after: null,
-      diff: null,
-      outcome: "removed",
-      replacesAll: false,
-    } as const;
-    return {
-      changes: [change],
-      complete: false,
-      hasUnusedFields: isVisibleText(input.new_source),
-    };
+  if (mode === "insert") {
+    return isVisibleText(input.new_source) ? writtenText(input.new_source) : UNREADABLE;
   }
-  if (mode !== "replace" && mode !== "insert") return UNREADABLE;
-  return isVisibleText(input.new_source) ? writtenText(input.new_source) : UNREADABLE;
+  const after = mode === "delete" ? "" : input.new_source;
+  if ((mode !== "delete" && mode !== "replace") || typeof after !== "string") return UNREADABLE;
+  const change: ApprovalFileChange = {
+    position: 1,
+    before: targetCell?.status === "read" ? targetCell.source : null,
+    after: after || null,
+    diff: null,
+    outcome: swapOutcome(after),
+    replacesAll: false,
+    cell: targetCell,
+  };
+  return {
+    changes: [change],
+    complete: change.before !== null || change.outcome === null,
+    hasUnusedFields: mode === "delete" && isVisibleText(input.new_source),
+  };
 }
 
 const FILE_TOOL_READERS: ReadonlyMap<string, FileToolReader> = new Map([
@@ -129,11 +140,12 @@ const FILE_TOOL_READERS: ReadonlyMap<string, FileToolReader> = new Map([
 export function readToolFileChanges(
   toolName: string | undefined,
   toolInput: unknown,
+  targetCell?: ToolApprovalTargetCell,
 ): ToolFileChanges | null {
   const reader = FILE_TOOL_READERS.get(toolName?.trim().toLowerCase() ?? "");
   if (!reader) return null;
   if (!isToolInput(toolInput)) return { path: null, ...UNREADABLE };
-  const reading = reader.read(toolInput);
+  const reading = reader.read(toolInput, targetCell);
   const path = toolInput[reader.pathKey];
   return {
     ...reading,

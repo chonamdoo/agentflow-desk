@@ -343,7 +343,9 @@ export function OwnerSearchResults({
     );
     return (
       <EmptyState icon={<SearchX />} title={t("search.noMatchesTitle")} className="py-[var(--s8u)]">
-        {filtered ? t("search.noMatchesFiltered", { query: q }) : t("search.noMatchesAll", { query: q })}
+        {filtered
+          ? t("search.noMatchesFiltered", { query: q })
+          : t("search.noMatchesAll", { query: q })}
       </EmptyState>
     );
   }
@@ -460,6 +462,51 @@ function MemoryText({ memory, copy }: { memory: RecallMemory; copy: RecallCopy }
   return <SourceText text={source.data.text} testId="recall-memory-text" />;
 }
 
+type RecallMemoriesQuery = ReturnType<typeof useRecallMemories>["memories"];
+
+function MemoryRetry({ memories }: { memories: RecallMemoriesQuery }) {
+  const { t } = useI18n();
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="h-11 min-h-11 shrink-0"
+      data-testid="recall-memory-retry"
+      aria-disabled={memories.isFetching}
+      onClick={() => {
+        if (!memories.isFetching) void memories.refetch();
+      }}
+    >
+      {memories.isFetching && <Loader2 className="size-3.5 animate-spin" />}
+      {t("request.retry")}
+    </Button>
+  );
+}
+
+export function ExcludedMemoryHoldBanner({ memories }: { memories: RecallMemoriesQuery }) {
+  const copy = useCopy();
+  return (
+    <div
+      className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs"
+      data-testid="recall-memory-send-held"
+      data-state={memories.isError ? "error" : "loading"}
+    >
+      {memories.isError ? (
+        <div role="alert" className="min-w-0 flex-1">
+          <p className="font-medium text-[var(--needs)]">{copy.excludedUnchecked}</p>
+          <p className="text-[var(--fg2)]">{copy.reasons[recallErrorReason(memories.error)]}</p>
+        </div>
+      ) : (
+        <p role="status" className="min-w-0 flex-1 text-[var(--fg2)]">
+          {copy.excludedChecking}
+        </p>
+      )}
+      {memories.errorUpdateCount > 0 && <MemoryRetry memories={memories} />}
+    </div>
+  );
+}
+
 export function NextChatMemories({
   projectId,
   excluded,
@@ -481,14 +528,21 @@ export function NextChatMemories({
       </div>
     );
   }
-  if (memories.isError) {
+  const retrying = memories.isFetching && !memories.data && memories.errorUpdateCount > 0;
+  if (memories.isError || (retrying && excluded.length === 0)) {
     return (
-      <div className="mt-[var(--s3u)] w-full text-left" data-testid="recall-memory-panel">
-        <Reason
-          reason={recallErrorReason(memories.error)}
-          testId="recall-memory-unavailable"
-          copy={copy}
-        />
+      <div
+        className="mt-[var(--s3u)] flex w-full flex-col items-start gap-2 text-left"
+        data-testid="recall-memory-panel"
+      >
+        {memories.isError && (
+          <Reason
+            reason={recallErrorReason(memories.error)}
+            testId="recall-memory-unavailable"
+            copy={copy}
+          />
+        )}
+        {excluded.length === 0 && <MemoryRetry memories={memories} />}
       </div>
     );
   }

@@ -1,4 +1,9 @@
-import { type QuoteRef, RECALL_MAX_QUOTE_REFS, type UserInputInit } from "@codeden/contracts";
+import {
+  type QuoteRef,
+  RECALL_MAX_EXCLUDED_MEMORY_IDS,
+  RECALL_MAX_QUOTE_REFS,
+  type UserInputInit,
+} from "@codeden/contracts";
 import { create } from "zustand";
 import { type DraftChoice, emptyChoice } from "@/lib/new-session";
 import type { MaterialDraftRef } from "@/lib/project-materials";
@@ -131,6 +136,7 @@ export const useNewSessionStore = create<NewSessionState>()((set) => {
       update((s) => {
         const { excludedMemoryIds: _prev, ...rest } = getNewSessionDraft(s, projectId);
         const unique = [...new Set(ids)].sort();
+        if (unique.length > RECALL_MAX_EXCLUDED_MEMORY_IDS) return {};
         return {
           drafts: {
             ...s.drafts,
