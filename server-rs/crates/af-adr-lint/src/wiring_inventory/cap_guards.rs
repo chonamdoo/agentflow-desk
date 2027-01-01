@@ -11,7 +11,7 @@ use syn::{
 };
 
 use super::rust_extract::{
-    LiteralArgs, collect_rust_consts, extract_pat_ident, extract_rust_block_calls,
+    FixedBindings, LiteralArgs, collect_rust_consts, extract_pat_ident, extract_rust_block_calls,
     has_test_or_cfg_test_attr,
 };
 use super::web_cap_guards::analyze_web_sources;
@@ -178,6 +178,16 @@ impl CapVal {
             Self::State(_) | Self::Gate(_) => None,
         }
     }
+    fn uses_gate(&self) -> bool {
+        match self {
+            Self::Bool(p, n) => p
+                .iter()
+                .chain(n)
+                .any(|cap| matches!(cap, CapRef::GateResult(..))),
+            Self::State(_) => false,
+            Self::Gate(_) => true,
+        }
+    }
     fn pair(v: Option<Self>) -> (Vec<CapRef>, Vec<CapRef>) {
         match v {
             Some(Self::Bool(p, n)) => (p, n),
@@ -225,6 +235,7 @@ pub struct ClientGuardInventory {
     pub(super) rust_fns: BTreeMap<FnKey, Vec<Site>>,
     pub(super) rust_terminals: BTreeSet<FnKey>,
     pub(super) rust_gates: BTreeMap<String, GateFn>,
+    pub(super) rust_definitions: BTreeMap<String, usize>,
     pub(super) web_fns: BTreeMap<FnKey, Vec<Site>>,
 }
 
@@ -351,6 +362,10 @@ impl ClientGuardInventory {
     fn gate_capability(&self, gate: &str, result: &str) -> Option<CapRef> {
         let mut name = gate;
         for _ in 0..=self.rust_gates.len() {
+            let method = name.rsplit("::").next()?.split('#').next()?;
+            if self.rust_definitions.get(method) != Some(&1) {
+                return None;
+            }
             match self.rust_gates.get(name)? {
                 GateFn::Checks(cap, denied) => return (denied != result).then(|| cap.clone()),
                 GateFn::Returns(next) => name = next,
@@ -614,42 +629,40 @@ impl Tracker {
     }
 }
 
-pub(super) fn merge_rust_guard_part(
-    inv: &mut ClientGuardInventory,
-    (rust_fns, rust_terminals, rust_gates): RustGuardPart,
-) {
-    for (k, v) in rust_fns {
+pub(super) fn merge_rust_guard_part(inv: &mut ClientGuardInventory, part: ClientGuardInventory) {
+    for (k, v) in part.rust_fns {
         inv.rust_fns.entry(k).or_default().extend(v);
     }
-    inv.rust_terminals.extend(rust_terminals);
-    inv.rust_gates.extend(rust_gates);
+    inv.rust_terminals.extend(part.rust_terminals);
+    inv.rust_gates.extend(part.rust_gates);
+    for (name, count) in part.rust_definitions {
+        *inv.rust_definitions.entry(name).or_insert(0) += count;
+    }
 }
-
-pub(super) type RustGuardPart = (
-    BTreeMap<FnKey, Vec<Site>>,
-    BTreeSet<FnKey>,
-    BTreeMap<String, GateFn>,
-);
 
 pub(super) fn analyze_rust_ast_local(
     file: &syn::File,
     consts: &BTreeMap<String, Vec<String>>,
     sf: &str,
-) -> RustGuardPart {
-    let mut inv = ClientGuardInventory::default();
+) -> ClientGuardInventory {
+    let literal_args = LiteralArgs::collect(file);
+    let mut inv = ClientGuardInventory {
+        rust_definitions: literal_args.definitions.clone(),
+        ..Default::default()
+    };
     RsFileV {
         file: sf.into(),
         consts: consts.clone(),
-        literal_args: LiteralArgs::collect(file),
+        literal_args,
         fields: BTreeMap::new(),
         prefix: vec![],
         inv: &mut inv,
     }
     .visit_file(file);
-    (inv.rust_fns, inv.rust_terminals, inv.rust_gates)
+    inv
 }
 
-fn analyze_rust_file_local(src: &str, sf: &str) -> Result<RustGuardPart, String> {
+fn analyze_rust_file_local(src: &str, sf: &str) -> Result<ClientGuardInventory, String> {
     let file = syn::parse_file(src).map_err(|e| format!("parse {sf}: {e}"))?;
     let consts = collect_rust_consts(&file.items);
     Ok(analyze_rust_ast_local(&file, &consts, sf))
@@ -754,6 +767,7 @@ impl RsFileV<'_> {
             impl_ty: ty.map(Into::into),
             prefix: pfx,
             fields: &self.fields,
+            fixed: FixedBindings::collect(sig, block),
             scopes: vec![
                 sig.inputs
                     .iter()
@@ -842,6 +856,7 @@ struct RsFnV<'a> {
     impl_ty: Option<String>,
     prefix: String,
     fields: &'a BTreeMap<(String, String), String>,
+    fixed: FixedBindings,
     scopes: Vec<BTreeMap<String, Option<CapVal>>>,
     local_handlers: BTreeSet<String>,
     extra_fns: Vec<(String, Vec<Site>)>,
@@ -931,10 +946,12 @@ impl RsFnV<'_> {
 
     fn gate_results(&self, sym: &str, block: &syn::Block) -> Vec<(String, GateFn)> {
         if let Some(Stmt::Expr(Expr::If(first), _)) = block.stmts.first()
+            && first.attrs.is_empty()
             && let Some(CapVal::Bool(_, missing)) = self.eval_cap(&first.cond)
             && let [cap] = missing.as_slice()
             && !matches!(cap, CapRef::GateResult(..))
             && let [Stmt::Expr(Expr::Return(ret), _)] = first.then_branch.stmts.as_slice()
+            && ret.attrs.is_empty()
             && let Some(denied) = ret.expr.as_deref().and_then(enum_variant)
         {
             return vec![(sym.into(), GateFn::Checks(cap.clone(), denied))];
@@ -950,17 +967,15 @@ impl RsFnV<'_> {
         let called = |expr: &Expr| match unwrap_expr(expr) {
             Expr::MethodCall(mc) => self.self_method_sym(mc),
             Expr::Path(ep) => {
-                let id = ep.path.get_ident()?;
-                let mut bound = block.stmts.iter().filter_map(|stmt| match stmt {
-                    Stmt::Local(loc)
-                        if extract_pat_ident(&loc.pat).is_some_and(|name| id == &name) =>
-                    {
+                let id = ep.path.get_ident()?.to_string();
+                let init = block.stmts.iter().find_map(|stmt| match stmt {
+                    Stmt::Local(loc) if extract_pat_ident(&loc.pat).as_ref() == Some(&id) => {
                         loc.init.as_ref()
                     }
                     _ => None,
-                });
-                match (unwrap_expr(&bound.next()?.expr), bound.next()) {
-                    (Expr::MethodCall(mc), None) => self.self_method_sym(mc),
+                })?;
+                match unwrap_expr(&init.expr) {
+                    Expr::MethodCall(mc) if self.fixed.contains(&id) => self.self_method_sym(mc),
                     _ => None,
                 }
             }
@@ -1054,7 +1069,7 @@ impl<'ast> Visit<'ast> for RsFnV<'_> {
         if let Expr::Path(ep) = unwrap_expr(&ea.left)
             && let Some(id) = ep.path.get_ident()
         {
-            let val = self.eval_cap(&ea.right);
+            let val = self.eval_cap(&ea.right).filter(|val| !val.uses_gate());
             scope_assign(&mut self.scopes, id.to_string(), val);
         }
     }
@@ -1090,7 +1105,9 @@ impl<'ast> Visit<'ast> for RsFnV<'_> {
                     self.extra_fns.push((sub_sym, st));
                     continue;
                 }
-                let val = self.eval_cap(&init.expr);
+                let val = self
+                    .eval_cap(&init.expr)
+                    .filter(|val| !val.uses_gate() || self.fixed.contains(&id));
                 if let Some(top) = self.scopes.last_mut() {
                     top.insert(id, val);
                 }
@@ -1107,6 +1124,7 @@ impl<'ast> Visit<'ast> for RsFnV<'_> {
                         if let Some(id) = extract_pat_ident(elem) {
                             let val = gate
                                 .as_ref()
+                                .filter(|_| self.fixed.contains(&id))
                                 .map(|gate| CapVal::Gate(format!("{gate}#{at}")));
                             top.insert(id, val);
                         }
@@ -1236,12 +1254,17 @@ impl<'ast> Visit<'ast> for EarlyExit {
     fn visit_expr_try(&mut self, _: &'ast syn::ExprTry) {
         self.found = true;
     }
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.found |= !mac.path.is_ident("matches");
+    }
     fn visit_expr_closure(&mut self, _: &'ast ExprClosure) {}
 }
 
 fn enum_variant(expr: &Expr) -> Option<String> {
     match unwrap_expr(expr) {
-        Expr::Path(ep) if ep.path.segments.len() >= 2 => last_ident(&ep.path),
+        Expr::Path(ep) if ep.path.segments.len() >= 2 => {
+            last_ident(&ep.path).filter(|name| name.chars().any(char::is_lowercase))
+        }
         _ => None,
     }
 }

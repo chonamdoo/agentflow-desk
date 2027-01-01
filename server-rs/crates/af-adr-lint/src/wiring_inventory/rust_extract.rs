@@ -167,7 +167,7 @@ type ArgValues = Vec<Option<BTreeSet<String>>>;
 #[derive(Default)]
 pub(crate) struct LiteralArgs {
     calls: BTreeMap<String, ArgValues>,
-    definitions: BTreeMap<String, usize>,
+    pub(crate) definitions: BTreeMap<String, usize>,
     unresolved: BTreeSet<String>,
     has_submodule_file: bool,
 }
@@ -205,8 +205,11 @@ impl LiteralArgs {
             && !self.unresolved.contains(&name)
             && self.definitions.get(&name) == Some(&1);
         if let Some(args) = self.calls.get(&name).filter(|_| only_called_here) {
+            let fixed = FixedBindings::collect(&method.sig, &method.block);
             for (param, values) in params.into_iter().zip(args) {
-                if let (Some(param), Some(values)) = (param, values) {
+                if let (Some(param), Some(values)) = (param, values)
+                    && fixed.contains(&param)
+                {
                     env.insert(param, values.iter().cloned().collect());
                 }
             }
@@ -244,11 +247,12 @@ impl<'ast> Visit<'ast> for LiteralArgs {
         if has_test_or_cfg_test_attr(&method.attrs) {
             return;
         }
-        *self
-            .definitions
-            .entry(method.sig.ident.to_string())
-            .or_insert(0) += 1;
         visit::visit_impl_item_fn(self, method);
+    }
+
+    fn visit_signature(&mut self, sig: &'ast syn::Signature) {
+        *self.definitions.entry(sig.ident.to_string()).or_insert(0) += 1;
+        visit::visit_signature(self, sig);
     }
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
@@ -294,6 +298,34 @@ impl<'ast> Visit<'ast> for LiteralArgs {
             }
         }
         visit::visit_expr_method_call(self, call);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FixedBindings {
+    names: BTreeMap<String, bool>,
+}
+
+impl FixedBindings {
+    pub(crate) fn collect(sig: &syn::Signature, block: &syn::Block) -> Self {
+        let mut out = Self::default();
+        out.visit_signature(sig);
+        out.visit_block(block);
+        out
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.names.get(name) == Some(&true)
+    }
+}
+
+impl<'ast> Visit<'ast> for FixedBindings {
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        self.names
+            .entry(pat.ident.to_string())
+            .and_modify(|fixed| *fixed = false)
+            .or_insert(pat.mutability.is_none());
+        visit::visit_pat_ident(self, pat);
     }
 }
 
