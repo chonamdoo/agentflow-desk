@@ -2498,6 +2498,30 @@ pub(crate) async fn try_handle_improvement_execute(
         });
     }
 
+    let handoff_probe = crate::capability::ProbeCtx::default();
+    #[cfg(any(test, feature = "test-support"))]
+    let handoff_probe = if let Some(handoff_state) = *ctx
+        .state
+        .test_project_improvement_handoff_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+    {
+        handoff_probe.with_project_improvement_handoff_state(handoff_state)
+    } else {
+        handoff_probe
+    };
+    if let crate::capability::State::Unavailable(reason) = crate::capability::capability_state(
+        crate::capability::Capability::BotsProjectImprovementHandoff,
+        &handoff_probe,
+    ) {
+        return Some(with_no_store(crate::capability::unavailable_response(
+            crate::capability::Capability::BotsProjectImprovementHandoff,
+            reason,
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    }
+
     let host_mode = ctx.host_state.current_mode();
     let bot_paused_check = sel.bot_id.clone();
     let stop_check = run_db(ctx.db, move |db| {

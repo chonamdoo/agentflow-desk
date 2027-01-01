@@ -1041,10 +1041,12 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "리뷰 교훈 모으기가 꺼져 있어 배운 것을 적을 수 없어요. 먼저 켜세요.",
   "improve.lesson.blocked.readOnly": "읽기 전용 상태라 배운 것을 적을 수 없어요.",
   "improve.lesson.blocked.archived": "보관한 프로젝트라 배운 것을 적을 수 없어요.",
-  "improve.skipped.general_project": "일반 프로젝트에서는 자동 코드 개선을 건너뛰어요.",
+  "improve.skipped.general_project":
+    "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.",
   "improve.skipped.mixed_scope_unenforceable":
-    "혼합 프로젝트의 코드 범위를 강제할 수 없어 자동 코드 개선을 건너뛰어요.",
-  "improve.skipped.git_unavailable": "Git 저장소를 확인할 수 없어 자동 코드 개선을 건너뛰어요.",
+    "혼합 프로젝트라 저장소 전체 코드 점검은 건너뛰었어요. 허용 범위가 강제되는 작업만 실행할 수 있어요.",
+  "improve.skipped.git_unavailable":
+    "Git 저장소를 확인할 수 없어 코드 점검은 건너뛰었어요. Git을 초기화하거나 저장소 폴더를 연결한 뒤 다시 시도해 주세요.",
   "improve.skipped.outside_code_scope":
     "허용된 코드 범위 밖의 변경이라 자동 코드 개선을 건너뛰어요.",
   "improve.skipped.generic": "현재 프로젝트에서는 자동 코드 개선을 건너뛰어요.",
@@ -2418,6 +2420,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.improvement.loadFailed": "보고서를 불러오지 못했어요.",
   "bots.improvement.refuteFailed": "반증 검토를 요청하지 못했어요.",
   "bots.improvement.select": "승인 요청",
+  "bots.improvement.handoffClosed": "개발 넘기기는 아직 열지 않았어요.",
   "bots.improvement.selecting": "요청 중…",
   "bots.improvement.selectRequested": "선택한 후보의 승인 요청을 만들었어요.",
   "bots.improvement.selectFailed": "후보 승인 요청을 만들지 못했어요.",

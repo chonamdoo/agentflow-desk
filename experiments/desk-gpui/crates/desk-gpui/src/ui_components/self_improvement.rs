@@ -377,7 +377,9 @@ fn self_improvement_skip_notice(state: &SelfImprovementProjectState) -> Option<S
         Some("mixed_scope_unenforceable") => {
             "혼합 프로젝트라 저장소 전체 코드 점검은 건너뛰었어요. 허용 범위가 강제되는 작업만 실행할 수 있어요."
         }
-        Some("git_unavailable") => "Git 저장소를 확인할 수 없어 코드 점검은 건너뛰었어요.",
+        Some("git_unavailable") => {
+            "Git 저장소를 확인할 수 없어 코드 점검은 건너뛰었어요. Git을 초기화하거나 저장소 폴더를 연결한 뒤 다시 시도해 주세요."
+        }
         Some("outside_code_scope") => "허용된 코드 범위 밖의 변경이라 코드 점검을 건너뛰었어요.",
         _ => "현재 프로젝트에서는 자동 코드 점검을 건너뛰어요.",
     };

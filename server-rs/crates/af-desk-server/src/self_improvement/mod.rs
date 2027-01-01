@@ -166,7 +166,7 @@ async fn project_code_check_skip(
         af_desk_db::models::ProjectMode::General => Some((
             "general",
             "general_project",
-            GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE,
+            crate::providers::improvement_scope::GENERAL_PROJECT_SKIP_NOTICE,
         )),
         af_desk_db::models::ProjectMode::Mixed => Some((
             "mixed",
@@ -174,9 +174,9 @@ async fn project_code_check_skip(
             MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE,
         )),
         af_desk_db::models::ProjectMode::Coding => {
-            let cwd = PathBuf::from(&project.path);
+            let proj = project.clone();
             let is_git = tokio::task::spawn_blocking(move || {
-                crate::features::af_cli::delegation::is_real_git_repo(&cwd)
+                crate::providers::improvement_scope::is_project_git_repo_live(&proj)
             })
             .await
             .unwrap_or(false);
@@ -1346,8 +1346,6 @@ fn extract_review_lessons_from_retro(report: &AfRetroReport) -> Vec<(String, Str
     lessons
 }
 
-const GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE: &str =
-    "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.";
 const MIXED_PROJECT_CODE_CHECK_SKIP_NOTICE: &str = "혼합 프로젝트라 저장소 전체 코드 점검은 건너뛰었어요. 허용 범위가 강제되는 작업만 실행할 수 있어요.";
 
 async fn handle_project_refresh(
@@ -2255,7 +2253,10 @@ mod tests {
         assert_eq!(retro_json["status"], "skipped");
         assert_eq!(retro_json["reasonCode"], "general_project");
         assert_eq!(retro_json["skipped"], true);
-        assert_eq!(retro_json["notice"], GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE);
+        assert_eq!(
+            retro_json["notice"],
+            crate::providers::improvement_scope::GENERAL_PROJECT_SKIP_NOTICE
+        );
 
         let b3_ctx = Batch3Context {
             model_discovery: &model_discovery,
@@ -2288,7 +2289,7 @@ mod tests {
         assert_eq!(refresh_json["skipped"], true);
         assert_eq!(
             refresh_json["notice"],
-            GENERAL_PROJECT_CODE_CHECK_SKIP_NOTICE
+            crate::providers::improvement_scope::GENERAL_PROJECT_SKIP_NOTICE
         );
 
         let mixed_dir = dir.join("mixed-proj");
