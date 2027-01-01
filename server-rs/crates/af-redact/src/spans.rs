@@ -1242,31 +1242,8 @@ fn is_closing_quote_delimiter(text: &str, after: usize) -> bool {
 }
 
 fn is_empty_flag_closing_quote(text: &str, pos: usize, outer: OuterQuoteContext) -> bool {
-    let bytes = text.as_bytes();
-    if pos >= bytes.len() {
-        return false;
-    }
-    let first = bytes[pos];
-    match outer {
-        OuterQuoteContext::None => false,
-        OuterQuoteContext::Single => first == b'\'' && is_closing_quote_delimiter(text, pos + 1),
-        OuterQuoteContext::Double => {
-            if first == b'\\' && bytes.get(pos + 1) == Some(&b'"') {
-                is_closing_quote_delimiter(text, pos + 2)
-            } else {
-                first == b'"' && is_closing_quote_delimiter(text, pos + 1)
-            }
-        }
-        OuterQuoteContext::DoubleThenSingle => {
-            if matches!(first, b'\'' | b'"') && is_closing_quote_delimiter(text, pos + 1) {
-                true
-            } else {
-                first == b'\''
-                    && bytes.get(pos + 1) == Some(&b'"')
-                    && is_closing_quote_delimiter(text, pos + 2)
-            }
-        }
-    }
+    let end = outer.closing_run_end(text.as_bytes(), pos);
+    end > pos && is_closing_quote_delimiter(text, end)
 }
 
 fn scan_unquoted_eq_kv_spans(
@@ -1359,11 +1336,16 @@ fn scan_unquoted_eq_kv_spans(
                         } else {
                             let mut end = v_start;
                             while end < bytes.len() {
+                                if bytes[end..].starts_with(b"\\\\") {
+                                    end += 2;
+                                    continue;
+                                }
                                 let Some(ch) = text[end..].chars().next() else {
                                     break;
                                 };
                                 if ch.is_whitespace()
                                     || ch.is_control()
+                                    || bytes[end..].starts_with(b"\\\"")
                                     || matches!(
                                         ch,
                                         '&' | ';' | ',' | ')' | ']' | '}' | '>' | '"' | '\'' | '`'
@@ -1767,10 +1749,14 @@ fn scan_query_segment_spans(
     let mut offset = 0usize;
     for pair in query.split('&') {
         let pair_start = base + offset;
-        let pair_end = pair_start + pair.len();
+        let trailing_backslashes = pair.bytes().rev().take_while(|b| *b == b'\\').count();
+        let escapes_next_quote = trailing_backslashes % 2 == 1
+            && text.as_bytes().get(pair_start + pair.len()) == Some(&b'"');
+        let value_end = pair.len() - usize::from(escapes_next_quote);
+        let pair_end = pair_start + value_end;
         if let Some(eq_rel) = pair.find('=') {
             let raw_k = &pair[..eq_rel];
-            let raw_v = &pair[eq_rel + 1..];
+            let raw_v = &pair[eq_rel + 1..value_end];
             let val_start = pair_start + eq_rel + 1;
             let encoded_k = raw_k.contains('%') && has_decoded_assignment(raw_k, true, true);
             let decoded_k = percent_decode_bytes(raw_k, true);
@@ -1783,8 +1769,7 @@ fn scan_query_segment_spans(
             } else if raw_v.is_empty()
                 || is_marker_or_quoted_marker(raw_v)
                 || is_numeric_token_count_key_value(raw_k, raw_v)
-                || ((raw_v.starts_with(['\'', '"'])
-                    || (raw_v == "\\" && text.as_bytes().get(pair_end) == Some(&b'"')))
+                || (raw_v.starts_with(['\'', '"'])
                     && is_sensitive_key(raw_k.trim_start_matches('-')))
             {
             } else if is_sensitive_query_param(&decoded_k) {
@@ -2368,9 +2353,6 @@ fn is_benign_cli_flag_value(norm_flag: &str, val: &str, is_quoted: bool) -> bool
     if is_quoted {
         return false;
     }
-    if norm_flag == "secret" && val.starts_with("id=") {
-        return true;
-    }
     if norm_flag == "key"
         && !val.is_empty()
         && val.len() <= 6
@@ -2447,19 +2429,58 @@ enum ShellWordQuote {
 enum OuterQuoteContext {
     None,
     Single,
+    SingleThenEscapedSingle,
     Double,
     DoubleThenSingle,
+    DoubleThenEscapedDouble,
+    DoubleThenEscapedDoubleThenSingle,
 }
 
 impl OuterQuoteContext {
     fn active_byte(self) -> Option<u8> {
         match self {
             Self::None => None,
-            Self::Single | Self::DoubleThenSingle => Some(b'\''),
-            Self::Double => Some(b'"'),
+            Self::Single
+            | Self::SingleThenEscapedSingle
+            | Self::DoubleThenSingle
+            | Self::DoubleThenEscapedDoubleThenSingle => Some(b'\''),
+            Self::Double | Self::DoubleThenEscapedDouble => Some(b'"'),
         }
     }
+
+    fn closes_at_byte(self, b: u8) -> bool {
+        self.active_byte() == Some(b)
+            || (b == b'"'
+                && matches!(
+                    self,
+                    Self::DoubleThenSingle | Self::DoubleThenEscapedDoubleThenSingle
+                ))
+    }
+
+    fn closing_run_end(self, bytes: &[u8], pos: usize) -> usize {
+        let closers: &[&[u8]] = match self {
+            Self::None => &[],
+            Self::Single => &[b"'"],
+            Self::SingleThenEscapedSingle => &[b"'\"'\"'", b"'\\''", b"'"],
+            Self::Double => &[b"\""],
+            Self::DoubleThenSingle => &[b"'", b"\""],
+            Self::DoubleThenEscapedDouble => &[b"\\\"", b"\""],
+            Self::DoubleThenEscapedDoubleThenSingle if bytes[pos..].starts_with(b"'") => {
+                &[b"'", b"\\\"", b"\""]
+            }
+            Self::DoubleThenEscapedDoubleThenSingle => &[b"\""],
+        };
+        closers.iter().fold(pos, |end, closer| {
+            if bytes[end..].starts_with(closer) {
+                end + closer.len()
+            } else {
+                end
+            }
+        })
+    }
 }
+
+const NESTED_ESCAPED_DOUBLE: &[u8] = b"\\\\\\\"";
 
 fn is_shell_word_stop(ch: char, sensitive_flag: bool) -> bool {
     is_secret_whitespace(ch)
@@ -2483,6 +2504,40 @@ fn is_bash_single_escape_at(bytes: &[u8], pos: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn is_escaped_double_open_at(line: &str, pos: usize) -> bool {
+    line.as_bytes()[pos..].starts_with(b"\\\"")
+        && (is_outer_quote_open_boundary(line[..pos].chars().next_back())
+            || !(line[pos + 2..].starts_with(['"', '\'', '\\'])
+                || is_closing_quote_delimiter(line, pos + 2)))
+}
+
+fn escaped_single_segment_end(bytes: &[u8], inner_start: usize) -> usize {
+    let Some(rel) = bytes[inner_start..].iter().position(|b| *b == b'\'') else {
+        return bytes.len();
+    };
+    let close = inner_start + rel;
+    is_bash_single_escape_at(bytes, close).map_or(inner_start, |elen| close + elen)
+}
+
+fn nested_escaped_double_segment_end(line: &str, inner_start: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut pos = inner_start;
+    while pos < bytes.len() {
+        if bytes[pos..].starts_with(NESTED_ESCAPED_DOUBLE) {
+            return pos + NESTED_ESCAPED_DOUBLE.len();
+        }
+        if bytes[pos] == b'"' || bytes[pos..].starts_with(b"\\\"") {
+            return pos;
+        }
+        pos = if bytes[pos] == b'\\' {
+            next_escaped_pos(line, pos)
+        } else {
+            pos + 1
+        };
+    }
+    pos
 }
 
 fn next_escaped_pos(line: &str, pos: usize) -> usize {
@@ -2572,9 +2627,8 @@ fn is_cmd_sub_at_word_end(
     if after >= line.len() {
         return true;
     }
-    let next_byte = line.as_bytes()[after];
-    if outer.active_byte() == Some(next_byte)
-        || (outer == OuterQuoteContext::DoubleThenSingle && next_byte == b'"')
+    if outer.closes_at_byte(line.as_bytes()[after])
+        || is_empty_flag_closing_quote(line, after, outer)
     {
         return true;
     }
@@ -2588,7 +2642,6 @@ fn scan_flag_value_forward(
     line: &str,
     v_start: usize,
     sensitive_flag: bool,
-    is_buildkit_secret: bool,
     outer: OuterQuoteContext,
     cmd_sub_closes: &HashMap<usize, usize>,
 ) -> Option<ScannedFlagValue> {
@@ -2611,6 +2664,11 @@ fn scan_flag_value_forward(
     let mut pieces = 0usize;
     let mut single_inner: Option<(usize, usize, ShellWordQuote)> = None;
     let active_outer = outer.active_byte();
+    let in_escaped_double = matches!(
+        outer,
+        OuterQuoteContext::DoubleThenEscapedDouble
+            | OuterQuoteContext::DoubleThenEscapedDoubleThenSingle
+    );
 
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -2618,15 +2676,30 @@ fn scan_flag_value_forward(
             && sensitive_flag
             && let Some(elen) = is_bash_single_escape_at(bytes, pos)
         {
+            if outer == OuterQuoteContext::SingleThenEscapedSingle
+                && is_empty_flag_closing_quote(line, pos, outer)
+            {
+                break;
+            }
             pieces += 1;
             single_inner = None;
-            pos += elen;
+            pos = escaped_single_segment_end(bytes, pos + elen);
             continue;
         }
-        if (active_outer == Some(b) || (outer == OuterQuoteContext::DoubleThenSingle && b == b'"'))
-            && !(pos == v_start && sensitive_flag && active_outer == Some(b))
+        if outer.closes_at_byte(b) && !(pos == v_start && sensitive_flag && active_outer == Some(b))
         {
             break;
+        }
+        if in_escaped_double && b == b'\\' {
+            if is_empty_flag_closing_quote(line, pos, outer) {
+                break;
+            }
+            if sensitive_flag && bytes[pos..].starts_with(NESTED_ESCAPED_DOUBLE) {
+                pieces += 1;
+                single_inner = None;
+                pos = nested_escaped_double_segment_end(line, pos + NESTED_ESCAPED_DOUBLE.len());
+                continue;
+            }
         }
         let is_escaped_quote = b == b'\\' && bytes.get(pos + 1) == Some(&b'"');
         if is_escaped_quote || matches!(b, b'"' | b'\'') {
@@ -2653,9 +2726,7 @@ fn scan_flag_value_forward(
             if closed
                 && let Some(next_ch) = line[pos..].chars().next()
                 && (is_shell_word_stop(next_ch, sensitive_flag)
-                    || matches!(next_ch, ',' | ']' | '}')
-                    || active_outer == Some(bytes[pos])
-                    || (outer == OuterQuoteContext::DoubleThenSingle && bytes[pos] == b'"'))
+                    || matches!(next_ch, ',' | ']' | '}'))
             {
                 break;
             }
@@ -2679,7 +2750,7 @@ fn scan_flag_value_forward(
         let Some(ch) = line[pos..].chars().next() else {
             break;
         };
-        if is_shell_word_stop(ch, sensitive_flag) || (is_buildkit_secret && ch == ',') {
+        if is_shell_word_stop(ch, sensitive_flag) {
             break;
         }
         pieces += 1;
@@ -2729,8 +2800,13 @@ fn scan_cli_flag_line(
         }
         let b = bytes[pos];
         match outer {
-            OuterQuoteContext::Single => {
+            OuterQuoteContext::Single | OuterQuoteContext::SingleThenEscapedSingle => {
                 if let Some(elen) = is_bash_single_escape_at(bytes, pos) {
+                    if outer == OuterQuoteContext::SingleThenEscapedSingle {
+                        outer = OuterQuoteContext::Single;
+                    } else if is_outer_quote_open_boundary(line[..pos].chars().next_back()) {
+                        outer = OuterQuoteContext::SingleThenEscapedSingle;
+                    }
                     pos += elen;
                     continue;
                 }
@@ -2760,8 +2836,49 @@ fn scan_cli_flag_line(
                     continue;
                 }
             }
+            OuterQuoteContext::DoubleThenEscapedDouble
+            | OuterQuoteContext::DoubleThenEscapedDoubleThenSingle => {
+                if let Some(elen) = is_bash_single_escape_at(bytes, pos)
+                    && outer == OuterQuoteContext::DoubleThenEscapedDoubleThenSingle
+                {
+                    pos += elen;
+                    continue;
+                }
+                if bytes[pos..].starts_with(NESTED_ESCAPED_DOUBLE) {
+                    pos += NESTED_ESCAPED_DOUBLE.len();
+                    continue;
+                }
+                if b == b'\\' && pos + 1 < bytes.len() {
+                    if bytes[pos + 1] == b'"' && outer == OuterQuoteContext::DoubleThenEscapedDouble
+                    {
+                        outer = OuterQuoteContext::Double;
+                    }
+                    pos = next_escaped_pos(line, pos);
+                    continue;
+                }
+                if b == b'"' {
+                    outer = OuterQuoteContext::None;
+                    pos += 1;
+                    continue;
+                }
+                if b == b'\'' {
+                    if outer == OuterQuoteContext::DoubleThenEscapedDoubleThenSingle {
+                        outer = OuterQuoteContext::DoubleThenEscapedDouble;
+                        pos += 1;
+                        continue;
+                    }
+                    if is_outer_quote_open_boundary(line[..pos].chars().next_back()) {
+                        outer = OuterQuoteContext::DoubleThenEscapedDoubleThenSingle;
+                        pos += 1;
+                        continue;
+                    }
+                }
+            }
             OuterQuoteContext::Double => {
                 if b == b'\\' && pos + 1 < bytes.len() {
+                    if is_escaped_double_open_at(line, pos) {
+                        outer = OuterQuoteContext::DoubleThenEscapedDouble;
+                    }
                     pos = next_escaped_pos(line, pos);
                     continue;
                 }
@@ -2859,18 +2976,20 @@ fn scan_cli_flag_line(
                     }
                     let sensitive_flag = is_sensitive_cli_flag_name(flag);
                     let starts_quote = matches!(first, b'"' | b'\'')
-                        || (first == b'\\' && bytes.get(v_start + 1) == Some(&b'"'));
+                        || (first == b'\\' && bytes.get(v_start + 1) == Some(&b'"'))
+                        || bytes[v_start..].starts_with(NESTED_ESCAPED_DOUBLE);
                     if first == b'-' || (!sensitive_flag && starts_quote) {
                         pos = v_start;
                         continue;
                     }
-                    let is_buildkit_secret =
-                        norm_flag == "secret" && bytes[v_start..].starts_with(b"id=");
+                    if norm_flag == "secret" && bytes[v_start..].starts_with(b"id=") {
+                        pos = v_start + 3;
+                        continue;
+                    }
                     if let Some(word) = scan_flag_value_forward(
                         line,
                         v_start,
                         sensitive_flag,
-                        is_buildkit_secret,
                         outer,
                         &cmd_sub_closes,
                     ) {
@@ -2917,14 +3036,14 @@ fn scan_cli_flag_line(
                                 }
                                 scan += 1;
                             }
-                            if next_pos < word.next_pos
-                                && outer == OuterQuoteContext::None
-                                && matches!(bytes[v_start], b'"' | b'\'')
-                            {
-                                outer = if bytes[v_start] == b'"' {
-                                    OuterQuoteContext::Double
-                                } else {
-                                    OuterQuoteContext::Single
+                            if next_pos < word.next_pos {
+                                outer = match (outer, bytes[v_start]) {
+                                    (OuterQuoteContext::None, b'"') => OuterQuoteContext::Double,
+                                    (OuterQuoteContext::None, b'\'') => OuterQuoteContext::Single,
+                                    (OuterQuoteContext::Double, b'\\') if starts_quote => {
+                                        OuterQuoteContext::DoubleThenEscapedDouble
+                                    }
+                                    (current, _) => current,
                                 };
                             }
                             pos = next_pos;

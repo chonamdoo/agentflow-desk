@@ -1574,6 +1574,61 @@ mod tests {
                 vec!["&x9Kfoo7"],
                 vec!["ARGS=", "' make"],
             ),
+            (
+                "bash -lc \"mysql --password=\\\"&x9Kfoo7\\\" -e 1\"\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["--password=\\\"", "\\\" -e 1\""],
+            ),
+            (
+                "bash -lc \"deploy --password=\\\" realSecret123\\\"\"\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--password=\\\"", "\\\"\""],
+            ),
+            (
+                "bash -lc \"deploy --password \\\";Ab1secret\\\" && make\"\n".to_string(),
+                vec![";Ab1secret"],
+                vec!["--password \\\"", "\\\" && make\""],
+            ),
+            (
+                "sh -c \"deploy --password \\\" realSecret123\\\"\"\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--password \\\"", "\\\"\""],
+            ),
+            (
+                "bash -lc 'mysql --password='\\''&x9Kfoo7'\\'' -e 1'\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["--password=", " -e 1'"],
+            ),
+            (
+                "bash -lc 'mysql --password='\"'\"'&x9Kfoo7'\"'\"' -e 1'\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["--password=", " -e 1'"],
+            ),
+            (
+                "{\"command\": \"sh -c \\\"deploy --password mySecret123\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec!["mySecret123"],
+                vec!["{\"command\": \"sh -c \\\"deploy --password ", "\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "{\"command\": \"sh -c \\\"deploy --password=mySecret123\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec!["mySecret123"],
+                vec!["{\"command\": \"sh -c \\\"deploy --password=", "\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "{\"command\": \"bash -lc \\\"deploy --password \\\\\\\" realSecret123\\\\\\\"\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--password ", "\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "{\"command\": \"sh -c \\\"bash -lc 'deploy --token='\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec![],
+                vec!["{\"command\": \"sh -c \\\"bash -lc 'deploy --token='\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "bash -lc 'echo '\\''--token='\\'' && make'\n".to_string(),
+                vec![],
+                vec!["bash -lc 'echo '\\''--token='\\'' && make'"],
+            ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);
             for piece in hidden {

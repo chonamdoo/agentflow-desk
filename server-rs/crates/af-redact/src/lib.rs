@@ -4263,6 +4263,21 @@ mod tests {
                 true,
             ),
             ("token_colon_comma", "token:a,", 4_096, 8_192, false),
+            (
+                "escaped_dquote_flag",
+                "\"a \\\"--token=\\\\\\\"a,",
+                4_096,
+                8_192,
+                false,
+            ),
+            ("single_escape_flag", ",--token='\\''a", 4_096, 8_192, false),
+            (
+                "buildkit_single_escape_cmd_sub",
+                "[--secret id='\\''$(x'\\''",
+                4_096,
+                8_192,
+                true,
+            ),
         ] {
             let mid_in = piece.repeat(mid_reps);
             let large_in = piece.repeat(large_reps);
@@ -4544,6 +4559,52 @@ mod tests {
         let clean_input = "Normal architectural decision summary with no credentials.";
         let clean = RedactedText::try_from_clean(clean_input).expect("clean text accepted");
         assert_eq!(clean.as_str(), clean_input);
+
+        for (input, hidden, kept) in [
+            (
+                r#"bash -lc "mysql --password=\"&x9Kfoo7\" -e 1""#,
+                "x9Kfoo7",
+                r#"\" -e 1""#,
+            ),
+            (
+                r#"bash -lc "deploy --password=\" realSecret123\"""#,
+                "realSecret123",
+                r#"\"""#,
+            ),
+            (
+                r#"bash -lc "deploy --password \";Ab1secret\" && make""#,
+                "Ab1secret",
+                r#"\" && make""#,
+            ),
+            (
+                r#"sh -c "deploy --password \" realSecret123\"""#,
+                "realSecret123",
+                r#"\"""#,
+            ),
+            (
+                r"bash -lc 'mysql --password='\''&x9Kfoo7'\'' -e 1'",
+                "x9Kfoo7",
+                " -e 1'",
+            ),
+            (
+                r#"bash -lc 'mysql --password='"'"'&x9Kfoo7'"'"' -e 1'"#,
+                "x9Kfoo7",
+                " -e 1'",
+            ),
+            (
+                r#"{"command": "sh -c \"deploy --password mySecret123\" && echo \"ok\""}"#,
+                "mySecret123",
+                r#"\" && echo \"ok\""}"#,
+            ),
+        ] {
+            let shown = RedactedText::redact(input);
+            assert!(!shown.as_str().contains(hidden), "{}", shown.as_str());
+            assert!(shown.as_str().ends_with(kept), "{}", shown.as_str());
+            assert_eq!(
+                RedactedText::redact(shown.as_str()).as_str(),
+                shown.as_str()
+            );
+        }
 
         let token_budget_json =
             r#"{"command": "deploy --app AbCdEf1234567890", "max_output_tokens": 4096}"#;
