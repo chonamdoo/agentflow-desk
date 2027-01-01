@@ -267,7 +267,7 @@ fun RoomThreadScreen(
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
-    val memberBots = remember(room?.members, room?.memberDetails, installedBots) {
+    val memberBots = remember(room?.members, room?.memberDetails, installedBots, estopActive) {
         val memberIds = room?.members.orEmpty().ifEmpty {
             room?.memberDetails.orEmpty().map { it.botId }
         }
@@ -283,7 +283,7 @@ fun RoomThreadScreen(
                 displayName = installed?.displayName ?: detail?.displayName ?: id,
                 handle = installed?.slug?.takeIf { it.isNotBlank() } ?: id,
                 avatarSeed = BotIdentity.resolveSeed(installed?.identitySeed ?: detail?.avatarSeed, id),
-                characterState = installed?.characterState ?: BotCharacterState.IDLE,
+                characterState = roomMemberState(installed, detail?.state, estopActive),
                 providerModelBadge = detail?.providerModelBadge
                     ?: formatProviderModelBadge(installed?.provider, installed?.model),
                 isActiveMember = active,
@@ -833,6 +833,20 @@ internal data class RoomParticipantInfo(
     val isActiveMember: Boolean = true,
 )
 
+internal fun roomMemberState(
+    installed: BotSummary?,
+    detailState: String?,
+    estopActive: Boolean,
+): BotCharacterState {
+    val raw = detailState?.trim()?.lowercase()
+    return when {
+        estopActive || raw == "estopped" || installed?.characterState == BotCharacterState.ESTOPPED ||
+            installed?.stateRaw.equals("estopped", ignoreCase = true) -> BotCharacterState.ESTOPPED
+        raw == "paused" || raw == "archived" || raw == "disabled" || installed?.isPaused == true -> BotCharacterState.PAUSED
+        else -> installed?.characterState ?: BotCharacterState.IDLE
+    }
+}
+
 internal fun buildRoomProgressWorkingCard(
     progress: RoomProgressState,
     nowMs: Long,
@@ -963,7 +977,8 @@ private fun RoomHeaderSection(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 participants.forEach { member ->
-                    val isSpeaking = room.isRunning && room.turnOwner == member.botId
+                    val isSpeaking = room.isRunning && room.turnOwner == member.botId &&
+                        member.characterState != BotCharacterState.ESTOPPED && member.characterState != BotCharacterState.PAUSED
                     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
                     Row(
                         modifier = Modifier
@@ -2174,7 +2189,7 @@ private fun RoomEditorSheetBody(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        NaraBotFace(seed = bot.identitySeed, state = bot.characterState, size = AgentFlowComponentSize.avatarMd)
+                        BotAvatar(seed = bot.identitySeed, state = roomMemberState(bot, null, false), size = AgentFlowComponentSize.avatarMd)
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),

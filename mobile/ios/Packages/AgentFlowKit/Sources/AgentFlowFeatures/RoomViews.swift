@@ -155,7 +155,7 @@ public struct CreateRoomSheetView: View {
                                 let isSelected = selectedBotIds.contains(bot.id)
                                 NaraRow(
                                     title: bot.displayName,
-                                    subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                    subtitle: "\(bot.state.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
                                     trailingText: isSelected ? "선택됨" : nil,
                                     state: isSelected ? .selected : .normal,
                                     action: { toggleSelection(bot.id) }
@@ -368,7 +368,7 @@ public struct EditRoomMembersSheetView: View {
                             let isSelected = selectedBotIds.contains(bot.id)
                             NaraRow(
                                 title: bot.displayName,
-                                subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                subtitle: "\(bot.state.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
                                 trailingText: isSelected ? "선택됨" : nil,
                                 state: isSelected ? .selected : .normal,
                                 action: { toggleSelection(bot.id) }
@@ -2054,7 +2054,7 @@ public struct RoomDetailView: View {
     private func memberCharacterState(for member: RoomMemberDetail, in room: RoomSummary) -> BotCharacterState {
         let botState = botById[member.botId]?.state
         let rawState = member.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if botState == .estopped || rawState == "estopped" {
+        if estopActive || botState == .estopped || rawState == "estopped" {
             return .estopped
         }
         if botState == .paused || rawState == "paused" {

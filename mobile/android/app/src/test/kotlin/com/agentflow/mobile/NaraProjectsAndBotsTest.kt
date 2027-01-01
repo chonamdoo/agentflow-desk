@@ -19,6 +19,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalCursorBlinkEnabled
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -65,6 +67,7 @@ import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.RoomMemberDetail
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
@@ -468,6 +471,10 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
         compose.onNodeWithText("정산 봇").assertIsDisplayed()
         compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(1)
+        compose.onNode(
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, BotCharacterState.ESTOPPED.labelKo),
+            useUnmergedTree = true,
+        ).assertExists()
         compose.onNodeWithText("전체 봇 멈춤이 켜져 있습니다").assertIsDisplayed()
         compose.onNodeWithText("이 봇 멈추기").assertDoesNotExist()
         compose.onNodeWithText("삭제").assertDoesNotExist()
@@ -486,15 +493,16 @@ class NaraProjectsAndBotsTest {
             memberCount = 12,
             turnSeq = 1,
             maxHops = 4,
-            chainStatus = "idle",
-            state = "IDLE",
+            chainStatus = "running",
+            turnOwner = "b1",
+            memberDetails = listOf(RoomMemberDetail(botId = "b1", state = "estopped"), RoomMemberDetail(botId = "b12", state = "paused")),
             members = bots.map { it.botId },
         )
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 RoomThreadScreen(
                     state = RoomThreadUiState(roomId = "r1", room = room),
-                    installedBots = bots,
+                    installedBots = bots.dropLast(1).toImmutableList(),
                     scope = MobileScope.MOBILE_STANDARD.wire,
                     estopActive = false,
                     hostMode = HostMode.NORMAL,
@@ -512,6 +520,10 @@ class NaraProjectsAndBotsTest {
             }
         }
 
+        for (state in listOf(BotCharacterState.ESTOPPED, BotCharacterState.PAUSED)) {
+            compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, state.labelKo), useUnmergedTree = true)
+                .assertExists()
+        }
         compose.onAllNodesWithText("영상 편집 방").assertCountEquals(1)
         compose.onNodeWithContentDescription("멤버 편집").performClick()
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()

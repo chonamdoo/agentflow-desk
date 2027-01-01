@@ -81,17 +81,18 @@ public struct BotCatalogView: View {
                         VStack(spacing: AgentFlowSpace.u1) {
                             ForEach(bots.state.bots) { bot in
                                 let isDeleting = bots.state.deletingBotIds.contains(bot.id)
+                                let displayState = estopActive ? BotCharacterState.estopped : bot.state
                                 HStack(spacing: AgentFlowSpace.u2) {
                                     NaraRow(
                                         title: bot.displayName,
-                                        subtitle: "\(bot.state.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
-                                        state: bot.state == .estopped ? .failed : .normal
+                                        subtitle: "\(displayState.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
+                                        state: displayState == .estopped ? .failed : .normal
                                     ) {
                                         NaraRemoteBotFace(
                                             url: bot.avatarURL,
                                             seed: bot.id,
                                             preset: bot.resolvedAvatarPreset,
-                                            state: bot.state,
+                                            state: displayState,
                                             size: AgentFlowComponentSize.avatarMd,
                                             groundColor: palette.s1
                                         )

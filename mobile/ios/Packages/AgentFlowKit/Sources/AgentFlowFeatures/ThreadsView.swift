@@ -27,6 +27,7 @@ struct NaraBotFace: View {
     var state: BotCharacterState = .idle
     var size: CGFloat = AgentFlowComponentSize.avatarSm
     var groundColor: Color? = nil
+    var showPip = false
 
     var body: some View {
         let resolvedPreset = NaraBotFaceMapper.preset(for: seed, preset: preset)
@@ -36,7 +37,7 @@ struct NaraBotFace: View {
             state: state,
             size: size,
             groundColor: groundColor,
-            showPip: false
+            showPip: showPip
         )
     }
 }
@@ -64,7 +65,8 @@ struct NaraRemoteBotFace: View {
                         preset: preset,
                         state: state,
                         size: size,
-                        groundColor: groundColor
+                        groundColor: groundColor,
+                        showPip: state != .idle
                     )
                 }
             }
@@ -75,7 +77,8 @@ struct NaraRemoteBotFace: View {
                 preset: preset,
                 state: state,
                 size: size,
-                groundColor: groundColor
+                groundColor: groundColor,
+                showPip: state != .idle
             )
         }
     }
@@ -160,7 +163,7 @@ public struct ThreadsView: View {
             url: bot.avatarURL,
             seed: bot.id,
             preset: bot.resolvedAvatarPreset,
-            state: bot.state,
+            state: estopActive ? .estopped : bot.state,
             size: size,
             groundColor: palette.s1
         )
