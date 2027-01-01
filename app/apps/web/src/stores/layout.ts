@@ -97,6 +97,7 @@ interface LayoutState {
    */
   childThread: { sessionId: string; threadId: string; focusItemId?: string } | null;
   selectedFile: { sessionId: string; path: string; seq: number } | null;
+  fileFullScreen: boolean;
   sideChat: { parentSessionId: string; sessionId: string } | null;
   sideChatOnScreen: boolean;
   expandedProjects: Record<string, boolean>;
@@ -147,6 +148,7 @@ export const useLayoutStore = create<LayoutState>()(
       rightTab: "diff",
       childThread: null,
       selectedFile: null,
+      fileFullScreen: false,
       sideChat: null,
       sideChatOnScreen: false,
       expandedProjects: { "p-storefront": true, "p-billing": true },
@@ -192,8 +194,7 @@ export const useLayoutStore = create<LayoutState>()(
             activeRightSessionId: sessionId,
             rightSheetOpen: false,
             savedRightPanel: null,
-            rightTabSelectedForSessionId:
-              sessionId && s.pendingExternalRightTab ? sessionId : null,
+            rightTabSelectedForSessionId: sessionId && s.pendingExternalRightTab ? sessionId : null,
             pendingExternalRightTab: false,
           };
         }),
@@ -203,12 +204,18 @@ export const useLayoutStore = create<LayoutState>()(
           const next = open ?? !s.rightOpen;
           const targetSessionId = sessionId ?? s.activeRightSessionId ?? undefined;
           if (!targetSessionId) {
-            return { rightOpen: next, rightSheetOpen: next, savedRightPanel: null };
+            return {
+              rightOpen: next,
+              rightSheetOpen: next,
+              savedRightPanel: null,
+              ...(next ? { fileFullScreen: false } : {}),
+            };
           }
           return {
             rightOpen: next,
             rightSheetOpen: next,
             savedRightPanel: null,
+            ...(next ? { fileFullScreen: false } : {}),
             dismissedRightForSession: {
               ...s.dismissedRightForSession,
               [targetSessionId]: !next,
@@ -270,6 +277,7 @@ export const useLayoutStore = create<LayoutState>()(
           const targetSessionId = sessionId ?? s.activeRightSessionId ?? s.shellSessionId;
           return {
             rightTab: tab,
+            fileFullScreen: false,
             rightOpen: true,
             rightSheetOpen: true,
             savedRightPanel: null,
@@ -281,6 +289,7 @@ export const useLayoutStore = create<LayoutState>()(
       openFileInPanel: (sessionId, path) =>
         set((s) => ({
           selectedFile: { sessionId, path, seq: (s.selectedFile?.seq ?? 0) + 1 },
+          fileFullScreen: true,
           activeRightSessionId: sessionId,
           rightTab: "files",
           rightOpen: true,
@@ -342,6 +351,7 @@ export const useLayoutStore = create<LayoutState>()(
       partialize: ({
         childThread: _c,
         selectedFile: _sf,
+        fileFullScreen: _ffs,
         sideChat: _sc,
         sideChatOnScreen: _so,
         rightSheetOpen: _s,
