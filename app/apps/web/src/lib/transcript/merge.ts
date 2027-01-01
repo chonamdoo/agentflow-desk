@@ -27,9 +27,8 @@ function hasNewerTerminalTransition(have: TranscriptState, next: TranscriptState
   for (const [id, entry] of Object.entries(next.items)) {
     const existing = have.items[id];
     if (
-      isTerminalItemStatus(entry.item.status) &&
-      existing &&
-      existing.item.status === "in_progress"
+      !existing ||
+      (isTerminalItemStatus(entry.item.status) && existing.item.status === "in_progress")
     ) {
       return true;
     }
@@ -91,10 +90,12 @@ function sameLimitNotification(
 
 export function coversTranscript(have: TranscriptState, next: TranscriptState): boolean {
   const coverage = compareCoverage(have, next);
+  if (have.seq >= next.seq && hasNewerTerminalTransition(have, next)) {
+    return false;
+  }
   if (
     have.seq === next.seq &&
-    (hasNewerTerminalTransition(have, next) ||
-      hasSubagentControlChange(have, next) ||
+    (hasSubagentControlChange(have, next) ||
       !sameLimitResume(have.limitResume, next.limitResume) ||
       !sameLimitNotification(have.limitNotification, next.limitNotification))
   ) {

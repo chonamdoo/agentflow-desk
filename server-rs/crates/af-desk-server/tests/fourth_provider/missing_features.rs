@@ -1,4 +1,5 @@
 use af_desk_server::providers::SupportedProvider;
+use af_desk_server::providers::capability_gaps::{capability_gap_problems, closed_capabilities};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -7,6 +8,26 @@ use super::{Install, by, call, item};
 const LOCAL: SupportedProvider = SupportedProvider::SyntheticLocal;
 const WITH_LOGIN: SupportedProvider = SupportedProvider::Synthetic;
 const NO_LOGIN_COMMAND: &str = "Synthetic Local runs without a login command";
+const CAPABILITY_GAPS: &str = include_str!("../../../../../tools/provider-capability-gaps.txt");
+
+#[test]
+fn a_newly_registered_provider_must_name_an_issue_for_each_closed_capability() {
+    let gaps: Vec<String> = [WITH_LOGIN, LOCAL]
+        .into_iter()
+        .flat_map(|provider| {
+            closed_capabilities(provider)
+                .into_iter()
+                .map(move |capability| format!("{} {capability}", provider.id()))
+        })
+        .collect();
+    assert_eq!(capability_gap_problems(CAPABILITY_GAPS).len(), gaps.len());
+
+    let numbered: String = gaps.iter().map(|gap| format!("{gap} #1\n")).collect();
+    assert_eq!(
+        capability_gap_problems(&format!("{CAPABILITY_GAPS}{numbered}")),
+        Vec::<String>::new()
+    );
+}
 
 #[tokio::test]
 async fn a_provider_without_a_login_is_ready_once_installed_and_never_offers_a_login_command() {

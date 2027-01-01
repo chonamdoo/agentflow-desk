@@ -2,7 +2,7 @@ import { COMPLETION_CHECK_NOTICE, type ItemOf } from "@codeden/contracts";
 import { AlertCircle, CheckCircle2, CircleSlash, Clock } from "lucide-react";
 import { z } from "zod";
 import { useSessionUsage } from "@/components/usage/api";
-import { totalTokens } from "@/components/usage/format";
+import { resolveTotalsTokens } from "@/components/usage/format";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -206,7 +206,7 @@ function CompletionCheckCardBody({
         ? "Auto-turn usage (whole session): Unknown"
         : "이 대화의 자동 턴 전체 사용량: 모름";
     }
-    const tokens = totalTokens(checkUsage.totals);
+    const tokens = resolveTotalsTokens(checkUsage.totals);
     if (checkUsage.usageStatus === "partial") {
       return isEn
         ? `Auto-turn usage (whole session): ${tokens.toLocaleString()} tok (partial, ${checkUsage.unknownTurns} unknown)`
