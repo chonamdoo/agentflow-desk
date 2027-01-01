@@ -49,8 +49,13 @@ export function percent(fraction: number | null): string {
   return `${Math.round(p)}%`;
 }
 
-export function totalTokens(t: UsageTotals): number {
-  return t.inputTokens + t.outputTokens + t.cacheReadTokens + t.cacheWriteTokens;
+export function resolveTotalsTokens(t: UsageTotals): number {
+  return t.totalTokens ?? t.inputTokens + t.outputTokens + t.cacheReadTokens + t.cacheWriteTokens;
+}
+
+export function resolveOutputTokens(t: UsageTotals): number {
+  const otherTokens = t.inputTokens + t.cacheReadTokens + t.cacheWriteTokens;
+  return Math.max(t.outputTokens, resolveTotalsTokens(t) - otherTokens);
 }
 
 /** A subagent card's cost figure, "≈ $0.42" for estimates; null when nothing could be priced. */
