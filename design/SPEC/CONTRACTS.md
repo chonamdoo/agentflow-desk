@@ -1362,6 +1362,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
     { "op": "decide",       "decision": "…", "question": "…",
       "choices": [ { "label": "…", "argv": ["decision","answer","--worktree","…","…"] } ] } ],
   "waiting": { "kind": "none", "since": 0, "retry_at": null, "retries": 0, "argv": null },   // (M2) argv: kind 가 controller 일 때 그 단계를 돌릴 명령
+  "provider_block": null,                       // (afdesk/10+) decision 이 Blocked(ProviderUnavailable) 일 때만 { category, exhausted, retry_at, error_seq }
   "worker": { "provider": "…", "path": "managed", "model": null, "model_origin": "provider_default" },   // (afdesk/10) 기록이 없는 run 은 null
   "review": { "floor": "cross_provider", "required": 2, "max_parallel": 1, "independence": null,   // (afdesk/6) 리뷰 노드가 없는 run 은 null
               "slots": [ { "reviewer": "claude", "model_requested": "…", "model_observed": "…", "effort": "…", "verdict": "approve", "seq": 1 } ] } }
@@ -1396,11 +1397,18 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 
   `retries` = 가장 최근 `worker.turn_ended` 뒤의 `provider.error` 수. 재시도를 세는 원본은 이것이다(새 레코드를 두지 않는다). 몇 번에서 그만둘지는 호스트의 설정이다(B).
 
+- **`provider_block`.** `desired == "live"`이고 `intent_pending == false`이며 `next().decide()`가 `Blocked::ProviderUnavailable { category, retry_after, exhausted }`일 때만 객체 `{"category", "exhausted", "retry_at", "error_seq"}`를 출력하고, 그 밖에는 `null`이다. 기존 `waiting_on`, `waiting`, `card_state`는 바꾸지 않는다.
+  - `category`: `ProviderCategory` snake_case 문자열(`"auth"`, `"rate_limit"`, `"overloaded"` 등).
+  - `exhausted`: 영구 막힘(재시도 소진 또는 인증·모델 없음 등) 여부(`bool`). `false`는 일시 백오프다.
+  - `retry_at`: `exhausted == false`일 때 `waiting.retry_at`과 같은 규칙의 UTC epoch 초(또는 `null`). `exhausted == true`일 때는 `null`.
+  - `error_seq`: 가장 최근 `provider.error` 레코드의 `seq`(없으면 `null`).
+  - Desk는 `exhausted == true`일 때 원장(`ledger.jsonl`)을 직접 읽지 않고, `error_seq`에 해당하는 `review/<error_seq>.unavailable.json` 1개만 조상 심볼릭 링크 차단·`O_NOFOLLOW`·정규 파일·4096B 상한으로 읽어 한국어 진단 사유를 붙인다. 파일이 없거나 거절되면 `category` 기반 안전 폴백 문구를 표시한다. `card_state == "BLOCKED"`(abort-only)에서는 이 파일을 읽지 않고 기존 `attach_block`으로도 폴백하지 않는다.
+
 - **안정 필드와 진단 필드.** 호스트의 판단(붙이기·대기열·진행·공장 루프, INBOX, PM 요약)에 써도 되는 것은 안정 필드뿐이다. 진단 필드는 화면의 "자세히"에만 쓰고, 예고 없이 바뀔 수 있다. 단, `af`가 권위 있는 backoff deadline을 내보내기 전까지 `waiting.since`는 호스트 진행 루프의 `provider_backoff` 재시도 임시 폴백(`C-4`, `ADR-0002`; 사람 대기·예산 정지·보류·중단은 타이머로 재개하지 않는다)과 §20.3 `wait_overdue` 알림의 시간 계산에만 허용한다. 단위는 UTC epoch 초다. 커스텀 v2 YAML 조합 run도 `actions[].argv` 조립 금지·`AF_HUMAN_SURFACE=1` 표면 중립성(§7.2, §7.5)을 동일하게 유지하며, 커스텀 조합 식별·다이제스트 메타는 진단 필드에만 둔다(호스트 분기 입력 금지).
 
 | 안정 | 진단 |
 |---|---|
-| `card_state`, `desired`, `intent_pending`, `origin`, `request_id`, `run`, `attempt`(게이트가 낡은 값을 `stale_attempt`로 거른다), `title`, `provider`, `host`, `worktree`, `actions`, `waiting.kind`·`retry_at`·`retries`·`argv`, `review`(`afdesk/6`), `worker`(`afdesk/10`), `cleanup.pending`·`recovery`, `prs`, `scope.grade`, `capacity`, `control.hold`, `kit`, `project`, `requests[].state`·`refused`, `roles[].role` | `scope.leaves`·`frozen`·`root`, `lock`, `self`, `waiting.since`, `roles[].members`, `pause_request` |
+| `card_state`, `desired`, `intent_pending`, `origin`, `request_id`, `run`, `attempt`(게이트가 낡은 값을 `stale_attempt`로 거른다), `title`, `provider`, `host`, `worktree`, `actions`, `waiting.kind`·`retry_at`·`retries`·`argv`, `provider_block`, `review`(`afdesk/6`), `worker`(`afdesk/10`), `cleanup.pending`·`recovery`, `prs`, `scope.grade`, `capacity`, `control.hold`, `kit`, `project`, `requests[].state`·`refused`, `roles[].role` | `scope.leaves`·`frozen`·`root`, `lock`, `self`, `waiting.since`, `roles[].members`, `pause_request` |
 
 ## 20. 데스크톱의 저장 (M1)
 
@@ -5175,7 +5183,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `composition`(§18.4)은 `checks` 항목만 받는다. `human_choice`나 `human_approval` 항목에 `composition`이 있으면 `invalid_params`로 거절하고 쓰기 0이다. 이유에 그 항목의 `ref`와, 이 작업은 `af` run 없이 작업 세션에서 하므로 작업 흐름을 쓸 수 없다는 것을 적는다. 흐름 파일은 읽지 않는다. 계획을 수정할 때(`PATCH`)도 수정한 뒤의 항목에 같은 규칙을 적용한다.
 - `K`는 `completion`과 상관없이 항목 전체의 수다. 계획은 `K`와 상관없이 사람이 승인해야 시작한다. `checks` 항목은 하나뿐이어도 계획으로 내고 승인하고 시작할 수 있다(#5041). 등록, 목록, 수정, 승인이 같은 수 규칙을 쓴다. "둘 이상"은 `K=1`을 `start_session`이 바로 시작하던 때의 규칙이었다(`M2.md` C16). 그 길은 그대로 있다. `checks`가 아닌 항목이 하나뿐인 계획은 `plan_needs_two_tasks`로 거절한다. 그 일은 지금 대화에서 한다. 서버가 팀 명령으로 만든 작업(§54.10)은 하나여도 된다.
 - `dependsOn`은 없는 `ref`, 자기 자신, 순환이면 `invalid_dependency`다. 겹치는 파일 등으로 거절된 항목을 기다리는 항목은 `dependency_rejected`로 함께 거절한다.
-- `baseOid`는 `checks` 항목이 하나라도 있을 때만 필수다.
+- `baseOid`는 `checks` 항목이 있을 때 생략·`null`·빈 문자열·공백이면 대상 프로젝트 git 저장소의 현재 `HEAD` OID를 sterile git으로 자동 조회해 채운다. 비-git 저장소나 커밋 없는(unborn) `HEAD`이면 `invalid_base_oid`로 거절하고, 명시적 `baseOid` 검증과 `dirty_base` 거절을 유지한다.
 - 이 필드는 계획 본문에 들어가고 `plan_sha`에 포함된다. 승인 뒤 바뀌면 다시 승인받는다.
 - 승인한 계획의 작업은 앞 작업이 모두 완료됐고, 자리가 있고, 멈추지 않았을 때 시작한다. 그 전에는 `approved`로 기다린다. 하나가 실패하거나 멈춰도 나머지를 닫지 않는다. 흐름의 분명한 거절(`composition_`으로 시작하는 코드)일 때만 예외다(아래 항목).
 - 흐름이 든 `checks` 작업은 시작하기 직전에 흐름 파일의 `sha256`을 다시 확인한다. 다르면 `composition_changed`이고 `af start`는 0회다. 이 코드와 `composition_`으로 시작하는 다른 거절은 그 작업을 `failed`(`start_failed`)로 끝내고 스스로 다시 시작하지 않는다. 그 작업을 직접 또는 거쳐서 기다리는, 아직 시작하지 않은 작업도 함께 `failed`(`withdrawn`)로 끝내 파일 자리를 놓는다. 나머지 작업은 그대로 둔다. 검사를 끝내지 못했으면(`workflow_check_unavailable`, §18.4) 어느 작업도 닫지 않고 기다린다.
@@ -5351,7 +5359,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `inbox` | `확인`(INBOX) |
 | `null` | 없음. `activity`에 적힌 대로 고친다 |
 
-승인 전에도 같은 이유를 보인다. `checks` 작업이 있는 `proposed` 계획은 `plan_slices`의 답과 `GET /api/projects/:id/swarm/batches`, `GET …/batches/:batchId`에 `warnings: [{"code","message","unblock"}]`을 담는다. `code`는 `worker_permission`과 `reviewers_missing`(`af doctor`의 `host.reviewers` 경고)이다. 경고는 승인을 막지 않는다. 검토자 수를 낮추지 않는다. `af doctor`는 호스트와 프로젝트마다 60초에 한 번만 읽는다. 답은 3초까지만 기다린다. 요청 하나에 계획이 여러 개여도 한 번만 확인하고 그 결과를 함께 쓴다. 더 늦으면 이번 답에는 넣지 않고, 읽기는 30초까지 이어서 다음 답에 넣는다.
+승인 전에도 같은 이유를 보인다. `checks` 작업이 있는 `proposed` 계획은 `plan_slices`의 답과 `GET /api/projects/:id/swarm/batches`, `GET …/batches/:batchId`에 `warnings: [{"code","message","unblock"}]`을 담는다. `code`는 `worker_permission`, `reviewers_missing`(`af doctor`의 `host.reviewers` 경고), `reviewer_auth_missing`(`af doctor`의 `host.reviewer_auth` 안내, `unblock: null`, 비밀 값·홈 경로 마스킹 적용)이다. 경고는 승인을 막지 않는다. 검토자 수를 낮추지 않는다. `af doctor`는 호스트와 프로젝트마다 60초에 한 번만 읽는다. 답은 3초까지만 기다린다. 요청 하나에 계획이 여러 개여도 한 번만 확인하고 그 결과를 함께 쓴다. 더 늦으면 이번 답에는 넣지 않고, 읽기는 30초까지 이어서 다음 답에 넣는다.
 
 작업 하나를 읽으면 `{"task":<위 목록의 한 줄>,"request":<요청 또는 null>,"result":<결과 또는 null>}`가 온다. `request`는 그 줄의 `request`에 `content`를 더한 것이다. 열린 요청이 없으면 `null`이다. `content`의 모양은 `request.type`이 정한다.
 

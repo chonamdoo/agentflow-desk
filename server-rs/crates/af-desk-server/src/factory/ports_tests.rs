@@ -220,6 +220,7 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
                 waiting: WaitingKind::None,
                 card_state: "PR_OPEN".to_string(),
                 done_sha: DoneSha::Unknown,
+                provider_block: None,
             }],
             requests: Vec::new(),
             prs: vec![BoardPrEntry {
@@ -360,6 +361,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         waiting: WaitingKind::None,
         card_state: "CANCELLED".to_string(),
         done_sha: DoneSha::Unknown,
+        provider_block: None,
     };
     let run_live = BoardRunEntry {
         provider: None,
@@ -370,6 +372,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         waiting: WaitingKind::None,
         card_state: "WORKING".to_string(),
         done_sha: DoneSha::Unknown,
+        provider_block: None,
     };
     let run_done = BoardRunEntry {
         provider: None,
@@ -380,6 +383,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         waiting: WaitingKind::None,
         card_state: "READY_TO_MERGE".to_string(),
         done_sha: DoneSha::Unknown,
+        provider_block: None,
     };
     let run_done_older = BoardRunEntry {
         provider: None,
@@ -390,6 +394,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         waiting: WaitingKind::None,
         card_state: "CANCELLED".to_string(),
         done_sha: DoneSha::Unknown,
+        provider_block: None,
     };
 
     let board = BoardSnapshot {
@@ -459,6 +464,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         waiting: WaitingKind::None,
         card_state: "BLOCKED".to_string(),
         done_sha: DoneSha::Unknown,
+        provider_block: None,
     };
     let board_unknown_vs_aborted = BoardSnapshot {
         runs: vec![run_unknown, run_aborted],
@@ -2489,6 +2495,7 @@ fn board_snapshot_origin_and_request_helpers_isolate_live_done_and_queued() {
                 waiting: WaitingKind::None,
                 card_state: "CANCELLED".to_string(),
                 done_sha: DoneSha::Unknown,
+                provider_block: None,
             },
             BoardRunEntry {
                 provider: None,
@@ -2499,6 +2506,7 @@ fn board_snapshot_origin_and_request_helpers_isolate_live_done_and_queued() {
                 waiting: WaitingKind::None,
                 card_state: "WORKING".to_string(),
                 done_sha: DoneSha::Unknown,
+                provider_block: None,
             },
             BoardRunEntry {
                 provider: None,
@@ -2509,6 +2517,7 @@ fn board_snapshot_origin_and_request_helpers_isolate_live_done_and_queued() {
                 waiting: WaitingKind::None,
                 card_state: "READY_TO_MERGE".to_string(),
                 done_sha: DoneSha::Unknown,
+                provider_block: None,
             },
         ],
         requests: vec![

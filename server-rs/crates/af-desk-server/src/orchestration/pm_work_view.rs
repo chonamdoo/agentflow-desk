@@ -21,11 +21,11 @@ const MAX_DIRECT_CHARS: usize = 2_000;
 pub const PROVIDER_MCP_UNSUPPORTED: &str = "provider_mcp_unsupported";
 const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면 PM에게 새 계획을 내 달라고 하고 승인해 주세요.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStatus {
     Running,
     NeedsYou,
-    Blocked,
+    Blocked(Option<WorkBlock>),
     Unknown,
     Failed,
     Refused,
@@ -34,12 +34,23 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
-    fn over_reason(self) -> Option<&'static str> {
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Self::Blocked(_))
+    }
+
+    pub fn block(&self) -> Option<&WorkBlock> {
+        match self {
+            Self::Blocked(Some(block)) => Some(block),
+            _ => None,
+        }
+    }
+
+    fn over_reason(&self) -> Option<&'static str> {
         match self {
             Self::Failed => Some("run_failed"),
             Self::Refused => Some("start_failed"),
             Self::Cancelled => Some("cancelled"),
-            Self::Running | Self::NeedsYou | Self::Blocked | Self::Unknown | Self::Done => None,
+            Self::Running | Self::NeedsYou | Self::Blocked(_) | Self::Unknown | Self::Done => None,
         }
     }
 }
@@ -68,7 +79,6 @@ pub struct RunFacts {
     pub changed_files: Option<usize>,
     pub activity: Option<String>,
     pub ended_at: Option<String>,
-    pub block: Option<WorkBlock>,
 }
 
 pub struct WorkSnapshot {
@@ -191,6 +201,7 @@ impl WorkSnapshot {
     fn block(&self, task: &PmWorkTask, standing: &Standing) -> Option<&WorkBlock> {
         self.blocks
             .get(&task.slice.slice_id)
+            .or_else(|| self.run(task).and_then(|run| run.status.block()))
             .filter(|block| standing.is(WorkStatus::NeedsReview, block.reason))
     }
 
@@ -424,9 +435,7 @@ impl WorkSnapshot {
         !self.provider_refusals.contains_key(&task.slice.slice_id)
             && !self.is_mcp_unsupported(task)
             && !self.lacks_session_mcp(task)
-            && self
-                .run(task)
-                .is_none_or(|run| run.status != RunStatus::Blocked)
+            && !self.run(task).is_some_and(|run| run.status.is_blocked())
             && self.is_unfinished(task)
             && !self.estop
             && self.missing_full_result_refs(task).is_empty()
@@ -481,7 +490,7 @@ impl WorkSnapshot {
     }
 
     fn run_standing(&self, task: &PmWorkTask) -> Standing {
-        match (task.slice.state, self.run(task).map(|run| run.status)) {
+        match (task.slice.state, self.run(task).map(|run| &run.status)) {
             (SliceState::Approved, _) => match self.provider_refusals.get(&task.slice.slice_id) {
                 Some(refusal) => Standing::new(WorkStatus::Paused, &refusal.code),
                 None => self.queued(task),
@@ -489,10 +498,12 @@ impl WorkSnapshot {
             (_, Some(RunStatus::NeedsYou)) => {
                 Standing::new(WorkStatus::NeedsReview, "run_needs_you")
             }
-            (_, Some(RunStatus::Blocked)) => match self.blocks.get(&task.slice.slice_id) {
-                Some(block) => Standing::new(WorkStatus::NeedsReview, block.reason),
-                None => Standing::new(WorkStatus::NeedsReview, "run_blocked"),
-            },
+            (_, Some(RunStatus::Blocked(Some(block)))) => {
+                Standing::new(WorkStatus::NeedsReview, block.reason)
+            }
+            (_, Some(RunStatus::Blocked(None))) => {
+                Standing::new(WorkStatus::NeedsReview, "run_blocked")
+            }
             (_, Some(RunStatus::Unknown)) | (SliceState::Unknown, None) => {
                 Standing::new(WorkStatus::NeedsReview, "start_unknown")
             }
@@ -589,6 +600,7 @@ impl WorkSnapshot {
         let unfinished = self.is_unfinished(task);
         let can_pause = unfinished
             && !self.provider_refusals.contains_key(&task.slice.slice_id)
+            && !self.run(task).is_some_and(|run| run.status.is_blocked())
             && !matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
             && !standing.is(WorkStatus::NeedsReview, "no_result")
             && !standing.is(WorkStatus::NeedsReview, PROVIDER_MCP_UNSUPPORTED)

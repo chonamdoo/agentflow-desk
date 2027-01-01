@@ -519,11 +519,9 @@ pub fn parse_af_status_board_for_run(
             let waiting_on = non_empty_json_str(run_obj, &["waiting_on", "waitingOn"])
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
-            let waiting_kind = run_obj
-                .get("waiting")
-                .and_then(|waiting| non_empty_json_str(waiting, &["kind"]))
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
+            let provider_block_exhausted =
+                crate::features::af_cli::attach_plan::parse_provider_block(run_obj)
+                    .is_some_and(|block| block.exhausted);
             let branch = non_empty_json_str(run_obj, &["branch", "branchName", "branch_name"])
                 .map(ToString::to_string);
             let worktree =
@@ -553,9 +551,7 @@ pub fn parse_af_status_board_for_run(
                     worktree,
                 });
             }
-            if (!waiting_on.is_empty() && waiting_on != "none")
-                || waiting_kind == "provider_unavailable"
-            {
+            if (!waiting_on.is_empty() && waiting_on != "none") || provider_block_exhausted {
                 return Some(PolledAfRunStatus::NeedsYou);
             }
             return Some(PolledAfRunStatus::Running);
@@ -4700,6 +4696,46 @@ mod tests {
         assert_eq!(
             parse_af_status_board_for_run(&second, "af-run-1", "req-1", "repo-1"),
             None
+        );
+        let perm = json!({
+            "run": "af-run-1",
+            "desired": "live",
+            "waiting_on": "none",
+            "provider_block": {
+                "category": "auth",
+                "exhausted": true,
+                "retry_at": null,
+                "error_seq": 42
+            }
+        });
+        assert_eq!(
+            parse_af_status_board_for_run(
+                &board_json("repo-1", perm),
+                "af-run-1",
+                "req-1",
+                "repo-1"
+            ),
+            Some(PolledAfRunStatus::NeedsYou)
+        );
+        let temp = json!({
+            "run": "af-run-1",
+            "desired": "live",
+            "waiting_on": "none",
+            "provider_block": {
+                "category": "rate_limit",
+                "exhausted": false,
+                "retry_at": 1234,
+                "error_seq": 43
+            }
+        });
+        assert_eq!(
+            parse_af_status_board_for_run(
+                &board_json("repo-1", temp),
+                "af-run-1",
+                "req-1",
+                "repo-1"
+            ),
+            Some(PolledAfRunStatus::Running)
         );
     }
 

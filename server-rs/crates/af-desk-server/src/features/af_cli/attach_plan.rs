@@ -53,6 +53,35 @@ pub struct BoardCard {
     pub exec_args: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderBlock {
+    pub category: String,
+    pub exhausted: bool,
+    #[serde(default)]
+    pub retry_at: Option<u64>,
+    #[serde(default)]
+    pub error_seq: Option<u64>,
+}
+
+pub fn parse_provider_block(val: &Value) -> Option<ProviderBlock> {
+    let obj = val.get("provider_block")?.as_object()?;
+    let category = obj
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let exhausted = obj.get("exhausted").and_then(Value::as_bool)?;
+    let retry_at = obj.get("retry_at").and_then(Value::as_u64);
+    let error_seq = obj.get("error_seq").and_then(Value::as_u64);
+    Some(ProviderBlock {
+        category,
+        exhausted,
+        retry_at,
+        error_seq,
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardRun {
     pub run: String,
@@ -66,8 +95,8 @@ pub struct BoardRun {
     pub worktree: Option<String>,
     pub attempt_task: Option<String>,
     pub attempt_n: u64,
-    pub waiting_on: Option<String>,
     pub waiting_kind: Option<String>,
+    pub provider_block: Option<ProviderBlock>,
     pub exec_args: Option<Vec<String>>,
     pub worker_path: Option<WorkerPath>,
 }
@@ -317,7 +346,6 @@ fn parse_card(val: &Value) -> Option<BoardCard> {
 fn parse_run(val: &Value) -> Option<BoardRun> {
     let run = non_empty_str(val, "run")?;
     let (attempt_task, attempt_n) = parse_attempt(val.get("attempt"));
-    let waiting_on = non_empty_str(val, "waiting_on");
     let waiting_kind = val
         .get("waiting")
         .and_then(|w| w.get("kind"))
@@ -325,6 +353,7 @@ fn parse_run(val: &Value) -> Option<BoardRun> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let provider_block = parse_provider_block(val);
     Some(BoardRun {
         run,
         origin: non_empty_str(val, "origin"),
@@ -340,8 +369,8 @@ fn parse_run(val: &Value) -> Option<BoardRun> {
         worktree: non_empty_str(val, "worktree"),
         attempt_task,
         attempt_n,
-        waiting_on,
         waiting_kind,
+        provider_block,
         exec_args: string_vec_field(val, "exec_args"),
         worker_path: parse_worker_path(val),
     })
@@ -517,13 +546,9 @@ pub fn plan_attach(
             }
 
             if run_row
-                .waiting_on
-                .as_deref()
-                .is_some_and(|w| w.eq_ignore_ascii_case("provider"))
-                || run_row
-                    .waiting_kind
-                    .as_deref()
-                    .is_some_and(|w| w.eq_ignore_ascii_case("provider_unavailable"))
+                .provider_block
+                .as_ref()
+                .is_some_and(|block| block.exhausted)
             {
                 decisions.push(skip(AttachSkipReason::NotIdle));
                 continue;
@@ -1127,5 +1152,61 @@ mod tests {
             Some(AttachSkipReason::SuppressedKillSwitch)
         );
         assert_eq!(attach_suppressed(Some("bot:b1"), "p2", &local), None);
+    }
+
+    #[test]
+    fn plan_attach_skips_exhausted_provider_block_but_not_transient() {
+        let mut local = LocalAttachState::default();
+        local.existing_worktrees.insert("/wt/perm".to_string());
+        local.existing_worktrees.insert("/wt/temp".to_string());
+        let mut perm = sample_run(
+            "perm",
+            Some(HOST_A),
+            "claude",
+            &["--permission-mode", "auto"],
+        );
+        perm.provider_block = Some(ProviderBlock {
+            category: "auth".to_string(),
+            exhausted: true,
+            retry_at: None,
+            error_seq: Some(42),
+        });
+        let mut temp = sample_run(
+            "temp",
+            Some(HOST_A),
+            "claude",
+            &["--permission-mode", "auto"],
+        );
+        temp.provider_block = Some(ProviderBlock {
+            category: "rate_limit".to_string(),
+            exhausted: false,
+            retry_at: Some(9_999),
+            error_seq: Some(43),
+        });
+        let board = BoardSnapshot {
+            projects: vec![BoardProject {
+                id: "p1".to_string(),
+                path: Some("/p1".to_string()),
+                cards: vec![
+                    sample_card("card:perm", "IDLE", Some(HOST_A), Some("perm")),
+                    sample_card("card:temp", "IDLE", Some(HOST_A), Some("temp")),
+                ],
+                runs: vec![perm, temp],
+                requests: vec![],
+            }],
+        };
+        let decisions = plan_attach(&board, HOST_A, &local, 1_000);
+        assert!(matches!(
+            &decisions[0],
+            AttachDecision::Skip {
+                run: Some(run),
+                reason: AttachSkipReason::NotIdle,
+                ..
+            } if run == "perm"
+        ));
+        assert!(matches!(
+            &decisions[1],
+            AttachDecision::Attach(target) if target.run == "temp"
+        ));
     }
 }

@@ -14,7 +14,7 @@ use tokio::sync::{OnceCell, watch};
 use super::pm_mcp::PmPlanSlice;
 use super::pm_runtime::check_providers;
 use crate::features::af_cli::attach_plan::{
-    AttachSkipReason, exec_args_has_non_interactive_permission,
+    AttachSkipReason, ProviderBlock, exec_args_has_non_interactive_permission,
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, WorkerAutonomyPreset, invoke_af_with_options,
@@ -412,13 +412,25 @@ pub fn review_unavailable_block(diagnosis: &ReviewUnavailableDiagnosis) -> WorkB
     }
 }
 
-pub fn provider_unavailable_block(detail: Option<&str>) -> WorkBlock {
-    let text = match detail.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(detail) => format!(
-            "제공자를 사용할 수 없어 실행이 막혔어요: {}",
-            redact_diagnostic_text(detail)
+pub fn provider_block_to_work_block(
+    block: &ProviderBlock,
+    diagnosis: Option<&ReviewUnavailableDiagnosis>,
+) -> WorkBlock {
+    if let Some(diag) = diagnosis {
+        return review_unavailable_block(diag);
+    }
+    let text = match block.category.as_str() {
+        "auth" => {
+            "제공자 또는 리뷰어 인증이 필요해요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행되므로, 별도 환경 변수나 인증 정보를 설정해 주세요."
+                .to_string()
+        }
+        "model_not_found" => {
+            "지정한 모델을 찾을 수 없어 실행이 막혔어요. 모델 설정을 확인해 주세요.".to_string()
+        }
+        other => format!(
+            "제공자를 사용할 수 없어 실행이 막혔어요({}). 인증 상태와 실행 환경을 확인해 주세요.",
+            redact_diagnostic_text(other)
         ),
-        None => "제공자 또는 리뷰어를 사용할 수 없어 실행이 막혔어요. 인증 상태와 실행 환경을 확인해 주세요.".to_string(),
     };
     WorkBlock {
         reason: RUN_BLOCKED,
@@ -427,28 +439,16 @@ pub fn provider_unavailable_block(detail: Option<&str>) -> WorkBlock {
     }
 }
 
-pub fn read_latest_review_unavailable(
-    project_root: &Path,
+pub fn read_review_unavailable_by_seq(
+    common: &Path,
     run_id: &str,
+    error_seq: u64,
 ) -> Option<ReviewUnavailableDiagnosis> {
     if !is_safe_run_id(run_id) {
         return None;
     }
-    let common = resolve_git_common_dir(project_root)?;
-    let review_dir = checked_real_dir_chain(&common, &["agent-flow", "runs", run_id, "review"])?;
-    let mut seqs: Vec<u64> = std::fs::read_dir(&review_dir)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let text = name.to_str()?;
-            text.strip_suffix(".unavailable.json")?.parse::<u64>().ok()
-        })
-        .collect();
-    seqs.sort_unstable();
-    seqs.reverse();
-    let seq = seqs.into_iter().next()?;
-    let name = format!("{seq}.unavailable.json");
+    let review_dir = checked_real_dir_chain(common, &["agent-flow", "runs", run_id, "review"])?;
+    let name = format!("{error_seq}.unavailable.json");
     let bytes = read_regular_file_bounded(&review_dir.join(name), MAX_UNAVAILABLE_BYTES as u64)?;
     serde_json::from_slice::<ReviewUnavailableDiagnosis>(&bytes).ok()
 }
@@ -457,37 +457,19 @@ fn is_safe_run_id(run_id: &str) -> bool {
     !run_id.is_empty() && run_id != "." && run_id != ".." && !run_id.contains(['/', '\\', '\0'])
 }
 
-fn resolve_git_common_dir(project_root: &Path) -> Option<PathBuf> {
-    let out = crate::git_env::git_std_command()
-        .current_dir(project_root)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8(out.stdout).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let candidate = PathBuf::from(trimmed);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        project_root.join(candidate)
-    };
-    std::fs::canonicalize(resolved).ok()
-}
-
 fn checked_real_dir_chain(base: &Path, parts: &[&str]) -> Option<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let mut current = base.to_path_buf();
+    let base_meta = std::fs::symlink_metadata(&current).ok()?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return None;
+    }
     for part in parts {
         current.push(part);
-        let meta = std::fs::symlink_metadata(&current).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return None;
-        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let _dir = opts.open(&current).ok()?;
     }
     Some(current)
 }

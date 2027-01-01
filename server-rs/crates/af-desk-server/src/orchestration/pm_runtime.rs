@@ -29,8 +29,8 @@ use super::pm_mcp::{
 };
 use super::pm_spec;
 use super::pm_work_block::{
-    PlanWarnings, provider_unavailable_block, read_latest_review_unavailable,
-    review_unavailable_block,
+    PlanWarnings, ReviewUnavailableDiagnosis, provider_block_to_work_block,
+    read_review_unavailable_by_seq,
 };
 use super::pm_work_plan::{
     PmWorkFields, check_dependencies, check_task_count, new_work_task, stored_slice_json,
@@ -66,7 +66,8 @@ use crate::readonly_brief_mcp::BoxBackendFuture;
 use crate::session_runner::PmTurnHandle;
 use crate::session_state::SessionRuntimeState;
 use crate::swarm_scope_core::{
-    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_head_oid_with_timeout,
+    CandidateSliceScope, DEFAULT_STERILE_GIT_TIMEOUT, resolve_git_common_dir_with_timeout,
+    resolve_head_oid_with_timeout,
 };
 pub use crate::turn_wake::GLOBAL_ROLE_PROJECT;
 pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
@@ -1157,7 +1158,19 @@ pub async fn read_run_facts(
     )
     .await
     .map_err(db_error)?;
-    Ok(slices
+    enum BoardRunOutcome {
+        Done,
+        Failed,
+        Refused,
+        Cancelled,
+        BlockedAbortOnly,
+        BlockedProvider(crate::features::af_cli::attach_plan::ProviderBlock),
+        NeedsYou,
+        Unknown,
+        Running,
+    }
+
+    let prepared: Vec<_> = slices
         .iter()
         .filter(|slice| matches!(slice.state, SliceState::Submitted | SliceState::Unknown))
         .map(|slice| {
@@ -1167,27 +1180,16 @@ pub async fn read_run_facts(
                 SliceBoardMatch::ConfirmedRun { run_id, run, .. } => (Some(run_id.clone()), *run),
                 _ => (slice.af_run_id.clone(), None),
             };
-            let is_blocked = match &evidence {
+            let card_blocked = match &evidence {
                 SliceBoardMatch::ConfirmedRun { run, card, .. } => run
                     .and_then(|run| run.card_state.as_deref())
                     .or_else(|| card.map(|card| card.card_state.as_str()))
                     .is_some_and(|state| state.eq_ignore_ascii_case("blocked")),
                 _ => false,
             };
-            let is_provider_unavailable = run.is_some_and(|run| {
-                run.waiting_on
-                    .as_deref()
-                    .is_some_and(|waiting| waiting.eq_ignore_ascii_case("provider"))
-                    || run
-                        .waiting_kind
-                        .as_deref()
-                        .is_some_and(|kind| kind.eq_ignore_ascii_case("provider_unavailable"))
-            });
-            let is_provider_backoff = run.is_some_and(|run| {
-                run.waiting_kind
-                    .as_deref()
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("provider_backoff"))
-            });
+            let exhausted_provider_block = run
+                .and_then(|run| run.provider_block.clone())
+                .filter(|block| block.exhausted);
             let waits_for_person = run.is_some_and(|run| {
                 run.waiting_kind
                     .as_deref()
@@ -1216,53 +1218,105 @@ pub async fn read_run_facts(
             });
             let refusal = board_refusal(&board, project_id, slice);
             let refused = refusal.is_some();
-            let is_terminal = matches!(status, "done" | "merged" | "failed" | "cancelled");
-            let inspect_review_diag =
-                !is_terminal && (is_provider_unavailable || is_provider_backoff || is_blocked);
-            let review_block = if inspect_review_diag {
-                run_id
-                    .as_deref()
-                    .and_then(|rid| read_latest_review_unavailable(&root, rid))
-                    .map(|diag| review_unavailable_block(&diag))
-            } else {
-                None
+            let outcome = match status {
+                "done" | "merged" => BoardRunOutcome::Done,
+                "failed" => BoardRunOutcome::Failed,
+                "cancelled" if refused => BoardRunOutcome::Refused,
+                "cancelled" => BoardRunOutcome::Cancelled,
+                _ if card_blocked => BoardRunOutcome::BlockedAbortOnly,
+                _ if let Some(block) = exhausted_provider_block => {
+                    BoardRunOutcome::BlockedProvider(block)
+                }
+                _ if waits_for_person => BoardRunOutcome::NeedsYou,
+                _ if run.is_none() && refused => BoardRunOutcome::Refused,
+                "unknown" => BoardRunOutcome::Unknown,
+                _ => BoardRunOutcome::Running,
             };
-            let block = if !is_terminal {
-                review_block
-                    .or_else(|| is_provider_unavailable.then(|| provider_unavailable_block(None)))
-            } else {
-                None
+            let changed_files = run_id
+                .as_ref()
+                .and_then(|run_id| scope.dirty_by_run.get(run_id))
+                .map(Vec::len);
+            let activity = run.and_then(|run| run.attempt_task.clone());
+            let ended_at = run.and_then(|run| run.completed_at.clone());
+            let evidence_state = match run_id.clone() {
+                Some(rid) => RunEvidence::Found(rid),
+                None if has_no_run(&board, project_id, slice) => RunEvidence::Absent { refusal },
+                None => RunEvidence::Unclear,
             };
-            let facts = RunFacts {
-                status: match status {
-                    "done" | "merged" => RunStatus::Done,
-                    "failed" => RunStatus::Failed,
-                    "cancelled" if refused => RunStatus::Refused,
-                    "cancelled" => RunStatus::Cancelled,
-                    _ if is_blocked || block.is_some() => RunStatus::Blocked,
-                    _ if waits_for_person => RunStatus::NeedsYou,
-                    _ if run.is_none() && refused => RunStatus::Refused,
-                    "unknown" => RunStatus::Unknown,
-                    _ => RunStatus::Running,
-                },
+            (
+                slice.slice_id.clone(),
+                run_id,
+                outcome,
                 board_paused,
-                changed_files: run_id
-                    .as_ref()
-                    .and_then(|run_id| scope.dirty_by_run.get(run_id))
-                    .map(Vec::len),
-                activity: run.and_then(|run| run.attempt_task.clone()),
-                ended_at: run.and_then(|run| run.completed_at.clone()),
-                evidence: match run_id {
-                    Some(run_id) => RunEvidence::Found(run_id),
-                    None if has_no_run(&board, project_id, slice) => {
-                        RunEvidence::Absent { refusal }
-                    }
-                    None => RunEvidence::Unclear,
-                },
-                block,
-            };
-            (slice.slice_id.clone(), facts)
+                changed_files,
+                activity,
+                ended_at,
+                evidence_state,
+            )
         })
+        .collect();
+
+    let diag_targets: Vec<(String, String, u64)> = prepared
+        .iter()
+        .filter_map(|(slice_id, run_id, outcome, ..)| match outcome {
+            BoardRunOutcome::BlockedProvider(block) => {
+                Some((slice_id.clone(), run_id.clone()?, block.error_seq?))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let diagnoses: HashMap<String, ReviewUnavailableDiagnosis> = if diag_targets.is_empty() {
+        HashMap::new()
+    } else {
+        let project_root = root.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(common) =
+                resolve_git_common_dir_with_timeout(&project_root, DEFAULT_STERILE_GIT_TIMEOUT)
+            else {
+                return HashMap::new();
+            };
+            let mut found = HashMap::new();
+            for (slice_id, rid, seq) in diag_targets {
+                if let Some(diag) = read_review_unavailable_by_seq(&common, &rid, seq) {
+                    found.insert(slice_id, diag);
+                }
+            }
+            found
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    Ok(prepared
+        .into_iter()
+        .map(
+            |(slice_id, _, outcome, board_paused, changed_files, activity, ended_at, evidence)| {
+                let status = match outcome {
+                    BoardRunOutcome::Done => RunStatus::Done,
+                    BoardRunOutcome::Failed => RunStatus::Failed,
+                    BoardRunOutcome::Refused => RunStatus::Refused,
+                    BoardRunOutcome::Cancelled => RunStatus::Cancelled,
+                    BoardRunOutcome::BlockedAbortOnly => RunStatus::Blocked(None),
+                    BoardRunOutcome::BlockedProvider(block) => {
+                        let diag = diagnoses.get(&slice_id);
+                        RunStatus::Blocked(Some(provider_block_to_work_block(&block, diag)))
+                    }
+                    BoardRunOutcome::NeedsYou => RunStatus::NeedsYou,
+                    BoardRunOutcome::Unknown => RunStatus::Unknown,
+                    BoardRunOutcome::Running => RunStatus::Running,
+                };
+                let facts = RunFacts {
+                    status,
+                    board_paused,
+                    evidence,
+                    changed_files,
+                    activity,
+                    ended_at,
+                };
+                (slice_id, facts)
+            },
+        )
         .collect())
 }
 

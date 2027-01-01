@@ -258,6 +258,8 @@ pub struct BoardRunEntry {
     pub done_sha: DoneSha,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub provider_block: Option<crate::features::af_cli::attach_plan::ProviderBlock>,
 }
 
 impl BoardRunEntry {

@@ -735,7 +735,12 @@ pub fn pm_tool_definitions() -> Vec<Value> {
         ToolAnnotations::local_write(false),
         object_schema(
             json!({
-                "baseOid": string_schema("Base commit OID. Optional: when omitted or blank, the project repository's current HEAD commit is resolved automatically.", 64),
+                "baseOid": {
+                    "type": ["string", "null"],
+                    "description": "Base commit OID. Optional: when omitted, null, or blank, the project repository's current HEAD commit is resolved automatically.",
+                    "minLength": 0,
+                    "maxLength": 64,
+                },
                 "planId": string_schema("Optional existing unconsumed plan id to revise in place.", MAX_ID_LEN),
                 "expectedPlanSha": string_schema("Optional current plan sha for CAS when revising an existing plan.", 64),
                 "slices": {

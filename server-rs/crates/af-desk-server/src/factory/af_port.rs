@@ -611,6 +611,7 @@ pub fn parse_board_snapshot(stdout: &str) -> Result<BoardSnapshot, PortError> {
             waiting,
             card_state: card_state.to_string(),
             done_sha: DoneSha::Unknown,
+            provider_block: crate::features::af_cli::attach_plan::parse_provider_block(item),
         });
     }
 
