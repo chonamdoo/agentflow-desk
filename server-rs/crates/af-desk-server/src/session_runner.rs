@@ -9802,7 +9802,8 @@ async fn run_gated_session_turn_attempt(
             .ok()
             .flatten()
     };
-    let known_secrets = KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await;
+    let known_secrets =
+        Arc::new(KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await);
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
             &ctx.state.subagent_control,
@@ -9813,7 +9814,7 @@ async fn run_gated_session_turn_attempt(
             ctx.turn_id,
             session_project_id,
         );
-    let tool_calls = LiveToolCalls::new(cli.cwd.clone(), known_secrets);
+    let tool_calls = LiveToolCalls::new(cli.cwd.clone(), Arc::clone(&known_secrets));
     #[cfg(any(test, feature = "test-support"))]
     let tool_calls = match ctx.state.running_output_interval() {
         Some(interval) => tool_calls.with_running_output_interval(interval),
@@ -9867,7 +9868,14 @@ async fn run_gated_session_turn_attempt(
             handles,
             TurnExecutionControl {
                 evidence_sink: Some(Arc::clone(evidence_sink)),
-                tool_approval: ctx.tool_approval_ctx.clone(),
+                tool_approval: ctx.tool_approval_ctx.clone().map(|approval| {
+                    crate::tool_approvals::TurnToolApprovalContext {
+                        hide_known_secrets: Some(Arc::new(move |text: &str| {
+                            known_secrets.hide(text).into_owned()
+                        })),
+                        ..approval
+                    }
+                }),
                 live_progress: Some(LiveProgressStreamConfig {
                     tx: live_progress_tx,
                     initial_todos,
@@ -13794,6 +13802,7 @@ pub fn spawn_session_turn_with_provenance(
                 public_project_id,
                 cwd: Some(cli.cwd.clone()),
                 execution_cwd: None,
+                hide_known_secrets: None,
             });
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());

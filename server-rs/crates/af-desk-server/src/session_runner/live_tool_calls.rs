@@ -259,10 +259,10 @@ pub(super) fn queued_tool_calls(
 }
 
 impl LiveToolCalls {
-    pub(super) fn new(cwd: PathBuf, known_secrets: KnownSecrets) -> Self {
+    pub(super) fn new(cwd: PathBuf, known_secrets: impl Into<Arc<KnownSecrets>>) -> Self {
         Self {
             cwd,
-            known_secrets: Arc::new(known_secrets),
+            known_secrets: known_secrets.into(),
             running_output_interval: RUNNING_OUTPUT_INTERVAL,
             rows: HashMap::new(),
             loop_guard: ToolCallLoopGuard::default(),

@@ -2302,6 +2302,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            hide_known_secrets: None,
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
         let req_task = tokio::spawn({
@@ -2410,6 +2411,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            hide_known_secrets: None,
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
         let req_task = tokio::spawn({
@@ -2732,6 +2734,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            hide_known_secrets: None,
         };
         let tool_input = json!({ "command": "echo rollback" });
         let mut req_task = tokio::spawn({
@@ -2880,6 +2883,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            hide_known_secrets: None,
         };
         let tool_input = json!({ "command": "echo wake" });
         let req_task = tokio::spawn({
