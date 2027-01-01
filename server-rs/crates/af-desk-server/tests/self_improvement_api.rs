@@ -718,6 +718,7 @@ async fn spawn_isolated_server(
         .env_remove("AGENT_FLOW_STATE_ROOT")
         .env_remove("AFDESK_B_OFF")
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .args([
             "--host",
             "127.0.0.1",
