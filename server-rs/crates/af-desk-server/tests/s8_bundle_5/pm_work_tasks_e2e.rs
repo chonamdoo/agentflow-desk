@@ -7765,8 +7765,9 @@ async fn paused_project_keeps_approved_af_and_session_tasks_waiting_until_resume
 
 #[tokio::test]
 async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_result_holds() {
-    let mut fx = Fx::start("earlier-truncation").await;
+    let fx = Fx::start("earlier-truncation").await;
     fx.turn_on().await;
+    fx.send_channel().await;
     let desk = fx.project("alpha").await;
     let other = fx.project("beta").await;
 
@@ -7797,6 +7798,126 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         })
         .await
     }
+
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "pmWorkTasks": false } })),
+    )
+    .await;
+    let flag_off = fx
+        .plan(
+            &desk,
+            json!([
+                slice("src", "claude", json!({})),
+                slice(
+                    "dst",
+                    "codex",
+                    json!({ "dependsOn": ["src"], "requiresFullResults": ["src"] })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(flag_off["ok"], false, "{flag_off:#}");
+    assert_eq!(flag_off["error"]["code"], "invalid_params", "{flag_off:#}");
+    fx.turn_on().await;
+
+    let checks_decl = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "code",
+                    "claude",
+                    json!({
+                        "completion": "checks",
+                        "ownedPaths": ["src/a.rs"],
+                        "acceptanceCommand": "cargo test",
+                        "requiresFullResults": []
+                    })
+                ),
+                slice("other", "codex", json!({ "completion": "human_approval" })),
+            ]),
+        )
+        .await;
+    assert_eq!(checks_decl["ok"], false, "{checks_decl:#}");
+    assert_eq!(
+        checks_decl["error"]["code"], "invalid_params",
+        "{checks_decl:#}"
+    );
+
+    let outside_dep = fx
+        .plan(
+            &desk,
+            json!([
+                slice("src", "claude", json!({ "completion": "human_approval" })),
+                slice(
+                    "dst",
+                    "codex",
+                    json!({ "completion": "human_approval", "requiresFullResults": ["src"] })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(outside_dep["ok"], false, "{outside_dep:#}");
+    assert_eq!(
+        outside_dep["error"]["code"], "invalid_dependency",
+        "{outside_dep:#}"
+    );
+
+    let dup_req = fx
+        .plan(
+            &desk,
+            json!([
+                slice("src", "claude", json!({ "completion": "human_approval" })),
+                slice(
+                    "dst",
+                    "codex",
+                    json!({
+                        "completion": "human_approval",
+                        "dependsOn": ["src"],
+                        "requiresFullResults": ["src", "src"]
+                    })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(dup_req["ok"], false, "{dup_req:#}");
+    assert_eq!(
+        dup_req["error"]["code"], "invalid_dependency",
+        "{dup_req:#}"
+    );
+
+    let checks_target = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "code",
+                    "claude",
+                    json!({
+                        "completion": "checks",
+                        "ownedPaths": ["src/a.rs"],
+                        "acceptanceCommand": "cargo test"
+                    })
+                ),
+                slice(
+                    "dst",
+                    "codex",
+                    json!({
+                        "completion": "human_approval",
+                        "dependsOn": ["code"],
+                        "requiresFullResults": ["code"]
+                    })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(checks_target["ok"], false, "{checks_target:#}");
+    assert_eq!(
+        checks_target["error"]["code"], "invalid_dependency",
+        "{checks_target:#}"
+    );
 
     fx.rule(
         "# other_over",
@@ -7928,6 +8049,69 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
     )
     .await;
 
+    let rejected_plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "over_ko",
+                    "claude",
+                    json!({ "title": "rejected_over", "completion": "human_approval" })
+                ),
+                slice(
+                    "rejected_filler",
+                    "claude",
+                    json!({ "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    let rejected_plan_id = rejected_plan["data"]["plan_id"]
+        .as_str()
+        .expect("rejected plan_id")
+        .to_string();
+    let rejected_plan_sha = rejected_plan["data"]["plan_sha"]
+        .as_str()
+        .expect("rejected plan_sha")
+        .to_string();
+    let (reject_status, reject_body) = fx
+        .call(
+            Method::POST,
+            &format!(
+                "/api/projects/{}/swarm/batches/{rejected_plan_id}/reject",
+                desk.project_id
+            ),
+            Some(json!({ "planSha": rejected_plan_sha })),
+        )
+        .await;
+    assert_eq!(reject_status, StatusCode::OK, "{reject_body}");
+    let db = fx.db();
+    let withdrawn_result = serde_json::to_string(&json!({
+        "type": "result",
+        "choice": null,
+        "title": "철회",
+        "content": { "content": "WITHDRAWN_LEAK_MARKER" }
+    }))
+    .expect("withdrawn result json");
+    let rejected_state: (String, Option<String>) = db
+        .with_conn(|conn| {
+            let row = conn.query_row(
+                "SELECT state, accepted_at FROM pm_swarm_slices \
+                 WHERE plan_id = ?1 AND request_id LIKE '%:over_ko'",
+                [&rejected_plan_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            conn.execute(
+                "UPDATE pm_swarm_slices SET result_json = ?2 \
+                 WHERE plan_id = ?1 AND request_id LIKE '%:over_ko'",
+                [&rejected_plan_id, &withdrawn_result],
+            )?;
+            Ok(row)
+        })
+        .expect("inspect rejected slice");
+    assert_eq!(rejected_state.0, "withdrawn");
+    assert!(rejected_state.1.is_none());
+
     let chosen_19999 = format!("{}S", "s".repeat(19_998));
     let unchosen_huge = format!("UNSELECTED_HUGE_SECRET{}", "x".repeat(20_500));
     let exact_hangul_20000 = format!("{}끝", "가".repeat(19_999));
@@ -7971,13 +8155,6 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         )]),
     );
     fx.rule(
-        "# 철회된 자료",
-        json!([work_tool(
-            "submit_result",
-            json!({ "title": "철회", "content": "WITHDRAWN_LEAK_MARKER" })
-        )]),
-    );
-    fx.rule(
         "# 이전 시도 자료",
         json!([work_tool(
             "submit_result",
@@ -8005,17 +8182,34 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         )]),
     );
     fx.rule(
+        "# guarded_choice",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "선택 보류",
+                "options": [
+                    { "title": "1안", "content": "선택 1안" },
+                    { "title": "2안", "content": "선택 2안" }
+                ]
+            })
+        )]),
+    );
+    fx.rule(
+        "# guarded_send",
+        json!([work_tool(
+            "request_send",
+            json!({
+                "connectorId": "team-channel",
+                "recipients": ["C_TRUNC"],
+                "body": "부분 발송 본문"
+            })
+        )]),
+    );
+    fx.rule(
         "# guarded_over",
         json!([work_tool(
             "submit_result",
             json!({ "title": "불가", "content": "SHOULD_NOT_RUN" })
-        )]),
-    );
-    fx.rule(
-        "# guarded_withdrawn",
-        json!([work_tool(
-            "submit_result",
-            json!({ "title": "불가2", "content": "SHOULD_NOT_RUN_WITHDRAWN" })
         )]),
     );
 
@@ -8044,11 +8238,6 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
                     json!({ "completion": "human_approval" })
                 ),
                 slice(
-                    "withdrawn_src",
-                    "claude",
-                    json!({ "title": "철회된 자료", "completion": "human_approval" })
-                ),
-                slice(
                     "superseded_src",
                     "claude",
                     json!({ "title": "이전 시도 자료", "completion": "human_approval" })
@@ -8058,7 +8247,7 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
                     "codex",
                     json!({
                         "completion": "human_approval",
-                        "dependsOn": ["short_choice", "exact_ko", "over_ko", "over_ascii", "withdrawn_src", "superseded_src"]
+                        "dependsOn": ["short_choice", "exact_ko", "over_ko", "over_ascii", "superseded_src"]
                     })
                 ),
                 slice(
@@ -8071,21 +8260,30 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
                     })
                 ),
                 slice(
+                    "guarded_choice",
+                    "codex",
+                    json!({
+                        "completion": "human_choice",
+                        "dependsOn": ["exact_ko"],
+                        "requiresFullResults": ["exact_ko"]
+                    })
+                ),
+                slice(
+                    "guarded_send",
+                    "codex",
+                    json!({
+                        "completion": "human_approval",
+                        "dependsOn": ["exact_ko"],
+                        "requiresFullResults": ["exact_ko"]
+                    })
+                ),
+                slice(
                     "guarded_over",
                     "codex",
                     json!({
                         "completion": "human_approval",
                         "dependsOn": ["short_choice", "exact_ko", "over_ko"],
                         "requiresFullResults": ["over_ko"]
-                    })
-                ),
-                slice(
-                    "guarded_withdrawn",
-                    "codex",
-                    json!({
-                        "completion": "human_approval",
-                        "dependsOn": ["withdrawn_src", "exact_ko"],
-                        "requiresFullResults": ["withdrawn_src"]
                     })
                 ),
             ]),
@@ -8140,7 +8338,6 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
             ("exact_ko", "needs_review", Some("result")),
             ("over_ko", "needs_review", Some("result")),
             ("over_ascii", "needs_review", Some("result")),
-            ("withdrawn_src", "needs_review", Some("result")),
             ("superseded_src", "needs_review", Some("result")),
         ],
     )
@@ -8155,7 +8352,7 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         .0,
         StatusCode::OK
     );
-    for name in ["over_ko", "over_ascii", "withdrawn_src", "superseded_src"] {
+    for name in ["over_ko", "over_ascii", "superseded_src"] {
         assert_eq!(
             fx.answer(
                 &task_in(&review, &plan_id, name),
@@ -8174,17 +8371,11 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
             ("short_choice", "done", None),
             ("over_ko", "done", None),
             ("over_ascii", "done", None),
-            ("withdrawn_src", "done", None),
             ("superseded_src", "done", None),
         ],
     )
     .await;
 
-    let db = fx.db();
-    let withdrawn_id = task_in(&review, &plan_id, "withdrawn_src")["id"]
-        .as_str()
-        .expect("withdrawn id")
-        .to_string();
     let exact_id = task_in(&review, &plan_id, "exact_ko")["id"]
         .as_str()
         .expect("exact id")
@@ -8202,10 +8393,6 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
     }))
     .expect("latest result json");
     db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE pm_swarm_slices SET state = 'withdrawn' WHERE slice_id = ?1",
-            [&withdrawn_id],
-        )?;
         conn.execute(
             "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
              declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, \
@@ -8227,7 +8414,7 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         )?;
         Ok(())
     })
-    .expect("withdraw source and add newer attempt");
+    .expect("add newer attempt");
 
     assert_eq!(
         fx.answer(
@@ -8246,8 +8433,9 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         &[
             ("consumer", "needs_review", Some("question")),
             ("guarded_exact", "needs_review", Some("result")),
+            ("guarded_choice", "needs_review", Some("result")),
+            ("guarded_send", "needs_review", Some("send")),
             ("guarded_over", "waiting", Some("dependency")),
-            ("guarded_withdrawn", "waiting", Some("dependency")),
         ],
     )
     .await;
@@ -8350,26 +8538,10 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         .filter_map(|item| item["ref"].as_str())
         .collect();
     assert_eq!(over_waiting, vec!["over_ko"], "{guarded_over:#}");
-    let guarded_withdrawn = task_in(&after, &plan_id, "guarded_withdrawn");
-    assert!(
-        guarded_withdrawn["sessionId"].is_null(),
-        "{guarded_withdrawn:#}"
-    );
-    let withdrawn_waiting: Vec<&str> = guarded_withdrawn["waitingFor"]
-        .as_array()
-        .expect("waitingFor")
-        .iter()
-        .filter_map(|item| item["ref"].as_str())
-        .collect();
-    assert_eq!(
-        withdrawn_waiting,
-        vec!["withdrawn_src"],
-        "{guarded_withdrawn:#}"
-    );
     assert!(
         fx.turns()
             .iter()
-            .all(|turn| turn["when"] != "# guarded_over" && turn["when"] != "# guarded_withdrawn")
+            .all(|turn| turn["when"] != "# guarded_over")
     );
 
     let guarded_over_id = guarded_over["id"].as_str().expect("guarded_over id");
@@ -8380,26 +8552,26 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
             ..
         })
     ));
-    assert!(matches!(
-        db.check_pm_work_task_resumable(guarded_over_id),
-        Err(af_desk_db::DbError::Conflict {
-            code: "task_dependency_waiting",
-            ..
-        })
-    ));
-    assert!(matches!(
-        db.resume_pm_work_task(guarded_over_id),
-        Err(af_desk_db::DbError::Conflict {
-            code: "task_dependency_waiting",
-            ..
-        })
-    ));
+    fx.refused(
+        Method::POST,
+        &desk.action(&guarded_over, "resume"),
+        None,
+        (StatusCode::CONFLICT, "task_dependency_waiting"),
+    )
+    .await;
 
     let guarded_exact_task = task_in(&after, &plan_id, "guarded_exact");
+    let guarded_choice_task = task_in(&after, &plan_id, "guarded_choice");
+    let guarded_send_task = task_in(&after, &plan_id, "guarded_send");
     let guarded_exact_session = guarded_exact_task["sessionId"]
         .as_str()
         .expect("guarded_exact session")
         .to_string();
+    let guarded_send_id = guarded_send_task["id"]
+        .as_str()
+        .expect("guarded_send id")
+        .to_string();
+
     let original_exact_result: String = db
         .with_conn(|conn| {
             Ok(conn.query_row(
@@ -8421,17 +8593,63 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
     })
     .expect("truncate exact_ko after start");
 
-    let (status, denied) = fx
-        .answer(
+    for (target, response, label) in [
+        (
             &guarded_exact_task,
             json!({ "kind": "approval", "decision": "allow_once" }),
+            "human_approval",
+        ),
+        (
+            &guarded_choice_task,
+            json!({ "kind": "answer", "answers": { "choice": ["option-1"] } }),
+            "human_choice",
+        ),
+        (
+            &guarded_send_task,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+            "send",
+        ),
+    ] {
+        let (status, denied) = fx.answer(target, response).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {denied}");
+        assert_eq!(
+            denied["error"]["code"], "task_dependency_waiting",
+            "{label}: {denied}"
+        );
+    }
+
+    let (deny_status, deny_body) = fx
+        .answer(
+            &guarded_exact_task,
+            json!({ "kind": "approval", "decision": "deny" }),
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(deny_status, StatusCode::OK, "{deny_body}");
+    let denied_view = until_in(
+        &fx,
+        &desk,
+        &plan_id,
+        &[("guarded_exact", "waiting", Some("dependency"))],
+    )
+    .await;
+    let denied_exact = task_in(&denied_view, &plan_id, "guarded_exact");
+    assert_eq!(denied_exact["canResume"], false, "{denied_exact:#}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
-        denied["error"]["code"], "task_dependency_waiting",
-        "{denied}"
+        fx.turns()
+            .iter()
+            .filter(|turn| turn["when"] == "# guarded_exact")
+            .count(),
+        1
     );
+    fx.refused(
+        Method::POST,
+        &desk.action(&denied_exact, "resume"),
+        None,
+        (StatusCode::CONFLICT, "task_dependency_waiting"),
+    )
+    .await;
+
     assert!(matches!(
         db.open_pm_work_request(
             &guarded_exact_session,
@@ -8464,14 +8682,6 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
             ..
         })
     ));
-    let (deny_status, deny_body) = fx
-        .answer(
-            &guarded_exact_task,
-            json!({ "kind": "approval", "decision": "deny" }),
-        )
-        .await;
-    assert_eq!(deny_status, StatusCode::OK, "{deny_body}");
-    fx.server.take().expect("running").shutdown().await;
     db.open_pm_work_request(
         &guarded_exact_session,
         &af_desk_db::NewWorkRequest {
@@ -8483,48 +8693,76 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
         },
     )
     .expect("ask_owner stays allowed");
+    until_in(
+        &fx,
+        &desk,
+        &plan_id,
+        &[("guarded_exact", "needs_review", Some("question"))],
+    )
+    .await;
 
-    let guarded_exact_id = guarded_exact_task["id"]
-        .as_str()
-        .expect("guarded_exact id")
-        .to_string();
-    let approved_send = serde_json::to_string(&json!({
-        "id": "wreq-truncation-send-check",
-        "type": "send",
-        "phase": "approved",
-        "title": "발송 확인",
-        "content": { "body": "부분 발송 본문" },
-        "options": [],
-        "createdAt": "2027-01-01T00:00:00.000Z",
-        "turnId": null,
-        "approvedEpoch": 0
-    }))
-    .expect("approved send json");
+    let open_send_raw: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT request_json FROM pm_swarm_slices WHERE slice_id = ?1",
+                [&guarded_send_id],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("read guarded_send request");
+    let mut approved_send: Value = serde_json::from_str(&open_send_raw).expect("send json");
+    approved_send["phase"] = json!("approved");
+    approved_send["approvedEpoch"] = json!(0);
+    let approved_send_raw = serde_json::to_string(&approved_send).expect("serialize send");
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE pm_swarm_slices SET request_json = ?2 WHERE slice_id = ?1",
-            [&guarded_exact_id, &approved_send],
+            [&guarded_send_id, &approved_send_raw],
         )?;
         Ok(())
     })
-    .expect("set approved send");
-    assert_eq!(
-        db.begin_pm_work_send(&guarded_exact_id)
-            .expect("begin send"),
-        None
-    );
-    let stopped_send = db
-        .get_pm_work_task(&guarded_exact_id)
-        .expect("get task")
-        .expect("present");
-    assert!(stopped_send.request.is_none());
-    assert!(stopped_send.accepted_at.is_none());
+    .expect("seed approved send");
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let current = db
+                .get_pm_work_task(&guarded_send_id)
+                .expect("get send task")
+                .expect("present");
+            if current.request.is_none()
+                && current.outbox.iter().any(|msg| {
+                    msg.text
+                        .contains(af_desk_db::pm_swarm::work::MISSING_FULL_RESULT_BEFORE_SEND)
+                })
+            {
+                assert!(current.accepted_at.is_none());
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("live WorkSupervisor::begin_send must stop truncated send");
+    tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
-        stopped_send.outbox.iter().any(|msg| {
-            msg.text
-                .contains(af_desk_db::pm_swarm::work::MISSING_FULL_RESULT_BEFORE_SEND)
-        }),
-        "{:#?}",
-        stopped_send.outbox
+        fx.outbox.bodies.lock().expect("outbox").is_empty(),
+        "external connector must not be called"
+    );
+    let send_view = until_in(
+        &fx,
+        &desk,
+        &plan_id,
+        &[("guarded_send", "waiting", Some("dependency"))],
+    )
+    .await;
+    assert_eq!(
+        task_in(&send_view, &plan_id, "guarded_send")["canResume"],
+        false
+    );
+    assert_eq!(
+        fx.turns()
+            .iter()
+            .filter(|turn| turn["when"] == "# guarded_send")
+            .count(),
+        1
     );
 }
