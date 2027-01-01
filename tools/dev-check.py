@@ -74,6 +74,9 @@ TEST_RESULT_RE = re.compile(r'^test result:\s+\S+\.\s+(\d+)\s+passed;', re.MULTI
 TEST_OK_RE = re.compile(r'^test (\S+) \.\.\. ok(?:\s|$)', re.MULTILINE)
 OUTPUT_DRAIN_S = 5
 MERGE_COMMAND = "python3 tools/dev-check.py changed-full"
+CORE_PYTEST_COMMAND = ("python3 tools/dev-check.py core-build && "
+                       "(cd core && uv run --project tests --locked pytest -q -p no:cacheprovider)")
+CORE_PYTEST_INPUTS = (".py", "core/pytest.ini", "core/tests/pyproject.toml", "core/tests/uv.lock")
 
 CHANGED_ARGS = {"android": ["testDebugUnitTest", ":core:agui:test", ":core:model:test", ":domain:test"]}
 
@@ -1526,6 +1529,11 @@ def paired_tool_tests(files):
     return sorted(found)
 
 
+def core_pytest_command(files):
+    changed = any(covers("core", path) and path.endswith(CORE_PYTEST_INPUTS) for path in files)
+    return CORE_PYTEST_COMMAND if changed else None
+
+
 def core_workspace():
     crates = {}
     for path in sorted((ROOT / "core" / "crates").glob("*/Cargo.toml")):
@@ -2806,6 +2814,7 @@ def run_changed_full(args, wait, force):
         "files": len(files),
         "tasks": plan,
         "skipped_full_server": False,
+        "core_pytest_command": core_pytest_command(files),
     }), file=sys.stderr, flush=True)
     spent = []
     call = {"scope": "full", "start": time.monotonic(), "steps": [], "aborted_layers": {}}

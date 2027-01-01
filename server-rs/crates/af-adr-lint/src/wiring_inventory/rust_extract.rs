@@ -1359,10 +1359,7 @@ fn strip_loopback_http_origin(raw: &str) -> Option<&str> {
         .get(..7)
         .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
         .map(|_| &raw[7..])?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => return None,
-    };
+    let (authority, path) = rest.split_at(rest.find('/')?);
     if authority.is_empty() || authority.contains('@') {
         return None;
     }

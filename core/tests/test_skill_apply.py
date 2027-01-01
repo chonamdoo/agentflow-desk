@@ -21,6 +21,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 import boundary_helpers as bh
 import install_helpers as ih
 import ledger_fixture as lf
@@ -562,6 +564,25 @@ def test_remove_refuses_a_still_attached_or_pending_skill_unless_detach(af_bin: 
     needed = _json(_skill(rp, "remove", "base", "--detach"), 2)
     assert _codes(needed["errors"]) == ["V22"] and "base" in needed["errors"][0]["message"]
     assert _everything(rp) == before
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("name", ["grilling", "solid-architecture-review"])
+def test_a_retired_kit_skill_refusal_names_the_remove_command_that_recovers(
+    af_bin: Path, tmp_path: Path, name: str, declared: bool
+):
+    """원장 해당 없음 — 설계 §11 R14(V22)·§32.x `feat/1b-skill-apply`(`remove --detach`): kit에서 퇴역한 이름이 팀 선언에 남으면 거부문이 안내한 명령만으로 복구된다."""
+    rp = sh.setup(af_bin, tmp_path)
+    skills = f"skills:\n  - {{name: {name}, source: kit}}\n" if declared else ""
+    sh.team(rp, f"schema: 1\n{skills}attach:\n  core-stage1@1:\n    work: [{name}]\n")
+    command = f"af skill remove {name} --detach"
+    assert sh.refused(sh.start(rp))["refused"] == "unknown_skill"
+    [error] = _json(_skill(rp, "check"), 2)["errors"]
+    assert error["code"] == "V22" and "retired" in error["message"] and command in error["message"]
+    _json(_skill(rp, *command.split()[2:]))
+    sh.commit_all(rp, "recover")
+    assert _json(_skill(rp, "check"))["errors"] == []
+    sh.ok_start(rp)
 
 
 # --- user tier ------------------------------------------------------------------------------

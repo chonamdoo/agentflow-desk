@@ -1012,7 +1012,7 @@ desk_server_test() {
 core_changed_since_base() {
   local merge_base
   merge_base="$(git -C "$REPO_ROOT" merge-base "$BASE_REF" HEAD)" || return 0
-  ! git -C "$REPO_ROOT" diff --quiet "$merge_base" -- core/Cargo.toml core/Cargo.lock core/rust-toolchain.toml core/crates core/assets
+  ! git -C "$REPO_ROOT" diff --quiet "$merge_base" -- .cargo/config.toml core/.cargo core/Cargo.toml core/Cargo.lock core/rust-toolchain.toml core/clippy.toml core/.clippy.toml core/crates core/assets core/tests/fixtures/harness
 }
 
 run_stage_4() {
