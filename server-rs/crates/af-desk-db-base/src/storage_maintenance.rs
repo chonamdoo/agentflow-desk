@@ -2074,6 +2074,18 @@ impl BaseDb<'_> {
                     params![trimmed_conv, now],
                 )?;
                 tombstone_conversation_refs_on_conn(tx, "bot_conversation", trimmed_conv)?;
+                let has_bot_restart: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_restart_continues')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_bot_restart {
+                    tx.execute(
+                        "UPDATE bot_restart_continues SET state = 'closed', reason = 'stopped' \
+                         WHERE conversation_id = ?1 AND state = 'pending'",
+                        [trimmed_conv],
+                    )?;
+                }
                 append_event_on_conn(
                     tx,
                     None,

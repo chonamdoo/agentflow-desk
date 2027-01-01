@@ -356,6 +356,11 @@ pub(crate) fn stop_waiting_on_conn(
         stop_waiting_session_on_conn(conn, &session_id)?;
         crate::limit_resume::emit_session_updated_on_conn(conn, &session_id)?;
     }
+    let _ = crate::bot_restart_continue::close_pending_for_project_on_conn(
+        conn,
+        project_id,
+        crate::bot_restart_continue::BotRestartContinueReason::Stopped,
+    )?;
     Ok(())
 }
 

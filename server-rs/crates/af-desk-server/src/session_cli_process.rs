@@ -279,6 +279,28 @@ pub async fn try_refresh_unverified_for_session(
     settle_unverified_for_session(db, session_id, false).await
 }
 
+pub async fn try_refresh_unverified_for_session_turn_prefix(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    turn_id_prefix: &str,
+) -> Result<bool, DbError> {
+    if turn_id_prefix.is_empty() {
+        return Ok(false);
+    }
+    let prefix = format!("{turn_id_prefix}:");
+    let sid = session_id.to_string();
+    let rows = run_db(db, move |d| d.list_session_cli_processes(Some(&sid))).await?;
+    let mut clear = true;
+    for row in &rows {
+        if row.turn_id.starts_with(&prefix)
+            && reconcile_single_record(db, row, false).await == RestartReapOutcome::UnprovableAlive
+        {
+            clear = false;
+        }
+    }
+    Ok(clear)
+}
+
 pub async fn end_unverified_for_session(
     db: &Arc<DeskDb>,
     session_id: &str,

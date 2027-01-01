@@ -28,7 +28,7 @@ pub enum RecoverySource {
 }
 
 pub fn enabled() -> bool {
-    !crate::mcp_schema_compat::is_class_b_off()
+    !crate::mcp_schema_compat::is_class_b_disabled()
 }
 
 pub fn input_after_restart(
