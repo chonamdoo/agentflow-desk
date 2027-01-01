@@ -1477,7 +1477,7 @@ mod tests {
         let report = verify_feature_map(&root, &main_map);
         assert!(report.ok, "main feature map failed: {report:?}");
 
-        let skill_map = root.join("skills/desk/control-desk/1.0.6/references/desk-feature-map.md");
+        let skill_map = root.join("skills/desk/control-desk/1.0.7/references/desk-feature-map.md");
         let skill_report = verify_feature_map(&root, &skill_map);
         assert!(
             skill_report.ok,
