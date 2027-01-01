@@ -28,7 +28,7 @@ What the software factory and the dark factory do between the events you see: wh
 
 ## The factory loop
 
-The factory is a loop on the CodeDen server. It runs a **pass every 30 seconds**, and also right after something happens: a factory agent finishes a turn, a pull request changes, or you press a button. The panel's last line says when the last pass ran.
+The factory is a loop on the Nara server. It runs a **pass every 30 seconds**, and also right after something happens: a factory agent finishes a turn, a pull request changes, or you press a button. The panel's last line says when the last pass ran.
 
 One pass, in order:
 
@@ -70,7 +70,7 @@ While paused, work already in flight keeps moving (builds and reviews finish), b
 
 ### Intake and classification
 
-- **What's taken on.** An issue opened on GitHub after you switched the factory on, or one labelled `codeden-factory`. Only issues by **trusted authors** are taken on: the GitHub account CodeDen uses, and the logins under **Trusted authors**. Everyone else's are listed as ignored, untouched, until you click **Let in**.
+- **What's taken on.** An issue opened on GitHub after you switched the factory on, or one labelled `codeden-factory`. Only issues by **trusted authors** are taken on: the GitHub account Nara uses, and the logins under **Trusted authors**. Everyone else's are listed as ignored, untouched, until you click **Let in**.
 - **Identify type.** A GitHub label decides it (`bug`, `enhancement` or `feature`, `documentation` or `docs`). Otherwise one quick call to the utility model sorts it, and with no model available, keywords do. The issue gets a `factory:bug`, `factory:feature` or `factory:docs` label and a comment with its pipeline.
 - **Waiting for an agent.** The item is queued until an agent is free.
 
@@ -188,7 +188,7 @@ Within each, what waited longest goes first. **Reviews, fixes and rebases come b
 **Available** means a provider can take new work now. It isn't when:
 
 - it isn't installed, or the runner doesn't offer it;
-- its CLI is older than CodeDen needs;
+- its CLI is older than Nara needs;
 - it's signed out;
 - it's at its usage limit (until the reset, or an hour when the reset time isn't known);
 - a factory session failed on it because of the provider:
