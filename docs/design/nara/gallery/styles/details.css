@@ -835,18 +835,12 @@
   margin-left: 0;
   opacity: 0;
   pointer-events: none;
-  transform: scale(0.75);
-  transition:
-    width 0.2s ease-out,
-    margin-left 0.2s ease-out,
-    opacity 0.2s ease-out,
-    transform 0.2s ease-out;
+  transition: opacity var(--dur) ease-out;
 }
 .activityRow[data-away="true"] .latestSlot {
-  width: 44px;
-  margin-left: 8px;
+  width: var(--control-hit, var(--sz-touch-ios));
+  margin-left: var(--s2u);
   opacity: 1;
-  transform: scale(1);
   pointer-events: auto;
 }
 .activityRow[data-away="true"] .latestSlot[data-unread="true"] {
@@ -868,6 +862,10 @@
 }
 .activityRow .latestAction svg {
   flex-shrink: 0;
+  transition: transform var(--dur) ease-out;
+}
+.activityRow[data-away="false"] .latestAction svg {
+  transform: scale(0.75);
 }
 .activityRow[data-away="false"] .latestSlot {
   overflow: hidden;
@@ -876,7 +874,8 @@
   display: none;
 }
 @media (prefers-reduced-motion: reduce) {
-  .activityRow .latestSlot {
+  .activityRow .latestSlot,
+  .activityRow .latestAction svg {
     transition: none;
   }
 }
@@ -1790,14 +1789,8 @@ select:not(.select select) {
   border: 2px solid transparent;
   background-clip: padding-box;
 }
-.phone .replyActions button {
-  min-height: var(--sz-control-lg);
-}
-.phone.android .replyActions button {
-  min-height: var(--sz-touch-android);
-}
-.phone.android .replyActions .replyContinue {
-  border-block-width: 4px;
+.phone .replyActions .replyContinue {
+  border-block-width: calc((var(--control-hit) - var(--sz-control-lg)) / 2 + var(--s0_5u));
 }
 @media (max-height: 360px) {
   .historyLog article {
@@ -1981,13 +1974,13 @@ select:not(.select select) {
     display: none;
   }
 }
-.phone.android
+.phone
   .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
   :is(.historyHead button, .activityRow .mirDock button, .activityRow .latestAction) {
   min-height: var(--hit);
   min-width: var(--hit);
 }
-.phone.android
+.phone
   .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
   .activityRow[data-away="true"]
   .latestSlot:not([data-unread="true"]) {

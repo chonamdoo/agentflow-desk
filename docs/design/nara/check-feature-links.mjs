@@ -431,8 +431,9 @@ try {
           }
         } else await press("압축 설명");
       } else if (target === "jump") {
-        const railVisibleJump = !phone && (await frame.locator(".historyWrap").evaluate(el => el.dataset.naraRailHidden === "false"));
-        if (!railVisibleJump) {
+        const rail = frame.locator(`.historyWrap[data-nara-rail-hidden="${phone}"]`);
+        await rail.waitFor();
+        if (phone) {
           const hiddenState = await frame.locator("body").evaluate(() => {
             const hidden = el => !el || getComputedStyle(el).display === "none" || el.getBoundingClientRect().height === 0;
             const d = document;
@@ -446,24 +447,24 @@ try {
             };
           });
           assert.deepEqual(hiddenState, { wrapHidden: "true", headHidden: true, trigHidden: true, wpHidden: true, indexHidden: true, shadeHidden: true }, label);
-          if (phone) {
-            await frame.getByTestId("live-surface-chip").waitFor();
-            assert.equal(await frame.locator(".jumpIndex").count(), 0, label);
-            const copyBtn = frame.getByTestId("sent-msg-copy-btn").last();
-            await copyBtn.waitFor();
-            const copyStyle = await copyBtn.evaluate(el => {
-              const cs = getComputedStyle(el);
-              const isAndroid = Boolean(document.querySelector(".phone.android, .phone.and"));
-              return { isAndroid, w: el.getBoundingClientRect().width, h: el.getBoundingClientRect().height, bg: cs.backgroundColor, shadow: cs.boxShadow, borderW: cs.borderTopWidth, svgW: el.querySelector("svg")?.getAttribute("width") };
-            });
-            const minHit = copyStyle.isAndroid ? 48 : 44;
-            assert.ok(copyStyle.w >= minHit && copyStyle.h >= minHit, label);
-            assert.equal(copyStyle.svgW, "14", label);
-            assert.equal(copyStyle.bg, "rgba(0, 0, 0, 0)", label);
-            assert.equal(copyStyle.shadow, "none", label);
-            assert.equal(copyStyle.borderW, "0px", label);
-          }
+          await frame.getByTestId("live-surface-chip").waitFor();
+          assert.equal(await frame.locator(".jumpIndex").count(), 0, label);
+          const copyBtn = frame.getByTestId("sent-msg-copy-btn").last();
+          await copyBtn.waitFor();
+          const copyStyle = await copyBtn.evaluate(el => {
+            const cs = getComputedStyle(el);
+            const isAndroid = Boolean(document.querySelector(".phone.android, .phone.and"));
+            return { isAndroid, w: el.getBoundingClientRect().width, h: el.getBoundingClientRect().height, bg: cs.backgroundColor, shadow: cs.boxShadow, borderW: cs.borderTopWidth, svgW: el.querySelector("svg")?.getAttribute("width") };
+          });
+          const minHit = copyStyle.isAndroid ? 48 : 44;
+          assert.ok(copyStyle.w >= minHit && copyStyle.h >= minHit, label);
+          assert.equal(copyStyle.svgW, "14", label);
+          assert.equal(copyStyle.bg, "rgba(0, 0, 0, 0)", label);
+          assert.equal(copyStyle.shadow, "none", label);
+          assert.equal(copyStyle.borderW, "0px", label);
         } else {
+          const space = await rail.locator(".historyLog").evaluate(log => [log.clientWidth, log.clientHeight]);
+          assert.ok(space[0] >= 792 && space[1] >= 122, `${label} ${space.join("×")}`);
           await press("대화 바로가기");
           await frame.locator(".indexedQuestion").nth(4).locator("button").first().click();
           await press("원래 위치");
@@ -2944,6 +2945,52 @@ try {
         assert.equal(await index.locator("iframe").first().contentFrame().locator(".voiceComposer").count(), 0);
       }
     }
+    let measuredControls = 0;
+    for (const [platform, layout, size, minHit] of [
+      ["mobileWeb", "b", "320x480", 48],
+      ["phone", "a", "320x480", 48],
+      ["phone", "b", "320x480", 44],
+      ["phone", "a", "884x852", 48],
+      ["phone", "b", "1180x820", 44],
+    ]) {
+      const samples = [["forkConfirm", ".naraForkRoot button", 4]];
+      if (size === "320x480") samples.push(["mirrorAndroid", ".mirTabs button", 3]);
+      if (platform === "mobileWeb") samples.push(
+        ["menuBot", ".naraPopupItem", 8],
+        ["onboardTools", ".npgn button, .nitl button", 6],
+        ["pmWorkTasks", ".naraPmInlineLink", 4],
+        ["pmWorkTaskDetail", ".naraPmBackBtn, .naraPmIconBtn, .naraPmCardActions button", 4],
+        ["answerMany", ".replyActions button", 2],
+        ["rendered", ".latestAction", 1],
+        ["botHeader", ".naraBotRow:not(.naraBotSearchRow) :is(.naraBotBack, .naraBotAction)", 3],
+        ["botHeader", ".naraBotSearchRow .naraBotAction", 3, "대화에서 찾기"],
+      );
+      for (const theme of themes) for (const [screen, selector, expected, action] of samples) {
+        const label = [platform, layout, size, theme, screen].join(" ");
+        const url = new URL(target);
+        url.search = new URLSearchParams({ platform, layout, size, theme, screen });
+        await index.goto(url.href);
+        const frame = currentPreview(index);
+        if (action) await frame.getByRole("button", { name: action, exact: true }).click();
+        const buttons = frame.locator(selector);
+        await buttons.first().waitFor();
+        const metrics = await buttons.evaluateAll(items => items.map(button => {
+          const r = button.getBoundingClientRect();
+          const box = button.parentElement.getBoundingClientRect();
+          return [innerWidth + "x" + innerHeight, r.width, r.height, r.top, r.left - box.left, box.right - r.right];
+        }));
+        assert.equal(metrics.length, expected, label);
+        for (const [viewport, width, height] of metrics) {
+          assert.equal(viewport, size, label);
+          assert.ok(Math.min(width, height) >= minHit - 0.5, label + " " + width + "x" + height);
+        }
+        if (screen === "mirrorAndroid") {
+          assert.ok(metrics.every(([, , height, top, left, right]) =>
+            height <= minHit + 0.5 && Math.abs(top - metrics[0][3]) < 1 && Math.min(left, right) >= 0), label);
+        }
+        measuredControls += metrics.length;
+      }
+    }
     await index.goto(new URL("index.html?at=ask_q&dev=Android&size=344x882&theme=light", catalog).href);
     await index.waitForURL(url => url.searchParams.get("screen") === "answerTask");
     assert.equal(await index.locator("#size").inputValue(), "344x882");
@@ -2961,6 +3008,7 @@ try {
       themes: themes.length,
       checked,
       measured,
+      measuredControls,
       skipped: { rules: sizeRules, checked: skippedChecked, measured: skippedMeasured, byPlatform: skippedByPlatform },
     };
     if (mode === "sizes") console.log(JSON.stringify(dimensions));

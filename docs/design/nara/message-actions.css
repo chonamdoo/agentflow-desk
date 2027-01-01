@@ -164,8 +164,8 @@
 }
 
 .naraSelPopover[data-phone="1"] .naraSelPopoverBtn {
-  min-height: var(--sz-control-lg, 44px);
-  min-width: var(--sz-control-lg, 44px);
+  min-height: var(--control-hit, var(--sz-touch-ios));
+  min-width: var(--control-hit, var(--sz-touch-ios));
   padding: 0 var(--s3u);
 }
 
@@ -258,10 +258,10 @@
 }
 
 .phone .naraComposerQuote .naraIconBtn {
-  width: var(--sz-control-lg, 44px);
-  height: var(--sz-control-lg, 44px);
-  min-width: var(--sz-control-lg, 44px);
-  min-height: var(--sz-control-lg, 44px);
+  width: var(--control-hit, var(--sz-touch-ios));
+  height: var(--control-hit, var(--sz-touch-ios));
+  min-width: var(--control-hit, var(--sz-touch-ios));
+  min-height: var(--control-hit, var(--sz-touch-ios));
 }
 
 .phone.android .naraComposerQuote .naraIconBtn,
@@ -316,7 +316,7 @@
   width: calc(100% - 16px);
   margin: 0 8px;
   padding: 10px 12px;
-  min-height: var(--sz-control-lg, 44px);
+  min-height: var(--control-hit, var(--sz-touch-ios));
   height: auto;
 }
 
@@ -369,10 +369,10 @@
 }
 
 .naraSideChatPanel[data-phone="1"] .naraIconBtn {
-  width: var(--sz-control-lg, 44px);
-  height: var(--sz-control-lg, 44px);
-  min-width: var(--sz-control-lg, 44px);
-  min-height: var(--sz-control-lg, 44px);
+  width: var(--control-hit, var(--sz-touch-ios));
+  height: var(--control-hit, var(--sz-touch-ios));
+  min-width: var(--control-hit, var(--sz-touch-ios));
+  min-height: var(--control-hit, var(--sz-touch-ios));
 }
 
 .naraSideChatPanel[data-android="1"] .naraIconBtn {
@@ -471,10 +471,10 @@
 }
 
 .naraSideChatPanel[data-phone="1"] .naraSideChatFoot .send {
-  width: var(--sz-control-lg, 44px);
-  height: var(--sz-control-lg, 44px);
-  min-width: var(--sz-control-lg, 44px);
-  min-height: var(--sz-control-lg, 44px);
+  width: var(--control-hit, var(--sz-touch-ios));
+  height: var(--control-hit, var(--sz-touch-ios));
+  min-width: var(--control-hit, var(--sz-touch-ios));
+  min-height: var(--control-hit, var(--sz-touch-ios));
 }
 
 .naraSideChatPanel[data-android="1"] .naraSideChatFoot .send {

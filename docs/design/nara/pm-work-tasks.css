@@ -113,7 +113,7 @@
 .naraPmAttachChip>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .naraPmAttachChip button{background:transparent;color:var(--fg3);padding:0;min-width:20px;min-height:20px;line-height:1;flex:none}
 .naraPmMobileLine{display:flex;align-items:center;justify-content:center;padding:var(--s1_5u) var(--s3u) 0;flex:none}
-.naraPmMobilePill{display:inline-flex;align-items:center;gap:var(--s1_5u);min-height:44px;padding:0 var(--s3_5u);border-radius:999px;background:var(--lift);box-shadow:var(--sh1);color:var(--fg);font-size:var(--t2);font-weight:500;white-space:nowrap}
+.naraPmMobilePill{display:inline-flex;align-items:center;gap:var(--s1_5u);min-height:var(--control-hit, var(--sz-touch-ios));padding:0 var(--s3_5u);border-radius:999px;background:var(--lift);box-shadow:var(--sh1);color:var(--fg);font-size:var(--t2);font-weight:500;white-space:nowrap}
 .naraPmSheetBackdrop,.naraPmRailDrawer{position:fixed;inset:0;z-index:60;display:flex;background:color-mix(in srgb,var(--bg) 56%,transparent)}
 .naraPmSheetBackdrop{align-items:flex-end;justify-content:center}
 .naraPmRailDrawer{z-index:55;justify-content:flex-end}
@@ -128,10 +128,10 @@
 .naraPmPlanItem:last-child{border-bottom:0}
 .naraPmPlanItem small{color:var(--fg3);font-size:var(--t1)}
 .naraPmFilterBtn:focus-visible,.naraPmTaskRow:focus-visible,.naraPmBackBtn:focus-visible,.naraPmIconBtn:focus-visible,.naraPmDeskToggleBtn:focus-visible,.naraPmMenuPop button:focus-visible,.naraPmInlineLink:focus-visible,.naraPmLinkAction:focus-visible,.naraPmMobilePill:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
-.phone .naraPmFilterBtn,.phone .naraPmBackBtn,.phone .naraPmIconBtn,.phone .naraPmInlineLink,.phone .naraPmCardActions .b,.phone .naraPmLinkAction,.naraPmSheet .naraPmFilterBtn,.naraPmSheet .naraPmBackBtn,.naraPmSheet .naraPmIconBtn{min-height:44px;min-width:44px}
-.phone .naraPmTaskRow,.naraPmSheet .naraPmTaskRow{min-height:44px;padding:var(--s3u) var(--s1_5u)}
+.phone .naraPmFilterBtn,.phone .naraPmBackBtn,.phone .naraPmIconBtn,.phone .naraPmInlineLink,.phone .naraPmCardActions .b,.phone .naraPmLinkAction,.naraPmSheet .naraPmFilterBtn,.naraPmSheet .naraPmBackBtn,.naraPmSheet .naraPmIconBtn{min-height:var(--control-hit, var(--sz-touch-ios));min-width:var(--control-hit, var(--sz-touch-ios))}
+.phone .naraPmTaskRow,.naraPmSheet .naraPmTaskRow{min-height:var(--control-hit, var(--sz-touch-ios));padding:var(--s3u) var(--s1_5u)}
 .phone .naraPmCenterScroll{padding:var(--s2_5u);gap:var(--s2_5u)}
-.android .naraPmMobilePill,.pandroid .naraPmMobilePill,.android .naraPmTaskRow,.pandroid .naraPmTaskRow,.pandroid .naraPmSheet .naraPmFilterBtn,.pandroid .naraPmSheet .naraPmBackBtn,.pandroid .naraPmSheet .naraPmIconBtn,.pandroid .naraPmSheet .naraPmTaskRow,.pandroid .naraPmFilterBtn,.pandroid .naraPmBackBtn,.pandroid .naraPmIconBtn,.pandroid .naraPmInlineLink,.pandroid .naraPmCardActions .b,.pandroid .naraPmLinkAction{min-height:48px;min-width:48px}
+.android .naraPmMobilePill,.pandroid .naraPmMobilePill,.android .naraPmTaskRow,.pandroid .naraPmTaskRow,.pandroid .naraPmSheet .naraPmFilterBtn,.pandroid .naraPmSheet .naraPmBackBtn,.pandroid .naraPmSheet .naraPmIconBtn,.pandroid .naraPmSheet .naraPmTaskRow,.pandroid .naraPmFilterBtn,.pandroid .naraPmBackBtn,.pandroid .naraPmIconBtn,.pandroid .naraPmInlineLink,.pandroid .naraPmCardActions .b,.pandroid .naraPmLinkAction{min-height:var(--sz-touch-android);min-width:var(--sz-touch-android)}
 body.naraPmActive .activityRow,body.naraPmActive .mirDock,body.naraPmActive .jumpBar,body.naraPmActive .tjrBar,body.naraPmActive .historyHead,body.naraPmActive .waypoints{display:none!important}
 body.naraPmActive .historyLog,body.naraPmActive .scroll{flex:1 1 0%;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 body.naraPmActive .historyLog>article{width:100%;max-width:100%;padding:0;margin:0;box-sizing:border-box}

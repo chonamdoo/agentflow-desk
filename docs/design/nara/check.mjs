@@ -5,7 +5,25 @@ import { availableParallelism } from "node:os";
 
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
 const { chromium } = require("@playwright/test");
-const page0 = new URL("components.html", import.meta.url).href;
+const page0 = new URL("check-fixture.html", import.meta.url).href;
+const compatibilityStyles = [
+  "../../../app/apps/web/src/styles/generated-tokens.css",
+  "../../../app/apps/web/src/styles/generated-spacing.css",
+  ...["color", "type", "radius", "size", "motion", "shadow"].map(name => "system/tokens/" + name + ".css"),
+  "composer.css", "common-parts.css", "ui.css", "system/components/selection.css",
+];
+const compatibilityScripts = [
+  "icons", "common-parts", "data", "system/components/selection", "parts", "examples", "states", "kit",
+  "live", "mirror", "activity", "host", "secret", "ux", "question", "screens", "screens-2", "screens-3",
+  "screens-4", "rotate", "account-name", "remote-login", "model", "usage", "situations", "scenarios",
+  "phone-lock", "app",
+];
+const compatibilityFixture = `<!doctype html><html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+${compatibilityStyles.map(src => `<link rel="stylesheet" href="${src}">`).join("\n")}
+<body><div class="tools" id="tools" aria-label="검토 도구"></div><div class="stage" id="stage"></div>
+${compatibilityScripts.map(src => `<script src="${src}.js"></script>`).join("\n")}
+</body></html>`;
 const spacingSource = readFileSync(new URL("measure.js", import.meta.url), "utf8");
 const widths = [["Mac", 1440], ["Mac", 1100], ["Mac", 900], ["Mac", 680], ...[1440, 1180, 1179, 1024, 900, 860, 859, 768, 680, 600, 599, 430, 390, 360, 320].map(w => ["웹", w]), ["모바일 웹", 1440], ["iPhone", 1440], ["iPhone", 360], ["Android", 1440], ["Android", 320]];
 const narrow = [["Mac", 1100], ["Mac", 900], ["웹", 1100], ["웹", 900], ["웹", 768], ["웹", 390], ["Mac", 680]];
@@ -29,6 +47,8 @@ const newPage = async (width, more = {}) => {
   if (free > 0) free -= 1;
   else await new Promise(done => waiting.push(done));
   const page = await browser.newPage({ viewport: { width, height: 960 }, offline: true, reducedMotion: "reduce", ...more });
+  await page.route(url => url.href.split("?")[0] === page0, route =>
+    route.fulfill({ contentType: "text/html; charset=utf-8", body: compatibilityFixture }));
   page.once("close", () => { if (waiting.length) waiting.shift()(); else free += 1; });
   return page;
 };
@@ -3423,7 +3443,7 @@ const groups = {
         reset(); S.dev = "Android"; S.job = "J05"; S.mo = 1; S.open = { dk: true }; draw();
         HD.go("noti"); draw();
         const sw = document.querySelector(".phone.and .sw");
-        const swr = sw.getBoundingClientRect(), sws = getComputedStyle(sw);
+        const swr = sw.getBoundingClientRect(), sws = getComputedStyle(sw, "::before");
         eq(swr.width >= 47.5 && swr.height >= 47.5, `Android .sw 터치 박스 작음: ${swr.width}x${swr.height}`);
         eq(parseFloat(sws.width) === 36 && parseFloat(sws.height) === 20, `Android .sw 보이는 알약 왜곡: ${sws.width}x${sws.height}`);
         HD.tab("chat"); draw(); HD.sheet("model"); draw();

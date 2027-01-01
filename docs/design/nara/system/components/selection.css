@@ -6,15 +6,15 @@ button.switch[data-control="switch"] {
   align-self: center;
   border: 0;
   box-sizing: border-box;
-  max-width: var(--sz-switch-width);
-  height: var(--sz-button-min);
-  max-height: var(--sz-button-min);
-  min-width: var(--sz-switch-width);
+  max-width: var(--switch-hit, var(--sz-switch-width));
+  height: var(--switch-hit, var(--sz-button-min));
+  max-height: var(--switch-hit, var(--sz-button-min));
+  min-width: var(--switch-hit, var(--sz-switch-width));
   background: transparent;
   position: relative;
   padding: 0;
-  width: var(--sz-switch-width);
-  min-height: var(--sz-button-min);
+  width: var(--switch-hit, var(--sz-switch-width));
+  min-height: var(--switch-hit, var(--sz-button-min));
   border-radius: var(--r-pill);
   flex: none;
 }
@@ -49,17 +49,15 @@ button.switch[data-control="switch"] {
 }
 
 :is(.phone, .flowPhone, .touchSample, [data-surface="ios"], [data-surface="android"], [data-surface="web"]) button.switch[data-control="switch"] {
-  --hit: var(--sz-touch-android);
-  width: var(--hit);
-  height: var(--hit);
-  min-width: var(--hit);
-  min-height: var(--hit);
-  max-width: var(--hit);
-  max-height: var(--hit);
-  background: transparent;
+  --switch-hit: var(--sz-touch-android);
+}
+@media (pointer: coarse) {
+  .desk.f button.switch[data-control="switch"] {
+    --switch-hit: var(--sz-touch-android);
+  }
 }
 :is(.phone.ios, [data-surface="ios"], [data-touch="ios"] .flowPhone, .touchSample.ios) button.switch[data-control="switch"] {
-  --hit: var(--sz-touch-ios);
+  --switch-hit: var(--sz-touch-ios);
 }
 .phone .row:has(> .switch) { padding-inline-end: var(--s3u); }
 .phone .row:has(> .switch) small {

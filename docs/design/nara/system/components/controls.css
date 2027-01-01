@@ -115,6 +115,9 @@ label:has(> input:is([type="checkbox"], [type="radio"])) {
   min-block-size:var(--control-hit,var(--sz-button-min));
   min-inline-size:var(--control-hit,var(--sz-button-min));
 }
+.mirFrame .mirSample:has(.mirTabs) {
+  padding-inline:clamp(0px,calc(50cqw - 1.5 * var(--control-hit,var(--sz-button-min)) - var(--s1u)),6cqw);
+}
 .mirFrame .mirTabs {
   display:grid;
   grid-template-columns:repeat(auto-fit,minmax(min(100%,var(--control-hit,var(--sz-button-min))),1fr));

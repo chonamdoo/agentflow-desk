@@ -264,23 +264,24 @@ exports.chromium = {
               on(event, fn) { if (event === 'pageerror') listeners.push(fn) },
               async goto(url) {
                 html = fs.readFileSync(fileURLToPath(url.split('?')[0]), 'utf8')
-                offline = url.includes('cd=off')
+                offline = url.includes('screen=reconnect')
                 messageCount = 0
                 draft = ''
                 if (/\\bPAGE_ERROR\\b/.test(html)) for (const fn of listeners) fn(new Error('page_boom'))
               },
               async close() {},
+              frameLocator(sel) { if (sel !== '#stage iframe') throw new Error('frame'); return page },
               locator(sel) {
-                if (sel === '#tools') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
-                if (sel === '#stage .f') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
-                if (sel === '#stage h1') return { first() { return { async textContent() { return html.includes('RENDER_BROKEN') ? '' : '홈' } } } }
-                if (sel === '#tools [data-t^="tab:"]') return { async count() { return html.includes('RENDER_BROKEN') ? 0 : 7 } }
-                if (sel === '#tools [data-t="tab:fn"]' || sel === '[data-t="tab:fn"]') return {
+                if (sel === 'header') return { async isVisible() { return !html.includes('RENDER_BROKEN') } }
+                if (sel === '#root > *') return { first() { return { async waitFor() { if (html.includes('RENDER_BROKEN')) throw timeoutError('render') } } } }
+                if (sel === '#screen option:checked') return { first() { return { async textContent() { return html.includes('RENDER_BROKEN') ? '' : '홈' } } } }
+                if (sel === '#screen option') return { async count() { return html.includes('RENDER_BROKEN') ? 0 : 7 } }
+                if (sel === '#featureMap') return {
                   async waitFor() {},
                   async click() {}
                 }
-                if (sel === '#stage [data-shape="끊김 한 줄"][role="status"]') return { async waitFor() { if (!offline) throw timeoutError('offline') } }
-                if (sel === '#stage [data-a="send"]') return {
+                if (sel === '.netline[role="status"]') return { async waitFor() { if (!offline) throw timeoutError('offline') } }
+                if (sel === '[data-part="input"] button[aria-label="보내기"]') return {
                   async waitFor() {},
                   async isDisabled() { return offline && !html.includes('OFFLINE_GUARD_BROKEN') },
                   async isEnabled() { return !offline || html.includes('OFFLINE_GUARD_BROKEN') },
@@ -291,11 +292,11 @@ exports.chromium = {
                     draft = ''
                   }
                 }
-                if (sel === '#tools [data-t="cd:"]') return {
+                if (sel === '.netline button') return {
                   async waitFor() { if (!offline) throw timeoutError('reconnect') },
                   async click() { if (!offline) throw timeoutError('reconnect'); offline = false }
                 }
-                if (sel === '#msg') return {
+                if (sel === '[data-part="input"] textarea') return {
                   async waitFor() {},
                   async fill(v) { draft = v },
                   async inputValue() { return draft },
@@ -310,8 +311,8 @@ exports.chromium = {
                     }
                   }
                 }
-                if (sel === '#log p.me') return { async count() { return messageCount } }
-                if (sel === '#fq') return {
+                if (sel === '[data-part="sent-message"]') return { async count() { return messageCount } }
+                if (sel === '#q') return {
                   async waitFor() {},
                   async fill(v) {
                     const prev = searchVal
@@ -325,19 +326,19 @@ exports.chromium = {
                   },
                   async inputValue() { return searchVal }
                 }
-                if (sel === '#fnd button.lk') return {
+                if (sel === '#grid article a.btn') return {
                   async count() {
                     if (searchVal === '__qa_nonexistent_screen_2257__') return html.includes('SEARCH_NEGATIVE_BROKEN') ? 1 : 0
                     return 3
                   }
                 }
-                if (sel === '#fnd b.num') return {
+                if (sel === '#count') return {
                   async textContent() {
-                    if (searchVal === '__qa_nonexistent_screen_2257__' && !html.includes('SEARCH_NEGATIVE_BROKEN')) return '0개'
-                    return '3개'
+                    if (searchVal === '__qa_nonexistent_screen_2257__' && !html.includes('SEARCH_NEGATIVE_BROKEN')) return '0개 중 0–0'
+                    return '3개 중 1–3'
                   }
                 }
-                if (sel === '#fnd tr') return {
+                if (sel === '#grid article') return {
                   filter({ hasText }) {
                     return {
                       locator() {

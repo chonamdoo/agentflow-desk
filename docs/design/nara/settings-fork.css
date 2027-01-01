@@ -65,9 +65,13 @@
   overflow-wrap: anywhere;
 }
 
+[data-touch] .naraForkSheet,
+.naraForkSheet[data-surface="phone"] {
+  --h: var(--control-hit, var(--sz-touch-ios));
+}
+
 .naraForkSheet[data-surface="phone"] {
   --t3: 15px;
-  --h: var(--sz-control-lg);
   left: 0;
   right: 0;
   top: auto;

@@ -725,9 +725,14 @@ async function readDisabled(locator, timeout = controlTimeoutMs) {
   }
 }
 
-async function readEnabled(locator, timeout = controlTimeoutMs) {
+async function waitUntilEnabled(locator, timeout = controlTimeoutMs) {
   try {
-    return await locator.isEnabled({ timeout })
+    const deadline = Date.now() + timeout
+    while (Date.now() < deadline) {
+      if (await locator.isEnabled({ timeout: Math.max(1, deadline - Date.now()) })) return true
+      await sleep(offlinePollIntervalMs)
+    }
+    return false
   } catch (error) {
     if (isTimeoutError(error)) return null
     throw error
@@ -740,8 +745,13 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
   const browser = await chromium.launch({ headless: true })
   const url = pathToFileURL(designFile).href
   try {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const context = await browser.newContext({ offline: true, viewport: { width: 1280, height: 800 } })
     const page = await context.newPage()
+    const conversation = new URL('?platform=web&layout=b&screen=chat', url).href
+    const stage = current => current.frameLocator('#stage iframe')
+    const results = page.locator('#grid article a.btn')
+    const resultFor = value => page.locator('#grid article').filter({ hasText: value }).locator('a.btn').first()
+    const emptyResults = async () => (await readText(page.locator('#count'))).startsWith('0개 중 ')
     const pageErrors = []
     const drainPageErrors = () => pageErrors.splice(0).length
     page.on('pageerror', error => pageErrors.push(String(error?.message ?? error)))
@@ -750,14 +760,14 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
       let targetVisible = false
       let emptyCount = false
       try {
-        await page.goto(url, { waitUntil: 'domcontentloaded' })
-        await page.locator('[data-t="tab:fn"]').waitFor({ state: 'visible', timeout: loadTimeoutMs })
-        await page.locator('[data-t="tab:fn"]').click({ timeout: controlTimeoutMs })
-        await page.locator('#fq').waitFor({ state: 'visible', timeout: loadTimeoutMs })
-        await page.locator('#fq').fill(query, { timeout: controlTimeoutMs })
-        matched = (await page.locator('#fnd button.lk').count()) > 0
-        targetVisible = await page.locator('#fnd tr').filter({ hasText: query }).locator('button.lk').first().isVisible()
-        emptyCount = (await readText(page.locator('#fnd b.num'))) === '0개'
+        await page.goto(conversation, { waitUntil: 'domcontentloaded' })
+        await page.locator('#featureMap').waitFor({ state: 'visible', timeout: loadTimeoutMs })
+        await page.locator('#featureMap').click({ timeout: controlTimeoutMs })
+        await page.locator('#q').waitFor({ state: 'visible', timeout: loadTimeoutMs })
+        await page.locator('#q').fill(query, { timeout: controlTimeoutMs })
+        matched = (await results.count()) > 0
+        targetVisible = await resultFor(query).isVisible()
+        emptyCount = await emptyResults()
       } finally {
         await page.close?.()
       }
@@ -771,29 +781,29 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
       reconnect_send: 0
     }
     const failures = []
-    const offlineUrl = `${url}?cd=off&light=1`
+    const offlineUrl = new URL('?platform=ios&layout=b&screen=reconnect&size=390x844&theme=light', url).href
     let offlineFailed = false
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded' })
-      await waitVisible(page.locator('#tools [data-t="tab:fn"]'), loadTimeoutMs)
-      const toolsVisible = await page.locator('#tools').isVisible()
-      const frameVisible = await page.locator('#stage .f').isVisible()
-      const heading = await readText(page.locator('#stage h1').first())
-      const navCount = await page.locator('#tools [data-t^="tab:"]').count()
+      await page.goto(conversation, { waitUntil: 'domcontentloaded' })
+      await waitVisible(page.locator('#featureMap'), loadTimeoutMs)
+      const toolsVisible = await page.locator('header').isVisible()
+      const frameVisible = await waitVisible(stage(page).locator('[data-part="input"] textarea'), loadTimeoutMs)
+      const heading = await readText(page.locator('#screen option:checked').first())
+      const navCount = await page.locator('#screen option').count()
       const renderErrors = drainPageErrors()
       checks.render++
       if (!toolsVisible || !frameVisible || !heading || navCount < 1 || renderErrors > 0) {
         failures.push({ rule: 'render', kind: 'render_failed' })
       }
 
-      const fnTab = page.locator('#tools [data-t="tab:fn"]')
+      const fnTab = page.locator('#featureMap')
       const openedFn = await waitAndClick(fnTab)
-      const searchInput = page.locator('#fq')
+      const searchInput = page.locator('#q')
       const searchFilled = openedFn && await waitAndFill(searchInput, '예약')
-      const hitBtn = page.locator('#fnd tr').filter({ hasText: '예약' }).locator('button.lk').first()
+      const hitBtn = resultFor('예약')
       const hitClicked = searchFilled && await waitAndClick(hitBtn)
-      const afterTitle = hitClicked ? await readText(page.locator('#stage h1').first()) : ''
-      const afterFrame = hitClicked ? await page.locator('#stage .f').isVisible() : false
+      const afterTitle = hitClicked ? await readText(page.locator('#screen option:checked').first()) : ''
+      const afterFrame = hitClicked ? await waitVisible(stage(page).locator('#root > *').first(), loadTimeoutMs) : false
       const searchErrors = drainPageErrors()
       checks.search_input++
       if (!openedFn || !searchFilled || !hitClicked || !afterTitle || !afterFrame || searchErrors > 0) {
@@ -802,11 +812,11 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
 
       const reopenedFn = await waitAndClick(fnTab)
       const negFilled = reopenedFn && await waitAndFill(searchInput, '__qa_nonexistent_screen_2257__')
-      const negMatches = negFilled ? await page.locator('#fnd button.lk').count() : -1
-      const negEmptyCount = negFilled ? (await readText(page.locator('#fnd b.num'))) === '0개' : false
+      const negMatches = negFilled ? await results.count() : -1
+      const negEmptyCount = negFilled ? await emptyResults() : false
       const cleared = negFilled && await waitAndFill(searchInput, '')
       const clearedValue = cleared ? await readInputValue(searchInput) : null
-      const restoredCount = cleared ? await page.locator('#fnd button.lk').count() : 0
+      const restoredCount = cleared ? await results.count() : 0
       const negErrors = drainPageErrors()
       checks.search_negative++
       if (!reopenedFn || !negFilled || negMatches !== 0 || !negEmptyCount || !cleared || clearedValue !== '' || restoredCount < 1 || negErrors > 0) {
@@ -814,10 +824,11 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
       }
 
       await page.goto(offlineUrl, { waitUntil: 'domcontentloaded' })
-      const sendBtn = page.locator('#stage [data-a="send"]')
-      const reply = page.locator('#msg')
-      const offlineNote = page.locator('#stage [data-shape="끊김 한 줄"][role="status"]')
-      const messages = page.locator('#log p.me')
+      const offlineFrame = stage(page)
+      const sendBtn = offlineFrame.locator('[data-part="input"] button[aria-label="보내기"]')
+      const reply = offlineFrame.locator('[data-part="input"] textarea')
+      const offlineNote = offlineFrame.locator('.netline[role="status"]')
+      const messages = offlineFrame.locator('[data-part="sent-message"]')
       const sendVisible = await waitVisible(sendBtn, loadTimeoutMs)
       const replyVisible = await waitVisible(reply)
       const noteVisible = await waitVisible(offlineNote)
@@ -827,7 +838,7 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
         const disabledOffline = await readDisabled(sendBtn)
         const filledDraft = await waitAndFill(reply, '재연결 테스트')
         const pressed = filledDraft && await pressKey(reply, 'Enter')
-        if (disabledOffline !== true || !filledDraft || !pressed) {
+        if (disabledOffline !== true || !filledDraft || !pressed || await readDisabled(sendBtn) !== true) {
           offlineFailed = true
         } else {
           const deadline = Date.now() + offlineSettleMs
@@ -872,16 +883,18 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
     let beforeSendCount = 0
     try {
       await reconnectPage.goto(offlineUrl, { waitUntil: 'domcontentloaded' })
-      const reconnectSendBtn = reconnectPage.locator('#stage [data-a="send"]')
-      const reconnectBtn = reconnectPage.locator('#tools [data-t="cd:"]')
-      const reconnectReply = reconnectPage.locator('#msg')
-      const reconnectMessages = reconnectPage.locator('#log p.me')
+      const reconnectFrame = stage(reconnectPage)
+      const reconnectSendBtn = reconnectFrame.locator('[data-part="input"] button[aria-label="보내기"]')
+      const reconnectBtn = reconnectFrame.locator('.netline button')
+      const reconnectReply = reconnectFrame.locator('[data-part="input"] textarea')
+      const reconnectMessages = reconnectFrame.locator('[data-part="sent-message"]')
       reconnectSendVisible = await waitVisible(reconnectSendBtn, loadTimeoutMs)
       beforeSendCount = reconnectSendVisible ? await reconnectMessages.count() : 0
-      reconnected = reconnectSendVisible && await waitAndClick(reconnectBtn)
-      enabledAfterReconnect = reconnected ? await readEnabled(reconnectSendBtn) : null
-      draftFilled = reconnected && await waitAndFill(reconnectReply, '재연결 테스트')
-      messageSent = draftFilled && await waitAndClick(reconnectSendBtn)
+      draftFilled = reconnectSendVisible && await waitAndFill(reconnectReply, '재연결 테스트')
+      reconnected = draftFilled && await waitAndClick(reconnectBtn)
+      enabledAfterReconnect = reconnected ? await waitUntilEnabled(reconnectSendBtn) : null
+      const preserved = enabledAfterReconnect && await readInputValue(reconnectReply) === '재연결 테스트'
+      messageSent = preserved && await reconnectMessages.count() === beforeSendCount && await waitAndClick(reconnectSendBtn)
       if (messageSent) {
         const deadline = Date.now() + controlTimeoutMs
         while (Date.now() < deadline) {

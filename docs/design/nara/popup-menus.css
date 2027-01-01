@@ -175,13 +175,13 @@
 .naraPopupStatus:empty { display: none; }
 
 .naraPopupMenu[data-phone="1"] .naraPopupItem {
-  min-height: 44px;
+  min-height: var(--control-hit, var(--sz-touch-ios));
   height: auto;
   padding-block: 10px;
 }
 
 .naraPopupMenu[data-android="1"] .naraPopupItem {
-  min-height: 48px;
+  min-height: var(--sz-touch-android);
   height: auto;
   padding-block: 12px;
 }
@@ -581,27 +581,27 @@
 
 .naraBotHeaderHost .naraBotHeaderSlot[data-phone="1"] .naraBotAction,
 .naraBotHeaderHost .naraBotHeaderSlot[data-phone="1"] .naraBotBack {
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  min-height: 44px;
+  width: var(--control-hit, var(--sz-touch-ios));
+  height: var(--control-hit, var(--sz-touch-ios));
+  min-width: var(--control-hit, var(--sz-touch-ios));
+  min-height: var(--control-hit, var(--sz-touch-ios));
 }
 
 .naraBotHeaderHost .naraBotHeaderSlot[data-android="1"] .naraBotAction,
 .naraBotHeaderHost .naraBotHeaderSlot[data-android="1"] .naraBotBack {
-  width: 48px;
-  height: 48px;
-  min-width: 48px;
-  min-height: 48px;
+  width: var(--sz-touch-android);
+  height: var(--sz-touch-android);
+  min-width: var(--sz-touch-android);
+  min-height: var(--sz-touch-android);
 }
 
 @media (max-width: 653px) {
   .naraBotHeaderHost .naraBotHeaderSlot .naraBotAction,
   .naraBotHeaderHost .naraBotHeaderSlot .naraBotBack {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
+    width: var(--control-hit, var(--sz-touch-ios));
+    height: var(--control-hit, var(--sz-touch-ios));
+    min-width: var(--control-hit, var(--sz-touch-ios));
+    min-height: var(--control-hit, var(--sz-touch-ios));
   }
 
   .naraBotEvents {
