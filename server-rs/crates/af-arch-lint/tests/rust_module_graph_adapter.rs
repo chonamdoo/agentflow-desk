@@ -485,6 +485,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         src.join("main.rs"),
         r#"mod pane; mod modal; mod panel; mod shared; #[path="shared.rs"] mod alias;
         mod moved; #[cfg(test)] mod debug;
+        #[path="panel/.."] mod nested { mod inside; }
         #[cfg_attr(not(test), path = "./actual.rs")] mod sample;
         #[cfg(test)] #[path = "preview/src/lib.rs"] mod preview;"#,
     )
@@ -509,6 +510,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         r#"#![path="parts/source.rs"] mod extra;"#,
     )
     .expect("inner path");
+    fs::write(src.join("inside.rs"), r#"#![path="."] mod corner;"#).expect("parent path");
     for dir in [
         "parts",
         "panel/parts",
@@ -527,6 +529,8 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         ("panel/local/close.rs", "local-shadow-close"),
         ("parts/extra.rs", "inner-path-close"),
         ("moved/extra.rs", "inner-shadow-close"),
+        ("panel/corner.rs", "parent-close"),
+        ("corner.rs", "parent-shadow-close"),
         ("parts/close.rs", "explicit-close"),
         ("panel/parts/close.rs", "shadow-close"),
         ("panel/implicit/close.rs", "implicit-close"),
@@ -585,6 +589,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         "shadow-close",
         "local-shadow-close",
         "inner-shadow-close",
+        "parent-shadow-close",
         "false-close",
         "bool-close",
         "test-arg-close",
@@ -610,6 +615,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
             "shared-child-close",
             "local-close",
             "inner-path-close",
+            "parent-close",
         ],
     ]
     .concat();

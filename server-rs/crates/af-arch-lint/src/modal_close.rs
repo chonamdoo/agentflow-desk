@@ -183,11 +183,11 @@ impl ModuleFile {
     fn module(&self, file: &syn::File) -> Module {
         if let Some(base) = &self.declared_in
             && let Some(name) = file.attrs.iter().find_map(|attr| module_path(&attr.meta))
-            && let Some(parent) = base.join(name).parent()
+            && let Some(parent) = relative_path(base.join(name).parent().unwrap_or(Path::new("")))
         {
             return Module {
-                implicit_base: parent.to_owned(),
-                explicit_base: parent.to_owned(),
+                implicit_base: parent.clone(),
+                explicit_base: parent,
             };
         }
         Module {
@@ -280,7 +280,7 @@ impl<'ast> Visit<'ast> for ModalIds {
                 self.pending.push(ModuleFile {
                     path,
                     directory: dir.clone(),
-                    declared_in: relative_path(&self.module.explicit_base),
+                    declared_in: Some(self.module.explicit_base.clone()),
                 });
             }
         }
