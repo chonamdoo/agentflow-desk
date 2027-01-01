@@ -39,7 +39,6 @@ grok hooks #5006
 grok images #5003
 grok interactive_question #5001
 grok latest_version_check #5014
-grok live_todo_stream #5002
 grok mcp_sse #5011
 grok per_account_usage_source #5009
 grok plan_mode #5003

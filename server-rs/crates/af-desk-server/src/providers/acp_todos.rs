@@ -10,23 +10,34 @@ use super::live_progress::{
 };
 
 const STEPS_TOOL: &str = "update_steps";
+const TODO_WRITE_TOOL: &str = "todo_write";
 const MAX_OPEN_CALLS: usize = 32;
 
 struct OpenStepCall {
     batch: Option<ParsedTodoBatch>,
     source_cursor: Option<String>,
+    is_todo_write: bool,
 }
 
 pub(crate) struct AcpTodoReader {
     tx: UnboundedSender<NormalizedProgressEvent>,
     open_calls: HashMap<String, OpenStepCall>,
+    todo_write_fallback_enabled: bool,
 }
 
 impl AcpTodoReader {
     pub(crate) fn new(tx: UnboundedSender<NormalizedProgressEvent>) -> Self {
+        Self::with_todo_write_fallback(tx, !crate::mcp_schema_compat::is_class_b_off())
+    }
+
+    pub(crate) fn with_todo_write_fallback(
+        tx: UnboundedSender<NormalizedProgressEvent>,
+        todo_write_fallback_enabled: bool,
+    ) -> Self {
         Self {
             tx,
             open_calls: HashMap::new(),
+            todo_write_fallback_enabled,
         }
     }
 
@@ -86,20 +97,37 @@ impl AcpTodoReader {
         update: &Value,
     ) -> Option<(ParsedTodoBatch, Option<String>)> {
         let call = update.get("toolCallId").and_then(value_to_id)?;
+        let opened_as_todo_write =
+            self.todo_write_fallback_enabled && is_named_tool(update, TODO_WRITE_TOOL);
+        let opened_as_steps = is_named_tool(update, STEPS_TOOL);
         if !self.open_calls.contains_key(&call)
-            && (!is_steps_tool(update) || self.open_calls.len() >= MAX_OPEN_CALLS)
+            && (!(opened_as_steps || opened_as_todo_write)
+                || self.open_calls.len() >= MAX_OPEN_CALLS)
         {
             return None;
         }
         let open = self.open_calls.entry(call.clone()).or_insert(OpenStepCall {
             batch: None,
             source_cursor: None,
+            is_todo_write: opened_as_todo_write,
         });
+        if opened_as_todo_write {
+            open.is_todo_write = true;
+        }
         if let Some(read) = update
             .pointer("/rawInput/steps")
             .and_then(|v| read_steps_with_completeness(v, true))
         {
             open.batch = Some(read);
+        } else if self.todo_write_fallback_enabled && open.is_todo_write {
+            if update.pointer("/rawInput/merge").and_then(Value::as_bool) == Some(true) {
+                open.batch = None;
+            } else if let Some(read) = update
+                .pointer("/rawInput/todos")
+                .and_then(|v| read_steps_with_completeness(v, true))
+            {
+                open.batch = Some(read);
+            }
         }
         if let Some(cursor) = extract_todo_source_cursor(update) {
             open.source_cursor = Some(cursor);
@@ -128,13 +156,18 @@ fn is_still_open(status: &str) -> bool {
     )
 }
 
-pub(super) fn is_steps_tool(update: &Value) -> bool {
+fn is_named_tool(update: &Value, expected: &str) -> bool {
     let text = |key: &str| update.get(key).and_then(Value::as_str).map(str::trim);
     match text("name") {
-        Some(name) => name == STEPS_TOOL,
+        Some(name) => name == expected,
         None => text("title")
-            .is_some_and(|title| title.strip_prefix("Run ").unwrap_or(title) == STEPS_TOOL),
+            .is_some_and(|title| title.strip_prefix("Run ").unwrap_or(title) == expected),
     }
+}
+
+pub(super) fn is_steps_tool(update: &Value) -> bool {
+    is_named_tool(update, STEPS_TOOL)
+        || (!crate::mcp_schema_compat::is_class_b_off() && is_named_tool(update, TODO_WRITE_TOOL))
 }
 
 fn read_steps_with_completeness(steps: &Value, filter_skipped: bool) -> Option<ParsedTodoBatch> {
@@ -655,5 +688,110 @@ mod tests {
                 panic!("expected todo plan change")
             }
         }
+    }
+
+    #[test]
+    fn todo_write_updates_three_to_one_completed_clears_and_ignores_merge_or_failure() {
+        let todo_write_open = |id: &str, merge: bool, todos: Value| {
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "title": "todo_write",
+                "rawInput": { "merge": merge, "todos": todos },
+            })
+        };
+        let todo_write_done = |id: &str, status: &str, merge: bool, todos: Value| {
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": id,
+                "title": "Updating plan",
+                "status": status,
+                "rawInput": { "merge": merge, "todos": todos },
+            })
+        };
+        let three_pending = json!([
+            { "id": "1", "content": "Task 1", "status": "pending" },
+            { "id": "2", "content": "Task 2", "status": "pending" },
+            { "id": "3", "content": "Task 3", "status": "pending" },
+        ]);
+        let first_done = json!([
+            { "id": "1", "content": "Task 1", "status": "completed" },
+            { "id": "2", "content": "Task 2", "status": "pending" },
+            { "id": "3", "content": "Task 3", "status": "pending" },
+        ]);
+        let partial = json!([{ "id": "2", "content": "Task 2", "status": "in_progress" }]);
+
+        assert_eq!(
+            lists(&[
+                todo_write_open("tw-1", false, three_pending.clone()),
+                todo_write_done("tw-1", "completed", false, three_pending),
+                todo_write_open("tw-2", false, first_done.clone()),
+                todo_write_done("tw-2", "completed", false, first_done),
+                todo_write_open("tw-3", true, partial.clone()),
+                todo_write_done("tw-3", "completed", true, partial),
+                todo_write_open(
+                    "tw-4",
+                    false,
+                    json!([{ "id": "9", "content": "Bad", "status": "pending" }])
+                ),
+                todo_write_done(
+                    "tw-4",
+                    "failed",
+                    false,
+                    json!([{ "id": "9", "content": "Bad", "status": "pending" }])
+                ),
+                todo_write_open("tw-5", false, json!([])),
+                todo_write_done("tw-5", "completed", false, json!([])),
+            ]),
+            [
+                json!([
+                    { "id": "1", "text": "Task 1", "status": "pending" },
+                    { "id": "2", "text": "Task 2", "status": "pending" },
+                    { "id": "3", "text": "Task 3", "status": "pending" },
+                ]),
+                json!([
+                    { "id": "1", "text": "Task 1", "status": "completed" },
+                    { "id": "2", "text": "Task 2", "status": "pending" },
+                    { "id": "3", "text": "Task 3", "status": "pending" },
+                ]),
+                json!([]),
+            ]
+        );
+    }
+
+    #[test]
+    fn disabling_todo_write_fallback_keeps_standard_plan_and_drops_todo_write() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut reader = AcpTodoReader::with_todo_write_fallback(tx, false);
+        reader.observe(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tw-off",
+            "title": "todo_write",
+            "rawInput": { "merge": false, "todos": [{ "id": "1", "content": "Ignored", "status": "pending" }] },
+        }));
+        reader.observe(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tw-off",
+            "title": "Updating plan",
+            "status": "completed",
+            "rawInput": { "merge": false, "todos": [{ "id": "1", "content": "Ignored", "status": "pending" }] },
+        }));
+        reader.observe(&json!({
+            "sessionUpdate": "plan",
+            "entries": [{ "content": "Standard plan item", "priority": "medium", "status": "completed" }],
+        }));
+        drop(reader);
+        let got: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                NormalizedProgressEvent::TodoList { todos, .. } => Some(Value::Array(
+                    todos.iter().map(|t| t.to_wire_json()).collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [json!([{ "text": "Standard plan item", "status": "completed" }])]
+        );
     }
 }
