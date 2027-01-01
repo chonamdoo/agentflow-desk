@@ -35,6 +35,7 @@ import { invalidateGithubQueries } from "@/lib/github-checks";
 import {
   clearPmWorkTasksClientState,
   pmWorkTasksKeys,
+  type WorkTaskDetailResponse,
   type WorkTaskListResponse,
 } from "@/lib/pm-work-tasks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
@@ -934,6 +935,20 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
       for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
       for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
+      return;
+    }
+    if (raw.type === "provider.model_telemetry") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
+      const taskSessionId = raw.sessionId;
+      if (taskSessionId) {
+        void queryClient.invalidateQueries({
+          queryKey: ["pm-work-tasks"],
+          predicate: (query) =>
+            query.queryKey[2] === "detail" &&
+            (query.state.data as WorkTaskDetailResponse | undefined)?.task.sessionId ===
+              taskSessionId,
+        });
+      }
       return;
     }
     if (raw.type === "github.updated") {

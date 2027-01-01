@@ -33,6 +33,7 @@ import {
   summarizeWorkTasks,
   type WorkTaskFilter,
   type WorkTaskItem,
+  type WorkTaskResult,
   type WorkTaskTone,
   workTaskErrorMessageKo,
   workTaskReadErrorMessageKo,
@@ -73,6 +74,31 @@ const SKILL_CHANNEL_LABEL: Readonly<Record<WorkTaskSkillDeliveryChannel, string>
   staged_path: "경로",
 };
 
+const SKILL_SOURCE_LABEL: Readonly<Record<string, string>> = {
+  embedded_reviewed: "내장",
+  local_project: "프로젝트",
+  local_user: "사용자",
+  local_shared_project: "프로젝트 공유",
+  local_data_dir: "앱 저장소",
+  local_cross_provider_project: "프로젝트 공용",
+  project_approved: "프로젝트 승인",
+};
+
+const SKILL_UNOBSERVABLE_NOTE: Readonly<Record<string, string>> = {
+  skill_mcp_unattended_restricted: "이 작업은 자동 실행 중에 스킬 목록을 열 수 없어요.",
+  skill_mcp_unattended_rejected: "이 작업은 자동 실행 중에 스킬 목록을 열 수 없어요.",
+  skill_transport_unsupported: "이 실행 환경은 선택형 스킬을 지원하지 않아요.",
+  skill_mcp_v2_unsupported: "이 실행 환경은 선택형 스킬을 지원하지 않아요.",
+  skill_mcp_disabled: "선택형 스킬 조회가 꺼져 있어요.",
+  auto_skills_disabled: "선택형 스킬 조회가 꺼져 있어요.",
+  skill_mcp_no_tools: "도구를 쓰지 않는 작업이라 스킬 목록을 열지 않았어요.",
+  skill_mcp_permission_missing: "권한을 확인하지 못해 스킬 목록을 열지 않았어요.",
+  skill_mcp_v2_prepare_failed: "스킬 목록을 준비하지 못했어요.",
+  catalog_unavailable: "스킬 목록을 준비하지 못했어요.",
+  catalog_not_attached: "이 시도에는 스킬 목록을 연결하지 않았어요.",
+  turn_cancelled: "전달을 확인하기 전에 작업이 멈췄어요.",
+};
+
 const KNOWN_COMPLETIONS = new Set(["checks", "human_choice", "human_approval"]);
 
 interface WorkTaskEvidenceSummary {
@@ -97,13 +123,13 @@ interface SkillEvidenceViewModel {
 
 function sanitizeEvidenceText(raw: string): string {
   return redactSecrets(raw)
-    .replace(/file:\/\/[^\s"')\]|,;:]+/gi, "[경로 숨김]")
+    .replace(/file:\/\/[^\s"'`)\]|,;:]+/gi, "[경로 숨김]")
     .replace(
-      /(^|[\s"'([])\/(?:Users|home|tmp|var|etc|opt|private|Volumes|root|usr|srv|mnt)\/[^\s"')\]|,;:]+/g,
+      /(^|[^\w./-])\/(?:Users|home|tmp|var|etc|opt|private|Volumes|root|usr|srv|mnt|workspaces?|Applications|Library)\/[^\s"'`)\]|,;:]+/g,
       "$1[경로 숨김]",
     )
-    .replace(/(^|[\s"'([])~\/[^\s"')\]|,;:]+/g, "$1[경로 숨김]")
-    .replace(/(^|[\s"'([])[A-Za-z]:\\[^\s"')\]|,;:]+/g, "$1[경로 숨김]")
+    .replace(/(^|[^\w./-])~\/[^\s"'`)\]|,;:]+/g, "$1[경로 숨김]")
+    .replace(/(^|[^\w])[A-Za-z]:\\[^\s"'`)\]|,;:]+/g, "$1[경로 숨김]")
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[계정 숨김]");
 }
 
@@ -127,7 +153,7 @@ function formatBytes(value: number | null): string | null {
 
 function resolveResultBucket(task: WorkTaskItem): ResultBucket {
   const meta = workTaskStatusMeta(task.status, task.reason);
-  if (meta.tone === "failed") return "failed";
+  if (meta.tone === "failed" || task.status === "failed") return "failed";
   if (
     task.reason === "no_result" ||
     task.reason === "provider_mcp_unsupported" ||
@@ -143,9 +169,13 @@ function resolveResultBucket(task: WorkTaskItem): ResultBucket {
   return "deferred";
 }
 
-function resolveWorkTaskEvidence(task: WorkTaskItem): WorkTaskEvidenceSummary {
+function resolveWorkTaskEvidence(
+  task: WorkTaskItem,
+  resultMissing = false,
+): WorkTaskEvidenceSummary {
   const meta = workTaskStatusMeta(task.status, task.reason);
-  const bucket = resolveResultBucket(task);
+  const doneWithoutResult = resultMissing && meta.tone === "done" && task.completion !== "checks";
+  const bucket = doneWithoutResult ? "missing" : resolveResultBucket(task);
   const isChecks = task.completion === "checks";
   const isChoice = task.completion === "human_choice";
   const isApproval = task.completion === "human_approval";
@@ -168,7 +198,8 @@ function resolveWorkTaskEvidence(task: WorkTaskItem): WorkTaskEvidenceSummary {
     else if (meta.tone === "failed") completionState = "미충족";
     else if (task.reason === "start_unknown") completionState = "관측 불가";
   } else if (isChoice || isApproval) {
-    if (meta.tone === "done") completionState = isChoice ? "선택 완료" : "승인 완료";
+    if (doneWithoutResult) completionState = "결과 없음";
+    else if (meta.tone === "done") completionState = isChoice ? "선택 완료" : "승인 완료";
     else if (task.reason === "provider_mcp_unsupported") completionState = "제출 불가";
     else if (task.reason === "no_result") completionState = "결과 없음";
     else if (task.reason === "result") completionState = isChoice ? "선택 대기" : "승인 대기";
@@ -193,10 +224,18 @@ function resolveWorkTaskEvidence(task: WorkTaskItem): WorkTaskEvidenceSummary {
   ) {
     submitSupport = "실행기 확인 필요";
     submitTone = "needs";
+  } else if (
+    (isChoice || isApproval) &&
+    (task.reason === "result" || (meta.tone === "done" && !doneWithoutResult))
+  ) {
+    submitSupport = "지원함";
+    submitTone = "done";
   }
 
   let nextAction = "상태 확인 필요";
-  if (meta.tone === "failed") {
+  if (doneWithoutResult) {
+    nextAction = "결과 없음 · 직접 확인 필요";
+  } else if (bucket === "failed") {
     nextAction = task.canResume ? "실패한 작업만 다시 시도" : "재시도 불가 · 사유 확인 필요";
   } else if (task.reason === "provider_mcp_unsupported") {
     nextAction = "결과 제출 불가 · 지원 실행기 필요";
@@ -285,13 +324,10 @@ function toSkillEvidenceViewModel(
     note = "요청이 거절되었거나 전달 중 오류가 발생했어요.";
   } else if (evidence.revokedWithPendingReads) {
     note = "전달을 확인하기 전에 연결이 끝났어요.";
-  } else if (evidence.reason === "skill_mcp_unattended_restricted") {
-    note = "이 작업은 자동 실행 중에 스킬 목록을 열 수 없어요.";
-  } else if (
-    evidence.reason === "skill_transport_unsupported" ||
-    evidence.reason === "skill_mcp_v2_unsupported"
-  ) {
-    note = "이 실행 환경은 선택형 스킬을 지원하지 않아요.";
+  } else {
+    note =
+      (evidence.reason ? SKILL_UNOBSERVABLE_NOTE[evidence.reason] : undefined) ??
+      "스킬 전달 여부를 확인할 수 없어요.";
   }
 
   const countParts: string[] = [];
@@ -357,14 +393,20 @@ function SkillEvidenceSection({
             const bodyBytes = bodyDelivered ? formatBytes(skill.bodyBytes) : null;
             const refBytes = refDelivered ? formatBytes(skill.referenceBytes) : null;
             const metaParts = [
-              SKILL_STATUS_LABEL[skill.status],
+              skill.missing ? "누락" : SKILL_STATUS_LABEL[skill.status],
               ...(skill.deliveryChannel ? [SKILL_CHANNEL_LABEL[skill.deliveryChannel]] : []),
               ...(sentInline ? ["본문 직접 전달"] : []),
-              ...((bodyDelivered || sentInline) && skill.source ? [skill.source] : []),
+              ...((bodyDelivered || sentInline) && skill.source
+                ? [SKILL_SOURCE_LABEL[skill.source] ?? skill.source]
+                : []),
               ...((bodyDelivered || sentInline) && skill.version ? [skill.version] : []),
+              ...(bodyDelivered && skill.approvalVersion ? [`승인 v${skill.approvalVersion}`] : []),
               ...(bodyBytes ? [bodyBytes] : []),
               ...(refBytes ? [`참고 ${refBytes}`] : []),
               ...(skill.truncated ? ["일부 생략"] : []),
+              ...((skill.missing || skill.status === "failed") && skill.reason
+                ? [`사유 ${skill.reason}`]
+                : []),
             ];
             return (
               <li
@@ -408,6 +450,15 @@ function summarizeResultBuckets(tasks: readonly WorkTaskItem[]) {
     counts.deferred === 0 &&
     counts.missing === 0;
   return counts;
+}
+
+function splitApprovedPlans(tasks: readonly WorkTaskItem[]) {
+  const approved = tasks.filter((task) => task.reason !== "plan_not_approved");
+  const currentBatchId = approved.at(-1)?.batchId;
+  return {
+    current: approved.filter((task) => task.batchId === currentBatchId),
+    earlier: approved.filter((task) => task.batchId !== currentBatchId),
+  };
 }
 
 function matchesPanelFilter(task: WorkTaskItem, filter: PanelWorkTaskFilter): boolean {
@@ -476,7 +527,11 @@ function statusTextToneClass(tone: WorkTaskTone): string {
 }
 
 function ResultsSummaryCard({ tasks }: { tasks: readonly WorkTaskItem[] }) {
-  const counts = summarizeResultBuckets(tasks);
+  const { current, earlier } = splitApprovedPlans(tasks);
+  const counts = summarizeResultBuckets(current);
+  const earlierCounts = summarizeResultBuckets(earlier);
+  const hasEarlier = earlier.length > 0;
+  const gateLabel = hasEarlier ? "최근 계획 완료" : "전체 완료";
   const cells: readonly {
     readonly key: "required" | ResultBucket;
     readonly label: string;
@@ -509,6 +564,8 @@ function ResultsSummaryCard({ tasks }: { tasks: readonly WorkTaskItem[] }) {
       ? `합계 ${counts.sum} / 필수 ${counts.required} · 코드 작업은 run.done, 비개발 작업은 사람 선택·승인으로 구분합니다.`
       : `합계 불일치 (${counts.sum} / 필수 ${counts.required})`;
 
+  if (current.length === 0) return null;
+
   return (
     <div
       data-testid="pm-results-summary-card"
@@ -525,7 +582,7 @@ function ResultsSummaryCard({ tasks }: { tasks: readonly WorkTaskItem[] }) {
             statusToneClass(counts.allComplete ? "done" : "needs"),
           )}
         >
-          {counts.allComplete ? "전체 완료" : "전체 완료 아님"}
+          {counts.allComplete ? gateLabel : `${gateLabel} 아님`}
         </span>
       </div>
       <div
@@ -555,6 +612,83 @@ function ResultsSummaryCard({ tasks }: { tasks: readonly WorkTaskItem[] }) {
       <p className="break-words text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]">
         {sumNote} 결과 없는 작업과 미검증 요약은 완료로 세지 않습니다.
       </p>
+      {hasEarlier ? (
+        <p
+          data-testid="pm-results-earlier-plans"
+          className="break-words text-[length:var(--t-3xs)] text-[var(--fg2,var(--muted-foreground))]"
+        >
+          이전 계획은 따로 셌어요. 성공 {earlierCounts.succeeded} · 실패 {earlierCounts.failed} ·
+          보류 {earlierCounts.deferred} · 누락 {earlierCounts.missing}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+export function WorkTaskEvidenceCard({
+  task,
+  result,
+  scopeMatches,
+  connectionStale,
+}: {
+  task: WorkTaskItem;
+  result: WorkTaskResult | null;
+  scopeMatches: boolean;
+  connectionStale: boolean;
+}) {
+  const resultMissing = !result || (task.completion === "human_choice" && !result.choice);
+  const evidence = resolveWorkTaskEvidence(task, resultMissing);
+  const bucketMeta = RESULT_BUCKET_META[evidence.bucket];
+  const isChecks = task.completion === "checks";
+  const scopedSkillEvidence = resolveScopedSkillEvidence({
+    evidence: task.skillEvidence,
+    expectedAttempt: task.attempt,
+    expectedSessionId: task.sessionId,
+    completion: task.completion,
+    scopeMatches,
+    connectionStale,
+  });
+  const sourceParts = [
+    task.provider,
+    ...(task.model ? [sanitizeEvidenceText(task.model)] : []),
+    `시도 ${task.attempt}`,
+  ];
+
+  return (
+    <div data-testid={`pm-result-evidence-${task.id}`} className="space-y-1.5">
+      <p className="font-medium text-[var(--fg,var(--foreground))]">확인 근거</p>
+      <dl className="grid grid-cols-[minmax(60px,auto)_minmax(0,1fr)] gap-x-2 gap-y-0.5 text-[length:var(--t-3xs)]">
+        <dt className="text-[var(--fg3,var(--muted-foreground))]">완료 기준</dt>
+        <dd className="break-words text-[var(--fg,var(--foreground))]">
+          {evidence.completionRule} · {evidence.completionState}
+        </dd>
+        <dt className="text-[var(--fg3,var(--muted-foreground))]">제출 지원</dt>
+        <dd className={cn("break-words font-medium", statusTextToneClass(evidence.submitTone))}>
+          {evidence.submitSupport}
+        </dd>
+        <dt className="text-[var(--fg3,var(--muted-foreground))]">실행 결과</dt>
+        <dd className={cn("break-words font-medium", statusTextToneClass(bucketMeta.tone))}>
+          {bucketMeta.labelKo}
+          {evidence.runRecordLabel ? ` · ${evidence.runRecordLabel}` : ""}
+        </dd>
+        <dt className="text-[var(--fg3,var(--muted-foreground))]">출처</dt>
+        <dd className="break-words text-[var(--fg2,var(--muted-foreground))]">
+          {sourceParts.join(" · ")}
+        </dd>
+        <dt className="text-[var(--fg3,var(--muted-foreground))]">다음 조치</dt>
+        <dd className="break-words text-[var(--fg,var(--foreground))]">{evidence.nextAction}</dd>
+      </dl>
+      <SkillEvidenceSection
+        evidence={scopedSkillEvidence}
+        isChecks={isChecks}
+        connectionStale={connectionStale}
+        testId={`pm-result-skill-evidence-${task.id}`}
+      />
+      {evidence.reuseNote ? (
+        <p className="break-words text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]">
+          {evidence.reuseNote}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -599,8 +733,6 @@ function WorkTaskDetailBody({
   const { task: detailTask, request, result, attempts } = detailQuery.data;
   const requestSummary = request ? formatSafeRequestSummary(request.content) : null;
   const resultSummary = result ? formatSafeRequestSummary(result.content) : null;
-  const evidence = resolveWorkTaskEvidence(detailTask);
-  const bucketMeta = RESULT_BUCKET_META[evidence.bucket];
   const isChecks = detailTask.completion === "checks";
   const detailScopeMatches =
     scopeMatches &&
@@ -616,60 +748,18 @@ function WorkTaskDetailBody({
     );
   }
   const effectiveStale = connectionStale || detailQuery.isFetching;
-  const scopedSkillEvidence = resolveScopedSkillEvidence({
-    evidence: detailTask.skillEvidence,
-    expectedAttempt: detailTask.attempt,
-    expectedSessionId: detailTask.sessionId,
-    completion: detailTask.completion,
-    scopeMatches: detailScopeMatches,
-    connectionStale: effectiveStale,
-  });
-  const sourceParts = [
-    detailTask.provider,
-    ...(detailTask.model ? [sanitizeEvidenceText(detailTask.model)] : []),
-    `시도 ${detailTask.attempt}`,
-  ];
 
   return (
     <div
       data-testid={`pm-work-task-detail-${expectedTask.id}`}
       className="space-y-2 rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] p-2.5 text-[length:var(--t-2xs)] text-[var(--fg2,var(--muted-foreground))]"
     >
-      <div data-testid={`pm-result-evidence-${expectedTask.id}`} className="space-y-1.5">
-        <p className="font-medium text-[var(--fg,var(--foreground))]">확인 근거</p>
-        <dl className="grid grid-cols-[minmax(60px,auto)_minmax(0,1fr)] gap-x-2 gap-y-0.5 text-[length:var(--t-3xs)]">
-          <dt className="text-[var(--fg3,var(--muted-foreground))]">완료 기준</dt>
-          <dd className="break-words text-[var(--fg,var(--foreground))]">
-            {evidence.completionRule} · {evidence.completionState}
-          </dd>
-          <dt className="text-[var(--fg3,var(--muted-foreground))]">제출 지원</dt>
-          <dd className={cn("break-words font-medium", statusTextToneClass(evidence.submitTone))}>
-            {evidence.submitSupport}
-          </dd>
-          <dt className="text-[var(--fg3,var(--muted-foreground))]">실행 결과</dt>
-          <dd className={cn("break-words font-medium", statusTextToneClass(bucketMeta.tone))}>
-            {bucketMeta.labelKo}
-            {evidence.runRecordLabel ? ` · ${evidence.runRecordLabel}` : ""}
-          </dd>
-          <dt className="text-[var(--fg3,var(--muted-foreground))]">출처</dt>
-          <dd className="break-words text-[var(--fg2,var(--muted-foreground))]">
-            {sourceParts.join(" · ")}
-          </dd>
-          <dt className="text-[var(--fg3,var(--muted-foreground))]">다음 조치</dt>
-          <dd className="break-words text-[var(--fg,var(--foreground))]">{evidence.nextAction}</dd>
-        </dl>
-        <SkillEvidenceSection
-          evidence={scopedSkillEvidence}
-          isChecks={isChecks}
-          connectionStale={effectiveStale}
-          testId={`pm-result-skill-evidence-${expectedTask.id}`}
-        />
-        {evidence.reuseNote ? (
-          <p className="break-words text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]">
-            {evidence.reuseNote}
-          </p>
-        ) : null}
-      </div>
+      <WorkTaskEvidenceCard
+        task={detailTask}
+        result={result ?? null}
+        scopeMatches={detailScopeMatches}
+        connectionStale={effectiveStale}
+      />
 
       {request ? (
         <div className="space-y-0.5 border-t border-[var(--line,var(--border))] pt-2">
@@ -1008,7 +1098,8 @@ function PmWorkTasksPanelEnabled({
   const data = listQuery.data;
   const targetMismatch = Boolean(
     data &&
-      (data.sessionId !== sessionId || (session?.projectId && data.projectId !== session.projectId)),
+      (data.sessionId !== sessionId ||
+        (session?.projectId && data.projectId !== session.projectId)),
   );
 
   const answerCount = data?.pm.answerCount;
@@ -1257,7 +1348,9 @@ function PmWorkTasksPanelEnabled({
                   compact={isCompact}
                   locked={locked || targetMismatch}
                   scopeMatches={!targetMismatch}
-                  connectionStale={Boolean(connectionNotice) || listQuery.isFetching}
+                  connectionStale={
+                    Boolean(connectionNotice) || listQuery.isFetching || listQuery.isError
+                  }
                   busyTaskId={busyTaskId}
                   expanded={expandedTaskId === task.id}
                   onOpenTask={() => {

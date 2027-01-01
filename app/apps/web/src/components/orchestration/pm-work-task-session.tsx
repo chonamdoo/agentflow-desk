@@ -5,11 +5,7 @@ import { ArrowLeft, MoreHorizontal, Pause, Play } from "lucide-react";
 import { type KeyboardEvent, type MouseEvent, useMemo, useRef, useState } from "react";
 import { QueryErrorAlert } from "@/components/common/query-error-alert";
 import { NaraMark, NaraNote } from "@/components/nara";
-import {
-  AskCardActions,
-  AskCardHeader,
-  AskCardSurface,
-} from "@/components/nara/nara-ask";
+import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
 import { Markdown } from "@/components/thread/markdown";
 import { Button } from "@/components/ui/button";
 import {
@@ -57,7 +53,7 @@ import type { TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
-import { PmWorkTasksMobileTrigger } from "./pm-work-tasks-panel";
+import { PmWorkTasksMobileTrigger, WorkTaskEvidenceCard } from "./pm-work-tasks-panel";
 
 function statusToneClass(tone: WorkTaskTone): string {
   if (tone === "needs") {
@@ -135,13 +131,14 @@ export function useWorkTaskSessionState(session: Session | undefined): WorkTaskS
     };
   }
 
-  const listStatus = !capabilityAvailable || !parentSessionId
-    ? "idle"
-    : listQuery.isError
-      ? "error"
-      : listQuery.data
-        ? "success"
-        : "loading";
+  const listStatus =
+    !capabilityAvailable || !parentSessionId
+      ? "idle"
+      : listQuery.isError
+        ? "error"
+        : listQuery.data
+          ? "success"
+          : "loading";
 
   const access = resolveWorkTaskSessionAccess({
     session,
@@ -225,7 +222,10 @@ export function WorkTaskSessionBar({
       if (conn.viewOnly || conn.hostMode !== "normal" || draftsLocked(conn)) {
         return Promise.reject(new Error("지금 상태에서는 작업 상태를 바꿀 수 없어요."));
       }
-      if (!isConnectionResponseGuardCurrent(guard) || activeSessionIdRef.current !== targetSessionId) {
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        activeSessionIdRef.current !== targetSessionId
+      ) {
         return Promise.reject(new DOMException("Target session changed", "AbortError"));
       }
       return mode === "pause"
@@ -243,7 +243,10 @@ export function WorkTaskSessionBar({
       ]);
     },
     onError: (error, { targetSessionId, guard }) => {
-      if (!isConnectionResponseGuardCurrent(guard) || activeSessionIdRef.current !== targetSessionId) {
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        activeSessionIdRef.current !== targetSessionId
+      ) {
         return;
       }
       if (error instanceof DOMException && error.name === "AbortError") return;
@@ -938,14 +941,13 @@ export function WorkTaskSessionDock({
 }) {
   const parentSessionId = state.parentSessionId;
   const task = state.access?.verifiedTask ?? null;
-  const needsDetail = Boolean(
-    parentSessionId && task && (task.request !== null || task.status === "done"),
-  );
+  const socket = useConnectionStore((store) => store.socket);
+  const offline = useClientDisconnected();
 
   const detailQuery = useQuery({
     queryKey: pmWorkTasksKeys.detail(parentSessionId ?? "", task?.id ?? ""),
     queryFn: ({ signal }) => fetchPmWorkTaskDetail(parentSessionId ?? "", task?.id ?? "", signal),
-    enabled: needsDetail,
+    enabled: Boolean(parentSessionId && task),
     retry: false,
   });
 
@@ -971,8 +973,40 @@ export function WorkTaskSessionDock({
       ? detailQuery.data.result
       : null;
 
+  const evidenceTask =
+    task &&
+    detailQuery.data?.task.id === task.id &&
+    detailQuery.data.task.batchId === task.batchId &&
+    detailQuery.data.task.attempt === task.attempt &&
+    detailQuery.data.task.sessionId === session.id
+      ? detailQuery.data.task
+      : null;
+
   return (
     <>
+      {evidenceTask ? (
+        <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-3 pb-2 sm:px-6">
+          <details
+            data-testid={`pm-result-detail-${evidenceTask.id}`}
+            className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] px-2.5"
+          >
+            <summary className="nara-focus-inset flex min-h-8 cursor-pointer items-center rounded-[var(--r-sm)] text-[length:var(--t-2xs)] font-medium text-[var(--fg2)] pointer-coarse:min-h-11">
+              결과 근거 보기
+            </summary>
+            <div className="max-h-64 overflow-y-auto pb-2.5">
+              <WorkTaskEvidenceCard
+                task={evidenceTask}
+                result={detailQuery.data?.result ?? null}
+                scopeMatches
+                connectionStale={
+                  offline || socket !== "open" || detailQuery.isFetching || detailQuery.isError
+                }
+              />
+            </div>
+          </details>
+        </div>
+      ) : null}
+
       {task && parentSessionId && task.request ? (
         verifiedRequest ? (
           <WorkTaskRequestPanel

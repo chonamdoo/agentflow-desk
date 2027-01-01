@@ -316,7 +316,9 @@ fn project_skills(
             if delivery_channel == Some("mcp") && listed.contains(skill_id) && !failed {
                 continue;
             }
+            let missing = opt_bool(entry, "missing");
             let body_delivered_to_worker = !failed
+                && !missing
                 && prompt_dispatched
                 && delivery_channel == Some("inline_body")
                 && opt_bool(entry, "bodyDeliveredToWorker");
@@ -338,7 +340,7 @@ fn project_skills(
                 "bodyDeliveredToWorker": body_delivered_to_worker,
                 "workerReadConfirmed": false,
                 "workerReadStatus": "unobservable",
-                "missing": opt_bool(entry, "missing"),
+                "missing": missing,
                 "truncated": false,
                 "unobservable": !failed,
             }));
