@@ -4368,7 +4368,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | 7 | **정지와 권한.** 비상 정지, 프로젝트 일시 정지(`projects.kill_switch` 직접 확인), 프로바이더 끄기, 사용량 한도, 기능 표지·`AFDESK_B_OFF=1`을 매번 다시 확인한다. 자동 턴은 DB에 고정한 원래 요청의 권한(`origin_elevation_grant`, `origin_autonomy`)과 지금 설정 중 좁은 쪽만 쓴다 | §51.3의 재확인, 자동 턴, §51.6 |
 | 8 | **비용.** 자동 턴의 사용량은 기존 `usage_ledger.turn_kind` 열에 `"completion_check"`를 기록해 따로 합산한다(기존 표·열 변경 0). 직접 API는 소유자가 시작하지 않은 턴을 허용하지 않으므로(§26.7 `P14`) 자동 재시도에서 빼고 검사 결과만 보여준다 | §51.3의 실패, §51.5 |
 | 9 | **전달 내용.** 실패한 명령, 종료 코드, 로그 끝부분만 보낸다. 명령마다 끝 8KB까지 보내고 기존 비밀 가리기(`redact_sensitive_text_untruncated`, `server-rs/crates/af-redact/src/lib.rs:2141`; `redact_sensitive_text`는 `DEFAULT_PREVIEW_LIMIT = 200`으로 잘라 쓰지 않음, `:58`·`:2134`)를 거친다. 전체 로그는 로컬에 둔다. 로그는 신뢰하지 않는 자료로 표시한다 | §51.7 |
-| 10 | **완료 의미.** 결과는 "검사 통과", "검사 실패", "실행하지 못함"이다. `run.done`과 `af` 원장을 바꾸지 않는다 | §51.5 |
+| 10 | **완료 의미.** 결과는 "검사 명령 통과", "검사 실패", "실행하지 못함"이다. 검사 명령이 통과한 것과 바뀐 동작을 사람이 확인한 것은 따로 보여 준다(2027-01-01 소유자 결정). `run.done`과 `af` 원장을 바꾸지 않는다 | §51.5 |
 | 11 | **중복 실행.** 고객의 CLI 종료 훅을 찾거나 끄지 않는다. 켜는 화면에서 검사가 두 번 돌 수 있다고 알린다 | §51.4의 `duplicateHookNotice` |
 | 12 | **새 프로바이더.** 어떤 코드도 프로바이더 이름 문자열로 동작을 가르지 않는다. 같은 세션 이어 보내기 가능 여부와 직접 API 여부는 정적 서술자(`ProviderDescriptor`, `server-rs/crates/af-desk-server/src/providers/mod.rs:725`)와 레지스트리 등록부로만 판정한다. 현재 `Capabilities`(`:1110-1122`)에 일반 코딩 세션 이어 보내기 필드가 없으므로 `#2526`이 전용 필드를 추가한다(`supports_isolated_bot_resume`는 격리 봇 전용이라 재사용하지 않는다). 못 하면 한 번만 검사하고 결과를 보여준다 | §51.3의 실패 |
 | 13 | **실행 환경.** 세션 작업 폴더에서 실행한다. Desk의 비밀 환경 변수는 넘기지 않고 `PATH`, `HOME`, `LANG`, `TMPDIR`, `CI=1`만 넘긴다. 프로젝트마다 한 번에 하나만 돌린다. 살아 있는 서버의 중단·시간 초과는 보유한 자식 핸들과 `reap_process_group_async`(`server-rs/crates/af-desk-server/src/providers/drivers.rs:2517`)로 바로 정리하고(규칙 A), 재시작 뒤 저장된 프로세스 그룹은 부팅 ID·복원 세대·리더 시작 시각 3조건이 모두 맞을 때만 신호를 보낸다(규칙 B·C, 실행 이름과 환경 표식은 쓰지 않는다). 원격 호스트는 첫 버전에서 실행하지 않고 "실행하지 못함"으로 표시한다 | §51.3의 검사 시작, 재시작, §51.6 |
@@ -4529,6 +4529,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   "reason": "limit_reached",
   "stoppedBy": null,
   "stopDetail": null,
+  "behaviorCheck": "unconfirmed",
   "returnedCount": 3,
   "maxReturns": 3,
   "commandsHash": "3f1c…64자리",
@@ -4541,7 +4542,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 ```
 
 - `state`: `"check_pending"` | `"check_running"` | `"retry_queued"` | `"retry_running"` | `"reported"`.
-- `status`: `state`가 `reported`일 때만 `"passed"` | `"failed"` | `"not_run"`, 그 밖에는 `null`. 화면 문구는 차례로 "검사 통과", "검사 실패", "실행하지 못함"이다.
+- `status`: `state`가 `reported`일 때만 `"passed"` | `"failed"` | `"not_run"`, 그 밖에는 `null`. 화면 문구는 차례로 "검사 명령 통과", "검사 실패", "실행하지 못함"이다. 이 값은 명령의 종료 코드만 말한다.
+- `behaviorCheck`: `state`가 `reported`일 때만 `"confirmed"` | `"unconfirmed"`, 그 밖에는 `null`. 화면 문구는 차례로 "동작 확인", "동작 확인 안 됨"이다. 기준은 §51.5.1이다.
 - `reason`: `null`(통과) | `"limit_reached"` | `"no_progress"` | `"retry_unavailable"` | `"stopped"` | `"interrupted"` | `"approval_required"` | `"remote_host"` | `"check_error"`.
 - `stoppedBy`: `reason`이 `"stopped"`일 때만 §51.3 표의 값(`"user_message"` | `"cancel"` | `"estop"` | `"project_paused"` | `"provider_disabled"` | `"usage_limit"` | `"policy_denied"` | `"approval_changed"` | `"feature_disabled"`), 그 밖에는 `null`.
 - `stopDetail`: `reason`이 `"stopped"`, `"retry_unavailable"`, `"interrupted"`일 때의 세부 사유(예: `"model_not_allowed"`, `"protected_path"`, `"unattended_write_unavailable"`, `"auto_retry_off"`, `"queued_turn_missing"`, `"check_group_unverified"`), 또는 열려 있는 연쇄가 §51.3 규칙 C로 미확인 생존 그룹 때문에 대기 중일 때 `"check_group_unverified"`, 그 밖에는 `null`.
@@ -4554,7 +4556,18 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 ```
 
   `turns`는 시작한 자동 턴 수, `unknownTurns`는 그중 사용량을 모르는 턴 수다. `usageStatus`는 `"observed"`(모두 앎) | `"partial"`(일부만 앎) | `"unknown"`(모두 모름)이다. `"unknown"`이면 `totals`는 `null`이다. 0으로 보내지 않는다. `"partial"`이면 `totals`는 아는 턴만의 합계다. 화면은 모르는 값을 "모름"으로 쓴다. 기존 필드는 바뀌지 않는다.
-- 클라이언트는 모르는 `state`·`status`·`reason`·`stoppedBy`를 "실행하지 못함"으로 표시한다. 이 항목은 `run.done`, `af` 원장, 세션의 완료 상태를 바꾸지 않는다.
+- 클라이언트는 모르는 `state`·`status`·`reason`·`stoppedBy`를 "실행하지 못함"으로 표시한다. `state`가 `reported`인데 `behaviorCheck`가 없거나 모르는 값이면 "동작 확인 안 됨"으로 표시한다. 이 항목은 `run.done`, `af` 원장, 세션의 완료 상태를 바꾸지 않는다.
+
+#### 51.5.1 검사 명령 통과와 동작 확인의 구분
+
+- **근거.** 사람이 남긴 직접 확인 결과(§59, `session_human_check_results`)만 동작 확인의 근거다. 종료 코드, 에이전트의 답, 에이전트가 적은 할 일 근거, 로그, 확인 목록이 만들어진 사실은 근거가 아니다.
+- **같은 코드.** 검사 앞뒤의 코드 지문이 같을 때만 서버가 검사한 코드의 트리 값(§59의 `codeState`와 같은 계산)을 `last_result_json.codeState`에 적는다. 직접 확인 결과의 `codeState`가 이 값과 같을 때만 근거로 쓴다. 값이 없으면 `unconfirmed`다.
+- **`confirmed`.** 아래 둘을 모두 만족할 때다. 항목마다 그 `codeState`에 남긴 가장 새 결과를 본다.
+  1. 같은 대화의 확인 목록 가운데 모든 항목이 `matches`인 목록이 하나 이상 있다.
+  2. 같은 대화에 `differs`인 항목이 없다.
+- **`unconfirmed`.** 그 밖의 모든 경우다. 일부만 확인함, 건너뜀, 다름, 다른 코드에서 확인함, 확인하지 않음이 여기에 든다.
+- **다시 계산.** 결과 항목을 쓸 때와 직접 확인 결과를 저장할 때 계산한다. 직접 확인 결과를 저장하는 트랜잭션이 `codeState`가 같은 `reported` 결과 항목을 함께 다시 보낸다. 연쇄의 상태, 횟수, `status`는 바꾸지 않는다. 표지가 꺼져 있어도 이 값은 맞춘다.
+- **완료가 아니다.** 두 값이 모두 좋아도 작업 완료가 아니다. 코드 작업은 `run.done`, 비개발 작업은 §54의 사람 판정만 완료다.
 
 ### 51.6 저장 형식
 
@@ -4612,7 +4625,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   | `check_pgid` 등 `check_*` 4열, `check_unverified_since` | 모두 비어 있지 않고 §51.3 규칙 B의 3조건(`boot_id`, `post_restore_generation`, `TZ=UTC LC_ALL=C` `lstart`)이 모두 맞는다 | 다른 부팅·복원·다른 `lstart`면 신호 0건으로 4열과 `check_unverified_since`를 `NULL`로 비우고 이동. 같은 부팅·세대에서 그룹 생존·신원 미확인이면 신호 0건으로 4열을 유지하고 `check_unverified_since`(최초 1회 고정)를 기록한 뒤 `check_pending`으로 되돌리며 그룹 종료까지 프로젝트 새 검사 차단(기한 만료 시 대기 중인 모든 연쇄를 `interrupted`, `stop_detail = 'check_group_unverified'`로 닫되 차단 유지) |
   | 대기 턴 키 `completion_check:<chainId>:<returned_count>` | 행이 `retry_queued`이고 대기 턴 행이 실제 존재하며 정지·기능 비활성·승인 변경·§30.2 거부·`estop_epoch` 불일치가 없다 | 같은 트랜잭션에서 대기 턴을 지우고 닫는다(행이 이미 없으면 `failed`/`interrupted`, `stop_detail = 'queued_turn_missing'`) |
 
-- `last_result_json`은 §51.5의 `failures`와 마지막 결과만 담는다. 로그 본문은 넣지 않는다.
+- `last_result_json`은 §51.5의 `failures`, 마지막 결과, 검사한 코드의 `codeFingerprint`와 `codeState`(§51.5.1)만 담는다. `codeState`는 선택 값이고 표와 열은 바꾸지 않는다. 로그 본문은 넣지 않는다.
 - 전체 로그는 `<home>` 아래 세션별 로컬 파일로 두고 DB에는 로그 본문도 경로도 적지 않는다. 보존 기간은 세션 기록과 같다.
 - 백업과 복원은 §20.2의 서버 DB 규칙을 따른다. 오프라인 복원 정화(`sanitize_and_verify_restored_desk_db`, `server-rs/crates/af-desk-server/src/host_adopt.rs:1755`)는 `post_restore_generation`을 새 UUID로 갱신(`:2530`)하고 `completion_check_chains`의 `check_*` 네 열을 모두 `NULL`로 비운다. 복원 뒤 첫 기동은 §51.3의 재시작 규칙을 적용하며, 복원된 행으로 신호를 보내는 경우는 없다.
 
@@ -4630,7 +4643,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 51.8 기능 표지와 끄기
 
 - **표지.** `sessions.completion_checks`(`CapabilityId::SessionsCompletionChecks`)를 등록한다. 기본은 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. 정적 라우트 게이트는 `GET`/`PUT /api/projects/*/completion-checks`이다(`DELETE`는 표지가 `disabled`인 동안에도 소유자의 승인 철회를 위해 예외다). 턴 종료 경로도 같은 값을 읽어 꺼져 있으면 연쇄를 만들지 않는다.
-- **여는 조건.** `#2526`의 서버 구현과 시험, 네 앱의 결과 표시(`#2547` 웹 · `#2548` Mac GPUI · `#2549` Android · `#2550` iOS)가 끝나고 검증된 뒤에만 `available`로 연다. 그 전에는 `disabled`다.
+- **여는 조건.** `#2526`의 서버 구현과 시험, 네 앱의 결과 표시(`#2547` 웹 · `#2548` Mac GPUI · `#2549` Android · `#2550` iOS)가 끝나고 검증된 뒤에만 `available`로 연다. 네 앱이 §51.5의 `status`와 `behaviorCheck`를 나눠 보여 주는 것도 조건이다(표시를 먼저 나누고 그다음에 켠다는 2027-01-01 소유자 승인 순서). 그 전에는 `disabled`다. 표지를 열어도 프로젝트의 기본값은 꺼짐이고, 소유자가 승인한 명령만 실행한다(§51.4).
 - **끄기.** `AFDESK_B_OFF=1`이면 표지는 `disabled`이고 검사와 자동 턴은 0이다. 이 상태로 서버가 뜨면 열린 연쇄 전체를 `stopped_by = 'feature_disabled'`로 닫고 대기 턴을 지운다. 런타임에 켜져도 다음 시작 지점(`check_pending`·`retry_queued`)에서 대기 턴을 지우고 `feature_disabled`로 닫는다. 나중에 스위치를 내려도 이미 닫힌 연쇄는 다시 열지 않는다. 결과 항목과 표는 읽기만 남는다.
 - **부류.** 검사를 실행하고 실패를 돌려주는 경로 전체가 Class B(삭제 가능)다. 삭제 조건은 `ADR-0038` §4다.
 
@@ -5246,6 +5259,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - **다시 시키기.** `POST /api/sessions/:id/human-checks/:checkId/ask-fix`(본문 `{"requestId"}`). 가장 새 결과가 `differs`일 때만 된다(아니면 `409 check_not_differs`). 서버가 저장한 볼 것, 해 볼 것, 적은 글, 사진, 커밋으로 말을 만들어 **같은 대화**에 기존 보내기 경로로 보낸다. 그 말의 권한, 줄 서기, 멈춘 말 규칙은 사람이 직접 보낸 말과 같다. 같은 `requestId`는 한 번만 보낸다. 결과를 남기는 것만으로는 AI에게 아무것도 보내지 않는다.
 - **읽기.** `GET /api/sessions/:id/human-checks`는 `codeState`, 마지막 요청의 상태(`waiting` | `ready` | `failed`, 이유), 목록과 항목, 항목마다 `result`(없으면 `null`, 있으면 결과·글·사진 id·커밋·라벨·시각·`stale`)를 준다. 남은 수와 종류별 수도 서버가 센다.
 - **권한.** 쓰기는 사람 호출자(`desktop_owner`, `ssh_attach`, `mobile:standard`)만 한다. 봇, 대화의 도구, 그 밖의 호출자는 `403 owner_required`다. 에이전트가 확인 결과를 대신 남기는 도구는 만들지 않는다. 휴대폰 규칙은 §7.6을 따른다.
+- **완료 검사 표시.** 결과는 같은 코드를 검사한 완료 검사 항목의 `behaviorCheck`(§51.5.1)에 쓴다. 이 값도 완료가 아니다.
 - **사건.** 목록이 생기거나 요청이 실패하거나 결과가 남으면 기존 `session.updated`를 보낸다. 앱은 이 사건에서 다시 읽는다. 새 사건 이름, 새 대화 항목 종류, 새 상태 값은 더하지 않는다.
 - **끄기.** 목록 부탁, 형식 안내, 블록 읽기는 지워도 되는 보조(Class B)다. `AFDESK_B_OFF=1`이면 목록 만들기를 `503 capability_unavailable`(`sessions.human_checks`, `disabled`)로 거절하고 블록을 읽지 않는다. 이미 있는 목록 읽기와 결과 남기기, 다시 시키기는 그대로 된다.
 
@@ -5271,6 +5285,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2027-01-01 · 완료 검사의 명령 통과와 동작 확인 구분 (`§51`·`§59`, `ADR-0038` §7)
+
+소유자가 표시를 먼저 나누고 그다음에 완료 검사를 켜는 순서를 승인했다. §51.5에 `behaviorCheck`를 더하고 통과 문구를 "검사 명령 통과"로 바꿨다. 근거는 이미 저장하는 직접 확인 결과(§59)만 쓴다. 새 표, 열, 사건 이름은 없다. 연쇄의 상태 전이도 그대로다. §51.8의 여는 조건에 네 앱의 구분 표시를 더했다. 표지는 아직 `disabled`다.
 
 ### 2026-12-31 · PM 작업의 실행 조건 분리 (#4804)
 
