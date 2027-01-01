@@ -1137,6 +1137,25 @@ pub fn resolve_head_oid_with_timeout(
     Ok(oid)
 }
 
+pub fn resolve_git_common_dir_with_timeout(
+    repo: &Path,
+    timeout: Duration,
+) -> Result<std::path::PathBuf, ScopeGitError> {
+    let stdout = run_sterile_git_with_timeout(repo, "rev-parse", &["--git-common-dir"], timeout)?;
+    let raw = String::from_utf8_lossy(&stdout).trim().to_string();
+    if raw.is_empty() {
+        return Err(ScopeGitError::InvalidBaseOid("empty git-common-dir".into()));
+    }
+    let candidate = std::path::PathBuf::from(raw);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        repo.join(candidate)
+    };
+    std::fs::canonicalize(resolved)
+        .map_err(|_| ScopeGitError::InvalidBaseOid("unresolvable git-common-dir".into()))
+}
+
 /// Resolves the merge-base between the worktree `HEAD` and `reference_oid` (the fork point used as scope baseline).
 pub fn resolve_fork_point_with_timeout(
     worktree: &Path,

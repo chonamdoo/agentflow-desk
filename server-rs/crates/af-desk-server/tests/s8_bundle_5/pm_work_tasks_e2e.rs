@@ -284,7 +284,9 @@ PY
     ;;
   --version) printf '%s\n' 'af 2.5.0' ;;
   doctor)
-    if [ -f "$root/slow-doctor.json" ]; then
+    if [ -f "$root/doctor.json" ]; then
+      cat "$root/doctor.json"
+    elif [ -f "$root/slow-doctor.json" ]; then
       sleep 4
       cat "$root/slow-doctor.json"
     fi
@@ -8944,5 +8946,523 @@ async fn earlier_result_truncation_guards_boundaries_hangul_labels_and_full_resu
     assert_eq!(
         task_in(&send_view, &plan_id, "guarded_send")["canResume"],
         false
+    );
+}
+
+#[tokio::test]
+async fn host_reviewer_auth_warning_is_shown_before_approval_and_redacted() {
+    let fx = Fx::start("reviewer-auth-warn").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let leaked_path = "/Users/exampleuser/.config/reviewer/auth.json";
+    fs::write(
+        fx.root.join("doctor.json"),
+        json!({
+            "doctor": {
+                "checks": [
+                    {
+                        "id": "host.reviewer_auth",
+                        "severity": "info",
+                        "subject": "codex",
+                        "message": format!("codex reviewer lacks credential {secret} {leaked_path}"),
+                        "fix": format!("set OPENAI_API_KEY={secret} and read {leaked_path}")
+                    },
+                    {
+                        "id": "host.reviewer_auth",
+                        "severity": "info",
+                        "subject": "claude",
+                        "message": "claude reviewer lacks credential",
+                        "fix": "set ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the environment `af continue` runs in"
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .expect("doctor");
+    let plan = fx.plan(&desk, one_run(json!({}))).await;
+    let batches = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    let proposed = fx.ok(Method::GET, &batches, None).await;
+    for warnings in [
+        &plan["data"]["warnings"],
+        &proposed["batches"][0]["warnings"],
+    ] {
+        let rows = warnings.as_array().expect("warnings array");
+        let auth_rows: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["code"] == "reviewer_auth_missing")
+            .collect();
+        assert_eq!(auth_rows.len(), 2, "{warnings}");
+        let joined = serde_json::to_string(&auth_rows).expect("serialize");
+        assert!(joined.contains("codex"), "{joined}");
+        assert!(joined.contains("claude"), "{joined}");
+        assert!(joined.contains("격리된 HOME"), "{joined}");
+        assert!(joined.contains("OPENAI_API_KEY"), "{joined}");
+        assert!(joined.contains("ANTHROPIC_API_KEY"), "{joined}");
+        assert!(!joined.contains(secret), "{joined}");
+        assert!(!joined.contains("/Users/"), "{joined}");
+        assert!(!joined.contains("exampleuser"), "{joined}");
+        for row in auth_rows {
+            assert_eq!(row["unblock"], Value::Null, "{row}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_unavailable_and_review_auth_block_show_immediately_without_attach_stall() {
+    let fx = Fx::start("review-auth-block").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let plan = fx.plan(&desk, one_run(json!({}))).await;
+    let task_id = plan["data"]["accepted"][0]["slice_id"]
+        .as_str()
+        .expect("slice_id")
+        .to_string();
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let started = fx
+        .until(&desk, "run id assigned", |view| {
+            task(view, "app")["runId"].is_string()
+        })
+        .await;
+    let run_id = task(&started, "app")["runId"]
+        .as_str()
+        .expect("runId")
+        .to_string();
+
+    let run_dir = desk.dir.join(".git/agent-flow/runs").join(&run_id);
+    let review_dir = run_dir.join("review");
+    fs::create_dir_all(&review_dir).expect("review dir");
+
+    let secret = "sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let leaked_path = "/Users/alice/.config/codex/auth.json";
+    fs::write(
+        review_dir.join("42.unavailable.json"),
+        json!({
+            "reviewer": "codex",
+            "cause": "not_authenticated",
+            "exit_code": 1,
+            "signal": null,
+            "evidence": format!("login missing {secret} at {leaked_path}")
+        })
+        .to_string(),
+    )
+    .expect("unavailable json");
+
+    fx.board(
+        &desk,
+        &task_id,
+        &run_id,
+        json!({
+            "card_state": "IDLE",
+            "attempt": { "task": "transient-backoff-task", "n": 1 },
+            "waiting_on": "none",
+            "waiting": { "kind": "provider_backoff", "since": 1 },
+            "provider_block": {
+                "category": "rate_limit",
+                "exhausted": false,
+                "retry_at": 999999,
+                "error_seq": 42
+            }
+        }),
+    );
+    let transient_view = fx
+        .until(&desk, "transient provider_block stays running", |view| {
+            let shown = task(view, "app");
+            shown["status"] == "running"
+                && shown["canPause"] == true
+                && shown["activity"] == "transient-backoff-task"
+        })
+        .await;
+    assert_eq!(task(&transient_view, "app")["status"], "running");
+
+    fx.board(
+        &desk,
+        &task_id,
+        &run_id,
+        json!({
+            "card_state": "BLOCKED",
+            "waiting_on": "none",
+            "waiting": { "kind": "none", "since": 2 },
+            "provider_block": Value::Null
+        }),
+    );
+    let abort_only_view = fx
+        .until(
+            &desk,
+            "abort-only BLOCKED ignores review unavailable json",
+            |view| {
+                let shown = task(view, "app");
+                shown["status"] == "needs_review"
+                    && shown["reason"] == "run_blocked"
+                    && shown["activity"].is_null()
+            },
+        )
+        .await;
+    assert_eq!(task(&abort_only_view, "app")["canPause"], false);
+    assert_eq!(task(&abort_only_view, "app")["canResume"], false);
+
+    fx.board(
+        &desk,
+        &task_id,
+        &run_id,
+        json!({
+            "card_state": "IDLE",
+            "waiting_on": "none",
+            "waiting": { "kind": "provider_backoff", "since": 3 },
+            "provider_block": {
+                "category": "auth",
+                "exhausted": true,
+                "retry_at": Value::Null,
+                "error_seq": 42
+            }
+        }),
+    );
+    let auth_view = fx
+        .until(&desk, "review auth block shown immediately", |view| {
+            let shown = task(view, "app");
+            let text = shown["activity"].as_str().unwrap_or("");
+            shown["status"] == "needs_review"
+                && shown["reason"] == "run_blocked"
+                && text.contains("codex 리뷰어 인증이 필요해요")
+        })
+        .await;
+    let shown = task(&auth_view, "app");
+    let activity = shown["activity"].as_str().unwrap_or("");
+    assert!(activity.contains("격리된 HOME"), "{shown}");
+    assert!(
+        activity.contains("af policy override provider_retry.max <n>"),
+        "{shown}"
+    );
+    assert!(activity.contains("af continue"), "{shown}");
+    assert!(!activity.contains("다시 붙여 주세요"), "{shown}");
+    assert!(!activity.contains(secret), "{shown}");
+    assert!(!activity.contains("/Users/"), "{shown}");
+    assert!(!activity.contains("alice"), "{shown}");
+    assert_eq!(shown["unblock"], Value::Null, "{shown}");
+    assert_eq!(shown["canPause"], false, "{shown}");
+    assert_eq!(shown["canResume"], false, "{shown}");
+
+    let outside = fx.root.join("outside-unavailable.json");
+    fs::write(
+        &outside,
+        json!({
+            "reviewer": "codex",
+            "cause": "not_authenticated",
+            "evidence": "symlink-should-not-be-read"
+        })
+        .to_string(),
+    )
+    .expect("outside");
+    let target = review_dir.join("42.unavailable.json");
+    fs::remove_file(&target).expect("remove regular unavailable");
+    std::os::unix::fs::symlink(&outside, &target).expect("symlink unavailable");
+    fx.board(
+        &desk,
+        &task_id,
+        &run_id,
+        json!({
+            "card_state": "IDLE",
+            "waiting_on": "none",
+            "waiting": { "kind": "provider_backoff", "since": 4 },
+            "provider_block": {
+                "category": "auth",
+                "exhausted": true,
+                "retry_at": Value::Null,
+                "error_seq": 42
+            }
+        }),
+    );
+    let sym_file_view = fx
+        .until(
+            &desk,
+            "symlink unavailable json falls back safely",
+            |view| {
+                let shown = task(view, "app");
+                let text = shown["activity"].as_str().unwrap_or("");
+                shown["status"] == "needs_review"
+                    && shown["reason"] == "run_blocked"
+                    && text.contains("제공자 또는 리뷰어 인증이 필요해요")
+            },
+        )
+        .await;
+    assert!(
+        !task(&sym_file_view, "app")["activity"]
+            .as_str()
+            .unwrap_or("")
+            .contains("symlink-should-not-be-read"),
+        "{sym_file_view}"
+    );
+
+    fs::remove_file(&target).expect("remove symlink");
+    let oversized_evidence = format!("oversize-should-not-be-read-{}", "x".repeat(4200));
+    fs::write(
+        &target,
+        json!({
+            "reviewer": "codex",
+            "cause": "not_authenticated",
+            "evidence": oversized_evidence
+        })
+        .to_string(),
+    )
+    .expect("oversized file");
+    fx.board(
+        &desk,
+        &task_id,
+        &run_id,
+        json!({
+            "card_state": "IDLE",
+            "waiting_on": "none",
+            "waiting": { "kind": "provider_backoff", "since": 5 },
+            "provider_block": {
+                "category": "oversize_cat_check",
+                "exhausted": true,
+                "retry_at": Value::Null,
+                "error_seq": 42
+            }
+        }),
+    );
+    let oversized_view = fx
+        .until(
+            &desk,
+            "oversized unavailable json falls back safely",
+            |view| {
+                let shown = task(view, "app");
+                let text = shown["activity"].as_str().unwrap_or("");
+                shown["status"] == "needs_review"
+                    && shown["reason"] == "run_blocked"
+                    && text.contains("oversize_cat_check")
+                    && !text.contains("oversize-should-not-be-read")
+            },
+        )
+        .await;
+    assert_eq!(task(&oversized_view, "app")["canPause"], false);
+
+    let outside_review_dir = fx.root.join("outside-review-dir");
+    fs::create_dir_all(&outside_review_dir).expect("outside review dir");
+    fs::write(
+        outside_review_dir.join("42.unavailable.json"),
+        json!({
+            "reviewer": "codex",
+            "cause": "not_authenticated",
+            "evidence": "dir-symlink-should-not-be-read"
+        })
+        .to_string(),
+    )
+    .expect("outside dir file");
+    fs::remove_dir_all(&review_dir).expect("remove review dir");
+    std::os::unix::fs::symlink(&outside_review_dir, &review_dir).expect("symlink review dir");
+    fx.board(
+        &desk,
+        &task_id,
+        &run_id,
+        json!({
+            "card_state": "IDLE",
+            "waiting_on": "none",
+            "waiting": { "kind": "provider_backoff", "since": 6 },
+            "provider_block": {
+                "category": "dir_symlink_cat_check",
+                "exhausted": true,
+                "retry_at": Value::Null,
+                "error_seq": 42
+            }
+        }),
+    );
+    let sym_dir_view = fx
+        .until(&desk, "symlink review dir falls back safely", |view| {
+            let shown = task(view, "app");
+            let text = shown["activity"].as_str().unwrap_or("");
+            shown["status"] == "needs_review"
+                && shown["reason"] == "run_blocked"
+                && text.contains("dir_symlink_cat_check")
+                && !text.contains("dir-symlink-should-not-be-read")
+        })
+        .await;
+    assert_eq!(task(&sym_dir_view, "app")["canResume"], false);
+}
+
+#[tokio::test]
+async fn plan_slices_resolves_head_when_base_oid_omitted_and_keeps_explicit_validation() {
+    let fx = Fx::start("auto-base-oid").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+
+    let run_plan_raw = async |target: &Desk, label: &str, mut arguments: Value| -> Value {
+        if arguments.get("slices").is_none() {
+            arguments["slices"] = one_run(json!({}));
+        }
+        fx.rule(
+            label,
+            json!([
+                { "list": "afdesk_pm" },
+                {
+                    "server": "afdesk_pm",
+                    "tool": "plan_slices",
+                    "arguments": arguments,
+                }
+            ]),
+        );
+        fx.say(&target.pm, label).await;
+        let turn = fx.turn(label).await;
+        let out = turn["results"][1]["result"].clone();
+        fs::remove_file(fx.last_turn_file()).expect("consume turn");
+        out
+    };
+
+    let omitted = run_plan_raw(&desk, "omit base", json!({})).await;
+    assert_eq!(omitted["isError"], false, "{omitted}");
+    let batches = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", desk.project_id),
+            None,
+        )
+        .await;
+    let first_id = omitted["structuredContent"]["data"]["plan_id"]
+        .as_str()
+        .expect("plan_id");
+    let first_batch = batches["batches"]
+        .as_array()
+        .expect("batches")
+        .iter()
+        .find(|batch| batch["batchId"] == first_id)
+        .expect("first batch");
+    assert_eq!(first_batch["baseOid"], desk.head, "{first_batch}");
+
+    let blank = run_plan_raw(&desk, "blank base", json!({ "baseOid": "   " })).await;
+    assert_eq!(blank["isError"], false, "{blank}");
+    let batches_after_blank = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", desk.project_id),
+            None,
+        )
+        .await;
+    let second_id = blank["structuredContent"]["data"]["plan_id"]
+        .as_str()
+        .expect("plan_id");
+    let second_batch = batches_after_blank["batches"]
+        .as_array()
+        .expect("batches")
+        .iter()
+        .find(|batch| batch["batchId"] == second_id)
+        .expect("second batch");
+    assert_eq!(second_batch["baseOid"], desk.head, "{second_batch}");
+
+    let null_base = run_plan_raw(&desk, "null base", json!({ "baseOid": Value::Null })).await;
+    assert_eq!(null_base["isError"], false, "{null_base}");
+    let batches_after_null = fx
+        .ok(
+            Method::GET,
+            &format!("/api/projects/{}/swarm/batches", desk.project_id),
+            None,
+        )
+        .await;
+    let third_id = null_base["structuredContent"]["data"]["plan_id"]
+        .as_str()
+        .expect("plan_id");
+    let third_batch = batches_after_null["batches"]
+        .as_array()
+        .expect("batches")
+        .iter()
+        .find(|batch| batch["batchId"] == third_id)
+        .expect("third batch");
+    assert_eq!(third_batch["baseOid"], desk.head, "{third_batch}");
+
+    let bad_explicit = run_plan_raw(
+        &desk,
+        "bad explicit base",
+        json!({ "baseOid": "not-a-valid-commit-oid" }),
+    )
+    .await;
+    let rejected = bad_explicit["structuredContent"]["data"]["rejected"]
+        .as_array()
+        .expect("rejected");
+    assert_eq!(rejected.len(), 1, "{bad_explicit}");
+    assert_eq!(
+        rejected[0]["reasons"],
+        json!(["invalid_base_oid"]),
+        "{bad_explicit}"
+    );
+
+    let empty_dir = fx.root.join("empty-nogit");
+    fs::create_dir_all(&empty_dir).expect("empty dir");
+    let created = fx
+        .ok(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "empty-nogit", "path": empty_dir.display().to_string() })),
+        )
+        .await;
+    let empty_project_id = created["project"]["id"].as_str().expect("id").to_string();
+    let empty_pm = fx
+        .ok(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": empty_project_id,
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-sonnet-4-5"
+            })),
+        )
+        .await["session"]["id"]
+        .as_str()
+        .expect("pm")
+        .to_string();
+    let empty_desk = Desk {
+        project_id: empty_project_id,
+        dir: empty_dir,
+        head: String::new(),
+        pm: empty_pm,
+    };
+    let no_git = run_plan_raw(&empty_desk, "nogit base", json!({})).await;
+    assert_eq!(no_git["isError"], true, "{no_git}");
+    assert_eq!(
+        no_git["structuredContent"]["error"]["code"], "invalid_base_oid",
+        "{no_git}"
+    );
+
+    let unborn_dir = fx.root.join("unborn-head");
+    fs::create_dir_all(&unborn_dir).expect("unborn dir");
+    git(&unborn_dir, &["init", "-q", "-b", "main"]);
+    let unborn_created = fx
+        .ok(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "unborn-head", "path": unborn_dir.display().to_string() })),
+        )
+        .await;
+    let unborn_project_id = unborn_created["project"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let unborn_pm = fx
+        .ok(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": unborn_project_id,
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-sonnet-4-5"
+            })),
+        )
+        .await["session"]["id"]
+        .as_str()
+        .expect("pm")
+        .to_string();
+    let unborn_desk = Desk {
+        project_id: unborn_project_id,
+        dir: unborn_dir,
+        head: String::new(),
+        pm: unborn_pm,
+    };
+    let unborn = run_plan_raw(&unborn_desk, "unborn head base", json!({})).await;
+    assert_eq!(unborn["isError"], true, "{unborn}");
+    assert_eq!(
+        unborn["structuredContent"]["error"]["code"], "invalid_base_oid",
+        "{unborn}"
     );
 }

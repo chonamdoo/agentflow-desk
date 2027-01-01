@@ -1715,7 +1715,13 @@ fn board_run_facts_for_slice(
     let is_blocked = run
         .and_then(|r| r.get("card_state").and_then(Value::as_str))
         .or_else(|| card.and_then(|c| c.get("card_state").and_then(Value::as_str)))
-        .is_some_and(|s| s.eq_ignore_ascii_case("blocked"));
+        .is_some_and(|s| s.eq_ignore_ascii_case("blocked"))
+        || run.is_some_and(|r| {
+            r.get("provider_block")
+                .and_then(|b| b.get("exhausted"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
     let waits_for_person = run.is_some_and(|r| {
         r.get("waiting")
             .and_then(|w| w.get("kind"))
