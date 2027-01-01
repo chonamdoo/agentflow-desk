@@ -557,6 +557,14 @@ function ActionApprovalCard({
                 {item.command}
               </pre>
             ) : null}
+            {evidence.files.length > 0 ? (
+              <div
+                data-testid="approval-confirm-file-evidence"
+                className="scroll-thin max-h-80 min-w-0 max-w-full overflow-auto"
+              >
+                <ApprovalFileEvidenceList files={evidence.files} initiallyExpanded />
+              </div>
+            ) : null}
             <ToolApprovalArguments
               args={toolArgs}
               sessionId={sessionId}
@@ -637,6 +645,10 @@ const CORE_ARG_KEYS = new Set([
   "path",
   "target_file",
   "target_path",
+  "notebook_path",
+  "cell_id",
+  "edit_mode",
+  "replace_all",
   "cwd",
 ]);
 

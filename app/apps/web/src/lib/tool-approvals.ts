@@ -26,7 +26,14 @@ const FILE_CHANGE_TOOLS = new Set([
 
 const COMMAND_TOOLS = new Set(["bash", "execute", "shell", "terminal", "run_command"]);
 
-const PATH_KEYS = ["file_path", "filepath", "path", "target_file", "target_path"] as const;
+const PATH_KEYS = [
+  "file_path",
+  "filepath",
+  "path",
+  "target_file",
+  "target_path",
+  "notebook_path",
+] as const;
 const COMMAND_KEYS = ["command", "cmd", "script", "shell_command"] as const;
 
 export const sessionToolApprovalsKey = (sessionId: string) =>

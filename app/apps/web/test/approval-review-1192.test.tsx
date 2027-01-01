@@ -417,7 +417,7 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     expect(onFallback).toHaveBeenCalledWith("ambiguous_identifier");
   });
 
-  it("maps live session_tool_approvals: blocks Edit without file version (actionHash != version) while allowing Bash approve via onDecide", async () => {
+  it("maps live session_tool_approvals: opens Edit approval on the server action hash after showing the change, and keeps an Edit without content blocked", async () => {
     const hash64 = "a".repeat(64);
     const editRec: SessionToolApprovalRecord = SessionToolApprovalRecordSchema.parse({
       approvalId: "tapp-edit-1",
@@ -459,7 +459,12 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     expect(editItem.paths).toEqual(["docs/approval-guide.md"]);
     const editEv = extractApprovalEvidence(editItem, { actionHash: editRec.actionHash });
     expect(editEv.hasConfirmedFileVersion).toBe(false);
-    expect(editEv.approvalBlockedReason).toContain("actionHash");
+    expect(editEv.approvalBlockedReason).toBeNull();
+    const pathOnlyEv = extractApprovalEvidence(
+      toApprovalRequestItem({ ...editRec, toolInput: { file_path: "docs/approval-guide.md" } }),
+      { actionHash: editRec.actionHash },
+    );
+    expect(pathOnlyEv.approvalBlockedReason).toContain("원문이 없어");
 
     const bashItem = toApprovalRequestItem(bashRec);
     expect(bashItem.action).toBe("command");
@@ -492,13 +497,16 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
     const editApprove = editCard.querySelector(
       '[data-testid="approval-allow-once-btn"]',
     ) as HTMLButtonElement;
-    expect(editApprove.disabled).toBe(true);
-    const editDeny = editCard.querySelector(
-      '[data-testid="approval-deny-btn"]',
-    ) as HTMLButtonElement;
-    expect(editDeny.disabled).toBe(false);
-    fireEvent.click(editDeny);
-    await waitFor(() => expect(onDecide).toHaveBeenCalledWith("deny"));
+    expect(editApprove.disabled).toBe(false);
+    fireEvent.click(editApprove);
+    expect(onDecide).not.toHaveBeenCalled();
+    const evidence = await screen.findByTestId("approval-confirm-file-evidence");
+    expect(evidence.textContent).toContain("docs/approval-guide.md");
+    expect(evidence.textContent).toContain("before");
+    expect(evidence.textContent).toContain("after");
+    fireEvent.click(screen.getByTestId("approval-confirm-once-btn"));
+    await waitFor(() => expect(onDecide).toHaveBeenCalledWith("allow_once"));
+    onDecide.mockClear();
 
     const bashCard = screen.getByTestId("approval-card-req-bash-1");
     const bashApprove = bashCard.querySelector(

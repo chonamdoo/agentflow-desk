@@ -339,7 +339,7 @@ async function measureLatestVisibleAndSettled(
   return { latestVisibleState, pill, bottomSettledState, hitTargets };
 }
 
-test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB insert), Edit blocked (actionHash != version) + 320px real touch toggle/revision/deny, Bash approve 1x execution, scroll-to-end pill hidden while the card is on screen", async ({
+test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB insert), Edit approvable on the server action hash + 320px real touch toggle/revision/deny, Bash approve 1x execution, scroll-to-end pill hidden while the card is on screen", async ({
   browser,
 }) => {
   test.setTimeout(150_000);
@@ -574,8 +574,8 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     await applyRootFont(narrowPage, 24);
     await expect(narrowEditCard.getByTestId("approval-provenance-meta")).toBeVisible();
     await expect(narrowEditCard.getByTestId("approval-scope-mismatch-notice")).toBeVisible();
-    await expect(narrowEditCard.getByTestId("approval-blocked-reason")).toBeVisible();
-    await expect(narrowEditCard.getByTestId("approval-allow-once-btn")).toBeDisabled();
+    await expect(narrowEditCard.getByTestId("approval-blocked-reason")).toHaveCount(0);
+    await expect(narrowEditCard.getByTestId("approval-allow-once-btn")).toBeEnabled();
 
     await narrowEditCard
       .getByTestId("approval-file-toggle-docs/approval-guide.md")

@@ -383,7 +383,7 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     await filterBar.getByRole("button", { name: /^(응답 필요|Needs an answer)/ }).click();
     await expect(wideDetail).toBeVisible();
     const allowBtn = wideDetail.getByTestId("approval-allow-once-btn");
-    await expect(allowBtn).toBeDisabled();
+    await expect(allowBtn).toBeEnabled();
 
     const revInput = wideDetail.getByTestId("approval-revision-input");
     await revInput.fill("코드 수정 제외하고 문서만 반영해 주세요");

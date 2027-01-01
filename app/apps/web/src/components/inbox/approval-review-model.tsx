@@ -165,7 +165,13 @@ function extractToolInputExcerpts(toolInput: unknown): {
   }
   const rec = toolInput as Record<string, unknown>;
   const beforeExcerpt = readOptionalString(rec, ["before", "old_string", "oldText", "original"]);
-  const afterExcerpt = readOptionalString(rec, ["after", "new_string", "newText", "content"]);
+  const afterExcerpt = readOptionalString(rec, [
+    "after",
+    "new_string",
+    "newText",
+    "content",
+    "new_source",
+  ]);
   const diffExcerpt = readOptionalString(rec, ["diff", "patch"]);
   return { beforeExcerpt, afterExcerpt, diffExcerpt };
 }
@@ -184,6 +190,10 @@ export function isDistinctFileVersion(
   if (ACTION_HASH_RE.test(trimmed)) return false;
   if (ISO_TIMESTAMP_RE.test(trimmed)) return false;
   return true;
+}
+
+function isLiveToolApproval(serverActionHash: string | null | undefined): boolean {
+  return ACTION_HASH_RE.test(serverActionHash?.trim() ?? "");
 }
 
 export function extractApprovalEvidence(
@@ -258,7 +268,11 @@ export function extractApprovalEvidence(
   } else if (requiresStrictEvidenceGate && !hasVerifiableEvidence) {
     approvalBlockedReason =
       "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
-  } else if (requiresStrictEvidenceGate && !hasConfirmedFileVersion) {
+  } else if (
+    requiresStrictEvidenceGate &&
+    !hasConfirmedFileVersion &&
+    !isLiveToolApproval(opts.actionHash)
+  ) {
     approvalBlockedReason =
       "최신 파일·요청 버전을 확인할 수 없어 승인을 차단했습니다 (actionHash는 파일 버전이 아닙니다).";
   }
@@ -296,10 +310,14 @@ export function approvalPhaseLabel(phase: ApprovalLifecyclePhase): string {
 
 export function ApprovalFileEvidenceList({
   files,
+  initiallyExpanded = false,
 }: {
   readonly files: readonly ApprovalFileEvidence[];
+  readonly initiallyExpanded?: boolean;
 }) {
-  const [expandedPaths, setExpandedPaths] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedPaths, setExpandedPaths] = useState<ReadonlySet<string>>(
+    () => new Set(initiallyExpanded ? files.map((file) => file.path) : []),
+  );
 
   if (files.length === 0) return null;
 
