@@ -409,7 +409,27 @@ describe("CompletionCheckCard & timeline deduplication (#2547)", () => {
       makeClientWithChecks({}),
     );
     seedCapabilities(v3.queryClient, "available");
-    expect((await screen.findByTestId("completion-check-status")).textContent).toBe("검사 통과");
+    expect((await screen.findByTestId("completion-check-status")).textContent).toBe(
+      "검사 명령 통과",
+    );
+    expect(screen.getByTestId("completion-check-behavior").textContent).toBe("동작 확인 안 됨");
+    v3.unmount();
+
+    for (const [overrides, expected] of [
+      [{ behaviorCheck: "confirmed" }, "동작 확인"],
+      [{ behaviorCheck: "agent_said_so" }, "동작 확인 안 됨"],
+      [{ behaviorCheck: "confirmed", state: "check_running", status: null }, undefined],
+    ] as const) {
+      const check = parseCheckItem({ status: "passed", reason: null, failures: [], ...overrides });
+      const view = renderWithClient(
+        <CompletionCheckCard item={check.item} data={check.data} sessionId="s-cc" />,
+        makeClientWithChecks({}),
+      );
+      seedCapabilities(view.queryClient, "available");
+      await screen.findByTestId("completion-check-status");
+      expect(screen.queryByTestId("completion-check-behavior")?.textContent).toBe(expected);
+      view.unmount();
+    }
   });
 
   it("refetches and explains 409 completion_checks_empty and project_config_invalid", async () => {

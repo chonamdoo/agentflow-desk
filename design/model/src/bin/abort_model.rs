@@ -8,6 +8,8 @@ mod encrypted_remote;
 mod session_stop;
 #[path = "abort_model/subagent.rs"]
 mod subagent;
+#[path = "abort_model/team_stop.rs"]
+mod team_stop;
 #[path = "abort_model/web_stop.rs"]
 mod web_stop;
 
@@ -4431,6 +4433,8 @@ fn main() -> ExitCode {
     allok &= agy_cancel_permission::check(tr);
     println!();
     allok &= session_stop::check(tr);
+    println!();
+    allok &= team_stop::check(tr);
     println!();
     println!(
         "결과: {}",

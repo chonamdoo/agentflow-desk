@@ -341,7 +341,6 @@ mod tests {
             "/api/qa-node/started",
             "/api/qa-node/jobs/req-1/android/1/started",
             "/api/projects/proj-1/self-improvement/refresh",
-            "/api/projects/proj-1/self-improvement/arch-proposals",
             "/api/projects/proj-1/self-improvement/lessons",
         ] {
             assert!(

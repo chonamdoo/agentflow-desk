@@ -365,9 +365,9 @@ async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_o
         .expect("load legacy reviewed releases")
         .expect("codebase-gardener@1.0.0 must remain in embedded lock");
     assert!(!legacy_release.release.revoked);
-    let expected_release = find_reviewed_release("codebase-gardener", "2.0.0")
+    let expected_release = find_reviewed_release("codebase-gardener", "3.0.0")
         .expect("load reviewed releases")
-        .expect("codebase-gardener@2.0.0 must exist in embedded lock");
+        .expect("codebase-gardener@3.0.0 must exist in embedded lock");
 
     let (st, created) = fixture
         .request(
@@ -392,8 +392,8 @@ async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_o
     let installed = skills
         .iter()
         .find(|s| s.get("skillId").and_then(Value::as_str) == Some("codebase-gardener"))
-        .expect("codebase-gardener@2.0.0 must be auto-pinned on bot creation");
-    assert_eq!(installed["version"], "2.0.0");
+        .expect("codebase-gardener@3.0.0 must be auto-pinned on bot creation");
+    assert_eq!(installed["version"], "3.0.0");
     assert_eq!(
         installed["treeSha256"],
         expected_release.release.tree.sha256
@@ -441,8 +441,8 @@ async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_o
     let backfilled = secondary_skills
         .iter()
         .find(|s| s.get("skillId").and_then(Value::as_str) == Some("codebase-gardener"))
-        .expect("codebase-gardener@2.0.0 must be pinned on boot backfill");
-    assert_eq!(backfilled["version"], "2.0.0");
+        .expect("codebase-gardener@3.0.0 must be pinned on boot backfill");
+    assert_eq!(backfilled["version"], "3.0.0");
     assert_eq!(
         backfilled["treeSha256"],
         expected_release.release.tree.sha256
@@ -544,24 +544,6 @@ fn codebase_gardener_routine_turn_always_resolves_read_only_permission() {
 #[tokio::test]
 async fn codebase_gardener_self_improvement_auto_promotion_is_blocked_by_m7_g7() {
     let fixture = GardenerFixture::start("m7-g7").await;
-    let repo_dir = fixture.create_git_repo("gardener-m7-repo");
-
-    let (st_proj, created_proj) = fixture
-        .request(
-            Method::POST,
-            "/api/projects",
-            json!({
-                "name": "Gardener M7 G7 Repo",
-                "path": repo_dir.display().to_string()
-            }),
-        )
-        .await;
-    assert_eq!(st_proj, StatusCode::CREATED, "{created_proj}");
-    let project_id = created_proj["project"]["id"]
-        .as_str()
-        .expect("project id")
-        .to_string();
-
     for blocked_mode in ["staged", "local", "team", "auto_promote"] {
         let (st, err) = fixture
             .request(
@@ -570,30 +552,6 @@ async fn codebase_gardener_self_improvement_auto_promotion_is_blocked_by_m7_g7()
                 json!({ "selfImprovement": { "proposalMode": blocked_mode } }),
             )
             .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
-        assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
-    }
-
-    let (st_enable, enabled) = fixture
-        .request(
-            Method::PATCH,
-            "/api/settings",
-            json!({ "selfImprovement": { "enabled": true, "proposalMode": "draft_only" } }),
-        )
-        .await;
-    assert_eq!(st_enable, StatusCode::OK, "{enabled}");
-
-    let endpoint = format!("/api/projects/{project_id}/self-improvement/arch-proposals");
-    for blocked_body in [
-        json!({ "apply": true }),
-        json!({ "apply": "true" }),
-        json!({ "promote": true }),
-        json!({ "autoApply": true }),
-        json!({ "writeFiles": true }),
-        json!({ "stage": "local" }),
-        json!({ "targetStage": "promote" }),
-    ] {
-        let (st, err) = fixture.request(Method::POST, &endpoint, blocked_body).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
         assert_eq!(err["error"]["code"], "promotion_gated_by_m7_g7");
     }
@@ -1100,6 +1058,52 @@ async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_
     );
     assert_eq!(ok_v2_coding["improvementScope"], "coding", "{ok_v2_coding}");
     assert_eq!(ok_v2_coding["improvementPhase"], "code", "{ok_v2_coding}");
+
+    let v3_release = find_reviewed_release("codebase-gardener", "3.0.0")
+        .expect("load reviewed releases")
+        .expect("3.0.0 must exist");
+    let bot_v3 = db
+        .create_bot(&json!({
+            "botId": "bot-gate-v3",
+            "slug": "codebase-gardener-v3",
+            "displayName": "Project Improvement 3",
+            "kind": "specialist",
+            "role": "10가지 개선 작업 조사",
+            "autonomyLevel": 0,
+            "writeMode": "read_only"
+        }))
+        .expect("create v3 bot");
+    let bot_v3_id = bot_v3["botId"].as_str().expect("botId");
+    db.install_bot_skill_release(
+        bot_v3_id,
+        &bots_root,
+        "codebase-gardener",
+        "3.0.0",
+        &v3_release.release.tree.sha256,
+    )
+    .expect("pin v3");
+    for (project_id, scope, phase) in [
+        ("proj-gate-coding", "coding", "code"),
+        ("proj-gate-mixed", "mixed", "code"),
+        ("proj-gate-mixed", "mixed", "doc"),
+        ("proj-gate-general", "general", "doc"),
+    ] {
+        let (st, body) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/bots/{bot_v3_id}/messages"),
+                json!({
+                    "projectId": project_id,
+                    "improvementPhase": phase,
+                    "content": "/skill:codebase-gardener 점검해 줘"
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{project_id} {phase}: {body}");
+        assert_eq!(body["release"], "codebase-gardener@3.0.0", "{body}");
+        assert_eq!(body["improvementScope"], scope, "{body}");
+        assert_eq!(body["improvementPhase"], phase, "{body}");
+    }
 
     let (st, ok_body) = fixture
         .request(

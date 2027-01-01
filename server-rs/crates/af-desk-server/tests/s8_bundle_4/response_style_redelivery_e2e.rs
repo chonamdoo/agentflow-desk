@@ -578,7 +578,11 @@ fn style_prefix(effective_prompt: &str) -> Option<&str> {
         header.find(&format!("\n\n{RESPONSE_STYLE_SECTION_HEADER}"))? + 2
     };
     let rest = &header[start..];
-    Some(rest.find("\n\n[").map_or(rest, |end| &rest[..end]))
+    let end = ["\n\n[", "\n\nProduct skill catalog"]
+        .into_iter()
+        .filter_map(|next| rest.find(next))
+        .min();
+    Some(end.map_or(rest, |end| &rest[..end]))
 }
 
 #[tokio::test]

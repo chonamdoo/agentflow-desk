@@ -9245,7 +9245,6 @@ mod tests {
     async fn side_chat_route_creates_readonly_child_without_mutating_parent_turns() {
         use std::sync::Arc;
 
-        use af_desk_db::DeskDb;
         use http::{Method, StatusCode};
         use http_body_util::BodyExt;
         use serde_json::{Value, json};
@@ -9258,8 +9257,7 @@ mod tests {
         use crate::routes_batch3::{Batch3Context, Batch3State};
         use crate::routes_wave0::HostRuntimeState;
 
-        let migrations = af_desk_db::test_support::migrations_dir();
-        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
         let (parent, _) = db
             .create_session(
                 &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
@@ -9562,10 +9560,7 @@ mod tests {
         let cli = dir.join("noop-cli.sh");
         fs::write(&cli, "#!/bin/sh\nexit 0\n").expect("cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod");
-        let db = Arc::new(
-            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("db"),
-        );
+        let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
         let (project, _) = db
             .create_project(&json!({ "name": "env-wake", "path": dir.to_string_lossy() }))
             .expect("project");
@@ -9697,10 +9692,7 @@ mod tests {
         let cli = dir.join("noop-cli.sh");
         fs::write(&cli, "#!/bin/sh\nexit 0\n").expect("cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod");
-        let db = Arc::new(
-            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("db"),
-        );
+        let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
         let state = Arc::new(crate::routes_batch3::Batch3State::default());
         *state.env.test_provider_bin.lock().expect("lock") = Some(cli);
         let realtime = Arc::new(crate::event_hub::Batch4State::default());
@@ -10448,7 +10440,6 @@ mod tests {
     async fn session_service_tier_persistence_model_switch_reset_and_validation_errors() {
         use std::sync::Arc;
 
-        use af_desk_db::DeskDb;
         use http::{Method, StatusCode};
         use http_body_util::BodyExt;
         use serde_json::{Value, json};
@@ -10464,10 +10455,7 @@ mod tests {
         let data_dir =
             std::env::temp_dir().join(format!("af-service-tier-route-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&data_dir).expect("data_dir");
-        let db = Arc::new(
-            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("open db"),
-        );
+        let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
         let cache_file = data_dir.join("provider-models-cache.json");
         let home_bin = data_dir.join("codex-mock");
         fs::write(&home_bin, "#!/bin/sh\n").expect("mock bin");

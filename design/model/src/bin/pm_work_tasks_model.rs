@@ -1,5 +1,11 @@
 #[path = "pm_work_tasks_model/d22_work_tasks.rs"]
 mod d22_work_tasks;
+#[path = "pm_work_tasks_model/restart_family.rs"]
+mod restart_family;
+#[path = "pm_work_tasks_model/restart_resume.rs"]
+mod restart_resume;
+#[path = "pm_work_tasks_model/team_turn.rs"]
+mod team_turn;
 
 use std::thread;
 
@@ -81,7 +87,7 @@ struct Task {
     send_allowed: bool,
     sends: u8,
     sessions: u8,
-    auto_resume: bool,
+    cut_by_restart: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,7 +130,10 @@ enum Mutation {
     SecondSessionAfterRestart,
     WithdrawWaitingOnRestart,
     WithdrawWhenFull,
-    RestartResumesTurn,
+    RestartResumesWaitingTask,
+    RestartResumesStoppedTurn,
+    RestartLeavesCutTurn,
+    NewMessageKeepsResume,
     SendWithoutAnswer,
     ApprovalReused,
     ResendAfterUnknown,
@@ -153,7 +162,7 @@ fn new_task() -> Task {
         send_allowed: false,
         sends: 0,
         sessions: 0,
-        auto_resume: false,
+        cut_by_restart: false,
     }
 }
 
@@ -371,8 +380,9 @@ fn deliver(s: &State, m: Mutation, index: usize, steps: &mut Steps) {
     }
     task.outbox = Outbox::Empty;
     task.turn = Turn::Running;
-    let checked = if t.auto_resume {
-        Err("W11_restart_starts_nothing")
+    task.cut_by_restart = false;
+    let checked = if t.cut_by_restart && t.turn != Turn::Cut {
+        Err("W11_restart_resumes_only_cut_work")
     } else {
         started(&next, index).map(|()| next)
     };
@@ -596,6 +606,10 @@ fn person(s: &State, m: Mutation, index: usize, steps: &mut Steps) {
         let task = &mut next.tasks[index];
         task.turn = Turn::Running;
         task.paused = false;
+        if task.cut_by_restart && m != Mutation::NewMessageKeepsResume {
+            task.outbox = Outbox::Empty;
+            task.cut_by_restart = false;
+        }
         if s.estop {
             steps.push(
                 StepKind::Env,
@@ -612,11 +626,23 @@ fn restart(s: &State, m: Mutation) -> Result<State, &'static str> {
     let mut next = *s;
     next.restarted = true;
     for task in &mut next.tasks {
-        if task.turn == Turn::Running {
+        let cut = task.turn == Turn::Running;
+        let waiting = task.request != Request::None || task.sending != Sending::Idle;
+        if cut {
             task.turn = Turn::Cut;
-            if m == Mutation::RestartResumesTurn {
-                task.outbox = Outbox::Resume;
-                task.auto_resume = true;
+        }
+        let resumable = (cut && !waiting)
+            || (m == Mutation::RestartResumesWaitingTask && cut && waiting)
+            || (m == Mutation::RestartResumesStoppedTurn && task.turn == Turn::Cut && !cut);
+        if resumable && !task.accepted {
+            if waiting || !cut || task.paused {
+                return Err("W11_restart_resumes_only_cut_work");
+            }
+            if task.outbox == Outbox::Empty {
+                task.cut_by_restart = true;
+                if m != Mutation::RestartLeavesCutTurn {
+                    task.outbox = Outbox::Resume;
+                }
             }
         }
         if task.phase == Phase::Submitting {
@@ -734,6 +760,9 @@ fn sinks(s: &State) -> Vec<&'static str> {
         if t.answer_owed && t.outbox != Outbox::Answer && t.inbox != Inbox::Yes {
             out.push("W16_answer_reaches_the_task");
         }
+        if t.cut_by_restart && t.outbox == Outbox::Empty && t.turn == Turn::Cut {
+            out.push("W11_restart_resumes_only_cut_work");
+        }
         if s.enabled && !s.estop && has_room(s) && may_start(s, index) {
             out.push("W8_other_tasks_keep_going");
         }
@@ -768,7 +797,7 @@ fn counterexample(res: &ExploreResult<State>, property: &str) -> Option<Vec<Stri
 
 type Goal = (&'static str, fn(&State) -> bool);
 
-const GOALS: [Goal; 17] = [
+const GOALS: [Goal; 18] = [
     ("두 작업이 모두 완료", |s| {
         s.tasks.iter().all(|t| t.accepted)
     }),
@@ -808,6 +837,16 @@ const GOALS: [Goal; 17] = [
     ("재시작으로 끊긴 턴", |s| {
         s.restarted && !s.estop_used && !s.tasks[0].paused && s.tasks[0].turn == Turn::Cut
     }),
+    (
+        "재시작으로 끊긴 턴이 사람 없이 이어질 차례",
+        |s| {
+            s.restarted
+                && s.tasks[0].cut_by_restart
+                && s.tasks[0].outbox == Outbox::Resume
+                && !s.tasks[0].paused
+                && s.tasks[0].bound
+        },
+    ),
     ("재시작 전에 저장된 답이 뒤에 반영", |s| {
         s.restarted && s.tasks[0].inbox == Inbox::Yes
     }),
@@ -826,7 +865,7 @@ const GOALS: [Goal; 17] = [
     }),
 ];
 
-const MUTATIONS: [(Mutation, &str); 34] = [
+const MUTATIONS: [(Mutation, &str); 37] = [
     (Mutation::StartBeforeApproval, "W1_no_start_before_approval"),
     (Mutation::PmApprovesPlan, "W1_no_start_before_approval"),
     (Mutation::SelfReportCompletes, "W2_only_a_person_completes"),
@@ -872,7 +911,22 @@ const MUTATIONS: [(Mutation, &str); 34] = [
         "W10_waiting_task_is_kept",
     ),
     (Mutation::WithdrawWhenFull, "W10_waiting_task_is_kept"),
-    (Mutation::RestartResumesTurn, "W11_restart_starts_nothing"),
+    (
+        Mutation::RestartResumesWaitingTask,
+        "W11_restart_resumes_only_cut_work",
+    ),
+    (
+        Mutation::RestartResumesStoppedTurn,
+        "W11_restart_resumes_only_cut_work",
+    ),
+    (
+        Mutation::RestartLeavesCutTurn,
+        "W11_restart_resumes_only_cut_work",
+    ),
+    (
+        Mutation::NewMessageKeepsResume,
+        "W11_restart_resumes_only_cut_work",
+    ),
     (
         Mutation::SendWithoutAnswer,
         "W12_send_needs_its_own_approval",
@@ -1427,5 +1481,11 @@ fn main() {
     check_start_authority(show_trace);
     println!();
     d22_work_tasks::check(show_trace);
+    println!();
+    team_turn::check(show_trace);
+    println!();
+    restart_resume::check(show_trace);
+    println!();
+    restart_family::check(show_trace);
     println!("결과: 기대대로");
 }

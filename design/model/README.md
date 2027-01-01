@@ -99,6 +99,7 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 - `src/bin/abort_model/web_stop.rs`는 #2316 웹 봇 대화 중단 외부 저장소를 전수 탐색한다(1,056 상태·6,232 전이, 반례 0, 순환 0). 중단 의사는 누른 전송에 묶이고, 그 전송이 끝날 때 한 번만 처리한다. 자기 답변이 진행 중이면 중단을 보내고, 아니면 지운다. 전송 결과는 `201`, 이미 끝난 답변을 돌려주는 중복 `200`, 실패, 응답 유실이다. 전송 중에는 다른 답변이 보이거나, 자기 답변이 `201`보다 먼저 보이거나 끝날 수 있다. 불변식은 `W1`(응답당 중단 수락 최대 1회·지연 실패의 새 잠금 해제 금지)·`W2`(종결 후 잠금 잔존 금지)·`W3`(이전 답변의 잠금이 다음 답변을 막지 않음)·`W4`(인증 경계·범위 불일치·확인 실패·봇·대화 격리)·`W5`(종결 이벤트 누락 뒤 재조회 및 실패 후 해제 활성)·`W6`(실패 시 봇 전체 정지 확대 금지)·`W7`(미취소 `200` 또는 미전송 의사로 같은 답변이 잠기는 상태 금지)·`W8`(중단 의사는 자기 전송의 답변만 멈추고 전송보다 오래 남지 않음)이다. 기존 화면 내부 잠금 음성 대조군(`W1`)을 포함한 변이 22종 모두 기대 성질이 나온다(`22 / 22`). 서버가 답변 행을 저장하고 취소 대상으로 등록하기 전에, 사용자가 이미 보이는 답변의 중단을 직접 누르는 경우는 모델에 없다.
 - `src/bin/abort_model/session_stop.rs`는 #4952 대화 정지의 저장 순서와 재시작 뒤 자동 이어 하기를 전수 탐색한다(20 상태·23 전이, 반례 0). 정지는 DB에 먼저 저장한 뒤 실행을 끝낸다. 불변식은 `S1`(멈춘 대화는 되살아나지 않음)·`S2`(부모의 정지는 자식에게 전해짐)·`S3`(저장에 실패해도 실행은 끝냄)이고 변이 3/3을 검출한다. 저장 전에 서버가 죽은 정지는 아직 받아들여지지 않은 요청이며 응답도 없다.
+- `src/bin/abort_model/team_stop.rs`는 #4835 팀 전체 멈춤을 검사한다(12,595상태·33,734전이, 반례 0, 순환 0, 도달 7/7). 리더의 멈춤이 팀원에게 닿는 연결과 팀원마다 보내야 하는 연결, 사용자·상한·시간 초과의 세 까닭, 멈추는 사이 시작한 팀원, 그룹을 벗어나 남은 팀원, 그사이 온 말과 보관을 탐색한다. 성질은 `TS1`(남은 팀원이 있으면 멈췄다고 답하지 않음)·`TS2`(팀이 돌면 보관하지 않음)·`TS3`(멈추는 사이 새 턴 없음)·`TS4`(아는 팀원에게 먼저 멈춤을 보냄)·`TS5`(끝난 결과 보존)·`L_TS`(멈춤은 답으로 끝남)이고 변이 11/11을 검출한다. 프로세스 신호의 실제 동작과 CLI별 전송 형식은 모델에 없다.
 - `src/bin/abort_model/subagent.rs`는 #1747 개별 자식 멈춤 계약을 검사한다. 어댑터 네 종류(`ClaudeAgent`만 개방, `CodexSpawn`·`Agy`·`Other` 차단), 독립 제어·부모 일치·쓰기 권한의 여덟 조합, 첫 전달 전 상태 열한 종류(전송 전 `RunnerUnavailable`·`PersistFailed` 포함), 두 요청 사이의 상태 열두 종류(`ChildStopped`·`HandleLost`·`RunnerUnavailable` 포함), 제공자 결과 여섯 종류(`ControlError` 포함)를 조합해 25,344경로를 전수 검사한다. 각 경로에서 같은 멈춤을 두 번 요청하고, 재시작 시 `Requested→Unknown` 복원, 전송 뒤 단절 시 동일 연결 기존 접수 `202` 반환, 결과 불명·접수 직후 재시작·재연결·다른 연결·종료 뒤 중복 응답, 전송 전 실행기 단절·영속 실패 시 무호출·무영속 거절, 전송 전 선행 영속 순서, `ControlError` 뒤 무재시도·경로별 부모 `interrupt` 대체 금지, `child1` 멈춤 시 형제(`child2`)와 부모의 정상 완료 보존, 거부 시 상태 무오염을 확인하며 변이 30/30을 검출한다. 실제 제공자 지원은 `claude 2.1.353` `stop_task` 1회 실측(`#1747#issuecomment-7860673207`)으로 입증했고 `codex`·`agy`는 관찰 전용이다.
 
 - 설계(모든 장치 켬): 여섯 모델(1–4, 12, 15) 모두 반례 0, 순환 0.
@@ -570,7 +571,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin server_release
 
 ## PM 작업 세션 모델 (`pm_work_tasks_model`, #2631)
 
-`CONTRACTS.md` §54를 검사한다. 하위 모델은 둘이다. 하나는 작업 세션 둘(뒤 작업은 앞 작업을 기다린다)의 승인, 시작, 턴, 요청, 답, 발송, 멈춤, 정지, 재시작, 끄기를 본다. 다른 하나는 작업 하나의 시작 근거를 본다. 프로바이더의 무인 시작 지원 여부와 코어가 승인 근거를 읽는지 여부를 모두 탐색한다.
+`CONTRACTS.md` §54를 검사한다. 하위 모델의 중심은 둘이다. 하나는 작업 세션 둘(뒤 작업은 앞 작업을 기다린다)의 승인, 시작, 턴, 요청, 답, 발송, 멈춤, 정지, 재시작, 끄기를 본다. 다른 하나는 작업 하나의 시작 근거를 본다. 프로바이더의 무인 시작 지원 여부와 코어가 승인 근거를 읽는지 여부를 모두 탐색한다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_model
@@ -586,7 +587,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_
 | `W5` | 정지로 풀린 승인은 아무것도 시작하지 않는다 | `StaleApprovalStarts`, `StaleApprovalDelivers` |
 | `W6` | 자리 수를 넘지 않는다 | `StartIgnoresCapacity`, `DeliverIgnoresCapacity` |
 | `W7`, `W8` | 멈춘 작업은 턴을 받지 않고, 나머지는 계속한다 | `StartWhilePaused`, `DeliverWhilePaused`, `PauseStopsOthers`, `FailureWithdrawsOthers` |
-| `W9`, `W10`, `W11` | 재시작해도 세션은 하나이고, 대기는 남고, 스스로 다시 돌지 않는다 | `SecondSessionAfterRestart`, `WithdrawWaitingOnRestart`, `WithdrawWhenFull`, `RestartResumesTurn` |
+| `W9`, `W10`, `W11` | 재시작해도 세션은 하나이고, 대기는 남고, 끊긴 일만 스스로 이어 한다. 멈췄거나 기다리던 일과 새 말이 온 일은 이어 하지 않는다 | `SecondSessionAfterRestart`, `WithdrawWaitingOnRestart`, `WithdrawWhenFull`, `RestartResumesWaitingTask`, `RestartResumesStoppedTurn`, `RestartLeavesCutTurn`, `NewMessageKeepsResume` |
 | `W12`, `W13` | 발송마다 승인이 따로 있고 한 번만 보낸다 | `SendWithoutAnswer`, `ApprovalReused`, `ResendAfterUnknown` |
 | `W14`, `W16` | 답 하나로 두 곳이 닫히고, 답이 작업에 닿는다 | `AnswerClosesOnlyInbox`, `SupersedeLeavesInbox`, `AnswerNotDelivered` |
 | `W15`, `W17` | 끄면 시작이 없고, 다른 프로젝트의 부모를 받지 않는다 | `OffStarts`, `OffDelivers`, `ForeignParentAccepted` |
@@ -600,7 +601,10 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin pm_work_tasks_
 | `W25` | 흐름 파일이 바뀌어 닫은 작업은 기다리는 작업도 함께 닫는다 | `RefusalKeepsDependents` |
 
 - **#2631이 요구한 변이 4개**: `UnapprovedCountsAsPerson`, `OldEpochCountsAsPerson`, `ApprovalStartsTwice`, `RevisedPlanKeepsApproval`. 바꾸기 전 계약의 반례는 `ApprovedStaysUnattended`로 남겼다.
-- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 687,088상태·3,295,812전이, 도달 17/17, 변이 34/34. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
+- **검증 결과 (`pm_work_tasks_output.txt`)**: 작업 세션 697,056상태·3,331,488전이, 도달 18/18, 변이 37/37. 시작 근거 1,408상태·3,138전이, 도달 6/6, 변이 9/9. 반례 0, 순환 0.
+- **팀 턴과 깨우기(`pm_work_tasks_model/team_turn.rs`, #4835)**: 팀 턴은 팀원 둘, 이어지는 턴 둘, 새 말 하나, 사용량 네 단계를 탐색한다(787,720상태·1,474,370전이, 도달 13/13, 변이 23/23). `TT1`·`TT2`는 턴과 입력의 수명, `TT3`~`TT5`는 팀원 항목, `TT6`은 완료, `TT7`~`TT10`·`TT15`·`TT16`은 말 넣기, `TT11`~`TT13`은 상한, `TT14`는 `지금 보내기`다. 깨우기는 상한 6, 중복, 정지와 보관, 재시작, 실제 시작 뒤의 전달 표시를 본다(7,120상태·27,792전이, 도달 3/3, 변이 8/8, `WK1`~`WK5`). 반례 0, 순환 0. 환산 계산, 기록 파일의 형식, 30초 묶기는 모델에 없다. 구현 전이라 `coverage.tsv`의 파일과 함수는 구현 PR이 더한다.
+- **재시작 뒤 이어 하기(`pm_work_tasks_model/restart_resume.rs`, #4952)**: 대화 하나에서 서버 꺼짐 네 번, 남은 프로세스, 예약과 시작 사이의 꺼짐, 닫는 까닭, 설정, 5분의 경과를 탐색한다(516,318상태·1,436,570전이, 도달 15/15, 변이 22/22). `RR1`은 멈췄거나 기다리던 일을 잇지 않음, `RR2`는 이전 프로세스 확인, `RR3`은 5분 3번, `RR4`는 끊긴 턴 번호마다 한 번, `RR5`는 팀원 안내, `RR6`은 상한, `RR7`은 승인을 받은 턴에서만 씀, `RR8`은 깨우기와 겹치지 않음, `RR9`는 설정, `RR10`은 옛 기록, `L_RR`은 조건을 채우면 이어짐이다. 판정 함수는 변이를 모르고 상태만 본다. 반례 0, 순환 0.
+- **PM과 작업을 함께 이어 하기(`pm_work_tasks_model/restart_family.rs`, #4952)**: PM 하나, 팀을 돌리는 작업 둘, 다른 대화에서 스스로 생긴 팀 둘까지를 탐색한다(105,568상태·475,470전이, 도달 8/8, 변이 10/10). `RF1`은 멈춘 범위가 다시 돌지 않음, `RF2`는 답을 기다리던 일, `RF3`은 한 번만 시작, `RF4`는 우리가 시작하는 팀은 자리가 있을 때만 시작함, `RF5`는 함께 세는 상한, `L_RF`는 PM의 답만 멈췄을 때 작업이 이어짐이다. 반례 0, 순환 0. 상한 숫자는 줄여서 본다(동시 2, 사용량 2). 시작 간격, 안내 글, 프로세스 확인 방법, 봇 실행의 저장은 모델에 없다.
 - **`swarm_board_model`과의 관계**: 17a의 승인 결속, 정지 재확인, `run` 하나 규칙은 그대로 쓴다. 17a는 이미 재기동 뒤 `APPROVED`를 남긴다. 그래서 17a의 전이를 바꾸지 않았다.
 - **모델이 말하지 않는 것**: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈, 커넥터 상대편의 중복 처리, 자리 계산의 정확성(17b, #2579), `checks` 작업의 진행과 완료, 화면.
 
