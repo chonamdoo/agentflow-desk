@@ -457,7 +457,7 @@ fn mcp_upsert_work_item(
             "id": 3359,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": args
             }
         })),
@@ -492,7 +492,7 @@ fn mcp_transition_work_item(
             "id": 3360,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": args
             }
         })),

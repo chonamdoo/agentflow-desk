@@ -2,7 +2,7 @@ agy af_coding_delegation #5017
 agy auto_fallback #5004
 agy cli_memory #5050
 agy concurrent_multi_account #5012
-agy config_root #5064
+agy config_dir_override #5091
 agy history_hide #5010
 agy hooks #5006
 agy identity_verification #5012

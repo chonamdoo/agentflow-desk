@@ -579,7 +579,7 @@ exit 0\n",
     assert_eq!(rate_limited.retry_after_secs, Some(420));
     assert!(!rate_limited.triggers_login_command);
 
-    let expired = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+    let transient_sign_in = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
         account_id: "default:agy",
         auth_generation: 2,
         exit_code: Some(1),
@@ -587,6 +587,27 @@ exit 0\n",
         spawn_error: None,
         stdout: "",
         stderr: "Error: Please sign in to view account usage.",
+        min_interval: Duration::from_secs(300),
+    });
+    assert_eq!(
+        transient_sign_in.failure_kind,
+        Some(AgyUsageFailureKind::TransientFetchFailed)
+    );
+    assert_eq!(
+        transient_sign_in.unavailable_reason,
+        Some(AgyUsageUnavailableReason::FetchFailed)
+    );
+    assert!(!transient_sign_in.triggers_login_command);
+    assert!(transient_sign_in.preserves_prior_records);
+
+    let expired = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 2,
+        exit_code: Some(1),
+        timed_out: false,
+        spawn_error: None,
+        stdout: "",
+        stderr: "Error: Not logged in. Run agy --login.",
         min_interval: Duration::from_secs(300),
     });
     assert_eq!(expired.failure_kind, Some(AgyUsageFailureKind::AuthExpired));
@@ -1808,7 +1829,7 @@ if [ \"$1\" = \"--version\" ]; then\n\
   echo 'agy 1.6.1'\n\
   exit 0\n\
 fi\n\
-echo 'Error: Please sign in to view account usage.' >&2\n\
+echo 'Error: Not logged in. Run agy --login.' >&2\n\
 exit 1\n",
     );
     let bin_path = bin_dir.display().to_string();

@@ -1467,9 +1467,12 @@ mod tests {
             base_tool_profile: ToolProfile::ReadOnlyExplorer,
             is_legacy_v1_pin: false,
         });
-        let err = gate_gardener_release_turn(&coding_ng_plan, false, None)
+        let doc_ok = gate_gardener_release_turn(&coding_ng_plan, false, None)
+            .expect("coding without git allows doc phase");
+        assert_eq!(doc_ok.phase, ImprovementPhase::Doc);
+        let err = gate_gardener_release_turn(&coding_ng_plan, false, Some(ImprovementPhase::Code))
             .err()
-            .expect("coding without git blocked");
+            .expect("coding without git blocks code phase");
         assert_eq!(err.1, GIT_UNAVAILABLE_CODE);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1481,6 +1484,7 @@ mod tests {
         let mixed_dir = dir.join("mixed");
         let coding_no_git_dir = dir.join("coding-no-git");
         std::fs::create_dir_all(mixed_dir.join("src")).expect("mixed src");
+        std::fs::create_dir_all(mixed_dir.join(".git")).expect("mixed git");
         std::fs::create_dir_all(&coding_no_git_dir).expect("coding no git");
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
@@ -1559,9 +1563,16 @@ mod tests {
         )
         .expect("resolve coding no git")
         .expect("strict gardener must remain gated");
-        let ng_err = gate_gardener_release_turn(&coding_ng, coding_ng.is_legacy_v1_pin, None)
-            .err()
-            .expect("coding without git must block");
+        let ng_doc = gate_gardener_release_turn(&coding_ng, coding_ng.is_legacy_v1_pin, None)
+            .expect("coding without git allows doc phase");
+        assert_eq!(ng_doc.phase, ImprovementPhase::Doc);
+        let ng_err = gate_gardener_release_turn(
+            &coding_ng,
+            coding_ng.is_legacy_v1_pin,
+            Some(ImprovementPhase::Code),
+        )
+        .err()
+        .expect("coding without git must block code phase");
         assert_eq!(ng_err.0, StatusCode::CONFLICT);
         assert_eq!(ng_err.1, GIT_UNAVAILABLE_CODE);
 

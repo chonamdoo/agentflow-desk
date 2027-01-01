@@ -277,7 +277,11 @@ fn json_indicates_logged_out(obj: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn indicates_agy_logged_out(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
+    let stripped = text
+        .trim()
+        .to_ascii_lowercase()
+        .replace("please sign in to view account usage", "");
+    let lower = stripped.trim();
     if lower.is_empty() {
         return false;
     }
@@ -842,6 +846,7 @@ pub enum AgyUsageUnavailableReason {
 #[serde(rename_all = "snake_case")]
 pub enum AgyUsageFailureKind {
     AuthExpired,
+    NoQuotaSummary,
     UsageQueryDenied,
     ModelOrModeRestricted,
     RateLimited { retry_after_secs: Option<u64> },
@@ -939,6 +944,12 @@ pub fn extract_retry_after_secs(stdout: &str, stderr: &str) -> Option<u64> {
         }
     }
     None
+}
+
+fn indicates_no_quota_summary(text: &str) -> bool {
+    text.trim()
+        .to_ascii_lowercase()
+        .contains("no quota summary is available for this account")
 }
 
 fn indicates_usage_query_denied(text: &str) -> bool {
@@ -1213,6 +1224,17 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
                 );
                 report.fetched_at = fetched_at;
                 report.next_fetch_allowed_at = default_next(wait_dur);
+                return report;
+            }
+            if indicates_no_quota_summary(&combined) {
+                let mut report = AgyUsageProbeReport::unavailable(
+                    account_id,
+                    auth_generation,
+                    AgyUsageUnavailableReason::NotSupported,
+                    Some(AgyUsageFailureKind::NoQuotaSummary),
+                );
+                report.fetched_at = fetched_at;
+                report.next_fetch_allowed_at = default_next(min_interval);
                 return report;
             }
             let mut report = AgyUsageProbeReport::unavailable(

@@ -7,6 +7,7 @@ import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   type MaterialRef,
   type PatchBotResultChecklistItemRequest,
+  type Project,
   type RoomReplyProgress,
   type StopReason,
   type VerifiedScopeReceipt,
@@ -85,6 +86,11 @@ import {
   parseBotCallToolEvents,
   parseRoomOwnerCardDecision,
   RowSkeleton,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
 } from "@/components/ui/design-system";
 import {
   DropdownMenu,
@@ -146,7 +152,11 @@ import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
-import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import {
+  BOT_SELECTED_PROJECT_STORAGE_KEY,
+  draftsLocked,
+  useConnectionStore,
+} from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useUiStore } from "@/stores/ui";
 import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
@@ -303,6 +313,34 @@ interface ChecklistServerState {
 }
 
 const BOT_ONBOARDING_DISMISSED_STORAGE_KEY = "afdesk.bot-onboarding-dismissed";
+const BOT_PROJECT_NONE_VALUE = "__none__";
+const EMPTY_BOT_PROJECTS: readonly Project[] = [];
+
+function readSelectedBotProjectIds(): Readonly<Record<string, string>> {
+  try {
+    const raw = globalThis.sessionStorage?.getItem(BOT_SELECTED_PROJECT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (key.length > 0 && typeof value === "string") {
+        out[key] = value;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeSelectedBotProjectIds(map: Readonly<Record<string, string>>): void {
+  try {
+    globalThis.sessionStorage?.setItem(BOT_SELECTED_PROJECT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    return;
+  }
+}
 
 function readDismissedOnboardingBotIds(): Readonly<Record<string, true>> {
   try {
@@ -1943,21 +1981,27 @@ export function BotImprovementReportPanel({
                             ? t("bots.improvement.refuting")
                             : t("bots.improvement.refute")}
                         </Button>
-                        {handoffAvailable &&
-                        cand.verdict === "proceed" &&
-                        !cand.approvalId &&
-                        !hasSelectedCandidate ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="default"
-                            disabled={locked || isBusy}
-                            onClick={() => void requestSelection(cand.id)}
-                          >
-                            {selectingCandidateId === cand.id
-                              ? t("bots.improvement.selecting")
-                              : t("bots.improvement.select")}
-                          </Button>
+                        {cand.verdict === "proceed" && !cand.approvalId && !hasSelectedCandidate ? (
+                          handoffAvailable ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="default"
+                              disabled={locked || isBusy}
+                              onClick={() => void requestSelection(cand.id)}
+                            >
+                              {selectingCandidateId === cand.id
+                                ? t("bots.improvement.selecting")
+                                : t("bots.improvement.select")}
+                            </Button>
+                          ) : (
+                            <span
+                              data-testid="bot-improvement-handoff-closed"
+                              className="self-center text-[length:var(--t-2xs)] text-muted-foreground"
+                            >
+                              {t("bots.improvement.handoffClosed")}
+                            </span>
+                          )
                         ) : null}
                       </div>
                     </li>
@@ -2676,6 +2720,98 @@ export function BotWorkspace({
   } | null>(null);
   const activeBotModelScopeKeyRef = useRef<string | null>(activeBotModelScopeKey);
   activeBotModelScopeKeyRef.current = activeBotModelScopeKey;
+  const draftScope = useConnectionStore((s) => s.draftScope);
+  const accountScope = useConnectionStore((s) => s.accountScope);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const snapshotProjects = useOptionalSnapshotData((s) => s.projects, EMPTY_BOT_PROJECTS);
+  const selectableBotProjects = useMemo(() => {
+    const active = snapshotProjects.filter((project) => !project.archivedAt);
+    if (active.length > 0) {
+      return active.map((project) => ({ id: project.id, name: project.name }));
+    }
+    return afProjects.map((project) => ({ id: project.id, name: project.name }));
+  }, [snapshotProjects, afProjects]);
+  const [selectedProjectIdByMemoryKey, setSelectedProjectIdByMemoryKey] = useState<
+    Readonly<Record<string, string>>
+  >({});
+  useLayoutEffect(() => {
+    void authEpoch;
+    void draftEpoch;
+    void accountScopeKey;
+    void connectionPeriod;
+    setSelectedProjectIdByMemoryKey((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, [authEpoch, draftEpoch, accountScopeKey, connectionPeriod]);
+  const boundBotProjectId = activeBot?.projectId?.trim() || "";
+  const attachedMaterialProjectId = botMaterialRef?.projectId?.trim() || "";
+  const activeBotProjectMemoryKey =
+    selectedView === "bot" && activeBotId ? `${activeBotId}:${draftEpoch}:${authEpoch}` : null;
+  const activeBotProjectPersistKey =
+    selectedView === "bot" && activeBotId && draftScope
+      ? `${draftScope.origin}::${draftScope.hostEnvironmentId}::${accountScope ?? draftScope.accountScope ?? ""}::${activeBotId}`
+      : null;
+  const activeBotProjectId = useMemo(() => {
+    if (selectedView !== "bot" || !activeBotId) return "";
+    if (attachedMaterialProjectId) return attachedMaterialProjectId;
+    const hasMemoryOverride =
+      activeBotProjectMemoryKey !== null &&
+      Object.hasOwn(selectedProjectIdByMemoryKey, activeBotProjectMemoryKey);
+    const persistedMap = activeBotProjectPersistKey ? readSelectedBotProjectIds() : null;
+    const hasPersistedOverride =
+      activeBotProjectPersistKey !== null &&
+      persistedMap !== null &&
+      Object.hasOwn(persistedMap, activeBotProjectPersistKey);
+    const override =
+      activeBotProjectMemoryKey && hasMemoryOverride
+        ? (selectedProjectIdByMemoryKey[activeBotProjectMemoryKey] ?? "")
+        : activeBotProjectPersistKey && hasPersistedOverride
+          ? (persistedMap?.[activeBotProjectPersistKey] ?? "")
+          : null;
+    const raw = boundBotProjectId ? override || boundBotProjectId : (override ?? "");
+    if (!raw) return "";
+    if (
+      selectableBotProjects.length > 0 &&
+      !selectableBotProjects.some((project) => project.id === raw)
+    ) {
+      return boundBotProjectId &&
+        selectableBotProjects.some((project) => project.id === boundBotProjectId)
+        ? boundBotProjectId
+        : "";
+    }
+    return raw;
+  }, [
+    activeBotId,
+    activeBotProjectMemoryKey,
+    activeBotProjectPersistKey,
+    attachedMaterialProjectId,
+    boundBotProjectId,
+    selectableBotProjects,
+    selectedProjectIdByMemoryKey,
+    selectedView,
+  ]);
+  const handleSelectBotProject = useCallback(
+    (nextValue: string) => {
+      if (!activeBotProjectMemoryKey || attachedMaterialProjectId) return;
+      if (boundBotProjectId && nextValue === BOT_PROJECT_NONE_VALUE) return;
+      const nextProjectId = nextValue === BOT_PROJECT_NONE_VALUE ? "" : nextValue;
+      setSelectedProjectIdByMemoryKey((prev) => ({
+        ...prev,
+        [activeBotProjectMemoryKey]: nextProjectId,
+      }));
+      if (activeBotProjectPersistKey) {
+        const persisted = readSelectedBotProjectIds();
+        writeSelectedBotProjectIds({
+          ...persisted,
+          [activeBotProjectPersistKey]: nextProjectId,
+        });
+      }
+    },
+    [
+      activeBotProjectMemoryKey,
+      activeBotProjectPersistKey,
+      attachedMaterialProjectId,
+      boundBotProjectId,
+    ],
+  );
   const botModelPickerBaseDisabled = directSendDisabled || runPromptInputDisabled || !activeHandle;
   const botModelChangeBlockedRef = useRef(botModelPickerBaseDisabled);
   botModelChangeBlockedRef.current = botModelPickerBaseDisabled;
@@ -5051,8 +5187,9 @@ export function BotWorkspace({
       delete next[submittedBotId];
       return next;
     });
+    const submittedProjectId = activeBotProjectId || undefined;
     const material = attachedBotMaterial ? toWireMaterialRef(attachedBotMaterial) : undefined;
-    const retryKey = JSON.stringify([material, submittedModelSelection]);
+    const retryKey = JSON.stringify([submittedProjectId, material, submittedModelSelection]);
     const clientMessageId =
       live.failedSend?.key === retryKey ? live.failedSend.clientMessageId : roomRequestId();
     const upload = botFiles?.length
@@ -5132,12 +5269,21 @@ export function BotWorkspace({
     let result: unknown;
     try {
       result = submittedModelSelection
-        ? onRunBot(submittedBotId, trimmed, undefined, material, upload, submittedModelSelection)
+        ? onRunBot(
+            submittedBotId,
+            trimmed,
+            submittedProjectId,
+            material,
+            upload,
+            submittedModelSelection,
+          )
         : upload
-          ? onRunBot(submittedBotId, trimmed, undefined, material, upload)
+          ? onRunBot(submittedBotId, trimmed, submittedProjectId, material, upload)
           : attachedBotMaterial
-            ? onRunBot(submittedBotId, trimmed, undefined, material)
-            : onRunBot(submittedBotId, trimmed);
+            ? onRunBot(submittedBotId, trimmed, submittedProjectId, material)
+            : submittedProjectId
+              ? onRunBot(submittedBotId, trimmed, submittedProjectId)
+              : onRunBot(submittedBotId, trimmed);
     } catch (err) {
       restoreSubmittedDraft(err instanceof Error ? err.message : null);
       return;
@@ -5152,6 +5298,7 @@ export function BotWorkspace({
   }, [
     activeBot,
     activeBotModelScopeKey,
+    activeBotProjectId,
     activeHandle,
     botMaterialRef,
     botModelSelectionState,
@@ -6591,6 +6738,15 @@ export function BotWorkspace({
                     <WorkingCard
                       bot={{ id: activeBot.botId, name: activeBot.name }}
                       stage={scopedStreamingChatMessage.content.length > 0 ? "writing" : "thinking"}
+                      status={
+                        liveBotProgress?.phase === "waiting_workspace" ? "waiting" : undefined
+                      }
+                      statusText={
+                        liveBotProgress?.phase === "waiting_workspace"
+                          ? liveBotProgress.label
+                          : undefined
+                      }
+                      steps={liveBotProgress?.phase === "waiting_workspace" ? [] : undefined}
                       startedAt={
                         scopedStreamingChatMessage.startedAt ??
                         liveBotProgress?.startedAt ??
@@ -6618,10 +6774,14 @@ export function BotWorkspace({
                           ? "writing"
                           : "thinking"
                       }
+                      status={
+                        liveBotProgress.phase === "waiting_workspace" ? "waiting" : undefined
+                      }
                       startedAt={liveBotProgress.startedAt ?? runBusyStartedAt ?? roomStartedAt}
                       lastActivityAt={liveBotProgress.updatedAt}
                       liveText={liveBotProgress.label}
                       statusText={liveBotProgress.label}
+                      steps={liveBotProgress.phase === "waiting_workspace" ? [] : undefined}
                       testId="bot-chat-working-card"
                     />
                   </li>
@@ -6937,24 +7097,65 @@ export function BotWorkspace({
               legend={directBotRecipientLabel}
               notice={voice.notice}
               pinnedBanner={
-                botMaterialRef || botMaterialBlocked ? (
-                  <MaterialDraftBanner
-                    lang={lang}
-                    material={botMaterialRef}
-                    blocked={botMaterialBlocked}
-                    busy={sendBusy}
-                    onUnlink={() => {
-                      const targetBotId = activeBot.botId;
-                      setBotMaterialBlockedByBotId((prev) => {
-                        if (!(targetBotId in prev)) return prev;
-                        const next = { ...prev };
-                        delete next[targetBotId];
-                        return next;
-                      });
-                      onChangeBotMaterialRef?.(null);
-                    }}
-                    testIdPrefix="bot-material"
-                  />
+                botMaterialRef || botMaterialBlocked || selectableBotProjects.length > 0 ? (
+                  <div className="flex flex-col gap-1.5">
+                    {selectableBotProjects.length > 0 ? (
+                      <div className="flex items-center gap-2 px-3 pt-2 pb-1 text-xs">
+                        <span className="shrink-0 text-[length:var(--t-2xs)] font-medium text-muted-foreground">
+                          {t("bots.project.aria")}
+                        </span>
+                        <Select
+                          value={activeBotProjectId || BOT_PROJECT_NONE_VALUE}
+                          disabled={
+                            botModelPickerBaseDisabled ||
+                            voice.active ||
+                            Boolean(attachedMaterialProjectId)
+                          }
+                          onValueChange={handleSelectBotProject}
+                        >
+                          <SelectTrigger
+                            size="sm"
+                            data-testid="bot-project-select"
+                            aria-label={t("bots.project.aria")}
+                            className="h-7 max-w-56 min-w-0"
+                          >
+                            <SelectValue placeholder={t("bots.project.placeholder")} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {boundBotProjectId ? null : (
+                              <SelectItem value={BOT_PROJECT_NONE_VALUE}>
+                                {t("bots.project.none")}
+                              </SelectItem>
+                            )}
+                            {selectableBotProjects.map((project) => (
+                              <SelectItem key={project.id} value={project.id}>
+                                {project.name}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    ) : null}
+                    {botMaterialRef || botMaterialBlocked ? (
+                      <MaterialDraftBanner
+                        lang={lang}
+                        material={botMaterialRef}
+                        blocked={botMaterialBlocked}
+                        busy={sendBusy}
+                        onUnlink={() => {
+                          const targetBotId = activeBot.botId;
+                          setBotMaterialBlockedByBotId((prev) => {
+                            if (!(targetBotId in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[targetBotId];
+                            return next;
+                          });
+                          onChangeBotMaterialRef?.(null);
+                        }}
+                        testIdPrefix="bot-material"
+                      />
+                    ) : null}
+                  </div>
                 ) : undefined
               }
               attachments={botFiles ?? []}
@@ -9113,10 +9314,10 @@ export function BotWorkspace({
 
               {projectImprovementSupported ? (
                 <BotImprovementReportPanel
-                  key={`improvement:${activeBot.botId}:${activeConversationId ?? ""}:${activeBot.projectId ?? ""}`}
+                  key={`improvement:${activeBot.botId}:${activeConversationId ?? ""}:${activeBotProjectId || activeBot.projectId || ""}`}
                   botId={activeBot.botId}
                   conversationId={activeConversationId ?? ""}
-                  initialProjectId={activeBot.projectId ?? ""}
+                  initialProjectId={activeBotProjectId || activeBot.projectId || ""}
                   locked={viewOnly || changesLocked || Boolean(bootHold)}
                   handoffSupported={projectImprovementHandoffSupported}
                 />

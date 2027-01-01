@@ -454,7 +454,7 @@ async fn c05_end_to_end_http_mcp_redacts_forged_image_secret_in_tool_response() 
         "id": 42,
         "method": "tools/call",
         "params": {
-            "name": "desk.bots.list",
+            "name": "desk_bots_list",
             "arguments": {}
         }
     }))
