@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -73,8 +73,8 @@ impl ToolRunner for SystemToolRunner {
     }
 
     fn pnpm_prod_licenses_json(&self, app_root: &Path) -> Result<String, String> {
-        let mut args = pnpm_licenses_args(app_root).to_vec();
-        args.push(OsStr::new("--prod"));
+        let mut args = pnpm_licenses_args(app_root);
+        args.push(OsString::from("--prod"));
         run_command_stdout("pnpm", &args)
     }
 
@@ -103,14 +103,29 @@ impl ToolRunner for SystemToolRunner {
     }
 }
 
-fn pnpm_licenses_args(app_root: &Path) -> [&OsStr; 5] {
-    [
-        OsStr::new("--dir"),
-        app_root.as_os_str(),
-        OsStr::new("licenses"),
-        OsStr::new("list"),
-        OsStr::new("--json"),
-    ]
+fn pnpm_licenses_args(app_root: &Path) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--dir"),
+        app_root.as_os_str().to_owned(),
+        OsString::from("licenses"),
+        OsString::from("list"),
+        OsString::from("--json"),
+    ];
+    if let Some(store) = installed_virtual_store(app_root) {
+        let mut option = OsString::from("--config.virtual-store-dir=");
+        option.push(store);
+        args.push(option);
+    }
+    args
+}
+
+fn installed_virtual_store(app_root: &Path) -> Option<PathBuf> {
+    let modules_dir = fs::canonicalize(app_root.join("node_modules")).ok()?;
+    let install_state = fs::read_to_string(modules_dir.join(".modules.yaml")).ok()?;
+    let recorded = install_state
+        .lines()
+        .find_map(|line| line.strip_prefix("virtualStoreDir: "))?;
+    Some(modules_dir.join(recorded))
 }
 
 fn cargo_metadata_args(manifest_path: &Path) -> [&OsStr; 7] {
@@ -125,7 +140,7 @@ fn cargo_metadata_args(manifest_path: &Path) -> [&OsStr; 7] {
     ]
 }
 
-fn run_command_stdout(program: &str, args: &[&OsStr]) -> Result<String, String> {
+fn run_command_stdout(program: &str, args: &[impl AsRef<OsStr>]) -> Result<String, String> {
     let output = Command::new(program)
         .args(args)
         .output()
