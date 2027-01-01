@@ -15,6 +15,28 @@ public enum VoiceAuthorizationStatus: Equatable, Sendable {
     case restricted
 }
 
+struct VoiceFirstUse {
+    private var pending: VoiceDestination?
+
+    func alert(for locale: Locale) -> NaraAlertModel? {
+        pending == nil ? nil : VoiceProcessingLocationNotice.alert(for: locale)
+    }
+
+    mutating func request(_ destination: VoiceDestination, acknowledged: Bool) -> Bool {
+        pending = acknowledged ? nil : destination
+        return acknowledged
+    }
+
+    mutating func accept(_ destination: VoiceDestination, enabled: Bool, phase: ScenePhase) -> Bool {
+        defer { cancel() }
+        return pending == destination && enabled && phase == .active
+    }
+
+    mutating func cancel() {
+        pending = nil
+    }
+}
+
 public enum VoiceProcessingLocationNotice {
     static func alert(for locale: Locale) -> NaraAlertModel {
         let english = isEnglish(locale: locale)
@@ -1345,6 +1367,7 @@ struct VoiceStatusBanner: View {
             .padding(.trailing, AgentFlowSpace.u1)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(shape.fill(palette.s2))
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("composer-voice-banner")
         }
     }

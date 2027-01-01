@@ -275,7 +275,7 @@ struct UnifiedChatComposer: View {
     @State private var attachmentWidth = ComposerLayoutMetrics.maxWidth
     @StateObject private var voiceController = ComposerVoiceController()
     @AppStorage("voice.processingLocationAcknowledged.v1") private var voiceNoticeAccepted = false
-    @State private var pendingVoiceNotice: VoiceDestination?
+    @State private var firstVoiceUse = VoiceFirstUse()
     private enum InputTool {
         case camera, photos, file, voice, recall, mention, skills
         case room(String)
@@ -769,15 +769,13 @@ struct UnifiedChatComposer: View {
             inputTools(palette: palette, inRoom: inRoom)
         }
         .naraManagedAlert(
-            model: pendingVoiceNotice == nil ? nil : VoiceProcessingLocationNotice.alert(for: locale),
+            model: firstVoiceUse.alert(for: locale),
             onPrimary: {
-                let pending = pendingVoiceNotice
-                pendingVoiceNotice = nil
-                guard pending == voiceDestination, canUseVoice, scenePhase == .active else { return }
+                guard firstVoiceUse.accept(voiceDestination, enabled: canUseVoice, phase: scenePhase) else { return }
                 voiceNoticeAccepted = true
                 startVoiceInput()
             },
-            onSecondary: { pendingVoiceNotice = nil }
+            onSecondary: { firstVoiceUse.cancel() }
         )
         .onChange(of: voiceDestination) { _, current in
             cancelVoiceNotice()
@@ -1306,16 +1304,14 @@ struct UnifiedChatComposer: View {
     }
 
     private func cancelVoiceNotice() {
-        pendingVoiceNotice = nil
+        firstVoiceUse.cancel()
         if case .voice? = pendingTool { pendingTool = nil }
     }
 
     private func toggleVoiceDictation() {
         guard canUseVoice, scenePhase == .active else { return }
-        if voiceController.state.isActive || voiceNoticeAccepted {
+        if voiceController.state.isActive || firstVoiceUse.request(voiceDestination, acknowledged: voiceNoticeAccepted) {
             startVoiceInput()
-        } else {
-            pendingVoiceNotice = voiceDestination
         }
     }
 
