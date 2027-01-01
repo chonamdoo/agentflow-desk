@@ -257,12 +257,12 @@ async fn mcp_tools_list_schemas_and_initialize_capabilities_conform() {
     );
 
     for expected_desk_tool in [
-        "desk.snapshot",
-        "desk.projects.list",
-        "desk.sessions.list",
-        "desk.bots.list",
-        "desk.bots.estop",
-        "desk.inbox.list",
+        "desk_snapshot",
+        "desk_projects_list",
+        "desk_sessions_list",
+        "desk_bots_list",
+        "desk_bots_estop",
+        "desk_inbox_list",
     ] {
         let entry = tools
             .iter()
@@ -270,7 +270,7 @@ async fn mcp_tools_list_schemas_and_initialize_capabilities_conform() {
             .unwrap_or_else(|| panic!("missing tool {expected_desk_tool}"));
         assert_eq!(entry["inputSchema"]["type"], "object");
         assert_eq!(entry["inputSchema"]["additionalProperties"], false);
-        if expected_desk_tool == "desk.bots.estop" {
+        if expected_desk_tool == "desk_bots_estop" {
             for prop in ["enabled", "active", "estop"] {
                 assert_eq!(entry["inputSchema"]["properties"][prop]["type"], "boolean");
             }
@@ -317,7 +317,7 @@ async fn mcp_notifications_jsonrpc_validation_and_http_methods_conform() {
             "jsonrpc": "2.0",
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.estop",
+                "name": "desk_bots_estop",
                 "arguments": { "enabled": true }
             }
         }),
@@ -333,7 +333,7 @@ async fn mcp_notifications_jsonrpc_validation_and_http_methods_conform() {
             "jsonrpc": "2.0",
             "id": "check-estop",
             "method": "tools/call",
-            "params": { "name": "desk.bots.estop", "arguments": {} }
+            "params": { "name": "desk_bots_estop", "arguments": {} }
         }),
     )
     .await;
@@ -664,7 +664,7 @@ async fn mcp_tool_failures_return_is_error_true_and_qa_mobile_rejects_bad_bot_id
             "id": 102,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.estop",
+                "name": "desk_bots_estop",
                 "arguments": { "enabled": true }
             }
         }),
@@ -734,7 +734,7 @@ async fn mcp_tool_failures_return_is_error_true_and_qa_mobile_rejects_bad_bot_id
             "id": 105,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.estop",
+                "name": "desk_bots_estop",
                 "arguments": { "enabled": false }
             }
         }),
@@ -939,8 +939,8 @@ async fn mcp_tools_list_filters_by_caller_scope() {
         .iter()
         .filter_map(|t| t["name"].as_str().map(ToString::to_string))
         .collect();
-    assert!(host_names.contains(&"desk.snapshot".to_string()));
-    assert!(host_names.contains(&"desk.session.work_items.list".to_string()));
+    assert!(host_names.contains(&"desk_snapshot".to_string()));
+    assert!(host_names.contains(&"desk_session_work_items_list".to_string()));
     assert!(host_names.contains(&"qa_mobile_devices".to_string()));
 
     let bot_names: Vec<String> = post_json(
@@ -955,9 +955,9 @@ async fn mcp_tools_list_filters_by_caller_scope() {
         .iter()
         .filter_map(|t| t["name"].as_str().map(ToString::to_string))
         .collect();
-    assert!(!bot_names.contains(&"desk.snapshot".to_string()));
+    assert!(!bot_names.contains(&"desk_snapshot".to_string()));
     assert!(!bot_names.iter().any(|name| name == "report_harness_issue"));
-    assert!(bot_names.contains(&"desk.bots.memory.pack".to_string()));
+    assert!(bot_names.contains(&"desk_bots_memory_pack".to_string()));
     let denied = post_json(
         port,
         Some("spec-bot-tok"),
@@ -984,7 +984,7 @@ async fn mcp_tools_list_filters_by_caller_scope() {
     assert!(
         wi_names
             .iter()
-            .all(|n| n.starts_with("desk.session.work_items."))
+            .all(|n| n.starts_with("desk_session_work_items_"))
     );
 
     server.shutdown().await;
@@ -1019,6 +1019,36 @@ fn mcp_tools_list_descriptors_have_unique_names_and_valid_object_schemas() {
             }
         }
     }
+    let published: std::collections::BTreeSet<&str> = names
+        .iter()
+        .map(String::as_str)
+        .chain(af_desk_server::mcp_contract::SESSION_WORK_TASK_MCP_TOOLS)
+        .chain(af_desk_server::lsp_manager::bridge::LSP_BRIDGE_TOOLS)
+        .chain(af_desk_server::readonly_brief_mcp::READONLY_BRIEF_TOOLS)
+        .chain(af_desk_server::session_todos_fallback::FALLBACK_TODO_MCP_TOOLS)
+        .chain(af_desk_server::mcp_contract::SECRET_REQUEST_MCP_TOOLS)
+        .collect();
+    for legacy in af_desk_server::mcp_contract::LEGACY_DOTTED_MCP_TOOLS {
+        let current = af_desk_server::mcp_contract::current_mcp_tool_name(legacy);
+        assert!(published.contains(current.as_ref()), "{legacy}");
+        assert!(
+            af_desk_server::mcp_contract::validate_mcp_tool_name(legacy).is_err(),
+            "{legacy}"
+        );
+    }
+    for name in published {
+        assert_eq!(
+            af_desk_server::mcp_contract::validate_mcp_tool_name(name),
+            Ok(())
+        );
+    }
+    for (length, accepted) in [(0, false), (39, true), (40, false)] {
+        assert_eq!(
+            af_desk_server::mcp_contract::validate_mcp_tool_name(&"a".repeat(length)).is_ok(),
+            accepted,
+            "{length} bytes"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1036,7 +1066,7 @@ async fn mcp_tools_call_handles_null_arguments_and_rejects_non_object_arguments(
             "jsonrpc": "2.0",
             "id": 10,
             "method": "tools/call",
-            "params": { "name": "desk.snapshot", "arguments": null }
+            "params": { "name": "desk_snapshot", "arguments": null }
         }),
     )
     .await;
@@ -1051,7 +1081,7 @@ async fn mcp_tools_call_handles_null_arguments_and_rejects_non_object_arguments(
                 "jsonrpc": "2.0",
                 "id": 11,
                 "method": "tools/call",
-                "params": { "name": "desk.snapshot", "arguments": bad_args }
+                "params": { "name": "desk_snapshot", "arguments": bad_args }
             }),
         )
         .await;
@@ -1150,7 +1180,7 @@ async fn mcp_bots_estop_enforces_host_only_release_and_rejects_conflicting_flags
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": "desk.bots.estop", "arguments": { "enabled": true } }
+            "params": { "name": "desk_bots_estop", "arguments": { "enabled": true } }
         }),
     )
     .await;
@@ -1163,7 +1193,7 @@ async fn mcp_bots_estop_enforces_host_only_release_and_rejects_conflicting_flags
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": { "name": "desk.bots.estop", "arguments": { "enabled": false } }
+            "params": { "name": "desk_bots_estop", "arguments": { "enabled": false } }
         }),
     )
     .await;
@@ -1179,7 +1209,7 @@ async fn mcp_bots_estop_enforces_host_only_release_and_rejects_conflicting_flags
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": { "name": "desk.bots.estop", "arguments": { "enabled": true, "active": false } }
+            "params": { "name": "desk_bots_estop", "arguments": { "enabled": true, "active": false } }
         }),
     )
     .await;
@@ -1195,7 +1225,7 @@ async fn mcp_bots_estop_enforces_host_only_release_and_rejects_conflicting_flags
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": { "name": "desk.bots.estop", "arguments": { "estop": false } }
+            "params": { "name": "desk_bots_estop", "arguments": { "estop": false } }
         }),
     )
     .await;
@@ -1231,7 +1261,7 @@ async fn mcp_bots_memory_pack_and_skills_list_enforce_bot_resolution_and_token_c
                 "id": 1,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.bots.memory.pack",
+                    "name": "desk_bots_memory_pack",
                     "arguments": { "botId": bot_id, "tokenCap": bad_cap }
                 }
             }),
@@ -1252,7 +1282,7 @@ async fn mcp_bots_memory_pack_and_skills_list_enforce_bot_resolution_and_token_c
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.memory.pack",
+                "name": "desk_bots_memory_pack",
                 "arguments": { "botId": bot_id, "tokenCap": 0 }
             }
         }),
@@ -1268,7 +1298,7 @@ async fn mcp_bots_memory_pack_and_skills_list_enforce_bot_resolution_and_token_c
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "desk.bots.skills.list",
+                "name": "desk_bots_skills_list",
                 "arguments": { "botId": bot_id }
             }
         }),
@@ -1324,7 +1354,7 @@ async fn mcp_session_work_items_enforce_per_session_scope_and_host_only_terminal
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": { "title": "Bound item", "status": "in_progress" }
             }
         }),
@@ -1345,7 +1375,7 @@ async fn mcp_session_work_items_enforce_per_session_scope_and_host_only_terminal
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.list",
+                "name": "desk_session_work_items_list",
                 "arguments": { "sessionId": sess_b.id }
             }
         }),
@@ -1362,7 +1392,7 @@ async fn mcp_session_work_items_enforce_per_session_scope_and_host_only_terminal
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": { "itemId": item_id, "status": "verified_done", "expectedRevision": 1 }
             }
         }),
@@ -1459,11 +1489,11 @@ async fn mcp_redacts_secrets_and_reads_desk_snapshot_and_lists_for_host_token() 
     let port = server.port();
 
     for tool_name in [
-        "desk.snapshot",
-        "desk.projects.list",
-        "desk.sessions.list",
-        "desk.bots.list",
-        "desk.inbox.list",
+        "desk_snapshot",
+        "desk_projects_list",
+        "desk_sessions_list",
+        "desk_bots_list",
+        "desk_inbox_list",
     ] {
         let reply = post_json(
             port,

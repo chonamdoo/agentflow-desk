@@ -930,7 +930,7 @@ fn earlier_result(task: &PmWorkTask) -> EarlierResult {
                 "\n\n[불완전한 자료] 앞 작업 \"{label}\"의 확정 결과 본문이 잘렸어요. \
                  전체 {total}자 중 앞 {MAX_EARLIER_RESULT_CHARS}자만 포함됐고 나머지 원문은 생략됐어요. \
                  원문이 모두 필요한 작업이면 일부 본문만으로 결과 제출·승인·발송·완료를 요청하지 말고 \
-                 `desk.session.work.ask_owner`로 사용자에게 확인을 먼저 요청해요.",
+                 `desk_session_work_ask_owner`로 사용자에게 확인을 먼저 요청해요.",
                 label = earlier_result_label(task),
             )
         })
@@ -944,10 +944,10 @@ fn earlier_result(task: &PmWorkTask) -> EarlierResult {
 fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Option<String> {
     let finish = match task.completion {
         WorkCompletion::HumanChoice => {
-            "사용자가 고를 수 있게 서로 다른 결과를 2개 이상 만들어 `desk.session.work.submit_result`의 `options`로 내요."
+            "사용자가 고를 수 있게 서로 다른 결과를 2개 이상 만들어 `desk_session_work_submit_result`의 `options`로 내요."
         }
         WorkCompletion::HumanApproval | WorkCompletion::Checks => {
-            "결과 하나를 `desk.session.work.submit_result`의 `content`로 내요."
+            "결과 하나를 `desk_session_work_submit_result`의 `content`로 내요."
         }
     };
     let needed: HashSet<&str> = task.depends_on.iter().map(String::as_str).collect();
@@ -985,7 +985,7 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Opti
             "\n- 앞 작업 결과 중 `[불완전한 자료]` 표시가 붙은 본문은 \
              {MAX_EARLIER_RESULT_CHARS}자 한도로 잘린 상태예요. \
              원문이 모두 필요한 작업이면 일부 본문만으로 결과 제출·승인·발송·완료를 \
-             진행하지 말고 `desk.session.work.ask_owner`로 사용자에게 먼저 확인해요."
+             진행하지 말고 `desk_session_work_ask_owner`로 사용자에게 먼저 확인해요."
         )
     } else {
         String::new()
@@ -995,8 +995,8 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Opti
          - 이 세션은 작업 하나만 맡아요. 저장소 파일은 읽기만 하고 바꾸지 않아요.\n\
          - {finish}\n\
          - 결과를 냈다고 끝난 것이 아니에요. 사용자가 고르거나 승인해야 끝나요.\n\
-         - 정할 수 없는 것은 `desk.session.work.ask_owner`로 한 번에 하나만 물어요.\n\
-         - 게시나 메일 발송은 `desk.session.work.request_send`로만 요청해요. 직접 보내지 않아요.\n\
+         - 정할 수 없는 것은 `desk_session_work_ask_owner`로 한 번에 하나만 물어요.\n\
+         - 게시나 메일 발송은 `desk_session_work_request_send`로만 요청해요. 직접 보내지 않아요.\n\
          - 도구를 부른 뒤에는 턴을 끝내고 기다려요. 답은 다음 메시지로 와요.{truncated_rule}",
         title = task.title.as_deref().unwrap_or(&task.slice_ref),
     ))

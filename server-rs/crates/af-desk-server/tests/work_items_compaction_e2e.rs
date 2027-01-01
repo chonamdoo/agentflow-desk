@@ -403,7 +403,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 10,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "sessionId": sid,
                     "id": "wi-5",
@@ -466,7 +466,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 11,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-1",
@@ -496,7 +496,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 111,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-1",
@@ -526,7 +526,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 112,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-2",
@@ -555,7 +555,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 113,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "sessionId": sid,
                     "id": "wi-5",
@@ -599,7 +599,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 1131,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-1",
@@ -631,7 +631,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 1132,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-1",
@@ -664,7 +664,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 114,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-1",
@@ -693,7 +693,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 1141,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "sessionId": sid,
                     "id": "wi-1",
@@ -725,7 +725,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 1142,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "sessionId": sid,
                     "id": "wi-1",
@@ -758,7 +758,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 1143,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "sessionId": sid,
                     "id": "wi-1",
@@ -791,7 +791,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 115,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "sessionId": sid,
                     "id": "wi-1",
@@ -1204,7 +1204,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 201,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "sessionId": sid,
                     "id": "wi-mcp-archived",
@@ -1318,7 +1318,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
             "id": 202,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": psid,
                     "itemId": "wi-p1",
@@ -1482,16 +1482,16 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
     assert st_tools == 200, f"tools/list status={st_tools}"
     tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
     assert tool_names == [
-        "desk.session.work_items.list",
-        "desk.session.work_items.upsert",
-        "desk.session.work_items.transition",
+        "desk_session_work_items_list",
+        "desk_session_work_items_upsert",
+        "desk_session_work_items_transition",
     ], f"unexpected tools/list: {tool_names}"
 
     st_estop, estop_resp = post({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "tools/call",
-        "params": {"name": "desk.bots.estop", "arguments": {}},
+        "params": {"name": "desk_bots_estop", "arguments": {}},
     })
     assert st_estop == 200, f"estop status={st_estop} resp={estop_resp}"
     assert "result" not in estop_resp, estop_resp
@@ -1503,7 +1503,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "id": 4,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.upsert",
+            "name": "desk_session_work_items_upsert",
             "arguments": {
                 "items": [
                     {"id": "wi-1", "originTurnSeq": 1, "title": "First open step", "verbatimConstraint": "Preserve constraint 1", "expectedRevision": 0},
@@ -1521,7 +1521,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "id": 5,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.upsert",
+            "name": "desk_session_work_items_upsert",
             "arguments": {
                 "items": [
                     {"id": "wi-rollback", "title": "Must roll back", "expectedRevision": 0},
@@ -1539,7 +1539,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "id": 6,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.transition",
+            "name": "desk_session_work_items_transition",
             "arguments": {"itemId": "wi-3", "status": "in_progress", "expectedRevision": 1},
         },
     })
@@ -1550,7 +1550,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "id": 7,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.transition",
+            "name": "desk_session_work_items_transition",
             "arguments": {"itemId": "wi-3", "status": "verified_done", "evidenceRef": "self-claimed", "expectedRevision": 2},
         },
     })
@@ -1564,7 +1564,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "id": 8,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.list",
+            "name": "desk_session_work_items_list",
             "arguments": {"sessionId": other_sid},
         },
     })
@@ -1577,7 +1577,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "jsonrpc": "2.0",
         "id": 9,
         "method": "tools/call",
-        "params": {"name": "desk.session.work_items.list", "arguments": {}},
+        "params": {"name": "desk_session_work_items_list", "arguments": {}},
     })
     assert st_list == 200, f"list status={st_list} resp={list_resp}"
     ordered_ids = [item["id"] for item in list_resp["result"]["structuredContent"]["workItems"]]
@@ -1830,9 +1830,9 @@ for item in argv:
 assert url, f"missing codex mcp url in {argv}"
 assert env_var == "AFDESK_WORK_ITEMS_TOKEN", f"unexpected env_var={env_var}"
 assert enabled_tools == [
-    "desk.session.work_items.list",
-    "desk.session.work_items.upsert",
-    "desk.session.work_items.transition",
+    "desk_session_work_items_list",
+    "desk_session_work_items_upsert",
+    "desk_session_work_items_transition",
 ], f"unexpected enabled_tools={enabled_tools}"
 token = os.environ[env_var]
 assert all(token not in a for a in argv), "token leaked in codex argv"
@@ -1990,12 +1990,12 @@ for raw in sys.stdin:
                 "sessionId": session_id,
                 "toolCall": {
                     "toolCallId": "tc-wi-1",
-                    "title": "desk.session.work_items.upsert",
+                    "title": "desk_session_work_items_upsert",
                     "_meta": {
                         "is_mcp_tool_call": True,
                         "mcp": {
                             "server": "afdesk_work_items",
-                            "tool": "desk.session.work_items.upsert",
+                            "tool": "desk_session_work_items_upsert",
                         },
                     },
                 },
@@ -2718,7 +2718,7 @@ def run_c52_mcp_checks(url, token, provider_tag):
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.upsert",
+            "name": "desk_session_work_items_upsert",
             "arguments": {
                 "id": f"wi-{provider_tag}-1",
                 "title": f"{provider_tag} tracked work item",
@@ -2736,7 +2736,7 @@ def run_c52_mcp_checks(url, token, provider_tag):
         "id": 3,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.upsert",
+            "name": "desk_session_work_items_upsert",
             "arguments": {
                 "id": f"wi-{provider_tag}-1",
                 "title": f"{provider_tag} tracked work item",
@@ -2754,7 +2754,7 @@ def run_c52_mcp_checks(url, token, provider_tag):
         "id": 4,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.transition",
+            "name": "desk_session_work_items_transition",
             "arguments": {
                 "itemId": f"wi-{provider_tag}-1",
                 "status": "verified_done",
@@ -2772,7 +2772,7 @@ def run_c52_mcp_checks(url, token, provider_tag):
         "id": 5,
         "method": "tools/call",
         "params": {
-            "name": "desk.session.work_items.upsert",
+            "name": "desk_session_work_items_upsert",
             "arguments": {
                 "items": [{
                     "id": f"wi-{provider_tag}-1",
@@ -2956,7 +2956,7 @@ for raw in sys.stdin:
                 "id": 99,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.upsert",
+                    "name": "desk_session_work_items_upsert",
                     "arguments": { "id": "wi-after-revoke", "title": "Must not persist" }
                 }
             })),
@@ -3634,7 +3634,7 @@ async fn d23_s1b_work_items_human_protection_pinning_cas_and_idempotency_e2e() {
             "id": 301,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-protected",
@@ -3663,7 +3663,7 @@ async fn d23_s1b_work_items_human_protection_pinning_cas_and_idempotency_e2e() {
             "id": 302,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-protected",
@@ -3707,7 +3707,7 @@ async fn d23_s1b_work_items_human_protection_pinning_cas_and_idempotency_e2e() {
             "id": 303,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-protected",
@@ -3772,7 +3772,7 @@ async fn d23_s1b_work_items_human_protection_pinning_cas_and_idempotency_e2e() {
             "id": 304,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-protected",
@@ -3961,7 +3961,7 @@ async fn d23_s1b_work_items_human_protection_pinning_cas_and_idempotency_e2e() {
             "id": 305,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "sessionId": sid,
                     "itemId": "wi-batch-prot",
@@ -4109,7 +4109,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "id": "wi-dr-1",
                     "title": "Task with report",
@@ -4138,7 +4138,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "items": [{
                         "id": "wi-dr-1",
@@ -4168,7 +4168,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "id": "wi-dr-1",
                     "title": "Task with report",
@@ -4277,7 +4277,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
                 "id": 100 + idx,
                 "method": "tools/call",
                 "params": {
-                    "name": "desk.session.work_items.transition",
+                    "name": "desk_session_work_items_transition",
                     "arguments": {
                         "itemId": "wi-dr-1",
                         "status": status,
@@ -4341,7 +4341,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 200,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
@@ -4424,7 +4424,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 2002,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
@@ -4473,7 +4473,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 2003,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
@@ -4514,7 +4514,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 2004,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
@@ -4588,7 +4588,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 2001,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
@@ -4642,7 +4642,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 2005,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
@@ -4678,7 +4678,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 2006,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "in_progress",
@@ -4714,7 +4714,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 201,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-dr-1",
                     "status": "blocked",
@@ -4780,7 +4780,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 250,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-human-dr",
                     "status": "in_progress",
@@ -4808,7 +4808,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 300,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "id": "wi-u-1",
                     "title": "Unseen provider task",
@@ -4832,7 +4832,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 301,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.transition",
+                "name": "desk_session_work_items_transition",
                 "arguments": {
                     "itemId": "wi-u-1",
                     "status": "in_progress",
@@ -4878,7 +4878,7 @@ async fn done_report_e2e_through_mcp_scoped_token_and_rest_across_unseen_provide
             "id": 302,
             "method": "tools/call",
             "params": {
-                "name": "desk.session.work_items.upsert",
+                "name": "desk_session_work_items_upsert",
                 "arguments": {
                     "id": "wi-u-1",
                     "title": "Unseen provider task renamed",
