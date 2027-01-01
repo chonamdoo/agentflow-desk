@@ -1,6 +1,6 @@
 # ADR-0035: 약속 원장과 단일 정책 함수 — "시험은 통과인데 실사용에서는 안 된다"의 반복을 끊는다
 
-- **상태**: 채택 (Accepted) — 소유자 결정 2026-12-09 ([#649](https://github.com/chonamdoo/agentflow-desk/issues/649), §8)
+- **상태**: 채택 (Accepted) — 소유자 결정 2026-12-09 ([#649](https://github.com/chonamdoo/agentflow-desk/issues/649), §8). 정책 함수, 효과 여정, 완료 보고, 변이 시험은 모두 구현됐다
 - **날짜**: 2026-12-09
 - **기준 커밋**: `origin/main@9c0342210` (작업 브랜치 `be5fefa0`은 여기에 ADR-0034 문서만 더한 것이며 서버 코드는 같다)
 - **적용 범위**: `server-rs/crates/af-desk-server/src`의 프로바이더 실행 지점 전부, `server-rs/crates/af-journey-runner`, `docs/qa/desk-feature-map.md`, `design/model/src/bin/policy_model.rs`, `tools/check-adr-ci.sh`. 이 ADR은 제품 코드를 고치지 않는다. 새 제품 기능도 설계하지 않는다. 정본 `design/SPEC/CONTRACTS.md`는 소유자 결정 뒤 §4.4대로 개정했다.
@@ -8,13 +8,13 @@
 
 **결정 한 줄:** 완료의 기준을 "작업 목록을 다 했다"에서 "약속 원장의 각 줄이 실제 서버를 띄운 효과 여정으로 통과했다"로 바꾸고, 정지·프로바이더 끄기·모델 해석·권한 축소를 실행 종류와 무관한 순수 함수 하나(`effective_policy`)로 합친다. 연결되지 않은 화면과 설정은 숨긴다. 코드와 저장 값은 지우지 않고, 효과 여정이 통과하면 다시 켠다(소유자 결정 3).
 
-이 문서에서 사실로 쓴 것은 이 세션에서 직접 확인한 `파일:라인`, 커밋, 실행 출력뿐이다. 확인하지 못한 것은 `[미확인]`으로 표시했다.
+이 문서에서 사실로 쓴 것은 이 세션에서 직접 확인한 `파일:라인`, 커밋, 실행 출력뿐이다. 확인하지 못한 것은 `[미확인]`으로 표시했다. **§1~§3, §5, §6.3, §6.4, §9는 2026-12-09의 기록이다.** 그 안의 "지금", 파일 위치, 판정은 그날 값이다. 지금 상태의 정본은 기능 지도(`docs/qa/desk-feature-map.md`) §10과 `CONTRACTS.md` §28·§30이다. §5의 줄에 "지금:"이라고 적은 것만 2027-01-01에 다시 확인했다.
 
 ---
 
 ## 1. 재현 — 안전·권한 결함 5건의 실패 여정
 
-`af-journey-runner`의 `T0_fake` 단계로 작성했다. 실제 `af-desk-server` 프로세스를 띄우고 가짜 프로바이더 CLI를 쓴다. 유료 모델 호출은 0건이다. 여정은 "지켜져야 할 약속"을 적은 것이어서 지금은 실패하고, 고치면 통과한다.
+`af-journey-runner`의 `T0_fake` 단계로 작성했다. 실제 `af-desk-server` 프로세스를 띄우고 가짜 프로바이더 CLI를 쓴다. 유료 모델 호출은 0건이다. 여정은 "지켜져야 할 약속"을 적은 것이어서 그날은 실패했다. 고친 뒤 빨간 목록은 비었고 폴더도 없다. 같은 약속은 `tests/journeys/regression/`의 여정이 지킨다.
 
 실행 명령(여정마다):
 
@@ -51,7 +51,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 재현하다가 확인한 도구의 한계(검증 구조의 입력이다):
 
-- 가짜 CLI는 가장 위험한 실행 인자를 기록하지 않는다. `af-journey-runner/src/fake_cli.rs:602`는 `--tools`, `--permission-mode`, `--allowedTools`만 기록하고, 전체 우회 인자(`providers/claude.rs:924`, `providers/codex.rs:278`)는 버린다.
+- 그날 가짜 CLI는 가장 위험한 실행 인자를 기록하지 않았다(지금은 기록한다). `af-journey-runner/src/fake_cli.rs:602`는 `--tools`, `--permission-mode`, `--allowedTools`만 기록하고, 전체 우회 인자(`providers/claude.rs:924`, `providers/codex.rs:278`)는 버린다.
 - 러너에는 "호출이 없어야 한다"는 단언과 모바일 권한 범위로 요청하는 행위자가 없다. 그래서 모바일 표준 권한으로 자동화를 만들 수 있는 문제(`auth.rs:1012` 거부 목록에 자동화 경로 없음)는 여정으로 재현하지 못했다.
 - 기존 여정 21개를 같은 방법으로 돌리면 20개 통과, 1개 실패다(`feature/j07-decision-cards`, `'/ownerCards/0/optionsJson' missing 'file_line'`, 두 번 실행해 같은 결과). CI가 여정을 실행하지 않아서 아무도 보지 못한 실패다.
 
@@ -82,7 +82,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 ## 3. 합격 기준 — 설계 전에 등록한다
 
-| 지표 | 측정 명령 | 지금 값 | 옳다고 볼 값 | 틀렸다고 볼 값 |
+| 지표 | 측정 명령 | 2026-12-09 값 | 옳다고 볼 값 | 틀렸다고 볼 값 |
 |---|---|---|---|---|
 | 빨간 목록 개수 | `ls tests/journeys-redlist/*.journey.json \| wc -l`, 각 파일의 러너 종료 코드 | 6개(§1의 5개와 §9의 QA 1개), 전부 종료 코드 1 | §7의 5~8번 PR과 QA 수정 뒤 0개(전부 `tests/journeys/regression/`으로 옮겨 종료 코드 0) | 하나라도 정책 모듈 밖에 실행 종류별 예외 코드를 넣어야만 통과 |
 | 정책 모델 | `cargo run --release --manifest-path design/model/Cargo.toml --bin policy_model; echo rc=$?` | 입력 75,497,522개, 반례 0, 변이 22/22, `rc=0` | 코드 배선 뒤에도 같은 출력 | 실제 규칙을 표현하려고 성질을 지우거나 실행 종류 예외를 모델에 넣어야 함 |
@@ -98,7 +98,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 ### 4.1 불변식 10개
 
-| 이름 | 내용 | 지금 깨지는 곳 |
+| 이름 | 내용 | 2026-12-09에 깨지던 곳 |
 |---|---|---|
 | P1 | 정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않는다. 전체 정지는 돌던 Desk 실행을 끊되 코딩 `af` run에 묶인 것에는 신호를 보내지 않는다 | X02, 일반 세션 |
 | P2 | 유효 권한은 모든 층의 상한 이하이고, 입력을 좁히면 결과가 넓어지지 않는다 | — |
@@ -117,7 +117,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 프로바이더 프로세스를 띄우는 모든 지점은 `effective_policy` 하나만 부른다. 이 함수는 아래 네 함수를 정해진 순서로 부른다. 넷 다 입력만 읽는 순수 함수이고, 실행 종류(세션, 봇 턴, 방, 루틴, 자동화, 워크플로 단계, 역할 턴, 공장, 블랙박스 노드)를 조건으로 쓰지 않는다.
 
-| 순서 | 함수 | 입력 | 거부 사유 | 지금 흩어져 있는 구현 |
+| 순서 | 함수 | 입력 | 거부 사유 | 2026-12-09에 흩어져 있던 구현 |
 |---|---|---|---|---|
 | 1 | `stop_decision` | 기동 보류, 전체 정지, 범위 일시정지, 프로젝트 일시정지 | `host_boot_hold`, `estop_active`, `scope_paused`, `project_paused` | `desk_flags.estop`, 설정의 `automations.enabled`, 공장 정지 스위치 — 세 곳이 서로 다른 실행 종류만 막는다 |
 | 2 | `provider_decision` | 요청한 경유 프로바이더, 꺼진 목록 | `provider_disabled` | 봇은 폴백, 자동화는 무시 |
@@ -155,11 +155,11 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 종료 코드 0. 전체 출력은 `design/model/policy_output.txt`다. `check_model_drift --strict`도 통과한다(`OK policy_model (sync_commit=9c0342210, files=5, symbols=5)`).
 
-변이 중 일곱 개는 지금 코드의 실제 동작과 같은 종류다: `estop_role_only`(X02의 원인), `automation_skips_stop`, `provider_fallback`(X04), `automation_skips_provider_off`(X03), `weak_grant_accepted`(요청 본문 승격), `reject_advances`(X01), `protected_open`(X05). 모델은 이 동작들을 모두 반례로 잡는다. 소유자 결정 1 뒤에 돌던 실행의 처리를 모델에 더했다: 전체 정지가 봇 턴만 끊는 변이(`sweep_bot_only`)와 코딩 `af` run에 묶인 실행에 신호를 보내는 변이(`sweep_signals_af`)가 둘 다 `P1`에서 반례를 낸다. `abort_model`과 `gates_model`은 고치지 않았고 다시 돌려 둘 다 "기대대로", 종료 코드 0이다.
+변이 중 일곱 개는 2026-12-09 코드의 실제 동작과 같은 종류다: `estop_role_only`(X02의 원인), `automation_skips_stop`, `provider_fallback`(X04), `automation_skips_provider_off`(X03), `weak_grant_accepted`(요청 본문 승격), `reject_advances`(X01), `protected_open`(X05). 모델은 이 동작들을 모두 반례로 잡는다. 소유자 결정 1 뒤에 돌던 실행의 처리를 모델에 더했다: 전체 정지가 봇 턴만 끊는 변이(`sweep_bot_only`)와 코딩 `af` run에 묶인 실행에 신호를 보내는 변이(`sweep_signals_af`)가 둘 다 `P1`에서 반례를 낸다. `abort_model`과 `gates_model`은 고치지 않았고 다시 돌려 둘 다 "기대대로", 종료 코드 0이다.
 
 ### 4.4 정본 개정 (2026-12-09, 소유자 결정 1 뒤)
 
-`IMPLEMENTER-GUIDE §8`의 순서(모델 → 정본 → 코드)에 따라 모델을 먼저 넓히고 `design/SPEC/CONTRACTS.md`를 고쳤다. 코드는 아직 고치지 않았다.
+`IMPLEMENTER-GUIDE §8`의 순서(모델 → 정본 → 코드)에 따라 모델을 먼저 넓히고 `design/SPEC/CONTRACTS.md`를 고쳤다. 코드는 그 뒤 §7의 PR에서 고쳤다.
 
 - §26.3: 전체 정지의 범위를 "Desk 봇 도메인"에서 "Desk 서버가 시작하는 모든 실행"으로 넓혔다. 새 시작은 누가 시작했든 `estop_active`로 거부한다. 코딩 `af` run 비침범, 해제 권한, 재기동 내구화는 그대로다.
 - §30(신설): 실행 지점의 닫힌 집합, `effective_policy`의 판정 순서와 거부 코드, 정지와 돌던 실행의 처리, 프로바이더 끄기, 허용 목록 (경유 프로바이더, 모델, 계정), 대체 금지, 권한 층과 승격 출처, 블랙박스 노드, 워크플로 거절, 보호 경로, 자동화.
@@ -180,23 +180,23 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 ### 5.1 이 세션에서 확인한 항목
 
-| 항목 | 근거 | 판정 |
+| 항목 | 근거 (2026-12-09) | 판정 |
 |---|---|---|
 | 워크플로 승인 거절이 진행됨 | X01 | 연결 (P7) |
-| 워크플로의 AI·검토·위임 단계 | 핸드오프를 소비하는 실행기가 없다. `workflow_handoffs`를 읽는 서버 코드는 `host_adopt.rs:1480-1482`, `:1972-1974`(만료·복원 점검)뿐 | 숨김 — 빌더에서 세 단계 종류를 가린다 |
-| 워크플로의 트리거·스킬 지정 | `server-rs/crates/af-desk-db-bots/src/bot_workflows.rs:895-907`에서 저장, `:250`에서 되읽기만 | 숨김 |
+| 워크플로의 AI·검토·위임 단계 | 핸드오프를 소비하는 실행기가 없다. `workflow_handoffs`를 읽는 서버 코드는 `host_adopt.rs:1480-1482`, `:1972-1974`(만료·복원 점검)뿐 | 숨김 — 빌더에서 세 단계 종류를 가린다. 지금: 연결됨 (`bots.workflow_handoff_steps`) |
+| 워크플로의 트리거·스킬 지정 | `server-rs/crates/af-desk-db-bots/src/bot_workflows.rs:895-907`에서 저장, `:250`에서 되읽기만 | 숨김. 지금: 연결됨 (`bots.workflow_triggers_skills`) |
 | 자동화가 정지·프로바이더 끄기를 무시 | X02, X03 | 연결 (P1, P3) |
 | 자동화의 요청 본문 권한 승격 | `af-desk-db/src/write.rs:1434`, `automation_engine.rs:1215`, 확인 여정 | 연결 (P6). 그때까지 서버가 이 필드를 무시 |
 | 자동화에 모델이 전달되지 않음 | `automation_engine.rs:1221`의 `None` | 연결 (`resolve_model` 경유) |
-| 자동화 가드 `maxConcurrent`·`maxPerDay`·`quietHours` | `automation_engine.rs:145-147`에 기본값만 있고 집행 코드 0건 | 숨김 (`overlapPolicy`만 보임) |
-| 자동화 가드 `catchUp` | 서버 참조 0건, 웹 `components/automations/guards-editor.tsx`에만 존재 | 숨김 |
+| 자동화 가드 `maxConcurrent`·`maxPerDay`·`quietHours` | `automation_engine.rs:145-147`에 기본값만 있고 집행 코드 0건 | 숨김 (`overlapPolicy`만 보임). 지금: 연결됨 (`automations.extended_guards`) |
+| 자동화 가드 `catchUp` | 서버 참조 0건, 웹 `components/automations/guards-editor.tsx`에만 존재 | 숨김. 지금: 위 줄과 같은 표지로 연결됨 |
 | 봇의 무단 프로바이더 대체 | X04 | 연결 (P5) — 대체하던 자리에서 정책 함수의 거부를 따른다 |
 | 봇 하위 에이전트 기본값이 자동·대체 허용 | `af-desk-db/src/read_bots.rs:234-255` | 기본값을 끔으로 (P5) |
 | 봇 브라우저 능력 토글이 저장되지 않음 | 웹 `components/bots/bot-workspace.tsx:1419-1422`, 실제 경로 `routes_batch3/bots_platform.rs:6116` | 연결 — 웹이 실제 경로를 부르게 한다 |
 | 역할 이름 키워드로 도구 범위를 추론 | `bot_chat_runner.rs:88-151` | 보류 — 추론한 범위도 §4.2의 권한 층을 넘지 못한다. 추론 자체를 없앨지는 다시 정한다 |
-| 단계별 모델 설정 | `session_runner.rs:1651`의 호출자가 시험 모듈뿐 | 숨김 — 설정 화면을 가린다 |
-| 리뷰 패널 | `features/af_cli/review.rs:25-26`이 `afdesk/6`·`afdesk/8`을 요구, 실제 `af`는 §6.3 참조 | 숨김 — 코어가 능력을 줄 때까지 |
-| 노력 수준 `max` | 코어 `crates/af-cli/src/start.rs:2191`이 거부 | 숨김 (선택지) |
+| 단계별 모델 설정 | `session_runner.rs:1651`의 호출자가 시험 모듈뿐 | 숨김 — 설정 화면을 가린다. 지금: `af`가 능력을 줄 때만 보임 (`af.stage_models`) |
+| 리뷰 패널 | `features/af_cli/review.rs:25-26`이 `afdesk/6`·`afdesk/8`을 요구, 실제 `af`는 §6.3 참조 | 숨김 — 코어가 능력을 줄 때까지. 지금: 그대로 숨김 (`af.parallel_review`) |
+| 노력 수준 `max` | 코어 `crates/af-cli/src/start.rs:2191`이 거부 | 숨김 (선택지). 지금: `af`가 능력을 줄 때만 보임 (`af.effort_max`) |
 | `agy` 비용을 다른 프로바이더 단가로 계산 | `af-desk-db/src/read.rs:4041-4060` | 연결 — 단가를 모르면 빈 값으로 표시 |
 | `prFeedback` 설정 | `af-desk-db-base/src/settings.rs:1377-1391`, `af-desk-server/src/session_pr_feedback.rs` 연결 | 연결 (#2363) — `sessions.pr_feedback` 활성화, 직접 시작한 세션 PR의 체크 실패·신뢰된 수정 요청·충돌을 확인 항목과 `session.pr_feedback` 이벤트로 전달 |
 | 보조 모델 설정(`utilityModel`) | `af-desk-server/src/utility_model.rs` 연결 | 연결 (#2363) — `settings.utility_model` 활성화, 제목·알림 요약은 `display_text`, 후속 제안·인수인계 요약은 `text_only_one_shot` 능력 검증 후 비동기 보조 작업에 사용 |
@@ -204,9 +204,9 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | 설정 파일 쓰기 API의 `.git` | X05 | 연결 (P8) |
 | Mac 앱 설정 화면의 로그인 터미널이 원격 여부를 확인하지 않음 | `desk-gpui/src/main.rs:10313-10325`, 계정 화면은 `:17482-17491`에서 확인 | 연결 — 계정 화면의 판정을 같이 쓴다 |
 | PM 계획 승인 | `af-desk-db/src/pm_swarm.rs:903`, `:926`의 호출자 0건 | 보류 — 호출자가 없다. ADR-0034를 채택하면 그때 연결한다 |
-| 세션의 도구 승인 질문 | 서버 경로는 `routes_batch3/mod.rs:1006-1007`에 있고 웹·Mac 앱·모바일에 호출 코드 0건 | 연결 — "물어보고 실행"이 성립하려면 답할 화면이 있어야 한다 |
-| 루틴의 "깨어나면 한 번 실행" | `schedule.rs:2377`의 검증 목록에만 존재 | 숨김 (선택지) |
-| 스킬 잠금 파일의 서명 주장 | `skills/skills.lock.json`에 서명 필드 0건 | 내장 스킬 잠금 파일은 SHA-256 해시로 파일 무결성을 확인한다(ADR-0032). |
+| 세션의 도구 승인 질문 | 서버 경로는 `routes_batch3/mod.rs:1006-1007`에 있고 웹·Mac 앱·모바일에 호출 코드 0건 | 연결 — "물어보고 실행"이 성립하려면 답할 화면이 있어야 한다. 지금: 웹 받은함에 연결됨 |
+| 루틴의 "깨어나면 한 번 실행" | `schedule.rs:2377`의 검증 목록에만 존재 | 숨김 (선택지). 지금: 연결됨 (`bots.routine_run_once_on_wake`) |
+| 스킬 잠금 파일의 서명 주장 | `skills/skills.lock.json`에 서명 필드 0건 | 내장 스킬 잠금 파일은 SHA-256 해시로 파일 무결성을 확인한다. |
 | 블랙박스 노드를 일반 모델과 같은 전체 우회로 취급 | 기존 `origin/main` `server-rs/crates/af-desk-server/src/session_runner.rs:6363` 등에서 `is_blackbox: false`로 고정(기본 설정에서는 `providers.blackboxModels`가 비어 있어 블랙박스 대상이 없으나 `startMeta.blackbox`·`role == "blackbox"`·`providers.blackboxModels` 지정 시에도 전체 우회 인자가 전달될 수 있었음; R08) | 연결 (P9) — 정규화·기본 모델 해석 후 `effective_autonomy`에서 작업 폴더 자동 편집 이하로 제한 |
 
 ### 5.2 감사 보고에만 있고 다시 확인하지 못한 항목 `[미확인]`
@@ -216,14 +216,14 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 | 항목 | 잠정 판정 |
 |---|---|
 | "이 프로젝트" 자동화가 첫 프로젝트에서 실행됨 | 연결 |
-| 명령 팔레트의 "전체 봇 멈춤"이 화면 이동만 함 | 연결 — `stop_decision`의 입력을 바꾸는 한 경로로 |
+| 명령 팔레트의 "전체 봇 멈춤"이 화면 이동만 함 | 연결 — `stop_decision`의 입력을 바꾸는 한 경로로. 지금: 웹은 팔레트에서 바로 멈춘다 |
 | 모델 선택이 관리 모드를 말없이 켬 | 연결 — 화면에 표시. 확인함: 웹(`af-start-dialog.tsx:508-511`)과 Mac(`af_start_modal.rs:548-580`)은 모델을 고를 때만 `managed`를 켜고, 이를 알리는 화면 문구는 없다. #708 2·3단계에서 모델 연결과 함께 닫는다(§5.3) |
 | 홈 화면 문구, 방 배너의 시간·횟수 문구, "읽기 전용 기본값", 예산 알림 문구, "자동 설치" 문구 | 확인함(#689). 홈은 프로젝트 조회, 생각 스튜디오는 임시 작업 공간, 업데이트 설정은 버전 확인을 안내한다. 방은 서버가 보낸 파이프라인 전달 한도를 표시한다. 공장 항목이 예산 한도에 도달하면(`ItemBudgetExceeded`) 그 항목을 보류하고 받은함에 `needs_you` 알림을 `high` 우선순위로 올린다. 일일 예산에 따른 루프 일시 중지(`PauseReason::DailyBudget`)와 사용량 보고서의 예산(`/api/usage/budgets`)은 받은함 항목을 만들지 않는다. |
 | 방 참여자 상한이 조용히 6으로 잘림 | 연결 — 초과는 거부하고 이유를 보여 준다 |
 | `providers.autoSwitchOnLimit` 최상위 키 | 보류 |
-| 워크플로 실행 등급, 웹훅으로 봇 깨우기 | 숨김 |
+| 워크플로 실행 등급, 웹훅으로 봇 깨우기 | 숨김. 지금: 웹훅은 연결됨 (`channels.webhook_bot_wake`) |
 | `af start`가 거부하는 모델 선택지 | claude: 연결 — 서버 조회 목록을 그대로 보이고, 서버가 `--model worker=claude:<이름>`과 `--managed`로 넘긴다. codex: 숨김 유지 — 사유는 "codex 관리 모드 비용 미관측" 하나다(2026-12-10 소유자 결정 E, [#708](https://github.com/chonamdoo/agentflow-desk/issues/708), §5.3) |
-| 웹 QA 탭의 노드 상태 고정값, 웹 장애 화면의 계약 불일치 | QA 감사 결과와 함께 판정(§9) |
+| 웹 QA 탭의 노드 상태 고정값, 웹 장애 화면의 계약 불일치 | QA 감사 결과와 함께 판정(§9). 지금: 웹은 노드 상태를 서버에서 읽는다 |
 | 모바일: QA 승인자 기록, MCP 토글 403, iOS "범위를 좁혀 승인", Android 푸시 표시 | 차례로 연결, 숨김, 숨김, 표시 수정 |
 | Mac 앱: 능력 배너가 실패 시 열림 | 연결 — 모르면 닫는다(ADR-0027) |
 | 스킬: 지침 포인터에 "불러옴" 기록, 자동 주입을 끄는 화면 없음 | 기록 이름 수정, 판정 보류 |
@@ -234,7 +234,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 - **E: claude 연결.** 모델 목록의 원본은 서버의 실행 중 조회 하나다(`model_discovery.rs:320` `warmup`, `:325` `refresh_stale_providers`). 서버는 고른 모델을 `--model worker=claude:<이름>`으로 바꾸고 `--managed`를 붙인다. 코어 고정 판은 `--managed`와 함께 온 `claude:<이름>`을 형식만 보고 받는다(#708 본문 3번에 적힌 코어 `start.rs:2131-2145`, 이 PR에서 코어를 다시 열지 않음). 웹과 Mac의 손 목록(`AF_START_ACCEPTED_MODELS`, `FALLBACK_MODELS_BY_PROVIDER`, `desk-protocol` 사본)은 2·3단계에서 지운다.
 - **codex 숨김 유지.** 관리 모드 워커의 비용은 claude일 때만 CLI 보고값(`total_cost_usd`)으로 남고, codex 관리 모드 워커는 항상 `usd: null`이다(#708 정정 댓글의 코어 `managed.rs:1568-1572`). codex 관리 모드를 열면 일일 예산이 있는 프로젝트에서 공장이 새 실행을 멈춘다. 그래서 codex는 모델 하나하나가 아니라 프로바이더 단위로 숨기고, 숨김 사유를 이 하나로 적는다. 서버도 codex 모델을 지정하거나 관리 모드(`managed == true`)를 켠 시작 요청을 거부한다. 이때 `provider`는 정식 id로 정규화해 비교한다(`CONTRACTS.md` §30.7).
-- **D: 보류 사유 표시.** 공장 루프는 오늘 비용이 `Unknown`이거나 비용을 읽지 못하면 새 실행을 시작하지 않는다(`loop_task.rs:1836-1848` `cost_unverified_throttle`, `:1943` `start_throttled`). 이 이유는 지금 `lastError` 문자열(`cost_unknown: <사유>`, `:1839`)에만 남는다. 공장 화면은 이 값을 읽지 않고, 웹·Mac·`docs/qa/`에서 `cost_unknown`은 0건이다. 비용 미관측은 host 세션 워커에서도 생기므로(#708 댓글의 코어 `interp.rs:188`) D는 E와 무관하게 필요하다.
+- **D: 보류 사유 표시.** 공장 루프는 오늘 비용이 `Unknown`이거나 비용을 읽지 못하면 새 실행을 시작하지 않는다(`loop_task.rs:1836-1848` `cost_unverified_throttle`, `:1943` `start_throttled`). 결정 당시 이 이유는 `lastError` 문자열(`cost_unknown: <사유>`, `:1839`)에만 남았고 공장 화면은 이 값을 읽지 않았다. 지금은 웹의 시작 보류 안내가 이 이유를 보인다. 비용 미관측은 host 세션 워커에서도 생기므로(#708 댓글의 코어 `interp.rs:188`) D는 E와 무관하게 필요하다.
 - **철회한 선택지.** 코어 `pricing.json`에 가격을 더하는 안은 관리 모드 비용 경로가 가격표를 읽지 않아 효과가 없다. codex 관리 모드가 필요해지면 코어 §16.2 변경(codex 관리 모드 usage 관측과 가격표 `source` 형식)을 별도 코어 이슈로 연다.
 - **관리 모드 표시.** §5.2의 "모델 선택이 관리 모드를 말없이 켬" 줄은 E를 화면에 내는 2·3단계에서 함께 닫는다. 모델을 고르면 워커를 띄우는 주체가 host 세션에서 제어기로 바뀌므로 화면이 이를 알린다.
 - **모델 검사.** 모델은 바꾸지 않는다.
@@ -248,9 +248,9 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 ### 6.1 약속 원장 — Class A
 
-`docs/qa/desk-feature-map.md`에 `effect` 칸을 더한다. 칸에는 그 줄의 약속을 실제 서버로 확인하는 여정 id를 적는다. `af-feature-map-check`가 다음을 검사한다: 사용 가능으로 표시된 줄은 효과 여정이 하나 이상 있고, 그 여정 파일이 있고, 마지막 도구 실행 결과가 통과다. 셋 중 하나라도 아니면 그 줄은 빨간 목록에 있거나 능력 깃발로 숨겨져 있어야 한다(ADR-0027).
+`docs/qa/desk-feature-map.md`에 `effect` 칸을 둔다. 칸에는 그 줄의 약속을 실제 서버로 확인하는 여정 id를 적는다. `af-feature-map-check`가 다음을 검사한다: 사용 가능으로 표시된 줄은 효과 여정이 하나 이상 있고, 그 여정 파일이 있고, 마지막 도구 실행 결과가 통과다. 셋 중 하나라도 아니면 그 줄은 빨간 목록에 있거나 능력 깃발로 숨겨져 있어야 한다(ADR-0027).
 
-완료의 정의가 바뀐다. PR의 완료는 "건드린 원장 줄의 효과 여정이 통과"다. 원장에 줄이 없는 사용자 기능은 병합할 수 없다.
+PR의 완료는 "건드린 원장 줄의 효과 여정이 통과"다. 원장에 줄이 없는 사용자 기능은 병합할 수 없다.
 
 삭제 조건: 없다. 숨긴 기능의 줄은 `hidden`으로 남긴다.
 
@@ -258,7 +258,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 - 효과 여정은 저장된 값이 아니라 결과를 단언한다. 소비자 코드를 지우면 실패해야 한다.
 - 안전 약속은 거부 경로를 반드시 단언한다(정지 중, 꺼짐, 거절, 권한 밖).
-- 빨간 목록(`tests/journeys-redlist/`)은 "실패해야 통과"로 실행한다. 여정이 통과하기 시작하면 실행이 실패하고, 그 파일을 `tests/journeys/regression/`으로 옮기라고 알린다. 결함을 새로 찾으면 고치기 전에 여기에 먼저 넣는다.
+- 빨간 목록(`tests/journeys-redlist/`)은 "실패해야 통과"로 실행한다. 여정이 통과하기 시작하면 실행이 실패하고, 그 파일을 `tests/journeys/regression/`으로 옮기라고 알린다. 결함을 새로 찾으면 고치기 전에 여기에 먼저 넣는다. 지금은 비어 있어서 폴더가 없다.
 - 러너 보강: 전체 우회 인자 기록, "호출 없음" 단언, 모바일 권한 범위 행위자.
 
 삭제 조건: 없다.
@@ -273,7 +273,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"]
 ```
 
-Desk 소스가 요구하는 능력은 `afdesk/5`(`features/af_cli/compositions.rs:26`, 사용자 정의 작업 흐름), `afdesk/6`·`afdesk/8`(`features/af_cli/review.rs:25-26`, 리뷰)이다. 세 개 모두 실제 `af`가 주지 않는다. Desk의 단위 시험은 가짜 `kit.json`에 `["afdesk/1", "afdesk/5"]`를 적어 놓고 통과한다(`compositions.rs:1981`). 다른 보고서에 나온 고정 바이너리(sha256 `83802321…`)는 이 환경에 없어서 확인하지 못했다 `[미확인]`.
+그날 Desk 소스가 요구하던 능력은 `afdesk/5`(`features/af_cli/compositions.rs:26`, 사용자 정의 작업 흐름), `afdesk/6`·`afdesk/8`(`features/af_cli/review.rs:25-26`, 리뷰)이다. 세 개 모두 그 `af`가 주지 않았다. 지금 병렬 리뷰는 `afdesk/9`를 요구하고, 저장소의 코어 원본은 `afdesk/1`부터 `afdesk/12`까지 준다. Desk의 단위 시험은 가짜 `kit.json`에 `["afdesk/1", "afdesk/5"]`를 적어 놓고 통과한다(`compositions.rs:1981`). 다른 보고서에 나온 고정 바이너리(sha256 `83802321…`)는 이 환경에 없어서 확인하지 못했다 `[미확인]`.
 
 현재 계약 시험은 macOS arm64용 `af 2.0.0-alpha.2`(SHA-256 `acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f`)를 사용한다. 이 빌드는 `afdesk/1`부터 `afdesk/5`까지 제공한다. 고정 바이너리를 설치한 호스트에서 `bash tools/check-adr-ci.sh --stage pinned-af`를 실행한다. 시험은 `AGENT_FLOW_STATE_ROOT` 또는 기본 상태 디렉터리의 `tools.lock.json`을 읽는다. 파일이 없거나 버전 또는 SHA-256이 다르면 실패한다.
 
@@ -298,7 +298,7 @@ GitHub의 `ubuntu-latest`는 고정 바이너리를 설치하지 않는다. 기�
 | 전체 정지 해제를 누구나 가능하게 | `routes_batch3/mobile_parity.rs`의 소유자 확인 2곳 | 0 | 생존 |
 | 무인 거부 권한을 전체 우회 인자로 바꿈 | `providers/claude.rs:926-928` | 0 | 생존 |
 
-8개 중 8개 생존(100%). 변이마다 서버를 다시 빌드했고(`Compiling af-desk-server` 확인), 여정 결과는 여덟 번 모두 기준선과 같은 통과 20, 실패 1이었다. 측정 뒤 원본으로 되돌려 다시 빌드했고 `git status -- server-rs`는 비어 있다. 지금의 여정 묶음은 안전 가드가 사라져도 알아채지 못한다.
+8개 중 8개 생존(100%). 변이마다 서버를 다시 빌드했고(`Compiling af-desk-server` 확인), 여정 결과는 여덟 번 모두 기준선과 같은 통과 20, 실패 1이었다. 측정 뒤 원본으로 되돌려 다시 빌드했고 `git status -- server-rs`는 비어 있다. 그날의 여정 묶음은 안전 가드가 사라져도 알아채지 못했다.
 
 삭제 조건: 정책 모듈의 거부 분기가 모델에서 생성한 시험으로 전부 덮이고, 세 달 연속 생존 0건이면 수동 변이 목록을 지운다.
 
@@ -389,17 +389,17 @@ for f in $(find tests/journeys -name '*.journey.json' ! -name 'TEMPLATE.journey.
 
 소유자 요청으로 QA 화면과 정책도 같은 방법(화면 → API → 저장 → 실행 → 효과)으로 확인했다. 정본은 `CONTRACTS.md` §27이다.
 
-### 9.1 정책과 코드가 어긋나는 곳 (이 세션에서 확인)
+### 9.1 정책과 코드가 어긋나던 곳 (이 세션에서 확인)
 
-| 정본의 규칙 | 실제 코드 | 판정 |
+| 정본의 규칙 | 2026-12-09의 코드 | 판정 |
 |---|---|---|
-| `:1526` PASS는 필수 시험이 모두 통과하고 결속 사슬이 맞을 때만 | 승인하지 않았고 노드가 가져간 적도 없는 요청에 `{"verdict":"pass"}`만 보내도 `PASS`로 기록된다. 저장소의 시험이 이 동작을 단언한다(`af-desk-server/tests/mobile_qa_contract.rs:262-285`). 실패 여정 `x06-qa-pass-requires-lease-and-evidence`: `status 200 != 409`, 응답은 `"verdict":"PASS"`, `"leaseId":null`, `"bindingChain":null`, `"tests":[]`이고 `builtCommitSha`에는 요청한 커밋이 그대로 채워져 있다 | 연결 — 임대와 증거가 없는 보고는 거부 |
-| `:1508` 승인은 사람만, 두 번 승인은 한 번과 같다 | 승인자는 요청 본문의 문자열이고 없으면 `"local-human"`이다(`routes_batch2/automations_github_qa.rs:2443-2447`). 로그인한 세션에서 가져오지 않는다 | 연결 — 승인자는 세션에서 (P6과 같은 원칙) |
-| `:1517` QA 전용 체크아웃에서 `HEAD == commit_sha`일 때만 빌드 | 노드가 외부 실행기에 넘기는 인자에 커밋이 없다(`af-qa-node/src/executor.rs:232-250`) | 숨김 — 결속이 집행될 때까지 "원격 PR 검증" 카드를 능력 깃발로 숨긴다 |
-| `:1502` 커밋 SHA는 서버가 가진 `af` 투영에서만 | 서버는 본문의 `commitSha`를 필수로 받는다(`af-desk-db/src/write.rs:3030-3037`). 웹의 요청 본문 형식에는 그 필드가 없다(`app/packages/contracts/src/qa.ts:117-123`). 웹에서 만든 QA 요청은 400이 된다(코드를 읽어 확인, 실행은 안 함) | 연결 — 서버가 투영에서 채운다 |
+| `:1526` PASS는 필수 시험이 모두 통과하고 결속 사슬이 맞을 때만 | 승인하지 않았고 노드가 가져간 적도 없는 요청에 `{"verdict":"pass"}`만 보내도 `PASS`로 기록된다. 저장소의 시험이 이 동작을 단언한다(`af-desk-server/tests/mobile_qa_contract.rs:262-285`). 실패 여정 `x06-qa-pass-requires-lease-and-evidence`: `status 200 != 409`, 응답은 `"verdict":"PASS"`, `"leaseId":null`, `"bindingChain":null`, `"tests":[]`이고 `builtCommitSha`에는 요청한 커밋이 그대로 채워져 있다 | 연결 — 임대와 증거가 없는 보고는 거부. 지금: 지켜진다 (`r10-qa-lease-evidence-and-session-approver-effects`) |
+| `:1508` 승인은 사람만, 두 번 승인은 한 번과 같다 | 승인자는 요청 본문의 문자열이고 없으면 `"local-human"`이다(`routes_batch2/automations_github_qa.rs:2443-2447`). 로그인한 세션에서 가져오지 않는다 | 연결 — 승인자는 세션에서 (P6과 같은 원칙). 지금: 위와 같은 여정이 지킨다 |
+| `:1517` QA 전용 체크아웃에서 `HEAD == commit_sha`일 때만 빌드 | 노드가 외부 실행기에 넘기는 인자에 커밋이 없다(`af-qa-node/src/executor.rs:232-250`) | 숨김 — 결속이 집행될 때까지 "원격 PR 검증" 카드를 능력 깃발로 숨긴다. 지금: 노드가 커밋을 실행기에 넘긴다 |
+| `:1502` 커밋 SHA는 서버가 가진 `af` 투영에서만 | 서버는 본문의 `commitSha`를 필수로 받는다(`af-desk-db/src/write.rs:3030-3037`). 웹의 요청 본문 형식에는 그 필드가 없다(`app/packages/contracts/src/qa.ts:117-123`). 웹에서 만든 QA 요청은 400이 된다(코드를 읽어 확인, 실행은 안 함) | 연결 — 서버가 투영에서 채운다. 지금: 지켜진다 (`x06b-qa-projection-commit-sha-enforcement`) |
 | `:1501` QA 결과는 완료·병합을 승인하지 않는다 | 계약 형식에서 `isAfRunDone`이 항상 거짓이다(`app/packages/contracts/src/qa.ts:114`). 위 시험 `:285`도 이를 단언한다 | 지켜지고 있다 |
 
-QA 서버 시험 파일 12개는 전부 CI 미실행 목록에 있다. QA를 다루는 여정은 `usecase/u03-pm-briefing`의 요청 생성과 승인 두 단계뿐이고, 가져가기·보고·판정을 다루는 여정은 없다.
+QA 서버 시험 파일 12개는 그날 전부 CI 미실행 목록에 있었다. QA를 다루는 여정은 `usecase/u03-pm-briefing`의 요청 생성과 승인 두 단계뿐이었고, 가져가기·보고·판정을 다루는 여정은 없었다.
 
 ### 9.2 화면의 약속 (감사 보고, 다시 확인하지 못함 `[미확인]`)
 
@@ -414,9 +414,9 @@ QA 서버 시험 파일 12개는 전부 CI 미실행 목록에 있다. QA를 다
 
 ### 9.3 이 설계와의 관계
 
-지금 제품에는 시나리오(사전 조건·행동·기대 결과), 플랫폼별 실행 이력, 불안정 표시, 단계별 화면 증거, 회귀 비교를 저장하는 모델이 없다(QA 표는 요청·시도·증거·임대·노드뿐이다 `[미확인]`). 이 ADR은 그런 현황판을 설계하지 않는다. 다만 §6의 약속 원장이 그 자료가 된다. 원장의 줄이 시나리오이고, 효과 여정의 단계가 행동과 기대 결과이며, 도구가 만든 완료 보고가 실행 이력이다. 제품용 QA 현황판을 만들지는 원장이 채워진 뒤에 따로 정한다.
+2026-12-09의 제품에는 시나리오(사전 조건·행동·기대 결과), 플랫폼별 실행 이력, 불안정 표시, 단계별 화면 증거, 회귀 비교를 저장하는 모델이 없었다(QA 표는 요청·시도·증거·임대·노드뿐이었다 `[미확인]`). 이 ADR은 그런 현황판을 설계하지 않는다. 다만 §6의 약속 원장이 그 자료가 된다. 원장의 줄이 시나리오이고, 효과 여정의 단계가 행동과 기대 결과이며, 도구가 만든 완료 보고가 실행 이력이다. 제품용 QA 현황판을 만들지는 원장이 채워진 뒤에 따로 정한다.
 
-QA 정책에서 이 ADR이 그대로 쓰는 원칙은 둘이다. QA 결과는 참고 증거이고 완료 판정은 `run.done`뿐이다(이미 지켜진다). 통과는 보고한 쪽의 말이 아니라 결속된 증거로만 기록한다(지금 깨져 있고, 개발 과정의 자기 신고 문제와 같은 종류다).
+QA 정책에서 이 ADR이 그대로 쓰는 원칙은 둘이다. QA 결과는 참고 증거이고 완료 판정은 `run.done`뿐이다(이미 지켜진다). 통과는 보고한 쪽의 말이 아니라 결속된 증거로만 기록한다(그날은 깨져 있었고 지금은 지켜진다. 개발 과정의 자기 신고 문제와 같은 종류다).
 
 ## 10. 이 ADR이 하지 않는 것
 
