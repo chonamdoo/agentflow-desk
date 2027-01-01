@@ -270,7 +270,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
         id: 52,
         method: "tools/call",
         params: {
-          name: "desk.session.work_items.transition",
+          name: "desk_session_work_items_transition",
           arguments: {
             sessionId: sid,
             itemId: item1.id,
@@ -425,7 +425,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       };
     };
 
-    const aiUpsert = await mcpCall(53, "desk.session.work_items.upsert", {
+    const aiUpsert = await mcpCall(53, "desk_session_work_items_upsert", {
       sessionId: sid,
       id: aiItemId,
       title: `AI도구할일_${"가나다라마바사".repeat(8)}`,
@@ -435,7 +435,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
     expect(aiUpsert.json.error).toBeUndefined();
     expect(aiUpsert.json.result?.isError).not.toBe(true);
 
-    const aiStart = await mcpCall(54, "desk.session.work_items.transition", {
+    const aiStart = await mcpCall(54, "desk_session_work_items_transition", {
       sessionId: sid,
       itemId: aiItemId,
       status: "in_progress",
@@ -483,7 +483,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       { timeout: 15_000 },
     );
 
-    const aiReviveRejected = await mcpCall(55, "desk.session.work_items.transition", {
+    const aiReviveRejected = await mcpCall(55, "desk_session_work_items_transition", {
       sessionId: sid,
       itemId: aiItemId,
       status: "in_progress",

@@ -9,10 +9,10 @@ use serde_json::{Map, Value, json};
 use crate::http_primitives::run_db;
 use crate::mcp_contract::{ToolAnnotations, WorkSendShape, work_send_shape};
 
-pub use crate::harness_issue_tool::SUBMIT_RESULT;
-pub const ASK_OWNER: &str = "desk.session.work.ask_owner";
-pub const REQUEST_SEND: &str = "desk.session.work.request_send";
-pub const WORK_TASK_TOOLS: [&str; 3] = [SUBMIT_RESULT, ASK_OWNER, REQUEST_SEND];
+pub use crate::mcp_contract::{
+    MCP_TOOL_WORK_ASK_OWNER as ASK_OWNER, MCP_TOOL_WORK_REQUEST_SEND as REQUEST_SEND,
+    MCP_TOOL_WORK_SUBMIT_RESULT as SUBMIT_RESULT, SESSION_WORK_TASK_MCP_TOOLS as WORK_TASK_TOOLS,
+};
 
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 2_000;

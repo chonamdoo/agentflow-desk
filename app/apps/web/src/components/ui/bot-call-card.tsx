@@ -24,6 +24,7 @@ export type BotCallDisplayItem =
       readonly kind: "incoming";
       readonly id: string;
       readonly senderName: string;
+      readonly peerBotId?: string;
       readonly modeLabel: string;
       readonly preview: string;
     }
@@ -31,6 +32,7 @@ export type BotCallDisplayItem =
       readonly kind: "reply";
       readonly id: string;
       readonly responderName: string;
+      readonly peerBotId?: string;
       readonly preview: string;
     };
 
@@ -95,6 +97,7 @@ function parseSingleBotCallEvent(
   const modeLabel = mapBotCallModeLabel(obj.mode);
   const peer =
     readStringField(obj, ["peerBotName", "peer_bot_name", "targetName", "senderName"]) || "다른 봇";
+  const peerBotId = readStringField(obj, ["peerBotId", "peer_bot_id"]) || undefined;
   const promptPreview = readStringField(obj, ["promptPreview", "prompt_preview", "preview"]);
   const replyPreview = readStringField(obj, ["replyPreview", "reply_preview"]);
   const id = `${kind}-${index}-${peer}`;
@@ -118,6 +121,7 @@ function parseSingleBotCallEvent(
       kind: "incoming",
       id,
       senderName: peer,
+      peerBotId,
       modeLabel,
       preview: promptPreview,
     };
@@ -126,6 +130,7 @@ function parseSingleBotCallEvent(
     kind: "reply",
     id,
     responderName: peer,
+    peerBotId,
     preview: replyPreview || promptPreview,
   };
 }
@@ -150,10 +155,11 @@ export function parseBotCallToolEvents(
 
 export interface BotCallCardListProps {
   readonly items: readonly BotCallDisplayItem[];
+  readonly bots?: readonly { botId: string; name: string; avatarSeed?: string | null }[];
   readonly className?: string;
 }
 
-export function BotCallCardList({ items, className }: BotCallCardListProps) {
+export function BotCallCardList({ items, bots = [], className }: BotCallCardListProps) {
   if (items.length === 0) {
     return null;
   }
@@ -181,6 +187,15 @@ export function BotCallCardList({ items, className }: BotCallCardListProps) {
           );
         }
 
+        const name = item.kind === "incoming" ? item.senderName : item.responderName;
+        const matches = bots.filter((bot) =>
+          item.peerBotId ? bot.botId === item.peerBotId : name !== "다른 봇" && bot.name === name,
+        );
+        const peer = matches.length === 1 ? matches[0] : undefined;
+        const face = {
+          seed: peer?.avatarSeed,
+          fallbackKey: peer?.botId ?? item.peerBotId ?? name,
+        };
         if (item.kind === "incoming") {
           return (
             <details
@@ -191,7 +206,7 @@ export function BotCallCardList({ items, className }: BotCallCardListProps) {
               <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
                 <span className="flex min-w-0 flex-1 items-center gap-2">
                   <BotCharacter
-                    seed={item.senderName}
+                    {...face}
                     state="IDLE"
                     size={18}
                     ground="s2"
@@ -225,7 +240,7 @@ export function BotCallCardList({ items, className }: BotCallCardListProps) {
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
               <span className="flex min-w-0 flex-1 items-center gap-2">
                 <BotCharacter
-                  seed={item.responderName}
+                  {...face}
                   state="IDLE"
                   size={18}
                   ground="s2"

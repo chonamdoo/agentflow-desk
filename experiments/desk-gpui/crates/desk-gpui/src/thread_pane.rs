@@ -17554,6 +17554,7 @@ impl Render for ThreadPane {
             if !approval_cards.is_empty() && !pending_collapsed {
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
                 let pending_total = approval_cards.len();
+                let now_ms = chrono::Utc::now().timestamp_millis();
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S3U));
                 for (ix, card_state) in approval_cards.into_iter().enumerate() {
                     let item = card_state.item.clone();
@@ -17696,8 +17697,15 @@ impl Render for ThreadPane {
                         crate::ui_components::nara::NaraAskCard {
                             question: format!("승인 필요 · {}", item.title),
                             body: String::new(),
-                            progress: (pending_total > 1)
-                                .then(|| format!("{}/{pending_total}", ix + 1)),
+                            progress: [
+                                card_state.expires_at.as_deref().and_then(|at| {
+                                    session_tool_approvals::time_left_ko(at, now_ms)
+                                }),
+                                (pending_total > 1).then(|| format!("{}/{pending_total}", ix + 1)),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|left, order| format!("{left} · {order}")),
                             primary_label: String::new(),
                             secondary_label: String::new(),
                             state: if can_approve || can_reject {
@@ -23187,7 +23195,17 @@ fn apply_progress_to_working_card(
     card: &mut WorkingCardData,
     progress: &ThreadTurnProgressTracker,
 ) {
-    if card.visual_state != WorkingVisualState::Active {
+    if progress.is_waiting_workspace()
+        && matches!(
+            card.visual_state,
+            WorkingVisualState::Active | WorkingVisualState::Late
+        )
+    {
+        card.visual_state = WorkingVisualState::Active;
+        card.stage = WorkingStage::Waiting;
+        card.note = None;
+        card.phase_label = progress.phase_label.clone().or(card.phase_label.take());
+    } else if card.visual_state != WorkingVisualState::Active {
         return;
     }
     card.phase_label = card
@@ -23200,7 +23218,10 @@ fn apply_progress_to_working_card(
         let (inferred_stage, _) = classify_progress_step(label, progress.progress_phase.as_deref());
         card.stage = inferred_stage;
     }
-    if card.steps.is_empty() && !progress.recent_steps.is_empty() {
+    if card.steps.is_empty()
+        && !progress.is_waiting_workspace()
+        && !progress.recent_steps.is_empty()
+    {
         let last_ix = progress.recent_steps.len().saturating_sub(1);
         for (ix, (kind, step_label)) in progress.recent_steps.iter().enumerate() {
             let step = if ix == last_ix {
@@ -23214,6 +23235,12 @@ fn apply_progress_to_working_card(
 }
 
 impl ThreadTurnProgressTracker {
+    pub(crate) fn is_waiting_workspace(&self) -> bool {
+        self.progress_phase
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("waiting_workspace"))
+    }
+
     pub(crate) fn has_active_progress(&self) -> bool {
         self.active_turn_id.is_some()
             || self.phase_label.is_some()
@@ -23275,9 +23302,7 @@ impl ThreadTurnProgressTracker {
             }
             self.active_turn_id = Some(turn_key.to_string());
         }
-        if !heartbeat {
-            *working_last_activity_at = Some(now);
-        }
+        let was_waiting_workspace = self.is_waiting_workspace();
         let clean_phase = phase
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -23285,10 +23310,20 @@ impl ThreadTurnProgressTracker {
         if clean_phase.is_some() {
             self.progress_phase = clean_phase;
         }
+        let left_waiting_workspace = was_waiting_workspace && !self.is_waiting_workspace();
+        if left_waiting_workspace {
+            self.recent_steps.clear();
+        }
+        if !heartbeat || left_waiting_workspace {
+            *working_last_activity_at = Some(now);
+        }
         let trimmed_label = label.trim();
         if !trimmed_label.is_empty() {
             self.phase_label = Some(trimmed_label.to_string());
-            if !heartbeat && trimmed_label != "응답 생성 중…" {
+            if !heartbeat
+                && trimmed_label != "응답 생성 중…"
+                && !self.is_waiting_workspace()
+            {
                 let (_, step_kind) =
                     classify_progress_step(trimmed_label, self.progress_phase.as_deref());
                 let should_push = self
@@ -27927,6 +27962,54 @@ mod tests {
         .expect("late card");
         assert_eq!(late_card.visual_state, WorkingVisualState::Late);
         assert_eq!(late_card.header_status_label(), "응답이 늦습니다");
+
+        let mut wait_tracker = ThreadTurnProgressTracker::default();
+        let mut wait_last = Some(base);
+        assert!(wait_tracker.apply_progress(
+            Some("sess-wait"),
+            true,
+            "sess-wait",
+            "turn-w",
+            "앞 대화의 승인을 기다려요",
+            Some("waiting_workspace"),
+            false,
+            &mut wait_last,
+            base,
+        ));
+        let mut wait_card = build_thread_working_card_data(
+            "sess-wait",
+            "running",
+            false,
+            &[],
+            None,
+            Some(base),
+            wait_last,
+            None,
+            false,
+            false,
+            at_25s,
+        )
+        .expect("waiting card");
+        assert_eq!(wait_card.visual_state, WorkingVisualState::Late);
+        apply_progress_to_working_card(&mut wait_card, &wait_tracker);
+        assert_eq!(wait_card.visual_state, WorkingVisualState::Active);
+        assert_eq!(wait_card.stage, WorkingStage::Waiting);
+        assert!(wait_card.note.is_none());
+        assert_eq!(wait_card.header_status_label(), "앞 대화의 승인을 기다려요");
+        let at_26s = base + Duration::from_secs(26);
+        assert!(wait_tracker.apply_progress(
+            Some("sess-wait"),
+            true,
+            "sess-wait",
+            "turn-w",
+            "응답 생성 중…",
+            Some("running"),
+            true,
+            &mut wait_last,
+            at_26s,
+        ));
+        assert_eq!(wait_last, Some(at_26s));
+        assert!(wait_tracker.recent_steps.is_empty());
 
         let at_28s = base + Duration::from_secs(28);
         assert!(tracker.apply_progress(

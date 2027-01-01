@@ -73,6 +73,7 @@ pub struct ProviderLimitReachedNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotChatPhase {
     Pending,
+    WaitingWorkspace,
     Pass1,
     Pass2,
     Single,
@@ -88,7 +89,7 @@ impl BotChatPhase {
 
     pub const fn to_message_phase(self) -> crate::bots::BotMessagePhase {
         match self {
-            Self::Pending => crate::bots::BotMessagePhase::Pending,
+            Self::Pending | Self::WaitingWorkspace => crate::bots::BotMessagePhase::Pending,
             Self::Pass1 => crate::bots::BotMessagePhase::Pass1,
             Self::Pass2 => crate::bots::BotMessagePhase::Pass2,
             Self::Done => crate::bots::BotMessagePhase::Done,
@@ -1288,6 +1289,7 @@ fn parse_bot_chat_ws_event(event: &Value) -> Option<RealtimeNotice> {
 pub fn parse_bot_chat_phase(raw: &str) -> BotChatPhase {
     match raw.trim().to_ascii_lowercase().as_str() {
         "pending" => BotChatPhase::Pending,
+        "waiting_workspace" => BotChatPhase::WaitingWorkspace,
         "pass1" => BotChatPhase::Pass1,
         "pass2" => BotChatPhase::Pass2,
         "single" => BotChatPhase::Single,
@@ -2215,6 +2217,7 @@ mod tests {
     fn parses_bot_chat_progress_and_preserves_legacy_bot_chat_message() {
         for (raw_phase, expected_phase) in [
             ("pass1", BotChatPhase::Pass1),
+            ("waiting_workspace", BotChatPhase::WaitingWorkspace),
             ("pass2", BotChatPhase::Pass2),
             ("single", BotChatPhase::Single),
         ] {
@@ -2325,6 +2328,7 @@ mod tests {
         );
         assert!(!BotChatPhase::Unknown.is_final());
         assert!(!BotChatPhase::Pending.is_final());
+        assert!(!BotChatPhase::WaitingWorkspace.is_final());
         assert!(BotChatPhase::Done.is_final());
         assert!(BotChatPhase::Failed.is_final());
 

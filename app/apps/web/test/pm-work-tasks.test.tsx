@@ -1047,6 +1047,28 @@ describe("PM work tasks contracts and panel", () => {
     ).toBe("true");
     expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
 
+    const pending = {
+      ...pmSession,
+      rootThreadId: null,
+      branch: null,
+      scope: { ...pmSession.scope, paths: ["src/ui"] },
+    };
+    act(() => {
+      qc.setQueryData<Snapshot>(["snapshot"], { ...snapshot, sessions: [pending, taskSession] });
+      useLayoutStore.getState().setActiveRightSessionId("session-pm");
+    });
+    view.rerender(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={mockClient}>
+          <RightPanel sessionId="session-pm" width={420} allowSessionTabs={false} />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: /Diff|변경/ })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: /Details|세부 정보/ }));
+    expect(await screen.findByText("src/ui")).toBeTruthy();
+
     expect(getDraft(useComposerStore.getState(), "session-pm").text).toBe("PM 초안 보호");
     expect(getDraft(useComposerStore.getState(), "session-poster").text).toBe("담당 초안 보호");
   });
