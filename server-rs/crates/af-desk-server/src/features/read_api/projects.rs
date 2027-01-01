@@ -924,11 +924,8 @@ fn has_symlinked_provider_root(base: &Path, rel_dir: &str) -> bool {
     for provider in SupportedProvider::ALL {
         for root_dir in provider.descriptor().settings_dirs() {
             if let Ok(rest) = rel.strip_prefix(root_dir) {
-                let mut current = base.join(root_dir);
-                if is_missing_or_symlink_dir(&current) {
-                    return true;
-                }
-                for component in rest.components() {
+                let mut current = base.to_path_buf();
+                for component in Path::new(root_dir).components().chain(rest.components()) {
                     current.push(component);
                     if is_missing_or_symlink_dir(&current) {
                         return true;

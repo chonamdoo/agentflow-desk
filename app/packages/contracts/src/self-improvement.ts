@@ -70,6 +70,7 @@ export type SelfImprovementSkipReason = z.infer<typeof SelfImprovementSkipReason
 export const SelfImprovementRefreshResult = z.looseObject({
   status: z.string().optional(),
   reasonCode: z.string().optional(),
+  notice: z.string().optional(),
   message: z.string().optional(),
 });
 export type SelfImprovementRefreshResult = z.infer<typeof SelfImprovementRefreshResult>;
@@ -80,6 +81,7 @@ export const SelfImprovementState = z.object({
   lessons: z.array(SelfImprovementLesson),
   status: z.string().optional(),
   reasonCode: z.string().optional(),
+  notice: z.string().optional(),
   message: z.string().optional(),
 });
 export type SelfImprovementState = z.infer<typeof SelfImprovementState>;

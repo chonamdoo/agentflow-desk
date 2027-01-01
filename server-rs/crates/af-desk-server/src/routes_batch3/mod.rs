@@ -135,6 +135,8 @@ pub struct Batch3State {
         Option<Arc<dyn crate::self_improvement::project_improvement::ImprovementProposalRunner>>,
     >,
     #[cfg(any(test, feature = "test-support"))]
+    pub test_project_improvement_handoff_state: Mutex<Option<crate::capability::State>>,
+    #[cfg(any(test, feature = "test-support"))]
     pub test_telegram_receive_interval: Mutex<Option<Duration>>,
 }
 
@@ -231,6 +233,8 @@ impl Batch3State {
             test_improvement_reviewer_runner: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_improvement_proposal_runner: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_project_improvement_handoff_state: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_telegram_receive_interval: Default::default(),
         }
