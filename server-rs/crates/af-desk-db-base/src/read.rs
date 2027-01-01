@@ -475,6 +475,20 @@ pub fn uncached_ledger_input(provider: &str, input: i64, cache_writes: i64) -> i
     }
 }
 
+pub fn ledger_context_input_tokens(
+    provider: &str,
+    input: i64,
+    cache_read: i64,
+    cache_write: i64,
+) -> i64 {
+    let input = input.max(0);
+    let cache_read = cache_read.max(0);
+    let cache_write = cache_write.max(0);
+    uncached_ledger_input(provider, input, cache_write)
+        .saturating_add(cache_read)
+        .saturating_add(cache_write)
+}
+
 pub fn additive_reasoning_tokens(provider: &str, reasoning_tokens: i64) -> i64 {
     if usage_token_overlap(provider).reasoning_outside_output {
         reasoning_tokens.max(0)

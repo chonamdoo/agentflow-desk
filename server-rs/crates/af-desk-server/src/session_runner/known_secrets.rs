@@ -321,6 +321,7 @@ mod tests {
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
                 settings_at: None,
+                write_boundary: Default::default(),
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: StartupTimeout::Standard,

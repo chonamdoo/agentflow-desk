@@ -358,6 +358,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const permissionGenerationRef = useRef(1);
   const prevPermissionSigRef = useRef("");
   const composingProjectIdRef = useRef<string | null>(null);
+  const starterPress = useRef<string | null>(null);
 
   if (activeProjectIdRef.current !== projectId) {
     activeProjectIdRef.current = projectId;
@@ -456,6 +457,26 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       data-testid="new-session"
       data-project-id={project.id}
+      onMouseDownCapture={(event) => {
+        if (!(event.target instanceof Element)) return;
+        if (event.detail === 1) {
+          starterPress.current = event.target.closest("[data-starter-example]") ? project.id : null;
+          return;
+        }
+        if (event.detail < 2 || starterPress.current !== project.id) return;
+        const focused = event.currentTarget.ownerDocument.activeElement;
+        if (focused?.matches("[data-composer-editor]") && event.currentTarget.contains(focused)) {
+          event.preventDefault();
+        } else {
+          starterPress.current = null;
+        }
+      }}
+      onClickCapture={(event) => {
+        if (event.detail >= 2 && starterPress.current === project.id) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
       onCompositionStart={() => setComposingProjectId(projectId)}
       onCompositionEnd={() => setComposingProjectId(null)}
     >

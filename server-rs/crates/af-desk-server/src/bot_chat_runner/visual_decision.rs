@@ -231,6 +231,7 @@ mod tests {
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
                 settings_at: None,
+                write_boundary: Default::default(),
             },
             dialect,
             startup_timeout: StartupTimeout::Standard,

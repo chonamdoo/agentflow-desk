@@ -457,20 +457,35 @@ impl ProviderCli {
         })
     }
 
-    fn guarded_program(&self, spec: &ProcessSpec) -> (Command, bool) {
+    fn guarded_program(&self, spec: &ProcessSpec) -> Result<(Command, bool), String> {
         let mut args = spec.args.clone();
         let mut wrapper = None;
         if let Some(data_dir) = self.sandbox_host.data_dir.as_deref()
             && spec.login_guard != LoginDirGuard::Unguarded
         {
             let dirs = LoginDirs::for_turn(data_dir, &spec.env);
+            #[cfg(any(test, feature = "test-support"))]
+            let test_env_with_tmpdir = self.test_exec_env.as_ref().and_then(|exec_env| {
+                exec_env.child_env.get("TMPDIR").map(|tmpdir| {
+                    let mut merged = spec.env.clone();
+                    merged
+                        .entry("TMPDIR".to_string())
+                        .or_insert_with(|| tmpdir.clone());
+                    merged
+                })
+            });
+            #[cfg(any(test, feature = "test-support"))]
+            let run_env = test_env_with_tmpdir.as_ref().unwrap_or(&spec.env);
+            #[cfg(not(any(test, feature = "test-support")))]
+            let run_env = &spec.env;
             let run = LoginDenyRun {
                 dirs: &dirs,
                 settings_at: spec.settings_at,
-                env: &spec.env,
+                env: run_env,
                 env_remove: &spec.env_remove,
                 inherits_env: !self.clear_inherited_env,
                 cwd: &self.cwd,
+                write_boundary: spec.write_boundary,
             };
             let rule = match spec.login_guard {
                 LoginDirGuard::Cli(provider) => Some(provider.descriptor().login_dir_rule),
@@ -478,7 +493,8 @@ impl ProviderCli {
             };
             if !rule.is_some_and(|rule| rule.closes(&mut args, &run)) {
                 let write_dirs = rule.map_or_else(Vec::new, |rule| rule.write_dirs(&run));
-                wrapper = dirs.wrapper_command(&write_dirs);
+                wrapper =
+                    dirs.wrapper_command_for_boundary(&write_dirs, spec.write_boundary, &self.cwd)?;
             }
         }
         let wrapped = wrapper.is_some();
@@ -491,7 +507,7 @@ impl ProviderCli {
             None => Command::new(&self.binary),
         };
         cmd.args(args);
-        (cmd, wrapped)
+        Ok((cmd, wrapped))
     }
 
     pub fn without_ci_env(mut self) -> Self {
@@ -526,7 +542,15 @@ impl ProviderCli {
     }
 
     pub(crate) fn command_from_spec_with_wrapper(&self, spec: &ProcessSpec) -> (Command, bool) {
-        let (mut cmd, wrapped) = self.guarded_program(spec);
+        self.checked_command_from_spec_with_wrapper(spec)
+            .unwrap_or_else(|err| panic!("write boundary rejected: {err}"))
+    }
+
+    pub(crate) fn checked_command_from_spec_with_wrapper(
+        &self,
+        spec: &ProcessSpec,
+    ) -> Result<(Command, bool), String> {
+        let (mut cmd, wrapped) = self.guarded_program(spec)?;
         #[cfg(any(test, feature = "test-support"))]
         let strip_prefixes: &[String] = match self.test_exec_env.as_ref() {
             Some(exec_env) => {
@@ -582,7 +606,7 @@ impl ProviderCli {
             cmd.process_group(0);
         }
         cmd.current_dir(&self.cwd);
-        (cmd, wrapped)
+        Ok((cmd, wrapped))
     }
 }
 
@@ -940,8 +964,13 @@ where
             first
         }
         TurnTransport::AcpSession { spawn, plan } => {
+            let (cmd, _wrapped) =
+                cli.checked_command_from_spec_with_wrapper(spawn)
+                    .map_err(|msg| {
+                        CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, msg)
+                    })?;
             Box::pin(run_acp_turn(
-                cli.command_from_spec(spawn),
+                cmd,
                 AcpTurnRequest {
                     plan,
                     cwd: &cli.cwd,
@@ -1073,7 +1102,9 @@ where
     let evidence_sink = control.evidence_sink.take();
     let live_progress_tx = control.live_progress.take().map(|cfg| cfg.tx);
     let cli_process_tracker = control.cli_process_tracker.take();
-    let (mut cmd, wrapped_by_sandbox) = cli.command_from_spec_with_wrapper(spawn);
+    let (mut cmd, wrapped_by_sandbox) = cli
+        .checked_command_from_spec_with_wrapper(spawn)
+        .map_err(|msg| CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, msg))?;
     if let Some(context) = &mut control.tool_approval {
         context.execution_cwd = cmd
             .as_std()
@@ -3958,6 +3989,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             env_remove: Vec::new(),
             login_guard: Default::default(),
             settings_at: None,
+            write_boundary: Default::default(),
         };
         let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
             TurnExecutionEvidence::for_turn(false),
@@ -4221,6 +4253,7 @@ done
             env_remove: Vec::new(),
             login_guard: Default::default(),
             settings_at: None,
+            write_boundary: Default::default(),
         };
         let output = run_one_shot(
             &cli,
@@ -4566,6 +4599,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             env_remove: Vec::new(),
             login_guard: Default::default(),
             settings_at: None,
+            write_boundary: Default::default(),
         };
         let out = cli.command_from_spec(&spec).output().await.expect("run");
         assert!(out.status.success());
@@ -5033,6 +5067,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             env_remove: Vec::new(),
             login_guard: Default::default(),
             settings_at: None,
+            write_boundary: Default::default(),
         }
     }
 

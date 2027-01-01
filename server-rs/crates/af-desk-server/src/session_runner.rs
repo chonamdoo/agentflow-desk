@@ -1827,10 +1827,12 @@ pub fn evaluate_session_resume_policy(
         } else if SupportedProvider::from_id(provider)
             .is_ok_and(SupportedProvider::uses_legacy_token_reseed)
         {
-            let legacy_input = usage
-                .input_tokens
-                .saturating_add(usage.cache_read_tokens)
-                .saturating_add(usage.cache_write_tokens);
+            let legacy_input = af_desk_db::read::ledger_context_input_tokens(
+                provider,
+                usage.input_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+            );
             if should_reseed_bot_resume(legacy_input, context_window)
                 || usage.output_tokens >= PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD
             {
@@ -6918,6 +6920,25 @@ struct SessionReseedOutlook {
     known_window: Option<i64>,
 }
 
+fn observed_context_tokens_for_compaction(
+    provider: &str,
+    usage: &af_desk_db::SessionLatestUsage,
+) -> Option<i64> {
+    if usage.last_context_tokens > 0 {
+        Some(usage.last_context_tokens)
+    } else if usage.peak_context_tokens > 0 {
+        Some(usage.peak_context_tokens)
+    } else {
+        let total_in = af_desk_db::read::ledger_context_input_tokens(
+            provider,
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+        );
+        (total_in > 0).then_some(total_in)
+    }
+}
+
 fn assess_session_reseed(
     d: &DeskDb,
     data_dir: &Path,
@@ -6996,17 +7017,7 @@ fn assess_session_reseed(
             && let Some(limit) = resolved.threshold_tokens.filter(|&v| v > 0)
             && let Some(usage) = latest_usage.as_ref()
         {
-            let observed_tokens = if usage.last_context_tokens > 0 {
-                Some(usage.last_context_tokens)
-            } else if usage.peak_context_tokens > 0 {
-                Some(usage.peak_context_tokens)
-            } else {
-                let total_in = usage
-                    .input_tokens
-                    .saturating_add(usage.cache_read_tokens)
-                    .saturating_add(usage.cache_write_tokens);
-                (total_in > 0).then_some(total_in)
-            };
+            let observed_tokens = observed_context_tokens_for_compaction(provider, usage);
             if let Some(tokens) = observed_tokens
                 && tokens >= limit
             {
@@ -8211,6 +8222,7 @@ mod file_stream_tests {
                 env_remove: Vec::new(),
                 login_guard: Default::default(),
                 settings_at: None,
+                write_boundary: Default::default(),
             };
             let actual = crate::providers::drivers::run_one_shot(
                 &cli,
@@ -22712,6 +22724,42 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             assert_eq!(d_mid_write.reseed_reason, None);
             assert!(!d_mid_write.use_structured_handoff);
         }
+
+        let unmeasured = af_desk_db::SessionLatestUsage {
+            last_context_tokens: 0,
+            peak_context_tokens: 0,
+            input_tokens: 12_000,
+            output_tokens: 500,
+            cache_read_tokens: 20_000,
+            cache_write_tokens: 3_000,
+        };
+        assert_eq!(
+            super::observed_context_tokens_for_compaction("codex", &unmeasured),
+            Some(32_000)
+        );
+        for provider in ["claude", "agy", "grok"] {
+            assert_eq!(
+                super::observed_context_tokens_for_compaction(provider, &unmeasured),
+                Some(35_000),
+                "{provider}"
+            );
+        }
+        let codex_underflow = af_desk_db::SessionLatestUsage {
+            input_tokens: 1_000,
+            ..unmeasured.clone()
+        };
+        assert_eq!(
+            super::observed_context_tokens_for_compaction("codex", &codex_underflow),
+            Some(23_000)
+        );
+        let measured = af_desk_db::SessionLatestUsage {
+            last_context_tokens: 40_000,
+            ..unmeasured
+        };
+        assert_eq!(
+            super::observed_context_tokens_for_compaction("codex", &measured),
+            Some(40_000)
+        );
     }
 
     #[cfg(unix)]
