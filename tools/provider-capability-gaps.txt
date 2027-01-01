@@ -1,6 +1,5 @@
 agy af_coding_delegation #5017
 agy auto_fallback #5004
-agy cli_memory #5050
 agy concurrent_multi_account #5012
 agy config_root #5064
 agy history_hide #5010
