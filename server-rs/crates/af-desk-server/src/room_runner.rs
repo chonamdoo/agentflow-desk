@@ -3368,10 +3368,7 @@ async fn run_room_cli_pass(
                 let empty_reply = out.machine_fallback || out.parsed.text.trim().is_empty();
                 if empty_reply && route_fallback_text(out.routing_call.as_deref()).is_none() {
                     TurnExecutionResult::Failed(BotTurnFailure::new(
-                        CliTurnError::new(
-                            "empty_cli_response",
-                            "모델이 답변을 반환하지 않았습니다.",
-                        ),
+                        CliTurnError::new(out.no_answer.code(), out.no_answer.message()),
                         Some(provider_id.to_string()),
                         effective_model_used.clone(),
                         tokens_used,

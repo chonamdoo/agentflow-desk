@@ -462,6 +462,7 @@ where
         return Ok(ProviderCliOutput {
             parsed,
             machine_fallback,
+            no_answer: crate::cli_turn_types::NoAnswerReason::Empty,
             usage,
             routing_call: None,
             observed_account_identity: None,
@@ -4666,10 +4667,7 @@ impl BotCliTurn {
                         output.machine_fallback || output.parsed.text.trim().is_empty();
                     if empty_reply && output.routing_call.is_none() {
                         return Err(Box::new((
-                            CliTurnError::new(
-                                "empty_cli_response",
-                                "모델이 답변을 반환하지 않았습니다.",
-                            ),
+                            CliTurnError::new(output.no_answer.code(), output.no_answer.message()),
                             snapshot_evidence(&evidence_sink),
                         )));
                     }

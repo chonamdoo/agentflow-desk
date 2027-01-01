@@ -1429,6 +1429,7 @@ where
                         return Ok(ProviderCliOutput {
                             parsed,
                             machine_fallback: false,
+                            no_answer: crate::cli_turn_types::NoAnswerReason::Empty,
                             usage,
                             routing_call: None,
                             observed_account_identity: None,
@@ -1483,6 +1484,7 @@ where
                 return Ok(ProviderCliOutput {
                     parsed,
                     machine_fallback,
+                    no_answer: crate::cli_turn_types::NoAnswerReason::Empty,
                     usage,
                     routing_call: None,
                     observed_account_identity: None,
@@ -2664,7 +2666,7 @@ impl StreamingUsageTracker {
                 | Value::String(_) => is_claude_terminal_record(&value).then_some(value),
             };
             if let Some(result) = terminal
-                && (self.claude_terminal.is_some() || !is_claude_leftover_team_notice(&result))
+                && !is_claude_leftover_team_notice(&result)
             {
                 if let Some(sink) = &self.answer_sink
                     && let Some(answer) = claude_answer_text(&result)

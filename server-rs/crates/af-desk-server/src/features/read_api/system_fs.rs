@@ -2119,6 +2119,7 @@ mod is_executable_tests {
             recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         };
         let resp = handle(path, &ctx).await.expect("route response");
         let status = resp.status();

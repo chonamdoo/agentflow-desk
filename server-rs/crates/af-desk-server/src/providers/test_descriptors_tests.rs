@@ -10,6 +10,7 @@ pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor 
         editable_files: &[],
         write_root: ConfigWriteRoot::Home,
     }),
+    team: crate::providers::team_records::TeamSpec::NONE,
     login_store: Some(LoginStoreSpec {
         home_dirs: &[".synthetic-store", ".config/synthetic"],
         files: &["synthetic-store.json"],
@@ -36,6 +37,7 @@ pub static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     aliases: &[],
     cli_sync: None,
     config_root: None,
+    team: crate::providers::team_records::TeamSpec::NONE,
     login_store: None,
     login_dir_rule: login_dirs::LoginDirRule::NoFileTools,
     account_env: AccountEnvSpec {

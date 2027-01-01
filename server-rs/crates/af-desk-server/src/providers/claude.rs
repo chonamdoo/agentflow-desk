@@ -1300,6 +1300,7 @@ impl ProviderAdapter for ClaudeAdapter {
             blocked_files: &[".credentials.json"],
             editable_files: &[],
         }),
+        team: crate::providers::claude_team::TEAM,
         login_store: None,
         login_dir_rule: LoginDirRule::Argv(|args, run| {
             crate::providers::claude_isolation::deny_login_dirs(args, run.settings_at, run.dirs)

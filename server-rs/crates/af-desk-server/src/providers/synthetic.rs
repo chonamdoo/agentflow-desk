@@ -167,6 +167,7 @@ impl ProviderAdapter for SyntheticAdapter {
             editable_files: &[],
             write_root: ConfigWriteRoot::Home,
         }),
+        team: crate::providers::team_records::TeamSpec::NONE,
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".synthetic-store", ".config/synthetic"],
             files: &["synthetic-store.json"],
@@ -420,6 +421,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
         },
         limit_scope: LOCAL_REGISTRATION.limit_scope,
         config_root: None,
+        team: crate::providers::team_records::TeamSpec::NONE,
         login_store: None,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom(""),

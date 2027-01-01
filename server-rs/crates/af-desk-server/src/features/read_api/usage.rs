@@ -1026,6 +1026,7 @@ mod tests {
             recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         };
 
         let (st, report) = read_json(

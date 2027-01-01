@@ -477,6 +477,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 recall_scope: crate::approved_recall::recall_scope_unverified(),
                 subagent_control: None,
                 work_tasks: None,
+                session: None,
             };
             return Batch4HttpOutcome::Buffered(db_error_response(err, &b1));
         }

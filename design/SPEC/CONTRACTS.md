@@ -3167,7 +3167,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    |---|---|---|---|
    | `claude` | `true` (설명자 값) | `true` | `true` |
    | `codex` | `true` (설명자 값) | `true` | `true` |
-   | `agy` | `false` (설명자 값) | `true` | `false` |
+   | `agy` | `false` (설명자 값) | `true` | `true` |
    | `grok` | `true` (설명자 값) | `false` | `true` |
 
    - 두 필드는 "해당 프로바이더 어댑터가 구조화된 TODO·자식 이벤트를 실시간 스트림·재생·스냅샷 계약(`todo_list`·`subagent` 항목)으로 연결하는가"만 선언한다.
@@ -3179,21 +3179,21 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    |---|---|---|
    | 필드 부재(`undefined` / `None` / `null`, 구버전 서버) | 무관 | **구버전 미확인 (`unknown`)** |
    | `false` / `false` (두 신호를 모두 잇지 않은 프로바이더) | `todo_list` 0건, `subagent` 0건 | **미지원 (`unsupported`)** |
-   | `true` / `false` (`agy`) | `subagent` 0건 | 할 일은 **지원**(0건이면 미발행), 자식 작업은 **미지원** |
+   | `true` / `false` (팀 읽기를 끈 `AFDESK_B_OFF=1`) | `subagent` 0건 | 할 일은 **지원**(0건이면 미발행), 자식 작업은 **미지원** |
    | `false` / `true` (`grok`) | `todo_list` 0건 | 할 일은 **미지원**(실제 확인과 여는 일은 `#5002`), 자식 작업은 **지원**(0건이면 미발행) |
-   | `true` / `true` (`claude`·`codex`) | `todo_list` 0건, `subagent` 0건 | **지원 · 미발행/실제 0건 (`supported`, 0 observed)** |
-   | `true` / `true` (`claude`·`codex`) | `todo_list` 1건(`todos: []`), `subagent` 0건 | **지원 · 명시적 빈 목록 (`supported`, explicit 0)** |
-   | `true` / `true` (`claude`·`codex`) | 관측된 항목 1건 이상 | **지원 · 관측 상태 반영** |
+   | `true` / `true` (`claude`·`codex`·`agy`) | `todo_list` 0건, `subagent` 0건 | **지원 · 미발행/실제 0건 (`supported`, 0 observed)** |
+   | `true` / `true` (`claude`·`codex`·`agy`) | `todo_list` 1건(`todos: []`), `subagent` 0건 | **지원 · 명시적 빈 목록 (`supported`, explicit 0)** |
+   | `true` / `true` (`claude`·`codex`·`agy`) | 관측된 항목 1건 이상 | **지원 · 관측 상태 반영** |
 
 4. **하위 호환 및 층.** Web(non-strict `z.object`), GPUI(`desk-protocol` `Option<bool>` + `#[serde(default)]`), Android·iOS(nullable 불리언·모르는 JSON 키 무시) 모두 신규 필드로 깨지지 않으며 구버전 서버에서는 `undefined`/`None`/`null`로 폴백한다. 읽기 전용 능력 표기이므로 `af` 원장·중단·게이트·`effective_policy`를 바꾸지 않는다.
 5. **자율 위임 권한 비부여 (D22 Option A, `ADR-0041`).** `liveSubagentStream`은 관찰 신호일 뿐 PM 자율 위임 권한이나 `orchestration.mode` 판정 근거로 쓰지 않는다.
 6. **대체 MCP와 `liveTodoStream` 분리 (D23 S0 + S1C, `ADR-0042`).** `afdesk_todo` 대체 MCP가 열려 있어도 네이티브 실시간 스트림을 연결하지 않은 프로바이더의 `liveTodoStream`은 `false`를 유지한다.
 
-7. **제공자 팀의 팀원 (`#4835`, 설계, 구현 전).** 팀원도 `subagent` 항목이다. 네 제공자가 §33.3의 같은 상태를 쓴다. 새 표와 새 `status` 값은 없다. 선택 필드 셋을 더한다.
+7. **제공자 팀의 팀원 (`#4987`, 서버 구현됨).** 팀원도 `subagent` 항목이다. 네 제공자가 §33.3의 같은 상태를 쓴다. 새 표와 새 `status` 값은 없다. 선택 필드 셋을 더한다.
    - `model`: 팀원이 쓴 모델. `stats.totalTokens`는 그 팀원 몫이며 카드에만 보인다.
    - `waiting`: `in_progress`일 때만 `turn`(차례), `approval`(승인), `usage_limit`(한도) 가운데 하나다.
    - `unconfirmed: true`: 기록을 읽지 못했거나 도중에 끊겨 끝을 모를 때만 붙인다. `status`는 `cancelled`다. 화면은 `확인할 수 없음`으로 보이고 완료로 세지 않는다. 이 필드를 모르는 클라이언트는 `취소됨`으로 보인다.
-   - **항목은 턴마다 새로 만든다.** 다음 턴에 같은 팀원이 다시 움직이면 새 항목을 만들고 `threads.parent_item_id`를 새 항목으로 바꾼다. 지금은 앞 턴의 항목과 `owner_turn_id`를 다시 쓴다(`server-rs/crates/af-desk-server/src/session_runner.rs:10121`). 그러면 취소된 팀원이 되살아나거나, 다음 턴이 실패해도 앞 턴의 항목이 진행 중으로 남는다. 수를 셀 때는 `(부모 세션, 자식 ID)`마다 가장 최근 항목 하나만 쓴다.
+   - **항목은 턴마다 새로 만든다.** 다음 턴에 같은 팀원이 다시 움직이면 새 항목을 만들고 `threads.parent_item_id`를 새 항목으로 바꾼다. 앞 턴의 항목을 다시 쓰면 취소된 팀원이 되살아난다. 수를 셀 때는 `(부모 세션, 자식 ID)`마다 가장 최근 항목 하나만 쓴다.
    - 닫힌 턴에는 `in_progress` 항목을 남기지 않는다. 끝난 항목은 바꾸지 않는다. 턴이 닫힌 뒤에 온 상태는 지금처럼 버린다(`server-rs/crates/af-desk-server/src/session_runner.rs:11025`).
    - 팀원의 `completed`는 그 실행이 끝났다는 뜻이다. 작업 완료, 권한, `orchestration` 판정의 근거가 아니다.
 
@@ -3207,7 +3207,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    |---|---|---|---|---|
    | `claude` (런타임 버전 확인 `>= 2.1.353`) | `stream-json` 백그라운드 `Agent` (`system/task_started`에서 `task_type == "local_agent"`와 비어 있지 않은 `task_id`를 확인하고 활성 제어 채널을 유지 중인 `subagent` 항목) | `control_request(subtype: "stop_task", task_id)` → `control_response` → `system/task_notification(status: "stopped")` | 조건 충족 시 `true` + 불투명 `controlId` 발급 | `2026-12-19` 1회 실측 입증(`#1747#issuecomment-7860673207`: `claude 2.1.353`, 대상 취소 1건, 형제 `completed`·부모 `rc=0` 취소 0건, 중복 0건). 버전 미확인·`2.1.353` 미만·`local_bash` 등 비-자식 태스크·미확인 `task_type`·제어 채널 미보유·종료·이미 요청된 실행은 제외 |
    | `codex` (`0.179.0`) | Desk `exec` 전송 경로의 `spawn_agent` | 없음(공식 단독 취소 API 미제공) | 생략(`false` 동등, 관찰 전용 fail-closed) | `#1747#issuecomment-7858899667`. 부모 `interrupt`·OS 프로세스 신호 우회 금지 |
-   | `agy` | 관찰 전용(`liveSubagentStream: false`) | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | §33 관찰 전용 유지 |
+   | `agy` | 관찰 전용(`/swarm` 팀원 카드는 기록 파일로 읽음) | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | §33 관찰 전용 유지 |
    | 그 외·미확인 제공자 | 전체 | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | 어댑터별 실측 입증 전 개방 금지 |
 
    `subagentStop`은 개별 자식 멈춤 제어 신호일 뿐 자율 위임 권한을 부여하지 않는다(D22 Option A, `ADR-0041`). 개별 취소를 지원하지 않거나 `cancelScope`가 `individual_and_turn`이 아니면 클라이언트는 개별 자식 정지 버튼을 숨긴다.
@@ -3251,7 +3251,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 ---
 
-### 33.3 제공자 팀의 상태를 읽는 곳 (`#4835`, 설계, 구현 전)
+### 33.3 제공자 팀의 상태를 읽는 곳 (`#4987`, 읽기 전용 `agy` 턴의 기록 폴더만 구현 전)
 
 제공자마다 파일 하나가 아래 표를 읽어 §33 7항의 항목으로 바꾼다. CLI가 보낸 신호와 로컬 기록만 읽고 모델을 부르지 않는다. `AFDESK_B_OFF=1`이면 읽지 않고 `liveSubagentStream: false`를 낸다. 지울 조건은 ADR-0041 §7.4다.
 
@@ -3260,7 +3260,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | 팀원이 생김 | `members.json` | `task_started`의 `local_workflow`, `local_agent` | `collab_tool_call`의 `receiver_thread_ids` | `subagent_spawned` |
 | 움직임 | 팀원 `transcript.jsonl`의 늘어난 줄 | `task_progress`의 `state` | 팀원 기록. `app-server`는 스레드 알림 | 답 완료 신호 |
 | 끝 | 턴이 정상으로 끝남. 마지막 줄이 `CANCELED`면 취소 | `task_notification` | 팀원 기록의 `task_complete` | `subagent_finished` |
-| 결과 | 팀원의 마지막 글 | `resultPreview` | 팀원의 마지막 글 | `output` |
+| 결과 | 팀원의 마지막 글 | `local_workflow`는 `resultPreview`. `local_agent`는 팀원이 부른 `SubagentHandback`의 `message` | 팀원의 마지막 글 | `output` |
 | 팀원 토큰 | `transcript.jsonl` | `subagents/**/agent-*.jsonl` | `token_count`. `app-server`는 누적 알림 | 도는 중에는 정확한 값이 없음 |
 
 | 본 것 | `status` | `waiting` · `unconfirmed` |
@@ -3277,14 +3277,16 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **`agy`의 `phase`와 `KILLED`는 쓰지 않는다.** `phase`만으로 끝을 판단하지 않는다. `phase`는 끝나도 `RUNNING`이고, 리더는 일을 마친 팀원도 `KILLED`로 바꾼다. 마지막 답이 있으면 완료다. 강제로 끝난 뒤에는 `members.json`의 `wake_mode`도 계속 `working`이라 일하는 중이나 끝의 근거로 쓰지 않는다.
 - **종료 이유만으로 성공이라고 하지 않는다.** 팀 명령을 보낸 턴에서 본 팀원이 0명이면 `팀원 없이 끝났어요.`를 보이고 팀 결과로 적지 않는다. `agy`는 팀을 만들지 못해도 `end_turn`을 보낸다.
 - **이어 한 Claude의 첫 신호는 답이 아니다.** 끊긴 팀은 `task_notification`의 `status: stopped`, `reason: unfinished_at_resume`로 온다. 그 작업의 팀원을 `cancelled`로 둔다. 바로 뒤에 `num_turns: 0`이고 사용량이 0인 빈 `result`가 하나 온다. 이것을 새 턴의 답, 사용량, 입력을 닫는 신호로 쓰지 않는다.
-- **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 지금 읽기 전용 턴은 빈 글을 성공으로 돌려준다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3379`).
+- **Claude의 빈 `result`는 앞의 답을 지우지 않는다.** 팀원의 보고에 이미 답한 뒤에도 `num_turns: 0`, `origin.kind: task-notification`인 빈 `result`가 마지막에 온다. 그 전에 받은 답을 턴의 답으로 둔다.
+- **Claude `local_agent` 팀원의 이름은 시작할 때의 `description`이다.** `task_progress`의 `description`은 지금 하는 일이라 이름을 바꾸지 않는다. 카드의 ID는 `tool_use_id`, 기록 파일의 ID는 `task_id`다.
+- **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 오류 코드는 `tool_denied`다.
 - 리더(`coordinator`)는 팀원 수에 넣지 않는다. `monitor`와 `narrator`는 역할을 적어 카드에 보이고 사용량에 넣되 팀원 수에는 넣지 않는다.
 - 팀이 있을 때만 5초마다 늘어난 부분을 읽는다. 끝나지 않은 줄은 다음에 읽는다. 턴을 닫기 전에 마지막으로 한 번 읽는다.
 - 그 턴의 리더와 명단에 있는 팀원의 기록만 연다. ID의 모양을 검사하고 심볼릭 링크를 따라가지 않는다.
-- **결과는 요약과 위치만 저장한다.** DB에는 가린 요약 240자(§33.2)와 결과 위치를 적는다. 원문은 `GET /api/sessions/:id/items/:itemId/output`이 권한을 확인하고 CLI 기록에서 읽어 비밀을 가린 뒤 준다. 지금 이 경로는 `tool_call`만 받으므로 `subagent`를 더한다. 기록이 지워졌으면 없다고 답한다.
+- **결과는 요약과 위치만 저장한다.** DB에는 가린 요약 240자(§33.2)와 결과 위치를 적는다. 원문은 `GET /api/sessions/:id/items/:itemId/output`이 권한을 확인하고 CLI 기록에서 읽어 비밀을 가린 뒤 준다. 이 경로는 `tool_call`과 `subagent`를 받는다. 원문은 1 MiB에서 자르고 `truncated`와 `outputBytes`로 알린다. 기록이 지워졌거나 위치를 모르면 `404 output_gone`이다.
 - 게시판 글과 팀의 계획 파일은 저장하지 않는다(§33.2).
 
-**읽기 전용 `agy` 턴의 기록 폴더.** 지금 샌드박스는 팀 폴더를 만들지 못하게 막아 팀원이 0명이 된다. 샌드박스를 더 열지 않고, 승인도 건너뛰지 않는다. `--gemini-dir`로 `agy`의 데이터 폴더만 그 턴의 임시 폴더로 옮긴다. 승인 검토 턴이 이미 같은 인자를 쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:6079`).
+**읽기 전용 `agy` 턴의 기록 폴더(설계, 구현 전).** 지금 샌드박스는 팀 폴더를 만들지 못하게 막아 팀원이 0명이 된다. 샌드박스를 더 열지 않고, 승인도 건너뛰지 않는다. `--gemini-dir`로 `agy`의 데이터 폴더만 그 턴의 임시 폴더로 옮긴다. 승인 검토 턴이 이미 같은 인자를 쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:6079`).
 
 1. 턴이 끝나면 명단, 상태, 토큰, 결과를 DB에 적고 폴더를 지운다. 강제 종료로 남은 폴더는 서버가 시작할 때 먼저 읽어 같은 값을 적는다. `이어 하기` 단추가 남은 동안에는 폴더를 지우지 않는다. 새 말을 보내거나 대화를 보관하거나 삭제하면 지운다. 이어 한 턴은 같은 폴더를 쓴다. 리더의 대화는 이 폴더로 이어진다(ADR-0041 §7.2).
 2. 이 턴의 지침에 셸 명령 대신 파일 읽기 도구를 쓰라고 적는다(Class B). 읽기 전용은 셸 명령을 내용과 상관없이 거절하고, 거절 한 번에 턴이 끝난다.
@@ -6738,3 +6740,11 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §26.7 Grok 대화 연결의 **샌드박스** 항목에서 `BotWorkspaceWrite` 봇 턴은 `.git`·`.agent-flow` 쓰기를 차단하고(저장소 `.git` 제외, 임시 쓰기 경로 포함) 경계·훅·macOS 래핑 미비 시 `capability_unavailable`로 무실행 거절함을 명시했다. | PR `#5148` 이후 Grok 봇 쓰기 턴에도 `ADR-0024` 작업 폴더 경계를 일관되게 강제하기 위함(`#5020`). | `af-desk-providers`(`login_dirs`, `drivers`, `grok`, `grok_session`), `af-desk-server`(`s8_bundle_3`). |
+
+### 2027-01-01 · 네 제공자의 팀원 카드 (#4987)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §33 표의 `agy` `liveSubagentStream`을 `true`로 바꾸고 §33 7항과 §33.3의 "구현 전"을 지웠다. 읽기 전용 `agy` 턴의 기록 폴더는 구현 전으로 남긴다. | 네 제공자의 팀원을 같은 `subagent` 항목으로 보낸다. | `af-desk-server`, `af-desk-db-sessions`, `@codeden/contracts`, `@codeden/web` |
+| 2 | §33.3에 Claude `local_agent`의 결과와 이름을 읽는 곳, 답 뒤에 오는 빈 `result`의 처리를 더했다. | 설치된 Claude 2.1.358로 재니 끝난 팀의 답이 빈 `result`에 덮여 실패로 보였고, 팀원의 이름과 보고도 틀렸다. | `af-desk-server` |
+| 3 | §33.3에 `subagent` 원문 읽기의 상한 1 MiB와 `404 output_gone`을 적었다. | 기록은 사용자의 CLI가 지울 수 있다. | `af-desk-server` |

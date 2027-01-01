@@ -868,7 +868,7 @@ async fn negative_guards_no_text_promotion_no_spawn_completion_promotion_and_den
     );
     assert_eq!(
         SupportedProvider::Agy.live_subagent_stream_support(),
-        StructuredProgressSupport::Unsupported
+        StructuredProgressSupport::Supported
     );
 
     let root = unique_temp_dir("c51-negatives");
@@ -922,8 +922,12 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":20,\"ou
         .find(|e| e["item"]["childThreadId"] == "unconfirmed-child")
         .expect("unconfirmed child");
     assert_eq!(
-        unconfirmed["item"]["status"], "in_progress",
-        "spawn_agent completion, failed wait without state, and turn end must keep child in_progress"
+        (
+            &unconfirmed["item"]["status"],
+            &unconfirmed["item"]["unconfirmed"]
+        ),
+        (&json!("cancelled"), &json!(true)),
+        "spawn_agent completion, failed wait without state, and turn end must never read as completed"
     );
     let declined_codex = subagents
         .iter()
@@ -1214,7 +1218,7 @@ fi\n",
 
 #[cfg(unix)]
 #[tokio::test]
-async fn codex_cross_turn_child_wait_completes_original_item_without_duplicate_card() {
+async fn a_teammate_closed_in_one_turn_gets_a_new_card_when_it_finishes_in_the_next() {
     let root = unique_temp_dir("c51-codex-cross-turn-child");
     let repo_dir = root.join("repo");
     fs::create_dir_all(&repo_dir).expect("repo dir");
@@ -1269,7 +1273,8 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12,\"ou
         .as_str()
         .expect("orig turn id")
         .to_string();
-    assert_eq!(subagents1[0]["item"]["status"], "in_progress");
+    assert_eq!(subagents1[0]["item"]["status"], "cancelled");
+    assert_eq!(subagents1[0]["item"]["unconfirmed"], true);
     assert_eq!(subagents1[0]["item"]["childThreadId"], "codex-ct-child");
     assert_eq!(subagents1[0]["item"]["agentType"], "explorer");
     assert_eq!(subagents1[0]["item"]["description"], "Cross-turn worker");
@@ -1313,13 +1318,12 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12,\"ou
         .iter()
         .filter(|e| e["item"]["kind"] == "subagent")
         .collect();
-    assert_eq!(
-        subagents2.len(),
-        1,
-        "cross-turn child completion must update original item without creating a duplicate card: {subagents2:?}"
-    );
-    assert_eq!(subagents2[0]["item"]["id"], orig_item_id);
-    assert_eq!(subagents2[0]["turnId"], orig_turn_id);
+    assert_eq!(subagents2.len(), 2, "{subagents2:?}");
+    assert_eq!(subagents2[0], subagents1[0]);
+    let subagents2 = &subagents2[1..];
+    assert_ne!(subagents2[0]["item"]["id"], orig_item_id);
+    assert_ne!(subagents2[0]["turnId"], orig_turn_id);
+    assert!(subagents2[0]["item"]["unconfirmed"].is_null());
     assert_eq!(subagents2[0]["item"]["status"], "completed");
     assert_eq!(subagents2[0]["item"]["agentType"], "explorer");
     assert_eq!(subagents2[0]["item"]["description"], "Cross-turn worker");
@@ -1336,38 +1340,302 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12,\"ou
         .filter(|t| t["id"] == "codex-ct-child")
         .collect();
     assert_eq!(child_threads.len(), 1);
-    assert_eq!(child_threads[0]["parentItemId"], orig_item_id);
+    assert_eq!(
+        child_threads[0]["parentItemId"],
+        subagents2[0]["item"]["id"]
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
 
+fn recorded_teams() -> Value {
+    serde_json::from_str(include_str!("../fixtures/recorded_teams.json")).expect("recorded teams")
+}
+
+fn as_lines(rows: &[Value]) -> String {
+    rows.iter().map(|row| format!("{row}\n")).collect()
+}
+
+#[cfg(unix)]
+const RECORDED_TEAM_CLI: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+here = Path(sys.argv[0]).parent
+team = json.loads((here / "recording.json").read_text())
+provider = (here / "provider").read_text()
+
+def send(row):
+    print(json.dumps(row), flush=True)
+
+if provider in ("codex", "claude"):
+    for row in team["stream"]:
+        send(row)
+    sys.exit(0)
+
+def flag(name, default):
+    return Path(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
+
+brain = (flag("--gemini-dir", Path(os.environ["HOME"]) / ".gemini")
+    / flag("--app-data-dir", Path("antigravity-cli")) / "brain")
+
+def records(member):
+    return brain / member / ".system_generated"
+
+def add(member, rows):
+    path = records(member) / "logs" / "transcript.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as out:
+        out.writelines(json.dumps(row) + "\n" for row in rows)
+    return path
+
+def add_roster():
+    path = records(lead) / "swarm" / "members.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"members": team["members"]}))
+
+def reply(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+def say(text):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": lead,
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+
+def finish(rid, text):
+    say(text)
+    reply(rid, {"stopReason": "end_turn", "_meta": {"promptId": "first",
+        "usage": {"inputTokens": 100, "outputTokens": 10}}})
+
+def wait_for_release():
+    until = time.monotonic() + 30
+    while not (here / "release").exists() and time.monotonic() < until:
+        time.sleep(0.05)
+
+def agy_turn(rid, words):
+    rows = team["transcripts"]
+    others = {name: seat["conversation_id"] for name, seat in team["members"].items()
+        if name != "coordinator"}
+    if "nobody" in words:
+        add(lead, rows[lead][:1])
+    elif "stop" in words:
+        add_roster()
+        for member in others.values():
+            add(member, rows[member][:3])
+        return rid
+    elif "broken" in words:
+        add_roster()
+        add(others["red"], rows[others["red"]])
+        hidden = here / "elsewhere.jsonl"
+        add(others["blue"], rows[others["blue"]]).rename(hidden)
+        (records(others["blue"]) / "logs" / "transcript.jsonl").symlink_to(hidden)
+    elif "replay" in words:
+        add_roster()
+        add(others["red"], rows[others["red"]])
+        add(others["red"], team["restart"])
+        add(others["blue"], rows[others["blue"]][:6])
+        wait_for_release()
+        add(others["blue"], rows[others["blue"]][6:])
+        add(lead, rows[lead])
+    else:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recorded = team["restart"][0]
+        add(lead, [{**recorded, "created_at": now,
+            "content": recorded["content"].replace(recorded["created_at"], now)}])
+    finish(rid, "leader answer")
+
+if provider == "agy":
+    lead = team["lead"]
+else:
+    lead = team["stream"][0]["params"]["sessionId"]
+open_prompt = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        reply(rid, {"protocolVersion": 1})
+    elif method in ("session/new", "session/load", "session/resume"):
+        reply(rid, {"sessionId": lead, "configOptions": [],
+            "modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]},
+            "models": {"currentModelId": "gemini-4-neon-high",
+                "availableModels": [{"modelId": "gemini-4-neon-high"}]}})
+    elif method == "session/prompt" and provider == "agy":
+        words = msg["params"]["prompt"][-1]["text"]
+        with (here / "prompts").open("a") as out:
+            out.write(json.dumps(words) + "\n")
+        open_prompt = agy_turn(rid, words.rsplit("[User Message]", 1)[-1])
+    elif method == "session/prompt":
+        for row in team["stream"]:
+            send(row)
+        finish(rid, "leader answer")
+    elif method == "_x.ai/hooks/list":
+        reply(rid, {"result": {"hooks": [
+            {"name": "plugin/desk-ask-first/", "matcher": matcher, "disabled": False}
+            for matcher in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$")]}})
+    elif method == "_x.ai/session/usage":
+        reply(rid, {"usage": {"inputTokens": 900, "outputTokens": 90}})
+    elif method == "session/cancel" and open_prompt is not None:
+        reply(open_prompt, {"stopReason": "cancelled"})
+        open_prompt = None
+    elif method is not None and rid is not None:
+        reply(rid, {})
+"#;
+
+#[cfg(unix)]
+struct RecordedTeam {
+    root: PathBuf,
+    server: tokio::process::Child,
+    port: u16,
+    sid: String,
+}
+
+#[cfg(unix)]
+impl RecordedTeam {
+    async fn start(provider: &str, recording: &Value, words: &str, env: &[(&str, &str)]) -> Self {
+        let root = unique_temp_dir(&format!("team-{provider}"));
+        for dir in ["lock", "data", "work", "bin"] {
+            fs::create_dir_all(root.join(dir)).expect("server dir");
+        }
+        let cli = root.join("bin/fake-team-cli");
+        write_executable(&cli, RECORDED_TEAM_CLI);
+        fs::write(root.join("bin/recording.json"), recording.to_string()).expect("recording");
+        fs::write(root.join("bin/provider"), provider).expect("provider");
+        write_team_records(&root, provider, recording);
+        let (server, port) = spawn_subagent_server_with_env(&root, &cli, env).await;
+        let (status, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"provider": provider, "text": words, "cwd": root.join("work")})),
+        )
+        .await
+        .expect("start team turn");
+        assert_eq!(status, StatusCode::CREATED, "{provider}: {created}");
+        let sid = created["sessionId"].as_str().expect("session").to_string();
+        Self {
+            root,
+            server,
+            port,
+            sid,
+        }
+    }
+
+    async fn wait_until(&self, settled: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let path = format!("/api/sessions/{}/snapshot", self.sid);
+            let (_, snap) = http_req(self.port, Method::GET, &path, None)
+                .await
+                .expect("snapshot");
+            if settled(&snap) {
+                return snap;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{snap}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn turn_end(&self, turns: usize) -> Value {
+        self.wait_until(|snap| {
+            snap["session"]["status"] == "idle"
+                && snap["turns"]
+                    .as_array()
+                    .is_some_and(|all| all.len() == turns)
+        })
+        .await
+    }
+
+    async fn original(&self, card: &Value) -> (StatusCode, Value) {
+        let item = card["id"].as_str().expect("card id");
+        let path = format!("/api/sessions/{}/items/{item}/output", self.sid);
+        http_req(self.port, Method::GET, &path, None)
+            .await
+            .expect("teammate output")
+    }
+
+    async fn stop(mut self) {
+        shutdown_subagent_server(&mut self.server).await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn team_cards(snap: &Value) -> Vec<Value> {
+    snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|entry| entry["item"].clone())
+        .filter(|item| item["kind"] == "subagent")
+        .collect()
+}
+
+fn names_and_states(snap: &Value) -> Vec<(String, String, bool)> {
+    team_cards(snap)
+        .iter()
+        .map(|card| {
+            (
+                card["description"].as_str().unwrap_or_default().to_string(),
+                card["status"].as_str().unwrap_or_default().to_string(),
+                card["unconfirmed"] == true,
+            )
+        })
+        .collect()
+}
+
+fn write_team_records(root: &Path, provider: &str, team: &Value) {
+    let (key, dir) = match provider {
+        "codex" => ("rollouts", ".codex/sessions".to_string()),
+        "claude" => {
+            let lead = team["stream"]
+                .as_array()
+                .expect("claude stream")
+                .iter()
+                .find_map(|row| row["session_id"].as_str())
+                .expect("claude session");
+            (
+                "transcripts",
+                format!(".claude/projects/work/{lead}/subagents"),
+            )
+        }
+        "grok" => {
+            let lead = team["stream"][0]["params"]["sessionId"]
+                .as_str()
+                .expect("grok session");
+            (
+                "transcripts",
+                format!(".grok/agent-host/projects/work/agent-transcripts/{lead}/subagents"),
+            )
+        }
+        _ => return,
+    };
+    for (name, rows) in team[key].as_object().expect("teammate records") {
+        let path = root.join(&dir).join(name);
+        fs::create_dir_all(path.parent().expect("record dir")).expect("record dir");
+        fs::write(path, as_lines(rows.as_array().expect("record rows"))).expect("record");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn codex_exec_collab_tool_call_children_close_once_at_turn_end() {
-    let recorded = r#"{"type": "thread.started", "thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc"}
-{"type": "turn.started"}
-{"type": "item.started", "item": {"id": "item_2", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-884d-7341-be24-681459ef837e"], "prompt": null, "agents_states": {}, "status": "in_progress"}}
-{"type": "item.completed", "item": {"id": "item_2", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-884d-7341-be24-681459ef837e"], "prompt": null, "agents_states": {}, "status": "completed"}}
-{"type": "item.started", "item": {"id": "item_3", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-9195-7932-8708-986810a10d55"], "prompt": null, "agents_states": {}, "status": "in_progress"}}
-{"type": "item.completed", "item": {"id": "item_3", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-9195-7932-8708-986810a10d55"], "prompt": null, "agents_states": {}, "status": "completed"}}
-{"type": "item.started", "item": {"id": "item_4", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "in_progress"}}
-{"type": "item.started", "item": {"id": "item_5", "type": "sub_agent_activity", "kind": "completed"}}
-{"type": "item.completed", "item": {"id": "item_5", "type": "sub_agent_activity", "kind": "completed"}}
-RERUN
-{"type": "item.completed", "item": {"id": "item_4", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "completed"}}
-{"type": "item.started", "item": {"id": "item_6", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "in_progress"}}
-{"type": "item.started", "item": {"id": "item_7", "type": "sub_agent_activity", "kind": "completed"}}
-{"type": "item.completed", "item": {"id": "item_7", "type": "sub_agent_activity", "kind": "completed"}}
-{"type": "item.completed", "item": {"id": "item_6", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "completed"}}
-{"type": "item.completed", "item": {"id": "item_8", "type": "agent_message", "text": "alpha.txt = 20195, beta.txt = 21588", "phase": "final_answer"}}
-{"type": "turn.completed", "usage": {"input_tokens": 83198, "cached_input_tokens": 77478, "cache_write_input_tokens": 0, "output_tokens": 197, "reasoning_output_tokens": 0}}"#;
-    let rerun = r#"{"type": "item.started", "item": {"id": "item_5b", "type": "sub_agent_activity", "kind": "interacted"}}
-{"type": "item.completed", "item": {"id": "item_5b", "type": "sub_agent_activity", "kind": "interacted"}}
-"#;
-    for (inserted, expected) in [("", "completed"), (rerun, "cancelled")] {
+    let recorded = recorded_teams()["codex"]["stream"]
+        .as_array()
+        .expect("codex stream")
+        .clone();
+    let interacted = json!({"id": "item_5b", "type": "sub_agent_activity", "kind": "interacted"});
+    let rerun = ["item.started", "item.completed"]
+        .map(|stage| json!({"type": stage, "item": interacted}))
+        .to_vec();
+    for (inserted, expected) in [(Vec::new(), "completed"), (rerun, "cancelled")] {
         let root = unique_temp_dir(&format!("c51-codex-exec-{expected}"));
-        let stream = recorded.replace("RERUN\n", inserted);
+        let waited = recorded
+            .iter()
+            .position(|row| row["type"] == "item.completed" && row["item"]["id"] == "item_4")
+            .expect("first wait");
+        let mut stream = recorded.clone();
+        stream.splice(waited..waited, inserted);
+        let stream = as_lines(&stream);
         let cli = root.join("fake-codex-exec");
         write_executable(
             &cli,
@@ -1414,8 +1682,8 @@ RERUN
             }
         }
         let want = [
-            "01a2cf78-884d-7341-be24-681459ef837e",
-            "01a2cf78-9195-7932-8708-986810a10d55",
+            "01a2cf78-884d-7341-8000-000000000008",
+            "01a2cf78-9195-7932-8000-000000000009",
         ]
         .map(|child| (child.to_string(), expected.to_string()));
         assert_eq!(delivered, want);
@@ -1558,6 +1826,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"D
                 .as_array()
                 .expect("items")
                 .iter()
+                .filter(|entry| entry["turnId"] == snap["turns"][0]["id"])
                 .map(|entry| &entry["item"])
                 .filter(|item| item["kind"] == "subagent")
                 .cloned()
@@ -1916,4 +2185,202 @@ printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"
     assert!(tested >= 2);
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recorded_teams_become_the_same_cards_for_every_provider() {
+    let secret = "sk-ant-api03-secretTokenValue0123456789abcdefghijklmnopqrstuvwxyz";
+    let long_report = format!("key {secret} {}", "found one more end mark. ".repeat(40));
+    let recorded: Value = serde_json::from_str(&recorded_teams().to_string().replace(
+        "[done] Finished reading red1.txt",
+        &format!("[done] {long_report}Finished reading red1.txt"),
+    ))
+    .expect("recording with a long report");
+    let agy_model = "gemini-4-neon-high";
+    for (provider, recording, expected) in [
+        (
+            "agy",
+            "agy",
+            [
+                ("red", agy_model, Some(73_353), "RED-23"),
+                ("blue", agy_model, Some(73_660), "BLUE-23"),
+            ],
+        ),
+        (
+            "codex",
+            "codex",
+            [
+                ("alpha", "gpt-6.3-astra", Some(35_564), "20195"),
+                ("beta", "gpt-6.3-astra", Some(35_765), "21588"),
+            ],
+        ),
+        (
+            "claude",
+            "claude",
+            [
+                ("alpha.txt", "claude-sonnet-5-6", Some(47_057), "20195"),
+                ("beta.txt", "claude-sonnet-5-6", Some(47_230), "22368"),
+            ],
+        ),
+        (
+            "claude",
+            "claude_agents",
+            [
+                ("red", "claude-opus-5-6", Some(34_406), "1394"),
+                ("blue", "claude-opus-5-6", Some(34_497), "1433"),
+            ],
+        ),
+        (
+            "grok",
+            "grok",
+            [
+                ("Sum alpha.txt values", "grok-4.7-high", None, "20195"),
+                ("Sum beta.txt values", "grok-4.7-high", None, "21588"),
+            ],
+        ),
+    ] {
+        let team = RecordedTeam::start(
+            provider,
+            &recorded[recording],
+            "/swarm replay the recording",
+            &[],
+        )
+        .await;
+        if provider == "agy" {
+            let waits_for_its_turn = |snap: &Value| {
+                let cards = team_cards(snap);
+                let card = |name: &str| cards.iter().find(|card| card["description"] == name);
+                card("red").is_some_and(|red| red["waiting"] == "turn")
+                    && card("blue").is_some_and(|blue| blue["status"] == "in_progress")
+            };
+            let snap = team.wait_until(waits_for_its_turn).await;
+            for card in team_cards(&snap) {
+                assert_eq!(card["status"], "in_progress", "{card}");
+                assert_eq!(card["waiting"].is_null(), card["description"] == "blue");
+            }
+            fs::write(team.root.join("bin/release"), "").expect("release");
+        }
+        let snap = team.turn_end(1).await;
+        assert_eq!(
+            snap["turns"][0]["status"], "completed",
+            "{provider}: {snap}"
+        );
+        let cards = team_cards(&snap);
+        assert_eq!(cards.len(), expected.len(), "{provider}: {cards:?}");
+        for (name, model, tokens, answer) in expected {
+            let card = cards
+                .iter()
+                .find(|card| card["description"] == name)
+                .unwrap_or_else(|| panic!("{provider}: no card for {name}: {cards:?}"));
+            assert_eq!(card["status"], "completed", "{provider}: {card}");
+            assert_eq!(card["model"], model, "{provider}: {card}");
+            assert_eq!(card["stats"]["totalTokens"].as_u64(), tokens, "{card}");
+            assert!(card["waiting"].is_null() && card["unconfirmed"].is_null());
+            assert!(!card.to_string().contains(&*team.root.to_string_lossy()));
+            let summary = card["summary"].as_str().expect("summary");
+            assert!(summary.chars().count() <= 241, "{provider}: {summary}");
+
+            let (status, original) = team.original(card).await;
+            assert_eq!(status, StatusCode::OK, "{provider}: {original}");
+            let text = original["text"].as_str().expect("original text");
+            assert!(text.contains(answer), "{provider}: {text}");
+            assert!(!text.contains(secret), "{provider}: {text}");
+            let cut = recording == "agy" && name == "red";
+            assert_eq!(summary.contains(answer), !cut, "{recording}: {summary}");
+            assert!(!cut || text.chars().count() > 900, "{text}");
+        }
+        if provider == "agy" {
+            let stored = fs::read(team.root.join("data/agentflow.db")).expect("database");
+            let log = fs::read(team.root.join("data/agentflow.db-wal")).unwrap_or_default();
+            for kept in [&stored, &log] {
+                let kept = String::from_utf8_lossy(kept);
+                assert!(!kept.contains(secret));
+                assert!(!kept.contains(&"found one more end mark. ".repeat(12)));
+            }
+            fs::remove_dir_all(team.root.join(".gemini")).expect("drop the records");
+            let (status, gone) = team.original(&cards[0]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+            assert_eq!(gone["error"]["code"], "output_gone", "{gone}");
+        }
+        team.stop().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agy_team_never_looks_finished_when_it_was_empty_stopped_or_unreadable() {
+    let row =
+        |name: &str, status: &str, unconfirmed| (name.to_string(), status.to_string(), unconfirmed);
+    let recorded = &recorded_teams()["agy"];
+
+    let empty = RecordedTeam::start("agy", recorded, "/swarm nobody comes", &[]).await;
+    let snap = empty.turn_end(1).await;
+    assert_eq!(snap["turns"][0]["status"], "failed", "{snap}");
+    let error = &snap["turns"][0]["error"];
+    assert_eq!(error["code"], "team_without_members", "{snap}");
+    assert_eq!(error["message"], "팀원 없이 끝났어요.", "{snap}");
+    assert!(
+        snap["items"].to_string().contains("leader answer"),
+        "{snap}"
+    );
+    assert!(team_cards(&snap).is_empty(), "{snap}");
+    empty.stop().await;
+
+    let broken = RecordedTeam::start("agy", recorded, "/swarm broken record", &[]).await;
+    let mut seen = names_and_states(&broken.turn_end(1).await);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            row("blue", "cancelled", true),
+            row("red", "completed", false)
+        ]
+    );
+    broken.stop().await;
+
+    let stopped = RecordedTeam::start("agy", recorded, "/swarm stop me", &[]).await;
+    stopped.wait_until(|snap| team_cards(snap).len() == 2).await;
+    let path = format!("/api/sessions/{}/interrupt", stopped.sid);
+    let (status, _) = http_req(stopped.port, Method::POST, &path, Some(json!({})))
+        .await
+        .expect("interrupt");
+    assert_eq!(status, StatusCode::OK);
+    let after_stop = team_cards(&stopped.turn_end(1).await);
+    assert_eq!(after_stop.len(), 2);
+    for card in &after_stop {
+        assert_eq!(card["status"], "cancelled", "{card}");
+        assert!(card["unconfirmed"].is_null(), "{card}");
+    }
+    let path = format!("/api/sessions/{}/messages", stopped.sid);
+    let (status, _) = http_req(
+        stopped.port,
+        Method::POST,
+        &path,
+        Some(json!({"text": "thanks"})),
+    )
+    .await
+    .expect("next message");
+    assert!(status.is_success());
+    let snap = stopped.turn_end(2).await;
+    assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
+    assert_eq!(team_cards(&snap), after_stop);
+    stopped.stop().await;
+
+    let off = [("AFDESK_B_OFF", "1")];
+    let off = RecordedTeam::start("agy", recorded, "/swarm broken record", &off).await;
+    let snap = off.turn_end(1).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(team_cards(&snap).is_empty(), "{snap}");
+    let (_, desk) = http_req(off.port, Method::GET, "/api/snapshot", None)
+        .await
+        .expect("desk snapshot");
+    for providers in [&desk["providers"], &desk["runner"]["providers"]] {
+        let agy = providers
+            .as_array()
+            .and_then(|all| all.iter().find(|provider| provider["id"] == "agy"))
+            .unwrap_or_else(|| panic!("no agy in {providers}"));
+        assert_eq!(agy["capabilities"]["liveSubagentStream"], false, "{agy}");
+    }
+    off.stop().await;
 }

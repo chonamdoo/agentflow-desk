@@ -203,9 +203,35 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
 pub type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
 pub type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoAnswerReason {
+    Empty,
+    Denied,
+    NoTeammates,
+}
+
+impl NoAnswerReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Empty => "empty_cli_response",
+            Self::Denied => "tool_denied",
+            Self::NoTeammates => "team_without_members",
+        }
+    }
+
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Empty => "모델이 답변을 반환하지 않았습니다.",
+            Self::Denied => "명령이 거절되어 멈췄어요.",
+            Self::NoTeammates => "팀원 없이 끝났어요.",
+        }
+    }
+}
+
 pub struct ProviderCliOutput {
     pub parsed: ParsedCliOutput,
     pub machine_fallback: bool,
+    pub no_answer: NoAnswerReason,
     pub usage: Option<CliUsageSnapshot>,
     pub routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
     pub observed_account_identity: Option<crate::agy_account::AgyAccountIdentity>,

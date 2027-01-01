@@ -1285,7 +1285,7 @@ async fn timeout_expires_and_fails_closed_for_both_claude_and_agy_w6() {
 }
 
 #[tokio::test]
-async fn agy_supervised_silent_reject_completes_only_for_explicit_denial() {
+async fn agy_turn_that_ends_silently_after_a_denial_fails_and_says_why() {
     for (explicit, invalid_followup) in [(true, false), (false, false), (true, true)] {
         let stage = temp_dir("agy-silent-reject-stage");
         let marker = stage.join("did-write");
@@ -1331,20 +1331,14 @@ async fn agy_supervised_silent_reject_completes_only_for_explicit_denial() {
         let _ = fs::remove_dir_all(&stage);
         assert!(!wrote, "a rejected write must never execute");
         let turn = &snap["turns"][0];
-        if explicit && !invalid_followup {
-            assert_eq!(turn["status"], "completed", "{snap}");
-            assert!(turn["error"].is_null(), "{snap}");
-            assert!(
-                snap["items"].as_array().unwrap().iter().any(|row| {
-                    row["item"]["kind"] == "assistant_message"
-                        && row["item"]["text"] == "도구 사용이 거부되어 멈췄습니다."
-                }),
-                "{snap}"
-            );
+        let error = if explicit {
+            ("tool_denied", "명령이 거절되어 멈췄어요.")
         } else {
-            assert_eq!(turn["status"], "failed", "{snap}");
-            assert_eq!(turn["error"]["code"], "empty_cli_response", "{snap}");
-        }
+            ("empty_cli_response", "모델이 답변을 반환하지 않았습니다.")
+        };
+        assert_eq!(turn["status"], "failed", "{snap}");
+        assert_eq!(turn["error"]["code"], error.0, "{snap}");
+        assert_eq!(turn["error"]["message"], error.1, "{snap}");
     }
 }
 
@@ -1607,7 +1601,8 @@ async fn agy_acp_shows_parallel_approvals_and_answers_each_request_while_progres
         StatusCode::OK
     );
     let snap = fx.wait_turn_done(&sid).await;
-    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert_eq!(snap["turns"][0]["status"], "failed", "{snap}");
+    assert_eq!(snap["turns"][0]["error"]["code"], "tool_denied", "{snap}");
     wait_acp_replies(&stage, &["202:reject-202", "201:allow-201"]).await;
 
     fx.finish().await;

@@ -37,16 +37,21 @@ use crate::cli_output::{
     summarize_tool_input, text_indicates_rate_limit,
 };
 use crate::cli_turn_types::{
-    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
-    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, NoAnswerReason,
+    ParsedCliOutput, ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
     pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::acp_tool_calls::AcpToolCallReader;
+use crate::providers::agy_team::{
+    APP_DATA_DIR_FLAG, AgyTeam, GEMINI_DIR_FLAG, KeptRecords, TeamEnd, brain_dir,
+};
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 pub use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::drivers::{append_capped_chunk, finalize_capped_stream_bytes};
+use crate::providers::live_progress::NormalizedProgressEvent;
 use crate::providers::login_dirs::LoginDirs;
+use crate::providers::team_records::TEAM_POLL_INTERVAL;
 use crate::providers::{
     ExternalMcpAttachment, ModelOrchestrationQuery, ObservedNativeOrchestrationSignal,
     OrchestrationTransport, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
@@ -93,8 +98,6 @@ const SESSION_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
-const GEMINI_DIR_FLAG: &str = "--gemini-dir";
-const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
 const PLAN_MODE_ID: &str = "plan";
 const DEFAULT_MODE_ID: &str = "default";
 const SUPERVISED_SAFE_MODE_IDS: [&str; 1] = [DEFAULT_MODE_ID];
@@ -1942,6 +1945,13 @@ fn escape_bare_slash_tokens(text: &str) -> String {
     out
 }
 
+fn user_words(prompt: &str) -> &str {
+    let words = prompt
+        .rsplit_once("\n[User Message]\n")
+        .map_or(prompt, |(_, words)| words);
+    words.strip_prefix(USER_MESSAGE_MARKER).unwrap_or(words)
+}
+
 pub fn guard_non_user_slash_commands(prompt: &str) -> String {
     if prompt.starts_with(USER_MESSAGE_MARKER) {
         return prompt.to_string();
@@ -2173,7 +2183,30 @@ fn is_teammate_tool_call(tool_call_id: &str) -> bool {
         .is_some_and(|(conversation, _)| uuid::Uuid::parse_str(conversation).is_ok())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastPermission {
+    Open,
+    Denied,
+}
+
+enum TeamWatch {
+    Off,
+    Ready {
+        brain: PathBuf,
+        kept: Option<KeptRecords>,
+        tx: tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
+    },
+    Watching(AgyTeam),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskedFor {
+    Answer,
+    Team,
+}
+
 struct TurnState<F> {
+    asked_for: AskedFor,
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
     cwd: Option<PathBuf>,
@@ -2190,7 +2223,8 @@ struct TurnState<F> {
     fallback_todo_mcp: Option<crate::providers::FallbackTodoMcpAttachment>,
     secret_request_mcp: Option<crate::providers::SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
-    last_permission_denied_by_user: bool,
+    last_permission: LastPermission,
+    team: TeamWatch,
     permission_rpcs: Vec<(Value, PermissionRpcState)>,
     waiting_approvals: FuturesUnordered<ApprovalWait>,
     waiting_tool_calls: Vec<WaitingToolCall>,
@@ -2247,6 +2281,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     ) -> Self {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
         Self {
+            asked_for: AskedFor::Answer,
             tool_profile,
             permission_policy: default_policy_for_profile(tool_profile),
             cwd: None,
@@ -2263,7 +2298,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             fallback_todo_mcp: None,
             secret_request_mcp: None,
             tool_approval: None,
-            last_permission_denied_by_user: false,
+            last_permission: LastPermission::Open,
+            team: TeamWatch::Off,
             permission_rpcs: Vec::new(),
             waiting_approvals: FuturesUnordered::new(),
             waiting_tool_calls: Vec::new(),
@@ -2943,7 +2979,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && self.capture_updates
             && self.matches_active_session(params);
         if supervised_request {
-            self.last_permission_denied_by_user = false;
+            self.last_permission = LastPermission::Open;
         }
         if supervised_request
             && !self.touches_closed_login_dir(params)
@@ -3021,7 +3057,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if matches!(settled.verdict, ToolApprovalVerdict::DeniedByUser { .. })
             && outcome["outcome"] == "selected"
         {
-            self.last_permission_denied_by_user = true;
+            self.last_permission = LastPermission::Denied;
         }
         permission_reply(&settled.request_id, &outcome)
     }
@@ -3149,6 +3185,56 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             }
             _ => {}
         }
+    }
+
+    fn note_rejection(&mut self, params: &Value, reply: &str) {
+        let chosen = serde_json::from_str::<Value>(reply)
+            .ok()
+            .and_then(|reply| reply.pointer("/result/outcome/optionId").cloned());
+        let rejects = params["options"].as_array().is_some_and(|options| {
+            options.iter().any(|option| {
+                Some(&option["optionId"]) == chosen.as_ref()
+                    && option["kind"]
+                        .as_str()
+                        .is_some_and(|kind| kind.starts_with("reject"))
+            })
+        });
+        self.last_permission = if rejects {
+            LastPermission::Denied
+        } else {
+            LastPermission::Open
+        };
+    }
+
+    fn watch_team(&mut self, lead: &str) {
+        self.team = match std::mem::replace(&mut self.team, TeamWatch::Off) {
+            TeamWatch::Ready { brain, kept, tx } => {
+                AgyTeam::begin(&brain, kept, lead, tx).map_or(TeamWatch::Off, TeamWatch::Watching)
+            }
+            other => other,
+        };
+    }
+
+    fn poll_team(&mut self) {
+        if let TeamWatch::Watching(team) = &mut self.team {
+            let awaiting_approval = self
+                .waiting_tool_calls
+                .iter()
+                .filter_map(|waiting| waiting.tool_call_id.split_once(':'))
+                .map(|(conversation, _)| conversation.to_string())
+                .collect();
+            team.poll(&awaiting_approval);
+        }
+    }
+
+    fn end_team(&mut self, end: TeamEnd) {
+        if let TeamWatch::Watching(team) = &mut self.team {
+            team.end(end);
+        }
+    }
+
+    fn team_had_no_teammates(&self) -> bool {
+        matches!(&self.team, TeamWatch::Watching(team) if team.has_no_teammates())
     }
 
     fn close_approval_the_cli_gave_up(&mut self, update: &Value) {
@@ -3390,13 +3476,19 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     )));
                 }
                 let usage = self.usage_snapshot();
-                let silent_denial = !self.text_has_content
+                let no_answer = if !self.text_has_content
                     && stop_reason == "end_turn"
-                    && self.last_permission_denied_by_user;
-                let machine_fallback = !self.text_has_content && !silent_denial;
-                let text = if silent_denial {
-                    "도구 사용이 거부되어 멈췄습니다.".to_string()
-                } else if machine_fallback {
+                    && self.last_permission == LastPermission::Denied
+                {
+                    NoAnswerReason::Denied
+                } else if self.asked_for == AskedFor::Team && self.team_had_no_teammates() {
+                    NoAnswerReason::NoTeammates
+                } else {
+                    NoAnswerReason::Empty
+                };
+                let machine_fallback =
+                    !self.text_has_content || no_answer == NoAnswerReason::NoTeammates;
+                let text = if machine_fallback {
                     String::new()
                 } else {
                     self.answer_text()
@@ -3408,6 +3500,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                         tool_events: self.tool_events,
                     },
                     machine_fallback,
+                    no_answer,
                     usage,
                     routing_call: None,
                     observed_account_identity: None,
@@ -3648,9 +3741,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
     ) -> Result<Value, AcpFailure> {
         let inactivity_limit = crate::cli_output::inactivity_timeout_duration();
         let mut last_activity = tokio::time::Instant::now();
+        let mut next_team_poll = last_activity + TEAM_POLL_INTERVAL;
         loop {
             let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());
             let waiting_for_user = !state.waiting_approvals.is_empty();
+            let watches_team = matches!(state.team, TeamWatch::Watching(_));
             if remaining.is_zero() && !waiting_for_user {
                 return Err(AcpFailure::Protocol(format!(
                     "Antigravity 응답이 {}초 동안 출력 없이 멈췄습니다",
@@ -3675,6 +3770,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 }
                 _ = self.heartbeat.tick() => {
                     state.emit_heartbeat();
+                    continue;
+                }
+                _ = tokio::time::sleep_until(next_team_poll), if watches_team => {
+                    state.poll_team();
+                    next_team_poll = tokio::time::Instant::now() + TEAM_POLL_INTERVAL;
                     continue;
                 }
                 _ = tokio::time::sleep(remaining), if !waiting_for_user => {
@@ -3711,6 +3811,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                             continue;
                         };
                         if is_permission {
+                            state.note_rejection(&incoming_params, &reply);
                             self.write_permission_reply(state, request_id, &reply)
                                 .await?;
                         } else {
@@ -5012,6 +5113,7 @@ where
         "prompt": prompt_blocks,
     });
     state.capture_updates = true;
+    state.watch_team(&opened.session_id);
     let result = match conn.send_request("session/prompt", prompt_params).await {
         Ok(prompt_id) => {
             state.prompt_dispatched = true;
@@ -6142,6 +6244,8 @@ where
         }
     }
     let child_home = child_home(&command, request.clear_inherited_env);
+    let team_brain = brain_dir(command.as_std().get_args(), child_home.as_deref())
+        .filter(|_| !crate::mcp_schema_compat::is_class_b_off());
     let reap_grace = pgid_reap_grace_duration();
     let AcpProcess {
         mut child,
@@ -6188,7 +6292,27 @@ where
     state.has_web_url = request.plan.web_url;
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
+    if SupportedProvider::Agy
+        .descriptor()
+        .team
+        .is_command(user_words(&effective_plan.prompt))
+    {
+        state.asked_for = AskedFor::Team;
+    }
     if let Some(live) = request.live_progress {
+        if let Some(brain) = team_brain {
+            state.team = TeamWatch::Ready {
+                brain,
+                kept: request
+                    .sandbox_host
+                    .and_then(|host| host.data_dir.as_deref())
+                    .map(|data| KeptRecords {
+                        home: crate::agy_account::resolve_user_home_dir(data),
+                        data: data.to_path_buf(),
+                    }),
+                tx: live.tx.clone(),
+            };
+        }
         state.tool_call_reader = Some(AcpToolCallReader::new(live.tx.clone()));
         state.todo_reader = Some(AcpTodoReader::new(live.tx));
     }
@@ -6290,12 +6414,24 @@ where
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
             crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
+            state.end_team(if stop_reason == "cancelled" {
+                TeamEnd::TurnStopped
+            } else {
+                TeamEnd::TurnFinished
+            });
             let routing_call = state
                 .routing
                 .as_mut()
                 .and_then(|routing| routing.decision.take());
             let observed_identity = state.observed_identity.clone();
+            let said = state.answer_text();
             let mut output = state.finish(&stop_reason, disabled_providers)?;
+            if output.no_answer == NoAnswerReason::NoTeammates
+                && !said.trim().is_empty()
+                && let Some(tracker) = request.cli_process_tracker.as_ref()
+            {
+                tracker.keep_unfinished_answer(said).await;
+            }
             output.observed_account_identity = observed_identity.clone();
             if let Some(sid) = output.parsed.resume_token.as_deref() {
                 connection_binding.identity = observed_identity;
@@ -6348,6 +6484,7 @@ where
             settle_child(&mut child, child_pgid, reap_grace).await;
             pgid_guard.disarm();
             crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
+            state.end_team(TeamEnd::TurnStopped);
             let stderr = collect_stderr(stderr_task).await;
             let raw_desc = failure.describe(&stderr);
             let attributed = state
@@ -6376,6 +6513,7 @@ where
             });
             pgid_guard.disarm();
             crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
+            state.end_team(TeamEnd::TurnStopped);
             let message = match cancel_permission_detail {
                 Some(detail) => format!("Antigravity 응답이 취소되었습니다. ({detail})"),
                 None => "Antigravity 응답이 취소되었습니다.".to_string(),
@@ -6389,6 +6527,7 @@ where
             });
             pgid_guard.disarm();
             crate::providers::drivers::clear_spawned_cli_process_if_gone(tracked_process).await;
+            state.end_team(TeamEnd::TurnStopped);
             let message = match cancel_permission_detail {
                 Some(detail) => format!(
                     "Antigravity 응답이 {}초 안에 끝나지 않았습니다 ({detail})",

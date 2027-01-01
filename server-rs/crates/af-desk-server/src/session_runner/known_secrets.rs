@@ -45,15 +45,20 @@ impl KnownSecrets {
         data_dir: &Path,
         transport: &TurnTransport,
     ) -> Self {
-        let mut known = Self {
-            static_values: Vec::new(),
-            live_values: Some(state.env.runtime_secrets_handle()),
-        };
+        let mut known = Self::stored(state, data_dir).await;
         let (TurnTransport::OneShotCli { spawn, .. } | TurnTransport::AcpSession { spawn, .. }) =
             transport;
         for (name, value) in &spawn.env {
             known.add_env(name, value);
         }
+        known
+    }
+
+    pub(super) async fn stored(state: &SessionRuntimeState, data_dir: &Path) -> Self {
+        let mut known = Self {
+            static_values: Vec::new(),
+            live_values: Some(state.env.runtime_secrets_handle()),
+        };
         for (name, value) in std::env::vars_os() {
             if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {
                 known.add_env(name, value);

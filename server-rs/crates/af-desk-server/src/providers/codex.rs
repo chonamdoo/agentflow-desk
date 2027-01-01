@@ -437,6 +437,7 @@ impl ProviderAdapter for CodexAdapter {
             blocked_files: &["auth.json"],
             editable_files: &[],
         }),
+        team: crate::providers::codex_team::TEAM,
         login_store: None,
         login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
         account_env: AccountEnvSpec {

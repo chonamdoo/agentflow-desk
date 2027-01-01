@@ -69,9 +69,10 @@ use crate::providers::drivers::{
     run_turn_with_live_progress_and_control,
 };
 use crate::providers::live_progress::{
-    NormalizedItemStatus, NormalizedProgressEvent, NormalizedSubagentStats, NormalizedTodoEntry,
+    NormalizedProgressEvent, NormalizedSubagentStats, NormalizedTodoEntry, SubagentState,
     parse_persisted_todo_entries,
 };
+use crate::providers::team_records::{LiveTeamRecords, TeamRecordRef};
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ResolvedPermission,
     StreamDialect, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
@@ -9852,6 +9853,16 @@ async fn run_gated_session_turn_attempt(
         authorized_estop_epoch: ctx.authorized_estop_epoch,
         seed_entries: initial_todos.clone(),
     });
+    let team_records = SupportedProvider::from_id(ctx.provider_label)
+        .ok()
+        .and_then(|provider| {
+            LiveTeamRecords::for_turn(
+                provider.descriptor(),
+                &transport.account_runtime_env(),
+                &resolve_turn_home_dir(&ctx.state.env, ctx.data_dir),
+                ctx.data_dir,
+            )
+        });
     let (live_progress_tx, live_progress_handle, handled) =
         spawn_live_progress_consumer(LiveProgressConsumerCfg {
             db: Arc::clone(ctx.db),
@@ -9862,6 +9873,7 @@ async fn run_gated_session_turn_attempt(
             tool_calls,
             live_control: live_subagent_control,
             todo_plan_config,
+            team_records,
         });
     let expected_session_identity = match transport {
         TurnTransport::AcpSession { plan, .. } => {
@@ -10153,6 +10165,7 @@ fn parse_persisted_subagent_stats(val: &Value) -> Option<NormalizedSubagentStats
 async fn load_existing_live_subagent_state(
     db: &Arc<DeskDb>,
     session_id: &str,
+    turn_id: &str,
     child_thread_id: &str,
 ) -> Result<Option<LiveSubagentState>, DbError> {
     use af_desk_db::rusqlite::{OptionalExtension, params};
@@ -10165,6 +10178,7 @@ async fn load_existing_live_subagent_state(
     }
 
     let sid = session_id.to_string();
+    let trid = turn_id.to_string();
     let cid = child_thread_id.to_string();
     run_db(db, move |d| {
         d.with_conn(|conn| {
@@ -10200,9 +10214,10 @@ async fn load_existing_live_subagent_state(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((item_thread_id, owner_turn_id, existing_status, raw_data)) = item_row else {
+            let Some((item_thread_id, item_turn_id, existing_status, raw_data)) = item_row else {
                 return Ok(None);
             };
+            let is_this_turn = item_turn_id == trid;
             let parsed_item = serde_json::from_str::<Value>(&raw_data).ok();
             let agent_type = parsed_item
                 .as_ref()
@@ -10214,6 +10229,30 @@ async fn load_existing_live_subagent_state(
                 .and_then(|v| v.get("description").and_then(Value::as_str))
                 .map(ToString::to_string)
                 .or(thread_title);
+            let model = parsed_item
+                .as_ref()
+                .and_then(|v| v.get("model").and_then(Value::as_str))
+                .map(ToString::to_string);
+            if !is_this_turn {
+                return Ok(Some(LiveSubagentState {
+                    item_id: live_subagent_item_id(&trid, &cid),
+                    child_thread_id: cid,
+                    parent_thread_id: parent_thread_id.unwrap_or(item_thread_id),
+                    agent_type,
+                    description,
+                    model,
+                    record: None,
+                    summary: None,
+                    stats: None,
+                    phase: LiveSubagentPhase::EarlierTurn,
+                    thread_started: false,
+                    control_handle_registered: false,
+                    last_item_json: None,
+                }));
+            }
+            let record = parsed_item
+                .as_ref()
+                .and_then(|v| TeamRecordRef::from_wire_json(v.get("result")?));
             let summary = parsed_item
                 .as_ref()
                 .and_then(|v| v.get("summary").and_then(Value::as_str))
@@ -10224,14 +10263,19 @@ async fn load_existing_live_subagent_state(
                 .and_then(parse_persisted_subagent_stats);
             Ok(Some(LiveSubagentState {
                 item_id: parent_item_id,
-                owner_turn_id,
                 child_thread_id: cid,
                 parent_thread_id: parent_thread_id.unwrap_or(item_thread_id),
                 agent_type,
                 description,
+                model,
+                record,
                 summary,
                 stats,
-                terminal: is_terminal_item_status_str(&existing_status),
+                phase: if is_terminal_item_status_str(&existing_status) {
+                    LiveSubagentPhase::Ended
+                } else {
+                    LiveSubagentPhase::Open
+                },
                 thread_started: true,
                 control_handle_registered: false,
                 last_item_json: parsed_item,
@@ -10313,6 +10357,18 @@ fn build_live_subagent_control(
 
 const MAX_SUBAGENT_TEXT_CHARS: usize = 240;
 
+pub async fn hide_stored_secrets(
+    state: Option<&SessionRuntimeState>,
+    data_dir: &Path,
+    text: &str,
+) -> String {
+    let known_secrets = match state {
+        Some(state) => KnownSecrets::stored(state, data_dir).await,
+        None => KnownSecrets::default(),
+    };
+    af_redact::redact_sensitive_text_untruncated(&known_secrets.hide(text))
+}
+
 fn sanitize_subagent_text(known_secrets: &KnownSecrets, raw: &str) -> Option<String> {
     let redacted = redact_text(known_secrets, raw);
     let cleaned = strip_untrusted_control_and_bidi_chars(&redacted, false);
@@ -10362,7 +10418,7 @@ fn sanitize_subagent_text(known_secrets: &KnownSecrets, raw: &str) -> Option<Str
 
 fn build_subagent_item_json(
     entry: &mut LiveSubagentState,
-    status: NormalizedItemStatus,
+    state: SubagentState,
     incoming_description: Option<&str>,
     incoming_summary: Option<&str>,
     known_secrets: &KnownSecrets,
@@ -10377,7 +10433,7 @@ fn build_subagent_item_json(
             .as_deref()
             .and_then(|raw| sanitize_subagent_text(known_secrets, raw));
     }
-    if status.is_terminal()
+    if state.is_terminal()
         && let Some(sum) =
             incoming_summary.and_then(|raw| sanitize_subagent_text(known_secrets, raw))
     {
@@ -10393,14 +10449,33 @@ fn build_subagent_item_json(
     item_obj.insert("kind".to_string(), Value::String("subagent".to_string()));
     item_obj.insert(
         "status".to_string(),
-        Value::String(status.as_str().to_string()),
+        Value::String(state.item_status().as_str().to_string()),
     );
+    match state {
+        SubagentState::Waiting(wait) => {
+            item_obj.insert("waiting".to_string(), json!(wait.as_str()));
+        }
+        SubagentState::Unconfirmed => {
+            item_obj.insert("unconfirmed".to_string(), json!(true));
+        }
+        SubagentState::Working
+        | SubagentState::Completed
+        | SubagentState::Failed
+        | SubagentState::Declined
+        | SubagentState::Cancelled => {}
+    }
     item_obj.insert(
         "childThreadId".to_string(),
         Value::String(entry.child_thread_id.clone()),
     );
     if let Some(at) = &entry.agent_type {
         item_obj.insert("agentType".to_string(), Value::String(at.clone()));
+    }
+    if let Some(model) = &entry.model {
+        item_obj.insert("model".to_string(), Value::String(model.clone()));
+    }
+    if let Some(record) = &entry.record {
+        item_obj.insert("result".to_string(), record.to_wire_json());
     }
     if let Some(desc) = &entry.description {
         item_obj.insert("description".to_string(), Value::String(desc.clone()));
@@ -10423,16 +10498,24 @@ struct LiveTodoState {
     terminal: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveSubagentPhase {
+    EarlierTurn,
+    Open,
+    Ended,
+}
+
 struct LiveSubagentState {
     item_id: String,
-    owner_turn_id: String,
     child_thread_id: String,
     parent_thread_id: String,
     agent_type: Option<String>,
     description: Option<String>,
     summary: Option<String>,
+    model: Option<String>,
+    record: Option<TeamRecordRef>,
     stats: Option<NormalizedSubagentStats>,
-    terminal: bool,
+    phase: LiveSubagentPhase,
     thread_started: bool,
     control_handle_registered: bool,
     last_item_json: Option<Value>,
@@ -10742,6 +10825,7 @@ impl LiveTurnProgressProjector {
                 summary,
                 stats,
                 claude_stop_task_id,
+                member,
             } => {
                 let child_thread_id =
                     live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, &child_id);
@@ -10751,6 +10835,7 @@ impl LiveTurnProgressProjector {
                     let restored = match load_existing_live_subagent_state(
                         db,
                         &self.session_id,
+                        &self.turn_id,
                         &child_thread_id,
                     )
                     .await
@@ -10764,14 +10849,15 @@ impl LiveTurnProgressProjector {
                     };
                     let initial_state = restored.unwrap_or_else(|| LiveSubagentState {
                         item_id: live_subagent_item_id(&self.turn_id, &child_thread_id),
-                        owner_turn_id: self.turn_id.clone(),
                         child_thread_id: child_thread_id.clone(),
                         parent_thread_id: resolved_parent_thread_id.clone(),
                         agent_type: None,
                         description: None,
+                        model: None,
+                        record: None,
                         summary: None,
                         stats: None,
-                        terminal: false,
+                        phase: LiveSubagentPhase::Open,
                         thread_started: false,
                         control_handle_registered: false,
                         last_item_json: None,
@@ -10804,7 +10890,7 @@ impl LiveTurnProgressProjector {
                     };
                     if supported
                         && let Some(entry_ref) = self.subagents.get_mut(&child_thread_id)
-                        && !entry_ref.terminal
+                        && entry_ref.phase != LiveSubagentPhase::Ended
                     {
                         let registered = ctrl.coordinator.register_local_agent_handle(
                             crate::subagent_control::SubagentTargetBinding {
@@ -10830,8 +10916,13 @@ impl LiveTurnProgressProjector {
                 let Some(entry) = self.subagents.get_mut(&child_thread_id) else {
                     return;
                 };
-                if entry.terminal {
-                    return;
+                match (entry.phase, status) {
+                    (LiveSubagentPhase::Ended, _)
+                    | (
+                        LiveSubagentPhase::EarlierTurn,
+                        SubagentState::Cancelled | SubagentState::Unconfirmed,
+                    ) => return,
+                    (LiveSubagentPhase::EarlierTurn | LiveSubagentPhase::Open, _) => {}
                 }
                 if status.is_terminal()
                     && let Some(ctrl) = self.live_control.as_ref()
@@ -10845,6 +10936,14 @@ impl LiveTurnProgressProjector {
                 if let Some(st) = stats {
                     entry.stats = Some(st);
                 }
+                if let Some(model) = member
+                    .model
+                    .as_deref()
+                    .and_then(|raw| sanitize_subagent_text(known_secrets, raw))
+                {
+                    entry.model = Some(model);
+                }
+                entry.record = member.record.or(entry.record.take());
                 let item_json = build_subagent_item_json(
                     entry,
                     status,
@@ -10863,11 +10962,10 @@ impl LiveTurnProgressProjector {
 
                 let sid = self.session_id.clone();
                 let active_trid = self.turn_id.clone();
-                let item_trid = entry.owner_turn_id.clone();
                 let parent_tid = entry.parent_thread_id.clone();
                 let child_tid = entry.child_thread_id.clone();
                 let iid = entry.item_id.clone();
-                let item_status = status.as_str().to_string();
+                let item_status = status.item_status().as_str().to_string();
                 let is_terminal = status.is_terminal();
                 let update_existing_thread = effective_started && !emit_thread_started;
                 let thread_title = entry.description.clone();
@@ -10880,8 +10978,7 @@ impl LiveTurnProgressProjector {
                             session_id: &sid,
                             parent_thread_id: &parent_tid,
                             child_thread_id: &child_tid,
-                            active_turn_id: &active_trid,
-                            item_turn_id: &item_trid,
+                            turn_id: &active_trid,
                             item_id: &iid,
                             status: &item_status,
                             is_terminal,
@@ -10899,12 +10996,16 @@ impl LiveTurnProgressProjector {
                     Ok(LivePersistOutcome::Persisted) => {
                         report.persisted_count = report.persisted_count.saturating_add(1);
                         entry.thread_started = effective_started;
-                        entry.terminal = entry.terminal || status.is_terminal();
+                        entry.phase = if status.is_terminal() {
+                            LiveSubagentPhase::Ended
+                        } else {
+                            LiveSubagentPhase::Open
+                        };
                         entry.last_item_json = Some(item_json);
                         sync_db_events_and_notify(db, realtime).await;
                     }
                     Ok(LivePersistOutcome::SkippedImmutable) => {
-                        entry.terminal = true;
+                        entry.phase = LiveSubagentPhase::Ended;
                     }
                     Ok(LivePersistOutcome::SkippedDuplicate) => {}
                     Ok(LivePersistOutcome::TurnClosed) => {
@@ -11024,8 +11125,7 @@ struct PersistLiveSubagentParams<'a> {
     session_id: &'a str,
     parent_thread_id: &'a str,
     child_thread_id: &'a str,
-    active_turn_id: &'a str,
-    item_turn_id: &'a str,
+    turn_id: &'a str,
     item_id: &'a str,
     status: &'a str,
     is_terminal: bool,
@@ -11050,7 +11150,7 @@ fn persist_live_subagent_on_db(
         let turn_status: Option<String> = tx
             .query_row(
                 "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                params![p.session_id, p.active_turn_id],
+                params![p.session_id, p.turn_id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -11094,7 +11194,7 @@ fn persist_live_subagent_on_db(
                     p.session_id,
                     p.item_id,
                     p.parent_thread_id,
-                    p.item_turn_id,
+                    p.turn_id,
                     next_pos,
                     p.status,
                     data_json,
@@ -11115,7 +11215,7 @@ fn persist_live_subagent_on_db(
             "type": agent_type,
             "sessionId": p.session_id,
             "threadId": p.parent_thread_id,
-            "turnId": p.item_turn_id,
+            "turnId": p.turn_id,
             "item": p.item_json,
         }))?;
         tx.execute(
@@ -11125,8 +11225,13 @@ fn persist_live_subagent_on_db(
 
         if p.emit_thread_started {
             let inserted_rows = tx.execute(
-                "INSERT OR IGNORE INTO threads (session_id, id, parent_thread_id, parent_item_id, title, agent_type, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, title, agent_type, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(session_id, id) DO UPDATE SET \
+                     parent_item_id = excluded.parent_item_id, \
+                     title = COALESCE(excluded.title, threads.title), \
+                     agent_type = COALESCE(excluded.agent_type, threads.agent_type) \
+                 WHERE threads.parent_item_id IS NOT NULL",
                 params![
                     p.session_id,
                     p.child_thread_id,
@@ -11181,7 +11286,7 @@ fn persist_live_subagent_on_db(
     })
 }
 
-async fn finalize_open_todo_items_for_turn(
+async fn finalize_open_progress_items_for_turn(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     session_id: &str,
@@ -11205,14 +11310,14 @@ async fn finalize_open_todo_items_for_turn(
             if !matches!(turn_status.as_deref(), Some("running" | "starting")) {
                 return Ok(false);
             }
-            let open_rows: Vec<(String, String, String)> = {
+            let open_rows: Vec<(String, String, String, String)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, thread_id, data FROM items \
-                     WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'todo_list' AND status = 'in_progress' \
+                    "SELECT id, thread_id, data, kind FROM items \
+                     WHERE session_id = ?1 AND turn_id = ?2 AND kind IN ('todo_list', 'subagent') AND status = 'in_progress' \
                      ORDER BY position ASC",
                 )?;
                 let mapped = stmt.query_map(params![sid, trid], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?;
                 let mut out = Vec::new();
                 for row in mapped {
@@ -11223,18 +11328,28 @@ async fn finalize_open_todo_items_for_turn(
             if open_rows.is_empty() {
                 return Ok(false);
             }
-            for (item_id, thread_id, raw_data) in open_rows {
+            for (item_id, thread_id, raw_data, kind) in open_rows {
                 let Ok(mut item_json) = serde_json::from_str::<Value>(&raw_data) else {
                     continue;
                 };
+                let end = if kind == "subagent" {
+                    SubagentState::Unconfirmed
+                } else {
+                    SubagentState::Completed
+                };
+                let status = end.item_status().as_str();
                 if let Some(obj) = item_json.as_object_mut() {
-                    obj.insert("status".to_string(), Value::String("completed".to_string()));
+                    obj.insert("status".to_string(), json!(status));
+                    if end == SubagentState::Unconfirmed {
+                        obj.remove("waiting");
+                        obj.insert("unconfirmed".to_string(), json!(true));
+                    }
                 }
                 let updated_data = serde_json::to_string(&item_json)?;
                 tx.execute(
-                    "UPDATE items SET status = 'completed', data = ?3, updated_at = ?4 \
+                    "UPDATE items SET status = ?5, data = ?3, updated_at = ?4 \
                      WHERE session_id = ?1 AND id = ?2",
-                    params![sid, item_id, updated_data, now],
+                    params![sid, item_id, updated_data, now, status],
                 )?;
                 let payload = serde_json::to_string(&json!({
                     "type": "item.completed",
@@ -11268,6 +11383,7 @@ struct LiveProgressConsumerCfg {
     tool_calls: LiveToolCalls,
     live_control: Option<LiveSubagentControlConfig>,
     todo_plan_config: Option<LiveTodoPlanConfig>,
+    team_records: Option<LiveTeamRecords>,
 }
 
 fn spawn_live_progress_consumer(
@@ -11286,6 +11402,7 @@ fn spawn_live_progress_consumer(
         tool_calls,
         live_control,
         todo_plan_config,
+        mut team_records,
     } = cfg;
     let handled = Arc::new(AtomicUsize::new(0));
     let handled_by_task = Arc::clone(&handled);
@@ -11316,9 +11433,18 @@ fn spawn_live_progress_consumer(
         let mut report = LiveProgressDrainReport::default();
         let mut held = None;
         loop {
+            let team_poll_at = team_records.as_ref().and_then(LiveTeamRecords::next_poll);
+            if team_poll_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                for event in team_records.iter_mut().flat_map(LiveTeamRecords::poll) {
+                    projector.apply(&db, &realtime, event, &mut report).await;
+                }
+                continue;
+            }
+            let next_output_at = projector.tool_calls.next_output_at();
+            let wake_at = next_output_at.into_iter().chain(team_poll_at).min();
             let next = match held.take() {
                 Some(event) => Ok(Some(event)),
-                None => match projector.tool_calls.next_output_at() {
+                None => match wake_at {
                     Some(at) => tokio::time::timeout_at(at, rx.recv()).await,
                     None => Ok(rx.recv().await),
                 },
@@ -11331,11 +11457,15 @@ fn spawn_live_progress_consumer(
                     projector.apply_tool_calls(&db, calls, &mut report).await;
                     handled_by_task.fetch_add(signals, Ordering::Relaxed);
                 }
-                Ok(Some(event)) => {
+                Ok(Some(mut event)) => {
+                    if let Some(records) = &mut team_records {
+                        records.observe(&mut event);
+                    }
                     projector.apply(&db, &realtime, event, &mut report).await;
                     handled_by_task.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(None) => break,
+                Err(_) if next_output_at.is_none_or(|at| tokio::time::Instant::now() < at) => {}
                 Err(_) => {
                     projector.send_waiting_tool_output(&db, &mut report).await;
                 }
@@ -11344,6 +11474,9 @@ fn spawn_live_progress_consumer(
             projector
                 .announce_tool_calls(&db, &realtime, more_are_queued)
                 .await;
+        }
+        for event in team_records.iter_mut().flat_map(LiveTeamRecords::finish) {
+            projector.apply(&db, &realtime, event, &mut report).await;
         }
         projector.send_waiting_tool_output(&db, &mut report).await;
         projector.announce_tool_calls(&db, &realtime, false).await;
@@ -16142,7 +16275,7 @@ pub fn spawn_session_turn_with_provenance(
                         provider: provider.id(),
                         account_id: resolved_account_id.as_deref(),
                         status: "failed",
-                        error_code: Some("empty_cli_response"),
+                        error_code: Some(output.no_answer.code()),
                         model_requested: model_requested.as_deref(),
                         model_executed: model_executed.as_deref(),
                         model_observed: observed_for_empty.as_deref(),
@@ -16171,8 +16304,8 @@ pub fn spawn_session_turn_with_provenance(
                         &db,
                         &realtime,
                         &turn,
-                        "empty_cli_response",
-                        "모델이 답변을 반환하지 않았습니다.",
+                        output.no_answer.code(),
+                        output.no_answer.message(),
                         None,
                         files,
                     )
@@ -16231,16 +16364,20 @@ pub fn spawn_session_turn_with_provenance(
                     let clear_stale_resume = has_one_shot_quotes
                         || exposure_persist_failed
                         || (model_downgrade_clear_stale_resume && persisted_resume_token.is_none());
-                    if let Err(err) =
-                        finalize_open_todo_items_for_turn(&db, &realtime, &session.id, turn.turn_id)
-                            .await
+                    if let Err(err) = finalize_open_progress_items_for_turn(
+                        &db,
+                        &realtime,
+                        &session.id,
+                        turn.turn_id,
+                    )
+                    .await
                     {
                         fail_turn_and_notify(
                             &db,
                             &realtime,
                             &turn,
                             "live_progress_persist_failed",
-                            &format!("Failed to finalize live todo state: {err}"),
+                            &format!("Failed to finalize live progress state: {err}"),
                             None,
                             files,
                         )
@@ -26219,13 +26356,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 crate::providers::live_progress::NormalizedProgressEvent::Subagent {
                     child_id: "child-dup".to_string(),
                     parent_child_id: None,
-                    status: crate::providers::live_progress::NormalizedItemStatus::InProgress,
+                    status: crate::providers::live_progress::SubagentState::Working,
                     child_started: true,
                     agent_type: Some("worker".to_string()),
                     description: Some(Arc::from("Worker")),
                     summary: None,
                     stats: None,
                     claude_stop_task_id: None,
+                    member: Default::default(),
                 },
                 &mut report,
             )
@@ -26237,13 +26375,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 crate::providers::live_progress::NormalizedProgressEvent::Subagent {
                     child_id: "child-dup".to_string(),
                     parent_child_id: None,
-                    status: crate::providers::live_progress::NormalizedItemStatus::Completed,
+                    status: crate::providers::live_progress::SubagentState::Completed,
                     child_started: true,
                     agent_type: Some("worker".to_string()),
                     description: Some(Arc::from("Worker")),
                     summary: Some(Arc::from("First terminal summary")),
                     stats: None,
                     claude_stop_task_id: None,
+                    member: Default::default(),
                 },
                 &mut report,
             )
@@ -26255,13 +26394,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 crate::providers::live_progress::NormalizedProgressEvent::Subagent {
                     child_id: "child-dup".to_string(),
                     parent_child_id: None,
-                    status: crate::providers::live_progress::NormalizedItemStatus::Completed,
+                    status: crate::providers::live_progress::SubagentState::Completed,
                     child_started: true,
                     agent_type: Some("worker".to_string()),
                     description: Some(Arc::from("Worker")),
                     summary: Some(Arc::from("Different reworded terminal summary")),
                     stats: None,
                     claude_stop_task_id: None,
+                    member: Default::default(),
                 },
                 &mut report,
             )
@@ -26273,13 +26413,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 crate::providers::live_progress::NormalizedProgressEvent::Subagent {
                     child_id: "child-dup".to_string(),
                     parent_child_id: None,
-                    status: crate::providers::live_progress::NormalizedItemStatus::Failed,
+                    status: crate::providers::live_progress::SubagentState::Failed,
                     child_started: true,
                     agent_type: Some("worker".to_string()),
                     description: Some(Arc::from("Worker")),
                     summary: Some(Arc::from("Conflicting second terminal")),
                     stats: None,
                     claude_stop_task_id: None,
+                    member: Default::default(),
                 },
                 &mut report,
             )

@@ -32,7 +32,7 @@ pub fn finalize_aborted_subagents_sql(scoped: bool) -> String {
     };
     format!(
         "UPDATE items
-         SET status = parent.child_status, data = json_set(data, '$.status', parent.child_status), updated_at = ?1
+         SET status = parent.child_status, data = json_remove(json_set(data, '$.status', parent.child_status), '$.waiting'), updated_at = ?1
          FROM (
              SELECT session_id AS sid, id AS tid,
                     CASE status WHEN 'failed' THEN 'failed' ELSE 'cancelled' END AS child_status

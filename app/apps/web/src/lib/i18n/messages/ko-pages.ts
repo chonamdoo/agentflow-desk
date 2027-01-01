@@ -2537,6 +2537,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "status.subagent.failed": "실패",
   "status.subagent.declined": "취소됨",
   "status.subagent.cancelled": "취소됨",
+  "status.subagent.unconfirmed": "확인할 수 없음",
   "status.check.pending": "대기 중",
   "status.check.running": "실행 중",
   "status.check.passed": "통과",

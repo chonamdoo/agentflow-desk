@@ -277,6 +277,7 @@ impl ProviderAdapter for AgyAdapter {
             editable_files: &["settings.json"],
             write_root: ConfigWriteRoot::Agy,
         }),
+        team: crate::providers::agy_team::TEAM,
         login_store: Some(LoginStoreSpec {
             home_dirs: &[".gemini", ".gemini/antigravity-cli", ".config/agy", ".agy"],
             files: &[
@@ -337,7 +338,7 @@ impl ProviderAdapter for AgyAdapter {
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
-            live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
+            live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
             live_tool_approval: true,
             auto_edit_tool_approval: false,
             interactive_question: false,

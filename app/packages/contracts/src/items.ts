@@ -375,6 +375,9 @@ export const SubagentItem = z.object({
   summary: z.string().optional(),
   /** Tokens, tool calls and duration of the finished run, when the provider reports them. */
   stats: SubagentStats.optional(),
+  model: z.string().optional(),
+  waiting: z.enum(["turn", "approval", "usage_limit"]).optional(),
+  unconfirmed: z.boolean().optional(),
   controllable: z.boolean().optional(),
   controlId: z.string().optional(),
 });
