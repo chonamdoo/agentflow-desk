@@ -7,7 +7,7 @@ import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { MESSAGES } from "@/lib/i18n";
-import { applyStarterDraftText, applySuggestionDraftText } from "@/lib/new-session-starters";
+import { applySuggestionDraftText } from "@/lib/new-session-starters";
 import { NewSessionPage } from "@/routes/new-session";
 import { PmPage } from "@/routes/pm";
 import { SessionPage } from "@/routes/session";
@@ -203,7 +203,7 @@ describe("Issue #1193 Phase A Web: starter drafts", () => {
     expect(applySuggestionDraftText("  첫 줄\n둘째 줄  ", "추가 문장", "append")).toBe(
       "  첫 줄\n둘째 줄  \n추가 문장",
     );
-    expect(applyStarterDraftText("  앞뒤 공백  ", "새 문장", "append")).toBe(
+    expect(applySuggestionDraftText("  앞뒤 공백  ", "새 문장", "append")).toBe(
       "  앞뒤 공백  \n새 문장",
     );
 
@@ -260,6 +260,23 @@ describe("Issue #1193 Phase A Web: starter drafts", () => {
     expect(
       getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-storefront")).attachments,
     ).toHaveLength(1);
+
+    const draftKey = roleDraftKey("pm", "p-storefront");
+    const { attachments, segments = [] } = getDraft(useComposerStore.getState(), draftKey);
+    const typedLikeChip = [
+      { kind: "text" as const, text: "[Image #1] 은 직접 쓴 글 " },
+      ...segments,
+    ];
+    act(() => useComposerStore.getState().setDocument(draftKey, typedLikeChip, attachments));
+    const before = getDraft(useComposerStore.getState(), draftKey);
+    fireEvent.click(screen.getByTestId("pm-starter-todo"));
+    fireEvent.click(await screen.findByTestId("starter-overwrite-replace"));
+    expect(readComposerText(box)).not.toBe(before.text);
+    fireEvent.click(await screen.findByTestId("starter-undo-replace"));
+    const after = getDraft(useComposerStore.getState(), draftKey);
+    expect(after.text).toBe(before.text);
+    expect(after.segments?.map((segment) => segment.kind)).toEqual(["text", "chip"]);
+    expect(after.attachments).toHaveLength(1);
     expect(send).not.toHaveBeenCalled();
   });
 });

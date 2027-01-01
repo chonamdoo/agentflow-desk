@@ -165,7 +165,7 @@ interface TranscriptsState {
     seq: number,
     ts: string,
     expectedScope?: TranscriptScopeExpectation,
-  ) => void;
+  ) => boolean;
   applyTranscript: (msg: TranscriptMessage) => void;
   removeSession: (sessionId: string) => void;
   setSessionLimitViews: (
@@ -371,8 +371,8 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
     }),
   apply: (sessionId, event, seq, ts, expectedScope) => {
     const existing = get().byId[sessionId];
-    if (!existing || seq <= existing.seq) return;
-    if (!scopeMatchesTranscript(existing, expectedScope)) return;
+    if (!existing || !scopeMatchesTranscript(existing, expectedScope)) return false;
+    if (seq <= existing.seq) return true;
     const next = applyAgentEvent(existing, event, { seq, ts });
     set((s) => {
       const current = s.byId[sessionId];
@@ -393,6 +393,7 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         subagentStopStatus: pruneSubagentStopStatus(retained.byId, s.subagentStopStatus),
       };
     });
+    return true;
   },
   applyTranscript: (msg) => {
     const existing = get().byId[msg.sessionId];

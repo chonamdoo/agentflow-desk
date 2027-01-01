@@ -609,6 +609,22 @@ fn assert_provider_permission_flags(
                 !spec.args.iter().any(|a| a == "--full-auto"),
                 "codex must never pass --full-auto"
             );
+            for off in [
+                "features.shell_tool=false",
+                "features.unified_exec=false",
+                "features.view_image=false",
+                "features.image_generation=false",
+                "agents.enabled=false",
+                "features.multi_agent_v2=false",
+                "web_search=\"disabled\"",
+            ] {
+                assert_eq!(
+                    spec.args.windows(2).any(|w| w == ["-c", off]),
+                    profile == ToolProfile::NoTools,
+                    "codex {profile:?} {policy:?} {isolation:?} {off}: {:?}",
+                    spec.args
+                );
+            }
             match profile {
                 ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => {
                     assert!(
@@ -2290,6 +2306,65 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
             .any(|w| w[0] == "-i" && w[1] == png_path.display().to_string()),
         "codex exec resume must pass -i <png_path>: {codex_resume_args:?}"
     );
+
+    let no_tools_bot = ResolvedPermission::for_bot(ToolProfile::NoTools);
+    let no_tools_unattended = ResolvedPermission::from_parts(
+        ToolProfile::NoTools,
+        TurnPermissionPolicy::UnattendedReject,
+        true,
+    );
+    let url_prompt = "summarize https://example.com/spec";
+    for (prompt, permission, sent, shell_off, web_search_off) in [
+        ("describe", no_tools_bot, &attachments[..1], true, true),
+        ("describe", no_tools_bot, &attachments[..], false, true),
+        (url_prompt, no_tools_bot, &attachments[..1], true, false),
+        (
+            url_prompt,
+            no_tools_unattended,
+            &attachments[..],
+            true,
+            true,
+        ),
+    ] {
+        let codex_no_tools = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt,
+            resume_token: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission,
+            isolation: IsolationScope::Bot,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: sent,
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        let args = &codex_no_tools.spawn_spec().args;
+        for (off, expected) in [
+            ("features.shell_tool=false", shell_off),
+            ("features.unified_exec=false", shell_off),
+            ("web_search=\"disabled\"", web_search_off),
+            ("--search", !web_search_off),
+        ] {
+            assert_eq!(
+                args.iter().any(|arg| arg == off),
+                expected,
+                "codex NoTools {prompt:?} {:?} {off}: {args:?}",
+                permission.policy()
+            );
+        }
+    }
 
     let claude_no_tools = SupportedProvider::Claude.launch(&TurnRequest {
         prompt: "describe image",

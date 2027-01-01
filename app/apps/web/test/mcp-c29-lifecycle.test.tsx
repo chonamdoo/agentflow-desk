@@ -513,7 +513,8 @@ describe("C29 UI lifecycle counterexamples", () => {
     );
 
     fireEvent.click(screen.getByTestId("mcp-install-back-btn"));
-    fireEvent.click(screen.getByRole("button", { name: /이 봇에 연결/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /선택한 봇만/ }));
+    fireEvent.click(screen.getByRole("button", { name: "코딩봇" }));
     fireEvent.click(screen.getByTestId("mcp-install-preview-btn"));
     fireEvent.click(await screen.findByTestId("mcp-owner-confirm-checkbox"));
     fireEvent.click(screen.getByTestId("mcp-install-confirm-btn"));

@@ -10,8 +10,8 @@ use tokio::process::Command;
 
 pub use crate::cli_output::extract_claude_or_agy_tool_events;
 use crate::cli_turn_types::{
-    CliUsageSnapshot, ParsedCliOutput, SessionCostSpan, SessionCostTotal, ToolProfile,
-    TurnPermissionPolicy,
+    CliUsageSnapshot, CountedResultUsage, ParsedCliOutput, SessionCostSpan, SessionCostTotal,
+    ToolProfile, TurnPermissionPolicy,
 };
 use crate::model_discovery::{
     ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env, non_empty_str,
@@ -2643,6 +2643,10 @@ pub(crate) fn is_claude_terminal_record(value: &Value) -> bool {
             && (value["result"].is_string() || json_object_has_error_signal(value)))
 }
 
+pub(crate) fn is_claude_leftover_team_notice(result: &Value) -> bool {
+    result["num_turns"] == 0 && result["origin"]["kind"] == "task-notification"
+}
+
 impl QuotaProbe for ClaudeAdapter {
     async fn probe_quota(
         &self,
@@ -2655,6 +2659,19 @@ impl QuotaProbe for ClaudeAdapter {
     }
 }
 
+pub(crate) fn claude_answer_text(result: &Value) -> Option<String> {
+    if json_object_has_error_signal(result) {
+        return None;
+    }
+    let keys: &[&str] = if result["type"] == "result" {
+        &["result", "response", "text"]
+    } else {
+        &["result"]
+    };
+    keys.iter()
+        .find_map(|key| non_empty_trimmed(result.get(*key)))
+}
+
 pub fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOutput {
     let values = parse_json_values_fwd(stdout);
     let mut tool_events = Vec::new();
@@ -2662,17 +2679,7 @@ pub fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOut
         extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
     }
     ParsedCliOutput {
-        text: result
-            .filter(|v| !json_object_has_error_signal(v))
-            .and_then(|v| {
-                let keys: &[&str] = if v["type"] == "result" {
-                    &["result", "response", "text"]
-                } else {
-                    &["result"]
-                };
-                keys.iter().find_map(|key| non_empty_trimmed(v.get(*key)))
-            })
-            .unwrap_or_default(),
+        text: result.and_then(claude_answer_text).unwrap_or_default(),
         resume_token: result
             .and_then(|v| non_empty_trimmed(v.get("session_id")))
             .or_else(|| {
@@ -3135,7 +3142,10 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
             parsed.cache_write_tokens = w5m + w1h;
         }
     }
-    if let Some(model_usage) = res.get("modelUsage") {
+    if let Some(model_usage) = res
+        .get("model_usage_since_last_result")
+        .or_else(|| res.get("modelUsage"))
+    {
         apply_claude_model_usage(model_usage, &mut parsed);
     }
 
@@ -3168,6 +3178,42 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
             metrics.cache_write_1h_tokens = Some(0);
         }
     }
+}
+
+fn count_claude_usage_since_last_result(res: &Value, snapshot: &mut CliUsageSnapshot) {
+    let counted = snapshot
+        .cache_metrics
+        .as_deref()
+        .and_then(|metrics| metrics.counted_result_usage);
+    let since_last_result = res
+        .get("model_usage_since_last_result")
+        .and_then(Value::as_object);
+    if counted.is_none() && since_last_result.is_none() {
+        return;
+    }
+    let mut total = counted.unwrap_or_default();
+    for entry in since_last_result.into_iter().flat_map(Map::values) {
+        let count = |key: &str| json_i64(entry, &[key]).unwrap_or(0).max(0);
+        total.input_tokens += count("inputTokens");
+        total.output_tokens += count("outputTokens");
+        total.cache_read_tokens += count("cacheReadInputTokens");
+        total.cache_write_tokens += count("cacheCreationInputTokens");
+        total.cache_write_1h_tokens += count("cacheCreationEphemeral1hInputTokens");
+    }
+    snapshot.cache_metrics_mut().counted_result_usage = Some(total);
+    if total == CountedResultUsage::default() {
+        return;
+    }
+    snapshot.input_tokens = total.input_tokens;
+    snapshot.output_tokens = total.output_tokens;
+    snapshot.cache_read_tokens = total.cache_read_tokens;
+    snapshot.cache_write_tokens = total.cache_write_tokens;
+    snapshot.reasoning_tokens = 0;
+    snapshot.usage_observed = true;
+    let metrics = snapshot.cache_metrics_mut();
+    metrics.cache_write_1h_tokens = Some(total.cache_write_1h_tokens);
+    metrics.cache_write_5m_tokens =
+        Some((total.cache_write_tokens - total.cache_write_1h_tokens).max(0));
 }
 
 fn session_cost_total_from_init(init: &Value) -> Option<SessionCostTotal> {
@@ -3210,6 +3256,7 @@ pub fn ingest_claude_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_res
     if is_result {
         *saw_result = true;
         apply_claude_result_object(val, snapshot);
+        count_claude_usage_since_last_result(val, snapshot);
     } else if !*saw_result && ev_type != Some("system") && has_usage_fields {
         apply_claude_result_object(val, snapshot);
     }
@@ -5038,6 +5085,72 @@ mod tests {
         assert_eq!(snapshot.cache_read_tokens, 800);
         assert_eq!(snapshot.cache_write_tokens, 100);
         assert_eq!(snapshot.api_request_count(), Some(1));
+    }
+
+    #[test]
+    fn claude_turn_usage_adds_what_each_result_counted_since_the_previous_one() {
+        let first = json!({"type": "result", "subtype": "success", "is_error": false,
+            "usage": {"input_tokens": 4, "cache_creation_input_tokens": 20866,
+                "cache_read_input_tokens": 50180, "output_tokens": 635,
+                "cache_creation": {"ephemeral_1h_input_tokens": 20866, "ephemeral_5m_input_tokens": 0}},
+            "modelUsage": {"claude-sonnet-5-6": {"inputTokens": 4, "outputTokens": 635,
+                "cacheReadInputTokens": 50180, "cacheCreationInputTokens": 20866,
+                "cacheCreationEphemeral1hInputTokens": 20866, "thinkingTokens": 0}},
+            "model_usage_since_last_result": {"claude-sonnet-5-6": {"inputTokens": 4,
+                "outputTokens": 635, "cacheReadInputTokens": 50180,
+                "cacheCreationInputTokens": 20866,
+                "cacheCreationEphemeral1hInputTokens": 20866, "thinkingTokens": 0}}});
+        let second = json!({"type": "result", "subtype": "success", "is_error": false,
+            "usage": {"input_tokens": 4, "cache_creation_input_tokens": 2758,
+                "cache_read_input_tokens": 74719, "output_tokens": 846,
+                "cache_creation": {"ephemeral_1h_input_tokens": 2758, "ephemeral_5m_input_tokens": 0}},
+            "modelUsage": {"claude-sonnet-5-6": {"inputTokens": 28, "outputTokens": 5455,
+                "cacheReadInputTokens": 327026, "cacheCreationInputTokens": 68854,
+                "cacheCreationEphemeral1hInputTokens": 23624, "thinkingTokens": 1328}},
+            "model_usage_since_last_result": {"claude-sonnet-5-6": {"inputTokens": 24,
+                "outputTokens": 4820, "cacheReadInputTokens": 276846,
+                "cacheCreationInputTokens": 47988,
+                "cacheCreationEphemeral1hInputTokens": 2758, "thinkingTokens": 1328}}});
+        let counts_after = |results: &[&serde_json::Value]| {
+            let mut snapshot = CliUsageSnapshot::default();
+            let mut saw_result = false;
+            for result in results {
+                super::ingest_claude_value(result, &mut snapshot, &mut saw_result);
+            }
+            (
+                [
+                    snapshot.input_tokens,
+                    snapshot.output_tokens,
+                    snapshot.cache_read_tokens,
+                    snapshot.cache_write_tokens,
+                    snapshot.reasoning_tokens,
+                ],
+                snapshot.cache_write_5m_tokens(),
+                snapshot.cache_write_1h_tokens(),
+            )
+        };
+        assert_eq!(
+            counts_after(&[&first, &second]),
+            ([28, 5455, 327_026, 68_854, 0], Some(45_230), Some(23_624))
+        );
+        assert_eq!(
+            counts_after(&[&second]),
+            ([24, 4820, 276_846, 47_988, 0], Some(45_230), Some(2758))
+        );
+
+        let resumed_result = |since_last_result: serde_json::Value| {
+            json!({"type": "result", "subtype": "success", "is_error": true,
+                "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0, "output_tokens": 0},
+                "modelUsage": {"claude-sonnet-5-6": {"inputTokens": 10, "outputTokens": 900,
+                    "thinkingTokens": 700, "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0}},
+                "model_usage_since_last_result": since_last_result})
+        };
+        assert_eq!(counts_after(&[&resumed_result(json!({}))]).0, [0; 5]);
+        let team_only = resumed_result(json!({"claude-sonnet-5-6": {"inputTokens": 3,
+            "outputTokens": 50, "thinkingTokens": 40}}));
+        assert_eq!(counts_after(&[&team_only]).0, [3, 50, 0, 0, 0]);
     }
 
     #[test]
