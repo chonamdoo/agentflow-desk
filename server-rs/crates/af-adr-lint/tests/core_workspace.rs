@@ -79,9 +79,11 @@ fn core_changes_run_core_lint_and_keep_the_secret_file_rule() {
         "{text}"
     );
 
-    let (_, text) = lint(&root, &["--diff", "main..HEAD"]);
     let expected = format!("core saw --repo core {import}..HEAD\n");
-    assert!(text.contains(&expected), "{text}");
+    for range in ["main..HEAD", "main...HEAD"] {
+        let (_, text) = lint(&root, &["--diff", range]);
+        assert!(text.contains(&expected), "{range}: {text}");
+    }
 
     write(&root, "core/config/.env", "A=2\n");
     let diff = Command::new("git")

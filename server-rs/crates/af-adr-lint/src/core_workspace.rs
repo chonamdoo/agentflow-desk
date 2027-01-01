@@ -53,20 +53,32 @@ fn core_lint_target(repo_root: &Path, source: &DiffSource) -> Result<String, Str
         DiffSource::DiffFile(_) => Ok("HEAD".to_string()),
         DiffSource::Range(range) => {
             validate_git_ref_arg(range, "--diff")?;
-            match range.split_once("..") {
-                Some((start, end)) if !end.starts_with('.') => {
-                    let start = core_base(repo_root, start, end)?;
-                    Ok(format!("{start}..{end}"))
-                }
-                _ => Ok(range.clone()),
-            }
+            let Some((start, end)) = range.split_once("..") else {
+                return Ok(range.clone());
+            };
+            let (start, end) = match end.strip_prefix('.') {
+                Some(end) => (merge_base(repo_root, or_head(start), or_head(end))?, end),
+                None => (or_head(start).to_string(), end),
+            };
+            let end = or_head(end);
+            let start = core_base(repo_root, &start, end)?;
+            Ok(format!("{start}..{end}"))
         }
         DiffSource::Base(base) => {
             validate_git_ref_arg(base, "--base")?;
-            let merge_base = run_git(repo_root, &["merge-base", base, "HEAD"])?;
-            core_base(repo_root, merge_base.trim(), "HEAD")
+            let start = merge_base(repo_root, base, "HEAD")?;
+            core_base(repo_root, &start, "HEAD")
         }
     }
+}
+
+fn or_head(side: &str) -> &str {
+    if side.is_empty() { "HEAD" } else { side }
+}
+
+fn merge_base(repo_root: &Path, left: &str, right: &str) -> Result<String, String> {
+    let commit = run_git(repo_root, &["merge-base", left, right])?;
+    Ok(commit.trim().to_string())
 }
 
 fn core_base(repo_root: &Path, start: &str, end: &str) -> Result<String, String> {
@@ -76,9 +88,13 @@ fn core_base(repo_root: &Path, start: &str, end: &str) -> Result<String, String>
     }
     let range = format!("{start}..{end}");
     let import = "--grep=^git-subtree-dir: core$";
-    let commit = run_git(repo_root, &["log", "-1", "--format=%H", import, &range])?;
-    match commit.trim() {
-        "" => Err(format!("no earlier core tree to compare with in {range}")),
-        commit => Ok(commit.to_string()),
-    }
+    let imports = run_git(
+        repo_root,
+        &["log", "--topo-order", "--format=%H", import, &range],
+    )?;
+    imports
+        .lines()
+        .last()
+        .map(ToString::to_string)
+        .ok_or_else(|| format!("no earlier core tree to compare with in {range}"))
 }
