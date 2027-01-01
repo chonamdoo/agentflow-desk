@@ -257,8 +257,8 @@ pub fn collect_repo_calls_and_guard_inventory(
             .map_err(|err| format!("failed to parse rust file {rel}: {err}"))?;
         let consts = rust_extract::collect_rust_consts(&ast.items);
         let calls = rust_extract::extract_rust_calls_from_ast(&ast, &consts, rel);
-        let (rust_fns, rust_terminals) = cap_guards::analyze_rust_ast_local(&ast, &consts, rel);
-        Ok::<_, String>((calls, rust_fns, rust_terminals))
+        let guards = cap_guards::analyze_rust_ast_local(&ast, &consts, rel);
+        Ok::<_, String>((calls, guards))
     })?;
 
     let web_parts = map_parallel_bounded(&web_entries, &|(rel, abs)| {
@@ -269,10 +269,11 @@ pub fn collect_repo_calls_and_guard_inventory(
 
     let mut calls = Vec::new();
     let mut inv = ClientGuardInventory::default();
-    for (file_calls, rust_fns, rust_terminals) in rust_parts {
+    for (file_calls, guards) in rust_parts {
         calls.extend(file_calls);
-        cap_guards::merge_rust_guard_part(&mut inv, rust_fns, rust_terminals);
+        cap_guards::merge_rust_guard_part(&mut inv, guards);
     }
+    inv.resolve_rust_gates();
 
     let mut web_files = BTreeMap::new();
     let mut web_parsed = BTreeMap::new();
@@ -347,10 +348,8 @@ pub fn normalize_api_path(raw: &str) -> Option<String> {
         return normalize_slash_path(&format!("/{clean}"));
     } else if clean.starts_with("/api/") {
         return normalize_slash_path(clean);
-    } else if let Some(idx) = clean.find("/api/") {
-        &clean[idx..]
     } else {
-        return None;
+        &clean[clean.find("/api/")?..]
     };
     normalize_slash_path(without_scheme)
 }

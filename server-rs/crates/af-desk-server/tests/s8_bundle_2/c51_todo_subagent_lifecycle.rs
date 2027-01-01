@@ -1343,6 +1343,104 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12,\"ou
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn codex_exec_collab_tool_call_children_close_once_at_turn_end() {
+    let recorded = r#"{"type": "thread.started", "thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc"}
+{"type": "turn.started"}
+{"type": "item.started", "item": {"id": "item_2", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-884d-7341-be24-681459ef837e"], "prompt": null, "agents_states": {}, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_2", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-884d-7341-be24-681459ef837e"], "prompt": null, "agents_states": {}, "status": "completed"}}
+{"type": "item.started", "item": {"id": "item_3", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-9195-7932-8708-986810a10d55"], "prompt": null, "agents_states": {}, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_3", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-9195-7932-8708-986810a10d55"], "prompt": null, "agents_states": {}, "status": "completed"}}
+{"type": "item.started", "item": {"id": "item_4", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "in_progress"}}
+{"type": "item.started", "item": {"id": "item_5", "type": "sub_agent_activity", "kind": "completed"}}
+{"type": "item.completed", "item": {"id": "item_5", "type": "sub_agent_activity", "kind": "completed"}}
+RERUN
+{"type": "item.completed", "item": {"id": "item_4", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "completed"}}
+{"type": "item.started", "item": {"id": "item_6", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "in_progress"}}
+{"type": "item.started", "item": {"id": "item_7", "type": "sub_agent_activity", "kind": "completed"}}
+{"type": "item.completed", "item": {"id": "item_7", "type": "sub_agent_activity", "kind": "completed"}}
+{"type": "item.completed", "item": {"id": "item_6", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "completed"}}
+{"type": "item.completed", "item": {"id": "item_8", "type": "agent_message", "text": "alpha.txt = 20195, beta.txt = 21588", "phase": "final_answer"}}
+{"type": "turn.completed", "usage": {"input_tokens": 83198, "cached_input_tokens": 77478, "cache_write_input_tokens": 0, "output_tokens": 197, "reasoning_output_tokens": 0}}"#;
+    let rerun = r#"{"type": "item.started", "item": {"id": "item_5b", "type": "sub_agent_activity", "kind": "interacted"}}
+{"type": "item.completed", "item": {"id": "item_5b", "type": "sub_agent_activity", "kind": "interacted"}}
+"#;
+    for (inserted, expected) in [("", "completed"), (rerun, "cancelled")] {
+        let root = unique_temp_dir(&format!("c51-codex-exec-{expected}"));
+        let stream = recorded.replace("RERUN\n", inserted);
+        let cli = root.join("fake-codex-exec");
+        write_executable(
+            &cli,
+            &format!("#!/bin/sh\ncat <<'JSONL'\n{stream}\nJSONL\n"),
+        );
+
+        let srv = spawn_test_server(&root, cli).await;
+        let port = srv.port();
+        let (mut ws, _) = connect_ws(port, None).await;
+        let (status, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"provider": "codex", "text": "Delegate work", "cwd": root})),
+        )
+        .await
+        .expect("create codex exec session");
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+        let mut delivered: Vec<(String, String)> = Vec::new();
+        let mut turn_completed = false;
+        while !turn_completed {
+            let frame = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("turn end delivered")
+                .expect("ws open")
+                .expect("ws frame");
+            let Ok(frame) = serde_json::from_str::<Value>(frame.to_text().unwrap_or("")) else {
+                continue;
+            };
+            for event in frame["events"].as_array().into_iter().flatten() {
+                if event["sessionId"] != sid {
+                    continue;
+                }
+                let item = &event["payload"]["item"];
+                turn_completed |= event["type"] == "agent.turn.completed";
+                if event["type"] == "agent.item.completed" && item["kind"] == "subagent" {
+                    delivered.push((
+                        item["childThreadId"].as_str().expect("child").to_string(),
+                        item["status"].as_str().expect("status").to_string(),
+                    ));
+                }
+            }
+        }
+        let want = [
+            "01a2cf78-884d-7341-be24-681459ef837e",
+            "01a2cf78-9195-7932-8708-986810a10d55",
+        ]
+        .map(|child| (child.to_string(), expected.to_string()));
+        assert_eq!(delivered, want);
+
+        wait_for_session_idle(port, &sid).await;
+        srv.shutdown().await;
+        let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
+            .expect("reopen");
+        let stored: Vec<(String, String)> = db
+            .list_items(&sid)
+            .expect("stored items")
+            .into_iter()
+            .filter(|record| record.item["kind"] == "subagent")
+            .map(|record| {
+                let field = |key: &str| record.item[key].as_str().expect(key).to_string();
+                (field("childThreadId"), field("status"))
+            })
+            .collect();
+        db.close().expect("close");
+        assert_eq!(stored, want);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(unix)]
 async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Child, u16) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 

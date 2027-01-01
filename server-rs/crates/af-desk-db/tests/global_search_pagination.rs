@@ -1163,7 +1163,7 @@ fn item_search_bigram_backfill_resumes_after_restart_and_never_misses_rows() {
         let entry = entry.expect("entry");
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if !entry.file_type().expect("type").is_dir() || name_str.as_ref() >= target_mig {
+        if !entry.file_type().expect("type").is_dir() || name_str.as_ref() == target_mig {
             continue;
         }
         let dst = pre_dir.join(&name);

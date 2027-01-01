@@ -190,7 +190,7 @@ pub(super) fn collect(
     } else {
         Some(match &opts.agentflow_dir {
             Some(dir) => resolve_path(cwd, dir),
-            None => resolve_default_agentflow_dir_with(&app_root, cwd, env_core_dir, runner)
+            None => resolve_default_agentflow_dir_with(&app_root, cwd, env_core_dir)
                 .map_err(|err| format!("unknown license, cannot bundle: af ({err})"))?,
         })
     };

@@ -262,6 +262,10 @@ impl Desk {
     }
 
     async fn new_session_in(&self, folder: &str) -> String {
+        self.new_session_with(folder, json!({})).await
+    }
+
+    async fn new_session_with(&self, folder: &str, start_meta: Value) -> String {
         let ws = self.root.join(folder).display().to_string();
         let projects = self.ok(Method::GET, "/api/projects", None).await;
         let known = projects["projects"]
@@ -292,7 +296,8 @@ impl Desk {
                     "model": "claude-sonnet-4-6",
                     "role": "worker",
                     "autonomy": "full",
-                    "cwd": ws
+                    "cwd": ws,
+                    "startMeta": start_meta
                 })),
             )
             .await;
@@ -785,7 +790,12 @@ async fn compacted_turn_resends_summary_open_work_and_skills_that_a_kept_turn_om
     .expect("Cargo.toml");
     desk.set_compaction(json!({ "idleCompactEnabled": true }))
         .await;
-    let sid = desk.new_session().await;
+    let sid = desk
+        .new_session_with(
+            "ws",
+            json!({ "pinnedSkills": ["coding-and-review-principles"] }),
+        )
+        .await;
     desk.ok(
         Method::POST,
         &format!("/api/sessions/{sid}/work-items"),

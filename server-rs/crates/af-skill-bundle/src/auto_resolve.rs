@@ -1468,13 +1468,6 @@ const AFFINITIES: &[SkillAffinity] = &[
             "project-improvement",
             "improvement-scope",
             "theo-10",
-            "shallow-module",
-            "deletion-test",
-            "af-arch-lint",
-            "paired-fixture",
-            "revert-mining",
-            "prose-trim",
-            "deepening-report",
         ],
     },
 ];
@@ -2005,11 +1998,6 @@ fn tokenize_query(query: &str) -> Vec<String> {
         ("codebase gardener", "codebase-gardener"),
         ("프로젝트 개선", "project-improvement"),
         ("project improvement", "project-improvement"),
-        ("리버트 채굴", "revert-mining"),
-        ("삭제 시험", "deletion-test"),
-        ("얕은 모듈", "shallow-module"),
-        ("쌍 픽스처", "paired-fixture"),
-        ("산문 절감", "prose-trim"),
     ] {
         if lowered_full.contains(needle) {
             tokens.insert(mapped.to_string());

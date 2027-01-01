@@ -2907,11 +2907,10 @@ async fn wait_for_fork_lease(
         }
         None => (None, None),
     };
-    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_for_request(
         repo_top,
         cancel_rx.as_mut(),
         lease_timeout,
-        || {},
     )
     .await
     {

@@ -263,7 +263,7 @@ provider_registry! {
         usage_mode: UsageMode::DeduplicatedAcpSession,
         usage_tokens: UsageTokenOverlap {
             input_includes_cache_writes: false,
-            reasoning_outside_output: true,
+            reasoning_outside_output: false,
         },
         limit_scope: LimitScope::Account,
         price_catalogs: &[&GOOGLE_PRICES, &ANTHROPIC_PRICES],

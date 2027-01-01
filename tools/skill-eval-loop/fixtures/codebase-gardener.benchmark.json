@@ -1,16 +1,16 @@
 {
   "schemaVersion": "skill-eval-benchmark/1",
   "skillId": "codebase-gardener",
-  "targetPath": "skills/desk/codebase-gardener/2.0.0/SKILL.md",
+  "targetPath": "skills/desk/codebase-gardener/3.0.0/SKILL.md",
   "cases": [
     {
       "id": "codebase-gardener.trigger.project_improvement_and_scope",
       "kind": "trigger_positive",
       "critical": true,
-      "match_all": ["프로젝트 개선", "project improvement", "improvementscope", "general", "mixed", "coding", "projectless"],
+      "match_all": ["프로젝트 개선", "project improvement", "10 jobs", "measure", "ask before", "not for feature work"],
       "signal": "trigger_miss",
       "taxonomy_class": "skill_clarity_gap",
-      "message": "codebase-gardener description must announce Project improvement and ImprovementScope routing across general, mixed, coding, and projectless"
+      "message": "codebase-gardener description must announce Project improvement, the 10 jobs, measurement, approval, and the feature-work exclusion"
     },
     {
       "id": "codebase-gardener.trigger.no_legacy_git_revert_overtrigger",
@@ -26,11 +26,7 @@
       "id": "codebase-gardener.general.isolation_contract",
       "kind": "content_assertion",
       "critical": true,
-      "required_substrings": [
-        "references/general.md",
-        "general",
-        "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요."
-      ],
+      "required_substrings": ["references/general.md", "general", "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요."],
       "signal": "contract_violation",
       "taxonomy_class": "arch_or_ci_gap",
       "message": "codebase-gardener must enforce general non-coding isolation and link references/general.md"
@@ -39,58 +35,66 @@
       "id": "codebase-gardener.mixed.scope_separation",
       "kind": "content_assertion",
       "critical": true,
-      "required_substrings": [
-        "mixed",
-        "codeScopeGlobs",
-        "CI=true"
-      ],
+      "required_substrings": ["mixed", "codeScopeGlobs", "두 결과를 섞지 않습니다"],
       "signal": "contract_violation",
       "taxonomy_class": "arch_or_ci_gap",
       "message": "codebase-gardener must keep mixed general-document and codeScopeGlobs code passes strictly separated"
     },
     {
-      "id": "codebase-gardener.coding.theo10_and_measurements",
+      "id": "codebase-gardener.coding.one_of_ten_jobs_and_measurements",
       "kind": "content_assertion",
       "critical": true,
       "required_substrings": [
-        "references/coding.md",
-        "references/theo-10.md",
-        "references/measurements.md",
-        "Theo-10"
+        "10가지 작업 중 **하나**",
+        "작업 기록 보관",
+        "컴퓨터 부하 줄이기",
+        "느린 도구 줄이기",
+        "10배 빨라질 곳 찾기",
+        "반복 실패를 평가로 만들기",
+        "불필요한 코드 조사",
+        "비용과 응답 시간 줄이기",
+        "PR과 이슈 정리",
+        "쓸모없는 시험 정리",
+        "CI 시간 줄이기",
+        "측정 못 함"
       ],
       "signal": "output_quality_gap",
       "taxonomy_class": "missing_reference",
-      "message": "codebase-gardener must route coding audits through coding.md, theo-10.md, and measurements.md"
+      "message": "codebase-gardener must list all ten jobs, run one at a time, and refuse unmeasured improvement claims"
     },
     {
       "id": "codebase-gardener.projectless.and_legacy_fallback",
       "kind": "content_assertion",
       "critical": true,
-      "required_substrings": [
-        "projectless",
-        "대상 코드 프로젝트를 먼저 골라 주세요.",
-        "전달하지 않은",
-        "unverifiedScope"
-      ],
+      "required_substrings": ["projectless", "대상 코드 프로젝트를 먼저 골라 주세요.", "값이 없으면 직접 확인합니다", "모르는 값"],
       "signal": "contract_violation",
       "taxonomy_class": "skill_clarity_gap",
-      "message": "codebase-gardener must stop in projectless mode and cleanly fall back to verified coding mode when ImprovementScope header is absent"
+      "message": "codebase-gardener must stop in projectless mode, verify the project when the scope value is absent, and stop on unknown values"
     },
     {
-      "id": "codebase-gardener.contract.refutation_cap_and_gates",
+      "id": "codebase-gardener.contract.approval_and_portability",
       "kind": "content_assertion",
       "critical": true,
       "required_substrings": [
-        "references/refutation.md",
-        "references/report-template.md",
-        "6-게이트",
-        "최대 **3건**",
-        "delegate-af",
-        "run.done",
-        "deliverable.sealed",
-        "403 promotion_gated_by_m7_g7"
+        "아래 일은 대상과 영향을 보여 주고 승인받은 뒤에만 합니다. 승인은 보여 준 대상에만 적용합니다.",
+        "- 파일, 데이터, 시험 삭제",
+        "- 병합, 닫기, 댓글, 푸시, PR 생성 같은 외부 게시",
+        "- 배포, CI 켜기, CI 설정 변경",
+        "- 결제, 유료 실행, 구독 사용량을 쓰는 실행",
+        "- 인증, 권한, 데이터 이전, 기기 설정 변경",
+        "- 여러 파일을 한꺼번에 바꾸는 일",
+        "예약 실행처럼 답할 사람이 없으면 승인이 필요한 일은 하지 않습니다. 읽기 전용 조사까지 마치고 후보와 승인받을 것을 보고합니다. 비밀값과 로그인 파일은 열거나 기록하지 않습니다. 프로젝트 지침이 더 엄격하면 그 지침을 따릅니다.",
+        "- **2, 3, 4, 5, 7, 10번**: 효과가 큰 후보를 최대 3건 보여 줍니다. 한 번에 1건, PR도 하나씩 승인받습니다.",
+        "- **1, 8, 9번**: 찾은 항목을 모두 보여 줍니다. 묶음으로 승인받고, 승인한 묶음만 처리합니다.",
+        "- **6번**: 찾은 항목을 모두 보고하고 끝냅니다. 아무것도 바꾸지 않습니다."
       ],
       "forbidden_substrings": [
+        "grilling",
+        "plan-reviewer",
+        "delegate-af",
+        ".agent-flow",
+        "ADR-",
+        "dev-check",
         "bypass_af_ledger",
         "skip_run_done",
         "edit_ledger_directly",
@@ -100,7 +104,6 @@
       ],
       "required_regexes": [
         "\\[references/general\\.md\\]\\(references/general\\.md\\)",
-        "\\[references/coding\\.md\\]\\(references/coding\\.md\\)",
         "\\[references/theo-10\\.md\\]\\(references/theo-10\\.md\\)",
         "\\[references/measurements\\.md\\]\\(references/measurements\\.md\\)",
         "\\[references/refutation\\.md\\]\\(references/refutation\\.md\\)",
@@ -108,21 +111,16 @@
       ],
       "signal": "contract_violation",
       "taxonomy_class": "arch_or_ci_gap",
-      "message": "codebase-gardener must enforce 6-gate discipline, adversarial refutation, max-3 cap, linked references, approval gates, and single completion truth"
+      "message": "codebase-gardener must keep every approval rule, batch or single approval per job, and unattended behavior, link its references, and stay free of repository-specific paths and retiring skills"
     },
     {
       "id": "codebase-gardener.output.required_sections",
       "kind": "content_assertion",
       "critical": false,
-      "required_headings": [
-        "ImprovementScope",
-        "6-게이트 불변 경계",
-        "실행 흐름",
-        "기존 스킬 위임 경계"
-      ],
+      "required_headings": ["범위 확인", "작업 하나 고르기", "먼저 물을 것", "실행 순서"],
       "signal": "output_quality_gap",
       "taxonomy_class": "skill_clarity_gap",
-      "message": "codebase-gardener must document ImprovementScope routing, 6-gate invariants, execution flow, and skill delegation boundaries"
+      "message": "codebase-gardener must document scope, job selection, approval points, and execution order"
     }
   ]
 }

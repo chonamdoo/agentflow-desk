@@ -1332,7 +1332,7 @@ printf '{{"type":"result","subtype":"success","session_id":"claude-b1-sid","resu
             Method::PATCH,
             "/api/settings",
             Some(json!({
-                "sessions": { "autoRetry": true },
+                "sessions": { "autoRetry": true, "limitResumeMode": "auto_resume" },
                 "providers": { "autoSwitchOnLimit": false }
             })),
         )

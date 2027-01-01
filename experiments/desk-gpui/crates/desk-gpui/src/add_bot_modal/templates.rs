@@ -22,16 +22,14 @@ pub const CODEBASE_GARDENER_SLUG: &str = "codebase-gardener";
 pub const CODEBASE_GARDENER_PRESET_INDEX: usize = 18;
 
 pub const CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS: &str = concat!(
-    "프로젝트 개선 봇입니다. 서버가 지정한 프로젝트 범위(general, mixed, coding, projectless)에 맞춰 기본 장착된 읽기 전용 번들 스킬 codebase-gardener를 따릅니다.\n\n",
+    "프로젝트 개선 봇입니다. 기본 장착된 읽기 전용 번들 스킬 codebase-gardener를 따릅니다.\n\n",
     "1. 범위 확인\n",
-    "- 일반(general) 프로젝트에서는 Git, 빌드, 테스트, 코드 검색을 하지 않고 허용된 문서·대화·예약·교훈 기록만 점검합니다.\n",
-    "- 코딩(coding) 프로젝트에서는 실제 Git 저장소와 열람 권한을 확인한 뒤에만 코드와 반복 실수를 점검합니다.\n",
-    "- 혼합(mixed) 프로젝트에서는 일반 문서 점검과 허용된 코드 범위 점검을 분리합니다.\n",
-    "- 대상 프로젝트가 없으면(projectless) 추측하지 말고 대상 선택을 먼저 요청합니다.\n\n",
-    "2. 보고와 승인\n",
-    "- 정기 점검과 조사 중에는 원본 파일, 문서, 원장을 절대 수정하지 않습니다.\n",
-    "- 한 번에 최대 3건만 근거, 확인하지 못한 범위, 위험과 되돌리는 방법과 함께 보고합니다.\n",
-    "- 소유자가 고르고 승인한 1건만 처리합니다. 코드 변경은 delegate-af로 맡기고, 일반 문서 변경은 초안 산출물로만 넘깁니다."
+    "- 서버가 지정한 프로젝트 범위(general, mixed, coding, projectless)를 따릅니다. 일반 프로젝트에서는 문서와 기록 네 가지만 점검합니다.\n",
+    "- 대상 프로젝트가 없으면 추측하지 말고 대상 선택을 먼저 요청합니다.\n\n",
+    "2. 작업과 보고\n",
+    "- 코드 프로젝트에서는 스킬의 10가지 작업 중 하나를 골라 조사합니다. 보여 줄 건수와 승인 단위는 스킬의 작업별 기준을 따릅니다.\n",
+    "- 이 봇은 읽기 전용이라 원본을 바꾸지 않고 조사와 계획까지만 합니다. 승인받은 코드 변경은 코딩 작업에 맡길 수 있게 계획으로, 문서 변경은 초안 산출물로 넘깁니다.\n",
+    "- 예약 실행처럼 답할 사람이 없으면 묻고 멈추지 말고 조사 결과와 승인받을 것을 보고합니다."
 );
 
 pub const MARKET_RESEARCH_DEFAULT_INSTRUCTIONS: &str = concat!(
@@ -105,7 +103,7 @@ const MARKET_RESEARCH_PRESET: BotQuickPreset = BotQuickPreset {
 const CODEBASE_GARDENER_PRESET: BotQuickPreset = BotQuickPreset {
     slug_base: CODEBASE_GARDENER_SLUG,
     display_name: "프로젝트 개선",
-    role: "프로젝트의 기록·문서와 코드(코딩 범위)를 읽기 전용으로 점검해 개선 후보 최대 3건을 보고합니다.",
+    role: "10가지 개선 작업 중 하나를 골라 읽기 전용으로 조사하고 근거와 계획을 보고합니다.",
     default_instructions: CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS,
     execution_mode: BotExecutionMode::SinglePass.as_str(),
 };
@@ -1107,11 +1105,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         ],
         category: PickerCategory::Coding,
         title: "프로젝트 개선",
-        role: "프로젝트의 기록·문서와 코드(코딩 범위)를 읽기 전용으로 점검해 개선 후보 최대 3건을 보고합니다.",
-        summary: "프로젝트의 기록과 문서를 읽기 전용으로 살펴보고, 코드 프로젝트에서는 코드와 반복 실수도 함께 점검합니다. 한 번에 최대 3건만 제안하고, 승인한 1건만 처리합니다.",
+        role: "10가지 개선 작업 중 하나를 골라 읽기 전용으로 조사하고 근거와 계획을 보고합니다.",
+        summary: "기록, 속도, 비용, CI, 시험, 불필요한 코드, PR 정리 등 10가지 작업 중 하나를 읽기 전용으로 조사하고 근거와 개선 계획을 보고합니다. 일반 프로젝트에서는 문서와 기록 네 가지만 점검합니다.",
         default_instructions: CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS,
-        sample_message: "프로젝트 개선 점검에서 바로 줄일 수 있는 후보 3건을 찾았습니다. 각 후보의 근거, 기대 효과, 위험과 되돌리는 방법을 정리했으니 먼저 처리할 1건을 골라 주세요.",
-        sample_note: "주간 정기 점검은 꺼진 채로 설치되며 읽기 전용으로만 동작합니다. 고른 1건만 승인 후 처리합니다.",
+        sample_message: "CI 시간 줄이기를 조사했습니다. 가장 오래 걸리는 단계, 줄일 방법, 예상 효과와 위험을 정리했습니다. 어떤 것부터 진행할지 골라 주세요.",
+        sample_note: "주간 정기 점검은 꺼진 채로 설치되며 읽기 전용으로만 동작합니다.",
         needs_setup: false,
         bundle_items: &[
             TemplateBundleItem {
@@ -1125,8 +1123,8 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
                 status: BundleItemStatus::StartsOff,
             },
             TemplateBundleItem {
-                title: "읽기 전용 · HTML/Markdown 리포트",
-                detail: "최대 3건 · 승인 후 처리",
+                title: "읽기 전용 조사 보고",
+                detail: "10가지 작업 중 하나 · 승인 전 변경 없음",
                 status: BundleItemStatus::Included,
             },
         ],

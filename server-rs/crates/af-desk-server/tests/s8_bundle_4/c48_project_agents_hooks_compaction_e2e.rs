@@ -768,7 +768,8 @@ async fn run_project_session(
             "provider": provider,
             "role": role,
             "text": "Check the project",
-            "cwd": cwd.display().to_string()
+            "cwd": cwd.display().to_string(),
+            "startMeta": { "pinnedSkills": ["linked-skill"] }
         })),
     )
     .await;
@@ -820,6 +821,13 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
     }
     let rules = |project: &Path| project.join(".agent-flow/INSTRUCTIONS.md");
     fs::write(rules(&real), "LINKED_PROJECT_RULE_3305\n").expect("project rule");
+    let skill_dir = real.join(".claude/skills/linked-skill");
+    fs::create_dir_all(&skill_dir).expect("project skill dir");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: linked-skill\ndescription: Linked project skill\n---\nLINKED_PROJECT_SKILL_3305\n",
+    )
+    .expect("project skill");
     fs::write(rules(&outside), "OUTSIDE_RULE_9914\n").expect("outside rule");
     std::os::unix::fs::symlink(rules(&outside), rules(&leaky)).expect("rule link");
     std::os::unix::fs::symlink(&outside, real.join("link-out")).expect("inner link");
@@ -890,7 +898,7 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
                 "{provider}: {first}"
             );
             assert!(
-                first.contains("Detected stacks: rust"),
+                first.contains("LINKED_PROJECT_SKILL_3305"),
                 "{provider}: {first}"
             );
 

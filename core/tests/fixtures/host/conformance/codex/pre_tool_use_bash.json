@@ -1,0 +1,17 @@
+{
+ "_about": "Captured from Codex CLI 0.165.0 on 2026-10-29 (`codex exec --json` against a local Responses stand-in — no model call; design §32.x feat/1b-codex-omp-adapters); ids, paths and the command are placeholders filled by tests/conformance_ld.py. The shell tool (`exec_command`) is reported as `Bash`.",
+ "payload": {
+  "session_id": "${SESSION}",
+  "turn_id": "01a18965-6557-7980-974d-d2c0e54b4a55",
+  "transcript_path": "${HOME}/.codex/sessions/2026/10/29/rollout-2026-10-29T20-41-26-${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "hook_event_name": "PreToolUse",
+  "model": "mock-model",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "Bash",
+  "tool_input": {
+   "command": "${COMMAND}"
+  },
+  "tool_use_id": "call_0"
+ }
+}

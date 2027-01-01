@@ -1,0 +1,4567 @@
+[
+ {
+  "skill": "agent-flow",
+  "repo": "core",
+  "version": null,
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 14,
+    "quote": "1. Put the project's absolute `.agent-flow/bin` directory first on `PATH`"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 32,
+    "quote": "left by a killed process: run `af continue --clear-stale-lock` from that"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 57,
+    "quote": "`- S<n>: <requirement> (verify: test <name> | symbol <name> | manual)` per"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 86,
+    "quote": "`af spec confirm --worktree <int> --spec-rev <n> --delta <digest>`."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 66,
+    "quote": "or a profile name. Never pick `parallel@1` or `orchestrate@1` unless the"
+   },
+   {
+    "code": "E3",
+    "ref": "32b0b6ab",
+    "line": 106,
+    "why": "docs/design/freeze-decisions-2026-10-30.md:54가 기록한 실제 관찰(abort 뒤 에이전트가 run을 다시 시작함)을 막으려고 넣은 문장이다."
+   }
+  ],
+  "unique": "`af` 동사, 스펙 줄 형식, 대화 분류 C0~C11은 이 스킬에만 있다. Desk에는 같은 스킬이 없다.",
+  "generic_share": "2% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "8-33",
+   "36-137"
+  ],
+  "target": "코어",
+  "refs": [
+   "crates/af-cli/src/start.rs:3478",
+   "crates/af-install/src/install.rs:2947",
+   "crates/af-install/src/install.rs:3114",
+   "crates/af-install/src/uninstall.rs:1716",
+   "crates/af-install/src/claude.rs:20",
+   "docs/design/agent-flow-v2-design.md:674",
+   "docs/design/agent-flow-v2-design.md:2625",
+   "tests/test_install.py:110",
+   "tests/test_install_integrity.py:35",
+   "tests/test_package.py:173",
+   "tests/test_uninstall.py:27",
+   "tests/test_skills.py:23"
+  ],
+  "problems": [
+   "28-29행 \"Recovery commands (`af status`, `af continue`, `af abort`) always work\"가 코드와 다르다. crates/af-cli/src/main.rs:259의 RECOVERY는 `status`와 `abort`뿐이다. `continue`는 설치 검증 실패나 run에 고정된 버전과 다른 키트에서 거절된다. 같은 문구가 crates/af-cli/src/live.rs:27 상수에도 있다."
+  ],
+  "reason": "거의 모든 줄이 `af` 계약이다. 28-29행만 고치고 둔다."
+ },
+ {
+  "skill": "app-shell-error-contract",
+  "repo": "core",
+  "version": null,
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 12,
+    "quote": "- `notify(error) == true` means AppShell owns the common error and the feature does not also render it locally."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 24,
+    "quote": "- Move `handling` to `consumed` only after the navigation, root-flow, or maintenance side effect succeeds."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 38,
+    "quote": "`shared-presentation-contract`, not Core Domain or an AppShell implementation;"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 14,
+    "quote": "product-defined server-wide codes such as `COMMON_*`"
+   }
+  ],
+  "unique": "`notify` 반환값의 뜻, `pending → handling → consumed` 확인 순서, 오류 메타데이터 4개 보존은 이 스킬이 정한 계약이다. 코어에만 플랫폼 참고 파일 4개가 있다. Desk의 플랫폼 스킬 4개(android-appshell-error-handling, ios-/react-/react-native-app-shell-error-handling 1.0.1)와 97% 같은 글이라 추가 근거가 아니다.",
+  "generic_share": "30% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "12-14",
+   "21-31",
+   "37-52",
+   "56-63"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/android-agent.yaml:9",
+   "assets/playbooks/android-agent.yaml:15",
+   "assets/playbooks/ios-agent.yaml:7",
+   "assets/playbooks/ios-agent.yaml:12",
+   "assets/playbooks/rn-agent.yaml:6",
+   "assets/playbooks/rn-agent.yaml:11",
+   "assets/playbooks/web-agent.yaml:6",
+   "assets/playbooks/web-agent.yaml:11",
+   "assets/skills/UPSTREAM.md:11",
+   "crates/af-cli/src/interp.rs:2823",
+   "crates/af-cli/src/playbook.rs:246",
+   "crates/af-cli/src/skillset.rs:1962",
+   "crates/af-cli/src/skillset.rs:1965",
+   "crates/af-cli/src/skillset.rs:1982",
+   "crates/af-cli/src/skillset.rs:1987",
+   "crates/af-cli/src/skillset.rs:2017",
+   "crates/af-cli/src/skillset.rs:2043",
+   "crates/af-cli/src/skillset.rs:2080",
+   "crates/af-cli/src/skillset.rs:2086",
+   "crates/af-cli/src/skillset.rs:2106",
+   "crates/af-cli/src/skillset.rs:2145",
+   "crates/af-cli/tests/core_kit_skills.rs:14",
+   "crates/af-cli/tests/core_kit_skills.rs:34",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "crates/af-cli/tests/core_kit_skills.rs:310",
+   "crates/af-cli/tests/core_kit_skills.rs:366",
+   "crates/af-cli/tests/core_kit_skills.rs:384",
+   "crates/af-cli/tests/core_kit_skills.rs:392",
+   "crates/af-cli/tests/core_kit_skills.rs:438",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:352",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:354",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:375",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:379",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:381",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:468",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:492",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:531"
+  ],
+  "problems": [
+   "references/android.md:3, ios.md:3, react.md:3, react-native.md:3이 폐기 예정인 `code-generation-discipline`을 읽으라고 한다. Desk 쪽은 이미 `coding-and-review-principles`로 바꿨다.",
+   "references/react.md:32, react-native.md:28, android.md:10·24, ios.md:27이 코어에 없는 `*-clean-presentation-architecture` 스킬을, react.md:59가 코어에 없는 `nextjs-auth-session`을 가리킨다.",
+   "40·45·50행의 Local/stack mode는 이 이름의 모드를 정하는 코드가 현재 코어에 없다.",
+   "합치는 방향이면 Desk 플랫폼 스킬 4개와 이 참고 파일 4개 중 한쪽만 남겨야 한다."
+  ],
+  "reason": "오류 소유권과 큐 상태 계약이 본문 중심이다. 참고 파일의 죽은 링크만 고친다. 실사용 기록은 없다."
+ },
+ {
+  "skill": "qa",
+  "repo": "core",
+  "version": null,
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 22,
+    "quote": "`status: blocked` naming exactly what is missing. Code cannot fix it, so it is not `request-changes`,"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 41,
+    "quote": "- `## Coverage` — acceptance criterion or Spec Item → check → pass | fail | not covered (why)"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 19,
+    "quote": "3. **Not a pass:** zero tests executed, only skipped tests, a test that passed only on retry (flaky), or a"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 24,
+    "quote": "5. **QA changes nothing.** Do not edit code, tests or visual baselines to make QA pass, and do not run a"
+   }
+  ],
+  "unique": "판정 세 값(green, request-changes, blocked)의 뜻과 보고서 네 절. Desk의 references/behavior-verification.md(51줄)와 42행 연결은 코어에 없으며 E3 근거가 있으므로 코어로 가져와야 한다.",
+  "generic_share": "37% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "13-30",
+   "32",
+   "40-46"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:14",
+   "assets/playbooks/review-agent.yaml:10",
+   "assets/skills/UPSTREAM.md:16",
+   "crates/af-cli/tests/core_kit_skills.rs:25",
+   "crates/af-cli/tests/core_kit_skills.rs:42",
+   "crates/af-cli/tests/core_kit_skills.rs:294"
+  ],
+  "problems": [
+   "references/sources.md:8이 diagnosing-bugs의 `feedback-*` 증거 계약을 근거로 든다. 지금 diagnosing-bugs 본문에는 그 계약이 없다.",
+   "`request-changes` 표기가 assets/schemas/review-verdict.schema.json의 `request_changes`와 다르다.",
+   "base-engineering.yaml:14와 review-agent.yaml:10에 선언만 있고 어느 노드에도 붙지 않는다.",
+   "references/sources.md가 외부인이 볼 수 없는 비공개 저장소를 출처로 든다."
+  ],
+  "reason": "통과로 치지 않는 조건과 판정값 규칙이 본문 중심이다. Desk 1.1.0의 추가분과 합쳐 코어 원본으로 둔다."
+ },
+ {
+  "skill": "security-audit",
+  "repo": "core",
+  "version": null,
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 46,
+    "quote": "run profiles (`quick` | `standard` | `deep` | scoped)"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 91,
+    "quote": "(b) `run_status: \"incomplete\"` is recorded with its exact reason"
+   },
+   {
+    "code": "E1",
+    "file": "references/VALIDATION-AND-REPORTING.md",
+    "line": 114,
+    "quote": "node <skill-dir>/scripts/validate-findings.cjs <output-dir>/findings.json"
+   }
+  ],
+  "unique": "결과 파일 형식(findings.json, coverage-ledger.json), 종료 상태 두 가지, 실행 수준, 쓰기 격리. Desk와 달리 준비 절차를 references/FULL-AUDIT-SETUP.md로 나눴고 검사기가 Node 스크립트 두 개다.",
+  "generic_share": "34% (SKILL.md 본문 바이트 기준, 참고 파일은 미산정)",
+  "keep_lines": [
+   "12-17",
+   "23-29",
+   "33-46",
+   "64-74",
+   "82-91",
+   "108-113"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/android-agent.yaml:12",
+   "assets/playbooks/android-agent.yaml:18",
+   "assets/playbooks/backend-agent.yaml:9",
+   "assets/playbooks/backend-agent.yaml:15",
+   "assets/playbooks/review-agent.yaml:9",
+   "assets/playbooks/review-agent.yaml:15",
+   "assets/playbooks/web-agent.yaml:8",
+   "assets/playbooks/web-agent.yaml:13",
+   "assets/skills/UPSTREAM.md:26",
+   "assets/skills/UPSTREAM.md:28",
+   "assets/skills/UPSTREAM.md:30",
+   "crates/af-cli/src/retro.rs:1732",
+   "crates/af-cli/src/retro.rs:1742",
+   "crates/af-cli/src/retro.rs:1750",
+   "crates/af-cli/src/retro.rs:1758",
+   "crates/af-cli/tests/core_kit_skills.rs:27",
+   "crates/af-cli/tests/core_kit_skills.rs:44",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "crates/af-cli/tests/core_kit_skills.rs:310",
+   "crates/af-cli/tests/core_kit_skills.rs:339",
+   "crates/af-cli/tests/core_kit_skills.rs:382",
+   "crates/af-cli/tests/core_kit_skills.rs:383",
+   "crates/af-cli/tests/core_kit_skills.rs:385",
+   "crates/af-cli/tests/core_kit_skills.rs:388",
+   "crates/af-cli/tests/core_kit_skills.rs:426",
+   "crates/af-cli/tests/core_kit_skills.rs:429",
+   "crates/af-cli/tests/core_kit_skills.rs:435",
+   "docs/design/proposals/skill-sources.md:47",
+   "tests/test_retro.py:113",
+   "tests/test_retro.py:132",
+   "tests/test_retro.py:133",
+   "tests/test_retro.py:134",
+   "tests/test_retro.py:135"
+  ],
+  "problems": [
+   "실행해서 확인한 고장: scripts/validate-findings.cjs:711이 scripts/report-schema.json을 읽지만 파일은 references/에 있다. 항상 ENOENT와 종료 코드 1로 끝난다. 따라서 91행의 정상 종료 조건을 만족할 수 없다.",
+   "준비 절차를 옮긴 뒤 링크가 남았다: references/HUNTING.md:166·251, RECONNAISSANCE.md:5·57, VALIDATION-AND-REPORTING.md:93이 지금은 SKILL.md에 없는 예산·격리 규칙을 SKILL.md에서 찾으라고 한다.",
+   "scripts/*.cjs는 crates/af-cli/tests/core_kit_skills.rs:358·362가 존재만 확인한다. 실행하는 시험이 없어 위 고장을 잡지 못했고 E4로 세지 않았다.",
+   "scripts/*.cjs는 입출력 부분만 읽었다.",
+   "읽지 않은 참고 파일(목차만 확인): references/AI-AND-LLM.md, CLIENT-SIDE.md, CLOUD-AND-DEPLOYMENT.md, DATA-ISOLATION-AND-LIFECYCLE.md, DESKTOP-MOBILE-AND-LOCAL-IPC.md, MEMORY-SAFETY-AND-BINARY.md, PROTOCOLS-RPC-AND-MESSAGING.md, RESOURCE-EXHAUSTION-AND-AVAILABILITY.md, SUPPLY-CHAIN-AND-RELEASE.md, WEB-PROTOCOL-AND-AUTH.md. 일부만 읽은 파일: RECONNAISSANCE.md 81-156행, VALIDATION-AND-REPORTING.md 1-29행, HUNTING.md 11-17행, references/report-schema.json 본문."
+  ],
+  "reason": "감사 절차의 파일 형식과 종료 조건이 본문 중심이다. 검사기 경로와 링크를 먼저 고친다. 공격 분류 참고 파일은 일반 보안 지식일 가능성이 있어 따로 읽고 줄여야 한다."
+ },
+ {
+  "skill": "a2ui-express",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 12,
+    "quote": "The host compiles Express to `v1.0` wire messages."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 18,
+    "quote": "`Button(child, variant, action)`"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 25,
+    "quote": "Allowed model actions: `choice.submit`, `form.submit`, `card.reply`."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 63,
+    "quote": "Never use rejected components: `Tabs`, `Modal`, `Map`, `Favicon`, `LinkCard`, `Citation`."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 65,
+    "quote": "Never claim host authority (`surfaceTrust`, `trustLevel`, `hostTrusted`)"
+   }
+  ],
+  "unique": "Desk의 af-protocol 컴파일러가 받는 카드 부품 17종의 위치 인자, 허용 동작 3종, 거부 부품 6종, 표현식 함수 목록. 본문 예시 2개는 session_genui.rs:2368 시험이 실제로 컴파일한다.",
+  "generic_share": "약 5%",
+  "keep_lines": [
+   "12-67"
+  ],
+  "target": "Desk",
+  "refs": [
+   "design/SPEC/CONTRACTS.md:3304",
+   "design/SPEC/CONTRACTS.md:5332",
+   "design/SPEC/IMPLEMENTER-GUIDE.md:179",
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:74",
+   "server-rs/crates/af-desk-server/src/session_genui.rs:2368",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3738",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3741",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3749",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3750",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3864",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1117",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1752",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1761",
+   "server-rs/crates/af-skills-mcp/publish.config.json:80",
+   "server-rs/crates/af-skills-mcp/tests/skills_mcp.rs:1327"
+  ],
+  "problems": [
+   "본문 전체가 Desk 서버가 이미 프롬프트에 넣는 요약(af-protocol/src/a2ui_express.rs:9670 generate_a2ui_express_prompt_snippet)과 같은 계약을 손으로 한 번 더 적는다. 요약은 상수에서 생성되지만 스킬은 수동이라 부품이나 함수가 바뀌면 어긋날 수 있다.",
+   "SKILL.md:26은 함수 22개를 적고 컴파일러 허용 목록(a2ui_express.rs의 A2UI_ALLOWED_EXPRESSION_FUNCTIONS)은 `regex`를 포함해 23개다. 서버 프롬프트와 시험도 `regex`를 일부러 빼므로 오류는 아니지만 본문에 이유가 없다.",
+   "SKILL.md:41 예시는 `enabled=` 키워드 인자를 쓰지만 부품 설명(18줄)에는 `enabled`가 없다."
+  ],
+  "reason": "Desk 컴파일러의 닫힌 계약이 본문의 중심이다. 부품 서명, 허용 동작, 거부 목록을 a2ui_express.rs와 대조했고 일치했다."
+ },
+ {
+  "skill": "app-qa",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 44,
+    "quote": "`/api/qa/mobile/devices/android/<id>/element-action`"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 35,
+    "quote": "로컬 Desk 브라우저 세션 API(`/api/qa/browser/sessions`)"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 22,
+    "quote": "모두 머지 승인이나 `af` `run.done`을 대신하지 않습니다."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 27,
+    "quote": "봇 MCP에 기기 목록·부팅·화면 캡처만 연결된 경우"
+   }
+  ],
+  "unique": "Desk의 로컬 QA HTTP 경로, 선택자 오류 코드(404/409), 기기 지원 범위, 봇 MCP에 연결된 도구의 한계.",
+  "generic_share": "35%",
+  "keep_lines": [
+   "12",
+   "22",
+   "26-27",
+   "32-52",
+   "56-62"
+  ],
+  "target": "Desk",
+  "refs": [
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:54",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:521",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:533",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:737",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:738",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:797",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:839",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:840",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:841",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:1252",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:1253",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:1529",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:3028",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:3029",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:3507",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:3602",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:3804",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:3867",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:3962",
+   "server-rs/crates/af-desk-tools/tests/skill_eval_loop.rs:4441",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1354",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1364",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1987",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:98",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:99",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1464",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1467",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1470",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1574",
+   "tools/skill-eval-loop/fixtures/app-qa.benchmark.json:3",
+   "tools/skill-eval-loop/fixtures/app-qa.benchmark.json:4",
+   "tools/skill-eval-loop/fixtures/app-qa.benchmark.json:31",
+   "tools/skill-eval-loop/fixtures/app-qa.benchmark.json:34",
+   "tools/skill-eval-loop/fixtures/app-qa.benchmark.json:40",
+   "tools/skill-eval-loop/fixtures/app-qa.benchmark.json:43"
+  ],
+  "problems": [
+   "iOS 절(49-52줄)이 낡았다. 2026-12-07 8eec041fdf에서 iOS 시뮬레이터 탭과 글자 입력이 들어왔는데(`POST /api/qa/mobile/devices/ios/<udid>/input`, server-rs/crates/af-desk-server/src/qa_browser/routes.rs:64) 지원 범위를 부팅, 실행, 화면 캡처로만 적었다",
+   "좌표 입력 경로 `/input`이 Android 절에도 없다",
+   "16-21줄의 판정 규칙 6개는 qa 1.1.0의 Rules 1~6과 같은 내용이다. 다만 tools/skill-eval-loop/fixtures/app-qa.benchmark.json이 이 문구를 검사한다"
+  ],
+  "reason": "본문 중심이 Desk에만 있는 API와 한계다. 경로, 오류 코드, MCP 도구 세 개(qa_mobile_devices, qa_mobile_screenshot, qa_mobile_boot)가 현재 코드와 맞는 것을 확인했다."
+ },
+ {
+  "skill": "app-shell-error-contract",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 16,
+    "quote": "- `notify(error) == true` means AppShell owns the common error and the feature does not also render it locally."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 28,
+    "quote": "- Move `handling` to `consumed` only after the navigation, root-flow, or maintenance side effect succeeds."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 42,
+    "quote": "`shared-presentation-contract`, not Core Domain or an AppShell implementation;"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 18,
+    "quote": "product-defined server-wide codes such as `COMMON_*`"
+   }
+  ],
+  "unique": "계약 본문은 코어와 같다. Desk에만 있는 줄은 완료 표식 안내 69-71행과 도입부뿐이며 근거가 아니다.",
+  "generic_share": "21% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "16-18",
+   "25-35",
+   "41-56",
+   "60-67"
+  ],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1034",
+   "server-rs/crates/af-skills-mcp/publish.config.json:15"
+  ],
+  "problems": [
+   "설명에 Flutter가 있으나 Flutter용 app-shell 스킬은 Desk에 없다.",
+   "69-71행의 단계 완료 표식을 주는 워크플로가 지금 없다.",
+   "Desk의 플랫폼 스킬 4개가 이 스킬을 먼저 읽으라고 하므로 이름을 바꾸면 함께 고쳐야 한다."
+  ],
+  "reason": "코어와 같은 계약이다. 코어 원본 하나로 옮기고 Desk 사본은 없앤다."
+ },
+ {
+  "skill": "codebase-gardener",
+  "repo": "desk",
+  "version": "2.0.0",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 21,
+    "quote": "서버가 제공한 문서·대화·예약·교훈·기록 요약만 읽기 전용으로 점검하고 일상어로 제안"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 36,
+    "quote": "`Class J` 규칙 제안은 `M7/G7` 해제 전 자동 적용할 수 없습니다(`403 promotion_gated_by_m7_g7`)"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 38,
+    "quote": "`delegate-af` → `af start` → `run.done` 경로로 완료합니다"
+   },
+   {
+    "code": "E1",
+    "file": "references/coding.md",
+    "line": 11,
+    "quote": "0-LLM 결정론 상한(`N=100`, 총 diff `16 MiB`, 커밋당 `2 MiB`)"
+   },
+   {
+    "code": "E4",
+    "caller": "server-rs/crates/af-desk-server/src/providers/improvement_scope.rs:1364",
+    "file": "references/general.md"
+   },
+   {
+    "code": "E4",
+    "caller": "server-rs/crates/af-desk-server/src/providers/improvement_scope.rs:72",
+    "file": "references/measurements.md"
+   }
+  ],
+  "unique": "`ImprovementScope` 네 값에 따른 점검 범위, 최대 3건 보고와 1건 승인, 코딩과 비코딩의 서로 다른 완료 기록.",
+  "generic_share": "35%",
+  "keep_lines": [
+   "12-56",
+   "references/general.md:1-35",
+   "references/coding.md:1-35",
+   "references/refutation.md:1-27",
+   "references/measurements.md:36-48"
+  ],
+  "target": "Desk",
+  "refs": [
+   ".agent-flow/arch-rules.toml:490",
+   ".agent-flow/checks/gardener-wiring-parity.sh:35",
+   "server-rs/crates/af-desk-server/src/providers/improvement_scope.rs:19",
+   "server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:68",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1455",
+   "app/apps/web/src/components/bots/bot-pack-copy.ts:219",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1212",
+   "server-rs/crates/af-skills-mcp/publish.config.json:20"
+  ],
+  "problems": [
+   "references/measurements.md의 신호 이름이 실제 수집기와 다르다. 문서는 `architecture_hotspots`, `theo_10_violations`, `boundary_drift`, `doc_hygiene`을 쓴다. 수집기는 `architecture_boundaries`, `test_hygiene`, `build_test_regressions`, `dead_or_unwired_surfaces`, `stale_or_conflicting_docs` 등을 쓴다(server-rs/crates/af-desk-tools/src/improvement_collectors/coding_signals.rs:21-25, universal_signals.rs:13-16). `theo_10_violations`는 저장소 코드에 0건이다.",
+   "references/coding.md 27~28행의 `af-arch-lint`, `abort_model.rs`, `control-desk`는 이 저장소에만 있다. 스킬은 모든 사용자의 프로젝트에서 쓰이므로 다른 프로젝트에서는 따를 수 없다.",
+   "SKILL.md 55행은 agents-md-improver에 위임한다. 그 스킬을 제거하면 깨진다.",
+   "references/theo-10.md는 대부분 일반적인 코드 품질 원칙이다.",
+   "references/report-template.md는 485행이고 비슷한 HTML 예시가 두 벌 들어 있다."
+  ],
+  "reason": "중심이 서버의 범위 계약과 승인 계약이다. 서버 코드가 참고 파일을 이름으로 읽는다."
+ },
+ {
+  "skill": "coding-and-review-principles",
+  "repo": "desk",
+  "version": "2.1.0",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 24,
+    "quote": "Default to 0 new unit tests for normal features"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 47,
+    "quote": "- Only 5 exceptions (drop anything doubtful):"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 50,
+    "quote": "3. Formatter-only skip directives. All lint, warning, and type suppressions are forbidden."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 57,
+    "quote": "- **Zero-by-default & defect-first gate**"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 74,
+    "quote": "`|top - bottom| <= 1.5px`"
+   },
+   {
+    "code": "E3",
+    "ref": "#4839",
+    "line": 60,
+    "why": "CSS 클래스만 보거나 Mock 응답을 되풀이하는 시험이 기존 검사를 통과한 사례를 기록했다. 이 줄이 금지하는 시험이다."
+   }
+  ],
+  "unique": "시험 0개 기본값, 주석 예외 5개, 린트 억제 전면 금지, 시험 퇴역, 화면 여백 허용치 1.5px는 소유자가 정한 값이다. 코어에는 같은 스킬이 없다.",
+  "generic_share": "37% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "12-18",
+   "24",
+   "44-61",
+   "70-74"
+  ],
+  "target": "코어",
+  "refs": [
+   "README.md:386",
+   "design/SPEC/notes/skill-code-eval-design.md:35",
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:49",
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:69",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:28",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:31",
+   "docs/adr/0031-core-skill-mcp-desk-integration.md:21",
+   "docs/adr/0032-readonly-staged-skill-index-and-eager-dump-unship.md:16",
+   "docs/adr/0032-readonly-staged-skill-index-and-eager-dump-unship.md:66",
+   "docs/qa/regression-scenarios.md:58",
+   "docs/qa/regression-scenarios.md:59",
+   "docs/qa/regression-scenarios.md:62",
+   "experiments/desk-gpui/crates/desk-gpui/src/agent_config_pane.rs:441",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1832",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1839",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1845",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1868",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1883",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1900",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1914",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1931",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1947",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1964",
+   "server-rs/crates/af-adr-lint/tests/repo_guards.rs:1986",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:7386",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:7538",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:7540",
+   "server-rs/crates/af-desk-server/src/agy_acp.rs:13301",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22353",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:24598",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27829",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27921",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27953",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27964",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27978",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27991",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28072",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28203",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28215",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28223",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28237",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28253",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28262",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28287",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28321",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28343",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28359",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28396",
+   "server-rs/crates/af-desk-server/src/skill_mcp.rs:5642",
+   "server-rs/crates/af-desk-server/src/skill_mcp.rs:5696",
+   "server-rs/crates/af-desk-server/src/skill_mcp.rs:5697",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/cache_prefix_hygiene.rs:318",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:1326",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:1336",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1684",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1700",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1536",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1543",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1583",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1590",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2200",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2240",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2272",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2811",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2909",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2929",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2974",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2989",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3180",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3205",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3206",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3596",
+   "server-rs/crates/af-desk-server/tests/user_regression_cases.rs:2112",
+   "server-rs/crates/af-desk-server/tests/user_regression_cases.rs:2201",
+   "server-rs/crates/af-desk-server/tests/user_regression_cases.rs:2207",
+   "server-rs/crates/af-desk-server/tests/user_regression_cases.rs:2211",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:24",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:20",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1273",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:87",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1055",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1165",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1202",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1208",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1217",
+   "server-rs/crates/af-skills-mcp/publish.config.json:21",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:624",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:631",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:657",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:671",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:684",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:685"
+  ],
+  "problems": [
+   "\"버그는 먼저 시험으로 재현하고, 실패를 본 뒤 고친다\"가 없다. 24행은 시험 추가 조건만 말한다. diagnosing-bugs 대신 이 스킬에만 의존하면 규칙이 사라진다.",
+   "59행의 \"Nara\"는 제품 이름이다. 코어 원본으로 옮기면 CLI만 쓰는 사용자에게 뜻이 없다.",
+   "3행은 mandatory라고 하지만 ADR-0032:66은 사용자가 지정할 때만 선택한다고 정한다.",
+   "코어 docs/adr/0001은 시험 기본값과 린트 억제 규칙이 더 오래된 내용이다. 함께 고쳐야 한다."
+  ],
+  "reason": "소유자가 고른 규칙이 본문의 절반을 넘는다. 20-42행의 일반 원칙은 짧게 둘 수 있다. 버그 재현 규칙 한 줄을 더하고 코어로 옮긴다."
+ },
+ {
+  "skill": "control-desk",
+  "repo": "desk",
+  "version": "1.0.6",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 19,
+    "quote": "`desk-doctor --json --home <derived_home> --port <effective_port>`"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 22,
+    "quote": "-p af-desk-tools --bin af-feature-map-check -- --repo-root ."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 44,
+    "quote": "콘솔·페이지 오류(`console.error`, `pageerror`) 0건을 확인합니다"
+   },
+   {
+    "code": "E3",
+    "ref": "#4304",
+    "file": "SKILL.md",
+    "line": 22,
+    "why": "배포용 기능 지도에 없어진 `header-confirm-bell-btn`이 남아 검사가 실패했다. 22행은 조작 전에 선택자 검사를 먼저 돌리게 한다."
+   },
+   {
+    "code": "E4",
+    "caller": ".github/workflows/feature-map-selectors-ci.yml:83",
+    "file": "references/desk-feature-map.md"
+   },
+   {
+    "code": "E4",
+    "caller": "tools/check-skills-ci.sh:282",
+    "file": "references/desk-feature-map.md"
+   }
+  ],
+  "unique": "`desk-doctor` 통과 조건, 네 앱의 실제 선택자와 API 경로, `BLOCKED` 판정 기준.",
+  "generic_share": "15%",
+  "keep_lines": [
+   "12-60",
+   "references/desk-feature-map.md:1-25"
+  ],
+  "target": "Desk",
+  "refs": [
+   ".agent-flow/arch-rules.toml:475",
+   ".agent-flow/checks/control-desk-sync.sh:489",
+   ".github/workflows/feature-map-selectors-ci.yml:83",
+   "tools/check-skills-ci.sh:282",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1381",
+   "AGENTS.md:29",
+   "docs/qa/desk-feature-map.md:260",
+   "server-rs/crates/af-skills-mcp/publish.config.json:22"
+  ],
+  "problems": [
+   "GPUI 단축키 설명이 틀렸다. references/desk-feature-map.md 6행은 1=홈, 2=인박스, 4=QA·작업, 5=설정이라고 한다. 실제는 1=작업 목록, 2=대화, 3=총괄, 4=변경사항, 5=수신함, 6=봇이다(experiments/desk-gpui/crates/desk-gpui/src/main.rs:37365-37370, settings_pane.rs:340-386). 설정은 `secondary-,`다.",
+   "SKILL.md 39행의 단축키 목록에 `secondary-3`과 `secondary-,`가 없다.",
+   "af-feature-map-check는 선택자와 경로만 대조하므로 이 단축키 오류를 잡지 못한다.",
+   "저장소 원본도 일부 낡았다. docs/qa/desk-feature-map.md:189는 `secondary-5`로 설정에 들어간다고 적었지만 같은 파일 13행은 5를 인박스로 적었다.",
+   "references/desk-feature-map.md 25행의 X06b 정책 행은 서버 시험 내용이며 화면 조작 절차와 무관하다."
+  ],
+  "reason": "본문이 Desk의 진단 명령, 선택자, 경로로 이루어져 있고 CI가 참고 파일을 검사한다. 단축키 표는 새 버전에서 고쳐야 한다."
+ },
+ {
+  "skill": "oncall-repro",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 17,
+    "quote": "`/api/oncall/repro-runs/{planId}/decision`에서 명시적으로 승인 기록(`approved_for_sandbox`)을 남긴 뒤에만"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 24,
+    "quote": "유계(`MAX_REPRO_STEPS = 12`) 읽기 전용 재현 계획을 생성합니다"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 27,
+    "quote": "`verifiedScope`(실제 관측한 명령·커밋·오류 수)와 `unverifiedScope`(미실행·환경 제약 범위)를 분리해"
+   }
+  ],
+  "unique": "온콜 재현 API의 순서, 승인할 수 있는 사람, 계획 상태 이름.",
+  "generic_share": "20%",
+  "keep_lines": [
+   "16-20",
+   "24-27"
+  ],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1431",
+   "server-rs/crates/af-skills-mcp/publish.config.json:46",
+   "server-rs/crates/af-desk-server/src/oncall_repro.rs:30"
+  ],
+  "problems": [
+   "#851(30a263a472) 이전에 쓴 내용이다. 지금 승인된 계획의 실행은 `POST /api/oncall/repro-runs/{planId}/lease`로 만든 QA 요청 하나로만 표현한다(design/SPEC/CONTRACTS.md §27.7). 본문에는 `/lease`와 `/cleanup`이 없다.",
+   "26행은 승인된 계획을 `qa_browser`와 `control-desk`로 확인하라고 한다. 계약은 실제 실행을 `android`, `ios`로 제한하고 `web`, `gpui`, `api` 계획의 실행 요청은 501로 거절한다. 두 경로의 관계가 본문에 없다.",
+   "26행은 기준 커밋과 `main`을 비교한다. 서버가 실행할 때 고정하는 커밋은 `targetRef` 하나다.",
+   "27행은 영수증을 봉인하라고 하지만 관측 결과를 계획의 영수증에 넣는 API를 찾지 못했다. 영수증은 계획을 만들 때 한 번 생성된다(server-rs/crates/af-desk-server/src/oncall_repro.rs:1504-1520)."
+  ],
+  "reason": "본문이 Desk API 계약이다. 다만 #851의 실행 경로를 반영한 새 버전이 필요하다."
+ },
+ {
+  "skill": "project-review",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 13,
+    "quote": "Call `review_outcomes` with an empty object for the current project."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 16,
+    "quote": "call `review_candidates` with an empty object"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 14,
+    "quote": "changes younger than 14 days"
+   }
+  ],
+  "unique": "두 조회 도구의 호출 형식과 수치를 잘못 해석하지 않는 규칙. 두 도구는 server-rs에 있다(server-rs/crates/af-review-gate/src/outer_loop.rs:377, 381).",
+  "generic_share": "10%",
+  "keep_lines": [
+   "13-21"
+  ],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-review-gate/src/outer_loop.rs:374",
+   "server-rs/crates/af-review-gate/tests/attribute.rs:357",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1129",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:117",
+   "tools/outer-loop/README.md:63",
+   "server-rs/crates/af-skills-mcp/publish.config.json:81"
+  ],
+  "problems": [
+   "본문은 맞다. 다만 tools/outer-loop/README.md:63이 폐기된 1.0.0을 요청하라고 안내한다. 1.0.1로 고쳐야 한다."
+  ],
+  "reason": "본문 전체가 Desk 평가 도구의 계약이다."
+ },
+ {
+  "skill": "qa",
+  "repo": "desk",
+  "version": "1.1.0",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 27,
+    "quote": "`status: blocked` naming exactly what is missing. Code cannot fix it, so it is not `request-changes`,"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 46,
+    "quote": "- `## Coverage` — acceptance criterion or Spec Item → check → pass | fail | not covered (why)"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 24,
+    "quote": "3. **Not a pass:** zero tests executed, only skipped tests, a test that passed only on retry (flaky), or a"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 29,
+    "quote": "5. **QA changes nothing.** Do not edit code, tests or visual baselines to make QA pass, and do not run a"
+   },
+   {
+    "code": "E1",
+    "file": "references/behavior-verification.md",
+    "line": 50,
+    "quote": "server. Suppress the notification in the existing fixture. Even if the server persisted the"
+   },
+   {
+    "code": "E3",
+    "ref": "#1644",
+    "file": "references/behavior-verification.md",
+    "line": 49,
+    "why": "기존 두 창 시험이 먼저 `refresh_bot_approvals()`를 불러 알림 누락을 가릴 수 있었다. 새로고침 없이 B를 관찰하라는 문장이 이를 막는다."
+   }
+  ],
+  "unique": "코어에 없는 것: references/behavior-verification.md 전체와 42·48·57행. 독립 관찰자와 반례 확인 절차다.",
+  "generic_share": "44% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "17",
+   "21-35",
+   "37",
+   "42",
+   "46-51"
+  ],
+  "target": "코어",
+  "refs": [
+   "design/SPEC/notes/grok-bot-oss-landscape.md:62",
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:69",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:115",
+   "docs/qa/factory-readiness.md:124",
+   "server-rs/crates/af-adr-lint/src/wiring_inventory/tests.rs:593",
+   "server-rs/crates/af-adr-lint/src/wiring_inventory/tests.rs:619",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27988",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27992",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:27996",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28146",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28155",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28259",
+   "server-rs/crates/af-desk-server/src/skill_mcp.rs:1710",
+   "server-rs/crates/af-desk-server/src/skill_mcp.rs:1856",
+   "server-rs/crates/af-desk-server/src/skill_mcp.rs:5554",
+   "server-rs/crates/af-desk-server/src/skill_mcp.rs:5626",
+   "server-rs/crates/af-desk-server/src/skill_mcp.rs:5636",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1873",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3680",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3686",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3689",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1105",
+   "server-rs/crates/af-skills-mcp/publish.config.json:52",
+   "server-rs/crates/af-skills-mcp/tests/local_http.rs:896",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:204",
+   "server-rs/crates/af-skills-mcp/tests/skills_mcp.rs:506",
+   "server-rs/crates/af-skills-mcp/tests/skills_mcp.rs:731",
+   "tools/local-verification/qa-scope.test.mjs:73",
+   "tools/local-verification/qa-scope.test.mjs:87",
+   "tools/skill-eval-loop/qa-behavior.test.mjs:650",
+   "tools/skill-eval-loop/qa-behavior.test.mjs:688",
+   "tools/skill-eval-loop/qa-behavior.test.mjs:2206"
+  ],
+  "problems": [
+   "ADR-0023:115가 이 스킬을 삭제 재검토 대상으로 둔다. 유료 비교(#2527)는 결론이 나지 않아 효과는 확인되지 않았다.",
+   "references/behavior-verification.md의 일반 실험 설계 설명은 줄일 수 있다."
+  ],
+  "reason": "코어와 같은 규칙에 실제 결함을 겨냥한 반례 절차가 더 있다. 코어로 옮길 때 이 버전을 기준으로 삼는다."
+ },
+ {
+  "skill": "qa-summary",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 11,
+    "quote": "`get_qa_request` 도구를 `{\"requestId\": \"<id>\"}` 인자만으로 호출해"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 13,
+    "quote": "우선순위는 `FAIL` > `BLOCKED` > `unknown` > `queued`이며"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 16,
+    "quote": "이 결과는 `af` `run.done`이 아니에요"
+   }
+  ],
+  "unique": "QA 요청 상태를 전체 판정으로 바꾸는 우선순위와 `get_qa_request` 호출 형식. 도구는 server-rs에 있다(af-desk-db-bots/src/skill_release.rs:64, 스키마 tool_schema.rs:69).",
+  "generic_share": "5%",
+  "keep_lines": [
+   "11-16"
+  ],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-desk-db-bots/src/skill_release.rs:68",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1141",
+   "server-rs/crates/af-desk-server/tests/bot_skills_g67_e2e.rs:295",
+   "server-rs/crates/af-desk-server/tests/market_research_skill_e2e.rs:327",
+   "docs/handoff/174/MEASUREMENT.md:71",
+   "server-rs/crates/af-skills-mcp/publish.config.json:3"
+  ],
+  "problems": [
+   "12행은 필수 플랫폼을 `android`, `ios` 둘로 고정한다. 실제 필수 플랫폼은 요청마다 다르고 생략하면 `android` 하나다(server-rs/crates/af-desk-db/src/write.rs:6136-6137).",
+   "13행 우선순위에 `integrity_error`의 자리가 없다. 코드는 `integrity_error`를 `FAIL`보다 먼저 판정한다(server-rs/crates/af-skill-bundle/src/qa_summary.rs:384).",
+   "Desk 안에서는 서버가 2~4번과 6번 결과를 직접 만든다(qa_summary_turn.rs의 render_qa_summary 호출). 모델이 이 규칙을 직접 적용하는 경우는 5번의 붙여 넣은 결과뿐이다."
+  ],
+  "reason": "본문 전체가 Desk 전용 도구와 판정 규칙이다."
+ },
+ {
+  "skill": "security-audit",
+  "repo": "desk",
+  "version": "1.1.0",
+  "verdict": "유지",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 179,
+    "quote": "af-security-audit-validate findings <output-dir>/findings.json"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 90,
+    "quote": "`execution_policy: \"sandboxed-source-and-local-only\"`"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 127,
+    "quote": "`incomplete_reason: \"budget_cannot_fund_reconnaissance_and_reserves\"`"
+   },
+   {
+    "code": "E4",
+    "caller": "server-rs/crates/af-desk-tools/src/security_audit_validate/findings.rs:17",
+    "file": "references/report-schema.json"
+   }
+  ],
+  "unique": "Desk 전용 검사 명령 `af-security-audit-validate`와 이를 위한 스키마. 48-138행 준비 절차는 코어 FULL-AUDIT-SETUP.md에 나뉘어 있다.",
+  "generic_share": "13% (SKILL.md 본문 바이트 기준, 참고 파일은 미산정)",
+  "keep_lines": [
+   "16-21",
+   "27-33",
+   "37-138",
+   "154-166",
+   "174-183"
+  ],
+  "target": "코어",
+  "refs": [
+   "design/SPEC/notes/graphs-distraction-neon-xhigh.md:100",
+   "docs/adr/0010-skills-over-mcp-central-distribution.md:42",
+   "docs/handoff/skills-over-mcp-77-migration.md:40",
+   "docs/handoff/skills-over-mcp-77-migration.md:53",
+   "docs/handoff/skills-over-mcp-77-migration.md:54",
+   "docs/handoff/skills-over-mcp-77-migration.md:68",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:7341",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:7482",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8292",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8293",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8328",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8336",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8470",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8471",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8473",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8482",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8486",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8495",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8549",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8571",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8575",
+   "server-rs/crates/af-desk-server/src/agent_instructions.rs:8591",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28451",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28452",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28585",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:594",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:611",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:618",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:624",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:628",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:636",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:643",
+   "server-rs/crates/af-desk-server/tests/automations_starter_templates_upcoming_e2e.rs:192",
+   "server-rs/crates/af-desk-server/tests/automations_starter_templates_upcoming_e2e.rs:254",
+   "server-rs/crates/af-desk-server/tests/automations_starter_templates_upcoming_e2e.rs:265",
+   "server-rs/crates/af-desk-server/tests/automations_starter_templates_upcoming_e2e.rs:313",
+   "server-rs/crates/af-desk-server/tests/automations_starter_templates_upcoming_e2e.rs:363",
+   "server-rs/crates/af-desk-server/tests/automations_starter_templates_upcoming_e2e.rs:857",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:267",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:269",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:275",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:277",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:295",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:311",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:317",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:323",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:332",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:334",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:345",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:370",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:379",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:387",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:135",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:386",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:530",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1340",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1342",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1345",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1348",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:2958",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:427",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:465",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1262",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1661",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3129",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3176",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3177",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3201",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3202",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3367",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3418",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3425",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3460",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4248",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4268",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4272",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4286",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4312",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4318",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4341",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4345",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4346",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4642",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4659",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4708",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4732",
+   "server-rs/crates/af-desk-tools/src/security_audit_validate/findings.rs:17",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:320",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1293",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:253",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:906",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:908",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:924",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:925",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:952",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:953",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1001",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1002",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1021",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1034",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1045",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1047",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1052",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1054",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1056",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1061",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1074",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1075",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1080",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1088",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1150",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:1151",
+   "server-rs/crates/af-skills-mcp/publish.config.json:74",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:190",
+   "tools/test-skills-ci-smoke.sh:379",
+   "tools/test-skills-ci-smoke.sh:383",
+   "tools/test-skills-ci-smoke.sh:392",
+   "tools/test-skills-ci-smoke.sh:410",
+   "tools/test-skills-ci-smoke.sh:411"
+  ],
+  "problems": [
+   "검사 명령이 Desk 바이너리에만 있다. 코어 원본으로 합치면 CLI만 쓰는 사용자는 이 명령을 쓸 수 없다. 코어 Node 검사기의 경로를 고치거나 명령을 코어로 옮겨야 한다.",
+   "server-rs/crates/af-desk-tools/src/security_audit_validate/findings.rs:17이 1.1.0 경로를 빌드 때 포함한다. 파일을 옮기면 빌드가 깨진다.",
+   "읽지 않은 참고 파일(목차만 확인): references/AI-AND-LLM.md, CLIENT-SIDE.md, CLOUD-AND-DEPLOYMENT.md, DATA-ISOLATION-AND-LIFECYCLE.md, DESKTOP-MOBILE-AND-LOCAL-IPC.md, MEMORY-SAFETY-AND-BINARY.md, PROTOCOLS-RPC-AND-MESSAGING.md, RESOURCE-EXHAUSTION-AND-AVAILABILITY.md, SUPPLY-CHAIN-AND-RELEASE.md, WEB-PROTOCOL-AND-AUTH.md. 일부만 읽은 파일: RECONNAISSANCE.md 81-156행, VALIDATION-AND-REPORTING.md 1-29행, HUNTING.md 11-17행, references/report-schema.json 본문."
+  ],
+  "reason": "스키마 파일을 실제 검사 명령이 읽으므로 E4가 있다. 형식과 종료 조건이 본문 중심이다."
+ },
+ {
+  "skill": "clean-architecture-core",
+  "repo": "core",
+  "version": null,
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 41,
+    "quote": "- `shared-presentation-contract` owns narrow framework-neutral cross-presentation"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 93,
+    "quote": "- A use case must not directly call another use case. Share common logic through"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 62,
+    "quote": "- A UI state holder may use one context's repository interface directly when no"
+   }
+  ],
+  "unique": "널리 알려진 규칙과 다른 선택만 고유하다: `shared-presentation-contract` 역할, UI의 저장소 직접 사용 허용, 유스케이스 간 직접 호출 금지, 단순 어댑터 예외. 코어에만 있는 197-204행(Shared Presentation Invariants)은 일반 지식이다.",
+  "generic_share": "81% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "41-45",
+   "62-68",
+   "93-95",
+   "110-116",
+   "157-158",
+   "184-189"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/android-agent.yaml:8",
+   "assets/playbooks/android-agent.yaml:15",
+   "assets/playbooks/android-agent.yaml:17",
+   "assets/playbooks/flutter-agent.yaml:6",
+   "assets/playbooks/flutter-agent.yaml:11",
+   "assets/playbooks/flutter-agent.yaml:13",
+   "assets/playbooks/ios-agent.yaml:6",
+   "assets/playbooks/ios-agent.yaml:12",
+   "assets/playbooks/ios-agent.yaml:14",
+   "assets/playbooks/review-agent.yaml:8",
+   "assets/playbooks/review-agent.yaml:14",
+   "assets/skills/UPSTREAM.md:12",
+   "assets/skills/ddd-architecture/SKILL.md:13",
+   "assets/skills/solid-architecture-review/SKILL.md:9",
+   "assets/skills/solid-architecture-review/SKILL.md:54",
+   "assets/skills/solid-architecture-review/SKILL.md:76",
+   "crates/af-cli/src/interp.rs:2815",
+   "crates/af-cli/src/playbook.rs:244",
+   "crates/af-cli/src/skillset.rs:1946",
+   "crates/af-cli/src/skillset.rs:1949",
+   "crates/af-cli/src/skillset.rs:1980",
+   "crates/af-cli/src/skillset.rs:1987",
+   "crates/af-cli/src/skillset.rs:2009",
+   "crates/af-cli/src/skillset.rs:2040",
+   "crates/af-cli/src/skillset.rs:2078",
+   "crates/af-cli/src/skillset.rs:2086",
+   "crates/af-cli/src/skillset.rs:2103",
+   "crates/af-cli/src/skillset.rs:2137",
+   "crates/af-cli/tests/core_kit_skills.rs:15",
+   "crates/af-cli/tests/core_kit_skills.rs:35",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:340",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:342",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:373",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:379",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:381",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:466",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:472",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:490",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:529",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:535",
+   "crates/af-core/src/next.rs:5229",
+   "crates/af-decl/src/skills.rs:570",
+   "docs/design/proposals/skill-provisioning-verification.md:104",
+   "docs/design/proposals/skill-sources.md:47",
+   "docs/design/proposals/skill-sources.md:185"
+  ],
+  "problems": [
+   "17-19행이 가리키는 플랫폼 어댑터 6개가 코어에 없다.",
+   "21행의 `references/presentation.md`는 가리키는 대상이 코어에 없다.",
+   "173행과 manifest.yaml:5가 폐기 예정인 `code-generation-discipline`에 의존한다. 이 스킬이 없으면 SOLID 절은 내용이 없다.",
+   "211-214행 근거 목록은 문서 이름만 있고 주소와 확인일이 없다."
+  ],
+  "reason": "계층과 의존 방향 설명은 모델이 아는 내용이다. 이 저장소가 고른 예외와 역할 이름만 남긴다."
+ },
+ {
+  "skill": "diagnosing-bugs",
+  "repo": "core",
+  "version": null,
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 124,
+    "quote": "1. Turn the minimised repro into a failing test at that seam."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 125,
+    "quote": "2. Watch it fail."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 116,
+    "quote": "Write the regression test **before the fix**, but only if there is a **correct seam** for it."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 14,
+    "quote": "**Redact every secret first**: write `<REDACTED>` in its place."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 110,
+    "quote": "**Tag every debug log** with a unique prefix, e.g. `[DEBUG-a4f2]`."
+   }
+  ],
+  "unique": "소유자가 남기라고 정한 규칙(버그를 시험으로 재현하고 실패를 본 뒤 고친다)이 들어 있는 유일한 유지 대상이다. coding-and-review-principles 2.1.0의 24행에는 이 순서가 없다. 비밀값 가리기와 디버그 태그도 고유 선택이다.",
+  "generic_share": "67% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "12-16",
+   "57-66",
+   "110",
+   "114-128",
+   "134-138"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:12",
+   "assets/playbooks/generic-bootstrap.yaml:7",
+   "assets/skills/UPSTREAM.md:20",
+   "assets/skills/qa/references/sources.md:8",
+   "crates/af-cli/tests/core_kit_skills.rs:21",
+   "crates/af-cli/tests/core_kit_skills.rs:41",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "docs/design/agent-flow-v2-design.md:661",
+   "docs/design/proposals/composition-graph.md:469",
+   "docs/design/proposals/composition-graph.md:482"
+  ],
+  "problems": [
+   "scripts/hitl-loop.template.sh는 이 스킬 본문만 가리킨다. 다른 코드나 시험이 부르지 않아 E4가 아니다.",
+   "base-engineering.yaml과 generic-bootstrap.yaml에 선언만 있고 노드에 붙지 않는다. 그래서 이 본문은 프리셋 기본 실행에서 전달되지 않는다."
+  ],
+  "reason": "114-128행은 반드시 남긴다. 재현 방법 10가지, 가설 세우기, 계측 도구 설명은 일반 디버깅 절차라 줄인다."
+ },
+ {
+  "skill": "domain-modeling",
+  "repo": "core",
+  "version": null,
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 16,
+    "quote": "If a root `GLOSSARY-MAP.md` exists, read it to locate each context and its glossary."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 46,
+    "quote": "`GLOSSARY.md` should be totally devoid of implementation details."
+   }
+  ],
+  "unique": "용어집 파일 이름(`GLOSSARY.md`, `GLOSSARY-MAP.md`), 위치, 형식, 확정 즉시 갱신, 승인 없는 수정 금지가 고유하다.",
+  "generic_share": "62% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "12-22",
+   "44-46"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:9",
+   "assets/playbooks/base-engineering.yaml:18",
+   "assets/playbooks/doc-agent.yaml:6",
+   "assets/playbooks/doc-agent.yaml:10",
+   "assets/playbooks/general-assistant.yaml:7",
+   "assets/playbooks/general-assistant.yaml:11",
+   "assets/skills/UPSTREAM.md:21",
+   "assets/skills/ideation-partner/SKILL.md:32",
+   "crates/af-cli/tests/core_kit_skills.rs:22",
+   "crates/af-cli/tests/core_kit_skills.rs:294"
+  ],
+  "problems": [
+   "두 저장소 모두 `GLOSSARY.md`가 실제로 없다. 이 파일을 읽는 코드도 없다.",
+   "references/ADR-FORMAT.md는 머리말(frontmatter)을 선택으로 두지만 두 저장소의 ADR은 status·date·scope를 쓴다."
+  ],
+  "reason": "파일 형식 약속만 남긴다. 용어를 따지는 대화 방법과 ADR 조건 설명은 대부분 일반 지식이다."
+ },
+ {
+  "skill": "android-clean-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 50,
+    "quote": "- An adopted application use-case `@Inject constructor` needs no redundant Hilt"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 53,
+    "quote": "- Assisted ViewModel factories pass only route values; other dependencies stay"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 85,
+    "quote": "`usecase` for use cases only, `single-context-repository` for a direct repository"
+   }
+  ],
+  "unique": "유스케이스의 `@Inject constructor` 허용, Assisted 팩토리는 라우트 값만 받기, ViewModel 의존 형태를 여섯 값으로 구분하는 표.",
+  "generic_share": "75%",
+  "keep_lines": [
+   "33-36",
+   "50-54",
+   "84-88"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:25",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/cache_prefix_hygiene.rs:319",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:238",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:271",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:281",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:305",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:427",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:465",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:689",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:712",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:732",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:747",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:766",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:787",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:898",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:952",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1040",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1076",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1115",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1160",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1213",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1661",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1788",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:383",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1280",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:164",
+   "server-rs/crates/af-skills-mcp/publish.config.json:7",
+   "tests/journeys/feature/j05-instructions-skills.journey.json:16",
+   "tests/journeys/feature/j05-instructions-skills.journey.json:17",
+   "tests/journeys/feature/j05-instructions-skills.journey.json:18",
+   "agentflow-core:assets/skills/clean-architecture-core/SKILL.md:17"
+  ],
+  "problems": [
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "ViewModel이 저장소 인터페이스 하나를 직접 쓰는 예외는 clean-architecture-core에도 있다(코어판 62-65줄). 한 곳만 남겨야 한다",
+   "코어판 clean-architecture-core 20-21줄은 이 스킬 안의 `references/presentation.md`를 읽으라고 하지만 그 파일이 없다",
+   "Desk Android의 domain 모듈은 Compose를 가져온다(mobile/android/domain/src/main/kotlin/com/agentflow/mobile/domain/mvi/MviContracts.kt:3). 순수 도메인에 프레임워크를 넣지 말라는 규칙과 다르다. 컴파일 전용 애너테이션 의존이다(mobile/android/domain/build.gradle.kts의 compileOnly)"
+  ],
+  "reason": "대부분 Hilt 기본 사용법과 코어 안내문이다. 소유자 선택 몇 줄만 남기고 android-clean-presentation-architecture의 고유 줄을 받는 자리로 쓴다."
+ },
+ {
+  "skill": "clean-architecture-core",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 54,
+    "quote": "- `shared-presentation-contract` owns narrow framework-neutral cross-presentation"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 106,
+    "quote": "- A use case must not directly call another use case. Share common logic through"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 75,
+    "quote": "- A UI state holder may use one context's repository interface directly when no"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 26,
+    "quote": "`android-clean-presentation-architecture`"
+   }
+  ],
+  "unique": "코어와 같은 선택 규칙. Desk에만 있는 것: 25-30행 플랫폼별 화면 스킬 이름(Desk에 실제로 있는 스킬이라 E1), 186-205행 SOLID 다섯 원칙(일반 지식), 229-263행 확인 표식(소비자 없음).",
+  "generic_share": "80% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "25-30",
+   "54-58",
+   "75-81",
+   "106-108",
+   "123-129",
+   "170-171",
+   "214-219"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:29",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:289",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:2096",
+   "server-rs/crates/af-skills-mcp/publish.config.json:17"
+  ],
+  "problems": [
+   "229-263행의 `must-avoid-check`, `solid-boundary-check` 등 표식 형식을 읽는 코드가 두 저장소에 없다(git grep 0건). 근거로 세지 않았다.",
+   "Desk의 다른 스킬 10여 개가 이 스킬을 먼저 읽으라고 하므로 줄일 때 남긴 절 이름을 유지해야 한다."
+  ],
+  "reason": "근거는 코어와 같고 확인 표식 35줄은 쓰이지 않는다. 고른 규칙과 플랫폼 스킬 이름표만 남긴다."
+ },
+ {
+  "skill": "diagnosing-bugs",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 128,
+    "quote": "1. Turn the minimised repro into a failing test at that seam."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 129,
+    "quote": "2. Watch it fail."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 120,
+    "quote": "Write the regression test **before the fix**, but only if there is a **correct seam** for it."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 18,
+    "quote": "**Redact every secret first**: write `<REDACTED>` in its place."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 114,
+    "quote": "**Tag every debug log** with a unique prefix, e.g. `[DEBUG-a4f2]`."
+   }
+  ],
+  "unique": "코어와 본문이 같다. 스크립트 주석만 다르다. 한쪽에만 있는 근거 줄은 없다.",
+  "generic_share": "67% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "16-20",
+   "61-70",
+   "114",
+   "118-132",
+   "138-142"
+  ],
+  "target": "코어",
+  "refs": [
+   "design/SPEC/notes/skill-code-eval-design.md:35",
+   "docs/handoff/skills-over-mcp-77-migration.md:25",
+   "docs/handoff/skills-over-mcp-77-migration.md:37",
+   "docs/handoff/skills-over-mcp-77-migration.md:54",
+   "docs/qa/skill-evaluation.md:61",
+   "server-rs/crates/af-desk-server/src/skill_evaluation/tests.rs:647",
+   "server-rs/crates/af-desk-server/src/skill_evaluation/tests.rs:1004",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:363",
+   "server-rs/crates/af-skills-mcp/publish.config.json:28"
+  ],
+  "problems": [
+   "설계 메모(design/SPEC/notes/skill-code-eval-design.md:35)에 비교 계획만 있고 결과는 없다."
+  ],
+  "reason": "코어와 같은 판정이다. 코어 원본 하나로 옮긴다."
+ },
+ {
+  "skill": "domain-modeling",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 20,
+    "quote": "If a root `GLOSSARY-MAP.md` exists, read it to locate each context and its glossary."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 50,
+    "quote": "`GLOSSARY.md` should be totally devoid of implementation details."
+   }
+  ],
+  "unique": "코어와 본문이 같고 링크 표기만 다르다. 한쪽에만 있는 근거 줄은 없다.",
+  "generic_share": "61% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "16-26",
+   "48-50"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:26",
+   "docs/handoff/skills-over-mcp-77-migration.md:53",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1081",
+   "server-rs/crates/af-skills-mcp/publish.config.json:30"
+  ],
+  "problems": [
+   "Desk에도 `GLOSSARY.md`가 없다. codebase-gardener 2.0.0과 grilling 1.0.0이 이 스킬을 가리킨다."
+  ],
+  "reason": "코어와 같은 판정이다."
+ },
+ {
+  "skill": "multi-platform-ui-design",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 92,
+    "quote": "- **Dark / Light 테마 토글**과 **4가지 UI 상태 토글(`정상`, `빈 상태`, `오류`, `긴 문구`)**을 즉시 전환할 수 있어야 합니다."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 44,
+    "quote": "- `status`: `running`, `needs`, `done`, `failed`, `idle`, `refusal`, `sealed`, `human`, `merged`"
+   },
+   {
+    "code": "E1",
+    "file": "references/platform-token-mapping.md",
+    "line": 139,
+    "quote": "| `status.*` | `palette.tone_hex(StatusTone::*)` | `--running`..`--merged` | `tokens.toneColor(StatusTone.*)` | `palette.color(for:)` |"
+   }
+  ],
+  "unique": "Desk 네 플랫폼의 토큰 심볼 대응표와 디자인 봇의 산출물 계약(네 화면 미리보기 HTML, 토큰 JSON, 대응표).",
+  "generic_share": "55%",
+  "keep_lines": [
+   "12",
+   "18",
+   "40-44",
+   "63",
+   "85-97",
+   "108",
+   "references/platform-token-mapping.md:119-139",
+   "references/platform-token-mapping.md:177",
+   "references/platform-token-mapping.md:181-187"
+  ],
+  "target": "Desk",
+  "refs": [
+   "docs/adr/0010-skills-over-mcp-central-distribution.md:39",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/deep_drill_prompts.rs:338",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs:9356",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs:9384",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs:10154",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs:10165",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:61",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:63",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:789",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:802",
+   "server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:66",
+   "server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:87",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:1609",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:1611",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:1624",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:1626",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:1637",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:1639",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:1641",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:1643",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:50",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:67",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:69",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:96",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:97",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:124",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:135",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:137",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:139",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:141",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:169",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:175",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:182",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:199",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:201",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:223",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/ui_design_skill_e2e.rs:231",
+   "server-rs/crates/af-desk-tools/src/skills_ci.rs:466",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1327",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:94",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:95",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1251",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1252",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1261",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1278",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1290",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1293",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1339",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1340",
+   "server-rs/crates/af-skills-mcp/publish.config.json:43",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:709",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:710",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:720",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:726",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:765",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:766",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:770",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:805",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:806",
+   "tools/test-skills-ci-smoke.sh:259",
+   "tools/test-skills-ci-smoke.sh:263",
+   "tools/test-skills-ci-smoke.sh:277",
+   "tools/test-skills-ci-smoke.sh:278",
+   "tools/test-skills-ci-smoke.sh:281",
+   "tools/test-skills-ci-smoke.sh:282",
+   "tools/test-skills-ci-smoke.sh:286",
+   "tools/test-skills-ci-smoke.sh:287",
+   "tools/test-skills-ci-smoke.sh:318",
+   "tools/test-skills-ci-smoke.sh:324",
+   "tools/test-skills-ci-smoke.sh:350",
+   "tools/test-skills-ci-smoke.sh:351",
+   "tools/test-skills-ci-smoke.sh:369",
+   "tools/test-skills-ci-smoke.sh:370",
+   "tools/test-skills-ci-smoke.sh:373",
+   "tools/test-skills-ci-smoke.sh:374"
+  ],
+  "problems": [
+   "references/platform-token-mapping.md 3줄은 기준값이 저장소 정본과 일치한다고 적었지만 틀리다. 17-91줄의 색 41개를 origin/main design/tokens/colors.json과 대조하니 1개만 일치한다(예: dark bg는 본문 #07090f, 정본 #0d0d0e). 2026-12-26 #3437이 전체 색을 바꿨다",
+   "SKILL.md 45줄의 반경 5/7/9/12/16/22는 지금 4/6/10/16/20/24다(design/tokens/primitives.json)",
+   "SKILL.md 47줄의 글자 크기 hero 40/44, display 27/34는 지금 웹 기준 24/32다(design/tokens/primitives.json)",
+   "SKILL.md 46줄의 간격은 9단계지만 정본은 반 칸을 더한 13단계다(design/tokens/spacing.json)",
+   "81줄은 강조색 `ember`와 주 행동 `action`을 나누라고 하지만 지금 두 토큰의 값이 같다(light #18181a)",
+   "references/platform-token-mapping.md 173줄의 대비 예시(#da7000 위 #fffbf3)는 더는 쓰지 않는 색이다",
+   "토큰 정본이 생성 파일로 바뀌었는데(`af-desk-tools gen-design-tokens`) 본문은 값을 직접 베껴 두었다. 값 표를 지우고 design/tokens/*.json을 읽게 해야 한다",
+   "Android 기준 화면을 412×915로 적었지만 Desk QA 브라우저의 android 화면은 360×800이다(server-rs/crates/af-desk-server/src/qa_browser/policy.rs:76)"
+  ],
+  "reason": "대응표와 산출물 계약은 고유하지만 HIG, Material 3, WCAG 설명과 낡은 색 값이 절반을 넘는다. bots_platform.rs:66-67이 1.0.1을 디자인 봇 기본 스킬로 고정하므로 새 버전과 함께 바꿔야 한다."
+ },
+ {
+  "skill": "react-tanstack-query",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E3",
+    "ref": "eb0f19b3bc (#4920)",
+    "line": 53,
+    "why": "웹 계정 변경 응답이 요청한 서버와 대화가 바뀐 뒤에도 적용되던 문제를 고친 커밋. 53줄은 mutation의 캐시 쓰기·이동·오류 표시를 요청한 신원과 요청에 묶으라고 한다."
+   },
+   {
+    "code": "E3",
+    "ref": "19d120d438 (#4764, 이슈 #4726)",
+    "line": 53,
+    "why": "언어 저장 실패와 겹친 늦은 응답이 확정값을 덮던 문제를 고친 커밋. 53줄의 \"A late rollback must not overwrite newer accepted data.\"가 같은 실패를 막는다."
+   },
+   {
+    "code": "E3",
+    "ref": "1a9196a7d5 (#2405, 이슈 #2399)",
+    "line": 61,
+    "why": "개인 권한이 철회되거나 만료된 뒤 이전 조회 결과가 남던 문제를 고친 커밋. 61줄은 조회를 꺼도 기존 데이터는 지워지지 않으니 이전 관찰자를 막으라고 한다."
+   }
+  ],
+  "unique": "없음에 가깝다. 다만 계정·서버 전환 때 늦은 응답과 옛 화면을 막는 줄은 Desk 웹에서 반복된 실패와 맞는다.",
+  "generic_share": "약 85%",
+  "keep_lines": [
+   "47-55",
+   "57-67"
+  ],
+  "target": "Desk",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:39",
+   "docs/handoff/skills-over-mcp-77-migration.md:54",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:793",
+   "server-rs/crates/af-skills-mcp/publish.config.json:70",
+   "skills/desk/nextjs-api-routing/1.0.0/SKILL.md:37",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:39",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:43",
+   "skills/desk/react-fsd-architecture/1.0.0/SKILL.md:28",
+   "skills/desk/react-hook-form-zod/1.0.0/SKILL.md:37",
+   "skills/desk/react-tanstack-form/1.0.0/SKILL.md:43",
+   "skills/desk/react-zod-validation/1.0.0/SKILL.md:26"
+  ],
+  "problems": [
+   "근거 버전이 v5.89.0(16줄, 97-98줄)이다. app/의 실제 버전은 @tanstack/react-query ^5.107.1(pnpm-lock 5.107.1)이다. 주 버전은 같지만 차이를 확인한 기록이 없다.",
+   "references/zustand-state.md:79-81은 버전 고정 없이 zustand main 문서를 가리킨다. app/은 zustand ^5.1.0이다.",
+   "Desk 웹에 있는 묶음 장치(snapshotKey, captureConnectionResponseGuard)를 말하지 않아 저장소 작업에는 바로 쓰기 어렵다."
+  ],
+  "reason": "실제 실패 3건을 막는 줄이 있으나 나머지는 공개 사용법과 일반 원칙이다. 이 실패들은 스킬이 등록된 뒤(2026-12-02)에 고쳐졌으므로 스킬이 실제로 막아 주었다는 증거는 아니다. (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "write-for-work",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "줄임",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "references/plain-language.md",
+    "line": 34,
+    "quote": "Keep technical uses such as \"테스트 격리\", \"배포 승격\", and \"파생 상태\""
+   },
+   {
+    "code": "E1",
+    "file": "references/plain-language.md",
+    "line": 68,
+    "quote": "| 게이트 | 판단 기준, 승인 조건, 검증 단계, 다음 검토 |"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 26,
+    "quote": "Do not silently promise a check, delivery, reply, or permission change on the sender"
+   },
+   {
+    "code": "E3",
+    "ref": "1927b2bfcf",
+    "file": "references/plain-language.md",
+    "line": 42,
+    "why": "`상태 뿌리` 같은 영문 직역이 화면 문구에 들어가 ADR-0001이 이 스킬 검토를 의무로 정했다. 42행은 영어 어순과 낱말을 그대로 옮기지 말고 누가 무엇을 하는지로 문장을 다시 짜게 한다."
+   }
+  ],
+  "unique": "업무 외래어를 바꾸는 한국어 대체표, 그대로 둘 기술 용어의 경계, 보낸 사람이 하지 않은 약속을 더하지 않는 규칙.",
+  "generic_share": "60%",
+  "keep_lines": [
+   "26-28",
+   "references/plain-language.md:15-62",
+   "references/plain-language.md:64-105",
+   "references/plain-language.md:107-148",
+   "references/modes.md:54-97"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/adr/0001-coding-and-design-principles.md:84",
+   "AGENTS.md:4",
+   "server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:70",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:125",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:1200",
+   "server-rs/crates/af-desk-server/tests/bot_templates_g15_e2e.rs:446",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1261",
+   "server-rs/crates/af-skills-mcp/publish.config.json:79"
+  ],
+  "problems": [
+   "Desk 사본이 소유자의 설치본(~/.claude/skills/write-for-work)보다 낡았다. 설치본에는 말투와 어미, 문장부호와 띄어쓰기, 참고 문서 맞추기 절과 메모 표기 규칙이 더 있다.",
+   "코어의 comment-authoring-discipline 36행이 이 스킬을 읽으라고 하지만 코어에는 이 스킬이 없다.",
+   "references/plain-language.md 279~292행은 출처와 수정 이력이다. 글을 고칠 때 쓰이지 않는다.",
+   "SKILL.md 123~137행의 마지막 점검은 앞 절을 거의 반복한다."
+  ],
+  "reason": "한국어 표와 소유자가 정한 경계는 근거가 있지만 영어 지침의 절반 이상이 일반 글쓰기 원칙이다. 옮길 때 최신 설치본을 원본으로 써야 한다."
+ },
+ {
+  "skill": "code-generation-discipline",
+  "repo": "core",
+  "version": null,
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 37,
+    "quote": "default to **no new comments**"
+   }
+  ],
+  "unique": "coding-and-review-principles 2.1.0에 없는 것: 14행 \"add a reproduction test for every bug fix\", 32행의 Kotlin `this@label`·TypeScript 수신자 예시, 36행 \"고치기 전에 검증 명령을 정한다\", 37행 사용하지 않는 import·임시 파일 제거. 나머지 10항목과 8원칙은 그대로 있다.",
+  "generic_share": "75% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "14",
+   "36-38"
+  ],
+  "target": "coding-and-review-principles",
+  "refs": [
+   "assets/playbooks/android-agent.yaml:7",
+   "assets/playbooks/android-agent.yaml:15",
+   "assets/playbooks/backend-agent.yaml:5",
+   "assets/playbooks/backend-agent.yaml:12",
+   "assets/playbooks/base-engineering.yaml:5",
+   "assets/playbooks/base-engineering.yaml:19",
+   "assets/playbooks/flutter-agent.yaml:5",
+   "assets/playbooks/flutter-agent.yaml:11",
+   "assets/playbooks/generic-bootstrap.yaml:5",
+   "assets/playbooks/generic-bootstrap.yaml:11",
+   "assets/playbooks/ios-agent.yaml:5",
+   "assets/playbooks/ios-agent.yaml:12",
+   "assets/playbooks/rn-agent.yaml:5",
+   "assets/playbooks/rn-agent.yaml:11",
+   "assets/playbooks/web-agent.yaml:5",
+   "assets/playbooks/web-agent.yaml:11",
+   "assets/skills/UPSTREAM.md:13",
+   "assets/skills/app-shell-error-contract/references/android.md:3",
+   "assets/skills/app-shell-error-contract/references/ios.md:3",
+   "assets/skills/app-shell-error-contract/references/react-native.md:3",
+   "assets/skills/app-shell-error-contract/references/react.md:3",
+   "assets/skills/clean-architecture-core/SKILL.md:173",
+   "assets/skills/clean-architecture-core/manifest.yaml:5",
+   "crates/af-cli/src/playbook.rs:243",
+   "crates/af-cli/src/playbook.rs:297",
+   "crates/af-cli/src/playbook.rs:299",
+   "crates/af-cli/src/playbook.rs:311",
+   "crates/af-cli/src/playbook.rs:312",
+   "crates/af-cli/src/skillset.rs:2081",
+   "crates/af-cli/src/skillset.rs:2086",
+   "crates/af-cli/src/skillset.rs:2110",
+   "crates/af-cli/src/skillset.rs:2131",
+   "crates/af-cli/tests/core_kit_skills.rs:16",
+   "crates/af-cli/tests/core_kit_skills.rs:36",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "docs/design/proposals/skill-sources.md:47"
+  ],
+  "problems": [
+   "14행은 모든 버그 수정에 재현 시험을 요구한다. 대체본 24행은 시험 0개가 기본이다. 합칠 때 둘 중 하나로 정해야 한다.",
+   "assets/templates/_shared/review/correctness.md:4-17에 10항목+8원칙이 이미 있어 리뷰 지시와 겹친다.",
+   "프리셋 8개가 `lock: true`로 고정하고 crates/af-cli/src/playbook.rs:297-312 시험이 이를 강제한다. 이름을 바꾸면 함께 고쳐야 한다."
+  ],
+  "reason": "소유자가 정한 10항목과 8원칙이지만 대체본이 같은 내용을 더 구체적으로 가진다. 버그 재현 규칙과 작업 전후 절차만 옮긴다."
+ },
+ {
+  "skill": "comment-authoring-discipline",
+  "repo": "core",
+  "version": null,
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 35,
+    "quote": "- Keep code identifiers, API names, and established technical terms in English; do not translate them into awkward Korean."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 45,
+    "quote": "- Do not combine an ordinary English label with a redundant or mismatched Korean noun"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 36,
+    "quote": "read `write-for-work` and use its Code comments and docstrings mode"
+   }
+  ],
+  "unique": "coding-and-review-principles 2.1.0에 없는 것: 41-48행 한국어 주석 품질, 58-64행 언어별 메모, 36행 write-for-work 연결, 55행 담당자·계기 없는 TODO 금지, 73행 검사기 실행 기록. 이 중 한국어 중복 표기 금지는 write-for-work 1.0.0 references/modes.md:86에 짧게 있다.",
+  "generic_share": "72% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "35-37",
+   "43-47"
+  ],
+  "target": "coding-and-review-principles",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:11",
+   "assets/playbooks/base-engineering.yaml:19",
+   "assets/playbooks/base-engineering.yaml:20",
+   "assets/playbooks/review-agent.yaml:6",
+   "assets/playbooks/review-agent.yaml:13",
+   "assets/skills/UPSTREAM.md:14",
+   "assets/skills/code-generation-discipline/SKILL.md:37",
+   "crates/af-cli/tests/core_kit_skills.rs:19",
+   "crates/af-cli/tests/core_kit_skills.rs:39",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "docs/design/proposals/skill-sources.md:47"
+  ],
+  "problems": [
+   "22-29행은 업무 규칙, 우회책, 성능, 보안 주석을 허용한다. 대체본 46-52행은 예외 5개만 두고 우회 변명을 금지한다. 서로 충돌한다.",
+   "36행의 `write-for-work`가 코어에 없다.",
+   "이슈 #258은 `comment-checker`가 코어에 없다고 적었으나 훅은 있다(crates/af-boundary/src/comment.rs:40, crates/af-cli/src/hook.rs:20).",
+   "코어 훅 안내문(crates/af-boundary/src/comment.rs:41)도 workaround·security·performance 주석을 남기라고 한다. 대체본의 예외 5개와 맞지 않는다.",
+   "`comment-authoring: applied` 표식 형식을 읽는 코드가 두 저장소에 없다(git grep 0건). 근거로 세지 않았다."
+  ],
+  "reason": "주석 금지 기본값은 대체본에 있다. 한국어 문장 규칙만 write-for-work 쪽으로 옮기고 허용 목록은 버린다."
+ },
+ {
+  "skill": "tdd",
+  "repo": "core",
+  "version": null,
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 36,
+    "quote": "- **Red before green.** Write the failing test first, then only enough code to pass it."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 22,
+    "quote": "**Test only at pre-agreed seams.**"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 32,
+    "quote": "- **Horizontal slicing** — writing all tests first, then all implementation."
+   }
+  ],
+  "unique": "coding-and-review-principles 2.1.0에 없는 것: 36행 실패 먼저 보기, 37행 한 번에 하나씩, 22-24행 시험 위치를 사용자와 미리 합의, 31행 기대값은 독립된 출처에서, 38행 리팩터링은 반복 밖에서, references/tests.md:34-38 저장소 우회 확인 금지, references/tests.md:23 외부에서 보이는 호출 횟수·순서는 확인해도 된다는 예외. Mock 경계는 대체본 63-68행에 있다.",
+  "generic_share": "68% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "22",
+   "31",
+   "36-38"
+  ],
+  "target": "coding-and-review-principles",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:7",
+   "assets/playbooks/base-engineering.yaml:19",
+   "assets/skills/UPSTREAM.md:24",
+   "crates/af-cli/tests/core_kit_skills.rs:29",
+   "crates/af-cli/tests/core_kit_skills.rs:46",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "docs/design/proposals/skill-sources.md:109",
+   "docs/design/proposals/skill-sources.md:112"
+  ],
+  "problems": [
+   "references/tests.md:23의 호출 순서 예외와 대체본 60행의 호출 순서 검사 금지가 충돌한다.",
+   "22행은 시험마다 사용자 합의를 요구한다. 시험 0개를 기본으로 둔 소유자 지시와 함께 쓰려면 적용 범위를 정해야 한다."
+  ],
+  "reason": "시험 먼저 쓰기는 일반 지식이지만 대체본에 빠졌다. 버그 재현 순서는 diagnosing-bugs에 남아 있으므로 기대값 출처와 시험 위치 합의만 옮긴다."
+ },
+ {
+  "skill": "agent-flow-concise-output",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "references/concise-output.md",
+    "line": 9,
+    "quote": "Preserve every exact `verdict:`, `status:`, and `next_command` line emitted by the active workflow."
+   }
+  ],
+  "unique": "`verdict:`, `next_command` 줄을 바꾸지 말라는 규칙만 고유하다. 나머지는 간결한 글쓰기와 커밋 제목 길이 같은 일반 규칙이다.",
+  "generic_share": "75%",
+  "keep_lines": [
+   "references/concise-output.md:8-10"
+  ],
+  "target": "write-for-work",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1237",
+   "server-rs/crates/af-skills-mcp/publish.config.json:4"
+  ],
+  "problems": [
+   "references/concise-output.md 23행의 지적 형식 `path/to/file:L42: must-fix:`는 현재 리뷰 파서가 읽지 못한다. 파서는 `F<n> must-fix path:line`만 받는다(agentflow-core-skills crates/af-review/src/parse.rs의 parse_finding_line, assets/templates/_shared/review/correctness.md).",
+   "references/concise-output.md 29행은 Conventional Commit 형식을 유지하라고 한다. 최근 main 커밋 15개 중 그 형식(`type: 제목`)은 0개다.",
+   "24행은 심각도를 `must-fix`, `should-fix`, `note`로 제한한다. Desk의 REVIEW.md §3은 `blocking`, `major`, `minor`, `pre_existing`을 쓴다.",
+   "19행이 PR 설명은 write-for-work를 읽으라고 넘긴다. 두 스킬의 상황이 겹친다.",
+   "10행의 `verdict: blocked`가 현재 리뷰 출력에 쓰이는지는 확인하지 못했다."
+  ],
+  "reason": "고유한 내용이 세 줄이고 write-for-work의 기계 판독 표시 보존 규칙과 같은 상황에서 쓰인다."
+ },
+ {
+  "skill": "android-appshell-error-handling",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 62,
+    "quote": "- Use Navi3 for post-confirm navigation only. Do not put common error dialogs in"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 71,
+    "quote": "- Do not add a `BaseViewModel` solely to centralize common error display."
+   }
+  ],
+  "unique": "공통 오류는 AppShell만 표시하고, Navi3 백스택에는 오류 대화상자를 넣지 않으며, 확인 뒤 루트 백스택을 비운다는 소유자 선택. 이미 코어 references/android.md에 같은 문장이 있다.",
+  "generic_share": "55%",
+  "keep_lines": [
+   "42-63",
+   "67-72",
+   "76-81"
+  ],
+  "target": "app-shell-error-contract",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:446",
+   "server-rs/crates/af-skills-mcp/publish.config.json:6"
+  ],
+  "problems": [
+   "본문(머리말 제외)이 코어 assets/skills/app-shell-error-contract/references/android.md와 두 줄만 다르다(diff 확인: 짝 스킬 이름, 공통 계약을 읽는 문장)",
+   "Desk의 app-shell-error-contract 1.0.0에는 references/가 없고 코어판에만 있다. 이 스킬을 먼저 지우면 Desk에서 플랫폼 규칙이 사라진다",
+   "Desk Android는 이 계약과 다르게 구현돼 있다. mobile/에 `SessionExpired`, `CommonErrorNotifier`가 0건이고 HomeViewModel이 만료를 자기 상태로 바꾼다(mobile/android/app/src/main/kotlin/com/agentflow/mobile/viewmodel/AppViewModels.kt:368)",
+   "65-102줄의 금지 목록, 검토 목록, 시험 목록은 42-63줄과 같은 규칙을 다시 쓴 것이다"
+  ],
+  "reason": "고유 규칙이 있지만 코어 계약과 늘 함께 쓰이고, 같은 문장이 코어 참고 파일에 이미 있다."
+ },
+ {
+  "skill": "android-clean-presentation-architecture",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 105,
+    "quote": "This portfolio's default initial-loading policy is subscription-driven"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 142,
+    "quote": "- Leaf `*UiModel` data classes are not annotated with `@Stable` by default."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 200,
+    "quote": "- **One shared abstract state holder for server-driven screens is a documented"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 164,
+    "quote": "It must not derive them from `items[index ± 1]`, `index == lastIndex`, or unrelated screen state."
+   }
+  ],
+  "unique": "첫 로딩은 `init`이 아니라 `stateIn` 구독으로 시작, `@Stable`은 측정 근거가 있을 때만, 이웃 항목 표시는 매퍼에서 계산, 서버 주도 화면의 세 가지 예외.",
+  "generic_share": "70%",
+  "keep_lines": [
+   "105-106",
+   "142-145",
+   "149-164",
+   "185-205"
+  ],
+  "target": "android-clean-architecture",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:462",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1283",
+   "server-rs/crates/af-skills-mcp/publish.config.json:8",
+   "agentflow-core:assets/skills/app-shell-error-contract/references/android.md:10",
+   "agentflow-core:assets/skills/app-shell-error-contract/references/android.md:24"
+  ],
+  "problems": [
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "Desk Android는 첫 로딩 규칙을 따르지 않는다. mobile/android에 `stateIn`과 `SharingStarted`가 0건이고 ViewModel은 `init`에서 수집해 `MutableStateFlow`를 직접 고친다(mobile/android/app/src/main/kotlin/com/agentflow/mobile/viewmodel/AppViewModels.kt:323)",
+   "121줄은 UiState를 sealed interface로 쓰라고 하지만 Desk의 UiState는 대부분 data class다(mobile/android/app/src/main/kotlin/com/agentflow/mobile/navigation/ShellNavigation.kt:15). 이름에 `UiModel`을 쓴 코드는 0건이다",
+   "216-233줄 Review Checklist가 87-212줄을 거의 그대로 되풀이한다",
+   "237-257줄 표식 설명은 iOS·Flutter·RN판과 같은 문장이다",
+   "현재 이 스킬이 코드 작성 때 자동 선택되면 기존 Desk 코드와 다른 방식을 지시한다"
+  ],
+  "reason": "소유자 선택이 분명히 있지만 본문의 3분의 2는 공식 문서 지식이다. 고유 줄은 android-clean-architecture의 references/presentation.md로 옮긴다(코어 clean-architecture-core 20-21줄이 이미 그 자리를 가리킨다)."
+ },
+ {
+  "skill": "code-generation-discipline",
+  "repo": "desk",
+  "version": "1.1.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 19,
+    "quote": "where the plan contradicts one, follow the Spec Item and record the conflict in the phase artifact"
+   }
+  ],
+  "unique": "coding-and-review-principles 2.1.0에 없는 것: 19행 계획과 Spec Item이 충돌할 때의 우선순위, 24-30행 프로필 읽기, 31-52행 스택별 스킬 표, 53-58행 미정 구조 모드, 59-65행 화면 스킬 표, 66-76행 표식, 78-90행 필수 스킬 누락 처리, 92-139행 에이전트용 문서 작성 규칙, 192·195-197행 위임 작업의 검사 인계. 142-161행 SOLID는 clean-architecture-core 1.0.1의 186-205행에 있다.",
+  "generic_share": "75% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "19",
+   "92-139"
+  ],
+  "target": "coding-and-review-principles",
+  "refs": [
+   "design/SPEC/notes/skill-code-eval-design.md:35",
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:49",
+   "docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:224",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:27",
+   "docs/handoff/skills-over-mcp-77-migration.md:28",
+   "docs/qa/regression-scenarios.md:58",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/cache_prefix_hygiene.rs:317",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1381",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1390",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1395",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1403",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1408",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2810",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4068",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4516",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4642",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4777",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4839",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:62",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:169",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:226",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1607",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1615",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1616",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1629",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1638",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:109"
+  ],
+  "problems": [
+   "폐기된 버전인데 flutter-development-guide 1.0.1, react-development-guide 1.0.0, react-native-development-guide 1.0.0의 SKILL.md:12가 아직 이 스킬을 읽으라고 한다.",
+   "66-76행 `profile-skill-selection: applied` 등 표식 형식을 읽는 코드가 두 저장소에 없다(git grep 0건). 근거로 세지 않았다.",
+   "31-52행 표는 server-rs/crates/af-skill-bundle/src/auto_resolve.rs가 대신한다."
+  ],
+  "reason": "핵심 규칙은 대체본에 있다. 빠진 내용 대부분은 지금 없는 예전 워크플로의 절차다. 19행과 92-139행(문서 작성, writing-for-agents 영역)만 옮길지 확인한다."
+ },
+ {
+  "skill": "comment-authoring-discipline",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 39,
+    "quote": "- Keep code identifiers, API names, and established technical terms in English; do not translate them into awkward Korean."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 49,
+    "quote": "- Do not combine an ordinary English label with a redundant or mismatched Korean noun"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 40,
+    "quote": "read `write-for-work` and use its Code comments and docstrings mode"
+   }
+  ],
+  "unique": "coding-and-review-principles 2.1.0에 없는 것: 45-52행 한국어 주석 품질, 62-68행 언어별 메모, 40행 write-for-work 연결, 59행 TODO 조건, 77행 검사기 기록, 79-87행 훅 계약(Desk에만 있음). 훅 동작은 코어 crates/af-boundary/src/comment.rs:40이 이미 구현한다.",
+  "generic_share": "74% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "39-41",
+   "47-51"
+  ],
+  "target": "coding-and-review-principles",
+  "refs": [
+   "design/SPEC/notes/graphs-distraction-neon-xhigh.md:100",
+   "design/SPEC/notes/software-factory-analysis.md:99",
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:49",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:28",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:31",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:54",
+   "docs/handoff/skills-over-mcp-77-migration.md:27",
+   "docs/handoff/skills-over-mcp-77-migration.md:54",
+   "docs/qa/regression-scenarios.md:58",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1382",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:20",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:63",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:173",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:230",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:245",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1603",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1617",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1618",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1633",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1638",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:110"
+  ],
+  "problems": [
+   "26-33행 허용 목록이 대체본의 예외 5개와 충돌한다.",
+   "`comment-authoring: applied` 표식 형식을 읽는 코드가 두 저장소에 없다(git grep 0건). 근거로 세지 않았다."
+  ],
+  "reason": "코어와 같다. 79-87행 훅 계약은 코드에 있으므로 옮기지 않는다."
+ },
+ {
+  "skill": "flutter-clean-presentation-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 72,
+    "quote": "Follow adopted names; `UiModel` is a semantic role, not a mandatory suffix."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 95,
+    "quote": "- `UiState` is durable render data."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 154,
+    "quote": "no separate mapper file is required. Use `n/a` only when no such boundary exists."
+   }
+  ],
+  "unique": "UiState/UiAction/UiEvent 역할 구분과 `UiModel`은 이름이 아니라 역할이라는 프로젝트 용어. 네 플랫폼에 공통이다.",
+  "generic_share": "85%",
+  "keep_lines": [
+   "71-72",
+   "86-88",
+   "94-102"
+  ],
+  "target": "clean-architecture-core",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1022",
+   "server-rs/crates/af-skills-mcp/publish.config.json:32"
+  ],
+  "problems": [
+   "네 플랫폼판이 같은 UiState/UiAction/UiEvent 역할, 같은 9가지 상태 목록, 같은 표식 블록을 되풀이한다(표식: Android 239-244, Flutter 139-144, iOS 165-170, RN 148-153줄이 글자까지 같다)",
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "113-133줄 Review Checklist가 앞의 규칙을 되풀이한다",
+   "Desk 저장소에는 Flutter 코드가 없다"
+  ],
+  "reason": "플랫폼 고유 부분은 Riverpod 일반 지식이다. 공통 용어만 코어의 Shared Presentation Invariants에 한 번 적으면 된다."
+ },
+ {
+  "skill": "ios-app-shell-error-handling",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 46,
+    "quote": "- `AppShell` observes `CommonErrorNotifier` or equivalent store."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 54,
+    "quote": "- Feature coordinators may request intents, but root coordinator performs common"
+   }
+  ],
+  "unique": "공통 오류 표시와 루트 전환을 AppShell 또는 루트 코디네이터만 맡는다는 소유자 선택. 코어 references/ios.md에 같은 문장이 있다.",
+  "generic_share": "60%",
+  "keep_lines": [
+   "40-55",
+   "63-66"
+  ],
+  "target": "app-shell-error-contract",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:950",
+   "server-rs/crates/af-skills-mcp/publish.config.json:36"
+  ],
+  "problems": [
+   "본문(머리말 제외)이 코어 assets/skills/app-shell-error-contract/references/ios.md와 두 줄만 다르다(diff 확인: 짝 스킬 이름, 공통 계약을 읽는 문장)",
+   "16-22줄 Official Basis는 SwiftUI/UIKit 기본 설명이다",
+   "Desk iOS에는 `SessionExpired`, `CommonErrorNotifier`가 0건이고 루트는 `RootView`와 탭별 `NavigationStack(path:)`이다(mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/RootView.swift:1198)",
+   "70-95줄은 40-66줄을 되풀이한다"
+  ],
+  "reason": "Android판·RN판과 구조와 규칙이 같고 코어 참고 파일에 이미 들어 있다."
+ },
+ {
+  "skill": "ios-clean-presentation-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 105,
+    "quote": "`UiModel` describes a responsibility, not a suffix whose absence fails review."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 125,
+    "quote": "- `UiState` is durable render data."
+   }
+  ],
+  "unique": "공통 용어(UiState/UiAction/UiEvent, UiModel 역할)와 초기화 주입부터 시작하는 DI 선택 순서.",
+  "generic_share": "85%",
+  "keep_lines": [
+   "104-105",
+   "116-117",
+   "124-132"
+  ],
+  "target": "clean-architecture-core",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:931",
+   "server-rs/crates/af-skills-mcp/publish.config.json:38",
+   "agentflow-core:assets/skills/app-shell-error-contract/references/ios.md:27"
+  ],
+  "problems": [
+   "네 플랫폼판이 같은 UiState/UiAction/UiEvent 역할, 같은 9가지 상태 목록, 같은 표식 블록을 되풀이한다(표식: Android 239-244, Flutter 139-144, iOS 165-170, RN 148-153줄이 글자까지 같다)",
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "81-96줄이 Swinject에 16줄을 쓰지만 Desk iOS는 Factory를 쓴다(mobile/ios/Packages/AgentFlowKit/Package.swift:18)",
+   "Desk iOS는 `UiModel` 이름을 쓰지 않고 리듀서와 `@Observable` 스토어로 나눈다(mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/MVI/MviCore.swift)",
+   "144-159줄이 앞의 규칙을 되풀이한다"
+  ],
+  "reason": "SwiftUI 상태 소유와 DI 라이브러리 비교는 공개 지식이다. 남는 것은 네 플랫폼 공통 용어뿐이다."
+ },
+ {
+  "skill": "python-development-guide",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 27,
+    "quote": "Default to 0 new unit tests for normal features."
+   }
+  ],
+  "unique": "27행의 \"새 단위 시험 기본 0개\" 규칙만 소유자가 정한 선택이다. 같은 규칙이 이미 coding-and-review-principles@2.1.0의 24행과 57행에 있다.",
+  "generic_share": "85%",
+  "keep_lines": [
+   "26-28"
+  ],
+  "target": "coding-and-review-principles",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:962",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1290",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:304",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:760",
+   "server-rs/crates/af-skills-mcp/publish.config.json:51"
+  ],
+  "problems": [
+   "옮길 새 내용이 사실상 없다. 대상 스킬에 이미 있는 규칙이므로 실제 작업은 제거와 같다."
+  ],
+  "reason": "고유한 줄이 다른 스킬과 겹치고 나머지는 PEP 8 수준의 일반 지식이다."
+ },
+ {
+  "skill": "react-app-shell-error-handling",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 48,
+    "quote": "observes `CommonErrorNotifier` or equivalent store;"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 51,
+    "quote": "performs root navigation replacement/reset after common error confirmation;"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 59,
+    "quote": "Read `app-shell-error-contract` before the platform rules below."
+   }
+  ],
+  "unique": "AppShell이 공통 오류 알림을 소유한다는 소유자 계약의 React 배치 규칙. 그러나 코어 app-shell-error-contract/references/react.md에 이미 같은 글이 있다.",
+  "generic_share": "약 60%",
+  "keep_lines": [
+   "43-55",
+   "61-68",
+   "83-93"
+  ],
+  "target": "app-shell-error-contract (코어)",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:745",
+   "server-rs/crates/af-skills-mcp/publish.config.json:53",
+   "skills/desk/code-generation-discipline/1.1.0/SKILL.md:59",
+   "skills/desk/nextjs-auth-session/1.0.0/SKILL.md:69",
+   "skills/desk/react-clean-presentation-architecture/1.0.0/SKILL.md:14",
+   "skills/desk/react-hook-form-zod/1.0.0/SKILL.md:27",
+   "skills/desk/react-runtime-i18n/1.0.0/SKILL.md:43"
+  ],
+  "problems": [
+   "코어 assets/skills/app-shell-error-contract/references/react.md와 diff하면 머리말과 2줄(12줄, 59줄)만 다르다. 완전한 중복이다.",
+   "Desk의 app-shell-error-contract 1.0.0에는 references/가 없어 코어판과 구성이 다르다. 합칠 때 한쪽을 정본으로 정해야 한다.",
+   "18-21, 34, 52, 66, 79줄은 React Router만 다룬다. Desk 웹은 @tanstack/react-router ^1.170.46을 쓴다."
+  ],
+  "reason": "고유 계약은 있으나 같은 상황에서 항상 app-shell-error-contract와 함께 읽고, 코어에 글자까지 거의 같은 참고 문서가 있다."
+ },
+ {
+  "skill": "react-clean-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 12,
+    "quote": "Load `clean-architecture-core` first."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 27,
+    "quote": "Default to explicit factory functions plus React Context/Provider at the app"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 32,
+    "quote": "Optional TSyringe usage stays at app shell or adapter edge."
+   }
+  ],
+  "unique": "React에서 의존성 주입 기본값을 명시적 factory + Context/Provider로 두고 TSyringe는 가장자리에만 허용한다는 선택.",
+  "generic_share": "약 50%",
+  "keep_lines": [
+   "25-40"
+  ],
+  "target": "clean-architecture-core (React 참고 문서)",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:709",
+   "server-rs/crates/af-skills-mcp/publish.config.json:54",
+   "skills/desk/clean-architecture-core/1.0.1/SKILL.md:22",
+   "skills/desk/react-clean-presentation-architecture/1.0.0/SKILL.md:34",
+   "agentflow-core-skills:assets/skills/clean-architecture-core/SKILL.md:18"
+  ],
+  "problems": [
+   "42-53줄의 리뷰 표식(`react-clean-architecture: applied` 등)을 읽는 코드가 Desk와 현재 코어에 없다. 코어의 references/v1@b421c977에만 남은 옛 형식이다.",
+   "코어 clean-architecture-core/SKILL.md:21은 플랫폼 어댑터 안의 `references/presentation.md`를 읽으라고 하지만 이 스킬에는 references/가 없다. Desk판 clean-architecture-core 1.0.1은 27줄에서 react-clean-presentation-architecture를 가리켜 두 정본의 안내가 다르다."
+  ],
+  "reason": "코어가 항상 함께 읽으라고 정한 어댑터이고 고유한 줄은 약 15줄이다. 이 기본값이 소유자의 명시적 선택이라는 ADR은 찾지 못했다(미확인)."
+ },
+ {
+  "skill": "react-clean-presentation-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 78,
+    "quote": "use `use<Screen>ViewModel` when it matches project naming"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 87,
+    "quote": "model `not-ready`, `loading`, `refreshing`, `placeholder`, `empty`, `error`, `success`, `offline`, and `permission-required` states explicitly when they can occur"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 99,
+    "quote": "`UiEvent` is a transient page-level effect such as navigation, toast, modal, focus, or analytics trigger."
+   }
+  ],
+  "unique": "`use<Screen>ViewModel`, `UiState`/`UiAction`/`UiEvent` 역할 이름과 상태 이름 목록. 나머지는 React 공식 문서의 상태·effect·RSC 규칙이다.",
+  "generic_share": "약 80%",
+  "keep_lines": [
+   "77-80",
+   "86-89",
+   "96-99",
+   "115-118"
+  ],
+  "target": "clean-architecture-core (React 참고 문서, react-clean-architecture와 함께)",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:47",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:721",
+   "server-rs/crates/af-skills-mcp/publish.config.json:55",
+   "skills/desk/clean-architecture-core/1.0.1/SKILL.md:27",
+   "skills/desk/code-generation-discipline/1.1.0/SKILL.md:62",
+   "skills/desk/react-app-shell-error-handling/1.0.1/SKILL.md:41",
+   "skills/desk/react-hook-form-zod/1.0.0/SKILL.md:19",
+   "skills/desk/react-web-seo/1.0.0/references/next-and-bots.md:8",
+   "agentflow-core-skills:assets/skills/app-shell-error-contract/references/react.md:32"
+  ],
+  "problems": [
+   "141-159줄이 필수라고 한 표식(`presentation-skill:` 등)과 \"active workflow `required_markers`\"를 읽는 코드가 Desk와 현재 코어에 없다. 언급은 docs/adr/0007의 옛 v1 설명과 코어 references/v1@b421c977뿐이다. 따르면 쓸모없는 출력만 늘어난다.",
+   "12줄은 재사용 패턴 안내인데 34줄은 react-clean-architecture를 필수로 요구해 세 스킬을 함께 읽어야 한다."
+  ],
+  "reason": "고유한 이름 규칙이 몇 줄 있으나 clean-architecture-core·react-clean-architecture와 항상 함께 쓰이고 본문 대부분은 일반 React 지식이다."
+ },
+ {
+  "skill": "react-native-app-shell-error-handling",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 46,
+    "quote": "- observes `CommonErrorNotifier` or equivalent store;"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 67,
+    "quote": "- A screen directly dispatches root reset for `SessionExpired`."
+   }
+  ],
+  "unique": "공통 오류 표시와 루트 초기화를 AppShell만 맡는다는 소유자 선택. 코어 references/react-native.md에 같은 문장이 있다.",
+  "generic_share": "60%",
+  "keep_lines": [
+   "41-49",
+   "57-60"
+  ],
+  "target": "app-shell-error-contract",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:649",
+   "server-rs/crates/af-skills-mcp/publish.config.json:59"
+  ],
+  "problems": [
+   "본문(머리말 제외)이 코어 assets/skills/app-shell-error-contract/references/react-native.md와 두 줄만 다르다(diff 확인: 짝 스킬 이름, 공통 계약을 읽는 문장)",
+   "15-23줄 Official Basis는 React Navigation과 Expo Router 기본 설명이다",
+   "Desk 저장소에는 React Native 코드가 없어 실제 준수 여부를 확인할 수 없다"
+  ],
+  "reason": "Android판·iOS판과 규칙이 같고 코어 참고 파일에 이미 들어 있다."
+ },
+ {
+  "skill": "react-native-clean-presentation-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 97,
+    "quote": "`UiState`, `UiAction`, and `UiEvent` are **project vocabulary**, not official React roles:"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 79,
+    "quote": "extract a custom screen state-holder hook only when a screen needs coordinated async work or multiple coupled transitions"
+   }
+  ],
+  "unique": "공통 용어를 프로젝트 용어라고 명시한 줄과, 단순 화면에는 상태 훅을 만들지 않는다는 선택.",
+  "generic_share": "80%",
+  "keep_lines": [
+   "79",
+   "89-93",
+   "97-100"
+  ],
+  "target": "clean-architecture-core",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:637",
+   "server-rs/crates/af-skills-mcp/publish.config.json:61",
+   "agentflow-core:assets/skills/app-shell-error-contract/references/react-native.md:28"
+  ],
+  "problems": [
+   "네 플랫폼판이 같은 UiState/UiAction/UiEvent 역할, 같은 9가지 상태 목록, 같은 표식 블록을 되풀이한다(표식: Android 239-244, Flutter 139-144, iOS 165-170, RN 148-153줄이 글자까지 같다)",
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "docs/handoff/skills-over-mcp-77-migration.md:47도 React판과의 본문 유사도를 0.712로 기록했다",
+   "125-142줄이 앞의 규칙을 되풀이한다",
+   "Desk 저장소에는 React Native 코드가 없다"
+  ],
+  "reason": "React와 RN 공개 지식이 대부분이다. 공통 용어와 `단순 화면 예외`만 코어로 옮긴다."
+ },
+ {
+  "skill": "tdd",
+  "repo": "desk",
+  "version": "1.1.0",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 50,
+    "quote": "- **Red before green.** Write the failing test first, then only enough code to pass it."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 35,
+    "quote": "**Test only at pre-agreed seams.**"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 45,
+    "quote": "- **Horizontal slicing** — writing all tests first, then all implementation."
+   }
+  ],
+  "unique": "코어와 같은 항목이 빠졌다(50-52행, 35-37행, 44-45행). Desk에만 있는 16-23행 적용 범위와 54-57행 시험 퇴역은 대체본 57-61행에 있다.",
+  "generic_share": "79% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "35",
+   "44",
+   "50-52"
+  ],
+  "target": "coding-and-review-principles",
+  "refs": [
+   "design/SPEC/notes/skill-code-eval-design.md:35",
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:49",
+   "docs/handoff/skills-over-mcp-77-migration.md:53",
+   "docs/handoff/skills-over-mcp-77-migration.md:66",
+   "docs/qa/regression-scenarios.md:58",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:125",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:129",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:130",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:133",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:341",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:342",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:343",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:344",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:346",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:349",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:351",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:352",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:353",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:354",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:355",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:356",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:357",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:358",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:359",
+   "server-rs/crates/af-desk-server/src/skill_mcp/bot_skill_host/tests.rs:361",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:530",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1340",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1342",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1345",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1348",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1762",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1768",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1793",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1797",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1802",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1838",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1384",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:60",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:234",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1963",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1977",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1978",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1979",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1980",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1981",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1982",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1983",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1984",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1985",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1986",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2022",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2025",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2026",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2037",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2040",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2041",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:130",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:359",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:463",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:464",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:473",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:474",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:476",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:488",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:489",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:491",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:503",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:504",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:507",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:523",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:524",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:526",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:529",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:544",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:545",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:547",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:107",
+   "server-rs/crates/af-skills-mcp/tests/skills_mcp.rs:739"
+  ],
+  "problems": [
+   "references/tests.md의 호출 순서 예외가 대체본 60행과 충돌한다."
+  ],
+  "reason": "이미 폐기됐다. 대체본에 빠진 줄은 코어와 같다."
+ },
+ {
+  "skill": "typescript-development-guide",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "합침",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 26,
+    "quote": "Default to 0 new unit tests for normal features."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 25,
+    "quote": "do not require Rust checkers for JS/TS-only projects"
+   }
+  ],
+  "unique": "새 단위 시험 0개를 기본으로 한다는 소유자 정책. 같은 규칙이 coding-and-review-principles 2.1.0의 24, 57-59줄에 이미 있어 옮길 새 내용은 없다.",
+  "generic_share": "약 80%",
+  "keep_lines": [
+   "25-27"
+  ],
+  "target": "coding-and-review-principles",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:692",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1286",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:281",
+   "server-rs/crates/af-skills-mcp/publish.config.json:77"
+  ],
+  "problems": [
+   "39줄은 typescript-eslint를 출처로 들지만 app/은 ESLint 없이 Biome 2.6.6과 TypeScript ^7.0.2를 쓴다.",
+   "21줄과 34줄은 React/Next.js 경계를 다뤄 3줄의 \"skip React UI\"와 범위가 어긋난다."
+  ],
+  "reason": "고유한 것은 시험 정책 몇 줄뿐이고 코딩 작업마다 함께 적용되는 스킬에 이미 있다. 없애려면 verify.rs:1286의 `any` 검사 연결을 먼저 옮겨야 한다."
+ },
+ {
+  "skill": "code-review",
+  "repo": "core",
+  "version": null,
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 87,
+    "quote": "- `## Coverage` — pinned SHAs, `total_files`, `reviewed_files`, `skipped_files` (with reasons)."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 17,
+    "quote": "build a complete `(path, status)` file list"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 72,
+    "quote": "Never stop reviewing after finding the first critical bug; finish the entire file ledger."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 90,
+    "quote": "- `## Behavior Impact` — caller-visible contract, API, schema, or workflow changes (including deletions)."
+   }
+  ],
+  "unique": "Desk에 없는 것: 전체 파일 장부, `## Coverage` 집계, 첫 결함에서 멈추지 않기, `## Behavior Impact` 분리, 파일별 위험 점검표.",
+  "generic_share": "73% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "17",
+   "34",
+   "45",
+   "53",
+   "72",
+   "76-81",
+   "87-91"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/android-agent.yaml:10",
+   "assets/playbooks/android-agent.yaml:16",
+   "assets/playbooks/backend-agent.yaml:7",
+   "assets/playbooks/backend-agent.yaml:13",
+   "assets/playbooks/base-engineering.yaml:6",
+   "assets/playbooks/base-engineering.yaml:20",
+   "assets/playbooks/flutter-agent.yaml:7",
+   "assets/playbooks/flutter-agent.yaml:12",
+   "assets/playbooks/generic-bootstrap.yaml:6",
+   "assets/playbooks/generic-bootstrap.yaml:12",
+   "assets/playbooks/ios-agent.yaml:8",
+   "assets/playbooks/ios-agent.yaml:13",
+   "assets/playbooks/review-agent.yaml:5",
+   "assets/playbooks/review-agent.yaml:13",
+   "assets/playbooks/rn-agent.yaml:7",
+   "assets/playbooks/rn-agent.yaml:12",
+   "assets/playbooks/web-agent.yaml:7",
+   "assets/playbooks/web-agent.yaml:12",
+   "assets/skills/UPSTREAM.md:18",
+   "assets/skills/tdd/SKILL.md:38",
+   "crates/af-cli/src/playbook.rs:247",
+   "crates/af-cli/src/playbook.rs:302",
+   "crates/af-cli/src/playbook.rs:303",
+   "crates/af-cli/src/playbook.rs:318",
+   "crates/af-cli/src/playbook.rs:319",
+   "crates/af-cli/tests/core_kit_skills.rs:17",
+   "crates/af-cli/tests/core_kit_skills.rs:37",
+   "crates/af-cli/tests/core_kit_skills.rs:294"
+  ],
+  "problems": [
+   "55행은 안전과 무관한 린트 억제를 허용한다. Desk ADR-0001과 coding-and-review-principles 50행은 모든 억제를 금지한다.",
+   "심각도 이름이 네 가지로 갈린다: 이 스킬 `critical/high/medium`, assets/schemas/review-verdict.schema.json `blocker/major/minor/nit`, assets/templates/_shared/review/correctness.md `must-fix/should-fix/note`, Desk 스킬 `blocking/advisory/unverified`.",
+   "53행의 ADR-0001은 키트를 설치한 사용자 저장소에 없다."
+  ],
+  "reason": "합친 판이 새 버그 8건에서 스킬 없음보다 낫다는 근거가 없다(RESULTS.md 추가 확인). 지금 판을 쓴다."
+ },
+ {
+  "skill": "codebase-design",
+  "repo": "core",
+  "version": null,
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 87,
+    "quote": "We use depth-as-leverage instead."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 14,
+    "quote": "_Avoid_: unit, component, service."
+   }
+  ],
+  "unique": "용어 선택(Seam, Depth를 줄 수 비율이 아닌 효과로 정의, Boundary 대신 Seam)만 고유할 수 있다. Ousterhout와 Feathers의 책 내용이 바탕이다.",
+  "generic_share": "미확정. keep_lines가 모두 고유하다고 쳐도 59% 이상",
+  "keep_lines": [
+   "12-28",
+   "65",
+   "87-89"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:8",
+   "assets/playbooks/base-engineering.yaml:18",
+   "assets/skills/UPSTREAM.md:19",
+   "assets/skills/tdd/SKILL.md:26",
+   "assets/skills/tdd/manifest.yaml:5",
+   "crates/af-cli/tests/core_kit_skills.rs:18",
+   "crates/af-cli/tests/core_kit_skills.rs:38",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "docs/design/proposals/skill-sources.md:47",
+   "docs/design/proposals/skill-sources.md:124",
+   "docs/design/proposals/skill-sources.md:193"
+  ],
+  "problems": [
+   "원본은 mattpocock/skills이며 assets/skills/UPSTREAM.md:19에 적혀 있다."
+  ],
+  "reason": "일반 지식인지 팀이 고른 용어인지 본문만으로 확정할 수 없다. 확인법: 같은 모듈 설계 과제를 스킬 없이와 있이 각각 실행해 용어와 설계안이 달라지는지 비교한다. 이 작업에서는 모델 호출이 금지라 하지 않았다."
+ },
+ {
+  "skill": "android-sdui-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "references/json-schema-guide.md",
+    "line": 28,
+    "quote": "The supplied base trigger set is `onClick`, `onLongPress`, `onVisible`,"
+   },
+   {
+    "code": "E1",
+    "file": "references/json-schema-guide.md",
+    "line": 46,
+    "quote": "| `REFRESH_SECTIONS` | Required `sectionIds` and `context`; optional `allowInsert` |"
+   },
+   {
+    "code": "E1",
+    "file": "references/ui-node-model-guide.md",
+    "line": 68,
+    "quote": "margin -> size/aspectRatio -> weight -> clip -> background -> border"
+   }
+  ],
+  "unique": "동작 이름 13개와 필드, 바인딩 뿌리 8개, 패치 연산 5개, Modifier 적용 순서처럼 모델이 추측할 수 없는 고정 계약.",
+  "generic_share": "65%",
+  "keep_lines": [
+   "references/json-schema-guide.md:28-33",
+   "references/json-schema-guide.md:41-66",
+   "references/json-schema-guide.md:72-85",
+   "references/json-schema-guide.md:103-112",
+   "references/ui-node-model-guide.md:65-73",
+   "references/offline-ssot-data-guide.md:51-59"
+  ],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:513",
+   "server-rs/crates/af-skills-mcp/publish.config.json:13"
+  ],
+  "problems": [
+   "SKILL.md 111-114줄 스스로 원본 문서의 제목, 위치, 시행일, 권한을 확인하지 못했다고 적었다",
+   "Desk의 서버 주도 화면은 다른 계약(A2UI, a2ui-express)을 쓴다. 이 스킬의 동작 이름을 쓰는 Desk 코드는 찾지 못했다",
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "references/sdui-review-checklist.md 3-4줄이 가리키는 `templates/_shared/review/sdui.md`는 Desk와 현재 코어에 없고 v1 사본에만 있다"
+  ],
+  "reason": "고유 계약은 분명하지만 이 계약을 쓰는 제품이 지금 있는지 확인할 수 없다. 확인 방법: 소유자에게 이 계약(PART 1~11)을 쓰는 앱 저장소가 있는지 묻고, 있으면 그 저장소에서 `REFRESH_SECTIONS`를 검색한다. 있으면 적은 줄만 남겨 줄이고, 없으면 제거한다."
+ },
+ {
+  "skill": "code-review",
+  "repo": "desk",
+  "version": "1.2.0",
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 56,
+    "quote": "- **Low-value tests (`blocking`)**: Reject constant/token mirrors, mock-echo checks, source-grep tests suited for linters, and standalone per-issue files."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 64,
+    "quote": "> Perform the assigned axis directly against the supplied snapshot. Do not invoke code-review again or delegate to additional agents."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 77,
+    "quote": "- **Verdict**: one line with per-axis counts (`blocking`/`advisory`/`unverified`)"
+   },
+   {
+    "code": "E3",
+    "ref": "#4839",
+    "line": 56,
+    "why": "CSS 클래스만 보거나 Mock 응답을 되풀이하는 시험이 기존 검사에서 0건으로 통과한 사례를 기록한 이슈다. 커밋 e59ee06344(#4847)가 병합 차단을 보완했다."
+   }
+  ],
+  "unique": "코어에 없는 것: 54-57행 시험 규율, 63-64행 재호출 금지 문장, 71-77행 `blocking/advisory/unverified` 구분과 증거 확인.",
+  "generic_share": "62% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "12",
+   "37",
+   "55-57",
+   "61",
+   "64",
+   "71-77"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:49",
+   "docs/handoff/skills-over-mcp-77-migration.md:29",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:4598",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22491",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22492",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22506",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22527",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/cache_prefix_hygiene.rs:325",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:517",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:538",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1512",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1519",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1532",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1537",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2834",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2862",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2866",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4064",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4390",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4409",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4412",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4444",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4445",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4448",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:23",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:277",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1279",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:195",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:248",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1900",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:70",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:130",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:178",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:209",
+   "server-rs/crates/af-skills-mcp/publish.config.json:18",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:98",
+   "tools/outer-loop/README.md:61",
+   "tools/skill-eval-loop/cases/worker-skills-inputs.json:5",
+   "tools/skill-eval-loop/qa-behavior.test.mjs:763"
+  ],
+  "problems": [
+   "심각도 이름이 저장소 REVIEW.md의 `blocking/major/minor/pre_existing`과 다르다.",
+   "12행이 coding-and-review-principles를 읽으라고 하므로 두 스킬을 함께 옮겨야 한다."
+  ],
+  "reason": "합친 판이 새 버그 8건에서 스킬 없음보다 낫다는 근거가 없다(RESULTS.md 추가 확인). 지금 판을 쓴다."
+ },
+ {
+  "skill": "codebase-design",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 91,
+    "quote": "We use depth-as-leverage instead."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 18,
+    "quote": "_Avoid_: unit, component, service."
+   }
+  ],
+  "unique": "코어와 본문이 같고 설명과 링크 표기만 다르다. 한쪽에만 있는 근거 줄은 없다.",
+  "generic_share": "미확정. keep_lines가 모두 고유하다고 쳐도 59% 이상",
+  "keep_lines": [
+   "16-32",
+   "69",
+   "91-93"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:223",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:25",
+   "docs/handoff/skills-over-mcp-77-migration.md:53",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:643",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:644",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:659",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:663",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:670",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:687",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:688",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:689",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:698",
+   "server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:708",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:28241",
+   "server-rs/crates/af-desk-server/tests/fixtures/fake_provider.rs:73",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:71",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:73",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:894",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:900",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:916",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:1284",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:1310",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:1317",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/mcp_codemode_contract_e2e.rs:1332",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:161",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:299",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:301",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:306",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:310",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:436",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:447",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:517",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:522",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:527",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:556",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:565",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:591",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:592",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:600",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:605",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:632",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_4/room_skill_mcp_e2e.rs:633",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:135",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:189",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:190",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:191",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:195",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:196",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:197",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:199",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:202",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:253",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:267",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:274",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:275",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:279",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:292",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:386",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:425",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:502",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1207",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1209",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1214",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1218",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1236",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1245",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1251",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1258",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1264",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1285",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1585",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1685",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1701",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1715",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:2958",
+   "server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:3502",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1416",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1420",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1430",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1437",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1469",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3905",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3910",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3915",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3953",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3954",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3973",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:308",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:233",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:629",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:370",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:373",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:374",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:375",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:384",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:387",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:388",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:397",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:406",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:416",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:431",
+   "server-rs/crates/af-skill-bundle/tests/skill_bundle.rs:444",
+   "server-rs/crates/af-skills-mcp/publish.config.json:19",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:122",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:123",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:129",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:131",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:147",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:177",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:182"
+  ],
+  "problems": [
+   "Rust가 기본 스택일 때 자동 추천된다(auto_resolve.rs:308). 판정이 제거로 바뀌면 codebase-gardener 2.0.0의 50·54행과 시험 여러 개를 함께 고쳐야 한다."
+  ],
+  "reason": "코어와 같은 이유로 보류한다. 확인법도 같다."
+ },
+ {
+  "skill": "edit-manuscript",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 16,
+    "quote": "초안을 부탁하지 않았다면 여기서 멈춘다."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 18,
+    "quote": "검토만 요청했다면 대체 문장을 쓰지 않는다."
+   }
+  ],
+  "unique": "요청한 범위에서 멈추는 기준과, 전해 들은 말을 직접 본 장면으로 바꾸지 않는 한국어 예시.",
+  "generic_share": "70%",
+  "keep_lines": [
+   "16-19",
+   "23",
+   "27-42"
+  ],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:122",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:125",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:1205",
+   "server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json:39",
+   "server-rs/crates/af-desk-server/tests/bot_templates_g15_e2e.rs:446",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1249",
+   "server-rs/crates/af-skills-mcp/publish.config.json:29",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:823"
+  ],
+  "problems": [
+   "글쓰기 봇의 기본 지침이 범위 규칙을 이미 담고 있다: 피드백만 요청하면 다시 쓰지 않기, 맞춤법만 요청하면 문체 유지(experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:128-134)."
+  ],
+  "reason": "인용한 두 줄이 소유자의 선택인지 일반적인 편집 원칙인지 확신하지 못한다. 확인 방법: 글쓰기 봇에서 이 스킬을 켠 경우와 끈 경우로 네 과제(메모 정리, 첫 독자 검토, 맞춤법만, 전해 들은 말이 있는 회고)를 비교한다. 차이가 없으면 제거한다."
+ },
+ {
+  "skill": "push-watch",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 63,
+    "quote": "its `remote-oid`, live PR `head`, and current checkout HEAD to agree. Inspect"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 69,
+    "quote": "linking the fix commit and relevant verification evidence. Then resolve the"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 97,
+    "quote": "The runner blocks when the same stable failed-check identity recurs after three"
+   }
+  ],
+  "unique": "수정이 PR에 올라간 뒤에만 답변, 스레드 해결, ACK 순서로 닫는 규칙과 같은 CI 실패를 세 번까지만 고치는 상한. 소유자가 v1의 agent-flow PR #219에서 정했다.",
+  "generic_share": "25%",
+  "keep_lines": [
+   "39-49",
+   "68-82",
+   "97-104"
+  ],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1201",
+   "server-rs/crates/af-skills-mcp/publish.config.json:49"
+  ],
+  "problems": [
+   "`pr-watch`, `pr-comment-fix`, `pr-ci-fix`, `push-pr` 단계와 `remote-oid` 산출물이 현재 코어의 crates와 assets에 없다. server-rs에도 없다(Desk에서는 ADR-0007의 v1 분석에만 나온다).",
+   "27행의 \"built-in watcher\"와 84행의 \"PR-watch acknowledgement command\"에 해당하는 현재 명령을 찾지 못했다. 지금은 절차를 그대로 실행할 수 없다.",
+   "v2 설계는 이 단계를 별도 PR run으로 옮길 계획이지만 사용자 확인이 필요한 잠정안이다(agentflow-core-skills docs/design/agent-flow-v2-design.md:660). 현재 검증기는 `ci_watch` 노드를 거절한다(crates/af-cli/src/compose.rs:718)."
+  ],
+  "reason": "고유 규칙은 있지만 실행할 도구가 없다. 확인 방법: 소유자에게 v2 PR run을 만들지 묻는다. 만들면 새 명령에 맞춰 다시 쓰고, 만들지 않으면 68~70행의 순서 규칙만 REVIEW.md나 코어 진입 스킬로 옮기고 제거한다."
+ },
+ {
+  "skill": "ddd-architecture",
+  "repo": "core",
+  "version": null,
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 경계 컨텍스트, 애그리거트, 불변식 설명은 일반 DDD 지식이다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/backend-agent.yaml:6",
+   "assets/playbooks/backend-agent.yaml:12",
+   "assets/playbooks/backend-agent.yaml:14",
+   "assets/skills/UPSTREAM.md:15",
+   "crates/af-cli/src/interp.rs:2819",
+   "crates/af-cli/src/playbook.rs:245",
+   "crates/af-cli/src/skillset.rs:1954",
+   "crates/af-cli/src/skillset.rs:1957",
+   "crates/af-cli/src/skillset.rs:1981",
+   "crates/af-cli/src/skillset.rs:1987",
+   "crates/af-cli/src/skillset.rs:2013",
+   "crates/af-cli/src/skillset.rs:2041",
+   "crates/af-cli/src/skillset.rs:2079",
+   "crates/af-cli/src/skillset.rs:2086",
+   "crates/af-cli/src/skillset.rs:2104",
+   "crates/af-cli/src/skillset.rs:2141",
+   "crates/af-cli/tests/core_kit_skills.rs:20",
+   "crates/af-cli/tests/core_kit_skills.rs:40",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:346",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:348",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:374",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:379",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:381",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:467",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:491",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:530"
+  ],
+  "problems": [
+   "local/stack/Clean/Pending mode를 정하는 코드와 출력 절을 읽는 코드가 없다.",
+   "제거를 막는 참조: backend-agent.yaml의 선언과 부착, crates/af-cli/src/skillset.rs와 playbook.rs 시험."
+  ],
+  "reason": "E1~E4에 해당하는 줄이 없다."
+ },
+ {
+  "skill": "grilling",
+  "repo": "core",
+  "version": null,
+  "verdict": "제거",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 17,
+    "quote": "→ <your recommended answer>"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 10,
+    "quote": "Ask the whole frontier in one round: number each question and give your recommended answer."
+   }
+  ],
+  "unique": "라운드 형식과 권장 답 표기. 코드가 이 형식을 읽지는 않는다.",
+  "generic_share": "미확정. keep_lines가 모두 고유하다고 쳐도 19% 이상",
+  "keep_lines": [
+   "10",
+   "15-17",
+   "26-30"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:10",
+   "assets/playbooks/base-engineering.yaml:18",
+   "assets/playbooks/doc-agent.yaml:5",
+   "assets/playbooks/doc-agent.yaml:10",
+   "assets/playbooks/general-assistant.yaml:6",
+   "assets/playbooks/general-assistant.yaml:11",
+   "assets/skills/UPSTREAM.md:22",
+   "assets/skills/ideation-partner/SKILL.md:32",
+   "assets/skills/to-prd/SKILL.md:3",
+   "assets/skills/to-prd/SKILL.md:13",
+   "assets/skills/to-prd/SKILL.md:16",
+   "assets/skills/to-prd/SKILL.md:26",
+   "crates/af-cli/src/skillset.rs:1974",
+   "crates/af-cli/src/skillset.rs:1984",
+   "crates/af-cli/src/skillset.rs:1987",
+   "crates/af-cli/src/skillset.rs:2004",
+   "crates/af-cli/src/skillset.rs:2023",
+   "crates/af-cli/src/skillset.rs:2036",
+   "crates/af-cli/src/skillset.rs:2083",
+   "crates/af-cli/src/skillset.rs:2086",
+   "crates/af-cli/src/skillset.rs:2099",
+   "crates/af-cli/src/skillset.rs:2131",
+   "crates/af-cli/tests/core_kit_skills.rs:23",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "docs/design/agent-flow-v2-design.md:674",
+   "docs/design/agent-flow-v2-design.md:845",
+   "docs/design/agent-flow-v2-design.md:1363",
+   "tests/test_skill_user.py:31",
+   "tests/test_skills.py:227"
+  ],
+  "problems": [
+   "agent-flow 53행은 질문을 최대 3라운드, 라운드당 5개로 제한한다. 이 스킬에는 상한이 없어 함께 쓰면 충돌한다. 상한을 정한 기록은 docs/design/agent-flow-v2-design.md:1363이다."
+  ],
+  "reason": "처음 판정은 보류였다. 평가에서 스킬 없음보다 나은 점을 찾지 못해(RESULTS.md) 제거로 바꿨다. 소유자가 2027-01-01에 제거를 승인했다. 코어 프리셋 3개와 `ideation-partner`, `to-prd`의 참조는 삭제할 때 함께 정리했다."
+ },
+ {
+  "skill": "ideation-partner",
+  "repo": "core",
+  "version": null,
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 아첨 금지, 첫 원리, 레드팀, 2x2 정리는 일반 기법이다. 32행의 다른 스킬 이름만 저장소 내용이다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/general-assistant.yaml:5",
+   "assets/playbooks/general-assistant.yaml:11",
+   "assets/skills/UPSTREAM.md:10",
+   "crates/af-cli/src/skillset.rs:1970",
+   "crates/af-cli/src/skillset.rs:1972",
+   "crates/af-cli/src/skillset.rs:1983",
+   "crates/af-cli/src/skillset.rs:1987",
+   "crates/af-cli/src/skillset.rs:2004",
+   "crates/af-cli/src/skillset.rs:2023",
+   "crates/af-cli/src/skillset.rs:2036",
+   "crates/af-cli/src/skillset.rs:2082",
+   "crates/af-cli/src/skillset.rs:2086",
+   "crates/af-cli/src/skillset.rs:2099",
+   "crates/af-cli/src/skillset.rs:2131",
+   "crates/af-cli/tests/core_kit_skills.rs:24",
+   "crates/af-cli/tests/core_kit_skills.rs:258",
+   "crates/af-cli/tests/core_kit_skills.rs:260",
+   "crates/af-cli/tests/core_kit_skills.rs:263",
+   "crates/af-cli/tests/core_kit_skills.rs:266",
+   "crates/af-cli/tests/core_kit_skills.rs:267",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:358",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:360",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:376",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:379",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:381",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:471",
+   "crates/af-cli/tests/s3_skip_when_playbooks.rs:534"
+  ],
+  "problems": [
+   "제거를 막는 참조: general-assistant.yaml의 선언과 부착, skillset.rs와 s3_skip_when_playbooks.rs 시험, core_kit_skills.rs의 크기(4096바이트 이하) 검사.",
+   "이슈 #258은 이 스킬을 그대로 두는 쪽으로 적혀 있다. 본문 판정과 다르다."
+  ],
+  "reason": "E1~E4에 해당하는 줄이 없다. 일반 대화 모드용으로 소유자가 고른 말투라면 말투 규칙 12-15행만 프리셋에 옮길 수 있다."
+ },
+ {
+  "skill": "resolving-merge-conflicts",
+  "repo": "core",
+  "version": null,
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 16줄 모두 일반 Git 충돌 해결 절차다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:13",
+   "assets/playbooks/generic-bootstrap.yaml:8",
+   "assets/skills/UPSTREAM.md:23",
+   "crates/af-cli/tests/core_kit_skills.rs:26",
+   "crates/af-cli/tests/core_kit_skills.rs:43",
+   "crates/af-cli/tests/core_kit_skills.rs:294"
+  ],
+  "problems": [
+   "base-engineering.yaml:13과 generic-bootstrap.yaml:8에 선언만 있고 노드에 붙지 않는다.",
+   "제거를 막는 참조: crates/af-cli/tests/core_kit_skills.rs의 목록."
+  ],
+  "reason": "E1~E4에 해당하는 줄이 없다."
+ },
+ {
+  "skill": "solid-architecture-review",
+  "repo": "core",
+  "version": null,
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "coding-and-review-principles 2.1.0에는 SRP만 있다. 빠진 것: OCP·LSP·ISP·DIP 점검, 13-16행 `must-fix/should-fix/note` 정의, 25행 \"메서드가 여러 개라는 이유만으로 지적하지 않는다\". 다섯 원칙은 일반 지식이며 Desk clean-architecture-core 1.0.1의 186-205행에도 있다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/android-agent.yaml:11",
+   "assets/playbooks/android-agent.yaml:17",
+   "assets/playbooks/backend-agent.yaml:8",
+   "assets/playbooks/backend-agent.yaml:14",
+   "assets/playbooks/flutter-agent.yaml:8",
+   "assets/playbooks/flutter-agent.yaml:13",
+   "assets/playbooks/ios-agent.yaml:9",
+   "assets/playbooks/ios-agent.yaml:14",
+   "assets/playbooks/review-agent.yaml:7",
+   "assets/playbooks/review-agent.yaml:14",
+   "assets/playbooks/rn-agent.yaml:8",
+   "assets/playbooks/rn-agent.yaml:13",
+   "assets/skills/UPSTREAM.md:17",
+   "crates/af-cli/tests/core_kit_skills.rs:28",
+   "crates/af-cli/tests/core_kit_skills.rs:45",
+   "crates/af-cli/tests/core_kit_skills.rs:294"
+  ],
+  "problems": [
+   "60-78행 출력 표식을 읽는 코드가 없다.",
+   "제거를 막는 참조: 프리셋 6개의 선언과 부착. 심각도 이름은 assets/templates/_shared/review/correctness.md:19가 따로 쓴다.",
+   "코어 clean-architecture-core 173행이 SOLID 내용을 code-generation-discipline에서 찾는다. 두 스킬이 모두 없어지면 코어에 SOLID 본문이 남지 않는다."
+  ],
+  "reason": "E1~E4에 해당하는 줄이 없다."
+ },
+ {
+  "skill": "to-prd",
+  "repo": "core",
+  "version": null,
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "`.agent-flow/spec.md` 저장 경로만 저장소 내용이다. 그러나 형식이 맞지 않아 근거로 세지 않았다. Desk의 product-brief는 references/product-brief.md로 들어와 있다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:15",
+   "assets/playbooks/base-engineering.yaml:18",
+   "assets/playbooks/doc-agent.yaml:7",
+   "assets/playbooks/doc-agent.yaml:10",
+   "assets/playbooks/general-assistant.yaml:8",
+   "assets/playbooks/general-assistant.yaml:11",
+   "assets/skills/UPSTREAM.md:25",
+   "assets/skills/ideation-partner/SKILL.md:32",
+   "crates/af-cli/tests/core_kit_skills.rs:30",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "docs/design/agent-flow-v2-design.md:674"
+  ],
+  "problems": [
+   "14·28행은 PRD를 `.agent-flow/spec.md`에 저장하라고 예를 든다. agent-flow 57행은 그 파일에 `- S<n>: … (verify: …)` 줄을 요구한다. 30-84행 양식에는 이 줄이 없다.",
+   "Quick start(10-18행)와 Process(20-28행)가 같은 내용을 두 번 적는다.",
+   "제거를 막는 참조: base-engineering, doc-agent, general-assistant 프리셋과 ideation-partner 32행."
+  ],
+  "reason": "PRD 양식은 일반 지식이다. 스펙 작성은 agent-flow의 C0이 맞는 형식으로 맡는다."
+ },
+ {
+  "skill": "agents-md-improver",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 100점 배점표와 다섯 단계 점검은 일반적인 문서 점검 절차다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1225",
+   "server-rs/crates/af-skills-mcp/publish.config.json:5"
+  ],
+  "problems": [
+   "33행과 105행 등이 `.Codex/rules/` 가져오기를 전제로 한다. 두 저장소의 현재 코드와 문서에서 이 경로를 찾지 못했다(Desk는 skills/ 밖 0건).",
+   "이 저장소는 `CLAUDE.md`가 `@AGENTS.md`로 위임하는 구조인데 스킬은 `CLAUDE.md`를 다루지 않는다.",
+   "배포 중인 codebase-gardener@2.0.0의 SKILL.md 55행이 이 스킬을 가리킨다. 제거하면 그 줄도 고쳐야 한다.",
+   "references/templates.md 40행의 \"Agent Flow lifecycle\" 문장은 특정 도구에 묶여 있지만 명령이나 경로를 주지 않는다."
+  ],
+  "reason": "E1~E4를 찾지 못했다. 일반 지식이라는 판단은 실측이 아니라 검토자의 판단이다."
+ },
+ {
+  "skill": "android-code-review",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용은 v1 단계 프롬프트와 `skill-availability: degraded` 표식 규약뿐이고, 그 규약을 읽는 코드가 지금은 없다.",
+  "generic_share": "90%",
+  "keep_lines": [],
+  "target": "code-review",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:400",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:2100",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1281",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:192",
+   "server-rs/crates/af-skills-mcp/publish.config.json:9",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:97"
+  ],
+  "problems": [
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "30-51줄은 v1 단계 프롬프트의 필수 스킬 목록과 누락 표식을 전제로 한다. `skill-availability`를 읽는 코드가 Desk server-rs와 현재 코어 crates에 0건이다",
+   "96줄의 `Android profile gates`도 v1 프로필이다",
+   "100-105줄이 android-guides 파일 6개에 의존하므로 android-guides와 함께 처리해야 한다",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1281이 이 이름에 코틀린 동시성 검사를 묶고 있어 이름을 빼면 검사 연결도 바꿔야 한다"
+  ],
+  "reason": "검토 순서와 관점은 일반 안드로이드 검토 지식이고, 남는 고유 줄은 쓰이지 않는 규약이다. 공통 code-review로 충분하다."
+ },
+ {
+  "skill": "android-debugging",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 재현, 증거 수집, 가설, 최소 수정의 일반 절차다.",
+  "generic_share": "100%",
+  "keep_lines": [],
+  "target": "diagnosing-bugs",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:485",
+   "server-rs/crates/af-skills-mcp/publish.config.json:10"
+  ],
+  "problems": [
+   "71-74줄이 android-guides에 의존한다",
+   "재현 먼저 원칙은 diagnosing-bugs에 남는지 확인한 뒤 지워야 한다(CRITERIA의 재현 규칙 유지 조건)"
+  ],
+  "reason": "E1~E4가 없다. 일반 디버깅 절차와 안드로이드 증거 종류의 나열이다."
+ },
+ {
+  "skill": "android-guides",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "거의 없음. mvi-feature-guide.md 29-32줄의 저장소 직접 사용 예외는 clean-architecture-core에 이미 있다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:25",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:750",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:752",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:772",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:778",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:832",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:846",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:417",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1282",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:167",
+   "server-rs/crates/af-skills-mcp/publish.config.json:11"
+  ],
+  "problems": [
+   "12개 참고 파일 중 architecture-rules-guide.md, data-layer-guide.md는 내용 없이 다른 스킬의 절 이름만 가리킨다",
+   "android-code-review, android-debugging, android-module-creator가 이 파일들을 읽으라고 한다. 네 개를 함께 지워야 깨진 참조가 없다",
+   "Compose·코루틴 안내는 사용자 컴퓨터의 전역 compose-*, kotlin-* 스킬과 주제가 겹친다",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1282의 코틀린 동시성 검사 연결과 skills_auto_loader_e2e.rs 시험이 이름을 쓴다"
+  ],
+  "reason": "키, 수명 주기 수집, 취소 보존 같은 공개 지식의 짧은 목록이다. 여러 시험이 이름을 쓰는 것은 제거 순서에만 영향을 준다."
+ },
+ {
+  "skill": "android-module-creator",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 기존 구조를 먼저 보고 모듈을 등록하라는 일반 절차다.",
+  "generic_share": "100%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:497",
+   "server-rs/crates/af-skills-mcp/publish.config.json:12"
+  ],
+  "problems": [
+   "`convention plugin`과 `build-logic`을 전제로 하지만 Desk Android에는 둘 다 없다(mobile/android/domain/build.gradle.kts:1-3은 버전 카탈로그 플러그인을 직접 쓴다)",
+   "45-49줄 의존 방향은 clean-architecture-core와 중복이다"
+  ],
+  "reason": "E1~E4가 없다. Gradle 모듈 추가의 일반 지식이다."
+ },
+ {
+  "skill": "backend-api-contract",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 인증 경계, 멱등 키, 결과를 모르는 쓰기, 확장 후 축소 이관은 널리 알려진 백엔드 원칙이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:343",
+   "server-rs/crates/af-skills-mcp/publish.config.json:16",
+   "docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md:223",
+   "docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md:25"
+  ],
+  "problems": [
+   "12행은 `clean`/`local`/`pending`/`stack` 선택과 그것을 고르는 resolver를 전제로 한다. v1 프로필의 구조이며 현재 코어의 assets/profiles에는 이 선택이 없다.",
+   "39행의 \"state-integrity and I/O-safety angles\"는 v1 리뷰 틀 이름이다. 현재 코어의 리뷰 틀은 correctness.md 하나다.",
+   "kotlin-backend-development-guide, kotlin-backend-hexagonal-architecture, ktor-development-guide, spring-boot-development-guide가 이 스킬을 필수로 읽으라고 한다. 다섯 개를 함께 처리해야 한다."
+  ],
+  "reason": "E1로 볼 수 있는 줄은 없어진 v1 구조를 가리키는 12행뿐이다. 나머지는 일반 설계 원칙이다."
+ },
+ {
+  "skill": "dart-development-guide",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 35줄의 새 시험 0개 기본 규칙은 coding-and-review-principles 2.1.0의 24줄, 57줄과 같다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:998",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1289",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:321",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:332",
+   "server-rs/crates/af-skills-mcp/publish.config.json:23"
+  ],
+  "problems": [
+   "35줄은 공통 스킬의 시험 정책 사본이라 정책이 바뀌면 두 곳을 고쳐야 한다(#4843이 실제로 여러 스킬을 함께 고쳤다)",
+   "Desk 저장소에는 Dart 코드가 없다"
+  ],
+  "reason": "Effective Dart와 언어 문서 수준의 지식이다. 유일한 소유자 규칙은 공통 스킬에 있다."
+ },
+ {
+  "skill": "database-design",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. PostgreSQL, MySQL, SQLite, Redis, DynamoDB 등의 널리 알려진 설계 규칙 모음이다.",
+  "generic_share": "100%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1273",
+   "server-rs/crates/af-skills-mcp/publish.config.json:24",
+   "README.md:386",
+   "docs/qa/regression-scenarios.md:58",
+   "docs/qa/regression-scenarios.md:60",
+   "docs/qa/regression-scenarios.md:61",
+   "docs/qa/regression-scenarios.md:62",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:90",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1352",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:859",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2917"
+  ],
+  "problems": [
+   "Desk의 실제 DB 규칙(CONTRACTS.md §9와 §20)은 한 줄도 없다.",
+   "이름을 직접 쓰는 시험과 회귀 시나리오가 많다. 제거하려면 시험 대상을 다른 스킬로 먼저 바꿔야 한다."
+  ],
+  "reason": "E1~E4를 찾지 못했다. 일반 지식이라는 판단은 검토자의 판단이다."
+ },
+ {
+  "skill": "datadog-rum-sourcemaps",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. Datadog 업로드 안내, CLI README, Vite `build.sourcemap` 문서와 일반 배포 통제 원칙이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:895",
+   "server-rs/crates/af-skills-mcp/publish.config.json:25",
+   "skills/desk/react-native-operational-adoption/1.0.0/SKILL.md:20"
+  ],
+  "problems": [
+   "references/upload-and-matching.md:47-51은 정식 판이 아닌 CLI 개발 브랜치(2026-09-11)의 debug-ID 동작을 적는다. 본문도 정식 지원 버전을 확인하지 못했다고 밝힌다."
+  ],
+  "reason": "저장소 고유 계약이나 막은 실패가 없다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "ddd-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 본문이 코어와 같고 제목만 다르다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:29",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1069",
+   "server-rs/crates/af-skills-mcp/publish.config.json:26"
+  ],
+  "problems": [
+   "제거를 막는 참조: auto_resolve.rs:1069, publish.config.json:26."
+  ],
+  "reason": "E1~E4에 해당하는 줄이 없다."
+ },
+ {
+  "skill": "deep-research",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 질문을 나누고 병렬로 조사해 합치는 일반 절차다. 하위 작업자 수와 검색 횟수(17~18행)는 원작의 값이며 소유자가 정했다는 기록을 찾지 못했다.",
+  "generic_share": "90%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:64",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:38",
+   "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:827",
+   "server-rs/crates/af-desk-server/tests/market_research_skill_e2e.rs:130",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1407",
+   "server-rs/crates/af-skills-mcp/publish.config.json:27",
+   "tools/skill-eval-loop/fixtures/deep-research.benchmark.json:3",
+   "docs/qa/desk-feature-map.md:260"
+  ],
+  "problems": [
+   "18행의 `research`, `browser` 하위 작업자와 21행의 \"session Artifact Directory Path\"는 원작인 Gemini 도구의 이름이다. Claude와 Codex에서 그대로 통한다는 근거를 찾지 못했다.",
+   "시장 조사 봇의 기본 지침이 같은 절차(3~5개 축, 1차 출처, 2문장 요약, Unresolved)를 이미 담고 있다(experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs:37-48).",
+   "tools/skill-eval-loop의 평가 자료는 문구가 있는지만 본다. 효과를 보여 주는 실측이 아니다."
+  ],
+  "reason": "고유한 계약이나 실패 기록이 없다. 시장 조사 봇이 기본으로 연결하므로 봇 설정을 먼저 바꿔야 제거할 수 있다."
+ },
+ {
+  "skill": "flutter-clean-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 아키텍처 `roles`를 덮어쓰면 목록이 통째로 바뀐다는 줄(26-29)은 v1 프로필 동작이다.",
+  "generic_share": "90%",
+  "keep_lines": [],
+  "target": "clean-architecture-core",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1010",
+   "server-rs/crates/af-skills-mcp/publish.config.json:31",
+   "agentflow-core:assets/skills/clean-architecture-core/SKILL.md:18"
+  ],
+  "problems": [
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "26-29줄의 `roles` override를 읽는 코드가 Desk의 af-arch-lint와 .agent-flow/arch-rules.toml에 없다",
+   "코어판 clean-architecture-core 18줄이 이 이름을 필수 어댑터로 적고 있어 그 줄을 먼저 고쳐야 한다",
+   "15-24줄은 Android·iOS·RN판의 경계 확인 문단과 같은 뜻이다"
+  ],
+  "reason": "Riverpod과 get_it의 일반 사용법에 코어 안내문을 더한 것이다."
+ },
+ {
+  "skill": "flutter-development-guide",
+  "repo": "desk",
+  "version": "1.0.1",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "34-40줄의 백그라운드 아이솔레이트 등록, entry-point 보존, 플랫폼 뷰 해제 설명은 구체적이지만 공개 문서 내용이다. 61줄 시험 정책은 공통 스킬과 같다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:986",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1289",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:320",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:334",
+   "server-rs/crates/af-skills-mcp/publish.config.json:33"
+  ],
+  "problems": [
+   "12줄이 `code-generation-discipline`을 가리키지만 Desk 잠금 파일에서 1.0.0과 1.1.0이 모두 폐기됐다",
+   "34-40줄이 실제 장애에서 나왔는지 커밋이나 이슈로 확인하지 못했다. 그런 기록이 있으면 E3로 다시 판정해야 한다",
+   "Desk 저장소에는 Flutter 코드가 없다"
+  ],
+  "reason": "저장소 고유 이름, 소유자 선택, 실행 자산이 없다."
+ },
+ {
+  "skill": "ga4-ecommerce-events",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. GA4 전자상거래 이벤트와 GTM·동의 모드 공식 문서 내용이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:907",
+   "server-rs/crates/af-skills-mcp/publish.config.json:34"
+  ],
+  "problems": [
+   "문서 확인일이 2026-09-11이고 항목 200개·맞춤 매개변수 27개 한도(SKILL.md:53)는 다시 확인하지 않았다."
+  ],
+  "reason": "저장소 고유 계약이나 막은 실패가 없다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "grilling",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 21,
+    "quote": "→ <your recommended answer>"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 14,
+    "quote": "Ask the whole frontier in one round: number each question and give your recommended answer."
+   }
+  ],
+  "unique": "코어와 본문이 같다. Desk에만 있는 36-38행은 domain-modeling과 함께 쓰라는 안내이며 근거가 아니다.",
+  "generic_share": "미확정. keep_lines가 모두 고유하다고 쳐도 30% 이상",
+  "keep_lines": [
+   "14",
+   "19-21",
+   "30-34"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:26",
+   "docs/handoff/skills-over-mcp-77-migration.md:35",
+   "docs/handoff/skills-over-mcp-77-migration.md:54",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1165",
+   "server-rs/crates/af-skills-mcp/publish.config.json:35",
+   "skills/desk/codebase-gardener/2.0.0/SKILL.md:50",
+   "skills/desk/codebase-gardener/2.0.0/SKILL.md:54",
+   "skills/desk/to-prd/1.0.0/SKILL.md:3",
+   "skills/desk/to-prd/1.0.0/SKILL.md:17",
+   "skills/desk/to-prd/1.0.0/SKILL.md:20",
+   "skills/desk/to-prd/1.0.0/SKILL.md:30"
+  ],
+  "problems": [],
+  "reason": "처음 판정은 보류였다. 평가에서 스킬 없음보다 나은 점을 찾지 못해(RESULTS.md) 제거로 바꿨다. 소유자가 2027-01-01에 제거를 승인했다. 아직 철회하지 않았고 다음 PR에서 한다. `auto_resolve.rs`의 자동 선택 항목과 `publish.config.json`의 발행 항목을 함께 빼야 한다. `codebase-gardener` 2.0.0과 `to-prd` 1.0.0이 이 스킬을 가리킨다."
+ },
+ {
+  "skill": "ios-clean-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 조립은 앱 셸에서 하고 도메인은 UI 틀을 모른다는 일반 규칙이다.",
+  "generic_share": "90%",
+  "keep_lines": [],
+  "target": "clean-architecture-core",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:919",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:296",
+   "server-rs/crates/af-skills-mcp/publish.config.json:37",
+   "agentflow-core:assets/skills/clean-architecture-core/SKILL.md:17"
+  ],
+  "problems": [
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "DI를 Swinject 기준으로 설명하지만 Desk iOS는 Factory를 쓴다(mobile/ios/Packages/AgentFlowKit/Package.swift:18). mobile/에 Swinject는 0건이다",
+   "코어판 clean-architecture-core 17줄과 auto_resolve_and_verify.rs 시험이 이 이름을 쓴다"
+  ],
+  "reason": "E1~E4가 없다. 코어 계약을 읽으라는 안내와 일반 DI 지식이다."
+ },
+ {
+  "skill": "kotlin-backend-development-guide",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 코루틴 취소, 블로킹 JDBC, Java와 Kotlin 상호 운용은 공식 문서에 있는 내용이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:525",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:2054",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1284",
+   "server-rs/crates/af-skills-mcp/publish.config.json:39"
+  ],
+  "problems": [
+   "references/java-kotlin-interop.md 7행은 프로필의 `kotlin-backend` concern과 resolver를 전제로 한다. v1 프로필에만 있고 현재 코어의 assets/profiles에는 없다.",
+   "12행과 16행의 Clean/local/stack 구분도 v1 구조다.",
+   "코드 검사 `CHECK_KOTLIN_CONCURRENCY`가 이 스킬 이름에 연결되어 있다(verify.rs:1284). 제거할 때 검사를 남길지 정해야 한다."
+  ],
+  "reason": "E1~E4를 찾지 못했다. 이 저장소에는 Kotlin 서버 코드도 없다."
+ },
+ {
+  "skill": "kotlin-backend-hexagonal-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 포트와 어댑터 원칙, Spring 프록시, Exposed 트랜잭션 사용법이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:546",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:2054",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1285",
+   "server-rs/crates/af-skills-mcp/publish.config.json:40"
+  ],
+  "problems": [
+   "14~16행의 stack/local/Clean 구분은 v1 구조다. 현재 코어 playbook은 `architecture: hexagonal`처럼 다른 값을 쓴다(agentflow-core-skills assets/playbooks/backend-agent.yaml:3).",
+   "58행의 Exposed 1.x API 이름은 버전에 따라 바뀐다. 본문도 설치된 버전을 확인하라고 적었다."
+  ],
+  "reason": "E1~E4를 찾지 못했다. Exposed 1.x처럼 새로운 사실도 공개 문서의 사용법이라 근거로 세지 않았다."
+ },
+ {
+  "skill": "ktor-development-guide",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. Ktor 모듈, 플러그인, 종료 순서에 관한 공식 문서 요약이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:578",
+   "server-rs/crates/af-skills-mcp/publish.config.json:41"
+  ],
+  "problems": [
+   "12행은 backend-api-contract, kotlin-backend-development-guide와 v1의 stack 구분에 의존한다.",
+   "39행의 \"State Integrity and I/O Safety angles\"는 현재 코어에 없는 v1 리뷰 틀이다."
+  ],
+  "reason": "E1~E4를 찾지 못했다."
+ },
+ {
+  "skill": "llm-tool-development",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 승인 결속, 결과를 모르는 쓰기의 재시도 금지, SSRF 방어와 공급자별 공개 API 형식이다. `not_started` 등 네 상태 이름은 두 저장소의 코드 계약이 아니다.",
+  "generic_share": "90%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1093",
+   "server-rs/crates/af-skills-mcp/publish.config.json:42"
+  ],
+  "problems": [
+   "references/mcp.md 3행은 MCP 개정판 2025-11-25를 기준으로 한다. 두 저장소는 이미 2026-07-28을 지원한다(server-rs/crates/af-desk-server/src/features/realtime/mcp_endpoint.rs:32, agentflow-core-skills crates/af-cli/src/skill_mcp.rs:34).",
+   "references/mcp.md 7행은 초기화와 기능 협상을 늘 유지하라고 한다. 2026-07-28 경로는 `server/discover`로 초기화 없이 시작할 수 있다(agentflow-core-skills crates/af-cli/src/skill_mcp.rs:1388-1396).",
+   "12행의 Clean/local/stack 구분과 73행의 리뷰 틀 이름은 v1 구조다."
+  ],
+  "reason": "E1~E4를 찾지 못했다. 보안 원칙은 유용하지만 기준상 유용함은 근거가 아니다."
+ },
+ {
+  "skill": "nextjs-api-routing",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. Next.js rewrites, 환경 변수 결합 시점, BFF 헤더·쿠키 전달, MSW 경계는 모두 본문이 링크한 공식 문서 내용이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:757",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:283",
+   "server-rs/crates/af-skills-mcp/publish.config.json:44",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:42",
+   "skills/desk/react-hook-form-zod/1.0.0/SKILL.md:38",
+   "skills/desk/react-tanstack-form/1.0.0/SKILL.md:43",
+   "skills/desk/react-tanstack-query/1.0.0/SKILL.md:84"
+  ],
+  "problems": [
+   "근거 버전이 본문 안에서 갈린다: rewrites 구현 근거는 Next v16.0.0(SKILL.md:75, 80), 문서 확인은 16.3.5(75). app/에 next 의존성이 없어 실제 버전과 비교할 수 없다."
+  ],
+  "reason": "저장소 고유 명령·경로·계약이나 막은 실패가 없다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "nextjs-auth-session",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. Next.js 인증 가이드와 일반 세션·인가·캐시 격리 원칙이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:769",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:375",
+   "server-rs/crates/af-skills-mcp/publish.config.json:45",
+   "skills/desk/nextjs-api-routing/1.0.0/SKILL.md:37",
+   "skills/desk/nextjs-api-routing/1.0.0/references/mock-contracts.md:63",
+   "skills/desk/react-app-shell-error-handling/1.0.1/SKILL.md:68",
+   "skills/desk/react-tanstack-query/1.0.0/SKILL.md:65",
+   "skills/desk/react-tanstack-query/1.0.0/SKILL.md:84",
+   "agentflow-core-skills:assets/skills/app-shell-error-contract/references/react.md:59"
+  ],
+  "problems": [
+   "references/framework-boundaries.md:5는 Next 문서 16.3.4를, nextjs-api-routing/SKILL.md:75는 16.3.5를 기준으로 적어 두 스킬의 기준이 다르다. app/에 next 의존성이 없다."
+  ],
+  "reason": "저장소 고유 규칙이나 실제 실패가 없다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "plan-reviewer",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 계획에서 빠진 단계와 순서를 보는 일반 점검 목록과 제목만 있는 틀이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1153",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1440",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1443",
+   "server-rs/crates/af-skills-mcp/publish.config.json:47"
+  ],
+  "problems": [
+   "12행의 \"full-feature plan-review phase\"는 v1 워크플로의 단계다. 현재 코어의 crates와 assets에 `plan-review`가 0건이다.",
+   "48행까지의 틀은 제목만 있고 채우는 기준이 없다."
+  ],
+  "reason": "가리키는 단계가 없어졌고 남는 내용은 일반 점검 목록이다."
+ },
+ {
+  "skill": "product-brief",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 질문 6개와 양식은 널리 알려진 YC식 질문이다. 코어 to-prd의 references/product-brief.md에 이미 들어 있다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "docs/adr/0007-openbot-custom-workflow-evaluation.md:149",
+   "docs/adr/0007-openbot-custom-workflow-evaluation.md:150",
+   "docs/adr/0007-openbot-custom-workflow-evaluation.md:151",
+   "docs/adr/0007-openbot-custom-workflow-evaluation.md:184",
+   "docs/adr/0007-openbot-custom-workflow-evaluation.md:185",
+   "docs/adr/0007-openbot-custom-workflow-evaluation.md:186",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1189",
+   "server-rs/crates/af-skills-mcp/publish.config.json:48"
+  ],
+  "problems": [
+   "12행의 full-feature product-brief 단계는 지금 없는 예전 워크플로다(docs/handoff/skills-over-mcp-77-migration.md:28에 Dropped로 기록).",
+   "제거를 막는 참조: auto_resolve.rs:1189, publish.config.json:48. docs/adr/0007의 같은 이름은 그래프 노드 이름이라 막지 않는다."
+  ],
+  "reason": "E1~E4에 해당하는 줄이 없다."
+ },
+ {
+  "skill": "python-api-clean-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 프레임워크 의존성을 바깥 경계에 두라는 클린 아키텍처 원칙이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:974",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1290",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:306",
+   "server-rs/crates/af-skills-mcp/publish.config.json:50"
+  ],
+  "problems": [
+   "38~45행의 `pass|fail` 표시를 읽는 코드가 두 저장소의 현재 코드에 없다.",
+   "clean-architecture-core의 Desk 사본 23행과 코어 사본 19행이 이 스킬을 가리킨다. 제거하면 두 줄을 고쳐야 한다."
+  ],
+  "reason": "E1~E4를 찾지 못했다. 본문이 스스로 clean-architecture-core의 덧붙임이라고 하며 덧붙인 내용도 일반 원칙이다."
+ },
+ {
+  "skill": "react-development-guide",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. Hooks 규칙, effect 최소화, hydration, key, React Compiler 주의는 공식 문서 내용이고 나머지는 다른 스킬로 보내는 목록이다.",
+  "generic_share": "약 95%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:680",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1287",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1438",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1439",
+   "server-rs/crates/af-skills-mcp/publish.config.json:56",
+   "skills/desk/react-native-operational-adoption/1.0.0/SKILL.md:16"
+  ],
+  "problems": [
+   "12줄이 모든 버전이 철회된 `code-generation-discipline`을 가리킨다(skills.lock.json에서 1.0.0, 1.1.0 모두 revoked). #4183의 수락 조건에 이 스킬이 들어 있었으나 커밋 cc254ae925의 1.0.1 묶음에 포함되지 않았다.",
+   "36-45줄의 안내 10개는 대상 스킬이 정리되면 함께 깨진다."
+  ],
+  "reason": "E1~E4를 찾지 못했다. 제거하려면 verify.rs:1287의 `any` 검사 연결과 auto_resolve 순위 시험을 먼저 옮겨야 한다 (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-fsd-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. Feature-Sliced Design 공식 계층·공개 API 규칙과 Next.js 서버/클라이언트 경계다.",
+  "generic_share": "약 95%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:733",
+   "server-rs/crates/af-skills-mcp/publish.config.json:57",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:36",
+   "skills/desk/react-tailwind-v4/1.0.0/SKILL.md:12"
+  ],
+  "problems": [
+   "12줄의 \"architecture mode is **stack**\" 선택값을 정하거나 읽는 코드가 Desk와 현재 코어 crates에 없다. 옛 v1 작업 흐름의 용어다."
+  ],
+  "reason": "공개 문서로 알 수 있는 구조 규칙이고 Desk 웹은 FSD를 채택하지 않았다 (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-hook-form-zod",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. RHF 구독, reset 옵션, 배열 key, resolver 입출력, 숫자 변환은 공식 문서 내용이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:823",
+   "server-rs/crates/af-skills-mcp/publish.config.json:58",
+   "skills/desk/nextjs-api-routing/1.0.0/references/mock-contracts.md:40",
+   "skills/desk/react-clean-presentation-architecture/1.0.0/SKILL.md:94",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:32",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:37",
+   "skills/desk/react-fsd-architecture/1.0.0/SKILL.md:28",
+   "skills/desk/react-storybook/1.0.0/SKILL.md:17",
+   "skills/desk/react-storybook/1.0.0/references/interaction-and-test-details.md:10",
+   "skills/desk/react-tanstack-query/1.0.0/SKILL.md:83",
+   "skills/desk/react-tanstack-query/1.0.0/references/zustand-state.md:51",
+   "skills/desk/react-zod-validation/1.0.0/SKILL.md:25",
+   "skills/desk/react-zod-validation/1.0.0/SKILL.md:42"
+  ],
+  "problems": [
+   "구독 참고 문서는 RHF v7만 말하고 정확한 버전을 적지 않는다. app/에 react-hook-form 의존성이 없어 비교할 수 없다."
+  ],
+  "reason": "공개 라이브러리 사용법과 일반 폼 상태 원칙뿐이다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-native-clean-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 12줄의 `local`, `pending` 선택값은 v1 프로필 용어다.",
+  "generic_share": "90%",
+  "keep_lines": [],
+  "target": "clean-architecture-core",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:613",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:280",
+   "server-rs/crates/af-skills-mcp/publish.config.json:60",
+   "agentflow-core:assets/skills/clean-architecture-core/SKILL.md:19"
+  ],
+  "problems": [
+   "Required Markers와 `required_markers`/`phase prompt` 규약은 v1 워크플로 것이다. 읽는 코드가 agentflow-core의 references/v1@b421c977에만 있고 현재 코어 crates·assets와 Desk server-rs에는 0건이다",
+   "12줄의 `local`/`pending` 아키텍처 선택값을 처리하는 코드가 현재 코어에 없다",
+   "코어판 clean-architecture-core 19줄과 auto_resolve_and_verify.rs 시험이 이 이름을 쓴다"
+  ],
+  "reason": "Context와 TSyringe 일반 지식에 코어 안내문을 더한 것이다. 49줄도 RN이 요구하는 것이 아니라 Clean의 선택이라고 스스로 적었고 그 선택은 코어에 있다."
+ },
+ {
+  "skill": "react-native-development-guide",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 목록 키, 권한 흐름, 안전 영역 같은 일반 점검표다.",
+  "generic_share": "100%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:594",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1288",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:279",
+   "server-rs/crates/af-skills-mcp/publish.config.json:62"
+  ],
+  "problems": [
+   "12줄이 `code-generation-discipline`을 가리키지만 Desk 잠금 파일에서 모든 버전이 폐기됐다",
+   "18줄의 `Android profile`과 `phase prompt`, 19줄의 `stack` 모드는 v1 규약이다",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1288이 이 이름에 `any` 금지 검사를 묶고 있다"
+  ],
+  "reason": "E1~E4가 없다. 사용자 컴퓨터의 전역 react-native-best-practices 계열과 주제도 겹친다."
+ },
+ {
+  "skill": "react-native-feature-architecture",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "라우트와 기능 단위로 소유자를 정하자는 제안. 33줄이 스스로 `조건부 제안`이라고 적었고 채택 기록이 없다.",
+  "generic_share": "90%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:625",
+   "server-rs/crates/af-skills-mcp/publish.config.json:63"
+  ],
+  "problems": [
+   "12줄이 기대는 `stack` 아키텍처 모드를 처리하는 코드가 현재 코어와 Desk에 없다(v1 프로필 용어)",
+   "저장소나 소유자가 이 구조를 채택했다는 근거를 찾지 못했다"
+  ],
+  "reason": "상태를 가까이 두고 필요할 때만 포트를 뽑으라는 일반 설계 지식이다."
+ },
+ {
+  "skill": "react-native-operational-adoption",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "Apps-in-Toss/Granite 호스트에서 네이티브 라이브러리를 마음대로 넣을 수 없다는 57-58줄이 드물지만 공개 문서 내용이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:661",
+   "server-rs/crates/af-skills-mcp/publish.config.json:64"
+  ],
+  "problems": [
+   "references/react-native-operational-patterns.md 5-7줄은 근거 자료를 확인할 수 없다고 적었다. 즉 출처 없는 분석 메모다",
+   "참고 파일이 SKILL.md의 라이브러리 목록과 OTA 규칙을 되풀이한다",
+   "43-47줄의 RN 0.76/0.82/0.84 사실은 시간이 지나면 낡는 버전 정보다"
+  ],
+  "reason": "공개된 RN 도입 지식이다. 소유자가 고른 라이브러리나 절차가 없고, 본문도 어떤 것도 필수가 아니라고 적었다."
+ },
+ {
+  "skill": "react-runtime-i18n",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. next-intl 공식 문서와 늦은 응답·캐시 식별·HTML 신뢰 경계의 일반 원칙이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:859",
+   "server-rs/crates/af-skills-mcp/publish.config.json:65",
+   "skills/desk/react-native-operational-adoption/1.0.0/SKILL.md:18"
+  ],
+  "problems": [
+   "references는 next-intl만 다룬다. Desk 웹은 next-intl 없이 자체 @/lib/i18n과 번들된 문구를 쓴다."
+  ],
+  "reason": "후보 실패로 19d120d438(#4764, 늦은 언어 응답)을 열어 봤다. 그 실패는 원격 번역 전달이 아니라 설정 저장 mutation의 순서 문제라 이 스킬의 적용 범위 밖이고 react-tanstack-query에 적었다 (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-scroll-restoration",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. 브라우저 history.scrollRestoration, bfcache, 항목 기준 위치 저장은 공개 API와 일반 설계 지식이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:871",
+   "server-rs/crates/af-skills-mcp/publish.config.json:66"
+  ],
+  "problems": [
+   "28줄과 70줄은 React Router의 ScrollRestoration만 안내한다. Desk 웹은 @tanstack/react-router ^1.170.46과 @tanstack/react-virtual ^3.14.26을 쓰며 두 라이브러리의 복원 방법은 본문에 없다."
+  ],
+  "reason": "후보 실패로 b0da511ab7(#4787, 줄 바꿈 전환 뒤 읽던 줄 유실)을 열어 봤다. 34줄의 \"stable item plus an offset\"과 해법은 비슷하지만 화면 이동 복원이 아니어서 스킬 설명(3줄)이 제외한 상황에 가깝다. E3로 세지 않았다 (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-storybook",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. Storybook 공식 문서의 args, play, 모킹, 접근성 검사 설명이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:847",
+   "server-rs/crates/af-skills-mcp/publish.config.json:67",
+   "skills/desk/nextjs-api-routing/1.0.0/references/mock-contracts.md:40",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:45"
+  ],
+  "problems": [
+   "version-integration.md:6은 `storybook/test`, CSF 3, CSF Next를 \"현재\"로 적지만 기준 버전이 없다. app/에 storybook 의존성이 없다."
+  ],
+  "reason": "저장소 고유 계약이나 막은 실패가 없다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-tailwind-v4",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. `@theme`, 완전한 클래스 이름, 클래스 병합, CVA 사용은 Tailwind v4 공식 사용법이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:38",
+   "docs/handoff/skills-over-mcp-77-migration.md:54",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:781",
+   "server-rs/crates/af-skills-mcp/publish.config.json:68",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:41",
+   "skills/desk/react-fsd-architecture/1.0.0/SKILL.md:29"
+  ],
+  "problems": [
+   "Desk 토큰의 정본(ADR-0008, design/tokens)이나 저장소의 `cn` 패키지(app/apps/web/package.json `cn ^0.5.2`)를 전혀 말하지 않는다.",
+   "실제로 난 Tailwind v4 실패(85dac4c8d1: `text-[var(--t-ui)]`가 글자 크기로 처리되지 않아 `text-[length:var(--t-ui)]`로 수정)를 막는 줄이 없다."
+  ],
+  "reason": "주 버전은 app/의 tailwindcss ^4.3.5와 맞지만 내용은 공개 사용법이다. 저장소에서 실제로 난 실패를 막는 줄이 없어 E3도 없다 (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-tanstack-form",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. v1.33.5 공식 문서와 소스, 공개 예제를 조사해 모은 글이며 저장소 고유 계약은 없다.",
+  "generic_share": "약 95%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:835",
+   "server-rs/crates/af-skills-mcp/publish.config.json:69",
+   "skills/desk/nextjs-api-routing/1.0.0/references/mock-contracts.md:40",
+   "skills/desk/react-clean-presentation-architecture/1.0.0/SKILL.md:94",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:38",
+   "skills/desk/react-fsd-architecture/1.0.0/SKILL.md:28",
+   "skills/desk/react-storybook/1.0.0/SKILL.md:17",
+   "skills/desk/react-storybook/1.0.0/references/interaction-and-test-details.md:10",
+   "skills/desk/react-tanstack-query/1.0.0/SKILL.md:83",
+   "skills/desk/react-tanstack-query/1.0.0/references/zustand-state.md:51",
+   "skills/desk/react-zod-validation/1.0.0/SKILL.md:24",
+   "skills/desk/react-zod-validation/1.0.0/SKILL.md:42"
+  ],
+  "problems": [
+   "근거가 v1.33.5(2026-09-16 조사)에 고정됐다. app/에는 @tanstack/react-form 의존성이 없어 실제 버전과 비교할 수 없다.",
+   "references/examples-and-provenance.md:24의 Query `^5.89.0`은 예제 앱의 범위이고 Desk의 @tanstack/react-query ^5.107.1과 다르다.",
+   "references/examples-and-provenance.md:11, 19는 안정판 태그가 아닌 main 커밋의 예제를 추천한다. 본문도 둘이 같다고 확인하지 않았다고 적는다."
+  ],
+  "reason": "공개 문서의 사용법은 E1이 아니라는 기준을 적용했다. `FormGroup`, `withFieldGroup`, `useSelector` 같은 최근 v1 API를 모델이 아는지는 확인하지 못했다. 확인하려면 스킬 없이 같은 과제를 시키는 비교 실행이 필요하다 (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-web-seo",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. Google 검색 문서와 Next.js metadata·캐시 문서 내용이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:883",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:282",
+   "server-rs/crates/af-skills-mcp/publish.config.json:71",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:44"
+  ],
+  "problems": [
+   "next-and-bots.md와 cache-and-personalization.md는 \"current\" Next 문서를 기준으로 하지만 버전을 적지 않는다. app/에 next 의존성이 없다."
+  ],
+  "reason": "저장소 고유 계약이나 막은 실패가 없고 Desk 웹은 로그인 뒤 쓰는 앱이라 검색 노출 대상이 아니다 (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "react-zod-validation",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "고유 내용 없음. `z.input`/`z.output`, `safeParse`, `z.flattenError`는 Zod 4 공식 사용법이다.",
+  "generic_share": "약 100%",
+  "keep_lines": [],
+  "target": "Desk",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:811",
+   "server-rs/crates/af-skills-mcp/publish.config.json:72",
+   "skills/desk/react-development-guide/1.0.0/SKILL.md:40",
+   "skills/desk/react-fsd-architecture/1.0.0/SKILL.md:28"
+  ],
+  "problems": [
+   "Desk 규칙인 \"계약은 packages/contracts에 먼저 더한다\"(app/AGENTS.md)를 말하지 않는다."
+  ],
+  "reason": "내용은 app/의 zod ^4.6.7과 어긋나지 않는다. 후보 실패 ba20eea7fa(Snapshot.parse가 providers를 버림)를 열어 봤으나 20줄은 알 수 없는 키 정책을 \"확인하라\"고만 해서 E3로 세지 않았다 (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "resolving-merge-conflicts",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 본문이 코어와 같다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:35",
+   "docs/handoff/skills-over-mcp-77-migration.md:54",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1213",
+   "server-rs/crates/af-skills-mcp/publish.config.json:73"
+  ],
+  "problems": [
+   "제거를 막는 참조: auto_resolve.rs:1213, publish.config.json:73."
+  ],
+  "reason": "E1~E4에 해당하는 줄이 없다."
+ },
+ {
+  "skill": "solid-architecture-review",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "코어와 같다. 대체본에 빠진 SOLID 네 원칙은 clean-architecture-core 1.0.1의 186-205행에 있다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:49",
+   "docs/handoff/skills-over-mcp-77-migration.md:29",
+   "docs/qa/regression-scenarios.md:58",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1383",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:61",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:197",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:250",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2007",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2054",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2055",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2068",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2069",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2080",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:2081",
+   "server-rs/crates/af-skills-mcp/tests/native_sep2640.rs:108"
+  ],
+  "problems": [
+   "64-97행 출력과 표식을 읽는 코드가 없다."
+  ],
+  "reason": "이미 폐기됐고 고유 근거가 없다."
+ },
+ {
+  "skill": "spring-boot-development-guide",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "없음. 프록시 호출, 롤백 규칙, `@Version`의 한계, N+1 등 Spring 공식 문서에 있는 내용이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:562",
+   "server-rs/crates/af-skills-mcp/publish.config.json:75"
+  ],
+  "problems": [
+   "12행은 backend-api-contract와 v1의 Clean/local/stack 구분에 의존한다.",
+   "40행의 \"Transactions, N+1 Queries, State Integrity, I/O Safety, and Architecture Design angles\"는 현재 코어에 없는 v1 리뷰 틀이다."
+  ],
+  "reason": "E1~E4를 찾지 못했다. 버전별 사실(Spring 6.0, 6.1, 6.2)도 공개 문서의 내용이다."
+ },
+ {
+  "skill": "to-prd",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "코어에 없는 것은 `ready-for-agent` 라벨뿐이다. 두 GitHub 저장소에 이 라벨이 없어 근거가 아니다.",
+  "generic_share": "100% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [],
+  "target": "코어",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1177",
+   "server-rs/crates/af-skills-mcp/publish.config.json:76"
+  ],
+  "problems": [
+   "18·32행의 `ready-for-agent` 라벨이 실제로 없다(`gh label list` 확인).",
+   "제거를 막는 참조: auto_resolve.rs:1177, publish.config.json:76."
+  ],
+  "reason": "PRD 양식은 일반 지식이고 고유한 라벨은 없는 값이다."
+ },
+ {
+  "skill": "webview-json-rpc-bridge",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [],
+  "unique": "JSON-RPC 2.0 규칙과 WebView 호스트별 송신자 확인 한계를 한곳에 모았다. 모두 공개 규격과 공식 문서 내용이다.",
+  "generic_share": "95%",
+  "keep_lines": [],
+  "target": "security-audit",
+  "refs": [
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1052",
+   "server-rs/crates/af-skills-mcp/publish.config.json:78"
+  ],
+  "problems": [
+   "Desk에는 이 다리를 쓰는 코드가 없다. mobile/에 `addJavascriptInterface`가 0건이고 Android 파일 보기는 자바스크립트를 끈다(mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraFileViewer.kt:733)",
+   "모델이 상위 URL만 믿고 프레임 출처를 놓치는지는 실측하지 않았다. 소유자에게 이 다리를 쓰는 다른 앱이 있으면 비교 시험을 먼저 해야 한다"
+  ],
+  "reason": "저장소의 메서드 이름, 봉투 형식, 한도 같은 소유자 선택이 하나도 없다. 공개 규격 요약은 기준상 근거가 아니다."
+ }
+]

@@ -1,0 +1,9 @@
+{
+  "BOOK-1": {"name": "Paperback novel", "price": "12.99", "tax": "reduced"},
+  "BOOK-2": {"name": "Cookbook", "price": "24.90", "tax": "reduced"},
+  "PEN-3": {"name": "Gel pen", "price": "1.15"},
+  "LAMP-4": {"name": "Desk lamp", "price": "23.45"},
+  "MUG-5": {"name": "Coffee mug", "price": "7.99"},
+  "GIFT-6": {"name": "Gift card", "price": "25.00", "tax": "zero"},
+  "TEA-7": {"name": "Green tea 100g", "price": "4.35", "tax": "reduced"}
+}

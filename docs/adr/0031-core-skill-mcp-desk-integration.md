@@ -12,7 +12,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 
 ### 2026-12-31 개정 · #4794
 
-`CONTRACTS.md` §7.6의 작업자별 조회 규칙이 아래 초기 결정과 §4의 과거 접근표보다 우선한다. 단일 코어·필수 인라인·직접 지정·기존 도구 제한은 유지한다. 선택형 본문을 먼저 보내는 폴백과 턴마다 모든 파일을 복사하는 방식은 퇴역 대상이다. 조회가 불가능하면 사유만 표시한다. 등록된 모든 어댑터는 동일하게 격리·승인·예산·철회 시험을 거친다. 스킬 조회가 PM 결과 제출 권한을 열지 않는다.
+`CONTRACTS.md` §7.6의 작업자별 조회 규칙이 아래 초기 결정보다 우선한다. 단일 코어·필수 인라인·직접 지정·기존 도구 제한은 유지한다. 선택형 본문을 먼저 보내는 폴백과 턴마다 모든 파일을 복사하는 방식은 퇴역 대상이다. 조회가 불가능하면 사유만 표시한다. 등록된 모든 어댑터는 동일하게 격리·승인·예산·철회 시험을 거친다. 스킬 조회가 PM 결과 제출 권한을 열지 않는다.
 
 ### 2027-01-01 · #4781~#4783 작업별 스킬 근거 조회 계약
 
@@ -26,9 +26,9 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 
 ### 초기 결정과 구현 근거
 
-1. **단일 코어 `af` 동사 재사용 (별도 lazy 서버 금지)**: Desk는 별도 스킬 lazy 서버를 두지 않고 `features/af_cli/cli.rs::resolve_af_executable`로 잠긴 `af` 실행 파일만 사용한다. `<af> skill mcp --help`가 `--pin-manifest`를 지원하는 경우에만 연결한다.
+1. **단일 코어 `af` 동사 재사용 (별도 lazy 서버 금지)**: Desk는 별도 스킬 lazy 서버를 두지 않고 `af_exec.rs`의 `resolve_af_executable`로 잠긴 `af` 실행 파일만 사용한다. `<af> skill mcp --help`가 `--pin-manifest`를 지원하는 경우에만 연결한다.
 2. **필수 스킬 전체 인라인 + 비필수 온디맨드 인덱스**:
-   - Desk 세션에서 사용자가 `coding-and-review-principles`를 선택하고 `is_mandatory_skill_for_task == true`이면 MCP를 연결할 때 본문 전체를 프롬프트에 넣는다. 선택 기준은 ADR-0032 §5를 따른다.
+   - Desk 세션에서 사용자가 `coding-and-review-principles`를 선택하고 `is_mandatory_skill_for_task == true`이면 MCP를 연결할 때 본문 전체를 프롬프트에 넣는다. 선택 기준은 §5를 따른다.
    - 비필수 스킬과 봇 고정 스킬은 `<<<skill-mcp <name> <sha12> <bytes>>>>` 요약 인덱스로 치환하고, `af_skills` 읽기 전용 stdio MCP 도구(`skills_list`, `skills_get`)로 필요할 때만 조회한다(동반 파일은 MCP `resources/read` 사용; 2026-12-09 `HD-CM1`에서 미존재 `skill_resources_read` 정리).
    - 설명 문자열은 `af_redact::redact_sensitive_text_untruncated`로 비밀 형태를 차단하고 `<`·`>`·제어·양방향 문자를 제거한 뒤 512 B UTF-8 안전 상한으로 절단한다.
 3. **Fail-Closed 폴백과 `AF_B_OFF=1` vs `AFDESK_B_OFF=1` 분리**:
@@ -41,7 +41,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 4. **프로바이더 3종 stdio 배선**:
    - `ClaudeAdapter`: `--mcp-config <0600 temp json>` + `--allowedTools mcp__af_skills__{skills_list,skills_get}` (`session_work_items_mcp` / `readonly_mcp`와 공존).
    - `CodexAdapter`: `-c mcp_servers.af_skills.{command,args,enabled_tools}` (봇 턴에서는 `--` 앞에 배치).
-   - `AgyAdapter` / `agy_acp.rs`: ACP stdio `mcpServers` 항목(`name`, `command`, `args`, `env: []`) + `is_skill_mcp_permission` 읽기 전용 도구 허용.
+   - `AgyAdapter` / `server-rs/crates/af-desk-server/src/agy_acp.rs`: ACP stdio `mcpServers` 항목(`name`, `command`, `args`, `env: []`) + `is_skill_mcp_permission` 읽기 전용 도구 허용.
 
 ## 2. Class A 영구 경계 vs Class B 삭제 가능 경계 (`ADR-0002 §2.3`)
 
@@ -49,7 +49,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
   - `resolve_af_executable`(`tools.lock.json` 잠금), `O_NOFOLLOW` + SHA-256 해시 검증, `AfWorker`/`NoTools`/`UnattendedReject` 차단, `0700`/`0600` 임시 디렉터리 RAII 정리, 비밀 문자열 레댁션.
 - **Class B (삭제 가능 하네스 · Unship Trigger)**:
   - `server-rs/crates/af-desk-server/src/skill_mcp.rs` 및 `agent_instructions.rs::format_auto_skills_mcp_compact_section` 단일 경계로 격리한다. `AF_B_OFF=1`은 `af_skills` 브리지만 끄고 전체 본문 주입으로 폴백하며, `AFDESK_B_OFF=1`은 `af_skills` 브리지와 세션 선제 자동 스킬 덤프(`#352 F2`)를 함께 끈다.
-  - **Unship Trigger**: Claude·Codex·AGY가 네이티브 SEP-2640 스킬 MCP를 비대화형(`-p` / `exec` / ACP) 전 경로에서 호스트 보완 없이 동일 SHA-256 고정 보장으로 지원하고, 6개월 평가셋에서 브리지 유무 차이가 사라지면 `skill_mcp.rs`를 제거한다.
+  - **Unship Trigger**: Claude·Codex·AGY가 네이티브 SEP-2640 스킬 MCP를 비대화형(`-p` / `exec` / ACP) 전 경로에서 호스트 보완 없이 동일 SHA-256 고정 보장으로 지원하고, 6개월 평가셋에서 브리지 유무 차이가 사라지면 `server-rs/crates/af-desk-server/src/skill_mcp.rs`를 제거한다.
 
 ## 3. 실측 표 (오프라인 결정론 · 유료 모델 호출 0건)
 
@@ -66,19 +66,31 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 ### 3.2 바이너리 크기 및 `[미확인]` 범위
 
 - **바이너리 크기**: `[미확인: --release 스트립 빌드 미실행; 추가 외부 Cargo 의존성 0개, 신규 코드 ~530 비시험 줄]`
-- **실제 호스트 `af skill mcp` 바이너리 E2E**: `[미확인: 현재 호스트 PATH에 af 부재, ~/Developer/Aiproject/agentFlow 체크아웃은 core#248/#249 이전 7860e265]` — 대신 결정론적 가짜 stdio `af` 서버로 JSON-RPC `initialize` / `skills_list` / `skills_get` / SHA-256 검증을 E2E 확인했다.
+- **실제 `af skill mcp` 바이너리 E2E**: 결정 당시에는 못 했다. 결정론적 가짜 stdio `af` 서버로 JSON-RPC `initialize` / `skills_list` / `skills_get` / SHA-256 검증을 E2E 확인했다.
 - **실제 유료 LLM 20턴 API 호출**: `AGENTS.md` §3에 따라 자동 시험 금지(`[미확인]`).
 
-## 4. `design/SPEC/CONTRACTS.md` §7.6 반영 내역
+## 4. 접근표
 
-사용자 승인을 거쳐 `design/SPEC/CONTRACTS.md` §7.6 접근표에 아래 1개 항목을 반영했다(`AF_B_OFF=1` 전체 주입 폴백 vs `AFDESK_B_OFF=1` 전역 Class B 비활성화 분리 명시):
+`af_skills`의 접근 범위와 거절 조건은 `design/SPEC/CONTRACTS.md` §7.6이 정본이다. 여기에는 사본을 두지 않는다.
 
-```diff
---- a/design/SPEC/CONTRACTS.md
-+++ b/design/SPEC/CONTRACTS.md
-@@ -710,6 +710,7 @@
- | `tailscale-remote` + 모바일 세션 | `127.0.0.1:<임시포트>` ← `tailscale serve` | 폰 네이티브 앱 | bearer 세션(`Host == boundHost`) | 기존 모바일 기능 + QA 요청 조회·승인(§27.2) | 기존 거절 목록 + `/api/qa-node/*` |
- | `tailscale-remote` + `qa:node` 세션 (새로) | 같은 리스너 | Mac의 QA 노드 | bearer 세션(범위 `qa:node`) | `/api/qa-node/*`, `GET /api/health` | 그 밖 전부(WebSocket ticket 포함) |
- | `desk-skills` (옵트인 `--listen-local`) | 루프백 IP 리터럴의 `<포트>`만(비루프백 거절) | Desk 동기화기(`af-skills-sync`) | bearer 토큰: 서버는 `DESK_SKILLS_TOKEN`, 동기화기는 `<home>/skills-sync.json`의 `tokenEnv`가 가리키는 환경 변수. `Host` 루프백, `Origin` 거절, `MCP-Protocol-Version: 2026-07-28`·`Mcp-Method`·`Mcp-Name` 대조 | `server/discover`, `skills/list`, `skills/get`, `resources/read`, `resources/list`, `ping`(읽기 전용) | QA 조회·실행, 게시·삭제, Desk DB, 봇 토큰, 그 밖의 모든 메서드 |
-+| `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | Desk 대화형 세션(`Session`)·봇(`Bot`) 프로바이더(`claude`, `codex`, `agy`) | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). `AF_B_OFF=1`·`AfWorker`·`NoTools`·`UnattendedReject`·`af` 부재/구버전/변조 시 미첨부 및 전체 본문 폴백; `AFDESK_B_OFF=1` 시 미첨부 및 세션 선제 자동 스킬 덤프(`#352 F2`) 함께 비활성화(`0 B`, 봇 기존 지시문은 유지) | `skills_list`, `skills_get` (읽기 전용; 필수 스킬은 프롬프트 전체 인라인 유지) | 원장/파일 쓰기, 네트워크, 호스트 스킬 폴더 접근, `AfWorker` 런 번들 우회 |
-```
+## 5. 직접 지정한 스킬의 선택 ([#2088](https://github.com/chonamdoo/agentflow-desk/issues/2088), ADR-0032에서 옮김)
+
+- Desk는 사용자가 `/skill:coding-and-review-principles` 또는 세션 고정 목록(`startMeta.pinnedSkills`)으로 지정할 때만 이 스킬을 선택한다. 선택형 후보에서는 처음부터 뺀다.
+- 사용자가 지정한 순서를 지킨다. 자동 로드를 꺼도 프로젝트 지침과 직접 지정한 스킬은 유지한다. `AFDESK_B_OFF=1`은 스킬 전달 전체를 끈다.
+- 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에는 실패를 알리는 방식, 실패 시 금지할 상태 변경, 여러 오류가 겹칠 때의 검사 순서를 명시한다. 해당 동작은 프로젝트 시험으로 확인한다. 프로젝트별 실패 규칙을 공통 프롬프트에 복사하지 않는다.
+- **까닭:** 비교 실험에서 일반 원칙 8개와 점검 10개를 추가해도 채점 결과가 같았다. 같은 점수를 받은 구현도 실패 반환값을 다르게 처리했다. 이 결과만으로 모든 작업에서 원칙의 효과를 판단할 수 없다.
+- **지우는 조건:** 이 선택 정책은 Desk 세션의 Class B 보완이다. 공용 선택기가 직접 지정한 스킬과 자동 후보를 구분할 수 있게 되면 SK-2와 SK-5를 확인한 뒤 Desk의 별도 후보 처리를 제거한다. 명령줄 검증기와 스킬 원본은 그대로 둔다.
+
+## 6. 본문을 미리 넣지 않는 까닭 (ADR-0032에서 옮김)
+
+첫 턴마다 스킬 본문을 최대 24 KiB까지 미리 넣는 방식을 버렸다. 과제 4개를 비교군마다 한 번씩 실행한 결과다(2026-12-08, 총 12회, 숨김 시험 65개와 팀 규칙 17개).
+
+| 비교군 | 과제 통과 | 팀 규칙 준수 | 평균 첫 입력 토큰 | 평균 시간 |
+|---|---:|---:|---:|---:|
+| 스킬 없음 | 0 / 4 | 0 / 17 | 24,693 | 81.6초 |
+| 본문을 미리 넣음 | 2 / 4 | 12 / 17 | 32,780 | 144.3초 |
+| 목차만 주고 필요할 때 읽음 | 4 / 4 | 17 / 17 | 24,995 | 83.7초 |
+
+긴 스킬은 예산 때문에 본문의 약 80%가 잘렸다. 과제 수가 적으므로 이 표는 방향의 근거로만 쓴다.
+
+그때 고른 방법은 모든 스킬을 `<data_dir>/skills-readonly/`에 읽기 전용으로 복사하고 경로를 알려 주는 것이었다. #4819에서 세션 경로를 `af_skills` 조회로 바꿨고, 지금 세션은 이 폴더를 만들지 않는다(`server-rs/crates/af-desk-server/src/session_runner.rs`의 `staged_skills_dir`는 늘 `None`이다). 폴더를 만드는 함수 `ensure_readonly_staged_skills_dir`(`server-rs/crates/af-desk-server/src/agent_instructions.rs`)는 이제 시험만 쓴다. AGY 샌드박스가 이 폴더의 읽기를 허용하는 줄은 운영 코드에 남아 있다(`server-rs/crates/af-desk-server/src/agy_acp.rs`가 넘기는 `READONLY_STAGED_SKILLS_DIR_NAME`, `server-rs/crates/af-desk-server/src/providers/agy_sandbox_profile.rs`의 `staged_skills_dir_name`). 함수를 지울 때 이 허용과 시험도 함께 지운다.

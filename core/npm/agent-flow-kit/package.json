@@ -1,0 +1,26 @@
+{
+  "name": "agent-flow-kit",
+  "version": "2.0.0-alpha.2",
+  "description": "agentFlow kit launcher: runs the prebuilt af binary from its platform package after checking its sha256",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chonamdoo/agentflow-core.git"
+  },
+  "bin": {
+    "agent-flow-kit": "bin/agent-flow-kit.js"
+  },
+  "files": [
+    "bin/agent-flow-kit.js",
+    "manifest.json",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "agent-flow-kit-darwin-arm64": "2.0.0-alpha.2",
+    "agent-flow-kit-linux-arm64": "2.0.0-alpha.2",
+    "agent-flow-kit-linux-x64": "2.0.0-alpha.2"
+  }
+}

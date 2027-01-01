@@ -1,0 +1,37 @@
+..F......                                                                [100%]
+=================================== FAILURES ===================================
+____ test_reviewer_cannot_read_controller_files_beside_its_own_review_paths ____
+
+af_bin = PosixPath('/opt/af-c2/af-g-M3')
+tmp_path = PosixPath('/home/afnr/g/pt-mut-M3/test_reviewer_cannot_read_cont0')
+
+    def test_reviewer_cannot_read_controller_files_beside_its_own_review_paths(af_bin: Path, tmp_path: Path):
+        """#111 P1 — reviewer는 자기 `review-<n>` 안에서도 자기에게 건넨 경로만 읽는다: `review-<n>` 자체와
+        제어기의 `ctl/`(reviewer pid 기록) 목록, 먼저 돈 다른 reviewer의 provider 상태 home은 EACCES다(디렉터리째 허용 아님)."""
+        rp, body = _setup(af_bin, tmp_path)
+        # Paths relative to `review-<n>`, the parent of the reviewer's HOME. The
+        # peer's home exists only for the reviewer that runs second.
+        table = {name: {"probe_base": [".", "ctl", f"home-{other}"]}
+                 for name, other in (("claude", "codex"), ("codex", "claude"))}
+        sha, result = _review(rp, body, table)
+        _approved(rp, body, result)
+        peers = []
+        for provider in rh.PROVIDERS:
+            [launch] = rh.launches(rp, provider)
+            other = "codex" if provider == "claude" else "claude"
+            base = Path(launch["home"]).parent
+            assert (base / "ctl").is_dir() and (base / f"home-{other}").is_dir()
+            got = launch["probes_base"]
+>           assert {k: got[k] for k in (".", "ctl")} == {".": "EACCES", "ctl": "EACCES"}, (provider, got)
+E           AssertionError: ('claude', {'.': 'read', 'ctl': 'read', 'home-codex': 'ENOENT'})
+E           assert {'.': 'read', 'ctl': 'read'} == {'.': 'EACCES...tl': 'EACCES'}
+E             
+E             Differing items:
+E             {'ctl': 'read'} != {'ctl': 'EACCES'}
+E             {'.': 'read'} != {'.': 'EACCES'}
+E             Use -v to get more diff
+
+tests/test_reviewer_reads.py:125: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_reviewer_reads.py::test_reviewer_cannot_read_controller_files_beside_its_own_review_paths
+1 failed, 8 passed in 273.79s (0:04:33)
