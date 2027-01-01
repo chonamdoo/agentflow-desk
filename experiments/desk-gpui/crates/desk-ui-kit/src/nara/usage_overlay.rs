@@ -2874,7 +2874,6 @@ mod tests {
             }],
             model_provider_hints: BTreeMap::new(),
             total_tokens: tokens,
-            unknown_token_turns: 0,
             input_tokens: tokens,
             output_tokens: 0,
             cache_tokens: 0,
@@ -2915,6 +2914,24 @@ mod tests {
         assert_eq!(claude.models[0].value_text, "$2.00");
         assert_eq!(codex.models.len(), 1);
         assert_eq!(codex.models[0].value_text, "$5.00");
+
+        let token_card_text = |unknown_token_turns: i64| {
+            let mut report = make_report("claude", "Claude", 0, 2.0);
+            report.provider_series[0].unknown_token_turns = unknown_token_turns;
+            aggregate_usage_report(
+                &[report],
+                UsageOverlayTab::Tokens,
+                UsageOverlayRange::Day,
+                None,
+                None,
+                NaraDisplayLang::Ko,
+            )
+            .provider_cards[0]
+                .value_text
+                .clone()
+        };
+        assert_eq!(token_card_text(1), "모름");
+        assert_eq!(token_card_text(0), "0");
     }
 
     #[test]
