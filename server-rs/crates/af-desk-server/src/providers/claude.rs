@@ -156,7 +156,7 @@ pub mod missing_resume_class_b {
     use super::{SupportedProvider, for_each_claude_option_token};
     use crate::cli_turn_types::CliTurnError;
 
-    pub const UNSHIP_TRIGGER: &str = "Remove missing_resume_class_b and its single call in providers/drivers.rs once the Claude CLI returns a structured missing-conversation error code that classify_one_shot_session_not_found can use, or once its own stderr already tells the person how to recover.";
+    pub const UNSHIP_TRIGGER: &str = "Remove missing_resume_class_b and its single call in providers/drivers.rs once the turn error path shows recovery guidance from the structured startup_failure_reason resume_target_not_found that Claude CLI 2.1.358 already returns, or once the CLI stderr itself tells the person how to recover.";
     const MISSING_RESUME_STDERR_PREFIX: &str = "No conversation found with session ID: ";
     const MISSING_RESUME_GUIDANCE: &str = "현재 실행 환경에서 이어 갈 Claude 대화 기록을 찾지 못했습니다.\n원래 계정에서 이 대화를 다시 열거나, 현재 계정으로 새 대화를 직접 시작해주세요.\n기존 대화와 재개 ID는 바꾸지 않았고 자동 재시도는 하지 않았습니다.";
 
@@ -212,7 +212,9 @@ pub mod missing_resume_class_b {
         let Some(requested_token) = extract_single_resume_token(args) else {
             return error;
         };
-        if matches_exact_missing_resume_stderr(stderr, requested_token) {
+        if matches_exact_missing_resume_stderr(stderr, requested_token)
+            && (error.code != "cli_error" || error.message.contains(stderr.trim()))
+        {
             error.message = MISSING_RESUME_GUIDANCE.to_string();
         }
         error
