@@ -826,6 +826,75 @@ pub fn nara_host_notice_box_with_snooze(
     outer
 }
 
+impl HostResourceNotice {
+    pub fn fit_bar_title(
+        &mut self,
+        center_width: f32,
+        compact: bool,
+        action: &str,
+        window: &Window,
+    ) -> Option<String> {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        if self.kind != super::HostPressureKind::Cpu {
+            return None;
+        }
+        let text = window.text_system();
+        let mut style = window.text_style();
+        let small_width = |label: &str| {
+            let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+            let run = style.to_run(label.len());
+            text.shape_line(label.into(), px(type_scale::XS2), &[run], None)
+                .width
+        };
+        let bar = (center_width - space::S8U).min(nara_layout::HOST_BAR_MAX_WIDTH_PX);
+        let mut width = px(bar - space::S8U - component_size::ICON_MD - space::S2U);
+        if !action.is_empty() {
+            width -= small_width(action) + px(space::S4U + space::S3U);
+        }
+        if !compact && !self.metrics.trim().is_empty() {
+            width -= small_width(&self.metrics) + px(space::S2U);
+        }
+        let max_lines = if compact {
+            nara_layout::HOST_TITLE_LINES
+        } else {
+            1
+        };
+        style.font_weight = FontWeight::MEDIUM;
+        let fits = |title: &str| {
+            text.shape_text(
+                title.to_owned().into(),
+                px(type_scale::UI),
+                &[style.to_run(title.len())],
+                Some(width.max(px(space::S1U))),
+                Some(max_lines + 1),
+            )
+            .is_ok_and(|lines| lines.len() == 1 && lines[0].wrap_boundaries.len() < max_lines)
+        };
+        self.title = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if fits(&self.title) {
+            return None;
+        }
+        let clusters: Vec<_> = self.title.graphemes(true).collect();
+        let mut short = "…".to_string();
+        let mut low = 1;
+        let mut high = clusters.len();
+        while low < high {
+            let keep = low + (high - low) / 2;
+            let front = clusters[..keep / 2].concat();
+            let back = clusters[clusters.len() - keep.div_ceil(2)..].concat();
+            let candidate = format!("{}…{}", front.trim_end(), back.trim_start());
+            if fits(&candidate) {
+                short = candidate;
+                low = keep + 1;
+            } else {
+                high = keep;
+            }
+        }
+        Some(std::mem::replace(&mut self.title, short))
+    }
+}
+
 pub fn nara_host_notice_bar(
     notice: &HostResourceNotice,
     lang: NaraDisplayLang,
@@ -843,19 +912,6 @@ pub fn nara_host_notice_bar_with_actions(
     compact: bool,
     palette: &ThemePalette,
 ) -> Div {
-    let title = if compact && notice.kind == super::HostPressureKind::Cpu {
-        let name = notice.title.split_whitespace().collect::<Vec<_>>().join(" ");
-        let count = name.chars().count();
-        if count > 21 {
-            let head = crate::truncate_utf8_chars(&name, 12).trim_end();
-            let tail: String = name.chars().skip(count - 8).collect();
-            format!("{head}…{}", tail.trim_start())
-        } else {
-            name
-        }
-    } else {
-        notice.title.clone()
-    };
     let title_base = div()
         .min_w(px(nara_layout::ZERO_PX))
         .max_w_full()
@@ -863,7 +919,7 @@ pub fn nara_host_notice_bar_with_actions(
         .line_height(px(type_scale::LH_UI))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg))
-        .child(title);
+        .child(notice.title.clone());
     let title_el = if compact {
         title_base
             .w_full()

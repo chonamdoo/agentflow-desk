@@ -2588,14 +2588,14 @@ pub fn run() {
                     impl gpui::Render for DeskAppHostBannerHost {
                         fn render(
                             &mut self,
-                            _window: &mut gpui::Window,
+                            window: &mut gpui::Window,
                             cx: &mut gpui::Context<Self>,
                         ) -> impl gpui::IntoElement {
                             use gpui::{ParentElement, Styled, div};
                             let palette =
                                 crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
                             let banner = self.app.update(cx, |app, cx| {
-                                app.render_host_notice_banner(self.center_width, palette, cx)
+                                app.render_host_notice_banner(self.center_width, palette, window, cx)
                             });
                             div().w(px(self.center_width)).children(banner)
                         }
