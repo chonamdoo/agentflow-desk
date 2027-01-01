@@ -1335,6 +1335,7 @@ def test_an_unauthenticated_reviewer_is_named_with_its_env_keys(af_bin: Path, tm
     assert any(l.startswith("review_auth:") for l in first.stderr.splitlines())
     [line] = [l for l in result.stderr.splitlines() if l.startswith("review_auth:")]
     assert "codex" in line and "OPENAI_API_KEY" in line and "CODEX_API_KEY" in line and "claude" not in line
+    assert "review_unavailable:" not in first.stderr + result.stderr
     assert "review_auth" not in result.stdout
     assert b"review_auth" not in (vh.run_dir(rp, body) / "ledger.jsonl").read_bytes()
 
@@ -1356,6 +1357,24 @@ def test_a_reviewer_that_cannot_start_shows_its_cause_in_continue_and_status(af_
     run_dir = vh.run_dir(rp, body)
     assert len(list((run_dir / "review").glob("*.unavailable.json"))) == 2
     assert b"EPERM" not in (run_dir / "ledger.jsonl").read_bytes()
+
+
+def test_a_login_token_in_a_reviewer_error_is_never_kept(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §21(2027-01-02 개정): 복사한 Codex 로그인의 토큰이 reviewer의 오류 줄에 있으면 모양 검사가 모르는 값이라도 `evidence`는 `<redacted>`이고, 어느 출력에도 남지 않는다."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    token = "plain value the shape check does not know"
+    login = tmp_path / "codex-login"
+    sh.write(login / "auth.json", json.dumps({"tokens": {"access_token": token}}))
+    failing = {"stdout": "", "stderr": f"EPERM: cannot use {token}\n", "plain": True, "exit": 1}
+    env = {**rh.config(tmp_path, {"codex": failing}), "CODEX_HOME": str(login)}
+    rh.to_review(rp, body, env)
+    result = vh.cont(rp, body, extra_env=env)
+    assert rh.decision(result) == UNAVAILABLE, result.stdout + result.stderr
+    [line] = [l for l in result.stderr.splitlines() if l.startswith("review_unavailable:")]
+    assert "codex (access_denied, exit 1): <redacted>" in line
+    status = sh.af(rp, "status", "--run", body["run"])
+    kept = "".join(p.read_text() for p in (vh.run_dir(rp, body) / "review").glob("*.unavailable.json"))
+    assert token not in result.stdout + result.stderr + status.stdout + kept
 
 
 def test_an_unauthenticated_claude_reviewer_names_every_env_key_it_inherits(af_bin: Path, tmp_path: Path):
