@@ -7,7 +7,7 @@ use af_desk_db::DeskDb;
 use af_protocol::policy::{PolicyDenyReason, StopInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 use super::pm_mcp::PmPlanSlice;
 use super::pm_runtime::check_providers;
@@ -71,7 +71,7 @@ fn permission_block(cause: &str) -> WorkBlock {
             None,
         ),
         _ => (
-            "이 프로젝트에 ‘자동’ 이상 권한이 정해지지 않아 작업자가 혼자 일할 수 없어요. 프로젝트 권한을 ‘자동’ 이상으로 고르면 이어서 시작해요.",
+            "이 프로젝트에 ‘자동’ 이상 권한이 정해지지 않아 작업자가 혼자 일할 수 없어요. 전체 기본값은 작업자에게 적용되지 않아요. 프로젝트 권한을 ‘자동’ 이상으로 고르면 이어서 시작해요.",
             Some(PROJECT_PERMISSION),
         ),
     };
@@ -157,38 +157,55 @@ pub fn attach_block(blocked: &BlockedRun, provider_id: &str) -> WorkBlock {
     }
 }
 
-pub async fn proposed_plan_warnings(
-    db: &Arc<DeskDb>,
-    data_dir: &Path,
-    project_id: &str,
-    slices: &Value,
-) -> Vec<Value> {
-    let slices = Vec::<PmPlanSlice>::deserialize(slices).unwrap_or_default();
-    plan_warnings(db, data_dir, project_id, &check_providers(&slices)).await
+pub struct PlanWarnings<'a> {
+    db: &'a Arc<DeskDb>,
+    data_dir: &'a Path,
+    project_id: &'a str,
+    reviewers: OnceCell<Option<Value>>,
 }
 
-pub async fn plan_warnings(
-    db: &Arc<DeskDb>,
-    data_dir: &Path,
-    project_id: &str,
-    providers: &[String],
-) -> Vec<Value> {
-    if providers.is_empty() {
-        return Vec::new();
-    }
-    let mut warnings: Vec<Value> = Vec::new();
-    for provider in providers {
-        if let Some(block) = start_block(db, data_dir, project_id, provider).await {
-            let warning = block.warning();
-            if !warnings.contains(&warning) {
-                warnings.push(warning);
-            }
+impl<'a> PlanWarnings<'a> {
+    pub fn new(db: &'a Arc<DeskDb>, data_dir: &'a Path, project_id: &'a str) -> Self {
+        Self {
+            db,
+            data_dir,
+            project_id,
+            reviewers: OnceCell::new(),
         }
     }
-    if let Some(cwd) = project_cwd(db, data_dir, project_id).await {
-        warnings.extend(reviewer_warning(data_dir, &cwd).await);
+
+    pub async fn read_stored(&self, slices: &Value) -> Vec<Value> {
+        let slices = Vec::<PmPlanSlice>::deserialize(slices).unwrap_or_default();
+        self.read(&check_providers(&slices)).await
     }
-    warnings
+
+    pub async fn read(&self, providers: &[String]) -> Vec<Value> {
+        if providers.is_empty() {
+            return Vec::new();
+        }
+        let mut warnings: Vec<Value> = Vec::new();
+        for provider in providers {
+            if let Some(block) =
+                start_block(self.db, self.data_dir, self.project_id, provider).await
+            {
+                let warning = block.warning();
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        }
+        warnings.extend(self.reviewers().await.clone());
+        warnings
+    }
+
+    async fn reviewers(&self) -> &Option<Value> {
+        self.reviewers
+            .get_or_init(|| async {
+                let cwd = project_cwd(self.db, self.data_dir, self.project_id).await?;
+                reviewer_warning(self.data_dir, &cwd).await
+            })
+            .await
+    }
 }
 
 async fn project_cwd(db: &Arc<DeskDb>, data_dir: &Path, project_id: &str) -> Option<PathBuf> {

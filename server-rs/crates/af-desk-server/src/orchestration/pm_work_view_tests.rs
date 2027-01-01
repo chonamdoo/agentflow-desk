@@ -113,9 +113,7 @@ fn run(status: RunStatus) -> RunFacts {
     RunFacts {
         status,
         board_paused: None,
-        has_no_run: false,
-        refusal: None,
-        run_id: Some("run-1".to_string()),
+        evidence: RunEvidence::Found("run-1".to_string()),
         changed_files: None,
         activity: None,
         ended_at: None,

@@ -215,6 +215,10 @@ PY
     fi
     ;;
   decl)
+    if [ -f "$root/decl-down" ]; then
+      printf '%s\n' 'decl check crashed' >&2
+      exit 1
+    fi
     printf '%s\n' '{"ok":true,"expanded":{"nodes":[{"name":"work","kind":"agent_step"},{"name":"done","kind":"done","params":{"disposition":"pr"}}],"edges":[]},"errors":[]}'
     ;;
 esac
@@ -2804,10 +2808,17 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
     let desk = fx.project("alpha").await;
     let refusal = json!({ "refused": "dirty_base", "message": "commit your changes first" });
     fs::write(fx.root.join("refusal.json"), refusal.to_string()).expect("refusal");
-    fx.run_plan(&desk, one_run(json!({}))).await;
-    let view = fx
-        .until_status(&desk, &[("app", "failed", Some("start_failed"))])
-        .await;
+    let mut with_next = one_run(json!({}));
+    with_next
+        .as_array_mut()
+        .expect("slices")
+        .push(approval_task("next", json!({ "dependsOn": ["app"] })));
+    fx.run_plan(&desk, with_next).await;
+    let behind = [
+        ("app", "failed", Some("start_failed")),
+        ("next", "waiting", Some("dependency")),
+    ];
+    let view = fx.until_status(&desk, &behind).await;
     let why = task(&view, "app")["activity"].to_string();
     assert!(
         why.contains("dirty_base") && why.contains("commit your changes first"),
@@ -2824,7 +2835,7 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
     fx.run_plan(&desk, one_run(json!({}))).await;
     let is_second = |view: &Value, status: &str, reason: Option<&str>| {
         let tasks = view["tasks"].as_array().expect("tasks");
-        tasks.len() == 2 && tasks[1]["status"] == status && tasks[1]["reason"].as_str() == reason
+        tasks.len() == 3 && tasks[2]["status"] == status && tasks[2]["reason"].as_str() == reason
     };
     let held = fx
         .until(&desk, "the second start is unknown", |view| {
@@ -2845,14 +2856,14 @@ async fn a_start_the_core_refuses_frees_its_files_but_a_run_that_exists_keeps_th
     fx.run_plan(&desk, one_run(json!({}))).await;
     let third = fx
         .until(&desk, "the third start is unknown", |view| {
-            view["tasks"][2]["reason"] == "start_unknown"
+            view["tasks"][3]["reason"] == "start_unknown"
         })
         .await;
-    let third = third["tasks"][2]["id"].as_str().expect("id").to_string();
-    assert_ne!(third, held["tasks"][1]["id"].as_str().expect("id"));
+    let third = third["tasks"][3]["id"].as_str().expect("id").to_string();
+    assert_ne!(third, held["tasks"][2]["id"].as_str().expect("id"));
     fx.board(&desk, &third, "run-9", json!({ "card_state": "WORKING" }));
     fx.until(&desk, "the run that exists is shown", |view| {
-        view["tasks"][2]["status"] == "running" && view["tasks"][2]["runId"] == "run-9"
+        view["tasks"][3]["status"] == "running" && view["tasks"][3]["runId"] == "run-9"
     })
     .await;
     let same_file = reasons(fx.plan(&desk, one_run(json!({}))).await);
@@ -3589,10 +3600,28 @@ async fn a_workflow_changed_before_a_task_starts_closes_it_and_the_tasks_behind_
         )
         .await;
 
-    write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
+    fs::write(fx.root.join("decl-down"), "1").expect("decl down");
+    let checked = fx.af_calls("decl").len();
     let allow = json!({ "kind": "approval", "decision": "allow_once" });
     let (status, answered) = fx.answer(&task(&view, "gate"), allow).await;
     assert_eq!(status, StatusCode::OK, "{answered}");
+    fx.until(&desk, "the workflow check fails twice", |_| {
+        fx.af_calls("decl").len() >= checked + 2
+    })
+    .await;
+    fx.until_status(
+        &desk,
+        &[
+            ("gate", "done", None),
+            ("copy", "waiting", Some("slot")),
+            ("after", "waiting", Some("dependency")),
+            ("chain", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+
+    write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
+    fs::remove_file(fx.root.join("decl-down")).expect("decl up");
     let view = fx
         .until_status(
             &desk,

@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
 use super::pm_work_block::{WorkBlock, attach_block, start_block};
-use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
+use super::pm_work_view::{RunEvidence, RunFacts, RunStatus, WorkSnapshot};
 use super::role_wake::{InboxDeliveryFuture, SessionInboxHost};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
@@ -743,6 +743,14 @@ impl WorkSupervisor {
                 .provider_refusals
                 .contains_key(&task.slice.slice_id)
                 || snapshot.blocks.contains_key(&task.slice.slice_id)
+                || start_block(
+                    &self.db,
+                    &self.data_dir,
+                    &task.slice.project_id,
+                    &task.slice.pinned_provider,
+                )
+                .await
+                .is_some()
             {
                 return false;
             }
@@ -820,8 +828,9 @@ impl WorkSupervisor {
             code.to_string(),
             detail.to_string(),
         );
+        let reach = super::pm_workflow::refusal_reach(&code);
         run_db(&self.db, move |db| {
-            db.refuse_pm_slice_start(&task_id, &code, &detail)
+            db.refuse_pm_slice_start(&task_id, &code, &detail, reach)
         })
         .await
         .is_ok()
@@ -831,20 +840,19 @@ impl WorkSupervisor {
         let Some(facts) = snapshot.runs.get(&task.slice.slice_id) else {
             return false;
         };
-        if let Some(run_id) = facts.run_id.clone() {
-            let task_id = task.slice.slice_id.clone();
-            return run_db(&self.db, move |db| {
-                db.record_pm_swarm_slice_run(&task_id, &run_id)
-            })
-            .await
-            .is_ok();
-        }
-        let Some(code) = task
-            .failure_code
-            .as_deref()
-            .or(facts.refusal.as_deref())
-            .filter(|_| facts.has_no_run)
-        else {
+        let refusal = match &facts.evidence {
+            RunEvidence::Found(run_id) => {
+                let (task_id, run_id) = (task.slice.slice_id.clone(), run_id.clone());
+                return run_db(&self.db, move |db| {
+                    db.record_pm_swarm_slice_run(&task_id, &run_id)
+                })
+                .await
+                .is_ok();
+            }
+            RunEvidence::Absent { refusal } => refusal.as_deref(),
+            RunEvidence::Unclear => return false,
+        };
+        let Some(code) = task.failure_code.as_deref().or(refusal) else {
             return false;
         };
         let detail = task.failure_detail.as_deref().unwrap_or_default();
@@ -1000,7 +1008,12 @@ pub fn updated_frame(
 }
 
 fn is_deferred(error: Option<&PmToolError>) -> bool {
-    error.is_some_and(|error| error.code == "admission_deferred")
+    error.is_some_and(|error| {
+        matches!(
+            error.code.as_str(),
+            "admission_deferred" | super::pm_workflow::CHECK_UNAVAILABLE
+        )
+    })
 }
 
 fn is_provider_refusal(error: Option<&PmToolError>) -> bool {

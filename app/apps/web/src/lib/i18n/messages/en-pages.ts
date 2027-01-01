@@ -177,7 +177,7 @@ export const enPages = {
   "role.swarmWorkflowChanged":
     "The workflow was changed or removed after this plan was made, so nothing was started. Restore the workflow file and approve again, or ask the PM for a new plan.",
   "role.swarmWorkflowChangedAfterApproval":
-    "The workflow for this approved change was changed or removed, so it was not started. Restore the file and try again. To use the changed workflow, ask the PM again to start a single change with start_session, or ask the PM for a new plan to approve for two or more changes.",
+    "The workflow for this approved change was changed or removed, so it was not started. Restore the file and try again. To use the changed workflow, ask the PM for a new plan and approve it, even for a single task.",
   "role.swarmWorkflowNotShown":
     "This app did not show the workflow in this plan, so it was not approved. Reload or update the app, then approve again.",
   "role.swarmWorkflowNotFound":

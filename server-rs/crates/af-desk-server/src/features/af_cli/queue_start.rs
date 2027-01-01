@@ -19,7 +19,7 @@ use crate::config::HostMode;
 use crate::factory::af_port::classify_start_result;
 use crate::factory::ports::StartOutcome as FactoryStartOutcome;
 use crate::orchestration::fleet_runtime::OrchestrationRuntime;
-use crate::orchestration::pm_runtime::{admit_queued_slice, confirm_queued_slice_workflow};
+use crate::orchestration::pm_runtime::{admit_queued_slice, confirm_slice_workflow};
 use crate::policy_shadow::{
     AfStartPolicyParams, enforce_af_start_policy, extract_explicit_flag_value,
 };
@@ -299,7 +299,7 @@ impl QueueRound {
         db: &Arc<DeskDb>,
         slice: &PmSwarmSlice,
     ) -> bool {
-        let Err(error) = confirm_queued_slice_workflow(db, &self.home_dir, slice).await else {
+        let Err(error) = confirm_slice_workflow(db, &self.home_dir, slice).await else {
             return true;
         };
         if crate::orchestration::pm_workflow::refuses_start(&error.code) {
@@ -308,8 +308,9 @@ impl QueueRound {
             }
             let (db, slice_id) = (Arc::clone(db), slice.slice_id.clone());
             let code = error.code.clone();
+            let reach = crate::orchestration::pm_workflow::refusal_reach(&code);
             let refused = tokio::task::spawn_blocking(move || {
-                db.refuse_pm_slice_start(&slice_id, &error.code, &error.message)
+                db.refuse_pm_slice_start(&slice_id, &error.code, &error.message, reach)
             })
             .await;
             if let Ok(Err(err)) = refused {
@@ -755,6 +756,11 @@ esac
         }
 
         fn store_plan(&self, plan_id: &str) {
+            std::fs::create_dir_all(self.root.join("repo/.agent-flow")).expect("team dir");
+            self.write(
+                "repo/.agent-flow/team.yaml",
+                "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+            );
             let body = json!({"baseOid": "base", "slices": [{
                 "ref": "ref-1",
                 "task": "task",

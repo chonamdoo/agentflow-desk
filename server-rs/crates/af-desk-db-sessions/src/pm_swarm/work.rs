@@ -485,6 +485,12 @@ fn list_on_conn(conn: &Connection, parent_session_id: &str) -> Result<Vec<PmWork
     Ok(tasks)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReach {
+    ThisTask,
+    WaitingTasks,
+}
+
 fn withdraw_waiting_on_conn(conn: &Connection, refused: &PmWorkTask) -> Result<(), DbError> {
     let siblings = list_on_conn(conn, &refused.parent_session_id)?;
     let mut over = HashSet::from([refused.slice_ref.clone()]);
@@ -2417,6 +2423,7 @@ impl SessionsDb<'_> {
         slice_id: &str,
         code: &str,
         detail: &str,
+        reach: RefusalReach,
     ) -> Result<(), DbError> {
         self.with_write_tx(|conn| {
             let slice = require_slice(conn, slice_id)?;
@@ -2430,8 +2437,10 @@ impl SessionsDb<'_> {
                 params![slice_id, code, detail],
             )?;
             match load_work_task(conn, "slice_id", slice_id)? {
-                Some(task) => withdraw_waiting_on_conn(conn, &task),
-                None => Ok(()),
+                Some(task) if reach == RefusalReach::WaitingTasks => {
+                    withdraw_waiting_on_conn(conn, &task)
+                }
+                _ => Ok(()),
             }
         })
     }

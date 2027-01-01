@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use af_desk_db::RefusalReach;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -9,6 +10,7 @@ use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
 use crate::features::af_cli::compositions;
 use crate::features::af_cli::team_pin::TeamCompositionPin;
 
+pub const CHECK_UNAVAILABLE: &str = "workflow_check_unavailable";
 const ROW_KIND: &str = "workflow";
 const READY: &str = "ready";
 const CHANGED: &str = "this workflow was changed or removed after the plan was made; choose it again before approval, or ask the PM for a new plan";
@@ -101,8 +103,26 @@ fn invalid(message: String) -> PmToolError {
     PmToolError::new("composition_invalid", message)
 }
 
+fn unread((code, message): (&'static str, String)) -> PmToolError {
+    if code == "symlink_rejected" {
+        return invalid(message);
+    }
+    PmToolError::new(
+        CHECK_UNAVAILABLE,
+        format!("작업 흐름을 지금 확인하지 못했어요. 잠시 뒤에 다시 확인해요. ({message})"),
+    )
+}
+
 pub(crate) fn refuses_start(code: &str) -> bool {
     code.starts_with("composition_")
+}
+
+pub(crate) fn refusal_reach(code: &str) -> RefusalReach {
+    if refuses_start(code) {
+        RefusalReach::WaitingTasks
+    } else {
+        RefusalReach::ThisTask
+    }
 }
 
 pub(super) fn check_team_pin(root: &Path) -> Result<TeamCompositionPin, PmToolError> {
@@ -165,7 +185,7 @@ pub(super) async fn rows(
     let team_pin = compositions::read_team_pin(root);
     let (builtins, customs) = compositions::list_items(data_dir, root, false)
         .await
-        .map_err(|(_, message)| invalid(message))?;
+        .map_err(unread)?;
     Ok(builtins
         .iter()
         .chain(&customs)
@@ -177,7 +197,7 @@ pub(super) async fn rows(
 async fn find(data_dir: &Path, root: &Path, selector: &str) -> Result<Option<Value>, PmToolError> {
     compositions::find_item(data_dir, root, selector)
         .await
-        .map_err(|(_, message)| invalid(message))
+        .map_err(unread)
 }
 
 async fn check_item(

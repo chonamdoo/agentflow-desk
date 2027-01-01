@@ -45,12 +45,26 @@ impl RunStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunEvidence {
+    Found(String),
+    Absent { refusal: Option<String> },
+    Unclear,
+}
+
+impl RunEvidence {
+    pub fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Found(run_id) => Some(run_id),
+            Self::Absent { .. } | Self::Unclear => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunFacts {
     pub status: RunStatus,
     pub board_paused: Option<bool>,
-    pub has_no_run: bool,
-    pub refusal: Option<String>,
-    pub run_id: Option<String>,
+    pub evidence: RunEvidence,
     pub changed_files: Option<usize>,
     pub activity: Option<String>,
     pub ended_at: Option<String>,
@@ -169,7 +183,7 @@ impl WorkSnapshot {
 
     pub fn run_id<'a>(&'a self, task: &'a PmWorkTask) -> Option<&'a str> {
         self.run(task)
-            .and_then(|run| run.run_id.as_deref())
+            .and_then(|run| run.evidence.run_id())
             .or(task.slice.af_run_id.as_deref())
     }
 

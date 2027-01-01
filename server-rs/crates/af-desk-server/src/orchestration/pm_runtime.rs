@@ -27,10 +27,11 @@ use super::pm_mcp::{
     PmStartRun, PmStartedRun, PmStatusQuery, PmStatusRow, PmToolError, WORKER_DIGEST_LABEL,
     start_pm_mcp_server,
 };
+use super::pm_work_block::PlanWarnings;
 use super::pm_work_plan::{
     PmWorkFields, check_dependencies, check_task_count, new_work_task, stored_slice_json,
 };
-use super::pm_work_view::{RunFacts, RunStatus};
+use super::pm_work_view::{RunEvidence, RunFacts, RunStatus};
 use super::pm_workflow::{self, PlanComposition};
 use super::role_wake::{RoleTarget, SessionInboxHost, TurnWake};
 use super::run_start::run_start_commits;
@@ -433,18 +434,6 @@ async fn stored_planned_slice(
         .ok_or_else(invalid)
 }
 
-async fn planned_composition(
-    db: &Arc<DeskDb>,
-    slice: &PmSwarmSlice,
-) -> Result<Option<PlanComposition>, PmToolError> {
-    if slice.plan_id.is_none() {
-        return Ok(None);
-    }
-    stored_planned_slice(db, slice)
-        .await
-        .map(|planned| planned.composition)
-}
-
 async fn confirm_composition(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -456,17 +445,24 @@ async fn confirm_composition(
         .await
         .map_err(db_error)?;
     let Some(composition) = composition else {
-        return pm_workflow::check_team_pin(&project.1).map(drop);
+        return pm_workflow::check_default(data_dir, &project).await;
     };
     pm_workflow::confirm_unchanged(data_dir, &project, composition, worker_provider).await
 }
 
-pub async fn confirm_queued_slice_workflow(
+pub async fn confirm_slice_workflow(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     slice: &PmSwarmSlice,
-) -> Result<(), PmToolError> {
-    let planned = planned_composition(db, slice).await?;
+) -> Result<Option<PlanComposition>, PmToolError> {
+    if slice.plan_id.is_none() {
+        let project = find_project(db, data_dir, &slice.project_id)
+            .await
+            .map_err(db_error)?;
+        pm_workflow::check_team_pin(&project.1)?;
+        return Ok(None);
+    }
+    let planned = stored_planned_slice(db, slice).await?.composition;
     confirm_composition(
         db,
         data_dir,
@@ -474,7 +470,8 @@ pub async fn confirm_queued_slice_workflow(
         planned.as_ref(),
         &slice.pinned_provider,
     )
-    .await
+    .await?;
+    Ok(planned)
 }
 
 fn deny_reason_text(reason: &GateDenyReason) -> String {
@@ -542,6 +539,16 @@ impl StoredPlanBody {
         self.slices
             .iter()
             .any(|slice| slice.work != PmWorkFields::default())
+    }
+}
+
+async fn add_plan_warnings(
+    warnings: &PlanWarnings<'_>,
+    detail: &mut serde_json::Value,
+    body: &StoredPlanBody,
+) {
+    if detail["state"] == "proposed" {
+        detail["warnings"] = json!(warnings.read(&check_providers(&body.slices)).await);
     }
 }
 
@@ -1188,15 +1195,19 @@ pub async fn read_run_facts(
                     _ => RunStatus::Running,
                 },
                 board_paused,
-                has_no_run: has_no_run(&board, project_id, slice),
-                refusal,
                 changed_files: run_id
                     .as_ref()
                     .and_then(|run_id| scope.dirty_by_run.get(run_id))
                     .map(Vec::len),
                 activity: run.and_then(|run| run.attempt_task.clone()),
                 ended_at: run.and_then(|run| run.completed_at.clone()),
-                run_id,
+                evidence: match run_id {
+                    Some(run_id) => RunEvidence::Found(run_id),
+                    None if has_no_run(&board, project_id, slice) => {
+                        RunEvidence::Absent { refusal }
+                    }
+                    None => RunEvidence::Unclear,
+                },
             };
             (slice.slice_id.clone(), facts)
         })
@@ -1294,18 +1305,14 @@ impl DeskPmBackend {
     }
 
     async fn confirm_workflow(&self, planned: &PmPlanSlice) -> Result<(), PmToolError> {
-        let Some(composition) = &planned.composition else {
-            return if planned.work.uses_checks() {
-                self.check_default_workflow().await
-            } else {
-                Ok(())
-            };
-        };
+        if planned.composition.is_none() && !planned.work.uses_checks() {
+            return Ok(());
+        }
         confirm_composition(
             &self.db,
             &self.data_dir,
             &self.project_id,
-            Some(composition),
+            planned.composition.as_ref(),
             &planned.provider,
         )
         .await
@@ -2304,6 +2311,7 @@ impl DeskPmBackend {
         )
         .await
         .map_err(db_error)?;
+        let warnings = PlanWarnings::new(&self.db, &self.data_dir, &self.project_id);
         let mut batches = Vec::with_capacity(effective_limit.min(prepared.len()));
         for (plan, body, slices) in prepared {
             let accepted = self.accepted_slices(&plan.plan_id).await?;
@@ -2321,27 +2329,13 @@ impl DeskPmBackend {
             {
                 continue;
             }
-            self.add_plan_warnings(&mut detail, &body).await;
+            add_plan_warnings(&warnings, &mut detail, &body).await;
             batches.push(detail);
             if batches.len() >= effective_limit {
                 break;
             }
         }
         Ok(json!({ "batches": batches }))
-    }
-
-    async fn add_plan_warnings(&self, detail: &mut serde_json::Value, body: &StoredPlanBody) {
-        if detail["state"] == "proposed" {
-            detail["warnings"] = json!(
-                super::pm_work_block::plan_warnings(
-                    &self.db,
-                    &self.data_dir,
-                    &self.project_id,
-                    &check_providers(&body.slices),
-                )
-                .await
-            );
-        }
     }
 
     async fn reconcile_plan_slices_against_board(
@@ -2460,7 +2454,8 @@ impl DeskPmBackend {
         {
             self.show_startable(&body.slices, items).await;
         }
-        self.add_plan_warnings(&mut detail, &body).await;
+        let warnings = PlanWarnings::new(&self.db, &self.data_dir, &self.project_id);
+        add_plan_warnings(&warnings, &mut detail, &body).await;
         Ok(detail)
     }
 
@@ -2905,16 +2900,9 @@ impl DeskPmBackend {
     ) -> Result<PmSwarmSlice, PmToolError> {
         let settings = self.settings_json();
         super::pm_mcp::require_supported_provider(&slice.pinned_provider, &settings)?;
-        let planned = planned_composition(&self.db, slice).await?;
-        confirm_composition(
-            &self.db,
-            &self.data_dir,
-            &slice.project_id,
-            planned.as_ref(),
-            &slice.pinned_provider,
-        )
-        .await
-        .map_err(pm_workflow::after_approval)?;
+        let planned = confirm_slice_workflow(&self.db, &self.data_dir, slice)
+            .await
+            .map_err(pm_workflow::after_approval)?;
         let (verdict, _permit) = self
             .admit_start(PmAdmission {
                 project_id: slice.project_id.clone(),
@@ -2989,8 +2977,9 @@ impl DeskPmBackend {
             return Ok(());
         }
         let id = slice.slice_id.clone();
+        let reach = pm_workflow::refusal_reach(&code);
         run_db(&self.db, move |db| {
-            db.refuse_pm_slice_start(&id, &code, &detail)
+            db.refuse_pm_slice_start(&id, &code, &detail, reach)
         })
         .await
     }
@@ -3492,13 +3481,9 @@ impl PmMcpBackend for DeskPmBackend {
         providers: Vec<String>,
     ) -> BoxBackendFuture<'_, Vec<serde_json::Value>> {
         Box::pin(async move {
-            super::pm_work_block::plan_warnings(
-                &self.db,
-                &self.data_dir,
-                &self.project_id,
-                &providers,
-            )
-            .await
+            PlanWarnings::new(&self.db, &self.data_dir, &self.project_id)
+                .read(&providers)
+                .await
         })
     }
 

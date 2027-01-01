@@ -3089,16 +3089,14 @@ pub async fn handle(
                 .await;
                 return Some(match result {
                     Ok((id, mut batches)) => {
+                        let warnings = crate::orchestration::pm_work_block::PlanWarnings::new(
+                            ctx.db,
+                            ctx.data_dir,
+                            &id,
+                        );
                         for batch in &mut batches {
-                            let warnings =
-                                crate::orchestration::pm_work_block::proposed_plan_warnings(
-                                    ctx.db,
-                                    ctx.data_dir,
-                                    &id,
-                                    &batch["slices"],
-                                )
-                                .await;
-                            batch["warnings"] = json!(warnings);
+                            let found = warnings.read_stored(&batch["slices"]).await;
+                            batch["warnings"] = json!(found);
                         }
                         json_response_opts(
                             StatusCode::OK,
@@ -3293,7 +3291,10 @@ pub async fn handle(
                     | "boot_hold_active"
                     | "safe_read_only"
                     | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+                    | "scope_measurement_degraded"
+                    | crate::orchestration::pm_workflow::CHECK_UNAVAILABLE => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 };
@@ -3425,7 +3426,10 @@ pub async fn handle(
                     | "boot_hold_active"
                     | "safe_read_only"
                     | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+                    | "scope_measurement_degraded"
+                    | crate::orchestration::pm_workflow::CHECK_UNAVAILABLE => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 };
@@ -3524,7 +3528,10 @@ pub async fn handle(
                     | "boot_hold_active"
                     | "safe_read_only"
                     | "capability_unavailable"
-                    | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
+                    | "scope_measurement_degraded"
+                    | crate::orchestration::pm_workflow::CHECK_UNAVAILABLE => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
                 };

@@ -133,8 +133,9 @@ impl DeskDb {
         slice_id: &str,
         code: &str,
         detail: &str,
+        reach: RefusalReach,
     ) -> Result<(), DbError> {
-        SessionsDb(&self.handle).refuse_pm_slice_start(slice_id, code, detail)
+        SessionsDb(&self.handle).refuse_pm_slice_start(slice_id, code, detail, reach)
     }
 
     pub fn claim_pm_work_run(
