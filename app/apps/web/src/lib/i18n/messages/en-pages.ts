@@ -1266,6 +1266,8 @@ export const enPages = {
   "thread.lookupFailed": "Could not load this session.",
   "thread.searchHint": "You can search your transcripts, including archived sessions.",
   "thread.subtasks": "Subtasks {count}",
+  "thread.restartResume.text": "The server stopped before this answer finished",
+  "thread.restartResume.button": "Continue",
   "thread.queue.sendNow": "Send now",
   "thread.queue.sendNowStops": "Send now: stops the current answer",
   "thread.queue.waitsForTurn": "sent one at a time when the current turn ends",

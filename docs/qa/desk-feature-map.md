@@ -345,6 +345,7 @@
 - 웹훅으로 봇 깨우기 카드(`channels.webhook_bot_wake`, ADR-0035 §5.2 (L224)): `testid:catalog-webhook-ingress-card`는 표지가 `available`일 때 노출됩니다(`connector-catalog.tsx`).
 - `prFeedback` 설정(`sessions.pr_feedback`, ADR-0035 §5.1 (L201)): `testid:settings-pr-feedback-row`는 표지가 `available`일 때 노출됩니다(`sections-core.tsx`). 서버는 받은편지함 항목과 `session.pr_feedback` 자동화 이벤트를 만들며, 세션에 메시지를 직접 보내지 않습니다.
 - `continueAfterRestart` 설정(#4952): `testid:settings-continue-after-restart-row`는 서버가 `sessions.continueAfterRestart` 값을 답할 때만 보입니다. 기본은 켜짐이고, 끄면 `이어 하기` 버튼으로만 계속합니다.
+- 끊긴 대화의 `이어 하기`(#4952): `testid:restart-resume`는 `GET /api/sessions/resumable`에 그 대화가 있고 실행 중이 아닐 때 입력창 위에 보입니다. `testid:restart-resume-btn`을 누르면 사라지고 대화가 이어집니다.
 - 보조 모델 설정(`utilityModel`, `settings.utility_model`, ADR-0035 §5.1 (L202)): `testid:settings-utility-model-section`, `testid:settings-rail`·`testid:settings-section-picker` 및 명령 팔레트 `utility` 항목은 표지가 `available`일 때 노출됩니다(`sections-core.tsx`, `settings.tsx`, `command-palette.tsx`). 보조 모델이 `auto`면 설정 일반의 후속 프롬프트 줄에 까닭이 보이고, `testid:settings-followups-utility-link`를 누르면 보조 모델 설정으로 갑니다.
 
 단계별 모델 설정·배지(`af.stage_models`, ADR-0035 §5.1 (L197))와 노력 수준 `max` 선택지(`af.effort_max`, ADR-0035 §5.1 (L199))는 조건부 표시이므로 아래 표에 넣지 않습니다. 서버는 `server-rs/crates/af-desk-server/src/capability/misc.rs:387–401`에서 `af` CLI 능력 조회 결과로 두 표지의 상태를 각각 정합니다. 조회 결과가 없으면 둘 다 `unavailable(disabled)`입니다.

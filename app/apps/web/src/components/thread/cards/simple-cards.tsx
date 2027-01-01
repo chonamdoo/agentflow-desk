@@ -186,12 +186,19 @@ function unknownKindOf({ data }: ItemOf<"notice">) {
     : null;
 }
 
+const FULL_TEXT_NOTICES = new Set([
+  "continued_after_restart",
+  "not_continued_after_restart",
+  "waiting_to_continue_after_restart",
+]);
+
 /** Typed notices render as slim, quiet rows. */
 export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
   const { t } = useI18n();
   const unknown = item.code === UNKNOWN_ITEM_NOTICE ? unknownKindOf(item) : null;
   const code = unknown ?? item.code;
   const warn = item.level === "warning";
+  const fullText = FULL_TEXT_NOTICES.has(item.code ?? "");
   const Icon = warn ? AlertTriangle : Info;
   return (
     <div
@@ -203,8 +210,12 @@ export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
       )}
     >
       <Icon className="size-3.5 shrink-0" />
-      <span className="min-w-0 truncate">{unknown ? t("thread.item.unknown") : item.message}</span>
-      {code && <span className="ml-auto shrink-0 font-mono text-3xs opacity-60">{code}</span>}
+      <span className={cn("min-w-0", fullText ? "break-keep" : "truncate")}>
+        {unknown ? t("thread.item.unknown") : item.message}
+      </span>
+      {code && !fullText && (
+        <span className="ml-auto shrink-0 font-mono text-3xs opacity-60">{code}</span>
+      )}
     </div>
   );
 }

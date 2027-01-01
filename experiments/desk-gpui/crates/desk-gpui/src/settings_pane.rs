@@ -6108,8 +6108,8 @@ impl SettingsPane {
                             Some(
                                 ui_lang
                                     .text(
-                                        "켬: 서버가 꺼져서 끊긴 대화, 봇 답변, 반복 작업을 한 번씩 이어 해요. 모델을 다시 부를 수 있어요. 직접 멈춘 일과 밖으로 보냈을 수 있는 일은 이어 하지 않아요. 끔: 이어 하기 버튼을 눌러야 계속해요.",
-                                        "On: chats, bot replies and routines cut off by a server stop continue once by themselves, which can make additional model requests. Work you stopped, or that may have sent something out, does not continue. Off: work continues only when you press Continue.",
+                                        "켬: 서버가 꺼져서 끊긴 대화와 PM이 맡긴 작업을 스스로 이어 해요. 모델을 다시 부를 수 있어요. 직접 멈춘 일은 이어 하지 않아요. 끔: 이어 하기 버튼을 눌러야 계속해요.",
+                                        "On: chats and work assigned by a PM that were cut off by a server stop continue by themselves, which can make additional model requests. Work you stopped does not continue. Off: work continues only when you press Continue.",
                                     )
                                     .to_string(),
                             ),

@@ -237,7 +237,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.continueAfterRestart": "서버가 다시 켜지면 하던 일 이어 하기",
   "settings.general.continueAfterRestartHelp":
-    "켬: 서버가 꺼져서 끊긴 대화, 봇 답변, 반복 작업을 한 번씩 이어 해요. 모델을 다시 부를 수 있어요. 직접 멈춘 일과 밖으로 보냈을 수 있는 일은 이어 하지 않아요. 끔: 이어 하기 버튼을 눌러야 계속해요.",
+    "켬: 서버가 꺼져서 끊긴 대화와 PM이 맡긴 작업을 스스로 이어 해요. 모델을 다시 부를 수 있어요. 직접 멈춘 일은 이어 하지 않아요. 끔: 이어 하기 버튼을 눌러야 계속해요.",
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "켬: API 과부하나 연결 끊김은 20초, 90초, 5분 뒤에 재시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다(추가 모델 호출 가능). 끔: 짧은 일시 오류 재시도와 한도 후 자동 실행이 모두 꺼집니다.",
