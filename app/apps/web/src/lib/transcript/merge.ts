@@ -90,10 +90,12 @@ function sameLimitNotification(
 
 export function coversTranscript(have: TranscriptState, next: TranscriptState): boolean {
   const coverage = compareCoverage(have, next);
+  if (have.seq >= next.seq && hasNewerTerminalTransition(have, next)) {
+    return false;
+  }
   if (
     have.seq === next.seq &&
-    (hasNewerTerminalTransition(have, next) ||
-      hasSubagentControlChange(have, next) ||
+    (hasSubagentControlChange(have, next) ||
       !sameLimitResume(have.limitResume, next.limitResume) ||
       !sameLimitNotification(have.limitNotification, next.limitNotification))
   ) {
