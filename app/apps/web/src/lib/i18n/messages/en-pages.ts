@@ -1027,6 +1027,8 @@ export const enPages = {
     "Changes to the permanent core, or to an unknown part, can only be handled as a bug, sent back, or rejected.",
   "improve.err.dismissed": "This draft is already hidden.",
   "improve.err.promotion": "Applying drafts automatically is blocked on this server.",
+  "improve.err.noTools":
+    "Can't gather again because the tool that reads work history (af) isn't set up on this server. Run af tools resolve on the server, then try again.",
   "improve.err.captureDisabled": "Lesson collection is off. Turn it on first.",
   "improve.err.invalidLesson": "Check the lesson text and try again.",
   "improve.err.projectArchived": "This project is archived, so changes can't be saved.",
@@ -1904,11 +1906,11 @@ export const enPages = {
     "Review open PR checks and summarize verified task status across projects.",
   "bots.pack.codebase_gardener.title": "Project improvement",
   "bots.pack.codebase_gardener.summary":
-    "Checks records and documents read-only, and checks code and recurring mistakes only in coding projects. Reports up to 3 candidates per pass and acts only on the 1 you approve.",
+    "Investigates one of 10 jobs read-only, such as history, speed, cost, CI, tests, unused code or PR cleanup, and reports evidence and a plan. In general projects it runs only the four document and record checks.",
   "bots.pack.codebase_gardener.starter1":
-    "Review this project's records and documents read-only and suggest up to 3 improvements.",
+    "Find recurring mistakes and long waits in this project.",
   "bots.pack.codebase_gardener.starter2":
-    "For a coding project, inspect the last 100 commits read-only and report up to 3 candidates with an inline summary and HTML report.",
+    "Investigate how to cut CI time and report the expected gain and risk.",
   "bots.pack.tinkerbot.title": "TinkerBot (Draft Tool Spec Builder)",
   "bots.pack.tinkerbot.summary":
     "Synthesizes declarative HTTP tool spec drafts kept disabled until explicitly reviewed and approved by the owner.",

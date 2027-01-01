@@ -1,6 +1,6 @@
 <!--
 date: 2026-11-21
-participants: claude-fable-5-2 (high) — warp-factory-fable52.md; gemini-4-carbon-high via agy — warp-factory-carbon-high.md
+participants: claude-fable-5-2 (high); gemini-4-carbon-high via agy
 method: same frozen input bundle, independent passes, verdict diff by script, disagreements settled against source (no majority vote)
 baselines: agentflow-desk@e74bfed (design v7 + design changes #62–#65); agentFlow feat/afdesk-m0-integrated@b78dbc44; feat/afdesk-m0-k6-abort@c17c1d81 (pre-integration)
 -->
@@ -27,7 +27,7 @@ baselines: agentflow-desk@e74bfed (design v7 + design changes #62–#65); agentF
   - 공개 예제 `github.com/warpdotdev/warp-factory-examples@76f0f06f`. 인용은 `ex:<경로>`
   - `warp.dev/factories` 제품 페이지와 블로그 6편. 인용은 `www:<파일>`
   - 클라우드 비교용: Claude Code 문서 `code.claude.com/docs/en/claude-code-on-the-web`(`sources/claude_web.md`), OpenAI "Unlocking the Codex harness"(`sources/codex_harness.md`)
-- **주장 원장.** 40개(발표 T01–T21, 화면 S01–S05, 문서 W01–W14). `warp-factory-claims.md`에 있다. 그 파일의 `transcript.md`·`screenshots/`·`sources/` 경로는 분석 묶음(`/tmp/warp-af/`) 기준이다. 자막 전문과 문서 사본은 제3자 저작물이라 커밋하지 않았다.
+- **주장 원장.** 40개(발표 T01–T21, 화면 S01–S05, 문서 W01–W14). 주장별 요지는 §2 표에 있고, 원문 인용과 두 모델의 초안은 커밋 `1a4ca4daee`의 이 폴더에 있다. 이 문서의 `screenshots/`·`sources/` 경로는 분석 묶음(`/tmp/warp-af/`) 기준이다. 자막 전문과 문서 사본은 제3자 저작물이라 커밋하지 않았다.
 - **독립 분석 둘.** 같은 프롬프트와 같은 고정 입력을 주고 서로의 결과를 보지 않게 했다. 둘 다 읽기 전용이다.
 
 | 모델 | 플래그 | 시간 | 인용 | 깨진 인용 |

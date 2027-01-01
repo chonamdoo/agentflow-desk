@@ -322,7 +322,7 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     assert_eq!(alias_prev["templateId"], "codebase_gardener");
     assert_eq!(
         alias_prev["defaultSkill"],
-        json!({"skillId":"codebase-gardener","version":"2.0.0"})
+        json!({"skillId":"codebase-gardener","version":"3.0.0"})
     );
     let gardener_bot = check_builtin_install(p, "codebase_gardener").await;
     assert_eq!(gardener_bot["displayName"], "프로젝트 개선");
@@ -335,7 +335,7 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|pin| { pin["skillId"] == "codebase-gardener" && pin["version"] == "2.0.0" })
+            .any(|pin| { pin["skillId"] == "codebase-gardener" && pin["version"] == "3.0.0" })
     );
 
     for spoof_origin in ["codebase_gardener", "codebase-gardener"] {
@@ -574,11 +574,11 @@ async fn check_builtin_install(p: u16, template: &str) -> Value {
     } else if template == "codebase_gardener" {
         assert_eq!(
             prev_resp["defaultSkill"],
-            json!({"skillId":"codebase-gardener","version":"2.0.0"})
+            json!({"skillId":"codebase-gardener","version":"3.0.0"})
         );
         assert_eq!(
             prev_resp["defaultSkills"],
-            json!([{"skillId":"codebase-gardener","version":"2.0.0"}])
+            json!([{"skillId":"codebase-gardener","version":"3.0.0"}])
         );
     } else {
         assert!(prev_resp.get("defaultSkill").is_none());

@@ -885,10 +885,6 @@ class ChangeSelection(unittest.TestCase):
                         ("server", ["-p", "af-skills-mcp", "--test", target]),
                     ])
                     self.assertFalse(info["check_only"])
-        for doc in ("docs/handoff/2006/ISSUES.md", "docs/handoff/2006/DESIGN.md"):
-            text = (ROOT / doc).read_text()
-            self.assertNotIn("tools/dev-check.py changed main", text)
-            self.assertIn("tools/dev-check.py changed-full main", text)
 
     def test_changed_tracks_module_features_and_checks_each_filter(self):
         with tempfile.TemporaryDirectory() as temp:

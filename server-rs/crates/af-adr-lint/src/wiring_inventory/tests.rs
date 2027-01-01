@@ -2056,15 +2056,22 @@ impl Pane {
     }
 }
 "#;
-    let guarded = |src: &str| {
-        let files = BTreeMap::from([(
-            "experiments/desk-gpui/crates/desk-gpui/src/pane.rs".into(),
-            src.to_owned(),
-        )]);
+    let guarded_in = |sources: &[&str]| {
+        let files = sources
+            .iter()
+            .enumerate()
+            .map(|(at, src)| {
+                (
+                    format!("experiments/desk-gpui/crates/desk-gpui/src/pane{at}.rs"),
+                    (*src).to_owned(),
+                )
+            })
+            .collect();
         analyze_sources_guard_inventory(&files)
             .expect("optional card")
             .endpoint_is_guarded("gpui", "GET", "/api/card", "sessions.approved_recall")
     };
+    let guarded = |src: &str| guarded_in(&[src]);
     assert!(guarded(source));
     assert!(guarded(&source.replace("gpui::Div", "Div")));
     assert!(!guarded(&source.replace("gpui::Div", "String")));
@@ -2075,6 +2082,72 @@ impl Pane {
         "!self.is_capability_available(CapabilityId::SessionsApprovedRecall)",
         "false"
     )));
+
+    let gated = r#"
+impl DeskClient {
+    async fn fetch_card(&self) {
+        let url = self.config.http_url("api/card")?;
+        self.authorized_request(Method::GET, url)?;
+    }
+}
+impl Pane {
+    fn base_gate(&self) -> Gate {
+        if !self.is_capability_available(CapabilityId::SessionsApprovedRecall) {
+            return Gate::Missing;
+        }
+        Gate::Allowed
+    }
+    fn card_gate(&self) -> Gate {
+        let inner = self.base_gate();
+        inner
+    }
+    fn render_card(&self) -> Div {
+        let gate = self.card_gate();
+        let shown = gate == Gate::Allowed;
+        if shown {
+            return div().on_click(move |_, _, _| self.client.fetch_card());
+        }
+        div()
+    }
+}
+"#;
+    assert!(guarded(gated));
+    for (from, to) in [
+        (
+            "let inner = self.base_gate();",
+            "let mut inner = self.base_gate(); inner = Gate::Allowed;",
+        ),
+        (
+            "let inner = self.base_gate();",
+            "let inner = self.base_gate(); let (inner, _) = self.other();",
+        ),
+        (
+            "let gate = self.card_gate();",
+            "let mut gate = Gate::Allowed; if self.flag { gate = self.card_gate(); }",
+        ),
+        (
+            "let gate = self.card_gate();",
+            "let gate = self.card_gate(); let Other { gate } = self.other();",
+        ),
+        (
+            "let shown = gate == Gate::Allowed;",
+            "let mut shown = gate == Gate::Allowed; self.change(&mut shown);",
+        ),
+        (
+            "        if !self.is_capability_available",
+            "        if self.flag { return Gate::Allowed; }\n        if !self.is_capability_available",
+        ),
+        (
+            "impl Pane {",
+            "#[cfg(unix)]\nimpl Pane { fn base_gate(&self) -> Gate { Gate::Allowed } }\n#[cfg(windows)]\nimpl Pane {",
+        ),
+    ] {
+        assert!(gated.contains(from), "{from}");
+        assert!(!guarded(&gated.replace(from, to)), "{to}");
+    }
+    let same_name = "impl Pane { fn base_gate(&self) -> Gate { Gate::Allowed } }";
+    assert!(!guarded_in(&[gated, same_name]));
+    assert!(!guarded_in(&[same_name, gated]));
 }
 
 #[test]

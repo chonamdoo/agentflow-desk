@@ -64,9 +64,9 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
     let db =
         DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
 
-    let expected_release = find_reviewed_release("multi-platform-ui-design", "1.0.1")
+    let expected_release = find_reviewed_release("multi-platform-ui-design", "1.0.2")
         .expect("load reviewed releases")
-        .expect("multi-platform-ui-design@1.0.1 must exist");
+        .expect("multi-platform-ui-design@1.0.2 must exist");
 
     let bot = db
         .create_bot(&json!({
@@ -95,7 +95,7 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
         .iter()
         .find(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
         .expect("multi-platform-ui-design installed");
-    assert_eq!(installed["version"], "1.0.1");
+    assert_eq!(installed["version"], "1.0.2");
     assert_eq!(
         installed["treeSha256"],
         expected_release.release.tree.sha256
@@ -136,9 +136,9 @@ fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
         .expect("load reviewed releases")
         .expect("multi-platform-ui-design@1.0.0 must exist");
     assert!(revoked.release.revoked);
-    let live = find_reviewed_release("multi-platform-ui-design", "1.0.1")
+    let live = find_reviewed_release("multi-platform-ui-design", "1.0.2")
         .expect("load reviewed releases")
-        .expect("multi-platform-ui-design@1.0.1 must exist");
+        .expect("multi-platform-ui-design@1.0.2 must exist");
 
     let bot = db
         .create_bot(&json!({
@@ -209,7 +209,7 @@ fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
     assert_eq!(equipped, 1);
     assert_eq!(
         installed_tree(&db),
-        (json!("1.0.1"), json!(live.release.tree.sha256))
+        (json!("1.0.2"), json!(live.release.tree.sha256))
     );
     assert_eq!(
         backfill_default_bot_skills_on_boot(&db, &data_dir).expect("second boot backfill"),
@@ -223,7 +223,7 @@ fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
         .resolve_pinned_bot_skill_for_turn(&bot_id, &canon_bots_root, "multi-platform-ui-design")
         .expect("resolve upgraded skill from disk");
     let binding = resolved.release_binding.expect("verified release binding");
-    assert_eq!(binding.version, "1.0.1");
+    assert_eq!(binding.version, "1.0.2");
     assert_eq!(binding.tree_sha256, live.release.tree.sha256);
     let reference = fs::read_to_string(
         canon_bots_root
