@@ -5927,14 +5927,19 @@ where
         },
     };
     state.approval_stop.send_replace(true);
-    if matches!(
-        outcome,
-        Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut)
-    ) && let Some(ctx) = &request.tool_approval
-    {
-        ctx.expire_all_pending_for_turn("turn_cancelled").await;
-    }
-    while state.waiting_approvals.next().await.is_some() {}
+    let expire_pending = async {
+        if matches!(
+            outcome,
+            Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut)
+        ) && let Some(ctx) = &request.tool_approval
+        {
+            ctx.expire_all_pending_for_turn("turn_cancelled").await;
+        }
+    };
+    let drain_approvals = async {
+        while state.waiting_approvals.next().await.is_some() {}
+    };
+    tokio::join!(expire_pending, drain_approvals);
     let should_block_history = match state.pending_identity_rejection {
         PendingIdentityRejection::None => false,
         PendingIdentityRejection::ConfirmedDifferent => true,
