@@ -40,24 +40,26 @@ export function RestartResume({ session, running }: { session: Session; running:
   });
   if (running || !resumable) return null;
   return (
-    <div
-      role="status"
-      data-testid="restart-resume"
-      className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-lg)] bg-[var(--hov)] px-3 py-2"
-    >
-      <span className="flex min-w-0 flex-1 items-center gap-2 text-[length:var(--t-2xs)] text-[var(--fg2)]">
-        <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="min-w-0 break-keep">{t("thread.restartResume.text")}</span>
-      </span>
-      <Button
-        size="xs"
-        data-testid="restart-resume-btn"
-        disabled={blockedReason !== null || resume.isPending}
-        title={blockedReason ?? undefined}
-        onClick={() => resume.mutate()}
+    <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-[599.98px]:px-3">
+      <div
+        role="status"
+        data-testid="restart-resume"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-lg)] bg-[var(--hov)] px-3 py-2"
       >
-        {t("thread.restartResume.button")}
-      </Button>
+        <span className="flex min-w-0 flex-1 items-center gap-2 text-[length:var(--t-2xs)] text-[var(--fg2)]">
+          <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="min-w-0 break-keep">{t("thread.restartResume.text")}</span>
+        </span>
+        <Button
+          size="xs"
+          data-testid="restart-resume-btn"
+          disabled={blockedReason !== null || resume.isPending}
+          title={blockedReason ?? undefined}
+          onClick={() => resume.mutate()}
+        >
+          {t("thread.restartResume.button")}
+        </Button>
+      </div>
     </div>
   );
 }
