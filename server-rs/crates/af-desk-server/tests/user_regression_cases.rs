@@ -796,7 +796,7 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
             body["files"],
             json!([{
                 "path":"shared.txt", "change":"modify", "patch":served(&evidence["files"][index]),
-                "additions":1, "deletions":1, "binary":false
+                "additions":1, "deletions":1, "binary":false, "sessionPath":"shared.txt"
             }])
         );
     }
