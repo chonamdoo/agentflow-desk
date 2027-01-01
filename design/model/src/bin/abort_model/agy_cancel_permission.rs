@@ -34,7 +34,6 @@ enum ApprovalRace {
     ConsumedUnsent,
     QueuedUnrecorded,
     HoldingPublishLock,
-    WaitingDbExpire,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +64,17 @@ enum Fault {
     SendCancelWithoutSessionId,
     RecordQueuedAfterStop,
     ExpireBlocksWaiterDrain,
-    DrainBlocksExpire,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadlockKind {
+    PublishLock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupSchedule {
+    Concurrent,
+    ExpireFirst,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,8 +119,7 @@ struct ResultState {
     close_session_called: bool,
     failure_reported: bool,
     db_pending_left: bool,
-    publish_lock_deadlock: bool,
-    db_expire_deadlock: bool,
+    deadlock: Option<DeadlockKind>,
     new_turn_consumed_old_approval: bool,
 }
 
@@ -133,9 +141,9 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
                 }
             }
             let status = match case.race {
-                ApprovalRace::StillPending
-                | ApprovalRace::HoldingPublishLock
-                | ApprovalRace::WaitingDbExpire => Some(ApprovalStatus::Pending),
+                ApprovalRace::StillPending | ApprovalRace::HoldingPublishLock => {
+                    Some(ApprovalStatus::Pending)
+                }
                 ApprovalRace::ApprovedUnconsumed | ApprovalRace::ConsumedUnsent => {
                     Some(ApprovalStatus::Approved)
                 }
@@ -169,12 +177,71 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         }
     }
 
-    if fault != Fault::SkipDbExpireOnCancel
-        && let Some(row) = approval_row.as_mut()
-        && row.turn_id == TURN_1_ID
-        && row.status == ApprovalStatus::Pending
-    {
-        row.status = ApprovalStatus::Expired;
+    let has_pending_waiter = matches!(
+        case.perm_rpc,
+        PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
+    );
+    let schedule = if fault == Fault::ExpireBlocksWaiterDrain {
+        CleanupSchedule::ExpireFirst
+    } else {
+        CleanupSchedule::Concurrent
+    };
+    let mut waiter_done = !has_pending_waiter;
+    let mut publish_lock_held_by_waiter =
+        has_pending_waiter && case.race == ApprovalRace::HoldingPublishLock;
+    let mut expire_done = false;
+    let expire_needs_publish_lock = fault != Fault::SkipDbExpireOnCancel
+        && approval_row
+            .is_some_and(|row| row.turn_id == TURN_1_ID && row.status == ApprovalStatus::Pending);
+
+    loop {
+        let mut progressed = false;
+        if !waiter_done && (schedule == CleanupSchedule::Concurrent || expire_done) {
+            publish_lock_held_by_waiter = false;
+            waiter_done = true;
+            progressed = true;
+        }
+        if !expire_done && (!expire_needs_publish_lock || !publish_lock_held_by_waiter) {
+            if fault != Fault::SkipDbExpireOnCancel
+                && let Some(row) = approval_row.as_mut()
+                && row.turn_id == TURN_1_ID
+                && row.status == ApprovalStatus::Pending
+            {
+                row.status = ApprovalStatus::Expired;
+            }
+            expire_done = true;
+            progressed = true;
+        }
+        if waiter_done && expire_done {
+            break;
+        }
+        if !progressed {
+            let db_pending_left = approval_row.is_some_and(|row| {
+                row.turn_id == TURN_1_ID && row.status == ApprovalStatus::Pending
+            });
+            let deadlock = if !expire_done
+                && expire_needs_publish_lock
+                && publish_lock_held_by_waiter
+            {
+                Some(DeadlockKind::PublishLock)
+            } else {
+                unreachable!("unexpected non-progress in approval cleanup")
+            };
+            return ResultState {
+                cancel_notify_sent: false,
+                cancel_notify_before_pending_reply: false,
+                replies_by_id: replies,
+                allow_sent_by_id: allow_sent,
+                cancelled_sent_by_id: cancelled_sent,
+                io_ok: false,
+                elapsed_ms: 0,
+                close_session_called: false,
+                failure_reported: false,
+                db_pending_left,
+                deadlock,
+                new_turn_consumed_old_approval: false,
+            };
+        }
     }
 
     if fault == Fault::RecordQueuedAfterStop
@@ -397,19 +464,6 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
     let db_pending_left = approval_row
         .is_some_and(|row| row.turn_id == TURN_1_ID && row.status == ApprovalStatus::Pending);
 
-    let publish_lock_deadlock = fault == Fault::ExpireBlocksWaiterDrain
-        && case.race == ApprovalRace::HoldingPublishLock
-        && matches!(
-            case.perm_rpc,
-            PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
-        );
-    let db_expire_deadlock = fault == Fault::DrainBlocksExpire
-        && case.race == ApprovalRace::WaitingDbExpire
-        && matches!(
-            case.perm_rpc,
-            PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
-        );
-
     ResultState {
         cancel_notify_sent,
         cancel_notify_before_pending_reply,
@@ -421,18 +475,14 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         close_session_called,
         failure_reported,
         db_pending_left,
-        publish_lock_deadlock,
-        db_expire_deadlock,
+        deadlock: None,
         new_turn_consumed_old_approval,
     }
 }
 
 fn failure(case: Case, res: &ResultState) -> Option<&'static str> {
-    if res.publish_lock_deadlock {
+    if res.deadlock == Some(DeadlockKind::PublishLock) {
         return Some("publish_lock_deadlock");
-    }
-    if res.db_expire_deadlock {
-        return Some("db_expire_deadlock");
     }
     if res.db_pending_left {
         return Some("db_pending_left");
@@ -569,7 +619,6 @@ fn cases(mut check: impl FnMut(Case)) {
                 ApprovalRace::ConsumedUnsent,
                 ApprovalRace::QueuedUnrecorded,
                 ApprovalRace::HoldingPublishLock,
-                ApprovalRace::WaitingDbExpire,
             ] {
                 for io in [
                     IoOutcome::Healthy,
@@ -623,7 +672,6 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::SendCancelWithoutSessionId, "unauth_cancel_notify"),
         (Fault::RecordQueuedAfterStop, "db_pending_left"),
         (Fault::ExpireBlocksWaiterDrain, "publish_lock_deadlock"),
-        (Fault::DrainBlocksExpire, "db_expire_deadlock"),
     ];
     let mut detected = 0;
     for (fault, property) in mutations {
