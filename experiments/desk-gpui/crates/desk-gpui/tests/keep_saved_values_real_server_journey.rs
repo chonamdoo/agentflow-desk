@@ -1082,6 +1082,84 @@ async fn leaving_an_unsaved_file(
     desk.expect("the reason for a settings file that does not fit", refused);
 }
 
+async fn reading_and_saving_agy_settings(
+    cx: &mut AsyncApp,
+    desk: &mut Desk,
+    pane: &Entity<AgentConfigPane>,
+) {
+    let agy_file = ("agy".to_string(), "settings.json".to_string());
+    let agy_url = "/api/agent-config/file?root=agy&path=settings.json";
+    let listed = desk.server.ok("GET", "/api/agent-config/files", None);
+    let files = listed["files"].as_array().expect("agent-config files");
+    desk.expect(
+        "agy settings.json appears in the file list",
+        files
+            .iter()
+            .any(|f| f["root"] == "agy" && f["path"] == "settings.json" && f["role"] == "settings"),
+    );
+    desk.expect(
+        "agy blocked files stay out of the file list",
+        files
+            .iter()
+            .all(|f| f["name"] != "oauth_creds.json" && f["name"] != "antigravity-oauth-token"),
+    );
+
+    let seed = "{\"toolPermission\":\"request-review\"}\n";
+    desk.server.ok(
+        "PUT",
+        "/api/agent-config/file",
+        Some(&json!({ "root": "agy", "path": "settings.json", "content": seed })),
+    );
+    open_file(cx, pane, &agy_file).await;
+    let updated = "{\"toolPermission\":\"auto\"}\n";
+    pane.update(cx, |pane, cx| {
+        pane.file_draft = typed(updated);
+        pane.save_current_file(cx);
+    })
+    .expect("save agy settings.json");
+    idle_config(cx, pane).await;
+    let saved = desk.server.ok("GET", agy_url, None);
+    desk.judge(
+        "saving agy settings.json",
+        &json!(updated),
+        &saved["content"],
+    );
+
+    for (method, path, body) in [
+        (
+            "GET",
+            "/api/agent-config/file?root=agy&path=oauth_creds.json",
+            None,
+        ),
+        (
+            "GET",
+            "/api/files?root=agy&path=antigravity-oauth-token",
+            None,
+        ),
+        (
+            "GET",
+            "/api/agent-config/file?root=agy&path=history.jsonl",
+            None,
+        ),
+        (
+            "PUT",
+            "/api/files",
+            Some(json!({ "root": "agy", "path": "oauth_creds.json", "content": "x" })),
+        ),
+        (
+            "PUT",
+            "/api/files",
+            Some(json!({ "root": "agy", "path": "../escape.json", "content": "x" })),
+        ),
+    ] {
+        let (status, _) = desk.server.ask(method, path, body.as_ref());
+        desk.expect(
+            &format!("refusing {method} {path}"),
+            status == 400 || status == 403,
+        );
+    }
+}
+
 async fn change_sub_agents(
     cx: &mut AsyncApp,
     desk: &Desk,
@@ -1577,6 +1655,7 @@ pub fn run() {
             changing_other_mcp_servers(cx, &mut desk, &config).await;
             keeping_shared_mcp_servers(cx, &mut desk, &config).await;
             leaving_an_unsaved_file(cx, &mut desk, &config).await;
+            reading_and_saving_agy_settings(cx, &mut desk, &config).await;
             switching_server_clears_mcp_secrets_and_blocks_stale_save(cx, &mut desk, &config).await;
             showing_the_rest_beside_unknown_inbox_values(cx, &desk).await;
             assert!(desk.lost.is_empty(), "values were lost: {:#?}", desk.lost);
