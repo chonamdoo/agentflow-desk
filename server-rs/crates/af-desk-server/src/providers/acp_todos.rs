@@ -74,18 +74,20 @@ impl AcpTodoReader {
             Some("tool_call" | "tool_call_update") => self.steps_of_succeeded_call(update)?,
             _ => return None,
         };
+        let emit_legacy = batch.explicit_empty
+            || !batch.todos.is_empty()
+            || (batch.skipped_count > 0
+                && batch.malformed_count == 0
+                && batch.truncated_count == 0);
         if batch.complete_input && (batch.explicit_empty || !batch.todos.is_empty()) {
             let content_key = batch_content_key(&batch);
             if self.last_emitted_content.as_ref() == Some(&content_key) {
                 return None;
             }
             self.last_emitted_content = Some(content_key);
+        } else if emit_legacy {
+            self.last_emitted_content = None;
         }
-        let emit_legacy = batch.explicit_empty
-            || !batch.todos.is_empty()
-            || (batch.skipped_count > 0
-                && batch.malformed_count == 0
-                && batch.truncated_count == 0);
         if emit_legacy {
             let _ = self.tx.send(NormalizedProgressEvent::TodoList {
                 provider_item_id: None,
@@ -841,6 +843,22 @@ mod tests {
                 { "content": "할 일 3", "priority": "medium", "status": "pending" },
             ],
         }));
+        reader.observe(&json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "할 일 1", "priority": "medium", "status": "completed" },
+                { "content": "할 일 2", "priority": "medium", "status": "skipped" },
+                { "content": "할 일 3", "priority": "medium", "status": "pending" },
+            ],
+        }));
+        reader.observe(&json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "할 일 1", "priority": "medium", "status": "completed" },
+                { "content": "할 일 2", "priority": "medium", "status": "completed" },
+                { "content": "할 일 3", "priority": "medium", "status": "pending" },
+            ],
+        }));
         drop(reader);
         let events: Vec<NormalizedProgressEvent> =
             std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -857,7 +875,7 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, NormalizedProgressEvent::TodoPlanChange(_)))
             .count();
-        assert_eq!(changes, 2);
+        assert_eq!(changes, 4);
         assert_eq!(
             lists,
             [
@@ -865,6 +883,15 @@ mod tests {
                     { "id": "1", "text": "할 일 1", "status": "completed" },
                     { "id": "2", "text": "할 일 2", "status": "pending" },
                     { "id": "3", "text": "할 일 3", "status": "pending" },
+                ]),
+                json!([
+                    { "text": "할 일 1", "status": "completed" },
+                    { "text": "할 일 2", "status": "completed" },
+                    { "text": "할 일 3", "status": "pending" },
+                ]),
+                json!([
+                    { "text": "할 일 1", "status": "completed" },
+                    { "text": "할 일 3", "status": "pending" },
                 ]),
                 json!([
                     { "text": "할 일 1", "status": "completed" },
