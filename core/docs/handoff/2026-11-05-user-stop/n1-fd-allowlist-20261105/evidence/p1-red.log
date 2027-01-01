@@ -1,9 +1,0 @@
-== /opt/af-c2/wp-p1-red sha256=295ef6cc22e3aa9d89271200410d65864b0a9802e6c8e80922e812afaed428e2
-test managed_worker_inherits_only_standard_streams ... FAILED
-test managed_worker_metadata_reach_on_controller_paths_is_measured ... ok
-test managed_worker_profile_confines_private_data_and_owner_first ... ok
-test managed_worker_signal_scope_matches_the_actual_backend ... ok
-ACTUAL_MANAGED_FD backend=Landlock { abi: 7 }: FD_PROBE fds=0,1,2,3,700 write9=-1 errno=9
-thread 'managed_worker_inherits_only_standard_streams' (11785) panicked at crates/af-sandbox/tests/worker_profile.rs:776:5:
-assertion `left == right` failed: only stdio may be inherited: FD_PROBE fds=0,1,2,3,700 write9=-1 errno=9
-test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.23s
