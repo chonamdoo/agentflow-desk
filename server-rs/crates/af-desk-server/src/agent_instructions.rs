@@ -2955,13 +2955,8 @@ fn has_existing_symlinked_provider_root(base: &Path, rel_dir: &str) -> bool {
     for provider in SupportedProvider::ALL {
         for root_dir in provider.descriptor().settings_dirs() {
             if let Ok(rest) = rel.strip_prefix(root_dir) {
-                let mut current = base.join(root_dir);
-                if let Ok(meta) = fs::symlink_metadata(&current)
-                    && (meta.file_type().is_symlink() || !meta.is_dir())
-                {
-                    return true;
-                }
-                for component in rest.components() {
+                let mut current = base.to_path_buf();
+                for component in Path::new(root_dir).components().chain(rest.components()) {
                     current.push(component);
                     if let Ok(meta) = fs::symlink_metadata(&current)
                         && (meta.file_type().is_symlink() || !meta.is_dir())
@@ -5582,6 +5577,27 @@ pub fn discover_agent_config_files(
                 is_default: false,
             }));
         }
+        if let Some(cr) = desc.config_root {
+            for rel_path in cr.editable_files {
+                if crate::policy_shadow::is_forbidden_config_relative_path(Path::new(rel_path)) {
+                    continue;
+                }
+                let description = format!("사용자 {} 설정", desc.display_name);
+                files.push(build_config_file_entry(ConfigFileEntrySpec {
+                    root: desc.id,
+                    rel_path,
+                    role: "settings",
+                    provider: desc.id,
+                    scope: "user",
+                    kind: "rule",
+                    name: rel_path,
+                    description: &description,
+                    full_path: &home.join(cr.dir).join(rel_path),
+                    project_id: None,
+                    is_default: false,
+                }));
+            }
+        }
     }
 
     files.extend(discover_native_skill_file_entries(
@@ -6474,6 +6490,13 @@ pub fn discover_loaded_session_config_with_context(
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let entry_role = entry
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if entry_role == "settings" {
+                continue;
+            }
             if entry_root == "agentflow" && entry_scope == "user" {
                 continue;
             }
@@ -6498,9 +6521,14 @@ pub fn discover_loaded_session_config_with_context(
             let cli_md = home.join(sync.user_dir).join(sync.file_name);
             if is_regular_non_symlink_file(&cli_md) {
                 let description = format!("사용자 {} 지침", desc.display_name);
+                let (entry_root, entry_rel) = if desc.config_root.is_some() {
+                    ("home", format!("{}/{}", sync.user_dir, sync.file_name))
+                } else {
+                    (desc.id, sync.file_name.to_string())
+                };
                 memory.push(build_config_file_entry(ConfigFileEntrySpec {
-                    root: desc.id,
-                    rel_path: sync.file_name,
+                    root: entry_root,
+                    rel_path: &entry_rel,
                     role: "legacy",
                     provider: desc.id,
                     scope: "user",

@@ -1942,7 +1942,19 @@ async fn resolve_agent_config_file_target(
             )));
         };
         (PathBuf::from(mem_dir), ConfigWriteRoot::AutoMemory)
-    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
+    } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_name) {
+        if !provider
+            .descriptor()
+            .allows_config_root_rel_path(&normalized_rel)
+        {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                forbidden_msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
         (PathBuf::from(home).join(cr.dir), cr.write_root)
     } else {
         return Err(Box::new(json_error_opts(
@@ -2067,7 +2079,7 @@ fn finalize_contained_agent_config_target(
     Ok(target_path)
 }
 
-fn ensure_no_symlink_components_under(base: &Path, rel: &str) -> Result<(), String> {
+pub(super) fn ensure_no_symlink_components_under(base: &Path, rel: &str) -> Result<(), String> {
     match fs::symlink_metadata(base) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err("Symlinked root directory is not allowed".to_string());

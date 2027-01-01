@@ -1503,7 +1503,20 @@ async fn read_config_file(
             Err(err) => return db_error_response(err, ctx),
         };
         PathBuf::from(proj.path)
-    } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_kind) {
+    } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_kind) {
+        let normalized_rel = rel_path.trim_start_matches(['/', '\\']).replace('\\', "/");
+        if !provider
+            .descriptor()
+            .allows_config_root_rel_path(&normalized_rel)
+        {
+            return json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden_file",
+                "Reading credential or daemon state files is not allowed",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
         PathBuf::from(&home).join(cr.dir)
     } else {
         return json_error_opts(

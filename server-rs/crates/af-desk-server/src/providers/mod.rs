@@ -1158,6 +1158,38 @@ impl ProviderDescriptor {
         config_dir.into_iter().chain(sync_dir)
     }
 
+    pub fn allows_config_root_rel_path(&self, normalized_rel: &str) -> bool {
+        let Some(spec) = self.config_root else {
+            return false;
+        };
+        if spec.editable_files.is_empty() {
+            return true;
+        }
+        let clean = normalized_rel.trim_start_matches('/');
+        if clean.is_empty()
+            || Path::new(clean).components().any(|comp| {
+                matches!(
+                    comp,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return false;
+        }
+        if spec.editable_files.contains(&clean) {
+            return true;
+        }
+        self.skills
+            .user_dir
+            .and_then(|dir| dir.strip_prefix(spec.dir))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|skills_sub| {
+                clean.starts_with(&format!("{skills_sub}/")) && clean.len() > skills_sub.len() + 1
+            })
+    }
+
     /// Returns home-relative directories that hold this provider's settings or login.
     pub fn private_home_dirs(&self) -> impl Iterator<Item = &'static str> + use<> {
         let settings_dirs: Vec<&str> = self.settings_dirs().collect();
@@ -1559,6 +1591,7 @@ pub struct CliSyncSpec {
 pub struct ConfigRootSpec {
     pub dir: &'static str,
     pub blocked_files: &'static [&'static str],
+    pub editable_files: &'static [&'static str],
     pub write_root: ConfigWriteRoot,
 }
 
@@ -1678,6 +1711,7 @@ pub struct Capabilities {
     pub skill_switches: bool,
     pub mcp_sse: bool,
     pub forbids_supervised_mutating_mcp: bool,
+    pub config_dir_override: bool,
     pub cli_memory: CliMemory,
 }
 
@@ -4008,6 +4042,7 @@ pub(crate) mod tests {
             config_root: Some(ConfigRootSpec {
                 dir: "plain",
                 blocked_files: &[],
+                editable_files: &[],
                 write_root: ConfigWriteRoot::Home,
             }),
             ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR

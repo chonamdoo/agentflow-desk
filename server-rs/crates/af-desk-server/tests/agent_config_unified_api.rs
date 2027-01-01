@@ -2140,6 +2140,13 @@ async fn migrated_agy_config_skills_discovered_editable_and_boundary_enforced() 
         "jetski_state.pbtxt",
         "antigravity_state.pbtxt",
         "antigravity-unified-session",
+        "antigravity-oauth-token",
+        "antigravity-oauth-token-unified",
+        "mcp_oauth_tokens.json",
+        "mcp-oauth-tokens.json",
+        "gemini-credentials.json",
+        "byok-secrets.json",
+        "plugin-secrets.json",
     ];
     for blocked in blocked_agy_files {
         fs::write(legacy_cli_dir.join(blocked), "blocked-value\n").expect("write blocked file");
@@ -2168,9 +2175,57 @@ async fn migrated_agy_config_skills_discovered_editable_and_boundary_enforced() 
     assert!(
         listed_files
             .iter()
+            .any(|f| f["root"] == "agy" && f["path"] == "settings.json" && f["kind"] == "rule"),
+        "agy settings.json must appear in list: {listed_files:?}"
+    );
+    assert!(
+        listed_files
+            .iter()
             .all(|f| !(f["root"] == "agy" && f["path"] == "GEMINI.md")),
         "GEMINI.md must not be listed under root=agy: {listed_files:?}"
     );
+
+    let (st_sess, sess_body) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "role": "worker", "provider": "agy", "cwd": root })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::CREATED, "{sess_body}");
+    let agy_sid = sess_body["session"]["id"].as_str().expect("session id");
+    let (st_loaded, loaded_body) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{agy_sid}/agent-config/loaded"),
+        None,
+    )
+    .await;
+    assert_eq!(st_loaded, StatusCode::OK, "{loaded_body}");
+    let loaded_memory = loaded_body["memory"].as_array().expect("loaded memory");
+    assert!(
+        loaded_memory.iter().all(|m| m["role"] != "settings"),
+        "settings.json must not appear in loaded session memory: {loaded_memory:?}"
+    );
+    let loaded_gemini = loaded_memory
+        .iter()
+        .find(|m| m["name"] == "GEMINI.md")
+        .expect("GEMINI.md must remain in loaded session memory");
+    assert_eq!(loaded_gemini["root"], "home");
+    assert_eq!(loaded_gemini["path"], ".gemini/GEMINI.md");
+    let (st_gget, gget_body) = http_req(
+        port,
+        Method::GET,
+        &format!(
+            "/api/agent-config/file?root={}&path={}",
+            loaded_gemini["root"].as_str().expect("root"),
+            loaded_gemini["path"].as_str().expect("path"),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st_gget, StatusCode::OK, "{gget_body}");
+    assert_eq!(gget_body["absolutePath"], loaded_gemini["absolutePath"]);
 
     let (st_agy_get, agy_get_body) = http_req(
         port,
@@ -2249,14 +2304,14 @@ async fn migrated_agy_config_skills_discovered_editable_and_boundary_enforced() 
         agy_settings_v3
     );
 
-    let unreadable_dir = legacy_cli_dir.join("unreadable-target.json");
+    let unreadable_dir = home.join(".claude").join("unreadable-target.json");
     fs::create_dir_all(&unreadable_dir).expect("create dir target");
     let (st_unreadable, unreadable_body) = http_req(
         port,
         Method::PUT,
         "/api/files",
         Some(json!({
-            "root": "agy",
+            "root": "claude",
             "path": "unreadable-target.json",
             "content": "{\"overwrite\":true}\n",
             "expectedSha256": agy_sha,
@@ -2300,41 +2355,90 @@ async fn migrated_agy_config_skills_discovered_editable_and_boundary_enforced() 
         );
     }
 
+    let unallowlisted_agy_files = [
+        "history.jsonl",
+        "client_storage.json",
+        "brain/state.json",
+        "conversations/conv-1.db",
+        "brand-new-future-token",
+    ];
+    for hidden in unallowlisted_agy_files {
+        let target = legacy_cli_dir.join(hidden);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).expect("create unallowlisted parent");
+        }
+        fs::write(&target, "private-value\n").expect("write unallowlisted file");
+        for (get_url, put_url) in [
+            (
+                format!("/api/agent-config/file?root=agy&path={hidden}"),
+                "/api/agent-config/file",
+            ),
+            (format!("/api/files?root=agy&path={hidden}"), "/api/files"),
+        ] {
+            let (st_uget, uget_body) = http_req(port, Method::GET, &get_url, None).await;
+            assert_eq!(st_uget, StatusCode::FORBIDDEN, "GET {get_url}: {uget_body}");
+            let (st_uput, uput_body) = http_req(
+                port,
+                Method::PUT,
+                put_url,
+                Some(json!({
+                    "root": "agy",
+                    "path": hidden,
+                    "content": "tampered\n",
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_uput,
+                StatusCode::FORBIDDEN,
+                "PUT {put_url} {hidden}: {uput_body}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&target).expect("unallowlisted unchanged"),
+            "private-value\n"
+        );
+    }
+
     for escaped in [
         "escape-link.json",
         "creds-link.json",
+        "skills/escape/new.md",
         "../oauth_creds.json",
         "../google_accounts.json",
         "../GEMINI.md",
         "skills/../../oauth_creds.json",
     ] {
-        let (st_eget, eget_body) = http_req(
-            port,
-            Method::GET,
-            &format!("/api/agent-config/file?root=agy&path={escaped}"),
-            None,
-        )
-        .await;
-        assert!(
-            st_eget == StatusCode::BAD_REQUEST || st_eget == StatusCode::FORBIDDEN,
-            "GET agy {escaped} must be rejected, got {st_eget}: {eget_body}"
-        );
-        let (st_eput, eput_body) = http_req(
-            port,
-            Method::PUT,
-            "/api/agent-config/file",
-            Some(json!({
-                "root": "agy",
-                "path": escaped,
-                "content": "tampered\n",
-            })),
-        )
-        .await;
-        assert!(
-            st_eput == StatusCode::BAD_REQUEST || st_eput == StatusCode::FORBIDDEN,
-            "PUT agy {escaped} must be rejected, got {st_eput}: {eput_body}"
-        );
+        for (get_url, put_url) in [
+            (
+                format!("/api/agent-config/file?root=agy&path={escaped}"),
+                "/api/agent-config/file",
+            ),
+            (format!("/api/files?root=agy&path={escaped}"), "/api/files"),
+        ] {
+            let (st_eget, eget_body) = http_req(port, Method::GET, &get_url, None).await;
+            assert!(
+                st_eget == StatusCode::BAD_REQUEST || st_eget == StatusCode::FORBIDDEN,
+                "GET {get_url} must be rejected, got {st_eget}: {eget_body}"
+            );
+            let (st_eput, eput_body) = http_req(
+                port,
+                Method::PUT,
+                put_url,
+                Some(json!({
+                    "root": "agy",
+                    "path": escaped,
+                    "content": "tampered\n",
+                })),
+            )
+            .await;
+            assert!(
+                st_eput == StatusCode::BAD_REQUEST || st_eput == StatusCode::FORBIDDEN,
+                "PUT {put_url} {escaped} must be rejected, got {st_eput}: {eput_body}"
+            );
+        }
     }
+    assert!(!config_skills.join("escape/new.md").exists());
     assert_eq!(
         fs::read_to_string(&agy_outside_secret).expect("outside secret unchanged"),
         "{\"outside\":true}\n"
