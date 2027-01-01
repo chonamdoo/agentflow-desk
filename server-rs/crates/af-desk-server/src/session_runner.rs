@@ -98,7 +98,8 @@ pub use crate::cli_turn_types::{
     SessionCostTotal, ToolProfile, TurnPermissionPolicy,
 };
 pub use crate::cli_turn_types::{
-    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, UsageSnapshotSink,
+    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, TurnReply,
+    UsageSnapshotSink,
 };
 pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
@@ -16045,13 +16046,14 @@ pub fn spawn_session_turn_with_provenance(
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
+                let reply = output.reply;
                 let (final_text, final_genui_blocks) = resolve_turn_output_with_inline_report(
-                    output.machine_fallback,
+                    reply != TurnReply::Answered,
                     output.parsed.text,
                     genui_blocks,
                     staged_inline_report.take(),
                 );
-                if output.machine_fallback || final_text.trim().is_empty() {
+                if let Some(failure) = reply.failure(&final_text) {
                     if has_one_shot_quotes {
                         let sid_clear = session.id.clone();
                         let _ = run_db(&db, move |d| {
@@ -16143,7 +16145,7 @@ pub fn spawn_session_turn_with_provenance(
                         provider: provider.id(),
                         account_id: resolved_account_id.as_deref(),
                         status: "failed",
-                        error_code: Some("empty_cli_response"),
+                        error_code: Some(failure.code),
                         model_requested: model_requested.as_deref(),
                         model_executed: model_executed.as_deref(),
                         model_observed: observed_for_empty.as_deref(),
@@ -16172,8 +16174,8 @@ pub fn spawn_session_turn_with_provenance(
                         &db,
                         &realtime,
                         &turn,
-                        "empty_cli_response",
-                        "모델이 답변을 반환하지 않았습니다.",
+                        failure.code,
+                        &failure.message,
                         None,
                         files,
                     )
@@ -18366,7 +18368,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             output.parsed.resume_token.as_deref(),
             Some("stream-thread-42")
         );
-        assert!(!output.machine_fallback);
+        assert_eq!(output.reply, super::TurnReply::Answered);
         assert!(
             recorded.iter().any(|s| s.heartbeat && !s.has_output),
             "expected silent alive heartbeat before first stdout line: {recorded:?}"
@@ -18616,7 +18618,7 @@ done
 
         assert_eq!(output.parsed.text, "ACP 응답");
         assert_eq!(output.parsed.resume_token.as_deref(), Some("acp-new-1"));
-        assert!(!output.machine_fallback);
+        assert_eq!(output.reply, super::TurnReply::Answered);
         assert_eq!(output.parsed.tool_events[0]["name"], "Search code");
         assert_eq!(output.parsed.tool_events[0]["detail"], "needle");
         let usage = output.usage.expect("usage");

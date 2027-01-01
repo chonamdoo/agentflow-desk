@@ -27,7 +27,8 @@ use crate::cli_output::{
 };
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
-    ProviderCliOutput, UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
+    ProviderCliOutput, TurnReply, UsageSnapshotSink, pgid_reap_grace_duration,
+    turn_timeout_duration,
 };
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use crate::process_group::is_process_group_alive;
@@ -1428,7 +1429,7 @@ where
                     if !parsed.text.is_empty() {
                         return Ok(ProviderCliOutput {
                             parsed,
-                            machine_fallback: false,
+                            reply: TurnReply::Answered,
                             usage,
                             routing_call: None,
                             observed_account_identity: None,
@@ -1478,11 +1479,12 @@ where
                 if truncated && stream_terminal.saw_json_record {
                     parsed.text = stream_terminal.text.unwrap_or_default();
                 }
-                let machine_fallback =
-                    parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
+                let reply = TurnReply::blank_when(
+                    parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty(),
+                );
                 return Ok(ProviderCliOutput {
                     parsed,
-                    machine_fallback,
+                    reply,
                     usage,
                     routing_call: None,
                     observed_account_identity: None,
@@ -4292,7 +4294,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         let output = run_fake_codex(&body).await.expect("turn succeeds");
         assert_eq!(output.parsed.text, "final answer");
         assert_eq!(output.parsed.resume_token.as_deref(), Some("t-last"));
-        assert!(!output.machine_fallback);
+        assert_eq!(output.reply, TurnReply::Answered);
     }
 
     #[tokio::test]

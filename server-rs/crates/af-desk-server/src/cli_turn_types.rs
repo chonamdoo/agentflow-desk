@@ -203,9 +203,36 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
 pub type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
 pub type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnReply {
+    Answered,
+    Blank,
+    DeniedByUser,
+}
+
+impl TurnReply {
+    pub const fn blank_when(blank: bool) -> Self {
+        if blank { Self::Blank } else { Self::Answered }
+    }
+
+    pub fn failure(self, text: &str) -> Option<CliTurnError> {
+        match self {
+            Self::DeniedByUser => Some(CliTurnError::new(
+                "tool_denied",
+                "명령이 거절되어 멈췄어요.",
+            )),
+            Self::Answered if !text.trim().is_empty() => None,
+            Self::Answered | Self::Blank => Some(CliTurnError::new(
+                "empty_cli_response",
+                "모델이 답변을 반환하지 않았습니다.",
+            )),
+        }
+    }
+}
+
 pub struct ProviderCliOutput {
     pub parsed: ParsedCliOutput,
-    pub machine_fallback: bool,
+    pub reply: TurnReply,
     pub usage: Option<CliUsageSnapshot>,
     pub routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
     pub observed_account_identity: Option<crate::agy_account::AgyAccountIdentity>,

@@ -1285,7 +1285,7 @@ async fn timeout_expires_and_fails_closed_for_both_claude_and_agy_w6() {
 }
 
 #[tokio::test]
-async fn agy_supervised_silent_reject_completes_only_for_explicit_denial() {
+async fn agy_supervised_silent_reject_fails_with_the_reason_and_keeps_the_conversation() {
     for (explicit, invalid_followup) in [(true, false), (false, false), (true, true)] {
         let stage = temp_dir("agy-silent-reject-stage");
         let marker = stage.join("did-write");
@@ -1327,22 +1327,24 @@ async fn agy_supervised_silent_reject_completes_only_for_explicit_denial() {
         }
         let snap = fx.wait_turn_done(&sid).await;
         let wrote = marker.exists();
+        let resume_token = DeskDb::open(&fx.data_dir.join("agentflow.db"), None)
+            .expect("open db")
+            .get_session(&sid)
+            .expect("session")
+            .resume_token;
         fx.finish().await;
         let _ = fs::remove_dir_all(&stage);
         assert!(!wrote, "a rejected write must never execute");
         let turn = &snap["turns"][0];
+        assert_eq!(turn["status"], "failed", "{snap}");
+        assert_eq!(resume_token.as_deref(), Some("agy-g1-1"));
         if explicit && !invalid_followup {
-            assert_eq!(turn["status"], "completed", "{snap}");
-            assert!(turn["error"].is_null(), "{snap}");
-            assert!(
-                snap["items"].as_array().unwrap().iter().any(|row| {
-                    row["item"]["kind"] == "assistant_message"
-                        && row["item"]["text"] == "도구 사용이 거부되어 멈췄습니다."
-                }),
+            assert_eq!(turn["error"]["code"], "tool_denied", "{snap}");
+            assert_eq!(
+                turn["error"]["message"], "명령이 거절되어 멈췄어요.",
                 "{snap}"
             );
         } else {
-            assert_eq!(turn["status"], "failed", "{snap}");
             assert_eq!(turn["error"]["code"], "empty_cli_response", "{snap}");
         }
     }
@@ -1607,7 +1609,8 @@ async fn agy_acp_shows_parallel_approvals_and_answers_each_request_while_progres
         StatusCode::OK
     );
     let snap = fx.wait_turn_done(&sid).await;
-    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert_eq!(snap["turns"][0]["status"], "failed", "{snap}");
+    assert_eq!(snap["turns"][0]["error"]["code"], "tool_denied", "{snap}");
     wait_acp_replies(&stage, &["202:reject-202", "201:allow-201"]).await;
 
     fx.finish().await;
