@@ -232,6 +232,12 @@ const PARENT_SESSION_ENV_KEYS: [&str; 8] = [
     "CODEX_THREAD_ID",
 ];
 
+pub(crate) fn strip_parent_session_env(cmd: &mut Command) {
+    for key in PARENT_SESSION_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+}
+
 fn is_isolated_passthrough_env_key(key: &str) -> bool {
     ISOLATED_PASSTHROUGH_KEYS
         .split_ascii_whitespace()
@@ -539,9 +545,7 @@ impl ProviderCli {
             apply_isolated_env_clear(&mut cmd);
         }
         cmd.env("PATH", &self.path);
-        for key in PARENT_SESSION_ENV_KEYS {
-            cmd.env_remove(key);
-        }
+        strip_parent_session_env(&mut cmd);
         for key in &spec.env_remove {
             cmd.env_remove(key);
         }
@@ -4875,6 +4879,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 std::process::Command::new(std::env::current_exe().expect("test binary"));
             child
                 .args(["--exact", NAME])
+                .env_remove(AFDESK_TEST_ENV_VAR)
+                .env_remove(AFDESK_ISOLATED_BIN_DIR_ENV_VAR)
                 .env(PROBE, "1")
                 .env("CLAUDE_CONFIG_DIR", "/tmp/af-keep-config")
                 .env("ANTHROPIC_BASE_URL", "https://example.invalid");
@@ -4948,6 +4954,59 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             "{stdout}"
         );
         assert!(stdout.contains("CLAUDECODE=__UNSET__\n"), "{stdout}");
+        let mut discovery_cmd = tokio::process::Command::new(&cli.binary);
+        let discovery_env = crate::model_discovery::ChildDiscoveryEnv {
+            path: cli.path.clone(),
+            home: dir.clone(),
+            user: None,
+            extra: BTreeMap::new(),
+            remove: Vec::new(),
+            subscription_only: false,
+            clear_env: false,
+        };
+        crate::model_discovery::apply_child_discovery_env(&mut discovery_cmd, &discovery_env);
+        let out = discovery_cmd.output().await.expect("run discovery probe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for key in STRIPPED {
+            assert!(
+                stdout.contains(&format!("{key}=__UNSET__\n")),
+                "apply_child_discovery_env leaked {key}: {stdout}"
+            );
+        }
+        assert!(
+            stdout.contains("CLAUDE_CONFIG_DIR=/tmp/af-keep-config\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("ANTHROPIC_BASE_URL=https://example.invalid\n"),
+            "{stdout}"
+        );
+        let probe_env = crate::setup_status::SetupProbeEnv::for_isolated_path(
+            dir.clone(),
+            dir.clone(),
+            Duration::from_secs(2),
+        );
+        let run = crate::setup_status::run_cli_command(&cli.binary, &[], &probe_env).await;
+        assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+        for key in STRIPPED {
+            assert!(
+                run.stdout.contains(&format!("{key}=__UNSET__\n")),
+                "run_cli_command leaked {key}: {}",
+                run.stdout
+            );
+        }
+        assert!(
+            run.stdout
+                .contains("CLAUDE_CONFIG_DIR=/tmp/af-keep-config\n"),
+            "{}",
+            run.stdout
+        );
+        assert!(
+            run.stdout
+                .contains("ANTHROPIC_BASE_URL=https://example.invalid\n"),
+            "{}",
+            run.stdout
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1791,6 +1791,7 @@ pub(crate) fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryE
         cmd.env_clear();
     }
     crate::publish_credential::strip_publish_credential_env(cmd);
+    crate::providers::drivers::strip_parent_session_env(cmd);
     cmd.envs(&env.extra);
     crate::git_env::strip_git_env_tokio(cmd);
     for key in &env.remove {

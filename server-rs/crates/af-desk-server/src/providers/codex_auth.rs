@@ -1587,6 +1587,7 @@ async fn run_codex_cli_subcommand(
         apply_isolated_env_clear(&mut cmd);
     }
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    crate::providers::drivers::strip_parent_session_env(&mut cmd);
     cmd.env_remove(crate::config::TOKEN_ENV_VAR);
     let profile_env_key = ProfileDirEnv::CodexHome.env_var_name();
     if !extra_env.contains_key(profile_env_key) {
@@ -1655,6 +1656,7 @@ async fn run_codex_app_server_probe(
         apply_isolated_env_clear(&mut cmd);
     }
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    crate::providers::drivers::strip_parent_session_env(&mut cmd);
     cmd.env_remove(crate::config::TOKEN_ENV_VAR);
     let profile_env_key = ProfileDirEnv::CodexHome.env_var_name();
     if !extra_env.contains_key(profile_env_key) {
@@ -1825,6 +1827,7 @@ async fn run_codex_app_server_logout(
         apply_isolated_env_clear(&mut cmd);
     }
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    crate::providers::drivers::strip_parent_session_env(&mut cmd);
     cmd.env_remove(crate::config::TOKEN_ENV_VAR);
     for key in env_remove {
         cmd.env_remove(key);

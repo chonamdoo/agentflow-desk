@@ -692,6 +692,7 @@ mod auto_mode_fallback {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        crate::providers::drivers::strip_parent_session_env(&mut cmd);
         for key in &account_env.env_remove {
             cmd.env_remove(key);
         }
