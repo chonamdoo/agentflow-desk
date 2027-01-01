@@ -1416,6 +1416,17 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertTrue("room-1" in afterConcurrentLoaded.updatingRoomIds)
         assertTrue("room-1" in afterConcurrentLoaded.stoppingRoomIds)
 
+        val saved = room1.copy(turnSeq = room1.turnSeq + 1, members = listOf("bot-a", "bot-b"), memberCount = 2)
+        val otherDevice = saved.copy(members = saved.members + "bot-c", memberCount = 3)
+        val received = RoomThreadReducer.loaded(afterConcurrentLoaded, otherDevice)
+        val delayed = RoomThreadReducer.updateSucceeded(received, saved)
+        assertEquals(otherDevice.members, delayed.room?.members)
+        assertTrue(delayed.needsMemberRefresh)
+        assertFalse(RoomThreadReducer.loaded(delayed, otherDevice).needsMemberRefresh)
+        assertFalse(delayed.isUpdating)
+        assertTrue(delayed.isStopping)
+        assertEquals("전송 중 새로 입력한 초안", delayed.composerInput)
+
         val afterUpdateDone = RoomThreadReducer.updateSucceeded(afterConcurrentLoaded, room1, roomId = "room-1")
         assertFalse(afterUpdateDone.isUpdating)
         assertTrue(afterUpdateDone.isStopping)

@@ -276,6 +276,8 @@ public struct EditRoomMembersSheetView: View {
     private let allBots: [BotSummary]
     private let isUpdating: Bool
     private let liveRoom: RoomSummary
+    private let saveRevision: Int?
+    private let refreshingMembers: Bool
     private let estopActive: Bool
     private let scope: MobileScope?
     private let errorMessage: String?
@@ -284,9 +286,10 @@ public struct EditRoomMembersSheetView: View {
     @State private var name: String
     @State private var selectedBotIds: [String]
     @State private var selectedMode: RoomMode
-    @State private var expectedTurnSeq: Int
+    @State private var finishingSave = false
     @State private var preservedMemberIds: Set<String>
     @State private var submittedDraft: Draft?
+    @State private var openingSaveRevision: Int?
 
     private struct Draft: Equatable {
         let name: String
@@ -299,20 +302,15 @@ public struct EditRoomMembersSheetView: View {
     }
 
     nonisolated static func changedSinceOpening(_ original: RoomSummary, live: RoomSummary) -> Bool {
-        original.id != live.id || original.turnSeq != live.turnSeq ||
-            original.name != live.name || original.mode != live.mode ||
-            original.coordinatorBotId != live.coordinatorBotId ||
-            initialMemberIds(for: original) != initialMemberIds(for: live)
+        !live.matchesMemberEdit(original)
     }
 
     private var needsRefresh: Bool {
-        Self.changedSinceOpening(room, live: liveRoom) || expectedTurnSeq != liveRoom.turnSeq
+        refreshingMembers || Self.changedSinceOpening(room, live: liveRoom)
     }
 
     nonisolated public static func initialMemberIds(for room: RoomSummary) -> [String] {
-        let raw = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
-        var seen = Set<String>()
-        return raw.filter { !$0.isEmpty && seen.insert($0).inserted }
+        room.editableMemberIds
     }
 
     nonisolated public static func selectableBots(
@@ -328,6 +326,8 @@ public struct EditRoomMembersSheetView: View {
         isUpdating: Bool,
         errorMessage: String? = nil,
         liveRoom: RoomSummary? = nil,
+        saveRevision: Int? = nil,
+        refreshingMembers: Bool = false,
         estopActive: Bool,
         scope: MobileScope?,
         onSave: @escaping (String?, [String], String?, Int) -> Void
@@ -344,7 +344,9 @@ public struct EditRoomMembersSheetView: View {
         self._name = State(initialValue: room.name)
         self._selectedBotIds = State(initialValue: initialMembers)
         self._selectedMode = State(initialValue: room.roomMode)
-        self._expectedTurnSeq = State(initialValue: room.turnSeq)
+        self.saveRevision = saveRevision
+        self._openingSaveRevision = State(initialValue: saveRevision)
+        self.refreshingMembers = refreshingMembers
         self._preservedMemberIds = State(initialValue: Set(initialMembers))
     }
 
@@ -374,7 +376,7 @@ public struct EditRoomMembersSheetView: View {
         MobileBotActionGate.canMutateRoom(scope: scope, estopActive: estopActive)
             && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && selectedBotIds.count >= 2
-            && !isUpdating && !needsRefresh
+            && !isUpdating && !finishingSave && !needsRefresh
     }
 
     public var body: some View {
@@ -398,12 +400,12 @@ public struct EditRoomMembersSheetView: View {
             )
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if !isUpdating && needsRefresh {
+                    if !isUpdating && !finishingSave && submittedDraft == nil && needsRefresh {
                         RefusalNoticeBanner(
                             title: "편집 중 그룹 대화가 바뀌었어요",
                             detail: "입력한 내용은 이 창에 남아 있어요. 필요한 내용을 복사한 뒤 닫고 다시 열어 최신 내용을 확인해 주세요."
                         )
-                    } else if let errorMessage {
+                    } else if let errorMessage, saveRevision == nil || saveRevision != openingSaveRevision {
                         RefusalNoticeBanner(title: "그룹 대화를 저장하지 못했어요", detail: errorMessage)
                     }
                     Text("그룹 이름")
@@ -481,7 +483,7 @@ public struct EditRoomMembersSheetView: View {
                         name.trimmingCharacters(in: .whitespacesAndNewlines),
                         selectedBotIds,
                         selectedMode.rawValue,
-                        expectedTurnSeq
+                        room.turnSeq
                     )
                 } label: {
                     Text(isUpdating ? "저장 중…" : "구성원 저장")
@@ -498,15 +500,22 @@ public struct EditRoomMembersSheetView: View {
         }
         .background(palette.sheetBg.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
+        .onChange(of: saveRevision) { _, _ in
+            finishSubmittedEdit()
+        }
         .onChange(of: isUpdating) { wasUpdating, nowUpdating in
-            if let submitted = submittedDraft, wasUpdating && !nowUpdating {
-                submittedDraft = nil
-                if errorMessage == nil && submitted == currentDraft {
-                    dismiss()
-                }
-            }
+            if saveRevision == nil && wasUpdating && !nowUpdating { finishSubmittedEdit() }
         }
         .presentationDragIndicator(.hidden)
+    }
+
+    private func finishSubmittedEdit() {
+        guard let submitted = submittedDraft else { return }
+        submittedDraft = nil
+        if errorMessage == nil && submitted == currentDraft {
+            finishingSave = true
+            dismiss()
+        }
     }
 
     private func toggleSelection(_ botId: String) {
@@ -541,7 +550,6 @@ public struct RoomDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
-    @State private var editSheetPresented = false
     @State private var editSheetDraftRoom: RoomSummary?
     @State private var choosingMaterial = false
     @State private var scrollToEnd = ScrollToEndTracker()
@@ -656,6 +664,13 @@ public struct RoomDetailView: View {
         }
     }
 
+    private func presentMemberEditor() {
+        guard let currentRoom = store.state.room, currentRoom.id == roomId, canMutate else { return }
+        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
+        editSheetDraftRoom = currentRoom
+        if store.state.needsMemberRefresh { store.send(.refresh) }
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
@@ -698,8 +713,7 @@ public struct RoomDetailView: View {
                         accessibilityLabel: UserFacingCopy.editRoomMembersTitle,
                         accessibilityIdentifier: "room-edit-members-button"
                     ) {
-                        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
-                        editSheetPresented = true
+                        presentMemberEditor()
                     }
                 } else {
                     Color.clear.frame(width: 44, height: 44)
@@ -1053,10 +1067,7 @@ public struct RoomDetailView: View {
             } else if canMutate, room != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(UserFacingCopy.editRoomMembersTitle) {
-                        guard let currentRoom = room else { return }
-                        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
-                        editSheetDraftRoom = currentRoom
-                        editSheetPresented = true
+                        presentMemberEditor()
                     }
                     .accessibilityIdentifier("room-edit-members-button")
                 }
@@ -1067,38 +1078,28 @@ public struct RoomDetailView: View {
             composerBar(room: room, candidates: candidates, palette: palette)
         }
         .sheet(
-            isPresented: $editSheetPresented,
-            onDismiss: {
-                editSheetDraftRoom = nil
-                sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)")
-            }
-        ) {
-            if let draftRoom = editSheetDraftRoom ?? room {
-                EditRoomMembersSheetView(
-                    room: draftRoom,
-                    allBots: allBots,
-                    isUpdating: state.isUpdatingMembers,
-                    errorMessage: state.errorMessage,
-                    liveRoom: room,
-                    estopActive: estopActive,
-                    scope: requiresRepair ? nil : sessionScope
-                ) { nextName, nextBotIds, nextMode, expectedTurnSeq in
-                    store.send(
-                        .updateMembers(
-                            name: nextName,
-                            botIds: nextBotIds,
-                            mode: nextMode,
-                            expectedTurnSeq: expectedTurnSeq
-                        )
-                    )
-                }
-                .onDisappear { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
+            item: $editSheetDraftRoom,
+            onDismiss: { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
+        ) { draftRoom in
+            EditRoomMembersSheetView(
+                room: draftRoom,
+                allBots: allBots,
+                isUpdating: state.isUpdatingMembers,
+                errorMessage: state.memberSaveError,
+                liveRoom: room,
+                saveRevision: state.memberSaveRevision,
+                refreshingMembers: state.needsMemberRefresh || room?.id != draftRoom.id,
+                estopActive: estopActive,
+                scope: requiresRepair ? nil : sessionScope
+            ) { nextName, nextBotIds, nextMode, _ in
+                store.send(.updateMembers(name: nextName, botIds: nextBotIds, mode: nextMode, source: draftRoom))
             }
         }
         .onAppear {
             store.send(.open(roomId: roomId))
         }
         .onChange(of: store.state.roomId) { previous, current in
+            if current != roomId { editSheetDraftRoom = nil }
             if previous == roomId, current == nil {
                 store.send(.open(roomId: roomId))
             }
@@ -1827,10 +1828,7 @@ public struct RoomDetailView: View {
                         id: "room-edit-members-button",
                         title: UserFacingCopy.editRoomMembersTitle,
                         systemImage: "person.2",
-                        action: {
-                            guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
-                            editSheetPresented = true
-                        }
+                        action: { presentMemberEditor() }
                     )
                 )
             }

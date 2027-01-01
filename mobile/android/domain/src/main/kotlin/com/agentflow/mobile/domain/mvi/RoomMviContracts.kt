@@ -76,6 +76,8 @@ data class RoomThreadUiState(
     val memberSaveRevision: Long = 0,
     val memberSaveError: String? = null,
     val conflictingTurnSeq: Int? = null,
+    val memberReadRevision: Long = 0,
+    val needsMemberRefresh: Boolean = false,
     val isStopping: Boolean = false,
     val isCreating: Boolean = false,
     val composerInput: String = "",
@@ -226,6 +228,8 @@ object RoomThreadReducer {
         return state.copy(
             roomId = room.roomId,
             room = room.copy(messages = mergedMessages),
+            memberReadRevision = state.memberReadRevision + 1,
+            needsMemberRefresh = false,
             isLoading = false,
             isUpdating = room.roomId in state.updatingRoomIds,
             isStopping = room.roomId in state.stoppingRoomIds,
@@ -302,6 +306,7 @@ object RoomThreadReducer {
         if (roomId != null && state.roomId != roomId) return state
         return state.copy(
             isLoading = false,
+            memberReadRevision = state.memberReadRevision + 1,
             errorMessage = message,
             isAccessForbidden = state.isAccessForbidden || isAccessForbidden,
             isConnectionLost = isConnectionLost,
@@ -695,10 +700,13 @@ object RoomThreadReducer {
                 isUpdating = state.roomId in nextUpdatingIds,
             )
         }
-        val latest = state.room?.takeIf {
-            it.roomId == roomId && it.turnSeq > updatedRoom.turnSeq
-        } ?: updatedRoom
+        val current = state.room?.takeIf { it.roomId == roomId }
+        val ambiguous = current != null && current.turnSeq == updatedRoom.turnSeq &&
+            current.editSource() != updatedRoom.editSource()
+        val latest = current?.takeIf { ambiguous || it.turnSeq > updatedRoom.turnSeq } ?: updatedRoom
         return loaded(state.copy(updatingRoomIds = nextUpdatingIds), latest).copy(
+            memberReadRevision = state.memberReadRevision,
+            needsMemberRefresh = ambiguous,
             memberSaveRevision = state.memberSaveRevision + 1,
             memberSaveError = null,
             conflictingTurnSeq = null,

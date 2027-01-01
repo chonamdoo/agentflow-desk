@@ -953,6 +953,7 @@ public final class AppStores {
         let botsStore = self.bots
         let roomRepo = container.liveRepository()
         var deliveryChanges: [String: Int] = [:]
+        var memberRequests: [String: UUID] = [:]
         let roomReads = RoomReadOrder()
         self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, send in
             let scope = HostScope(currentHost)
@@ -1200,6 +1201,11 @@ public final class AppStores {
                         dispatch(.ownerCardCommitFailed(cardId: cardId, message: Self.roomErrorMessage(error), roomId: roomId))
                     }
                 case .patchRoom(let roomId, let name, let botIds, let mode, let turnSeq, let coordinatorBotId):
+                    let request = UUID()
+                    memberRequests[roomId] = request
+                    defer {
+                        if memberRequests[roomId] == request { memberRequests.removeValue(forKey: roomId) }
+                    }
                     do {
                         let room = try await botRepo.updateRoom(
                             roomId: roomId,
@@ -1210,11 +1216,19 @@ public final class AppStores {
                             coordinatorBotId: coordinatorBotId,
                             turnSeq: turnSeq
                         )
+                        guard scope.isCurrent, connection == selfRoomConnection.current, memberRequests[roomId] == request else { return }
+                        deliveryChanges[roomId, default: 0] += 1
                         dispatch(.roomUpdated(room, roomId: roomId))
-                        updateRoomList(room)
+                        if let latest = roomReads.store?.state.room, latest.id == roomId {
+                            updateRoomList(latest)
+                        } else {
+                            updateRoomList(room)
+                        }
                     } catch {
+                        guard scope.isCurrent, connection == selfRoomConnection.current, memberRequests[roomId] == request else { return }
                         notifyIfUnauthorized(error)
-                        dispatch(.updateFailed(Self.errorMessage(error), roomId: roomId))
+                        let conflict = Self.refusal(error).code == "turn_seq_conflict"
+                        dispatch(.updateFailed(Self.roomErrorMessage(error), roomId: roomId, conflict: conflict))
                     }
                 }
             }

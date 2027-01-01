@@ -564,8 +564,9 @@ class NaraProjectsAndBotsTest {
         compose.runOnIdle { assertTrue(thread.isUpdating) }
         val updated = room.copy(name = "다른 이름", turnSeq = 2, members = room.members + "cron-13", memberCount = 13)
         compose.runOnIdle {
-            val rejected = RoomThreadReducer.updateFailed(thread, "다른 기기에서 먼저 변경했어요")
-            thread = RoomThreadReducer.loaded(rejected, updated)
+            thread = RoomThreadReducer.updateFailed(thread, "다른 기기에서 먼저 변경했어요", conflictingTurnSeq = room.turnSeq)
+            thread = RoomThreadReducer.loadFailed(thread, "다시 확인해 주세요")
+            thread = RoomThreadReducer.editInput(thread, "전송 전 초안")
         }
         compose.runOnIdle { assertEquals("다른 기기에서 먼저 변경했어요", thread.memberSaveError) }
         compose.onNodeWithText("그룹 대화를 저장하지 못했어요").assertExists().assertIsDisplayed()
@@ -577,6 +578,8 @@ class NaraProjectsAndBotsTest {
             compose.onNodeWithContentDescription("멤버 편집").performSemanticsAction(SemanticsActions.OnClick)
         }
         reopen()
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+        compose.runOnIdle { thread = RoomThreadReducer.loaded(thread, updated) }
         compose.onNodeWithText("참여 봇 선택 (13명 선택됨 · 최소 2명)").assertExists()
         compose.onNode(hasText("cron-13") and hasAnyAncestor(hasTestTag("nara-part-sheet"))).assertExists()
         draft.performTextReplacement("이름 초안")

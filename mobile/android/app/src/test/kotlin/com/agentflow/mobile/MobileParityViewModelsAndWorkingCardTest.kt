@@ -607,6 +607,7 @@ class MobileParityViewModelsAndWorkingCardTest {
                 return Result.success(
                     initialRoom.copy(
                         roomId = roomId,
+                        turnSeq = turnSeq + 1,
                         name = name ?: initialRoom.name,
                         members = botIds ?: initialRoom.members,
                         memberCount = botIds?.size ?: initialRoom.memberCount,

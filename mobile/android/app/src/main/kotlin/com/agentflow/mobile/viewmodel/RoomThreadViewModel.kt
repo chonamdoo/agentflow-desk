@@ -219,7 +219,7 @@ class RoomThreadViewModel @Inject constructor(
     fun refresh() {
         val current = mutableState.value
         val roomId = current.roomId ?: return
-        if (current.errorMessage != null || current.isConnectionLost) {
+        if (current.errorMessage != null || current.isConnectionLost || current.needsMemberRefresh || current.conflictingTurnSeq != null) {
             mutableState.value = current.copy(isLoading = true)
         }
         openRoom(roomId, current.room)
@@ -612,7 +612,7 @@ class RoomThreadViewModel @Inject constructor(
         val roomId = edit.source.roomId
         if (current.roomId != roomId || current.room?.roomId != roomId) return
         if (roomId in current.updatingRoomIds || current.isUpdating) return
-        if (current.room?.editSource() != edit.source || edit.source.turnSeq == current.conflictingTurnSeq) {
+        if (current.needsMemberRefresh || current.room?.editSource() != edit.source || edit.source.turnSeq == current.conflictingTurnSeq) {
             mutableState.value = RoomThreadReducer.updateFailed(
                 current,
                 RoomEditConflict().message.orEmpty(),
@@ -638,7 +638,9 @@ class RoomThreadViewModel @Inject constructor(
             )
                 .onSuccess { updated ->
                     if (connection != activeConnection) return@launch
+                    deliveryRevision++
                     mutableState.value = RoomThreadReducer.updateSucceeded(mutableState.value, updated, roomId = roomId)
+                    if (mutableState.value.roomId == roomId && mutableState.value.needsMemberRefresh) refresh()
                     mutatedChannel.trySend(roomId)
                     messageChannel.trySend("그룹 대화 멤버를 업데이트했습니다")
                 }

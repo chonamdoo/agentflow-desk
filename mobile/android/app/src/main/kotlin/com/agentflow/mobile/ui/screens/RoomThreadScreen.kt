@@ -268,12 +268,14 @@ fun RoomThreadScreen(
     val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
     val connectionLost = state.isConnectionLost || HomeBriefingHelpers.isConnectivityError(state.errorMessage)
     var showEditMembersSheet by remember(state.roomId) { mutableStateOf(false) }
-    var reopenAfterRefresh by remember(state.roomId) { mutableStateOf(false) }
-    val waitingForGroup = room != null && room.turnSeq == state.conflictingTurnSeq
-    LaunchedEffect(reopenAfterRefresh, waitingForGroup, state.isLoading, canMutate, authExpired) {
-        if (reopenAfterRefresh && !state.isLoading) {
-            reopenAfterRefresh = false
-            if (!waitingForGroup && canMutate && !authExpired) showEditMembersSheet = true
+    var reopenAfterRead by remember(state.roomId) { mutableStateOf<Long?>(null) }
+    val waitingForGroup = state.needsMemberRefresh || (room != null && room.turnSeq == state.conflictingTurnSeq)
+    val mayReopen = canMutate && !authExpired && !state.isAccessForbidden
+    LaunchedEffect(reopenAfterRead, state.memberReadRevision, waitingForGroup, mayReopen) {
+        val pending = reopenAfterRead ?: return@LaunchedEffect
+        if (!mayReopen || state.memberReadRevision != pending) {
+            reopenAfterRead = null
+            if (mayReopen && !waitingForGroup && room != null) showEditMembersSheet = true
         }
     }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
@@ -481,7 +483,7 @@ fun RoomThreadScreen(
                                 icon = DsIcons.EditNote,
                                 onClick = {
                                     if (waitingForGroup) {
-                                        reopenAfterRefresh = true
+                                        reopenAfterRead = state.memberReadRevision
                                         if (!state.isLoading) onRetry()
                                     } else {
                                         showEditMembersSheet = true
@@ -2038,7 +2040,7 @@ fun CreateRoomSheet(
             onApplyPreset = { preset ->
                 roomName = preset.title
                 selectedMode = preset.mode
-                if (ordered.size < 2) {
+                if (!authExpired && ordered.size < 2) {
                     selectedBotIds = eligibleBots.take(4).map { it.botId }.toSet()
                 }
             },
