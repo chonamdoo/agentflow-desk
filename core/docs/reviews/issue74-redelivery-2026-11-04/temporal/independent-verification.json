@@ -1,0 +1,18 @@
+[
+  {
+    "case": "normal",
+    "actual_activity_attempts": 1,
+    "takeover_effects_for_one_logical_command": 1,
+    "same_command_and_activity": true,
+    "history_workflow_completed": true,
+    "redelivery_safe": true
+  },
+  {
+    "case": "ack-lost",
+    "actual_activity_attempts": 2,
+    "takeover_effects_for_one_logical_command": 2,
+    "same_command_and_activity": true,
+    "history_workflow_completed": true,
+    "redelivery_safe": false
+  }
+]

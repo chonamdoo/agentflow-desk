@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-flow.invalid/compositions/_schema.json",
+  "title": "agent-flow composition graph (editor aid)",
+  "description": "Structural shape of assets/compositions/<id>/<version>.yaml, for editor completion and early feedback only. NOT authoritative: YAML is the source of truth and `af decl check composition` (the controller's V-rules) decides. It closes the keys, node kinds and enums the loader (V01/V02) closes; it cannot express reachability, route keys against kinds, dominance, the DAG, fuel or any other cross-reference rule (V03-V12, V14, V19-V21). A file this schema accepts can still be rejected by the controller.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "version", "kind", "entry", "nodes"],
+  "oneOf": [
+    {"required": ["routes"], "not": {"required": ["edges"]}},
+    {"required": ["edges"], "not": {"required": ["routes"]}}
+  ],
+  "properties": {
+    "id": {"type": "string", "minLength": 1},
+    "version": {"type": "integer", "minimum": 1},
+    "kind": {"enum": ["graph", "subgraph"]},
+    "description": {},
+    "entry": {"type": "string", "minLength": 1},
+    "exits": {},
+    "scope": {"enum": ["run", "task"]},
+    "params": {},
+    "policy": {},
+    "requires_profile": {},
+    "nodes": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-z0-9_]{1,64}$"},
+      "additionalProperties": {"$ref": "#/$defs/node"}
+    },
+    "routes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {"type": "string"}
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "key", "to"],
+        "properties": {
+          "from": {"type": "string", "minLength": 1},
+          "key": {"type": "string", "minLength": 1},
+          "to": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"required": ["scope"], "properties": {"scope": {"const": "task"}}},
+      "then": {"properties": {"kind": {"const": "subgraph"}}}
+    }
+  ],
+  "$defs": {
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "spec", "plan", "agent_step", "test_first", "contract", "findings",
+            "verify", "review", "spec_check", "approval", "fan_out", "integrate",
+            "ci_watch", "exec", "subgraph", "exit", "done"
+          ]
+        },
+        "scope": {"enum": ["run", "task"]},
+        "phase": {"type": "string", "minLength": 1},
+        "collector": {"type": "boolean"},
+        "rounds_max": {
+          "description": "a policy key (e.g. policy.review_rounds_max) or a non-negative integer",
+          "oneOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]
+        },
+        "requires": {},
+        "max_tasks": {},
+        "workspace": {},
+        "prompt_ref": {},
+        "skills": {},
+        "min_approvals": {},
+        "disposition": {"enum": ["pr", "report"]},
+        "display": {},
+        "authorized_by_allowed": {},
+        "ci": {},
+        "each": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["subgraph"],
+          "properties": {
+            "subgraph": {"type": "string", "pattern": "^[a-z0-9-]{1,64}@[1-9][0-9]*$"}
+          }
+        },
+        "name": {"type": "string", "pattern": "^[a-z0-9_]{1,64}$"}
+      },
+      "allOf": [
+        {"if": {"required": ["max_tasks"]}, "then": {"properties": {"kind": {"const": "plan"}}}},
+        {"if": {"required": ["workspace"]}, "then": {"properties": {"kind": {"const": "agent_step"}}}},
+        {"if": {"required": ["prompt_ref"]}, "then": {"properties": {"kind": {"const": "agent_step"}}}},
+        {"if": {"required": ["skills"]}, "then": {"properties": {"kind": {"enum": ["agent_step", "review"]}}}},
+        {"if": {"required": ["min_approvals"]}, "then": {"properties": {"kind": {"const": "review"}}}},
+        {"if": {"required": ["disposition"]}, "then": {"properties": {"kind": {"const": "done"}}}},
+        {"if": {"required": ["display"]}, "then": {"properties": {"kind": {"const": "approval"}}}},
+        {"if": {"required": ["authorized_by_allowed"]}, "then": {"properties": {"kind": {"const": "approval"}}}},
+        {"if": {"required": ["ci"]}, "then": {"properties": {"kind": {"const": "approval"}}}},
+        {"if": {"required": ["each"]}, "then": {"properties": {"kind": {"const": "fan_out"}}}},
+        {"if": {"required": ["name"]}, "then": {"properties": {"kind": {"const": "exit"}}}}
+      ]
+    }
+  }
+}

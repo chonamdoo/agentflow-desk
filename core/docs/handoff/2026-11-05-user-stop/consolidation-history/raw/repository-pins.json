@@ -1,0 +1,14 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "remote_main": "76653a015ca33abbc706f0d6d2e417d46ed17531",
+  "local_main": "7749d61b305348ef307a2141529e38d4bcc1f534",
+  "current_worktree": "/workspace/agentFlow-release-validation",
+  "frozen": "4cb0eb9985d099eadcead62c6ab3f11fea13560c",
+  "v1_reference_only": "chonamdoo/agent-flow@b421c9771eabb24482b78865cba163c17a382318",
+  "user_timezone": "Asia/Seoul",
+  "user_date": "2026-11-05",
+  "target_master_issue": 12,
+  "review_local_main": "7749d61b305348ef307a2141529e38d4bcc1f534",
+  "current_local_main": "5bec86b17bf907d62c7fe8b960ab5f7d614ac8fd",
+  "verified_post_review_delta": "4901bae install warning/schema guard only; same 51 receipt guards pass"
+}

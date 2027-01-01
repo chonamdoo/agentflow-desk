@@ -1,0 +1,13 @@
+{
+ "_about": "The generic script shape with an integer exit code (rule 1: `exit_source: payload`).",
+ "payload": {
+  "event": "post_tool",
+  "tool_name": "bash",
+  "cwd": "${CWD}",
+  "tool_input": {
+   "command": "${COMMAND}"
+  },
+  "stdout": "${STDOUT}",
+  "exit_code": 7
+ }
+}

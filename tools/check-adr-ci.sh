@@ -950,6 +950,13 @@ run_stage_2() {
   run_lint_diff_in_session "${lint_args[@]}"
 }
 
+run_rustfmt_check() {
+  case "$1" in
+    "$REPO_ROOT"/core/*) (cd "$REPO_ROOT/core" && env -u RUSTUP_TOOLCHAIN rustfmt --edition 2024 --check < "$1") ;;
+    *) rustfmt --edition 2024 --check < "$1" ;;
+  esac
+}
+
 run_stage_3() {
   local merge_base
   merge_base="$(git -C "$REPO_ROOT" -c core.quotepath=false merge-base "$BASE_REF" HEAD)"
@@ -963,6 +970,8 @@ run_stage_3() {
   local rel_path
   while IFS= read -r rel_path; do
     case "$rel_path" in
+      core/crates/*.rs) changed_rs+=("$REPO_ROOT/$rel_path") ;;
+      core/*) ;;
       *.rs)
         if [ -f "$REPO_ROOT/$rel_path" ]; then
           changed_rs+=("$REPO_ROOT/$rel_path")
@@ -979,7 +988,7 @@ EOF
     local fmt_out
     for rs_file in "${changed_rs[@]}"; do
       fmt_out=""
-      if ! fmt_out="$(rustfmt --edition 2024 --check < "$rs_file")"; then
+      if ! fmt_out="$(run_rustfmt_check "$rs_file")"; then
         rustfmt_failed=1
       fi
       if [ -n "$fmt_out" ]; then
@@ -1000,7 +1009,17 @@ desk_server_test() {
   cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$DESK_SERVER_PKG" "${DESK_SERVER_TEST_FEATURES[@]}" "$@"
 }
 
+core_changed_since_base() {
+  local merge_base
+  merge_base="$(git -C "$REPO_ROOT" merge-base "$BASE_REF" HEAD)" || return 0
+  ! git -C "$REPO_ROOT" diff --quiet "$merge_base" -- core/Cargo.toml core/Cargo.lock core/rust-toolchain.toml core/crates core/assets
+}
+
 run_stage_4() {
+  if core_changed_since_base; then
+    (cd "$REPO_ROOT/core" && env -u RUSTUP_TOOLCHAIN cargo clippy --workspace --all-targets --locked -- -D warnings)
+    (cd "$REPO_ROOT/core" && env -u RUSTUP_TOOLCHAIN cargo clippy -p af-cli --all-targets --locked --features test-seams -- -D warnings)
+  fi
   cargo clippy --manifest-path "$SERVER_MANIFEST" --workspace --tests --features "$DESK_SERVER_PKG/test-support" -- -D warnings
 }
 
@@ -1123,7 +1142,7 @@ stage10_is_dev_python_file() {
 check_stage10_dev_python_files() {
   local tracked_py_files py_file
   local unlisted_py_files="" missing_py_files=""
-  tracked_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
+  tracked_py_files="$(git -C "$REPO_ROOT" ls-files '*.py' ':!core/')"
   while IFS= read -r py_file; do
     if [ -n "$py_file" ] && ! stage10_is_dev_python_file "$py_file"; then
       unlisted_py_files="${unlisted_py_files}${py_file}"$'\n'

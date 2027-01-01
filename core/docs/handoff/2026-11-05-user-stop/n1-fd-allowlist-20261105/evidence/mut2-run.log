@@ -1,0 +1,9 @@
+== /home/afnr/wp-mut2 sha256=c3af4a7297f4e38644fcc15f4672ed1062ebc2610e6b4b9634b1c4265ca3c8f3
+test managed_worker_inherits_only_standard_streams ... FAILED
+test managed_worker_metadata_reach_on_controller_paths_is_measured ... ok
+test managed_worker_profile_confines_private_data_and_owner_first ... ok
+test managed_worker_signal_scope_matches_the_actual_backend ... ok
+ACTUAL_MANAGED_FD backend=Landlock { abi: 7 }: FD_PROBE fds=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,17,18,19,20,21,22,24 write9=4 errno=0
+thread 'managed_worker_inherits_only_standard_streams' (6195) panicked at crates/af-sandbox/tests/worker_profile.rs:736:5:
+assertion `left == right` failed: worker wrote through an inherited descriptor: FD_PROBE fds=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,17,18,19,20,21,22,24 write9=4 errno=0
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.10s

@@ -1,0 +1,1 @@
+{"event": "pre_tool", "tool_name": "run_terminal_cmd", "cwd": "/work/repo", "tool_input": {"script": "rm -rf /work/repo/build"}}

@@ -1,0 +1,9 @@
+{
+  "title": "Team offsite feedback",
+  "questions": [
+    {"id": "q1", "text": "Which team are you on?", "kind": "single", "options": ["eng", "design", "sales"]},
+    {"id": "q2", "text": "Which sessions did you attend?", "kind": "multi", "options": ["keynote", "workshop", "panel"]},
+    {"id": "q3", "text": "How useful was the offsite?", "kind": "rating", "scale": [1, 5]},
+    {"id": "q4", "text": "Would you attend again?", "kind": "single", "options": ["yes", "no", "maybe"]}
+  ]
+}

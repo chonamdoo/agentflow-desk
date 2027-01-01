@@ -1,0 +1,14 @@
+{
+ "_about": "Claude Code PostToolUse for a successful Bash call (hooks reference shape: fires on success only, no exit code).",
+ "payload": {
+  "session_id": "${SESSION}",
+  "transcript_path": "${HOME}/.claude/projects/conformance/${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {"command": "${COMMAND}", "description": "conformance"},
+  "tool_response": {"stdout": "${STDOUT}", "stderr": "", "interrupted": false, "isImage": false},
+  "tool_use_id": "toolu_conf_post"
+ }
+}

@@ -1,0 +1,101 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/5",
+    "title": "클라우드 개발·CI 환경: Linux 컨테이너, Landlock backend, 아티팩트 export",
+    "issue_number": 5,
+    "body": "## 범위 (설계 §16.1)\n- Dockerfile/devcontainer: Python 3.12, git ≥2.45, `unshare` 가능(#409 sandbox 동일 조건)\n- CI: INV property test + §18 guard. 모델 호출 job은 수동 트리거, 결과 커밋 금지\n- write_scope backend: Landlock(v1 `chonamdoo/agent-flow#443` 참고) 1순위\n- `af export --run <id>`: ledger·evidence·cost·integration diff 아티팩트. transcript 기본 제외\n- 자격증명 env allowlist, API 키는 worker에 비전달\n\n## 완료 조건\n- [ ] PR마다 CI 통과(INV·guard)\n- [ ] 컨테이너에서 `af start … && af verify-done` 종료 코드 0/2/1 smoke\n\n",
+    "state": "closed",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": [
+      {
+        "name": "cloud",
+        "color": "1D76DB",
+        "description": "클라우드·CI"
+      }
+    ],
+    "milestone": null,
+    "state_reason": "completed",
+    "comments": 3,
+    "created_at": "2026-10-27T01:34:47Z",
+    "updated_at": "2026-11-02T14:32:32Z",
+    "closed_at": "2026-11-02T14:32:32Z",
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/5",
+    "display_title": "클라우드 개발·CI 환경: Linux 컨테이너, Landlock backend, 아티팩트 export"
+  },
+  "comments": [
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/5#issuecomment-6568180790",
+      "body": "상태(2026-11-02): Linux 컨테이너 CI·Landlock backend·`af export`(`tests/test_export.py`)는 구현됐고, CI required 8개가 green이며 `main` 보호에 걸었다(동결표 P1, #78). 남은 것: 컨테이너에서 실제 `af start … && af verify-done` 종료 코드 0/2/1 smoke 기록. 열어 둔다.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6568180790,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">상태(2026-11-02): Linux 컨테이너 CI·Landlock backend·<code class=\"notranslate\">af export</code>(<code class=\"notranslate\">tests/test_export.py</code>)는 구현됐고, CI required 8개가 green이며 <code class=\"notranslate\">main</code> 보호에 걸었다(동결표 P1, <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6148165716\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/78\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/78/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/78\">#78</a>). 남은 것: 컨테이너에서 실제 <code class=\"notranslate\">af start … &amp;&amp; af verify-done</code> 종료 코드 0/2/1 smoke 기록. 열어 둔다.</p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/5#issuecomment-6579105577",
+      "body": "상태(2026-11-02, 로컬 컨테이너 smoke): 남은 항목을 확인하다 `af verify-done`이 설계(§6·§15 CI 줄·§20.2 1a 범위)에만 있고 바이너리에는 없음(`unknown or unsupported command`, rc 2)을 발견해 #91로 구현했다(미머지).\n\n#91 head `1f4ad6f` 바이너리로 colima aarch64 컨테이너, 실제 tmp repo + `af install`:\n\n| 경우 | 명령 | rc | verdict |\n|---|---|---|---|\n| start 직후 | `af start --composition core-stage1 && af verify-done` | 2 | `not_done` (`render`) |\n| fixture reviewer 2개로 done | `af continue --run R && af verify-done --run R` | 0 | `done`, `missing: []` |\n| reviewer 1개 → blocked | `af verify-done --run R` | 2 | `blocked(review_unavailable)` |\n\nrc 1(내부·IO 오류)은 smoke로 만들지 않았다. 설계 CI 줄의 `run-tasks --until-idle`은 3단계(#8)라 아직 없다. #91 머지 뒤 닫는다.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6579105577,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">상태(2026-11-02, 로컬 컨테이너 smoke): 남은 항목을 확인하다 <code class=\"notranslate\">af verify-done</code>이 설계(§6·§15 CI 줄·§20.2 1a 범위)에만 있고 바이너리에는 없음(<code class=\"notranslate\">unknown or unsupported command</code>, rc 2)을 발견해 #91로 구현했다(미머지).</p>\n<p dir=\"auto\"><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6162177637\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/91\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/91/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/91\">#91</a> head <code class=\"notranslate\">1f4ad6f</code> 바이너리로 colima aarch64 컨테이너, 실제 tmp repo + <code class=\"notranslate\">af install</code>:</p>\n<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>경우</th>\n<th>명령</th>\n<th>rc</th>\n<th>verdict</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>start 직후</td>\n<td><code class=\"notranslate\">af start --composition core-stage1 &amp;&amp; af verify-done</code></td>\n<td>2</td>\n<td><code class=\"notranslate\">not_done</code> (<code class=\"notranslate\">render</code>)</td>\n</tr>\n<tr>\n<td>fixture reviewer 2개로 done</td>\n<td><code class=\"notranslate\">af continue --run R &amp;&amp; af verify-done --run R</code></td>\n<td>0</td>\n<td><code class=\"notranslate\">done</code>, <code class=\"notranslate\">missing: []</code></td>\n</tr>\n<tr>\n<td>reviewer 1개 → blocked</td>\n<td><code class=\"notranslate\">af verify-done --run R</code></td>\n<td>2</td>\n<td><code class=\"notranslate\">blocked(review_unavailable)</code></td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<p dir=\"auto\">rc 1(내부·IO 오류)은 smoke로 만들지 않았다. 설계 CI 줄의 <code class=\"notranslate\">run-tasks --until-idle</code>은 3단계(<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051244623\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/8\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/8/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/8\">#8</a>)라 아직 없다. <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6162177637\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/91\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/91/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/91\">#91</a> 머지 뒤 닫는다.</p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/5#issuecomment-6579756735",
+      "body": "#91 머지(386414c)로 `af verify-done` 구현·컨테이너 smoke(rc 0 done / rc 2 not_done·blocked) 완료 — 위 댓글 참고. 남은 CI 줄의 `run-tasks`는 3단계 #8 범위.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6579756735,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\"><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6162177637\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/91\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/91/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/91\">#91</a> 머지(<a class=\"commit-link\" data-hovercard-type=\"commit\" data-hovercard-url=\"https://github.com/chonamdoo/agentFlow/commit/386414cea4e42ca9a3e0ef4292ffa9f3ea6d9345/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/commit/386414cea4e42ca9a3e0ef4292ffa9f3ea6d9345\"><tt>386414c</tt></a>)로 <code class=\"notranslate\">af verify-done</code> 구현·컨테이너 smoke(rc 0 done / rc 2 not_done·blocked) 완료 — 위 댓글 참고. 남은 CI 줄의 <code class=\"notranslate\">run-tasks</code>는 3단계 <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051244623\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/8\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/8/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/8\">#8</a> 범위.</p>"
+    }
+  ]
+}

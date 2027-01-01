@@ -1,0 +1,1 @@
+{"event": "post_tool", "tool_name": "shell", "cwd": "/work/repo", "tool_input": {"cmd": "pytest -q tests"}, "exit_code": 7}

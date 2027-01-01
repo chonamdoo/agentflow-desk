@@ -1,0 +1,19 @@
+[package]
+name = "af-decl"
+description = "Declaration files: strict YAML/JSON loader, profile/team/skills/stacks schemas and the staging store (design §6 G-P15, §7.1, §16)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+af-core.workspace = true
+rustix = { workspace = true, features = ["std", "fs"] }
+serde_json = { workspace = true, features = ["std"] }
+yaml-rust2.workspace = true
+
+
+[lints]
+workspace = true

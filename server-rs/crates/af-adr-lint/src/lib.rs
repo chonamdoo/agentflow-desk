@@ -2,6 +2,7 @@
 
 pub mod comments;
 pub mod common_tokens;
+pub mod core_workspace;
 pub mod dead_write;
 pub mod design_values;
 pub mod diff;
@@ -23,6 +24,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::comments::collect_comment_findings;
+use crate::core_workspace::{check_core_diffs, is_core_path};
 use crate::dead_write::{
     DEAD_WRITE_BASELINE_PATH, DeadWriteFormat, DeadWriteMode, check_dead_write_baseline_diff,
     check_dead_write_baseline_shrink_only, check_dead_writes,
@@ -150,7 +152,11 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
                     move || -> Result<(Vec<Violation>, Option<DsDiffContext>), String> {
                         let mut local = Vec::new();
                         let diff_text = load_diff_text(&config.repo_root, source)?;
-                        let file_diffs = parse_unified_diff(&diff_text);
+                        let (core_diffs, file_diffs): (Vec<_>, Vec<_>) =
+                            parse_unified_diff(&diff_text)
+                                .into_iter()
+                                .partition(|diff| diff.target_path().is_some_and(is_core_path));
+                        check_core_diffs(&config.repo_root, source, &core_diffs, &mut local)?;
                         let per_file = parallel_flat_map(&file_diffs, 8, |file_diff, out| {
                             let content = load_file_content(&config.repo_root, source, file_diff);
                             let mut fv = Vec::new();

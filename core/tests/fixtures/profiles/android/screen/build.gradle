@@ -1,0 +1,32 @@
+plugins {
+    id 'com.android.application' version '9.4.1'
+}
+
+apply from: '../android.gradle'
+
+android {
+    sourceSets {
+        main {
+            manifest.srcFile '../src/main/AndroidManifest.xml'
+            res.srcDirs = ['../src/main/res']
+            kotlin.setSrcDirs(['../src/main/java'])
+        }
+        test {
+            kotlin.setSrcDirs(['../src/screenTest/java'])
+        }
+    }
+
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+            all {
+                systemProperty 'robolectric.graphicsMode', 'LEGACY'
+                systemProperty 'robolectric.sqliteMode', 'LEGACY'
+            }
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'org.robolectric:robolectric:4.17'
+}

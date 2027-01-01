@@ -1,0 +1,26 @@
+{
+ "af_sha256": "4e449bdc81193ecfffb9843ca7a1fc36c0eddfb7eb77b114e5899a29b8092880",
+ "analysis_digest": "83e7bbfca274ba504b75dd94c350ba004b3e1bab05586e19ffd1cb5aa710e9e4",
+ "analysis_files": {
+  "harness/analyze.py": "d4f78bdd77ba6390f5af9df2f92292df5730ec1c1156e5e069576a90c5643d0f",
+  "harness/corpus.py": "47136ed9ae2598c567fecf89f3e52e0ef1f732e1c82394b91d15bfdb4b20c325",
+  "harness/decide.py": "3a5f00b9c11a28904ffddf831b791ee5a53212393c7fa9d596b80d79fa6a180e",
+  "harness/oracle.py": "96f9ed05b2f05e1897071c75a8494e6096faaefbdfca90ee1a5e796e03170f5d",
+  "harness/runner.py": "b3220ac71af5f26a970485805863b80fffe4ad986e7574c26d295b973932b750",
+  "harness/stats.py": "d12ce7feb8d5397c5d95cb1a73e49b12db3c86d7af7ff19ea18b4c3167f8cf97",
+  "lumi_pilot.py": "cdd66108f8e424c864534ba79d1c5119e77627ce9f44568c40f6654003eced3a",
+  "stage_c.py": "772565c58eb0b43fd6a13531d03ae4437d9324de6b8b77f0784c3400e4643b7c",
+  "stage_c_report.py": "668e4586c7dde1f761fccd147fb0a2c0ebb0a8dde1448f244c09e8d61d5af37e"
+ },
+ "corpus_sha256": "fa66e3bb32996a8a2fd1ca52ff5a2e220cc78e61c5e6ced3a3233bd1d3b10983",
+ "host": {
+  "binary_sha256": "4487042b4c4f5d88d4568f68ae98aae0b1ffae58864cf57fb868641bc5f84594",
+  "version": "2.1.314"
+ },
+ "reviewers": {
+  "claude": "4487042b4c4f5d88d4568f68ae98aae0b1ffae58864cf57fb868641bc5f84594",
+  "codex": "c06a67fd8ac76508dc78bd99ce20c9f317b8d568beda59485f3f4134df9962d5"
+ },
+ "sealed_commit": "94da462bef6d0c696eac5e869ab74a3e8eac30ba",
+ "seed": "stage-c-v2-2026-10-30"
+}

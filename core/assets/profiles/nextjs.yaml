@@ -1,0 +1,37 @@
+# Built-in profile `nextjs` (stage 1a catalogue; packaging r1 §4.5, P15: no
+# architecture-lint gate). Project-specific values go in
+# `.agent-flow/profiles/nextjs.local.yaml`, never in this file: install
+# refreshes it. Reviewer model and effort are not pinned here (#282).
+id: nextjs
+branching:
+  strategy: trunk
+  base: main
+  integration: main
+  naming:
+    prefix: "feat/"
+pr:
+  target_branch: main
+  merge_strategy: squash
+gates:
+  - id: test
+    command: [npm, test]
+    required: true
+    phase: pre-push
+  - id: lint
+    command: [npm, run, lint]
+    required: false
+    phase: pre-commit
+  - id: build
+    command: [npm, run, build]
+    required: false
+    phase: pre-push
+#  - id: e2e
+#    command: [npx, playwright, test]
+#    mode: observe
+#    timeout_s: 900
+test_paths:
+  - "**/__tests__/**"
+  - "**/*.test.ts"
+  - "**/*.test.tsx"
+  - "**/*.spec.ts"
+  - "e2e/**"

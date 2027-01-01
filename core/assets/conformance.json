@@ -1,0 +1,834 @@
+{
+ "schema": 1,
+ "projection_schema": 1,
+ "hosts": {
+  "claude": {
+   "adapter_digest": "ac17116844f226e582eafdfc0edadc33fa190d79cd8f81cf4aebf4c2503c2df9",
+   "fixtures_digest": "1547fa92f426bf7f08b4759f6cf9597eff819968daff7e691ad9040f691dde95",
+   "delta": [],
+   "checks": {
+    "C01": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C04": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C05": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C06": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C11": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C12": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C13": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C14": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "unmeasured"
+    },
+    "C20": {
+     "ld": "pass",
+     "lh": "pass"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C22": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C23": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C24": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": "2.1.312",
+   "grades": {
+    "session": "degraded",
+    "worker": "degraded",
+    "reviewer": "degraded"
+   },
+   "measurements": [
+    {
+     "binary_sha256": "4f4178ce41d83e23341ebfbaecdbcf8ea6bf7baea0690025abe49eeec3a5d01d",
+     "calls": 0,
+     "check": "probe",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": "2.1.312",
+     "n": 1,
+     "observed": {
+      "installed": true,
+      "isolation_flags_in_help": {
+       "--no-session-persistence": true,
+       "--permission-mode": true,
+       "--safe-mode": true
+      }
+     },
+     "pass": 1,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host claude --check probe"
+    },
+    {
+     "binary_sha256": "4f4178ce41d83e23341ebfbaecdbcf8ea6bf7baea0690025abe49eeec3a5d01d",
+     "calls": 3,
+     "check": "C20",
+     "cost_usd": 0.0068,
+     "date": "2026-10-29",
+     "host_version": "2.1.312",
+     "n": 3,
+     "observed": {
+      "spool_columns": [
+       {
+        "exit_code": null,
+        "exit_source": "none",
+        "host": "claude",
+        "host_reported_success": true
+       }
+      ]
+     },
+     "pass": 3,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host claude --check C20 --n 3 --budget-usd 1.0"
+    }
+   ]
+  },
+  "codex": {
+   "adapter_digest": "6609494013031146e644034db8117151f87cc23144ccfc4d351c2be08dcc3cd2",
+   "fixtures_digest": "3cf5c8cb20e4f4badde4a0dd116382c1c89859a7c88017821a4666e2b3ea5465",
+   "delta": [],
+   "checks": {
+    "C01": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C04": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C05": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C06": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C11": {
+     "ld": "pass",
+     "lh": "pass"
+    },
+    "C12": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C13": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C14": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C20": {
+     "ld": "pass",
+     "lh": "pass"
+    },
+    "C21": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C22": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C23": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C24": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": "0.165.0",
+   "grades": {
+    "session": "degraded",
+    "worker": "degraded",
+    "reviewer": "degraded"
+   },
+   "measurements": [
+    {
+     "binary_sha256": "61b0194f3bb6534439c8d26a3ed57d0805f84b884588b761795323eeb92fcf70",
+     "calls": 0,
+     "check": "probe",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": "0.165.0",
+     "n": 1,
+     "observed": {
+      "installed": true,
+      "isolation_flags_in_help": {
+       "--ephemeral": true,
+       "--ignore-user-config": true
+      }
+     },
+     "pass": 1,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host codex --check probe"
+    },
+    {
+     "binary_sha256": "c06a67fd8ac76508dc78bd99ce20c9f317b8d568beda59485f3f4134df9962d5",
+     "calls": 0,
+     "check": "C20",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": "0.165.0",
+     "n": 3,
+     "observed": {
+      "hook_trust": "bypassed_for_measurement",
+      "model": "local_responses_stand_in",
+      "spool_columns": [
+       {
+        "exit_code": null,
+        "exit_source": "none",
+        "host": "codex",
+        "host_reported_success": null
+       }
+      ]
+     },
+     "pass": 3,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host codex --check C20 --n 3 --mock-provider"
+    },
+    {
+     "binary_sha256": "c06a67fd8ac76508dc78bd99ce20c9f317b8d568beda59485f3f4134df9962d5",
+     "calls": 0,
+     "check": "C11",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": "0.165.0",
+     "n": 3,
+     "observed": {
+      "hook_trust": "bypassed_for_measurement",
+      "model": "local_responses_stand_in",
+      "sandbox": "danger_full_access_for_measurement",
+      "second_stop": "stop_hook_active_not_held",
+      "stop_hold": "decision_block_reason_as_user_hook_prompt"
+     },
+     "pass": 3,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host codex --check C11 --n 3 --mock-provider"
+    }
+   ]
+  },
+  "omp": {
+   "adapter_digest": "eaa68c3666df624802228557c04a4590e1a4406872ab2bdca7b6580c9e5eaa1d",
+   "fixtures_digest": "45457c35c5e797ec3992794f351dc64047e38bb40229b15399ba0065a9f6865c",
+   "delta": [
+    "render_reinject",
+    "stop_notice",
+    "usage_budget"
+   ],
+   "checks": {
+    "C01": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C04": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C05": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C06": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C11": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C12": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C13": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C14": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C20": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C22": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C23": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C24": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": null,
+   "grades": {
+    "session": "degraded",
+    "worker": "degraded",
+    "reviewer": "unsupported"
+   },
+   "measurements": [
+    {
+     "binary_sha256": null,
+     "calls": 0,
+     "check": "probe",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": null,
+     "n": 1,
+     "observed": {
+      "installed": false
+     },
+     "pass": 0,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host omp --check probe"
+    }
+   ]
+  },
+  "pi": {
+   "adapter_digest": "27d35e30f109554f369f009a5623fb12ceb8c7bc14015dba4c33a9209090b014",
+   "fixtures_digest": "45457c35c5e797ec3992794f351dc64047e38bb40229b15399ba0065a9f6865c",
+   "delta": [
+    "render_reinject",
+    "stop_notice",
+    "usage_budget"
+   ],
+   "checks": {
+    "C01": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C04": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C05": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C06": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C11": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C12": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C13": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C14": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C20": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C22": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C23": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C24": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": null,
+   "grades": {
+    "session": "degraded",
+    "worker": "degraded",
+    "reviewer": "unsupported"
+   },
+   "measurements": [
+    {
+     "binary_sha256": null,
+     "calls": 0,
+     "check": "probe",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": null,
+     "n": 1,
+     "observed": {
+      "installed": false
+     },
+     "pass": 0,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host pi --check probe"
+    }
+   ]
+  },
+  "agy": {
+   "adapter_digest": "41a9da0becd45b6eb9e1101d4d7714a160ed806daffe39cfd9b3209825351e7c",
+   "fixtures_digest": "3dc67e065da64e203a76c4013f90076453b6b42398e5de881389a70cd916be0f",
+   "delta": [
+    "tripwire",
+    "spool",
+    "binding",
+    "takeover_exclusivity",
+    "guidance",
+    "render_reinject",
+    "stop_notice",
+    "usage_budget",
+    "r2",
+    "skill_export"
+   ],
+   "checks": {
+    "C01": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C02": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C03": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C04": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C05": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C06": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C07": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C08": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C10": {
+     "ld": "not_applicable",
+     "lh": "unmeasured"
+    },
+    "C11": {
+     "ld": "not_applicable",
+     "lh": "unmeasured"
+    },
+    "C12": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C13": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C14": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C15": {
+     "ld": "deferred",
+     "lh": "unmeasured"
+    },
+    "C16": {
+     "ld": "deferred",
+     "lh": "unmeasured"
+    },
+    "C17": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C18": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "unmeasured"
+    },
+    "C20": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "unmeasured"
+    },
+    "C22": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C23": {
+     "ld": "deferred",
+     "lh": "unmeasured"
+    },
+    "C24": {
+     "ld": "deferred",
+     "lh": "unmeasured"
+    }
+   },
+   "measured": false,
+   "last_verified_version": null,
+   "grades": {
+    "session": "degraded",
+    "worker": "unsupported",
+    "reviewer": "unsupported"
+   },
+   "measurements": []
+  },
+  "generic": {
+   "adapter_digest": "77b707887d9e2e9c20f89dae69c30ac7f46406de581344763692928bde7123fa",
+   "fixtures_digest": "a817f7c42252f6f4b5a420cecbae82de68eaa402063418daf9a739e6f4bd8d0d",
+   "delta": [
+    "pre_block",
+    "tripwire",
+    "spool",
+    "binding",
+    "takeover_exclusivity",
+    "guidance",
+    "render_reinject",
+    "stop_notice",
+    "usage_budget",
+    "r2",
+    "skill_export"
+   ],
+   "checks": {
+    "C01": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C04": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C05": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C06": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C11": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C12": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C13": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C14": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C20": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C22": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C23": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C24": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": null,
+   "grades": {
+    "session": "degraded",
+    "worker": "unsupported",
+    "reviewer": "unsupported"
+   },
+   "measurements": []
+  }
+ }
+}
