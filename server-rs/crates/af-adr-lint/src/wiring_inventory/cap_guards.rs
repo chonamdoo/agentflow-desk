@@ -11,7 +11,8 @@ use syn::{
 };
 
 use super::rust_extract::{
-    collect_rust_consts, extract_pat_ident, extract_rust_block_calls, has_test_or_cfg_test_attr,
+    LiteralArgs, collect_rust_consts, extract_pat_ident, extract_rust_block_calls,
+    has_test_or_cfg_test_attr,
 };
 use super::web_cap_guards::analyze_web_sources;
 use super::{ClientHttpCall, collect_repo_sources, is_skipped_rust_path, is_skipped_web_path};
@@ -118,6 +119,7 @@ use UnavailableUiBehavior::{Disabled, Hidden};
 pub(super) enum CapRef {
     Variant(String),
     Wire(String),
+    GateResult(String, String),
 }
 
 impl CapRef {
@@ -125,6 +127,7 @@ impl CapRef {
         match self {
             Self::Wire(w) => w == cap_id,
             Self::Variant(v) => v == &capability_enum_variant(cap_id),
+            Self::GateResult(..) => false,
         }
     }
 }
@@ -140,6 +143,13 @@ type EpPaths = BTreeMap<(String, String, usize), (EntryPointCall, Vec<Vec<Claim>
 pub(super) enum CapVal {
     Bool(Vec<CapRef>, Vec<CapRef>),
     State(CapRef),
+    Gate(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GateFn {
+    Checks(CapRef, String),
+    Returns(String),
 }
 
 fn push_uniq(dst: &mut Vec<CapRef>, src: Vec<CapRef>) {
@@ -165,7 +175,7 @@ impl CapVal {
     pub(super) fn not(v: Option<Self>) -> Option<Self> {
         match v? {
             Self::Bool(p, n) => Some(Self::Bool(n, p)),
-            Self::State(_) => None,
+            Self::State(_) | Self::Gate(_) => None,
         }
     }
     fn pair(v: Option<Self>) -> (Vec<CapRef>, Vec<CapRef>) {
@@ -214,6 +224,7 @@ pub(super) enum CallTarget {
 pub struct ClientGuardInventory {
     pub(super) rust_fns: BTreeMap<FnKey, Vec<Site>>,
     pub(super) rust_terminals: BTreeSet<FnKey>,
+    pub(super) rust_gates: BTreeMap<String, GateFn>,
     pub(super) web_fns: BTreeMap<FnKey, Vec<Site>>,
 }
 
@@ -329,11 +340,42 @@ impl ClientGuardInventory {
         let rust_parts = super::map_parallel_bounded(&rust_files, &|(rel, src)| {
             analyze_rust_file_local(src, rel)
         })?;
-        for (rust_fns, rust_terminals) in rust_parts {
-            merge_rust_guard_part(&mut inv, rust_fns, rust_terminals);
+        for guards in rust_parts {
+            merge_rust_guard_part(&mut inv, guards);
         }
+        inv.resolve_rust_gates();
         analyze_web_sources(files, &mut inv.web_fns)?;
         Ok(inv)
+    }
+
+    fn gate_capability(&self, gate: &str, result: &str) -> Option<CapRef> {
+        let mut name = gate;
+        for _ in 0..=self.rust_gates.len() {
+            match self.rust_gates.get(name)? {
+                GateFn::Checks(cap, denied) => return (denied != result).then(|| cap.clone()),
+                GateFn::Returns(next) => name = next,
+            }
+        }
+        None
+    }
+
+    pub(super) fn resolve_rust_gates(&mut self) {
+        let mut rust_fns = std::mem::take(&mut self.rust_fns);
+        for (_, _, claims) in rust_fns.values_mut().flatten() {
+            claims.retain_mut(|(cap, _)| {
+                let CapRef::GateResult(gate, result) = cap else {
+                    return true;
+                };
+                match self.gate_capability(gate, result) {
+                    Some(found) => {
+                        *cap = found;
+                        true
+                    }
+                    None => false,
+                }
+            });
+        }
+        self.rust_fns = rust_fns;
     }
 
     pub fn entry_points_for(&self, client: &str, method: &str, path: &str) -> Vec<EntryPointCall> {
@@ -574,16 +616,20 @@ impl Tracker {
 
 pub(super) fn merge_rust_guard_part(
     inv: &mut ClientGuardInventory,
-    rust_fns: BTreeMap<FnKey, Vec<Site>>,
-    rust_terminals: BTreeSet<FnKey>,
+    (rust_fns, rust_terminals, rust_gates): RustGuardPart,
 ) {
     for (k, v) in rust_fns {
         inv.rust_fns.entry(k).or_default().extend(v);
     }
     inv.rust_terminals.extend(rust_terminals);
+    inv.rust_gates.extend(rust_gates);
 }
 
-pub(super) type RustGuardPart = (BTreeMap<FnKey, Vec<Site>>, BTreeSet<FnKey>);
+pub(super) type RustGuardPart = (
+    BTreeMap<FnKey, Vec<Site>>,
+    BTreeSet<FnKey>,
+    BTreeMap<String, GateFn>,
+);
 
 pub(super) fn analyze_rust_ast_local(
     file: &syn::File,
@@ -594,12 +640,13 @@ pub(super) fn analyze_rust_ast_local(
     RsFileV {
         file: sf.into(),
         consts: consts.clone(),
+        literal_args: LiteralArgs::collect(file),
         fields: BTreeMap::new(),
         prefix: vec![],
         inv: &mut inv,
     }
     .visit_file(file);
-    (inv.rust_fns, inv.rust_terminals)
+    (inv.rust_fns, inv.rust_terminals, inv.rust_gates)
 }
 
 fn analyze_rust_file_local(src: &str, sf: &str) -> Result<RustGuardPart, String> {
@@ -667,6 +714,7 @@ fn sig_is_ui(sig: &syn::Signature, is_render: bool) -> bool {
 struct RsFileV<'a> {
     file: String,
     consts: BTreeMap<String, Vec<String>>,
+    literal_args: LiteralArgs,
     fields: BTreeMap<(String, String), String>,
     prefix: Vec<String>,
     inv: &'a mut ClientGuardInventory,
@@ -680,6 +728,7 @@ impl RsFileV<'_> {
         sig: &syn::Signature,
         block: &syn::Block,
         is_render: bool,
+        env: &BTreeMap<String, Vec<String>>,
     ) {
         let pfx = if self.prefix.is_empty() {
             String::new()
@@ -692,7 +741,7 @@ impl RsFileV<'_> {
                 .rust_terminals
                 .insert((self.file.clone(), sym.clone()));
         }
-        let calls = extract_rust_block_calls(&self.file, &self.consts, block)
+        let calls = extract_rust_block_calls(&self.file, env, block)
             .into_iter()
             .map(|(c, col)| {
                 let l = c.line;
@@ -718,11 +767,13 @@ impl RsFileV<'_> {
             extra_fns: vec![],
         };
         v.visit_block(block);
+        let gates = v.gate_results(&sym, block);
         let sites = v.tr.finish();
         add_sites(&mut self.inv.rust_fns, &self.file, sym, sites);
         for (ss, st) in v.extra_fns {
             add_sites(&mut self.inv.rust_fns, &self.file, ss, st);
         }
+        self.inv.rust_gates.extend(gates);
     }
 }
 
@@ -745,7 +796,15 @@ impl<'ast> Visit<'ast> for RsFileV<'_> {
                 self.prefix.pop();
             }
             Item::Fn(f) if !has_test_or_cfg_test_attr(&f.attrs) => {
-                self.scan_fn(None, &f.sig.ident.to_string(), &f.sig, &f.block, false)
+                let env = self.consts.clone();
+                self.scan_fn(
+                    None,
+                    &f.sig.ident.to_string(),
+                    &f.sig,
+                    &f.block,
+                    false,
+                    &env,
+                )
             }
             Item::Impl(imp) if !has_test_or_cfg_test_attr(&imp.attrs) => {
                 let ty = match imp.self_ty.as_ref() {
@@ -759,12 +818,14 @@ impl<'ast> Visit<'ast> for RsFileV<'_> {
                     if let syn::ImplItem::Fn(m) = item
                         && !has_test_or_cfg_test_attr(&m.attrs)
                     {
+                        let env = self.literal_args.method_env(&self.consts, imp, m);
                         self.scan_fn(
                             Some(&ty),
                             &m.sig.ident.to_string(),
                             &m.sig,
                             &m.block,
                             is_render,
+                            &env,
                         );
                     }
                 }
@@ -810,13 +871,13 @@ impl RsFnV<'_> {
                     let eq = matches!(eb.op, syn::BinOp::Eq(_));
                     [(&*eb.left, &*eb.right), (&*eb.right, &*eb.left)]
                         .into_iter()
-                        .find_map(|(a, b)| {
-                            let (CapVal::State(c), Some(avail)) =
-                                (self.eval_cap(a)?, state_lit_avail(b))
-                            else {
-                                return None;
-                            };
-                            Some(CapVal::single(c, avail == eq))
+                        .find_map(|(a, b)| match self.eval_cap(a)? {
+                            CapVal::State(c) => Some(CapVal::single(c, state_lit_avail(b)? == eq)),
+                            CapVal::Gate(gate) => Some(CapVal::single(
+                                CapRef::GateResult(gate, enum_variant(b)?),
+                                eq,
+                            )),
+                            CapVal::Bool(..) => None,
                         })
                 }
                 _ => None,
@@ -845,18 +906,79 @@ impl RsFnV<'_> {
                 {
                     return Some(CapVal::State(c));
                 }
-                (m == "is_available")
-                    .then(|| match self.eval_cap(&mc.receiver) {
+                if m == "is_available" {
+                    return match self.eval_cap(&mc.receiver) {
                         Some(CapVal::State(c)) => Some(CapVal::single(c, true)),
                         _ => None,
-                    })
-                    .flatten()
+                    };
+                }
+                self.self_method_sym(mc).map(CapVal::Gate)
             }
             Expr::Call(ec) => match ec.func.as_ref() {
                 Expr::Path(ep) => cap_fn(&last_ident(&ep.path)?, &ec.args),
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    fn self_method_sym(&self, mc: &ExprMethodCall) -> Option<String> {
+        let on_self =
+            matches!(unwrap_expr(&mc.receiver), Expr::Path(ep) if ep.path.is_ident("self"));
+        let ty = self.impl_ty.as_ref().filter(|_| on_self)?;
+        Some(format!("{}{ty}::{}", self.prefix, mc.method))
+    }
+
+    fn gate_results(&self, sym: &str, block: &syn::Block) -> Vec<(String, GateFn)> {
+        if let Some(Stmt::Expr(Expr::If(first), _)) = block.stmts.first()
+            && let Some(CapVal::Bool(_, missing)) = self.eval_cap(&first.cond)
+            && let [cap] = missing.as_slice()
+            && !matches!(cap, CapRef::GateResult(..))
+            && let [Stmt::Expr(Expr::Return(ret), _)] = first.then_branch.stmts.as_slice()
+            && let Some(denied) = ret.expr.as_deref().and_then(enum_variant)
+        {
+            return vec![(sym.into(), GateFn::Checks(cap.clone(), denied))];
+        }
+        let mut early_exit = EarlyExit::default();
+        early_exit.visit_block(block);
+        let Some(Stmt::Expr(tail, None)) = block.stmts.last() else {
+            return vec![];
+        };
+        if early_exit.found {
+            return vec![];
+        }
+        let called = |expr: &Expr| match unwrap_expr(expr) {
+            Expr::MethodCall(mc) => self.self_method_sym(mc),
+            Expr::Path(ep) => {
+                let id = ep.path.get_ident()?;
+                let mut bound = block.stmts.iter().filter_map(|stmt| match stmt {
+                    Stmt::Local(loc)
+                        if extract_pat_ident(&loc.pat).is_some_and(|name| id == &name) =>
+                    {
+                        loc.init.as_ref()
+                    }
+                    _ => None,
+                });
+                match (unwrap_expr(&bound.next()?.expr), bound.next()) {
+                    (Expr::MethodCall(mc), None) => self.self_method_sym(mc),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match unwrap_expr(tail) {
+            Expr::Tuple(tuple) => tuple
+                .elems
+                .iter()
+                .enumerate()
+                .filter_map(|(at, elem)| {
+                    Some((format!("{sym}#{at}"), GateFn::Returns(called(elem)?)))
+                })
+                .collect(),
+            other => called(other)
+                .map(|next| (sym.into(), GateFn::Returns(next)))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -973,6 +1095,24 @@ impl<'ast> Visit<'ast> for RsFnV<'_> {
                     top.insert(id, val);
                 }
             }
+            if let Stmt::Local(loc) = stmt
+                && let (Some(init), Pat::Tuple(tuple)) = (&loc.init, &loc.pat)
+            {
+                let gate = match self.eval_cap(&init.expr) {
+                    Some(CapVal::Gate(gate)) => Some(gate),
+                    _ => None,
+                };
+                if let Some(top) = self.scopes.last_mut() {
+                    for (at, elem) in tuple.elems.iter().enumerate() {
+                        if let Some(id) = extract_pat_ident(elem) {
+                            let val = gate
+                                .as_ref()
+                                .map(|gate| CapVal::Gate(format!("{gate}#{at}")));
+                            top.insert(id, val);
+                        }
+                    }
+                }
+            }
             self.visit_stmt(stmt);
         }
         self.tr.active.truncate(saved);
@@ -1081,6 +1221,28 @@ impl<'ast> Visit<'ast> for RsFnV<'_> {
             }
         }
         visit::visit_expr_call(self, ec);
+    }
+}
+
+#[derive(Default)]
+struct EarlyExit {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for EarlyExit {
+    fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
+        self.found = true;
+    }
+    fn visit_expr_try(&mut self, _: &'ast syn::ExprTry) {
+        self.found = true;
+    }
+    fn visit_expr_closure(&mut self, _: &'ast ExprClosure) {}
+}
+
+fn enum_variant(expr: &Expr) -> Option<String> {
+    match unwrap_expr(expr) {
+        Expr::Path(ep) if ep.path.segments.len() >= 2 => last_ident(&ep.path),
+        _ => None,
     }
 }
 

@@ -122,9 +122,11 @@ pub(crate) fn extract_rust_calls_from_ast(
     consts: &BTreeMap<String, Vec<String>>,
     source_file: &str,
 ) -> Vec<ClientHttpCall> {
+    let literal_args = LiteralArgs::collect(file);
     let mut visitor = RustFileVisitor {
         source_file: source_file.to_string(),
         consts,
+        literal_args: &literal_args,
         calls: Vec::new(),
     };
     visitor.visit_file(file);
@@ -160,9 +162,145 @@ pub(crate) fn collect_rust_consts(items: &[Item]) -> BTreeMap<String, Vec<String
     map
 }
 
+type ArgValues = Vec<Option<BTreeSet<String>>>;
+
+#[derive(Default)]
+pub(crate) struct LiteralArgs {
+    calls: BTreeMap<String, ArgValues>,
+    definitions: BTreeMap<String, usize>,
+    unresolved: BTreeSet<String>,
+    has_submodule_file: bool,
+}
+
+impl LiteralArgs {
+    pub(crate) fn collect(file: &syn::File) -> Self {
+        let mut out = Self::default();
+        out.visit_file(file);
+        out
+    }
+
+    pub(crate) fn method_env(
+        &self,
+        consts: &BTreeMap<String, Vec<String>>,
+        item_impl: &syn::ItemImpl,
+        method: &syn::ImplItemFn,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut env = consts.clone();
+        let name = method.sig.ident.to_string();
+        let params: Vec<Option<String>> = method
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                syn::FnArg::Typed(arg) => Some(extract_pat_ident(&arg.pat)),
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        for param in params.iter().flatten() {
+            env.remove(param);
+        }
+        let only_called_here = matches!(method.vis, syn::Visibility::Inherited)
+            && item_impl.trait_.is_none()
+            && !self.has_submodule_file
+            && !self.unresolved.contains(&name)
+            && self.definitions.get(&name) == Some(&1);
+        if let Some(args) = self.calls.get(&name).filter(|_| only_called_here) {
+            for (param, values) in params.into_iter().zip(args) {
+                if let (Some(param), Some(values)) = (param, values) {
+                    env.insert(param, values.iter().cloned().collect());
+                }
+            }
+        }
+        env
+    }
+
+    fn mark_tokens_unresolved(&mut self, tokens: proc_macro2::TokenStream) {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Ident(ident) => {
+                    self.unresolved.insert(ident.to_string());
+                }
+                proc_macro2::TokenTree::Group(group) => {
+                    self.mark_tokens_unresolved(group.stream());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for LiteralArgs {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if has_test_or_cfg_test_attr(item_attrs(item)) {
+            return;
+        }
+        if matches!(item, Item::Mod(module) if module.content.is_none()) {
+            self.has_submodule_file = true;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+        if has_test_or_cfg_test_attr(&method.attrs) {
+            return;
+        }
+        *self
+            .definitions
+            .entry(method.sig.ident.to_string())
+            .or_insert(0) += 1;
+        visit::visit_impl_item_fn(self, method);
+    }
+
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        if path.path.segments.len() > 1
+            && let Some(last) = path.path.segments.last()
+        {
+            self.unresolved.insert(last.ident.to_string());
+        }
+        visit::visit_expr_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.mark_tokens_unresolved(mac.tokens.clone());
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+        let values: ArgValues = call
+            .args
+            .iter()
+            .map(|arg| match arg {
+                Expr::Lit(ExprLit {
+                    lit: Lit::Str(lit), ..
+                }) => Some(BTreeSet::from([lit.value()])),
+                _ => None,
+            })
+            .collect();
+        match self.calls.entry(call.method.to_string()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(values);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let known = slot.get_mut();
+                known.truncate(values.len());
+                for (seen, next) in known.iter_mut().zip(values) {
+                    *seen = match (seen.take(), next) {
+                        (Some(mut seen), Some(next)) => {
+                            seen.extend(next);
+                            Some(seen)
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+}
+
 struct RustFileVisitor<'a> {
     source_file: String,
     consts: &'a BTreeMap<String, Vec<String>>,
+    literal_args: &'a LiteralArgs,
     calls: Vec<ClientHttpCall>,
 }
 
@@ -191,7 +329,8 @@ impl<'ast> Visit<'ast> for RustFileVisitor<'_> {
                     if let syn::ImplItem::Fn(method) = impl_item
                         && !has_test_or_cfg_test_attr(&method.attrs)
                     {
-                        let mut fn_visitor = RustFnVisitor::new(&self.source_file, self.consts);
+                        let env = self.literal_args.method_env(self.consts, item_impl, method);
+                        let mut fn_visitor = RustFnVisitor::new(&self.source_file, &env);
                         fn_visitor.visit_block(&method.block);
                         self.calls.extend(fn_visitor.calls);
                     }
@@ -770,12 +909,7 @@ impl RustFnVisitor {
                     let m = mc.method.to_string();
                     if m == "push" {
                         if let Some(arg) = mc.args.first() {
-                            let segs = self.resolve_paths(arg);
-                            if segs.is_empty() {
-                                pushes.push("{param}".to_string());
-                            } else {
-                                pushes.push(segs[0].clone());
-                            }
+                            pushes.push(self.resolve_path_or_param(arg));
                         }
                         cursor = &mc.receiver;
                         if self.finish_alias_segments(cursor, &mut pushes) {
@@ -786,17 +920,12 @@ impl RustFnVisitor {
                             && let Expr::Reference(r) = arg
                             && let Expr::Array(arr) = r.expr.as_ref()
                         {
-                            let mut arr_segs = Vec::new();
-                            for elem in &arr.elems {
-                                let segs = self.resolve_paths(elem);
-                                if segs.is_empty() {
-                                    arr_segs.push("{param}".to_string());
-                                } else {
-                                    arr_segs.push(segs[0].clone());
-                                }
-                            }
-                            arr_segs.reverse();
-                            pushes.extend(arr_segs);
+                            pushes.extend(
+                                arr.elems
+                                    .iter()
+                                    .rev()
+                                    .map(|elem| self.resolve_path_or_param(elem)),
+                            );
                         }
                         cursor = &mc.receiver;
                         if self.finish_alias_segments(cursor, &mut pushes) {
@@ -826,7 +955,7 @@ impl RustFnVisitor {
         }
     }
 
-    fn finish_alias_segments(&mut self, cursor: &Expr, pushes: &mut [String]) -> bool {
+    fn finish_alias_segments(&mut self, cursor: &Expr, pushes: &mut [Vec<String>]) -> bool {
         if let Expr::Path(ep) = cursor
             && let Some(alias) = ep.path.get_ident()
             && let Some(url_var) = self.segs_aliases.get(&alias.to_string()).cloned()
@@ -837,15 +966,15 @@ impl RustFnVisitor {
         false
     }
 
-    fn append_segments_to_var(&mut self, url_var: &str, pushes: &mut [String]) {
+    fn append_segments_to_var(&mut self, url_var: &str, pushes: &mut [Vec<String>]) {
         pushes.reverse();
-        let suffix = pushes.join("/");
         let entry = self.env.entry(url_var.to_string()).or_default();
-        for base in entry.iter_mut() {
-            if !suffix.is_empty() {
-                let clean_base = base.trim_end_matches('/');
-                *base = format!("{clean_base}/{suffix}");
-            }
+        for segments in pushes.iter() {
+            let bases = entry
+                .iter()
+                .map(|base| format!("{}/", base.trim_end_matches('/')))
+                .collect();
+            *entry = cartesian_append(bases, segments);
         }
     }
 
