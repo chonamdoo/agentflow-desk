@@ -120,6 +120,10 @@ SCCACHE_TASKS = ("server", "server-check", "gpui", "build", "core")
 RUSTC_WRAPPER_SCRIPT = "tools/rustc-wrapper/sccache"
 RUSTC_THREADS = 8
 MAX_BUILD_JOBS = 12
+BUILD_SWITCHES = ("--lib", "--locked", "--offline", "--frozen", "-q", "--quiet", "-v", "--verbose",
+                  "--all-features", "--no-default-features")
+BUILD_VALUE_FLAGS = ("-p", "--package", "--bin", "--profile", "--manifest-path", "--target-dir", "--target",
+                     "-F", "--features", "--message-format", "--color")
 UNOPTIMIZED_LINTS = ("af-adr-lint", "af-arch-lint")
 LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
 LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -223,17 +227,33 @@ def explicit_target_dir(args, base):
     return found
 
 
+def build_workspace(args, cwd):
+    manifest = None
+    it = iter(args)
+    for flag in it:
+        if flag == "--manifest-path":
+            manifest = next(it, "")
+        elif flag.startswith("--manifest-path="):
+            manifest = flag.split("=", 1)[1]
+        elif flag in CARGO_VALUE_FLAGS:
+            next(it, None)
+    start = Path(os.path.abspath(cwd / manifest)).parent if manifest else cwd
+    packages = [folder for folder in (start, *start.parents) if (folder / "Cargo.toml").is_file()]
+    for folder in packages:
+        if "workspace" in tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8")):
+            return folder
+    return packages[0] if packages else start
+
+
 def rust_target_scope(task, env=None, args=()):
     if TASKS[task][0] != "rust":
         return None
     directory = TASKS[task][1]
-    base = ROOT / directory if directory else ROOT
+    base = ROOT / directory if directory else Path.cwd()
     source = os.environ if env is None else env
     explicit = explicit_target_dir(args, base) or source.get("CARGO_TARGET_DIR") or source.get("CARGO_BUILD_TARGET_DIR")
-    target = Path(explicit) if explicit else base / "target"
-    if not target.is_absolute():
-        target = base / target
-    target = os.path.realpath(target)
+    workspace = base if directory else build_workspace(args, base)
+    target = os.path.realpath(base / explicit if explicit else workspace / "target")
     build_dir = source.get("CARGO_BUILD_BUILD_DIR")
     if task in ISOLATED_TASKS and build_dir and os.path.realpath(base / build_dir) != str(Path(target) / ".af-dev-check"):
         raise ValueError("dev-check manages the build directory; unset CARGO_BUILD_BUILD_DIR and use --target-dir")
@@ -395,6 +415,29 @@ def android_exclusive_arg(arg):
     return lower == "cat" or lower.endswith(":cat")
 
 
+def named_dev_build(args):
+    has_package = has_target = False
+    it = iter(args)
+    for flag in it:
+        if flag in BUILD_SWITCHES:
+            has_target = has_target or flag == "--lib"
+            continue
+        name, joined, value = flag.partition("=")
+        if name not in BUILD_VALUE_FLAGS:
+            return False
+        if not joined:
+            value = next(it, "")
+        if not value or value.startswith("-"):
+            return False
+        if name in ("-p", "--package", "--bin") and has_glob(value):
+            return False
+        if name == "--profile" and value != "dev":
+            return False
+        has_package = has_package or name in ("-p", "--package")
+        has_target = has_target or name == "--bin"
+    return has_package and has_target
+
+
 def parallel_eligible(task, args, in_changed=False):
     lane = TASKS[task][0]
     if lane == "client":
@@ -407,6 +450,8 @@ def parallel_eligible(task, args, in_changed=False):
                 if not arg.startswith("-") and android_exclusive_arg(arg):
                     return False
         return True
+    if task == "build":
+        return named_dev_build(args)
     flags = args[:args.index("--")] if "--" in args else args
     if {"--workspace", "--all", "--all-targets"}.intersection(flags):
         return False
@@ -2889,6 +2934,8 @@ def main():
             )
         if task == "server-check":
             parser.error("parallel server-check requires explicit -p/--package without globs, --workspace, --all, or --all-targets")
+        if task == "build":
+            parser.error("parallel build requires -p/--package and --bin or --lib, without globs, in the dev profile")
         parser.error(f"{task} cannot run with --parallel for these arguments")
     try:
         return run(task, args, opts.wait, opts.parallel, force=opts.force)
