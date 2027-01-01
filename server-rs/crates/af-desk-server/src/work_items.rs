@@ -127,6 +127,22 @@ fn random_session_mcp_token() -> std::io::Result<String> {
     Ok(token)
 }
 
+pub(crate) async fn is_pm_work_task_session(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session_id: &str,
+) -> bool {
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
+        return false;
+    }
+    let sid = session_id.to_string();
+    run_db(db, move |db| db.pm_work_task_for_session(&sid))
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SessionMcpScope {
     WorkItems,
@@ -145,12 +161,8 @@ impl SessionMcpScope {
         work_items: bool,
         unattended: bool,
     ) -> Option<Self> {
-        if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
-            let sid = session_id.to_string();
-            let task = run_db(db, move |db| db.pm_work_task_for_session(&sid)).await;
-            if task.ok().flatten().is_some() {
-                return Some(Self::WorkTask);
-            }
+        if is_pm_work_task_session(db, data_dir, session_id).await {
+            return Some(Self::WorkTask);
         }
         Self::resolve(work_items, unattended)
     }

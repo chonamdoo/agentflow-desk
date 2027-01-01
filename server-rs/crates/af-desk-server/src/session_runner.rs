@@ -5870,7 +5870,9 @@ fn product_catalog_block_reason(
             Some("skill_mcp_unattended_rejected")
         }
         Some(perm) if matches!(perm.profile(), ToolProfile::NoTools) => Some("skill_mcp_no_tools"),
-        Some(perm) if perm.rejects_interactive_prompts() => Some("skill_mcp_unattended_restricted"),
+        Some(perm) if !perm.allows_skill_mcp(IsolationScope::Session) => {
+            Some("skill_mcp_unattended_restricted")
+        }
         Some(_) => None,
     }
 }
@@ -12129,7 +12131,10 @@ pub fn spawn_session_turn_with_provenance(
             enforced_autonomy,
             enforced_ask,
         )
-        .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt));
+        .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt))
+        .with_unattended_skill_catalog(
+            crate::work_items::is_pm_work_task_session(&db, &data_dir, &session.id).await,
+        );
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             Some(&data_dir),
             provider,

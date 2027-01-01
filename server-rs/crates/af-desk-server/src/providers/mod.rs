@@ -2626,6 +2626,7 @@ pub struct ResolvedPermission {
     policy: TurnPermissionPolicy,
     profile: ToolProfile,
     unattended_non_full: bool,
+    unattended_skill_catalog: bool,
     allows_mutating_external_mcp: bool,
     request_web_url: Option<bool>,
 }
@@ -2767,12 +2768,14 @@ impl ResolvedPermission {
                 policy: TurnPermissionPolicy::ReadOnly,
                 profile: ToolProfile::ReadOnlyExplorer,
                 unattended_non_full: rejects_asks,
+                unattended_skill_catalog: false,
                 allows_mutating_external_mcp: false,
                 request_web_url: self.request_web_url,
             }
         } else {
             Self {
                 unattended_non_full: rejects_asks,
+                unattended_skill_catalog: false,
                 ..self
             }
         }
@@ -2788,6 +2791,7 @@ impl ResolvedPermission {
             policy: TurnPermissionPolicy::ReadOnly,
             profile: clamped_profile,
             unattended_non_full: false,
+            unattended_skill_catalog: false,
             allows_mutating_external_mcp: false,
             request_web_url: None,
         }
@@ -2808,6 +2812,7 @@ impl ResolvedPermission {
                     policy: TurnPermissionPolicy::BotWorkspaceWrite,
                     profile: ToolProfile::WriteWorker,
                     unattended_non_full: false,
+                    unattended_skill_catalog: false,
                     allows_mutating_external_mcp: true,
                     request_web_url: None,
                 },
@@ -2828,6 +2833,7 @@ impl ResolvedPermission {
                         policy: TurnPermissionPolicy::BotWorkspaceWrite,
                         profile: ToolProfile::WriteWorker,
                         unattended_non_full: false,
+                        unattended_skill_catalog: false,
                         allows_mutating_external_mcp: true,
                         request_web_url: None,
                     }
@@ -2844,6 +2850,7 @@ impl ResolvedPermission {
                         policy: TurnPermissionPolicy::BotWorkspaceWrite,
                         profile: ToolProfile::WriteWorker,
                         unattended_non_full: false,
+                        unattended_skill_catalog: false,
                         allows_mutating_external_mcp: true,
                         request_web_url: None,
                     }
@@ -2884,8 +2891,16 @@ impl ResolvedPermission {
             policy,
             profile,
             unattended_non_full,
+            unattended_skill_catalog: false,
             allows_mutating_external_mcp,
             request_web_url: None,
+        }
+    }
+
+    pub const fn with_unattended_skill_catalog(self, pm_work_task: bool) -> Self {
+        Self {
+            unattended_skill_catalog: pm_work_task,
+            ..self
         }
     }
 
@@ -2974,7 +2989,7 @@ impl ResolvedPermission {
             IsolationScope::Session => {
                 !matches!(self.profile, ToolProfile::NoTools)
                     && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
-                    && !self.unattended_non_full
+                    && (!self.unattended_non_full || self.unattended_skill_catalog)
             }
             IsolationScope::Bot => {
                 !matches!(self.profile, ToolProfile::NoTools)
