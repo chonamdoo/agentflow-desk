@@ -4,7 +4,7 @@ use std::path::{Component, Path};
 use std::process::Command;
 use std::sync::RwLock;
 
-use crate::Violation;
+use crate::{CORE_WORKSPACE_DIR, Violation};
 use crate::diff::{FileDiff, FileStatus};
 use crate::text::parallel_flat_map;
 
@@ -414,7 +414,11 @@ pub fn tracked_files(repo_root: &Path) -> Result<Vec<String>, String> {
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .split('\0')
-        .filter(|path| !path.is_empty() && repo_root.join(path).is_file())
+        .filter(|path| {
+            !path.is_empty()
+                && !path.starts_with(CORE_WORKSPACE_DIR)
+                && repo_root.join(path).is_file()
+        })
         .map(str::to_string)
         .collect())
 }

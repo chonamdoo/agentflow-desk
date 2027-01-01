@@ -1060,6 +1060,30 @@ def literal_inputs(folder, tests=True):
                 yield source, os.path.relpath(target, ROOT)
 
 
+class CoreWorkspace(unittest.TestCase):
+    def test_core_uses_its_own_toolchain_and_build_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root, seen = Path(temp) / "repo", Path(temp) / "seen"
+            (root / "core").mkdir(parents=True)
+            child = ("import json, os, pathlib; pathlib.Path(os.environ['SEEN']).write_text(json.dumps("
+                     "[os.getcwd(), os.environ.get('RUSTUP_TOOLCHAIN'), os.environ.get('CARGO_BUILD_BUILD_DIR')]));"
+                     "print('test result: ok. 1 passed;')")
+            tasks = {"core": ("rust", "core", [sys.executable, "-c", child])}
+            with patch.dict(API, ROOT=root, TASKS=tasks, READS={}, pressure=lambda: 1), \
+                    patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "1.101.0", "SEEN": str(seen)}), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+                    os.environ.pop(name, None)
+                self.assertEqual(RUN("core", ["-p", "af-git", "--lib"], 5, True, folder=Path(temp)), 0)
+            real = os.path.realpath(root / "core")
+            self.assertEqual(json.loads(seen.read_text()), [real, None, f"{real}/target/.af-dev-check"])
+
+    def test_core_crate_changes_select_only_those_crates(self):
+        steps, info = API["select_changed"](["core/crates/af-git/src/lib.rs", "core/tests/conftest.py"])
+        self.assertEqual(steps[-1], ("core", ["-p", "af-git"]))
+        self.assertIn("core/tests/conftest.py", info["full_reasons"])
+
+
 class ReadsMatchBuildInputs(unittest.TestCase):
     def test_compile_time_inputs_are_covered(self):
         reads = API["READS"]

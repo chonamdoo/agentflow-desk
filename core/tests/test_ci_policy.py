@@ -41,8 +41,8 @@ def test_repository_actions_use_full_commit_shas(repo: Path):
     Each workflow under ``.github/workflows`` is checked; there must be at
     least the ``ci`` and ``release`` workflows.
     """
-    workflows = sorted((repo / ".github" / "workflows").glob("*.y*ml"))
-    assert {path.name for path in workflows} >= {"ci.yml", "release.yml"}
+    workflows = sorted((repo.parent / WORKFLOW_DIR).glob("core-*.y*ml"))
+    assert {path.name for path in workflows} >= {"core-ci.yml", "core-release.yml"}
     for path in workflows:
         assert unpinned_refs(path.read_text(encoding="utf-8")) == [], path.name
 
@@ -133,7 +133,7 @@ def _permissions(workflow: dict) -> list[object]:
 
 def test_workflows_never_publish(repo: Path):
     """원장 해당 없음 — §20.3 "외부에 공개되는 행동은 dry run까지"·§32.x `feat/1b-packaging`(§31 "게시는 사용자 확인 뒤"): 어떤 workflow·도구에도 npm publish·로그인·GitHub Release·태그 push·쓰기 권한이 없다."""
-    workflows = sorted((repo / WORKFLOW_DIR).glob("*.y*ml"))
+    workflows = sorted((repo.parent / WORKFLOW_DIR).glob("core-*.y*ml"))
     for path in workflows:
         workflow = yaml.safe_load(path.read_text("utf-8")) or {}
         text = "\n".join(_strings(workflow))
@@ -144,7 +144,7 @@ def test_workflows_never_publish(repo: Path):
             if isinstance(permissions, dict):
                 assert "write" not in permissions.values(), (path.name, permissions)
         triggers = workflow.get(True, workflow.get("on"))
-        if path.name == "release.yml":
+        if path.name == "core-release.yml":
             assert triggers == {"workflow_dispatch": None}
     for path in sorted((repo / "tools").iterdir()) + sorted((repo / "npm").rglob("*.js*")):
         if path.suffix not in {".sh", ".py", ".js", ".json"}:
@@ -161,7 +161,7 @@ def _runs(job: dict) -> str:
 
 def test_workflows_define_the_1b_builds_and_npm_smoke(repo: Path):
     """원장 해당 없음 — packaging r1 §6.5 1b 잡(§32.x `feat/1b-packaging`): `build-linux-arm64`(교차·rust-lld)·`build-darwin-arm64`(macOS runner, 미서명)·`install-smoke-npm`, release dry run은 세 타깃 전부를 pack."""
-    ci = yaml.safe_load((repo / WORKFLOW_DIR / "ci.yml").read_text("utf-8"))["jobs"]
+    ci = yaml.safe_load((repo.parent / WORKFLOW_DIR / "core-ci.yml").read_text("utf-8"))["jobs"]
     arm = ci["build-linux-arm64"]
     assert arm["runs-on"].startswith("ubuntu-")
     assert arm["env"]["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"] == "rust-lld"
@@ -175,7 +175,7 @@ def test_workflows_define_the_1b_builds_and_npm_smoke(repo: Path):
     assert smoke["needs"] == ["build-linux-x64"]
     assert "tools/npm-pack-dry-run.py" in _runs(smoke) and "tools/install-smoke-npm.sh" in _runs(smoke)
 
-    release = yaml.safe_load((repo / WORKFLOW_DIR / "release.yml").read_text("utf-8"))["jobs"]
+    release = yaml.safe_load((repo.parent / WORKFLOW_DIR / "core-release.yml").read_text("utf-8"))["jobs"]
     builds = {"build-linux-x64", "build-linux-arm64", "build-darwin-arm64"}
     assert builds <= set(release)
     assert {release[j]["env"]["TARGET"] for j in builds} == {
@@ -189,7 +189,7 @@ def test_workflows_define_the_1b_builds_and_npm_smoke(repo: Path):
 
 def test_workflows_define_the_v1_roundtrip_smoke(repo: Path):
     """원장 해당 없음 — packaging r1 §6.5 `v1-roundtrip`(§32.x `feat/1b-uninstall-v1`): build 산출물로 `tools/v1-roundtrip.sh`를 돌리는 required 잡 — v1을 받거나 실행하는 단계가 없다."""
-    ci = yaml.safe_load((repo / WORKFLOW_DIR / "ci.yml").read_text("utf-8"))["jobs"]
+    ci = yaml.safe_load((repo.parent / WORKFLOW_DIR / "core-ci.yml").read_text("utf-8"))["jobs"]
     job = ci["v1-roundtrip"]
     assert job["needs"] == ["build-linux-x64"]
     assert "sh tools/v1-roundtrip.sh" in _runs(job)
@@ -198,7 +198,7 @@ def test_workflows_define_the_v1_roundtrip_smoke(repo: Path):
 
 def test_darwin_probe_callers_keep_seatbelt_assertion_and_use_installed_fixture(repo: Path):
     """§32.x darwin-port: both callers install before ordinary origin relay."""
-    ci = yaml.safe_load((repo / WORKFLOW_DIR / "ci.yml").read_text("utf-8"))["jobs"]
+    ci = yaml.safe_load((repo.parent / WORKFLOW_DIR / "core-ci.yml").read_text("utf-8"))["jobs"]
     darwin = _runs(ci["build-darwin-arm64"])
     local = (repo / "tools/local-ci.sh").read_text("utf-8")
     local_darwin = local.split("job_build_darwin_arm64() (", 1)[1].split("\n)", 1)[0]

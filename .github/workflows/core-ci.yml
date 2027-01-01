@@ -3,18 +3,24 @@
 # build-linux-x64, python-minimum, landlock, install-smoke, build-linux-arm64,
 # install-smoke-npm, v1-roundtrip. build-darwin-arm64 is not required (design
 # §32.x feat/1b-packaging). Nothing here publishes.
-name: ci
+name: core-ci
 
 on:
   push:
     branches: [main]
+    paths: ["core/**", ".github/workflows/core-*.yml"]
   pull_request:
+    paths: ["core/**", ".github/workflows/core-*.yml"]
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    working-directory: core
+
 concurrency:
-  group: ci-${{ github.ref }}
+  group: core-ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -51,6 +57,10 @@ jobs:
             exit 1
           fi
           mb=$(git merge-base "$base" HEAD)
+          if ! git cat-file -e "$mb:core" 2> /dev/null; then
+            mb=$(git log -1 --format=%H --grep='^git-subtree-dir: core$' "$mb..HEAD")
+            test -n "$mb"
+          fi
           sh tools/lint-diff.sh --repo . "${mb}..HEAD"
       - name: Static lint gate self-tests
         run: uv run --project tests --locked pytest -q -p no:cacheprovider tests/test_lint_gates.py
@@ -93,7 +103,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: af-linux-x64
-          path: target/x86_64-unknown-linux-musl/release/af
+          path: core/target/x86_64-unknown-linux-musl/release/af
           if-no-files-found: error
           retention-days: 7
       # Test-only build with the default-off af-cli `test-seams` feature, for the seam e2e in the pytest jobs
@@ -143,7 +153,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: af-linux-arm64
-          path: target/aarch64-unknown-linux-musl/release/af
+          path: core/target/aarch64-unknown-linux-musl/release/af
           if-no-files-found: error
           retention-days: 7
 
@@ -186,7 +196,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: af-darwin-arm64
-          path: target/aarch64-apple-darwin/release/af
+          path: core/target/aarch64-apple-darwin/release/af
           if-no-files-found: error
           retention-days: 7
 

@@ -21,10 +21,10 @@ def _parallel_tokens(tokens: list[str]) -> list[str]:
 
 
 def _workflows(repo: Path) -> dict[str, dict]:
-    directory = repo / ".github" / "workflows"
+    directory = repo.parent / ".github" / "workflows"
     return {
         path.name: yaml.safe_load(path.read_text(encoding="utf-8"))
-        for path in sorted(directory.glob("*.y*ml"))
+        for path in sorted(directory.glob("core-*.y*ml"))
     }
 
 
@@ -85,7 +85,7 @@ def test_tests_requires_python_matches_ci_minimum_job(repo):
     assert "3.10" not in supported
     assert "3.11" in supported
 
-    ci = _workflows(repo)["ci.yml"]
+    ci = _workflows(repo)["core-ci.yml"]
     # Check names are the job display names (GitHub job ids cannot contain ".").
     by_name = {job.get("name", key): job for key, job in ci["jobs"].items()}
     expected = {"python-minimum": "3.11", "pytest-3.12": "3.12", "pytest-3.13": "3.13"}

@@ -26,6 +26,8 @@ TASKS = {
     "server-check": ("rust", "server-rs", ["cargo", "check", "--locked", "--tests"]),
     "gpui": ("rust", "experiments/desk-gpui", ["cargo", "test", "--locked"]),
     "build": ("rust", None, ["cargo", "build"]),
+    "core": ("rust", "core", ["cargo", "test", "--locked"]),
+    "core-build": ("rust", "core", ["cargo", "build", "--locked", "--release"]),
     "android": ("client", "mobile/android", ["./gradlew", "--no-daemon", "--max-workers=4"]),
     "ios": ("client", "mobile/ios/Packages/AgentFlowKit", ["swift", "test", "--jobs", "4"]),
     "web": ("client", "app/apps/web", ["pnpm", "exec", "vitest", "run", "--maxWorkers=4"]),
@@ -45,6 +47,7 @@ READS = {
     "android": ("mobile/android", "design", "docs", "server-rs"),
     "gpui": ("experiments/desk-gpui", "server-rs", "design", "tests", "skills",
              GPUI_OBSERVE_SCRIPT, GPUI_OBSERVE_PATCH),
+    "core": ("core",),
     "server": ("",),
 }
 
@@ -81,6 +84,7 @@ TOOLCHAINS = {
     "android": [["java", "-version"]],
     "gpui": [["rustc", "-vV"], ["cargo", "-V"]],
     "server": [["rustc", "-vV"], ["cargo", "-V"]],
+    "core": [["rustc", "-vV"], ["cargo", "-V"]],
 }
 
 VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
@@ -99,7 +103,7 @@ XCRUN_BIN = "/usr/bin/xcrun"
 _DIRECT_GIT_UNSET = object()
 _DIRECT_GIT = _DIRECT_GIT_UNSET
 
-SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
+SCCACHE_TASKS = ("server", "server-check", "gpui", "build", "core")
 RUSTC_WRAPPER_SCRIPT = "tools/rustc-wrapper/sccache"
 RUSTC_THREADS = 8
 MAX_BUILD_JOBS = 12
@@ -107,6 +111,9 @@ UNOPTIMIZED_LINTS = ("af-adr-lint", "af-arch-lint")
 LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
 LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 NIGHTLY_TASKS = ("server", "server-check", "gpui")
+CORE_TASKS = ("core", "core-build")
+COUNTED_TASKS = ("server", "gpui", "core")
+ISOLATED_TASKS = (*NIGHTLY_TASKS, "core")
 NIGHTLY_THREADS_CAP = 8
 NIGHTLY_TOOLCHAIN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 NIGHTLY_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-|$)")
@@ -129,7 +136,7 @@ RUST_SLOT_BYTES = 10 * 2**30
 SYSTEM_BYTES = 8 * 2**30
 
 GALLERY_TARGET = "experiments/desk-gpui/target/gallery"
-RUST_TARGETS = ("server-rs/target", "experiments/desk-gpui/target",
+RUST_TARGETS = ("server-rs/target", "experiments/desk-gpui/target", "core/target",
                 f"{GALLERY_TARGET}/observe-target", f"{GALLERY_TARGET}/base-observe-target")
 CACHE_FOLDERS = ("incremental", "deps")
 SWEEP_EVERY = 1800
@@ -213,7 +220,7 @@ def rust_target_scope(task, env=None, args=()):
         target = base / target
     target = os.path.realpath(target)
     build_dir = source.get("CARGO_BUILD_BUILD_DIR")
-    if task in NIGHTLY_TASKS and build_dir and os.path.realpath(base / build_dir) != str(Path(target) / ".af-dev-check"):
+    if task in ISOLATED_TASKS and build_dir and os.path.realpath(base / build_dir) != str(Path(target) / ".af-dev-check"):
         raise ValueError("dev-check manages the build directory; unset CARGO_BUILD_BUILD_DIR and use --target-dir")
     return target, "rust-target"
 
@@ -390,7 +397,7 @@ def parallel_eligible(task, args, in_changed=False):
         return False
     skip_values = {"-p", "--package", "--exclude", "--manifest-path", "--bin", "--example", "--bench",
                    "--features", "--target", "--profile"}
-    if task in ("server", "gpui"):
+    if task in COUNTED_TASKS:
         if {"--tests", "--bins", "--examples", "--benches"}.intersection(flags):
             return False
         has_lib = False
@@ -1517,6 +1524,17 @@ def paired_tool_tests(files):
     return sorted(found)
 
 
+def changed_core_packages(files):
+    found = set()
+    for path in files:
+        parts = Path(path).parts
+        if len(parts) > 3 and parts[:2] == ("core", "crates"):
+            name = manifest_package(ROOT / "core" / "crates" / parts[2] / "Cargo.toml")
+            if name:
+                found.add(name)
+    return sorted(found)
+
+
 def select_changed(files):
     client_tasks = [task for task, prefixes in CHANGED_READS.items()
                     if any(covers(prefix, path) for prefix in prefixes for path in files)]
@@ -1525,6 +1543,9 @@ def select_changed(files):
     steps.extend(server["steps"])
     if "gpui" in client_tasks:
         steps.append(("gpui", CHANGED_ARGS.get("gpui", [])))
+    core_packages = changed_core_packages(files)
+    if core_packages:
+        steps.append(("core", [item for name in core_packages for item in ("-p", name)]))
     classified = tuple(prefix for prefixes in CHANGED_READS.values() for prefix in prefixes) + ("server-rs",)
     full_reasons = set(server["full_reasons"])
     for path in files:
@@ -1588,7 +1609,7 @@ def cacheable(task, args):
             default_migrations = ROOT / "server-rs/crates/af-desk-db/migrations"
             if not os.path.isabs(migrations) or os.path.realpath(migrations) != os.path.realpath(default_migrations):
                 return False
-    if task in ("server", "gpui"):
+    if task in COUNTED_TASKS:
         return "--no-run" not in args and "--list" not in args
     return True
 
@@ -1872,7 +1893,7 @@ def fingerprint(task, args, tools=None, require_passed=False):
     observe = gpui_observe_inputs() if gpui_observe_required(task, args) else None
     material = [task, TASKS[task][2] + list(args), toolchain(task, args=args) if tools is None else tools,
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
-    if task in ("server", "gpui"):
+    if task in COUNTED_TASKS:
         material.append([os.path.realpath(ROOT), rust_target_scope(task, args=args)[0], "rust-isolated-build-v3"])
     if observe is not None:
         material.append(observe)
@@ -2564,6 +2585,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     env = dict(os.environ, AF_DESK_CHECK_ACTIVE=lane)
     sccache_enabled = False
     leaf_args = []
+    if task in CORE_TASKS:
+        env.pop("RUSTUP_TOOLCHAIN", None)
     if lane == "rust":
         auto_jobs = parallel and "CARGO_BUILD_JOBS" not in env
         env.setdefault("CARGO_BUILD_JOBS", cargo_build_jobs(parallel))
@@ -2587,7 +2610,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 if record and force:
                     clear(record)
                 elif record and passed(record):
-                    if task in NIGHTLY_TASKS:
+                    if task in ISOLATED_TASKS:
                         check_target_owner(task, rust_target_scope(task, env, args), claim=False)
                     waited = round(time.monotonic() - start, 3)
                     if spent is not None:
@@ -2611,7 +2634,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 spent.append(admitted - start)
             if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
                 record = None
-            if task in NIGHTLY_TASKS:
+            if task in ISOLATED_TASKS:
                 check_target_owner(task, scope)
                 env["CARGO_BUILD_BUILD_DIR"] = str(Path(scope[0]) / ".af-dev-check")
                 if first_build:
@@ -2620,7 +2643,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 running = claim_job_slot(stack, folder)
                 if auto_jobs and level == 1:
                     env["CARGO_BUILD_JOBS"] = idle_build_jobs(running)
-            count_tests = task in ("server", "gpui") and "--no-run" not in args and "--list" not in args
+            count_tests = task in COUNTED_TASKS and "--no-run" not in args and "--list" not in args
             extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
             extra += gpui_test_features(task, args)
             code, rss, cpu, out = execute(command + extra + leaf_args + args, ROOT / directory if directory else None, env,
@@ -2813,7 +2836,7 @@ def main():
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
     if opts.parallel and not parallel_eligible(task, args):
-        if task in ("server", "gpui"):
+        if task in COUNTED_TASKS:
             parser.error(
                 "parallel Rust tests require --test or --lib without --workspace, --all, --all-targets, "
                 "--tests, --bins, --examples, --benches, or glob --test patterns"

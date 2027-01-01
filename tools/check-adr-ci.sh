@@ -963,6 +963,7 @@ run_stage_3() {
   local rel_path
   while IFS= read -r rel_path; do
     case "$rel_path" in
+      core/*) ;;
       *.rs)
         if [ -f "$REPO_ROOT/$rel_path" ]; then
           changed_rs+=("$REPO_ROOT/$rel_path")
@@ -1123,7 +1124,7 @@ stage10_is_dev_python_file() {
 check_stage10_dev_python_files() {
   local tracked_py_files py_file
   local unlisted_py_files="" missing_py_files=""
-  tracked_py_files="$(git -C "$REPO_ROOT" ls-files '*.py')"
+  tracked_py_files="$(git -C "$REPO_ROOT" ls-files '*.py' ':!core/')"
   while IFS= read -r py_file; do
     if [ -n "$py_file" ] && ! stage10_is_dev_python_file "$py_file"; then
       unlisted_py_files="${unlisted_py_files}${py_file}"$'\n'

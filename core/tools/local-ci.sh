@@ -59,6 +59,10 @@ job_lint_static() (
             echo "error: failed to compute merge-base between $base and HEAD" >&2
             exit 1
         }
+        if ! git -C "$root" cat-file -e "$mb:./tools" 2> /dev/null; then
+            mb=$(git -C "$root" log -1 --format=%H --grep='^git-subtree-dir: core$' "$mb..HEAD")
+            [ -n "$mb" ] || { echo "error: no earlier core tree to compare with" >&2; exit 1; }
+        fi
         sh "$root/tools/lint-diff.sh" --repo "$root" "${mb}..HEAD" || exit 1
         diff_ran=1
     else
@@ -163,7 +167,8 @@ build_compat_writer() (
     archive="$work/source-$revision.tar"
     fixture_target="$work/compat-target-$revision"
     if ! { mkdir "$source" &&
-        GIT_NO_LAZY_FETCH=1 git --no-replace-objects archive --format=tar --output="$archive" "$revision" &&
+        top=$(git rev-parse --show-toplevel) &&
+        (cd "$top" && GIT_NO_LAZY_FETCH=1 git --no-replace-objects archive --format=tar --output="$archive" "$revision") &&
         tar -xmf "$archive" -C "$source" &&
         cd "$source"; }; then
         echo "compat writer $revision: source preparation failed" >&2

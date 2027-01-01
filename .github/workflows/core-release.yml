@@ -6,13 +6,17 @@
 # npm publish step here, and publishing waits for the user's decision
 # (design §31). Until feat/1b-darwin-port the darwin build fails, so the
 # packaging job does not run: there is no release without every target.
-name: release
+name: core-release
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    working-directory: core
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,7 +36,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: af-x86_64-unknown-linux-musl
-          path: target/x86_64-unknown-linux-musl/release/af
+          path: core/target/x86_64-unknown-linux-musl/release/af
           if-no-files-found: error
           retention-days: 7
 
@@ -59,7 +63,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: af-aarch64-unknown-linux-musl
-          path: target/aarch64-unknown-linux-musl/release/af
+          path: core/target/aarch64-unknown-linux-musl/release/af
           if-no-files-found: error
           retention-days: 7
 
@@ -84,7 +88,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: af-aarch64-apple-darwin
-          path: target/aarch64-apple-darwin/release/af
+          path: core/target/aarch64-apple-darwin/release/af
           if-no-files-found: error
           retention-days: 7
 
@@ -122,12 +126,12 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dry-run
-          path: dist/
+          path: core/dist/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-dry-run
-          path: npm-dist/
+          path: core/npm-dist/
           if-no-files-found: error
           retention-days: 7

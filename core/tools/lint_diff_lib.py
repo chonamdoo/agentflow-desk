@@ -75,7 +75,7 @@ def _run_git(repo: Path, args: list[str], *, input_bytes: bytes | None = None) -
 def read_git_blobs(repo: Path, specs: list[tuple[str, str]]) -> dict[str, str]:
     if not specs:
         return {}
-    query = "".join(f"{rev}:{path}\n" for path, rev in specs).encode("utf-8")
+    query = "".join(f"{rev}:./{path}\n" for path, rev in specs).encode("utf-8")
     raw = _run_git(repo, ["cat-file", "--batch"], input_bytes=query)
     out: dict[str, str] = {}
     pos = 0
@@ -207,6 +207,7 @@ def collect_targets(
 
     diff_args = [
         "diff",
+        "--relative",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",

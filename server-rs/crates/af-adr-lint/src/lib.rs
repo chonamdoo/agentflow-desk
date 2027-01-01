@@ -74,6 +74,8 @@ impl fmt::Display for Violation {
     }
 }
 
+pub const CORE_WORKSPACE_DIR: &str = "core/";
+
 #[derive(Debug, Clone)]
 pub struct LintConfig {
     pub repo_root: PathBuf,
@@ -150,7 +152,12 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
                     move || -> Result<(Vec<Violation>, Option<DsDiffContext>), String> {
                         let mut local = Vec::new();
                         let diff_text = load_diff_text(&config.repo_root, source)?;
-                        let file_diffs = parse_unified_diff(&diff_text);
+                        let mut file_diffs = parse_unified_diff(&diff_text);
+                        file_diffs.retain(|diff| {
+                            !diff
+                                .target_path()
+                                .is_some_and(|path| path.starts_with(CORE_WORKSPACE_DIR))
+                        });
                         let per_file = parallel_flat_map(&file_diffs, 8, |file_diff, out| {
                             let content = load_file_content(&config.repo_root, source, file_diff);
                             let mut fv = Vec::new();
