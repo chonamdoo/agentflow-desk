@@ -49,6 +49,8 @@ const ERRORS = {
   proposal_dismissed: "improve.err.dismissed",
   promotion_gated_by_m7_g7: "improve.err.promotion",
   tools_lock_missing: "improve.err.noTools",
+  tools_lock_invalid: "improve.err.noTools",
+  af_not_executable: "improve.err.noTools",
 } as const satisfies Record<string, MessageKey>;
 
 const DECISION: Readonly<Record<SelfImprovementDecision, MessageKey>> = {

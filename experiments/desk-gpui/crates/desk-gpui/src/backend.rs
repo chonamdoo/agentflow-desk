@@ -16252,7 +16252,10 @@ fn format_self_improvement_refresh_error(err: &DeskError) -> String {
     if matches!(err, DeskError::SessionRevoked) {
         return "세션이 만료되었습니다. 다시 연결한 뒤 새로고침해 주세요.".to_string();
     }
-    if err.api_error_code().as_deref() == Some("tools_lock_missing") {
+    if matches!(
+        err.api_error_code().as_deref(),
+        Some("tools_lock_missing" | "tools_lock_invalid" | "af_not_executable")
+    ) {
         return "작업 기록을 읽는 도구(af)가 이 서버에 설정되지 않아 새로고침할 수 없습니다. 서버에서 af tools resolve를 실행한 뒤 다시 시도해 주세요.".to_string();
     }
     match err {

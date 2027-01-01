@@ -125,6 +125,14 @@ fn retired_arch_rule_proposals_stay_stored_but_are_not_served() {
             },
         );
         assert!(matches!(changed, Err(DbError::NotFound { .. })));
+        let reviewed = db.record_proposal_review(
+            "proj-1",
+            kind,
+            &json!({"verdict": "refuted"}),
+            "refuted",
+            Some("dismissed"),
+        );
+        assert!(matches!(reviewed, Err(DbError::NotFound { .. })));
     }
 
     let stored: i64 = db

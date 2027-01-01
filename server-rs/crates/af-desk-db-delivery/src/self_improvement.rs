@@ -1955,9 +1955,10 @@ impl crate::DeliveryDb<'_> {
                 );
                 let existing: Option<ExistingProposalReviewRow> = tx
                     .query_row(
-                        "SELECT kind, status, device_class, cue, lesson, remove_when, model_observed, payload_json, updated_at
+                        &format!("SELECT kind, status, device_class, cue, lesson, remove_when, model_observed, payload_json, updated_at
                          FROM self_improvement_proposals
-                         WHERE project_id = ?1 AND id = ?2",
+                         WHERE project_id = ?1 AND id = ?2
+                           AND {EXCLUDE_RETIRED_PROPOSAL_KINDS}"),
                         params![pid, prop_id],
                         |r| {
                             Ok((
