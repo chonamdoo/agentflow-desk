@@ -451,7 +451,7 @@ export function BotCreateModal({
                       className="flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s2_5u)] py-[var(--s1_5u)]"
                     >
                       <BotCharacter
-                        seed={`${pack.packId}:${pack.title}`}
+                        seed={pack.packId}
                         state="PAUSED"
                         size={24}
                         ground="var(--popover)"

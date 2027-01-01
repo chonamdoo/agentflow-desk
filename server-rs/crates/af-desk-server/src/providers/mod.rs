@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use af_desk_db::SessionRecord;
 pub use af_protocol::ProviderAccountCapabilities;
@@ -103,9 +104,21 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn teammate_approval_limit(self) -> Option<Duration> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TEAMMATE_APPROVAL_LIMIT),+
+                }
+            }
+
             pub const fn supports_session_work_tools_mcp(self) -> bool {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPPORTS_SESSION_WORK_TOOLS_MCP),+
+                }
+            }
+
+            pub const fn supervised_shell_notice(self) -> Option<&'static str> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPERVISED_SHELL_NOTICE),+
                 }
             }
 
@@ -2297,8 +2310,10 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
+    const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = None;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = false;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
+    const SUPERVISED_SHELL_NOTICE: Option<&'static str> = None;
     const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =
         ProviderAccountCapabilities::DEFAULT_DISABLED;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =

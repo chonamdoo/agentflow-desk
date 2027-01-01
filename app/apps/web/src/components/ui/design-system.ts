@@ -71,16 +71,11 @@ export {
   splitMentionParts,
 } from "@/components/ui/bot-call-card";
 export {
-  type AgentHueIndex,
-  BOT_SILHOUETTE_PATHS,
-  BOT_SILHOUETTES,
   BOT_STATE_META,
   BotCharacter,
   type BotCharacterProps,
   type BotCharacterState,
   type BotGroundToken,
-  type BotSilhouette,
-  botIdentity,
 } from "@/components/ui/bot-character";
 export {
   type AtMentionQuery,

@@ -736,7 +736,13 @@ export function RightPanel({
           (item) => item.id === "work-tasks" || item.id === "diff" || item.id === "details",
         )
       : hasPmWorkTasksTab
-        ? tabs.filter((item) => item.id === "work-tasks")
+        ? tabs.filter(
+            (item) =>
+              item.id === "work-tasks" ||
+              (item.id === "details" &&
+                session?.role === "pm" &&
+                Boolean(session.branch || session.scope.paths?.length)),
+          )
         : [];
   const explicitTabSelected =
     rightTabSelectedForSessionId === sessionId ||

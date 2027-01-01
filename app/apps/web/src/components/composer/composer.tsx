@@ -1,5 +1,4 @@
 import {
-  isEverydaySession,
   isSideChatSession,
   type MaterialRef,
   type Session,
@@ -7,16 +6,7 @@ import {
   type UserInputInit,
 } from "@codeden/contracts";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
-import {
-  Archive,
-  ArchiveRestore,
-  FolderTree,
-  GitBranch,
-  ListPlus,
-  Shield,
-  Square,
-  Zap,
-} from "lucide-react";
+import { Archive, ArchiveRestore, ListPlus, Shield, Square, Zap } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -25,6 +15,7 @@ import {
   wasHomeProjectErrorShownInline,
 } from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
+import { DropdownMenuLabel } from "@/components/ui/dropdown-menu";
 import { usageKeys } from "@/components/usage/api";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -47,7 +38,6 @@ import { useSessionActions } from "@/lib/session-actions";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
-import { useViewport } from "@/lib/viewport";
 import { latestTurnIdOf, useCompactionStatusStore } from "@/stores/compaction-status";
 import {
   clearFailedDraftSend,
@@ -125,7 +115,6 @@ export function Composer({
   toolItems,
   pinnedBanner,
   followup,
-  footer,
   focusOnMount,
   newConversation = false,
   running = false,
@@ -146,7 +135,6 @@ export function Composer({
   toolItems?: ReactNode;
   pinnedBanner?: ReactNode;
   followup?: FollowupControl;
-  footer?: ReactNode;
   focusOnMount?: boolean;
   newConversation?: boolean;
   running?: boolean;
@@ -355,7 +343,6 @@ export function Composer({
           />
         ) : undefined
       }
-      footer={footer}
       menu={
         <>
           {suggestions.open && (
@@ -438,49 +425,6 @@ export function Composer({
         />
       )}
     </ComposerBox>
-  );
-}
-
-function ExecutionLocationBar({ session }: { session: Session }) {
-  const { t } = useI18n();
-  const everyday = isEverydaySession(session);
-  const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
-  const folderName = session.cwd?.split(/[\\/]/).at(-1);
-  const showWorkspace = session.role !== "orchestrator" && session.role !== "pm";
-  return (
-    <div
-      className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
-      data-testid="execution-location-bar"
-    >
-      {showWorkspace && (
-        <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg2,var(--foreground))]">
-          <FolderTree className="size-2.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
-          <span className="truncate">
-            {everyday
-              ? t("role.scratchWorkspace")
-              : (worktreeName ?? folderName ?? t("composer.workspaceFallback"))}
-          </span>
-        </span>
-      )}
-      {session.branch && (
-        <span
-          className="inline-flex max-w-56 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg3,var(--muted-foreground))]"
-          title={
-            session.baseBranch ? `${session.branch} from ${session.baseBranch}` : session.branch
-          }
-        >
-          <GitBranch className="size-2.5 shrink-0" />
-          <span className="truncate">{session.branch}</span>
-          {session.baseBranch && <span className="opacity-65">→ {session.baseBranch}</span>}
-        </span>
-      )}
-      {session.scope.paths && session.scope.paths.length > 0 && (
-        <span className="inline-flex max-w-44 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg3,var(--muted-foreground))]">
-          <Shield className="size-2.5 shrink-0" />
-          <span className="truncate">{session.scope.paths.join(", ")}</span>
-        </span>
-      )}
-    </div>
   );
 }
 
@@ -572,7 +516,6 @@ export function SessionComposer({
   const client = useClient();
   const queryClient = useQueryClient();
   const { lang, t } = useI18n();
-  const { phone } = useViewport();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const descriptors = useSnapshotData((s) => s.providers, undefined);
   const projects = useSnapshotData((s) => s.projects, []);
@@ -1157,6 +1100,14 @@ export function SessionComposer({
     );
   }
 
+  const showSideChatEntry =
+    !compact &&
+    session.role !== "orchestrator" &&
+    session.role !== "pm" &&
+    allowSideChat !== false &&
+    sideChatEntry.available;
+  const scope = session.scope.paths?.join(", ");
+  const showLocation = !compact && Boolean(session.branch || scope);
   return (
     <div ref={attachMountRef} className="contents">
       <Composer
@@ -1204,12 +1155,27 @@ export function SessionComposer({
           !compact && session.role !== "orchestrator" && session.role !== "pm" ? session : undefined
         }
         toolItems={
-          !compact &&
-          session.role !== "orchestrator" &&
-          session.role !== "pm" &&
-          allowSideChat !== false &&
-          sideChatEntry.available ? (
-            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" showIcon />
+          showSideChatEntry || showLocation ? (
+            <>
+              {showSideChatEntry && (
+                <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" showIcon />
+              )}
+              {showLocation && (
+                <DropdownMenuLabel className="max-w-56 whitespace-normal [overflow-wrap:anywhere]">
+                  {session.branch && (
+                    <div>
+                      {t("details.field.branch")} {session.branch}
+                      {session.baseBranch && <> → {session.baseBranch}</>}
+                    </div>
+                  )}
+                  {scope && (
+                    <div>
+                      {t("details.field.scope")} {scope}
+                    </div>
+                  )}
+                </DropdownMenuLabel>
+              )}
+            </>
           ) : undefined
         }
         pinnedBanner={
@@ -1242,15 +1208,6 @@ export function SessionComposer({
             </>
           ) : (
             pinnedBanner
-          )
-        }
-        footer={
-          compact ||
-          phone ||
-          ((session.role === "orchestrator" || session.role === "pm") &&
-            !session.branch &&
-            !session.scope.paths?.length) ? undefined : (
-            <ExecutionLocationBar session={session} />
           )
         }
         running={running}

@@ -165,8 +165,12 @@ fn is_agy_orchestration_alias(raw: &str) -> bool {
 
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
+    const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = Some(Duration::from_secs(60));
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::AcpStdio;
+    const SUPERVISED_SHELL_NOTICE: Option<&'static str> = Some(
+        "이 명령이 작업 폴더에 파일을 쓰면 허용해도 실패해요. 지금 agy의 셸은 작업 폴더에 쓸 수 없어요.",
+    );
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability {
             native_availability: af_protocol::session_todos::TodoNativeAvailability::Available,
