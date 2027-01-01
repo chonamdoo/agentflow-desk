@@ -156,8 +156,20 @@ fn is_close_helper(expr: &Expr) -> bool {
 
 #[derive(Default)]
 struct Module {
-    dir: PathBuf,
-    path_base: PathBuf,
+    implicit_base: PathBuf,
+    explicit_base: PathBuf,
+}
+
+impl Module {
+    fn child(&self, item: &syn::ItemMod) -> (PathBuf, bool) {
+        match item.attrs.iter().find_map(|attr| module_path(&attr.meta)) {
+            Some(name) => (self.explicit_base.join(name), true),
+            None => (
+                self.implicit_base.join(item.ident.unraw().to_string()),
+                false,
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -203,31 +215,26 @@ impl<'ast> Visit<'ast> for ModalIds {
         {
             return;
         }
-        let path = item.attrs.iter().find_map(|attr| module_path(&attr.meta));
-        let implicit = || self.module.dir.join(item.ident.unraw().to_string());
+        let (path, explicit) = self.module.child(item);
         if let Some((_, items)) = &item.content {
-            let dir = match path {
-                Some(name) => self.module.dir.join(name),
-                None => implicit(),
-            };
             let parent = std::mem::replace(
                 &mut self.module,
                 Module {
-                    path_base: dir.clone(),
-                    dir,
+                    explicit_base: path.clone(),
+                    implicit_base: path,
                 },
             );
             for child in items {
                 self.visit_item(child);
             }
             self.module = parent;
-        } else if let Some(name) = path {
-            if let Some(file) = relative_path(&self.module.path_base.join(name))
+        } else if explicit {
+            if let Some(file) = relative_path(&path)
                 && let Some(base) = file.parent()
             {
                 self.pending.push((file.clone(), base.to_owned()));
             }
-        } else if let Some(dir) = relative_path(&implicit()) {
+        } else if let Some(dir) = relative_path(&path) {
             self.pending.push((dir.join("mod.rs"), dir.clone()));
             self.pending.push((dir.with_extension("rs"), dir));
         }
@@ -266,7 +273,7 @@ impl<'ast> Visit<'ast> for ModalIds {
                 .path
                 .segments
                 .last()
-                .is_some_and(|part| part.ident == "vec")
+                .is_some_and(|part| part.ident.unraw() == "vec")
         {
             return;
         }
@@ -333,8 +340,8 @@ pub fn run() -> ExitCode {
             }
         };
         collector.module = Module {
-            path_base: path.parent().unwrap_or(&dir).to_owned(),
-            dir,
+            explicit_base: path.parent().unwrap_or(&dir).to_owned(),
+            implicit_base: dir,
         };
         collector.visit_file(&file);
     }

@@ -483,7 +483,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
     let src = sample.parent().expect("source directory");
     fs::write(
         src.join("main.rs"),
-        r#"mod pane; mod modal; #[cfg(test)] mod debug;
+        r#"mod pane; mod modal; mod panel; #[cfg(test)] mod debug;
         #[cfg_attr(not(test), path = "./actual.rs")] mod sample;
         #[cfg(test)] #[path = "preview/src/lib.rs"] mod preview;"#,
     )
@@ -493,8 +493,21 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         r#"fn demo() { render_modal_close_button("debug-close", "x", palette); }"#,
     )
     .expect("test module");
+    fs::write(
+        src.join("panel.rs"),
+        r#"#[cfg(test)] #[path = "panel/parts/close.rs"] mod preview;
+        #[cfg_attr(not(test), path = "parts")] mod pairing { mod close; }
+        mod implicit { mod close; }"#,
+    )
+    .expect("inline modules");
     fs::create_dir_all(src.join("preview/src")).expect("nested sources");
+    for dir in ["parts", "panel/parts", "panel/implicit"] {
+        fs::create_dir_all(src.join(dir)).expect("module directory");
+    }
     for (name, id) in [
+        ("parts/close.rs", "explicit-close"),
+        ("panel/parts/close.rs", "shadow-close"),
+        ("panel/implicit/close.rs", "implicit-close"),
         ("sample.rs", "unused-close"),
         ("actual.rs", "active-close"),
         ("preview/src/lib.rs", "preview-close"),
@@ -547,6 +560,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         "debug-close",
         "unused-close",
         "preview-close",
+        "shadow-close",
         "false-close",
         "bool-close",
         "test-arg-close",
@@ -565,6 +579,9 @@ fn control_desk_modal_ids_follow_production_calls_only() {
             "repeat-close",
             "active-arg-close",
             "active-close",
+            "explicit-close",
+            "implicit-close",
+            "raw-vec-close",
         ],
     ]
     .concat();
@@ -607,6 +624,7 @@ fn prod(#[cfg(test)] debug: bool) {
         close: render_modal_close_button("after-callback-close", "x", palette, cb),
     };
     let _ = vec![render_modal_close_button("vec-close", "x", palette, cb)];
+    let _ = r#vec![render_modal_close_button("raw-vec-close", "x", palette, cb)];
     let _ = vec![render_modal_close_button("repeat-close", "x", palette); 2];
     div().child(#[cfg(test)] render_modal_close_button("disabled-arg-close", "x", palette, cb));
     match enabled {
