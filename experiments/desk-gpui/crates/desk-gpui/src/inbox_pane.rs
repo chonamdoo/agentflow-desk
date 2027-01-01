@@ -372,7 +372,7 @@ fn render_tool_approval_inbox_card(
     let expanded = pane
         .expanded_tool_approval_ids
         .contains(&approval.approval_id);
-    let (input_preview, truncated_chars) = crate::thread_pane::session_tool_approvals::body_of(
+    let (input_preview, preview_state) = crate::thread_pane::session_tool_approvals::body_of(
         &approval,
         pane.read_only_connection,
         expanded,
@@ -381,7 +381,10 @@ fn render_tool_approval_inbox_card(
         &approval,
         pane.read_only_connection,
     );
-    let approve_busy = busy || truncated_chars > 0;
+    let approve_busy = busy || preview_state.is_truncated();
+    let show_truncated_notice = preview_state.is_truncated()
+        && !pane.read_only_connection
+        && !pane.tool_actions_blocked();
     let (approve_bg, approve_fg) = primary_action_style(palette, !approve_busy);
     let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
     let risk_label = format!("위험 {}", approval.risk_level.label_ko());
@@ -436,7 +439,7 @@ fn render_tool_approval_inbox_card(
                 .text_color(rgb(palette.fg2))
                 .child(input_preview),
         )
-        .when(truncated_chars > 0 && !pane.read_only_connection, |card| {
+        .when(show_truncated_notice, |card| {
             card.child(
                 div()
                     .w_full()
@@ -447,12 +450,8 @@ fn render_tool_approval_inbox_card(
                     .child(crate::thread_pane::session_tool_approvals::TRUNCATED_NOTICE),
             )
         })
-        .when(truncated_chars > 0 || expanded, |card| {
-            let label = if expanded {
-                "줄여 보기"
-            } else {
-                "전체 보기"
-            };
+        .when(preview_state.shows_toggle(), |card| {
+            let label = preview_state.toggle_label();
             card.child(
                 div().w_full().flex_shrink_0().flex().justify_start().child(
                     crate::ui_components::render_secondary_button(
@@ -713,27 +712,17 @@ impl InboxPane {
                 .is_some_and(|ids| ids.contains(approval_id))
     }
 
-    fn is_tool_approval_truncated(&self, approval_id: &str) -> bool {
-        !self.expanded_tool_approval_ids.contains(approval_id)
-            && self
-                .tool_approvals
-                .iter()
-                .find(|record| record.approval_id == approval_id)
-                .is_some_and(|record| {
-                    crate::thread_pane::session_tool_approvals::body_of(
-                        record,
-                        self.read_only_connection,
-                        false,
-                    )
-                    .1 > 0
-                })
-    }
-
     pub fn try_begin_tool_approval(&mut self, approval_id: &str, approve: bool) -> bool {
         if self.busy_tool_approval_id.is_some() || self.tool_actions_blocked() {
             return false;
         }
-        if approve && self.is_tool_approval_truncated(approval_id) {
+        if !crate::thread_pane::session_tool_approvals::can_begin_inbox_tool_approval(
+            &self.tool_approvals,
+            &self.expanded_tool_approval_ids,
+            approval_id,
+            self.read_only_connection,
+            approve,
+        ) {
             return false;
         }
         if let Ok(mut shared) = self.shared_in_flight_tool_approvals.lock()

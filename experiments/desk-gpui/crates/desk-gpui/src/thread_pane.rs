@@ -17583,7 +17583,7 @@ impl Render for ThreadPane {
                                 .child(notice),
                         );
                     }
-                    if is_tool_approval_item(&item.id) && card_state.truncated_chars > 0 {
+                    if is_tool_approval_item(&item.id) && card_state.show_truncated_notice {
                         ask_body = ask_body.child(
                             div()
                                 .w_full()
@@ -17611,13 +17611,9 @@ impl Render for ThreadPane {
                                 .text_color(rgb(palette.fg2))
                                 .child(body_text),
                         );
-                        if is_tool && (card_state.truncated_chars > 0 || card_state.expanded) {
+                        if is_tool && card_state.preview_state.shows_toggle() {
                             let toggle_id = item.id.clone();
-                            let label = if card_state.expanded {
-                                "줄여 보기"
-                            } else {
-                                "전체 보기"
-                            };
+                            let label = card_state.preview_state.toggle_label();
                             ask_body = ask_body.child(
                                 div().w_full().flex_shrink_0().flex().justify_start().child(
                                     crate::ui_components::render_secondary_button(

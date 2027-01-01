@@ -178,8 +178,8 @@ fn tool_input_shows_server_text_on_pending_cards_and_masks_otherwise() {
             "note": "safe-value"
         }
     });
-    let (pending_body, pending_hidden) = body_of(&rec, false, false);
-    assert_eq!(pending_hidden, 0);
+    let (pending_body, pending_state) = body_of(&rec, false, false);
+    assert_eq!(pending_state, BodyPreviewState::Full);
     assert!(
         pending_body.contains(raw_cmd),
         "pending card hid command: {pending_body}"
@@ -518,24 +518,102 @@ fn a_long_request_says_how_much_is_hidden_and_requires_expand_before_approve() {
     assert!(collapsed.item.body.starts_with("$ echo "));
     assert!(collapsed.item.body.contains("… 줄인 "));
     assert!(!collapsed.item.body.contains("END_SENTINEL"));
-    assert!(collapsed.truncated_chars > 0);
-    assert!(!collapsed.expanded);
+    assert!(matches!(
+        collapsed.preview_state,
+        BodyPreviewState::Truncated { hidden_chars } if hidden_chars > 0
+    ));
+    assert!(collapsed.show_truncated_notice);
     assert!(!collapsed.can_approve && collapsed.can_reject);
     assert_eq!(collapsed.notice, None);
     assert!(approvals.begin(&item("a"), true).is_none());
 
+    for gate in [
+        ToolApprovalGate {
+            read_only: true,
+            ..online()
+        },
+        ToolApprovalGate {
+            archived: true,
+            ..online()
+        },
+        ToolApprovalGate {
+            full_stop: true,
+            ..online()
+        },
+        ToolApprovalGate::default(),
+    ] {
+        approvals.sync(Some(SID), 1, gate);
+        assert!(
+            !only_card(&approvals).show_truncated_notice,
+            "notice must stay hidden when blocked: {gate:?}"
+        );
+    }
+    let reload = approvals.sync(Some(SID), 1, online()).expect("back online");
+    approvals.loaded(&reload, Ok(vec![long.clone()]));
+    assert!(only_card(&approvals).show_truncated_notice);
+
     let sent_reject = approvals.begin(&item("a"), false).expect("reject allowed");
     let (_, reload) = approvals.decided(&sent_reject, Err(ToolApprovalFailure::Rejected));
-    approvals.loaded(&reload.expect("reload"), Ok(vec![long]));
+    approvals.loaded(&reload.expect("reload"), Ok(vec![long.clone()]));
     let failed_card = only_card(&approvals);
-    assert!(failed_card.truncated_chars > 0);
+    assert!(failed_card.preview_state.is_truncated());
+    assert!(failed_card.show_truncated_notice);
     assert_eq!(failed_card.notice, Some(DECIDE_FAILED));
+
+    let mut expanded_ids = HashSet::new();
+    let list = vec![long.clone()];
+    assert!(!can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "missing-id",
+        false,
+        true
+    ));
+    assert!(!can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "missing-id",
+        false,
+        false
+    ));
+    assert!(!can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "a",
+        false,
+        true
+    ));
+    assert!(can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "a",
+        false,
+        false
+    ));
+    expanded_ids.insert("a".to_string());
+    assert!(can_begin_inbox_tool_approval(
+        &list,
+        &expanded_ids,
+        "a",
+        false,
+        true
+    ));
+
+    let mut secret_long = record("secret-long", "pending");
+    secret_long.tool_input = json!({
+        "command": format!("TOKEN=\"{}\" make test", "s".repeat(BODY_CHAR_LIMIT + 100)),
+    });
+    assert!(body_of(&secret_long, false, false).1.is_truncated());
+    assert_eq!(
+        body_of(&secret_long, true, true).1,
+        BodyPreviewState::Full
+    );
 
     assert!(approvals.toggle_expanded(&item("a")));
     let expanded = only_card(&approvals);
     assert!(expanded.item.body.contains("END_SENTINEL"));
-    assert_eq!(expanded.truncated_chars, 0);
-    assert!(expanded.expanded);
+    assert_eq!(expanded.preview_state, BodyPreviewState::Expanded);
+    assert!(!expanded.show_truncated_notice);
     assert!(expanded.can_approve && expanded.can_reject);
     assert_eq!(expanded.notice, Some(DECIDE_FAILED));
     assert!(approvals.begin(&item("a"), true).is_some());
@@ -609,8 +687,8 @@ fn non_pending_and_read_only_titles_hide_secret_tool_names() {
 
 #[test]
 fn inbox_approval_card_is_blocked_when_offline_notice_is_set() {
-    let (view, truncated) = view_of(&record("a", "pending"), false, false);
-    assert_eq!(truncated, 0);
+    let (view, preview_state) = view_of(&record("a", "pending"), false, false);
+    assert_eq!(preview_state, BodyPreviewState::Full);
     let live = ToolApprovalCard::from_inbox(view.clone(), None);
     assert!(live.can_approve && live.can_reject);
     let offline = ToolApprovalCard::from_inbox(view, Some(OFFLINE));
