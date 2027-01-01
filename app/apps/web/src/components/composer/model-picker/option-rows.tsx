@@ -55,7 +55,7 @@ function EffortSegmented({ levels, value, defaultEffort, onPick }: PickerEffort)
               key={level}
               title={level === defaultEffort ? t("composer.effort.default") : undefined}
               className={cn(
-                "relative inline-flex min-h-7 cursor-pointer items-center gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)]",
+                "relative inline-flex min-h-7 pointer-coarse:min-h-[var(--sz-control-lg)] cursor-pointer items-center gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)]",
                 checked
                   ? "bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)]"
                   : "text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
@@ -123,7 +123,7 @@ function PermissionsSegmented({
                 key={level}
                 title={hint}
                 className={cn(
-                  "relative inline-flex min-h-7 cursor-pointer items-center gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)] has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-40",
+                  "relative inline-flex min-h-7 pointer-coarse:min-h-[var(--sz-control-lg)] cursor-pointer items-center gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)] has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-40",
                   checked
                     ? "bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)]"
                     : "text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",

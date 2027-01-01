@@ -179,8 +179,14 @@ async function expectRoomControls(page: Page) {
 }
 
 async function expectExample(button: Locator, name: string) {
-  const frame = await readableBox(button);
-  const label = await readableBox(button.getByText(name, { exact: true }));
+  const text = button.getByText(name, { exact: true });
+  await readableBox(button);
+  await readableBox(text);
+  const [frame, label] = await text.evaluate((el) => {
+    const button = el.closest("button");
+    if (!button) throw new Error("Expected the label inside the example button");
+    return [button.getBoundingClientRect().toJSON(), el.getBoundingClientRect().toJSON()];
+  });
   expect(label.left).toBeGreaterThanOrEqual(frame.left);
   expect(label.right).toBeLessThanOrEqual(frame.right);
   expect(label.top).toBeGreaterThanOrEqual(frame.top);
@@ -510,7 +516,9 @@ for (const theme of ["dark", "light"] as const) {
         const originalDraft = "  첫 줄 메모\n둘째 줄 메모  ";
         await composer.fill(originalDraft);
         await pasteNote(composer);
-        await expect(page.getByRole("button", { name: "note.png 제거" })).toBeVisible();
+        await expect(
+          page.getByRole("button", { name: "이미지 1, note.png 빼기", exact: true }),
+        ).toBeVisible();
 
         await page.getByTestId("pm-starter-writing").click();
         const dialog = page.getByTestId("starter-overwrite-dialog");
@@ -529,7 +537,9 @@ for (const theme of ["dark", "light"] as const) {
           composer,
           `${originalDraft}[Image #1]\n다음에 할 일을 정리해 줘. 지금 확인해야 할 순서와 빠진 점을 먼저 알려 줘.`,
         );
-        await expect(page.getByRole("button", { name: "note.png 제거" })).toBeVisible();
+        await expect(
+          page.getByRole("button", { name: "이미지 1, note.png 빼기", exact: true }),
+        ).toBeVisible();
 
         const undo = page.getByTestId("starter-undo-replace");
         await expect(undo).toBeInViewport({ ratio: 1 });
@@ -537,7 +547,9 @@ for (const theme of ["dark", "light"] as const) {
         await captureOtherSizes("undo", () => undo.scrollIntoViewIfNeeded());
         await undo.click();
         await expectComposerValue(composer, `${originalDraft}[Image #1]`);
-        await expect(page.getByRole("button", { name: "note.png 제거" })).toBeVisible();
+        await expect(
+          page.getByRole("button", { name: "이미지 1, note.png 빼기", exact: true }),
+        ).toBeVisible();
 
         await page.getByTestId("pm-starter-writing").click();
         await expect(dialog).toBeVisible();
@@ -548,7 +560,7 @@ for (const theme of ["dark", "light"] as const) {
         );
         await page.getByTestId("starter-undo-replace").click();
         await expectComposerValue(composer, `${originalDraft}[Image #1]`);
-        await page.getByRole("button", { name: "note.png 제거" }).click();
+        await page.getByRole("button", { name: "이미지 1, note.png 빼기", exact: true }).click();
         await composer.fill("");
         expect(writeRequests).toHaveLength(0);
       });
@@ -912,6 +924,11 @@ for (const theme of ["dark", "light"] as const) {
         const tools = page.locator(".message-tools");
         const model = tools.locator('button[data-composer-picker="model"]');
         const permissions = page.locator('button[data-composer-picker="permissions"]');
+        const permissionMenu = page.getByTestId("permissions-menu");
+        const supervised = permissionMenu.getByRole("radio", { name: /먼저 묻기/ });
+        const effective = page.locator(
+          '[data-composer-picker="permissions"] [data-permission-level], span[data-composer-picker="permissions"]',
+        );
         const draft = page.locator("[data-composer-editor]").first();
         await draft.fill("보내기 전 권한 확인");
         const submit = page.getByRole("button", { name: "전송", exact: true });
@@ -921,20 +938,37 @@ for (const theme of ["dark", "light"] as const) {
           await expect(tools.locator(".message-more")).toHaveCount(0);
           await touchBox(submit);
           await model.tap();
-          await expect
-            .poll(async () => (await permissions.boundingBox())?.height ?? 0)
-            .toBeGreaterThanOrEqual(44);
-          await touchBox(permissions);
+          if (page.viewportSize()?.width === 1280) {
+            await expect(permissionMenu).toBeVisible();
+            await expect
+              .poll(async () => (await supervised.boundingBox())?.height ?? 0)
+              .toBeGreaterThanOrEqual(44);
+            await touchBox(supervised);
+          } else {
+            await expect(permissions).toBeVisible();
+            await touchBox(permissions);
+            await permissions.tap();
+            await expect
+              .poll(async () => (await supervised.boundingBox())?.height ?? 0)
+              .toBeGreaterThanOrEqual(44);
+            await touchBox(supervised);
+            if (await supervised.isChecked()) {
+              await page.getByRole("button", { name: "실행 권한", exact: true }).tap();
+            } else {
+              await supervised.tap();
+            }
+            await expect(permissions).toContainText("먼저 묻기");
+            await expect(effective).toHaveAttribute("data-permission-level", "supervised");
+          }
           await page.keyboard.press("Escape");
-          await expect(permissions).toBeHidden();
+          await expect(page.getByTestId("model-picker")).toBeHidden();
         });
         await draft.clear();
         await model.tap();
-        await permissions.tap();
-        await page.getByTestId("permissions-menu").getByText("먼저 묻기", { exact: true }).click();
-        await expect(permissions).toContainText("먼저 묻기");
+        await expect(supervised).toBeChecked();
+        await expect(effective).toHaveAttribute("data-permission-level", "supervised");
         await page.keyboard.press("Escape");
-        await expect(permissions).toBeHidden();
+        await expect(permissionMenu).toBeHidden();
         await name.press("Enter");
         await expect(page).toHaveURL(`${server.url}/projects/${project.id}`);
       });
@@ -943,25 +977,29 @@ for (const theme of ["dark", "light"] as const) {
         await openOrchestratorChat(page, server);
         const message = page.getByLabel("메시지", { exact: true });
         await pasteNote(message);
-        const remove = page.getByRole("button", { name: "note.png 제거" });
+        const remove = page.getByRole("button", { name: "이미지 1, note.png 빼기", exact: true });
         await expect(remove).toBeVisible();
         await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
-        await message.fill("/project");
+        await message.press("End");
+        await page.keyboard.insertText("/project");
+        await expect(remove).toBeVisible();
         await expect(page.getByTestId("home-project-target-label")).toHaveText("프로젝트 지정");
         const picker = page.getByTestId("home-project-target-select");
         await picker.selectOption(project.id);
-        await expectComposerValue(message, "");
+        await expectComposerValue(message, "[Image #1]");
         await expect(page.getByTestId("home-project-target-label")).toHaveText(project.name);
         await expect(page.getByTestId("home-project-target-clear")).toBeVisible();
         const content = "표지판 위치를 확인해 줘.";
         await expect(remove).toBeVisible();
-        await message.fill(content);
+        await message.press("End");
+        await page.keyboard.insertText(content);
+        await expect(remove).toBeVisible();
         const writesBefore = writeRequests.length;
         await message.press("Enter");
         const blocked = "프로젝트 담당자 직접 요청에는 첨부 파일을 함께 보낼 수 없어요";
         await expect(page.getByTestId("home-project-request-error")).toContainText(blocked);
         await expect(page.getByText(blocked)).toHaveCount(1);
-        await expectComposerValue(message, content);
+        await expectComposerValue(message, `[Image #1]${content}`);
         await expect(picker).toHaveValue(project.id);
         await expect(remove).toBeVisible();
         expect(writeRequests).toHaveLength(writesBefore);

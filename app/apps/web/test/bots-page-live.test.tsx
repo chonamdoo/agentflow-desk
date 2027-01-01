@@ -13,6 +13,7 @@ import { MobileNavDrawer } from "@/components/shell/mobile-nav";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { SidebarRail } from "@/components/shell/sidebar/sidebar-rail";
 import { createMockClient } from "@/lib/api/mock";
+import { setupKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { useConnectionStore } from "@/stores/connection";
@@ -633,7 +634,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     const onTicketDispatched = vi.fn();
-    const { rerender, queryClient: outerQueryClient } = renderWithClient(
+    const { unmount, queryClient: outerQueryClient } = renderWithClient(
       <BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />,
     );
 
@@ -840,16 +841,12 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     await waitFor(() => expect(screen.queryByText("Daily Ops Report")).toBeNull());
     await outerQueryClient.cancelQueries();
     await waitFor(() => expect(outerQueryClient.isFetching()).toBe(0));
+    unmount();
     outerQueryClient.clear();
-    rerender(
-      <ClientWrapper>
-        <BotsPage
-          key="reopen-bot-chief"
-          routeBotId="bot-chief"
-          onTicketDispatched={onTicketDispatched}
-        />
-      </ClientWrapper>,
+    const { queryClient: reopened } = renderWithClient(
+      <BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />,
     );
+    await waitFor(() => expect(reopened.getQueryState(setupKey)?.status).toBe("success"));
     await waitFor(() => {
       expect(screen.getByText("Daily Ops Report")).toBeTruthy();
     });

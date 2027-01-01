@@ -216,6 +216,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
 
     const runCard = page.getByTestId("starter-card-run_project");
     await runCard.dblclick();
+    await expect(input).toBeFocused();
     const caretPos = await readComposerSelection(input);
     expect(caretPos).not.toBeNull();
     const filledText = caretPos!.value;

@@ -456,6 +456,17 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       data-testid="new-session"
       data-project-id={project.id}
+      onMouseDownCapture={(event) => {
+        if (event.detail !== 2 || !(event.target instanceof Element)) return;
+        const focused = event.currentTarget.ownerDocument.activeElement;
+        if (
+          focused?.matches("[data-composer-editor]") &&
+          event.currentTarget.contains(focused) &&
+          !event.target.closest("button, input, textarea, a, [contenteditable]")
+        ) {
+          event.preventDefault();
+        }
+      }}
       onCompositionStart={() => setComposingProjectId(projectId)}
       onCompositionEnd={() => setComposingProjectId(null)}
     >
