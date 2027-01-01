@@ -1403,11 +1403,12 @@ mod tests {
                 vec!["--password '", "--token \"", "--api-key '", "--pass=", "--app="],
             ),
             (
-                "safe --max-tokens 4096 --max-output-tokens 4096 --password-stdin --with-token --rm --stat --cached origin-main-2026 --onto origin-main-2026 --service app-backend-net-1 --network prod-us-east-1-eks --context feature-branch-5077-fix --custom claude-fable-5-2 docker build --secret id=npmrc,src=.npmrc Pass --token to authenticate sort --key 2 run --token $(gh auth token) run --token $(id) curl -H 'Authorization: abc\\' https://api.invalid/next\n".to_string(),
+                "safe --max-tokens 4096 --max-output-tokens 4096 --max-output-tokens=4096 --password-stdin --with-token --rm --stat --cached origin-main-2026 --onto origin-main-2026 --service app-backend-net-1 --network prod-us-east-1-eks --context feature-branch-5077-fix --custom claude-fable-5-2 docker build --secret id=npmrc,src=.npmrc Pass --token to authenticate sort --key 2 run --token $(gh auth token) run --token $(id) curl -H 'Authorization: abc\\' https://api.invalid/next\n".to_string(),
                 vec!["abc\\"],
                 vec![
                     "--max-tokens 4096",
                     "--max-output-tokens 4096",
+                    "--max-output-tokens=4096",
                     "--password-stdin",
                     "--with-token",
                     "--rm",
@@ -1429,7 +1430,59 @@ mod tests {
             (
                 "shellconcat bash -lc 'deploy --token '\\''flagVal4963notReal99'\\''' && bash -lc 'deploy --token '\"'\"'flagVal4963notReal99'\"'\"'' && run --password 'ab'\\''cdSecret' && run --token $(id)realSecret && deploy --token=\\\"mySecret123\\\"\n".to_string(),
                 vec!["flagVal4963notReal99", "cdSecret", "realSecret", "mySecret123"],
-                vec!["--token ", "--password ", "--token=\\\""],
+                vec![
+                    "--token ",
+                    "--password ",
+                    "--token=\\\"",
+                    "&& bash -lc",
+                    "&& run --password",
+                    "&& run --token",
+                    "&& deploy",
+                ],
+            ),
+            (
+                "bash -lc 'deploy --app AbCdEf1234567890' && make\n".to_string(),
+                vec!["AbCdEf1234567890"],
+                vec!["--app ", "' && make"],
+            ),
+            (
+                "sh -c \"deploy --app AbCdEf1234567890\"\n".to_string(),
+                vec!["AbCdEf1234567890"],
+                vec!["sh -c \"deploy --app ", "]\""],
+            ),
+            (
+                "{\"command\": \"deploy --app AbCdEf1234567890\", \"max_output_tokens\": 4096}\n".to_string(),
+                vec!["AbCdEf1234567890"],
+                vec!["--app ", ", \"max_output_tokens\": 4096}"],
+            ),
+            (
+                "bash -lc 'deploy --token mySecret123' && echo ok\n".to_string(),
+                vec!["mySecret123"],
+                vec!["--token ", "' && echo ok"],
+            ),
+            (
+                "{\"command\": \"deploy --token mySecret123\", \"cwd\": \"/tmp\"}\n".to_string(),
+                vec!["mySecret123"],
+                vec!["--token ", ", \"cwd\": \"/tmp\"}"],
+            ),
+            (
+                "bash -lc 'gh api --token $GH_TOKEN' && make && bash -lc 'gh api --token \"$GH_TOKEN\"' && bash -lc 'run --token $(gh auth token)'\n".to_string(),
+                vec![],
+                vec![
+                    "bash -lc 'gh api --token $GH_TOKEN' && make",
+                    "bash -lc 'gh api --token \"$GH_TOKEN\"'",
+                    "bash -lc 'run --token $(gh auth token)'",
+                ],
+            ),
+            (
+                "bash -lc 'deploy --token '\\''flagVal4963notReal99'\\''' && echo ok\n".to_string(),
+                vec!["flagVal4963notReal99"],
+                vec!["--token ", "&& echo ok"],
+            ),
+            (
+                "bash -lc 'deploy --token '\"'\"'flagVal4963notReal99'\"'\"'' && echo ok\n".to_string(),
+                vec!["flagVal4963notReal99"],
+                vec!["--token ", "&& echo ok"],
             ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);

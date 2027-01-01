@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -296,19 +297,23 @@ pub fn is_sensitive_key(key: &str) -> bool {
         || norm.ends_with("_bearer")
 }
 
+fn is_numeric_token_count_key_value(key: &str, value: &str) -> bool {
+    let clean_key = key.trim().trim_start_matches('-');
+    let stripped = strip_zero_width_chars(clean_key);
+    let norm = stripped.trim().to_ascii_lowercase().replace('-', "_");
+    let trimmed_val = value.trim();
+    norm.ends_with("_tokens")
+        && !trimmed_val.is_empty()
+        && trimmed_val.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn is_sensitive_key_value(key: &str, value: &str) -> bool {
     let trimmed_key = key.trim();
     if matches!(trimmed_key, "PWD" | "OLDPWD") && value.starts_with('/') {
         return false;
     }
     let clean_key = trimmed_key.trim_start_matches('-');
-    let stripped = strip_zero_width_chars(clean_key);
-    let norm = stripped.trim().to_ascii_lowercase().replace('-', "_");
-    let trimmed_val = value.trim();
-    if norm.ends_with("_tokens")
-        && !trimmed_val.is_empty()
-        && trimmed_val.bytes().all(|b| b.is_ascii_digit())
-    {
+    if is_numeric_token_count_key_value(clean_key, value) {
         return false;
     }
     is_sensitive_key(clean_key)
@@ -1708,6 +1713,7 @@ fn scan_query_segment_spans(
                 });
             } else if raw_v.is_empty()
                 || is_marker_or_quoted_marker(raw_v)
+                || is_numeric_token_count_key_value(raw_k, raw_v)
                 || ((raw_v.starts_with(['\'', '"'])
                     || (raw_v == "\\" && text.as_bytes().get(pair_end) == Some(&b'"')))
                     && is_sensitive_key(raw_k.trim_start_matches('-')))
@@ -2048,8 +2054,8 @@ fn is_single_command_sub(s: &str) -> bool {
     false
 }
 
-fn is_command_or_env_ref(val: &str, is_single_quoted: bool) -> bool {
-    if is_single_quoted {
+fn is_command_or_env_ref(val: &str, quote: ShellWordQuote) -> bool {
+    if quote == ShellWordQuote::Single {
         return false;
     }
     let trimmed = val.trim();
@@ -2370,99 +2376,11 @@ fn is_benign_cli_flag_value(norm_flag: &str, val: &str, is_quoted: bool) -> bool
     false
 }
 
-#[derive(Default)]
-struct ShellWordCache {
-    line_end: usize,
-    unclosed_quote_line: Option<(u8, bool, usize)>,
-    unclosed_sub_line: Option<usize>,
-    sensitive_unquoted_end: usize,
-}
-
-impl ShellWordCache {
-    fn line_end_from(&mut self, bytes: &[u8], pos: usize) -> usize {
-        if pos > self.line_end {
-            let mut le = pos;
-            while le < bytes.len() && !matches!(bytes[le], b'\r' | b'\n') {
-                le += 1;
-            }
-            self.line_end = le;
-        }
-        self.line_end
-    }
-
-    fn scan_quoted(
-        &mut self,
-        bytes: &[u8],
-        inner_s: usize,
-        line_end: usize,
-        q_byte: u8,
-        is_escaped_quote: bool,
-    ) -> (usize, bool) {
-        let is_single = !is_escaped_quote && q_byte == b'\'';
-        if self.unclosed_quote_line == Some((q_byte, is_escaped_quote, line_end)) {
-            return (line_end, false);
-        }
-        let mut q = inner_s;
-        while q < line_end {
-            if is_escaped_quote && bytes[q] == b'\\' && bytes.get(q + 1) == Some(&q_byte) {
-                return (q, true);
-            }
-            if !is_single && bytes[q] == b'\\' && q + 1 < line_end {
-                q += 2;
-                continue;
-            }
-            if !is_escaped_quote && bytes[q] == q_byte {
-                return (q, true);
-            }
-            q += 1;
-        }
-        self.unclosed_quote_line = Some((q_byte, is_escaped_quote, line_end));
-        (line_end, false)
-    }
-
-    fn scan_command_sub(&mut self, bytes: &[u8], start: usize, line_end: usize) -> Option<usize> {
-        if self.unclosed_sub_line == Some(line_end) {
-            return None;
-        }
-        let mut depth = 1usize;
-        let mut pos = start + 2;
-        while pos < line_end {
-            match bytes[pos] {
-                b'\'' => {
-                    let (end, closed) = self.scan_quoted(bytes, pos + 1, line_end, b'\'', false);
-                    pos = if closed { end + 1 } else { line_end };
-                }
-                b'"' => {
-                    let (end, closed) = self.scan_quoted(bytes, pos + 1, line_end, b'"', false);
-                    pos = if closed { end + 1 } else { line_end };
-                }
-                b'\\' if pos + 1 < line_end => {
-                    pos += 2;
-                }
-                b'(' => {
-                    depth += 1;
-                    pos += 1;
-                }
-                b')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(pos + 1);
-                    }
-                    pos += 1;
-                }
-                _ => pos += 1,
-            }
-        }
-        self.unclosed_sub_line = Some(line_end);
-        None
-    }
-}
-
-struct ScannedShellWord {
-    inner_start: usize,
-    inner_end: usize,
-    is_quoted: bool,
-    is_single_quoted: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellWordQuote {
+    Unquoted,
+    DoubleOrEscaped,
+    Single,
 }
 
 fn is_shell_word_stop(ch: char, sensitive_flag: bool) -> bool {
@@ -2475,13 +2393,129 @@ fn is_shell_word_stop(ch: char, sensitive_flag: bool) -> bool {
         || (!sensitive_flag && matches!(ch, ',' | ']' | '}'))
 }
 
-fn scan_shell_word(
-    text: &str,
+fn is_outer_quote_open_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| {
+        is_secret_whitespace(c)
+            || matches!(c, ':' | '=' | '(' | '[' | '{' | ',' | ';' | '&' | '|' | '`')
+    })
+}
+
+fn is_bash_single_escape_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes[pos..].starts_with(b"'\"'\"'") {
+        Some(5)
+    } else if bytes[pos..].starts_with(b"'\\''") {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn next_escaped_pos(line: &str, pos: usize) -> usize {
+    let bytes = line.as_bytes();
+    if pos + 1 >= bytes.len() {
+        return bytes.len();
+    }
+    pos + 1 + line[pos + 1..].chars().next().map_or(1, char::len_utf8)
+}
+
+fn collect_cmd_sub_closes(line: &str) -> HashMap<usize, usize> {
+    let mut closes = HashMap::new();
+    if !line.contains("$(") {
+        return closes;
+    }
+    let bytes = line.as_bytes();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+            pos = next_escaped_pos(line, pos);
+            continue;
+        }
+        if bytes[pos] == b'$' && bytes.get(pos + 1) == Some(&b'(') {
+            stack.push((pos, true));
+            pos += 2;
+            continue;
+        }
+        if bytes[pos] == b'(' {
+            stack.push((pos, false));
+            pos += 1;
+            continue;
+        }
+        if bytes[pos] == b')' {
+            if let Some((open_pos, is_cmd_sub)) = stack.pop()
+                && is_cmd_sub
+            {
+                closes.insert(open_pos, pos + 1);
+            }
+            pos += 1;
+            continue;
+        }
+        pos += 1;
+    }
+    closes
+}
+
+struct ScannedFlagValue {
+    inner_start: usize,
+    inner_end: usize,
+    next_pos: usize,
+    quote: ShellWordQuote,
+}
+
+fn scan_quoted_segment_forward(
+    line: &str,
+    pos: usize,
+    q_byte: u8,
+    is_escaped_quote: bool,
+) -> (usize, usize, bool) {
+    let bytes = line.as_bytes();
+    let inner_start = if is_escaped_quote { pos + 2 } else { pos + 1 };
+    let is_single = !is_escaped_quote && q_byte == b'\'';
+    let mut q = inner_start;
+    while q < bytes.len() {
+        if is_escaped_quote && bytes[q] == b'\\' && bytes.get(q + 1) == Some(&q_byte) {
+            return (inner_start, q, true);
+        }
+        if !is_single && bytes[q] == b'\\' && q + 1 < bytes.len() {
+            q = next_escaped_pos(line, q);
+            continue;
+        }
+        if !is_escaped_quote && bytes[q] == q_byte {
+            return (inner_start, q, true);
+        }
+        q += 1;
+    }
+    (inner_start, bytes.len(), false)
+}
+
+fn is_cmd_sub_at_word_end(
+    line: &str,
+    after: usize,
+    sensitive_flag: bool,
+    outer_quote: Option<u8>,
+) -> bool {
+    if after >= line.len() {
+        return true;
+    }
+    let next_byte = line.as_bytes()[after];
+    if outer_quote == Some(next_byte) {
+        return true;
+    }
+    line[after..]
+        .chars()
+        .next()
+        .is_some_and(|ch| is_shell_word_stop(ch, sensitive_flag) || matches!(ch, ',' | ']' | '}'))
+}
+
+fn scan_flag_value_forward(
+    line: &str,
     v_start: usize,
     sensitive_flag: bool,
-    cache: &mut ShellWordCache,
-) -> Option<ScannedShellWord> {
-    let bytes = text.as_bytes();
+    is_buildkit_secret: bool,
+    outer_quote: Option<u8>,
+    cmd_sub_closes: &HashMap<usize, usize>,
+) -> Option<ScannedFlagValue> {
+    let bytes = line.as_bytes();
     if v_start >= bytes.len() {
         return None;
     }
@@ -2489,103 +2523,106 @@ fn scan_shell_word(
     if first == b'`' {
         return None;
     }
-    if sensitive_flag && v_start < cache.sensitive_unquoted_end {
-        let is_eq_or_quote = matches!(first, b'"' | b'\'')
-            || (first == b'\\' && bytes.get(v_start + 1) == Some(&b'"'));
-        if !is_eq_or_quote {
-            return None;
-        }
+    if first == b'$'
+        && bytes.get(v_start + 1) == Some(&b'(')
+        && let Some(&after) = cmd_sub_closes.get(&v_start)
+        && is_cmd_sub_at_word_end(line, after, sensitive_flag, outer_quote)
+    {
+        return None;
     }
-    let line_end = cache.line_end_from(bytes, v_start);
     let mut pos = v_start;
     let mut pieces = 0usize;
-    let mut single_inner: Option<(usize, usize, bool)> = None;
+    let mut single_inner: Option<(usize, usize, ShellWordQuote)> = None;
     let mut saw_outer_escape = false;
+    let mut after_closed_quote = false;
 
     while pos < bytes.len() {
         let b = bytes[pos];
-        if sensitive_flag {
-            if bytes[pos..].starts_with(b"'\"'\"'") {
-                saw_outer_escape = true;
-                pieces += 1;
-                single_inner = None;
-                pos += 5;
-                continue;
-            }
-            if bytes[pos..].starts_with(b"'\\''") {
-                saw_outer_escape = true;
-                pieces += 1;
-                single_inner = None;
-                pos += 4;
-                continue;
-            }
-            if saw_outer_escape
-                && b == b'\''
-                && text[pos + 1..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| is_shell_word_stop(c, sensitive_flag))
-            {
-                break;
-            }
+        if outer_quote == Some(b'\'')
+            && sensitive_flag
+            && let Some(elen) = is_bash_single_escape_at(bytes, pos)
+        {
+            saw_outer_escape = true;
+            pieces += 1;
+            single_inner = None;
+            after_closed_quote = false;
+            pos += elen;
+            continue;
+        }
+        if outer_quote == Some(b)
+            && !(b == b'"' && bytes.get(pos + 1) == Some(&b'"') && pos == v_start)
+            && (pieces > 0 || saw_outer_escape || !sensitive_flag || b == b'\'')
+        {
+            break;
         }
         let is_escaped_quote = b == b'\\' && bytes.get(pos + 1) == Some(&b'"');
         if is_escaped_quote || matches!(b, b'"' | b'\'') {
-            if !sensitive_flag && pieces == 0 {
-                return None;
+            if !sensitive_flag {
+                break;
+            }
+            if pieces > 0 && outer_quote == Some(b) {
+                break;
+            }
+            if after_closed_quote && outer_quote == Some(b) {
+                break;
             }
             let q_byte = if is_escaped_quote { b'"' } else { b };
-            let inner_s = if is_escaped_quote { pos + 2 } else { pos + 1 };
-            let is_single = !is_escaped_quote && b == b'\'';
-            let (end, closed) =
-                cache.scan_quoted(bytes, inner_s, line_end, q_byte, is_escaped_quote);
-            if pieces == 0 {
-                single_inner = Some((inner_s, end, is_single));
-            }
-            pieces += 1;
-            pos = if closed {
-                end + if is_escaped_quote { 2 } else { 1 }
+            let quote = if !is_escaped_quote && b == b'\'' {
+                ShellWordQuote::Single
             } else {
-                line_end
+                ShellWordQuote::DoubleOrEscaped
             };
-            continue;
-        }
-        if b == b'$' && bytes.get(pos + 1) == Some(&b'(') {
-            if let Some(after) = cache.scan_command_sub(bytes, pos, line_end) {
-                pieces += 1;
-                single_inner = None;
-                pos = after;
-                continue;
-            }
-            let mut end = pos + 1;
-            while end < bytes.len() {
-                let Some(ch) = text[end..].chars().next() else {
-                    break;
-                };
-                if is_shell_word_stop(ch, sensitive_flag) || matches!(ch, '"' | '\'') {
-                    break;
-                }
-                end += ch.len_utf8();
+            let (inner_s, inner_e, closed) =
+                scan_quoted_segment_forward(line, pos, q_byte, is_escaped_quote);
+            if pieces == 0 {
+                single_inner = Some((inner_s, inner_e, quote));
             }
             pieces += 1;
-            single_inner = None;
-            pos = end;
-            break;
-        }
-        if sensitive_flag && b == b'\\' && pos + 1 < line_end {
-            pieces += 1;
-            single_inner = None;
-            pos += 2;
+            after_closed_quote = closed;
+            pos = if closed {
+                inner_e + if is_escaped_quote { 2 } else { 1 }
+            } else {
+                bytes.len()
+            };
+            if closed
+                && let Some(next_ch) = line[pos..].chars().next()
+                && (is_shell_word_stop(next_ch, sensitive_flag)
+                    || matches!(next_ch, ',' | ']' | '}')
+                    || outer_quote == Some(bytes[pos]))
+            {
+                break;
+            }
             continue;
         }
-        let Some(ch) = text[pos..].chars().next() else {
+        if b == b'$'
+            && bytes.get(pos + 1) == Some(&b'(')
+            && let Some(&after) = cmd_sub_closes.get(&pos)
+        {
+            pieces += 1;
+            single_inner = None;
+            after_closed_quote = false;
+            pos = after;
+            continue;
+        }
+        if sensitive_flag && b == b'\\' && pos + 1 < bytes.len() {
+            pieces += 1;
+            single_inner = None;
+            after_closed_quote = false;
+            pos = next_escaped_pos(line, pos);
+            continue;
+        }
+        let Some(ch) = line[pos..].chars().next() else {
             break;
         };
-        if is_shell_word_stop(ch, sensitive_flag) {
+        if is_shell_word_stop(ch, sensitive_flag) || (is_buildkit_secret && ch == ',') {
+            break;
+        }
+        if after_closed_quote && matches!(ch, ',' | ']' | '}') {
             break;
         }
         pieces += 1;
         single_inner = None;
+        after_closed_quote = false;
         pos += ch.len_utf8();
     }
 
@@ -2593,46 +2630,82 @@ fn scan_shell_word(
         return None;
     }
     if pieces == 1
-        && let Some((inner_start, inner_end, is_single_quoted)) = single_inner
+        && let Some((inner_start, inner_end, quote)) = single_inner
     {
-        return Some(ScannedShellWord {
+        return Some(ScannedFlagValue {
             inner_start,
             inner_end,
-            is_quoted: true,
-            is_single_quoted,
+            next_pos: pos,
+            quote,
         });
     }
-    Some(ScannedShellWord {
+    Some(ScannedFlagValue {
         inner_start: v_start,
         inner_end: pos,
-        is_quoted: false,
-        is_single_quoted: false,
+        next_pos: pos,
+        quote: ShellWordQuote::Unquoted,
     })
 }
 
-fn scan_cli_flag_spans(text: &str, spans: &mut Vec<SecretSpan>) {
-    if !text.contains("--") {
+fn scan_cli_flag_line(line: &str, line_offset: usize, spans: &mut Vec<SecretSpan>) {
+    if !line.contains("--") {
         return;
     }
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut cache = ShellWordCache::default();
-    while i + 2 < bytes.len() {
-        if let Some(mlen) = marker_len_at(text, i) {
-            i += mlen;
+    let bytes = line.as_bytes();
+    let cmd_sub_closes = collect_cmd_sub_closes(line);
+    let mut pos = 0usize;
+    let mut outer_quote: Option<u8> = None;
+
+    while pos < bytes.len() {
+        if let Some(mlen) = marker_len_at(line, pos) {
+            pos += mlen;
             continue;
         }
-        if bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2].is_ascii_alphabetic() {
-            let valid_before = i == 0
-                || text[..i].chars().next_back().is_some_and(|c| {
-                    is_secret_whitespace(c)
-                        || matches!(
-                            c,
-                            '\'' | '"' | '(' | '[' | '{' | ';' | '&' | '|' | ',' | '`'
-                        )
-                });
+        let b = bytes[pos];
+        if outer_quote == Some(b'\'') {
+            if let Some(elen) = is_bash_single_escape_at(bytes, pos) {
+                pos += elen;
+                continue;
+            }
+            if b == b'\'' {
+                outer_quote = None;
+                pos += 1;
+                continue;
+            }
+        } else if outer_quote == Some(b'"') {
+            if b == b'\\' && pos + 1 < bytes.len() {
+                pos = next_escaped_pos(line, pos);
+                continue;
+            }
+            if b == b'"' {
+                outer_quote = None;
+                pos += 1;
+                continue;
+            }
+        } else if matches!(b, b'\'' | b'"') {
+            let prev = line[..pos].chars().next_back();
+            if is_outer_quote_open_boundary(prev) {
+                outer_quote = Some(b);
+                pos += 1;
+                continue;
+            }
+        }
+
+        if pos + 2 < bytes.len()
+            && b == b'-'
+            && bytes[pos + 1] == b'-'
+            && bytes[pos + 2].is_ascii_alphabetic()
+        {
+            let prev = line[..pos].chars().next_back();
+            let valid_before = prev.is_none_or(|c| {
+                is_secret_whitespace(c)
+                    || matches!(
+                        c,
+                        '\'' | '"' | '(' | '[' | '{' | ';' | '&' | '|' | ',' | '`'
+                    )
+            });
             if valid_before {
-                let flag_start = i + 2;
+                let flag_start = pos + 2;
                 let mut flag_end = flag_start;
                 while flag_end < bytes.len()
                     && (bytes[flag_end].is_ascii_alphanumeric()
@@ -2640,13 +2713,13 @@ fn scan_cli_flag_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                 {
                     flag_end += 1;
                 }
-                let flag = &text[flag_start..flag_end];
+                let flag = &line[flag_start..flag_end];
                 let norm_flag = flag.to_ascii_lowercase().replace('-', "_");
                 let is_eq = bytes.get(flag_end) == Some(&b'=');
                 let mut v_start = if is_eq { flag_end + 1 } else { flag_end };
                 if !is_eq {
                     while v_start < bytes.len() {
-                        let Some(ch) = text[v_start..].chars().next() else {
+                        let Some(ch) = line[v_start..].chars().next() else {
                             break;
                         };
                         if is_horizontal_secret_ws(ch) {
@@ -2659,51 +2732,94 @@ fn scan_cli_flag_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                 let has_sep = is_eq || v_start > flag_end;
                 if has_sep && v_start < bytes.len() && !(is_eq && is_valueless_cli_flag(&norm_flag))
                 {
-                    if marker_len_at(text, v_start).is_some() {
-                        i = flag_end;
+                    if marker_len_at(line, v_start).is_some() {
+                        pos = v_start;
+                        continue;
+                    }
+                    let first = bytes[v_start];
+                    if first == b'$'
+                        && bytes.get(v_start + 1) == Some(&b'(')
+                        && let Some(&after) = cmd_sub_closes.get(&v_start)
+                        && is_cmd_sub_at_word_end(
+                            line,
+                            after,
+                            is_sensitive_cli_flag_name(flag),
+                            outer_quote,
+                        )
+                    {
+                        pos = v_start + 2;
                         continue;
                     }
                     let sensitive_flag = is_sensitive_cli_flag_name(flag);
-                    if let Some(word) = scan_shell_word(text, v_start, sensitive_flag, &mut cache) {
-                        let val = &text[word.inner_start..word.inner_end];
-                        let is_token_count = norm_flag.ends_with("_tokens")
-                            && !val.is_empty()
-                            && val.bytes().all(|b| b.is_ascii_digit());
+                    let starts_quote = matches!(first, b'"' | b'\'')
+                        || (first == b'\\' && bytes.get(v_start + 1) == Some(&b'"'));
+                    if first == b'-' || (!sensitive_flag && starts_quote) {
+                        pos = v_start;
+                        continue;
+                    }
+                    let is_buildkit_secret =
+                        norm_flag == "secret" && bytes[v_start..].starts_with(b"id=");
+                    if let Some(word) = scan_flag_value_forward(
+                        line,
+                        v_start,
+                        sensitive_flag,
+                        is_buildkit_secret,
+                        outer_quote,
+                        &cmd_sub_closes,
+                    ) {
+                        let val = &line[word.inner_start..word.inner_end];
+                        let is_quoted = word.quote != ShellWordQuote::Unquoted;
                         let skip_val = val.is_empty()
-                            || (!word.is_quoted && val.starts_with('-'))
-                            || marker_len_at(text, word.inner_start).is_some()
+                            || (!is_quoted && val.starts_with('-'))
+                            || marker_len_at(line, word.inner_start).is_some()
                             || is_non_secret_literal(val)
-                            || is_command_or_env_ref(val, word.is_single_quoted)
-                            || is_benign_cli_flag_value(&norm_flag, val, word.is_quoted)
-                            || is_token_count
+                            || is_command_or_env_ref(val, word.quote)
+                            || is_benign_cli_flag_value(&norm_flag, val, is_quoted)
+                            || is_numeric_token_count_key_value(flag, val)
                             || val.eq_ignore_ascii_case("true")
                             || val.eq_ignore_ascii_case("false");
                         let should_redact = !skip_val
                             && (sensitive_flag
                                 || (!is_safe_cli_flag_name(flag)
-                                    && !word.is_quoted
+                                    && !is_quoted
                                     && looks_like_opaque_flag_value(val)));
                         if should_redact {
                             spans.push(SecretSpan {
-                                start: word.inner_start,
-                                end: word.inner_end,
+                                start: line_offset + word.inner_start,
+                                end: line_offset + word.inner_end,
                                 kind: SecretKind::SensitiveKeyValue,
                             });
-                            if sensitive_flag && !word.is_quoted {
-                                cache.sensitive_unquoted_end =
-                                    cache.sensitive_unquoted_end.max(word.inner_end);
-                            }
                         }
+                        pos = word.next_pos;
+                        continue;
                     }
                 }
-                i = flag_end;
+                pos = flag_end;
                 continue;
             }
         }
-        let Some(ch) = text[i..].chars().next() else {
+        let Some(ch) = line[pos..].chars().next() else {
             break;
         };
-        i += ch.len_utf8();
+        pos += ch.len_utf8();
+    }
+}
+
+fn scan_cli_flag_spans(text: &str, spans: &mut Vec<SecretSpan>) {
+    if !text.contains("--") {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n') {
+            end += 1;
+        }
+        if end > start {
+            scan_cli_flag_line(&text[start..end], start, spans);
+        }
+        start = end + 1;
     }
 }
 
@@ -2760,7 +2876,9 @@ fn json_value_has_secret(val: &Value, depth: usize) -> Option<bool> {
                             let trimmed = s.trim();
                             !is_non_secret_literal(trimmed) && is_sensitive_key_value(k, trimmed)
                         }
-                        Value::Number(_) => true,
+                        Value::Number(n) => {
+                            !(n.is_u64() && is_numeric_token_count_key_value(k, &n.to_string()))
+                        }
                         Value::Array(arr) => !arr.is_empty(),
                         Value::Object(obj) => !obj.is_empty(),
                     };

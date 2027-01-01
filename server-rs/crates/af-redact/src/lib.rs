@@ -4240,6 +4240,18 @@ mod tests {
             ("flag_eq_paren", "--a=(", 8_192, 16_384, false),
             ("token_eq_comma", "--token=a,", 4_096, 8_192, false),
             ("unclosed_cmd_sub", "--token $(a ", 4_096, 8_192, false),
+            ("flag_eq_squote", "--a=1'", 8_192, 16_384, false),
+            ("flag_eq_dquote", "--a=1\"", 8_192, 16_384, true),
+            ("token_eq_dash_comma", "--token=-,", 4_096, 8_192, false),
+            (
+                "token_eq_dquote_comma",
+                "--token=\"a\",",
+                4_096,
+                8_192,
+                false,
+            ),
+            ("token_eq_squote_comma", "--token='a',", 4_096, 8_192, false),
+            ("secret_eq_id_comma", "--secret=id=,", 4_096, 8_192, false),
         ] {
             let mid_in = piece.repeat(mid_reps);
             let large_in = piece.repeat(large_reps);
@@ -4263,6 +4275,32 @@ mod tests {
                     expected_clean,
                     "{label}: got {v_large:?}"
                 );
+            }
+            let ratio_2x = large_min.as_secs_f64() / mid_min.as_secs_f64().max(1e-9);
+            eprintln!(
+                "linear_check adversarial={label} mid={mid_min:?} large={large_min:?} ratio_2x={ratio_2x:.2}"
+            );
+            assert!(
+                ratio_2x < 3.5,
+                "non-linear 2x scaling for adversarial '{label}': mid={mid_min:?}, large={large_min:?}, ratio_2x={ratio_2x:.2}"
+            );
+        }
+
+        for (label, open, close, mid_reps, large_reps) in [
+            ("nested_flag_cmd_sub", "--a $( ", ")", 4_096, 8_192),
+            ("nested_token_cmd_sub", "--token $( ", ")", 4_096, 8_192),
+        ] {
+            let mid_in = format!("{}{}", open.repeat(mid_reps), close.repeat(mid_reps));
+            let large_in = format!("{}{}", open.repeat(large_reps), close.repeat(large_reps));
+            let mut mid_min = Duration::MAX;
+            let mut large_min = Duration::MAX;
+            for _ in 0..5 {
+                let t_mid = Instant::now();
+                let _ = std::hint::black_box(inspect_text_for_persistence(&mid_in));
+                mid_min = mid_min.min(t_mid.elapsed());
+                let t_large = Instant::now();
+                let _ = std::hint::black_box(inspect_text_for_persistence(&large_in));
+                large_min = large_min.min(t_large.elapsed());
             }
             let ratio_2x = large_min.as_secs_f64() / mid_min.as_secs_f64().max(1e-9);
             eprintln!(
