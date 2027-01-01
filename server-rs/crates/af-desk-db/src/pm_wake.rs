@@ -22,6 +22,7 @@ pub struct PmWakeState {
     pub seen: HashSet<String>,
     pub unobserved: HashSet<String>,
     pub stopped_by_user: HashSet<String>,
+    pub pending_restart: HashSet<String>,
     pub archived: bool,
 }
 
@@ -121,7 +122,9 @@ impl DeskDb {
             let mut stmt = conn.prepare(
                 "SELECT s.slice_id, s.wake_seen, COALESCE((SELECT t.stop_reason FROM turns t \
                  WHERE t.session_id = s.session_id ORDER BY t.started_at DESC, t.rowid DESC \
-                 LIMIT 1) IN (?2, ?3), 0) \
+                 LIMIT 1) IN (?2, ?3), 0), \
+                 EXISTS(SELECT 1 FROM session_restart_continues r \
+                 WHERE r.session_id = s.session_id AND r.state = 'pending') \
                  FROM pm_swarm_slices s WHERE s.parent_session_id = ?1",
             )?;
             let rows = stmt.query_map(
@@ -135,17 +138,21 @@ impl DeskDb {
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
                     ))
                 },
             )?;
             for row in rows {
-                let (task_id, seen, stopped_by_user) = row?;
+                let (task_id, seen, stopped_by_user, pending_restart) = row?;
                 if seen.is_none() {
                     state.unobserved.insert(task_id.clone());
                 }
                 state.seen.extend(seen_keys(seen.as_deref()));
                 if stopped_by_user {
-                    state.stopped_by_user.insert(task_id);
+                    state.stopped_by_user.insert(task_id.clone());
+                }
+                if pending_restart {
+                    state.pending_restart.insert(task_id);
                 }
             }
             Ok(state)
