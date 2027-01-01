@@ -1770,6 +1770,26 @@ impl SessionsDb<'_> {
         self.with_write_tx(|conn| transition_slice_on_conn(conn, slice_id, from, to))
     }
 
+    pub fn requeue_pm_slice_after_pause(&self, slice_id: &str) -> Result<bool, DbError> {
+        self.with_write_tx(|conn| {
+            let now = now_iso();
+            let changed = conn.execute(
+                "UPDATE pm_swarm_slices \
+                 SET state = 'approved', start_attempted = 0, started_at = NULL, \
+                     failure_code = NULL, failure_detail = NULL, updated_at = ?2 \
+                 WHERE slice_id = ?1 AND state = 'submitting' AND af_run_id IS NULL",
+                params![slice_id, now],
+            )?;
+            if changed > 0 {
+                conn.execute(
+                    "DELETE FROM pm_swarm_user_turn_slots WHERE slice_id = ?1",
+                    [slice_id],
+                )?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
     pub fn claim_pm_swarm_slice_slot(&self, slice_id: &str) -> Result<PmSwarmSlice, DbError> {
         finish(self.with_write_tx(|conn| {
             work::refuse_plain_claim_on_conn(conn, slice_id)?;

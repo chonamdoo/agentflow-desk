@@ -244,6 +244,10 @@ impl DeskDb {
         SessionsDb(&self.handle).transition_pm_swarm_slice(slice_id, from, to)
     }
 
+    pub fn requeue_pm_slice_after_pause(&self, slice_id: &str) -> Result<bool, DbError> {
+        SessionsDb(&self.handle).requeue_pm_slice_after_pause(slice_id)
+    }
+
     pub fn claim_pm_swarm_slice_slot(&self, slice_id: &str) -> Result<PmSwarmSlice, DbError> {
         SessionsDb(&self.handle).claim_pm_swarm_slice_slot(slice_id)
     }

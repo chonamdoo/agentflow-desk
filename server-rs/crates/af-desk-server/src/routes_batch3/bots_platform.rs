@@ -2161,12 +2161,12 @@ fn delegation_refusal_response(
         | "mixed_scope_unenforceable"
         | "invalid_project_mode"
         | "path_escape"
-        | "report_only" => StatusCode::FORBIDDEN,
+        | "report_only"
+        | "estop_active" => StatusCode::FORBIDDEN,
         "improvement_requires_execute"
         | "stale_report"
         | "project_paused"
         | "scope_paused"
-        | "estop_active"
         | "host_boot_hold" => StatusCode::CONFLICT,
         _ => return None,
     };
@@ -9687,7 +9687,11 @@ mod tests {
                 .status(),
             StatusCode::CONFLICT
         );
-        for code in ["scope_paused", "estop_active", "host_boot_hold"] {
+        for (code, expected) in [
+            ("scope_paused", StatusCode::CONFLICT),
+            ("estop_active", StatusCode::FORBIDDEN),
+            ("host_boot_hold", StatusCode::CONFLICT),
+        ] {
             let outcome = AfDelegationOutcome::FallbackPrefill {
                 fallback_reason_code: code,
                 reason: code.to_string(),
@@ -9696,9 +9700,9 @@ mod tests {
             };
             assert_eq!(
                 delegation_refusal_response(&outcome, &ctx)
-                    .expect("conflict response")
+                    .expect("refusal response")
                     .status(),
-                StatusCode::CONFLICT
+                expected
             );
         }
         let proj_paused_resp = handle_room_delegate_af(

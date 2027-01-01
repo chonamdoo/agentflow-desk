@@ -2934,7 +2934,7 @@ pub fn is_project_scope_paused_by_id_or_path(
         Ok(projects) => {
             let canon_target = std::fs::canonicalize(path).ok();
             projects.into_iter().any(|p| {
-                if !p.kill_switch {
+                if !p.kill_switch || p.path.trim().is_empty() {
                     return false;
                 }
                 let p_path = Path::new(&p.path);
