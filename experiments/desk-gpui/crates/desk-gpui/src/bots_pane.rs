@@ -1144,6 +1144,21 @@ pub struct BotTerminalStreamEvent<'a> {
     pub is_final: Option<bool>,
 }
 
+fn is_same_bot_turn_message_id(a: &str, b: &str) -> bool {
+    let left = a.trim();
+    let right = b.trim();
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    left == right
+        || left
+            .strip_prefix(right)
+            .is_some_and(|rest| rest.starts_with(':'))
+        || right
+            .strip_prefix(left)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
 pub fn should_release_bot_stream(
     stream: BotStreamDescriptor<'_>,
     merged: &[BotChatMessageView],
@@ -1153,14 +1168,14 @@ pub fn should_release_bot_stream(
         return false;
     };
     if let Some(ev) = terminal
-        && ev.message_id == stream.message_id
+        && is_same_bot_turn_message_id(ev.message_id, stream.message_id)
         && normalized_non_empty_id(Some(ev.conversation_id)) == Some(stream_conv)
         && is_final_phase(ev.phase, ev.is_final)
     {
         return true;
     }
     merged.iter().any(|row| {
-        row.message_id == stream.message_id
+        is_same_bot_turn_message_id(&row.message_id, stream.message_id)
             && normalized_non_empty_id(row.conversation_id.as_deref()) == Some(stream_conv)
             && is_final_bot_view_message(row)
     })
@@ -5367,7 +5382,7 @@ impl BotsPane {
             .or_default()
             .insert(message_id.to_string());
         if let Some(passes) = self.chat_passes_by_bot.get_mut(bot_id) {
-            passes.remove(message_id);
+            passes.retain(|id| !is_same_bot_turn_message_id(id, message_id));
             if passes.is_empty() {
                 self.chat_passes_by_bot.remove(bot_id);
             }
@@ -27461,8 +27476,7 @@ fn build_bot_working_card_data(
 
     let is_waiting_workspace = turn.is_some_and(|t| t.lifecycle.is_waiting_workspace());
     let is_late = is_active
-        && !is_waiting_workspace
-        && (silent_ms >= WORKING_LATE_THRESHOLD_MS
+        && ((!is_waiting_workspace && silent_ms >= WORKING_LATE_THRESHOLD_MS)
             || matches!(
                 liveness,
                 SessionLiveness::QuietProbing | SessionLiveness::Stalled
@@ -27652,7 +27666,10 @@ fn apply_bot_chat_progress_state(
         | BotChatPhase::Single => {
             let already_finished = finished_chat_messages_by_bot
                 .get(bot_id)
-                .is_some_and(|set| set.contains(&progress.message_id))
+                .is_some_and(|set| {
+                    set.iter()
+                        .any(|id| is_same_bot_turn_message_id(id, &progress.message_id))
+                })
                 || should_release_bot_stream(
                     BotStreamDescriptor {
                         message_id: &progress.message_id,
@@ -27696,6 +27713,7 @@ fn apply_bot_chat_progress_state(
                 .and_modify(|turn| {
                     let was_waiting = turn.lifecycle.is_waiting_workspace();
                     if !progress.heartbeat
+                        || next_lifecycle.is_waiting_workspace()
                         || (was_waiting && !next_lifecycle.is_waiting_workspace())
                     {
                         turn.last_activity_ms = now_ms;
@@ -27735,7 +27753,9 @@ fn apply_bot_chat_progress_state(
                 .insert(progress.message_id.clone());
             let mut matched_tracked_pass = false;
             if let Some(passes) = chat_passes_by_bot.get_mut(bot_id) {
-                matched_tracked_pass = passes.remove(&progress.message_id);
+                let before = passes.len();
+                passes.retain(|id| !is_same_bot_turn_message_id(id, &progress.message_id));
+                matched_tracked_pass = passes.len() < before;
                 if !passes.is_empty() {
                     return BotChatProgressOutcome::Updated;
                 }
@@ -27799,14 +27819,16 @@ fn reconcile_bot_messages_progress_state(
                 .entry(bot_id.to_string())
                 .or_default()
                 .insert(msg.message_id.clone());
-            if let Some(passes) = chat_passes_by_bot.get_mut(bot_id)
-                && passes.remove(&msg.message_id)
-            {
-                removed_tracked_outcome = Some(if msg.phase == BotMessagePhase::Failed {
-                    WorkingVisualState::Failed
-                } else {
-                    WorkingVisualState::Done
-                });
+            if let Some(passes) = chat_passes_by_bot.get_mut(bot_id) {
+                let before = passes.len();
+                passes.retain(|id| !is_same_bot_turn_message_id(id, &msg.message_id));
+                if passes.len() < before {
+                    removed_tracked_outcome = Some(if msg.phase == BotMessagePhase::Failed {
+                        WorkingVisualState::Failed
+                    } else {
+                        WorkingVisualState::Done
+                    });
+                }
             }
         }
     }
@@ -27858,7 +27880,7 @@ fn reconcile_bot_messages_progress_state(
         .messages
         .iter()
         .find(|m| {
-            m.message_id == stream_msg_id
+            is_same_bot_turn_message_id(&m.message_id, stream_msg_id)
                 && normalized_non_empty_id(m.conversation_id.as_deref()) == Some(active_conv)
         })
         .map(|m| m.phase)
@@ -30148,7 +30170,7 @@ mod tests {
             &[],
             &[],
             &[],
-            SessionLiveness::Stalled,
+            SessionLiveness::Active,
             turns.get("bot-dd"),
             60_000,
             palette,
@@ -30158,6 +30180,21 @@ mod tests {
         assert_eq!(wait_card.stage, WorkingStage::Waiting);
         assert!(wait_card.note.is_none());
         assert_eq!(wait_card.header_status_label(), "앞 대화의 승인을 기다려요");
+
+        let stalled_wait_card = build_bot_working_card_data(
+            &bot,
+            &[],
+            &[],
+            &[],
+            SessionLiveness::Stalled,
+            turns.get("bot-dd"),
+            60_000,
+            palette,
+        )
+        .expect("stalled waiting bot card");
+        assert_eq!(stalled_wait_card.visual_state, WorkingVisualState::Late);
+        assert_eq!(stalled_wait_card.stage, WorkingStage::Waiting);
+        assert!(stalled_wait_card.note.is_some());
 
         let pending_placeholder = [BotChatMessageView {
             message_id: "msg-1".to_string(),
@@ -30284,6 +30321,158 @@ mod tests {
         );
         assert!(!passes.contains_key("bot-dd"));
         assert!(!watchers["bot-dd"].is_active());
+        turns.remove("bot-dd");
+
+        let reseed_wait = BotChatProgress {
+            message_id: "msg-reseed:reseed".to_string(),
+            phase: BotChatPhase::WaitingWorkspace,
+            is_final: Some(false),
+            label: Some("앞 대화의 승인을 기다려요".to_string()),
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: Some("conv-bot-dd"),
+                    event_conversation_id: Some("conv-bot-dd"),
+                    progress: &reseed_wait,
+                    now_ms: 50_000,
+                    messages: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Updated
+        );
+        let reseed_done = BotChatProgress {
+            message_id: "msg-reseed".to_string(),
+            phase: BotChatPhase::Done,
+            is_final: Some(true),
+            label: None,
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: Some("conv-bot-dd"),
+                    event_conversation_id: Some("conv-bot-dd"),
+                    progress: &reseed_done,
+                    now_ms: 51_000,
+                    messages: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Finished(WorkingVisualState::Done)
+        );
+        assert!(!passes.contains_key("bot-dd"));
+
+        let wait_hb = BotChatProgress {
+            message_id: "msg-wait-hb".to_string(),
+            phase: BotChatPhase::WaitingWorkspace,
+            is_final: Some(false),
+            label: Some("앞 대화의 승인을 기다려요".to_string()),
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: Some("conv-bot-dd"),
+                    event_conversation_id: Some("conv-bot-dd"),
+                    progress: &wait_hb,
+                    now_ms: 0,
+                    messages: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Updated
+        );
+        let wait_hb_tick = BotChatProgress {
+            message_id: "msg-wait-hb".to_string(),
+            phase: BotChatPhase::WaitingWorkspace,
+            is_final: Some(false),
+            label: Some("앞 대화의 승인을 기다려요".to_string()),
+            heartbeat: true,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: Some("conv-bot-dd"),
+                    event_conversation_id: Some("conv-bot-dd"),
+                    progress: &wait_hb_tick,
+                    now_ms: 600_000,
+                    messages: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Updated
+        );
+        assert_eq!(turns["bot-dd"].last_activity_ms, 600_000);
+        let late_after_wait = build_bot_working_card_data(
+            &bot,
+            &[],
+            &[],
+            &[],
+            SessionLiveness::Stalled,
+            turns.get("bot-dd"),
+            645_000,
+            palette,
+        )
+        .expect("stalled card after long waiting_workspace");
+        assert_eq!(late_after_wait.visual_state, WorkingVisualState::Late);
+        assert_eq!(
+            late_after_wait
+                .note
+                .as_ref()
+                .and_then(|n| n.lead.as_deref()),
+            Some("45초째 아무 소식이 없습니다.")
+        );
+
+        let mut rec_passes: HashMap<String, HashSet<String>> = HashMap::new();
+        rec_passes
+            .entry("bot-dd".to_string())
+            .or_default()
+            .insert("msg-rec:reseed".to_string());
+        let mut rec_finished: HashMap<String, HashSet<String>> = HashMap::new();
+        let rec_msgs = [BotChatMessageView {
+            message_id: "msg-rec".to_string(),
+            conversation_id: Some("conv-bot-dd".to_string()),
+            role: "assistant".to_string(),
+            content: "완료".to_string(),
+            phase: BotMessagePhase::Done,
+            is_final: Some(true),
+            ..Default::default()
+        }];
+        assert_eq!(
+            reconcile_bot_messages_progress_state(
+                BotMessageReconcileInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: "conv-bot-dd",
+                    messages: &rec_msgs,
+                    runs: &[],
+                },
+                &mut rec_passes,
+                &mut rec_finished,
+                &turns,
+                &watchers,
+            ),
+            Some(WorkingVisualState::Done)
+        );
+        assert!(!rec_passes.contains_key("bot-dd"));
     }
 
     #[test]
