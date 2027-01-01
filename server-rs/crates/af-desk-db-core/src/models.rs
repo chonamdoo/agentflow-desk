@@ -1046,7 +1046,11 @@ pub struct TokenCountsSummary {
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
+    #[serde(default)]
+    pub display_output_tokens: i64,
     pub total_tokens: i64,
+    #[serde(default)]
+    pub unknown_token_turns: i64,
     pub cost_usd: f64,
     #[serde(default)]
     pub resolved_cost_usd: Option<f64>,
@@ -1142,6 +1146,8 @@ pub struct UsageSeriesRecord {
     #[serde(default)]
     pub unpriced_turns: i64,
     pub tokens: i64,
+    #[serde(default)]
+    pub unknown_token_turns: i64,
     pub turns: i64,
     pub sessions: i64,
     pub daily_cost_usd: Vec<f64>,
@@ -1172,6 +1178,8 @@ pub struct UsageSessionRowRecord {
     pub unpriced_turns: i64,
     pub estimated: bool,
     pub tokens: i64,
+    #[serde(default)]
+    pub unknown_token_turns: i64,
     pub turns: i64,
     pub last_at: String,
     pub pr: Option<Value>,

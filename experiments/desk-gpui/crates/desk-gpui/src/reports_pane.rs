@@ -315,6 +315,22 @@ pub fn format_tokens_compact(tokens: i64) -> String {
     }
 }
 
+pub fn format_tokens_compact_or_unknown(
+    tokens: i64,
+    unknown_token_turns: i64,
+    lang: NaraDisplayLang,
+) -> String {
+    if tokens <= 0 && unknown_token_turns > 0 {
+        return lang.text("모름", "Unknown").to_string();
+    }
+    format_tokens_compact(tokens)
+}
+
+fn tokens_not_reported_copy(lang: NaraDisplayLang) -> String {
+    lang.text("토큰 수를 받지 못했어요", "Token counts not reported")
+        .to_string()
+}
+
 /// Formats a `0.0..=1.0` ratio as a human-readable percentage (`—`, `<1%`, `64%`).
 pub fn format_fraction_percent(fraction: Option<f64>) -> String {
     let Some(f) = fraction.filter(|v| v.is_finite()) else {
@@ -1804,6 +1820,22 @@ fn render_kpi_tile(
     .min_w(px(dim::legacy::D150))
 }
 
+fn format_session_token_parts(totals: &TokenCountsSummary, lang: NaraDisplayLang) -> String {
+    if totals.are_tokens_unknown() {
+        return tokens_not_reported_copy(lang);
+    }
+    lang_format!(
+        lang,
+        "입력 {} · 출력 {} (추론 {} 포함) · 캐시 읽기 {} · 캐시 쓰기 {}",
+        "Input {} · Output {} (incl. reasoning {}) · Cache read {} · Cache write {}",
+        format_tokens_compact(totals.input_tokens),
+        format_tokens_compact(totals.shown_output_tokens()),
+        format_tokens_compact(totals.reasoning_tokens),
+        format_tokens_compact(totals.cache_read_tokens),
+        format_tokens_compact(totals.cache_write_tokens),
+    )
+}
+
 fn render_kpi_row(
     totals: &TokenCountsSummary,
     day_count: usize,
@@ -1817,7 +1849,8 @@ fn render_kpi_row(
     let cost_val = format_usd(totals.cost_usd);
     let cost_state =
         resolve_kpi_tile_state(report_loading, has_report_error, has_report, &cost_val);
-    let tokens_val = format_tokens_compact(totals.total_tokens);
+    let tokens_val =
+        format_tokens_compact_or_unknown(totals.total_tokens, totals.unknown_token_turns, lang);
     let tokens_state =
         resolve_kpi_tile_state(report_loading, has_report_error, has_report, &tokens_val);
     let cache_val = format_fraction_percent(totals.cache_hit_rate());
@@ -1847,16 +1880,17 @@ fn render_kpi_row(
             lang.text("총 토큰", "Total tokens"),
             tokens_val,
             match lang {
+                _ if totals.are_tokens_unknown() => tokens_not_reported_copy(lang),
                 NaraDisplayLang::Ko => format!(
                     "입력 {} · 출력 {} · 캐시 {}",
                     format_tokens_compact(totals.input_tokens),
-                    format_tokens_compact(totals.output_tokens),
+                    format_tokens_compact(totals.shown_output_tokens()),
                     format_tokens_compact(totals.cache_read_tokens),
                 ),
                 NaraDisplayLang::En => format!(
                     "In {} · Out {} · Cache {}",
                     format_tokens_compact(totals.input_tokens),
-                    format_tokens_compact(totals.output_tokens),
+                    format_tokens_compact(totals.shown_output_tokens()),
                     format_tokens_compact(totals.cache_read_tokens),
                 ),
             },
@@ -1868,6 +1902,7 @@ fn render_kpi_row(
             lang.text("캐시 적중률", "Cache hit rate"),
             cache_val,
             match lang {
+                _ if totals.are_tokens_unknown() => tokens_not_reported_copy(lang),
                 NaraDisplayLang::Ko => format!(
                     "쓰기 {} · 추론 {}",
                     format_tokens_compact(totals.cache_write_tokens),
@@ -2164,7 +2199,11 @@ fn render_breakdown_rows(
                             lang,
                             "{} · {}턴",
                             "{} · {} turns",
-                            format_tokens_compact(bucket.totals.total_tokens),
+                            format_tokens_compact_or_unknown(
+                                bucket.totals.total_tokens,
+                                bucket.totals.unknown_token_turns,
+                                lang,
+                            ),
                             bucket.totals.turns
                         )),
                 ),
@@ -2297,7 +2336,11 @@ fn render_af_run_usage_section(
                     )
                 })
                 .child({
-                    let val = format_tokens_compact(summary.total_tokens);
+                    let val = format_tokens_compact_or_unknown(
+                        summary.total_tokens,
+                        summary.unknown_token_turns,
+                        lang,
+                    );
                     let state = resolve_kpi_tile_state(false, false, true, &val);
                     render_kpi_tile(
                         lang.text("추적 실행 토큰", "Tracked run tokens"),
@@ -2380,7 +2423,11 @@ fn render_af_run_usage_section(
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .whitespace_nowrap()
-                        .child(format_tokens_compact(row.total_tokens)),
+                        .child(format_tokens_compact_or_unknown(
+                            row.total_tokens,
+                            row.unknown_token_turns,
+                            lang,
+                        )),
                 )
                 .into_any_element();
             list = list.child(nara_hist_with_actions(
@@ -2451,7 +2498,11 @@ fn render_af_run_usage_section(
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .whitespace_nowrap()
-                        .child(format_tokens_compact(row.total_tokens)),
+                        .child(format_tokens_compact_or_unknown(
+                            row.total_tokens,
+                            row.unknown_token_turns,
+                            lang,
+                        )),
                 )
                 .into_any_element();
             list = list.child(nara_hist_with_actions(
@@ -3214,7 +3265,11 @@ pub fn render_reports_inner(
                 "선택한 날짜: {day} · 비용 {} · 토큰 {} · {}턴",
                 "Selected day: {day} · Cost {} · Tokens {} · {} turns",
                 format_usd(bucket.totals.cost_usd),
-                format_tokens_compact(bucket.totals.total_tokens),
+                format_tokens_compact_or_unknown(
+                    bucket.totals.total_tokens,
+                    bucket.totals.unknown_token_turns,
+                    lang,
+                ),
                 format_grouped_int(bucket.totals.turns),
             ),
             None => lang_format!(lang, "선택한 날짜: {day}", "Selected day: {day}"),
@@ -3869,14 +3924,7 @@ pub fn render_reports_inner(
                             .font_family(MONO_FONT_FAMILY)
                             .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
-                            .child(lang_format!(lang,
-                                "입력 {} · 출력 {} · 캐시 읽기 {} · 캐시 쓰기 {} · 추론 {}", "Input {} · Output {} · Cache read {} · Cache write {} · Reasoning {}",
-                                format_tokens_compact(su.totals.input_tokens),
-                                format_tokens_compact(su.totals.output_tokens),
-                                format_tokens_compact(su.totals.cache_read_tokens),
-                                format_tokens_compact(su.totals.cache_write_tokens),
-                                format_tokens_compact(su.totals.reasoning_tokens),
-                            )),
+                            .child(format_session_token_parts(&su.totals, lang)),
                     ),
             );
         } else {
@@ -4094,7 +4142,11 @@ pub fn render_reports_inner(
                                 "{} · {} · {}턴",
                                 "{} · {} · {} turns",
                                 format_usd(proj_summary.totals.cost_usd),
-                                format_tokens_compact(proj_summary.totals.total_tokens),
+                                format_tokens_compact_or_unknown(
+                                    proj_summary.totals.total_tokens,
+                                    proj_summary.totals.unknown_token_turns,
+                                    lang,
+                                ),
                                 proj_summary.turns
                             )),
                     ),

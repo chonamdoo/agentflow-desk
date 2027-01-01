@@ -2053,6 +2053,10 @@ gates:
   - **영속 `hostId`.** 서버는 `resolve_environment_id(data_dir, instance_id)`(`env-<해시>` 형식)를 `hostId`로 고정해 재시작과 모바일 페어링에서 같은 컴퓨터를 가리킨다. `hostId` 필터가 현재 서버와 다르면 `200`과 함께 `totals.turns = 0`, `usageStatus = "no_data"`, 빈 5개 `series` 키, 빈 `accountSeries`/`byAccount`/`dailyByAccount`, 요청 `query.hostId`, 서버 `hostId`를 반환한다.
   - **일별·계정별 집계.** `GET /api/usage/report`는 `hostId`·`accountId` 필터를 지원하고 `hostId`, `query.hostId`, `query.accountId`, `byAccount`, `dailyByAccount`, `accountSeries`, `topSessions[].accountId`를 반환한다. `GET`/`POST /api/usage/breakdown`은 `hostId`·`accountId` 필터와 `groupBy: "account"`(별칭 `by_account`), `groupBy: "account_day"`(별칭 `by_account_day`)를 지원한다. 등록 계정과 일치하지 않는 호스트 별칭(`default`, `host`, `default:<alias>`, `host:<alias>`, 등록된 `legacy_account_aliases`)은 표준 호스트 ID로 정규화한다.
   - **한도 출처와 공유 풀.** `GET /api/usage/limits`(및 `headroom=new_task`)는 최상위 `hostId`(없을 때 생략), 각 창과 요약 항목의 `hostId`, `quotaOrigin`(`measured` | `shared` | `stale` | `zero` | `unknown`), `quotaScope`(`account` | `shared_host` | `shared_account_pool` | `unknown`), `sharedPoolId`, `sharedAccountCount`(요약 항목), `remainingIsZero`를 반환한다. `quotaScope`·`sharedPoolId`는 풀 소속(호스트 로그인·`host_default`·`host_shared`·검증된 동일 `(subject, org)`를 하나로 병합)을 나타내며, 수치를 계정 수로 나누거나 복제하지 않는다. `quotaOrigin`은 미검증(`unknown`) → 만료/오래됨/잘못된 시각(`stale`) → 실측 `0.0%`(`zero`) → 신선한 공유 풀 실측(`shared`) → 신선한 단독 실측(`measured`) 순으로 판정한다. 창 판정과 요약 판정은 같은 시각·미측정 활성 제한(`limited`/`restricted` + `used_percent_at < observed_at`) 규칙을 쓴다. `remainingIsZero`는 신선한 실측이 `0.0%`일 때만 `true`, `0.4%`처럼 `0`으로 반올림된 양수는 `false`, 미측정·만료·오래됨은 `null`이다.
+- **보여 줄 출력 값과 모르는 토큰 (`#5097`).** 서버가 계산하고 화면은 그대로 보여 준다. 화면은 제공자 이름을 비교하거나 합계를 다시 계산하지 않는다.
+  - **`displayOutputTokens`.** 사용량 `totals`(보고서, 묶음, 대화, 프로젝트)에 싣는다. 생각 토큰이 `outputTokens` 밖에 있는 기록에서만 생각 토큰을 더한 값이다. 그래서 `inputTokens + cacheReadTokens + cacheWriteTokens + displayOutputTokens`는 언제나 `totalTokens`다. `outputTokens`와 `reasoningTokens`의 뜻은 바뀌지 않는다.
+  - **`unknownTokenTurns`.** 토큰 수를 받지 못한 턴 수다(`usage_ledger.tokens_observed = 0`). `totals`와 `series`, `accountSeries`, `topSessions`, `afRuns`, `afTasks`, `afRunSummary`에 싣는다. 이 값이 0보다 크고 토큰 합계가 0이면 화면은 `0`이 아니라 `모름`으로 적는다. 제공자가 0이라고 알려 준 턴은 세지 않는다. 이 열이 생기기 전의 기록은 받은 것으로 본다.
+  - **예전 서버.** 두 값을 보내지 않는 서버에 연결한 Mac은 `outputTokens`를 보여 주고 모르는 턴을 0으로 센다. CSV 내보내기의 열은 바뀌지 않는다.
 - **공유 기능의 범위.** 한 사용자의 구독을 여러 사용자에게 내보내는 기능(초대, 팀 공유, 공용 호스트의 대리 실행)은 API 키 인증 바인딩에서만 켠다. 직접 API 런타임 바인딩은 이 예외에 들어가지 않는다. 직접 API의 다중 사용자 공유(운영자 키를 여러 사용자가 쓰는 경우 포함)는 별도 사용자 결정 전까지 닫혀 있다.
 - **계정 전환 및 구독 자동 순환 전면 금지 (`#1981`, `#1982`).** 같은 프로바이더(`claude`, `codex`, `agy` 및 능력 표로 등록된 구독 CLI)의 구독 계정 사이 자동 전환·자동 순환과 사용자 동의 없는 API 과금 경로 대체는 세션·1:1 봇·룸·워크플로·루틴·자동화·예약·재시도 전 경로에서 **예외 없이 금지**한다(2026-12-06 `s26-7-amendment`의 프로바이더별 opt-in 자동 전환 예외는 이 개정으로 폐기하고 이력으로만 보존한다).
   - **한도·인증 실패 시 동작:** 구독 한도 도달이나 인증 실패 시 요청을 즉시 멈춘다. 다른 구독 계정이나 API 과금 경로로 자동 재전송하지 않는다(대체 CLI 실행 `0`건, 다른 계정 원문 전달 `0`건). 화면에는 공급자 초기화 시각(`resetsAt`, 미확인 시 미제공 표기)과 **같은 계정**에서의 재시도 또는 새 대화의 수동 계정 선택만 안내한다.
@@ -6680,6 +6684,12 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 1 | §54.3에 작업자가 혼자 일할 권한이 없으면 시작을 미룬다고 적었다. | 기본 권한에서 run만 생기고 작업자가 붙지 않은 채 `진행 중`으로 보였다. | `af-desk-server` |
 | 2 | §54.4에 `막힘`(`worker_permission`, `worker_not_attached`)을 더했다. | 이유가 작업 목록에 없었다. | `af-desk-server`, `app`, `experiments/desk-gpui` |
 | 3 | §54.8에 `unblock`과 계획의 `warnings`를 더했다. | 승인하기 전과 막힌 뒤에 누를 곳 하나를 보여야 한다. | 위와 같다. |
+
+### 2027-01-01 · 보여 줄 출력 값과 모르는 토큰 (#5097)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.7에 사용량 응답의 `displayOutputTokens`와 `unknownTokenTurns`를 더했다. 기존 필드의 뜻은 그대로다. | 같은 기록의 출력이 웹과 Mac에서 달랐고, 토큰을 받지 못한 턴이 `0`으로 보일 수 있었다. | `af-desk-db`, `af-desk-server`, `desk-gpui`, `app/apps/web` |
 
 ### 2027-01-01 · 대기 중인 셸 요청의 안내 글 (#5057)
 

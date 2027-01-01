@@ -222,6 +222,7 @@ pub struct UsageReportSeriesInput {
     pub key: String,
     pub label: String,
     pub tokens: i64,
+    pub unknown_token_turns: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_tokens: i64,
@@ -242,6 +243,7 @@ pub struct UsageAccountReportSeriesInput {
     pub label: String,
     pub account_source: Option<String>,
     pub tokens: i64,
+    pub unknown_token_turns: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_tokens: i64,
@@ -302,6 +304,7 @@ pub struct UsageReportInput {
     pub cost_status: String,
     pub unpriced_turns: i64,
     pub previous_total_tokens: i64,
+    pub previous_unknown_token_turns: i64,
     pub previous_cost_usd: f64,
     pub previous_resolved_cost_usd: Option<f64>,
     pub previous_cost_status: String,
@@ -691,6 +694,17 @@ pub fn map_unavailable_status_label(
         "expired" | "stale" => lang.text("확인 필요", "Needs refresh"),
         _ => lang.text("아직 몰라요", "Not measured yet"),
     }
+}
+
+fn format_tokens_or_unknown(
+    tokens: i64,
+    unknown_token_turns: i64,
+    lang: NaraDisplayLang,
+) -> String {
+    if tokens <= 0 && unknown_token_turns > 0 {
+        return lang.text("모름", "Unknown").to_string();
+    }
+    format_tokens_display(tokens, lang)
 }
 
 pub fn format_tokens_display(tokens: i64, lang: NaraDisplayLang) -> String {
@@ -1288,8 +1302,11 @@ pub fn aggregate_usage_report(
         BTreeMap::new();
     let mut model_totals: BTreeMap<(String, String), (String, i64, f64, bool, bool, i64)> =
         BTreeMap::new();
+    let mut unknown_by_provider: BTreeMap<String, i64> = BTreeMap::new();
+    let mut unknown_by_model: BTreeMap<(String, String), i64> = BTreeMap::new();
     let mut daily_map: BTreeMap<String, (i64, f64, bool)> = BTreeMap::new();
     let mut total_tokens: i64 = 0;
+    let mut unknown_token_turns: i64 = 0;
     let mut total_input: i64 = 0;
     let mut total_output: i64 = 0;
     let mut total_cache: i64 = 0;
@@ -1298,6 +1315,7 @@ pub fn aggregate_usage_report(
     let mut any_unpriced = false;
     let mut any_records = false;
     let mut prev_tokens: i64 = 0;
+    let mut prev_unknown_token_turns: i64 = 0;
     let mut prev_cost_sum: f64 = 0.0;
     let mut prev_has_activity = false;
     let mut prev_any_priced = false;
@@ -1321,6 +1339,8 @@ pub fn aggregate_usage_report(
             total_output = total_output.saturating_add(report.output_tokens.max(0));
             total_cache = total_cache.saturating_add(report.cache_tokens.max(0));
             prev_tokens = prev_tokens.saturating_add(report.previous_total_tokens.max(0));
+            prev_unknown_token_turns =
+                prev_unknown_token_turns.saturating_add(report.previous_unknown_token_turns.max(0));
             let prev_status = report.previous_cost_status.trim().to_ascii_lowercase();
             let host_prev_active = report.previous_total_tokens > 0
                 || report.previous_unpriced_turns > 0
@@ -1380,6 +1400,9 @@ pub fn aggregate_usage_report(
                 any_unpriced = true;
             }
             total_tokens = total_tokens.saturating_add(ps.tokens.max(0));
+            let series_unknown = ps.unknown_token_turns.max(0);
+            unknown_token_turns = unknown_token_turns.saturating_add(series_unknown);
+            *unknown_by_provider.entry(pkey.clone()).or_default() += series_unknown;
             if !report_matches_filter && prov_key.is_some() {
                 total_input = total_input.saturating_add(ps.input_tokens.max(0));
                 total_output = total_output.saturating_add(ps.output_tokens.max(0));
@@ -1457,6 +1480,9 @@ pub fn aggregate_usage_report(
                 continue;
             }
             let (known_cost_opt, model_unpriced) = series_known_cost(ms);
+            *unknown_by_model
+                .entry((resolved_prov.clone(), ms.key.clone()))
+                .or_default() += ms.unknown_token_turns.max(0);
             let entry = model_totals
                 .entry((resolved_prov, ms.key.clone()))
                 .or_insert_with(|| (ms.label.clone(), 0, 0.0, false, false, 0));
@@ -1505,7 +1531,7 @@ pub fn aggregate_usage_report(
                 .all(|r| r.cost_status.eq_ignore_ascii_case("unknown")));
 
     let total_text = if is_tokens {
-        format_tokens_display(total_tokens, lang)
+        format_tokens_or_unknown(total_tokens, unknown_token_turns, lang)
     } else if all_unpriced {
         lang.text("가격을 몰라요", "Price unknown").to_string()
     } else {
@@ -1536,7 +1562,7 @@ pub fn aggregate_usage_report(
         if is_tokens {
             Some(format!(
                 "{period_word} {}",
-                format_tokens_display(prev_tokens, lang)
+                format_tokens_or_unknown(prev_tokens, prev_unknown_token_turns, lang)
             ))
         } else if prev_all_unpriced {
             Some(format!(
@@ -1553,7 +1579,8 @@ pub fn aggregate_usage_report(
         }
     };
 
-    let token_parts = if is_tokens && any_records {
+    let are_tokens_unknown = total_tokens <= 0 && unknown_token_turns > 0;
+    let token_parts = if is_tokens && any_records && !are_tokens_unknown {
         vec![
             (
                 lang.text("입력", "Input").to_string(),
@@ -1634,7 +1661,8 @@ pub fn aggregate_usage_report(
             None
         };
         let value_text = if is_tokens {
-            format_tokens_display(*tokens, lang)
+            let unknown = unknown_by_provider.get(prov).copied().unwrap_or(0);
+            format_tokens_or_unknown(*tokens, unknown, lang)
         } else if hide_cost {
             lang.text("가격을 몰라요", "Price unknown").to_string()
         } else {
@@ -1645,10 +1673,12 @@ pub fn aggregate_usage_report(
             .iter()
             .filter(|((mp, _), _)| mp == prov)
             .map(
-                |((_, mkey), (mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _))| {
+                |(model_key, (mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _))| {
+                    let (_, mkey) = model_key;
                     let is_m_unpriced = !is_tokens && !*m_has_priced && *m_unpriced_flag;
                     let mtext = if is_tokens {
-                        format_tokens_display(*mtok, lang)
+                        let unknown = unknown_by_model.get(model_key).copied().unwrap_or(0);
+                        format_tokens_or_unknown(*mtok, unknown, lang)
                     } else if is_m_unpriced {
                         lang.text("가격 모름", "Price unknown").to_string()
                     } else {
@@ -1689,12 +1719,16 @@ pub fn aggregate_usage_report(
             .collect();
     if !unmapped_models.is_empty() && prov_key.is_none() {
         let mut m_tok_sum: i64 = 0;
+        let mut m_unknown_sum: i64 = 0;
         let mut m_cost_sum: f64 = 0.0;
         let mut m_any_priced = false;
         let mut m_any_unpriced = false;
         let mut rows = Vec::with_capacity(unmapped_models.len());
-        for ((_, mkey), (mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _)) in unmapped_models
+        for (model_key, (mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _)) in unmapped_models
         {
+            let (_, mkey) = model_key;
+            let unknown = unknown_by_model.get(model_key).copied().unwrap_or(0);
+            m_unknown_sum = m_unknown_sum.saturating_add(unknown);
             m_tok_sum = m_tok_sum.saturating_add(*mtok);
             if *m_has_priced {
                 m_cost_sum += *mcost;
@@ -1705,7 +1739,7 @@ pub fn aggregate_usage_report(
             }
             let is_m_unpriced = !is_tokens && !*m_has_priced && *m_unpriced_flag;
             let mtext = if is_tokens {
-                format_tokens_display(*mtok, lang)
+                format_tokens_or_unknown(*mtok, unknown, lang)
             } else if is_m_unpriced {
                 lang.text("가격 모름", "Price unknown").to_string()
             } else {
@@ -1724,7 +1758,7 @@ pub fn aggregate_usage_report(
         }
         let hide_cost = !is_tokens && !m_any_priced && m_any_unpriced;
         let value_text = if is_tokens {
-            format_tokens_display(m_tok_sum, lang)
+            format_tokens_or_unknown(m_tok_sum, m_unknown_sum, lang)
         } else if hide_cost {
             lang.text("가격을 몰라요", "Price unknown").to_string()
         } else {
@@ -1785,6 +1819,7 @@ pub fn aggregate_usage_account_report(
         String,
         String,
         bool,
+        i64,
         i64,
         i64,
         i64,
@@ -1910,6 +1945,7 @@ pub fn aggregate_usage_account_report(
                 acc.output_tokens.max(0),
                 acc.cache_tokens.max(0),
                 acc.turns.max(0),
+                acc.unknown_token_turns.max(0),
                 known_cost,
                 !is_tokens && is_unpriced,
                 is_unpriced,
@@ -1947,6 +1983,7 @@ pub fn aggregate_usage_account_report(
                     0,
                     0,
                     0,
+                    0,
                     diff_cost,
                     !is_tokens && diff_unpriced,
                     diff_unpriced,
@@ -1958,7 +1995,7 @@ pub fn aggregate_usage_account_report(
     }
 
     let total_tokens: i64 = raw_entries.iter().map(|e| e.7).sum();
-    let total_cost: f64 = raw_entries.iter().filter(|e| !e.14).map(|e| e.12).sum();
+    let total_cost: f64 = raw_entries.iter().filter(|e| !e.15).map(|e| e.13).sum();
 
     for (
         key,
@@ -1973,6 +2010,7 @@ pub fn aggregate_usage_account_report(
         output_tokens,
         cache_tokens,
         turns,
+        unknown_token_turns,
         known_cost,
         hide_cost,
         cost_unpriced,
@@ -1993,7 +2031,7 @@ pub fn aggregate_usage_account_report(
         } else {
             None
         };
-        let tokens_text = format_tokens_display(tokens, lang);
+        let tokens_text = format_tokens_or_unknown(tokens, unknown_token_turns, lang);
         let cost_text = if cost_unpriced {
             lang.text("가격 모름", "Price unknown").to_string()
         } else {
@@ -2627,6 +2665,7 @@ mod tests {
                     key: "claude".to_string(),
                     label: "Claude".to_string(),
                     tokens: 1_000,
+                    unknown_token_turns: 0,
                     input_tokens: 300,
                     output_tokens: 200,
                     cache_tokens: 500,
@@ -2642,6 +2681,7 @@ mod tests {
                     key: "codex".to_string(),
                     label: "Codex".to_string(),
                     tokens: 3_000,
+                    unknown_token_turns: 0,
                     input_tokens: 1_000,
                     output_tokens: 500,
                     cache_tokens: 1_500,
@@ -2660,6 +2700,7 @@ mod tests {
                     key: "claude-opus-4-6".to_string(),
                     label: "claude-opus-4-6".to_string(),
                     tokens: 1_000,
+                    unknown_token_turns: 0,
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_tokens: 0,
@@ -2675,6 +2716,7 @@ mod tests {
                     key: "gpt-5".to_string(),
                     label: "gpt-5".to_string(),
                     tokens: 2_000,
+                    unknown_token_turns: 0,
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_tokens: 0,
@@ -2690,6 +2732,7 @@ mod tests {
                     key: "mystery-model".to_string(),
                     label: "mystery-model".to_string(),
                     tokens: 1_000,
+                    unknown_token_turns: 0,
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_tokens: 0,
@@ -2712,6 +2755,7 @@ mod tests {
             cost_status: "partial".to_string(),
             unpriced_turns: 3,
             previous_total_tokens: 2_000,
+            previous_unknown_token_turns: 0,
             previous_cost_usd: 4.0,
             previous_resolved_cost_usd: None,
             previous_cost_status: "partial".to_string(),
@@ -2799,6 +2843,7 @@ mod tests {
                 key: provider.to_string(),
                 label: label.to_string(),
                 tokens,
+                unknown_token_turns: 0,
                 input_tokens: tokens,
                 output_tokens: 0,
                 cache_tokens: 0,
@@ -2815,6 +2860,7 @@ mod tests {
                 key: "shared-model".to_string(),
                 label: "shared-model".to_string(),
                 tokens,
+                unknown_token_turns: 0,
                 input_tokens: tokens,
                 output_tokens: 0,
                 cache_tokens: 0,
@@ -2836,6 +2882,7 @@ mod tests {
             cost_status: "reported".to_string(),
             unpriced_turns: 0,
             previous_total_tokens: 0,
+            previous_unknown_token_turns: 0,
             previous_cost_usd: 0.0,
             previous_resolved_cost_usd: None,
             previous_cost_status: "no_data".to_string(),
@@ -2867,6 +2914,24 @@ mod tests {
         assert_eq!(claude.models[0].value_text, "$2.00");
         assert_eq!(codex.models.len(), 1);
         assert_eq!(codex.models[0].value_text, "$5.00");
+
+        let token_card_text = |unknown_token_turns: i64| {
+            let mut report = make_report("claude", "Claude", 0, 2.0);
+            report.provider_series[0].unknown_token_turns = unknown_token_turns;
+            aggregate_usage_report(
+                &[report],
+                UsageOverlayTab::Tokens,
+                UsageOverlayRange::Day,
+                None,
+                None,
+                NaraDisplayLang::Ko,
+            )
+            .provider_cards[0]
+                .value_text
+                .clone()
+        };
+        assert_eq!(token_card_text(1), "모름");
+        assert_eq!(token_card_text(0), "0");
     }
 
     #[test]
@@ -2880,6 +2945,7 @@ mod tests {
                 key: "claude".to_string(),
                 label: "Claude".to_string(),
                 tokens: 1_000,
+                unknown_token_turns: 0,
                 input_tokens: 500,
                 output_tokens: 500,
                 cache_tokens: 0,
@@ -2903,6 +2969,7 @@ mod tests {
             cost_status: "reported".to_string(),
             unpriced_turns: 0,
             previous_total_tokens: 500,
+            previous_unknown_token_turns: 0,
             previous_cost_usd: 4.0,
             previous_resolved_cost_usd: Some(4.0),
             previous_cost_status: "reported".to_string(),
@@ -3037,6 +3104,7 @@ mod tests {
                 key: "claude".to_string(),
                 label: "Claude".to_string(),
                 tokens: 1_000,
+                unknown_token_turns: 0,
                 input_tokens: 500,
                 output_tokens: 500,
                 cache_tokens: 0,
@@ -3055,6 +3123,7 @@ mod tests {
                 label: "내 계정".to_string(),
                 account_source: None,
                 tokens: 600,
+                unknown_token_turns: 0,
                 input_tokens: 300,
                 output_tokens: 300,
                 cache_tokens: 0,
@@ -3077,6 +3146,7 @@ mod tests {
             cost_status: "reported".to_string(),
             unpriced_turns: 0,
             previous_total_tokens: 0,
+            previous_unknown_token_turns: 0,
             previous_cost_usd: 0.0,
             previous_resolved_cost_usd: None,
             previous_cost_status: "no_data".to_string(),
@@ -3107,6 +3177,7 @@ mod tests {
                 key: "claude".to_string(),
                 label: "Claude".to_string(),
                 tokens: 1_000,
+                unknown_token_turns: 0,
                 input_tokens: 500,
                 output_tokens: 500,
                 cache_tokens: 0,
@@ -3125,6 +3196,7 @@ mod tests {
                 label: "내 계정".to_string(),
                 account_source: None,
                 tokens: 600,
+                unknown_token_turns: 0,
                 input_tokens: 300,
                 output_tokens: 300,
                 cache_tokens: 0,
@@ -3147,6 +3219,7 @@ mod tests {
             cost_status: "partial".to_string(),
             unpriced_turns: 1,
             previous_total_tokens: 0,
+            previous_unknown_token_turns: 0,
             previous_cost_usd: 0.0,
             previous_resolved_cost_usd: None,
             previous_cost_status: "no_data".to_string(),

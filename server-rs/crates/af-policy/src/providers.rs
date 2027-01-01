@@ -420,6 +420,9 @@ pub fn provider_display_name(raw: &str) -> &str {
     if let Some(provider) = ProviderId::resolve(key) {
         return provider.registration().display_name;
     }
+    if let Some(api) = direct_api(key) {
+        return api.display_name;
+    }
     RETIRED_PROVIDERS
         .iter()
         .find(|retired| retired.id.eq_ignore_ascii_case(key))
@@ -442,13 +445,10 @@ pub fn usage_token_overlap(raw: &str) -> UsageTokenOverlap {
         return provider.registration().usage_tokens;
     }
     let key = raw.trim();
-    if DIRECT_API_REASONING_OUTSIDE_OUTPUT
-        .iter()
-        .any(|runtime| runtime.eq_ignore_ascii_case(key))
-    {
+    if let Some(api) = direct_api(key) {
         return UsageTokenOverlap {
             input_includes_cache_writes: false,
-            reasoning_outside_output: true,
+            reasoning_outside_output: api.reasoning_outside_output,
         };
     }
     RETIRED_PROVIDERS
@@ -540,8 +540,35 @@ struct RetiredProvider {
     usage_tokens: UsageTokenOverlap,
 }
 
-const DIRECT_API_REASONING_OUTSIDE_OUTPUT: &[&str] =
-    &["google-generate-content", "openai-responses"];
+struct DirectApi {
+    id: &'static str,
+    display_name: &'static str,
+    reasoning_outside_output: bool,
+}
+
+const DIRECT_APIS: &[DirectApi] = &[
+    DirectApi {
+        id: "anthropic-messages",
+        display_name: "Anthropic API",
+        reasoning_outside_output: false,
+    },
+    DirectApi {
+        id: "openai-responses",
+        display_name: "OpenAI API",
+        reasoning_outside_output: true,
+    },
+    DirectApi {
+        id: "google-generate-content",
+        display_name: "Gemini API",
+        reasoning_outside_output: true,
+    },
+];
+
+fn direct_api(key: &str) -> Option<&'static DirectApi> {
+    DIRECT_APIS
+        .iter()
+        .find(|api| api.id.eq_ignore_ascii_case(key))
+}
 
 const RETIRED_PROVIDERS: &[RetiredProvider] = &[
     RetiredProvider {
@@ -813,6 +840,10 @@ mod tests {
             assert_eq!(provider_display_name(retired.id), retired.display_name);
         }
         assert_eq!(ProviderId::resolve(""), None);
+        for api in DIRECT_APIS {
+            assert_eq!(ProviderId::resolve(api.id), None);
+            assert_eq!(provider_display_name(api.id), api.display_name);
+        }
         assert_eq!(provider_display_name(" newcli "), "newcli");
         assert_eq!(canonical_provider_id(" Unlisted "), "Unlisted");
     }
