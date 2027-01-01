@@ -121,6 +121,8 @@ pub mod swarm_view;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod swarm_view;
 pub(crate) mod task_pane;
+#[cfg(test)]
+mod test_http;
 #[cfg(any(test, feature = "test-support"))]
 mod test_server_bin;
 pub mod theme;

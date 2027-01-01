@@ -536,6 +536,14 @@ fn is_reserved_account_name(value: &str) -> bool {
     !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
+pub(crate) fn account_name_conflict(lang: NaraDisplayLang) -> String {
+    lang.text(
+        "이 서비스에서 이미 쓰는 이름이에요. 다른 이름을 입력해 주세요.",
+        "This name is already used for this service. Enter a different name.",
+    )
+    .to_string()
+}
+
 pub fn validate_new_account_name(
     raw_input: &str,
     same_provider_items: &[&ProviderAccountWithStatus],
@@ -580,12 +588,7 @@ pub fn validate_new_account_name(
         normalize_account_name(&other_name).to_lowercase() == target_key
     });
     if has_conflict {
-        return Err(lang
-            .text(
-                "이 서비스에서 이미 쓰는 이름이에요. 다른 이름을 입력해 주세요.",
-                "This name is already used for this service. Enter a different name.",
-            )
-            .to_string());
+        return Err(account_name_conflict(lang));
     }
     Ok(name)
 }

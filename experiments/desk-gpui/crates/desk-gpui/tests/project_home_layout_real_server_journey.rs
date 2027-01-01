@@ -2950,6 +2950,7 @@ async fn assert_first_login_unlocks_new_conversation(
         desk_protocol::AccountAuthState::NeedsLogin
     );
     let account_id = created.account.id.clone();
+    assert!(account_id.starts_with("acct_"));
     wait_for_drawn_app(cx, app, window, "still locked after cancel", |app, cx| {
         let pane = app.thread_pane.read(cx);
         app.provider_accounts_state.accounts.iter().any(|item| {

@@ -482,8 +482,18 @@ impl DeskApp {
             RemoteLoginEvent::NameRequired {
                 origin,
                 provider_id,
+                conflict,
             } => {
                 self.open_named_account_for_login(provider_id.clone(), *origin, cx);
+                if *conflict {
+                    self.add_account_modal.update(cx, |modal, cx| {
+                        modal.state.error_message = Some(
+                            crate::provider_accounts_view::account_name_conflict(self.display_lang),
+                        );
+                        cx.notify();
+                    });
+                    self.backend.refresh_provider_accounts();
+                }
             }
             RemoteLoginEvent::Connected(account_id) => {
                 self.provider_accounts_state
