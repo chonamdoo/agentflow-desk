@@ -2390,7 +2390,24 @@ async fn integrated_compaction_resume_preserves_instructions_and_hooks_while_bot
                 "claude loaded hooks must remain preserved after compaction and bot tone deletion: {loaded}"
             );
         } else {
-            assert_eq!(loaded["hooks"], Value::Null, "{loaded}");
+            assert!(
+                loaded["hooks"].is_object(),
+                "{provider}: expected provider hook object: {loaded}"
+            );
+            assert!(
+                loaded["hooks"]["sources"]
+                    .as_array()
+                    .expect("provider hook sources")
+                    .iter()
+                    .all(|s| s["provider"] == provider),
+                "{provider}: must contain only its own hook sources: {loaded}"
+            );
+            assert!(
+                !loaded["hooks"]
+                    .to_string()
+                    .contains("echo integrated-hook-8854"),
+                "{provider}: non-Claude provider must not fabricate Claude hooks: {loaded}"
+            );
         }
 
         let (st, hooks_resp) = http_req(

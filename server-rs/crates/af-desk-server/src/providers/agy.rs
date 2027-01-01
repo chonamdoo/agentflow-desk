@@ -383,11 +383,18 @@ impl ProviderAdapter for AgyAdapter {
             override_store: None,
         },
         hooks: super::HookSpec {
-            sources: &[super::HookSourceSpec {
-                scope: super::HookSourceScope::User,
-                path: super::HookSourcePath::File(".gemini/config/hooks.json"),
-                format: super::HookFormat::NamedEventGroupsJson,
-            }],
+            sources: &[
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::User,
+                    path: super::HookSourcePath::File(".gemini/config/hooks.json"),
+                    format: super::HookFormat::NamedEventGroupsJson,
+                },
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::Project,
+                    path: super::HookSourcePath::File(".agents/hooks.json"),
+                    format: super::HookFormat::NamedEventGroupsJson,
+                },
+            ],
         },
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {

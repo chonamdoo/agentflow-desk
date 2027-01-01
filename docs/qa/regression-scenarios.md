@@ -112,10 +112,11 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 | **UI-2** | `에이전트 구성 → 메모리·파일` | `공통 지침` 1줄 제목, `비어 있음` 배지, 안내 배너, 스크롤 뷰포트 | `공통 지침` 제목이 세로로 한 글자씩 찌그러지지 않는다(`width < 28px && height > 44px` 검사 `0건`). 목록이 늘어나도 하단 잘림이나 과도한 빈 여백이 없다. |
 | **UI-3** | **프로젝트 상단 탭 바 & 최상단 헤더** | 좌측 탭(`대화`, `작업 · PR`, `QA`, `팩토리 · 장애`), 브랜치 배지, 우측 액션 버튼(`프로젝트 제거`), 최상단 `■ 전체 정지` (사이드바 열림 및 좁은 창 폭 포함) | `900×640`·`1024×700`을 포함한 모든 창 크기에서 **`프로젝트 제거` 잘림(`프로젝트 제` 등) `0건`**, 탭·버튼 겹침 `0건`, `■ 전체 정지` 잘림 `0건`. |
 | **UI-4** | Web UI DOM 오버플로 및 무오류 | 실제 `af-desk-server --web-dir app/apps/web/dist` 대상으로 Chromium에서 `설정 → 일반`, `에이전트 → 메모리`, 주요 세션 화면 검증 | 가로 overflow `0건` (`scrollWidth <= clientWidth`), `console` 오류 `0건`, `pageerror` `0건`, 예상 외 HTTP 4xx/5xx `0건`. |
-| **UI-5** | 네 제공자 훅 설정 조회 및 경계 차단 (`#5006`) | 격리 홈·프로젝트에 `claude`(`.claude/settings.json`), `codex`(`.codex/hooks.json`·`.codex/config.toml`), `agy`(`.gemini/config/hooks.json`), `grok`(`.grok/hooks/*.json`·`.grok/config.toml`) 훅을 배치하고 `GET /api/agent-config/hooks`, `GET /api/sessions/:id/agent-config/loaded`, `/agents?tab=hooks` 확인 | 모델 호출 `0회`로 네 제공자 훅이 각 출처 파일과 함께 모두 표시되고, 세션별 조회는 해당 제공자 훅만 반환한다. 심볼릭 링크·중간 조상 링크·잘못된 JSON/TOML은 오류로 분리되며 다른 제공자 훅 조회는 깨지지 않는다. 민감 키/헤더/토큰 값은 마스킹된다. |
+| **UI-5** | 네 제공자 훅 설정 조회 및 경계 차단 (`#5006`) | 격리 홈·프로젝트에 `claude`(`.claude/settings.json`), `codex`(`.codex/hooks.json`·`.codex/config.toml`), `agy`(`.gemini/config/hooks.json`·`.agents/hooks.json`), `grok`(`.grok/hooks/*.json`·`.grok/config.toml`) 훅을 배치하고 `GET /api/agent-config/hooks`, `GET /api/sessions/:id/agent-config/loaded`, `/agents?tab=hooks` 확인 | 모델 호출 `0회`로 네 제공자 훅이 각 출처 파일과 함께 모두 표시되고, 세션별 조회는 해당 제공자 훅만 반환한다. 심볼릭 링크·중간 조상 링크·잘못된 JSON/TOML은 오류로 분리되며 다른 제공자 훅 조회는 깨지지 않는다. TOML 오류 원문 줄과 민감 키/커스텀 헤더/배열 값/URL/matcher 비밀 값은 마스킹된다. |
 
 - [ ] **UI-1 ~ UI-3** `pane_layout_audit`, `agent_config_scroll_layout`, `settings_pane_layout`, `ux_reliability_layout` 전 조합 통과
 - [ ] **UI-4** 실제 브라우저 DOM 오버플로 `0건` 확인
+- [ ] **UI-5** 네 제공자 훅 조회·경계 차단·비밀 마스킹(`#5006`) 확인
 
 ---
 

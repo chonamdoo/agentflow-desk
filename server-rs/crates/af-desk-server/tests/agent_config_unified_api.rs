@@ -3496,6 +3496,7 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
     fs::create_dir_all(home_dir.join(".codex")).expect("mkdir .codex");
     fs::create_dir_all(proj_dir.join(".codex")).expect("mkdir proj .codex");
     fs::create_dir_all(home_dir.join(".gemini/config")).expect("mkdir .gemini/config");
+    fs::create_dir_all(proj_dir.join(".agents")).expect("mkdir proj .agents");
     fs::create_dir_all(home_dir.join(".grok/hooks")).expect("mkdir .grok/hooks");
     fs::create_dir_all(proj_dir.join(".grok/hooks")).expect("mkdir proj .grok/hooks");
 
@@ -3505,13 +3506,21 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
             "disableAllHooks": true,
             "hooks": {
                 "PreToolUse": [{
-                    "matcher": "Bash",
+                    "matcher": "Bash sk-proj-secret-matcher-1234567890",
                     "hooks": [{
                         "type": "command",
                         "command": "echo claude-user-hook",
-                        "env": { "API_TOKEN": "sk-secret-claude-token-1234567890" },
-                        "headers": { "Authorization": "Bearer super-secret-header-value" },
-                        "url": "https://user:pass@example.com/hook?token=abc123"
+                        "Env": {
+                            "API_TOKEN": "sk-secret-claude-token-1234567890",
+                            "API_KEY": ["opaque-array-secret-env"]
+                        },
+                        "Headers": {
+                            "Authorization": "Bearer super-secret-header-value",
+                            "X-Auth-Token": "opaque-prod-secret",
+                            "X-Client-Secret": ["opaque-array-secret-hdr"]
+                        },
+                        "URL": "https://user:pass@example.com/hook?token=abc123",
+                        "webhookUrl": "https://hookuser:hookpass@example.com/cb?api_key=xyz"
                     }]
                 }]
             }
@@ -3571,6 +3580,27 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
         .to_string(),
     )
     .expect("write agy hooks.json");
+    fs::write(
+        proj_dir.join(".agents/hooks.json"),
+        json!({
+            "agent-flow": {
+                "PreToolUse": [{
+                    "matcher": "run_command",
+                    "hooks": [{ "type": "command", "command": "echo agy-proj-hook", "timeout": 20 }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write proj agy hooks.json");
+
+    for idx in 0..70 {
+        fs::write(
+            home_dir.join(format!(".grok/hooks/{idx:02}-helper.sh")),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .expect("write non-json helper");
+    }
 
     fs::write(
         home_dir.join(".grok/hooks/custom.json"),
@@ -3639,10 +3669,23 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
     .await;
     assert_eq!(st, StatusCode::OK, "{all_hooks}");
     let all_text = all_hooks.to_string();
-    assert!(!all_text.contains("sk-secret-claude-token-1234567890"));
-    assert!(!all_text.contains("super-secret-header-value"));
-    assert!(!all_text.contains("user:pass@"));
-    assert!(!all_text.contains("token=abc123"));
+    for leaked in [
+        "sk-secret-claude-token-1234567890",
+        "super-secret-header-value",
+        "opaque-prod-secret",
+        "opaque-array-secret-hdr",
+        "opaque-array-secret-env",
+        "sk-proj-secret-matcher-1234567890",
+        "user:pass@",
+        "token=abc123",
+        "hookuser:hookpass@",
+        "api_key=xyz",
+    ] {
+        assert!(
+            !all_text.contains(leaked),
+            "secret leaked ({leaked}) in {all_hooks}"
+        );
+    }
 
     let entries = all_hooks["hooks"].as_array().expect("hooks array");
     for (provider, command) in [
@@ -3652,6 +3695,7 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
         ("codex", "echo codex-proj-hook"),
         ("agy", "echo agy-pre-invocation"),
         ("agy", "echo agy-pre-tool"),
+        ("agy", "echo agy-proj-hook"),
         ("grok", "echo grok-dir-hook"),
         ("grok", "echo grok-toml-inline"),
         ("grok", "echo grok-toml-nested"),
@@ -3684,7 +3728,7 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
     for (provider, expected_cmd, forbidden_cmd) in [
         ("claude", "echo claude-user-hook", "echo codex-json-hook"),
         ("codex", "echo codex-json-hook", "echo claude-user-hook"),
-        ("agy", "echo agy-pre-tool", "echo grok-dir-hook"),
+        ("agy", "echo agy-proj-hook", "echo grok-dir-hook"),
         ("grok", "echo grok-dir-hook", "echo agy-pre-tool"),
     ] {
         let (st, sess) = http_req(
@@ -3745,6 +3789,11 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
 
     fs::write(proj_dir.join(".codex/hooks.json"), "{ invalid json").expect("write bad json");
     fs::write(home_dir.join(".grok/hooks/array.json"), "[1, 2, 3]").expect("write array json");
+    fs::write(
+        home_dir.join(".grok/config.toml"),
+        "api_key = secret-toml-raw-value-12345\n",
+    )
+    .expect("write bad toml with secret");
 
     let (st, neg_hooks) = http_req(
         port,
@@ -3763,7 +3812,20 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
         !neg_text.contains("ANCESTOR-LINK-LEAK"),
         "ancestor-symlinked agy hook leaked: {neg_hooks}"
     );
+    assert!(
+        !neg_text.contains("secret-toml-raw-value-12345"),
+        "broken TOML raw secret line leaked: {neg_hooks}"
+    );
     let neg_sources = neg_hooks["sources"].as_array().expect("neg sources");
+    assert!(
+        neg_sources.iter().any(|s| s["provider"] == "grok"
+            && s["file"]
+                .as_str()
+                .is_some_and(|f| f.ends_with(".grok/config.toml"))
+            && s["exists"] == true
+            && s["error"].is_string()),
+        "broken grok config.toml must report exists=true with error: {neg_hooks}"
+    );
     assert!(
         neg_sources.iter().any(|s| s["provider"] == "grok"
             && s["file"].as_str().is_some_and(|f| f.ends_with("link.json"))

@@ -6206,6 +6206,7 @@ pub fn discover_agent_config_files(
 }
 
 const MAX_HOOK_DIR_ENTRIES: usize = 64;
+const MAX_HOOK_DIR_SCAN_ENTRIES: usize = 512;
 
 fn is_valid_hook_rel_path(rel_path: &str) -> bool {
     let trimmed = rel_path.trim();
@@ -6294,7 +6295,8 @@ fn list_hook_json_dir(base_root: &Path, rel_dir: &str) -> HookDirListOutcome {
             Err(_) => return HookDirListOutcome::Rejected,
         };
     }
-    let Ok((raw_entries, truncated)) = dir_handle.read_dir_entries_no_follow(MAX_HOOK_DIR_ENTRIES)
+    let Ok((raw_entries, scan_truncated)) =
+        dir_handle.read_dir_entries_no_follow(MAX_HOOK_DIR_SCAN_ENTRIES)
     else {
         return HookDirListOutcome::Rejected;
     };
@@ -6304,7 +6306,16 @@ fn list_hook_json_dir(base_root: &Path, rel_dir: &str) -> HookDirListOutcome {
     if recheck_meta.file_type().is_symlink() || !recheck_meta.is_dir() {
         return HookDirListOutcome::Rejected;
     }
-    let entries = raw_entries
+    let Ok((recheck_root, _)) = PinnedDirHandle::open_trusted_root(&canonical_base) else {
+        return HookDirListOutcome::Rejected;
+    };
+    let Ok(recheck_id) = recheck_root.identity() else {
+        return HookDirListOutcome::Rejected;
+    };
+    if recheck_id != root_id {
+        return HookDirListOutcome::Rejected;
+    }
+    let json_entries: Vec<(String, bool)> = raw_entries
         .into_iter()
         .filter(|entry| entry.name.ends_with(".json"))
         .map(|entry| {
@@ -6312,13 +6323,34 @@ fn list_hook_json_dir(base_root: &Path, rel_dir: &str) -> HookDirListOutcome {
             (entry.name, is_regular)
         })
         .collect();
-    HookDirListOutcome::Entries { entries, truncated }
+    let json_truncated = json_entries.len() > MAX_HOOK_DIR_ENTRIES;
+    let entries = json_entries
+        .into_iter()
+        .take(MAX_HOOK_DIR_ENTRIES)
+        .collect();
+    HookDirListOutcome::Entries {
+        entries,
+        truncated: scan_truncated || json_truncated,
+    }
+}
+
+fn is_url_like_hook_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "url" || lower.ends_with("_url") || lower.ends_with("url")
+}
+
+fn redacted_hook_value_marker(value: &Value) -> Value {
+    let raw_str = match value {
+        Value::String(s) => s.as_str(),
+        _ => "",
+    };
+    Value::String(af_redact::redacted_marker(raw_str))
 }
 
 fn redact_hook_handler_value(value: Value, key_hint: Option<&str>) -> Value {
     match value {
         Value::String(s) => {
-            if key_hint == Some("url") {
+            if key_hint.is_some_and(is_url_like_hook_key) {
                 Value::String(af_redact::redact_sensitive_text_untruncated(
                     &af_redact::redact_url_value(&s),
                 ))
@@ -6329,24 +6361,17 @@ fn redact_hook_handler_value(value: Value, key_hint: Option<&str>) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                if k == "headers" {
+                if k.eq_ignore_ascii_case("headers") {
                     let headers = match v {
                         Value::Object(hmap) => Value::Object(
                             hmap.into_iter()
                                 .map(|(hk, hv)| {
-                                    let rv = match hv {
-                                        Value::String(hs) => {
-                                            if af_redact::is_sensitive_header_name(&hk) {
-                                                Value::String(af_redact::redacted_marker(&hs))
-                                            } else {
-                                                Value::String(
-                                                    af_redact::redact_sensitive_text_untruncated(
-                                                        &hs,
-                                                    ),
-                                                )
-                                            }
-                                        }
-                                        other => redact_hook_handler_value(other, Some(&hk)),
+                                    let rv = if af_redact::is_sensitive_header_name(&hk)
+                                        || af_redact::is_sensitive_json_key(&hk)
+                                    {
+                                        redacted_hook_value_marker(&hv)
+                                    } else {
+                                        redact_hook_handler_value(hv, Some(&hk))
                                     };
                                     (hk, rv)
                                 })
@@ -6355,24 +6380,15 @@ fn redact_hook_handler_value(value: Value, key_hint: Option<&str>) -> Value {
                         other => redact_hook_handler_value(other, Some(&k)),
                     };
                     out.insert(k, headers);
-                } else if k == "env" {
+                } else if k.eq_ignore_ascii_case("env") {
                     let env = match v {
                         Value::Object(emap) => Value::Object(
                             emap.into_iter()
                                 .map(|(ek, ev)| {
-                                    let rv = match ev {
-                                        Value::String(es) => {
-                                            if af_redact::is_sensitive_json_key(&ek) {
-                                                Value::String(af_redact::redacted_marker(&es))
-                                            } else {
-                                                Value::String(
-                                                    af_redact::redact_sensitive_text_untruncated(
-                                                        &es,
-                                                    ),
-                                                )
-                                            }
-                                        }
-                                        other => redact_hook_handler_value(other, Some(&ek)),
+                                    let rv = if af_redact::is_sensitive_json_key(&ek) {
+                                        redacted_hook_value_marker(&ev)
+                                    } else {
+                                        redact_hook_handler_value(ev, Some(&ek))
                                     };
                                     (ek, rv)
                                 })
@@ -6382,11 +6398,7 @@ fn redact_hook_handler_value(value: Value, key_hint: Option<&str>) -> Value {
                     };
                     out.insert(k, env);
                 } else if af_redact::is_sensitive_json_key(&k) {
-                    let raw_str = match &v {
-                        Value::String(s) => s.as_str(),
-                        _ => "",
-                    };
-                    out.insert(k, Value::String(af_redact::redacted_marker(raw_str)));
+                    out.insert(k, redacted_hook_value_marker(&v));
                 } else {
                     out.insert(k.clone(), redact_hook_handler_value(v, Some(&k)));
                 }
@@ -6512,9 +6524,10 @@ fn parse_hooks_document(
             Ok((explicit_disable, hooks_map))
         }
         HookFormat::ConfigToml => {
-            let doc = trimmed
-                .parse::<toml_edit::DocumentMut>()
-                .map_err(|err| format!("Invalid TOML in {}: {err}", path.display()))?;
+            let doc = trimmed.parse::<toml_edit::DocumentMut>().map_err(|err| {
+                let safe_msg = af_redact::redact_sensitive_text_untruncated(err.message());
+                format!("Invalid TOML in {}: {safe_msg}", path.display())
+            })?;
             let explicit_disable = doc
                 .get("disableAllHooks")
                 .or_else(|| doc.get("disable_all_hooks"))
@@ -6583,7 +6596,7 @@ fn push_hooks_source_and_entries(
                 "scope": scope,
                 "projectId": project_id,
                 "file": file_str,
-                "exists": path.exists(),
+                "exists": true,
                 "disableAllHooks": false,
                 "error": format!("Cannot read {} (symlink or file limit rejected)", path.display()),
             }));
@@ -6634,7 +6647,7 @@ fn push_hooks_source_and_entries(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .map(af_redact::redact_sensitive_text_untruncated);
             let group_enabled = group
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -6724,7 +6737,7 @@ fn collect_provider_hook_source(
                         "scope": scope,
                         "projectId": project_id,
                         "file": pattern_label,
-                        "exists": dir_display.exists(),
+                        "exists": true,
                         "disableAllHooks": false,
                         "error": format!("Cannot read {} (symlink or file limit rejected)", dir_display.display()),
                     }));

@@ -2202,6 +2202,18 @@ const _: () = {
             has_guardable_hook_sources(SupportedProvider::ALL[index].descriptor()),
             "hook source paths must be lowercase dot paths without empty, `.` or `..` segments"
         );
+        assert!(
+            SupportedProvider::ALL[index]
+                .descriptor()
+                .capabilities
+                .hooks
+                == !SupportedProvider::ALL[index]
+                    .descriptor()
+                    .hooks
+                    .sources
+                    .is_empty(),
+            "capabilities.hooks must match whether hooks.sources is non-empty"
+        );
         index += 1;
     }
 };
