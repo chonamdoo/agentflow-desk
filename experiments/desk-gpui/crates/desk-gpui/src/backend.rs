@@ -7817,9 +7817,10 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let checks = self.first_login_checks(generation);
         self.runtime.spawn(async move {
-            let res = client
-                .delete_provider_account(&account_id)
+            let res = checks
+                .disconnect(&client, &account_id)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx
@@ -7872,6 +7873,7 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let checks = self.first_login_checks(generation);
         let _ = tx.try_send(BackendMsg::ProviderAccountImpactSubmitting(
             generation,
             request,
@@ -7946,8 +7948,8 @@ impl BackendController {
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string()),
-                crate::provider_accounts_view::AccountImpactActionMode::Disconnect => client
-                    .delete_provider_account(&account_id)
+                crate::provider_accounts_view::AccountImpactActionMode::Disconnect => checks
+                    .disconnect(&client, &account_id)
                     .await
                     .map_err(|e| e.to_string()),
             };

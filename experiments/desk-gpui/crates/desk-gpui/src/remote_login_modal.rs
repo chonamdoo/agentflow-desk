@@ -562,7 +562,7 @@ async fn cancelled(signal: &mut watch::Receiver<bool>) {
 }
 
 #[derive(Clone, Default)]
-pub struct FirstLoginChecks(std::sync::Arc<tokio::sync::RwLock<FirstLoginState>>);
+pub struct FirstLoginChecks(std::sync::Arc<tokio::sync::Mutex<FirstLoginState>>);
 
 #[derive(Default)]
 struct FirstLoginState {
@@ -576,6 +576,30 @@ struct AccountAttempt {
 }
 
 impl FirstLoginState {
+    fn observe(&mut self, id: &str) {
+        if let Some(attempt) = self.attempts.values_mut().find(|attempt| attempt.id == id) {
+            attempt.confirmed = true;
+        }
+    }
+
+    fn reconcile(&mut self, items: &[ProviderAccountWithStatus]) {
+        self.attempts.retain(|key, attempt| {
+            let Some(item) = items.iter().find(|item| item.account.id == attempt.id) else {
+                return !attempt.confirmed;
+            };
+            attempt.confirmed = true;
+            Self::same_name(item, key)
+        });
+    }
+
+    fn same_name(item: &ProviderAccountWithStatus, key: &(String, String)) -> bool {
+        let account = &item.account;
+        let alias = account.display_alias.as_deref().unwrap_or(&account.label);
+        account.archived_at.is_none()
+            && account.provider_kind.eq_ignore_ascii_case(&key.0)
+            && crate::provider_accounts_view::normalize_account_name(alias).to_lowercase() == key.1
+    }
+
     async fn prepare(
         &mut self,
         client: &DeskClient,
@@ -587,81 +611,85 @@ impl FirstLoginState {
         use ring::rand::{SecureRandom, SystemRandom};
         let provider = request.provider_kind.trim().to_ascii_lowercase();
         let key = (provider, name.to_lowercase());
-        if let Some(attempt) = self.attempts.get_mut(&key) {
+        if self.attempts.contains_key(&key) {
             let list = client
                 .list_provider_accounts()
                 .await
                 .map_err(|_| LoginUpdate::StartFailed)?;
-            let same_name = |item: &ProviderAccountWithStatus| {
-                let account = &item.account;
-                let alias = account.display_alias.as_deref().unwrap_or(&account.label);
-                account.archived_at.is_none()
-                    && account.provider_kind.eq_ignore_ascii_case(&key.0)
-                    && crate::provider_accounts_view::normalize_account_name(alias).to_lowercase()
-                        == key.1
-            };
+            self.reconcile(&list.accounts);
             if let Some(item) = list
                 .accounts
                 .iter()
-                .find(|item| item.account.id == attempt.id)
+                .find(|item| Self::same_name(item, &key))
             {
                 if item.account.enabled
                     && item.account.auth_mode == ProviderAccountAuthMode::SubscriptionCli
-                    && same_name(item)
+                    && self
+                        .attempts
+                        .get(&key)
+                        .is_some_and(|attempt| attempt.id == item.account.id)
                 {
-                    attempt.confirmed = true;
-                    return Ok(attempt.id.clone());
+                    return Ok(item.account.id.clone());
                 }
-                self.attempts.remove(&key);
                 return Err(LoginUpdate::NameConflict);
-            }
-            if list.accounts.iter().any(same_name) {
-                return Err(LoginUpdate::NameConflict);
-            }
-            if attempt.confirmed {
-                self.unchecked.remove(&attempt.id);
-                self.attempts.remove(&key);
             }
         }
         if *stop.borrow() {
             return Err(LoginUpdate::StartFailed);
         }
-        let attempt = match self.attempts.entry(key) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let mut random = [0; 16];
-                SystemRandom::new()
-                    .fill(&mut random)
-                    .map_err(|_| LoginUpdate::StartFailed)?;
-                let id = format!(
-                    "acct_{}",
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random)
-                );
-                entry.insert(AccountAttempt {
-                    id,
-                    confirmed: false,
-                })
-            }
-        };
-        self.unchecked.insert(attempt.id.clone());
+        let mut random = [0; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| LoginUpdate::StartFailed)?;
+        let id = format!(
+            "acct_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random)
+        );
+        self.attempts.insert(
+            key.clone(),
+            AccountAttempt {
+                id: id.clone(),
+                confirmed: false,
+            },
+        );
+        self.unchecked.insert(id.clone());
         match client
-            .create_provider_account_with_id(request, Some(&attempt.id))
+            .create_provider_account_with_id(request, Some(&id))
             .await
         {
             Ok(created) => {
-                if created.account.id != attempt.id {
-                    self.unchecked.remove(&attempt.id);
-                    attempt.id = created.account.id;
-                    self.unchecked.insert(attempt.id.clone());
+                let created_id = created.account.id;
+                if created_id != id {
+                    self.unchecked.remove(&id);
+                    self.unchecked.insert(created_id.clone());
                 }
-                attempt.confirmed = true;
-                Ok(attempt.id.clone())
+                self.attempts.insert(
+                    key,
+                    AccountAttempt {
+                        id: created_id.clone(),
+                        confirmed: true,
+                    },
+                );
+                Ok(created_id)
             }
             Err(error) if error.api_error_code().as_deref() == Some("account_alias_conflict") => {
+                self.attempts.remove(&key);
+                self.unchecked.remove(&id);
                 Err(LoginUpdate::NameConflict)
             }
             Err(_) => Err(LoginUpdate::StartFailed),
         }
+    }
+
+    async fn probe(
+        &mut self,
+        client: &DeskClient,
+        id: &str,
+    ) -> Result<ProviderAccountWithStatus, DeskError> {
+        self.observe(id);
+        let item = client.probe_provider_account_manual(id).await?;
+        self.unchecked.remove(id);
+        Ok(item)
     }
 }
 
@@ -670,8 +698,9 @@ impl FirstLoginChecks {
         &self,
         client: &DeskClient,
     ) -> Result<desk_protocol::provider_accounts::ProviderAccountsListResponse, DeskError> {
-        let state = self.0.read().await;
+        let mut state = self.0.lock().await;
         let mut list = client.list_provider_accounts().await?;
+        state.reconcile(&list.accounts);
         Self::apply_failed_checks(&state.unchecked, &mut list.accounts);
         Ok(list)
     }
@@ -698,8 +727,14 @@ impl FirstLoginChecks {
     }
 
     pub(crate) async fn probe(&self, client: &DeskClient, id: &str) -> Result<(), DeskError> {
-        client.probe_provider_account_manual(id).await?;
-        self.0.write().await.unchecked.remove(id);
+        self.0.lock().await.probe(client, id).await.map(|_| ())
+    }
+
+    pub(crate) async fn disconnect(&self, client: &DeskClient, id: &str) -> Result<(), DeskError> {
+        let mut state = self.0.lock().await;
+        state.attempts.retain(|_, attempt| attempt.id != id);
+        client.delete_provider_account(id).await?;
+        state.unchecked.remove(id);
         Ok(())
     }
 }
@@ -777,11 +812,12 @@ async fn run_login(
     }
     let account_id = match account {
         LoginAccount::Existing(id) => {
-            let retry = first_login.0.read().await.unchecked.contains(&id);
+            let mut state = first_login.0.lock().await;
+            state.observe(&id);
             if *stop.borrow() {
                 return;
             }
-            if retry && first_login.probe(&client, &id).await.is_err() {
+            if state.unchecked.contains(&id) && state.probe(&client, &id).await.is_err() {
                 let _ = updates.send(LoginUpdate::StartFailed).await;
                 return;
             }
@@ -801,7 +837,7 @@ async fn run_login(
                 let _ = updates.send(LoginUpdate::StartFailed).await;
                 return;
             };
-            let mut state = first_login.0.write().await;
+            let mut state = first_login.0.lock().await;
             if *stop.borrow() {
                 return;
             }
@@ -813,12 +849,9 @@ async fn run_login(
                 }
             };
             let _ = updates.send(LoginUpdate::Account(id.clone())).await;
-            if state.unchecked.contains(&id) {
-                if client.probe_provider_account_manual(&id).await.is_err() {
-                    let _ = updates.send(LoginUpdate::StartFailed).await;
-                    return;
-                }
-                state.unchecked.remove(&id);
+            if state.unchecked.contains(&id) && state.probe(&client, &id).await.is_err() {
+                let _ = updates.send(LoginUpdate::StartFailed).await;
+                return;
             }
             id
         }
@@ -978,9 +1011,12 @@ async fn follow_attempt(
     }
 }
 
-async fn recheck_account(client: DeskClient, account_id: String) -> bool {
-    client
-        .probe_provider_account_manual(&account_id)
+async fn recheck_account(checks: FirstLoginChecks, client: DeskClient, account_id: String) -> bool {
+    checks
+        .0
+        .lock()
+        .await
+        .probe(&client, &account_id)
         .await
         .is_ok_and(|item| item.status.auth_state == AccountAuthState::Ready)
 }
@@ -1324,6 +1360,7 @@ impl RemoteLoginModal {
             return;
         };
         let probe = open.request.runtime.spawn(recheck_account(
+            open.request.first_login.clone(),
             open.request.client.clone(),
             account_id.clone(),
         ));
@@ -1887,6 +1924,9 @@ mod tests {
 
     enum Interruption {
         LostResponse,
+        Removed,
+        Disconnected,
+        Renamed,
         TakenName,
         FailedProbe,
     }
@@ -1895,29 +1935,33 @@ mod tests {
         use crate::test_http::{Server, respond};
         let server = Server::new().await;
         let checks = FirstLoginChecks::default();
-        let start = || {
+        let start = |existing: Option<&str>| {
             let (updates, events) = async_channel::unbounded();
             let spec = LoginRunSpec {
                 first_login: checks.clone(),
                 client: server.client.clone(),
-                account: LoginAccount::Create(CreateProviderAccountRequest {
-                    provider_kind: "fourth".into(),
-                    label: Some("Studio".into()),
-                    display_alias: Some("Studio".into()),
-                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-                    profile_isolation: Some("isolated_dir".into()),
-                    api_key: None,
-                    endpoint_url: None,
-                    default_model: None,
-                    default_effort: None,
-                }),
+                account: if let Some(id) = existing {
+                    LoginAccount::Existing(id.into())
+                } else {
+                    LoginAccount::Create(CreateProviderAccountRequest {
+                        provider_kind: "fourth".into(),
+                        label: Some("Studio".into()),
+                        display_alias: Some("Studio".into()),
+                        auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                        profile_isolation: Some("isolated_dir".into()),
+                        api_key: None,
+                        endpoint_url: None,
+                        default_model: None,
+                        default_effort: None,
+                    })
+                },
                 is_remote: false,
                 previous: None,
             };
             (LoginRun::start(&Handle::current(), spec, updates), events)
         };
         let base = "/api/provider-accounts";
-        let (attempt, events) = start();
+        let (attempt, events) = start(None);
         let (create, body) = server.post(base).await;
         let mut item = account("fourth", "ready", "subscription_cli");
         assert_eq!(body["displayAlias"], "Studio");
@@ -1947,18 +1991,79 @@ mod tests {
             assert!(!ProviderAccountsViewState::is_account_usable(
                 &loaded.accounts[1]
             ));
-            start()
+            if matches!(interruption, Interruption::Disconnected) {
+                let (reply, ()) = tokio::join!(checks.disconnect(&server.client, &id), async {
+                    let (socket, _) = server.request("DELETE", &format!("{base}/{id}")).await;
+                    drop(socket);
+                });
+                assert!(reply.is_err());
+                let (retry, updates) = start(None);
+                let (fresh, next) = server.post(base).await;
+                let new_id = next["id"].as_str().unwrap().to_owned();
+                assert_ne!(new_id, id);
+                item.account.id = new_id.clone();
+                item.status.account_id = new_id.clone();
+                respond(fresh, "200 OK", &json!(item).to_string()).await;
+                assert_eq!(
+                    updates.recv().await.unwrap(),
+                    LoginUpdate::Account(new_id.clone())
+                );
+                let (check, _) = server
+                    .post(&format!("{base}/{new_id}/probe?refresh=manual"))
+                    .await;
+                respond(check, "503 Unavailable", "{}").await;
+                assert_eq!(updates.recv().await.unwrap(), LoginUpdate::StartFailed);
+                retry.stop().unwrap().await.unwrap();
+                server.no_more();
+                return;
+            }
+            if matches!(interruption, Interruption::Removed) {
+                let (existing, result) = start(Some(&id));
+                let (check, _) = server.post(&probe).await;
+                respond(check, "200 OK", &json!(item).to_string()).await;
+                let (login, _) = server.post(&format!("{base}/{id}/login-command")).await;
+                respond(login, "503 Unavailable", "{}").await;
+                assert_eq!(result.recv().await.unwrap(), LoginUpdate::StartFailed);
+                existing.stop().unwrap().await.unwrap();
+            }
+            start(None)
         } else {
             respond(create, "200 OK", &json!(item).to_string()).await;
             let (socket, _) = server.post(&probe).await;
             let cancelled = attempt.stop().unwrap();
-            let retry = start();
+            let retry = start(None);
             respond(socket, "503 Unavailable", "{}").await;
             cancelled.await.unwrap();
             retry
         };
         let (retry, updates) = pending;
         let (lookup, _) = server.request("GET", base).await;
+        if matches!(interruption, Interruption::Removed | Interruption::Renamed) {
+            let accounts = if matches!(interruption, Interruption::Renamed) {
+                item.account.display_alias = Some("Renamed".into());
+                item.account.enabled = false;
+                vec![item]
+            } else {
+                Vec::new()
+            };
+            respond(lookup, "200 OK", &json!({"accounts":accounts}).to_string()).await;
+            let (fresh, next) = tokio::select! {
+                created = server.post(base) => created,
+                early = updates.recv() => panic!("free name rejected: {early:?}"),
+            };
+            assert_ne!(next["id"].as_str().unwrap(), id);
+            assert_eq!(next["displayAlias"], "Studio");
+            respond(
+                fresh,
+                "409 Conflict",
+                r#"{"error":{"code":"account_alias_conflict"}}"#,
+            )
+            .await;
+            assert_eq!(updates.recv().await.unwrap(), LoginUpdate::NameConflict);
+            retry.stop().unwrap().await.unwrap();
+            server.no_more();
+            return;
+        }
         if matches!(interruption, Interruption::TakenName) {
             other.account.display_alias = Some("Studio".into());
             respond(lookup, "200 OK", &json!({"accounts":[other]}).to_string()).await;
@@ -1994,6 +2099,36 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(5),
             interrupted_first_login(Interruption::LostResponse),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_creation_then_removed_uses_a_new_profile_id() {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            interrupted_first_login(Interruption::Removed),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_disconnect_response_retires_the_profile_before_retry() {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            interrupted_first_login(Interruption::Disconnected),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn renamed_account_releases_the_previous_name_on_first_try() {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            interrupted_first_login(Interruption::Renamed),
         )
         .await
         .unwrap();
