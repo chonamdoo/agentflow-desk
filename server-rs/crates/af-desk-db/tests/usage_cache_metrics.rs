@@ -110,7 +110,7 @@ fn latest_bot_conversation_input_tokens_reads_latest_row_and_prefers_last_contex
     );
 
     db.record_turn_usage(RecordTurnUsageInput {
-        session_id,
+        session_id: session_id.clone(),
         turn_id: "t-5-legacy".to_string(),
         thread_id: conv_id.to_string(),
         provider: "codex".to_string(),
@@ -129,8 +129,57 @@ fn latest_bot_conversation_input_tokens_reads_latest_row_and_prefers_last_contex
 
     assert_eq!(
         db.latest_bot_conversation_input_tokens(bot_id, conv_id)
-            .expect("legacy fallback"),
-        35_000
+            .expect("legacy fallback codex deduplicates cache_write"),
+        32_000
+    );
+
+    for (idx, provider) in ["claude", "agy", "grok"].into_iter().enumerate() {
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: session_id.clone(),
+            turn_id: format!("t-6-legacy-{provider}"),
+            thread_id: conv_id.to_string(),
+            provider: provider.to_string(),
+            model: "test-model".to_string(),
+            role: "bot".to_string(),
+            source: "bot".to_string(),
+            input_tokens: 12_000,
+            output_tokens: 500,
+            cache_read_tokens: 20_000,
+            cache_write_tokens: 3_000,
+            ts: Some(format!("2026-12-03T10:0{}:00Z", 5 + idx)),
+            last_context_tokens: None,
+            ..Default::default()
+        })
+        .expect("non-codex turn");
+        assert_eq!(
+            db.latest_bot_conversation_input_tokens(bot_id, conv_id)
+                .expect("legacy fallback non-codex unchanged"),
+            35_000,
+            "{provider}"
+        );
+    }
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id,
+        turn_id: "t-9-codex-underflow".to_string(),
+        thread_id: conv_id.to_string(),
+        provider: "codex".to_string(),
+        model: "gpt-5.4".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 1_000,
+        output_tokens: 500,
+        cache_read_tokens: 20_000,
+        cache_write_tokens: 3_000,
+        ts: Some("2026-12-03T10:09:00Z".to_string()),
+        last_context_tokens: None,
+        ..Default::default()
+    })
+    .expect("codex underflow turn");
+    assert_eq!(
+        db.latest_bot_conversation_input_tokens(bot_id, conv_id)
+            .expect("legacy fallback codex clamps uncached input at 0"),
+        23_000
     );
 }
 
