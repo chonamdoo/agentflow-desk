@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
-import { openSidebarActions } from "./support/sidebar-actions";
+import { closeSidebarActions, openSidebarActions } from "./support/sidebar-actions";
 
 async function api<T>(
   server: E2eServer,
@@ -54,6 +54,7 @@ async function switchProductTheme(
       .first();
     await expect(toggleBtn).toBeVisible({ timeout: 10_000 });
     await toggleBtn.click();
+    await closeSidebarActions(page);
   }
   await expect
     .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")), {

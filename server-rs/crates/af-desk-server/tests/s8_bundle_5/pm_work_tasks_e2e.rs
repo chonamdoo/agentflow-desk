@@ -5946,3 +5946,419 @@ async fn a_general_project_can_run_non_code_tasks_without_setup() {
         .await;
     assert!(fx.af_calls("start").is_empty());
 }
+
+#[tokio::test]
+async fn skill_evidence_projects_matching_turns_aliases_and_mixed_failures() {
+    let fx = Fx::start("skill-evidence").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# one",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "결과", "content": "완료" })
+        )]),
+    );
+    let plan = fx.plan(&desk, one_then_two()).await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("one", "needs_review", Some("result")),
+                ("two", "waiting", Some("dependency")),
+            ],
+        )
+        .await;
+    let one = task(&view, "one");
+    let task_id = one["id"].as_str().expect("task id").to_string();
+    let session_id = one["sessionId"].as_str().expect("session id").to_string();
+    let db = DeskDb::open(&fx.root.join("data/agentflow.db"), None).expect("server db");
+    let turn_id: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT id FROM turns WHERE session_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                [&session_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("turn id");
+    let detail_path = format!("{}/{task_id}", desk.tasks_path());
+
+    let clear_events = |db: &DeskDb, sid: &str| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM events WHERE session_id = ?1 AND type = 'provider.model_telemetry'",
+                [sid],
+            )?;
+            Ok(())
+        })
+        .expect("clear telemetry");
+    };
+    let make_payload = |sid: &str, pid: &str, tid: &str, extra_skill: Option<Value>| {
+        let mut skills = vec![json!({
+            "slug": "alpha-skill",
+            "status": "delivered",
+            "deliveryChannel": "mcp",
+        })];
+        if let Some(extra) = extra_skill {
+            skills.push(extra);
+        }
+        json!({
+            "scope": "session",
+            "sessionId": sid,
+            "projectId": pid,
+            "turnId": tid,
+            "skillObservation": {
+                "schema": 1,
+                "latestAttemptSeq": 1,
+                "attempts": [{
+                    "attemptSeq": 1,
+                    "attemptOutcome": "completed",
+                    "provider": "claude",
+                    "skillTransport": "host",
+                    "promptDispatched": true,
+                    "catalogAttached": true,
+                    "catalogStatus": "delivered",
+                    "catalog": {
+                        "status": "delivered",
+                        "bodyDeliveredAllowedCount": 1,
+                        "skills": [{
+                            "skillId": "alpha-skill",
+                            "status": "delivered",
+                            "bodyStatus": "delivered",
+                            "source": "desk",
+                            "version": "1.0.0",
+                            "approvalVersion": 1,
+                            "bodyBytes": 42,
+                        }],
+                    },
+                    "skills": skills,
+                }],
+            },
+        })
+    };
+
+    let rename_to_alias = || {
+        let renamed = json!([{
+            "id": "alpha-public",
+            "path": desk.dir.display().to_string(),
+            "board": { "cards": [], "runs": [] },
+        }]);
+        fx.write_board(renamed.clone());
+        let report = af_desk_db::ProjectionWriter::for_data_dir(&fx.root.join("data"))
+            .apply_snapshot_value(&json!({ "schema": "af-board/1", "projects": renamed }))
+            .expect("projection");
+        assert!(report.is_complete(), "{report:?}");
+    };
+
+    let cases: Vec<(&str, Option<Value>, bool, Option<&str>)> = vec![
+        ("no_record", None, false, None),
+        (
+            "wrong_turn",
+            Some(make_payload(
+                &session_id,
+                &desk.project_id,
+                "other-turn",
+                None,
+            )),
+            false,
+            None,
+        ),
+        (
+            "wrong_session",
+            Some(make_payload(
+                "other-session",
+                &desk.project_id,
+                &turn_id,
+                None,
+            )),
+            false,
+            None,
+        ),
+        (
+            "wrong_project",
+            Some(make_payload(&session_id, "other-project", &turn_id, None)),
+            false,
+            None,
+        ),
+        (
+            "matching_turn",
+            Some(make_payload(&session_id, &desk.project_id, &turn_id, None)),
+            false,
+            Some("delivered"),
+        ),
+        (
+            "mixed_direct_failed",
+            Some(make_payload(
+                &session_id,
+                &desk.project_id,
+                &turn_id,
+                Some(json!({
+                    "slug": "pinned-fail",
+                    "status": "failed",
+                    "deliveryChannel": "inline_body",
+                    "reason": "missing_file",
+                })),
+            )),
+            false,
+            Some("failed"),
+        ),
+        (
+            "mixed_direct_missing",
+            Some(make_payload(
+                &session_id,
+                &desk.project_id,
+                &turn_id,
+                Some(json!({
+                    "slug": "pinned-missing",
+                    "status": "unobservable",
+                    "deliveryChannel": "inline_body",
+                    "missing": true,
+                })),
+            )),
+            false,
+            Some("failed"),
+        ),
+        (
+            "aliased_project",
+            Some(make_payload(&session_id, &desk.project_id, &turn_id, None)),
+            true,
+            Some("delivered"),
+        ),
+    ];
+
+    for (label, payload, alias, expected) in cases {
+        clear_events(&db, &session_id);
+        if alias {
+            rename_to_alias();
+            fx.until(&desk, "public alias id", |v| {
+                v["projectId"] == "alpha-public"
+            })
+            .await;
+        }
+        if let Some(ev) = payload {
+            db.append_event(Some(&session_id), "provider.model_telemetry", &ev)
+                .expect("append telemetry");
+        }
+        let detail = fx.ok(Method::GET, &detail_path, None).await;
+        let actual = detail["task"]
+            .get("skillEvidence")
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str);
+        assert_eq!(actual, expected, "case {label}: {detail:#}");
+    }
+}
+
+#[tokio::test]
+async fn pm_worker_skill_list_permission_matrix() {
+    let fx = Fx::start("worker-skill-perm").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# one",
+        json!([work_tool("ask_owner", json!({ "question": "진행할까요?" }))]),
+    );
+    let plan = fx.plan(&desk, one_then_two()).await;
+    let plan_id = plan["data"]["plan_id"]
+        .as_str()
+        .expect("plan id")
+        .to_string();
+    let plan_sha = plan["data"]["plan_sha"]
+        .as_str()
+        .expect("plan sha")
+        .to_string();
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("one", "needs_review", Some("question")),
+                ("two", "waiting", Some("dependency")),
+            ],
+        )
+        .await;
+    let one = task(&view, "one");
+    let task_id = one["id"].as_str().expect("task id").to_string();
+    let worker_sid = one["sessionId"].as_str().expect("session id").to_string();
+    let db = DeskDb::open(&fx.root.join("data/agentflow.db"), None).expect("server db");
+    let plain_sid = desk.pm.clone();
+
+    let (orig_epoch, orig_state, orig_plan_approved_at): (i64, String, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT s.authorized_estop_epoch, s.state, n.approved_at \
+                 FROM pm_swarm_slices s \
+                 JOIN pm_swarm_notes n ON n.kind = 'plan' AND n.plan_id = s.plan_id \
+                 WHERE s.slice_id = ?1",
+                [&task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .expect("snapshot slice state");
+
+    let cases: Vec<(&str, &str, bool)> = vec![
+        ("approved_in_progress", &worker_sid, true),
+        ("before_approval", &worker_sid, false),
+        ("withdrawn", &worker_sid, false),
+        ("completed", &worker_sid, false),
+        ("paused", &worker_sid, false),
+        ("estop_active", &worker_sid, false),
+        ("estop_released_unresumed", &worker_sid, false),
+        ("archived_worker_session", &worker_sid, false),
+        ("deleted_worker_session", &worker_sid, false),
+        ("archived_parent_session", &worker_sid, false),
+        ("deleted_parent_session", &worker_sid, false),
+        ("archived_project", &worker_sid, false),
+        ("plain_unattended_session", &plain_sid, false),
+        ("prior_attempt", &worker_sid, false),
+    ];
+
+    for (label, target_sid, expected) in cases {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE pm_swarm_slices SET state = ?2, accepted_at = NULL, \
+                 stopped_at = NULL, stop_reason = NULL, authorized_estop_epoch = ?3 \
+                 WHERE slice_id = ?1",
+                (&task_id, &orig_state, orig_epoch),
+            )?;
+            conn.execute(
+                "UPDATE pm_swarm_notes SET approved_at = ?2 WHERE kind = 'plan' AND plan_id = ?1",
+                (&plan_id, &orig_plan_approved_at),
+            )?;
+            conn.execute(
+                "UPDATE sessions SET archived_at = NULL, deleted_at = NULL WHERE id IN (?1, ?2)",
+                (&worker_sid, &desk.pm),
+            )?;
+            conn.execute(
+                "UPDATE projects SET archived_at = NULL WHERE id = ?1",
+                [&desk.project_id],
+            )?;
+            conn.execute(
+                "DELETE FROM desk_flags WHERE key = 'estop' OR key = 'estop_epoch'",
+                [],
+            )?;
+            if orig_epoch != 0 {
+                conn.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', ?1, 0)",
+                    [orig_epoch.to_string()],
+                )?;
+            }
+            match label {
+                "approved_in_progress" | "plain_unattended_session" => {}
+                "before_approval" => {
+                    conn.execute(
+                        "UPDATE pm_swarm_notes SET approved_at = NULL WHERE kind = 'plan' AND plan_id = ?1",
+                        [&plan_id],
+                    )?;
+                }
+                "withdrawn" => {
+                    conn.execute(
+                        "UPDATE pm_swarm_slices SET state = 'withdrawn' WHERE slice_id = ?1",
+                        [&task_id],
+                    )?;
+                }
+                "completed" => {
+                    conn.execute(
+                        "UPDATE pm_swarm_slices SET accepted_at = '2027-01-01T00:00:00Z' WHERE slice_id = ?1",
+                        [&task_id],
+                    )?;
+                }
+                "paused" => {
+                    conn.execute(
+                        "UPDATE pm_swarm_slices SET stopped_at = '2027-01-01T00:00:00Z', stop_reason = 'user' WHERE slice_id = ?1",
+                        [&task_id],
+                    )?;
+                }
+                "estop_active" => {
+                    conn.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', 0)",
+                        [],
+                    )?;
+                }
+                "estop_released_unresumed" => {
+                    conn.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '0', 0)",
+                        [],
+                    )?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', ?1, 0)",
+                        [(orig_epoch + 1).to_string()],
+                    )?;
+                }
+                "archived_worker_session" => {
+                    conn.execute(
+                        "UPDATE sessions SET archived_at = '2027-01-01T00:00:00Z' WHERE id = ?1",
+                        [&worker_sid],
+                    )?;
+                }
+                "deleted_worker_session" => {
+                    conn.execute(
+                        "UPDATE sessions SET deleted_at = '2027-01-01T00:00:00Z' WHERE id = ?1",
+                        [&worker_sid],
+                    )?;
+                }
+                "archived_parent_session" => {
+                    conn.execute(
+                        "UPDATE sessions SET archived_at = '2027-01-01T00:00:00Z' WHERE id = ?1",
+                        [&desk.pm],
+                    )?;
+                }
+                "deleted_parent_session" => {
+                    conn.execute(
+                        "UPDATE sessions SET deleted_at = '2027-01-01T00:00:00Z' WHERE id = ?1",
+                        [&desk.pm],
+                    )?;
+                }
+                "archived_project" => {
+                    conn.execute(
+                        "UPDATE projects SET archived_at = '2027-01-01T00:00:00Z' WHERE id = ?1",
+                        [&desk.project_id],
+                    )?;
+                }
+                "prior_attempt" => {}
+                other => panic!("unexpected case {other}"),
+            }
+            Ok(())
+        })
+        .expect("setup case");
+
+        if label == "prior_attempt" {
+            let first_task = db
+                .get_pm_work_task(&task_id)
+                .expect("load first task")
+                .expect("first task exists");
+            let retry_id = format!("{task_id}-2");
+            let retry_slice = af_desk_db::NewPmSwarmSlice {
+                slice_id: retry_id,
+                project_id: desk.project_id.clone(),
+                mode: af_desk_db::SliceMode::Plan,
+                provenance: af_desk_db::SliceProvenance::User,
+                declared_owned_paths_json: first_task.slice.declared_owned_paths_json,
+                plan_id: Some(plan_id.clone()),
+                plan_sha: Some(plan_sha.clone()),
+                authorized_estop_epoch: orig_epoch,
+                request_id: af_desk_db::plan_slice_request_id(&plan_id, "one", 1),
+                pinned_provider: first_task.slice.pinned_provider,
+                pinned_model: first_task.slice.pinned_model,
+                pinned_effort: first_task.slice.pinned_effort,
+            };
+            db.prepare_pm_batch_retry(
+                &desk.project_id,
+                &plan_id,
+                &plan_sha,
+                &[("one".to_string(), task_id.clone())],
+                vec![retry_slice],
+                |_, _| Ok(()),
+            )
+            .expect("prepare retry");
+        }
+
+        let actual = db
+            .is_open_approved_pm_work_session(target_sid)
+            .expect("check permission");
+        assert_eq!(actual, expected, "case {label}");
+    }
+}

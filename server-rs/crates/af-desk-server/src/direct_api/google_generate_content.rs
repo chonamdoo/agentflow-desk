@@ -150,6 +150,24 @@ fn is_contentless_finish_reason(
             ))
 }
 
+fn has_reconciled_total_tokens(
+    usage_obj: &serde_json::Map<String, Value>,
+    raw_prompt: i64,
+    tool_use_prompt_tokens: i64,
+    thoughts_tokens: i64,
+) -> bool {
+    let Some(total) = usage_obj.get("totalTokenCount").and_then(Value::as_i64) else {
+        return false;
+    };
+    if total < 0 {
+        return false;
+    }
+    raw_prompt
+        .checked_add(tool_use_prompt_tokens)
+        .and_then(|v| v.checked_add(thoughts_tokens))
+        .is_some_and(|accounted| accounted == total)
+}
+
 fn has_explicit_candidates_tokens(usage_obj: &serde_json::Map<String, Value>) -> bool {
     usage_obj
         .get("candidatesTokenCount")
@@ -284,7 +302,14 @@ pub(crate) fn parse_response(
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_array);
     let explicit_candidates = has_explicit_candidates_tokens(usage_obj);
-    let allow_contentless = is_contentless_finish_reason(finish_reason, explicit_candidates);
+    let reconciled_total = has_reconciled_total_tokens(
+        usage_obj,
+        raw_prompt,
+        tool_use_prompt_tokens,
+        thoughts_tokens,
+    );
+    let allow_contentless =
+        is_contentless_finish_reason(finish_reason, explicit_candidates || reconciled_total);
     let parts_slice = match parts {
         Some(list) => list.as_slice(),
         None if allow_contentless => &[],

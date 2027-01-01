@@ -62,6 +62,16 @@ CHANGED_READS = {
 }
 
 SHARED_FULL_PREFIXES = ("design", "skills", "tests")
+CAPABILITY_GAP_CRATE = "af-desk-providers"
+CAPABILITY_GAP_FILTER = "providers::capability_gaps::"
+CAPABILITY_GAP_INPUTS = (
+    "tools/provider-capability-gaps.txt",
+    "server-rs/crates/af-desk-server/src/providers",
+    "server-rs/crates/af-desk-server/src/agy_account.rs",
+    "server-rs/crates/af-protocol/src/provider_login.rs",
+    "server-rs/crates/af-protocol/src/session_todos.rs",
+    "server-rs/crates/af-policy/src/providers.rs",
+)
 MOD_DECL_RE = re.compile(
     r'(?P<attrs>(?:^[ \t]*#\[[^\]]+\]\s*)*)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z0-9_]+)\s*;',
     re.MULTILINE,
@@ -110,6 +120,10 @@ SCCACHE_TASKS = ("server", "server-check", "gpui", "build", "core")
 RUSTC_WRAPPER_SCRIPT = "tools/rustc-wrapper/sccache"
 RUSTC_THREADS = 8
 MAX_BUILD_JOBS = 12
+BUILD_SWITCHES = ("--lib", "--locked", "--offline", "--frozen", "-q", "--quiet", "-v", "--verbose",
+                  "--all-features", "--no-default-features")
+BUILD_VALUE_FLAGS = ("-p", "--package", "--bin", "--profile", "--manifest-path", "--target-dir", "--target",
+                     "-F", "--features", "--message-format", "--color")
 UNOPTIMIZED_LINTS = ("af-adr-lint", "af-arch-lint")
 LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
 LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -213,17 +227,38 @@ def explicit_target_dir(args, base):
     return found
 
 
+def build_workspace(args, cwd):
+    manifest = None
+    it = iter(args)
+    for flag in it:
+        if flag == "--manifest-path":
+            manifest = next(it, "")
+        elif flag.startswith("--manifest-path="):
+            manifest = flag.split("=", 1)[1]
+        elif flag in CARGO_VALUE_FLAGS:
+            next(it, None)
+    start = Path(os.path.abspath(cwd / manifest)).parent if manifest else cwd
+    packages = [folder for folder in (start, *start.parents) if (folder / "Cargo.toml").is_file()]
+    for folder in packages:
+        workspace = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8")).get("workspace")
+        if workspace is None:
+            continue
+        excluded, listed = (any(packages[0].is_relative_to(folder / path) for path in workspace.get(key, ()))
+                            for key in ("exclude", "members"))
+        if listed or not excluded:
+            return folder
+    return packages[0] if packages else start
+
+
 def rust_target_scope(task, env=None, args=()):
     if TASKS[task][0] != "rust":
         return None
     directory = TASKS[task][1]
-    base = ROOT / directory if directory else ROOT
+    base = ROOT / directory if directory else Path.cwd()
     source = os.environ if env is None else env
     explicit = explicit_target_dir(args, base) or source.get("CARGO_TARGET_DIR") or source.get("CARGO_BUILD_TARGET_DIR")
-    target = Path(explicit) if explicit else base / "target"
-    if not target.is_absolute():
-        target = base / target
-    target = os.path.realpath(target)
+    workspace = base if directory else build_workspace(args, base)
+    target = os.path.realpath(base / explicit if explicit else workspace / "target")
     build_dir = source.get("CARGO_BUILD_BUILD_DIR")
     if task in ISOLATED_TASKS and build_dir and os.path.realpath(base / build_dir) != str(Path(target) / ".af-dev-check"):
         raise ValueError("dev-check manages the build directory; unset CARGO_BUILD_BUILD_DIR and use --target-dir")
@@ -385,6 +420,31 @@ def android_exclusive_arg(arg):
     return lower == "cat" or lower.endswith(":cat")
 
 
+def parallel_build_refusal(args):
+    has_package = has_target = False
+    it = iter(args)
+    for flag in it:
+        if flag in BUILD_SWITCHES:
+            has_target = has_target or flag == "--lib"
+            continue
+        name, joined, value = flag.partition("=")
+        if name not in BUILD_VALUE_FLAGS:
+            return f"{name} is not allowed"
+        if not joined:
+            value = next(it, "")
+        if not value or value.startswith("-"):
+            return f"{name} has no value"
+        if name in ("-p", "--package", "--bin") and has_glob(value):
+            return f"{name} {value} is a glob"
+        if name == "--profile" and value != "dev":
+            return f"--profile {value} is not dev"
+        has_package = has_package or name in ("-p", "--package")
+        has_target = has_target or name == "--bin"
+    missing = [text for found, text in ((has_package, "no -p/--package"), (has_target, "no --bin <name> or --lib"))
+               if not found]
+    return " and ".join(missing) or None
+
+
 def parallel_eligible(task, args, in_changed=False):
     lane = TASKS[task][0]
     if lane == "client":
@@ -397,6 +457,8 @@ def parallel_eligible(task, args, in_changed=False):
                 if not arg.startswith("-") and android_exclusive_arg(arg):
                     return False
         return True
+    if task == "build":
+        return parallel_build_refusal(args) is None
     flags = args[:args.index("--")] if "--" in args else args
     if {"--workspace", "--all", "--all-targets"}.intersection(flags):
         return False
@@ -1345,7 +1407,8 @@ def match_stem_tests(crates, candidates, stem):
 
 def select_server_steps(files):
     server_files = [path for path in files if covers("server-rs", path)]
-    if not server_files:
+    checks_gaps = any(covers(prefix, path) for prefix in CAPABILITY_GAP_INPUTS for path in files)
+    if not server_files and not checks_gaps:
         return {"steps": [], "check_only": False, "unmatched": [], "full_reasons": []}
     crates = server_workspace()
     by_rel = sorted(((info["rel"], name) for name, info in crates.items()), key=lambda item: -len(item[0]))
@@ -1450,6 +1513,9 @@ def select_server_steps(files):
             src_stems.append((path, name, stem, matched_unit))
             continue
         unmatched.append(path)
+    if checks_gaps and CAPABILITY_GAP_CRATE in crates:
+        direct.add(CAPABILITY_GAP_CRATE)
+        lib_filters.setdefault((CAPABILITY_GAP_CRATE, ()), set()).add(CAPABILITY_GAP_FILTER)
     check_crates = set(crates) if check_all else reverse_dependents(crates, direct)
     for path, name, stem, matched_unit in src_stems:
         candidates = reverse_dependents(crates, {name})
@@ -2875,6 +2941,8 @@ def main():
             )
         if task == "server-check":
             parser.error("parallel server-check requires explicit -p/--package without globs, --workspace, --all, or --all-targets")
+        if task == "build":
+            parser.error(f"build cannot run with --parallel: {parallel_build_refusal(args)}; run it without --parallel")
         parser.error(f"{task} cannot run with --parallel for these arguments")
     try:
         return run(task, args, opts.wait, opts.parallel, force=opts.force)

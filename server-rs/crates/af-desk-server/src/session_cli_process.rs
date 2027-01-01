@@ -51,6 +51,19 @@ impl CliProcessRecorder for SessionCliProcessRecorder {
                 .map(|rec| Box::new(rec) as Box<dyn TrackedCliProcessGuard>)
         })
     }
+
+    fn keep_unfinished_answer(&self, answer: String) -> CliProcessTrackFuture<()> {
+        let recorder = self.clone();
+        Box::pin(async move {
+            let saved = run_db(&recorder.db, move |d| {
+                d.record_unfinished_turn_answer(&recorder.session_id, &recorder.turn_id, &answer)
+            })
+            .await;
+            if let Err(err) = saved {
+                eprintln!("Failed to keep the answer of an unfinished turn: {err}");
+            }
+        })
+    }
 }
 
 struct RecordedCliProcess {

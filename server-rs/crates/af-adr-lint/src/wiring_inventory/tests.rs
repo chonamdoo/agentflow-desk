@@ -2148,6 +2148,21 @@ impl Pane {
     let same_name = "impl Pane { fn base_gate(&self) -> Gate { Gate::Allowed } }";
     assert!(!guarded_in(&[gated, same_name]));
     assert!(!guarded_in(&[same_name, gated]));
+    let tail_cfg = gated.replace(
+        "        inner\n    }",
+        "        #[cfg(unix)]\n        inner\n    }",
+    );
+    assert_ne!(tail_cfg, gated);
+    assert!(!guarded(&tail_cfg), "tail_cfg");
+    let param_reassign = gated
+        .replace(
+            "fn base_gate(&self) -> Gate {\n        if !self.is_capability_available(CapabilityId::SessionsApprovedRecall) {\n            return Gate::Missing;\n        }\n        Gate::Allowed",
+            "fn base_gate(&self, mut allowed: bool) -> Gate {\n        if !allowed {\n            return Gate::Missing;\n        }\n        allowed = self.is_capability_available(CapabilityId::SessionsApprovedRecall);\n        Gate::Allowed",
+        )
+        .replace("self.base_gate()", "self.base_gate(true)");
+    assert_ne!(param_reassign, gated);
+    assert!(!guarded(&param_reassign), "param_reassign");
+    assert!(!guarded_in(&[gated, "make_gate!(base_gate);"]), "macro_dup");
 }
 
 #[test]
