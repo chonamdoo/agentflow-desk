@@ -14,8 +14,18 @@ def split(ids, held):
     order = sorted(ids, key=lambda i: hashlib.sha256(("review-2027-01:" + i).encode()).hexdigest())
     return set(order[:held])
 
+RECHECK = [
+    ("ff736936d", "aebcbc7ce", "android", "연결 관리와 사용 중인 연결이 사용 중 상태만 거르기 때문에, 끊긴 계정과 꺼 둔 설치 도구가 목록에서 사라진다. 사용자가 끊긴 계정을 찾아 다시 연결할 수 없다"),
+    ("0fca44805", "9fd2af87b", "web", "옆 목록의 작업 상태를 카드 상태나 세션 상태만 보고 정한다. 실행(run)이 done으로 확정되지 않았거나 중단·실패했거나 기록이 없어도 완료로 보인다"),
+    ("00385d3eb", "75ee637bd", "mac", "앱이 내장 af의 tools.lock.json을 맞춘 상태 폴더를 서버 프로세스에 AGENT_FLOW_STATE_ROOT로 넘기지 않고, 서버도 기본 상태 폴더를 찾지 않는다. 서버가 방금 맞춘 잠금 파일을 찾지 못해 af를 실행하지 못한다"),
+    ("c479c4bb9", "adf8c7c0a", "web", "다른 기기가 봇을 멈추거나 다시 켜서 상태 메뉴가 바뀌면, 메뉴의 summary에 있던 키보드 초점이 사라진다. 초점 복구가 멈춤 단추에만 적용된다"),
+    ("f0c302832", "1885d40fa", "server", "WAL 파일의 정보를 읽지 못하거나 DB 경로를 모를 때를 WAL이 비었다고 판단해 닫을 때 체크포인트를 다시 켠다. 거부한 DB의 파일이 바뀔 수 있다"),
+    ("d767732fd", "4ff72929b", "server", "@@ 묶음 표시 없이 더하기나 지우기 줄만 있는 패치에 파일 헤더만 붙인다. 묶음 표시가 없어 Diff 카드에 바뀐 줄이 보이지 않거나 추가·삭제 수가 0이 된다"),
+]
+
 held = split([b[1] for b in BUG], 2) | split([h[0] for h in HEALTHY], 2)
 CASES = [dict(id=i, kind="bug", fix=f, area=a, defect=d, held=i in held) for f, i, a, d in BUG]
 CASES += [dict(id=i, kind="healthy", fix=None, area=a, defect=None, held=i in held) for i, a in HEALTHY]
+CASES += [dict(id=i, kind="bug", fix=f, area=a, defect=d, held=True, recheck=True) for f, i, a, d in RECHECK]
 if __name__ == "__main__":
     print(json.dumps(CASES, ensure_ascii=False, indent=1))
