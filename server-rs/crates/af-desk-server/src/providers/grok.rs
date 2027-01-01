@@ -452,6 +452,7 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) ->
 }
 
 impl ProviderAdapter for GrokAdapter {
+    const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
     const RUNTIME_SAFE_ARGS: &'static [super::runtime_settings::AllowedArgRule] = &[
         super::runtime_settings::AllowedArgRule::Bool("--verbose"),
         super::runtime_settings::AllowedArgRule::Bool("--disable-web-search"),
@@ -557,7 +558,7 @@ impl ProviderAdapter for GrokAdapter {
             auto_fallback: false,
             auto_fallback_priority: None,
             af_coding_delegation: false,
-            text_only_one_shot: false,
+            text_only_one_shot: true,
             display_only_text: None,
             supports_isolated_bot_resume: REGISTRATION.supports_isolated_bot_resume,
             supports_session_continuation: true,
@@ -1047,8 +1048,11 @@ impl TurnLauncher for GrokAdapter {
 
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         let plan = self.permission_plan(request.permission);
-        let clean_resume = request
-            .resume_token
+        let no_tools = request.permission.profile() == ToolProfile::NoTools
+            || request.permission.policy() == TurnPermissionPolicy::UnattendedReject;
+        let clean_resume = (!no_tools)
+            .then_some(request.resume_token)
+            .flatten()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let mut args = [
@@ -1095,7 +1099,8 @@ impl TurnLauncher for GrokAdapter {
             .external_mcp
             .as_ref()
             .is_some_and(|ext| !ext.servers.is_empty());
-        let mcp_tool_denied = plan.denied_tools.contains(&"MCPTool");
+        let mcp_tool_denied =
+            plan.denied_tools.contains(&"MCPTool") || plan.denied_tools.contains(&"*");
         if is_bot_write
             && has_external_mcp
             && mcp_tool_denied
@@ -1163,7 +1168,7 @@ impl TurnLauncher for GrokAdapter {
                 external_mcp: (matches!(
                     request.isolation,
                     IsolationScope::Session | IsolationScope::Bot
-                ) && !plan.denied_tools.contains(&"MCPTool")
+                ) && !mcp_tool_denied
                     && request
                         .permission
                         .allows_external_mcp_installs(request.isolation))
@@ -2571,5 +2576,86 @@ esac
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grok_no_tools_one_shot_strips_resume_and_external_mcp() {
+        let caps = GrokAdapter::DESCRIPTOR.capabilities;
+        assert!(caps.text_only_one_shot);
+        assert!(caps.display_only_text.is_none());
+        assert_eq!(
+            SupportedProvider::Grok.text_only_one_shot_effort(),
+            Some("low")
+        );
+
+        let instructions = TurnInstructions::for_test(Some("title"));
+        let env = AccountRuntimeEnv::default();
+        let attachment = ExternalMcpAttachment {
+            servers: vec![crate::providers::ExternalMcpServer {
+                install_id: "ext-1".to_string(),
+                server_name: "ext-1".to_string(),
+                display_name: "External".to_string(),
+                risk_tier: "read_only".to_string(),
+                discovered_tool_names: vec!["lookup".to_string()],
+                transport: crate::providers::ExternalMcpTransport::Http {
+                    transport_kind: crate::providers::ExternalMcpHttpKind::StreamableHttp,
+                    url: "http://127.0.0.1:9999/mcp".to_string(),
+                    headers: BTreeMap::new(),
+                    secret_header_keys: Vec::new(),
+                },
+            }],
+            mcp_config_path: Some(PathBuf::from("/tmp/ext.json")),
+        };
+        for policy in [
+            TurnPermissionPolicy::UnattendedReject,
+            TurnPermissionPolicy::ReadOnly,
+        ] {
+            let mut req = make_req(
+                &instructions,
+                &env,
+                ResolvedPermission::from_parts(ToolProfile::NoTools, policy, true),
+            );
+            req.resume_token = Some("sid-should-drop");
+            req.external_mcp = Some(attachment.clone());
+            let TurnTransport::AcpSession { spawn, plan } = GrokAdapter.launch(&req) else {
+                panic!("Grok must run over ACP");
+            };
+            assert!(plan.resume_session_id.is_none(), "{policy:?}");
+            assert!(plan.external_mcp.is_none(), "{policy:?}");
+            assert!(
+                spawn.args.windows(2).any(|w| w == ["--deny", "*"]),
+                "{policy:?}"
+            );
+            assert!(
+                spawn.args.iter().any(|a| a == "--disable-web-search"),
+                "{policy:?}"
+            );
+            assert!(
+                spawn.args.iter().any(|a| a == "--no-subagents"),
+                "{policy:?}"
+            );
+            assert_eq!(
+                spawn.env.get("GROK_WORKFLOWS").map(String::as_str),
+                Some("0")
+            );
+            assert_eq!(
+                spawn
+                    .env
+                    .get("GROK_CLAUDE_MCPS_ENABLED")
+                    .map(String::as_str),
+                Some("false")
+            );
+            assert_eq!(
+                spawn
+                    .env
+                    .get("GROK_CURSOR_MCPS_ENABLED")
+                    .map(String::as_str),
+                Some("false")
+            );
+            let AcpDialect::Grok { asks_user, .. } = plan.dialect else {
+                panic!("expected Grok dialect");
+            };
+            assert!(!asks_user, "{policy:?}");
+        }
     }
 }
