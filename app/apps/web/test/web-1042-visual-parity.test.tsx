@@ -293,7 +293,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
 
     const view = renderBotsWithRoutes(`/bots/${SAMPLE_BOT.botId}`);
     const promptInput = await screen.findByTestId("bot-run-prompt-input");
-    const otherButton = screen.getByTestId("toggle-inspector-btn");
+    const otherButton = screen.getByTestId("ambient-actions");
 
     fireEvent.focus(promptInput);
     setComposerText(promptInput, "블러 유지 초안", { start: 3 });

@@ -2374,6 +2374,36 @@ fun AgentFlowAppShell(
                                 projectSessionViewModel.syncSideChatHistory(allSessions)
                                 projectSessionViewModel.openSideChat(prefill)
                             },
+                            onSendQuestionFollowUp = { rawDraft, formattedPrompt ->
+                                val allSessions = snapshot?.projects.orEmpty().flatMap { it.sessions }
+                                projectSessionViewModel.syncSideChatHistory(allSessions)
+                                projectSessionViewModel.sendQuestionFollowUp(rawDraft, formattedPrompt)
+                            },
+                            onCheckQuestionOutcome = if (sessionParityState.sessionId == key.sessionId) {
+                                { requestId, messageId ->
+                                    sessionParityViewModel.checkQuestionOutcome(
+                                        requestId = requestId,
+                                        loadSession = {
+                                            projectSessionViewModel.fetchSessionForOutcomeCheck(
+                                                sessionId = key.sessionId,
+                                                focusItemId = messageId,
+                                            ) { detail ->
+                                                detail.messages.any { it.userQuestion?.requestId == requestId }
+                                            }
+                                        },
+                                        onSettled = projectSessionViewModel::refresh,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onCheckExpressQuestionOutcome = { messageId, source, onSettled ->
+                                projectSessionViewModel.checkExpressQuestionOutcome(
+                                    messageId = messageId,
+                                    source = source,
+                                    onSettled = onSettled,
+                                )
+                            },
                             onCloseSideChat = projectSessionViewModel::closeSideChat,
                             onInsertSideAnswer = projectSessionViewModel::insertSideAnswerIntoParent,
                             onEditSideChatDraft = projectSessionViewModel::editSideChatDraft,

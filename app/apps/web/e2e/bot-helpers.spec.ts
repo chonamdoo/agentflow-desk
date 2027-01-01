@@ -184,6 +184,7 @@ async function createBot(page: Page, botId: string, displayName: string) {
 async function openHelpers(page: Page, botId: string) {
   await page.goto(`${server.url}/bots/${botId}`);
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const panel = page.getByTestId("bot-helpers-panel");
   await panel.locator("summary").click();
@@ -427,6 +428,7 @@ test("settings that cannot be read are reset from the same place the warning poi
   }
 
   await page.goto(`${server.url}/bots/${botId}`);
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const banner = page.getByTestId("bot-subagent-config-corrupt-banner");
   await expect(banner).toBeVisible();

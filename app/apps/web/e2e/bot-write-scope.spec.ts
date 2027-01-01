@@ -54,6 +54,7 @@ async function createBot(
 async function openPermissions(page: Page, botId: string): Promise<Locator> {
   await page.goto(`${server.url}/bots/${botId}`);
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   await page.getByTestId("bot-inspector").getByRole("tab", { name: "확인 기준" }).click();
   const selector = page.getByTestId("bot-write-mode-selector");

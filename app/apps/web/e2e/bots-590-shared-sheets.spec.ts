@@ -149,7 +149,7 @@ test("bot pause and delete are scoped to the confirmed target and preserve non-t
     await headerMenu.getByRole("menuitem", { name: "봇 설정" }).click();
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
     await expect(page.getByTestId("inspector-toggle-bot-state")).toBeFocused();
-    await page.getByTestId("toggle-inspector-btn").click();
+    await page.getByTestId("inspector-close-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeHidden();
 
     const betaLink = page.locator('a[href="/bots/beta-sheet-bot"]').first();
@@ -268,21 +268,21 @@ test("bot pause and delete are scoped to the confirmed target and preserve non-t
     await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
     await expect.poll(() => new URL(page.url()).searchParams.has("settings")).toBe(false);
-    await page.getByTestId("toggle-inspector-btn").click();
+    await page.getByTestId("inspector-close-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeHidden();
 
     await alphaSidebarLink.click({ button: "right" });
     await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
     await expect.poll(() => new URL(page.url()).searchParams.has("settings")).toBe(false);
-    await page.getByTestId("toggle-inspector-btn").click();
+    await page.getByTestId("inspector-close-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeHidden();
 
     await betaLink.click({ button: "right" });
     await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
     await expect(page).toHaveURL(/\/bots\/beta-sheet-bot$/);
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
-    await page.getByTestId("toggle-inspector-btn").click();
+    await page.getByTestId("inspector-close-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeHidden();
     await page.reload();
     await expect(page.getByTestId("bot-inspector")).toBeHidden();

@@ -254,8 +254,9 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
       await botLink.click();
       await expect(page.getByTestId("bot-workspace")).toBeVisible();
       const toggleInspectorBtn = page.getByTestId("toggle-inspector-btn");
+      await expect(page.getByTestId("bot-inspector")).toBeHidden();
+      await page.getByTestId("ambient-actions").click();
       await expect(toggleInspectorBtn).toBeVisible();
-      await expect(toggleInspectorBtn).toHaveAttribute("aria-expanded", "false");
       await toggleInspectorBtn.click();
       const inspector = page.getByTestId("bot-inspector");
       await expect(inspector).toBeVisible();

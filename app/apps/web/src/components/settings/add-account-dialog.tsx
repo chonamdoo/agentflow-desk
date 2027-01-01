@@ -178,13 +178,28 @@ export function AddAccountDialog({
     subscriptionLoginSupported,
     multiProfileSupported,
   );
+  const chosenAuthSupported =
+    chosenAuthMode === "subscription_cli"
+      ? cliOptionEnabled
+      : chosenAuthMode === "api_key"
+        ? authSupport.allowsApiKey
+        : chosenAuthMode === "local_none"
+          ? authSupport.allowsLocalNone
+          : false;
   const authMode: AccountAuthMode =
-    chosenAuthMode ?? defaultAuthModeFor(authSupport, cliOptionEnabled);
+    chosenAuthMode !== null && chosenAuthSupported
+      ? chosenAuthMode
+      : defaultAuthModeFor(authSupport, cliOptionEnabled);
   const isLocalOnly =
     authSupport.allowsLocalNone && !authSupport.allowsCliLogin && !authSupport.allowsApiKey;
   const resolvedAuthMode: AccountAuthMode = isLocalOnly ? "local_none" : authMode;
   const needsEndpoint = authSupport.needsEndpoint;
   const contractsReady = contractsStatus === "ready";
+  const descriptorReady =
+    providers === undefined || descriptor !== undefined || contract?.auth.allowsCliLogin === false;
+  const missingProviderInfo = Boolean(effectiveProvider) && contractsReady && !descriptorReady;
+  const unsupportedProvider = Boolean(providers?.length) && !contract && !descriptor;
+  const authReady = Boolean(effectiveProvider) && descriptorReady && contractsReady;
   const selectedAuthSupported =
     resolvedAuthMode === "subscription_cli"
       ? cliOptionEnabled
@@ -215,7 +230,7 @@ export function AddAccountDialog({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (composingRef.current) return;
-    if (!effectiveProvider || !contractsReady || !selectedAuthSupported) return;
+    if (!authReady || !selectedAuthSupported) return;
     const validation = validateRequiredAccountName(aliasInput, sameProviderAccounts);
     if (!validation.ok) {
       setNameTried(true);
@@ -289,6 +304,19 @@ export function AddAccountDialog({
               className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground"
             >
               지원 인증 방식을 불러오는 중입니다…
+            </p>
+          )}
+          {missingProviderInfo && (
+            <p
+              role="status"
+              data-testid={
+                unsupportedProvider
+                  ? "add-account-provider-unsupported"
+                  : "add-account-provider-loading"
+              }
+              className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground"
+            >
+              {unsupportedProvider ? t("providers.addUnsupported") : t("providers.addLoading")}
             </p>
           )}
           {contractsStatus === "error" && (
@@ -417,7 +445,7 @@ export function AddAccountDialog({
               {nameHint}
             </span>
           </div>
-          {!isLocalOnly && (
+          {authReady && !isLocalOnly && (
             <label className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">인증 방식</span>
               <select
@@ -445,7 +473,8 @@ export function AddAccountDialog({
               </select>
             </label>
           )}
-          {resolvedAuthMode === "subscription_cli" &&
+          {authReady &&
+            resolvedAuthMode === "subscription_cli" &&
             authSupport.allowsCliLogin &&
             !multiProfileSupported && (
               <p
@@ -455,7 +484,7 @@ export function AddAccountDialog({
                 공식 CLI에서 독립 다중 프로필 격리가 확인되기 전에는 여러 계정을 등록할 수 없습니다.
               </p>
             )}
-          {resolvedAuthMode === "api_key" && authSupport.allowsApiKey && (
+          {authReady && resolvedAuthMode === "api_key" && authSupport.allowsApiKey && (
             <label htmlFor="add-account-apikey" className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">API 키</span>
               <Input
@@ -468,7 +497,7 @@ export function AddAccountDialog({
               />
             </label>
           )}
-          {needsEndpoint && (
+          {authReady && needsEndpoint && (
             <label htmlFor="add-account-endpoint" className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">엔드포인트 URL</span>
               <Input
@@ -490,12 +519,7 @@ export function AddAccountDialog({
             <Button
               type="submit"
               disabled={
-                busy ||
-                isComposing ||
-                !nameValidation.ok ||
-                !effectiveProvider ||
-                !contractsReady ||
-                !selectedAuthSupported
+                busy || isComposing || !nameValidation.ok || !authReady || !selectedAuthSupported
               }
             >
               {busy ? "추가 중…" : "추가"}

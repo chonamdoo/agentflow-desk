@@ -2385,7 +2385,8 @@ public final class AppStores {
                                 message: Self.errorMessage(error),
                                 sendToken: sendToken,
                                 refusal: MaterialSendRefusalKind.parse(error: error),
-                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error),
+                                isUncertainOutcome: SessionQuestionPhase.isUncertainOutcome(error)
                             )
                         )
                     }
@@ -2414,7 +2415,8 @@ public final class AppStores {
                                 message: Self.errorMessage(error),
                                 sendToken: sendToken,
                                 refusal: MaterialSendRefusalKind.parse(error: error),
-                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error),
+                                isUncertainOutcome: SessionQuestionPhase.isUncertainOutcome(error)
                             )
                         )
                     }
@@ -2462,7 +2464,8 @@ public final class AppStores {
                                 sendToken: sendToken,
                                 refusal: MaterialSendRefusalKind.parse(error: error),
                                 recallRefusal: recallRefusal,
-                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error)
+                                preserveClientMessageId: SessionClientMessageIdPolicy.shouldPreserve(after: error),
+                                isUncertainOutcome: SessionQuestionPhase.isUncertainOutcome(error)
                             )
                         )
                     }
@@ -2555,7 +2558,8 @@ public final class AppStores {
                             sessionId: sessionId,
                             requestId: requestId,
                             code: code,
-                            message: Self.errorMessage(error)
+                            message: Self.errorMessage(error),
+                            isUncertainOutcome: SessionQuestionPhase.isUncertainOutcome(error)
                         ))
                     }
                 }

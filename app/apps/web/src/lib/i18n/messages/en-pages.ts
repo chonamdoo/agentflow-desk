@@ -42,7 +42,7 @@ export const enPages = {
   "bots.pauseAction": "Pause bot",
   "bots.archiveTitle": "Delete bot",
   "bots.archiveScope":
-    "Archives {name} and hides it from the list. Chat history and memory are kept. Pending requests are denied, pending and granted approvals are voided, and open document drafts are cancelled. Only group rooms where this bot holds the current turn are halted; membership and other bots' turns stay unchanged.",
+    "Archives {name} and hides it from the list. Chat history and memory are kept. Pending requests are denied, pending and granted approvals are voided, and open document drafts are cancelled. This bot’s schedules will not run. Only group rooms where this bot holds the current turn are halted. Membership and other bots' turns stay unchanged.",
   "bots.archiveAction": "Delete bot",
   "bots.stoppedRun":
     "This run stopped during a computer move or a backup restore. To continue, ask the bot again.",
@@ -160,13 +160,9 @@ export const enPages = {
   "turnRail.valueText": "{index} of {total} loaded turns",
   "turnRail.rangeText": "{start}–{end} · {rep}",
   "turnRail.rangeAria": "Turns {start} to {end} of {total}",
-  "turnRail.mobileOpen": "Jump ({index} / {total})",
-  "turnRail.mobileLabel": "Jump",
-  "turnRail.close": "Close turn jump list",
   "turnRail.filterBookmarked": "Bookmarked only",
   "turnRail.filterEmpty": "No bookmarked turns yet.",
   "turnRail.speakers": "Speakers",
-  "turnRail.jumpToTurn": "Jump to turn {index}",
   "role.projectPmTitle": "{project} · Chat",
   "role.projectFallback": "Project",
   "role.firstMessageStarts": "Send a message to start {role}.",
@@ -1612,6 +1608,9 @@ export const enPages = {
   "limit.started": "Started a new conversation with another account",
   "limit.startedHint":
     "The earlier conversation was not carried over. It is still there, and changed files are in the same folder.",
+  "limit.startedKeptHint":
+    "Your current screen stayed open. Both the new conversation and existing drafts were kept.",
+  "limit.open": "Open",
   "limit.startError": "Couldn't start a new conversation",
   "limit.otherAccountHere":
     "To continue now, switch this conversation to another account. It continues here. Send the stopped request again after you switch.",
@@ -3079,6 +3078,10 @@ export const enPages = {
   "botMenu.menuLabel": "{name} menu",
   "botMenu.offline": "Can't change while offline",
   "botMenu.updateFailed": "Couldn't save bot settings",
+  "botMenu.botMenu": "Bot menu",
+  "botMenu.viewOnly": "View only",
+  "botMenu.copyIdDone": "Copied bot ID",
+  "botMenu.copyIdFailed": "Couldn't copy bot ID",
   "automationMenu.export": "Export",
   "automationMenu.downloadMd": "Download .md",
   "automationMenu.copyMarkdown": "Copy as Markdown",

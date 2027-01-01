@@ -276,3 +276,31 @@ object A2UiExpressQuestionParser {
     private fun JsonObject.stringField(key: String): String? =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 }
+
+fun matchesA2UiExpressReply(source: NaraQuestionSource, userText: String): Boolean {
+    val normalized = userText.replace("\r\n", "\n").trim()
+    if (normalized.isEmpty() || source.questions.isEmpty()) return false
+    val lines = normalized.split("\n")
+    var startLine = 0
+    val title = source.title?.trim()
+    if (!title.isNullOrEmpty()) {
+        if (lines.firstOrNull()?.trim() != title) return false
+        startLine = 1
+    }
+    val body = lines.drop(startLine).joinToString("\n")
+    if (body.isEmpty()) return false
+    var valueStart = 0
+    source.questions.forEachIndexed { index, question ->
+        val prefix = "${question.prompt}: "
+        if (index == 0) {
+            if (!body.startsWith(prefix)) return false
+            valueStart = prefix.length
+        } else {
+            val markerIdx = body.indexOf("\n$prefix", startIndex = valueStart)
+            if (markerIdx < 0) return false
+            if (body.substring(valueStart, markerIdx).trim().isEmpty()) return false
+            valueStart = markerIdx + 1 + prefix.length
+        }
+    }
+    return body.substring(valueStart).trim().isNotEmpty()
+}

@@ -2673,7 +2673,7 @@ enum LocalCandidateSlot {
 
 fn local_skill_candidate_slots(
     data_dir: &Path,
-    workspace_dir: &Path,
+    workspace_dir: Option<&Path>,
     home_dir: Option<&Path>,
     provider: Option<SupportedProvider>,
     pin: &str,
@@ -2681,7 +2681,9 @@ fn local_skill_candidate_slots(
     let mut raw_slots = Vec::new();
     match provider {
         Some(p) => {
-            if let Some(dir) = p.descriptor().skills.project_dir {
+            if let (Some(workspace_dir), Some(dir)) =
+                (workspace_dir, p.descriptor().skills.project_dir)
+            {
                 if has_existing_symlinked_provider_root(workspace_dir, dir) {
                     raw_slots.push(LocalCandidateSlot::SymlinkRoot {
                         kind: SkillPinSourceKind::LocalProject,
@@ -2705,18 +2707,20 @@ fn local_skill_candidate_slots(
             }
         }
         None => {
-            for (dir, _) in project_skill_dirs() {
-                if has_existing_symlinked_provider_root(workspace_dir, dir) {
-                    raw_slots.push(LocalCandidateSlot::SymlinkRoot {
-                        kind: SkillPinSourceKind::LocalProject,
-                        dir,
-                        path: workspace_dir.join(dir),
-                    });
-                } else {
-                    raw_slots.push(LocalCandidateSlot::File {
-                        kind: SkillPinSourceKind::LocalProject,
-                        path: workspace_dir.join(dir).join(pin).join("SKILL.md"),
-                    });
+            if let Some(workspace_dir) = workspace_dir {
+                for (dir, _) in project_skill_dirs() {
+                    if has_existing_symlinked_provider_root(workspace_dir, dir) {
+                        raw_slots.push(LocalCandidateSlot::SymlinkRoot {
+                            kind: SkillPinSourceKind::LocalProject,
+                            dir,
+                            path: workspace_dir.join(dir),
+                        });
+                    } else {
+                        raw_slots.push(LocalCandidateSlot::File {
+                            kind: SkillPinSourceKind::LocalProject,
+                            path: workspace_dir.join(dir).join(pin).join("SKILL.md"),
+                        });
+                    }
                 }
             }
             if let Some(home) = home_dir {
@@ -2729,18 +2733,20 @@ fn local_skill_candidate_slots(
             }
         }
     }
-    raw_slots.push(LocalCandidateSlot::File {
-        kind: SkillPinSourceKind::LocalSharedProject,
-        path: workspace_dir
-            .join(SHARED_PROJECT_SKILLS_DIR)
-            .join(pin)
-            .join("SKILL.md"),
-    });
+    if let Some(workspace_dir) = workspace_dir {
+        raw_slots.push(LocalCandidateSlot::File {
+            kind: SkillPinSourceKind::LocalSharedProject,
+            path: workspace_dir
+                .join(SHARED_PROJECT_SKILLS_DIR)
+                .join(pin)
+                .join("SKILL.md"),
+        });
+    }
     raw_slots.push(LocalCandidateSlot::File {
         kind: SkillPinSourceKind::LocalDataDir,
         path: data_dir.join("skills").join(pin).join("SKILL.md"),
     });
-    if let Some(p) = provider {
+    if let (Some(workspace_dir), Some(p)) = (workspace_dir, provider) {
         let primary_dir = p.descriptor().skills.project_dir;
         for (dir, _) in project_skill_dirs() {
             if Some(dir) != primary_dir {
@@ -2826,13 +2832,13 @@ fn inspect_local_skill_candidates(
     if !crate::slash_skill::is_safe_skill_slug(pin) {
         return Vec::new();
     }
-    let slots = local_skill_candidate_slots(data_dir, workspace_dir, home_dir, provider, pin);
+    let slots = local_skill_candidate_slots(data_dir, Some(workspace_dir), home_dir, provider, pin);
     describe_other_local_slots(&slots, None)
 }
 
 fn resolve_local_pinned_skill_detailed(
     data_dir: &Path,
-    workspace_dir: &Path,
+    workspace_dir: Option<&Path>,
     home_dir: Option<&Path>,
     provider: Option<SupportedProvider>,
     pin: &str,
@@ -2939,7 +2945,7 @@ fn resolve_local_pinned_skill(
     provider: Option<SupportedProvider>,
     pin: &str,
 ) -> Option<ResolvedAutoSkill> {
-    resolve_local_pinned_skill_detailed(data_dir, workspace_dir, home_dir, provider, pin)
+    resolve_local_pinned_skill_detailed(data_dir, Some(workspace_dir), home_dir, provider, pin)
         .ok()
         .map(|resolved| resolved.skill)
 }
@@ -3059,9 +3065,16 @@ pub fn resolve_workspace_auto_skills_injection_with_mode(
     )
 }
 
+#[derive(Clone, Copy)]
+pub enum SkillWorkspace<'a> {
+    Project(&'a Path),
+    Global,
+    Unavailable,
+}
+
 struct SkillsInjectionRequest<'a> {
     data_dir: &'a Path,
-    workspace_dir: &'a Path,
+    workspace: SkillWorkspace<'a>,
     home_dir: Option<&'a Path>,
     provider: Option<SupportedProvider>,
     policy: &'a AutoSkillsPolicy,
@@ -3081,7 +3094,7 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
     resolve_skills_injection_for_provider_inner(
         SkillsInjectionRequest {
             data_dir,
-            workspace_dir,
+            workspace: SkillWorkspace::Project(workspace_dir),
             home_dir,
             provider,
             policy,
@@ -3101,10 +3114,30 @@ pub fn resolve_required_skills_injection_for_provider(
     class_b_off: bool,
     delivery_mode: &SkillDeliveryMode,
 ) -> Option<AutoSkillsInjection> {
+    resolve_required_skills_for_turn(
+        data_dir,
+        SkillWorkspace::Project(workspace_dir),
+        home_dir,
+        provider,
+        policy,
+        class_b_off,
+        delivery_mode,
+    )
+}
+
+pub fn resolve_required_skills_for_turn(
+    data_dir: &Path,
+    workspace: SkillWorkspace<'_>,
+    home_dir: Option<&Path>,
+    provider: Option<SupportedProvider>,
+    policy: &AutoSkillsPolicy,
+    class_b_off: bool,
+    delivery_mode: &SkillDeliveryMode,
+) -> Option<AutoSkillsInjection> {
     resolve_skills_injection_for_provider_inner(
         SkillsInjectionRequest {
             data_dir,
-            workspace_dir,
+            workspace,
             home_dir,
             provider,
             policy,
@@ -3121,7 +3154,7 @@ fn resolve_skills_injection_for_provider_inner(
 ) -> Option<AutoSkillsInjection> {
     let SkillsInjectionRequest {
         data_dir,
-        workspace_dir,
+        workspace,
         home_dir,
         provider,
         policy,
@@ -3135,9 +3168,16 @@ fn resolve_skills_injection_for_provider_inner(
     if (!has_requested_auto && policy.pinned_skill_ids.is_empty()) || policy.byte_budget == 0 {
         return None;
     }
-    if is_symlink_path(workspace_dir).unwrap_or(true) || !workspace_dir.is_dir() {
-        return None;
-    }
+    let workspace_dir = match workspace {
+        SkillWorkspace::Project(path) => {
+            if is_symlink_path(path).unwrap_or(true) || !path.is_dir() {
+                return None;
+            }
+            Some(path)
+        }
+        SkillWorkspace::Global | SkillWorkspace::Unavailable => None,
+    };
+    let auto_workspace = workspace_dir.filter(|_| include_auto_recommendations);
     let releases = reviewed_releases().ok()?;
 
     let mut seen_ids = HashSet::new();
@@ -3156,7 +3196,7 @@ fn resolve_skills_injection_for_provider_inner(
             .rev()
             .find(|r| !r.release.revoked && !r.release.purged && r.id == pin)
         {
-            let shadowed_sources = if include_auto_recommendations {
+            let shadowed_sources = if let Some(workspace_dir) = auto_workspace {
                 inspect_local_skill_candidates(data_dir, workspace_dir, home_dir, provider, pin)
             } else {
                 Vec::new()
@@ -3199,7 +3239,7 @@ fn resolve_skills_injection_for_provider_inner(
                 instructions_md: found.parsed.instructions_md.clone(),
             }
         } else if let Some(inactive) = releases.iter().rev().find(|r| r.id == pin) {
-            let shadowed_sources = if include_auto_recommendations {
+            let shadowed_sources = if let Some(workspace_dir) = auto_workspace {
                 inspect_local_skill_candidates(data_dir, workspace_dir, home_dir, provider, pin)
             } else {
                 Vec::new()
@@ -3217,6 +3257,17 @@ fn resolve_skills_injection_for_provider_inner(
                 shadowed_sources,
                 delivery_channel: None,
                 reason: reason.to_string(),
+            });
+            continue;
+        } else if matches!(workspace, SkillWorkspace::Unavailable) {
+            pin_diagnostics.push(SkillPinDiagnostic {
+                slug: pin.to_string(),
+                status: "failed".to_string(),
+                selected_source: None,
+                selected_path: None,
+                shadowed_sources: Vec::new(),
+                delivery_channel: None,
+                reason: "workspace_unavailable".to_string(),
             });
             continue;
         } else {
@@ -3283,13 +3334,13 @@ fn resolve_skills_injection_for_provider_inner(
         SkillDeliveryMode::StagedIndex { .. } if !has_local_pin => 0,
         _ => policy.byte_budget,
     };
-    let detected_stacks = if include_auto_recommendations {
+    let detected_stacks = if let Some(workspace_dir) = auto_workspace {
         detect_workspace_stacks(workspace_dir)
     } else {
         Vec::new()
     };
     let mut truncated_by_budget = false;
-    if has_requested_auto {
+    if let Some(workspace_dir) = auto_workspace.filter(|_| has_requested_auto) {
         let clamped_max = policy.max_skills.clamp(1, MAX_AUTO_SKILLS_LIMIT);
         if candidate_skills.len() < clamped_max {
             let candidates = releases

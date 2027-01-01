@@ -86,6 +86,8 @@ function mockServer(row: Record<string, unknown>, onPatch?: PatchHandler) {
 
 async function openPermissions() {
   renderWithClient(<BotsPage routeBotId="bot-1" />);
+  await screen.findByRole("heading", { name: "Scope Bot" });
+  fireEvent.keyDown(await screen.findByTestId("ambient-actions"), { key: "Enter" });
   fireEvent.click(await screen.findByTestId("toggle-inspector-btn"));
   fireEvent.click(await screen.findByRole("tab", { name: "확인 기준" }));
   await screen.findByTestId("bot-write-mode-selector");

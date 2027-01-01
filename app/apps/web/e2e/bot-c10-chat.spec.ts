@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { expectComposerValue } from "./support/composer";
+import { startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
 
 test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return, UI readonly 403, and failure-resume owner separation", async ({
@@ -99,6 +100,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await page.goto(`${server.url}/bots/${botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
 
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const personaPanel = page.getByTestId("bot-c10-persona-panel");
     await expect(personaPanel).toBeVisible();
@@ -171,12 +173,14 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     expect(firstPromptLines.at(-1)).toContain("BOT_INSTR_C10");
     expect(firstPromptLines.at(-1)).toContain("TONE_MARKER_C10");
 
-    const inspectorToggle = page.getByTestId("toggle-inspector-btn");
-    await expect(inspectorToggle).toHaveAttribute("aria-expanded", /^(true|false)$/);
-    if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
-      await inspectorToggle.click();
+    const menu = page.getByTestId("ambient-actions");
+    await expect(menu).toHaveAttribute("aria-expanded", /^(true|false)$/);
+    const inspector = page.getByTestId("bot-inspector");
+    if (!(await inspector.isVisible())) {
+      await menu.click();
+      await page.getByTestId("toggle-inspector-btn").click();
     }
-    await expect(inspectorToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(inspector).toBeVisible();
     await expect(page.getByTestId("bot-c10-persona-panel")).toBeVisible();
     await page.getByTestId("bot-c10-instructions-input").fill("");
     await page.getByTestId("bot-c10-persona-save-btn").click();
@@ -212,6 +216,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
       const roPage = await roContext.newPage();
       await roPage.goto(`http://${boundHost}/bots/${botId}`);
       await expect(roPage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
+      await roPage.getByTestId("ambient-actions").click();
       await roPage.getByTestId("toggle-inspector-btn").click();
       await expect(roPage.getByTestId("bot-c10-persona-panel")).toBeVisible();
 
@@ -229,6 +234,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
 
       await roPage.reload();
       await expect(roPage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
+      await roPage.getByTestId("ambient-actions").click();
       await roPage.getByTestId("toggle-inspector-btn").click();
       await roPage.getByTestId("bot-c10-role-input").fill("무권한 역할 변경 시도");
       const roPatchResp = roPage.waitForResponse(
@@ -409,6 +415,15 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
     const deviceContext = await browser.newContext({
       extraHTTPHeaders: { authorization: `Bearer ${sessionToken}` },
     });
+    const proxy = await startLoopbackProxy({
+      target: `http://${boundHost}`,
+      onRequest: async ({ method, pathname }) => {
+        if (method === "POST" && pathname === `/api/bots/${botId}/messages`) {
+          await api(`network/devices/${encodeURIComponent(sessionId)}`, undefined, "DELETE");
+        }
+        return undefined;
+      },
+    });
     try {
       const devicePage = await deviceContext.newPage();
       const devicePageErrors: string[] = [];
@@ -423,7 +438,7 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
           devicePosts.push(req.postData() ?? "");
         }
       });
-      await devicePage.goto(`http://${boundHost}/bots/${botId}`);
+      await devicePage.goto(`${proxy.origin}/bots/${botId}`);
       await expect(devicePage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
       const deviceInput = devicePage.getByTestId("bot-run-prompt-input");
       const deviceSubmit = devicePage.getByTestId("bot-run-submit-btn");
@@ -434,7 +449,6 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       const promptCountBeforeRevoke = promptLines().length;
       const idsBeforeRevoke = await storedIds();
       expect(idsBeforeRevoke.length).toBeGreaterThan(0);
-      await api(`network/devices/${encodeURIComponent(sessionId)}`, undefined, "DELETE");
 
       const denied = devicePage.waitForResponse(
         (res) =>
@@ -457,6 +471,7 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       expect(promptLines().filter((line) => line.includes("REVOKED_C10"))).toEqual([]);
     } finally {
       await deviceContext.close();
+      await proxy.close();
     }
 
     expect(await storedWith("OFFLINE_C10")).toBe(1);

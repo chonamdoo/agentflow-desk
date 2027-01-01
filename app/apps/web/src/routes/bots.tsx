@@ -100,6 +100,7 @@ import { StoredPageNotice } from "@/components/bots/p45-pages/StoredPageNotice";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import {
   CollapsibleWorkBoard,
+  getWorkBoardSummaryCounts,
   useWorkBoardSnapshot,
   WorkBoardPanel,
 } from "@/components/bots/work-board-panel";
@@ -2427,6 +2428,15 @@ function ScopedBotsPage({
     onRunBot: handleRunBot,
     onToggleRoutine: handleToggleRoutine,
     boardSnapshot: workBoard.snapshot,
+    boardCount: (() => {
+      const counts = getWorkBoardSummaryCounts(
+        workBoard.projection,
+        workBoard.filter,
+        workBoard.filterReady,
+      );
+      return counts.workingCount + counts.needsYouCount;
+    })(),
+    onOpenBoard: () => setBoardSheetOpen(true),
     guaranteeGrade: status?.guaranteeGrade ?? null,
     estopEpoch: status?.estopEpoch ?? 0,
     loading: hydrationPhase === "loading",
@@ -2448,27 +2458,34 @@ function ScopedBotsPage({
     onRefreshWorkspace: triggerRefresh,
   };
 
-  const collapsibleWorkBoard = (
-    <div
-      className={cn(
-        "shrink-0 border-b border-line px-[var(--s4u)] py-[var(--s2u)] short-viewport:border-b-0 short-viewport:py-0",
-        activeView === "bot" && "short-phone:hidden",
-        activeView === "room" && "max-md:hidden short-viewport:hidden",
-      )}
-    >
-      <CollapsibleWorkBoard
-        projection={workBoard.projection}
-        filter={workBoard.filter}
-        filterReady={workBoard.filterReady}
-        onFilterChange={workBoard.setFilter}
-        loading={workBoard.loading}
-        error={workBoard.error}
-        onRetry={() => void workBoard.retry()}
-        onLoadMore={() => void workBoard.loadMore()}
-        onSelectBot={openBotDetail}
-      />
-    </div>
+  const botBoardCounts = getWorkBoardSummaryCounts(
+    workBoard.projection,
+    workBoard.filter,
+    workBoard.filterReady,
   );
+  const botBoardHasActivity =
+    botBoardCounts.workingCount > 0 || botBoardCounts.needsYouCount > 0 || workBoard.error !== null;
+  const collapsibleWorkBoard =
+    activeView === "bot" && !botBoardHasActivity ? null : (
+      <div
+        className={cn(
+          "shrink-0 border-b border-line px-[var(--s4u)] py-[var(--s2u)] short-viewport:border-b-0 short-viewport:py-0",
+          activeView === "room" && "max-md:hidden short-viewport:hidden",
+        )}
+      >
+        <CollapsibleWorkBoard
+          projection={workBoard.projection}
+          filter={workBoard.filter}
+          filterReady={workBoard.filterReady}
+          onFilterChange={workBoard.setFilter}
+          loading={workBoard.loading}
+          error={workBoard.error}
+          onRetry={() => void workBoard.retry()}
+          onLoadMore={() => void workBoard.loadMore()}
+          onSelectBot={openBotDetail}
+        />
+      </div>
+    );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-clip bg-bg" data-testid="bots-page">
@@ -2482,7 +2499,9 @@ function ScopedBotsPage({
           searchReturnFocusRef={ambientActionsTriggerRef}
           renderBotChrome={({
             header,
+            headerSearch,
             botMenuItems,
+            botSearchOpen,
             thread,
             rail,
             composer,
@@ -2496,7 +2515,9 @@ function ScopedBotsPage({
                 activeBot={activeBotItem}
                 activeRoom={activeRoomItem}
                 botHeaderContent={header}
+                botHeaderSearch={headerSearch}
                 botMenuItems={botMenuItems}
+                botSearchOpen={botSearchOpen}
                 status={status}
                 viewOnly={viewOnly}
                 lastDispatchedTicket={lastDispatchedTicket}
@@ -2875,6 +2896,7 @@ function ScopedBotsPage({
         testId="bots-board-dialog"
         title="봇 작업판"
         description="진행 중이거나 확인이 필요한 봇 작업을 모아 봐요."
+        returnFocusTo={activeView === "bot" ? ambientActionsTriggerRef : undefined}
       >
         <WorkBoardPanel
           projection={workBoard.projection}

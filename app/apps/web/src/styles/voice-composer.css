@@ -171,6 +171,7 @@ form .voice-composer {
   height: var(--sz-icon-md);
 }
 .composer-inline-editor {
+  position: relative;
   min-height: var(--sz-control-lg);
   outline: none;
   cursor: text;
@@ -180,6 +181,12 @@ form .voice-composer {
   color: var(--fg4);
   pointer-events: none;
   position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  padding: inherit;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .composer-inline-editor[aria-disabled="true"] {
   opacity: var(--op-muted);

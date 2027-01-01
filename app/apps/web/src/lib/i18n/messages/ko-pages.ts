@@ -42,7 +42,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.pauseAction": "봇 일시 정지",
   "bots.archiveTitle": "봇 삭제",
   "bots.archiveScope":
-    "{name}을(를) 목록에서 숨기는 보관 처리입니다. 대화 기록과 기억은 남습니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 이 봇이 현재 차례를 맡은 그룹방만 멈추며 단순 소속과 다른 봇 차례는 유지됩니다.",
+    "‘{name}’ 보관 후에는 봇 목록에서 보이지 않습니다. 대화 기록과 기억은 남습니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 이 봇의 예약은 실행되지 않습니다. 이 봇이 현재 차례를 맡은 그룹방만 멈추며 단순 소속과 다른 봇 차례는 유지됩니다.",
   "bots.archiveAction": "봇 삭제",
   "bots.stoppedRun":
     "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.",
@@ -158,13 +158,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "turnRail.valueText": "불러온 {total}턴 중 {index}번째",
   "turnRail.rangeText": "{start}–{end} · {rep}",
   "turnRail.rangeAria": "불러온 {total}턴 중 {start}–{end}번째",
-  "turnRail.mobileOpen": "바로가기 ({index} / {total})",
-  "turnRail.mobileLabel": "바로가기",
-  "turnRail.close": "대화 턴 목록 닫기",
   "turnRail.filterBookmarked": "책갈피만",
   "turnRail.filterEmpty": "책갈피한 턴이 아직 없어요.",
   "turnRail.speakers": "응답 봇",
-  "turnRail.jumpToTurn": "{index}번째 턴으로 이동",
   "role.projectPmTitle": "{project} · 대화",
   "role.projectFallback": "프로젝트",
   "role.firstMessageStarts": "메시지를 보내면 {role}가 시작됩니다.",
@@ -1595,6 +1591,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.started": "다른 계정으로 새 대화를 시작했어요",
   "limit.startedHint":
     "이전 대화 내용은 넘어가지 않았어요. 이전 대화는 그대로 남아 있고, 바뀐 파일은 같은 폴더에 있어요.",
+  "limit.startedKeptHint":
+    "현재 화면은 그대로 두었어요. 새 대화와 기존 초안은 보존했고, 필요할 때 열 수 있어요.",
+  "limit.open": "열기",
   "limit.startError": "새 대화를 시작하지 못했어요",
   "limit.otherAccountHere":
     "기다리지 않으려면 이 대화의 계정을 바꾸세요. 대화는 여기서 이어지고, 멈춘 요청은 바꾼 뒤에 직접 다시 보내야 해요.",
@@ -3049,6 +3048,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "botMenu.menuLabel": "{name} 메뉴",
   "botMenu.offline": "오프라인에서는 변경할 수 없어요",
   "botMenu.updateFailed": "봇 설정을 저장하지 못했어요",
+  "botMenu.botMenu": "봇 메뉴",
+  "botMenu.viewOnly": "보기 전용",
+  "botMenu.copyIdDone": "봇 ID를 복사했어요",
+  "botMenu.copyIdFailed": "봇 ID를 복사하지 못했어요",
   "automationMenu.export": "내보내기",
   "automationMenu.downloadMd": ".md로 내려받기",
   "automationMenu.copyMarkdown": "Markdown으로 복사",

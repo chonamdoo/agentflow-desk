@@ -29,6 +29,7 @@ test("C55 updates an open inspector after remote memory revocation, addition and
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/bots/${bot.botId}`);
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const panel = page.getByTestId("inspector-disclosure-memory");
     await panel.locator("summary").click();
@@ -68,6 +69,7 @@ test("C55 updates an open inspector after remote memory revocation, addition and
     expect(titles).not.toContain("Temporary note");
     expect(titles).not.toContain("Forget this note");
 
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const reloadedPanel = page.getByTestId("inspector-disclosure-memory");
     await reloadedPanel.locator("summary").click();
@@ -120,6 +122,7 @@ test("Issue 1921 displays owner-approved bot memory with verified provenance rat
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/bots/${bot.botId}`);
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const panel = page.getByTestId("inspector-disclosure-memory");
     await panel.locator("summary").click();

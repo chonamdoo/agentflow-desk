@@ -221,6 +221,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     });
 
     expect(screen.queryByTestId("bot-inspector")).toBeNull();
+    fireEvent.keyDown(screen.getByTestId("ambient-actions"), { key: "Enter" });
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
 
     const inspector = screen.getByTestId("bot-inspector");
@@ -725,6 +726,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     expect(estopBtn.disabled).toBe(false);
     expect(estopBtn.textContent).toBe("전체 봇 다시 켜기");
 
+    fireEvent.keyDown(screen.getByTestId("ambient-actions"), { key: "Enter" });
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     const resumeBtn = (await screen.findByTestId(
       "inspector-toggle-bot-state",

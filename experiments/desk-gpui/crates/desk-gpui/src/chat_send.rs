@@ -36,6 +36,7 @@ struct RecallAccess {
 #[derive(Debug)]
 pub struct SendIntent {
     access: std::sync::Weak<RecallAccess>,
+    client_message_id: Option<Arc<str>>,
     pub id: u64,
     pub generation: u64,
     pub origin: Origin,
@@ -44,6 +45,10 @@ pub struct SendIntent {
 }
 
 impl SendIntent {
+    pub(crate) fn client_message_id(&self) -> Option<&str> {
+        self.client_message_id.as_deref()
+    }
+
     pub(crate) fn recall_allowed(&self, cycle: u64) -> bool {
         let Some(recall) = &self.recall else { return true };
         self.access.upgrade().is_some_and(|access| {
@@ -147,6 +152,14 @@ impl SendOutbox {
     }
 
     pub fn capture(&mut self, content: Arc<SendContent>) -> Option<Arc<SendIntent>> {
+        self.capture_with_client_id(content, None)
+    }
+
+    pub(crate) fn capture_with_client_id(
+        &mut self,
+        content: Arc<SendContent>,
+        client_message_id: Option<Arc<str>>,
+    ) -> Option<Arc<SendIntent>> {
         if self.sending() || (content.text.trim().is_empty() && content.files.is_empty()) {
             return None;
         }
@@ -154,7 +167,8 @@ impl SendOutbox {
         if matches!(origin.chat, Chat::New(_)) != content.start.is_some() {
             return None;
         }
-        Some(self.enqueue(origin, content, None))
+        let client_message_id = client_message_id.filter(|id| !id.trim().is_empty());
+        Some(self.enqueue_with_client_id(origin, content, None, client_message_id))
     }
 
     pub(crate) fn capture_retry(
@@ -197,11 +211,31 @@ impl SendOutbox {
         Some(id)
     }
 
-    fn enqueue(&mut self, origin: Origin, content: Arc<SendContent>, recall: Option<desk_protocol::recall::RecallSelection>) -> Arc<SendIntent> {
+    fn enqueue(
+        &mut self,
+        origin: Origin,
+        content: Arc<SendContent>,
+        recall: Option<desk_protocol::recall::RecallSelection>,
+    ) -> Arc<SendIntent> {
+        self.enqueue_with_client_id(origin, content, recall, None)
+    }
+
+    fn enqueue_with_client_id(
+        &mut self,
+        origin: Origin,
+        content: Arc<SendContent>,
+        recall: Option<desk_protocol::recall::RecallSelection>,
+        client_message_id: Option<Arc<str>>,
+    ) -> Arc<SendIntent> {
         self.next_request += 1;
         let intent = Arc::new(SendIntent {
             access: self.access.as_ref().map(Arc::downgrade).unwrap_or_default(),
-            id: self.next_request, generation: self.generation, origin, content, recall,
+            client_message_id,
+            id: self.next_request,
+            generation: self.generation,
+            origin,
+            content,
+            recall,
         });
         self.entries.insert(intent.id, Entry { intent: Arc::clone(&intent), failure: None });
         intent
@@ -245,6 +279,7 @@ impl SendOutbox {
         }
         let origin = entry.intent.origin.clone();
         let recall = entry.intent.recall.clone();
+        let client_message_id = entry.intent.client_message_id.clone();
         let is_new = matches!(entry.intent.origin.chat, Chat::New(_));
         let mut content = self.entries.remove(&id)?.intent.content.clone();
         if files.is_some() || !is_new {
@@ -263,6 +298,6 @@ impl SendOutbox {
                 model_selection: next_model,
             });
         }
-        Some(self.enqueue(origin, content, recall))
+        Some(self.enqueue_with_client_id(origin, content, recall, client_message_id))
     }
 }

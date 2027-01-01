@@ -1,6 +1,12 @@
 import AgentFlowDomain
 import SwiftUI
 
+public enum NaraExpressReplyCheckResult: Equatable, Sendable {
+    case settled
+    case open
+    case missing
+}
+
 public enum NaraQuestionDockKey: Hashable, Sendable {
     case respond(requestId: String)
     case a2ui(messageId: String, blockId: String)
@@ -121,6 +127,91 @@ public struct NaraQuestionDockPayload: Identifiable, Equatable, Hashable, Sendab
         lines.append("[추가 질문]")
         lines.append(followUpText.trimmingCharacters(in: .whitespacesAndNewlines))
         return lines.joined(separator: "\n")
+    }
+
+    public func matchesExpressReply(userText: String) -> Bool {
+        let normalized = userText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, !questions.isEmpty else { return false }
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var startLine = 0
+        if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTitle.isEmpty {
+            guard lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanTitle else {
+                return false
+            }
+            startLine = 1
+        }
+        let body = lines.dropFirst(startLine).joined(separator: "\n")
+        guard !body.isEmpty else { return false }
+        var searchStart = body.startIndex
+        for (index, question) in questions.enumerated() {
+            let prefix = "\(question.prompt): "
+            if index == 0 {
+                guard body.hasPrefix(prefix) else { return false }
+                searchStart = body.index(body.startIndex, offsetBy: prefix.count)
+            } else {
+                let marker = "\n\(prefix)"
+                guard let markerRange = body.range(of: marker, range: searchStart..<body.endIndex) else {
+                    return false
+                }
+                if body[searchStart..<markerRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return false
+                }
+                searchStart = markerRange.upperBound
+            }
+        }
+        return !body[searchStart..<body.endIndex].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func evaluateExpressReply(
+        in messages: [ProjectSessionMessage],
+        messageId: String,
+        submittedText: String? = nil,
+        clientMessageId: String? = nil
+    ) -> NaraExpressReplyCheckResult {
+        Self.evaluateChoiceReply(
+            in: messages,
+            messageId: messageId,
+            payload: self,
+            submittedText: submittedText,
+            clientMessageId: clientMessageId
+        )
+    }
+
+    public static func evaluateChoiceReply(
+        in messages: [ProjectSessionMessage],
+        messageId: String,
+        payload: NaraQuestionDockPayload?,
+        submittedText: String? = nil,
+        clientMessageId: String? = nil
+    ) -> NaraExpressReplyCheckResult {
+        if let cleanClientId = clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cleanClientId.isEmpty,
+           messages.contains(where: { $0.role == .user && $0.turnState != .cancelled && $0.clientMessageId == cleanClientId }) {
+            return .settled
+        }
+        guard let cardIndex = messages.firstIndex(where: { $0.id == messageId }) else {
+            return .missing
+        }
+        let normalizedSubmitted = submittedText?
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        for message in messages.dropFirst(cardIndex + 1) where message.role == .user && message.turnState != .cancelled {
+            let raw = message.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? message.content
+                : message.rawText
+            let candidate = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let normalizedSubmitted, !normalizedSubmitted.isEmpty, candidate == normalizedSubmitted {
+                return .settled
+            }
+            if let payload, payload.matchesExpressReply(userText: candidate) {
+                return .settled
+            }
+        }
+        return .open
     }
 
     public static func from(userQuestion: SessionUserQuestion) -> NaraQuestionDockPayload {
@@ -696,11 +787,14 @@ public struct NaraQuestionDock: View {
     private let blockedReason: String?
     private let showsDismiss: Bool
     private let isFailed: Bool
+    private let isOutcomeUncertain: Bool
+    private let isCheckingOutcome: Bool
     private let isCompactLandscapeOverride: Bool?
     private let viewportHeight: CGFloat
     private let onToggleOption: ((String, String) -> Void)?
     private let onUpdateText: ((String, String) -> Void)?
     private let onSubmit: (NaraQuestionAdvanceResult) -> Void
+    private let onCheckOutcome: (() -> Void)?
     private let onStop: (() -> Void)?
     private let onDismiss: (() -> Void)?
     @FocusState private var focusedQuestionId: String?
@@ -718,11 +812,14 @@ public struct NaraQuestionDock: View {
         phaseIsFailure: Bool = false,
         blockedReason: String? = nil,
         showsDismiss: Bool = false,
+        isOutcomeUncertain: Bool = false,
+        isCheckingOutcome: Bool = false,
         isCompactLandscape: Bool? = nil,
         viewportHeight: CGFloat = 0,
         onToggleOption: ((String, String) -> Void)? = nil,
         onUpdateText: ((String, String) -> Void)? = nil,
         onSubmit: @escaping (NaraQuestionAdvanceResult) -> Void,
+        onCheckOutcome: (() -> Void)? = nil,
         onStop: (() -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
@@ -737,11 +834,14 @@ public struct NaraQuestionDock: View {
         self.phaseIsFailure = phaseIsFailure
         self.blockedReason = blockedReason
         self.showsDismiss = showsDismiss
+        self.isOutcomeUncertain = isOutcomeUncertain
+        self.isCheckingOutcome = isCheckingOutcome
         self.isCompactLandscapeOverride = isCompactLandscape
         self.viewportHeight = viewportHeight
         self.onToggleOption = onToggleOption
         self.onUpdateText = onUpdateText
         self.onSubmit = onSubmit
+        self.onCheckOutcome = onCheckOutcome
         self.onStop = onStop
         self.onDismiss = onDismiss
     }
@@ -755,7 +855,7 @@ public struct NaraQuestionDock: View {
     }
 
     private var acceptsEdit: Bool {
-        !isLocked && !isSending
+        !isLocked && !isSending && !isOutcomeUncertain
     }
 
     private var acceptsSubmit: Bool {
@@ -979,6 +1079,7 @@ public struct NaraQuestionDock: View {
                     .foregroundStyle(phaseIsFailure ? palette.failed : palette.fg3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, AgentFlowSpace.u1)
+                    .accessibilityIdentifier("nara-question-dock-notice")
             }
 
             if let blockedReason, !blockedReason.isEmpty {
@@ -1263,16 +1364,14 @@ public struct NaraQuestionDock: View {
                     .accessibilityLabel("멈추기")
                     .accessibilityIdentifier("session-question-stop")
                 }
-                Button {
-                    focusedQuestionId = nil
-                    let result = state.advanceOrSubmit(in: payload)
-                    onSubmit(result)
-                } label: {
-                    HStack(spacing: AgentFlowSpace.u1_5) {
-                        if isSending { ProgressView() }
-                        Text(primaryLabel)
-                            .lineLimit(1)
-                        if !isLast && !isSending {
+                if isOutcomeUncertain && !isLast {
+                    Button {
+                        focusedQuestionId = nil
+                        state.step(by: 1, in: payload)
+                    } label: {
+                        HStack(spacing: AgentFlowSpace.u1_5) {
+                            Text(NaraQuestionDockCopy.nextAction)
+                                .lineLimit(1)
                             Image(systemName: "chevron.right")
                                 .font(.system(
                                     size: isPhone ? AgentFlowLayout.phoneNextChevronSize : AgentFlowComponentSize.iconSm,
@@ -1280,18 +1379,71 @@ public struct NaraQuestionDock: View {
                                 ))
                         }
                     }
-                }
-                .buttonStyle(
-                    AchromaticPrimaryButtonStyle(
-                        fillsWidth: false,
-                        backgroundMinWidth: isPhone ? AgentFlowLayout.phoneQuestionPrimaryMinWidth : nil,
-                        backgroundVerticalInset: isPhone ? AgentFlowLayout.phoneQuestionPrimaryVerticalInset : 0
+                    .buttonStyle(
+                        AchromaticPrimaryButtonStyle(
+                            fillsWidth: false,
+                            backgroundMinWidth: isPhone ? AgentFlowLayout.phoneQuestionPrimaryMinWidth : nil,
+                            backgroundVerticalInset: isPhone ? AgentFlowLayout.phoneQuestionPrimaryVerticalInset : 0
+                        )
                     )
-                )
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(2)
-                .disabled(!canPressPrimary)
-                .accessibilityIdentifier("session-question-send")
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                    .accessibilityIdentifier("session-question-next")
+                } else if isOutcomeUncertain {
+                    Button {
+                        focusedQuestionId = nil
+                        onCheckOutcome?()
+                    } label: {
+                        HStack(spacing: AgentFlowSpace.u1_5) {
+                            if isCheckingOutcome { ProgressView() }
+                            Text(isCheckingOutcome
+                                ? SessionQuestionOutcomeCopy.checkingAction
+                                : SessionQuestionOutcomeCopy.checkAction)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(
+                        AchromaticPrimaryButtonStyle(
+                            fillsWidth: false,
+                            backgroundMinWidth: isPhone ? AgentFlowLayout.phoneQuestionPrimaryMinWidth : nil,
+                            backgroundVerticalInset: isPhone ? AgentFlowLayout.phoneQuestionPrimaryVerticalInset : 0
+                        )
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                    .disabled(isCheckingOutcome || onCheckOutcome == nil)
+                    .accessibilityIdentifier("session-question-check")
+                } else {
+                    Button {
+                        focusedQuestionId = nil
+                        let result = state.advanceOrSubmit(in: payload)
+                        onSubmit(result)
+                    } label: {
+                        HStack(spacing: AgentFlowSpace.u1_5) {
+                            if isSending { ProgressView() }
+                            Text(primaryLabel)
+                                .lineLimit(1)
+                            if !isLast && !isSending {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(
+                                        size: isPhone ? AgentFlowLayout.phoneNextChevronSize : AgentFlowComponentSize.iconSm,
+                                        weight: .semibold
+                                    ))
+                            }
+                        }
+                    }
+                    .buttonStyle(
+                        AchromaticPrimaryButtonStyle(
+                            fillsWidth: false,
+                            backgroundMinWidth: isPhone ? AgentFlowLayout.phoneQuestionPrimaryMinWidth : nil,
+                            backgroundVerticalInset: isPhone ? AgentFlowLayout.phoneQuestionPrimaryVerticalInset : 0
+                        )
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                    .disabled(!canPressPrimary)
+                    .accessibilityIdentifier("session-question-send")
+                }
             }
             .fixedSize(horizontal: useSideBySideTightLayout, vertical: false)
         }
