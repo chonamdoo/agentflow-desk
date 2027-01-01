@@ -267,7 +267,7 @@ fun RoomThreadScreen(
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
-    val memberBots = remember(room?.members, room?.memberDetails, installedBots, estopActive) {
+    val memberBots = remember(room?.members, room?.memberDetails, room?.isRunning, room?.turnOwner, installedBots, estopActive) {
         val memberIds = room?.members.orEmpty().ifEmpty {
             room?.memberDetails.orEmpty().map { it.botId }
         }
@@ -283,7 +283,7 @@ fun RoomThreadScreen(
                 displayName = installed?.displayName ?: detail?.displayName ?: id,
                 handle = installed?.slug?.takeIf { it.isNotBlank() } ?: id,
                 avatarSeed = BotIdentity.resolveSeed(installed?.identitySeed ?: detail?.avatarSeed, id),
-                characterState = roomMemberState(installed, detail?.state, estopActive),
+                characterState = roomMemberState(id, installed, room, estopActive),
                 providerModelBadge = detail?.providerModelBadge
                     ?: formatProviderModelBadge(installed?.provider, installed?.model),
                 isActiveMember = active,
@@ -812,6 +812,7 @@ fun RoomThreadScreen(
         RoomMembersEditSheet(
             room = room,
             installedBots = installedBots,
+            estopActive = estopActive,
             isSaving = state.isUpdating,
             onDismiss = { showEditMembersSheet = false },
             onSave = { nextName, nextBotIds, nextMode ->
@@ -833,16 +834,20 @@ internal data class RoomParticipantInfo(
     val isActiveMember: Boolean = true,
 )
 
-internal fun roomMemberState(
+private fun roomMemberState(
+    id: String,
     installed: BotSummary?,
-    detailState: String?,
+    room: RoomSummary?,
     estopActive: Boolean,
 ): BotCharacterState {
-    val raw = detailState?.trim()?.lowercase()
+    val detail = room?.memberDetails?.firstOrNull { it.botId == id }
+    val states = listOfNotNull(detail?.state, installed?.stateRaw).map { it.trim().lowercase() }
     return when {
-        estopActive || raw == "estopped" || installed?.characterState == BotCharacterState.ESTOPPED ||
-            installed?.stateRaw.equals("estopped", ignoreCase = true) -> BotCharacterState.ESTOPPED
-        raw == "paused" || raw == "archived" || raw == "disabled" || installed?.isPaused == true -> BotCharacterState.PAUSED
+        estopActive || "estopped" in states || installed?.characterState == BotCharacterState.ESTOPPED ->
+            BotCharacterState.ESTOPPED
+        installed?.characterState == BotCharacterState.PAUSED || installed?.isPaused == true ||
+            states.any { it == "paused" || it == "archived" || it == "disabled" } -> BotCharacterState.PAUSED
+        room?.isRunning == true && room.turnOwner == id -> BotCharacterState.WORKING
         else -> installed?.characterState ?: BotCharacterState.IDLE
     }
 }
@@ -978,7 +983,7 @@ private fun RoomHeaderSection(
             ) {
                 participants.forEach { member ->
                     val isSpeaking = room.isRunning && room.turnOwner == member.botId &&
-                        member.characterState != BotCharacterState.ESTOPPED && member.characterState != BotCharacterState.PAUSED
+                        member.characterState == BotCharacterState.WORKING
                     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
                     Row(
                         modifier = Modifier
@@ -994,7 +999,7 @@ private fun RoomHeaderSection(
                     ) {
                         BotAvatar(
                             seed = member.avatarSeed,
-                            state = if (isSpeaking) BotCharacterState.WORKING else member.characterState,
+                            state = member.characterState,
                             size = AgentFlowComponentSize.avatarSm,
                             ground = tokens.s2,
                         )
@@ -1946,6 +1951,7 @@ fun CreateRoomSheet(
     onDismiss: () -> Unit,
     onCreate: (name: String, botIds: List<String>, mode: String) -> Unit,
     authExpired: Boolean = false,
+    estopActive: Boolean = false,
     onReconnect: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -1998,6 +2004,8 @@ fun CreateRoomSheet(
             selectedMode = selectedMode,
             onSelectMode = { selectedMode = it },
             installedBots = eligibleBots,
+            room = null,
+            estopActive = estopActive,
             selectedBotIds = selectedBotIds,
             showRecommendedPresets = true,
             onApplyPreset = { preset ->
@@ -2024,6 +2032,7 @@ fun CreateRoomSheet(
 private fun RoomMembersEditSheet(
     room: RoomSummary,
     installedBots: ImmutableList<BotSummary>,
+    estopActive: Boolean,
     isSaving: Boolean,
     onDismiss: () -> Unit,
     onSave: (name: String?, botIds: List<String>, mode: String?) -> Unit,
@@ -2065,6 +2074,8 @@ private fun RoomMembersEditSheet(
             selectedMode = selectedMode,
             onSelectMode = { selectedMode = it },
             installedBots = eligibleBots,
+            room = room,
+            estopActive = estopActive,
             selectedBotIds = selectedBotIds,
             onToggleBot = { botId ->
                 selectedBotIds = if (botId in selectedBotIds) {
@@ -2086,6 +2097,8 @@ private fun RoomEditorSheetBody(
     selectedMode: String,
     onSelectMode: (String) -> Unit,
     installedBots: List<BotSummary>,
+    room: RoomSummary?,
+    estopActive: Boolean,
     selectedBotIds: Set<String>,
     showRecommendedPresets: Boolean = false,
     onApplyPreset: (RecommendedRoomPreset) -> Unit = {},
@@ -2189,7 +2202,12 @@ private fun RoomEditorSheetBody(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        BotAvatar(seed = bot.identitySeed, state = roomMemberState(bot, null, false), size = AgentFlowComponentSize.avatarMd)
+                        BotAvatar(
+                            seed = bot.identitySeed,
+                            state = roomMemberState(bot.botId, bot, room, estopActive),
+                            size = AgentFlowComponentSize.avatarMd,
+                            ground = if (isSelected) tokens.s2 else tokens.lift,
+                        )
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),

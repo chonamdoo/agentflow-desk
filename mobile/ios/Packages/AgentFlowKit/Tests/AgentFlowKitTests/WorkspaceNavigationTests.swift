@@ -624,6 +624,31 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "  ", id: "b-1"), "b-1")
     }
 
+    func testRoomDisplayResolvesConflictsBeforeHighlightingTheCurrentSpeaker() {
+        let bot = BotSummary(
+            id: "b1", slug: "writer", displayName: "작성 봇", role: "worker", state: .idle,
+            cardState: .idle, autonomyLevel: 1, policyEpoch: 1, pendingApprovals: 0
+        )
+        func display(_ state: String, installed: BotSummary?, halted: Bool = false) -> RoomBotDisplay {
+            let room = RoomSummary(
+                id: "room", name: "점검", mode: "pipeline", state: "RUNNING", memberCount: 2, maxHops: 2,
+                turnOwner: bot.id, members: [bot.id, "b2"],
+                memberDetails: [RoomMemberDetail(botId: bot.id, state: state)]
+            )
+            return RoomBotDisplay(id: bot.id, bot: installed, room: room, estopActive: halted)
+        }
+        let stopped = display("estopped", installed: bot)
+        XCTAssertEqual(stopped.state, .estopped)
+        XCTAssertFalse(stopped.isSpeaking)
+        let missing = display("paused", installed: nil)
+        XCTAssertEqual(missing.state, .paused)
+        XCTAssertFalse(missing.isSpeaking)
+        XCTAssertEqual(display("paused", installed: bot, halted: true).state, .estopped)
+        let active = display("idle", installed: bot)
+        XCTAssertEqual(active.state, .working)
+        XCTAssertTrue(active.isSpeaking)
+    }
+
     @MainActor
     func testRoomSheetsKeepSubmitButtonVisibleAndNonZeroHeightWithTwelveBots() {
         #if os(macOS)

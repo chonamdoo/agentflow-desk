@@ -1160,7 +1160,8 @@ public struct RootView: View {
                     CreateRoomSheetView(
                         bots: stores.bots.state.bots,
                         isCreating: stores.bots.state.isCreatingRoom,
-                        errorMessage: stores.bots.state.roomActionError
+                        errorMessage: stores.bots.state.roomActionError,
+                        estopActive: stores.halt.state.estop.active
                     ) { roomName, mode, botIds, starterPrompt in
                         awaitingNavigation = true
                         stores.bots.send(

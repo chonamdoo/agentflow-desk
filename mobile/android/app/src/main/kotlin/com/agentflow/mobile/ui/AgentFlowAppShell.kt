@@ -3693,6 +3693,7 @@ fun AgentFlowAppShell(
             CreateRoomSheet(
                 installedBots = installedBots,
                 isCreating = roomThreadState.isCreating,
+                estopActive = snapshot?.estop?.active == true,
                 onDismiss = { showCreateRoomSheet = false },
                 onCreate = { name, botIds, mode ->
                     roomThreadViewModel.createRoom(name = name, botIds = botIds, mode = mode)

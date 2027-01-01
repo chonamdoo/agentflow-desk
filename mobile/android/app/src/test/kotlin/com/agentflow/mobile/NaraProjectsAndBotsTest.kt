@@ -26,9 +26,11 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -528,6 +530,11 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithContentDescription("멤버 편집").performClick()
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
         compose.onNodeWithText("그룹 멤버 편집").assertIsDisplayed()
+        compose.onNode(
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, BotCharacterState.ESTOPPED.labelKo)
+                and hasAnyAncestor(hasTestTag("nara-part-sheet")),
+            useUnmergedTree = true,
+        ).assertExists()
         val bounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val height = bounds.bottom - bounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
