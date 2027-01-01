@@ -18,9 +18,10 @@ use af_desk_server::providers::agy_usage_probe::{
     AGY_PROBE_USAGE_JSON_ARGS, AGY_PROBE_VERSION_ARGS, AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS,
     AGY_USAGE_PROBE_CACHE_TTL, AGY_USAGE_PROBE_ENABLED, AGY_USAGE_PROBE_MIN_VERSION,
     AGY_USAGE_PROBE_TIMEOUT, AgyProbeCommand, AgyQuotaCacheKey, AgyQuotaProbeCache,
-    AgyUsageProbeOptions, AgyUsageProbeOutcome, UNSHIP_TRIGGER, extract_agy_usage_windows,
-    is_class_b_off, is_class_b_off_value, is_parent_session_env_key, meets_min_usage_probe_version,
-    parse_agy_usage_probe_output, parse_semver_triple,
+    AgyUsageFailureKind, AgyUsageProbeOptions, AgyUsageProbeOutcome, AgyUsageProbeOutputInput,
+    AgyUsageUnavailableReason, UNSHIP_TRIGGER, extract_agy_usage_windows, is_class_b_off,
+    is_class_b_off_value, is_parent_session_env_key, meets_min_usage_probe_version,
+    parse_agy_usage_probe_output, parse_agy_usage_probe_report, parse_semver_triple,
 };
 use af_desk_server::publish_credential::always_stripped_publish_env_keys;
 use af_desk_server::setup_status::{SetupProbeEnv, SetupStatusCache};
@@ -758,6 +759,77 @@ async fn p2_non_zero_exit_distinguishes_logged_out_vs_fail_closed_unknown() {
         ),
         AgyUsageProbeOutcome::Unknown
     );
+    for (exit_code, stdout, stderr, expected_outcome) in [
+        (
+            Some(1),
+            "",
+            "Error: Please sign in to view account usage.",
+            AgyUsageProbeOutcome::Unknown,
+        ),
+        (
+            Some(1),
+            "",
+            "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.",
+            AgyUsageProbeOutcome::Unknown,
+        ),
+        (
+            Some(0),
+            r#"{"status":"ERROR","message":"Please sign in to view account usage."}"#,
+            "",
+            AgyUsageProbeOutcome::Unknown,
+        ),
+        (
+            Some(0),
+            r#"{"error":{"message":"Please sign in to view account usage."}}"#,
+            "",
+            AgyUsageProbeOutcome::Unknown,
+        ),
+        (
+            Some(1),
+            "",
+            "Please sign in to view account usage. Not logged in.",
+            AgyUsageProbeOutcome::LoggedOut,
+        ),
+        (
+            Some(1),
+            "",
+            "No quota summary is available for this account.",
+            AgyUsageProbeOutcome::Unknown,
+        ),
+        (
+            Some(0),
+            "No quota summary is available for this account.",
+            "",
+            AgyUsageProbeOutcome::Unknown,
+        ),
+    ] {
+        assert_eq!(
+            parse_agy_usage_probe_output(exit_code, false, None, stdout, stderr),
+            expected_outcome,
+            "exit={exit_code:?} stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+    let no_quota_report = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 0,
+        exit_code: Some(1),
+        timed_out: false,
+        spawn_error: None,
+        stdout: "",
+        stderr: "No quota summary is available for this account.",
+        min_interval: Duration::from_secs(300),
+    });
+    assert_eq!(
+        no_quota_report.unavailable_reason,
+        Some(AgyUsageUnavailableReason::NotSupported)
+    );
+    assert_eq!(
+        no_quota_report.failure_kind,
+        Some(AgyUsageFailureKind::NoQuotaSummary)
+    );
+    assert!(!no_quota_report.account_confirmed);
+    assert!(!no_quota_report.triggers_login_command);
+    assert!(no_quota_report.preserves_prior_records);
 
     let root = unique_temp_dir("nonzero");
     let bin_dir = root.join("bin");
