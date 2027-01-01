@@ -148,6 +148,8 @@ impl Drop for WaiterRegistration<'_> {
 struct ApprovalWaiter {
     tx: oneshot::Sender<()>,
     target: LiveTarget,
+    tool_name: String,
+    tool_input: Value,
 }
 
 #[derive(serde::Serialize)]
@@ -257,14 +259,23 @@ impl ToolApprovalBroker {
         }
     }
 
-    fn listed(&self, records: Vec<SessionToolApprovalRecord>) -> Vec<ListedApproval> {
+    fn listed(
+        &self,
+        records: Vec<SessionToolApprovalRecord>,
+        show_original: bool,
+    ) -> Vec<ListedApproval> {
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         records
             .into_iter()
-            .map(|record| {
-                let target = (record.status == TOOL_APPROVAL_STATUS_PENDING)
+            .map(|mut record| {
+                let waiter = (record.status == TOOL_APPROVAL_STATUS_PENDING)
                     .then(|| waiters.get(&record.approval_id))
-                    .flatten()
+                    .flatten();
+                if show_original && let Some(waiter) = waiter {
+                    record.tool_name.clone_from(&waiter.tool_name);
+                    record.tool_input.clone_from(&waiter.tool_input);
+                }
+                let target = waiter
                     .map(|waiter| waiter.target.clone())
                     .unwrap_or_default();
                 ListedApproval { record, target }
@@ -276,10 +287,20 @@ impl ToolApprovalBroker {
         &'a self,
         approval_id: &'a str,
         target: LiveTarget,
+        tool_name: &str,
+        tool_input: &Value,
     ) -> (WaiterRegistration<'a>, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut guard) = self.waiters.lock() {
-            guard.insert(approval_id.to_string(), ApprovalWaiter { tx, target });
+            guard.insert(
+                approval_id.to_string(),
+                ApprovalWaiter {
+                    tx,
+                    target,
+                    tool_name: tool_name.to_string(),
+                    tool_input: tool_input.clone(),
+                },
+            );
         }
         (
             WaiterRegistration {
@@ -297,6 +318,8 @@ impl ToolApprovalBroker {
     }
 }
 
+pub type RecordRedactor = Arc<dyn Fn(&str, &Value) -> (String, Value) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TurnToolApprovalContext {
     pub broker: Arc<ToolApprovalBroker>,
@@ -308,6 +331,7 @@ pub struct TurnToolApprovalContext {
     pub public_project_id: Option<String>,
     pub cwd: Option<PathBuf>,
     pub execution_cwd: Option<PathBuf>,
+    pub redact_for_record: RecordRedactor,
 }
 
 pub async fn resolve_public_project_id(
@@ -366,6 +390,8 @@ impl TurnToolApprovalContext {
                     .filter(|cwd| !cwd.is_empty())
                     .map(str::to_owned),
             },
+            tool_name,
+            input.tool_input,
         );
 
         let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c) = (
@@ -380,15 +406,17 @@ impl TurnToolApprovalContext {
             now.to_rfc3339(),
             expires_at.to_rfc3339(),
         );
+        let redact_for_record = Arc::clone(&self.redact_for_record);
         let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
+            let (recorded_name, recorded_input) = redact_for_record(&tname_c, &tinput_c);
             d.create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
                 approval_id: &aid_c,
                 session_id: &sid_c,
                 turn_id: &tid_c,
                 provider: &prov_c,
                 request_id: &req_c,
-                tool_name: &tname_c,
-                tool_input: &tinput_c,
+                tool_name: &recorded_name,
+                tool_input: &recorded_input,
                 risk_level,
                 action_hash: &hash_c,
                 created_at: &cat_c,
@@ -1502,6 +1530,10 @@ pub fn is_mobile_standard_actor(actor: &str) -> bool {
     actor == "mobile:standard"
 }
 
+fn is_deciding_actor(actor: &str) -> bool {
+    is_desktop_owner_actor(actor) || is_mobile_standard_actor(actor)
+}
+
 pub fn check_actor_can_decide(
     actor: &str,
     decision: &str,
@@ -1537,13 +1569,15 @@ fn list_approvals(
     session: Option<&str>,
     status: Option<&str>,
     allowed: Option<&[String]>,
+    show_original: bool,
 ) -> Result<Vec<ListedApproval>, af_desk_db::DbError> {
-    Ok(broker.listed(db.list_session_tool_approvals_in_projects(
+    let records = db.list_session_tool_approvals_in_projects(
         session,
         status,
         allowed,
         &Utc::now().to_rfc3339(),
-    )?))
+    )?;
+    Ok(broker.listed(records, show_original))
 }
 
 pub async fn handle_route(
@@ -1570,6 +1604,7 @@ pub async fn handle_route(
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
         let broker = Arc::clone(broker);
+        let show_original = is_deciding_actor(ctx.actor);
         let res = run_db(ctx.db, move |d| {
             list_approvals(
                 d,
@@ -1577,6 +1612,7 @@ pub async fn handle_route(
                 session_filter.as_deref(),
                 status_filter.as_deref(),
                 scope.allowed_in(d)?.as_deref(),
+                show_original,
             )
         })
         .await;
@@ -1627,6 +1663,7 @@ pub async fn handle_route(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             let broker = Arc::clone(broker);
+            let show_original = is_deciding_actor(ctx.actor);
             let res = run_db(ctx.db, move |d| {
                 list_approvals(
                     d,
@@ -1634,6 +1671,7 @@ pub async fn handle_route(
                     Some(&session_id),
                     status_filter.as_deref(),
                     None,
+                    show_original,
                 )
             })
             .await;
@@ -1675,7 +1713,7 @@ async fn handle_decision(
     ctx: &RouteRequest<'_>,
     broker: &Arc<ToolApprovalBroker>,
 ) -> Response<Full<Bytes>> {
-    if !is_desktop_owner_actor(ctx.actor) && !is_mobile_standard_actor(ctx.actor) {
+    if !is_deciding_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "tool_approval_actor_forbidden",
@@ -2063,6 +2101,7 @@ mod tests {
             public_project_id: None,
             cwd: Some(std::env::temp_dir()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "command": "echo hi" });
         let request = || LiveToolApprovalInput {
@@ -2210,6 +2249,7 @@ mod tests {
             public_project_id: None,
             cwd: Some(std::env::temp_dir()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
 
         let ctx_bg = ctx.clone();
@@ -2309,6 +2349,7 @@ mod tests {
             public_project_id: None,
             cwd: Some(cwd.to_path_buf()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         }
     }
 
