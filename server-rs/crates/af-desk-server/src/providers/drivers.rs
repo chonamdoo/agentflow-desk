@@ -1749,7 +1749,7 @@ pub fn frame_prompt(
         formatted.push_str(handoff_context);
         formatted.push_str("\n\n");
     }
-    if !formatted.is_empty() && !starts_with_host_turn_section(prompt) {
+    if !formatted.is_empty() && !is_host_framed_prompt(prompt) {
         formatted.push_str("[User Message]\n");
     }
     formatted.push_str(prompt);
@@ -1765,12 +1765,24 @@ const HOST_TURN_SECTION_HEADERS: [&str; 6] = [
     AUTO_SKILLS_REMINDER_HEADER,
 ];
 
+const HOST_SKILL_NOTICE_PREFIXES: [&str; 3] = [
+    "Product skill catalog (metadata-only MCP; ",
+    "Product skill catalog unavailable (reason=",
+    "Project approved skills unavailable (reason=",
+];
+
+fn is_host_framed_prompt(prompt: &str) -> bool {
+    starts_with_host_turn_section(prompt) && prompt.contains("\n\n[User Message]\n")
+}
+
 fn starts_with_host_turn_section(prompt: &str) -> bool {
     HOST_TURN_SECTION_HEADERS.iter().any(|header| {
         prompt
             .strip_prefix(header)
             .is_some_and(|rest| rest.starts_with('\n'))
-    })
+    }) || HOST_SKILL_NOTICE_PREFIXES
+        .iter()
+        .any(|prefix| prompt.starts_with(prefix))
 }
 
 pub fn is_safe_effort_token(s: &str) -> bool {
