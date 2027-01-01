@@ -21,6 +21,7 @@ pub fn end_running_turns_on_conn(
     conn: &Connection,
     session_id: &str,
     now: &str,
+    get_inbox: fn(&Connection, &str) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
 ) -> Result<usize, DbError> {
     let mut statement = conn.prepare(
         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
@@ -37,7 +38,7 @@ pub fn end_running_turns_on_conn(
     if ended.is_empty() {
         return Ok(0);
     }
-    finalize_aborted_subagents_on_conn(conn, Some(session_id), now)?;
+    finalize_aborted_subagents_on_conn(conn, Some(session_id), now, get_inbox)?;
     for (turn_id, thread_id) in &ended {
         append_event_on_conn(
             conn,

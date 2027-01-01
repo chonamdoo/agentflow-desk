@@ -2161,8 +2161,13 @@ fn delegation_refusal_response(
         | "mixed_scope_unenforceable"
         | "invalid_project_mode"
         | "path_escape"
-        | "report_only" => StatusCode::FORBIDDEN,
-        "improvement_requires_execute" | "stale_report" => StatusCode::CONFLICT,
+        | "report_only"
+        | "estop_active" => StatusCode::FORBIDDEN,
+        "improvement_requires_execute"
+        | "stale_report"
+        | "project_paused"
+        | "scope_paused"
+        | "host_boot_hold" => StatusCode::CONFLICT,
         _ => return None,
     };
     Some(ctx.err(status, fallback_reason_code, reason))
@@ -2342,14 +2347,22 @@ async fn handle_room_delegate_af(
         .unwrap_or_else(|| format!("room:{room_id}"));
     let bid_for_policy = resolved_member_id.clone();
     let repo_for_policy = repo_target.clone();
+    let project_id_for_policy = resolved_project.as_ref().map(|p| p.id.clone());
     let deleg_host_mode = ctx.host_state.current_mode();
     let policy_check = run_db(ctx.db, move |db| {
         let bot = db.get_bot(&bid_for_policy)?;
         let canonical_bot_id = bot["botId"].as_str().unwrap_or(&bid_for_policy).to_string();
         let state = bot["state"].as_str().unwrap_or("active").to_string();
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &canonical_bot_id);
-        let stop_res =
-            crate::policy_shadow::enforce_stop_policy(db, deleg_host_mode, bot_paused, false);
+        let project_paused = project_id_for_policy
+            .as_deref()
+            .is_some_and(|pid| crate::policy_shadow::is_project_scope_paused(db, pid));
+        let stop_res = crate::policy_shadow::enforce_stop_policy(
+            db,
+            deleg_host_mode,
+            bot_paused,
+            project_paused,
+        );
         let decision = db.evaluate_af_delegation_policy(
             &canonical_bot_id,
             &repo_for_policy,
@@ -4388,16 +4401,20 @@ async fn handle_room_card_commit(
                 .as_ref()
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| format!("room:{room_id}"));
+            let card_project_id = resolved_project.as_ref().map(|p| p.id.clone());
             let card_host_mode = ctx.host_state.current_mode();
             let policy_check = run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&policy_bot_id)?;
                 let canonical_bot_id = bot["botId"].as_str().unwrap_or(&policy_bot_id).to_string();
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &canonical_bot_id);
+                let project_paused = card_project_id
+                    .as_deref()
+                    .is_some_and(|pid| crate::policy_shadow::is_project_scope_paused(db, pid));
                 let stop_res = crate::policy_shadow::enforce_stop_policy(
                     db,
                     card_host_mode,
                     bot_paused,
-                    false,
+                    project_paused,
                 );
                 let decision = db.evaluate_af_delegation_policy(
                     &canonical_bot_id,
@@ -6448,12 +6465,20 @@ async fn handle_bot_subroute(
         let repo_for_policy = resolved_project
             .as_ref()
             .map_or_else(|| "unscoped".to_string(), |p| p.id.clone());
+        let project_id_for_policy = resolved_project.as_ref().map(|p| p.id.clone());
         let bid_for_policy = canonical_bot_id.clone();
         let deleg_host_mode = ctx.host_state.current_mode();
         let (stop_res, decision) = match run_db(ctx.db, move |db| {
             let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bid_for_policy);
-            let stop_res =
-                crate::policy_shadow::enforce_stop_policy(db, deleg_host_mode, bot_paused, false);
+            let project_paused = project_id_for_policy
+                .as_deref()
+                .is_some_and(|pid| crate::policy_shadow::is_project_scope_paused(db, pid));
+            let stop_res = crate::policy_shadow::enforce_stop_policy(
+                db,
+                deleg_host_mode,
+                bot_paused,
+                project_paused,
+            );
             let decision =
                 db.evaluate_af_delegation_policy(&bid_for_policy, &repo_for_policy, false, None)?;
             Ok((stop_res, decision))
@@ -9621,6 +9646,207 @@ mod tests {
             serde_json::from_slice(&paused.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(paused_json["error"]["code"], "scope_paused");
+
+        let proj_dir =
+            std::env::temp_dir().join(format!("af-proj-paused-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+        let (paused_proj, _) = db
+            .create_project(&json!({
+                "name": "Paused Guard Project",
+                "path": proj_dir.to_string_lossy(),
+                "projectMode": "coding"
+            }))
+            .expect("create project");
+        db.set_project_kill_switch(&paused_proj.id, true)
+            .expect("pause project");
+        assert!(crate::policy_shadow::is_project_scope_paused(
+            &db,
+            &paused_proj.id
+        ));
+        assert!(crate::policy_shadow::is_project_scope_paused_by_id_or_path(
+            &db,
+            None,
+            Some(&proj_dir),
+        ));
+        let subdir = proj_dir.join("sub/dir");
+        std::fs::create_dir_all(&subdir).expect("mkdir subdir");
+        assert!(crate::policy_shadow::is_project_scope_paused_by_id_or_path(
+            &db,
+            None,
+            Some(&subdir),
+        ));
+        let stop_outcome = AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "project_paused",
+            reason: "paused".to_string(),
+            tainted: false,
+            prefill: json!({}),
+        };
+        assert_eq!(
+            delegation_refusal_response(&stop_outcome, &ctx)
+                .expect("conflict response")
+                .status(),
+            StatusCode::CONFLICT
+        );
+        for (code, expected) in [
+            ("scope_paused", StatusCode::CONFLICT),
+            ("estop_active", StatusCode::FORBIDDEN),
+            ("host_boot_hold", StatusCode::CONFLICT),
+        ] {
+            let outcome = AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: code,
+                reason: code.to_string(),
+                tainted: false,
+                prefill: json!({}),
+            };
+            assert_eq!(
+                delegation_refusal_response(&outcome, &ctx)
+                    .expect("refusal response")
+                    .status(),
+                expected
+            );
+        }
+        let proj_paused_resp = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({
+                "botId": "bot-del-active",
+                "projectId": paused_proj.id,
+                "task": "Run on paused project"
+            }),
+            &ctx,
+        )
+        .await;
+        assert_eq!(proj_paused_resp.status(), StatusCode::CONFLICT);
+        let proj_paused_json: Value = serde_json::from_slice(
+            &proj_paused_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(proj_paused_json["error"]["code"], "project_paused");
+        let direct_paused_outcome = start_af_delegation(
+            &db,
+            &b4,
+            &data_dir,
+            AfDelegationParams {
+                origin: DelegationOrigin::Room {
+                    room_id: "room-del-gate".to_string(),
+                    card_id: None,
+                    bot_id: "bot-del-active".to_string(),
+                },
+                project: Some(paused_proj.clone()),
+                title: "Paused direct".to_string(),
+                task: "Should be blocked".to_string(),
+                branch_name: "feat/paused-direct".to_string(),
+                provider: None,
+                composition: None,
+                model: None,
+                effort: None,
+                managed: false,
+                taint: false,
+                approval_binding: None,
+                target_paths: None,
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            direct_paused_outcome,
+            AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: "project_paused",
+                ..
+            }
+        ));
+        assert!(
+            db.list_af_delegations(None, None)
+                .expect("list delegations")
+                .is_empty()
+        );
+        db.set_project_kill_switch(&paused_proj.id, false)
+            .expect("resume project");
+        assert!(!crate::policy_shadow::is_project_scope_paused(
+            &db,
+            &paused_proj.id
+        ));
+        assert!(
+            !crate::policy_shadow::is_project_scope_paused_by_id_or_path(
+                &db,
+                None,
+                Some(&proj_dir),
+            )
+        );
+        let proj_resumed_resp = handle_room_delegate_af(
+            "room-del-gate",
+            &json!({
+                "botId": "bot-del-active",
+                "projectId": paused_proj.id,
+                "task": "Run on resumed project"
+            }),
+            &ctx,
+        )
+        .await;
+        let proj_resumed_json: Value = serde_json::from_slice(
+            &proj_resumed_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_ne!(proj_resumed_json["error"]["code"], "project_paused");
+        let direct_resumed_outcome = start_af_delegation(
+            &db,
+            &b4,
+            &data_dir,
+            AfDelegationParams {
+                origin: DelegationOrigin::Room {
+                    room_id: "room-del-gate".to_string(),
+                    card_id: None,
+                    bot_id: "bot-del-active".to_string(),
+                },
+                project: Some(paused_proj.clone()),
+                title: "Resumed direct".to_string(),
+                task: "Should pass pause check".to_string(),
+                branch_name: "feat/resumed-direct".to_string(),
+                provider: None,
+                composition: None,
+                model: None,
+                effort: None,
+                managed: false,
+                taint: false,
+                approval_binding: None,
+                target_paths: None,
+            },
+            None,
+        )
+        .await;
+        assert!(!matches!(
+            direct_resumed_outcome,
+            AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: "project_paused",
+                ..
+            }
+        ));
+        let broken_db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("broken db");
+        broken_db
+            .with_write_tx(|tx| {
+                tx.execute_batch("DROP TABLE projects")?;
+                Ok(())
+            })
+            .expect("drop projects");
+        assert!(crate::policy_shadow::is_project_scope_paused(
+            &broken_db,
+            &paused_proj.id
+        ));
+        assert!(crate::policy_shadow::is_project_scope_paused_by_id_or_path(
+            &broken_db,
+            Some(&paused_proj.id),
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&proj_dir);
 
         db.send_p4_room_message(
             "room-del-gate",

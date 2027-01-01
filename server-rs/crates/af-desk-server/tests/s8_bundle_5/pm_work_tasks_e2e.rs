@@ -115,6 +115,8 @@ for step in rule.get("steps", []):
     if "todos" in step:
         emit({"type": "assistant", "message": {"id": "todo-" + sid, "content": [{"type": "tool_use", "id": "tu-" + sid, "name": "TodoWrite", "input": {"todos": step["todos"]}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-" + sid, "is_error": False, "content": "Todos updated"}]}})
+    for event in step.get("emit", []):
+        emit(event)
     if "hold" in step:
         save(False)
         open(os.path.join(log, "ready-" + step["hold"]), "w").write("1")
@@ -135,7 +137,7 @@ if codex:
     emit({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
 else:
     emit({"type": "assistant", "message": {"id": "m-" + sid, "content": [{"type": "text", "text": text}]}})
-    emit({"type": "result", "subtype": "success", "session_id": sid, "result": text})
+    emit({"type": "result", "subtype": "success", "session_id": sid, "result": text, "usage": rule.get("usage", {})})
 "#;
 
 #[cfg(target_os = "macos")]
@@ -2119,6 +2121,326 @@ async fn a_revision_checks_the_plan_is_this_projects_before_reading_it() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{first}");
     assert_eq!(first["error"]["code"], "plan_not_found", "{first}");
     assert_eq!(refused, vec![(status, first); 8]);
+}
+
+fn team(members: &[&str]) -> Value {
+    let tasks: Vec<Value> = members
+        .iter()
+        .map(|id| json!({ "task_id": id, "run_id": format!("run-{id}"), "task_type": "local_agent" }))
+        .collect();
+    json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks })
+}
+
+#[tokio::test]
+async fn a_result_handed_in_without_its_team_is_told_and_not_counted() {
+    let fx = Fx::start("team-missing").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let result = || {
+        work_tool(
+            "submit_result",
+            json!({ "title": "결과", "content": "본문" }),
+        )
+    };
+    let agent = json!({ "type": "assistant", "message": { "id": "m-agent", "content": [
+        { "type": "tool_use", "id": "use-mate", "name": "Agent", "input": { "description": "자료 조사" } },
+    ] } });
+    let launched = json!({
+        "type": "system", "subtype": "task_started", "task_id": "mate",
+        "tool_use_id": "use-mate", "task_type": "local_agent",
+    });
+    let waiting = json!({ "type": "result", "subtype": "success", "result": "팀을 기다려요" });
+    fx.rule_with(json!({
+        "when": "# lost",
+        "steps": [
+            { "emit": [agent, launched, team(&["mate"])] },
+            result(),
+            { "hold": "lost" },
+            { "emit": [team(&[])] },
+        ],
+        "say": "먼저 본 것만 적었어요",
+        "usage": { "input_tokens": 12_000, "output_tokens": 345 },
+    }));
+    fx.rule_with(json!({
+        "when": "# covered",
+        "steps": [
+            { "emit": [team(&["first", "second"]), waiting, team(&["second"]), team(&[])] },
+            result(),
+        ],
+        "say": "두 팀원의 결과를 합쳤어요",
+    }));
+    let approval = || json!({ "completion": "human_approval" });
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice("lost", "claude", approval()),
+                slice("covered", "claude", approval()),
+            ]),
+        )
+        .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("lost").await;
+
+    let allow = || json!({ "kind": "approval", "decision": "allow_once" });
+    let has_team = |snap: &Value| items_of(snap, "subagent").len() == 1;
+    let early = fx
+        .until(&desk, "the early result", |view| {
+            task(view, "lost")["request"]["id"].is_string()
+        })
+        .await;
+    let early = task(&early, "lost");
+    let lost = early["sessionId"].as_str().expect("session").to_string();
+    let snapshot = format!("/api/sessions/{lost}/snapshot");
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !has_team(&fx.ok(Method::GET, &snapshot, None).await) {
+        assert!(tokio::time::Instant::now() < deadline, "no teammate item");
+        tokio::time::sleep(POLL).await;
+    }
+    let (status, refused) = fx.answer(&early, allow()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "team_still_working", "{refused}");
+
+    fx.release("lost");
+    let ended = fx
+        .until_status(
+            &desk,
+            &[
+                ("lost", "needs_review", Some("no_result")),
+                ("covered", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let old_request = early["request"]["id"].as_str().expect("request");
+    let row = fx.inbox(old_request).await;
+    assert!(row.is_none_or(|row| row["status"] == "dismissed"));
+    let snap = fx.ok(Method::GET, &snapshot, None).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert_eq!(
+        items_of(&snap, "assistant_message")[0]["text"],
+        "먼저 본 것만 적었어요"
+    );
+    let notices = items_of(&snap, "notice");
+    assert_eq!(notices.len(), 1, "{snap}");
+    assert_eq!(notices[0]["code"], "team_result_missing");
+    assert_eq!(
+        notices[0]["message"],
+        "팀 결과가 빠졌을 수 있어요. 사용량은 약 12,345토큰이에요."
+    );
+    assert_eq!(notices[0]["data"]["usageComplete"], false);
+    let answer_id = items_of(&snap, "assistant_message")[0]["id"].clone();
+    let sent: Vec<Value> = fx
+        .db()
+        .with_conn(|conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT payload FROM events WHERE session_id = ?1 \
+                     AND type IN ('agent.item.completed', 'agent.turn.completed') ORDER BY seq",
+                )?
+                .query_map([&lost], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("events")
+        .iter()
+        .map(|payload| serde_json::from_str(payload).expect("event"))
+        .collect();
+    let place = |found: &dyn Fn(&Value) -> bool| sent.iter().position(found).expect("event");
+    let answer_at = place(&|event| event["itemId"] == answer_id);
+    let notice_at = place(&|event| event["item"]["code"] == "team_result_missing");
+    let closed_at = place(&|event| event["type"] == "turn.completed");
+    assert!(
+        answer_at < notice_at && notice_at < closed_at,
+        "{answer_at} {notice_at} {closed_at}"
+    );
+
+    let covered = task(&ended, "covered");
+    let covered_snap = fx
+        .ok(
+            Method::GET,
+            &format!(
+                "/api/sessions/{}/snapshot",
+                covered["sessionId"].as_str().expect("session")
+            ),
+            None,
+        )
+        .await;
+    assert!(
+        items_of(&covered_snap, "notice").is_empty(),
+        "{covered_snap}"
+    );
+    let (status, accepted) = fx.answer(&covered, allow()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+
+    fx.rule("다시 정리해 주세요", json!([result()]));
+    fx.say(&lost, "다시 정리해 주세요").await;
+    let again = fx
+        .until_status(&desk, &[("lost", "needs_review", Some("result"))])
+        .await;
+    let (status, accepted) = fx.answer(&task(&again, "lost"), allow()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    fx.until_status(&desk, &[("lost", "done", None), ("covered", "done", None)])
+        .await;
+}
+
+#[tokio::test]
+async fn only_the_turn_that_lost_its_team_loses_its_request() {
+    let mut fx = Fx::start("team-cut").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let result = || {
+        work_tool(
+            "submit_result",
+            json!({ "title": "결과", "content": "본문" }),
+        )
+    };
+    let with_team = || {
+        let agent = json!({ "type": "assistant", "message": { "id": "m-agent", "content": [
+            { "type": "tool_use", "id": "use-mate", "name": "Agent", "input": { "description": "자료 조사" } },
+        ] } });
+        let launched = json!({
+            "type": "system", "subtype": "task_started", "task_id": "mate",
+            "tool_use_id": "use-mate", "task_type": "local_agent",
+        });
+        json!({ "emit": [agent, launched, team(&["mate"])] })
+    };
+    let allow = || json!({ "kind": "approval", "decision": "allow_once" });
+    let wait_for = async |session: &str, kind: &str| {
+        let path = format!("/api/sessions/{session}/snapshot");
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while items_of(&fx.ok(Method::GET, &path, None).await, kind).is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "no {kind} item");
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    fx.rule_with(json!({
+        "when": "# failed",
+        "steps": [with_team(), result(), { "hold": "failed" }],
+        "fail": true,
+    }));
+    fx.rule_with(json!({
+        "when": "# alone",
+        "steps": [result(), { "hold": "alone" }],
+        "fail": true,
+    }));
+    fx.rule("# cut", json!([with_team(), result(), { "hold": "cut" }]));
+    let slices: Vec<Value> = ["failed", "alone", "cut"]
+        .map(|name| slice(name, "claude", json!({ "completion": "human_approval" })))
+        .to_vec();
+    fx.run_plan(&desk, json!(slices)).await;
+    for name in ["failed", "alone", "cut"] {
+        fx.held(name).await;
+    }
+    let view = fx.tasks(&desk).await;
+    let before = |name: &str| task(&view, name);
+    let session = |name: &str| {
+        before(name)["sessionId"]
+            .as_str()
+            .expect("session")
+            .to_string()
+    };
+    for name in ["failed", "cut"] {
+        wait_for(&session(name), "subagent").await;
+    }
+    fx.release("failed");
+    fx.release("alone");
+    let interrupt = format!("/api/sessions/{}/interrupt", session("cut"));
+    fx.ok(Method::POST, &interrupt, Some(json!({}))).await;
+    fx.until_status(
+        &desk,
+        &[
+            ("failed", "failed", Some("turn_failed")),
+            ("alone", "needs_review", Some("result")),
+            ("cut", "paused", Some("turn_interrupted")),
+        ],
+    )
+    .await;
+    for name in ["failed", "cut"] {
+        let (status, late) = fx.answer(&before(name), allow()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {late}");
+        let request = before(name)["request"]["id"]
+            .as_str()
+            .expect("request")
+            .to_string();
+        let row = fx.inbox(&request).await;
+        assert!(row.is_none_or(|row| row["status"] == "dismissed"), "{name}");
+    }
+    let (status, accepted) = fx.answer(&before("alone"), allow()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+
+    for name in ["ahead", "behind"] {
+        fx.rule(&format!("# {name}"), json!([{ "hold": name }, result()]));
+        fx.rule(
+            &format!("{name} 더 찾아 주세요"),
+            json!([with_team(), { "hold": format!("{name}-next") }, { "emit": [team(&[])] }]),
+        );
+    }
+    let slices: Vec<Value> = ["ahead", "behind"]
+        .map(|name| slice(name, "claude", json!({ "completion": "human_approval" })))
+        .to_vec();
+    fx.run_plan(&desk, json!(slices)).await;
+    for name in ["ahead", "behind"] {
+        fx.held(name).await;
+        let session = task(&fx.tasks(&desk).await, name)["sessionId"]
+            .as_str()
+            .expect("session")
+            .to_string();
+        let messages = format!("/api/sessions/{session}/messages");
+        let line_up = json!({ "text": format!("{name} 더 찾아 주세요"), "whenBusy": "queue" });
+        fx.ok(Method::POST, &messages, Some(line_up)).await;
+        fx.release(name);
+        fx.held(&format!("{name}-next")).await;
+        wait_for(&session, "subagent").await;
+    }
+    let view = fx.tasks(&desk).await;
+    let (status, accepted) = fx.answer(&task(&view, "ahead"), allow()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    fx.release("ahead-next");
+    fx.release("behind-next");
+    let behind = task(&view, "behind")["sessionId"]
+        .as_str()
+        .expect("session")
+        .to_string();
+    wait_for(&behind, "notice").await;
+    let ended = fx
+        .until_status(
+            &desk,
+            &[
+                ("ahead", "done", None),
+                ("behind", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let behind = task(&ended, "behind");
+    let (status, accepted) = fx.answer(&behind, allow()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+
+    fx.rule("# down", json!([with_team(), result(), { "hold": "down" }]));
+    let slices: Vec<Value> = ["down", "spare"]
+        .map(|name| slice(name, "claude", json!({ "completion": "human_approval" })))
+        .to_vec();
+    fx.run_plan(&desk, json!(slices)).await;
+    fx.held("down").await;
+    let before = task(&fx.tasks(&desk).await, "down");
+    wait_for(before["sessionId"].as_str().expect("session"), "subagent").await;
+    fx.restart().await;
+    let (status, late) = fx.answer(&before, allow()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+    let request = before["request"]["id"].as_str().expect("request");
+    let row = fx.inbox(request).await;
+    assert!(row.is_none_or(|row| row["status"] == "dismissed"));
+}
+
+fn items_of(snap: &Value, kind: &str) -> Vec<Value> {
+    snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|entry| &entry["item"])
+        .filter(|item| item["kind"] == kind)
+        .cloned()
+        .collect()
 }
 
 #[tokio::test]
@@ -7216,4 +7538,227 @@ async fn sandboxed_agy_hands_in_its_result_on_a_port_that_closes_with_the_turn()
     )
     .await;
     until_closed(port).await;
+}
+
+#[tokio::test]
+async fn paused_project_keeps_approved_af_and_session_tasks_waiting_until_resumed() {
+    let mut fx = Fx::start("paused-work").await;
+    let desk = fx.project("paused-work").await;
+    fx.rule("# copy", json!([{ "hold": "copy" }]));
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "app",
+                    "claude",
+                    json!({
+                        "kind": "dev",
+                        "completion": "checks",
+                        "ownedPaths": ["src/a.rs"],
+                        "acceptanceCommand": "cargo test"
+                    })
+                ),
+                slice("copy", "codex", json!({ "completion": "human_approval" })),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    let plan_id = plan["data"]["plan_id"]
+        .as_str()
+        .expect("plan_id")
+        .to_string();
+    let plan_sha = plan["data"]["plan_sha"]
+        .as_str()
+        .expect("plan_sha")
+        .to_string();
+    let before = fx
+        .until_status(
+            &desk,
+            &[
+                ("app", "not_started", Some("plan_not_approved")),
+                ("copy", "not_started", Some("plan_not_approved")),
+            ],
+        )
+        .await;
+    let app_id = task(&before, "app")["id"]
+        .as_str()
+        .expect("app id")
+        .to_string();
+    let copy_id = task(&before, "copy")["id"]
+        .as_str()
+        .expect("copy id")
+        .to_string();
+
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+    db.set_project_kill_switch(&desk.project_id, true)
+        .expect("pause project");
+    let (status, denied) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["error"]["code"], "project_paused", "{denied}");
+
+    fx.server.take().expect("running").shutdown().await;
+    db.set_project_kill_switch(&desk.project_id, false)
+        .expect("resume for approval");
+    db.decide_pm_batch(&desk.project_id, &plan_id, &plan_sha, true, |_, _| Ok(()))
+        .expect("approve batch");
+    db.set_project_kill_switch(&desk.project_id, true)
+        .expect("pause before boot");
+    let before_sessions = session_count(&db);
+    fx.boot().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        db.get_pm_swarm_slice(&app_id)
+            .expect("app slice")
+            .expect("present")
+            .state,
+        af_desk_db::SliceState::Approved
+    );
+    assert_eq!(
+        db.get_pm_swarm_slice(&copy_id)
+            .expect("copy slice")
+            .expect("present")
+            .state,
+        af_desk_db::SliceState::Approved
+    );
+    assert_eq!(session_count(&db), before_sessions);
+    assert!(fx.af_calls("start").is_empty());
+
+    db.set_project_kill_switch(&desk.project_id, false)
+        .expect("resume project");
+    fx.held("copy").await;
+    fx.until_status(
+        &desk,
+        &[("app", "running", None), ("copy", "running", None)],
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").is_empty()
+            || db
+                .get_pm_swarm_slice(&app_id)
+                .expect("app slice")
+                .and_then(|s| s.af_run_id)
+                .is_none()
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "app af start timed out: starts={:?}, slice={:?}",
+            fx.af_calls("start"),
+            db.get_pm_swarm_slice(&app_id)
+        )
+    });
+    assert_eq!(fx.af_calls("start").len(), 1);
+    assert_eq!(session_count(&db), before_sessions + 1);
+
+    let desk2 = fx.project("paused-race").await;
+    let plan2 = fx
+        .plan(
+            &desk2,
+            json!([slice(
+                "race",
+                "claude",
+                json!({
+                    "kind": "dev",
+                    "completion": "checks",
+                    "ownedPaths": ["src/r.rs"],
+                    "acceptanceCommand": "cargo test"
+                })
+            )]),
+        )
+        .await;
+    let plan2_id = plan2["data"]["plan_id"]
+        .as_str()
+        .expect("plan2_id")
+        .to_string();
+    let plan2_sha = plan2["data"]["plan_sha"]
+        .as_str()
+        .expect("plan2_sha")
+        .to_string();
+    let before2 = fx
+        .until_status(
+            &desk2,
+            &[("race", "not_started", Some("plan_not_approved"))],
+        )
+        .await;
+    let race_id = task(&before2, "race")["id"]
+        .as_str()
+        .expect("race id")
+        .to_string();
+
+    fx.server.take().expect("running").shutdown().await;
+    db.decide_pm_batch(
+        &desk2.project_id,
+        &plan2_id,
+        &plan2_sha,
+        true,
+        |_, _| Ok(()),
+    )
+    .expect("approve batch 2");
+    let claimed = db
+        .claim_pm_work_run(&race_id, &[])
+        .expect("claim before race pause");
+    assert_eq!(claimed.state, af_desk_db::SliceState::Submitting);
+    assert!(claimed.start_attempted);
+    db.set_project_kill_switch(&desk2.project_id, true)
+        .expect("pause during race window");
+    assert!(
+        db.requeue_pm_slice_after_pause(&race_id)
+            .expect("requeue after pause")
+    );
+    let requeued = db
+        .get_pm_swarm_slice(&race_id)
+        .expect("race slice")
+        .expect("present");
+    assert_eq!(requeued.state, af_desk_db::SliceState::Approved);
+    assert!(!requeued.start_attempted);
+
+    fx.boot().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        db.get_pm_swarm_slice(&race_id)
+            .expect("race slice")
+            .expect("present")
+            .state,
+        af_desk_db::SliceState::Approved
+    );
+    assert_eq!(fx.af_calls("start").len(), 1);
+
+    db.set_project_kill_switch(&desk2.project_id, false)
+        .expect("resume race project");
+    fx.until_status(&desk2, &[("race", "running", None)]).await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").len() < 2
+            || db
+                .get_pm_swarm_slice(&race_id)
+                .expect("race slice")
+                .and_then(|s| s.af_run_id)
+                .is_none()
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "race af start timed out: starts={:?}, slice={:?}",
+            fx.af_calls("start"),
+            db.get_pm_swarm_slice(&race_id)
+        )
+    });
+    assert_eq!(fx.af_calls("start").len(), 2);
 }

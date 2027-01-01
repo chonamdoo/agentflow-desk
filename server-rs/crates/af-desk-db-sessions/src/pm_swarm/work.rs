@@ -107,6 +107,8 @@ pub struct WorkRequest {
     pub content: Value,
     pub options: Vec<WorkOption>,
     pub created_at: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
     pub approved_epoch: Option<i64>,
 }
 
@@ -931,6 +933,7 @@ fn open_request_on_conn(
         content: input.content.clone(),
         options: input.options.clone(),
         created_at: now_iso(),
+        turn_id: running_turn_id(conn, session_id)?,
         approved_epoch: None,
     };
     store_request(conn, &task.slice.slice_id, Some(&request))?;
@@ -952,6 +955,88 @@ fn open_request_on_conn(
     let item = get_inbox(conn, &request.id)?;
     append_event_on_conn(conn, None, "inbox.created", &json!({ "item": item }))?;
     Ok(request)
+}
+
+fn running_turn_id(conn: &Connection, session_id: &str) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting') \
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn withdraw_requests_of_turn_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+    get_inbox: fn(&Connection, &str) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
+) -> Result<(), DbError> {
+    let Some(task) = pm_work_task_for_session_on_conn(conn, session_id)? else {
+        return Ok(());
+    };
+    let Some(request) = task.open_request().filter(|request| {
+        matches!(
+            request.request_type,
+            WorkRequestType::Result | WorkRequestType::Send
+        ) && request.turn_id.as_deref() == Some(turn_id)
+    }) else {
+        return Ok(());
+    };
+    store_request(conn, &task.slice.slice_id, None)?;
+    close_inbox_row(
+        conn,
+        &request.id,
+        &json!({ "kind": "team_result_missing" }),
+        get_inbox,
+    )
+}
+
+pub fn withdraw_requests_of_cut_teams_on_conn(
+    conn: &Connection,
+    session_id: Option<&str>,
+    get_inbox: fn(&Connection, &str) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
+) -> Result<(), DbError> {
+    let cut = conn
+        .prepare(
+            "SELECT t.session_id, t.id FROM pm_swarm_slices s \
+             JOIN turns t ON t.session_id = s.session_id \
+               AND t.id = json_extract(s.request_json, '$.turnId') \
+             WHERE t.status IN ('failed', 'interrupted') AND (?1 IS NULL OR s.session_id = ?1) \
+               AND EXISTS(SELECT 1 FROM items i WHERE i.session_id = t.session_id \
+                          AND i.turn_id = t.id AND i.kind = 'subagent')",
+        )?
+        .query_map([session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (session_id, turn_id) in cut {
+        withdraw_requests_of_turn_on_conn(conn, &session_id, &turn_id, get_inbox)?;
+    }
+    Ok(())
+}
+
+fn require_team_at_rest(
+    conn: &Connection,
+    task: &PmWorkTask,
+    request: &WorkRequest,
+) -> Result<(), DbError> {
+    let team_still_works: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns t JOIN items i \
+           ON i.session_id = t.session_id AND i.turn_id = t.id AND i.kind = 'subagent' \
+         WHERE t.session_id = ?1 AND t.id = ?2 AND t.status IN ('running', 'starting'))",
+        params![task.session_id, request.turn_id],
+        |r| r.get(0),
+    )?;
+    if team_still_works {
+        return Err(conflict(
+            "team_still_working",
+            "팀이 아직 일하고 있어요. 팀이 끝난 뒤 승인해 주세요.",
+        ));
+    }
+    Ok(())
 }
 
 fn inbox_kind(completion: WorkCompletion, request_type: WorkRequestType) -> &'static str {
@@ -1075,6 +1160,15 @@ pub fn apply_work_answer_on_conn(
             )
         })?;
     let answer = read_answer(response)?;
+    if matches!(
+        (request.request_type, &answer),
+        (
+            WorkRequestType::Result,
+            WorkAnswer::Choice(_) | WorkAnswer::Allow
+        ) | (WorkRequestType::Send, WorkAnswer::Allow)
+    ) {
+        require_team_at_rest(conn, &task, &request)?;
+    }
     match (request.request_type, answer) {
         (WorkRequestType::Result, WorkAnswer::Choice(choice))
             if task.completion == WorkCompletion::HumanChoice =>

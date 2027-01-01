@@ -27,7 +27,8 @@ use crate::cli_output::{
 };
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
-    ProviderCliOutput, UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
+    ProviderCliOutput, TeamResults, TurnReply, UsageSnapshotSink, pgid_reap_grace_duration,
+    turn_timeout_duration,
 };
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use crate::process_group::is_process_group_alive;
@@ -1013,6 +1014,7 @@ pub struct OneShotProcessOutput {
     pub(crate) claude_terminal: Option<Value>,
     pub stream_terminal: StreamTerminal,
     pub streamed_files: Option<bool>,
+    pub team_results: TeamResults,
 }
 
 pub async fn execute_managed_one_shot<F>(
@@ -1213,6 +1215,7 @@ where
         usage,
         claude_terminal,
         stream_terminal,
+        team_results,
     } = match collected {
         Ok(Ok(ChildCollectOutcome::Completed(output))) => {
             pgid_guard.disarm();
@@ -1309,6 +1312,7 @@ where
         claude_terminal,
         stream_terminal,
         streamed_files,
+        team_results,
     })
 }
 
@@ -1438,6 +1442,7 @@ where
         claude_terminal,
         stream_terminal,
         streamed_files,
+        team_results,
     } = execute_managed_one_shot_with_evidence_and_approval(
         cli,
         spawn,
@@ -1471,10 +1476,11 @@ where
                     if !parsed.text.is_empty() {
                         return Ok(ProviderCliOutput {
                             parsed,
-                            machine_fallback: false,
+                            reply: TurnReply::Answered,
                             usage,
                             routing_call: None,
                             observed_account_identity: None,
+                            team_results,
                         });
                     }
                 }
@@ -1521,14 +1527,16 @@ where
                 if truncated && stream_terminal.saw_json_record {
                     parsed.text = stream_terminal.text.unwrap_or_default();
                 }
-                let machine_fallback =
-                    parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
+                let reply = TurnReply::blank_when(
+                    parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty(),
+                );
                 return Ok(ProviderCliOutput {
                     parsed,
-                    machine_fallback,
+                    reply,
                     usage,
                     routing_call: None,
                     observed_account_identity: None,
+                    team_results,
                 });
             }
             let error_output = match stream_terminal.error_record() {
@@ -3232,6 +3240,7 @@ pub struct CollectedChildOutput {
     pub usage: Option<CliUsageSnapshot>,
     pub claude_terminal: Option<Value>,
     pub stream_terminal: StreamTerminal,
+    pub team_results: TeamResults,
 }
 
 pub(crate) enum ChildCollectOutcome {
@@ -3426,6 +3435,7 @@ where
     let mut pending_approvals: FuturesUnordered<PendingControlApprovalFut> =
         FuturesUnordered::new();
     let mut team_stdin_hold = ClaudeTeamStdinHold::default();
+    let reads_team = tracker.ingestor.captures_claude_terminal();
 
     let mut stdout_reader = child.stdout.take();
     let mut stderr_reader = child.stderr.take();
@@ -3612,7 +3622,8 @@ where
                         let bytes = &stdout_chunk[..n];
                         tracker.feed_bytes(bytes);
                         stdout_retainer.push(bytes);
-                        if child_stdin.is_some()
+                        if reads_team
+                            || child_stdin.is_some()
                             || !pending_stop_requests.is_empty()
                             || tracker.ingestor.captures_claude_terminal()
                         {
@@ -3843,6 +3854,9 @@ where
             answer_flushed,
         });
     }
+    if let Ok(record) = serde_json::from_slice::<Value>(&control_line_buf) {
+        team_stdin_hold.observe(&record, tokio::time::Instant::now());
+    }
     let claude_terminal = tracker.claude_terminal.take();
     let stream_terminal = std::mem::take(&mut tracker.stream_terminal);
     let usage = tracker.finish();
@@ -3860,6 +3874,7 @@ where
         usage,
         claude_terminal,
         stream_terminal,
+        team_results: team_stdin_hold.team_results(),
     }))
 }
 
@@ -4399,7 +4414,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         let output = run_fake_codex(&body).await.expect("turn succeeds");
         assert_eq!(output.parsed.text, "final answer");
         assert_eq!(output.parsed.resume_token.as_deref(), Some("t-last"));
-        assert!(!output.machine_fallback);
+        assert_eq!(output.reply, TurnReply::Answered);
     }
 
     #[tokio::test]

@@ -891,6 +891,10 @@ impl SessionsDb<'_> {
         &self,
         event_kind: &str,
         msg: &Value,
+        get_inbox: fn(
+            &Connection,
+            &str,
+        ) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
     ) -> Result<Option<(SessionRecord, i64)>, DbError> {
         let (next_session_status, next_turn_status, set_ended_at) = match event_kind {
             "turn.completed" | "session.idle" | "session.end" | "SessionEnd" => {
@@ -989,7 +993,7 @@ impl SessionsDb<'_> {
                 }
 
                 if next_turn_status != "completed" {
-                    finalize_aborted_subagents_on_conn(tx, Some(session_id), &now)?;
+                    finalize_aborted_subagents_on_conn(tx, Some(session_id), &now, get_inbox)?;
                 } else {
                     cancel_open_tool_calls_on_conn(tx, Some(session_id), &now)?;
                 }

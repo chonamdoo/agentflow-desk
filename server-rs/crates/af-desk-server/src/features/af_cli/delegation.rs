@@ -1174,12 +1174,16 @@ pub async fn start_af_delegation(
     let prefill = build_prefill_payload(&params);
 
     let start_host_mode = realtime.current_host_mode();
+    let start_project_id = params.project.as_ref().map(|p| p.id.clone());
     let start_stop_check = run_db(db, move |d| {
+        let project_paused = start_project_id
+            .as_deref()
+            .is_some_and(|pid| crate::policy_shadow::is_project_scope_paused(d, pid));
         Ok(crate::policy_shadow::enforce_stop_policy(
             d,
             start_host_mode,
             false,
-            false,
+            project_paused,
         ))
     })
     .await;
@@ -1495,6 +1499,16 @@ pub async fn approve_and_spawn_workflow_af_delegation(
         },
         other => other,
     })?;
+    let wf_host_mode = realtime.current_host_mode();
+    let wf_bot_id = req.bot_id.clone();
+    let wf_project_id = project.id.clone();
+    run_db(db, move |d| {
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &wf_bot_id);
+        let project_paused = crate::policy_shadow::is_project_scope_paused(d, &wf_project_id);
+        crate::policy_shadow::enforce_stop_policy(d, wf_host_mode, bot_paused, project_paused)
+            .map_err(crate::policy_shadow::stop_deny_db_error)
+    })
+    .await?;
     if let Err((status, code, msg)) = check_project_allows_code_delegation(&project, None) {
         return Err(match status {
             http::StatusCode::BAD_REQUEST => DbError::InvalidInput { code, message: msg },
@@ -1568,6 +1582,9 @@ pub async fn approve_and_spawn_workflow_af_delegation(
         &origin,
     );
     let wf_run_id_for_steps = req.workflow_run_id.clone();
+    let wf_host_mode_recheck = realtime.current_host_mode();
+    let wf_bot_id_recheck = req.bot_id.clone();
+    let wf_project_id_recheck = project.id.clone();
     let input = WorkflowAfDelegationInput {
         workflow_run_id: req.workflow_run_id,
         handoff_id: req.handoff_id,
@@ -1589,6 +1606,16 @@ pub async fn approve_and_spawn_workflow_af_delegation(
         submit_json: json!({ "startBody": start_body }),
     };
     let (started, snapshot) = run_db(db, move |d| {
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &wf_bot_id_recheck);
+        let project_paused =
+            crate::policy_shadow::is_project_scope_paused(d, &wf_project_id_recheck);
+        crate::policy_shadow::enforce_stop_policy(
+            d,
+            wf_host_mode_recheck,
+            bot_paused,
+            project_paused,
+        )
+        .map_err(crate::policy_shadow::stop_deny_db_error)?;
         let started = d.approve_workflow_af_delegation(&input)?;
         let snapshot = d.list_workflow_steps(&wf_run_id_for_steps)?;
         Ok((started, snapshot))
@@ -1836,18 +1863,20 @@ async fn submit_persisted_delegation(
             .map(ToString::to_string);
     let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let deleg_bot_id = origin_bot_id.clone();
+    let deleg_project_id = project.id.clone();
     let recorded_epoch = attempt.estop_epoch;
     let deleg_stop_check = run_db(db, move |d| {
         crate::policy_shadow::seed_provider_policy_logged(d, &deleg_data_dir, "af_delegation");
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
+        let project_paused = crate::policy_shadow::is_project_scope_paused(d, &deleg_project_id);
         Ok(crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
                 scope_paused: bot_paused,
-                project_paused: false,
+                project_paused,
             },
             &deleg_data_dir,
             deleg_explicit_provider.as_deref(),
@@ -1894,17 +1923,19 @@ async fn submit_persisted_delegation(
     };
     let deleg_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
         .map(ToString::to_string);
+    let deleg_project_id = project.id.clone();
     let deleg_stop_check = run_db(db, move |d| {
         crate::policy_shadow::seed_provider_policy_logged(d, &deleg_data_dir, "af_delegation");
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
+        let project_paused = crate::policy_shadow::is_project_scope_paused(d, &deleg_project_id);
         let res = crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
                 scope_paused: bot_paused,
-                project_paused: false,
+                project_paused,
             },
             &deleg_data_dir,
             deleg_explicit_provider.as_deref(),
@@ -1988,6 +2019,7 @@ async fn submit_persisted_delegation(
             .map(ToString::to_string);
     let shadow_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let shadow_origin = format!("{origin:?}");
+    let shadow_project_paused = project.kill_switch;
     crate::policy_shadow::spawn_shadow_task("af_start_delegation", move || {
         let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
             crate::policy_shadow::AfStartShadowParams {
@@ -2001,7 +2033,7 @@ async fn submit_persisted_delegation(
                     reference_id: Some(shadow_origin),
                 },
                 scope_paused: false,
-                project_paused: false,
+                project_paused: shadow_project_paused,
                 explicit_provider: shadow_explicit_provider.as_deref(),
                 explicit_model: shadow_explicit_model.as_deref(),
                 write_target: Some(&shadow_cwd),

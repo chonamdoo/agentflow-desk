@@ -783,7 +783,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
         statusCode: 409,
         code: "material_recipient_mismatch",
       })
-      .mockResolvedValueOnce(true);
+      .mockResolvedValue(true);
     const onSendRoomMessage = vi
       .fn<
         (
@@ -816,12 +816,14 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
 
     const blockedBot = await screen.findByTestId("bot-material-send-blocked");
     expect(blockedBot.getAttribute("data-error-code")).toBe("material_recipient_mismatch");
-    expect(onRunBot).toHaveBeenCalledWith("bot-event", "행사 안내문 초안 써 주세요", undefined, {
+    const expectedRef = {
       id: "mat-event-plan",
       projectId: "p-notes",
       sha256: SHA_V1,
       kind: "document",
-    });
+    };
+    const botRequest = ["bot-event", "행사 안내문 초안 써 주세요", "p-notes", expectedRef];
+    expect(onRunBot.mock.calls).toEqual([botRequest]);
     expect(readComposerText(botInput)).toBe("행사 안내문 초안 써 주세요");
     expect(screen.getByTestId("bot-mat-state").textContent).toBe("mat-event-plan");
 
@@ -830,6 +832,15 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       expect(screen.getByTestId("bot-mat-state").textContent).toBe("none");
     });
 
+    expect(onRunBot.mock.calls).toEqual([botRequest, botRequest]);
+    const nextInput = screen.getByTestId("bot-run-prompt-input");
+    setComposerText(nextInput, "자료 없이 새로 시작해 주세요");
+    fireEvent.submit(screen.getByTestId("bot-run-form"));
+    await waitFor(() => {
+      expect(onRunBot).toHaveBeenCalledTimes(3);
+    });
+    expect(onRunBot.mock.calls[2]).toEqual(["bot-event", "자료 없이 새로 시작해 주세요"]);
+
     fireEvent.click(screen.getByTestId("switch-to-room"));
     const roomInput = await screen.findByTestId("room-composer-input");
     setComposerText(roomInput, "모두 같이 일정 검토해 주세요");
@@ -837,18 +848,11 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
 
     const blockedRoom = await screen.findByTestId("room-material-send-blocked");
     expect(blockedRoom.getAttribute("data-error-code")).toBe("material_version_mismatch");
-    expect(onSendRoomMessage).toHaveBeenCalledWith(
-      "room-event",
-      expect.objectContaining({
-        content: "모두 같이 일정 검토해 주세요",
-        materialRef: {
-          id: "mat-event-plan",
-          projectId: "p-notes",
-          sha256: SHA_V1,
-          kind: "document",
-        },
-      }),
-    );
+    const expectedMessage = expect.objectContaining({
+      content: "모두 같이 일정 검토해 주세요",
+      materialRef: expectedRef,
+    });
+    expect(onSendRoomMessage).toHaveBeenNthCalledWith(1, "room-event", expectedMessage);
     expect(readComposerText(roomInput)).toBe("모두 같이 일정 검토해 주세요");
     expect(screen.getByTestId("room-mat-state").textContent).toBe("mat-event-plan");
 
@@ -856,6 +860,8 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     await waitFor(() => {
       expect(screen.getByTestId("room-mat-state").textContent).toBe("none");
     });
+    expect(onSendRoomMessage).toHaveBeenCalledTimes(2);
+    expect(onSendRoomMessage).toHaveBeenNthCalledWith(2, "room-event", expectedMessage);
   });
 
   it("prevents stale Home refreshMaterial from overwriting newer unlink/selection and never reuses requestId after materialRef change or unlink", async () => {

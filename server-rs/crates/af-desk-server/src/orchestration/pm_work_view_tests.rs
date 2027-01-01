@@ -87,6 +87,7 @@ fn request(request_type: WorkRequestType, phase: WorkRequestPhase) -> WorkReques
             title: "따뜻한 색".to_string(),
         }],
         created_at: AT.to_string(),
+        turn_id: None,
         approved_epoch: None,
     }
 }

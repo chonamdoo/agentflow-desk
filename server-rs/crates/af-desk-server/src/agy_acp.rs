@@ -38,8 +38,8 @@ use crate::cli_output::{
 };
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
-    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
-    pgid_reap_grace_duration, turn_timeout_duration,
+    ProviderCliOutput, TeamResults, ToolProfile, TurnPermissionPolicy, TurnReply,
+    UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::acp_tool_calls::AcpToolCallReader;
@@ -3390,13 +3390,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     )));
                 }
                 let usage = self.usage_snapshot();
-                let silent_denial = !self.text_has_content
-                    && stop_reason == "end_turn"
-                    && self.last_permission_denied_by_user;
-                let machine_fallback = !self.text_has_content && !silent_denial;
-                let text = if silent_denial {
-                    "도구 사용이 거부되어 멈췄습니다.".to_string()
-                } else if machine_fallback {
+                let reply = if self.text_has_content {
+                    TurnReply::Answered
+                } else if stop_reason == "end_turn" && self.last_permission_denied_by_user {
+                    TurnReply::DeniedByUser
+                } else {
+                    TurnReply::Blank
+                };
+                let text = if reply != TurnReply::Answered {
                     String::new()
                 } else {
                     self.answer_text()
@@ -3407,10 +3408,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                         resume_token: self.session_id,
                         tool_events: self.tool_events,
                     },
-                    machine_fallback,
+                    reply,
                     usage,
                     routing_call: None,
                     observed_account_identity: None,
+                    team_results: TeamResults::Collected,
                 })
             }
         }
@@ -7277,7 +7279,7 @@ mod tests {
         let output = state.finish(&stop, &[]).expect("output");
         assert_eq!(output.parsed.text, "안녕하세요");
         assert_eq!(output.parsed.resume_token.as_deref(), Some("new-1"));
-        assert!(!output.machine_fallback);
+        assert_eq!(output.reply, TurnReply::Answered);
         assert_eq!(output.parsed.tool_events.len(), 1);
         assert_eq!(output.parsed.tool_events[0]["name"], "Read file");
         assert_eq!(output.parsed.tool_events[0]["detail"], "src/lib.rs");
@@ -7341,12 +7343,12 @@ mod tests {
         );
         assert!(blank.text_truncated);
         let blank_output = blank.finish("end_turn", &[]).expect("completed");
-        assert!(blank_output.machine_fallback);
+        assert_eq!(blank_output.reply, TurnReply::Blank);
         assert_eq!(blank_output.parsed.text, "");
         let mut empty = TurnState::new(ToolProfile::NoTools, sink, Duration::from_secs(1), |_| {});
         empty.session_id = Some("s-9".to_string());
         let output = empty.finish("max_tokens", &[]).expect("completed");
-        assert!(output.machine_fallback);
+        assert_eq!(output.reply, TurnReply::Blank);
         assert_eq!(output.parsed.resume_token.as_deref(), Some("s-9"));
     }
 

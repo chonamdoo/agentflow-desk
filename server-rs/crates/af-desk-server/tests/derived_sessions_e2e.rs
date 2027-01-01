@@ -3243,6 +3243,16 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
             json!(caps.plan_mode && prov["capabilities"]["readOnly"] == json!(true)),
             "descriptor-driven planMode capability mismatch: {prov}"
         );
+        assert_eq!(
+            prov["capabilities"]["approvals"],
+            json!(caps.live_tool_approval),
+            "descriptor-driven approvals capability mismatch: {prov}"
+        );
+        assert_eq!(
+            prov["capabilities"]["vendorHistory"],
+            json!(caps.history_hide),
+            "descriptor-driven vendorHistory capability mismatch: {prov}"
+        );
     }
     let sessions = snap["sessions"].as_array().expect("sessions array");
     let find_sess = |id: &str| {

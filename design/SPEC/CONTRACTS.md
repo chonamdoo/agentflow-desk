@@ -2252,7 +2252,7 @@ gates:
   - **거절 표시.** CLI는 거절을 받으면 턴을 `cancelled`로 끝낸다. 사람이 거절한 턴에 답이 있으면 그 답과 거절한 도구를 답변에 적는다. 답이 없으면 `tool_denied`로 실패 처리하고 `명령이 거절되어 멈췄어요.`와 도구 이름을 적는다(§33.3). 서버 규칙이 거절한 턴이 `cancelled`로 끝나거나 답이 없으면 `tool_denied`로 실패 처리하고 도구 이름을 적는다. 답이 있으면 답 아래에 실행하지 않은 도구를 적는다. CLI의 거부 규칙이 막은 도구는 실패한 도구 항목으로 보인다.
   - **끝 판정.** `end_turn`만 성공이다. `max_tokens`, `max_turn_requests`, `refusal`, 알 수 없는 사유, 응답 전 종료는 실패다. HTTP 429는 글에 한도 소진이 적혀 있을 때만 `usage_limit_reached`이고, 아니면 요청이 몰린 `overloaded`다.
   - **팀원.** 팀원 시작과 끝을 `subagent` 항목으로 보낸다. 시작 알림의 부모가 대표이거나 확인한 팀원일 때만 추적한다. 팀원 세션의 `session/update`는 대표의 답이나 사용자 지시로 읽지 않는다. 팀원의 파일 변경도 턴의 파일 기록에 넣는다. 백그라운드 셸은 기다리지 않는다. 연결을 닫으면 CLI가 셸을 끝낸다.
-  - **언제 닫나.** 팀원을 띄운 턴은 첫 답이 `end_turn`으로 끝나도 닫지 않는다. 팀원이 끝나면 대표가 후속 답을 스스로 시작한다. 일하는 팀원, 도는 답, 기다리는 승인이 모두 없고 3초 안에 새 답이 시작하지 않으면 닫는다. 3초는 새 답이나 팀원이 시작할 때만 없애고, 다른 신호로는 늘리지 않는다. 이미 끝난 답의 늦은 신호는 세지 않는다. 첫 답의 응답에 `promptId`가 없어도 그사이 시작한 후속 답을 끝난 것으로 보지 않는다. 답의 시작은 `_x.ai/queue/changed`의 `runningPromptId`나 `session/update`의 `params._meta.promptId`이고, 끝은 `turn_completed`의 `update.prompt_id`다. 후속 답의 시작이 그 팀원의 `subagent_finished`보다 먼저 올 수 있다. 후속 답 하나가 팀원 여럿의 완료를 함께 담을 수 있어 팀원 수만큼 답을 기다리지 않는다. 이어 하면 옛 팀원의 신호가 다시 오므로, 이번 말을 보낸 뒤 시작한 팀원만 센다. 후속 답은 첫 답 뒤에 붙인다. 마지막 후속 답이 `end_turn`이 아니면 그 이유로 끝 판정을 한다. 후속 답 없이 닫힌 턴을 알리고 완료로 세지 않는 일은 `#5062`가 맡는다.
+  - **언제 닫나.** 팀원을 띄운 턴은 첫 답이 `end_turn`으로 끝나도 닫지 않는다. 팀원이 끝나면 대표가 후속 답을 스스로 시작한다. 일하는 팀원, 도는 답, 대표가 시작해 아직 도는 도구, 기다리는 승인이 모두 없고 3초 안에 새 답이 시작하지 않으면 닫는다. 3초는 새 답이나 팀원이 시작할 때만 없애고, 다른 신호로는 늘리지 않는다. 이미 끝난 답의 늦은 신호는 세지 않는다. 첫 답의 응답에 `promptId`가 없어도 그사이 시작한 후속 답을 끝난 것으로 보지 않는다. 답의 시작은 `_x.ai/queue/changed`의 `runningPromptId`나 `session/update`의 `params._meta.promptId`이고, 끝은 `turn_completed`의 `update.prompt_id`다. 후속 답의 시작이 그 팀원의 `subagent_finished`보다 먼저 올 수 있다. 후속 답 하나가 팀원 여럿의 완료를 함께 담을 수 있어 팀원 수만큼 답을 기다리지 않는다. 이어 하면 옛 팀원의 신호가 다시 오므로, 이번 말을 보낸 뒤 시작한 팀원만 센다. 후속 답은 첫 답 뒤에 붙인다. 마지막 후속 답이 `end_turn`이 아니면 그 이유로 끝 판정을 한다. 결과가 빠진 턴을 알리고 완료로 세지 않는 규칙은 §54.10이다.
   - **사용량.** 응답의 `_meta.usage`를 이번 턴 전체 값으로 쓴다. 팀원을 띄운 턴은 닫기 전에 `_x.ai/session/usage`로 다시 읽는다. `inputTokens`에는 캐시가 들어 있으므로 `cachedReadTokens`를 빼고 저장한다. `_meta.totalTokens`는 팀 사용량이 아니라 마지막 문맥 크기다. `usageIsIncomplete`가 있으면 부분값으로 보고, 이미 아는 더 큰 값을 덮지 않는다. 마지막에 쓴 값이 부분값일 때만 진단 기록에 남긴다. 모두 0이거나 값이 없으면 확인하지 못한 것으로 둔다.
   - **재개.** `session/resume`을 쓴다. 대화를 찾지 못하거나, 대화를 만든 샌드박스 값이 달라 CLI가 `sandbox_mismatch`로 거절하면 `session_not_found`로 알리고 기존 재시드 규칙을 따른다. 다른 프로세스가 대화를 쓰고 있으면 새 대화로 바꾸지 않고 실패로 알린다. 대표가 스스로 들어간 계획 모드는 대화에 저장되어 다음 턴의 편집을 모두 막는다. 그래서 연 대화의 `modes.currentModeId`가 `default`가 아니면 `session/set_mode`로 되돌린다.
   - **중단.** 순서는 대기 승인 모두 만료, `session/cancel`, 아직 답하지 않은 요청 `id`마다 `cancelled` 답 1회, 응답 대기(최대 2초), 열린 팀원 항목을 `cancelled`로 닫기, 표준 입력 닫기, 종료 대기(최대 2초), 남은 프로세스 회수다. 첫 응답이 끝난 뒤의 중단은 응답을 기다리지 않는다. 셸은 CLI와 다른 프로세스 그룹에서 돈다. 그래서 CLI를 띄운 직후와 그 뒤 5초마다, 그리고 표준 입력을 닫기 직전에 자식 그룹과 그 구성원(번호와 시작 시각)을 적어 둔다. CLI의 시작 시각은 띄운 직후에 적는다. CLI가 끝나면 적어 둔 그룹이 남았는지만 보고, 그 번호를 다시 쓰는 다른 프로세스의 자식은 적지 않는다. 남은 그룹은 한꺼번에 `TERM`으로 정리하고 2초 뒤 `KILL`을 보낸다. 신호 직전마다 구성원을 다시 읽어, 적어 둔 프로세스가 하나도 없는 그룹에는 보내지 않는다. 마지막으로 적은 뒤 시작했고 CLI가 갑자기 죽은 셸은 찾지 못한다. 회수가 끝난 뒤에 턴을 끝낸다.
@@ -2661,7 +2661,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   - 구버전 앱에는 실제 자동 실행 예약만 `limitResume`으로 노출하고, 알림 예약(`limitNotification`)은 `sessions.limit_reset_notify`를 지원하는 앱에만 보인다. 클라이언트는 두 표지가 모두 `available`일 때만 3선택(직접 계속·알림만·자동 계속)과 이번 예약 취소·변경 전체 UI(`#4740`, `ADR-0008 §3.5` 별도 승인)를 노출한다. 표지가 없거나 `unavailable`인 구형·전환기 서버에서는 `#4730` 안내와 서버가 지원하는 조작만 노출한다. `AFDESK_B_OFF=1`은 Class A 권한 분리·읽기 실패 보류·자동 권한 확대 차단·알림 전용 실행 `0`건 불변식을 끄지 않는다.
 - **일반 대화 완료 알림 분류 표지 (`notifications.turn_completed_category`, `#4741`, §7.6, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `notifications.turn_completed_category`(`CapabilityId::NotificationsTurnCompletedCategory`, `routes: []`, `capabilities.schema` `1` 유지)를 등록해 서버가 독립 영속 키 `notifications.categories.turn_completed` 저장·소비와 기존 `needs_you` 호환 규칙을 지원함을 알린다. 새 라우트나 권한/인증 정책을 추가하지 않으며 기본 상태는 `Available`이다. 구형 서버(`items` 부재)에서는 클라이언트가 이 키를 지원하지 않는 것으로 본다.
 
-### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
+### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].capabilities`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
 서버는 프로바이더 차이를 아래 필드로 보낸다. 클라이언트는 프로바이더 이름이나 모델 이름으로 이 차이를 판단하지 않는다. 필드는 추가만 하며 `capabilities.schema`는 `1`을 유지한다.
 
@@ -2680,6 +2680,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | `providers[].capabilities` | `mcpSse` | 불리언 | CLI가 SSE 방식 MCP 서버에 직접 연결하는지. CLI 자체 설정에 SSE를 쓸 수 있는지 고를 때 본다. 서버가 바꿔 주는 경우(§30.5)는 `false`다 |
 | `providers[].capabilities` | `mcpSseInstalls` | 불리언 | 마켓플레이스에 등록한 SSE 방식 MCP 서버를 턴에 붙일 수 있는지. 직접 연결과 서버가 바꿔 주는 경우(§30.5)가 `true`다 |
 | `providers[].capabilities` | `visualDecision` | `every_model`, `listed_models`, `unsupported` | 화면을 보고 다음 동작을 고를 수 있는 모델의 범위 |
+| `runner.providers[].capabilities` | `approvals` | 불리언 | 실행 중 도구 승인을 물어보고 답을 받을 수 있는지 (`Capabilities::live_tool_approval`에서 도출. `auto_edit_tool_approval`이 `true`여도 `live_tool_approval`이 전제다) |
+| `runner.providers[].capabilities` | `vendorHistory` | 불리언 | CLI 자체 앱 목록에서 이 서버가 시작한 대화를 숨길 수 있는지 (`Capabilities::history_hide`에서 도출. `providers[].capabilities.historyHide`와 같은 원천 필드다) |
 | `runner.providers[].models[]` | `contextWindow` | 토큰 수(정수) | 모델의 문맥 크기. CLI가 보고한 값이 서버 표보다 우선한다 |
 | `runner.providers[].models[]` | `family` | 문자열 | 모델 계열. 프로바이더와 무관하다 |
 | `runner.providers[].models[]` | `visualDecision` | 불리언 | 이 프로바이더에서 이 모델이 화면 판단을 할 수 있는지 |
@@ -3277,7 +3279,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **`agy`의 `phase`와 `KILLED`는 쓰지 않는다.** `phase`만으로 끝을 판단하지 않는다. `phase`는 끝나도 `RUNNING`이고, 리더는 일을 마친 팀원도 `KILLED`로 바꾼다. 마지막 답이 있으면 완료다. 강제로 끝난 뒤에는 `members.json`의 `wake_mode`도 계속 `working`이라 일하는 중이나 끝의 근거로 쓰지 않는다.
 - **종료 이유만으로 성공이라고 하지 않는다.** 팀 명령을 보낸 턴에서 본 팀원이 0명이면 `팀원 없이 끝났어요.`를 보이고 팀 결과로 적지 않는다. `agy`는 팀을 만들지 못해도 `end_turn`을 보낸다.
 - **이어 한 Claude의 첫 신호는 답이 아니다.** 끊긴 팀은 `task_notification`의 `status: stopped`, `reason: unfinished_at_resume`로 온다. 그 작업의 팀원을 `cancelled`로 둔다. 바로 뒤에 `num_turns: 0`이고 사용량이 0인 빈 `result`가 하나 온다. 이것을 새 턴의 답, 사용량, 입력을 닫는 신호로 쓰지 않는다.
-- **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 지금 읽기 전용 턴은 빈 글을 성공으로 돌려준다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3379`).
+- **거절 뒤 답 없이 끝난 턴은 실패다.** 사람이 승인을 거절한 뒤 `agy`가 글 없이 `end_turn`으로 끝나면 `tool_denied`로 실패 처리하고 `명령이 거절되어 멈췄어요.`를 보인다(`#5111`). 서버 규칙이나 승인 시간 초과로 거절된 뒤 글이 없으면 `empty_cli_response`로 실패 처리한다. 두 경우 모두 모델을 다시 부르지 않고, 대화를 이어 갈 세션 표시는 남긴다. 그 턴에 받은 글이 있으면 그 글을 답으로 남기고 완료한다.
 - 리더(`coordinator`)는 팀원 수에 넣지 않는다. `monitor`와 `narrator`는 역할을 적어 카드에 보이고 사용량에 넣되 팀원 수에는 넣지 않는다.
 - 팀이 있을 때만 5초마다 늘어난 부분을 읽는다. 끝나지 않은 줄은 다음에 읽는다. 턴을 닫기 전에 마지막으로 한 번 읽는다.
 - 그 턴의 리더와 명단에 있는 팀원의 기록만 연다. ID의 모양을 검사하고 심볼릭 링크를 따라가지 않는다.
@@ -5186,7 +5188,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `approved_plan`은 시작 자리를 확보하는 트랜잭션 안에서 판정하고, `af start` 직전에 `estop_epoch`를 다시 본다. 다르면 시작 0회다.
 - 승인 하나로 작업 하나를 한 번만 시작한다. `approved → submitting` 전이가 승인을 쓴다. 결과를 모르면 `unknown`이고 스스로 다시 시작하지 않는다. 다시 시작은 사람의 새 조작이다.
 - **거절과 모름을 가른다(#5041).** 아래 둘만 거절이다. 거절이면 `failure_code`와 `failure_detail`을 남기고 `withdrawn`으로 끝내 파일 자리를 놓는다. 화면에는 `failed`(`start_failed`)와 그 이유가 보인다. 그 작업 하나만 닫는다. 그 작업을 기다리는 작업은 닫지 않고 `waiting`(`dependency`)으로 둔다. 기다리는 작업까지 닫는 것은 §54.2의 흐름 거절뿐이다.
-  - `af start`를 부르기 전에 호스트가 멈춘 경우.
+  - `af start`를 부르기 전에 호스트가 멈춘 경우. 단, `project_paused`로 막힌 계획 작업(`parent_session_id IS NOT NULL`이고 부모 세션이 삭제되지 않은 작업)은 `withdrawn` 대신 `approved`로 되돌려 일시 정지를 풀면 감시 루프가 재개한다(#5178).
   - `af start`가 종료 코드 `2`로 끝났고 표준 출력 JSON에 `refused`가 있으며, 보드에 그 작업의 run이 없는 경우.
   - 그 밖의 실패(연결 끊김, 시간 초과, 이유 없는 종료)는 `unknown`이다. 파일 자리를 놓지 않는다. 호스트는 `af` 보드만 다시 읽는다. run이 있으면 그 run을 기록한다. 보드에 그 프로젝트가 있고 run이 없으며 거절 이유를 아는 때만 거절로 바꾼다. run이 있는 작업의 파일 자리를 놓는 쪽이 더 위험하기 때문이다.
 - **작업자가 혼자 일할 권한이 없으면 시작하지 않는다(#5042).** `checks` 작업의 작업자는 사람이 지켜보지 않는 실행이다. 유효 권한(프로젝트 권한, `ownerCap`, `unattendedCap` 가운데 가장 낮은 것)으로 그 프로바이더가 묻지 않고 일할 수 없으면 `af start`는 0회다. 화면에는 §54.4의 `worker_permission`이 보인다. 승인은 쓰지 않은 채 남는다. 사람이 권한을 올리면 같은 작업을 시작한다.
@@ -5415,15 +5417,30 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 **수명.** 턴 하나가 프로세스 하나다. 팀이 끝나고 리더가 답할 때까지 그 턴을 연다. 상한은 기존 60분이다(`server-rs/crates/af-desk-server/src/cli_turn_types.rs:9`).
 
 - 팀원이 하나라도 일하면 턴을 정상 종료로 닫지 않고 작업도 끝난 것으로 보지 않는다.
-- 팀이 일하는 중에 첫 답이 끝나도 턴과 입력을 닫지 않는다(Claude `#4944`, Grok `#4946`). 팀 결과가 빠졌으면 완료로 세지 않고 사용자에게 알린다. 받은 답과 대화의 기억은 남긴다. 알림과 완료 제외는 아직 구현 전이다(`#5062`). Grok의 닫는 조건은 `#4946`이 적는다. `agy`와 Codex는 팀이 끝나야 요청이 끝난다.
+- 팀이 일하는 중에 첫 답이 끝나도 턴과 입력을 닫지 않는다(Claude `#4944`, Grok `#4946`). 팀 결과가 빠졌으면 작업의 완료로 세지 않고 사용자에게 알린다(아래 "빠진 결과"). Grok의 닫는 조건은 `#4946`이 적는다. `agy`와 Codex는 팀이 끝나야 요청이 끝난다.
 - Claude의 닫는 조건(`#4944`): `background_tasks_changed`의 `tasks`나 `waiting_task_ids`에 팀원이 있거나 리더가 답하는 중이면 닫지 않는다. 팀원이 끝나면 리더가 **후속 답**을 스스로 시작한다. 시작 신호는 `system/init`이다.
   - 끝난 실행은 `result`의 `origin.runId`로 지운다. 모두 지워지면 그 `result`에서 닫는다. 남은 것이 있으면 후속 답을 3초 더 기다렸다가 닫는다. 그사이 답이 시작하면 기다림을 없애고, 다른 신호로는 늘리지 않는다. 후속 답 하나가 팀원 여럿의 결과를 함께 다룰 수 있으므로 3초가 지난 것만으로 결과가 빠졌다고 보지 않는다.
-  - 팀원이 끝난 뒤에 끝난 후속 답이 하나도 없으면 결과가 빠진 것이다. 이때 `팀 결과가 빠졌을 수 있어요`로 알리는 일은 `#5062`가 맡는다.
+  - 팀원이 끝난 뒤에 끝난 후속 답이 하나도 없으면 결과가 빠진 것이다. 알리는 방법은 아래 "빠진 결과"다.
+  - 리더가 시작한 도구가 아직 돌면 `result`가 왔어도 닫지 않는다. 그 도구가 끝나면 리더가 결과를 다룰 수 있게 3초를 더 기다린다. 팀원의 도구와 팀이 없는 턴은 세지 않는다.
   - 끊긴 팀을 이어 한 대화에서는 빈 `result`가 먼저 온다(`num_turns: 0`, `origin.kind: task-notification`). 답이나 닫는 신호로 쓰지 않는다.
-- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3773`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3639`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`). Claude는 그전에 받은 마지막 답을 대화와 다음 턴에 넘겨줄 기록에 남긴다. Grok은 그전에 받은 답을 이어 붙여 같은 기록에 남긴다. `resume_token`은 전처럼 지운다.
+- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3784`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3656`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`). Claude는 그전에 받은 마지막 답을 대화와 다음 턴에 넘겨줄 기록에 남긴다. Grok은 그전에 받은 답을 이어 붙여 같은 기록에 남긴다. `resume_token`은 전처럼 지운다.
   - Claude 쉬는 팀원 조기 표시·정지 보존(`#4999`): 리더 답이 도착했고 승인·중단 대기가 없으며 `waiting_task_ids`의 쉬는 팀원만 남으면 20초(`IDLE_TEAM_ANSWER_FLUSH_DELAY`)에 턴·프로세스·입력을 닫지 않고 답을 먼저 저장·실시간 전파(`unfinished-answer:{turn_id}`)한다. 반복 `Bash`/`Monitor` 출력으로 이 시한을 늘리지 않는다. 정상 완료와 후속 조기 저장·정지·600초 시간 초과 갱신 시에도 같은 `id`의 `position`과 `created_at`(및 `updated_at`)을 새 값으로 제자리 갱신해 중복 없이 후속 도구 카드 아래에 배치하며, 같은 턴 마지막 일반 항목(`unfinished-answer:`·`interrupted-files:` 제외)보다 뒤에 이미 비-대기열(`status <> 'queued'`) 후속 턴 항목이 있으면 그 첫 항목 앞으로 제한해(후속 항목 `position`을 `+1` 밀어) `whenBusy=queue` 대기 메시지·드롭된 대기 턴과 무관하게 도구 아래에 배치하고 다음 턴 `prior_conversation_messages`에서 빠지지 않게 한다. 정지(`/interrupt`) 시에도 프로세스 종료 대기와 별도로 마지막 리더 답을 저장·전파하고 다음 턴 `prior_conversation_messages`에 유지한다. `ambient: true` 작업은 팀원으로 세지 않고 후속 이벤트에서 필드가 생략돼도 같은 ID를 제외한다.
 - 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 이어 한다(§54.7).
-- Grok의 닫는 조건은 §26.7 "언제 닫나"다(`#4946`). 결과가 빠졌을 때 알리고 완료에서 빼는 일은 `#5062`가 맡는다. 그전에는 말없이 닫으므로 `TT1`을 다 지키지 못한다.
+- Grok의 닫는 조건은 §26.7 "언제 닫나"다(`#4946`).
+- **빠진 결과(`#5062`).** 제공자마다 신호만 읽고 판정은 한 곳(`providers/team_results.rs`)에서 한다.
+  - 팀원마다 상태를 하나 둔다. 시작하면 `Pending`, 끝나면 `Processing`, 그 뒤에 후속 답이 끝나면 `Settled`, 도중에 취소되면 `Stopped`다. 턴이 닫힐 때 `Pending`이나 `Processing`이 남으면 결과가 빠진 것이다.
+  - 첫 답은 후속 답이 아니다. 후속 답 하나는 그때까지 끝난 팀원을 모두 `Settled`로 바꾼다. 팀원 수와 답의 수를 비교하지 않는다. Claude의 `result`가 `origin.runId`로 가리킨 팀원은 쉬는 중이어도 `Settled`다.
+  - Grok의 첫 답은 `session/prompt`의 응답이나 첫 `turn_completed`로 닫힌다. 닫힌 뒤에 본 `promptId`를 첫 답의 것으로 삼지 않는다. 이름 없이 응답이 먼저 오면, 그 뒤 처음 오는 모르는 `turn_completed`를 첫 답의 것으로 본다.
+  - Grok의 팀원이 띄운 하위 팀원은 따로 세지 않는다. 그 결과는 띄운 팀원이 받는다. 대표의 `spawn_subagent` 도구와도 묶지 않는다.
+  - `Settled`인 팀원이 다시 깨어났다 끝나도 `Settled`로 둔다. 취소된 팀원은 받은 결과로도 빠진 결과로도 세지 않는다. 취소 신호 없이 사라진 팀원은 빠진 것으로 본다.
+  - Grok 대표의 `spawn_subagent` 도구가 도는 동안 그 팀원이 끝나면 대표가 도구의 답으로 결과를 받은 것으로 본다. 실제 CLI의 이 순서는 `[미확인]`이다.
+  - 턴은 `completed`로 닫고 받은 답과 `resume_token`을 남긴다. 같은 트랜잭션에서 답 아래에 `notice` 항목을 하나 적는다. 이벤트도 답, 알림, `agent.turn.completed` 순서로 보낸다. `code`는 `team_result_missing`, `level`은 `warning`, 글은 `팀 결과가 빠졌을 수 있어요`다. `data`에는 `usageComplete`와 `totalTokens`(모르면 `null`)를 넣는다.
+  - 사용량이 정확하지 않으면 `usageComplete: false`이고, 값을 알면 글에 `사용량은 약 N토큰이에요.`를 붙인다. Claude는 늘 정확하지 않은 것으로 본다. Grok은 닫기 전에 다시 읽은 값이 부분값이거나 읽지 못했을 때다.
+  - PM 작업이면 그 턴에서 연 `result`·`send` 요청을 같은 트랜잭션에서 거두고 INBOX 행도 닫는다(`resolution.kind`는 `team_result_missing`). 작업은 `needs_review`와 `no_result`가 되고, 말을 걸거나 `이어서`를 눌러 결과를 다시 받는다.
+  - 팀원을 띄운 턴이 실패하거나 중단돼도(시간 초과, 멈춤, 서버 재시작, 보관) 그 턴에서 연 `result`·`send` 요청을 같은 트랜잭션에서 거둔다. 팀원이 이미 끝났어도 턴이 끝까지 답하지 못했으므로 거둔다. 이때는 오류나 중단 표시가 있으므로 알림을 더하지 않고, 작업은 `failed`/`turn_failed`나 `paused`/`turn_interrupted`다. 팀이 없던 턴의 요청은 남긴다.
+  - 요청은 자기를 연 턴을 `turnId`로 기억한다. 거두기와 아래 `409`는 그 턴만 본다. 같은 대화에서 뒤이어 도는 턴의 팀은 앞 턴의 요청을 막거나 거두지 않는다. `turnId`가 없는 옛 요청은 거두지도 막지도 않는다.
+  - 팀원을 띄운 턴이 아직 돌면 그 턴에서 연 `result`·`send` 요청의 승인과 선택은 `409 team_still_working`이다. 거절과 고칠 점은 받는다. 요청은 열린 채 남는다.
+  - 봇 대화와 방의 턴에는 이 알림을 적지 않는다.
 
 **말 걸기.** PM 대화는 팀이 도는 작업 세션과 따로다. 그래서 PM은 팀이 도는 동안에도 보드를 읽고 바로 답한다. 팀에게 직접 말하려면 작업 세션에 쓴다. 줄 서기, `지금 전하기`, `지금 보내기`는 §7.4다.
 
@@ -5513,7 +5530,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 사용자가 아닌 출처로 깨어난 턴은 읽고 말하기만 한다.
 
-**모델.** 턴과 항목, 말 넣기, 상한, 깨우기는 `pm_work_tasks_model`의 `TT1`~`TT17`·`WK1`~`WK5`, 재시작은 같은 모델의 `RR1`~`RR10`·`RF1`~`RF5`, 멈춤은 `abort_model`의 `TS1`~`TS5`가 검사한다. Grok ACP와 Codex `app-server`의 전송, 승인을 함께 받으며 바뀌는 취소 순서는 각 PR이 `abort_model`을 먼저 고친다. 부류와 지울 조건은 ADR-0041 §7.4다.
+**모델.** 턴과 항목, 말 넣기, 상한, 깨우기는 `pm_work_tasks_model`의 `TT1`~`TT19`·`RQ1`~`RQ3`·`WK1`~`WK5`, 재시작은 같은 모델의 `RR1`~`RR10`·`RF1`~`RF5`, 멈춤은 `abort_model`의 `TS1`~`TS5`가 검사한다. Grok ACP와 Codex `app-server`의 전송, 승인을 함께 받으며 바뀌는 취소 순서는 각 PR이 `abort_model`을 먼저 고친다. 부류와 지울 조건은 ADR-0041 §7.4다.
 
 ## 55. 일반 Desk 대화 삭제 (`#2977`)
 
@@ -6760,3 +6777,17 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 |---|---|---|---|
 | 1 | 비밀 값 요청 계약(11번)에 전송 기한의 네 종류와 카드 수명 계산을 더했다. Codex와 Claude Code에는 630초를 설정한다. 상태 값, 오류 코드, `timeoutMs` 범위는 바뀌지 않는다. | CLI가 먼저 끊으면 답을 받을 곳이 없는 카드가 남았다. | `af-desk-providers`, `af-desk-sessions`, `af-desk-server` |
 | 2 | 연결이 끝나면 카드를 즉시 `cancelled`로 닫는다. `closeReason`에 `transport_closed`를 더했다. 재합류는 처음 만료 시각을 지킨다. | 끊긴 뒤의 저장을 막고, 다시 부를 때마다 만료가 늘어나는 것을 막는다. | 1과 같다. 원장과 중단 절차는 바뀌지 않는다. |
+
+### 2027-01-02 · `agy` 승인 거절 뒤 글 없이 끝난 턴 (#5111)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §33.3의 거절 줄에 오류 코드와 이어 하기를 적었다. 사람이 거절한 뒤 글 없는 `end_turn`은 `tool_denied` 실패다. | 서버가 안내 글을 답으로 적고 완료로 끝내서 계약과 달랐다. | `af-desk-server`(`af-desk-providers`, `af-desk-routes`) |
+
+### 2027-01-02 · 팀 결과가 빠진 채 끝난 턴 (#5062)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §54.10에 "빠진 결과"를 더했다. 팀원마다 상태를 두고, 남은 것이 있으면 `team_result_missing` 알림을 적고 그 턴의 결과 요청을 거둔다. §26.7은 대표의 도구가 도는 동안 닫지 않는다고 고쳤다. | 팀 결과 없이 닫힌 턴을 알리지 않았고, 먼저 낸 결과를 승인하면 작업이 완료됐다. | `af-desk-providers`, `af-desk-sessions`, `af-desk-db`, `af-desk-db-sessions`, `app/apps/web` |
+| 2 | §54.10에 `409 team_still_working`을 더했다. 기존 오류 코드의 뜻은 그대로다. | 팀이 도는 동안 승인하면 결과가 빠진 것을 알기 전에 완료된다. | `af-desk-db-sessions` |
+| 3 | §54.10의 작업 요청에 자기를 연 턴(`turnId`)을 더했다. `request_json` 안의 값이라 DB 구조는 바뀌지 않는다. 팀을 띄운 턴이 실패하거나 중단돼도 그 턴의 요청을 거둔다. | 시각으로 짐작하면 줄 선 다음 턴이 앞 턴의 정상 요청을 건드렸다. 시간 초과로 끝난 턴의 요청은 승인하면 완료됐다. | `af-desk-db-sessions`, `af-desk-db` |
