@@ -314,20 +314,60 @@ fn accepts_gpui_wrapper_ids_and_matches_rust_collector() {
     assert_eq!(script_ignored, expected);
     assert_eq!(rust_ignored, expected);
 
+    let absent = [
+        "test-fn-close",
+        "raw-close",
+        "array-close",
+        "all-close",
+        "any-close",
+        "tokio-close",
+        "gpui-close",
+        "text-close",
+        "inner-close",
+        "method-close",
+    ];
+    let ids = [
+        absent.as_slice(),
+        &["production-close", "field-close", "arg-close", "arm-close"],
+    ]
+    .concat();
     let (missing, _) = gpui_violations(
         r##"
 #[cfg(test)]
 fn example() { render_modal_close_button("test-fn-close", "x", palette, cb); }
 const EXAMPLE: &str = r#"render_modal_close_button("raw-close", "x", palette, cb)"#;
+#[cfg(test)]
+fn with_array(value: [u8; 4]) { render_modal_close_button("array-close", "x", palette, cb); }
+#[cfg(all(test, target_os = "macos"))]
+fn only_test() { render_modal_close_button("all-close", "x", palette, cb); }
+#[cfg(any(test, feature = "test-support"))]
+fn helpers() { render_modal_close_button("any-close", "x", palette, cb); }
+#[tokio::test]
+async fn worker() { render_modal_close_button("tokio-close", "x", palette, cb); }
+#[gpui::test]
+fn ui() { render_modal_close_button("gpui-close", "x", palette, cb); }
+mod hidden {
+    #![cfg(test)]
+    fn demo() { render_modal_close_button("inner-close", "x", palette, cb); }
+}
+#[cfg(not(test))]
+fn prod(#[cfg(test)] debug: bool) {
+    other.render_modal_close_button("method-close", "x", palette, cb);
+    let _ = stringify!(render_modal_close_button("text-close", "x", palette, cb));
+    render_modal_close_button("production-close", "x", palette, cb);
+    let _ = Controls { #[cfg(test)] debug: true, close: render_modal_close_button("field-close", "x", palette, cb) };
+    div().child(#[cfg(test)] div()).child(render_modal_close_button("arg-close", "x", palette, cb));
+    match enabled {
+        #[cfg(test)] true => (),
+        _ => { render_modal_close_button("arm-close", "x", palette, cb); }
+    }
+}
 "##,
-        &["test-fn-close", "raw-close"],
+        &ids,
     );
     assert_eq!(
         missing,
-        [
-            "cited selector gpui-id:test-fn-close not found in repository sources",
-            "cited selector gpui-id:raw-close not found in repository sources",
-        ]
+        absent.map(|id| format!("cited selector gpui-id:{id} not found in repository sources"))
     );
 }
 
@@ -335,12 +375,23 @@ const EXAMPLE: &str = r#"render_modal_close_button("raw-close", "x", palette, cb
 fn reports_renamed_gpui_wrapper_ids_in_both_checkers() {
     let renamed = GPUI_WRAPPER_SRC
         .replace("wrapper-tab-id", "wrapper-tab-renamed")
-        .replace("wrapper-sidebar-id", "wrapper-sidebar-renamed");
+        .replace("wrapper-sidebar-id", "wrapper-sidebar-renamed")
+        .replace("wrapper-close-id", "wrapper-close-renamed");
     let (script_missing, rust_missing) = gpui_violations(&renamed, &GPUI_VALID_IDS);
     let expected = vec![
         "cited selector gpui-id:wrapper-tab-id not found in repository sources".to_string(),
         "cited selector gpui-id:wrapper-sidebar-id not found in repository sources".to_string(),
+        "cited selector gpui-id:wrapper-close-id not found in repository sources".to_string(),
     ];
     assert_eq!(script_missing, expected);
     assert_eq!(rust_missing, expected);
+
+    let removed = GPUI_WRAPPER_SRC
+        .lines()
+        .filter(|line| !line.contains("wrapper-close-id"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (script_missing, rust_missing) = gpui_violations(&removed, &["wrapper-close-id"]);
+    assert_eq!(script_missing, &expected[2..]);
+    assert_eq!(rust_missing, &expected[2..]);
 }

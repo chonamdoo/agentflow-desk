@@ -577,22 +577,23 @@ def extract_second_quoted_arg_after_ident(text: str, fn_name: str, allowed: set)
 
 
 def modal_close_ids(src: str) -> set:
-    if "render_modal_close_button" not in src:
+    helper = "render_modal_close_button"
+    if helper not in src:
         return set()
-    tokens = re.compile(
-        r'(?P<test>#\s*\[\s*(?:test|cfg\s*\(\s*test\s*\))\s*\])'
-        r'|//[^\n]*|/\*|(?:[bc]?r)(?P<hash>#{0,255})".*?"(?P=hash)'
-        r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\''
-        r'|(?P<call>\brender_modal_close_button\s*\(\s*"(?P<id>[A-Za-z0-9_.:-]+)"\s*,)'
-        r'|[{};]',
+    lex = re.compile(
+        r'//[^\n]*|/\*|[bc]?r(?P<hash>#{0,255})".*?"(?P=hash)'
+        r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'|\w+|\S',
         re.DOTALL,
     )
-    ids = set()
-    test_depth = None
+    root = []
+    stack = [root]
     pos = 0
-    while token := tokens.search(src, pos):
+    while token := lex.search(src, pos):
         pos = token.end()
-        if token[0] == "/*":
+        word = token[0]
+        if word.startswith("//"):
+            continue
+        if word == "/*":
             depth = 1
             for mark in re.compile(r'/\*|\*/').finditer(src, pos):
                 depth += 1 if mark[0] == "/*" else -1
@@ -601,18 +602,75 @@ def modal_close_ids(src: str) -> set:
                     break
             if depth:
                 break
-            continue
-        if test_depth is not None:
-            if token[0] == "{":
-                test_depth += 1
-            elif token[0] == "}":
-                test_depth = test_depth - 1 if test_depth > 1 else None
-            elif token[0] == ";" and test_depth == 0:
-                test_depth = None
-        elif token["test"]:
-            test_depth = 0
-        elif token["call"]:
-            ids.add(token["id"])
+        elif word in ("(", "[", "{"):
+            group = []
+            stack[-1].append((word, group))
+            stack.append(group)
+        elif word in (")", "]", "}"):
+            if len(stack) > 1:
+                stack.pop()
+        else:
+            stack[-1].append(word)
+
+    def cfg(parts):
+        if parts == ["test"] or parts == ["feature", "=", '"test-support"']:
+            return False
+        if len(parts) != 2 or parts[1][0] != "(":
+            return None
+        terms = [[]]
+        for part in parts[1][1]:
+            if part == ",":
+                terms.append([])
+            else:
+                terms[-1].append(part)
+        values = [cfg(term) for term in terms if term]
+        if parts[0] == "not" and len(values) == 1 and values[0] is not None:
+            return not values[0]
+        if parts[0] == "all":
+            return False if False in values else None if None in values else True
+        if parts[0] == "any":
+            return True if True in values else None if None in values else False
+        return None
+
+    def test_only(attr):
+        if len(attr) == 2 and attr[0] == "cfg" and attr[1][0] == "(":
+            return cfg(attr[1][1]) is False
+        path = attr[:-1] if attr and attr[-1][0] == "(" else attr
+        return path == ["test"] or path[-3:] == [":", ":", "test"]
+
+    ids = set()
+    def visit(items):
+        skip = False
+        body = False
+        for i, item in enumerate(items):
+            prev = items[max(0, i - 3):i]
+            if item[0] == "[" and (prev[-1:] == ["#"] or prev[-2:] == ["#", "!"]):
+                if test_only(item[1]):
+                    if prev[-1] == "!":
+                        return
+                    skip = True
+                continue
+            if skip:
+                if item in ("fn", "impl", "struct", "enum", "trait", "mod"):
+                    body = True
+                if item[0] == "{" or item == ";" or (item == "," and not body):
+                    skip = body = False
+                continue
+            if not isinstance(item, tuple):
+                continue
+            if prev[-2:-1] in (["stringify"], ["quote"], ["quote_spanned"]) and prev[-1:] == ["!"]:
+                continue
+            if prev[:2] == ["macro_rules", "!"]:
+                continue
+            group, args = item
+            if group == "(" and prev[-1:] == [helper] and prev[-2:-1] != ["."]:
+                if len(args) >= 2 and args[1] == "," and isinstance(args[0], str) and args[0].startswith('"'):
+                    selector = parse_quoted_selector(args[0])
+                    if selector:
+                        ids.add(selector)
+            visit(args)
+
+    visit(root)
     return ids
 
 
