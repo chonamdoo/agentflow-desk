@@ -5346,7 +5346,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 | | 전체를 얻는 곳 | 입력 칸 | 생각 토큰 | 맞추는 방법 |
 |---|---|---|---|---|
-| `agy` | `result.usage`(리더만)에 팀원 `transcript.jsonl`을 더함 | 캐시가 없음 | 출력 안 | 생각 토큰을 더하지 않는다. 지금은 더해서 두 번 센다(`server-rs/crates/af-policy/src/providers.rs:266`) |
+| `agy` | `result.usage`(리더만)에 팀원 `transcript.jsonl`을 더함 | 캐시가 없음 | 출력 안 | 생각 토큰을 더하지 않는다(`server-rs/crates/af-policy/src/providers.rs:266`, `#4953`) |
 | Claude | 답마다 오는 `model_usage_since_last_result`를 더함(`#4944`) | 캐시가 없음 | 출력 안 | CLI가 차이를 보내므로 앞 값을 빼지 않는다 |
 | Codex | 리더와 팀원의 `token_count`를 더함. `app-server`는 스레드별 누적 | 캐시가 들어 있음 | 출력 안 | 입력에서 캐시를 뺀다. 누적값의 차이는 DB에서 한 번만 낸다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:335`) |
 | Grok ACP | `_meta.usage`. `usageIsIncomplete`면 `usageComplete: false`로 보인다 | 캐시가 들어 있음 | `[미확인]` | 입력에서 `cachedReadTokens`를 뺀다 |
