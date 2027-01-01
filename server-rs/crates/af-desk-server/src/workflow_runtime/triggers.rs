@@ -26,7 +26,6 @@ pub struct WorkflowTriggerEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowEventCursor {
     Uninitialized {
-        subscribed_at_ms: i64,
         subscribed_at_ts: String,
         earliest_live_seq: Option<i64>,
     },
@@ -51,15 +50,10 @@ impl WorkflowTriggerCursors {
         Self::default()
     }
 
-    pub fn from_boot_capture(
-        initial_seq: Option<i64>,
-        subscribed_at_ms: i64,
-        subscribed_at_ts: String,
-    ) -> Self {
+    pub fn from_boot_capture(initial_seq: Option<i64>, subscribed_at_ts: String) -> Self {
         let event_cursor = match initial_seq {
-            Some(seq) => WorkflowEventCursor::Synced(seq),
+            Some(seq) => WorkflowEventCursor::NeedsReplay(seq),
             None => WorkflowEventCursor::Uninitialized {
-                subscribed_at_ms,
                 subscribed_at_ts,
                 earliest_live_seq: None,
             },
@@ -520,19 +514,13 @@ pub async fn evaluate_workflow_schedule_triggers(
 
 const WORKFLOW_EVENT_REPLAY_BATCH_SIZE: i64 = 200;
 
-fn load_event_seq_floor_since(
-    db: &DeskDb,
-    subscribed_at_ms: i64,
-    subscribed_at_ts: &str,
-) -> Result<i64, DbError> {
+fn load_event_seq_floor_since(db: &DeskDb, subscribed_at_ts: &str) -> Result<i64, DbError> {
     db.with_conn(|conn| {
         let floor_seq: i64 = conn.query_row(
             "SELECT COALESCE(MIN(seq) - 1, (SELECT COALESCE(MAX(seq), 0) FROM events)) \
              FROM events \
-             WHERE (typeof(ts) = 'integer' AND ts >= ?1) \
-                OR (typeof(ts) = 'text' AND length(ts) > 0 AND ts NOT GLOB '*[^0-9]*' AND CAST(ts AS INTEGER) >= ?1) \
-                OR (typeof(ts) = 'text' AND ts GLOB '*[^0-9]*' AND ts >= ?2)",
-            af_desk_db::rusqlite::params![subscribed_at_ms, subscribed_at_ts],
+             WHERE ts >= ?1",
+            [subscribed_at_ts],
             |row| row.get(0),
         )?;
         Ok(floor_seq)
@@ -543,23 +531,18 @@ pub(crate) async fn ensure_workflow_event_cursor_initialized(
     db: &Arc<DeskDb>,
     cursors: &mut WorkflowTriggerCursors,
 ) -> Result<i64, DbError> {
-    let (subscribed_at_ms, subscribed_at_ts, earliest_live_seq) = match &cursors.event_cursor {
+    let (subscribed_at_ts, earliest_live_seq) = match &cursors.event_cursor {
         WorkflowEventCursor::Synced(seq) | WorkflowEventCursor::NeedsReplay(seq) => {
             return Ok(*seq);
         }
         WorkflowEventCursor::Uninitialized {
-            subscribed_at_ms,
             subscribed_at_ts,
             earliest_live_seq,
-        } => (
-            *subscribed_at_ms,
-            subscribed_at_ts.clone(),
-            *earliest_live_seq,
-        ),
+        } => (subscribed_at_ts.clone(), *earliest_live_seq),
     };
     let db_floor = Arc::clone(db);
     let floor_seq = run_db(&db_floor, move |d| {
-        load_event_seq_floor_since(d, subscribed_at_ms, &subscribed_at_ts)
+        load_event_seq_floor_since(d, &subscribed_at_ts)
     })
     .await?;
     let init_seq = earliest_live_seq.map_or(floor_seq, |seq| floor_seq.min(seq - 1));

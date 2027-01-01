@@ -5578,6 +5578,9 @@ fn create_event_workflow_on_db(db: &DeskDb, bot_name: &str) -> (String, i64) {
 }
 
 fn insert_db_event(db: &DeskDb, event_type: &str, payload: &Value, ts: i64) -> i64 {
+    let ts = chrono::DateTime::from_timestamp_millis(ts)
+        .expect("event timestamp")
+        .to_rfc3339();
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, ?1, ?2, ?3)",
@@ -6150,7 +6153,6 @@ async fn workflow_event_claim_db_error_retries_keeps_other_wf_and_skips_rejected
     let base_ts = created_a.max(created_b);
     let mut cursors = af_desk_server::workflow_runtime::WorkflowTriggerCursors::from_boot_capture(
         Some(db.head_seq().expect("head")),
-        base_ts,
         String::new(),
     );
 

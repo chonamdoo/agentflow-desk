@@ -968,14 +968,12 @@ fn capture_workflow_cursor_and_subscribe(
     crate::workflow_runtime::triggers::WorkflowTriggerCursors,
     tokio::sync::broadcast::Receiver<crate::event_hub::RealtimeEvent>,
 ) {
-    let subscribed_at_ms = now_millis();
     let subscribed_at_ts = chrono::Utc::now().to_rfc3339();
     let initial_seq = db.head_seq().ok();
     let event_rx = realtime.subscribe();
     (
         crate::workflow_runtime::triggers::WorkflowTriggerCursors::from_boot_capture(
             initial_seq,
-            subscribed_at_ms,
             subscribed_at_ts,
         ),
         event_rx,
@@ -1403,9 +1401,9 @@ mod tests {
         let mut cursors =
             crate::workflow_runtime::triggers::WorkflowTriggerCursors::from_boot_capture(
                 Some(10),
-                0,
                 String::new(),
             );
+        cursors.event_cursor = crate::workflow_runtime::triggers::WorkflowEventCursor::Synced(10);
 
         let block_reads = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let block_c = Arc::clone(&block_reads);
@@ -1479,23 +1477,22 @@ mod tests {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
         );
-        let base_ms = now_millis();
-        let base_ts = chrono::Utc::now().to_rfc3339();
+        let boot = chrono::Utc::now();
+        let preboot_ts = (boot - chrono::Duration::seconds(60)).to_rfc3339();
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'preboot', '{}', ?1)",
-                [base_ms - 60_000],
-            )?;
-            conn.execute(
-                "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'afterboot', '{}', ?1)",
-                [base_ms + 1_000],
+                [preboot_ts],
             )?;
             Ok(())
         })
-        .expect("insert events");
+        .expect("insert preboot event");
+        db.append_event(None, "afterboot", &json!({}))
+            .expect("append afterboot event");
         let mut cursors =
             crate::workflow_runtime::triggers::WorkflowTriggerCursors::from_boot_capture(
-                None, base_ms, base_ts,
+                None,
+                boot.to_rfc3339(),
             );
         assert_eq!(cursors.last_event_seq(), None);
         let init_seq = crate::workflow_runtime::triggers::ensure_workflow_event_cursor_initialized(
