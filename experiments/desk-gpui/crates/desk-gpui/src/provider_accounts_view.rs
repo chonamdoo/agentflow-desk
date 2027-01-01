@@ -1196,6 +1196,7 @@ impl ProviderAccountsViewState {
         self.error_message.is_some()
             || self.login_command.is_some()
             || self.probing_account_id.is_some()
+            || self.pending_impact.is_some()
     }
 
     pub fn sync_from_snapshot(&mut self, snap: &Snapshot) {
@@ -4498,7 +4499,24 @@ mod tests {
         state.error_message = None;
         state.probing_account_id = Some("probe".into());
         assert!(state.show_accounts());
+        state.pending_impact = Some(AccountImpactDialogState {
+            request: 2,
+            account_id: "selected".into(),
+            mode: AccountImpactActionMode::Disconnect,
+            loading: true,
+            submitting: false,
+            impact: None,
+            error: None,
+        });
         state.probing_account_id = None;
+        assert!(state.show_accounts());
+        state.pending_impact.as_mut().unwrap().loading = false;
+        assert!(state.show_accounts());
+        state.pending_impact.as_mut().unwrap().submitting = true;
+        assert!(state.show_accounts());
+        assert!(state.finish_impact(2, &Err("connection lost".into())));
+        assert!(state.show_accounts());
+        state.pending_impact = None;
         assert!(!state.show_accounts());
         state.accounts_collapsed = false;
         assert!(state.show_accounts());

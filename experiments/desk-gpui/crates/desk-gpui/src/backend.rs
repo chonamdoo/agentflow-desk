@@ -8028,10 +8028,16 @@ impl BackendController {
     }
 
     pub fn probe_provider_account(&self, generation: u64, account_id: String) -> bool {
-        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action)
-        else {
-            return false;
-        };
+        self.start_provider_account_probe(generation, account_id)
+            .is_some()
+    }
+
+    pub(crate) fn start_provider_account_probe(
+        &self,
+        generation: u64,
+        account_id: String,
+    ) -> Option<u64> {
+        let (request, client) = self.quota_request(generation, &self.quota_requests.action)?;
         let tx = self.ui_tx.clone();
         let _ = tx.try_send(BackendMsg::ProviderAccountProbeStarted(
             generation,
@@ -8051,7 +8057,7 @@ impl BackendController {
                 ))
                 .await;
         });
-        true
+        Some(request)
     }
 
     #[cfg(feature = "test-support")]

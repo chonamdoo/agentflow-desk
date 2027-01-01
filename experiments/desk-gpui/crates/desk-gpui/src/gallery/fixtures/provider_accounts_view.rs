@@ -14,7 +14,8 @@ use gpui::{IntoElement, ParentElement, ScrollHandle, Styled, div, px};
 use super::{centered_scroll, gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::provider_accounts_view::{
-    ProviderAccountsViewState, StatusBarQuotaMeter, render_provider_accounts_settings_with_search,
+    AccountImpactActionMode, AccountImpactDialogState, ProviderAccountsViewState,
+    StatusBarQuotaMeter, render_provider_accounts_settings_with_search,
 };
 use crate::theme::ThemePalette;
 use crate::ui_components::nara::NaraDisplayLang;
@@ -30,6 +31,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "empty", Empty, empty, || sv(&["등록된 프로바이더 계정이 없습니다."]), None;
     "dense", Dense, dense, || sv(&["Claude 업무", "AGY 보조", "Codex CLI"]), None;
     "error", Blocked, error, || sv(&["계정 목록을 불러오지 못했습니다."]), None;
+    "disconnect-error", Blocked, disconnect_error, || sv(&["이 앱에서 계정 연결을 해제할까요?", "영향 범위를 다시 확인해 주세요.", "취소"]), None;
     "auth-expired", Blocked, auth_expired, || sv(&["재로그인 필요", "다시 로그인"]), None;
     "long-text", LongText, long_text, || sv(&["매우긴프로바이더계정별칭-사내호환게이트웨이운영자용-01"]), None;
     "subscription-rail", Dense, subscription_rail, || sv(&["73%", "0%", "—"]), None;
@@ -40,8 +42,8 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "billing-inactive-off", Typical, billing_inactive_off, || sv(&["결제 중단", "결제 중단 · 자동 전환 꺼짐 · 다른 계정을 직접 선택하세요", "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다"]), None;
 );
 
-fn typical(fx: &mut FixtureCx) -> GalleryView {
-    let state = ProviderAccountsViewState {
+fn typical_state() -> ProviderAccountsViewState {
+    ProviderAccountsViewState {
         registry: sample_registry(),
         installed_providers: installed(),
         accounts: vec![
@@ -64,6 +66,26 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         ],
         windows: vec![rate_win("claude", Some("a1"), "Claude 업무", 32.0)],
         ..Default::default()
+    }
+}
+
+fn typical(fx: &mut FixtureCx) -> GalleryView {
+    view_from_state(fx, typical_state(), "")
+}
+
+fn disconnect_error(fx: &mut FixtureCx) -> GalleryView {
+    let state = ProviderAccountsViewState {
+        accounts_collapsed: true,
+        pending_impact: Some(AccountImpactDialogState {
+            request: 2,
+            account_id: "a1".into(),
+            mode: AccountImpactActionMode::Disconnect,
+            loading: false,
+            submitting: false,
+            impact: None,
+            error: Some("영향 범위를 다시 확인해 주세요.".into()),
+        }),
+        ..typical_state()
     };
     view_from_state(fx, state, "")
 }
