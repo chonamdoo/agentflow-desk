@@ -232,6 +232,8 @@ class SessionToolApprovalLiveTest {
         openConversation()
         listOf(
             Triple("expired", null, "expired") to "답할 시간이 지나 Edit 요청이 자동으로 거절됐어요.",
+            Triple("expired", null, "provider_timeout") to "기다리는 시간이 지나 CLI가 Edit 요청을 취소했어요.",
+            Triple("expired", null, "tool_ended") to "도구가 먼저 끝나 Edit 요청에 답할 필요가 없어졌어요.",
             Triple("expired", null, "turn_cancelled") to "작업이 멈춰 Edit 요청이 취소됐어요.",
             Triple("approved", "approve", null) to "다른 기기에서 Edit 실행을 승인했어요.",
             Triple("denied", "deny", null) to "다른 기기에서 Edit 실행을 거절했어요.",

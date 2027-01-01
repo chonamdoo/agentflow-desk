@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use af_desk_db::SessionRecord;
 pub use af_protocol::ProviderAccountCapabilities;
@@ -100,6 +101,12 @@ macro_rules! supported_providers {
             pub fn skill_transport(self) -> SkillTransport {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+                }
+            }
+
+            pub const fn teammate_approval_limit(self) -> Option<Duration> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TEAMMATE_APPROVAL_LIMIT),+
                 }
             }
 
@@ -2292,6 +2299,7 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
+    const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = None;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = false;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
     const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =

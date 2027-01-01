@@ -411,6 +411,7 @@ impl ToolApprovals {
                 let unblocked = blocked.is_none() && stop_reason.is_none();
                 ToolApprovalCard {
                     item,
+                    expires_at: Some(record.expires_at.clone()),
                     can_approve: unblocked && !preview_state.is_truncated(),
                     can_reject: blocked.is_none(),
                     notice: blocked
@@ -493,6 +494,7 @@ impl BodyPreviewState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolApprovalCard {
     pub item: InboxItemView,
+    pub expires_at: Option<String>,
     pub can_approve: bool,
     pub can_reject: bool,
     pub notice: Option<&'static str>,
@@ -504,12 +506,22 @@ impl ToolApprovalCard {
     pub fn from_inbox(item: InboxItemView, notice: Option<&'static str>) -> Self {
         Self {
             item,
+            expires_at: None,
             can_approve: notice.is_none(),
             can_reject: notice.is_none(),
             notice,
             preview_state: BodyPreviewState::Full,
             show_truncated_notice: false,
         }
+    }
+}
+
+pub(crate) fn time_left_ko(expires_at: &str, now_ms: i64) -> Option<String> {
+    let left_ms = crate::usage_overlay::parse_rfc3339_ms(expires_at)? - now_ms;
+    match (left_ms + 999).div_euclid(1_000) {
+        ..=0 => None,
+        seconds @ 1..60 => Some(format!("{seconds}초 남음")),
+        seconds => Some(format!("{}분 남음", seconds / 60)),
     }
 }
 
@@ -572,6 +584,8 @@ fn settled_without_answer(
         ToolApprovalStatus::Expired => {
             let reason = match now.decision_reason.as_deref() {
                 Some("expired") => Some("승인 시간 지남"),
+                Some("provider_timeout") => Some("시간이 지나 CLI가 취소"),
+                Some("tool_ended") => Some("도구가 먼저 끝남"),
                 Some("estop_active") => Some("전체 정지"),
                 Some("turn_cancelled") => Some("대화 멈춤"),
                 Some("server_restarted") => Some("서버 다시 시작"),
