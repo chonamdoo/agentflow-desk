@@ -22,12 +22,11 @@ import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { useBrowserOnline } from "@/lib/browser-online";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { type AppliedDraftText, applyDraftText, restoreDraftText } from "@/lib/draft-apply";
 import { hasOpenModalDialog, isFocusLostToDocument, isSafelyFocusable } from "@/lib/focus-safety";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
-  applySuggestionDraftText,
-  attachmentIdsOf,
   buildStarterIssueDraftPrompt,
   getStarterCopy,
   hasExistingDraftContent,
@@ -86,12 +85,9 @@ type PendingPmDialogClose =
       readonly triggerEl: HTMLButtonElement | null;
     };
 
-interface PmIssueUndoSnapshot {
+interface PmIssueUndoSnapshot extends AppliedDraftText {
   readonly projectId: string;
   readonly draftKey: string;
-  readonly previousText: string;
-  readonly appliedText: string;
-  readonly appliedAttachmentIds: readonly string[];
   readonly previousIssue: StarterIssueDraftRef | null;
   readonly appliedIssue: StarterIssueDraftRef;
 }
@@ -457,16 +453,12 @@ function PmGitHubStarterIssues({
       return;
     cancelPendingFocus();
     const store = useComposerStore.getState();
-    const liveDraft = getDraft(store, draftKey);
-    const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
-    store.setText(draftKey, nextText);
+    const applied = applyDraftText(draftKey, prompt, mode);
     if (mode === "append" || mode === "replace") {
       setUndoSnapshot({
         projectId: project.id,
         draftKey,
-        previousText: liveDraft.text,
-        appliedText: getDraft(useComposerStore.getState(), draftKey).text,
-        appliedAttachmentIds: attachmentIdsOf(liveDraft),
+        ...applied,
         previousIssue: selectedIssueRef,
         appliedIssue: issue,
       });
@@ -682,7 +674,7 @@ function PmGitHubStarterIssues({
                 liveDraft.text === undoSnapshot.appliedText &&
                 sameAttachmentIds(liveDraft.attachments, undoSnapshot.appliedAttachmentIds)
               ) {
-                store.setText(draftKey, undoSnapshot.previousText);
+                restoreDraftText(draftKey, undoSnapshot);
                 onSelectIssueRef(undoSnapshot.previousIssue);
                 store.focus();
               }
