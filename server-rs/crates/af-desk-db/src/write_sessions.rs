@@ -4964,6 +4964,7 @@ impl DeskDb {
             send_now_queued_msg,
         ) = context;
         Self::validate_session_turn_action(action)?;
+        let is_pm_wake = resumed_turn_id.is_none() && role_guard.is_some_and(|g| g.pm_wake);
         let sid = session_id.to_string();
         let act = action.to_string();
         let payload = body.clone();
@@ -5039,6 +5040,9 @@ impl DeskDb {
                         tx, &sid,
                     )?;
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
+                    if is_pm_wake {
+                        crate::pm_wake::require_ready_on_conn(tx, &sid)?;
+                    }
                 }
                 let thread_id = payload
                     .get("threadId")
@@ -5536,7 +5540,13 @@ impl DeskDb {
                     Some(guard) => take_limit_resume_on_conn(tx, &sid, guard)?,
                     None => clear_limit_resume_on_conn(tx, &sid)?,
                 }
-                let turn_kind = if should_queue { "messages" } else { act.as_str() };
+                let turn_kind = if should_queue {
+                    "messages"
+                } else if is_pm_wake {
+                    crate::pm_wake::PM_WAKE_TURN_KIND
+                } else {
+                    act.as_str()
+                };
                 tx.execute(
                     "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind, sender_device_id, sender_device_name) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -5709,7 +5719,7 @@ impl DeskDb {
                         "threadId": thread_id,
                         "status": "running",
                         "startedAt": now,
-                        "kind": act
+                        "kind": turn_kind
                     });
                     append_event_on_conn(
                         tx,

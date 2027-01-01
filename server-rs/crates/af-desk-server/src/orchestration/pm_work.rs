@@ -55,6 +55,22 @@ fn refusal_conflict_code(code: &str) -> &'static str {
     }
 }
 
+impl From<TaskProviderError> for PmToolError {
+    fn from(error: TaskProviderError) -> Self {
+        match error {
+            TaskProviderError::Refused(refusal) => PmToolError {
+                code: refusal.code,
+                message: refusal.message,
+                missing: refusal.missing,
+            },
+            TaskProviderError::McpUnsupported => PmToolError::new(
+                super::pm_work_view::PROVIDER_MCP_UNSUPPORTED,
+                PROVIDER_MCP_UNSUPPORTED_MESSAGE,
+            ),
+        }
+    }
+}
+
 impl TaskProviderError {
     pub fn into_conflict(self) -> DbError {
         match self {
@@ -82,6 +98,15 @@ pub fn check_task_provider(
     } else {
         session_provider.unwrap_or(task.slice.pinned_provider.as_str())
     };
+    check_provider(data_dir, effective_provider, uses_checks, settings)
+}
+
+pub(super) fn check_provider(
+    data_dir: &Path,
+    effective_provider: &str,
+    uses_checks: bool,
+    settings: &Value,
+) -> Result<crate::providers::SupportedProvider, TaskProviderError> {
     let resolved_id =
         super::pm_mcp::require_provider_for_slice(effective_provider, uses_checks, settings)
             .map_err(|err| {
@@ -131,6 +156,15 @@ pub trait WorkTaskActions: Send + Sync {
         data_dir: &'a Path,
         session_id: &'a str,
     ) -> InboxDeliveryFuture<'a>;
+    fn wake_pm<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        project_id: &'a str,
+        session_id: &'a str,
+        text: String,
+    ) -> InboxDeliveryFuture<'a>;
     fn send_approved_work_message<'a>(
         &'a self,
         db: &'a Arc<DeskDb>,
@@ -139,7 +173,7 @@ pub trait WorkTaskActions: Send + Sync {
     ) -> WorkSendFuture<'a>;
 }
 
-const RETRY_LATER: [&str; 6] = [
+pub(super) const RETRY_LATER: [&str; 6] = [
     "turn_running",
     "estop_active",
     "host_boot_hold",
@@ -161,6 +195,7 @@ pub struct WorkTasks {
     published: Mutex<HashMap<String, String>>,
     running: Mutex<JoinSet<()>>,
     pause_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    pub(super) wakes: super::pm_work_wake::PmWakes,
 }
 
 pub fn holds_work_tasks(session: &SessionRecord) -> bool {
@@ -467,7 +502,7 @@ pub fn spawn_work_supervisor(supervisor: WorkSupervisor) {
 }
 
 impl WorkSupervisor {
-    fn is_stopping(&self) -> bool {
+    pub(super) fn is_stopping(&self) -> bool {
         *self.shutdown.borrow()
     }
 
@@ -543,10 +578,11 @@ impl WorkSupervisor {
         } else {
             Some(snapshot)
         };
-        if let Some(shown) = shown {
-            self.publish(&shown);
-        }
-        busy
+        let Some(shown) = shown else {
+            return busy;
+        };
+        self.publish(&shown);
+        busy | self.wake_parent(&shown).await
     }
 
     fn publish(&self, snapshot: &WorkSnapshot) {
@@ -1064,6 +1100,10 @@ pub async fn work_digest(
     if snapshot.tasks.is_empty() {
         return None;
     }
+    work_tasks
+        .wakes
+        .carried_by_turn(db, session_id, &snapshot)
+        .await;
     let lines = run_db(db, move |db| {
         Ok(snapshot.digest(|session, limit| db.recent_session_owner_messages(session, limit)))
     })

@@ -731,6 +731,38 @@ impl crate::orchestration::pm_work::WorkTaskActions for RouteWorkTaskActions {
         ))
     }
 
+    fn wake_pm<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        project_id: &'a str,
+        session_id: &'a str,
+        text: String,
+    ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
+        Box::pin(async move {
+            let port = sessions_inbox_orch::EnvRoleWakePort {
+                db: Arc::clone(db),
+                state: Arc::clone(&self.0.session),
+                realtime: Arc::clone(realtime),
+                data_dir: data_dir.to_owned(),
+            };
+            let request = crate::orchestration::role_wake::WakeRequest {
+                target: crate::turn_wake::RoleTarget::Pm(project_id.to_string()),
+                session_id: Some(session_id.to_string()),
+                provenance: crate::turn_wake::WakeProvenance::TaskChange,
+                binding_id: None,
+                raw_sha256: None,
+                shared_turn: false,
+                body: json!({ "input": { "text": text } }),
+            };
+            crate::orchestration::role_wake::wake_role(&port, db, request)
+                .await
+                .map(|outcome| outcome.delivery)
+                .map_err(sessions_inbox_orch::dispatch_error_pair)
+        })
+    }
+
     fn send_approved_work_message<'a>(
         &'a self,
         db: &'a Arc<DeskDb>,
