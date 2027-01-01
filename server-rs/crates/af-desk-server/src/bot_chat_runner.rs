@@ -29,6 +29,7 @@ use tokio::task::JoinSet;
 use crate::agent_instructions::RepoInstructionFiles;
 pub use crate::agy_routing::{RoutingCall, RoutingToolset};
 use crate::bot_shared::ROOM_RESPONSE_GUIDANCE;
+use crate::cli_turn_types::TurnReply;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::power_gate::{BeforeDeliveryGate, PowerGateDeferReason};
@@ -457,12 +458,12 @@ where
         if out.stdout_truncated && out.stream_terminal.saw_json_record {
             parsed.text = out.stream_terminal.text.clone().unwrap_or_default();
         }
-        let machine_fallback =
-            parsed.text == out.stdout.trim() && !parse_json_objects_rev(&out.stdout).is_empty();
+        let reply = TurnReply::blank_when(
+            parsed.text == out.stdout.trim() && !parse_json_objects_rev(&out.stdout).is_empty(),
+        );
         return Ok(ProviderCliOutput {
             parsed,
-            machine_fallback,
-            no_answer: crate::cli_turn_types::NoAnswerReason::Empty,
+            reply,
             usage,
             routing_call: None,
             observed_account_identity: None,
@@ -4663,13 +4664,10 @@ impl BotCliTurn {
                         self.persist_pass_usage(target, output.usage.as_ref()).await;
                         persisted.store(true, Ordering::Release);
                     }
-                    let empty_reply =
-                        output.machine_fallback || output.parsed.text.trim().is_empty();
-                    if empty_reply && output.routing_call.is_none() {
-                        return Err(Box::new((
-                            CliTurnError::new(output.no_answer.code(), output.no_answer.message()),
-                            snapshot_evidence(&evidence_sink),
-                        )));
+                    if let Some(error) = output.reply.failure(&output.parsed.text)
+                        && output.routing_call.is_none()
+                    {
+                        return Err(Box::new((error, snapshot_evidence(&evidence_sink))));
                     }
                     crate::session_runner::merge_activity_events(
                         &mut output.parsed.tool_events,

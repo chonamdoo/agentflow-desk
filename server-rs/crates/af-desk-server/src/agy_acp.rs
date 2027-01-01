@@ -37,8 +37,8 @@ use crate::cli_output::{
     summarize_tool_input, text_indicates_rate_limit,
 };
 use crate::cli_turn_types::{
-    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, NoAnswerReason,
-    ParsedCliOutput, ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
+    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, TurnReply, UsageSnapshotSink,
     pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::providers::acp_todos::AcpTodoReader;
@@ -2183,12 +2183,6 @@ fn is_teammate_tool_call(tool_call_id: &str) -> bool {
         .is_some_and(|(conversation, _)| uuid::Uuid::parse_str(conversation).is_ok())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LastPermission {
-    Open,
-    Denied,
-}
-
 enum TeamWatch {
     Off,
     Ready {
@@ -2223,7 +2217,7 @@ struct TurnState<F> {
     fallback_todo_mcp: Option<crate::providers::FallbackTodoMcpAttachment>,
     secret_request_mcp: Option<crate::providers::SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
-    last_permission: LastPermission,
+    last_permission_denied_by_user: bool,
     team: TeamWatch,
     permission_rpcs: Vec<(Value, PermissionRpcState)>,
     waiting_approvals: FuturesUnordered<ApprovalWait>,
@@ -2298,7 +2292,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             fallback_todo_mcp: None,
             secret_request_mcp: None,
             tool_approval: None,
-            last_permission: LastPermission::Open,
+            last_permission_denied_by_user: false,
             team: TeamWatch::Off,
             permission_rpcs: Vec::new(),
             waiting_approvals: FuturesUnordered::new(),
@@ -2979,7 +2973,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && self.capture_updates
             && self.matches_active_session(params);
         if supervised_request {
-            self.last_permission = LastPermission::Open;
+            self.last_permission_denied_by_user = false;
         }
         if supervised_request
             && !self.touches_closed_login_dir(params)
@@ -3057,7 +3051,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if matches!(settled.verdict, ToolApprovalVerdict::DeniedByUser { .. })
             && outcome["outcome"] == "selected"
         {
-            self.last_permission = LastPermission::Denied;
+            self.last_permission_denied_by_user = true;
         }
         permission_reply(&settled.request_id, &outcome)
     }
@@ -3185,28 +3179,6 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             }
             _ => {}
         }
-    }
-
-    fn note_rejection(&mut self, params: &Value, reply: &str) {
-        let chosen = serde_json::from_str::<Value>(reply)
-            .ok()
-            .and_then(|reply| reply.pointer("/result/outcome/optionId").cloned());
-        if !self.capture_updates || !self.matches_active_session(params) {
-            return;
-        }
-        let rejects = params["options"].as_array().is_some_and(|options| {
-            options.iter().any(|option| {
-                Some(&option["optionId"]) == chosen.as_ref()
-                    && option["kind"]
-                        .as_str()
-                        .is_some_and(|kind| kind.starts_with("reject"))
-            })
-        });
-        self.last_permission = if rejects {
-            LastPermission::Denied
-        } else {
-            LastPermission::Open
-        };
     }
 
     fn watch_team(&mut self, lead: &str) {
@@ -3479,19 +3451,19 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     )));
                 }
                 let usage = self.usage_snapshot();
-                let no_answer = if !self.text_has_content
+                let denied = !self.text_has_content
                     && stop_reason == "end_turn"
-                    && self.last_permission == LastPermission::Denied
-                {
-                    NoAnswerReason::Denied
+                    && self.last_permission_denied_by_user;
+                let reply = if denied {
+                    TurnReply::DeniedByUser
                 } else if self.asked_for == AskedFor::Team && self.team_had_no_teammates() {
-                    NoAnswerReason::NoTeammates
+                    TurnReply::NoTeammates
+                } else if self.text_has_content {
+                    TurnReply::Answered
                 } else {
-                    NoAnswerReason::Empty
+                    TurnReply::Blank
                 };
-                let machine_fallback =
-                    !self.text_has_content || no_answer == NoAnswerReason::NoTeammates;
-                let text = if machine_fallback {
+                let text = if reply != TurnReply::Answered {
                     String::new()
                 } else {
                     self.answer_text()
@@ -3502,8 +3474,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                         resume_token: self.session_id,
                         tool_events: self.tool_events,
                     },
-                    machine_fallback,
-                    no_answer,
+                    reply,
                     usage,
                     routing_call: None,
                     observed_account_identity: None,
@@ -3814,7 +3785,6 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                             continue;
                         };
                         if is_permission {
-                            state.note_rejection(&incoming_params, &reply);
                             self.write_permission_reply(state, request_id, &reply)
                                 .await?;
                         } else {
@@ -6429,7 +6399,7 @@ where
             let observed_identity = state.observed_identity.clone();
             let said = state.answer_text();
             let mut output = state.finish(&stop_reason, disabled_providers)?;
-            if output.no_answer == NoAnswerReason::NoTeammates
+            if output.reply == TurnReply::NoTeammates
                 && !said.trim().is_empty()
                 && let Some(tracker) = request.cli_process_tracker.as_ref()
             {
@@ -7419,7 +7389,7 @@ mod tests {
         let output = state.finish(&stop, &[]).expect("output");
         assert_eq!(output.parsed.text, "안녕하세요");
         assert_eq!(output.parsed.resume_token.as_deref(), Some("new-1"));
-        assert!(!output.machine_fallback);
+        assert_eq!(output.reply, TurnReply::Answered);
         assert_eq!(output.parsed.tool_events.len(), 1);
         assert_eq!(output.parsed.tool_events[0]["name"], "Read file");
         assert_eq!(output.parsed.tool_events[0]["detail"], "src/lib.rs");
@@ -7483,12 +7453,12 @@ mod tests {
         );
         assert!(blank.text_truncated);
         let blank_output = blank.finish("end_turn", &[]).expect("completed");
-        assert!(blank_output.machine_fallback);
+        assert_eq!(blank_output.reply, TurnReply::Blank);
         assert_eq!(blank_output.parsed.text, "");
         let mut empty = TurnState::new(ToolProfile::NoTools, sink, Duration::from_secs(1), |_| {});
         empty.session_id = Some("s-9".to_string());
         let output = empty.finish("max_tokens", &[]).expect("completed");
-        assert!(output.machine_fallback);
+        assert_eq!(output.reply, TurnReply::Blank);
         assert_eq!(output.parsed.resume_token.as_deref(), Some("s-9"));
     }
 

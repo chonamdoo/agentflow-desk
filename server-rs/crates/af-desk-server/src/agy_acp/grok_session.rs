@@ -25,7 +25,7 @@ use super::{
 use crate::cli_output::{classify_cli_turn_error, inactivity_timeout_duration};
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, ParsedCliOutput, ProviderCliOutput, ToolProfile,
-    TurnPermissionPolicy, pgid_reap_grace_duration, turn_timeout_duration,
+    TurnPermissionPolicy, TurnReply, pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::process_group::{DescendantGroups, reap_child_process_group};
 use crate::providers::acp_todos::AcpTodoReader;
@@ -605,8 +605,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         }
         let text = self.said.join("\n\n");
         Ok(ProviderCliOutput {
-            machine_fallback: text.is_empty(),
-            no_answer: crate::cli_turn_types::NoAnswerReason::Empty,
+            reply: TurnReply::blank_when(text.is_empty()),
             usage: self.state.usage_snapshot(),
             parsed: ParsedCliOutput {
                 text,

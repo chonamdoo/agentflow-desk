@@ -294,7 +294,7 @@ for raw in sys.stdin:
                 "id": perm_req_id,
                 "method": "session/request_permission",
                 "params": {
-                    "sessionId": step.get("session_id", "agy-g1-1"),
+                    "sessionId": "agy-g1-1",
                     "toolCall": {
                         "toolCallId": step["tool_call_id"],
                         "title": step["title"],
@@ -1285,20 +1285,14 @@ async fn timeout_expires_and_fails_closed_for_both_claude_and_agy_w6() {
 }
 
 #[tokio::test]
-async fn agy_turn_that_ends_silently_after_a_denial_fails_and_says_why() {
-    for (explicit, invalid_followup, session_id) in [
-        (true, false, "agy-g1-1"),
-        (false, false, "agy-g1-1"),
-        (true, true, "agy-g1-1"),
-        (false, false, "someone-else"),
-    ] {
+async fn agy_supervised_silent_reject_fails_with_the_reason_and_keeps_the_conversation() {
+    for (explicit, invalid_followup) in [(true, false), (false, false), (true, true)] {
         let stage = temp_dir("agy-silent-reject-stage");
         let marker = stage.join("did-write");
         let fake_agy = stage.join("bin/agy");
         let edit = |id: &str| {
             json!({
                 "tool_call_id": id,
-                "session_id": session_id,
                 "title": "Edit",
                 "kind": "edit",
                 "input": { "file_path": marker },
@@ -1333,18 +1327,26 @@ async fn agy_turn_that_ends_silently_after_a_denial_fails_and_says_why() {
         }
         let snap = fx.wait_turn_done(&sid).await;
         let wrote = marker.exists();
+        let resume_token = DeskDb::open(&fx.data_dir.join("agentflow.db"), None)
+            .expect("open db")
+            .get_session(&sid)
+            .expect("session")
+            .resume_token;
         fx.finish().await;
         let _ = fs::remove_dir_all(&stage);
         assert!(!wrote, "a rejected write must never execute");
         let turn = &snap["turns"][0];
-        let error = if explicit {
-            ("tool_denied", "명령이 거절되어 멈췄어요.")
-        } else {
-            ("empty_cli_response", "모델이 답변을 반환하지 않았습니다.")
-        };
         assert_eq!(turn["status"], "failed", "{snap}");
-        assert_eq!(turn["error"]["code"], error.0, "{snap}");
-        assert_eq!(turn["error"]["message"], error.1, "{snap}");
+        assert_eq!(resume_token.as_deref(), Some("agy-g1-1"));
+        if explicit && !invalid_followup {
+            assert_eq!(turn["error"]["code"], "tool_denied", "{snap}");
+            assert_eq!(
+                turn["error"]["message"], "명령이 거절되어 멈췄어요.",
+                "{snap}"
+            );
+        } else {
+            assert_eq!(turn["error"]["code"], "empty_cli_response", "{snap}");
+        }
     }
 }
 

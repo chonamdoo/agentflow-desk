@@ -3365,10 +3365,13 @@ async fn run_room_cli_pass(
                     .as_ref()
                     .map(|usage| usage_total_tokens(params.provider, usage))
                     .unwrap_or(0);
-                let empty_reply = out.machine_fallback || out.parsed.text.trim().is_empty();
-                if empty_reply && route_fallback_text(out.routing_call.as_deref()).is_none() {
+                let failure = out.reply.failure(&out.parsed.text);
+                let has_answer = failure.is_none();
+                if let Some(error) = failure
+                    && route_fallback_text(out.routing_call.as_deref()).is_none()
+                {
                     TurnExecutionResult::Failed(BotTurnFailure::new(
-                        CliTurnError::new(out.no_answer.code(), out.no_answer.message()),
+                        error,
                         Some(provider_id.to_string()),
                         effective_model_used.clone(),
                         tokens_used,
@@ -3380,7 +3383,7 @@ async fn run_room_cli_pass(
                         &skill_context.events,
                     );
                     TurnExecutionResult::Succeeded(BotTurnOutput {
-                        has_answer: !empty_reply,
+                        has_answer,
                         raw_text: out.parsed.text,
                         provider: provider_id.to_string(),
                         model: effective_model_used.clone(),

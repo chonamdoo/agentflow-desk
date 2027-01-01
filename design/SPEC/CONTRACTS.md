@@ -3194,7 +3194,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    - `waiting`: `in_progress`일 때만 `turn`(차례), `approval`(승인), `usage_limit`(한도) 가운데 하나다.
    - `unconfirmed: true`: 기록을 읽지 못했거나 도중에 끊겨 끝을 모를 때만 붙인다. `status`는 `cancelled`다. 화면은 `확인할 수 없음`으로 보이고 완료로 세지 않는다. 이 필드를 모르는 클라이언트는 `취소됨`으로 보인다.
    - **항목은 턴마다 새로 만든다.** 다음 턴에 같은 팀원이 다시 움직이면 새 항목을 만들고 `threads.parent_item_id`를 새 항목으로 바꾼다. 앞 턴의 항목을 다시 쓰면 취소된 팀원이 되살아난다. 수를 셀 때는 `(부모 세션, 자식 ID)`마다 가장 최근 항목 하나만 쓴다.
-   - 닫힌 턴에는 `in_progress` 항목을 남기지 않는다. 끝난 항목의 상태와 내용은 바꾸지 않는다. 턴을 닫을 때 `result`의 끝 위치만 한 번 맞춘다(§33.3). 턴이 닫힌 뒤에 온 상태는 지금처럼 버린다(`server-rs/crates/af-desk-server/src/session_runner.rs:11095`).
+   - 닫힌 턴에는 `in_progress` 항목을 남기지 않는다. 끝난 항목의 상태와 내용은 바꾸지 않는다. 턴을 닫을 때 `result`의 끝 위치만 한 번 맞춘다(§33.3). 턴이 닫힌 뒤에 온 상태는 지금처럼 버린다(`server-rs/crates/af-desk-server/src/session_runner.rs:11128`).
    - 팀원의 `completed`는 그 실행이 끝났다는 뜻이다. 작업 완료, 권한, `orchestration` 판정의 근거가 아니다.
 
 ### 33.1 개별 자식 멈춤 (#1747)
@@ -3279,7 +3279,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **이어 한 Claude의 첫 신호는 답이 아니다.** 끊긴 팀은 `task_notification`의 `status: stopped`, `reason: unfinished_at_resume`로 온다. 그 작업의 팀원을 `cancelled`로 둔다. 바로 뒤에 `num_turns: 0`이고 사용량이 0인 빈 `result`가 하나 온다. 이것을 새 턴의 답, 사용량, 입력을 닫는 신호로 쓰지 않는다.
 - **Claude의 빈 `result`는 앞의 답을 지우지 않는다.** 팀원의 보고에 이미 답한 뒤에도 `num_turns: 0`, `origin.kind: task-notification`인 빈 `result`가 마지막에 온다. 그 전에 받은 답을 턴의 답으로 둔다.
 - **Claude `local_agent` 팀원의 이름은 시작할 때의 `description`이다.** `task_progress`의 `description`은 지금 하는 일이라 이름을 바꾸지 않는다. 카드의 ID는 `tool_use_id`, 기록 파일의 ID는 `task_id`다.
-- **거절 뒤 답 없이 끝난 턴은 실패다.** `명령이 거절되어 멈췄어요.`를 보인다. 오류 코드는 `tool_denied`다.
+- **거절 뒤 답 없이 끝난 턴은 실패다.** 사람이 승인을 거절한 뒤 `agy`가 글 없이 `end_turn`으로 끝나면 `tool_denied`로 실패 처리하고 `명령이 거절되어 멈췄어요.`를 보인다(`#5111`). 서버 규칙이나 승인 시간 초과로 거절된 뒤 글이 없으면 `empty_cli_response`로 실패 처리한다. 두 경우 모두 모델을 다시 부르지 않고, 대화를 이어 갈 세션 표시는 남긴다. 그 턴에 받은 글이 있으면 그 글을 답으로 남기고 완료한다.
 - 리더(`coordinator`)는 팀원 수에 넣지 않는다. `monitor`와 `narrator`는 역할을 적어 카드에 보이고 사용량에 넣되 팀원 수에는 넣지 않는다.
 - 팀이 있을 때만 5초마다 늘어난 부분을 읽는다. 끝나지 않은 줄은 다음에 읽는다. 턴을 닫기 전에 마지막으로 한 번 읽고, 그때 바뀐 상태와 토큰도 카드에 적는다. 읽다가 깨진 줄을 만나면 그 턴에는 그 기록을 더 읽지 않고, 먼저 본 끝 신호도 쓰지 않는다.
 - 그 턴의 리더와 명단에 있는 팀원의 기록만 연다. ID의 모양을 검사하고 심볼릭 링크를 따라가지 않는다. 결과 위치의 폴더 부분도 같다. 그래서 CLI 설정 폴더가 심볼릭 링크면 카드는 보이지만 결과 위치는 적지 않는다.
@@ -5423,7 +5423,8 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   - 끝난 실행은 `result`의 `origin.runId`로 지운다. 모두 지워지면 그 `result`에서 닫는다. 남은 것이 있으면 후속 답을 3초 더 기다렸다가 닫는다. 그사이 답이 시작하면 기다림을 없애고, 다른 신호로는 늘리지 않는다. 후속 답 하나가 팀원 여럿의 결과를 함께 다룰 수 있으므로 3초가 지난 것만으로 결과가 빠졌다고 보지 않는다.
   - 팀원이 끝난 뒤에 끝난 후속 답이 하나도 없으면 결과가 빠진 것이다. 이때 `팀 결과가 빠졌을 수 있어요`로 알리는 일은 `#5062`가 맡는다.
   - 끊긴 팀을 이어 한 대화에서는 빈 `result`가 먼저 온다(`num_turns: 0`, `origin.kind: task-notification`). 답이나 닫는 신호로 쓰지 않는다.
-- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3637`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3639`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`). Claude는 그전에 받은 마지막 답을 대화와 다음 턴에 넘겨줄 기록에 남긴다. Grok은 그전에 받은 답을 이어 붙여 같은 기록에 남긴다. `resume_token`은 전처럼 지운다.
+- 600초 동안 조용하면 시간 초과로 끝내고 성공으로 적지 않는다. 사용자의 승인이나 답을 기다리는 동안은 세지 않는다(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3773`, `server-rs/crates/af-desk-server/src/agy_acp.rs:3639`). 받은 답은 다음 턴도 안다(2027-01-01 소유자 결정, `#4944`). Claude는 그전에 받은 마지막 답을 대화와 다음 턴에 넘겨줄 기록에 남긴다. Grok은 그전에 받은 답을 이어 붙여 같은 기록에 남긴다. `resume_token`은 전처럼 지운다.
+  - Claude 쉬는 팀원 조기 표시·정지 보존(`#4999`): 리더 답이 도착했고 승인·중단 대기가 없으며 `waiting_task_ids`의 쉬는 팀원만 남으면 20초(`IDLE_TEAM_ANSWER_FLUSH_DELAY`)에 턴·프로세스·입력을 닫지 않고 답을 먼저 저장·실시간 전파(`unfinished-answer:{turn_id}`)한다. 반복 `Bash`/`Monitor` 출력으로 이 시한을 늘리지 않는다. 정상 완료 시 같은 `id`의 `position`과 `created_at`을 완료 값으로 제자리 갱신해 중복 없이 후속 도구 카드 아래에 배치한다. 정지(`/interrupt`) 시에도 프로세스 종료 대기와 별도로 마지막 리더 답을 저장·전파하고 다음 턴 `prior_conversation_messages`에 유지한다. `ambient: true` 작업은 팀원으로 세지 않고 후속 이벤트에서 필드가 생략돼도 같은 ID를 제외한다.
 - 서버가 꺼지면 그 턴과 팀원은 끊긴다. 다시 켜지면 리더를 이어 한다(§54.7).
 - Grok의 닫는 조건은 §26.7 "언제 닫나"다(`#4946`). 결과가 빠졌을 때 알리고 완료에서 빼는 일은 `#5062`가 맡는다. 그전에는 말없이 닫으므로 `TT1`을 다 지키지 못한다.
 
@@ -6756,13 +6757,6 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 |---|---|---|---|
 | 1 | §26.7 Grok 대화 연결의 **샌드박스** 항목에서 `BotWorkspaceWrite` 봇 턴은 `.git`·`.agent-flow` 쓰기를 차단하고(저장소 `.git` 제외, 임시 쓰기 경로 포함) 경계·훅·macOS 래핑 미비 시 `capability_unavailable`로 무실행 거절함을 명시했다. | PR `#5148` 이후 Grok 봇 쓰기 턴에도 `ADR-0024` 작업 폴더 경계를 일관되게 강제하기 위함(`#5020`). | `af-desk-providers`(`login_dirs`, `drivers`, `grok`, `grok_session`), `af-desk-server`(`s8_bundle_3`). |
 
-### 2027-01-01 · 비밀 값 요청의 전송 기한과 카드 만료 (#5109)
-
-| # | 무엇을 | 왜 | 닿는 패키지 |
-|---|---|---|---|
-| 1 | 비밀 값 요청 계약(11번)에 전송 기한의 네 종류와 카드 수명 계산을 더했다. Codex와 Claude Code에는 630초를 설정한다. 상태 값, 오류 코드, `timeoutMs` 범위는 바뀌지 않는다. | CLI가 먼저 끊으면 답을 받을 곳이 없는 카드가 남았다. | `af-desk-providers`, `af-desk-sessions`, `af-desk-server` |
-| 2 | 연결이 끝나면 카드를 즉시 `cancelled`로 닫는다. `closeReason`에 `transport_closed`를 더했다. 재합류는 처음 만료 시각을 지킨다. | 끊긴 뒤의 저장을 막고, 다시 부를 때마다 만료가 늘어나는 것을 막는다. | 1과 같다. 원장과 중단 절차는 바뀌지 않는다. |
-
 ### 2027-01-01 · 네 제공자의 팀원 카드 (#4987)
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
@@ -6771,3 +6765,16 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 2 | §33.3에 Claude `local_agent`의 결과와 이름을 읽는 곳, 답 뒤에 오는 빈 `result`의 처리를 더했다. | 설치된 Claude 2.1.358로 재니 끝난 팀의 답이 빈 `result`에 덮여 실패로 보였고, 팀원의 이름과 보고도 틀렸다. | `af-desk-server` |
 | 3 | §33.3에 `subagent` 원문 읽기의 상한 1 MiB와 `404 output_gone`을 적었다. | 기록은 사용자의 CLI가 지울 수 있다. | `af-desk-server` |
 | 4 | §33 7항과 §33.3에 턴마다 읽을 구간(`start`, `end`), 폴더 부분의 심볼릭 링크 거절, 앞 턴 팀원을 세지 않는 규칙, 깨진 기록과 `turn_aborted`의 처리를 적었다. | 앞 턴 카드의 원문이 다음 턴의 답으로 바뀌었다. 두 번째 팀 명령은 팀원이 0명이어도 성공으로 끝났다. | `af-desk-server` |
+
+### 2027-01-01 · 비밀 값 요청의 전송 기한과 카드 만료 (#5109)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | 비밀 값 요청 계약(11번)에 전송 기한의 네 종류와 카드 수명 계산을 더했다. Codex와 Claude Code에는 630초를 설정한다. 상태 값, 오류 코드, `timeoutMs` 범위는 바뀌지 않는다. | CLI가 먼저 끊으면 답을 받을 곳이 없는 카드가 남았다. | `af-desk-providers`, `af-desk-sessions`, `af-desk-server` |
+| 2 | 연결이 끝나면 카드를 즉시 `cancelled`로 닫는다. `closeReason`에 `transport_closed`를 더했다. 재합류는 처음 만료 시각을 지킨다. | 끊긴 뒤의 저장을 막고, 다시 부를 때마다 만료가 늘어나는 것을 막는다. | 1과 같다. 원장과 중단 절차는 바뀌지 않는다. |
+
+### 2027-01-02 · `agy` 승인 거절 뒤 글 없이 끝난 턴 (#5111)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §33.3의 거절 줄에 오류 코드와 이어 하기를 적었다. 사람이 거절한 뒤 글 없는 `end_turn`은 `tool_denied` 실패다. | 서버가 안내 글을 답으로 적고 완료로 끝내서 계약과 달랐다. | `af-desk-server`(`af-desk-providers`, `af-desk-routes`) |
