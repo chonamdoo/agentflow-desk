@@ -61,6 +61,9 @@ fn with_limit_resume(
     if !views.limit_notification.is_null() {
         detail["limitNotification"] = views.limit_notification;
     }
+    if db.is_session_stopping(&session.id)? {
+        detail["stopping"] = Value::Bool(true);
+    }
     Ok(detail)
 }
 

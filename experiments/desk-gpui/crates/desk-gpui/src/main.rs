@@ -7837,6 +7837,7 @@ impl DeskApp {
                 app.backend.refresh_bots_summary();
                 app.hydration.bots_dirty = true;
                 app.backend.refresh_rooms(None);
+                app.backend.refresh_resumable_sessions();
                 app.backend.refresh_provider_accounts();
                 app.backend.refresh_usage_limits();
                 app.backend.fetch_host_status();
@@ -8044,8 +8045,12 @@ impl DeskApp {
             })
             .cloned();
         let now_ms = now_epoch_ms();
-        self.thread_pane.update(cx, |pane, cx| {
-            pane.set_resumable_session(candidate, now_ms, cx);
+        let open_sid = active_sid.map(str::to_string);
+        self.thread_pane.update(cx, |pane, cx| match candidate {
+            Some(entry) if Some(&entry.id) == open_sid.as_ref() => {
+                pane.keep_resumable_session(entry, cx);
+            }
+            candidate => pane.set_resumable_session(candidate, now_ms, cx),
         });
     }
 
@@ -16589,6 +16594,9 @@ impl DeskApp {
                         let prev_running = self.last_active_session_was_running;
                         let now_running = is_active_turn_status(&payload.status);
                         self.last_active_session_was_running = now_running;
+                        if prev_running != now_running {
+                            self.backend.refresh_resumable_sessions();
+                        }
                         if let Some(pid) = payload
                             .project_id
                             .as_deref()
@@ -25650,6 +25658,9 @@ impl DeskApp {
             let now_running = meta_status.as_deref().is_some_and(is_active_turn_status);
             let prev_running = self.last_active_session_was_running;
             self.last_active_session_was_running = now_running;
+            if prev_running != now_running {
+                self.backend.refresh_resumable_sessions();
+            }
             let mut should_request_thread = false;
             let mut pane_was_running = false;
             if let Some(next_status) = meta_status {

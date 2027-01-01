@@ -166,6 +166,9 @@ describe("Settings.sessions", () => {
     expect(Settings.parse({ sessions: { pmWorkTasks: true } }).sessions.pmWorkTasks).toBe(true);
     expect(Settings.parse({}).sessions.pmWorkTasks).toBeUndefined();
     expect(Settings.safeParse({ sessions: { pmWorkTasks: "yes" } }).success).toBe(false);
+    expect(
+      Settings.parse({ sessions: { continueAfterRestart: false } }).sessions.continueAfterRestart,
+    ).toBe(false);
     expect(Settings.parse({}).sessions.limitResumeMode).toBeUndefined();
     for (const mode of ["manual", "notify", "auto_resume"] as const) {
       const parsed = Settings.parse({ sessions: { limitResumeMode: mode } });

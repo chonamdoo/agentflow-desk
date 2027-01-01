@@ -5955,6 +5955,7 @@ impl SettingsPane {
         };
         let pr_feedback_available = self.is_capability_available(CapabilityId::SessionsPrFeedback);
         let pr_feedback = self.settings.sessions.pr_feedback;
+        let continue_after_restart = self.settings.sessions.continue_after_restart;
         let auto_retry = self.settings.sessions.auto_retry;
         let split_limit_policy = self.supports_limit_resume_split();
         let server_confirmed = self.limit_server_confirmed();
@@ -6088,6 +6089,47 @@ impl SettingsPane {
                         ),
                     ),
                 ))
+            })
+            .when_some(continue_after_restart, |d, continues| {
+                d.child(
+                    div()
+                        .id("settings-continue-after-restart-row")
+                        .w_full()
+                        .max_w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(Self::render_setting_row(
+                            palette,
+                            ui_lang.text(
+                                "서버가 다시 켜지면 하던 일 이어 하기",
+                                "Continue work after the server restarts",
+                            ),
+                            Some(
+                                ui_lang
+                                    .text(
+                                        "켬: 서버가 꺼져서 끊긴 대화와 PM이 맡긴 작업을 스스로 이어 해요. 모델을 다시 부를 수 있어요. 직접 멈춘 일은 이어 하지 않아요. 끔: 이어 하기 버튼을 눌러야 계속해요.",
+                                        "On: chats and work assigned by a PM that were cut off by a server stop continue by themselves, which can make additional model requests. Work you stopped does not continue. Off: work continues only when you press Continue.",
+                                    )
+                                    .to_string(),
+                            ),
+                            Self::render_toggle_button(
+                                "settings-sessions-continue-after-restart",
+                                continues,
+                                on_lbl,
+                                off_lbl,
+                                palette,
+                                move |this, _, cx| {
+                                    this.settings.sessions.continue_after_restart = Some(!continues);
+                                    this.dispatch_settings_patch(
+                                        json!({ "sessions": { "continueAfterRestart": !continues } }),
+                                    );
+                                    cx.notify();
+                                },
+                                cx,
+                            ),
+                        )),
+                )
             })
             .child(if split_limit_policy {
                 let current_mode = limit_resume_mode.unwrap_or(LimitResumeMode::Manual);

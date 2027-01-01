@@ -962,7 +962,7 @@ impl SessionsDb<'_> {
                 if let Some(ref tid) = turn_id {
                     tx.execute(
                         "UPDATE turns
-                         SET status = ?1, completed_at = COALESCE(completed_at, ?2), error = COALESCE(?3, error), stop_reason = COALESCE(?4, stop_reason)
+                         SET status = ?1, completed_at = COALESCE(completed_at, ?2), error = COALESCE(?3, error), stop_reason = CASE WHEN ?1 = 'completed' THEN NULL ELSE COALESCE(?4, stop_reason) END
                          WHERE session_id = ?5 AND id = ?6 AND status = 'running'",
                         params![
                             next_turn_status,
@@ -976,7 +976,7 @@ impl SessionsDb<'_> {
                 } else {
                     tx.execute(
                         "UPDATE turns
-                         SET status = ?1, completed_at = COALESCE(completed_at, ?2), error = COALESCE(?3, error), stop_reason = COALESCE(?4, stop_reason)
+                         SET status = ?1, completed_at = COALESCE(completed_at, ?2), error = COALESCE(?3, error), stop_reason = CASE WHEN ?1 = 'completed' THEN NULL ELSE COALESCE(?4, stop_reason) END
                          WHERE session_id = ?5 AND status = 'running'",
                         params![
                             next_turn_status,

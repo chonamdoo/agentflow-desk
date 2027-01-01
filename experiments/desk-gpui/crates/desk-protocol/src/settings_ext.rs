@@ -714,6 +714,8 @@ pub struct SessionBehaviorSettings {
     pub conversation_quote: bool,
     #[serde(default)]
     pub approved_recall: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_after_restart: Option<bool>,
 }
 
 impl Default for SessionBehaviorSettings {
@@ -724,6 +726,7 @@ impl Default for SessionBehaviorSettings {
             limit_resume_mode: None,
             conversation_quote: false,
             approved_recall: false,
+            continue_after_restart: None,
         }
     }
 }
