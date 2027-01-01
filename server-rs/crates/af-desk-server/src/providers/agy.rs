@@ -163,6 +163,17 @@ fn is_agy_orchestration_alias(raw: &str) -> bool {
     raw.eq_ignore_ascii_case("default")
 }
 
+fn turn_off_agy_cli_memory(transport: &mut TurnTransport) -> Result<(), super::ProviderError> {
+    let TurnTransport::AcpSession { plan, .. } = transport else {
+        return Err(super::cli_memory_not_off());
+    };
+    if plan.resume_session_id.is_some() {
+        return Err(super::cli_memory_not_off());
+    }
+    plan.private_store = true;
+    Ok(())
+}
+
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = Some(Duration::from_secs(60));
@@ -340,7 +351,10 @@ impl ProviderAdapter for AgyAdapter {
             mcp_sse: super::McpSseSupport::ServerRelay,
             forbids_supervised_mutating_mcp: false,
             config_dir_override: false,
-            cli_memory: crate::providers::CliMemory::Unknown,
+            cli_memory: crate::providers::CliMemory::AutoSaves {
+                turn_off: turn_off_agy_cli_memory,
+                drops_resume: true,
+            },
         },
         af_worker: super::AfWorkerSpec {
             exec_args: super::WorkerExecArgs::NONE,

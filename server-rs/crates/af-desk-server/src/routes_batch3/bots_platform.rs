@@ -6330,18 +6330,26 @@ async fn handle_bot_subroute(
         let cid = conv_id.to_string();
         let cid_cancel = cid.clone();
         let res = run_db(ctx.db, move |db| {
-            db.enqueue_bot_conversation_purge(&bid, &cid)
+            let bot = db.get_bot(&bid)?;
+            let canonical_bot_id = bot["botId"].as_str().unwrap_or(&bid).to_string();
+            db.enqueue_bot_conversation_purge(&canonical_bot_id, &cid)?;
+            Ok(canonical_bot_id)
         })
         .await;
-        if res.is_ok() {
+        if let Ok(canonical_bot_id) = &res {
             crate::bot_chat_runner::cancel_active_bot_conversation_turns(
                 &ctx.state.bot,
+                &cid_cancel,
+            );
+            crate::agy_account::remove_private_chat_gemini_dir_for_bot(
+                ctx.data_dir,
+                canonical_bot_id,
                 &cid_cancel,
             );
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
-            Ok(()) => json_response_opts(
+            Ok(_) => json_response_opts(
                 StatusCode::OK,
                 &json!({ "ok": true, "botId": bot_id, "conversationId": conv_id, "purgeQueued": true }),
                 ctx.csp_host,

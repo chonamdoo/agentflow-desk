@@ -954,36 +954,81 @@ async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_cl
     let argv_log = stage.join("argv.json");
     let fake_claude = stage.join("bin/claude");
 
-    write_fake_claude_stdio_script(
-        &fake_claude,
-        &argv_log,
-        &json!([
-            {
-                "request_id": "req-hard-deny",
-                "tool_name": "Read",
-                "input": { "file_path": "~/.ssh/id_rsa" },
-                "marker_file": secret_marker.to_str().unwrap(),
-            },
-            {
-                "request_id": "req-rel-symlink-deny",
-                "tool_name": "Read",
-                "input": { "file_path": "evil_link" },
-                "marker_file": rel_symlink_marker.to_str().unwrap(),
-            },
-            {
-                "request_id": "req-dir-symlink-leaf-deny",
-                "tool_name": "Write",
-                "input": { "file_path": "link_dir/new_escape_file.txt" },
-                "marker_file": dir_symlink_marker.to_str().unwrap(),
-            },
-            {
-                "request_id": "req-guarded",
-                "tool_name": "Edit",
-                "input": { "file_path": guarded_marker.to_str().unwrap(), "content": "v1" },
-                "marker_file": guarded_marker.to_str().unwrap(),
-            }
-        ]),
+    let denied_by_path_key = [
+        (
+            "req-notebook-traversal",
+            "NotebookEdit",
+            json!({ "notebook_path": "../escape.ipynb", "new_source": "x" }),
+        ),
+        (
+            "req-notebook-system",
+            "NotebookEdit",
+            json!({ "notebook_path": "/etc/work.ipynb", "new_source": "x" }),
+        ),
+        (
+            "req-notebook-symlink",
+            "NotebookEdit",
+            json!({ "notebook_path": "link_dir/work.ipynb", "new_source": "x" }),
+        ),
+        (
+            "req-move-destination",
+            "mcp__files__move_file",
+            json!({ "source": "notes.md", "destination": "../notes.md" }),
+        ),
+        (
+            "req-move-source",
+            "mcp__files__move_file",
+            json!({ "source": "evil_link", "destination": "notes.md" }),
+        ),
+        (
+            "req-link-target",
+            "mcp__files__link_file",
+            json!({ "source": "notes.md", "target": "/etc/notes.md" }),
+        ),
+    ];
+    let mut steps = vec![
+        json!({
+            "request_id": "req-hard-deny",
+            "tool_name": "Read",
+            "input": { "file_path": "~/.ssh/id_rsa" },
+            "marker_file": secret_marker,
+        }),
+        json!({
+            "request_id": "req-rel-symlink-deny",
+            "tool_name": "Read",
+            "input": { "file_path": "evil_link" },
+            "marker_file": rel_symlink_marker,
+        }),
+        json!({
+            "request_id": "req-dir-symlink-leaf-deny",
+            "tool_name": "Write",
+            "input": { "file_path": "link_dir/new_escape_file.txt" },
+            "marker_file": dir_symlink_marker,
+        }),
+    ];
+    steps.extend(
+        denied_by_path_key
+            .iter()
+            .map(|(request_id, tool_name, input)| {
+                json!({
+                    "request_id": request_id,
+                    "tool_name": tool_name,
+                    "input": input,
+                    "marker_file": markers.join(request_id),
+                })
+            }),
     );
+    steps.push(json!({
+        "request_id": "req-guarded",
+        "tool_name": "Edit",
+        "input": {
+            "file_path": guarded_marker,
+            "content": "v1",
+            "source": "sh bin/../run.sh",
+        },
+        "marker_file": guarded_marker,
+    }));
+    write_fake_claude_stdio_script(&fake_claude, &argv_log, &json!(steps));
 
     let fx = ApprovalFixture::start("tamper-replay", fake_claude, None).await;
     std::os::unix::fs::symlink(&outside_secret, fx.workspace.join("evil_link"))
@@ -1007,6 +1052,9 @@ async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_cl
         !dir_symlink_marker.exists(),
         "hard-denied symlinked dir non-existent leaf escape must never execute"
     );
+    for (request_id, _, input) in &denied_by_path_key {
+        assert!(!markers.join(request_id).exists(), "{request_id}: {input}");
+    }
     let aid = card["approvalId"].as_str().unwrap().to_string();
     let real_hash = card["actionHash"].as_str().unwrap().to_string();
     let turn_id = card["turnId"].as_str().unwrap().to_string();
@@ -1081,11 +1129,10 @@ async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_cl
     let all_cards = db
         .list_session_tool_approvals(Some(&sid), Some("all"), &chrono::Utc::now().to_rfc3339())
         .expect("list");
-    assert!(
-        !all_cards.iter().any(|c| matches!(
-            c.request_id.as_str(),
-            "req-hard-deny" | "req-rel-symlink-deny" | "req-dir-symlink-leaf-deny"
-        )),
+    let carded: Vec<&str> = all_cards.iter().map(|c| c.request_id.as_str()).collect();
+    assert_eq!(
+        carded,
+        ["req-guarded"],
         "hard-denied sensitive path and workspace symlink escapes must be blocked before creating an approval card"
     );
 
