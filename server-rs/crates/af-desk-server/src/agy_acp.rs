@@ -88,7 +88,6 @@ const SESSION_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
-const REVIEW_SETTINGS_FILE: &str = "settings.json";
 const GEMINI_DIR_FLAG: &str = "--gemini-dir";
 const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
 const PLAN_MODE_ID: &str = "plan";
@@ -8949,7 +8948,7 @@ done
                 &std::fs::read_to_string(
                     review_home
                         .join(REVIEW_APP_DATA_DIR)
-                        .join(REVIEW_SETTINGS_FILE),
+                        .join(crate::agy_account::REVIEW_SETTINGS_FILE),
                 )
                 .expect("review settings"),
             )
@@ -9054,7 +9053,10 @@ done
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(leftovers, vec![REVIEW_SETTINGS_FILE.to_string()]);
+        assert_eq!(
+            leftovers,
+            vec![crate::agy_account::REVIEW_SETTINGS_FILE.to_string()]
+        );
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 

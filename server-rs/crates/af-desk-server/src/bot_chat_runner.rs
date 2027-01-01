@@ -4556,6 +4556,18 @@ impl BotCliTurn {
         if let Some(session) = readonly_mcp_session {
             session.server.close_and_record_evidence(&evidence_sink);
         }
+        let conv_id_check = cancel_ctx.conversation_id.to_owned();
+        let purging = run_db(&self.db, move |db| {
+            db.is_bot_conversation_purging(&conv_id_check)
+        })
+        .await
+        .unwrap_or(false);
+        if purging {
+            crate::agy_account::remove_private_chat_gemini_dir(
+                &cancel_ctx.runtime.data_dir,
+                cancel_ctx.conversation_id,
+            );
+        }
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = None;
         }
