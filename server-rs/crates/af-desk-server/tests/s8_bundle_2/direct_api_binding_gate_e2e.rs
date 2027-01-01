@@ -2210,12 +2210,28 @@ async fn direct_api_rejects_unknown_and_duplicate_tool_calls_without_follow_up_h
 async fn direct_api_truncated_or_refused_responses_are_not_saved_as_answers() {
     for runtime in RUNTIMES {
         let kind = runtime_id(runtime);
-        for (label, refused, expected_code) in [
-            ("cut", false, "direct_api_response_incomplete"),
-            ("refused", true, "direct_api_response_refused"),
+        for (label, payload, expected_code, expected_prefix) in [
+            (
+                "cut",
+                unfinished_payload(runtime, false),
+                "direct_api_response_incomplete",
+                "응답이 끝나지 않음",
+            ),
+            (
+                "refused",
+                unfinished_payload(runtime, true),
+                "direct_api_response_refused",
+                "응답이 거절됨",
+            ),
+            (
+                "empty",
+                final_text_payload(runtime, "   "),
+                "direct_api_response_empty",
+                "답이 비어 있음",
+            ),
         ] {
             let fake = FakeProviderServer::start(vec![
-                FakeStep::Json(unfinished_payload(runtime, refused)),
+                FakeStep::Json(payload),
                 FakeStep::Json(final_text_payload(runtime, "never")),
             ])
             .await;
@@ -2241,6 +2257,10 @@ async fn direct_api_truncated_or_refused_responses_are_not_saved_as_answers() {
             let (phase, content, reason, _) = wait_for_assistant_terminal(&srv.db(), &msg_id).await;
             assert_eq!(phase, "failed", "{kind} {label}");
             assert_eq!(reason.as_deref(), Some(expected_code), "{kind} {label}");
+            assert!(
+                content.starts_with(&format!("실행 실패 · {expected_prefix}")),
+                "{kind} {label}: {content}"
+            );
             assert!(
                 !content.contains("half-an-answer"),
                 "{kind} {label}: {content}"
