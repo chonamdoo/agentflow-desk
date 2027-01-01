@@ -149,19 +149,22 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 
 모든 프로바이더에서 모든 기능이 똑같이 동작해야 한다(소유자 지시, `#5019`). 닫힌 칸은 허용된 차이가 아니라 할 일이다.
 
-- 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/tests/fourth_provider/missing_features.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 번호가 없는 줄이 있으면 실패한다. 이 시험은 `tools/check-adr-ci.sh` Stage 8에서 돈다.
-- 새 프로바이더를 등록하면 시험을 고치지 않아도 그 프로바이더까지 검사한다. `Capabilities`나 `ProviderAccountCapabilities`에 필드를 더하면 이 시험이 컴파일되지 않는다. 그때 기능인지 성질인지 정한다.
-- 칸을 여는 PR은 어댑터 값을 바꾸고 목록에서 그 줄을 뺀다. 이슈를 닫을 때 그 번호가 목록에 남아 있으면 안 된다. 이슈가 열려 있는지는 시험이 확인하지 않는다.
+- 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/src/providers/capability_gaps.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 두 번 적은 줄, 형식이나 번호가 틀린 줄이 있으면 실패한다.
+- 이 시험은 `-p af-desk-providers --lib`에 들어 있어 `tools/check-adr-ci.sh` Stage 10에서 돈다. 어댑터, 공용 능력 정의, 목록 가운데 하나만 바뀌어도 `tools/dev-check.py changed`가 이 시험을 고른다(`CAPABILITY_GAP_INPUTS`).
+- 새 프로바이더를 등록하면 시험을 고치지 않아도 그 프로바이더까지 검사한다. `ProviderDescriptor`, `Capabilities`, `ModelPolicy`, `InstructionPolicy`, `SkillSpec`, `ProviderAccountCapabilities`, `TodoTrackingCapability`에 필드를 더하면 이 시험이 컴파일되지 않는다. 그때 기능인지 성질인지 정한다.
+- 칸을 여는 PR은 어댑터 값을 바꾸고 목록에서 그 줄을 뺀다.
 
 | 능력 | 닫힘의 뜻 |
 | --- | --- |
 | 참·거짓 값(`images`, `hooks`, `mcp_sse`, 계정 능력 등) | `false` |
+| `forbids_supervised_mutating_mcp` | `true`. 승인을 물을 수 없어 쓰는 MCP를 막은 상태다. 막는 규칙은 승인이 될 때까지 그대로 둔다 |
 | `room_routing` | `DeskMcpTools`가 아니다. 꼬리표 방식에는 방의 지난 글을 찾는 도구가 없다 |
 | `live_todo_stream`, `live_subagent_stream` | `Unsupported` |
 | `cli_memory` | `Unknown`. 휴대폰에서 받은 글을 그 프로바이더에 보내지 않는다 |
 | `visual_decision` | `EveryModel`이 아니다. 일부 모델만 되는 `ListedModels`도 닫힌 칸이다 |
 | `quota_refresh` | `AutomaticProbe`가 아니다. 눌러야만 보이는 `ManualOnly`도 닫힌 칸이다 |
-| `cli_sync` | `None` |
+| `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
+| `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못하고 설정 폴더도 지정하지 못한다 |
 | `skill_transport` | `Host` |
 | `session_work_tools_mcp`, `todo_scoped_mcp` | 세션별 작업 도구, 할 일 도구를 MCP로 붙이지 못한다 |
 
@@ -173,14 +176,20 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `auto_fallback_priority` | 후보의 순서다. 후보가 되는지는 `auto_fallback`으로 본다 |
 | `supports_isolated_bot_resume` | 봇의 문맥을 잇는 방법이다. 닫힌 쪽은 대화를 다시 넣는다(`ADR-0015`) |
 | `read_only` | `Locked`는 실행 중에 확인하고 여는 잠금이다. 정적 값만으로는 닫혔는지 모른다 |
-| `usage_mode`, `usage_tokens` | 토큰을 더하는 방식이다 |
-| `forbids_supervised_mutating_mcp` | 승인 없이 쓰는 MCP를 막는 안전 규칙이다 |
+| `usage_mode`, `usage_tokens`, `limit_scope`, `min_usage_interval_secs` | 사용량을 세고 조회하는 방식이다 |
 | `opt_in_auto_update` | 공식 근거와 실측 뒤에만 여는 안전 스위치다(`CONTRACTS.md` §32.4). 지금은 모든 프로바이더가 꺼져 있다 |
-| `handoff_on_resume`, `sdk_required`, 전송 방식, 로그인 방식 | CLI를 다루는 방법을 적은 값이다 |
+| `models.refresh` | 모델 목록을 다시 읽는 때다. agy의 `ManualOnly`는 자동 호출을 줄이는 약관 경계다(`ADR-0028` T5). 사용자가 누르면 목록을 읽는다 |
+| `native_availability`, `capture_kind`, `can_disable_native` | CLI가 만드는 할 일의 모양이다. 화면에 보이는지는 `live_todo_stream`으로 본다 |
+| `subagent_format`, `override_store`, `af_worker`, `cli_update` | 각각 `skills.subagent_dir`, `skill_switches`, `af_coding_delegation`, `latest_version_check`를 구현하는 값이다 |
+| `extra_user_dirs`, `user_command_dirs`, `project_command_dirs` | 그 CLI가 더 읽는 폴더의 위치다 |
+| `handoff_on_resume`, `sdk_required`, 그 밖의 이름·로그인·격리·전송 값 | CLI를 다루는 방법을 적은 값이다 |
 
-- **못 잡는 것.** 값은 열려 있는데 실제로는 안 되는 칸은 이 시험이 찾지 못한다. 부록 A의 17단계로 실제 CLI에서 확인한다.
-- **끄는 법.** 이 검사는 시험 하나와 목록 하나뿐이고, 제품 코드는 목록을 읽지 않는다. 한 번만 건너뛰려면 시험 명령 끝에 `-- --skip every_closed_capability`를 붙인다. 건너뛴 실행은 통과 근거가 아니다.
-- **지울 조건.** 목록이 비면 목록, 시험, 그 도우미 함수 둘, 이 절을 함께 지운다. 그 뒤 새 프로바이더의 빈칸은 부록 A로만 확인한다.
+- **못 잡는 것.**
+  - 값은 열려 있는데 실제로는 안 되는 칸. 부록 A의 17단계로 실제 CLI에서 확인한다.
+  - `ProviderAdapter`에서 기본값이 있는 상수(`RUNTIME_SAFE_ARGS` 등). 새 상수를 더해도 이 시험은 컴파일된다. 기능을 뜻하는 상수를 더하면 `closed_capabilities`에도 손으로 더한다.
+  - 열려 있던 칸을 닫으면서 이슈 번호를 적는 일. 번호가 맞는지, 그 이슈가 열려 있는지도 확인하지 않는다. 리뷰에서 본다.
+- **끄는 법.** 제품 코드는 목록을 읽지 않는다. 한 번만 건너뛰려면 시험 명령 끝에 `-- --skip capability_gaps`를 붙인다. 건너뛴 실행은 통과 근거가 아니다.
+- **지울 조건.** 프로바이더별 기능 값이 없어질 때 목록, `capability_gaps.rs`, `fourth_provider/missing_features.rs`의 시험 하나, `dev-check.py`의 `CAPABILITY_GAP_*`, 이 절을 함께 지운다. 목록이 비어도 시험은 남긴다. 앞으로 들어올 프로바이더의 빈칸을 막는 것이 목적이기 때문이다.
 
 ### 계약·불변식
 
