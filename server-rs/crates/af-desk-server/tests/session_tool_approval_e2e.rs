@@ -680,6 +680,104 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
 }
 
 #[tokio::test]
+async fn notebook_cell_requests_show_the_current_cell_and_never_run_on_a_changed_one() {
+    let stage = temp_dir("notebook-cell-stage");
+    let fake_claude = stage.join("bin/claude");
+    let outside = stage.join("outside.ipynb");
+    let notebook = json!({ "cells": [
+        { "id": "intro", "cell_type": "markdown", "source": "hello" },
+        { "id": "sum", "cell_type": "code", "source": ["a = 1\n", "print(a)"] },
+    ]})
+    .to_string();
+    fs::write(&outside, &notebook).unwrap();
+    let steps: Vec<Value> = [
+        ("shown", "work.ipynb", "sum"),
+        ("by-index", "work.ipynb", "cell-0"),
+        ("no-cell", "work.ipynb", "gone"),
+        ("no-file", "missing.ipynb", "sum"),
+        ("outside", outside.to_str().unwrap(), "sum"),
+        ("link", "link.ipynb", "sum"),
+        ("changed", "work.ipynb", "sum"),
+    ]
+    .iter()
+    .map(|(request_id, path, cell_id)| {
+        json!({
+            "request_id": request_id,
+            "tool_name": "NotebookEdit",
+            "input": {
+                "notebook_path": path,
+                "cell_id": cell_id,
+                "edit_mode": "delete",
+                "new_source": "",
+            },
+            "marker_file": stage.join(request_id),
+        })
+    })
+    .collect();
+    write_fake_claude_stdio_script(&fake_claude, &stage.join("argv.json"), &json!(steps));
+
+    let fx = ApprovalFixture::start("notebook-cell", fake_claude, None).await;
+    fs::write(fx.workspace.join("work.ipynb"), &notebook).unwrap();
+    std::os::unix::fs::symlink("work.ipynb", fx.workspace.join("link.ipynb")).unwrap();
+    let sid = fx.create_supervised_session("claude").await;
+    fx.send_message(&sid, "delete cells").await;
+
+    let unavailable = |reason: &str| json!({ "status": "unavailable", "reason": reason });
+    let sum = json!({ "status": "read", "cellType": "code", "source": "a = 1\nprint(a)" });
+    for (request_id, target_cell) in [
+        ("shown", sum.clone()),
+        (
+            "by-index",
+            json!({ "status": "read", "cellType": "markdown", "source": "hello" }),
+        ),
+        ("no-cell", unavailable("cell_not_found")),
+        ("no-file", unavailable("file_unreadable")),
+        ("outside", unavailable("outside_workspace")),
+        ("link", unavailable("file_unreadable")),
+        ("changed", sum),
+    ] {
+        let card = fx.wait_pending_approval(&sid, "NotebookEdit").await;
+        assert_eq!(card["requestId"], request_id);
+        assert_eq!(card["targetCell"], target_cell, "{request_id}");
+        if request_id == "changed" {
+            fs::write(
+                fx.workspace.join("work.ipynb"),
+                notebook.replace("a = 1", "a = 2"),
+            )
+            .unwrap();
+        }
+        let decision = if target_cell["status"] == "read" {
+            "approve"
+        } else {
+            "deny"
+        };
+        let (status, decided) = send_json(
+            fx.port,
+            "POST",
+            &format!(
+                "/api/sessions/{sid}/tool-approvals/{}/decision",
+                card["approvalId"].as_str().unwrap()
+            ),
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "decision": decision, "actionHash": card["actionHash"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert!(decided["approval"].get("targetCell").is_none());
+    }
+
+    fx.wait_turn_done(&sid).await;
+    let ran: Vec<bool> = ["shown", "by-index", "changed"]
+        .iter()
+        .map(|request_id| stage.join(request_id).exists())
+        .collect();
+    assert_eq!(ran, [true, true, false]);
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
 async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_closed() {
     let stage = temp_dir("tamper-replay-stage");
     let markers = stage.join("markers");

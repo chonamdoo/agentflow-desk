@@ -2235,6 +2235,8 @@ gates:
 
 - **도구 요청의 저장 글과 승인 화면 글 (#4951).** `session_tool_approvals`의 `tool_name`·`tool_input_json`과 `session.tool_approval.*`·`session.needs_input` 이벤트에는 대화의 도구 호출 기록과 같은 함수로 가린 글만 넣는다. 원문은 승인을 기다리는 동안 서버 메모리에만 두고, 로그·이벤트·오류 글에 남기지 않는다. 목록 조회는 대기 중인 요청이고 조회한 주체가 결정할 수 있을 때만(`desktop_owner`, `ssh_attach`, `mobile:standard`) `toolName`과 `toolInput`을 원문으로 돌려준다. 승인하는 글과 실행되는 글이 같아야 하기 때문이다. `mobile:readonly`, 처리가 끝난 요청, 결정 응답은 저장된 가린 글을 받는다. 서버가 다시 켜지면 원문은 없다. 하드 거절, 위험도, `action_hash`, CLI에 돌려주는 입력은 원문을 쓴다.
 
+- **노트북 셀 요청의 지금 내용 (#5082).** 요청의 입력에 `notebook_path`가 있고 `edit_mode`가 `insert`가 아니면 서버가 그 파일에서 `cell_id`의 셀을 읽어 `targetCell`로 돌려준다. 도구와 제공자의 이름은 보지 않는다. 읽으면 `{status: "read", cellType, source}`이고, 못 읽으면 `{status: "unavailable", reason}`이며 `reason`은 `outside_workspace`, `file_unreadable`, `cell_not_found` 가운데 하나다. `executionCwd` 밖의 파일과 경로 중간의 심볼릭 링크는 읽지 않는다. `targetCell`은 원문과 같은 조건(대기 중이고 결정할 수 있는 주체의 목록 조회)에만 넣고, 저장 글, 이벤트, 로그, 결정 응답에는 넣지 않는다. 허용한 뒤 실행 직전에 다시 읽어 카드에 보인 것과 다르면 실행하지 않고 `expired`(`target_changed`)로 닫는다. `action_hash`의 계산은 바뀌지 않는다.
+
 ### 26.8 근거 기반 결정 카드 (Evidence-Based Decision Cards)
 
 에이전트(봇, 그룹 룸, 데스크 코어)가 사용자에게 선택지를 제시하는 결정 카드는 아래 구조를 싣는다.
@@ -6580,6 +6582,12 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §26.7에 저장과 이벤트는 가린 글, 대기 중 조회는 결정할 수 있는 주체에게만 원문이라는 규칙을 더했다. | 명령에 든 비밀이 DB와 이벤트에 원문으로 남았다. 가린 글을 승인 화면에도 쓰면 실행될 명령이 숨을 수 있다. | `af-desk-server`(`af-desk-providers`, `af-desk-sessions`) |
+
+### 2027-01-01 · 노트북 셀 요청의 지금 내용 (#5082)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.7에 `targetCell`을 더하고, 허용 뒤 셀이 바뀌었으면 실행하지 않는 규칙을 더했다. | 셀 삭제 요청에는 지워질 글이 없어 허용할 수 없었다. 보인 글과 지워지는 글이 같아야 한다. | `af-desk-server`(`af-desk-providers`), `@codeden/contracts`, 웹 |
 
 ### 2027-01-01 · 네 제공자 실측 반영 (#4941, 설계, 구현 전)
 

@@ -1,4 +1,4 @@
-import type { InboxItem, ItemOf } from "@codeden/contracts";
+import type { InboxItem, ItemOf, ToolApprovalTargetCell } from "@codeden/contracts";
 import { ChevronDown, ChevronRight, FileText } from "lucide-react";
 import { useState } from "react";
 import {
@@ -55,6 +55,17 @@ export type SafeApprovalNavigationTarget =
       readonly kind: "fallback_list";
       readonly reason: string;
     };
+
+const CELL_BLOCKED_REASON: Readonly<
+  Record<Extract<ToolApprovalTargetCell, { status: "unavailable" }>["reason"], string>
+> = {
+  outside_workspace:
+    "노트북 파일이 작업 폴더 밖에 있어 지워질 셀을 읽지 않았습니다. 내용을 확인할 수 없어 승인을 진행할 수 없습니다.",
+  file_unreadable:
+    "노트북 파일이 없거나 읽을 수 없어 지워질 셀을 확인할 수 없습니다. 승인을 진행할 수 없습니다.",
+  cell_not_found:
+    "노트북에서 이 셀을 찾지 못해 지워질 내용을 확인할 수 없습니다. 승인을 진행할 수 없습니다.",
+};
 
 const DOC_PATH_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
 const UI_OR_CODE_PATH_RE = /\.(?:tsx|ts|jsx|js|css|scss|rs|kt|swift|html)$/i;
@@ -213,6 +224,7 @@ export function extractApprovalEvidence(
     readonly projectName?: string | null;
     readonly confirmedFileVersion?: string | number | null;
     readonly actionHash?: string | null;
+    readonly targetCell?: ToolApprovalTargetCell;
     readonly disconnected?: boolean;
     readonly requireStrictEvidence?: boolean;
   } = {},
@@ -239,7 +251,7 @@ export function extractApprovalEvidence(
     item.action === "file_change" ||
     item.action === "outside_worktree";
 
-  const toolChanges = readToolFileChanges(item.toolName, item.toolInput);
+  const toolChanges = readToolFileChanges(item.toolName, item.toolInput, opts.targetCell);
   const genericChanges =
     live && requiresStrictEvidenceGate ? [] : readGenericChanges(item.toolInput);
   const files = listChangedFiles(toolChanges, paths, genericChanges);
@@ -265,7 +277,9 @@ export function extractApprovalEvidence(
       "서버 연결이 끊겨 최신 상태를 확인할 수 없습니다. 재연결 후 다시 확인하세요.";
   } else if (requiresStrictEvidenceGate && !hasVerifiableEvidence) {
     approvalBlockedReason =
-      "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
+      toolChanges && opts.targetCell?.status === "unavailable"
+        ? CELL_BLOCKED_REASON[opts.targetCell.reason]
+        : "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
   } else if (requiresStrictEvidenceGate && !hasConfirmedFileVersion && !live) {
     approvalBlockedReason =
       "최신 파일·요청 버전을 확인할 수 없어 승인을 차단했습니다 (actionHash는 파일 버전이 아닙니다).";
@@ -316,6 +330,11 @@ function ChangeExcerpt({ label, text }: { readonly label: string; readonly text:
   );
 }
 
+function removedNotice(before: string | null): string {
+  if (before === null) return "지움 · 지워질 글을 확인하지 못했습니다.";
+  return before === "" ? "지움 · 비어 있는 셀입니다." : "지움";
+}
+
 function FileChangeView({
   change,
   total,
@@ -337,7 +356,7 @@ function FileChangeView({
           data-testid="approval-file-change-removed"
           className="font-semibold text-[var(--failed,var(--status-failed))]"
         >
-          {change.before ? "지움" : "지움 · 지워질 글이 요청에 들어 있지 않습니다."}
+          {removedNotice(change.before)}
         </p>
       ) : null}
       {change.before ? (

@@ -24,6 +24,7 @@ use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::RouteRequest;
 use crate::http_primitives::db_error_response_opts;
 use crate::http_primitives::{parse_query_map, run_db};
+use crate::notebook_cell::{TargetCell, read_target_cell};
 use crate::routes_wave0::json_response_opts;
 pub use crate::turn_control_wire::{
     CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
@@ -150,6 +151,7 @@ struct ApprovalWaiter {
     target: LiveTarget,
     tool_name: String,
     tool_input: Value,
+    target_cell: Option<TargetCell>,
 }
 
 #[derive(serde::Serialize)]
@@ -158,6 +160,8 @@ struct ListedApproval {
     record: SessionToolApprovalRecord,
     #[serde(flatten)]
     target: LiveTarget,
+    #[serde(rename = "targetCell", skip_serializing_if = "Option::is_none")]
+    target_cell: Option<TargetCell>,
 }
 
 struct QuestionWaiterRegistration<'a> {
@@ -271,14 +275,20 @@ impl ToolApprovalBroker {
                 let waiter = (record.status == TOOL_APPROVAL_STATUS_PENDING)
                     .then(|| waiters.get(&record.approval_id))
                     .flatten();
+                let mut target_cell = None;
                 if show_original && let Some(waiter) = waiter {
                     record.tool_name.clone_from(&waiter.tool_name);
                     record.tool_input.clone_from(&waiter.tool_input);
+                    target_cell.clone_from(&waiter.target_cell);
                 }
                 let target = waiter
                     .map(|waiter| waiter.target.clone())
                     .unwrap_or_default();
-                ListedApproval { record, target }
+                ListedApproval {
+                    record,
+                    target,
+                    target_cell,
+                }
             })
             .collect()
     }
@@ -289,6 +299,7 @@ impl ToolApprovalBroker {
         target: LiveTarget,
         tool_name: &str,
         tool_input: &Value,
+        target_cell: Option<TargetCell>,
     ) -> (WaiterRegistration<'a>, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut guard) = self.waiters.lock() {
@@ -299,6 +310,7 @@ impl ToolApprovalBroker {
                     target,
                     tool_name: tool_name.to_string(),
                     tool_input: tool_input.clone(),
+                    target_cell,
                 },
             );
         }
@@ -376,6 +388,7 @@ impl TurnToolApprovalContext {
             tool_name,
             input.tool_input,
         );
+        let shown_cell = self.current_target_cell(input.tool_input).await;
         let now = Utc::now();
         let expires_at = now + self.broker.effective_ttl();
         let approval_id = format!("tapp-{}", new_uuid());
@@ -392,6 +405,7 @@ impl TurnToolApprovalContext {
             },
             tool_name,
             input.tool_input,
+            shown_cell.clone(),
         );
 
         let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c) = (
@@ -475,6 +489,11 @@ impl TurnToolApprovalContext {
                 };
             }
             WaitOutcome::Signalled => {}
+        }
+
+        if shown_cell != self.current_target_cell(input.tool_input).await {
+            self.expire_unconsumed_and_notify(&created.approval_id, "target_changed")
+                .await;
         }
 
         let (aid_k, sid_k, tid_k, prov_k, req_k, hash_k) = (
@@ -744,6 +763,16 @@ impl TurnToolApprovalContext {
                 )
             }
         }
+    }
+
+    async fn current_target_cell(&self, tool_input: &Value) -> Option<TargetCell> {
+        tool_input.get("notebook_path")?;
+        let tool_input = tool_input.clone();
+        let cwd = self.execution_cwd.clone();
+        tokio::task::spawn_blocking(move || read_target_cell(&tool_input, cwd.as_deref()))
+            .await
+            .ok()
+            .flatten()
     }
 
     fn pause_lease_limit(&self) -> Option<LeaseLimitPause> {

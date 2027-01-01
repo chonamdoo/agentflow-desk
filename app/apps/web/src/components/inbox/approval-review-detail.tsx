@@ -1,4 +1,9 @@
-import type { ApprovalDecision, InboxItem, ItemOf } from "@codeden/contracts";
+import type {
+  ApprovalDecision,
+  InboxItem,
+  ItemOf,
+  SessionToolApprovalRecord,
+} from "@codeden/contracts";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useProject, useSession } from "@/lib/queries";
@@ -27,6 +32,7 @@ export function ApprovalReviewDetail({
   approvalItem,
   approvalId,
   actionHash,
+  toolApproval,
   onDecide,
   confirmedFileVersion = null,
   sessions = [],
@@ -38,6 +44,7 @@ export function ApprovalReviewDetail({
   readonly approvalItem?: ItemOf<"approval_request"> | null;
   readonly approvalId?: string | null;
   readonly actionHash?: string | null;
+  readonly toolApproval?: SessionToolApprovalRecord;
   readonly onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
   readonly confirmedFileVersion?: string | number | null;
   readonly sessions?: readonly { id: string; projectId: string | null }[];
@@ -105,6 +112,7 @@ export function ApprovalReviewDetail({
         sessionId={safeTarget.sessionId}
         approvalId={approvalId ?? undefined}
         actionHash={actionHash ?? undefined}
+        toolApproval={toolApproval}
         onDecide={onDecide}
         scopeRevision={inboxItem?.updatedAt ?? null}
         confirmedFileVersion={confirmedFileVersion}
