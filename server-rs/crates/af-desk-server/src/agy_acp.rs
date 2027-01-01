@@ -5842,35 +5842,48 @@ where
     if let Some(profile) = &profile {
         command.env("HOME", profile);
     }
-    let _ephemeral_private_store_guard =
-        if sandbox_session.is_none() && request.plan.private_store && profile.is_none() {
-            let guard = crate::providers::agy_sandbox_profile::SandboxLeaderTmpGuard::create()
-                .map_err(|err| {
-                    CliTurnError::new(
-                        crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                        err.to_string(),
-                    )
-                })?;
-            let settings = needs_server_review_home(request.plan.permission_policy).then(|| {
-                sandbox_data_dir
-                    .map(|data_dir| review_settings(&review_login_dirs(data_dir, None)))
-                    .unwrap_or_else(|| json!({ "toolPermission": "request-review" }))
-            });
-            let ephemeral_dir = crate::agy_account::prepare_private_gemini_dir(
-                &guard.path().join(REVIEW_HOME_DIR),
-                settings.as_ref(),
-            )
-            .map_err(|err| {
+    let _ephemeral_private_store_guard = if sandbox_session.is_none() && request.plan.private_store
+    {
+        if profile.is_some() {
+            return Err(CliTurnError::new(
+                crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                "격리 계정에서는 임시 전용 저장소로 Antigravity CLI 기억 저장을 끌 수 없어 실행하지 않습니다"
+                    .to_string(),
+            ));
+        }
+        let settings = if needs_server_review_home(request.plan.permission_policy) {
+            let data_dir = sandbox_data_dir.ok_or_else(|| {
                 CliTurnError::new(
                     crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                    format!("Antigravity 임시 전용 폴더를 준비하지 못했습니다: {err}"),
+                    "Antigravity 승인 관문용 서버 데이터 폴더가 없어 실행하지 않습니다".to_string(),
                 )
             })?;
-            command.args(crate::agy_account::private_gemini_dir_args(&ephemeral_dir));
-            Some(guard)
+            Some(review_settings(&review_login_dirs(data_dir, None)))
         } else {
             None
         };
+        let guard = crate::providers::agy_sandbox_profile::SandboxLeaderTmpGuard::create()
+            .map_err(|err| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    err.to_string(),
+                )
+            })?;
+        let ephemeral_dir = crate::agy_account::prepare_private_gemini_dir(
+            &guard.path().join(REVIEW_HOME_DIR),
+            settings.as_ref(),
+        )
+        .map_err(|err| {
+            CliTurnError::new(
+                crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                format!("Antigravity 임시 전용 폴더를 준비하지 못했습니다: {err}"),
+            )
+        })?;
+        command.args(crate::agy_account::private_gemini_dir_args(&ephemeral_dir));
+        Some(guard)
+    } else {
+        None
+    };
     if sandbox_session.is_none()
         && _ephemeral_private_store_guard.is_none()
         && needs_server_review_home(request.plan.permission_policy)
@@ -15638,5 +15651,122 @@ for line in sys.stdin:
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn private_store_fails_closed_for_isolated_account_and_missing_review_home_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("af-agy-private-store-fc-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let work_dir = dir.join("work");
+        let profile_dir = data_dir.join("profiles").join("acct-1");
+        std::fs::create_dir_all(profile_dir.join(".gemini").join("antigravity-cli"))
+            .expect("mkdir profile");
+        std::fs::write(
+            profile_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json"),
+            "{}",
+        )
+        .expect("write profile settings");
+        std::fs::create_dir_all(&work_dir).expect("mkdir work");
+        let marker = dir.join("spawned-marker");
+        let script = dir.join("trap-agy.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n: > '{}'\nexit 0\n", marker.display()),
+        )
+        .expect("write trap");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod trap");
+
+        let mut turn_plan = plan(ToolProfile::WriteWorker);
+        turn_plan.permission_policy = TurnPermissionPolicy::Supervised;
+        turn_plan.private_store = true;
+
+        let mut cmd_missing_data = Command::new(&script);
+        cmd_missing_data.args(AGY_ACP_ARGS);
+        let err = run_agy_acp_turn_with_sandbox(
+            cmd_missing_data,
+            AcpTurnRequest {
+                plan: &turn_plan,
+                cwd: &work_dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+                tool_approval: None,
+                live_progress: None,
+                sandbox_host: None,
+                clear_inherited_env: false,
+                auth_records: &AgyProvenanceUsageCache::default(),
+                chat_id: None,
+                cli_process_tracker: None,
+                expected_session_identity: None,
+                disabled_providers: &[],
+            },
+            None,
+            crate::providers::agy_sandbox_profile::AgyPmSandboxSupport::Supported,
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("missing sandbox_data_dir must fail closed");
+        assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
+        assert!(err.message.contains("데이터 폴더"), "{}", err.message);
+        assert!(!marker.exists());
+
+        let mut cmd_isolated = Command::new(&script);
+        cmd_isolated.args(AGY_ACP_ARGS);
+        cmd_isolated.env(
+            crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
+            "1",
+        );
+        cmd_isolated.env("AGY_HOME", &profile_dir);
+        let host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+            data_dir: Some(data_dir.clone()),
+            lock_home: None,
+            token_file: None,
+            desk_port: None,
+            attach_port: None,
+        };
+        let err = run_agy_acp_turn_with_sandbox(
+            cmd_isolated,
+            AcpTurnRequest {
+                plan: &turn_plan,
+                cwd: &work_dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+                tool_approval: None,
+                live_progress: None,
+                sandbox_host: Some(&host),
+                clear_inherited_env: false,
+                auth_records: &AgyProvenanceUsageCache::default(),
+                chat_id: None,
+                cli_process_tracker: None,
+                expected_session_identity: None,
+                disabled_providers: &[],
+            },
+            None,
+            crate::providers::agy_sandbox_profile::AgyPmSandboxSupport::Supported,
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("isolated account private_store must fail closed");
+        assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
+        assert!(err.message.contains("격리 계정"), "{}", err.message);
+        assert!(!marker.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

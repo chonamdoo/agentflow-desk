@@ -2271,8 +2271,23 @@ impl InsertFx {
     }
 }
 
-fn blocks_cli_memory(call: &Value) -> bool {
+fn blocks_cli_memory_for(harness: &str, call: &Value) -> bool {
     let args = call["args"].as_array().unwrap();
+    if harness == "agy" {
+        let gemini_dir = args
+            .iter()
+            .position(|arg| arg == "--gemini-dir")
+            .and_then(|at| args.get(at + 1))
+            .and_then(Value::as_str);
+        let app_data = args
+            .iter()
+            .position(|arg| arg == "--app-data-dir")
+            .and_then(|at| args.get(at + 1))
+            .and_then(Value::as_str);
+        return gemini_dir.is_some_and(|dir| {
+            dir.contains("af-agy-pm-tmp-") && !std::path::Path::new(dir).exists()
+        }) && app_data == Some("review");
+    }
     let denied = args
         .iter()
         .position(|arg| arg == "--disallowedTools")
@@ -2288,7 +2303,7 @@ fn blocks_cli_memory(call: &Value) -> bool {
 
 #[tokio::test]
 async fn a_phone_answer_enters_the_chat_once_and_only_when_the_owner_inserts_it() {
-    for (harness, saves_by_itself) in [("claude", true), ("codex", false)] {
+    for (harness, saves_by_itself) in [("claude", true), ("codex", false), ("agy", true)] {
         let fx = InsertFx::start("device-insert", harness).await;
         let answer = fx.ask_calendar("req-insert-1").await;
         assert_eq!(fx.messages(BOT_ID), Vec::<Value>::new(), "{harness}");
@@ -2307,7 +2322,12 @@ async fn a_phone_answer_enters_the_chat_once_and_only_when_the_owner_inserts_it(
         let calls = fx.calls();
         assert_eq!(calls.len(), 1, "{harness}: {calls:?}");
         assert!(calls[0]["text"].as_str().unwrap().contains(shown));
-        assert_eq!(blocks_cli_memory(&calls[0]), saves_by_itself, "{harness}");
+        assert_eq!(
+            blocks_cli_memory_for(harness, &calls[0]),
+            saves_by_itself,
+            "{harness}: {}",
+            calls[0]
+        );
 
         fx.expect_refused(&answer, StatusCode::CONFLICT, "duplicate_request")
             .await;
@@ -2325,7 +2345,32 @@ async fn a_phone_answer_enters_the_chat_once_and_only_when_the_owner_inserts_it(
         }
         let calls = fx.calls();
         assert_eq!(calls.len(), 3, "{harness}: {calls:?}");
-        assert_eq!(blocks_cli_memory(&calls[1]), saves_by_itself, "{harness}");
+        assert_eq!(
+            blocks_cli_memory_for(harness, &calls[1]),
+            saves_by_itself,
+            "{harness}: {}",
+            calls[1]
+        );
+        if harness == "agy" {
+            assert!(
+                calls[1]["text"].as_str().unwrap().contains(shown),
+                "agy follow-up must preserve phone text via handoff context: {}",
+                calls[1]
+            );
+            assert!(
+                !fx.root
+                    .join("data")
+                    .join("agy-gated")
+                    .join("chats")
+                    .exists(),
+                "agy phone-text turn must not create persistent chats dir"
+            );
+            assert!(
+                !calls[2]["args"].to_string().contains("af-agy-pm-tmp-"),
+                "neighbor bot without phone text must not reuse ephemeral store: {}",
+                calls[2]
+            );
+        }
         assert!(calls[2]["memoryOff"].is_null(), "{harness}: {}", calls[2]);
         assert!(!calls[2]["args"].to_string().contains("/projects/**"));
         assert!(!calls[2]["text"].as_str().unwrap().contains(shown));
@@ -2368,7 +2413,7 @@ async fn an_inserted_contact_is_not_sent_to_a_bot_named_in_its_email() {
 }
 
 #[tokio::test]
-async fn an_answer_is_not_stored_for_a_cli_whose_memory_is_unknown() {
+async fn an_answer_is_not_stored_for_an_unknown_provider() {
     let fx = InsertFx::start("device-insert-memory", "cursor").await;
     let answer = fx.ask_calendar("req-memory").await;
     fx.expect_refused(&answer, StatusCode::BAD_REQUEST, "unknown_provider")

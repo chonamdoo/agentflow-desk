@@ -143,6 +143,10 @@ pub fn spawn_storage_maintenance(
     vault: Option<Arc<crate::vault::ServerVault>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    crate::providers::agy_sandbox_profile::sweep_stale_leader_tmp_dirs_in(
+        &std::env::temp_dir(),
+        crate::lock::is_pid_alive,
+    );
     spawn_session_purge(
         Arc::clone(&db),
         Arc::clone(&storage_gate),

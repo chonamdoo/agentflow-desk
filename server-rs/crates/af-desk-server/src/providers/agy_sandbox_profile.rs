@@ -1832,6 +1832,8 @@ impl Drop for SandboxProfileGuard {
     }
 }
 
+const LEADER_TMP_DIR_PREFIX: &str = "af-agy-pm-tmp-";
+
 #[derive(Debug)]
 pub struct SandboxLeaderTmpGuard {
     path: PathBuf,
@@ -1841,7 +1843,7 @@ impl SandboxLeaderTmpGuard {
     pub fn create() -> Result<Self, AgyPmSandboxError> {
         let base = std::env::temp_dir();
         let dir = base.join(format!(
-            "af-agy-pm-tmp-{}-{}",
+            "{LEADER_TMP_DIR_PREFIX}{}-{}",
             std::process::id(),
             Uuid::new_v4()
         ));
@@ -1879,6 +1881,42 @@ impl Drop for SandboxLeaderTmpGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+pub fn sweep_stale_leader_tmp_dirs_in(base: &Path, is_pid_alive: impl Fn(u32) -> bool) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    let self_pid = std::process::id();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(LEADER_TMP_DIR_PREFIX) else {
+            continue;
+        };
+        let Some((pid_str, uuid_str)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == self_pid || Uuid::parse_str(uuid_str).is_err() || is_pid_alive(pid) {
+            continue;
+        }
+        if fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn is_sandbox_exec_program(program: &OsStr) -> bool {

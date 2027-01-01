@@ -322,6 +322,7 @@ impl ProviderAdapter for AgyAdapter {
             forbids_supervised_mutating_mcp: false,
             cli_memory: crate::providers::CliMemory::AutoSaves {
                 turn_off: turn_off_agy_cli_memory,
+                drops_resume: true,
             },
         },
         af_worker: super::AfWorkerSpec {
