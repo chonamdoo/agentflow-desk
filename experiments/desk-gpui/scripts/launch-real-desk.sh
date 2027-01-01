@@ -349,7 +349,7 @@ fi
 
 if [ -z "${AFDESK_SERVER_BIN:-}" ] && [ -z "${AFDESK_RUST_SERVER_BIN:-}" ] && [ ! -x "$SERVER_RELEASE_BIN" ] && [ ! -x "$SERVER_DEBUG_BIN" ]; then
   if [ "$BUILD_PROFILE" = "debug" ]; then
-    python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --manifest-path "$SERVER_MANIFEST" --offline --locked -p af-desk-server --bin af-desk-server
+    python3 "$REPO_ROOT/tools/dev-check.py" --parallel --wait 120 build --manifest-path "$SERVER_MANIFEST" --offline --locked -p af-desk-server --bin af-desk-server
   else
     python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
   fi
