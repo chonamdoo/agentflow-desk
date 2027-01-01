@@ -2981,6 +2981,9 @@ impl DeskPmBackend {
             return Ok(());
         };
         let was_called = !matches!(failure.certainty, StartCertainty::NotCalled);
+        if !was_called && code == "project_paused" {
+            return Ok(());
+        }
         if was_called && !self.has_no_run_on_board(slice).await {
             return Ok(());
         }
@@ -3087,7 +3090,7 @@ impl DeskPmBackend {
             .map(ToString::to_string);
         let pm_project_id = slice.project_id.clone();
         ensure_pm_turn_open(turn_closed)?;
-        let effective_autonomy = run_db(&self.db, move |db| {
+        let (effective_autonomy, shadow_project_paused) = run_db(&self.db, move |db| {
             let project_paused = crate::policy_shadow::is_project_scope_paused(db, &pm_project_id);
             let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
@@ -3113,7 +3116,7 @@ impl DeskPmBackend {
                     outcome.interactive_cause,
                 );
             }
-            Ok(outcome.effective_autonomy)
+            Ok((outcome.effective_autonomy, project_paused))
         })
         .await
         .map_err(db_error)?;
@@ -3146,7 +3149,7 @@ impl DeskPmBackend {
                         reference_id: Some("pm_slice".to_string()),
                     },
                     scope_paused: false,
-                    project_paused: false,
+                    project_paused: shadow_project_paused,
                     explicit_provider: shadow_explicit_provider.as_deref(),
                     explicit_model: shadow_explicit_model.as_deref(),
                     write_target: Some(&shadow_cwd),

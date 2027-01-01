@@ -7217,3 +7217,142 @@ async fn sandboxed_agy_hands_in_its_result_on_a_port_that_closes_with_the_turn()
     .await;
     until_closed(port).await;
 }
+
+#[tokio::test]
+async fn paused_project_keeps_approved_af_and_session_tasks_waiting_until_resumed() {
+    let fx = Fx::start("paused-work").await;
+    let desk = fx.project("paused-work").await;
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+    let project_id = desk.project_id.clone();
+    let pm_sid = desk.pm.clone();
+    let plan_id = "plan-paused-work";
+    let plan_sha = "sha-paused-work";
+    let af_id = "slice-paused-af";
+    let sess_id = "slice-paused-session";
+    let epoch = db.get_estop_state().expect("estop").2;
+    let make_task =
+        |id: &str, title: &str, index: u32, kind: &str, completion: WorkCompletion| NewPmWorkTask {
+            slice: NewPmSwarmSlice {
+                slice_id: id.to_string(),
+                project_id: project_id.clone(),
+                mode: SliceMode::Plan,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: "[]".to_string(),
+                plan_id: Some(plan_id.to_string()),
+                plan_sha: Some(plan_sha.to_string()),
+                authorized_estop_epoch: epoch,
+                request_id: plan_slice_request_id(plan_id, id, index),
+                pinned_provider: "codex".to_string(),
+                pinned_model: "default".to_string(),
+                pinned_effort: None,
+            },
+            completion,
+            kind: Some(kind.to_string()),
+            title: Some(title.to_string()),
+            depends_on: Vec::new(),
+        };
+    db.create_pm_work_plan(&PmWorkPlanInput {
+        parent_session_id: &pm_sid,
+        project_id: &project_id,
+        plan_id,
+        plan_sha,
+        body_json: "{}",
+        tasks: &[
+            make_task(af_id, "코딩 작업", 0, "code", WorkCompletion::Checks),
+            make_task(
+                sess_id,
+                "설계 작업",
+                1,
+                "design",
+                WorkCompletion::HumanApproval,
+            ),
+        ],
+    })
+    .expect("create plan");
+
+    db.set_project_kill_switch(&project_id, true)
+        .expect("pause project");
+    let err = db
+        .decide_pm_batch(&project_id, plan_id, plan_sha, true, |_, _| Ok(()))
+        .expect_err("batch approval must reject paused project");
+    assert!(
+        matches!(
+            err,
+            af_desk_db::DbError::Conflict {
+                code: "project_paused",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    db.set_project_kill_switch(&project_id, false)
+        .expect("resume for approval");
+    db.decide_pm_batch(&project_id, plan_id, plan_sha, true, |_, _| Ok(()))
+        .expect("approve batch");
+    db.set_project_kill_switch(&project_id, true)
+        .expect("pause before start");
+
+    let claim_err = db
+        .claim_pm_work_run(af_id, &[])
+        .expect_err("claim work run must reject paused project");
+    assert!(
+        matches!(
+            claim_err,
+            af_desk_db::DbError::Conflict {
+                code: "project_paused",
+                ..
+            }
+        ),
+        "{claim_err:?}"
+    );
+    let sess_err = db
+        .start_pm_work_session(sess_id, &[], "should block")
+        .expect_err("start work session must reject paused project");
+    assert!(
+        matches!(
+            sess_err,
+            af_desk_db::DbError::Conflict {
+                code: "project_paused",
+                ..
+            }
+        ),
+        "{sess_err:?}"
+    );
+    let before_sessions = session_count(&db);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        db.get_pm_swarm_slice(af_id)
+            .expect("af slice")
+            .expect("present")
+            .state,
+        af_desk_db::SliceState::Approved
+    );
+    assert_eq!(
+        db.get_pm_swarm_slice(sess_id)
+            .expect("sess slice")
+            .expect("present")
+            .state,
+        af_desk_db::SliceState::Approved
+    );
+    assert_eq!(session_count(&db), before_sessions);
+    assert!(fx.af_calls("start").is_empty());
+
+    db.set_project_kill_switch(&project_id, false)
+        .expect("resume project");
+    let claimed = db
+        .claim_pm_work_run(af_id, &[])
+        .expect("claim work run succeeds after resume");
+    assert_eq!(claimed.state, af_desk_db::SliceState::Submitting);
+    let started_sess = db
+        .start_pm_work_session(sess_id, &[], "resumed start")
+        .expect("start work session succeeds after resume");
+    assert!(started_sess.session_id.is_some());
+}

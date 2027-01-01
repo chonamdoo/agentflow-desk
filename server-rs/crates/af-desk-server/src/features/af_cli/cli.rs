@@ -710,6 +710,12 @@ pub async fn handle(
             let shadow_effective_autonomy = policy_outcome.effective_autonomy;
             let start_cause = policy_outcome.interactive_cause;
             crate::policy_shadow::spawn_shadow_task("af_start_api", move || {
+                let shadow_project_paused =
+                    crate::policy_shadow::is_project_scope_paused_by_id_or_path(
+                        &shadow_db,
+                        shadow_project.as_deref(),
+                        Some(&shadow_cwd),
+                    );
                 let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
                     crate::policy_shadow::AfStartShadowParams {
                         db: &shadow_db,
@@ -722,7 +728,7 @@ pub async fn handle(
                             reference_id: Some("POST /api/af/start".to_string()),
                         },
                         scope_paused: false,
-                        project_paused: false,
+                        project_paused: shadow_project_paused,
                         explicit_provider: shadow_explicit_provider.as_deref(),
                         explicit_model: shadow_explicit_model.as_deref(),
                         write_target: Some(&shadow_cwd),

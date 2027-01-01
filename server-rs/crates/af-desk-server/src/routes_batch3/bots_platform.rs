@@ -2162,7 +2162,12 @@ fn delegation_refusal_response(
         | "invalid_project_mode"
         | "path_escape"
         | "report_only" => StatusCode::FORBIDDEN,
-        "improvement_requires_execute" | "stale_report" => StatusCode::CONFLICT,
+        "improvement_requires_execute"
+        | "stale_report"
+        | "project_paused"
+        | "scope_paused"
+        | "estop_active"
+        | "host_boot_hold" => StatusCode::CONFLICT,
         _ => return None,
     };
     Some(ctx.err(status, fallback_reason_code, reason))
@@ -9663,6 +9668,39 @@ mod tests {
             None,
             Some(&proj_dir),
         ));
+        let subdir = proj_dir.join("sub/dir");
+        std::fs::create_dir_all(&subdir).expect("mkdir subdir");
+        assert!(crate::policy_shadow::is_project_scope_paused_by_id_or_path(
+            &db,
+            None,
+            Some(&subdir),
+        ));
+        let stop_outcome = AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "project_paused",
+            reason: "paused".to_string(),
+            tainted: false,
+            prefill: json!({}),
+        };
+        assert_eq!(
+            delegation_refusal_response(&stop_outcome, &ctx)
+                .expect("conflict response")
+                .status(),
+            StatusCode::CONFLICT
+        );
+        for code in ["scope_paused", "estop_active", "host_boot_hold"] {
+            let outcome = AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: code,
+                reason: code.to_string(),
+                tainted: false,
+                prefill: json!({}),
+            };
+            assert_eq!(
+                delegation_refusal_response(&outcome, &ctx)
+                    .expect("conflict response")
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
         let proj_paused_resp = handle_room_delegate_af(
             "room-del-gate",
             &json!({
@@ -9787,6 +9825,22 @@ mod tests {
                 fallback_reason_code: "project_paused",
                 ..
             }
+        ));
+        let broken_db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("broken db");
+        broken_db
+            .with_write_tx(|tx| {
+                tx.execute_batch("DROP TABLE projects")?;
+                Ok(())
+            })
+            .expect("drop projects");
+        assert!(crate::policy_shadow::is_project_scope_paused(
+            &broken_db,
+            &paused_proj.id
+        ));
+        assert!(crate::policy_shadow::is_project_scope_paused_by_id_or_path(
+            &broken_db,
+            Some(&paused_proj.id),
+            None,
         ));
         let _ = std::fs::remove_dir_all(&proj_dir);
 

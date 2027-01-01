@@ -676,6 +676,17 @@ fn require_slice(conn: &Connection, slice_id: &str) -> Result<PmSwarmSlice, DbEr
     load_slice(conn, slice_id)?.ok_or_else(|| conflict("slice_not_found", "PM slice not found"))
 }
 
+fn is_project_paused_on_conn(conn: &Connection, project_id: &str) -> Result<bool, DbError> {
+    let flag: Option<i64> = conn
+        .query_row(
+            "SELECT kill_switch FROM projects WHERE id = ?1 LIMIT 1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(flag.is_some_and(|v| v != 0))
+}
+
 fn claim_slot_on_conn(
     conn: &Connection,
     slice_id: &str,
@@ -694,6 +705,9 @@ fn claim_slot_on_conn(
             code: "slice_not_single",
             message: "only single-mode slices claim a user-turn slot".to_string(),
         });
+    }
+    if approved && is_project_paused_on_conn(conn, &slice.project_id)? {
+        return Err(conflict("project_paused", "Project is paused"));
     }
     let estop = approved && is_estop_on_conn(conn)?;
     let approval = if approved && !estop {
@@ -1475,6 +1489,9 @@ impl SessionsDb<'_> {
                 if estop {
                     return Err(conflict("estop_active", "Nara emergency stop is active"));
                 }
+                if is_project_paused_on_conn(conn, project_id)? {
+                    return Err(conflict("project_paused", "Project is paused"));
+                }
                 validate(&project, estop)?;
                 approve_pm_plan(conn, project_id, plan_id, plan_sha)?;
                 if let Committed::Refused(err) =
@@ -1649,6 +1666,9 @@ impl SessionsDb<'_> {
                     code: "estop_active",
                     message: "Nara emergency stop is active".to_string(),
                 });
+            }
+            if is_project_paused_on_conn(conn, project_id)? {
+                return Err(conflict("project_paused", "Project is paused"));
             }
             let epoch = estop_epoch_on_conn(conn)?;
             if approved_epoch != epoch {

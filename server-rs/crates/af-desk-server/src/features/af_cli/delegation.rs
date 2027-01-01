@@ -1499,6 +1499,16 @@ pub async fn approve_and_spawn_workflow_af_delegation(
         },
         other => other,
     })?;
+    let wf_host_mode = realtime.current_host_mode();
+    let wf_bot_id = req.bot_id.clone();
+    let wf_project_id = project.id.clone();
+    run_db(db, move |d| {
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &wf_bot_id);
+        let project_paused = crate::policy_shadow::is_project_scope_paused(d, &wf_project_id);
+        crate::policy_shadow::enforce_stop_policy(d, wf_host_mode, bot_paused, project_paused)
+            .map_err(crate::policy_shadow::stop_deny_db_error)
+    })
+    .await?;
     if let Err((status, code, msg)) = check_project_allows_code_delegation(&project, None) {
         return Err(match status {
             http::StatusCode::BAD_REQUEST => DbError::InvalidInput { code, message: msg },
@@ -1572,6 +1582,9 @@ pub async fn approve_and_spawn_workflow_af_delegation(
         &origin,
     );
     let wf_run_id_for_steps = req.workflow_run_id.clone();
+    let wf_host_mode_recheck = realtime.current_host_mode();
+    let wf_bot_id_recheck = req.bot_id.clone();
+    let wf_project_id_recheck = project.id.clone();
     let input = WorkflowAfDelegationInput {
         workflow_run_id: req.workflow_run_id,
         handoff_id: req.handoff_id,
@@ -1593,6 +1606,16 @@ pub async fn approve_and_spawn_workflow_af_delegation(
         submit_json: json!({ "startBody": start_body }),
     };
     let (started, snapshot) = run_db(db, move |d| {
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &wf_bot_id_recheck);
+        let project_paused =
+            crate::policy_shadow::is_project_scope_paused(d, &wf_project_id_recheck);
+        crate::policy_shadow::enforce_stop_policy(
+            d,
+            wf_host_mode_recheck,
+            bot_paused,
+            project_paused,
+        )
+        .map_err(crate::policy_shadow::stop_deny_db_error)?;
         let started = d.approve_workflow_af_delegation(&input)?;
         let snapshot = d.list_workflow_steps(&wf_run_id_for_steps)?;
         Ok((started, snapshot))

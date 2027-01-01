@@ -175,13 +175,14 @@ pub trait WorkTaskActions: Send + Sync {
     ) -> WorkSendFuture<'a>;
 }
 
-pub(super) const RETRY_LATER: [&str; 6] = [
+pub(super) const RETRY_LATER: [&str; 7] = [
     "turn_running",
     "estop_active",
     "host_boot_hold",
     "global_hold_active",
     "account_switch_blocked",
     "provider_update_in_progress",
+    "project_paused",
 ];
 
 struct ProjectRuns {
@@ -599,11 +600,19 @@ impl WorkSupervisor {
         };
         let mut moved = false;
         if !host_hold {
+            let pid_check = snapshot.project_id.clone();
+            let project_paused = run_db(&self.db, move |db| {
+                Ok(crate::policy_shadow::is_project_scope_paused(
+                    db, &pid_check,
+                ))
+            })
+            .await
+            .unwrap_or(true);
             for task in &snapshot.tasks {
                 if self.is_stopping() {
                     break;
                 }
-                if snapshot.estop {
+                if snapshot.estop || project_paused {
                     moved |= self.reconcile_paused_check_run(task, &snapshot).await;
                 } else {
                     moved |= self.advance_task(task, &snapshot).await;
@@ -758,6 +767,11 @@ impl WorkSupervisor {
                 .dispatch_work_run(&task.slice, &work, snapshot.done_checks())
                 .await;
             if let Err(error) = &started
+                && error.code == "project_paused"
+            {
+                return false;
+            }
+            if let Err(error) = &started
                 && super::pm_workflow::refuses_start(&error.code)
             {
                 return self.refuse_start(task, &error.code, &error.message).await;
@@ -796,9 +810,15 @@ impl WorkSupervisor {
         };
         let done_checks = snapshot.done_checks();
         let task_id = task.slice.slice_id.clone();
+        let task_project_id = task.slice.project_id.clone();
         let checks_enabled = crate::completion_checks::is_feature_enabled(&self.state);
         let data_dir = self.data_dir.clone();
         let moved = match run_db(&self.db, move |db| {
+            if crate::policy_shadow::is_project_scope_paused(db, &task_project_id) {
+                return Err(crate::policy_shadow::stop_deny_db_error(
+                    af_protocol::policy::PolicyDenyReason::ProjectPaused,
+                ));
+            }
             let started = db.start_pm_work_session(&task_id, &done_checks, &first_message)?;
             if let Some(Ok(session)) = started.session_id.as_deref().map(|id| db.get_session(id)) {
                 crate::completion_checks::show_approved_commands_on_db(
@@ -865,7 +885,13 @@ impl WorkSupervisor {
             return false;
         };
         let task_id = task.slice.slice_id.clone();
+        let task_project_id = task.slice.project_id.clone();
         let checked = run_db(&self.db, move |db| {
+            if crate::policy_shadow::is_project_scope_paused(db, &task_project_id) {
+                return Err(crate::policy_shadow::stop_deny_db_error(
+                    af_protocol::policy::PolicyDenyReason::ProjectPaused,
+                ));
+            }
             db.check_pm_work_task_resumable(&task_id)?;
             let current = db.get_pm_work_task(&task_id)?;
             let session_provider = db.pm_work_session_provider(&task_id)?;
@@ -894,7 +920,13 @@ impl WorkSupervisor {
             return false;
         };
         let task_id_recheck = current.slice.slice_id.clone();
+        let task_project_recheck = current.slice.project_id.clone();
         let rechecked = run_db(&self.db, move |db| {
+            if crate::policy_shadow::is_project_scope_paused(db, &task_project_recheck) {
+                return Err(crate::policy_shadow::stop_deny_db_error(
+                    af_protocol::policy::PolicyDenyReason::ProjectPaused,
+                ));
+            }
             db.check_pm_work_task_resumable(&task_id_recheck)?;
             let latest = db.get_pm_work_task(&task_id_recheck)?;
             let provider = db.pm_work_session_provider(&task_id_recheck)?;
@@ -1011,7 +1043,7 @@ fn is_deferred(error: Option<&PmToolError>) -> bool {
     error.is_some_and(|error| {
         matches!(
             error.code.as_str(),
-            "admission_deferred" | super::pm_workflow::CHECK_UNAVAILABLE
+            "admission_deferred" | "project_paused" | super::pm_workflow::CHECK_UNAVAILABLE
         )
     })
 }

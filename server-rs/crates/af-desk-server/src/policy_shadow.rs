@@ -2899,9 +2899,10 @@ pub fn is_project_scope_paused(db: &DeskDb, project_id: &str) -> bool {
         return false;
     }
     let mut storage_id = trimmed.to_string();
-    if let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) {
-        aliases.storage_id(&mut storage_id);
-    }
+    let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) else {
+        return true;
+    };
+    aliases.storage_id(&mut storage_id);
     match db.get_project(&storage_id) {
         Ok(project) => project.kill_switch,
         Err(DbError::NotFound { .. }) => false,
@@ -2916,9 +2917,10 @@ pub fn is_project_scope_paused_by_id_or_path(
 ) -> bool {
     if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
         let mut storage_id = pid.to_string();
-        if let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) {
-            aliases.storage_id(&mut storage_id);
-        }
+        let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) else {
+            return true;
+        };
+        aliases.storage_id(&mut storage_id);
         match db.get_project(&storage_id) {
             Ok(project) => return project.kill_switch,
             Err(DbError::NotFound { .. }) => {}
@@ -2936,9 +2938,13 @@ pub fn is_project_scope_paused_by_id_or_path(
                     return false;
                 }
                 let p_path = Path::new(&p.path);
-                p_path == path
-                    || (canon_target.is_some()
-                        && std::fs::canonicalize(p_path).ok() == canon_target)
+                if path.starts_with(p_path) {
+                    return true;
+                }
+                match (canon_target.as_deref(), std::fs::canonicalize(p_path).ok()) {
+                    (Some(target), Some(root)) => target.starts_with(root),
+                    _ => false,
+                }
             })
         }
         Err(_) => true,

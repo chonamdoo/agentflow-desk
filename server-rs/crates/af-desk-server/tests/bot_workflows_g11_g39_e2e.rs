@@ -3662,6 +3662,54 @@ async fn workflow_delegate_af_rejects_stale_step_and_state_conflict() {
         .to_string();
         db.with_conn(|conn| {
             conn.execute(
+                "UPDATE workflow_handoffs SET goal_json = ?2 WHERE handoff_id = ?1",
+                [hid.as_str(), restored.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("restore goal_json");
+        db.set_project_kill_switch("proj-wf-reject", true)
+            .expect("pause proj-wf-reject");
+    }
+    let (st, paused_wf) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{paused_wf}");
+    assert_eq!(paused_wf["error"]["code"], "project_paused", "{paused_wf}");
+    {
+        let db = h.open_db();
+        let state: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT state FROM workflow_handoffs WHERE handoff_id = ?1",
+                    [hid.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("handoff state");
+        assert_eq!(state, "dispatched");
+        db.set_project_kill_switch("proj-wf-reject", false)
+            .expect("resume proj-wf-reject");
+    }
+    assert_eq!(count_lines(&h.root.join("af-start.log")), 0);
+
+    {
+        let db = h.open_db();
+        let restored = json!({
+            "kind": "delegate_af",
+            "stepIndex": 0,
+            "stepName": "implement",
+            "repoId": "proj-wf-reject",
+            "taskSummary": "Initial task",
+            "outputKey": "af_out"
+        })
+        .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
                 "UPDATE workflow_handoffs SET goal_json = ?2, generation = 0 WHERE handoff_id = ?1",
                 [hid.as_str(), restored.as_str()],
             )?;
