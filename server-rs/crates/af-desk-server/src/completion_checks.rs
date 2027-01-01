@@ -1483,11 +1483,7 @@ impl Drop for TurnEndGuard {
 }
 
 async fn lower_outdated_code(env: CheckEnv, session_id: String, cwd: PathBuf) {
-    if !env
-        .db
-        .has_current_checked_code(&session_id)
-        .unwrap_or(true)
-    {
+    if !env.db.has_current_checked_code(&session_id).unwrap_or(true) {
         return;
     }
     let fingerprint = compute_code_fingerprint(&cwd).await.ok();
@@ -1947,13 +1943,15 @@ struct CheckedCode {
 
 impl CheckedCode {
     async fn read(cwd: &Path, session_id: &str) -> Self {
-        let fingerprint = compute_code_fingerprint(cwd).await.ok();
+        let Ok(fingerprint) = compute_code_fingerprint(cwd).await else {
+            return Self::default();
+        };
         let code_state = match git_top_level(cwd).await {
             Ok(top) => snapshot_tree(&top, session_id).await.ok(),
             Err(_) => None,
         };
         Self {
-            fingerprint,
+            fingerprint: Some(fingerprint),
             code_state,
         }
     }
@@ -1996,14 +1994,12 @@ async fn run_started_check(
     if !checks.is_shutting_down() {
         match end {
             ChecksEnd::Close(close) => {
-                let close = if matches!(
-                    close.status,
-                    af_desk_db::completion_checks::STATUS_PASSED
-                        | af_desk_db::completion_checks::STATUS_FAILED
-                ) {
-                    checked_code.attach_to(close)
-                } else {
-                    close
+                let close = match close.status {
+                    af_desk_db::completion_checks::STATUS_PASSED => checked_code.attach_to(close),
+                    af_desk_db::completion_checks::STATUS_FAILED => {
+                        close.with_code_fingerprint(checked_code.fingerprint.as_deref())
+                    }
+                    _ => close,
                 };
                 close_check(env, chain, close);
             }
