@@ -9,6 +9,13 @@ const FORBIDDEN_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
 const WINDOWS_RESERVED_STEMS: &[&str] = &["con", "prn", "aux", "nul"];
 const MAX_SEGMENT_BYTES: usize = 100;
 const MAX_PATH_BYTES: usize = 240;
+const CORE_OWNED_SKILLS: &[&str] = &[
+    "agent-flow",
+    "code-generation-discipline",
+    "comment-authoring-discipline",
+    "ideation-partner",
+    "tdd",
+];
 
 fn is_windows_reserved(segment: &str) -> bool {
     let stem = segment
@@ -201,6 +208,11 @@ fn main() {
                 .unwrap_or(false);
             !revoked && !purged
         });
+        let all_revoked = !releases.is_empty()
+            && releases
+                .iter()
+                .all(|rel| rel["revoked"].as_bool().expect("release revoked"));
+        let allow_purge_without_successor = CORE_OWNED_SKILLS.contains(&id) && all_revoked;
         for release in releases {
             let version = release["version"].as_str().expect("release version");
             assert_valid_version(version);
@@ -222,7 +234,7 @@ fn main() {
                     "Purged release {id}@{version} must also be revoked in skills.lock.json"
                 );
                 assert!(
-                    has_active_release,
+                    has_active_release || allow_purge_without_successor,
                     "Purged release {id}@{version} requires an active non-revoked successor in skills.lock.json"
                 );
                 for file in files {

@@ -96,6 +96,12 @@ pub const CORE_OWNED_SKILLS: &[&str] = &[
     "tdd",
 ];
 
+pub(crate) fn allows_purge_without_active_successor(entry: &SkillLockEntry) -> bool {
+    CORE_OWNED_SKILLS.contains(&entry.id.as_str())
+        && !entry.releases.is_empty()
+        && entry.releases.iter().all(|r| r.revoked)
+}
+
 pub fn is_lower_hex(value: &str, expected_len: usize) -> bool {
     value.len() == expected_len
         && value
@@ -181,6 +187,7 @@ fn validate_lock_structure(lock: &SkillLock) -> Result<(), SkillBundleError> {
         let has_active_release = entry.releases.iter().any(|r| !r.revoked && !r.purged);
         if let Some(purged_rel) = entry.releases.iter().find(|r| r.purged)
             && !has_active_release
+            && !allows_purge_without_active_successor(entry)
         {
             return Err(SkillBundleError::rejected(
                 "purged_without_active_successor",
@@ -583,7 +590,7 @@ pub fn verify_base_lock_immutability(
                 return Err(SkillBundleError::rejected(
                     "core_skill_readded_to_desk",
                     format!(
-                        "Skill {id}@{version} is owned by core/assets/skills and cannot be added as a new skills/desk release"
+                        "Skill {id}@{version} cannot be re-added as a new skills/desk release"
                     ),
                 ));
             }

@@ -1234,6 +1234,27 @@ fn registry_builders_reject_purged_without_active_successor() {
             .code(),
         "purged_requires_revoked"
     );
+
+    let mut tdd_entry = lock
+        .skills
+        .iter()
+        .find(|s| s.id == "tdd")
+        .expect("tdd")
+        .clone();
+    for rel in &mut tdd_entry.releases {
+        rel.revoked = true;
+        rel.purged = true;
+    }
+    let core_all_purged = SkillLock {
+        schema: 1,
+        skills: vec![tdd_entry],
+    };
+    parse_skill_lock_str(&serde_json::to_string(&core_all_purged).expect("json"))
+        .expect("core-owned all-revoked skill may be purged without active successor");
+    build_reviewed_registry_with(&core_all_purged, |_, _| None)
+        .expect("registry allows core-owned all-revoked purged releases");
+    build_reviewed_registry_with_files(&core_all_purged, |_, _| None)
+        .expect("multi-file registry allows core-owned all-revoked purged releases");
 }
 
 #[test]
