@@ -2655,6 +2655,19 @@ impl QuotaProbe for ClaudeAdapter {
     }
 }
 
+pub(crate) fn claude_answer_text(result: &Value) -> Option<String> {
+    if json_object_has_error_signal(result) {
+        return None;
+    }
+    let keys: &[&str] = if result["type"] == "result" {
+        &["result", "response", "text"]
+    } else {
+        &["result"]
+    };
+    keys.iter()
+        .find_map(|key| non_empty_trimmed(result.get(*key)))
+}
+
 pub fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOutput {
     let values = parse_json_values_fwd(stdout);
     let mut tool_events = Vec::new();
@@ -2662,17 +2675,7 @@ pub fn parse_claude_output(stdout: &str, result: Option<&Value>) -> ParsedCliOut
         extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
     }
     ParsedCliOutput {
-        text: result
-            .filter(|v| !json_object_has_error_signal(v))
-            .and_then(|v| {
-                let keys: &[&str] = if v["type"] == "result" {
-                    &["result", "response", "text"]
-                } else {
-                    &["result"]
-                };
-                keys.iter().find_map(|key| non_empty_trimmed(v.get(*key)))
-            })
-            .unwrap_or_default(),
+        text: result.and_then(claude_answer_text).unwrap_or_default(),
         resume_token: result
             .and_then(|v| non_empty_trimmed(v.get("session_id")))
             .or_else(|| {

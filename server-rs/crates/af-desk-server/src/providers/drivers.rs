@@ -42,8 +42,8 @@ pub use crate::process_group::{signal_process, signal_process_group};
 use crate::providers::agy::process_agy_auth_records;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
-    CLAUDE_SESSION_NOT_FOUND_SIGNATURES, ingest_claude_value, is_claude_terminal_record,
-    matches_claude_session_not_found_signature, parse_claude_output,
+    CLAUDE_SESSION_NOT_FOUND_SIGNATURES, claude_answer_text, ingest_claude_value,
+    is_claude_terminal_record, matches_claude_session_not_found_signature, parse_claude_output,
 };
 use crate::providers::claude_team_stdin::ClaudeTeamStdinHold;
 use crate::providers::codex::{
@@ -598,6 +598,8 @@ pub struct LiveProgressStreamConfig {
     pub initial_todos: Vec<NormalizedTodoEntry>,
 }
 
+type AnswerSink = Arc<std::sync::Mutex<Option<String>>>;
+
 pub type CliProcessTrackFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
 pub trait TrackedCliProcessGuard: Send {
@@ -609,6 +611,10 @@ pub trait CliProcessRecorder: Send + Sync {
         &self,
         child_pid: u32,
     ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>>;
+
+    fn keep_unfinished_answer(&self, _answer: String) -> CliProcessTrackFuture<()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 #[derive(Clone)]
@@ -1106,6 +1112,8 @@ where
         .usage_sink
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
     tracker.set_usage_sink(Some(Arc::clone(&usage_sink)));
+    let answer_sink = AnswerSink::default();
+    tracker.answer_sink = Some(Arc::clone(&answer_sink));
     tracker.file_sink = handles.file_sink.clone();
     tracker.activity_sink = handles.activity_sink.clone();
     tracker.evidence_sink = evidence_sink;
@@ -1174,6 +1182,7 @@ where
                 } else if err.kind() == ErrorKind::TimedOut
                     && err.to_string() == "cli_inactivity_timeout"
                 {
+                    keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
                     CliTurnError::new(
                         "turn_timeout",
                         format!(
@@ -1197,6 +1206,7 @@ where
             });
             pgid_guard.disarm();
             let _ = clear_spawned_cli_process_if_gone(tracked_process).await;
+            keep_unfinished_answer(cli_process_tracker.as_ref(), &answer_sink).await;
             let mut cli_err = CliTurnError::new(
                 "turn_timeout",
                 format!("Turn timed out after {}s", timeout.as_secs()),
@@ -1228,6 +1238,15 @@ where
         stream_terminal,
         streamed_files,
     })
+}
+
+async fn keep_unfinished_answer(tracker: Option<&CliProcessTracker>, answer_sink: &AnswerSink) {
+    let answer = answer_sink.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(tracker) = tracker
+        && let Some(answer) = answer
+    {
+        tracker.recorder.keep_unfinished_answer(answer).await;
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2390,6 +2409,7 @@ pub struct StreamingUsageTracker {
     pub claude_terminal: Option<Value>,
     pub stream_terminal: StreamTerminal,
     sink: Option<UsageSnapshotSink>,
+    answer_sink: Option<AnswerSink>,
     pub file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
@@ -2431,6 +2451,7 @@ impl StreamingUsageTracker {
             claude_terminal: None,
             stream_terminal: StreamTerminal::default(),
             sink,
+            answer_sink: None,
             file_sink: None,
             activity_sink: None,
             evidence_sink: None,
@@ -2584,6 +2605,12 @@ impl StreamingUsageTracker {
                 | Value::String(_) => is_claude_terminal_record(&value).then_some(value),
             };
             if let Some(result) = terminal {
+                if let Some(sink) = &self.answer_sink
+                    && let Some(answer) = claude_answer_text(&result)
+                    && let Ok(mut guard) = sink.lock()
+                {
+                    *guard = Some(answer);
+                }
                 self.claude_terminal = Some(result);
             }
         }
@@ -3593,12 +3620,7 @@ where
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_startup_timeout"));
             }
             _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && !cancelled => {
-                if !only_team_holds_stdin || !team_stdin_hold.waits_only_for_resting_agents() {
-                    return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
-                }
-                child_stdin = None;
-                stdin_alive_guard.mark_dead();
-                inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
             }
             _ = sleep_until_opt(cancel_kill_deadline), if cancel_kill_deadline.is_some() && exit_status.is_none() => {
                 if !cancel_sigkill_sent {

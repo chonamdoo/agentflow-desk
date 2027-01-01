@@ -687,6 +687,14 @@ pub struct CompleteSessionTurnParams<'a> {
     pub expected_account_id: Option<Option<&'a str>>,
 }
 
+const UNFINISHED_ANSWER_ITEM_PREFIX: &str = "unfinished-answer:";
+
+pub fn is_unfinished_answer(item: &Value) -> bool {
+    item["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with(UNFINISHED_ANSWER_ITEM_PREFIX))
+}
+
 pub struct FailSessionTurnParams<'a> {
     pub session_id: &'a str,
     pub thread_id: &'a str,
@@ -6365,24 +6373,55 @@ impl DeskDb {
         turn_id: &str,
         files: Value,
     ) -> Result<(), DbError> {
+        let item = json!({
+            "id": format!("interrupted-files:{turn_id}"), "kind": "assistant_message",
+            "status": "cancelled", "text": "", "fileEvidence": files,
+        });
+        self.insert_item_on_turn(session_id, thread_id, turn_id, "interrupted", &item)
+    }
+
+    pub fn record_unfinished_turn_answer(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        answer: &str,
+    ) -> Result<(), DbError> {
+        let thread_id: String = self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT thread_id FROM turns WHERE session_id = ?1 AND id = ?2",
+                params![session_id, turn_id],
+                |row| row.get(0),
+            )?)
+        })?;
+        let item = json!({
+            "id": format!("{UNFINISHED_ANSWER_ITEM_PREFIX}{turn_id}"), "kind": "assistant_message",
+            "status": "completed", "text": answer,
+        });
+        self.insert_item_on_turn(session_id, &thread_id, turn_id, "running", &item)
+    }
+
+    fn insert_item_on_turn(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        turn_status: &str,
+        item: &Value,
+    ) -> Result<(), DbError> {
         let now = now_iso();
+        let id = item["id"].as_str().unwrap_or_default();
         self.with_conn(|conn| with_write_tx(conn, |tx| {
-            let id = format!("interrupted-files:{turn_id}");
-            let item = json!({
-                "id": id, "kind": "assistant_message", "status": "cancelled", "text": "",
-                "fileEvidence": files,
-            });
             let inserted = tx.execute(
                 "INSERT INTO items
                  (session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
                  SELECT ?1,?2,?3,?4,(SELECT COALESCE(MAX(position),0)+1 FROM items WHERE session_id=?1),
-                        'assistant_message','cancelled',?5,?6,?6 FROM turns
-                 WHERE session_id=?1 AND id=?4 AND thread_id=?3 AND status='interrupted'
+                        'assistant_message',?8,?5,?6,?6 FROM turns
+                 WHERE session_id=?1 AND id=?4 AND thread_id=?3 AND status=?7
                  AND NOT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND id=?2)",
-                params![session_id, id, thread_id, turn_id, serde_json::to_string(&item)?, now],
+                params![session_id, id, thread_id, turn_id, serde_json::to_string(item)?, now, turn_status, item["status"].as_str()],
             )?;
             if inserted != 0 {
-                upsert_item_search_on_conn(tx, session_id, &id, "assistant_message", &item)?;
+                upsert_item_search_on_conn(tx, session_id, id, "assistant_message", item)?;
                 append_event_on_conn(
                     tx,
                     Some(session_id),

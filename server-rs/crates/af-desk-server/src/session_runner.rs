@@ -1230,6 +1230,11 @@ fn prior_conversation_messages<'a>(
 ) -> Vec<(i64, &'a str, &'static str, String)> {
     let mut excluded_turn_ids: HashSet<&'a str> = HashSet::new();
     let mut failed_turn_errors: HashMap<&'a str, &'a str> = HashMap::new();
+    let answered_turn_ids: HashSet<&'a str> = items
+        .iter()
+        .filter(|record| af_desk_db::write_sessions::is_unfinished_answer(&record["item"]))
+        .filter_map(|record| record["turnId"].as_str())
+        .collect();
     for turn in turns {
         let Some(id) = turn["id"].as_str() else {
             continue;
@@ -1245,7 +1250,7 @@ fn prior_conversation_messages<'a>(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("error");
-                if is_resume_poisoning_failure_code(Some(code)) {
+                if is_resume_poisoning_failure_code(Some(code)) && !answered_turn_ids.contains(id) {
                     excluded_turn_ids.insert(id);
                 } else {
                     failed_turn_errors.insert(id, code);

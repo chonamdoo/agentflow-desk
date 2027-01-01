@@ -11,7 +11,6 @@ const FOLLOW_UP_TURN_GRACE: Duration = Duration::from_secs(3);
 #[derive(Default)]
 pub(super) struct ClaudeTeamStdinHold {
     live_teams: HashMap<String, Option<String>>,
-    only_resting_agents: bool,
     team_seen: bool,
     turn_open: bool,
     owed_follow_ups: HashSet<Option<String>>,
@@ -56,10 +55,6 @@ impl ClaudeTeamStdinHold {
         self.live_teams.is_empty() && !self.turn_open && self.release_at.is_none_or(|at| now >= at)
     }
 
-    pub(super) fn waits_only_for_resting_agents(&self) -> bool {
-        self.only_resting_agents && !self.turn_open
-    }
-
     fn replace_live_teams(&mut self, tasks: &[Value], waiting_task_ids: &Value) {
         let running: HashMap<String, Option<String>> = tasks
             .iter()
@@ -83,9 +78,7 @@ impl ClaudeTeamStdinHold {
                 let last_run_id = self.live_teams.get(task_id).cloned().flatten();
                 (task_id.to_string(), last_run_id)
             });
-        let nothing_runs = running.is_empty();
         let live_teams: HashMap<_, _> = resting.chain(running).collect();
-        self.only_resting_agents = nothing_runs && !live_teams.is_empty();
         self.team_seen |= !live_teams.is_empty();
         let ended_runs = std::mem::replace(&mut self.live_teams, live_teams)
             .into_iter()
@@ -158,7 +151,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
 while IFS= read -r ignored; do :; done
 "#;
 
-    const AGENT_RESTS: &str = r#"
+    const AGENT_RESTS_AND_WAKES: &str = r#"
 IFS= read -r prompt
 printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
 printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a0bc9b2a82a09a067","run_id":"0myck34yf-f52f9f97","task_type":"local_agent"}]}'
@@ -166,9 +159,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"w
 printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b9mtg0y9y","run_id":"0myck3580-7358ebbc","task_type":"local_bash","parent_task_id":"a0bc9b2a82a09a067"}],"waiting_task_ids":["a0bc9b2a82a09a067"]}'
 printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"final","origin":{"kind":"task-notification","producer":"session-task","runId":"0myck34yf-f52f9f97"}}'
-"#;
-
-    const AGENT_WAKES: &str = r#"
 sleep 0.2
 printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[],"waiting_task_ids":["a0bc9b2a82a09a067"]}'
 printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a0bc9b2a82a09a067","run_id":"0myck37k4-c8451f0e","task_type":"local_agent"}]}'
@@ -180,13 +170,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
 while IFS= read -r ignored; do :; done
 "#;
 
-    const AGENT_NEVER_WAKES: &str = r#"
-while IFS= read -r ignored; do :; done
-"#;
-
-    async fn run_fake_claude(script: &[&str], inactivity: Duration) -> CollectedChildOutput {
+    async fn run_fake_claude(script: &str) -> CollectedChildOutput {
         let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", &[EXPECT_ANSWER, &script.concat()].concat()])
+            .args(["-c", &[EXPECT_ANSWER, script].concat()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -205,7 +191,7 @@ while IFS= read -r ignored; do :; done
                 stderr_cap: 64 * 1024,
                 heartbeat_interval: Duration::from_millis(200),
                 startup_timeout: None,
-                inactivity_timeout: Some(inactivity),
+                inactivity_timeout: Some(Duration::from_secs(30)),
             },
             StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None),
             OneShotControlOptions {
@@ -229,18 +215,15 @@ while IFS= read -r ignored; do :; done
 
     #[tokio::test]
     async fn stdin_outlives_a_team_and_its_follow_up_turn_but_not_a_stopped_team() {
-        let long = Duration::from_secs(30);
-        let (followed_up, stopped, two_teams, woken, never_woken) = tokio::join!(
-            run_fake_claude(&[TEAM_THEN_FOLLOW_UP_TURN], long),
-            run_fake_claude(&[TEAM_STOPPED_WITHOUT_FOLLOW_UP_TURN], long),
-            run_fake_claude(&[TWO_TEAMS_THEN_TWO_FOLLOW_UP_TURNS], long),
-            run_fake_claude(&[AGENT_RESTS, AGENT_WAKES], long),
-            run_fake_claude(&[AGENT_RESTS, AGENT_NEVER_WAKES], Duration::from_secs(2)),
+        let (followed_up, stopped, two_teams, woken) = tokio::join!(
+            run_fake_claude(TEAM_THEN_FOLLOW_UP_TURN),
+            run_fake_claude(TEAM_STOPPED_WITHOUT_FOLLOW_UP_TURN),
+            run_fake_claude(TWO_TEAMS_THEN_TWO_FOLLOW_UP_TURNS),
+            run_fake_claude(AGENT_RESTS_AND_WAKES),
         );
         for (case, output, final_answer) in [
             ("two teams", two_teams, "final"),
             ("woken agent", woken, "final after waking"),
-            ("agent that never wakes", never_woken, "final"),
         ] {
             assert_eq!(output.status.code(), Some(0), "{case}");
             assert_eq!(
@@ -273,24 +256,26 @@ while IFS= read -r ignored; do :; done
         );
 
         let mut hold = ClaudeTeamStdinHold::default();
-        hold.observe(
-            &tasks_changed(json!([
-                {"task_id": "a6588975c5e5c6341", "run_id": "0mych78ir-6ef7a086", "task_type": "local_agent"},
-                {"task_id": "acb520c3715a680d2", "run_id": "0mych796g-f732041f", "task_type": "local_agent"},
-            ])),
-            team_ended_at,
-        );
-        hold.observe(&tasks_changed(json!([])), team_ended_at);
-        hold.observe(&json!({"type": "system", "subtype": "init"}), team_ended_at);
-        hold.observe(
-            &json!({"type": "result", "origin": {"runId": "0mych78ir-6ef7a086"}}),
-            team_ended_at,
-        );
-        hold.observe(
-            &tasks_changed(json!([])),
-            team_ended_at + Duration::from_secs(2),
-        );
-        assert!(!hold.is_released(team_ended_at));
-        assert!(hold.is_released(team_ended_at + FOLLOW_UP_TURN_GRACE));
+        let started_at = Instant::now();
+        let at = |seconds: f64| started_at + Duration::from_secs_f64(seconds);
+        let first = json!({"task_id": "a6588975c5e5c6341", "run_id": "0mych78ir-6ef7a086", "task_type": "local_agent"});
+        let second = json!({"task_id": "acb520c3715a680d2", "run_id": "0mych796g-f732041f", "task_type": "local_agent"});
+        let one_reply_for_two_agents = [
+            (9.64, tasks_changed(json!([first, second]))),
+            (11.12, json!({"type": "result"})),
+            (21.91, tasks_changed(json!([second]))),
+            (22.06, json!({"type": "system", "subtype": "init"})),
+            (24.28, tasks_changed(json!([]))),
+            (
+                28.10,
+                json!({"type": "result", "origin": {"runId": "0mych78ir-6ef7a086"}}),
+            ),
+            (30.10, tasks_changed(json!([]))),
+        ];
+        for (seconds, record) in one_reply_for_two_agents {
+            hold.observe(&record, at(seconds));
+            assert!(!hold.is_released(at(seconds)), "{seconds}");
+        }
+        assert!(hold.is_released(at(28.10) + FOLLOW_UP_TURN_GRACE));
     }
 }
