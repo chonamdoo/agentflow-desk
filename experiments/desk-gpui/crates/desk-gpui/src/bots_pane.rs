@@ -2734,6 +2734,7 @@ struct BotWorkingTurnState {
     streaming_message_id: Option<String>,
     error_detail: Option<String>,
     phase_label: Option<String>,
+    waiting_workspace: bool,
 }
 
 #[cfg(test)]
@@ -5247,6 +5248,7 @@ impl BotsPane {
                 streaming_message_id: Some(message_id.to_string()),
                 error_detail: None,
                 phase_label: None,
+                waiting_workspace: false,
             });
         if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
             policy.reset();
@@ -5371,6 +5373,7 @@ impl BotsPane {
             turn.streaming_message_id = None;
             turn.error_detail = None;
             turn.phase_label = None;
+            turn.waiting_workspace = false;
         }
         if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
             watcher.stop();
@@ -6787,7 +6790,10 @@ impl BotsPane {
                         entry.finished = false;
                         entry.failed = false;
                     }
-                    if !ev.heartbeat {
+                    if !ev.heartbeat
+                        || (entry.phase.trim().eq_ignore_ascii_case("waiting_workspace")
+                            && !ev.phase.trim().eq_ignore_ascii_case("waiting_workspace"))
+                    {
                         entry.last_activity_ms = now;
                     }
                     entry.phase = ev.phase.clone();
@@ -9444,6 +9450,7 @@ impl BotsPane {
                             turn.details_expanded = false;
                             turn.error_detail = None;
                             turn.phase_label = None;
+                            turn.waiting_workspace = false;
                         }
                     })
                     .or_insert_with(|| BotWorkingTurnState {
@@ -9457,6 +9464,7 @@ impl BotsPane {
                         streaming_message_id: None,
                         error_detail: None,
                         phase_label: None,
+                        waiting_workspace: false,
                     });
             } else {
                 if let Some(watcher) = self.quiet_watchers.get_mut(&bot.bot_id) {
@@ -9489,6 +9497,7 @@ impl BotsPane {
                     turn.outcome = Some(next_outcome);
                     turn.streaming_message_id = None;
                     turn.phase_label = None;
+                    turn.waiting_workspace = false;
                 }
             }
         }
@@ -11013,6 +11022,7 @@ impl BotsPane {
                 streaming_message_id: None,
                 error_detail: None,
                 phase_label: None,
+                waiting_workspace: false,
             },
         );
         if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
@@ -11060,6 +11070,7 @@ impl BotsPane {
             turn.outcome = Some(WorkingVisualState::Stopped);
             turn.streaming_message_id = None;
             turn.phase_label = None;
+            turn.waiting_workspace = false;
         }
         if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
             watcher.stop();
@@ -11170,6 +11181,7 @@ impl BotsPane {
                 streaming_message_id: None,
                 error_detail: None,
                 phase_label: None,
+                waiting_workspace: false,
             },
         );
         if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
@@ -16946,21 +16958,9 @@ impl BotsPane {
                             None,
                         )
                     } else {
-                        let elapsed = now.saturating_sub(s.started_at_ms);
-                        let silent_ms = now.saturating_sub(s.last_activity_ms);
-                        let is_late = silent_ms >= WORKING_LATE_THRESHOLD_MS;
-                        (
-                            if is_late {
-                                WorkingVisualState::Late
-                            } else {
-                                WorkingVisualState::Active
-                            },
-                            WorkingStage::Writing,
-                            elapsed,
-                            (!s.label.trim().is_empty()).then(|| s.label.clone()),
-                            false,
-                            is_late.then(|| default_late_note(silent_ms / 1000)),
-                        )
+                        let (visual_state, stage, elapsed_ms, phase_label, note) =
+                            room_speaker_card_state(s, now);
+                        (visual_state, stage, elapsed_ms, phase_label, false, note)
                     }
                 } else {
                     (
@@ -27441,7 +27441,9 @@ fn build_bot_working_card_data(
         ));
     }
 
+    let is_waiting_workspace = turn.is_some_and(|t| t.waiting_workspace);
     let is_late = is_active
+        && !is_waiting_workspace
         && (silent_ms >= WORKING_LATE_THRESHOLD_MS
             || matches!(
                 liveness,
@@ -27476,7 +27478,8 @@ fn build_bot_working_card_data(
 
     let stage = if visual_state == WorkingVisualState::Done {
         WorkingStage::Done
-    } else if liveness == SessionLiveness::NeedsYou
+    } else if is_waiting_workspace
+        || liveness == SessionLiveness::NeedsYou
         || running_run.is_some_and(|r| r.state.trim().eq_ignore_ascii_case("QUEUED"))
     {
         WorkingStage::Waiting
@@ -27552,6 +27555,37 @@ struct BotChatProgressInput<'a> {
     messages: &'a [BotChatMessageView],
 }
 
+fn room_speaker_card_state(
+    s: &RoomLiveSpeakerState,
+    now: u64,
+) -> (
+    WorkingVisualState,
+    WorkingStage,
+    u64,
+    Option<String>,
+    Option<crate::working_card::WorkingNote>,
+) {
+    let elapsed = now.saturating_sub(s.started_at_ms);
+    let silent_ms = now.saturating_sub(s.last_activity_ms);
+    let is_waiting_workspace = s.phase.trim().eq_ignore_ascii_case("waiting_workspace");
+    let is_late = !is_waiting_workspace && silent_ms >= WORKING_LATE_THRESHOLD_MS;
+    (
+        if is_late {
+            WorkingVisualState::Late
+        } else {
+            WorkingVisualState::Active
+        },
+        if is_waiting_workspace {
+            WorkingStage::Waiting
+        } else {
+            WorkingStage::Writing
+        },
+        elapsed,
+        (!s.label.trim().is_empty()).then(|| s.label.clone()),
+        is_late.then(|| default_late_note(silent_ms / 1000)),
+    )
+}
+
 fn should_accept_room_progress_event(
     room_state: Option<&str>,
     active_chain_id: Option<&str>,
@@ -27593,6 +27627,7 @@ fn apply_bot_chat_progress_state(
     match progress.phase {
         BotChatPhase::Unknown => BotChatProgressOutcome::Ignored,
         BotChatPhase::Pending
+        | BotChatPhase::WaitingWorkspace
         | BotChatPhase::Pass1
         | BotChatPhase::Pass2
         | BotChatPhase::Single => {
@@ -27610,11 +27645,15 @@ fn apply_bot_chat_progress_state(
             if already_finished {
                 return BotChatProgressOutcome::Ignored;
             }
+            let is_waiting_workspace = progress.phase == BotChatPhase::WaitingWorkspace;
+            let left_waiting_workspace = working_turns_by_bot
+                .get(bot_id)
+                .is_some_and(|t| t.waiting_workspace && !is_waiting_workspace);
             chat_passes_by_bot
                 .entry(bot_id.to_string())
                 .or_default()
                 .insert(progress.message_id.clone());
-            if !progress.heartbeat {
+            if !progress.heartbeat || left_waiting_workspace {
                 quiet_watchers
                     .entry(bot_id.to_string())
                     .or_default()
@@ -27629,7 +27668,8 @@ fn apply_bot_chat_progress_state(
             working_turns_by_bot
                 .entry(bot_id.to_string())
                 .and_modify(|turn| {
-                    if !progress.heartbeat {
+                    let was_waiting = turn.waiting_workspace;
+                    if !progress.heartbeat || (was_waiting && !is_waiting_workspace) {
                         turn.last_activity_ms = now_ms;
                     }
                     if turn.outcome.is_some() {
@@ -27645,6 +27685,7 @@ fn apply_bot_chat_progress_state(
                     if let Some(label) = next_label.clone() {
                         turn.phase_label = Some(label);
                     }
+                    turn.waiting_workspace = is_waiting_workspace;
                 })
                 .or_insert_with(|| BotWorkingTurnState {
                     started_at_ms: now_ms,
@@ -27657,6 +27698,7 @@ fn apply_bot_chat_progress_state(
                     streaming_message_id: Some(progress.message_id.clone()),
                     error_detail: None,
                     phase_label: next_label,
+                    waiting_workspace: is_waiting_workspace,
                 });
             BotChatProgressOutcome::Updated
         }
@@ -29732,6 +29774,7 @@ mod tests {
             streaming_message_id: Some("m-1".to_string()),
             error_detail: None,
             phase_label: None,
+            waiting_workspace: false,
         };
 
         assert!(
@@ -29799,6 +29842,7 @@ mod tests {
             streaming_message_id: None,
             error_detail: None,
             phase_label: None,
+            waiting_workspace: false,
         };
         assert!(
             build_bot_working_card_data(
@@ -29855,6 +29899,7 @@ mod tests {
             streaming_message_id: Some("m-1".to_string()),
             error_detail: None,
             phase_label: None,
+            waiting_workspace: false,
         };
         let stopped_turn = BotWorkingTurnState {
             outcome: Some(WorkingVisualState::Stopped),
@@ -30051,6 +30096,92 @@ mod tests {
         assert_eq!(card.visual_state, WorkingVisualState::Active);
         assert_eq!(card.header_status_label(), "2단계 심화 실행 중…");
 
+        let waiting_ws = BotChatProgress {
+            message_id: "msg-1".to_string(),
+            phase: BotChatPhase::WaitingWorkspace,
+            is_final: Some(false),
+            label: Some("앞 대화의 승인을 기다려요".to_string()),
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: Some("conv-bot-dd"),
+                    event_conversation_id: Some("conv-bot-dd"),
+                    progress: &waiting_ws,
+                    now_ms: 31_000,
+                    messages: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Updated
+        );
+        let wait_card = build_bot_working_card_data(
+            &bot,
+            &[],
+            &[],
+            &[],
+            SessionLiveness::Stalled,
+            turns.get("bot-dd"),
+            60_000,
+            palette,
+        )
+        .expect("waiting bot card");
+        assert_eq!(wait_card.visual_state, WorkingVisualState::Active);
+        assert_eq!(wait_card.stage, WorkingStage::Waiting);
+        assert!(wait_card.note.is_none());
+        assert_eq!(wait_card.header_status_label(), "앞 대화의 승인을 기다려요");
+
+        let resumed_hb = BotChatProgress {
+            message_id: "msg-1".to_string(),
+            phase: BotChatPhase::Pass2,
+            is_final: Some(false),
+            label: Some("2단계 심화 실행 중…".to_string()),
+            heartbeat: true,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: Some("conv-bot-dd"),
+                    event_conversation_id: Some("conv-bot-dd"),
+                    progress: &resumed_hb,
+                    now_ms: 61_000,
+                    messages: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Updated
+        );
+        assert!(!turns["bot-dd"].waiting_workspace);
+        assert_eq!(turns["bot-dd"].last_activity_ms, 61_000);
+
+        let room_speaker = RoomLiveSpeakerState {
+            bot_id: "bot-dd".to_string(),
+            display_name: None,
+            provider: None,
+            model: None,
+            hop: Some(1),
+            phase: "waiting_workspace".to_string(),
+            label: "앞 대화의 승인을 기다려요".to_string(),
+            started_at_ms: 1_000,
+            last_activity_ms: 1_000,
+            finished: false,
+            failed: false,
+        };
+        let (r_state, r_stage, _, r_label, r_note) = room_speaker_card_state(&room_speaker, 60_000);
+        assert_eq!(r_state, WorkingVisualState::Active);
+        assert_eq!(r_stage, WorkingStage::Waiting);
+        assert_eq!(r_label.as_deref(), Some("앞 대화의 승인을 기다려요"));
+        assert!(r_note.is_none());
+
         let done = BotChatProgress {
             message_id: "msg-1".to_string(),
             phase: BotChatPhase::Done,
@@ -30130,6 +30261,7 @@ mod tests {
                 streaming_message_id: Some("msg-2".to_string()),
                 error_detail: None,
                 phase_label: Some("1단계 심화 프롬프트 재작성 중…".to_string()),
+                waiting_workspace: false,
             },
         );
 
@@ -32032,6 +32164,7 @@ mod tests {
                     streaming_message_id: Some("m-pass".to_string()),
                     error_detail: None,
                     phase_label: None,
+                    waiting_workspace: false,
                 },
             );
             assert_eq!(
@@ -32545,6 +32678,7 @@ mod tests {
                 streaming_message_id: None,
                 error_detail: None,
                 phase_label: None,
+                waiting_workspace: false,
             },
         );
 
@@ -33073,6 +33207,7 @@ mod tests {
             streaming_message_id: None,
             error_detail: None,
             phase_label: None,
+            waiting_workspace: false,
         };
         let (retry_text, retry_flag, retry_atts) =
             resolve_bot_retry_payload(Some(&att_only_turn), &kept_list, &older_user_msg, &[])
@@ -34796,6 +34931,7 @@ mod bot_tone_picker_tests {
             streaming_message_id: Some("m-stream".to_string()),
             error_detail: None,
             phase_label: None,
+            waiting_workspace: false,
         };
         let completed_turn = BotWorkingTurnState {
             outcome: Some(WorkingVisualState::Done),

@@ -6591,6 +6591,9 @@ export function BotWorkspace({
                     <WorkingCard
                       bot={{ id: activeBot.botId, name: activeBot.name }}
                       stage={scopedStreamingChatMessage.content.length > 0 ? "writing" : "thinking"}
+                      status={
+                        liveBotProgress?.phase === "waiting_workspace" ? "waiting" : undefined
+                      }
                       startedAt={
                         scopedStreamingChatMessage.startedAt ??
                         liveBotProgress?.startedAt ??
@@ -6617,6 +6620,9 @@ export function BotWorkspace({
                         liveBotProgress.phase === "pass2" || liveBotProgress.hasOutput
                           ? "writing"
                           : "thinking"
+                      }
+                      status={
+                        liveBotProgress.phase === "waiting_workspace" ? "waiting" : undefined
                       }
                       startedAt={liveBotProgress.startedAt ?? runBusyStartedAt ?? roomStartedAt}
                       lastActivityAt={liveBotProgress.updatedAt}
