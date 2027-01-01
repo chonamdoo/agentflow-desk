@@ -122,6 +122,7 @@ fn applies_all_drizzle_migrations_idempotently_and_reads_core_tables() {
              VALUES ('s1', 'it1', 'th1', 'tu1', 0, 'tool_call', 'completed', '{\"id\":\"it1\",\"kind\":\"tool_call\",\"toolKind\":\"bash\",\"output\":{\"text\":\"hello needle\",\"truncated\":false}}', '2026-11-28T00:01:02Z', '2026-11-28T00:01:02Z')",
             [],
         )?;
+        af_desk_db::write_sessions::sync_item_search_by_id_on_conn(conn, "s1", "it1")?;
         conn.execute(
             "INSERT INTO inbox_items (id, kind, status, title, project_id, session_id, created_at, updated_at)
              VALUES ('in1', 'question', 'open', 'Need confirm', 'p1', 's1', '2026-11-28T00:01:03Z', '2026-11-28T00:01:03Z')",
