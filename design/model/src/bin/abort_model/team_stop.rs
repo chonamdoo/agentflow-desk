@@ -37,6 +37,13 @@ enum Verdict {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Outside {
+    Absent,
+    Running,
+    Gone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct State {
     channel: Option<Channel>,
     cause: Option<Cause>,
@@ -51,6 +58,12 @@ struct State {
     items: [Item; 2],
     grace_over: bool,
     group_ended: bool,
+    outside: Outside,
+    outside_late: bool,
+    listed: bool,
+    swept: bool,
+    pid_reused: bool,
+    stranger_hit: bool,
     verdict: Verdict,
     archived: bool,
     queued: bool,
@@ -71,9 +84,14 @@ enum Mutation {
     WaitForMemberForever,
     LeaveItemsRunning,
     ArchiveOnFailure,
+    EndGroupOnly,
+    ListOnce,
+    ListNotCounted,
+    SignalByPidOnly,
+    CountByPidOnly,
 }
 
-const MUTATIONS: [(Mutation, &str); 11] = [
+const MUTATIONS: [(Mutation, &str); 16] = [
     (Mutation::LeaderStopIsEnough, "TS1"),
     (Mutation::BudgetStopsLeaderOnly, "TS1"),
     (Mutation::TrustKnownMembersOnly, "TS1"),
@@ -83,6 +101,11 @@ const MUTATIONS: [(Mutation, &str); 11] = [
     (Mutation::NewTurnBeforeVerdict, "TS3"),
     (Mutation::SkipMemberStop, "TS4"),
     (Mutation::CancelFinishedMember, "TS5"),
+    (Mutation::EndGroupOnly, "TS6"),
+    (Mutation::ListOnce, "TS6"),
+    (Mutation::ListNotCounted, "TS6"),
+    (Mutation::SignalByPidOnly, "TS7"),
+    (Mutation::CountByPidOnly, "TS8"),
     (Mutation::WaitForMemberForever, "L_TS"),
     (Mutation::LeaveItemsRunning, "L_TS"),
 ];
@@ -102,6 +125,12 @@ fn init() -> State {
         items: [Item::None; 2],
         grace_over: false,
         group_ended: false,
+        outside: Outside::Absent,
+        outside_late: false,
+        listed: false,
+        swept: false,
+        pid_reused: false,
+        stranger_hit: false,
         verdict: Verdict::Pending,
         archived: false,
         queued: false,
@@ -111,6 +140,10 @@ fn init() -> State {
 
 fn team_running(s: &State) -> bool {
     s.leader_running || s.members.contains(&Member::Running)
+}
+
+fn list_outside(next: &mut State, allowed: bool) {
+    next.listed |= allowed && next.outside == Outside::Running;
 }
 
 fn violation(prev: &State, next: &State) -> Option<&'static str> {
@@ -134,6 +167,18 @@ fn violation(prev: &State, next: &State) -> Option<&'static str> {
         if prev.items[i] == Item::Completed && next.items[i] != Item::Completed {
             return Some("TS5 끝난 팀원의 결과가 바뀜");
         }
+    }
+    if next.verdict == Verdict::Stopped && next.outside == Outside::Running {
+        return Some("TS6 그룹 밖 프로세스가 남았는데 멈췄다고 답함");
+    }
+    if next.stranger_hit {
+        return Some("TS7 PID를 물려받은 남의 프로세스에 신호를 보냄");
+    }
+    if next.verdict == Verdict::NotStopped
+        && !team_running(next)
+        && next.outside != Outside::Running
+    {
+        return Some("TS8 남은 것이 없는데 멈추지 못했다고 답함");
     }
     None
 }
@@ -170,6 +215,7 @@ fn settle(s: &State, m: Mutation, verdict: Verdict) -> State {
 
 fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
     let m = *m;
+    let keeps_list = !matches!(m, Mutation::EndGroupOnly | Mutation::ListOnce);
     let mut out = Vec::new();
 
     if s.channel.is_none() {
@@ -233,6 +279,43 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         }
     }
 
+    if s.verdict == Verdict::Pending {
+        if s.outside == Outside::Absent && !s.group_ended && team_running(s) {
+            let mut next = *s;
+            next.outside = Outside::Running;
+            next.outside_late = s.cause.is_some();
+            push(
+                &mut out,
+                s,
+                "env:그룹이 다른 명령 시작".to_string(),
+                StepKind::Env,
+                next,
+            );
+        }
+        if s.outside == Outside::Running {
+            let mut next = *s;
+            next.outside = Outside::Gone;
+            push(
+                &mut out,
+                s,
+                "env:그룹이 다른 명령이 스스로 끝남".to_string(),
+                StepKind::Env,
+                next,
+            );
+        }
+        if s.outside == Outside::Gone && s.listed && !s.pid_reused {
+            let mut next = *s;
+            next.pid_reused = true;
+            push(
+                &mut out,
+                s,
+                "env:남의 프로세스가 같은 PID를 받음".to_string(),
+                StepKind::Env,
+                next,
+            );
+        }
+    }
+
     if s.cause.is_none() {
         for (cause, archive) in [
             (Cause::User, false),
@@ -244,6 +327,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             next.cause = Some(cause);
             next.archive = archive;
             next.gate = true;
+            list_outside(&mut next, m != Mutation::EndGroupOnly);
             push(
                 &mut out,
                 s,
@@ -282,6 +366,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         if s.leader_sent && s.leader_running {
             let mut next = *s;
             next.leader_running = false;
+            list_outside(&mut next, keeps_list);
             if s.channel == Some(Channel::Shared) {
                 for member in &mut next.members {
                     if *member == Member::Running {
@@ -348,6 +433,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             let mut next = *s;
             next.group_ended = true;
             next.leader_running = false;
+            list_outside(&mut next, keeps_list);
             for member in &mut next.members {
                 if *member == Member::Running {
                     *member = Member::Stopped;
@@ -363,6 +449,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             if team_running(s) {
                 let mut stuck = *s;
                 stuck.group_ended = true;
+                list_outside(&mut stuck, keeps_list);
                 push(
                     &mut out,
                     s,
@@ -372,8 +459,33 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 );
             }
         }
-        if s.group_ended {
-            let clean = !team_running(s) || m == Mutation::SuccessWithoutCheck;
+        if s.group_ended && s.listed && !s.swept {
+            let mut next = *s;
+            next.swept = true;
+            next.stranger_hit = s.pid_reused && m == Mutation::SignalByPidOnly;
+            if s.outside == Outside::Running {
+                push(
+                    &mut out,
+                    s,
+                    "env:목록의 명령이 끝나지 않음".to_string(),
+                    StepKind::Env,
+                    next,
+                );
+                next.outside = Outside::Gone;
+            }
+            push(
+                &mut out,
+                s,
+                "prog:목록의 프로세스 끝내기".to_string(),
+                StepKind::Prog,
+                next,
+            );
+        }
+        if s.group_ended && (s.swept || !s.listed) {
+            let counted = s.listed && m != Mutation::ListNotCounted;
+            let stranger_counted = s.pid_reused && m == Mutation::CountByPidOnly;
+            let outside_left = counted && (s.outside == Outside::Running || stranger_counted);
+            let clean = !(team_running(s) || outside_left) || m == Mutation::SuccessWithoutCheck;
             let verdict = if clean {
                 Verdict::Stopped
             } else {
@@ -480,7 +592,7 @@ pub(super) fn check(show_trace: bool) -> bool {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 7] = [
+    let goals: [Goal; 11] = [
         ("both_members_stopped", |s| {
             s.verdict == Verdict::Stopped && s.members == [Member::Stopped; 2]
         }),
@@ -501,6 +613,18 @@ pub(super) fn check(show_trace: bool) -> bool {
             s.channel == Some(Channel::PerMember)
                 && s.sent == [true; 2]
                 && s.verdict == Verdict::Stopped
+        }),
+        ("outside_process_ended", |s| {
+            s.verdict == Verdict::Stopped && s.swept && !s.pid_reused
+        }),
+        ("late_outside_process_listed", |s| {
+            s.verdict == Verdict::Stopped && s.outside_late && s.swept
+        }),
+        ("outside_survivor_reported", |s| {
+            s.verdict == Verdict::NotStopped && !team_running(s) && s.outside == Outside::Running
+        }),
+        ("reused_pid_left_alone", |s| {
+            s.verdict == Verdict::Stopped && s.pid_reused && s.swept
         }),
     ];
     let mut reached = 0;
