@@ -108,6 +108,8 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
             "solid-architecture-review",
             "code-generation-discipline",
             "comment-authoring-discipline",
+            "grilling",
+            "plan-reviewer",
         ] {
             assert!(
                 !all_skills

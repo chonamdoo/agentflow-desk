@@ -1971,7 +1971,12 @@ mod s3_skip_when_tests {
             "# Ideation Partner\n",
             Some("name: ideation-partner\n"),
         );
-        write_skill(&tmp, "grilling", "# Grilling\n", Some("name: grilling\n"));
+        write_skill(
+            &tmp,
+            "domain-modeling",
+            "# Domain Modeling\n",
+            Some("name: domain-modeling\n"),
+        );
 
         let team_yaml = "\
 schema: 1
@@ -1981,10 +1986,10 @@ skills:
   - {name: ddd-architecture, source: repo, path: .agent-flow/project-skills/ddd-architecture}
   - {name: app-shell-error-contract, source: repo, path: .agent-flow/project-skills/app-shell-error-contract}
   - {name: ideation-partner, source: repo, path: .agent-flow/project-skills/ideation-partner}
-  - {name: grilling, source: repo, path: .agent-flow/project-skills/grilling}
+  - {name: domain-modeling, source: repo, path: .agent-flow/project-skills/domain-modeling}
 attach:
   core-stage1@1:
-    work: [clean-architecture-core, ddd-architecture, app-shell-error-contract, ideation-partner, grilling]
+    work: [clean-architecture-core, ddd-architecture, app-shell-error-contract, ideation-partner, domain-modeling]
 ";
         let decls = decls_with_team(&tmp, team_yaml);
 
@@ -2001,7 +2006,7 @@ attach:
             .iter()
             .map(|(n, _)| n.as_str())
             .collect();
-        assert_eq!(active_names, vec!["ideation-partner", "grilling"]);
+        assert_eq!(active_names, vec!["ideation-partner", "domain-modeling"]);
         assert_eq!(
             set_compiler.skipped["work"],
             vec![
@@ -2020,7 +2025,7 @@ attach:
             ]
         );
 
-        // 2. Doc & general modes deterministically skip coding/arch skills while keeping ideation-partner & grilling.
+        // 2. Doc & general modes deterministically skip coding/arch skills while keeping ideation-partner & domain-modeling.
         for mode in ["doc", "general"] {
             let ctx = SkipContext {
                 mode: mode.to_owned(),
@@ -2033,7 +2038,11 @@ attach:
                 .iter()
                 .map(|(n, _)| n.as_str())
                 .collect();
-            assert_eq!(names, vec!["ideation-partner", "grilling"], "mode={mode}");
+            assert_eq!(
+                names,
+                vec!["ideation-partner", "domain-modeling"],
+                "mode={mode}"
+            );
             assert_eq!(
                 set_m.skipped["work"],
                 vec![
@@ -2080,10 +2089,10 @@ skills:
   - {name: app-shell-error-contract, source: kit}
   - {name: code-generation-discipline, source: kit}
   - {name: ideation-partner, source: kit}
-  - {name: grilling, source: kit}
+  - {name: domain-modeling, source: kit}
 attach:
   core-stage1@1:
-    work: [clean-architecture-core, ddd-architecture, app-shell-error-contract, code-generation-discipline, ideation-partner, grilling]
+    work: [clean-architecture-core, ddd-architecture, app-shell-error-contract, code-generation-discipline, ideation-partner, domain-modeling]
 ";
         let decls = decls_with_team(&tmp, team_yaml);
 
@@ -2096,7 +2105,11 @@ attach:
             let set = overlay_with_context(&tmp, &decls, &[], "core-stage1@1", Some(&ctx));
             assert!(set.errors.is_empty(), "mode={mode}: {:?}", set.errors);
             let kept: Vec<&str> = set.nodes["work"].iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(kept, vec!["ideation-partner", "grilling"], "mode={mode}");
+            assert_eq!(
+                kept,
+                vec!["ideation-partner", "domain-modeling"],
+                "mode={mode}"
+            );
             assert_eq!(
                 set.skipped["work"],
                 vec![
@@ -2128,7 +2141,11 @@ attach:
             .collect();
         assert_eq!(
             kept_c,
-            vec!["code-generation-discipline", "ideation-partner", "grilling"]
+            vec![
+                "code-generation-discipline",
+                "ideation-partner",
+                "domain-modeling"
+            ]
         );
         assert_eq!(
             set_c.skipped["work"],

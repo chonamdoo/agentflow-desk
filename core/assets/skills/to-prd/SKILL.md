@@ -1,6 +1,6 @@
 ---
 name: to-prd
-description: Use when synthesizing a settled conversation or product brief into a PRD or spec artifact; use grilling first when key decisions remain unresolved.
+description: Use when synthesizing a settled conversation or product brief into a PRD or spec artifact; settle key decisions with the user first when they remain unresolved.
 ---
 
 # To PRD
@@ -10,10 +10,10 @@ This skill is for synthesis, not discovery interviewing. Do not ask a fresh ques
 ## Quick start
 
 1. Explore the repo only enough to describe current state, domain language, ADR constraints, and testing seams.
-2. Reuse the agreed test seams; resolve only missing or materially changed seam decisions through `grilling` before synthesis.
+2. Reuse the agreed test seams; ask the user only about missing or materially changed seam decisions before synthesis.
 3. Write the PRD from the template below. Save it to the caller's requested artifact path (such as `.agent-flow/spec.md`), or publish to an issue tracker only when explicitly requested.
 
-Use `grilling` before this when decisions are unresolved.
+When other key decisions are unresolved, settle them with the user before using this skill.
 
 The Process below expands this quick start. Synthesize the existing context rather than starting a fresh interview.
 
@@ -23,7 +23,7 @@ The Process below expands this quick start. Synthesize the existing context rath
 
 2. Describe the agreed seams at which the feature will be tested. Prefer existing seams and the highest public interface that exposes the required behavior. Cover the source-supported acceptance conditions without inventing seams to meet a count or hiding distinct observable contracts behind an arbitrary single-seam target.
 
-Reuse settled decisions. If a required seam decision is missing or materially changed, use `grilling` to resolve that decision before completing synthesis.
+Reuse settled decisions. If a required seam decision is missing or materially changed, ask the user to settle that decision before completing synthesis.
 
 3. Write the PRD using the template below. Save it to the caller's requested artifact path (such as `.agent-flow/spec.md`); publish to an issue tracker only when explicitly requested.
 
