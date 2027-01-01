@@ -104,6 +104,8 @@ pub struct CompletionCheckLastResult {
     pub code_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_state: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_outdated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,28 +903,93 @@ fn is_behavior_confirmed_on_conn(
     if chain.state != STATE_REPORTED {
         return Ok(false);
     }
-    let Some(code_state) = parse_last_result(chain).code_state else {
-        return Ok(false);
-    };
-    is_code_confirmed_by_human_on_conn(conn, &chain.session_id, &code_state)
+    match parse_last_result(chain) {
+        CompletionCheckLastResult {
+            code_state: Some(code_state),
+            code_outdated: false,
+            ..
+        } => is_code_confirmed_by_human_on_conn(conn, &chain.session_id, &code_state),
+        _ => Ok(false),
+    }
 }
 
-pub(crate) fn resend_checked_code_items_on_conn(
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CurrentCode<'a> {
+    State(Option<&'a str>),
+    Fingerprint(Option<&'a str>),
+}
+
+fn checked_chains_on_conn(
     conn: &Connection,
     session_id: &str,
-    code_state: &str,
-    now: &str,
-) -> Result<(), DbError> {
+) -> Result<Vec<CompletionCheckChainRecord>, DbError> {
     let mut stmt = conn.prepare(&format!(
         "{CHAIN_SELECT} WHERE session_id = ?1 AND state = 'reported' \
          AND CASE WHEN json_valid(last_result_json) \
-             THEN json_extract(last_result_json, '$.codeState') END = ?2"
+             THEN json_extract(last_result_json, '$.codeState') END IS NOT NULL"
     ))?;
-    let chains = stmt
-        .query_map(params![session_id, code_state], row_to_chain)?
-        .collect::<Result<Vec<_>, _>>()?;
-    for chain in &chains {
+    Ok(stmt
+        .query_map([session_id], row_to_chain)?
+        .collect::<Result<_, _>>()?)
+}
+
+fn resend_changed_behavior_on_conn(
+    conn: &Connection,
+    chain: &CompletionCheckChainRecord,
+    now: &str,
+) -> Result<(), DbError> {
+    let shown: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(data, '$.behaviorCheck') FROM items WHERE session_id = ?1 AND id = ?2",
+            params![chain.session_id, chain.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let is_shown_confirmed = shown.as_deref() == Some(BEHAVIOR_CONFIRMED);
+    if is_shown_confirmed != is_behavior_confirmed_on_conn(conn, chain)? {
         upsert_completion_check_item_on_conn(conn, chain, None, now)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_behavior_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    now: &str,
+) -> Result<(), DbError> {
+    for chain in checked_chains_on_conn(conn, session_id)? {
+        resend_changed_behavior_on_conn(conn, &chain, now)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn track_current_code_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    current: CurrentCode<'_>,
+    now: &str,
+) -> Result<(), DbError> {
+    for mut chain in checked_chains_on_conn(conn, session_id)? {
+        let mut last = parse_last_result(&chain);
+        let code_outdated = match current {
+            CurrentCode::State(state) => last.code_state.as_deref() != state,
+            CurrentCode::Fingerprint(fingerprint) => {
+                last.code_outdated
+                    || fingerprint.is_none()
+                    || last.code_fingerprint.as_deref() != fingerprint
+            }
+        };
+        if code_outdated != last.code_outdated {
+            last.code_outdated = code_outdated;
+            let last_json = serde_json::to_string(&last)?;
+            conn.execute(
+                "UPDATE completion_check_chains SET last_result_json = ?2 WHERE id = ?1",
+                params![chain.id, last_json],
+            )?;
+            chain.last_result_json = Some(last_json);
+        }
+        resend_changed_behavior_on_conn(conn, &chain, now)?;
     }
     Ok(())
 }
@@ -2025,8 +2092,33 @@ impl DeskDb {
                 let fresh = load_chain_on_conn(tx, chain_id)?;
                 if let Some(ref rec) = fresh {
                     let _ = upsert_completion_check_item_on_conn(tx, rec, None, &now)?;
+                    if last.code_state.is_some() {
+                        let current = CurrentCode::State(last.code_state.as_deref());
+                        track_current_code_on_conn(tx, &rec.session_id, current, &now)?;
+                    }
                 }
                 Ok(fresh)
+            })
+        })
+    }
+
+    pub fn has_current_checked_code(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(checked_chains_on_conn(conn, session_id)?
+                .iter()
+                .any(|chain| !parse_last_result(chain).code_outdated))
+        })
+    }
+
+    pub fn lower_outdated_checked_code(
+        &self,
+        session_id: &str,
+        code_fingerprint: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let current = CurrentCode::Fingerprint(code_fingerprint);
+                track_current_code_on_conn(tx, session_id, current, &now_iso())
             })
         })
     }
@@ -2071,6 +2163,7 @@ impl DeskDb {
                     failures: input.failures.to_vec(),
                     code_fingerprint: input.stable_code_fingerprint.map(ToString::to_string),
                     code_state: None,
+                    code_outdated: false,
                 })?;
                 let updated = tx.execute(
                     "UPDATE completion_check_chains \

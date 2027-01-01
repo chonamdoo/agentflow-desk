@@ -546,6 +546,7 @@ async fn handle_put_result(session_id: &str, check_id: &str, ctx: &Batch3Context
         session.project_id.clone(),
         ctx.data_dir.to_path_buf(),
     );
+    let current_code_state = code.code_state.clone();
     let outcome = match run_db(ctx.db, move |db| {
         let input = AppendHumanCheckResultInput {
             session_id: &sid_w,
@@ -555,6 +556,7 @@ async fn handle_put_result(session_id: &str, check_id: &str, ctx: &Batch3Context
             attachment_ids: &attachment_ids,
             commit_sha: commit_sha.as_deref(),
             code_state: req_code_state.as_deref(),
+            current_code_state: current_code_state.as_deref(),
             approved_by: &approved_by,
             approved_by_kind,
         };

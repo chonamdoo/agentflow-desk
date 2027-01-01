@@ -58,7 +58,7 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_state::SessionRuntimeState;
 
 pub use crate::mcp_schema_compat::{CLASS_B_OFF_ENV, is_class_b_off, is_class_b_off_value};
-pub const UNSHIP_TRIGGER: &str = "Remove completion_checks.rs and its export in lib.rs, its call sites in server.rs, session_runner.rs, policy_shadow.rs, host_adopt.rs, factory/mod.rs, capability/mod.rs (Verb::GetPut and completion_checks_override), capability/sessions.rs, routes_batch2 and routes_batch3, reap_held_process_group in providers/drivers.rs, supports_session_continuation in every provider descriptor, the af-qa-node dependency of af-desk-server, the sessions.completion_checks id in af-protocol capabilities.rs and both capabilities.ts lists, af-desk-db completion_checks.rs with its stop hooks in factory.rs, settings.rs, write.rs, write_bots.rs and write_sessions.rs and its resend_checked_code_items_on_conn call and is_code_confirmed_by_human_on_conn query in human_checks.rs, the untilChecksPass and checkRounds inputs that fill sessions.checks, the completionChecks field in read.rs and models.rs, the projects.<id>.completionChecks setting, and add a migration that drops completion_check_chains, when every provider descriptor offers a native end-of-turn check that returns failures, or when the owner retires the feature after three to six months of low use or repeated cost regressions (ADR-0038 §4.2). After removal the behavior must equal AFDESK_B_OFF=1.";
+pub const UNSHIP_TRIGGER: &str = "Remove completion_checks.rs and its export in lib.rs, its call sites in server.rs, session_runner.rs, policy_shadow.rs, host_adopt.rs, factory/mod.rs, capability/mod.rs (Verb::GetPut and completion_checks_override), capability/sessions.rs, routes_batch2 and routes_batch3, reap_held_process_group in providers/drivers.rs, supports_session_continuation in every provider descriptor, the af-qa-node dependency of af-desk-server, the sessions.completion_checks id in af-protocol capabilities.rs and both capabilities.ts lists, af-desk-db completion_checks.rs with its stop hooks in factory.rs, settings.rs, write.rs, write_bots.rs and write_sessions.rs and its track_current_code_on_conn and refresh_behavior_on_conn calls, current_code_state input and is_code_confirmed_by_human_on_conn query in human_checks.rs, the untilChecksPass and checkRounds inputs that fill sessions.checks, the completionChecks field in read.rs and models.rs, the projects.<id>.completionChecks setting, and add a migration that drops completion_check_chains, when every provider descriptor offers a native end-of-turn check that returns failures, or when the owner retires the feature after three to six months of low use or repeated cost regressions (ADR-0038 §4.2). After removal the behavior must equal AFDESK_B_OFF=1.";
 pub const MAX_FAILURE_LOG_TAIL_BYTES: usize = 8192;
 const REAP_GRACE_DURATION: Duration = Duration::from_secs(2);
 const ENDED_CHECK_WAIT: Duration = Duration::from_millis(200);
@@ -1425,42 +1425,79 @@ struct AutoTurnRun {
     start_fingerprint: Option<String>,
 }
 
-pub struct AutoTurnEndGuard(Option<AutoTurnRun>);
+pub struct TurnEndGuard {
+    env: CheckEnv,
+    session_id: String,
+    cwd: Option<PathBuf>,
+    auto_turn: Option<AutoTurnRun>,
+}
 
-impl AutoTurnEndGuard {
+impl TurnEndGuard {
     pub fn for_turn(env: CheckEnv, session_id: &str, thread_id: &str, turn_id: &str) -> Self {
         let is_auto_turn = env
             .db
             .is_completion_check_turn(session_id, turn_id)
             .unwrap_or(false);
-        Self(is_auto_turn.then(|| AutoTurnRun {
-            env,
+        let auto_turn = is_auto_turn.then(|| AutoTurnRun {
+            env: env.clone(),
             session_id: session_id.to_string(),
             thread_id: thread_id.to_string(),
             turn_id: turn_id.to_string(),
             cwd: None,
             start_fingerprint: None,
-        }))
+        });
+        Self {
+            env,
+            session_id: session_id.to_string(),
+            cwd: None,
+            auto_turn,
+        }
     }
 
     pub fn is_auto_turn(&self) -> bool {
-        self.0.is_some()
+        self.auto_turn.is_some()
     }
 
     pub fn record_start(&mut self, cwd: &Path, fingerprint: Option<&Result<String, String>>) {
-        if let Some(run) = self.0.as_mut() {
+        self.cwd = Some(cwd.to_path_buf());
+        if let Some(run) = self.auto_turn.as_mut() {
             run.cwd = Some(cwd.to_path_buf());
             run.start_fingerprint = fingerprint.and_then(|fp| fp.as_ref().ok()).cloned();
         }
     }
 }
 
-impl Drop for AutoTurnEndGuard {
+impl Drop for TurnEndGuard {
     fn drop(&mut self) {
-        if let Some(run) = self.0.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if let Some(cwd) = self.cwd.take() {
+            let (env, session_id) = (self.env.clone(), std::mem::take(&mut self.session_id));
+            handle.spawn(lower_outdated_code(env, session_id, cwd));
+        }
+        if let Some(run) = self.auto_turn.take() {
             handle.spawn(settle_auto_turn(run));
+        }
+    }
+}
+
+async fn lower_outdated_code(env: CheckEnv, session_id: String, cwd: PathBuf) {
+    if !env
+        .db
+        .has_current_checked_code(&session_id)
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let fingerprint = compute_code_fingerprint(&cwd).await.ok();
+    match env
+        .db
+        .lower_outdated_checked_code(&session_id, fingerprint.as_deref())
+    {
+        Ok(()) => env.publish().await,
+        Err(err) => {
+            eprintln!("completion_checks lower outdated code failed for {session_id}: {err}")
         }
     }
 }
@@ -2563,18 +2600,15 @@ mod tests {
         else {
             panic!("expected a stored list");
         };
-        for (result, seen_tree, expected) in [
-            (HumanCheckVerdict::Matches, "another-tree", "unconfirmed"),
-            (
-                HumanCheckVerdict::Matches,
-                checked_tree.as_str(),
-                "confirmed",
-            ),
-            (
-                HumanCheckVerdict::Differs,
-                checked_tree.as_str(),
-                "unconfirmed",
-            ),
+        let (tree, other) = (Some(checked_tree.as_str()), Some("another-tree"));
+        for (result, seen_tree, current_tree, expected) in [
+            (HumanCheckVerdict::Matches, other, other, "unconfirmed"),
+            (HumanCheckVerdict::Matches, tree, other, "unconfirmed"),
+            (HumanCheckVerdict::Matches, tree, tree, "confirmed"),
+            (HumanCheckVerdict::Differs, tree, tree, "unconfirmed"),
+            (HumanCheckVerdict::Matches, tree, tree, "confirmed"),
+            (HumanCheckVerdict::Differs, None, tree, "unconfirmed"),
+            (HumanCheckVerdict::Matches, tree, tree, "confirmed"),
         ] {
             db.append_human_check_result_with_artifacts(
                 &AppendHumanCheckResultInput {
@@ -2584,7 +2618,8 @@ mod tests {
                     note: None,
                     attachment_ids: &[],
                     commit_sha: None,
-                    code_state: Some(seen_tree),
+                    code_state: seen_tree,
+                    current_code_state: current_tree,
                     approved_by: "desktop_owner:test",
                     approved_by_kind: HumanCheckApprovedByKind::DesktopOwner,
                 },
@@ -2593,6 +2628,23 @@ mod tests {
             .expect("save human result");
             assert_eq!(shown_behavior(), expected);
         }
+        let ReserveHumanCheckListOutcome::Reserved(next_request) = db
+            .reserve_human_check_list_request(&session.id, "ask-again")
+            .expect("reserve next list")
+        else {
+            panic!("expected a new list request");
+        };
+        db.store_human_check_list(
+            &session.id,
+            &next_request.id,
+            &[NewHumanCheckItem {
+                question: "지워지나요?".to_string(),
+                how: None,
+                device: None,
+            }],
+        )
+        .expect("store next list");
+        assert_eq!(shown_behavior(), "unconfirmed");
 
         let mutate_cmd = "echo dirty >> README.md";
         std::fs::write(

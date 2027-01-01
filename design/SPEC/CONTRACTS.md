@@ -4562,11 +4562,18 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 - **근거.** 사람이 남긴 직접 확인 결과(§59, `session_human_check_results`)만 동작 확인의 근거다. 종료 코드, 에이전트의 답, 에이전트가 적은 할 일 근거, 로그, 확인 목록이 만들어진 사실은 근거가 아니다.
 - **같은 코드.** 검사 앞뒤의 코드 지문이 같을 때만 서버가 검사한 코드의 트리 값(§59의 `codeState`와 같은 계산)을 `last_result_json.codeState`에 적는다. 직접 확인 결과의 `codeState`가 이 값과 같을 때만 근거로 쓴다. 값이 없으면 `unconfirmed`다.
-- **`confirmed`.** 아래 둘을 모두 만족할 때다. 항목마다 그 `codeState`에 남긴 가장 새 결과를 본다.
-  1. 같은 대화의 확인 목록 가운데 모든 항목이 `matches`인 목록이 하나 이상 있다.
-  2. 같은 대화에 `differs`인 항목이 없다.
+- **`confirmed`.** 아래 셋을 모두 만족할 때다.
+  1. 서버가 아는 한 그 카드가 검사한 코드가 지금 코드다.
+  2. 같은 대화의 가장 새 확인 목록에서 모든 항목의 가장 새 결과가 `matches`다. 이 `codeState`에 남긴 결과만 본다. 옛 목록이 모두 `matches`여도 근거가 아니다.
+  3. 이 `codeState`에 남긴 항목별 가장 새 결과 가운데 `differs`가 없다. 옛 목록의 항목도 본다. `codeState`가 없는 `differs`도 막는다. 단, 가장 새 목록을 만들기 전에 남긴 것은 빼고 본다.
 - **`unconfirmed`.** 그 밖의 모든 경우다. 일부만 확인함, 건너뜀, 다름, 다른 코드에서 확인함, 확인하지 않음이 여기에 든다.
-- **다시 계산.** 결과 항목을 쓸 때와 직접 확인 결과를 저장할 때 계산한다. 직접 확인 결과를 저장하는 트랜잭션이 `codeState`가 같은 `reported` 결과 항목을 함께 다시 보낸다. 연쇄의 상태, 횟수, `status`는 바꾸지 않는다. 표지가 꺼져 있어도 이 값은 맞춘다.
+- **지금 코드만.** 아래 때에 지금 코드인지 다시 본다. 지금 코드가 아니면 `last_result_json.codeOutdated`를 `true`로 적고 `unconfirmed`로 내린다.
+  - 턴이 끝날 때: 검사를 돌렸는지, 프로젝트에서 켜져 있는지, 턴이 정상으로 끝났는지와 관계없이 본다. 검사한 `codeFingerprint`와 지금 코드 지문을 비교한다. 다르거나 읽지 못하면 내린다. 트리 값은 새로 계산하지 않는다. 지문에는 커밋이 들어가므로 커밋만 해도 내려간다. 지금 코드로 남은 카드가 없는 대화에서는 지문도 계산하지 않는다.
+  - 새 검사 결과를 쓸 때: 새 결과의 `codeState`와 비교한다.
+  - 직접 확인 결과를 저장할 때: 서버가 그때 읽은 트리 값과 비교한다. 앱이 보낸 `codeState`가 지금 값과 다르면 `confirmed`가 되지 않는다. 지금 값을 읽지 못해도 같다.
+  - 뒤의 두 경우에 `codeState`가 다시 같아지면 `codeOutdated`를 지운다.
+- **한계.** 사람이 편집기로 고치거나 턴 밖에서 되돌린 변경은 다음 턴이 끝나거나, 새 검사 결과가 나오거나, 결과를 저장하기 전에는 알 수 없다. 턴 중에 서버가 죽은 때도 같다. 그동안 옛 `confirmed`가 남을 수 있다. 화면을 열 때마다 트리 값을 계산하는 방법은 1초 넘게 걸려서 쓰지 않는다.
+- **다시 계산.** 위의 세 때와 새 확인 목록을 저장할 때 같은 트랜잭션에서 계산한다. 값이 바뀐 `reported` 결과 항목만 다시 보낸다. 연쇄의 상태, 횟수, `status`는 바꾸지 않는다. 표지가 꺼져 있어도 이 값은 맞춘다.
 - **완료가 아니다.** 두 값이 모두 좋아도 작업 완료가 아니다. 코드 작업은 `run.done`, 비개발 작업은 §54의 사람 판정만 완료다.
 
 ### 51.6 저장 형식
@@ -4625,7 +4632,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   | `check_pgid` 등 `check_*` 4열, `check_unverified_since` | 모두 비어 있지 않고 §51.3 규칙 B의 3조건(`boot_id`, `post_restore_generation`, `TZ=UTC LC_ALL=C` `lstart`)이 모두 맞는다 | 다른 부팅·복원·다른 `lstart`면 신호 0건으로 4열과 `check_unverified_since`를 `NULL`로 비우고 이동. 같은 부팅·세대에서 그룹 생존·신원 미확인이면 신호 0건으로 4열을 유지하고 `check_unverified_since`(최초 1회 고정)를 기록한 뒤 `check_pending`으로 되돌리며 그룹 종료까지 프로젝트 새 검사 차단(기한 만료 시 대기 중인 모든 연쇄를 `interrupted`, `stop_detail = 'check_group_unverified'`로 닫되 차단 유지) |
   | 대기 턴 키 `completion_check:<chainId>:<returned_count>` | 행이 `retry_queued`이고 대기 턴 행이 실제 존재하며 정지·기능 비활성·승인 변경·§30.2 거부·`estop_epoch` 불일치가 없다 | 같은 트랜잭션에서 대기 턴을 지우고 닫는다(행이 이미 없으면 `failed`/`interrupted`, `stop_detail = 'queued_turn_missing'`) |
 
-- `last_result_json`은 §51.5의 `failures`, 마지막 결과, 검사한 코드의 `codeFingerprint`와 `codeState`(§51.5.1)만 담는다. `codeState`는 선택 값이고 표와 열은 바꾸지 않는다. 로그 본문은 넣지 않는다.
+- `last_result_json`은 §51.5의 `failures`, 마지막 결과, 검사한 코드의 `codeFingerprint`와 `codeState`, 그 코드가 지금 코드가 아님을 뜻하는 `codeOutdated`(§51.5.1)만 담는다. 뒤의 둘은 선택 값이고 표와 열은 바꾸지 않는다. 로그 본문은 넣지 않는다.
 - 전체 로그는 `<home>` 아래 세션별 로컬 파일로 두고 DB에는 로그 본문도 경로도 적지 않는다. 보존 기간은 세션 기록과 같다.
 - 백업과 복원은 §20.2의 서버 DB 규칙을 따른다. 오프라인 복원 정화(`sanitize_and_verify_restored_desk_db`, `server-rs/crates/af-desk-server/src/host_adopt.rs:1755`)는 `post_restore_generation`을 새 UUID로 갱신(`:2530`)하고 `completion_check_chains`의 `check_*` 네 열을 모두 `NULL`로 비운다. 복원 뒤 첫 기동은 §51.3의 재시작 규칙을 적용하며, 복원된 행으로 신호를 보내는 경우는 없다.
 
@@ -5259,7 +5266,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - **다시 시키기.** `POST /api/sessions/:id/human-checks/:checkId/ask-fix`(본문 `{"requestId"}`). 가장 새 결과가 `differs`일 때만 된다(아니면 `409 check_not_differs`). 서버가 저장한 볼 것, 해 볼 것, 적은 글, 사진, 커밋으로 말을 만들어 **같은 대화**에 기존 보내기 경로로 보낸다. 그 말의 권한, 줄 서기, 멈춘 말 규칙은 사람이 직접 보낸 말과 같다. 같은 `requestId`는 한 번만 보낸다. 결과를 남기는 것만으로는 AI에게 아무것도 보내지 않는다.
 - **읽기.** `GET /api/sessions/:id/human-checks`는 `codeState`, 마지막 요청의 상태(`waiting` | `ready` | `failed`, 이유), 목록과 항목, 항목마다 `result`(없으면 `null`, 있으면 결과·글·사진 id·커밋·라벨·시각·`stale`)를 준다. 남은 수와 종류별 수도 서버가 센다.
 - **권한.** 쓰기는 사람 호출자(`desktop_owner`, `ssh_attach`, `mobile:standard`)만 한다. 봇, 대화의 도구, 그 밖의 호출자는 `403 owner_required`다. 에이전트가 확인 결과를 대신 남기는 도구는 만들지 않는다. 휴대폰 규칙은 §7.6을 따른다.
-- **완료 검사 표시.** 결과는 같은 코드를 검사한 완료 검사 항목의 `behaviorCheck`(§51.5.1)에 쓴다. 이 값도 완료가 아니다.
+- **완료 검사 표시.** 결과는 지금 코드를 검사한 완료 검사 항목의 `behaviorCheck`(§51.5.1)에 쓴다. 가장 새 목록만 근거가 되므로 새 목록을 만들면 그 값은 `unconfirmed`로 내려간다. 이 값도 완료가 아니다.
 - **사건.** 목록이 생기거나 요청이 실패하거나 결과가 남으면 기존 `session.updated`를 보낸다. 앱은 이 사건에서 다시 읽는다. 새 사건 이름, 새 대화 항목 종류, 새 상태 값은 더하지 않는다.
 - **끄기.** 목록 부탁, 형식 안내, 블록 읽기는 지워도 되는 보조(Class B)다. `AFDESK_B_OFF=1`이면 목록 만들기를 `503 capability_unavailable`(`sessions.human_checks`, `disabled`)로 거절하고 블록을 읽지 않는다. 이미 있는 목록 읽기와 결과 남기기, 다시 시키기는 그대로 된다.
 
@@ -5288,7 +5295,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2027-01-01 · 완료 검사의 명령 통과와 동작 확인 구분 (`§51`·`§59`, `ADR-0038` §7)
 
-소유자가 표시를 먼저 나누고 그다음에 완료 검사를 켜는 순서를 승인했다. §51.5에 `behaviorCheck`를 더하고 통과 문구를 "검사 명령 통과"로 바꿨다. 근거는 이미 저장하는 직접 확인 결과(§59)만 쓴다. 새 표, 열, 사건 이름은 없다. 연쇄의 상태 전이도 그대로다. §51.8의 여는 조건에 네 앱의 구분 표시를 더했다. 표지는 아직 `disabled`다.
+소유자가 표시를 먼저 나누고 그다음에 완료 검사를 켜는 순서를 승인했다. §51.5에 `behaviorCheck`를 더하고 통과 문구를 "검사 명령 통과"로 바꿨다. 근거는 이미 저장하는 직접 확인 결과(§59)만 쓴다. "동작 확인"은 서버가 아는 지금 코드에만 붙고, 코드가 바뀐 것을 알면 내린다. 새 표, 열, 사건 이름은 없다. 연쇄의 상태 전이도 그대로다. §51.8의 여는 조건에 네 앱의 구분 표시를 더했다. 표지는 아직 `disabled`다.
 
 ### 2026-12-31 · PM 작업의 실행 조건 분리 (#4804)
 
