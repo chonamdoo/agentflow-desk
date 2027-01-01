@@ -115,6 +115,10 @@ impl DeskDb {
         SessionsDb(&self.handle).pm_work_task_for_session(session_id)
     }
 
+    pub fn is_open_approved_pm_work_session(&self, session_id: &str) -> Result<bool, DbError> {
+        SessionsDb(&self.handle).is_open_approved_pm_work_session(session_id)
+    }
+
     pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
         SessionsDb(&self.handle).refuse_pm_slice_start(slice_id)
     }
