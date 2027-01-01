@@ -411,7 +411,7 @@ fn has_usage_since_last_compaction(
     let measured_at: Option<String> = conn
         .query_row(
             "SELECT COALESCE(updated_at, ts) FROM usage_ledger
-             WHERE session_id = ?1 AND (?2 IS NULL OR turn_id != ?2)
+             WHERE session_id = ?1 AND source != 'utility' AND (?2 IS NULL OR turn_id != ?2)
              ORDER BY updated_at DESC, ts DESC, rowid DESC
              LIMIT 1",
             params![session_id, exclude_turn_id],

@@ -26495,6 +26495,61 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(!file_sink.lock().expect("file sink").has_records());
     }
 
+    #[tokio::test]
+    async fn persist_superseded_retry_attempt_usage_saves_attempt_one_before_reset() {
+        let mig = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&mig)).expect("mem db"));
+        let (session, _) = db
+            .create_session(
+                &serde_json::json!({ "provider": "claude", "startedBy": { "kind": "user" } }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("session");
+        let usage_sink: super::UsageSnapshotSink =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(super::CliUsageSnapshot {
+                input_tokens: 777,
+                output_tokens: 88,
+                usage_observed: true,
+                ..Default::default()
+            })));
+        let evidence_sink: crate::providers::TurnExecutionEvidenceSink = std::sync::Arc::new(
+            std::sync::Mutex::new(crate::providers::TurnExecutionEvidence::for_turn(true)),
+        );
+        let activity_sink: crate::providers::drivers::ActivityLabelSink =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let file_sink = super::FileEvidenceSink::default();
+        super::persist_superseded_retry_attempt_usage(
+            &db,
+            &session,
+            super::SessionTurnUsageMeta {
+                resolved_account_id: None,
+                auth_generation: None,
+                thread_id: "thread-1",
+                turn_id: "turn-1:retry:claude_auto_fallback",
+                parsed_resume_token: None,
+                prefix_sha256: None,
+                started_at: Some(1_000),
+                executed_model: Some("claude-sonnet-4-6"),
+            },
+            None,
+            &usage_sink,
+        )
+        .await;
+        super::reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
+        assert!(usage_sink.lock().expect("cleared").is_none());
+        let (inp, outp): (i64, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens FROM usage_ledger WHERE session_id = ?1 AND turn_id = 'turn-1:retry:claude_auto_fallback'",
+                    [session.id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .expect("attempt one persisted");
+        assert_eq!((inp, outp), (777, 88));
+    }
+
     #[test]
     fn reset_file_evidence_sink_drops_stale_attempt_records() {
         let sink = super::FileEvidenceSink::default();

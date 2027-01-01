@@ -346,10 +346,10 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                             turn_kind,
                             initiator_kind: scope.map(|s| s.initiator_kind),
                             started_at,
-                            outcome: crate::utility_model::AuxiliaryUsageOutcome::Cancelled(
-                                snap.as_ref(),
-                            ),
-                            error_text: Some("estop_active"),
+                            outcome: crate::utility_model::AuxiliaryUsageOutcome::Cancelled {
+                                usage: snap.as_ref(),
+                                error_text: Some("estop_active"),
+                            },
                         },
                     )
                     .await;
@@ -374,10 +374,10 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                                     turn_kind,
                                     initiator_kind: scope.map(|s| s.initiator_kind),
                                     started_at,
-                                    outcome: crate::utility_model::AuxiliaryUsageOutcome::TimedOut(
-                                        snap.as_ref(),
-                                    ),
-                                    error_text: Some("triangulation_timeout"),
+                                    outcome: crate::utility_model::AuxiliaryUsageOutcome::TimedOut {
+                                        usage: snap.as_ref(),
+                                        error_text: Some("triangulation_timeout"),
+                                    },
                                 },
                             )
                             .await;
@@ -403,10 +403,10 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                                     turn_kind,
                                     initiator_kind: scope.map(|s| s.initiator_kind),
                                     started_at,
-                                    outcome: crate::utility_model::AuxiliaryUsageOutcome::Failed(
-                                        snap.as_ref(),
-                                    ),
-                                    error_text: Some(&e.message),
+                                    outcome: crate::utility_model::AuxiliaryUsageOutcome::Failed {
+                                        usage: snap.as_ref(),
+                                        error_text: Some(&e.message),
+                                    },
                                 },
                             )
                             .await;
@@ -433,7 +433,6 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                     initiator_kind: scope.map(|s| s.initiator_kind),
                     started_at,
                     outcome: crate::utility_model::AuxiliaryUsageOutcome::Completed(snap.as_ref()),
-                    error_text: None,
                 },
             )
             .await;
@@ -1169,5 +1168,122 @@ mod tests {
             "{:?}",
             xs.args
         );
+    }
+
+    #[tokio::test]
+    async fn host_second_vote_runner_records_triangulation_usage_on_success_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("af-tri-usage-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        let cwd = ensure_scratch_session_workspace_dir(&data_dir, "triangulation").expect("cwd");
+        let mig = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&mig)).expect("db"));
+        db.ensure_limit_resume_install_origin(
+            af_desk_db::settings::LimitResumeInstallOrigin::VerifiedNewInstall,
+        )
+        .expect("seed origin");
+        let acc = db
+            .create_provider_account(&json!({
+                "providerKind": "claude",
+                "label": "claude-tri-test",
+                "authMode": "subscription_cli",
+                "enabled": true
+            }))
+            .expect("create provider account");
+        let acc_id = acc["id"].as_str().expect("account id").to_string();
+        db.patch_settings_json(
+            &data_dir,
+            &json!({
+                "providers": {
+                    "allowlist": [{
+                        "provider": "claude",
+                        "model": "test-model",
+                        "account": acc_id
+                    }]
+                }
+            }),
+        )
+        .expect("patch settings");
+        let env = Arc::new(crate::runtime_state::ExecEnvState::default());
+
+        let ok_cli = root.join("fake-tri-ok");
+        std::fs::write(
+            &ok_cli,
+            "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"tri-1\"}'\n\
+printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-haiku-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"<triangulation_vote>{\\\"optionId\\\":\\\"a\\\",\\\"reason\\\":\\\"ok\\\",\\\"evidenceRefs\\\":[]}</triangulation_vote>\"}],\"usage\":{\"input_tokens\":23,\"output_tokens\":12}}}'\n\
+printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"tri-1\",\"result\":\"<triangulation_vote>{\\\"optionId\\\":\\\"a\\\",\\\"reason\\\":\\\"ok\\\",\\\"evidenceRefs\\\":[]}</triangulation_vote>\",\"usage\":{\"input_tokens\":23,\"output_tokens\":12}}'\n",
+        )
+        .expect("write ok cli");
+        std::fs::set_permissions(&ok_cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        *env.test_provider_bin.lock().expect("lock") = Some(ok_cli);
+
+        let card_json =
+            pj(r#"{"prompt":"Q","optionsJson":"[{\"optionId\":\"a\",\"label\":\"A\"}]"}"#);
+        let inp = extract_room_card_input(&card_json, None, None).expect("card");
+        let san = sanitize_second_vote_input(&inp, "same_provider");
+        let mut checker = cand(P::Claude);
+        checker.account_id = acc_id;
+        let runner = HostSecondVoteRunner::new(
+            Arc::clone(&db),
+            Arc::clone(&env),
+            data_dir.clone(),
+            cwd.clone(),
+        )
+        .with_usage_scope(TriangulationUsageScope {
+            session_id: "triangulation:room:r1".to_string(),
+            project_id: None,
+            initiator_kind: UsageInitiatorKind::Owner,
+        });
+        let vote_res = runner.request_vote(&checker, &san).await;
+        assert!(vote_res.is_ok(), "unexpected vote failure: {vote_res:?}");
+
+        let (src, tk, inp_t, out_t, obs): (String, String, i64, i64, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT source, turn_kind, input_tokens, output_tokens, tokens_observed FROM usage_ledger WHERE session_id = 'triangulation:room:r1' LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?)
+            })
+            .expect("triangulation ok row");
+        assert_eq!(src, "utility");
+        assert_eq!(tk, "utility:triangulation");
+        assert_eq!((inp_t, out_t, obs), (23, 12, 1));
+
+        let slow_cli = root.join("fake-tri-slow");
+        std::fs::write(
+            &slow_cli,
+            "#!/bin/sh\n\
+printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-haiku-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"half\"}],\"usage\":{\"input_tokens\":15,\"output_tokens\":2}}}'\n\
+sleep 5\n",
+        )
+        .expect("write slow cli");
+        std::fs::set_permissions(&slow_cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        *env.test_provider_bin.lock().expect("lock") = Some(slow_cli);
+        let mut slow_runner =
+            HostSecondVoteRunner::new(Arc::clone(&db), Arc::clone(&env), data_dir.clone(), cwd)
+                .with_usage_scope(TriangulationUsageScope {
+                    session_id: "triangulation:room:r2".to_string(),
+                    project_id: None,
+                    initiator_kind: UsageInitiatorKind::Agent,
+                });
+        slow_runner.timeout = Duration::from_millis(400);
+        assert_eq!(
+            slow_runner.request_vote(&checker, &san).await.unwrap_err(),
+            "triangulation_timeout"
+        );
+        let (t_in, t_out, t_obs): (i64, i64, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens, tokens_observed FROM usage_ledger WHERE session_id = 'triangulation:room:r2' LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("triangulation timeout row");
+        assert_eq!((t_in, t_out, t_obs), (15, 2, 1));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

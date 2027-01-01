@@ -497,24 +497,45 @@ pub struct UtilityModelRequest {
 
 pub enum AuxiliaryUsageOutcome<'a> {
     Completed(Option<&'a CliUsageSnapshot>),
-    Failed(Option<&'a CliUsageSnapshot>),
-    TimedOut(Option<&'a CliUsageSnapshot>),
-    Cancelled(Option<&'a CliUsageSnapshot>),
+    Failed {
+        usage: Option<&'a CliUsageSnapshot>,
+        error_text: Option<&'a str>,
+    },
+    TimedOut {
+        usage: Option<&'a CliUsageSnapshot>,
+        error_text: Option<&'a str>,
+    },
+    Cancelled {
+        usage: Option<&'a CliUsageSnapshot>,
+        error_text: Option<&'a str>,
+    },
 }
 
 impl<'a> AuxiliaryUsageOutcome<'a> {
     fn snapshot(&self) -> Option<&'a CliUsageSnapshot> {
         match self {
-            Self::Completed(s) | Self::Failed(s) | Self::TimedOut(s) | Self::Cancelled(s) => *s,
+            Self::Completed(s) => *s,
+            Self::Failed { usage, .. }
+            | Self::TimedOut { usage, .. }
+            | Self::Cancelled { usage, .. } => *usage,
+        }
+    }
+
+    fn error_text(&self) -> Option<&'a str> {
+        match self {
+            Self::Completed(_) => None,
+            Self::Failed { error_text, .. }
+            | Self::TimedOut { error_text, .. }
+            | Self::Cancelled { error_text, .. } => *error_text,
         }
     }
 
     fn as_log_label(&self) -> &'static str {
         match self {
             Self::Completed(_) => "completed",
-            Self::Failed(_) => "failed",
-            Self::TimedOut(_) => "timed_out",
-            Self::Cancelled(_) => "cancelled",
+            Self::Failed { .. } => "failed",
+            Self::TimedOut { .. } => "timed_out",
+            Self::Cancelled { .. } => "cancelled",
         }
     }
 }
@@ -531,14 +552,13 @@ pub struct AuxiliaryUsageRecord<'a> {
     pub initiator_kind: Option<UsageInitiatorKind>,
     pub started_at: i64,
     pub outcome: AuxiliaryUsageOutcome<'a>,
-    pub error_text: Option<&'a str>,
 }
 
 pub async fn record_auxiliary_usage_best_effort(
     db: &Arc<DeskDb>,
     record: AuxiliaryUsageRecord<'_>,
 ) {
-    if let Some(raw_err) = record.error_text {
+    if let Some(raw_err) = record.outcome.error_text() {
         let redacted = redact_sensitive_text_untruncated(raw_err);
         eprintln!(
             "Auxiliary model call {} ended with {}: {redacted}",
@@ -654,6 +674,10 @@ pub type UtilityModelFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, UtilityModelError>> + Send + 'a>>;
 
 pub trait UtilityModelExecutor: Send + Sync {
+    fn enforces_own_timeout(&self) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         provider: &'a str,
@@ -693,6 +717,10 @@ pub fn make_utility_executor(
 }
 
 impl UtilityModelExecutor for HostUtilityModelExecutor {
+    fn enforces_own_timeout(&self) -> bool {
+        true
+    }
+
     fn execute<'a>(
         &'a self,
         provider_id: &'a str,
@@ -700,6 +728,8 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
         request: &'a UtilityModelRequest,
     ) -> UtilityModelFuture<'a> {
         Box::pin(async move {
+            let outer_budget = request.timeout_ms.clamp(100, DEFAULT_UTILITY_TIMEOUT_MS);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(outer_budget);
             if request.allow_tools {
                 return Err(UtilityModelError::Failed(
                     "utility_tools_forbidden".to_string(),
@@ -827,8 +857,11 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                 launch_gate: None,
                 cancel_rx: Some(cancel_rx),
             };
-            let outer_budget = request.timeout_ms.clamp(100, DEFAULT_UTILITY_TIMEOUT_MS);
-            let inner_timeout_ms = outer_budget.saturating_sub(500).max(50);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let inner_timeout = remaining.saturating_sub(Duration::from_millis(500));
+            if inner_timeout.is_zero() {
+                return Err(UtilityModelError::Timeout);
+            }
             let watch = OneShotTextWatch::attach(provider, &mut transport, &mut handles);
             let evidence = watch.evidence();
             let started_at = chrono::Utc::now().timestamp_millis();
@@ -869,14 +902,16 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                             turn_kind,
                             initiator_kind: None,
                             started_at,
-                            outcome: AuxiliaryUsageOutcome::Cancelled(snap.as_ref()),
-                            error_text: Some("estop_active"),
+                            outcome: AuxiliaryUsageOutcome::Cancelled {
+                                usage: snap.as_ref(),
+                                error_text: Some("estop_active"),
+                            },
                         },
                     )
                     .await;
                     return Err(UtilityModelError::Failed("estop_active".to_string()));
                 }
-                res = tokio::time::timeout(Duration::from_millis(inner_timeout_ms), &mut turn_fut) => {
+                res = tokio::time::timeout(inner_timeout, &mut turn_fut) => {
                     match res {
                         Err(_) => {
                             let _ = cancel_tx.send(());
@@ -895,8 +930,10 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                                     turn_kind,
                                     initiator_kind: None,
                                     started_at,
-                                    outcome: AuxiliaryUsageOutcome::TimedOut(snap.as_ref()),
-                                    error_text: Some("timeout"),
+                                    outcome: AuxiliaryUsageOutcome::TimedOut {
+                                        usage: snap.as_ref(),
+                                        error_text: Some("timeout"),
+                                    },
                                 },
                             )
                             .await;
@@ -922,8 +959,10 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                                     turn_kind,
                                     initiator_kind: None,
                                     started_at,
-                                    outcome: AuxiliaryUsageOutcome::Failed(snap.as_ref()),
-                                    error_text: Some(&err.message),
+                                    outcome: AuxiliaryUsageOutcome::Failed {
+                                        usage: snap.as_ref(),
+                                        error_text: Some(&err.message),
+                                    },
                                 },
                             )
                             .await;
@@ -952,7 +991,6 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                     initiator_kind: None,
                     started_at,
                     outcome: AuxiliaryUsageOutcome::Completed(snap.as_ref()),
-                    error_text: None,
                 },
             )
             .await;
@@ -1080,8 +1118,13 @@ pub(crate) async fn execute_utility_job(
                     dedup_key: Some(caller.dedup_key.clone()),
                 }),
             };
+            let outer_timeout = if exec.enforces_own_timeout() {
+                Duration::from_millis(timeout_ms.saturating_add(1_500))
+            } else {
+                Duration::from_millis(timeout_ms)
+            };
             let outcome = tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
+                outer_timeout,
                 exec.execute(&provider, model.as_deref(), &req),
             )
             .await;
@@ -2663,6 +2706,61 @@ sleep 5
             .await
             .expect("best effort ledger failure must not break utility job");
         assert!(ok_title.contains("Title Claude"));
+
+        let db_outer = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("mem db"));
+        *state_fail.env.test_provider_bin.lock().expect("lock") = Some(write_fake_cli(
+            &root,
+            "fake-exec-job-timeout",
+            timeout_partial,
+        ));
+        let exec_outer: Arc<dyn UtilityModelExecutor> = Arc::new(HostUtilityModelExecutor::new(
+            Arc::clone(&db_outer),
+            Arc::clone(&state_fail),
+            data_dir.clone(),
+        ));
+        let job_settings = json!({
+            "providers": {
+                "allowlist": [{ "provider": "claude", "model": "test-model" }]
+            },
+            "utilityModel": {
+                "provider": "claude",
+                "model": "test-model",
+                "jobs": { "followups": true }
+            }
+        });
+        let job_policy = UtilityPolicy {
+            timeout_ms: 1_000,
+            ..UtilityPolicy::from_settings(&job_settings)
+        };
+        let job_res = execute_utility_job(
+            &job_settings,
+            UtilityJob::Followups,
+            &UtilityCaller {
+                session_id: None,
+                project_id: None,
+                origin: UtilityOrigin::TurnCompletion,
+                dedup_key: "outer-timeout-shared-deadline".to_string(),
+            },
+            &job_policy,
+            "followups",
+            None,
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&exec_outer),
+            },
+        )
+        .await;
+        assert_eq!(job_res.route_reason, "timeout");
+        let (o_in, o_out, o_obs): (i64, i64, i64) = db_outer
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens, tokens_observed FROM usage_ledger WHERE turn_kind = 'utility:followups'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("outer timeout must still record partial usage");
+        assert_eq!((o_in, o_out, o_obs), (19, 4, 1));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

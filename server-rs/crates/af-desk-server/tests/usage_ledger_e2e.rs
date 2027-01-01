@@ -3445,3 +3445,168 @@ async fn a_limited_phone_never_sees_the_all_projects_budget_alert() {
     assert_eq!(open_budget_alerts(&fx).await.len(), 2);
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn usage_report_includes_utility_rows_and_preserves_conversation_metadata() {
+    use af_desk_db::write_usage::{RecordTurnUsageInput, record_turn_usage_on_conn};
+
+    let reset = (Utc::now() + chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let fx = Fixture::start(&reset).await;
+    let dir = fx.root.join("util-report");
+    fs::create_dir_all(&dir).expect("session dir");
+    let (status, created) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "input": { "text": "claude-ok" },
+                "cwd": dir
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let session_id = created["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    fx.wait_session_idle(&session_id, 1).await;
+
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let (base_in, base_out, base_turns) = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (status, report) = fx
+                .request(
+                    Method::GET,
+                    &format!("/api/usage/report?from={today}&to={today}"),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{report}");
+            if report["totals"]["turns"].as_i64().unwrap_or(0) >= 1 {
+                return (
+                    report["totals"]["inputTokens"].as_i64().unwrap_or(0),
+                    report["totals"]["outputTokens"].as_i64().unwrap_or(0),
+                    report["totals"]["turns"].as_i64().unwrap_or(0),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("base usage");
+
+    let db = af_desk_db::DeskDb::open(
+        &fx.root.join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let newer_ts = (Utc::now() + chrono::Duration::seconds(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    db.with_conn(|conn| {
+        record_turn_usage_on_conn(
+            conn,
+            &RecordTurnUsageInput {
+                session_id: session_id.clone(),
+                turn_id: "utility:session_title:e2e-1".to_string(),
+                thread_id: session_id.clone(),
+                project_id: None,
+                provider: "claude".to_string(),
+                account_id: Some("utility-acc".to_string()),
+                model: "claude-haiku-4-5".to_string(),
+                role: "worker".to_string(),
+                source: "utility".to_string(),
+                automation_id: None,
+                input_tokens: 11,
+                output_tokens: 7,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some(newer_ts.clone()),
+                turn_kind: Some("utility:session_title".to_string()),
+                api_request_count: Some(1),
+                last_context_tokens: None,
+                cache_write_5m_tokens: None,
+                cache_write_1h_tokens: None,
+                idle_gap_ms: None,
+                prefix_sha256: None,
+                peak_context_tokens: None,
+                started_at: None,
+                usage_observed: true,
+                initiator_kind: af_desk_db::UsageInitiatorKind::Agent,
+            },
+        )?;
+        record_turn_usage_on_conn(
+            conn,
+            &RecordTurnUsageInput {
+                session_id: "utility:triangulation:room:e2e".to_string(),
+                turn_id: "utility:triangulation:e2e-1".to_string(),
+                thread_id: "utility:triangulation:room:e2e".to_string(),
+                project_id: None,
+                provider: "claude".to_string(),
+                account_id: Some("utility-acc".to_string()),
+                model: "claude-haiku-4-5".to_string(),
+                role: "worker".to_string(),
+                source: "utility".to_string(),
+                automation_id: None,
+                input_tokens: 23,
+                output_tokens: 12,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                reported_cost_usd: None,
+                ts: Some(newer_ts),
+                turn_kind: Some("utility:triangulation".to_string()),
+                api_request_count: Some(1),
+                last_context_tokens: None,
+                cache_write_5m_tokens: None,
+                cache_write_1h_tokens: None,
+                idle_gap_ms: None,
+                prefix_sha256: None,
+                peak_context_tokens: None,
+                started_at: None,
+                usage_observed: true,
+                initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
+            },
+        )?;
+        Ok(())
+    })
+    .expect("insert utility usage rows");
+
+    let (status, report) = fx
+        .request(
+            Method::GET,
+            &format!("/api/usage/report?from={today}&to={today}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["totals"]["turns"], base_turns + 2, "{report}");
+    assert_eq!(report["totals"]["inputTokens"], base_in + 34, "{report}");
+    assert_eq!(report["totals"]["outputTokens"], base_out + 19, "{report}");
+
+    let top = report["topSessions"].as_array().expect("topSessions");
+    let conv_row = top
+        .iter()
+        .find(|row| row["sessionId"].as_str() == Some(session_id.as_str()))
+        .expect("conversation row in topSessions");
+    assert_eq!(conv_row["source"], "user", "{conv_row}");
+    assert_eq!(conv_row["model"], "claude-sonnet-5-5", "{conv_row}");
+    let util_row = top
+        .iter()
+        .find(|row| row["sessionId"].as_str() == Some("utility:triangulation:room:e2e"))
+        .expect("synthetic utility row in topSessions");
+    assert_eq!(util_row["source"], "utility", "{util_row}");
+    assert_eq!(util_row["tokens"], 35, "{util_row}");
+    assert_ne!(
+        db.get_session_resume_account_id(&session_id, "legacy-tok")
+            .expect("resume acc")
+            .flatten()
+            .as_deref(),
+        Some("utility-acc")
+    );
+    fx.finish().await;
+}

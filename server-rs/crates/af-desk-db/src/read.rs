@@ -2721,6 +2721,7 @@ impl DeskDb {
                     _ => manual_acc.record(turn_cost, cost_source),
                 }
 
+                let is_utility = norm_source == "utility";
                 let sess = session_acc
                     .entry(row.session_id.clone())
                     .or_insert_with(|| SessionRowAccumulator {
@@ -2750,11 +2751,23 @@ impl DeskDb {
                 sess.tokens += row_tokens;
                 sess.unknown_token_turns += i64::from(!row.tokens_observed);
                 sess.turns += 1;
-                if dt_utc >= sess.last_at {
+                let replace_meta = if !is_utility {
+                    sess.source == "utility" || dt_utc >= sess.last_at
+                } else {
+                    sess.source == "utility" && dt_utc >= sess.last_at
+                };
+                if replace_meta {
                     sess.last_at = dt_utc;
                     sess.model = row.model.clone();
                     sess.provider = norm_provider;
                     sess.account_id = norm_account_id;
+                    if !is_utility {
+                        sess.role = norm_role.to_string();
+                        sess.source = norm_source.to_string();
+                        if clean_pid.is_some() {
+                            sess.project_id = clean_pid;
+                        }
+                    }
                 }
             }
 
