@@ -10304,8 +10304,8 @@ mod tests {
             "coding",
             "projectless",
             "codebase-gardener",
-            "최대 3건",
-            "delegate-af",
+            "10가지 작업",
+            "읽기 전용",
             "초안 산출물",
         ] {
             assert!(
@@ -10329,7 +10329,7 @@ mod tests {
         assert!(
             tpl.bundle_items
                 .iter()
-                .any(|item| item.detail == "최대 3건 · 승인 후 처리")
+                .any(|item| item.detail == "10가지 작업 중 하나 · 승인 전 변경 없음")
         );
         for label in [tpl.role, tpl.summary, tpl.sample_message, tpl.sample_note] {
             assert!(

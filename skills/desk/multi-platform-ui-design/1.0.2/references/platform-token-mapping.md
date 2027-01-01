@@ -40,6 +40,7 @@ W3C Design Tokens Community Group(DTCG) 명세에 따라 모든 리프 토큰은
 | `surface.bg` | `palette.bg` | `--bg` / `--background` (Light의 `--popover`) | `tokens.bg` / `colorScheme.background`, Light의 `surface`·`surfaceContainerLowest` | `palette.bg` |
 | `surface.sunk` | `palette.sunk` (`surface_sunk`) | `--sunk` / `--sidebar` | `tokens.sunk` / Dark의 `surfaceContainerLowest` | `palette.sunk` |
 | `surface.s1` | `palette.s1` (Dark의 `surface_card`) | `--s1` (Dark의 `--popover`) | `tokens.s1` / `surfaceContainerLow`, Dark의 `surface` | `palette.s1` |
+| `surface.lift` | `palette.lift` (Light의 `surface_card`) | `--lift` / `--card` | `tokens.lift` | `palette.lift` |
 | `surface.s2` | `palette.s2` (`surface_elevated`) | `--s2` / `--secondary` | `tokens.s2` / `surfaceVariant`, `surfaceContainer` | `palette.s2` |
 | `surface.s3` | `palette.s3` (`surface_popover`) | `--s3` | `tokens.s3` / `surfaceContainerHigh`, `Highest` | `palette.s3` |
 | `onSurface.fg` | `palette.fg` (`text_primary`) | `--fg` / `--foreground` | `tokens.fg` / `onBackground`, `onSurface` | `palette.fg` |
@@ -70,10 +71,10 @@ W3C Design Tokens Community Group(DTCG) 명세에 따라 모든 리프 토큰은
 
 | 설계 축 | Desktop (`1280×800`) | Mobile Web (`390×844`) | Android (`412×915`) | iOS (`393×852`) |
 |---|---|---|---|---|
-| 1차 탐색 | 좌측 고정 사이드바(`240px`) + 토글 단축키 | 상단 컴팩트 헤더 + 하단 탭/스티키 바 | `TopAppBar` + 하단 `NavigationBar`(3~5항목) | `NavigationStack`(Large Title) + 하단 반투명 `TabView` |
+| 1차 탐색 | 좌측 고정 사이드바 + 토글 단축키 | 상단 컴팩트 헤더 + 하단 탭/스티키 바 | `TopAppBar` + 하단 `NavigationBar`(3~5항목) | `NavigationStack`(Large Title) + 하단 반투명 `TabView` |
 | 정보 밀도 | 2~3열 분할, 인스펙터 패널, 다열 표 | 단일 열 스택, 핵심 KPI 2열 카드 한도 | 단일 열 카드 리스트, 톤 컨테이너 구분 | Inset Grouped 리스트, 명확한 섹션 헤더·구분선 |
 | 주 행동 배치 | 헤더 우측 / 인스펙터 하단 버튼 | 하단 스티키 액션 바(`safe-area-inset-bottom`) | 우측 하단 `FAB` 또는 하단 톤 버튼 | 상단 툴바 액션 또는 하단 고정 풀폭 버튼(`minHeight: 44`) |
-| 보조 작업·상세 | 우측 분할 패널 또는 중앙 모달 | 하단 드로어 또는 풀스크린 오버레이 | `ModalBottomSheet`(`sheetTop: 28dp`) | `.sheet` + `.presentationDetents([.medium, .large])` |
+| 보조 작업·상세 | 우측 분할 패널 또는 중앙 모달 | 하단 드로어 또는 풀스크린 오버레이 | `ModalBottomSheet`(`sheetTop` 토큰) | `.sheet` + `.presentationDetents([.medium, .large])` |
 | 최소 터치/클릭 | `32px`~`36px` 클릭 영역 + hover/focus | **`44px × 44px`** 이상 | **`48dp × 48dp`** 이상 | **`44pt × 44pt`** 이상 |
 | 인셋·안전 영역 | macOS 신호등 `76px` 좌측 여백 | CSS `env()` + `safe-area-inset-*` | Edge-to-Edge(`statusBars` + `navigationBars`) | Dynamic Island / Home Indicator + `scrollBottomClearance(44pt)` |
 | 아이콘·글꼴 | 내장 SVG, 시스템 Sans + Mono | SVG, `-apple-system`/`Pretendard` + Mono | Material Symbols / 내장 벡터, Roboto/시스템 Sans | SF Symbols 스타일, SF Pro / Dynamic Type |

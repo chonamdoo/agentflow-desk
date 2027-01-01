@@ -1101,6 +1101,52 @@ async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_
     assert_eq!(ok_v2_coding["improvementScope"], "coding", "{ok_v2_coding}");
     assert_eq!(ok_v2_coding["improvementPhase"], "code", "{ok_v2_coding}");
 
+    let v3_release = find_reviewed_release("codebase-gardener", "3.0.0")
+        .expect("load reviewed releases")
+        .expect("3.0.0 must exist");
+    let bot_v3 = db
+        .create_bot(&json!({
+            "botId": "bot-gate-v3",
+            "slug": "codebase-gardener-v3",
+            "displayName": "Project Improvement 3",
+            "kind": "specialist",
+            "role": "10가지 개선 작업 조사",
+            "autonomyLevel": 0,
+            "writeMode": "read_only"
+        }))
+        .expect("create v3 bot");
+    let bot_v3_id = bot_v3["botId"].as_str().expect("botId");
+    db.install_bot_skill_release(
+        bot_v3_id,
+        &bots_root,
+        "codebase-gardener",
+        "3.0.0",
+        &v3_release.release.tree.sha256,
+    )
+    .expect("pin v3");
+    for (project_id, scope, phase) in [
+        ("proj-gate-coding", "coding", "code"),
+        ("proj-gate-mixed", "mixed", "code"),
+        ("proj-gate-mixed", "mixed", "doc"),
+        ("proj-gate-general", "general", "doc"),
+    ] {
+        let (st, body) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/bots/{bot_v3_id}/messages"),
+                json!({
+                    "projectId": project_id,
+                    "improvementPhase": phase,
+                    "content": "/skill:codebase-gardener 점검해 줘"
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{project_id} {phase}: {body}");
+        assert_eq!(body["release"], "codebase-gardener@3.0.0", "{body}");
+        assert_eq!(body["improvementScope"], scope, "{body}");
+        assert_eq!(body["improvementPhase"], phase, "{body}");
+    }
+
     let (st, ok_body) = fixture
         .request(
             Method::POST,

@@ -37,7 +37,7 @@ Desktop(`1280×800`), Mobile Web(`390×844`), Android(`412×915`), iOS(`393×852
 모든 플랫폼 색·간격·모서리·타이포그래피는 W3C Design Tokens Community Group(DTCG) 형식(`$type`, `$value`, `$description`)의 단일 시맨틱 토큰 파일(`design-tokens.json`)에서 파생합니다.
 
 - **필수 토큰 그룹**:
-  - `surface`: `bg`, `sunk`, `s1`(기본 카드), `s2`(보조/상승), `s3`(팝오버/최상위)
+  - `surface`: `bg`, `sunk`, `s1`(기본 표면), `lift`(카드), `s2`(보조/상승), `s3`(팝오버/최상위)
   - `onSurface`: `fg`(본문/제목), `fg2`(보조 본문), `fg3`(메타·캡션), `fg4`(비활성)
   - `border`: `line`(미세 경계), `line2`(강조 경계), `ring`(포커스 링)
   - `accent`: `ember`(브랜드 강조), `emberInk`, `action`(주 행동 버튼 배경), `actionInk`(주 행동 전경)
@@ -69,7 +69,7 @@ Desktop(`1280×800`), Mobile Web(`390×844`), Android(`412×915`), iOS(`393×852
 3. **Android (`412×915`, Material 3)**
    - Material 3 톤 표면 계층(`surfaceContainerLowest` → `surfaceContainerHighest`)으로 깊이를 표현합니다.
    - 상단 `TopAppBar`, 하단 `NavigationBar`(3~5개 목적지), 화면 대표 생성·실행 액션에는 `FloatingActionButton`(FAB) 또는 톤 버튼을 사용합니다.
-   - 모든 터치 타깃은 최소 **`48dp × 48dp`**, 모달 바텀 시트 상단 모서리는 `28dp`, Edge-to-Edge 시스템 바 인셋(`statusBarsPadding`·`navigationBarsPadding`)을 적용합니다.
+   - 모든 터치 타깃은 최소 **`48dp × 48dp`**, 모달 바텀 시트 상단 모서리는 `sheetTop` 토큰, Edge-to-Edge 시스템 바 인셋(`statusBarsPadding`·`navigationBarsPadding`)을 적용합니다.
    - Jetpack Compose `MaterialTheme`(`ColorScheme`, `Typography`, `dp`/`sp`)에 매핑합니다.
 4. **iOS (`393×852`, Apple HIG)**
    - `NavigationStack`과 스크롤 시 접히는 Large Title, 반투명 하단 `TabView`(하단 스크롤 여유 `44pt`)를 사용합니다.

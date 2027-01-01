@@ -956,6 +956,33 @@ fn codebase_gardener_v1_fails_and_v3_passes_same_sealed_benchmark_plus_adversari
     assert_eq!(v3_report["score"], json!(1.0));
     assert_eq!(v3_report["failures"], json!([]));
 
+    let v3_text = fs::read_to_string(&v3_skill).expect("v3 text");
+    let bench: Value =
+        serde_json::from_str(&fs::read_to_string(&bench_path).expect("bench text")).expect("bench");
+    let approval_rules = v3_text
+        .split("## 3. 먼저 물을 것")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("approval section");
+    let tmp = ScopedTmp::new("af-gardener-approval");
+    let weakened_skill = tmp.path.join("codebase-gardener/SKILL.md");
+    fs::create_dir_all(weakened_skill.parent().expect("skill dir")).expect("create skill dir");
+    for rule in approval_rules.lines().filter(|line| !line.is_empty()) {
+        fs::write(&weakened_skill, v3_text.replacen(rule, "", 1)).expect("write weakened skill");
+        let weakened = evaluator::evaluate_skill_bundle(&weakened_skill, Some(&bench), None)
+            .expect("weakened eval")
+            .report;
+        assert!(
+            weakened["failedCriticalChecks"]
+                .as_array()
+                .expect("failedCriticalChecks")
+                .iter()
+                .any(|id| id
+                    == "codebase-gardener.contract.approval_and_portability::content.required_substrings"),
+            "removing approval rule '{rule}' must fail: {weakened}"
+        );
+    }
+
     let trace_bench = json!({
         "cases": [
             {

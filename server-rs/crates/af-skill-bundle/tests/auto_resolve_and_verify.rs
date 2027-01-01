@@ -1512,13 +1512,13 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
             "codebase-gardener",
             "3.0.0",
             AutoSkillTaskKind::General,
-            "codebase-gardener paired-fixture af-arch-lint revert-mining",
+            "CI 시간 줄여 줘",
         ),
         (
             "codebase-gardener",
             "3.0.0",
             AutoSkillTaskKind::General,
-            "코드 정원사 리버트 채굴 쌍 픽스처 산문 절감",
+            "오래된 PR 정리해 줘",
         ),
         (
             "codebase-gardener",
@@ -1567,6 +1567,9 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
         (AutoSkillTaskKind::General, Some("create react app build")),
         (AutoSkillTaskKind::General, Some("access control flow")),
         (AutoSkillTaskKind::General, Some("deep link routing")),
+        (AutoSkillTaskKind::General, Some("PR 올려 줘")),
+        (AutoSkillTaskKind::General, Some("CI 실패 고쳐 줘")),
+        (AutoSkillTaskKind::Coding, Some("테스트 추가해 줘")),
     ] {
         let res = resolve_auto_skills(&rust_ws.root, task_kind, query, DEFAULT_MAX_AUTO_SKILLS)
             .expect("resolve unrelated");
