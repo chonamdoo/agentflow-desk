@@ -72,18 +72,29 @@ fn core_changes_run_core_lint_and_keep_the_secret_file_rule() {
         .output()
         .expect("git");
     let import = String::from_utf8_lossy(&import.stdout).trim().to_string();
-    let (code, text) = lint(&root, &["--base", "main"]);
-    assert_eq!(code, Some(1), "{text}");
-    assert!(
-        text.contains(&format!("core saw --repo core {import}\n")),
-        "{text}"
-    );
+    for source in ["--base", "--diff"] {
+        let (code, text) = lint(&root, &[source, "main"]);
+        assert_eq!(code, Some(1), "{source}: {text}");
+        assert!(
+            text.contains(&format!("core saw --repo core {import}\n")),
+            "{source}: {text}"
+        );
+    }
 
     let expected = format!("core saw --repo core {import}..HEAD\n");
     for range in ["main..HEAD", "main...HEAD"] {
         let (_, text) = lint(&root, &["--diff", range]);
         assert!(text.contains(&expected), "{range}: {text}");
     }
+
+    let mimic = "mimic\n\ngit-subtree-dir: core";
+    git(&root, &["switch", "-q", "-c", "mimic", "main"]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", mimic]);
+    git(&root, &["checkout", "-q", "work", "--", "core"]);
+    git(&root, &["commit", "-q", "-m", "add core"]);
+    let (code, text) = lint(&root, &["--base", "main"]);
+    assert_eq!(code, Some(2), "{text}");
+    git(&root, &["switch", "-q", "work"]);
 
     write(&root, "core/config/.env", "A=2\n");
     let diff = Command::new("git")

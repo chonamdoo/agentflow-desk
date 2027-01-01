@@ -76,6 +76,7 @@ OUTPUT_DRAIN_S = 5
 MERGE_COMMAND = "python3 tools/dev-check.py changed-full"
 CORE_PYTEST_COMMAND = ("python3 tools/dev-check.py core-build && "
                        "(cd core && uv run --project tests --locked pytest -q -p no:cacheprovider)")
+CORE_PYTEST_INPUTS = (".py", "core/pytest.ini", "core/tests/pyproject.toml", "core/tests/uv.lock")
 
 CHANGED_ARGS = {"android": ["testDebugUnitTest", ":core:agui:test", ":core:model:test", ":domain:test"]}
 
@@ -1529,7 +1530,7 @@ def paired_tool_tests(files):
 
 
 def core_pytest_command(files):
-    changed = any(covers("core", path) and path.endswith(".py") for path in files)
+    changed = any(covers("core", path) and path.endswith(CORE_PYTEST_INPUTS) for path in files)
     return CORE_PYTEST_COMMAND if changed else None
 
 

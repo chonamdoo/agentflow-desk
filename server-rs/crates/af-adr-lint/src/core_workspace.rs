@@ -54,7 +54,7 @@ fn core_lint_target(repo_root: &Path, source: &DiffSource) -> Result<String, Str
         DiffSource::Range(range) => {
             validate_git_ref_arg(range, "--diff")?;
             let Some((start, end)) = range.split_once("..") else {
-                return Ok(range.clone());
+                return core_base(repo_root, range, "HEAD");
             };
             let (start, end) = match end.strip_prefix('.') {
                 Some(end) => (merge_base(repo_root, or_head(start), or_head(end))?, end),
@@ -81,9 +81,23 @@ fn merge_base(repo_root: &Path, left: &str, right: &str) -> Result<String, Strin
     Ok(commit.trim().to_string())
 }
 
+fn has_object(repo_root: &Path, object: &str) -> bool {
+    run_git(repo_root, &["cat-file", "-e", object]).is_ok()
+}
+
+fn has_core_lint(repo_root: &Path, commit: &str) -> bool {
+    has_object(repo_root, &format!("{commit}:{CORE_LINT_SCRIPT}"))
+}
+
+fn introduces_core(repo_root: &Path, commit: &str) -> bool {
+    let parent = format!("{commit}^1");
+    has_core_lint(repo_root, commit)
+        && has_object(repo_root, &parent)
+        && !has_core_lint(repo_root, &parent)
+}
+
 fn core_base(repo_root: &Path, start: &str, end: &str) -> Result<String, String> {
-    let script = format!("{start}:{CORE_LINT_SCRIPT}");
-    if run_git(repo_root, &["cat-file", "-e", &script]).is_ok() {
+    if has_core_lint(repo_root, start) {
         return Ok(start.to_string());
     }
     let range = format!("{start}..{end}");
@@ -92,9 +106,15 @@ fn core_base(repo_root: &Path, start: &str, end: &str) -> Result<String, String>
         repo_root,
         &["log", "--topo-order", "--format=%H", import, &range],
     )?;
-    imports
+    let oldest = imports
         .lines()
         .last()
-        .map(ToString::to_string)
-        .ok_or_else(|| format!("no earlier core tree to compare with in {range}"))
+        .ok_or_else(|| format!("no earlier core tree to compare with in {range}"))?;
+    if !introduces_core(repo_root, oldest) {
+        return Err(format!(
+            "{oldest} does not introduce {CORE_LINT_SCRIPT} on its first parent; \
+             refusing to compare core from it in {range}"
+        ));
+    }
+    Ok(oldest.to_string())
 }

@@ -449,7 +449,7 @@ CORE_TREE=""
 resolve_core_source() {
   local dir
   for dir in "$REPO_ROOT" "$CORE_SOURCE_DIR" "$REPO_ROOT/../agentflow-core" "$REPO_ROOT/../agentFlow"; do
-    [ -e "$dir/.git" ] || continue
+    [ -n "$dir" ] && [ -e "$dir/.git" ] || continue
     git -C "$dir" cat-file -e "${AF_CORE_SHA}^{commit}" 2>/dev/null || continue
     CORE_GIT_DIR="$dir"
     if git -C "$dir" cat-file -e "${AF_CORE_SHA}:core/crates/af-cli/Cargo.toml" 2>/dev/null; then
