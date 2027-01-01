@@ -347,9 +347,13 @@ impl BotsDb<'_> {
             });
         };
         if reviewed.release.revoked {
+            let message = af_skill_bundle::withdrawn_skills::format_withdrawn_skill_error(
+                "Skill", release_id,
+            )
+            .unwrap_or_else(|| format!("Release {release_id}@{version} has been revoked"));
             return Err(DbError::Conflict {
                 code: "release_revoked",
-                message: format!("Release {release_id}@{version} has been revoked"),
+                message,
             });
         }
         if reviewed.release.tree.sha256 != expected_tree_sha256 {

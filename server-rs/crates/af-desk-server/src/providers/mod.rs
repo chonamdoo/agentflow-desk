@@ -25,6 +25,7 @@ pub mod grok_team;
 pub mod improvement_scope;
 pub mod live_progress;
 pub mod login_dirs;
+pub mod mcp_call_deadline;
 pub mod runtime_settings;
 mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
@@ -64,6 +65,7 @@ use self::claude::ClaudeAdapter;
 pub use self::codex::CodexAdapter;
 use self::grok::GrokAdapter;
 pub use self::live_progress::StructuredProgressSupport;
+pub use self::mcp_call_deadline::McpCallDeadline;
 #[cfg(feature = "synthetic-provider")]
 use self::synthetic::{SyntheticAdapter, SyntheticLocalAdapter};
 
@@ -114,6 +116,12 @@ macro_rules! supported_providers {
             pub const fn teammate_approval_limit(self) -> Option<Duration> {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TEAMMATE_APPROVAL_LIMIT),+
+                }
+            }
+
+            pub const fn mcp_call_deadline(self) -> McpCallDeadline {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MCP_CALL_DEADLINE),+
                 }
             }
 
@@ -2348,6 +2356,7 @@ pub trait ProviderAdapter:
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = None;
+    const MCP_CALL_DEADLINE: McpCallDeadline = McpCallDeadline::Unverified;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = false;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
     const SUPERVISED_SHELL_NOTICE: Option<&'static str> = None;

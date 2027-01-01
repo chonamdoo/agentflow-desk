@@ -166,7 +166,9 @@ fn handle_skills_get(catalog: &SkillCatalog, params: &Value) -> Result<Value, Rp
         )
     })?;
     let Some(entry) = catalog.get_by_native_uri(uri) else {
-        return Err((-32602, format!("Unknown skill URI: {uri}")));
+        let message = crate::catalog::withdrawn_error_for_uri(uri)
+            .unwrap_or_else(|| format!("Unknown skill URI: {uri}"));
+        return Err((-32602, message));
     };
     Ok(mark_cacheable(json!({ "skill": native_skill_json(entry) })))
 }

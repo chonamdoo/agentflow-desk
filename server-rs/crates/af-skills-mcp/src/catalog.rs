@@ -330,9 +330,12 @@ impl SkillCatalog {
     ) -> Result<&PublishedSkillEntry, (i64, String)> {
         if let Some(ver) = version {
             let uri = canonical_skill_uri(id, ver);
-            return self
-                .get_by_uri(&uri)
-                .ok_or_else(|| (-32602, format!("Unknown skill {id}@{ver}")));
+            return self.get_by_uri(&uri).ok_or_else(|| {
+                let message =
+                    af_skill_bundle::withdrawn_skills::format_withdrawn_skill_error("Skill", id)
+                        .unwrap_or_else(|| format!("Unknown skill {id}@{ver}"));
+                (-32602, message)
+            });
         }
 
         let matches: Vec<&PublishedSkillEntry> = self
@@ -344,13 +347,30 @@ impl SkillCatalog {
 
         match matches.as_slice() {
             [single] => Ok(*single),
-            [] => Err((-32602, format!("Unknown skill id: {id}"))),
+            [] => {
+                let message =
+                    af_skill_bundle::withdrawn_skills::format_withdrawn_skill_error("Skill", id)
+                        .unwrap_or_else(|| format!("Unknown skill id: {id}"));
+                Err((-32602, message))
+            }
             _ => Err((
                 -32602,
                 format!("Ambiguous skill id '{id}'; specify version"),
             )),
         }
     }
+}
+
+pub(crate) fn withdrawn_error_for_uri(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("skill://desk/")?;
+    let skill_id = if let Some(after_releases) = rest.strip_prefix("releases/") {
+        let mut parts = after_releases.split('/');
+        let _version = parts.next()?;
+        parts.next()?
+    } else {
+        rest.split('/').next()?
+    };
+    af_skill_bundle::withdrawn_skills::format_withdrawn_skill_error("Skill", skill_id)
 }
 
 /// Parses an optional JSON-RPC `cursor` string field, failing closed on non-string values.

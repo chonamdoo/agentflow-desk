@@ -2284,17 +2284,59 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         TurnPermissionPolicy::UnattendedReject,
         true,
     );
+    let real_att_root =
+        std::env::temp_dir().join(format!("af-prov-conf-att-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&real_att_root).expect("mkdir real att root");
+    let real_txt_path = real_att_root.join("id2-notes.txt");
+    std::fs::write(&real_txt_path, "sample note").expect("write real txt");
+    let real_attachments = vec![
+        attachments[0].clone(),
+        af_desk_server::chat_attachments::SavedChatAttachment {
+            path: real_txt_path.clone(),
+            ..attachments[1].clone()
+        },
+    ];
     let url_prompt = "summarize https://example.com/spec";
-    for (prompt, permission, sent, shell_off, web_search_off) in [
-        ("describe", no_tools_bot, &attachments[..1], true, true),
-        ("describe", no_tools_bot, &attachments[..], false, true),
-        (url_prompt, no_tools_bot, &attachments[..1], true, false),
+    for (prompt, permission, sent, shell_off, web_search_off, attachment_mcp_on) in [
+        (
+            "describe",
+            no_tools_bot,
+            &real_attachments[..1],
+            true,
+            true,
+            false,
+        ),
+        (
+            "describe",
+            no_tools_bot,
+            &real_attachments[..],
+            true,
+            true,
+            true,
+        ),
+        (
+            url_prompt,
+            no_tools_bot,
+            &real_attachments[..1],
+            true,
+            false,
+            false,
+        ),
+        (
+            url_prompt,
+            no_tools_bot,
+            &real_attachments[..],
+            true,
+            false,
+            true,
+        ),
         (
             url_prompt,
             no_tools_unattended,
-            &attachments[..],
+            &real_attachments[..],
             true,
             true,
+            false,
         ),
     ] {
         let codex_no_tools = SupportedProvider::Codex.launch(&TurnRequest {
@@ -2318,7 +2360,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
             skill_mcp: None,
             external_mcp: None,
             attachments: sent,
-            extra_readable_dirs: &[],
+            extra_readable_dirs: std::slice::from_ref(&real_att_root),
             cwd: None,
         });
         let args = &codex_no_tools.spawn_spec().args;
@@ -2335,7 +2377,19 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
                 permission.policy()
             );
         }
+        assert!(
+            !args.iter().any(|arg| arg == "--add-dir"),
+            "codex NoTools must not pass --add-dir even with extra_readable_dirs: {args:?}"
+        );
+        assert_eq!(
+            args.iter()
+                .any(|arg| arg.contains("mcp_servers.afdesk_attachments.enabled_tools=")),
+            attachment_mcp_on,
+            "codex NoTools {prompt:?} {:?} attachment MCP: {args:?}",
+            permission.policy()
+        );
     }
+    let _ = std::fs::remove_dir_all(&real_att_root);
 
     let claude_no_tools = SupportedProvider::Claude.launch(&TurnRequest {
         prompt: "describe image",

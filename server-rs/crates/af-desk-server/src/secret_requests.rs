@@ -22,7 +22,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, oneshot, watch};
 use uuid::Uuid;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -32,6 +32,8 @@ use crate::mcp_contract::{
     MCP_TOOL_MATERIALIZE_SECRET_REF, MCP_TOOL_REQUEST_SECRET, SECRET_REQUEST_SCHEMA_ID,
     ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
 };
+use crate::providers::mcp_call_deadline::CallDeadlineFitting;
+use crate::providers::{McpCallDeadline, SupportedProvider};
 use crate::recall_scope::RecallProjectScope;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::runtime_state::ExecEnvState;
@@ -46,6 +48,7 @@ pub const SECRET_ACTION_DECLINE: &str = "secret.decline";
 pub const SECRET_REQUEST_DELIVERY_REF: &str = "secretRef";
 pub const SECRET_REQUEST_DELIVERY_FILE: &str = "file";
 pub const SECRET_REQUEST_FILES_DIR: &str = "secret-request-files";
+pub const SECRET_REQUEST_CLOSE_TRANSPORT: &str = "transport_closed";
 pub const DEFAULT_SECRET_REQUEST_TIMEOUT_MS: u64 = 300_000;
 pub const MIN_SECRET_REQUEST_TIMEOUT_MS: u64 = 100;
 pub const MAX_SECRET_REQUEST_TIMEOUT_MS: u64 = 600_000;
@@ -125,6 +128,36 @@ impl Drop for SecretWaiterSubscription<'_> {
     }
 }
 
+type CallKey = (String, String);
+
+pub struct SecretRequestCallGuard<'a> {
+    broker: &'a SecretRequestBroker,
+    key: CallKey,
+    cancelled: Arc<Notify>,
+}
+
+impl SecretRequestCallGuard<'_> {
+    pub async fn cancelled(&self) {
+        self.cancelled.notified().await;
+    }
+}
+
+impl Drop for SecretRequestCallGuard<'_> {
+    fn drop(&mut self) {
+        let mut calls = self
+            .broker
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = calls.get_mut(&self.key) {
+            active.retain(|call| !Arc::ptr_eq(call, &self.cancelled));
+            if active.is_empty() {
+                calls.remove(&self.key);
+            }
+        }
+    }
+}
+
 pub struct AnswerLockGuard<'a> {
     broker: &'a SecretRequestBroker,
     key: String,
@@ -149,9 +182,44 @@ impl Drop for AnswerLockGuard<'_> {
 pub struct SecretRequestBroker {
     waiters: Mutex<HashMap<String, WaiterEntry>>,
     answer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    calls: Mutex<HashMap<CallKey, Vec<Arc<Notify>>>>,
 }
 
 impl SecretRequestBroker {
+    pub fn track_call(&self, session_id: &str, rpc_id: &Value) -> SecretRequestCallGuard<'_> {
+        let key = (session_id.to_string(), rpc_id.to_string());
+        let cancelled = Arc::new(Notify::new());
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(key.clone())
+            .or_default()
+            .push(Arc::clone(&cancelled));
+        SecretRequestCallGuard {
+            broker: self,
+            key,
+            cancelled,
+        }
+    }
+
+    pub fn cancel_call(&self, session_id: &str, rpc_id: &Value) {
+        let key = (session_id.to_string(), rpc_id.to_string());
+        let calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some([only]) = calls.get(&key).map(Vec::as_slice) {
+            only.notify_one();
+        }
+    }
+
+    fn has_waiter(&self, request_id: &str) -> bool {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(request_id)
+    }
+
     pub async fn lock_answer(&self, session_id: &str, request_id: &str) -> AnswerLockGuard<'_> {
         let key = format!("{session_id}:{request_id}");
         let lock = {
@@ -1349,7 +1417,43 @@ pub struct CreateAndWaitSecretRequestParams<'a> {
     pub broker: &'a Arc<SecretRequestBroker>,
     pub session_id: &'a str,
     pub turn_id: &'a str,
+    pub deadline: Option<McpCallDeadline>,
     pub args: &'a Value,
+}
+
+pub async fn session_call_deadline(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    fitting: CallDeadlineFitting,
+) -> Option<McpCallDeadline> {
+    let sid = session_id.to_string();
+    fitting
+        .resolve(async {
+            run_db(db, move |d| Ok(d.get_session(&sid)?.provider))
+                .await
+                .ok()
+                .and_then(|raw| SupportedProvider::from_id(&raw).ok())
+        })
+        .await
+}
+
+fn card_lifetime_ms(requested_ms: u64, deadline: Option<McpCallDeadline>) -> u64 {
+    deadline.map_or(requested_ms, |deadline| {
+        let budget = u64::try_from(deadline.silent_wait_budget().as_millis()).unwrap_or(u64::MAX);
+        requested_ms.min(budget)
+    })
+}
+
+fn closed_card_result(rec: &SecretRequestRecord, status: &str) -> Value {
+    ok_tool_call_result(
+        SECRET_REQUEST_SCHEMA_ID,
+        json!({
+            "requestId": rec.request_id,
+            "status": status,
+            "delivery": rec.delivery,
+            "refs": [],
+        }),
+    )
 }
 
 pub async fn execute_request_secret_mcp_tool(
@@ -1535,7 +1639,9 @@ pub async fn execute_request_secret_mcp_tool(
             }
         };
     let now_i64 = now_ms_i64();
-    let expires_at_ms = now_i64.saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX));
+    let expires_at_ms = now_i64.saturating_add(
+        i64::try_from(card_lifetime_ms(timeout_ms, params.deadline)).unwrap_or(i64::MAX),
+    );
     let now_rfc3339 = Utc::now().to_rfc3339();
     let input = CreateSecretRequestInput {
         request_id: request_id.clone(),
@@ -1556,176 +1662,203 @@ pub async fn execute_request_secret_mcp_tool(
         now_rfc3339,
     };
 
-    let mut sub = params.broker.subscribe_waiter(&request_id);
-    let (record, created) = match run_db(params.db, move |d| d.create_secret_request(&input)).await
-    {
-        Ok(pair) => pair,
-        Err(err) => {
-            return err_tool_call_result(
-                SECRET_REQUEST_SCHEMA_ID,
-                "store_failed",
-                &format!("Failed to persist secret request: {err}"),
-            );
-        }
+    let (caller_alive, caller_gone) = oneshot::channel();
+    let card = SecretCardCall {
+        db: Arc::clone(params.db),
+        realtime: Arc::clone(params.realtime),
+        broker: Arc::clone(params.broker),
     };
-
-    if created {
-        sync_db_events_and_notify(params.db, params.realtime).await;
-    } else {
-        sub = params.broker.subscribe_waiter(&record.request_id);
-        let sid_check = record.session_id.clone();
-        let rid_check = record.request_id.clone();
-        let latest = run_db(params.db, move |d| {
-            d.get_secret_request(&sid_check, &rid_check)
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(record.clone());
-        if latest.status != SECRET_REQUEST_STATUS_PENDING {
-            let refs = if latest.status == SECRET_REQUEST_STATUS_SAVED {
-                load_saved_refs_json(params.db, &latest.session_id, &latest.request_id).await
-            } else {
-                Vec::new()
-            };
-            return ok_tool_call_result(
-                SECRET_REQUEST_SCHEMA_ID,
-                json!({
-                    "requestId": latest.request_id,
-                    "status": latest.status,
-                    "delivery": latest.delivery,
-                    "refs": refs,
-                }),
-            );
-        }
-    }
-
-    let current_outcome = sub.rx.borrow().clone();
-    let waited = if let Some(existing) = current_outcome {
-        Ok(existing)
-    } else {
-        let mut rx = sub.rx.clone();
-        match tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            rx.wait_for(Option::is_some),
+    let settled =
+        tokio::spawn(async move { card.create_and_settle(input, caller_gone).await }).await;
+    drop(caller_alive);
+    settled.unwrap_or_else(|err| {
+        err_tool_call_result(
+            SECRET_REQUEST_SCHEMA_ID,
+            "store_failed",
+            &format!("Secret request wait failed: {err}"),
         )
-        .await
-        {
-            Ok(Ok(val)) => val.clone().ok_or(()),
-            _ => Err(()),
-        }
-    };
+    })
+}
 
-    match waited {
-        Ok(SecretRequestWaitOutcome::Saved { delivery, refs }) => ok_tool_call_result(
-            SECRET_REQUEST_SCHEMA_ID,
-            json!({
-                "requestId": record.request_id,
-                "status": SECRET_REQUEST_STATUS_SAVED,
-                "delivery": delivery,
-                "refs": refs_to_json(refs),
-            }),
-        ),
-        Ok(SecretRequestWaitOutcome::Declined) => ok_tool_call_result(
-            SECRET_REQUEST_SCHEMA_ID,
-            json!({
-                "requestId": record.request_id,
-                "status": SECRET_REQUEST_STATUS_DECLINED,
-                "delivery": record.delivery,
-                "refs": [],
-            }),
-        ),
-        Ok(SecretRequestWaitOutcome::Cancelled) => ok_tool_call_result(
-            SECRET_REQUEST_SCHEMA_ID,
-            json!({
-                "requestId": record.request_id,
-                "status": SECRET_REQUEST_STATUS_CANCELLED,
-                "delivery": record.delivery,
-                "refs": [],
-            }),
-        ),
-        Ok(SecretRequestWaitOutcome::TimedOut) => ok_tool_call_result(
-            SECRET_REQUEST_SCHEMA_ID,
-            json!({
-                "requestId": record.request_id,
-                "status": SECRET_REQUEST_STATUS_TIMED_OUT,
-                "delivery": record.delivery,
-                "refs": [],
-            }),
-        ),
-        Err(()) => {
-            let sid = record.session_id.clone();
-            let rid = record.request_id.clone();
-            let expire_ms = now_ms_i64();
-            let expire_rfc = Utc::now().to_rfc3339();
-            let outcome = run_db(params.db, move |d| {
-                d.transition_secret_request_cas(&TransitionSecretRequestInput {
-                    session_id: &sid,
-                    request_id: &rid,
-                    target_status: SECRET_REQUEST_STATUS_TIMED_OUT,
-                    close_reason: Some("expired"),
-                    now_ms: expire_ms,
-                    now_rfc3339: &expire_rfc,
-                    set_answered_at: false,
-                })
-            })
-            .await;
-            sync_db_events_and_notify(params.db, params.realtime).await;
-            match outcome {
-                Ok(SecretRequestTransitionOutcome::AlreadyAnswered(rec))
-                    if rec.status == SECRET_REQUEST_STATUS_SAVED =>
-                {
-                    let refs =
-                        load_saved_refs_json(params.db, &rec.session_id, &rec.request_id).await;
-                    ok_tool_call_result(
+enum CardWait {
+    Answered(SecretRequestWaitOutcome),
+    Expired,
+    CallerGone,
+}
+
+struct SecretCardCall {
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    broker: Arc<SecretRequestBroker>,
+}
+
+impl SecretCardCall {
+    async fn create_and_settle(
+        self,
+        input: CreateSecretRequestInput,
+        caller_gone: oneshot::Receiver<()>,
+    ) -> Value {
+        let request_id = input.request_id.clone();
+        let mut sub = self.broker.subscribe_waiter(&request_id);
+        let (record, created) =
+            match run_db(&self.db, move |d| d.create_secret_request(&input)).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return err_tool_call_result(
                         SECRET_REQUEST_SCHEMA_ID,
-                        json!({
-                            "requestId": rec.request_id,
-                            "status": SECRET_REQUEST_STATUS_SAVED,
-                            "delivery": rec.delivery,
-                            "refs": refs,
-                        }),
-                    )
+                        "store_failed",
+                        &format!("Failed to persist secret request: {err}"),
+                    );
                 }
-                Ok(SecretRequestTransitionOutcome::AlreadyAnswered(rec)) => ok_tool_call_result(
+            };
+
+        if created {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+        } else {
+            sub = self.broker.subscribe_waiter(&record.request_id);
+            let sid_check = record.session_id.clone();
+            let rid_check = record.request_id.clone();
+            let latest = run_db(&self.db, move |d| {
+                d.get_secret_request(&sid_check, &rid_check)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(record.clone());
+            if latest.status != SECRET_REQUEST_STATUS_PENDING {
+                let refs = if latest.status == SECRET_REQUEST_STATUS_SAVED {
+                    load_saved_refs_json(&self.db, &latest.session_id, &latest.request_id).await
+                } else {
+                    Vec::new()
+                };
+                return ok_tool_call_result(
                     SECRET_REQUEST_SCHEMA_ID,
                     json!({
-                        "requestId": rec.request_id,
-                        "status": rec.status,
-                        "delivery": rec.delivery,
-                        "refs": [],
+                        "requestId": latest.request_id,
+                        "status": latest.status,
+                        "delivery": latest.delivery,
+                        "refs": refs,
                     }),
-                ),
-                Ok(SecretRequestTransitionOutcome::AgentStopped(rec)) => {
-                    params
-                        .broker
-                        .notify_waiter(&rec.request_id, SecretRequestWaitOutcome::Cancelled);
-                    ok_tool_call_result(
-                        SECRET_REQUEST_SCHEMA_ID,
-                        json!({
-                            "requestId": rec.request_id,
-                            "status": SECRET_REQUEST_STATUS_CANCELLED,
-                            "delivery": rec.delivery,
-                            "refs": [],
-                        }),
-                    )
-                }
-                _ => {
-                    params
-                        .broker
-                        .notify_waiter(&record.request_id, SecretRequestWaitOutcome::TimedOut);
-                    ok_tool_call_result(
-                        SECRET_REQUEST_SCHEMA_ID,
-                        json!({
-                            "requestId": record.request_id,
-                            "status": SECRET_REQUEST_STATUS_TIMED_OUT,
-                            "delivery": record.delivery,
-                            "refs": [],
-                        }),
-                    )
+                );
+            }
+        }
+
+        let remaining =
+            u64::try_from(record.expires_at_ms.saturating_sub(now_ms_i64())).unwrap_or(0);
+        let mut rx = sub.rx.clone();
+        let waited = tokio::select! {
+            biased;
+            answered = tokio::time::timeout(
+                Duration::from_millis(remaining),
+                rx.wait_for(Option::is_some),
+            ) => match answered {
+                Ok(Ok(outcome)) => outcome.clone().map_or(CardWait::Expired, CardWait::Answered),
+                Ok(Err(_)) | Err(_) => CardWait::Expired,
+            },
+            _ = caller_gone => CardWait::CallerGone,
+        };
+
+        match waited {
+            CardWait::Answered(SecretRequestWaitOutcome::Saved { delivery, refs }) => {
+                ok_tool_call_result(
+                    SECRET_REQUEST_SCHEMA_ID,
+                    json!({
+                        "requestId": record.request_id,
+                        "status": SECRET_REQUEST_STATUS_SAVED,
+                        "delivery": delivery,
+                        "refs": refs_to_json(refs),
+                    }),
+                )
+            }
+            CardWait::Answered(SecretRequestWaitOutcome::Declined) => {
+                closed_card_result(&record, SECRET_REQUEST_STATUS_DECLINED)
+            }
+            CardWait::Answered(SecretRequestWaitOutcome::Cancelled) => {
+                closed_card_result(&record, SECRET_REQUEST_STATUS_CANCELLED)
+            }
+            CardWait::Answered(SecretRequestWaitOutcome::TimedOut) => {
+                closed_card_result(&record, SECRET_REQUEST_STATUS_TIMED_OUT)
+            }
+            CardWait::CallerGone => {
+                drop(sub);
+                self.close_abandoned(&record).await;
+                closed_card_result(&record, SECRET_REQUEST_STATUS_CANCELLED)
+            }
+            CardWait::Expired => {
+                let sid = record.session_id.clone();
+                let rid = record.request_id.clone();
+                let expire_ms = now_ms_i64();
+                let expire_rfc = Utc::now().to_rfc3339();
+                let outcome = run_db(&self.db, move |d| {
+                    d.transition_secret_request_cas(&TransitionSecretRequestInput {
+                        session_id: &sid,
+                        request_id: &rid,
+                        target_status: SECRET_REQUEST_STATUS_TIMED_OUT,
+                        close_reason: Some("expired"),
+                        now_ms: expire_ms,
+                        now_rfc3339: &expire_rfc,
+                        set_answered_at: false,
+                    })
+                })
+                .await;
+                sync_db_events_and_notify(&self.db, &self.realtime).await;
+                match outcome {
+                    Ok(SecretRequestTransitionOutcome::AlreadyAnswered(rec))
+                        if rec.status == SECRET_REQUEST_STATUS_SAVED =>
+                    {
+                        let refs =
+                            load_saved_refs_json(&self.db, &rec.session_id, &rec.request_id).await;
+                        ok_tool_call_result(
+                            SECRET_REQUEST_SCHEMA_ID,
+                            json!({
+                                "requestId": rec.request_id,
+                                "status": SECRET_REQUEST_STATUS_SAVED,
+                                "delivery": rec.delivery,
+                                "refs": refs,
+                            }),
+                        )
+                    }
+                    Ok(SecretRequestTransitionOutcome::AlreadyAnswered(rec)) => {
+                        closed_card_result(&rec, &rec.status)
+                    }
+                    Ok(SecretRequestTransitionOutcome::AgentStopped(rec)) => {
+                        self.broker
+                            .notify_waiter(&rec.request_id, SecretRequestWaitOutcome::Cancelled);
+                        closed_card_result(&rec, SECRET_REQUEST_STATUS_CANCELLED)
+                    }
+                    _ => {
+                        self.broker
+                            .notify_waiter(&record.request_id, SecretRequestWaitOutcome::TimedOut);
+                        closed_card_result(&record, SECRET_REQUEST_STATUS_TIMED_OUT)
+                    }
                 }
             }
         }
+    }
+
+    async fn close_abandoned(&self, record: &SecretRequestRecord) {
+        if self.broker.has_waiter(&record.request_id) {
+            return;
+        }
+        let sid = record.session_id.clone();
+        let rid = record.request_id.clone();
+        let closed = run_db(&self.db, move |d| {
+            d.transition_secret_request_cas(&TransitionSecretRequestInput {
+                session_id: &sid,
+                request_id: &rid,
+                target_status: SECRET_REQUEST_STATUS_CANCELLED,
+                close_reason: Some(SECRET_REQUEST_CLOSE_TRANSPORT),
+                now_ms: now_ms_i64(),
+                now_rfc3339: &Utc::now().to_rfc3339(),
+                set_answered_at: false,
+            })
+        })
+        .await;
+        if let Ok(SecretRequestTransitionOutcome::Updated(rec)) = closed {
+            self.broker
+                .notify_waiter(&rec.request_id, SecretRequestWaitOutcome::Cancelled);
+        }
+        sync_db_events_and_notify(&self.db, &self.realtime).await;
     }
 }
 

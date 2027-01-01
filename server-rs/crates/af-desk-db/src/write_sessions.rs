@@ -1397,7 +1397,7 @@ fn recorded_session_login_on_conn(
     let last_used: Option<Option<String>> = conn
         .query_row(
             "SELECT account_id FROM usage_ledger \
-             WHERE session_id = ?1 AND provider = ?2 \
+             WHERE session_id = ?1 AND provider = ?2 AND source != 'utility' \
              ORDER BY updated_at DESC, ts DESC, rowid DESC \
              LIMIT 1",
             params![session_id, provider],
@@ -7142,7 +7142,7 @@ impl DeskDb {
             let legacy_acct: Option<String> = conn
                 .query_row(
                     "SELECT account_id FROM usage_ledger \
-                     WHERE session_id = ?1 AND account_id IS NOT NULL AND TRIM(account_id) != '' \
+                     WHERE session_id = ?1 AND source != 'utility' AND account_id IS NOT NULL AND TRIM(account_id) != '' \
                      ORDER BY updated_at DESC, ts DESC, rowid DESC \
                      LIMIT 1",
                     [session_id],

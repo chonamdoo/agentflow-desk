@@ -119,15 +119,9 @@ fn codex_no_tools_args(
     web_search_granted: bool,
 ) -> impl Iterator<Item = String> {
     let no_tools = request.permission.profile() == ToolProfile::NoTools;
-    let needs_shell_to_read_attachment = request.permission.policy()
-        != TurnPermissionPolicy::UnattendedReject
-        && request.attachments.iter().any(|att| !att.is_image);
     [
         (no_tools, CODEX_NO_TOOLS_ARGS),
-        (
-            no_tools && !needs_shell_to_read_attachment,
-            CODEX_NO_SHELL_ARGS,
-        ),
+        (no_tools, CODEX_NO_SHELL_ARGS),
         (no_tools && !web_search_granted, CODEX_NO_WEB_SEARCH_ARGS),
     ]
     .into_iter()
@@ -348,6 +342,8 @@ impl ProviderAdapter for CodexAdapter {
         super::runtime_settings::AllowedArgRule::Bool("--skip-git-repo-check"),
     ];
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
+    const MCP_CALL_DEADLINE: super::McpCallDeadline =
+        super::McpCallDeadline::Configured(super::mcp_call_deadline::LONG_SESSION_MCP_CALL_LIMIT);
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = true;
     const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
@@ -1048,6 +1044,20 @@ pub fn append_codex_mcp_server_args(
     ));
 }
 
+fn append_codex_mcp_call_limit_args(
+    args: &mut Vec<String>,
+    server_name: &str,
+    call_limit: Option<std::time::Duration>,
+) {
+    if let Some(limit) = call_limit {
+        args.push("-c".to_string());
+        args.push(format!(
+            "mcp_servers.{server_name}.tool_timeout_sec={}",
+            limit.as_secs()
+        ));
+    }
+}
+
 fn append_codex_stdio_mcp_server_args(
     args: &mut Vec<String>,
     server_name: &str,
@@ -1266,7 +1276,7 @@ impl TurnLauncher for CodexAdapter {
             args.push("-i".to_string());
             args.push(att.path.display().to_string());
         }
-        if clean_resume.is_none() {
+        if clean_resume.is_none() && request.permission.profile() != ToolProfile::NoTools {
             let mut readable_dirs = collect_attachment_parent_dirs(request.attachments);
             for extra_dir in request.extra_readable_dirs {
                 if !extra_dir.as_os_str().is_empty()
@@ -1394,6 +1404,13 @@ impl TurnLauncher for CodexAdapter {
                         &sr.token,
                         &sr.allowed_tool_names,
                     );
+                    append_codex_mcp_call_limit_args(
+                        &mut args,
+                        &sr.server_name,
+                        super::mcp_call_deadline::configured_mcp_call_limit(
+                            SupportedProvider::Codex,
+                        ),
+                    );
                 }
                 if let Some(ro) = &request.readonly_mcp {
                     append_codex_mcp_server_args(
@@ -1409,6 +1426,18 @@ impl TurnLauncher for CodexAdapter {
                         &mut args,
                         &mut env,
                         ro.pm_swarm.as_ref(),
+                    );
+                }
+                if request.permission.profile() == ToolProfile::NoTools
+                    && request.permission.policy() != TurnPermissionPolicy::UnattendedReject
+                    && let Some(spec) = crate::attachment_mcp::codex_mcp_spec(request.attachments)
+                {
+                    append_codex_stdio_mcp_server_args(
+                        &mut args,
+                        &spec.server_name,
+                        &spec.command,
+                        &spec.args,
+                        &spec.allowed_tool_names,
                     );
                 }
                 if request.permission.allows_skill_mcp(IsolationScope::Session)
@@ -1465,6 +1494,18 @@ impl TurnLauncher for CodexAdapter {
                         READONLY_BRIEF_TOKEN_ENV_VAR,
                         &ro.token,
                         &ro.allowed_tool_names,
+                    );
+                }
+                if request.permission.profile() == ToolProfile::NoTools
+                    && request.permission.policy() != TurnPermissionPolicy::UnattendedReject
+                    && let Some(spec) = crate::attachment_mcp::codex_mcp_spec(request.attachments)
+                {
+                    append_codex_stdio_mcp_server_args(
+                        &mut args,
+                        &spec.server_name,
+                        &spec.command,
+                        &spec.args,
+                        &spec.allowed_tool_names,
                     );
                 }
                 if request.permission.allows_skill_mcp(IsolationScope::Bot)
@@ -3416,5 +3457,166 @@ mod tests {
             "resume args missing -c service_tier=\"ultrafast\": {:?}",
             resume_spawn.args
         );
+    }
+
+    #[test]
+    fn no_tools_disables_shell_and_scopes_non_image_attachments_to_mcp_even_with_web_url() {
+        let dir =
+            std::env::temp_dir().join(format!("af-codex-notools-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let doc_path = dir.join("note.txt");
+        let img_path = dir.join("shot.png");
+        std::fs::write(&doc_path, "attached doc").expect("write doc");
+        std::fs::write(&img_path, b"png").expect("write img");
+        let canonical_doc = std::fs::canonicalize(&doc_path).expect("canonical doc");
+
+        let attachments = [
+            crate::chat_attachments::SavedChatAttachment {
+                id: "doc-1".to_string(),
+                name: "note.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                size_bytes: 12,
+                path: doc_path.clone(),
+                is_image: false,
+                image_number: None,
+            },
+            crate::chat_attachments::SavedChatAttachment {
+                id: "img-1".to_string(),
+                name: "shot.png".to_string(),
+                mime_type: "image/png".to_string(),
+                size_bytes: 3,
+                path: img_path.clone(),
+                is_image: true,
+                image_number: Some(1),
+            },
+        ];
+        let instructions = crate::providers::TurnInstructions::empty();
+        let env = AccountRuntimeEnv::default();
+
+        let launch_args = |prompt: &str, permission: ResolvedPermission| {
+            let transport = SupportedProvider::Codex.launch(&TurnRequest {
+                prompt,
+                resume_token: None,
+                model: Some("gpt-5.4"),
+                effort: None,
+                service_tier: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission,
+                isolation: IsolationScope::Bot,
+                account_env: &env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
+                inline_report_mcp: None,
+                fallback_todo_mcp: None,
+                secret_request_mcp: None,
+                skill_mcp: None,
+                external_mcp: None,
+                attachments: &attachments,
+                extra_readable_dirs: std::slice::from_ref(&dir),
+                cwd: Some(&dir),
+            });
+            let TurnTransport::OneShotCli { spawn, .. } = transport else {
+                panic!("expected one-shot cli");
+            };
+            spawn.args
+        };
+
+        let plain_args = launch_args(
+            "summarize the attached document",
+            ResolvedPermission::for_bot(ToolProfile::NoTools),
+        );
+        assert!(
+            plain_args
+                .windows(2)
+                .any(|w| w == ["-c", "features.shell_tool=false"]),
+            "shell must stay off for NoTools non-image attachments: {plain_args:?}"
+        );
+        assert!(
+            plain_args
+                .windows(2)
+                .any(|w| w == ["-c", "web_search=\"disabled\""]),
+            "web search must stay off without web url: {plain_args:?}"
+        );
+        assert!(
+            !plain_args.iter().any(|arg| arg == "--add-dir"),
+            "NoTools must not widen --add-dir for attachments: {plain_args:?}"
+        );
+        assert!(
+            plain_args.windows(2).any(|w| {
+                w == [
+                    "-c",
+                    "mcp_servers.afdesk_attachments.enabled_tools=[\"read_attachment_file\"]",
+                ]
+            }),
+            "attachment MCP tool must be enabled: {plain_args:?}"
+        );
+        let expected_args_cfg = format!(
+            "mcp_servers.afdesk_attachments.args={}",
+            serde_json::to_string(&[
+                "attachment-mcp",
+                "--allow-file",
+                &canonical_doc.display().to_string(),
+            ])
+            .expect("serialize args")
+        );
+        assert!(
+            plain_args
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == expected_args_cfg),
+            "attachment MCP must allow only the canonical non-image file: {plain_args:?}"
+        );
+
+        let web_args = launch_args(
+            "compare the attachment with https://example.com/spec",
+            ResolvedPermission::for_bot(ToolProfile::NoTools),
+        );
+        assert!(
+            web_args.iter().any(|arg| arg == "--search"),
+            "web URL turn keeps --search: {web_args:?}"
+        );
+        assert!(
+            web_args
+                .windows(2)
+                .any(|w| w == ["-c", "features.shell_tool=false"]),
+            "shell must stay off even when web URL is present: {web_args:?}"
+        );
+        assert!(
+            web_args
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == expected_args_cfg),
+            "attachment MCP must stay scoped on web URL turns: {web_args:?}"
+        );
+
+        let reject_args = launch_args(
+            "compare with https://example.com/spec",
+            ResolvedPermission::from_parts(
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::UnattendedReject,
+                true,
+            ),
+        );
+        assert!(
+            reject_args
+                .windows(2)
+                .any(|w| w == ["-c", "features.shell_tool=false"]),
+            "UnattendedReject keeps shell off: {reject_args:?}"
+        );
+        assert!(
+            reject_args
+                .windows(2)
+                .any(|w| w == ["-c", "web_search=\"disabled\""]),
+            "UnattendedReject keeps web search off: {reject_args:?}"
+        );
+        assert!(
+            !reject_args
+                .iter()
+                .any(|arg| arg.contains("afdesk_attachments")),
+            "UnattendedReject must not attach attachment MCP: {reject_args:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

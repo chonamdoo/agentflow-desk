@@ -9,7 +9,7 @@ use af_desk_db::write::append_event_on_conn;
 use af_desk_db::write_sessions::sync_item_search_by_id_on_conn;
 use af_desk_db::{DbError, DeskDb};
 use af_redact::{
-    RedactedText, is_sensitive_key, redacted_marker, sha256_hex,
+    RedactedText, is_exact_redacted_marker, is_sensitive_key, redacted_marker, sha256_hex,
     strip_untrusted_control_and_bidi_chars,
 };
 use serde_json::{Map, Value, json};
@@ -542,16 +542,55 @@ fn redact_once<'a>(
         .clone()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerPolicy {
+    Rehash,
+    PreserveExisting,
+}
+
+pub fn redact_tool_record_text(raw: &str) -> String {
+    redact_text(&KnownSecrets::default(), raw)
+}
+
+pub fn redact_tool_record_value(value: &Value) -> Value {
+    let known = KnownSecrets::default();
+    redact_value_inner(
+        &known,
+        &mut HashMap::new(),
+        "",
+        value,
+        MarkerPolicy::PreserveExisting,
+    )
+}
+
 fn redact_value<'a>(
     known: &KnownSecrets,
     seen: &mut HashMap<&'a str, String>,
     key: &str,
     value: &'a Value,
 ) -> Value {
+    redact_value_inner(known, seen, key, value, MarkerPolicy::Rehash)
+}
+
+fn redact_value_inner<'a>(
+    known: &KnownSecrets,
+    seen: &mut HashMap<&'a str, String>,
+    key: &str,
+    value: &'a Value,
+    marker_policy: MarkerPolicy,
+) -> Value {
     let named_secret = is_sensitive_key(key);
     match value {
         Value::Null | Value::Bool(_) => value.clone(),
-        Value::String(text) if named_secret => Value::String(redacted_marker(text)),
+        Value::String(text) if named_secret => {
+            if marker_policy == MarkerPolicy::PreserveExisting
+                && (text == "[REDACTED]" || is_exact_redacted_marker(text))
+            {
+                value.clone()
+            } else {
+                Value::String(redacted_marker(text))
+            }
+        }
         Value::Number(_) | Value::Array(_) | Value::Object(_) if named_secret => {
             Value::String(redacted_marker(&value.to_string()))
         }
@@ -563,10 +602,12 @@ fn redact_value<'a>(
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| redact_value(known, seen, "", item))
+                .map(|item| redact_value_inner(known, seen, "", item, marker_policy))
                 .collect(),
         ),
-        Value::Object(fields) => Value::Object(redact_fields(known, seen, fields)),
+        Value::Object(fields) => {
+            Value::Object(redact_fields_inner(known, seen, fields, marker_policy))
+        }
     }
 }
 
@@ -575,12 +616,21 @@ fn redact_fields<'a>(
     seen: &mut HashMap<&'a str, String>,
     fields: &'a Map<String, Value>,
 ) -> Map<String, Value> {
+    redact_fields_inner(known, seen, fields, MarkerPolicy::Rehash)
+}
+
+fn redact_fields_inner<'a>(
+    known: &KnownSecrets,
+    seen: &mut HashMap<&'a str, String>,
+    fields: &'a Map<String, Value>,
+    marker_policy: MarkerPolicy,
+) -> Map<String, Value> {
     fields
         .iter()
         .map(|(key, value)| {
             (
                 redact_once(known, seen, key),
-                redact_value(known, seen, key, value),
+                redact_value_inner(known, seen, key, value, marker_policy),
             )
         })
         .collect()
@@ -1573,6 +1623,71 @@ mod tests {
                 "ARGS=--password='&x9Kfoo7' make\n".to_string(),
                 vec!["&x9Kfoo7"],
                 vec!["ARGS=", "' make"],
+            ),
+            (
+                "bash -lc \"mysql --password=\\\"&x9Kfoo7\\\" -e 1\"\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["--password=\\\"", "\\\" -e 1\""],
+            ),
+            (
+                "bash -lc \"deploy --password=\\\" realSecret123\\\"\"\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--password=\\\"", "\\\"\""],
+            ),
+            (
+                "bash -lc \"deploy --password \\\";Ab1secret\\\" && make\"\n".to_string(),
+                vec![";Ab1secret"],
+                vec!["--password \\\"", "\\\" && make\""],
+            ),
+            (
+                "sh -c \"deploy --password \\\" realSecret123\\\"\"\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--password \\\"", "\\\"\""],
+            ),
+            (
+                "bash -lc 'mysql --password='\\''&x9Kfoo7'\\'' -e 1'\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["--password=", " -e 1'"],
+            ),
+            (
+                "bash -lc 'mysql --password='\"'\"'&x9Kfoo7'\"'\"' -e 1'\n".to_string(),
+                vec!["&x9Kfoo7"],
+                vec!["--password=", " -e 1'"],
+            ),
+            (
+                "{\"command\": \"sh -c \\\"deploy --password mySecret123\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec!["mySecret123"],
+                vec!["{\"command\": \"sh -c \\\"deploy --password ", "\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "{\"command\": \"sh -c \\\"deploy --password=mySecret123\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec!["mySecret123"],
+                vec!["{\"command\": \"sh -c \\\"deploy --password=", "\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "{\"command\": \"bash -lc \\\"deploy --password \\\\\\\" realSecret123\\\\\\\"\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec!["realSecret123"],
+                vec!["--password ", "\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "{\"command\": \"sh -c \\\"bash -lc 'deploy --token='\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec![],
+                vec!["{\"command\": \"sh -c \\\"bash -lc 'deploy --token='\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "bash -lc 'echo '\\''--token='\\'' && make'\n".to_string(),
+                vec![],
+                vec!["bash -lc 'echo '\\''--token='\\'' && make'"],
+            ),
+            (
+                "bash -lc 'bash -lc \"bash -lc '\\''run --password '\\''\\\\'\\'''\\'',Zq7x4'\\''\\\\'\\'''\\'' -v'\\''\"'\n".to_string(),
+                vec![",Zq7x4"],
+                vec!["run --password ", " -v'\\''\"'"],
+            ),
+            (
+                "{\"command\": \"bash -lc 'mysql --password='\\\\''&Zq7x4'\\\\'' -e 1'\"}\n".to_string(),
+                vec!["Zq7x4"],
+                vec!["--password=", " -e 1'\"}"],
             ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);

@@ -293,7 +293,7 @@ fn load_legacy_codex_prior_totals(
                 cache_write_tokens,
                 reasoning_tokens
          FROM usage_ledger
-         WHERE session_id = ?1 AND provider = ?4 AND source != 'bot' AND turn_id != ?2
+         WHERE session_id = ?1 AND provider = ?4 AND source != 'bot' AND source != 'utility' AND turn_id != ?2
          ORDER BY (thread_id = ?3) DESC, ts DESC, rowid DESC
          LIMIT 1",
         params![session_id, exclude_turn_id, thread_id.trim(), provider],

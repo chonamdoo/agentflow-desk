@@ -1073,6 +1073,15 @@ pub fn format_skill_pin_diagnostic_notes(diagnostics: &[SkillPinDiagnostic]) -> 
             "; reason={}",
             sanitize_skill_note_value(&d.reason)
         ));
+        if d.reason == "embedded_release_revoked"
+            && let Some(notice) = af_skill_bundle::withdrawn_skills::withdrawn_skill_notice(&d.slug)
+        {
+            out.push_str(&format!(
+                "; withdrawn_reason={}; replacement={}",
+                sanitize_skill_note_value(notice.reason),
+                sanitize_skill_note_value(notice.replacement),
+            ));
+        }
     }
     out
 }

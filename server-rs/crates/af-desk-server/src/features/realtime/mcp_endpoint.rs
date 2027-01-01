@@ -359,6 +359,18 @@ fn empty_response(status: StatusCode, ctx: &Batch4HttpContext<'_>) -> Response<F
     }
 }
 
+fn secret_request_session(caller: &McpCaller) -> Option<&str> {
+    match caller {
+        McpCaller::ScopedToken { role, session_id }
+            if crate::work_items::SessionMcpScope::from_role(role)
+                == Some(crate::work_items::SessionMcpScope::SecretRequest) =>
+        {
+            Some(session_id)
+        }
+        McpCaller::ScopedToken { .. } | McpCaller::HostInstallToken => None,
+    }
+}
+
 fn is_valid_request_id(id: &Value) -> bool {
     id.is_string() || id.is_i64() || id.is_u64()
 }
@@ -784,6 +796,15 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
                 None,
                 ctx,
             );
+        }
+        if rpc_method == "notifications/cancelled"
+            && let Some(session_id) = secret_request_session(&caller)
+            && let Some(request_id) = obj.get("params").and_then(|p| p.get("requestId"))
+        {
+            ctx.batch3
+                .session
+                .secret_requests
+                .cancel_call(session_id, request_id);
         }
         return empty_response(StatusCode::ACCEPTED, ctx);
     };
@@ -1830,18 +1851,36 @@ async fn handle_tool_call(
                     .ok()
                     .and_then(|guard| guard.get(session_id).map(|h| h.turn_id.clone()))
                     .unwrap_or_else(|| format!("mcp-turn-{}", uuid::Uuid::new_v4().simple()));
-                let tool_result = crate::secret_requests::execute_request_secret_mcp_tool(
+                let broker = &ctx.batch3.session.secret_requests;
+                let call = broker.track_call(session_id, &id);
+                let deadline = crate::secret_requests::session_call_deadline(
+                    ctx.db,
+                    session_id,
+                    crate::providers::mcp_call_deadline::CallDeadlineFitting::from_env(),
+                )
+                .await;
+                let wait = crate::secret_requests::execute_request_secret_mcp_tool(
                     crate::secret_requests::CreateAndWaitSecretRequestParams {
                         db: ctx.db,
                         realtime: ctx.realtime,
-                        broker: &ctx.batch3.session.secret_requests,
+                        broker,
                         session_id,
                         turn_id: &turn_id,
+                        deadline,
                         args: &args,
                     },
-                )
-                .await;
-                return jsonrpc_ok(id, tool_result, ctx);
+                );
+                return tokio::select! {
+                    tool_result = wait => jsonrpc_ok(id, tool_result, ctx),
+                    () = call.cancelled() => jsonrpc_err(
+                        id.clone(),
+                        StatusCode::OK,
+                        -32800,
+                        "Request cancelled",
+                        None,
+                        ctx,
+                    ),
+                };
             } else if tool == crate::mcp_contract::MCP_TOOL_MATERIALIZE_SECRET_REF {
                 let Some((role, session_id)) = (match caller {
                     McpCaller::ScopedToken { role, session_id } => Some((role, session_id)),
