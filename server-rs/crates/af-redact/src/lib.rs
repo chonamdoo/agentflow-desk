@@ -4236,6 +4236,10 @@ mod tests {
             ("quoted_env_flag", "--token \"$A\" ", 4_096, 8_192, true),
             ("xai_dot_repeat", "xai-a.", 8_192, 16_384, true),
             ("flag_zwsp_repeat", "--a\u{200B}", 8_192, 16_384, true),
+            ("flag_eq_paren_num", "--a=1(", 8_192, 16_384, false),
+            ("flag_eq_paren", "--a=(", 8_192, 16_384, false),
+            ("token_eq_comma", "--token=a,", 4_096, 8_192, false),
+            ("unclosed_cmd_sub", "--token $(a ", 4_096, 8_192, false),
         ] {
             let mid_in = piece.repeat(mid_reps);
             let large_in = piece.repeat(large_reps);
@@ -4245,12 +4249,20 @@ mod tests {
                 let t_mid = Instant::now();
                 let v_mid = std::hint::black_box(inspect_text_for_persistence(&mid_in));
                 mid_min = mid_min.min(t_mid.elapsed());
-                assert_eq!(v_mid == SecretVerdict::Clean, expected_clean, "{label}");
+                assert_eq!(
+                    v_mid == SecretVerdict::Clean,
+                    expected_clean,
+                    "{label}: got {v_mid:?}"
+                );
 
                 let t_large = Instant::now();
                 let v_large = std::hint::black_box(inspect_text_for_persistence(&large_in));
                 large_min = large_min.min(t_large.elapsed());
-                assert_eq!(v_large == SecretVerdict::Clean, expected_clean, "{label}");
+                assert_eq!(
+                    v_large == SecretVerdict::Clean,
+                    expected_clean,
+                    "{label}: got {v_large:?}"
+                );
             }
             let ratio_2x = large_min.as_secs_f64() / mid_min.as_secs_f64().max(1e-9);
             eprintln!(

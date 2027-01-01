@@ -1403,10 +1403,11 @@ mod tests {
                 vec!["--password '", "--token \"", "--api-key '", "--pass=", "--app="],
             ),
             (
-                "safe --max-tokens 4096 --password-stdin --with-token --rm --stat --cached origin-main-2026 --onto origin-main-2026 --service app-backend-net-1 --network prod-us-east-1-eks --context feature-branch-5077-fix --custom claude-fable-5-2 docker build --secret id=npmrc,src=.npmrc Pass --token to authenticate sort --key 2\n".to_string(),
-                vec![],
+                "safe --max-tokens 4096 --max-output-tokens 4096 --password-stdin --with-token --rm --stat --cached origin-main-2026 --onto origin-main-2026 --service app-backend-net-1 --network prod-us-east-1-eks --context feature-branch-5077-fix --custom claude-fable-5-2 docker build --secret id=npmrc,src=.npmrc Pass --token to authenticate sort --key 2 run --token $(gh auth token) run --token $(id) curl -H 'Authorization: abc\\' https://api.invalid/next\n".to_string(),
+                vec!["abc\\"],
                 vec![
                     "--max-tokens 4096",
+                    "--max-output-tokens 4096",
                     "--password-stdin",
                     "--with-token",
                     "--rm",
@@ -1420,7 +1421,15 @@ mod tests {
                     "docker build --secret id=npmrc,src=.npmrc",
                     "Pass --token to authenticate",
                     "sort --key 2",
+                    "--token $(gh auth token)",
+                    "--token $(id)",
+                    "https://api.invalid/next",
                 ],
+            ),
+            (
+                "shellconcat bash -lc 'deploy --token '\\''flagVal4963notReal99'\\''' && bash -lc 'deploy --token '\"'\"'flagVal4963notReal99'\"'\"'' && run --password 'ab'\\''cdSecret' && run --token $(id)realSecret && deploy --token=\\\"mySecret123\\\"\n".to_string(),
+                vec!["flagVal4963notReal99", "cdSecret", "realSecret", "mySecret123"],
+                vec!["--token ", "--password ", "--token=\\\""],
             ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);
