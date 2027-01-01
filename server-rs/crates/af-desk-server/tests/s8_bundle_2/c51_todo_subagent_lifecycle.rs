@@ -870,6 +870,14 @@ async fn negative_guards_no_text_promotion_no_spawn_completion_promotion_and_den
         SupportedProvider::Agy.live_subagent_stream_support(),
         StructuredProgressSupport::Unsupported
     );
+    assert_eq!(
+        SupportedProvider::Grok.live_todo_stream_support(),
+        StructuredProgressSupport::Supported
+    );
+    assert_eq!(
+        SupportedProvider::Grok.live_subagent_stream_support(),
+        StructuredProgressSupport::Supported
+    );
 
     let root = unique_temp_dir("c51-negatives");
     let repo_dir = root.join("repo");

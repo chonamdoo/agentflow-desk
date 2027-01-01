@@ -14,9 +14,14 @@ use super::tool_calls::{
     file_name, join_blocks, run_title, server_tool, text_at, text_blocks,
 };
 
+struct TrackedCall {
+    merged: Value,
+    todo_merge: bool,
+}
+
 pub struct AcpToolCallReader {
     tx: UnboundedSender<NormalizedProgressEvent>,
-    calls: HashMap<String, Option<Value>>,
+    calls: HashMap<String, Option<TrackedCall>>,
 }
 
 impl AcpToolCallReader {
@@ -37,18 +42,27 @@ impl AcpToolCallReader {
         let Some(call_id) = update.get("toolCallId").and_then(value_to_id) else {
             return;
         };
-        let known = self
-            .calls
-            .entry(call_id.clone())
-            .or_insert_with(|| Some(Value::Object(Map::new())));
-        if shown_as_another_item || is_steps_tool(update) {
+        let known = self.calls.entry(call_id.clone()).or_insert_with(|| {
+            Some(TrackedCall {
+                merged: Value::Object(Map::new()),
+                todo_merge: false,
+            })
+        });
+        let merge_update = update.pointer("/rawInput/merge").and_then(Value::as_bool) == Some(true);
+        if let Some(tracked) = known.as_mut()
+            && merge_update
+        {
+            tracked.todo_merge = true;
+        }
+        let keep_todo_merge = known.as_ref().is_some_and(|tracked| tracked.todo_merge);
+        if shown_as_another_item || (!keep_todo_merge && is_steps_tool(update)) {
             *known = None;
         }
-        let Some(merged) = known else {
+        let Some(tracked) = known else {
             return;
         };
-        merge_known_fields(merged, update);
-        let Some(call) = read_call(call_id, merged) else {
+        merge_known_fields(&mut tracked.merged, update);
+        let Some(call) = read_call(call_id, &tracked.merged) else {
             return;
         };
         if call.status.is_terminal() {
@@ -510,5 +524,50 @@ mod tests {
             assert_eq!(calls.len(), 2, "{name}");
             assert_eq!(calls[1].tool_name, name, "{name}");
         }
+    }
+
+    #[test]
+    fn merge_todo_write_stays_visible_when_completed_update_omits_raw_input() {
+        let opened = start(
+            "tw-merge-1",
+            "other",
+            "todo_write",
+            json!({
+                "merge": true,
+                "todos": [{ "id": "1", "content": "Partial", "status": "in_progress" }],
+            }),
+        );
+        let done_without_merge = end(
+            "tw-merge-1",
+            "completed",
+            json!({
+                "title": "todo_write",
+                "rawInput": { "todos": [{ "id": "1", "content": "Partial", "status": "completed" }] },
+            }),
+        );
+        let opened_empty_end = start(
+            "tw-merge-2",
+            "other",
+            "todo_write",
+            json!({
+                "merge": true,
+                "todos": [{ "id": "2", "content": "Partial 2", "status": "in_progress" }],
+            }),
+        );
+        let done_without_input = end("tw-merge-2", "completed", json!({ "title": "todo_write" }));
+
+        let calls = read(&[
+            opened,
+            done_without_merge,
+            opened_empty_end,
+            done_without_input,
+        ]);
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls[0].call_id, "tw-merge-1");
+        assert_eq!(calls[1].call_id, "tw-merge-1");
+        assert_eq!(calls[1].status, NormalizedItemStatus::Completed);
+        assert_eq!(calls[2].call_id, "tw-merge-2");
+        assert_eq!(calls[3].call_id, "tw-merge-2");
+        assert_eq!(calls[3].status, NormalizedItemStatus::Completed);
     }
 }

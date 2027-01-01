@@ -459,3 +459,278 @@ fn use_regex_does_not_match_cause_or_pause_and_resolves_relative_child_mods_and_
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn control_desk_modal_ids_follow_production_calls_only() {
+    fn copy_fixture(from: &Path, to: &Path) {
+        fs::create_dir_all(to).expect("fixture directory");
+        for entry in fs::read_dir(from).expect("fixture files") {
+            let entry = entry.expect("fixture");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                copy_fixture(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).expect("copy fixture");
+            }
+        }
+    }
+
+    let checks = workspace_repo_root().join(".agent-flow/checks");
+    let root = temp_tree("modal-ids");
+    copy_fixture(&checks.join("fixtures/control-desk-sync/positive"), &root);
+    let map = root.join("docs/qa/desk-feature-map.md");
+    let sample = root.join("experiments/desk-gpui/crates/desk-gpui/src/modal.rs");
+    let src = sample.parent().expect("source directory");
+    fs::write(
+        src.join("main.rs"),
+        r#"mod pane; mod modal; mod panel; mod shared; #[path="shared.rs"] mod alias;
+        mod moved; mod outside; mod chain; mod top; mod outer;
+        #[cfg_attr(unix, path="actual.rs")] mod uncertain;
+        #[cfg(test)] mod debug;
+        #[cfg(test)] #[path="outside/corner.rs"] mod probe;
+        #[path="panel/.."] mod nested { mod inside; }
+        #[cfg_attr(not(test), path = "./actual.rs")] mod sample;
+        #[cfg(test)] #[path = "preview/src/lib.rs"] mod preview;"#,
+    )
+    .expect("crate");
+    fs::write(
+        src.join("debug.rs"),
+        r#"fn demo() { render_modal_close_button("debug-close", "x", palette); }"#,
+    )
+    .expect("test module");
+    fs::write(
+        src.join("panel.rs"),
+        r#"#[cfg(test)] #[path = "panel/parts/close.rs"] mod preview;
+        #[cfg_attr(not(test), path = "parts")] mod pairing { mod close; }
+        mod implicit { mod close; }
+        fn show() { mod local { #[path="close.rs"] mod close; } }"#,
+    )
+    .expect("inline modules");
+    fs::create_dir_all(src.join("preview/src")).expect("nested sources");
+    fs::write(src.join("shared.rs"), "mod child;").expect("shared module");
+    fs::write(
+        src.join("moved.rs"),
+        r#"#![path="parts/source.rs"] mod extra;"#,
+    )
+    .expect("inner path");
+    fs::write(src.join("top.rs"), r#"#![path="."] pub mod corner;"#).expect("root parent");
+    fs::create_dir_all(src.join("outer")).expect("reuse directory");
+    fs::write(src.join("outer.rs"), "mod again;").expect("reused module");
+    fs::write(
+        src.join("outer/again.rs"),
+        r#"#[path="../outer.rs"] mod reused;"#,
+    )
+    .expect("reuse path");
+    fs::write(src.join("inside.rs"), r#"#![path="."] mod corner;"#).expect("parent path");
+    fs::write(src.join("outside.rs"), r#"#![path="../src/panel/leaf.rs"] pub mod corner; fn show() { render_modal_close_button("outside-direct-close", "x", palette); }"#).expect("outside path");
+    fs::write(
+        src.join("chain.rs"),
+        r#"#![path="a/b/../foo.rs"] pub mod sub;"#,
+    )
+    .expect("chained path");
+    fs::create_dir_all(src.join("a/b")).expect("chained directory");
+    fs::write(src.join("a/sub.rs"), "pub mod bridge;").expect("implicit module");
+    fs::create_dir_all(src.join("a/sub")).expect("implicit directory");
+    fs::write(
+        src.join("a/sub/bridge.rs"),
+        r#"#![path="."] pub mod corner;"#,
+    )
+    .expect("nested parent");
+    for dir in [
+        "outside",
+        "parts",
+        "panel/parts",
+        "panel/implicit",
+        "local",
+        "panel/local",
+        "shared",
+        "moved",
+    ] {
+        fs::create_dir_all(src.join(dir)).expect("module directory");
+    }
+    for (name, id) in [
+        ("again.rs", "reused-close"),
+        ("uncertain.rs", "uncertain-shadow-close"),
+        ("outside/corner.rs", "outside-shadow-close"),
+        ("a/b/corner.rs", "chain-close"),
+        ("child.rs", "alias-child-close"),
+        ("shared/child.rs", "shared-child-close"),
+        ("local/close.rs", "local-close"),
+        ("panel/local/close.rs", "local-shadow-close"),
+        ("parts/extra.rs", "inner-path-close"),
+        ("moved/extra.rs", "inner-shadow-close"),
+        ("panel/corner.rs", "parent-close"),
+        ("corner.rs", "parent-shadow-close"),
+        ("parts/close.rs", "explicit-close"),
+        ("panel/parts/close.rs", "shadow-close"),
+        ("panel/implicit/close.rs", "implicit-close"),
+        ("sample.rs", "unused-close"),
+        ("actual.rs", "active-close"),
+        ("preview/src/lib.rs", "preview-close"),
+    ] {
+        fs::write(src.join(name), format!(r#"fn demo() {{ crate::r#ui_components::render_modal_close_button("{id}", "x", palette); }}"#)).expect("module choice");
+    }
+    let check = |source: &str| {
+        fs::write(&sample, source).expect("write Rust example");
+        let out = std::process::Command::new("sh")
+            .arg(checks.join("control-desk-sync.sh"))
+            .arg(&root)
+            .env("AF_ARCH_LINT_BIN", env!("CARGO_BIN_EXE_af-arch-lint"))
+            .output()
+            .expect("control desk check");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload = af_arch_lint::adapter::parse_check_payload(
+            &String::from_utf8(out.stdout).expect("output"),
+        )
+        .expect("report");
+        payload
+            .violations
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect::<Vec<_>>()
+    };
+    let absent = [
+        "close-label",
+        "close-second-id",
+        "test-close-id",
+        "other-close",
+        "test-fn-close",
+        "raw-close",
+        "array-close",
+        "all-close",
+        "any-close",
+        "tokio-close",
+        "gpui-close",
+        "text-close",
+        "inner-close",
+        "method-close",
+        "generic-probe-close",
+        "disabled-field-close",
+        "disabled-arg-close",
+        "nested-arm-close",
+        "other-attribute-close",
+        "debug-close",
+        "unused-close",
+        "preview-close",
+        "shadow-close",
+        "local-shadow-close",
+        "inner-shadow-close",
+        "parent-shadow-close",
+        "outside-shadow-close",
+        "uncertain-shadow-close",
+        "false-close",
+        "bool-close",
+        "test-arg-close",
+        "other-type-close",
+    ];
+    let ids = [
+        absent.as_slice(),
+        &[
+            "wrapper-close-id",
+            "production-close",
+            "field-close",
+            "arg-close",
+            "arm-close",
+            "after-callback-close",
+            "vec-close",
+            "repeat-close",
+            "active-arg-close",
+            "active-close",
+            "explicit-close",
+            "implicit-close",
+            "raw-vec-close",
+            "alias-child-close",
+            "shared-child-close",
+            "local-close",
+            "inner-path-close",
+            "parent-close",
+            "chain-close",
+            "reused-close",
+            "outside-direct-close",
+        ],
+    ]
+    .concat();
+    let source = r##"
+#[cfg(test)]
+fn example() { render_modal_close_button("test-fn-close", "x", palette, cb); }
+const EXAMPLE: &str = r#"render_modal_close_button("raw-close", "x", palette, cb)"#;
+#[cfg(test)]
+fn with_array(value: [u8; 4]) { render_modal_close_button("array-close", "x", palette, cb); }
+#[cfg(all(test, target_os = "macos"))]
+fn only_test() { render_modal_close_button("all-close", "x", palette, cb); }
+#[cfg(any(test, feature = "test-support"))]
+fn helpers() { render_modal_close_button("any-close", "x", palette, cb); }
+#[tokio::test]
+async fn worker() { render_modal_close_button("tokio-close", "x", palette, cb); }
+#[gpui::test]
+fn ui() { render_modal_close_button("gpui-close", "x", palette, cb); }
+mod hidden {
+    #![cfg(test)]
+    fn demo() { render_modal_close_button("inner-close", "x", palette, cb); }
+}
+#[cfg(test)]
+mod tests {
+    fn t() { render_modal_close_button("test-close-id", "x", palette, cb); }
+}
+#[cfg(not(test))]
+fn prod(#[cfg(test)] debug: bool) {
+    #[cfg(false)] render_modal_close_button("false-close", "x", palette);
+    #[cfg(all(test, true))] render_modal_close_button("bool-close", "x", palette);
+    Other::render_modal_close_button("other-type-close", "x", palette);
+    render_modal_close_button(#[cfg(test)] "test-arg-close", #[cfg(not(test))] "active-arg-close", "x", palette);
+    crate::ui_components::render_modal_close_button("wrapper-close-id", "close-label", palette);
+    render_modal_close_button(dynamic, "close-second-id", palette);
+    other_render_modal_close_button("other-close", "x", palette);
+    #[cfg(test)]
+    let _probe: Result<_, ()> = Ok(render_modal_close_button("generic-probe-close", "x", palette, cb));
+    let _ = Controls {
+        #[cfg(feature = "test-support")] callback: None::<fn()>,
+        #[cfg(test)] probe: render_modal_close_button("disabled-field-close", "x", palette, cb),
+        close: render_modal_close_button("after-callback-close", "x", palette, cb),
+    };
+    let _ = vec![render_modal_close_button("vec-close", "x", palette, cb)];
+    let _ = r#vec![render_modal_close_button("raw-vec-close", "x", palette, cb)];
+    let _ = vec![render_modal_close_button("repeat-close", "x", palette); 2];
+    div().child(#[cfg(test)] render_modal_close_button("disabled-arg-close", "x", palette, cb));
+    match enabled {
+        #[cfg(not(not(test)))] _ => render_modal_close_button("nested-arm-close", "x", palette, cb),
+        _ => (),
+    }
+    #[cfg_attr(not(test), cfg(test))]
+    let _ = render_modal_close_button("other-attribute-close", "x", palette, cb);
+    other.render_modal_close_button("method-close", "x", palette, cb);
+    let _ = stringify!(render_modal_close_button("text-close", "x", palette, cb));
+    render_modal_close_button("production-close", "x", palette, cb);
+    let _ = Controls { #[cfg(test)] debug: true, close: render_modal_close_button("field-close", "x", palette, cb) };
+    div().child(#[cfg(test)] div()).child(render_modal_close_button("arg-close", "x", palette, cb));
+    match enabled {
+        #[cfg(test)] true => (),
+        _ => { render_modal_close_button("arm-close", "x", palette, cb); }
+    }
+}
+"##;
+    let mut contents = fs::read_to_string(&map).expect("map");
+    for id in &ids {
+        contents.push_str(&format!("\n- `gpui-id:{id}`"));
+    }
+    fs::write(map, contents).expect("write map");
+    let missing = |id: &str| format!("cited selector gpui-id:{id} not found in repository sources");
+    let mut expected = absent.map(missing).to_vec();
+    assert_eq!(check(source), expected);
+    expected.push(missing("wrapper-close-id"));
+    assert_eq!(
+        check(&source.replace("wrapper-close-id", "wrapper-close-renamed")),
+        expected
+    );
+    let removed = source
+        .lines()
+        .filter(|line| !line.contains("wrapper-close-id"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(check(&removed), expected);
+    fs::remove_dir_all(root).expect("clean fixture");
+}

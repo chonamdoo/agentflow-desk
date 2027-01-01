@@ -262,7 +262,7 @@ describe("turn order", () => {
           id: "t1",
           sessionId: "s-early",
           threadId: T,
-          kind: "messages",
+          kind: "work",
           status: "running",
           startedAt: at(0),
           completedAt: null,
@@ -274,12 +274,9 @@ describe("turn order", () => {
       items: [
         {
           sessionId: "s-early",
-          id: earlyId,
           threadId: T,
           turnId: "t1",
           position: 2,
-          kind: "assistant_message",
-          status: "completed",
           item: {
             id: earlyId,
             kind: "assistant_message",
@@ -291,17 +288,16 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-early",
-          id: "tool-1",
           threadId: T,
           turnId: "t1",
           position: 3,
-          kind: "tool_call",
-          status: "completed",
           item: {
             id: "tool-1",
             kind: "tool_call",
             status: "completed",
-            name: "Bash",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
             input: { command: "echo ok" },
           },
           createdAt: at(2),
@@ -316,7 +312,6 @@ describe("turn order", () => {
       s0,
       {
         type: "item.completed",
-        sessionId: "s-early",
         threadId: T,
         turnId: "t1",
         item: {
@@ -341,12 +336,9 @@ describe("turn order", () => {
       items: [
         {
           sessionId: "s-early",
-          id: earlyId,
           threadId: T,
           turnId: "t1",
           position: 4,
-          kind: "assistant_message",
-          status: "completed",
           item: {
             id: earlyId,
             kind: "assistant_message",
@@ -384,7 +376,7 @@ describe("turn order", () => {
           id: "t1",
           sessionId: "s-early-same",
           threadId: T,
-          kind: "messages",
+          kind: "work",
           status: "running",
           startedAt: at(0),
           completedAt: null,
@@ -396,12 +388,9 @@ describe("turn order", () => {
       items: [
         {
           sessionId: "s-early-same",
-          id: earlyId,
           threadId: T,
           turnId: "t1",
           position: 2,
-          kind: "assistant_message",
-          status: "completed",
           item: {
             id: earlyId,
             kind: "assistant_message",
@@ -413,17 +402,16 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-early-same",
-          id: "tool-1",
           threadId: T,
           turnId: "t1",
           position: 3,
-          kind: "tool_call",
-          status: "completed",
           item: {
             id: "tool-1",
             kind: "tool_call",
             status: "completed",
-            name: "Bash",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
             input: { command: "echo ok" },
           },
           createdAt: at(2),
@@ -438,7 +426,6 @@ describe("turn order", () => {
       s0,
       {
         type: "item.completed",
-        sessionId: "s-early-same",
         threadId: T,
         turnId: "t1",
         item: {
@@ -477,7 +464,7 @@ describe("turn order", () => {
           id: "t1",
           sessionId: "s-early-next-turn",
           threadId: T,
-          kind: "messages",
+          kind: "work",
           status: "running",
           startedAt: at(0),
           completedAt: null,
@@ -489,7 +476,7 @@ describe("turn order", () => {
           id: "t2",
           sessionId: "s-early-next-turn",
           threadId: T,
-          kind: "messages",
+          kind: "work",
           status: "running",
           startedAt: at(3),
           completedAt: null,
@@ -501,12 +488,9 @@ describe("turn order", () => {
       items: [
         {
           sessionId: "s-early-next-turn",
-          id: "user-1",
           threadId: T,
           turnId: "t1",
           position: 1,
-          kind: "user_message",
-          status: "completed",
           item: {
             id: "user-1",
             kind: "user_message",
@@ -518,12 +502,9 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-early-next-turn",
-          id: earlyId,
           threadId: T,
           turnId: "t1",
           position: 2,
-          kind: "assistant_message",
-          status: "completed",
           item: {
             id: earlyId,
             kind: "assistant_message",
@@ -535,17 +516,16 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-early-next-turn",
-          id: "tool-1",
           threadId: T,
           turnId: "t1",
           position: 3,
-          kind: "tool_call",
-          status: "completed",
           item: {
             id: "tool-1",
             kind: "tool_call",
             status: "completed",
-            name: "Bash",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
             input: { command: "echo ok" },
           },
           createdAt: at(2),
@@ -553,12 +533,9 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-early-next-turn",
-          id: "user-2",
           threadId: T,
           turnId: "t2",
           position: 4,
-          kind: "user_message",
-          status: "completed",
           item: {
             id: "user-2",
             kind: "user_message",
@@ -577,7 +554,6 @@ describe("turn order", () => {
       s0,
       {
         type: "item.completed",
-        sessionId: "s-early-next-turn",
         threadId: T,
         turnId: "t1",
         item: {
@@ -616,7 +592,7 @@ describe("turn order", () => {
           id: "t1",
           sessionId: "s-int-live",
           threadId: T,
-          kind: "messages",
+          kind: "work",
           status: "interrupted",
           startedAt: at(0),
           completedAt: at(3),
@@ -628,7 +604,7 @@ describe("turn order", () => {
           id: "t2",
           sessionId: "s-int-live",
           threadId: T,
-          kind: "messages",
+          kind: "work",
           status: "running",
           startedAt: at(3),
           completedAt: null,
@@ -640,12 +616,9 @@ describe("turn order", () => {
       items: [
         {
           sessionId: "s-int-live",
-          id: "user-1",
           threadId: T,
           turnId: "t1",
           position: 1,
-          kind: "user_message",
-          status: "completed",
           item: {
             id: "user-1",
             kind: "user_message",
@@ -657,12 +630,9 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-int-live",
-          id: earlyId,
           threadId: T,
           turnId: "t1",
           position: 2,
-          kind: "assistant_message",
-          status: "completed",
           item: {
             id: earlyId,
             kind: "assistant_message",
@@ -674,17 +644,16 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-int-live",
-          id: "tool-1",
           threadId: T,
           turnId: "t1",
           position: 3,
-          kind: "tool_call",
-          status: "completed",
           item: {
             id: "tool-1",
             kind: "tool_call",
             status: "completed",
-            name: "Bash",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
             input: { command: "echo ok" },
           },
           createdAt: at(2),
@@ -692,12 +661,9 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-int-live",
-          id: "user-2",
           threadId: T,
           turnId: "t2",
           position: 4,
-          kind: "user_message",
-          status: "completed",
           item: {
             id: "user-2",
             kind: "user_message",
@@ -716,7 +682,6 @@ describe("turn order", () => {
       s0,
       {
         type: "item.completed",
-        sessionId: "s-int-live",
         threadId: T,
         turnId: "t1",
         item: {
@@ -756,7 +721,7 @@ describe("turn order", () => {
           id: "t1",
           sessionId: "s-new-before-t2",
           threadId: T,
-          kind: "messages",
+          kind: "work",
           status: "interrupted",
           startedAt: at(0),
           completedAt: at(2),
@@ -768,7 +733,7 @@ describe("turn order", () => {
           id: "t2",
           sessionId: "s-new-before-t2",
           threadId: T,
-          kind: "messages",
+          kind: "work",
           status: "running",
           startedAt: at(2),
           completedAt: null,
@@ -780,12 +745,9 @@ describe("turn order", () => {
       items: [
         {
           sessionId: "s-new-before-t2",
-          id: "user-1",
           threadId: T,
           turnId: "t1",
           position: 1,
-          kind: "user_message",
-          status: "completed",
           item: {
             id: "user-1",
             kind: "user_message",
@@ -797,17 +759,16 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-new-before-t2",
-          id: "tool-1",
           threadId: T,
           turnId: "t1",
           position: 2,
-          kind: "tool_call",
-          status: "completed",
           item: {
             id: "tool-1",
             kind: "tool_call",
             status: "completed",
-            name: "Bash",
+            toolName: "Bash",
+            toolKind: "command",
+            command: "echo ok",
             input: { command: "echo ok" },
           },
           createdAt: at(1),
@@ -815,12 +776,9 @@ describe("turn order", () => {
         },
         {
           sessionId: "s-new-before-t2",
-          id: "user-2",
           threadId: T,
           turnId: "t2",
           position: 3,
-          kind: "user_message",
-          status: "completed",
           item: {
             id: "user-2",
             kind: "user_message",
@@ -839,7 +797,6 @@ describe("turn order", () => {
       s0,
       {
         type: "item.completed",
-        sessionId: "s-new-before-t2",
         threadId: T,
         turnId: "t1",
         item: {
