@@ -17554,6 +17554,7 @@ impl Render for ThreadPane {
             if !approval_cards.is_empty() && !pending_collapsed {
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
                 let pending_total = approval_cards.len();
+                let now_ms = chrono::Utc::now().timestamp_millis();
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S3U));
                 for (ix, card_state) in approval_cards.into_iter().enumerate() {
                     let item = card_state.item.clone();
@@ -17696,8 +17697,15 @@ impl Render for ThreadPane {
                         crate::ui_components::nara::NaraAskCard {
                             question: format!("승인 필요 · {}", item.title),
                             body: String::new(),
-                            progress: (pending_total > 1)
-                                .then(|| format!("{}/{pending_total}", ix + 1)),
+                            progress: [
+                                card_state.expires_at.as_deref().and_then(|at| {
+                                    session_tool_approvals::time_left_ko(at, now_ms)
+                                }),
+                                (pending_total > 1).then(|| format!("{}/{pending_total}", ix + 1)),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|left, order| format!("{left} · {order}")),
                             primary_label: String::new(),
                             secondary_label: String::new(),
                             state: if can_approve || can_reject {

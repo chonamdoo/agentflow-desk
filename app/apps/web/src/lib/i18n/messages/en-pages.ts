@@ -167,7 +167,6 @@ export const enPages = {
   "role.projectFallback": "Project",
   "role.firstMessageStarts": "Send a message to start {role}.",
   "role.orchestratorLower": "orchestrator chat",
-  "role.scratchWorkspace": "Scratch workspace",
   "role.startingChat": "Starting conversation",
   "role.swarmMissingTask":
     "This older plan has no task description. Reject it and request a new plan.",

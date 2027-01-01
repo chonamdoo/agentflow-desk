@@ -71,6 +71,13 @@ const BOT_CHARACTER: Record<ReturnType<typeof sidebarBotStatus>, BotCharacterSta
   idle: "IDLE",
 };
 
+const BOT_STATUS_LABEL = {
+  working: "nav.botStatusWorking",
+  needs: "nav.botStatusNeeds",
+  paused: "nav.botStatusPaused",
+  stopped: "nav.botStatusStopped",
+} as const;
+
 function botRowStatusPill(
   status: ReturnType<typeof sidebarBotStatus>,
   t: ReturnType<typeof useI18n>["t"],
@@ -91,7 +98,7 @@ function botRowStatusPill(
   }
   if (status === "paused" || status === "stopped") {
     return {
-      text: `⏸ ${t("nav.botStatusPaused")}`,
+      text: status === "stopped" ? t("nav.botStatusStopped") : `⏸ ${t("nav.botStatusPaused")}`,
       className:
         "bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_15%,transparent)] text-[var(--refusal,var(--muted-foreground))]",
     };
@@ -680,14 +687,14 @@ export function Sidebar({
                 >
                   {bots.map((bot) => {
                     const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
-                    const hasUnread = status === "needs" || status === "working";
                     const stoppedPill =
                       status === "paused" || status === "stopped"
                         ? botRowStatusPill(status, t)
                         : null;
-                    const botAccessibleName = stoppedPill
-                      ? `${bot.displayName} · ${t("nav.botStatusPaused")}`
-                      : bot.displayName;
+                    const botAccessibleName =
+                      status === "idle"
+                        ? bot.displayName
+                        : `${bot.displayName} · ${t(BOT_STATUS_LABEL[status])}`;
                     const isCtxOpen = botCtxMenu?.botId === bot.botId;
                     const isSelectedBot = routeBotId === bot.botId;
                     const openMenuAtPoint = (anchor: HTMLElement, x: number, y: number) => {
@@ -729,21 +736,13 @@ export function Sidebar({
                           >
                             <span className="relative inline-flex size-8 shrink-0 items-center justify-center">
                               <BotCharacter
-                                seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                                seed={bot.avatarSeed}
+                                fallbackKey={bot.botId}
                                 state={BOT_CHARACTER[status]}
                                 size={32}
                                 ground="var(--bg)"
-                                showPip={false}
+                                showPip={status === "working" || status === "needs"}
                               />
-                              {hasUnread && (
-                                <span
-                                  aria-hidden="true"
-                                  className={cn(
-                                    "absolute -top-0.5 -right-0.5 size-2 rounded-full",
-                                    status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
-                                  )}
-                                />
-                              )}
                             </span>
                             <span className="min-w-0 flex-1">
                               <span className="block truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]">
@@ -804,21 +803,13 @@ export function Sidebar({
                         >
                           <span className="relative inline-flex size-9 shrink-0 items-center justify-center">
                             <BotCharacter
-                              seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                              seed={bot.avatarSeed}
+                              fallbackKey={bot.botId}
                               state={BOT_CHARACTER[status]}
                               size={36}
                               ground="var(--bg)"
-                              showPip={false}
+                              showPip={status === "working" || status === "needs"}
                             />
-                            {hasUnread && (
-                              <span
-                                aria-hidden="true"
-                                className={cn(
-                                  "absolute -top-0.5 -right-0.5 size-2 rounded-full",
-                                  status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
-                                )}
-                              />
-                            )}
                           </span>
                           <span
                             className={cn(
@@ -917,7 +908,8 @@ export function Sidebar({
                             memberBots.map((b, i) => (
                               <span key={b.botId} className={cn(i > 0 && "-ml-2")}>
                                 <BotCharacter
-                                  seed={b.avatarSeed ?? `${b.botId}:${b.displayName}`}
+                                  seed={b.avatarSeed}
+                                  fallbackKey={b.botId}
                                   state="IDLE"
                                   size={18}
                                   ground="var(--bg)"

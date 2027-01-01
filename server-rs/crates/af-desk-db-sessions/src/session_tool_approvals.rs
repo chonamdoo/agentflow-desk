@@ -574,6 +574,7 @@ impl SessionsDb<'_> {
         &self,
         approval_id: &str,
         reason: &str,
+        decided_by: &str,
         now_rfc3339: &str,
     ) -> Result<Option<SessionToolApprovalRecord>, DbError> {
         let approval_id = approval_id.trim();
@@ -583,8 +584,11 @@ impl SessionsDb<'_> {
         let changed = tx.execute(
             "UPDATE session_tool_approvals \
              SET status = ?1, decision = ?2, decision_reason = ?3, \
-                 decided_by = 'system:stop', decided_at = ?4 \
-             WHERE approval_id = ?5 AND status IN (?6, ?7) AND consumed_at IS NULL",
+                 decided_by = ?8, decided_at = ?4 \
+             WHERE approval_id = ?5 AND consumed_at IS NULL \
+               AND (status IN (?6, ?7) \
+                    OR (status = ?1 AND decided_by = ?8 \
+                        AND decision_reason = 'expired' AND ?3 <> 'expired'))",
             params![
                 TOOL_APPROVAL_STATUS_EXPIRED,
                 TOOL_APPROVAL_DECISION_DENY,
@@ -593,6 +597,7 @@ impl SessionsDb<'_> {
                 approval_id,
                 TOOL_APPROVAL_STATUS_PENDING,
                 TOOL_APPROVAL_STATUS_APPROVED,
+                decided_by,
             ],
         )?;
         let updated = if changed == 1 {

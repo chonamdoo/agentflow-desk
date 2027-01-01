@@ -3084,9 +3084,7 @@ async fn handle_mcp_marketplace(
             Ok(mut installs) => {
                 let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
                 for install in &mut installs {
-                    crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
-                        install, vault_ref,
-                    );
+                    crate::mcp_marketplace_runtime::enrich_install_view(install, vault_ref);
                 }
                 json_response_opts(
                     StatusCode::OK,
@@ -3175,7 +3173,7 @@ async fn handle_mcp_marketplace(
                     &upserted.orphan_vault_keys,
                     vault_ref,
                 );
-                crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                crate::mcp_marketplace_runtime::enrich_install_view(
                     &mut upserted.install,
                     vault_ref,
                 );
@@ -3386,7 +3384,7 @@ async fn handle_mcp_marketplace(
                         &upserted.orphan_vault_keys,
                         vault_ref,
                     );
-                    crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                    crate::mcp_marketplace_runtime::enrich_install_view(
                         &mut upserted.install,
                         vault_ref,
                     );
@@ -3441,7 +3439,7 @@ async fn handle_mcp_marketplace(
                 {
                     Ok((_, refreshed)) => {
                         let mut install = existing;
-                        crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                        crate::mcp_marketplace_runtime::enrich_install_view(
                             &mut install,
                             vault_ref,
                         );
@@ -3497,7 +3495,7 @@ async fn handle_mcp_marketplace(
                     .await;
                     match save_res {
                         Ok(Some(mut updated_install)) => {
-                            crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                            crate::mcp_marketplace_runtime::enrich_install_view(
                                 &mut updated_install,
                                 vault_ref,
                             );
@@ -3554,7 +3552,7 @@ async fn handle_mcp_marketplace(
                     Some(match res {
                         Ok(mut updated) => {
                             let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
-                            crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                            crate::mcp_marketplace_runtime::enrich_install_view(
                                 &mut updated,
                                 vault_ref,
                             );

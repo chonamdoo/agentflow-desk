@@ -163,7 +163,10 @@ touchTest(
       ["@", "초안 그대로 @"],
       ["/", "/초안 그대로 @"],
     ] as const) {
-      if (shortcut === "/") await input.press("Home");
+      if (shortcut === "/") {
+        const mac = await page.evaluate(() => navigator.platform.startsWith("Mac"));
+        await input.press(mac ? "Meta+ArrowLeft" : "Home");
+      }
       for (let attempt = 0; attempt < 2; attempt++) {
         await input.pressSequentially(shortcut);
         await expect(input).toBeFocused();
@@ -176,11 +179,7 @@ touchTest(
       }
     }
     await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
-    const footer = page.locator(".message-footer");
-    const outer = await requireBox(box, "composer");
-    const strip = await requireBox(footer, "workspace");
-    expect(strip.y).toBeCloseTo(outer.y + outer.height, 1);
-    expect(strip.width).toBeCloseTo(outer.width, 1);
+    await expect(page.locator(".message-footer")).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(input).toBeFocused();
     await expectComposerValue(input, "/초안 그대로 @");

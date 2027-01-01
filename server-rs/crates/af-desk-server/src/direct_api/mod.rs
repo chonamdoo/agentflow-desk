@@ -7,6 +7,7 @@ pub mod google_generate_content;
 pub mod openai_responses;
 pub mod policy;
 pub mod pricing;
+pub mod sse_mcp;
 #[cfg(test)]
 mod tests;
 

@@ -827,7 +827,10 @@ async fn fourth_provider_emits_all_web_unblock_descriptor_fields_with_safe_defau
         assert_eq!(dto["projectSkillsDir"], json!(desc.skills.project_dir));
         assert_eq!(dto["subagentDir"], json!(desc.skills.subagent_dir));
         assert_eq!(dto["subagentFormat"], json!(desc.skills.subagent_format));
-        assert_eq!(dto["capabilities"]["mcpSse"], desc.capabilities.mcp_sse);
+        assert_eq!(
+            dto["capabilities"]["mcpSse"],
+            desc.capabilities.mcp_sse.is_native()
+        );
 
         let listed = api_providers
             .iter()
@@ -838,7 +841,7 @@ async fn fourth_provider_emits_all_web_unblock_descriptor_fields_with_safe_defau
         assert_eq!(listed["projectSkillsDir"], json!(desc.skills.project_dir));
         assert_eq!(listed["subagentDir"], json!(desc.skills.subagent_dir));
         assert_eq!(listed["subagentFormat"], json!(desc.skills.subagent_format));
-        assert_eq!(listed["mcpSse"], desc.capabilities.mcp_sse);
+        assert_eq!(listed["mcpSse"], desc.capabilities.mcp_sse.is_native());
 
         let check = checks
             .iter()
