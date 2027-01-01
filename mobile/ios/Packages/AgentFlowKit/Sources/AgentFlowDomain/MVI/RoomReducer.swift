@@ -103,9 +103,9 @@ public struct RoomDetailState: Sendable, Equatable {
         return snapshot.matchesMemberEdit(source)
     }
 
-    fileprivate mutating func retainActiveReceipts(for active: String) {
+    fileprivate mutating func retainPendingReceipts() {
         receivedRooms = receivedRooms.filter { id, _ in
-            id == active || memberSaves[id] != nil || sendingRoomIds.contains(id) ||
+            memberSaves[id] != nil || sendingRoomIds.contains(id) ||
             committingCardIdsByRoomId[id] != nil || stoppingRoomIds.contains(id)
         }
     }
@@ -127,7 +127,7 @@ public struct RoomDetailState: Sendable, Equatable {
         receivedRooms[id] = incoming.withMessages([])
     }
 
-    fileprivate mutating func settleReceipt(_ id: String, update: (RoomSummary) -> RoomSummary) {
+    fileprivate mutating func updateReceipt(_ id: String, update: (RoomSummary) -> RoomSummary) {
         if let receipt = receivedRooms[id] { receivedRooms[id] = update(receipt) }
     }
 
@@ -332,7 +332,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case dismissCommitHandoff
     case dismissCommitStatusBanner
     case observedRooms([RoomSummary])
-    case observedDetail(RoomSummary)
+    case observedDetail(RoomSummary, forDisplay: Bool = true)
     case readMembers(roomId: String, request: UUID)
     case receivedMembers(request: UUID, room: RoomSummary?, detailObserved: Bool = false)
     case closeMembers(request: UUID)
@@ -438,7 +438,7 @@ public struct RoomDetailReducer: MviReducer {
                     }
                 }
                 let restored = next.draftsByRoomId[roomId] ?? RoomComposerDraft()
-                next.retainActiveReceipts(for: roomId)
+                next.retainPendingReceipts()
                 next.room = nil
                 next.delivery = nil
                 next.pending = nil
@@ -1174,7 +1174,7 @@ public struct RoomDetailReducer: MviReducer {
         case .ownerCardCommitted(let cardId, let result, let explicitRoomId, let detailObserved):
             let targetRoomId = explicitRoomId ?? result.room.id
             if !detailObserved, result.room.id == targetRoomId { next.receiveDetail(result.room) }
-            next.settleReceipt(targetRoomId) { $0.settling(cardId: cardId, from: result.room) }
+            next.updateReceipt(targetRoomId) { $0.settling(cardId: cardId, from: result.room) }
             Self.clearCommittingCard(cardId, for: targetRoomId, in: &next.committingCardIdsByRoomId)
             guard next.roomId == targetRoomId else {
                 return ReduceResult(state: next)
@@ -1208,7 +1208,7 @@ public struct RoomDetailReducer: MviReducer {
         case .ownerCardCommitSettledRemotely(let cardId, let settledStatus, let message, let explicitRoomId):
             let targetRoomId = explicitRoomId ?? next.roomId
             if let targetRoomId {
-                next.settleReceipt(targetRoomId) { $0.settling(cardId: cardId, status: settledStatus) }
+                next.updateReceipt(targetRoomId) { $0.settling(cardId: cardId, status: settledStatus) }
                 Self.clearCommittingCard(cardId, for: targetRoomId, in: &next.committingCardIdsByRoomId)
                 if next.roomId != targetRoomId {
                     return ReduceResult(state: next)
@@ -1221,6 +1221,7 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next, effects: effects)
 
         case .ownerCardAlreadySettled(let cardId, let targetRoomId):
+            next.updateReceipt(targetRoomId) { $0.settling(cardId: cardId) }
             Self.clearCommittingCard(cardId, for: targetRoomId, in: &next.committingCardIdsByRoomId)
             guard next.roomId == targetRoomId else {
                 return ReduceResult(state: next)
@@ -1254,13 +1255,14 @@ public struct RoomDetailReducer: MviReducer {
             next.commitStatusBanner = nil
             return ReduceResult(state: next)
 
-        case .observedDetail(let room):
-            next.receiveDetail(room)
+        case .observedDetail(let room, let forDisplay):
+            if forDisplay { next.receiveDetail(room) } else { next.observeMembers(room) }
             return ReduceResult(state: next)
 
         case .observedRooms(let rooms):
-            if next.memberRead != nil || !next.memberSaves.isEmpty {
-                for room in rooms { next.observeMembers(room) }
+            for room in rooms {
+                next.observeMembers(room)
+                next.updateReceipt(room.id) { $0.preservingMembers(from: room) }
             }
             return ReduceResult(state: next)
 
@@ -1287,10 +1289,11 @@ public struct RoomDetailReducer: MviReducer {
             }
             if !detailObserved { next.receiveDetail(incoming) }
             if !live.matchesMemberEdit(incoming) {
+                let displayed = next.displayedResult(incoming)
                 next.room = Self.mergeIncomingRoom(
-                    incoming, into: live, hasMoreMessages: next.hasMoreMessages, nextBeforeSeq: next.nextBeforeSeq
+                    displayed, into: live, hasMoreMessages: next.hasMoreMessages, nextBeforeSeq: next.nextBeforeSeq
                 )
-                next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: incoming)
+                next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: displayed)
                 Self.syncDraft(
                     for: live.id, text: next.composerText, replyTarget: next.replyTarget,
                     attachments: next.attachments, in: &next.draftsByRoomId
@@ -1350,7 +1353,12 @@ public struct RoomDetailReducer: MviReducer {
             let targetRoomId = updatedRoom.id
             guard next.memberSaves[targetRoomId]?.id == request else { return ReduceResult(state: next) }
             let save = next.memberSaves.removeValue(forKey: targetRoomId)
-            guard next.roomId == targetRoomId else { return ReduceResult(state: next) }
+            guard next.roomId == targetRoomId else {
+                if let save, !save.changed, updatedRoom.turnSeq >= (save.source ?? save.opening).turnSeq {
+                    next.receiveDetail(updatedRoom)
+                }
+                return ReduceResult(state: next)
+            }
             next.isUpdatingMembers = false
             let ownsEditor = request == nil || next.memberRead?.id == request
             if ownsEditor {
@@ -1425,6 +1433,12 @@ public struct RoomDetailReducer: MviReducer {
             guard let currentRoomId = next.roomId, event.roomId == currentRoomId else {
                 return ReduceResult(state: next)
             }
+            let prior = next.room
+            switch event {
+            case .roomUpdated, .roomMessage, .roomCompleted, .roomHalted:
+                if let prior { next.room = next.displayedResult(prior) }
+            case .roomProgress, .resync: break
+            }
             if case .roomCompleted(_, let chainId, _, let sequence, _) = event, let room = next.room {
                 if let sequence, sequence < room.turnSeq {
                     return ReduceResult(state: next)
@@ -1434,9 +1448,16 @@ public struct RoomDetailReducer: MviReducer {
                     return ReduceResult(state: next)
                 }
             }
-            let prior = next.room
+            let projected = next.room
             applyRealtimeEvent(event, receivedAt: receivedAt, to: &next)
-            if let room = next.room, prior?.matchesMemberEdit(room) != true {
+            let memberPatch: Bool
+            if case .roomUpdated(let patch) = event {
+                memberPatch = (patch.turnSeq ?? projected?.turnSeq ?? 0) >= (projected?.turnSeq ?? 0) &&
+                    (patch.members != nil || patch.name != nil || patch.mode != nil)
+            } else {
+                memberPatch = false
+            }
+            if let room = next.room, memberPatch || projected?.turnSeq != room.turnSeq {
                 next.receiveDetail(room)
             }
             switch event {
@@ -1483,12 +1504,11 @@ public struct RoomDetailReducer: MviReducer {
             state.room?.replyProgress = nil
         case .roomMessage(_, let chainId, let nextState, let turnSeq, let message):
             if let existing = state.room {
-                state.room = existing.appendingMessage(
-                    message,
-                    state: nextState,
-                    turnSeq: turnSeq,
-                    chainId: chainId
-                )
+                if let turnSeq, turnSeq < existing.turnSeq {
+                    state.room = existing.withMessages(existing.appendingMessage(message).messages)
+                } else {
+                    state.room = existing.appendingMessage(message, state: nextState, turnSeq: turnSeq, chainId: chainId)
+                }
             }
             if message.senderRole == .assistant {
                 state.awaitingReplySince = nil

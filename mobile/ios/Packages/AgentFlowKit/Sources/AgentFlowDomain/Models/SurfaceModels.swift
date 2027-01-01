@@ -2064,9 +2064,10 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         return copying(messages: messages, membership: self, cards: updatedCards)
     }
 
-    func settling(cardId: String, from response: RoomSummary) -> RoomSummary {
-        guard id == response.id, ownerCards.contains(where: { $0.cardId == cardId && !$0.status.isSettled }) else { return self }
-        let settled = response.ownerCards.first { $0.cardId == cardId && $0.status.isSettled }
+    func settling(cardId: String, from response: RoomSummary? = nil) -> RoomSummary {
+        if let response, response.id != id { return self }
+        guard ownerCards.contains(where: { $0.cardId == cardId && !$0.status.isSettled }) else { return self }
+        let settled = response?.ownerCards.first { $0.cardId == cardId && $0.status.isSettled }
         let cards = ownerCards.compactMap { $0.cardId == cardId ? settled : $0 }
         return copying(messages: messages, membership: self, cards: cards)
     }

@@ -106,7 +106,7 @@ class RoomThreadViewModel @Inject constructor(
         loadJob = viewModelScope.launch {
             val revision = deliveryRevision
             val (roomResult, pageResult) = coroutineScope {
-                val observer = detailObserver(roomId)
+                val observer = detailObserver(roomId, coroutineContext[Job])
                 val roomDeferred = async(observer) {
                     roomRepository.openThread(roomId).onSuccess { snapshot ->
                         if (snapshot.context?.let(roomRepository::isCurrentDelivery) != false) {
@@ -631,11 +631,11 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
-    private fun detailObserver(roomId: String): RoomDetailObserver {
+    private fun detailObserver(roomId: String, read: Job? = null): RoomDetailObserver {
         val epoch = connection
         return RoomDetailObserver { incoming ->
             if (connection == epoch && incoming.roomId == roomId) {
-                mutableState.value = RoomThreadReducer.receiveDetail(mutableState.value, incoming)
+                mutableState.value = RoomThreadReducer.receiveDetail(mutableState.value, incoming, read?.isActive != false)
             }
         }
     }
@@ -644,7 +644,7 @@ class RoomThreadViewModel @Inject constructor(
         detail != null && received?.editSource() == detail.editSource()
 
     private suspend fun readRoom(roomId: String): Result<RoomSummary> {
-        val observer = detailObserver(roomId)
+        val observer = detailObserver(roomId, kotlin.coroutines.coroutineContext[Job])
         return withContext(observer) { roomRepository.getRoom(roomId) }.onSuccess(observer.receive)
     }
 

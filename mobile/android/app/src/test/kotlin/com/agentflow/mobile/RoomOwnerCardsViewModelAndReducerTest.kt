@@ -1342,6 +1342,38 @@ class RoomOwnerCardsViewModelAndReducerTest {
     }
 
     @Test
+    fun realtimeMessageKeepsNewMembersAndNextCardWhileCommitWaitsForProgress() {
+        val room1 = RoomSummary(
+            roomId = "r", name = "방", mode = "normal", memberCount = 2, turnSeq = 1,
+            maxHops = 6, chainStatus = "idle", state = "IDLE", members = listOf("bot-a", "bot-b"),
+        )
+        val pending = RoomOwnerCard(cardId = "approval", roomId = room1.roomId)
+        val nextCard = pending.copy(cardId = "next")
+        val raw = room1.copy(turnSeq = 2, members = room1.members + "bot-c", memberCount = 3, ownerCards = listOf(nextCard))
+        val beforeMessage = RoomThreadReducer.receiveDetail(
+            RoomThreadReducer.opening(room1.roomId, room1.copy(ownerCards = listOf(pending))),
+            raw,
+        )
+        val withMessage = RoomThreadReducer.applyRealtime(
+            beforeMessage,
+            DeskRealtimeEvent.RoomMessageReceived(
+                roomId = room1.roomId,
+                turnSeq = raw.turnSeq,
+                message = RoomMessage("latest", room1.roomId, senderRole = "user"),
+                timestampEpochMs = 2_000L,
+            ),
+        )
+        val withResult = RoomThreadReducer.cardCommitSucceeded(
+            withMessage, pending.cardId, RoomCardCommitResult(raw), detailObserved = true,
+        )
+        assertEquals(raw.members, withResult.room?.members)
+        assertEquals(listOf(nextCard), withResult.room?.ownerCards)
+        assertTrue(withResult.room?.messages?.any { it.messageId == "latest" } == true)
+        val canceled = RoomThreadReducer.receiveDetail(withResult, raw.copy(members = room1.members), forDisplay = false)
+        assertEquals(raw.members, RoomThreadReducer.displayDetail(canceled, raw).room?.members)
+    }
+
+    @Test
     fun round3FixesPreserveNewlyTypedDraftAttachmentsAndInFlightFlagsAcrossLoaded() = runTest(mainDispatcher) {
         val sendGate = CompletableDeferred<RoomSendResult>()
         val attNew = ChatAttachmentDraft(
@@ -1521,7 +1553,14 @@ class RoomOwnerCardsViewModelAndReducerTest {
         val fromCache = RoomThreadReducer.switchRoom(movedAway, room1.roomId, room1)
         assertTrue(fromCache.canReplaceMembers(freshEdit, sameTurn))
         assertEquals(sameTurn.members, fromCache.room?.members)
+        val reloaded = RoomThreadReducer.switchRoom(
+            RoomThreadReducer.updateSucceeded(away, sameTurn),
+            room1.roomId,
+            sameTurn,
+        )
+        assertEquals(sameTurn.members, reloaded.room?.members)
         val back = RoomThreadReducer.switchRoom(listed, room1.roomId, sameTurn)
+        assertEquals(sameTurn.members, back.room?.members)
         val awayAgain = RoomThreadReducer.switchRoom(back, "room-2")
         assertFalse(awayAgain.canReplaceMembers(edit, room1))
         val moved = RoomThreadReducer.loaded(reopened, otherDevice)

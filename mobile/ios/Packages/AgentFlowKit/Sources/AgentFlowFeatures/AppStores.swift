@@ -145,8 +145,20 @@ final class RoomReadOrder {
         receivedUsage = ticket
     }
 
-    func observe(_ incoming: RoomSummary) {
-        store?.send(.observedDetail(incoming))
+    func observe(_ incoming: RoomSummary, from effect: RoomDetailEffect, ticket: Ticket) {
+        guard let store else { return }
+        let display: Bool
+        switch effect {
+        case .fetchRoom(let id):
+            display = acceptsDetail(ticket) && id == incoming.id && store.state.roomId == id
+        case .fetchMembers(let id, let request):
+            display = id == incoming.id && store.state.memberRead?.id == request
+        case .fetchCompletedUsage:
+            display = acceptsUsage(ticket) && store.state.acceptsCompletedUsage(incoming)
+        default:
+            display = true
+        }
+        store.send(.observedDetail(incoming, forDisplay: display))
     }
 
     func listAfterDetail(_ incoming: RoomSummary, atReceipt: RoomSummary?, current: RoomSummary?) -> RoomSummary? {
@@ -179,7 +191,9 @@ final class RoomReadOrder {
             resolved = completed
         }
         let projected = store?.state.displayedResult(resolved) ?? resolved
-        if let live, live.turnSeq > incoming.turnSeq, live.turnSeq == projected.turnSeq { return live }
+        if let live, live.turnSeq > incoming.turnSeq, live.turnSeq == projected.turnSeq {
+            return store?.state.displayedResult(live.withMessages(incoming.messages))
+        }
         return projected
     }
 }
@@ -978,7 +992,7 @@ public final class AppStores {
                             starterPrompt: starterPrompt
                         )
                         guard scope.isCurrent, botConnectionIsCurrent() else { return }
-                        roomReads.observe(room)
+                        roomReads.store?.send(.observedDetail(room))
                         dispatch(.roomCreated(room))
                     } catch {
                         notifyIfUnauthorized(error)
@@ -1001,13 +1015,14 @@ public final class AppStores {
                 if let latest = botsStore.state.rooms.first(where: { $0.id == room.id }), latest.turnSeq > room.turnSeq { return }
                 botsStore.send(.roomUpserted(room))
             }
+            let read = roomReads.start(effect)
             var receivedDetail: RoomSummary?
             var listedAtReceipt: RoomSummary?
             let observeDetail: @MainActor @Sendable (RoomSummary) -> Void = { incoming in
                 guard scope.isCurrent, connection == selfRoomConnection.current else { return }
                 receivedDetail = incoming
                 listedAtReceipt = botsStore.state.rooms.first { $0.id == incoming.id }
-                roomReads.observe(incoming)
+                roomReads.observe(incoming, from: effect, ticket: read)
             }
             @MainActor func updateActionRoom(_ room: RoomSummary) {
                 guard receivedDetail?.id == room.id else {
@@ -1019,7 +1034,6 @@ public final class AppStores {
                     updateRoomList(listed)
                 }
             }
-            let read = roomReads.start(effect)
             Task {
                 guard scope.isCurrent, connection == selfRoomConnection.current else {
                     if case let .requestExecution(context, id, request, _) = effect {
