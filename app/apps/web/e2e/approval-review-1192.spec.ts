@@ -3,7 +3,6 @@ import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { readComposerValue } from "./support/composer";
 import { makeTempRepo, startE2eServer } from "./support/server";
-import { openSidebarActions } from "./support/sidebar-actions";
 
 function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   mkdirSync(binDir, { recursive: true });
@@ -129,11 +128,13 @@ async function switchProductTheme(
     document.documentElement.classList.contains("dark"),
   );
   if ((target === "dark" && !isDarkNow) || (target === "light" && isDarkNow)) {
-    const toggleBtn = (await openSidebarActions(widePage))
-      .getByRole("button", { name: /^(라이트 테마|다크 테마|Light theme|Dark theme)$/i })
-      .first();
-    await expect(toggleBtn).toBeVisible({ timeout: 10_000 });
-    await toggleBtn.click();
+    const more = widePage.getByRole("button", { name: /^(추가 작업|More actions)$/ });
+    await expect(async () => {
+      if (!(await more.isVisible())) await widePage.getByTestId("sidebar-tools-btn").click();
+      await more.click({ timeout: 2_000 });
+      await widePage.getByLabel(/^(라이트|다크) 테마$/).click({ timeout: 2_000 });
+    }).toPass({ timeout: 20_000 });
+    await widePage.keyboard.press("Escape");
   }
   await expect
     .poll(() => widePage.evaluate(() => document.documentElement.classList.contains("dark")), {
@@ -345,7 +346,7 @@ async function measureLatestVisibleAndSettled(
   return { latestVisibleState, pill, bottomSettledState, hitTargets };
 }
 
-test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB insert), Edit blocked (actionHash != version) + 320px real touch toggle/revision/deny, Bash approve 1x execution, scroll-to-end pill hidden while the card is on screen", async ({
+test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB insert), Edit approvable on the server action hash + 320px real touch toggle/revision/deny, Bash approve 1x execution, scroll-to-end pill hidden while the card is on screen", async ({
   browser,
 }) => {
   test.setTimeout(150_000);
@@ -361,6 +362,7 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
       return {
         ...env,
         PATH: `${binDir}${delimiter}${env.PATH ?? "/usr/bin:/bin"}`,
+        AFDESK_ISOLATED_BIN_DIR: binDir,
       };
     },
   });
@@ -373,6 +375,13 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
   };
 
   try {
+    const setup = await (
+      await fetch(`${server.url}/api/setup/status`, { headers: authHeaders })
+    ).json();
+    expect(
+      setup.checks.find((entry: { id: string }) => entry.id === "claude")?.executablePath,
+    ).toContain("/stub-bin/claude");
+
     expect(
       (
         await fetch(`${server.url}/api/setup/complete`, {
@@ -580,8 +589,8 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     await applyRootFont(narrowPage, 24);
     await expect(narrowEditCard.getByTestId("approval-provenance-meta")).toBeVisible();
     await expect(narrowEditCard.getByTestId("approval-scope-mismatch-notice")).toBeVisible();
-    await expect(narrowEditCard.getByTestId("approval-blocked-reason")).toBeVisible();
-    await expect(narrowEditCard.getByTestId("approval-allow-once-btn")).toBeDisabled();
+    await expect(narrowEditCard.getByTestId("approval-blocked-reason")).toHaveCount(0);
+    await expect(narrowEditCard.getByTestId("approval-allow-once-btn")).toBeEnabled();
 
     await narrowEditCard
       .getByTestId("approval-file-toggle-docs/approval-guide.md")
@@ -594,6 +603,8 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     const composer = narrowPage.locator(".message-box .message-body");
     const original = "    원본 들여쓰기  \n마지막 줄  \n\n";
     await composer.fill(original);
+    const typed = await readComposerValue(composer);
+    expect(typed.startsWith(original)).toBe(true);
     await narrowPage
       .locator(".message-box input[type=file]")
       .first()
@@ -612,7 +623,7 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     const narrowComposerDraft = await readComposerValue(composer);
     await expect(narrowPage.locator(".message-box").getByText("수정전.txt")).toBeVisible();
     expect(narrowComposerDraft).toBe(
-      `${original}[수정 요청 · ${editRec.requestId}] 문서 범위만 먼저 반영해 주세요`,
+      `${typed}[수정 요청 · ${editRec.requestId}] 문서 범위만 먼저 반영해 주세요`,
     );
     const editStillPendingAfterRevision = (
       await fetchToolApprovals(server.url, authHeaders, sessionId)

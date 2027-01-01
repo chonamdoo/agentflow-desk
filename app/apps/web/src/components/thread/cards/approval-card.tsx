@@ -413,6 +413,7 @@ function ActionApprovalCard({
 
         <ToolApprovalArguments
           args={toolArgs}
+          expanded={evidence.hasUnusedArguments}
           sessionId={sessionId}
           hasRouter={Boolean(router)}
           onOpenDetail={onOpenDetail}
@@ -557,8 +558,17 @@ function ActionApprovalCard({
                 {item.command}
               </pre>
             ) : null}
+            {evidence.files.length > 0 ? (
+              <div
+                data-testid="approval-confirm-file-evidence"
+                className="scroll-thin max-h-48 min-w-0 max-w-full overflow-auto sm:max-h-80"
+              >
+                <ApprovalFileEvidenceList files={evidence.files} initiallyExpanded />
+              </div>
+            ) : null}
             <ToolApprovalArguments
               args={toolArgs}
+              expanded={evidence.hasUnusedArguments}
               sessionId={sessionId}
               hasRouter={Boolean(router)}
               onOpenDetail={onOpenDetail}
@@ -637,6 +647,10 @@ const CORE_ARG_KEYS = new Set([
   "path",
   "target_file",
   "target_path",
+  "notebook_path",
+  "cell_id",
+  "edit_mode",
+  "replace_all",
   "cwd",
 ]);
 
@@ -697,12 +711,14 @@ function inspectToolArguments(item: ItemOf<"approval_request">): ToolArgumentsIn
 
 function ToolApprovalArguments({
   args,
+  expanded,
   sessionId,
   hasRouter,
   onOpenDetail,
   t,
 }: {
   readonly args: ToolArgumentsInspection;
+  readonly expanded: boolean;
   readonly sessionId: string;
   readonly hasRouter: boolean;
   readonly onOpenDetail?: () => void;
@@ -768,6 +784,11 @@ function ToolApprovalArguments({
       <div className="text-3xs font-semibold text-[var(--fg3,var(--muted-foreground))]">
         {t("approval.argsLabel")}
       </div>
+      {expanded ? (
+        <p data-testid="approval-args-unused-notice" className="text-2xs text-[var(--needs)]">
+          {t("approval.argsUnusedNotice")}
+        </p>
+      ) : null}
       {args.collapsible && args.summary.length > 0 ? (
         <dl
           data-testid="approval-args-summary"
@@ -790,7 +811,7 @@ function ToolApprovalArguments({
         </pre>
       ) : null}
       {args.collapsible ? (
-        <details className="min-w-0 max-w-full">
+        <details open={expanded} className="min-w-0 max-w-full">
           <summary className="cursor-pointer text-2xs font-medium text-[var(--fg3,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]">
             {t("approval.argsShowAll")}
           </summary>
