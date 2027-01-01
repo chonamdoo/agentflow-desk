@@ -3,10 +3,14 @@ package com.agentflow.mobile.e2e
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import com.agentflow.mobile.R
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
@@ -27,6 +31,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -115,6 +120,7 @@ class NaraChatInboxServerTest : WiringServerCase() {
         var wentBack = 0
         var retries = 0
         var showSession by mutableStateOf(true)
+        var fetchError by mutableStateOf<SessionDetailFetchException?>(null)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 if (showSession) {
@@ -123,9 +129,9 @@ class NaraChatInboxServerTest : WiringServerCase() {
                             sessionId = liveSession.sessionId,
                             projectName = owningProject.name,
                             session = liveSession,
-                            errorMessage = missingError?.message,
-                            errorHttpStatus = missingError?.httpStatus,
-                            errorCode = missingError?.errorCode,
+                            errorMessage = fetchError?.message,
+                            errorHttpStatus = fetchError?.httpStatus,
+                            errorCode = fetchError?.errorCode,
                             queuedMessages = loadedAfterCancel.queuedMessages,
                         ),
                         scope = MobileScope.MOBILE_STANDARD.wire,
@@ -154,6 +160,24 @@ class NaraChatInboxServerTest : WiringServerCase() {
                 }
             }
         }
+        val app = RuntimeEnvironment.getApplication()
+        val disclosure = compose.onNodeWithText(app.getString(R.string.voice_processing_location_android))
+        val cancel = compose.onNodeWithText(app.getString(android.R.string.cancel))
+        disclosure.assertDoesNotExist()
+        compose.onNodeWithTag("composer-voice-trigger").assertIsDisplayed().performClick()
+        disclosure.assertIsDisplayed()
+        cancel.performClick()
+        disclosure.assertDoesNotExist()
+        compose.onNodeWithTag("composer-plus-button").performClick()
+        compose.onNodeWithTag("composer-voice-processing-location").assertIsDisplayed()
+        compose.onNodeWithTag("composer-voice-mic").assertIsDisplayed().assertIsEnabled()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithTag("composer-voice-processing-location").assertDoesNotExist()
+        disclosure.assertIsDisplayed()
+        compose.onNodeWithText(app.getString(R.string.voice_start)).assertIsDisplayed()
+        cancel.performClick()
+        disclosure.assertDoesNotExist()
+        compose.runOnIdle { fetchError = missingError }
         compose.onNodeWithTag("nara-inaccessible-session-note").assertIsDisplayed()
         compose.onNodeWithText(NaraStoppedWorkCopy.INACCESSIBLE_TITLE).assertIsDisplayed()
         compose.onNodeWithText("다시 확인").performClick()

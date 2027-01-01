@@ -8,14 +8,17 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use af_desk_db::models::serialize_session_record_value;
-use af_desk_db::{DeskDb, SessionRecord, read_provider_allowlist};
+use af_desk_db::write_usage::{RecordTurnUsageInput, record_turn_usage_on_conn};
+use af_desk_db::{DeskDb, SessionRecord, UsageInitiatorKind, read_provider_allowlist};
 use af_redact::redact_sensitive_text_untruncated;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub use crate::bot_chat_runner::resolve_account_runtime_env;
+use crate::cli_turn_types::{CliUsageSnapshot, UsageSnapshotSink};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::http_primitives::run_db;
 use crate::providers::contract::{
     ContractFeature, ProviderContractAction, ProviderContractRejection,
     evaluate_provider_contract_action,
@@ -107,6 +110,16 @@ impl UtilityJob {
             Self::SessionTitles => "sessionTitles",
             Self::NoticeSummaries => "noticeSummaries",
             Self::HandoffSummaries => "handoffSummaries",
+        }
+    }
+
+    pub(crate) const fn ledger_turn_kind(self) -> &'static str {
+        match self {
+            Self::Followups => "utility:followups",
+            Self::ReadAloudSummary => "utility:read_aloud_summary",
+            Self::SessionTitles => "utility:session_title",
+            Self::NoticeSummaries => "utility:notice_summary",
+            Self::HandoffSummaries => "utility:handoff_summary",
         }
     }
 
@@ -465,6 +478,13 @@ pub(crate) fn resolve_utility_route(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UtilityUsageContext {
+    pub session_id: Option<String>,
+    pub project_id: Option<String>,
+    pub dedup_key: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct UtilityModelRequest {
     pub job: UtilityJob,
@@ -472,6 +492,176 @@ pub struct UtilityModelRequest {
     pub allow_tools: bool,
     pub max_output_chars: usize,
     pub timeout_ms: u64,
+    pub usage_context: Option<UtilityUsageContext>,
+}
+
+pub enum AuxiliaryUsageOutcome<'a> {
+    Completed(Option<&'a CliUsageSnapshot>),
+    Failed {
+        usage: Option<&'a CliUsageSnapshot>,
+        error_text: Option<&'a str>,
+    },
+    TimedOut {
+        usage: Option<&'a CliUsageSnapshot>,
+        error_text: Option<&'a str>,
+    },
+    Cancelled {
+        usage: Option<&'a CliUsageSnapshot>,
+        error_text: Option<&'a str>,
+    },
+}
+
+impl<'a> AuxiliaryUsageOutcome<'a> {
+    fn snapshot(&self) -> Option<&'a CliUsageSnapshot> {
+        match self {
+            Self::Completed(s) => *s,
+            Self::Failed { usage, .. }
+            | Self::TimedOut { usage, .. }
+            | Self::Cancelled { usage, .. } => *usage,
+        }
+    }
+
+    fn error_text(&self) -> Option<&'a str> {
+        match self {
+            Self::Completed(_) => None,
+            Self::Failed { error_text, .. }
+            | Self::TimedOut { error_text, .. }
+            | Self::Cancelled { error_text, .. } => *error_text,
+        }
+    }
+
+    fn as_log_label(&self) -> &'static str {
+        match self {
+            Self::Completed(_) => "completed",
+            Self::Failed { .. } => "failed",
+            Self::TimedOut { .. } => "timed_out",
+            Self::Cancelled { .. } => "cancelled",
+        }
+    }
+}
+
+pub struct AuxiliaryUsageRecord<'a> {
+    pub session_id: Option<&'a str>,
+    pub thread_id: &'a str,
+    pub turn_id: String,
+    pub project_id: Option<&'a str>,
+    pub provider: &'a str,
+    pub account_id: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub turn_kind: &'static str,
+    pub initiator_kind: Option<UsageInitiatorKind>,
+    pub started_at: i64,
+    pub outcome: AuxiliaryUsageOutcome<'a>,
+}
+
+pub async fn record_auxiliary_usage_best_effort(
+    db: &Arc<DeskDb>,
+    record: AuxiliaryUsageRecord<'_>,
+) {
+    if let Some(raw_err) = record.outcome.error_text() {
+        let redacted = redact_sensitive_text_untruncated(raw_err);
+        eprintln!(
+            "Auxiliary model call {} ended with {}: {redacted}",
+            record.turn_kind,
+            record.outcome.as_log_label()
+        );
+    }
+    let snapshot = record.outcome.snapshot();
+    let provider = af_desk_db::write_usage::normalize_ledger_provider(record.provider);
+    let account_id = record
+        .account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("default:{provider}"));
+    let model = snapshot
+        .and_then(|s| s.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| record.model.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("default")
+        .to_string();
+    let real_session_id = record
+        .session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let ledger_session_id = real_session_id
+        .clone()
+        .unwrap_or_else(|| record.turn_kind.to_string());
+    let thread_id = record.thread_id.to_string();
+    let turn_id = record.turn_id;
+    let project_id_hint = record
+        .project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let initiator_hint = record.initiator_kind;
+    let turn_kind = record.turn_kind;
+    let started_at = record.started_at;
+    let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens) =
+        match snapshot {
+            Some(s) => (
+                s.input_tokens,
+                s.output_tokens,
+                s.cache_read_tokens,
+                s.cache_write_tokens,
+                s.reasoning_tokens,
+            ),
+            None => (0, 0, 0, 0, 0),
+        };
+    let reported_cost_usd = snapshot.and_then(|s| s.reported_cost_usd);
+    let api_request_count = snapshot.and_then(CliUsageSnapshot::api_request_count);
+    let cache_write_5m_tokens = snapshot.and_then(CliUsageSnapshot::cache_write_5m_tokens);
+    let cache_write_1h_tokens = snapshot.and_then(CliUsageSnapshot::cache_write_1h_tokens);
+    let usage_observed = snapshot.is_some_and(|s| s.usage_observed);
+    let res = run_db(db, move |d| {
+        let attr = match real_session_id.as_deref() {
+            Some(sid) => d.session_usage_attribution(sid).ok().flatten(),
+            None => None,
+        };
+        let project_id =
+            project_id_hint.or_else(|| attr.as_ref().and_then(|a| a.project_id.clone()));
+        let initiator_kind = initiator_hint
+            .or_else(|| attr.as_ref().map(|a| a.initiator_kind))
+            .unwrap_or(UsageInitiatorKind::Unknown);
+        let input = RecordTurnUsageInput {
+            session_id: ledger_session_id,
+            turn_id,
+            thread_id,
+            project_id,
+            provider,
+            account_id: Some(account_id),
+            model,
+            role: "agent".to_string(),
+            source: "utility".to_string(),
+            automation_id: None,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+            reported_cost_usd,
+            ts: None,
+            turn_kind: Some(turn_kind.to_string()),
+            api_request_count,
+            last_context_tokens: None,
+            cache_write_5m_tokens,
+            cache_write_1h_tokens,
+            idle_gap_ms: None,
+            prefix_sha256: None,
+            peak_context_tokens: None,
+            started_at: Some(started_at),
+            usage_observed,
+            initiator_kind,
+        };
+        d.with_write_tx(|tx| record_turn_usage_on_conn(tx, &input))
+    })
+    .await;
+    if let Err(err) = res {
+        let redacted = redact_sensitive_text_untruncated(&err.to_string());
+        eprintln!("Failed to persist auxiliary usage ({turn_kind}): {redacted}");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +674,10 @@ pub type UtilityModelFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, UtilityModelError>> + Send + 'a>>;
 
 pub trait UtilityModelExecutor: Send + Sync {
+    fn enforces_own_timeout(&self) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         provider: &'a str,
@@ -523,6 +717,10 @@ pub fn make_utility_executor(
 }
 
 impl UtilityModelExecutor for HostUtilityModelExecutor {
+    fn enforces_own_timeout(&self) -> bool {
+        true
+    }
+
     fn execute<'a>(
         &'a self,
         provider_id: &'a str,
@@ -530,6 +728,8 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
         request: &'a UtilityModelRequest,
     ) -> UtilityModelFuture<'a> {
         Box::pin(async move {
+            let outer_budget = request.timeout_ms.clamp(100, DEFAULT_UTILITY_TIMEOUT_MS);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(outer_budget);
             if request.allow_tools {
                 return Err(UtilityModelError::Failed(
                     "utility_tools_forbidden".to_string(),
@@ -644,22 +844,38 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                 return Err(UtilityModelError::Failed("estop_active".to_string()));
             }
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
             let disabled_providers =
                 af_desk_db::settings::disabled_providers_from_settings(&settings);
             let mut handles = TurnHandles {
                 provider_label: provider.id(),
                 disabled_providers: &disabled_providers,
                 heartbeat_interval: state.progress_heartbeat_interval(),
-                usage_sink: None,
+                usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
                 activity_sink: None,
                 launch_gate: None,
                 cancel_rx: Some(cancel_rx),
             };
-            let outer_budget = request.timeout_ms.clamp(100, DEFAULT_UTILITY_TIMEOUT_MS);
-            let inner_timeout_ms = outer_budget.saturating_sub(500).max(50);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let inner_timeout = remaining.saturating_sub(Duration::from_millis(500));
+            if inner_timeout.is_zero() {
+                return Err(UtilityModelError::Timeout);
+            }
             let watch = OneShotTextWatch::attach(provider, &mut transport, &mut handles);
             let evidence = watch.evidence();
+            let started_at = chrono::Utc::now().timestamp_millis();
+            let usage_ctx = request.usage_context.as_ref();
+            let turn_kind = request.job.ledger_turn_kind();
+            let thread_id = format!("utility:{}", request.job.as_key());
+            let turn_id = match usage_ctx.and_then(|c| c.dedup_key.as_deref()) {
+                Some(key) if !key.trim().is_empty() => format!(
+                    "{turn_kind}:{}:{}",
+                    digest_hex(key),
+                    af_desk_db::write::new_uuid()
+                ),
+                _ => format!("{turn_kind}:{}", af_desk_db::write::new_uuid()),
+            };
             let mut turn_fut = std::pin::pin!(watch.run(run_turn_with_evidence(
                 &cli,
                 &transport,
@@ -672,21 +888,112 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                 _ = estop_rx.changed() => {
                     let _ = cancel_tx.send(());
                     let _ = tokio::time::timeout(Duration::from_millis(300), &mut turn_fut).await;
+                    let snap = usage_sink.lock().ok().and_then(|g| g.clone());
+                    record_auxiliary_usage_best_effort(
+                        &self.db,
+                        AuxiliaryUsageRecord {
+                            session_id: usage_ctx.and_then(|c| c.session_id.as_deref()),
+                            thread_id: &thread_id,
+                            turn_id,
+                            project_id: usage_ctx.and_then(|c| c.project_id.as_deref()),
+                            provider: provider.id(),
+                            account_id: None,
+                            model: resolved_model.as_deref(),
+                            turn_kind,
+                            initiator_kind: None,
+                            started_at,
+                            outcome: AuxiliaryUsageOutcome::Cancelled {
+                                usage: snap.as_ref(),
+                                error_text: Some("estop_active"),
+                            },
+                        },
+                    )
+                    .await;
                     return Err(UtilityModelError::Failed("estop_active".to_string()));
                 }
-                res = tokio::time::timeout(Duration::from_millis(inner_timeout_ms), &mut turn_fut) => {
+                res = tokio::time::timeout(inner_timeout, &mut turn_fut) => {
                     match res {
                         Err(_) => {
                             let _ = cancel_tx.send(());
                             let _ = tokio::time::timeout(Duration::from_millis(300), &mut turn_fut).await;
+                            let snap = usage_sink.lock().ok().and_then(|g| g.clone());
+                            record_auxiliary_usage_best_effort(
+                                &self.db,
+                                AuxiliaryUsageRecord {
+                                    session_id: usage_ctx.and_then(|c| c.session_id.as_deref()),
+                                    thread_id: &thread_id,
+                                    turn_id,
+                                    project_id: usage_ctx.and_then(|c| c.project_id.as_deref()),
+                                    provider: provider.id(),
+                                    account_id: None,
+                                    model: resolved_model.as_deref(),
+                                    turn_kind,
+                                    initiator_kind: None,
+                                    started_at,
+                                    outcome: AuxiliaryUsageOutcome::TimedOut {
+                                        usage: snap.as_ref(),
+                                        error_text: Some("timeout"),
+                                    },
+                                },
+                            )
+                            .await;
                             return Err(UtilityModelError::Timeout);
                         }
-                        Ok(inner) => inner.map_err(|_| {
-                            UtilityModelError::Failed("provider_turn_failed".to_string())
-                        })?,
+                        Ok(Ok(ok_out)) => ok_out,
+                        Ok(Err(err)) => {
+                            let snap = err
+                                .usage
+                                .as_deref()
+                                .cloned()
+                                .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+                            record_auxiliary_usage_best_effort(
+                                &self.db,
+                                AuxiliaryUsageRecord {
+                                    session_id: usage_ctx.and_then(|c| c.session_id.as_deref()),
+                                    thread_id: &thread_id,
+                                    turn_id,
+                                    project_id: usage_ctx.and_then(|c| c.project_id.as_deref()),
+                                    provider: provider.id(),
+                                    account_id: None,
+                                    model: resolved_model.as_deref(),
+                                    turn_kind,
+                                    initiator_kind: None,
+                                    started_at,
+                                    outcome: AuxiliaryUsageOutcome::Failed {
+                                        usage: snap.as_ref(),
+                                        error_text: Some(&err.message),
+                                    },
+                                },
+                            )
+                            .await;
+                            return Err(UtilityModelError::Failed(
+                                "provider_turn_failed".to_string(),
+                            ));
+                        }
                     }
                 }
             };
+            let snap = out
+                .usage
+                .clone()
+                .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+            record_auxiliary_usage_best_effort(
+                &self.db,
+                AuxiliaryUsageRecord {
+                    session_id: usage_ctx.and_then(|c| c.session_id.as_deref()),
+                    thread_id: &thread_id,
+                    turn_id,
+                    project_id: usage_ctx.and_then(|c| c.project_id.as_deref()),
+                    provider: provider.id(),
+                    account_id: None,
+                    model: resolved_model.as_deref(),
+                    turn_kind,
+                    initiator_kind: None,
+                    started_at,
+                    outcome: AuxiliaryUsageOutcome::Completed(snap.as_ref()),
+                },
+            )
+            .await;
             Ok(out.parsed.text)
         })
     }
@@ -805,9 +1112,19 @@ pub(crate) async fn execute_utility_job(
                 allow_tools: false,
                 max_output_chars,
                 timeout_ms,
+                usage_context: Some(UtilityUsageContext {
+                    session_id: caller.session_id.clone(),
+                    project_id: caller.project_id.clone(),
+                    dedup_key: Some(caller.dedup_key.clone()),
+                }),
+            };
+            let outer_timeout = if exec.enforces_own_timeout() {
+                Duration::from_millis(timeout_ms.saturating_add(1_500))
+            } else {
+                Duration::from_millis(timeout_ms)
             };
             let outcome = tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
+                outer_timeout,
                 exec.execute(&provider, model.as_deref(), &req),
             )
             .await;
@@ -2012,5 +2329,438 @@ mod tests {
 
         release_followups.notify_one();
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    fn write_fake_cli(dir: &std::path::Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, script).expect("write fake cli");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    #[tokio::test]
+    async fn host_utility_executor_records_usage_for_four_providers_and_preserves_context() {
+        let root = std::env::temp_dir().join(format!("af-util-usage-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        std::fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_string(&json!({
+                "providers": {
+                    "agyReadOnlySandbox": true,
+                    "allowlist": [
+                        { "provider": "claude", "model": "test-model" },
+                        { "provider": "codex", "model": "test-model" },
+                        { "provider": "agy", "model": "test-model" },
+                        { "provider": "grok", "model": "test-model" }
+                    ]
+                }
+            }))
+            .expect("serialize settings"),
+        )
+        .expect("settings");
+
+        let claude_script = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"c-t1"}'
+printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5","content":[{"type":"text","text":"Title Claude"}],"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}'
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"c-t1","result":"Title Claude","usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}'
+"#;
+        let codex_script = r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"thread.started","thread_id":"x-t1"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Title Codex"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":25,"cached_input_tokens":5,"output_tokens":9}}'
+"#;
+        let agy_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) result='{"protocolVersion":1}' ;;
+    *'"method":"session/new"'*) result='{"sessionId":"a1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]},"configOptions":[{"id":"thought_level","type":"select","currentValue":"high","options":[{"value":"low"},{"value":"high"}]}]}' ;;
+    *'"method":"session/set_config_option"'*) result='{"configOptions":[]}' ;;
+    *'"method":"session/set_mode"'*) result='{"modeId":"plan"}' ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"a1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Title Agy"}}}}'
+      result='{"stopReason":"end_turn","usage":{"inputTokens":31,"outputTokens":13,"thoughtTokens":4,"cachedReadTokens":6,"cachedWriteTokens":2}}' ;;
+    *'"method"'*) result='{}' ;;
+    *) continue ;;
+  esac
+  [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        let grok_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) result='{"protocolVersion":1}' ;;
+    *'"method":"session/new"'*) result='{"sessionId":"g1"}' ;;
+    *'"method":"_x.ai/hooks/list"'*) result='{"result":{"hooks":[{"name":"plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}]}}' ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"g1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Title Grok"}}}}'
+      result='{"stopReason":"end_turn","_meta":{"promptId":"p1","totalTokens":56,"usage":{"inputTokens":45,"outputTokens":11,"cachedReadTokens":5,"cacheCreationTokens":3,"reasoningTokens":2}}}' ;;
+    *'"method"'*) result='{}' ;;
+    *) continue ;;
+  esac
+  [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        let cases: [(&str, &str, [i64; 5]); 4] = [
+            ("claude", claude_script, [11, 7, 3, 2, 0]),
+            ("codex", codex_script, [20, 9, 5, 0, 0]),
+            ("agy", agy_script, [31, 13, 6, 2, 4]),
+            ("grok", grok_script, [40, 11, 5, 3, 2]),
+        ];
+        let secret_marker = "SECRET_PROMPT_BODY_SHOULD_NOT_PERSIST";
+        let migrations = af_desk_db::test_support::migrations_dir();
+        for (provider, script, [exp_in, exp_out, exp_cr, exp_cw, exp_reas]) in cases {
+            let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("mem db"));
+            let (sess, _) = db
+                .create_session(
+                    &json!({ "provider": provider, "startedBy": { "kind": "user" } }),
+                    UsageInitiatorKind::Owner,
+                )
+                .expect("create sess");
+            db.with_write_tx(|tx| {
+                record_turn_usage_on_conn(
+                    tx,
+                    &RecordTurnUsageInput {
+                        session_id: sess.id.clone(),
+                        turn_id: "conv-1".to_string(),
+                        thread_id: "thread-conv".to_string(),
+                        project_id: None,
+                        provider: provider.to_string(),
+                        account_id: None,
+                        model: "conv-model".to_string(),
+                        role: "agent".to_string(),
+                        source: "user".to_string(),
+                        input_tokens: 100,
+                        output_tokens: 50,
+                        last_context_tokens: Some(42_000),
+                        peak_context_tokens: Some(50_000),
+                        usage_observed: true,
+                        initiator_kind: UsageInitiatorKind::Owner,
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("seed conv usage");
+            let state = Arc::new(SessionRuntimeState::new(Arc::new(
+                crate::runtime_state::BotRuntimeState::new(Arc::new(
+                    crate::runtime_state::ExecEnvState::default(),
+                )),
+            )));
+            let fake_bin = write_fake_cli(&root, &format!("fake-{provider}"), script);
+            *state.env.test_provider_bin.lock().expect("lock") = Some(fake_bin);
+            let exec = HostUtilityModelExecutor::new(
+                Arc::clone(&db),
+                Arc::clone(&state),
+                data_dir.clone(),
+            );
+            let req = UtilityModelRequest {
+                job: UtilityJob::SessionTitles,
+                prompt: format!("{secret_marker} for {provider}"),
+                allow_tools: false,
+                max_output_chars: 120,
+                timeout_ms: 8_000,
+                usage_context: Some(UtilityUsageContext {
+                    session_id: Some(sess.id.clone()),
+                    project_id: None,
+                    dedup_key: Some(format!("dedup-{provider}")),
+                }),
+            };
+            let title = exec
+                .execute(provider, Some("test-model"), &req)
+                .await
+                .unwrap_or_else(|e| panic!("{provider} failed: {e:?}"));
+            assert!(title.contains("Title"), "{provider} title={title}");
+
+            let (src, tk, inp, outp, cr, cw, reas, lctx, pctx, obs, turn_id): (
+                String,
+                String,
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+                Option<i64>,
+                i64,
+                String,
+            ) = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT source, turn_kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, last_context_tokens, peak_context_tokens, tokens_observed, turn_id
+                         FROM usage_ledger WHERE session_id = ?1 AND turn_id != 'conv-1'",
+                        [sess.id.as_str()],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                                r.get(9)?,
+                                r.get(10)?,
+                            ))
+                        },
+                    )?)
+                })
+                .expect("utility row");
+            assert_eq!(src, "utility", "{provider}");
+            assert_eq!(tk, "utility:session_title", "{provider}");
+            assert_eq!(
+                [inp, outp, cr, cw, reas],
+                [exp_in, exp_out, exp_cr, exp_cw, exp_reas],
+                "{provider}"
+            );
+            assert_eq!(lctx, 0, "{provider}");
+            assert_eq!(pctx, None, "{provider}");
+            assert_eq!(obs, 1, "{provider}");
+            assert!(!turn_id.contains(secret_marker), "{provider}");
+
+            let latest = db
+                .latest_session_usage_metrics(&sess.id, None)
+                .expect("latest metrics")
+                .expect("present");
+            assert_eq!(latest.last_context_tokens, 42_000, "{provider}");
+            assert_eq!(latest.peak_context_tokens, 50_000, "{provider}");
+            assert_eq!(latest.input_tokens, 100, "{provider}");
+            assert_eq!(
+                db.latest_session_usage_model(&sess.id, None)
+                    .expect("latest model")
+                    .as_deref(),
+                Some("conv-model"),
+                "{provider}"
+            );
+            let summary = db
+                .usage_session_in_range_for_conversation(&sess.id, None, None, None, 0)
+                .expect("session summary");
+            assert_eq!(summary.totals.turns, 2, "{provider}");
+            assert_eq!(summary.totals.input_tokens, 100 + exp_in, "{provider}");
+            assert_eq!(summary.totals.output_tokens, 50 + exp_out, "{provider}");
+            assert_eq!(
+                summary.latest_turn_context_tokens,
+                Some(42_000),
+                "{provider}"
+            );
+            assert_eq!(
+                summary.context_usage.as_ref().and_then(|c| c.used_tokens),
+                Some(42_000),
+                "{provider}"
+            );
+        }
+
+        let db_fail = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("mem db"));
+        let state_fail = Arc::new(SessionRuntimeState::new(Arc::new(
+            crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            )),
+        )));
+        let fail_partial = r#"#!/bin/sh
+printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5","content":[{"type":"text","text":"half"}],"usage":{"input_tokens":17,"output_tokens":3}}}'
+echo "boom sk-proj-SECRET_KEY_1234567890" >&2
+exit 1
+"#;
+        *state_fail.env.test_provider_bin.lock().expect("lock") =
+            Some(write_fake_cli(&root, "fake-fail-partial", fail_partial));
+        let exec_fail = HostUtilityModelExecutor::new(
+            Arc::clone(&db_fail),
+            Arc::clone(&state_fail),
+            data_dir.clone(),
+        );
+        let err = exec_fail
+            .execute(
+                "claude",
+                Some("test-model"),
+                &UtilityModelRequest {
+                    job: UtilityJob::NoticeSummaries,
+                    prompt: "summarize".to_string(),
+                    allow_tools: false,
+                    max_output_chars: 120,
+                    timeout_ms: 8_000,
+                    usage_context: Some(UtilityUsageContext {
+                        session_id: None,
+                        project_id: None,
+                        dedup_key: Some("fail-partial".to_string()),
+                    }),
+                },
+            )
+            .await;
+        assert!(matches!(err, Err(UtilityModelError::Failed(_))));
+        let (f_in, f_out, f_obs): (i64, i64, i64) = db_fail
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens, tokens_observed FROM usage_ledger WHERE turn_kind = 'utility:notice_summary'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("partial fail row");
+        assert_eq!((f_in, f_out, f_obs), (17, 3, 1));
+
+        let fail_unknown = r#"#!/bin/sh
+exit 1
+"#;
+        *state_fail.env.test_provider_bin.lock().expect("lock") =
+            Some(write_fake_cli(&root, "fake-fail-unknown", fail_unknown));
+        let _ = exec_fail
+            .execute(
+                "claude",
+                Some("test-model"),
+                &UtilityModelRequest {
+                    job: UtilityJob::HandoffSummaries,
+                    prompt: "handoff".to_string(),
+                    allow_tools: false,
+                    max_output_chars: 120,
+                    timeout_ms: 8_000,
+                    usage_context: Some(UtilityUsageContext {
+                        session_id: None,
+                        project_id: None,
+                        dedup_key: Some("fail-unknown".to_string()),
+                    }),
+                },
+            )
+            .await;
+        let (u_in, u_out, u_obs): (i64, i64, i64) = db_fail
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens, tokens_observed FROM usage_ledger WHERE turn_kind = 'utility:handoff_summary'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("unknown fail row");
+        assert_eq!((u_in, u_out, u_obs), (0, 0, 0));
+
+        let timeout_partial = r#"#!/bin/sh
+printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5","content":[{"type":"text","text":"slow"}],"usage":{"input_tokens":19,"output_tokens":4}}}'
+sleep 5
+"#;
+        *state_fail.env.test_provider_bin.lock().expect("lock") = Some(write_fake_cli(
+            &root,
+            "fake-timeout-partial",
+            timeout_partial,
+        ));
+        let timeout_err = exec_fail
+            .execute(
+                "claude",
+                Some("test-model"),
+                &UtilityModelRequest {
+                    job: UtilityJob::Followups,
+                    prompt: "followups".to_string(),
+                    allow_tools: false,
+                    max_output_chars: 120,
+                    timeout_ms: 900,
+                    usage_context: Some(UtilityUsageContext {
+                        session_id: None,
+                        project_id: None,
+                        dedup_key: Some("timeout-partial".to_string()),
+                    }),
+                },
+            )
+            .await;
+        assert_eq!(timeout_err, Err(UtilityModelError::Timeout));
+        let (t_in, t_out, t_obs): (i64, i64, i64) = db_fail
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens, tokens_observed FROM usage_ledger WHERE turn_kind = 'utility:followups'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("timeout partial row");
+        assert_eq!((t_in, t_out, t_obs), (19, 4, 1));
+
+        let db_broken = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("mem db"));
+        db_broken
+            .with_write_tx(|tx| {
+                tx.execute_batch("DROP TABLE usage_ledger")?;
+                Ok(())
+            })
+            .expect("drop ledger");
+        *state_fail.env.test_provider_bin.lock().expect("lock") =
+            Some(write_fake_cli(&root, "fake-best-effort", claude_script));
+        let exec_broken = HostUtilityModelExecutor::new(
+            Arc::clone(&db_broken),
+            Arc::clone(&state_fail),
+            data_dir.clone(),
+        );
+        let ok_title = exec_broken
+            .execute(
+                "claude",
+                Some("test-model"),
+                &UtilityModelRequest {
+                    job: UtilityJob::SessionTitles,
+                    prompt: "title".to_string(),
+                    allow_tools: false,
+                    max_output_chars: 120,
+                    timeout_ms: 8_000,
+                    usage_context: None,
+                },
+            )
+            .await
+            .expect("best effort ledger failure must not break utility job");
+        assert!(ok_title.contains("Title Claude"));
+
+        let db_outer = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("mem db"));
+        *state_fail.env.test_provider_bin.lock().expect("lock") = Some(write_fake_cli(
+            &root,
+            "fake-exec-job-timeout",
+            timeout_partial,
+        ));
+        let exec_outer: Arc<dyn UtilityModelExecutor> = Arc::new(HostUtilityModelExecutor::new(
+            Arc::clone(&db_outer),
+            Arc::clone(&state_fail),
+            data_dir.clone(),
+        ));
+        let job_settings = json!({
+            "providers": {
+                "allowlist": [{ "provider": "claude", "model": "test-model" }]
+            },
+            "utilityModel": {
+                "provider": "claude",
+                "model": "test-model",
+                "jobs": { "followups": true }
+            }
+        });
+        let job_policy = UtilityPolicy {
+            timeout_ms: 1_000,
+            ..UtilityPolicy::from_settings(&job_settings)
+        };
+        let job_res = execute_utility_job(
+            &job_settings,
+            UtilityJob::Followups,
+            &UtilityCaller {
+                session_id: None,
+                project_id: None,
+                origin: UtilityOrigin::TurnCompletion,
+                dedup_key: "outer-timeout-shared-deadline".to_string(),
+            },
+            &job_policy,
+            "followups",
+            None,
+            UtilityExecution {
+                dedup: None,
+                executor: Some(&exec_outer),
+            },
+        )
+        .await;
+        assert_eq!(job_res.route_reason, "timeout");
+        let (o_in, o_out, o_obs): (i64, i64, i64) = db_outer
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens, tokens_observed FROM usage_ledger WHERE turn_kind = 'utility:followups'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("outer timeout must still record partial usage");
+        assert_eq!((o_in, o_out, o_obs), (19, 4, 1));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

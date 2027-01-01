@@ -170,7 +170,30 @@ class ComposerLockVoiceTest {
     fun toolbarCancelKeepsDraftAndAttachmentAndIgnoresLateResult() {
         draft = "기존 초안"
         show(listOf(ChatAttachmentDraft(id = "item", name = "spec.png", mimeType = "image/png", dataBase64 = "AA==", sizeBytes = 1L)))
-        compose.onNodeWithTag("composer-voice-trigger").assertIsDisplayed().assertIsEnabled().performClick()
+        val app = RuntimeEnvironment.getApplication()
+        val mic = compose.onNodeWithTag("composer-voice-trigger")
+        val notice = compose.onNodeWithText(app.getString(R.string.voice_processing_location_android))
+        notice.assertDoesNotExist()
+        mic.assertIsDisplayed().assertIsEnabled().performClick()
+        notice.assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(0, speechLaunches)
+            assertEquals(0, permissionRequests)
+        }
+        compose.onNodeWithText(app.getString(android.R.string.cancel)).performClick()
+        notice.assertDoesNotExist()
+        mic.performClick()
+        notice.assertIsDisplayed()
+        compose.runOnIdle { session = "room:b" }
+        notice.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(0, speechLaunches)
+            assertEquals(0, permissionRequests)
+        }
+        mic.performClick()
+        notice.assertIsDisplayed()
+        compose.onNodeWithText(app.getString(R.string.voice_start)).performClick()
+        notice.assertDoesNotExist()
         compose.runOnIdle {
             assertEquals(1, speechLaunches)
             assertTrue(voice.state is VoiceInputState.Listening)
@@ -184,6 +207,13 @@ class ComposerLockVoiceTest {
         compose.onNodeWithTag("composer-primary-action").assertIsDisplayed()
         assertEquals("기존 초안", draft)
         assertTrue(sent.isEmpty())
+        compose.runOnIdle { session = "room:c" }
+        mic.assertIsEnabled().performClick()
+        notice.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(2, speechLaunches)
+            voice.stopListening()
+        }
     }
 
     @Test

@@ -75,6 +75,14 @@ export function applyTranscriptMessage(
   };
   // A transcript holding only the latest turns ignores changes to root turns before them (a late
   // update to an old item): those arrive, current, with their page.
+  const placeThreadItem = (threadId: string, itemId: string, position: number) => {
+    const t = thread(threadId);
+    const prevIdx = t.itemIds.indexOf(itemId);
+    if (prevIdx !== -1) t.itemIds.splice(prevIdx, 1);
+    const at = t.itemIds.findIndex((id) => (state.items[id]?.position ?? -1) > position);
+    if (at === -1) t.itemIds.push(itemId);
+    else t.itemIds.splice(at, 0, itemId);
+  };
   const root = prev.rootThreadId ? prev.threads[prev.rootThreadId] : undefined;
   const partial = hasEarlierTurns(prev) && root !== undefined;
   const firstTurn = root ? prev.turns[root.turnIds[0] ?? ""] : undefined;
@@ -149,11 +157,8 @@ export function applyTranscriptMessage(
       turnId: r.turnId,
       position: r.position,
     };
-    if (existing) continue;
-    const t = thread(r.threadId);
-    const at = t.itemIds.findIndex((id) => (state.items[id]?.position ?? -1) > r.position);
-    if (at === -1) t.itemIds.push(r.item.id);
-    else t.itemIds.splice(at, 0, r.item.id);
+    if (existing && existing.position === r.position) continue;
+    placeThreadItem(r.threadId, r.item.id, r.position);
   }
   if (partial) {
     const childThreads = msg.threads.filter((t) => t.id !== root.id && t.parentThreadId !== null);
@@ -212,11 +217,8 @@ export function applyTranscriptMessage(
         turnId: r.turnId,
         position: r.position,
       };
-      if (existing) continue;
-      const t = thread(r.threadId);
-      const at = t.itemIds.findIndex((id) => (state.items[id]?.position ?? -1) > r.position);
-      if (at === -1) t.itemIds.push(r.item.id);
-      else t.itemIds.splice(at, 0, r.item.id);
+      if (existing && existing.position === r.position) continue;
+      placeThreadItem(r.threadId, r.item.id, r.position);
     }
   }
   for (const [id, entry] of Object.entries(state.items)) {

@@ -1,6 +1,7 @@
 import type { AgentEvent, Item, ItemRecord, SessionSnapshot, Turn } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import { MockWorld } from "@/lib/api/mock/world";
+import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
 import {
   activeTurn,
   applyAgentEvent,
@@ -237,5 +238,127 @@ describe("turn order", () => {
       ["c", false],
       ["a", true],
     ]);
+  });
+
+  it("moves a replaced unfinished-answer item below later tool cards in live and snapshot updates", () => {
+    const base = new MockWorld().sessionSnapshot("s-checkout");
+    const earlyId = "unfinished-answer:t1";
+    const initial: SessionSnapshot = {
+      seq: 1,
+      session: { ...base.session, id: "s-early", rootThreadId: T },
+      threads: [
+        {
+          id: T,
+          sessionId: "s-early",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: at(0),
+        },
+      ],
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-early",
+          threadId: T,
+          kind: "messages",
+          status: "running",
+          startedAt: at(0),
+          completedAt: null,
+          error: null,
+          forkPoint: null,
+          stopReason: null,
+        },
+      ],
+      items: [
+        {
+          sessionId: "s-early",
+          id: earlyId,
+          threadId: T,
+          turnId: "t1",
+          position: 2,
+          kind: "assistant_message",
+          status: "completed",
+          item: {
+            id: earlyId,
+            kind: "assistant_message",
+            status: "completed",
+            text: "Early leader answer.",
+          },
+          createdAt: at(1),
+          updatedAt: at(1),
+        },
+        {
+          sessionId: "s-early",
+          id: "tool-1",
+          threadId: T,
+          turnId: "t1",
+          position: 3,
+          kind: "tool_call",
+          status: "completed",
+          item: {
+            id: "tool-1",
+            kind: "tool_call",
+            status: "completed",
+            name: "Bash",
+            input: { command: "echo ok" },
+          },
+          createdAt: at(2),
+          updatedAt: at(2),
+        },
+      ],
+      earlierTurns: 0,
+    };
+
+    const s0 = transcriptFromSnapshot(initial);
+    const live = applyAgentEvent(
+      s0,
+      {
+        type: "item.completed",
+        sessionId: "s-early",
+        threadId: T,
+        turnId: "t1",
+        item: {
+          id: earlyId,
+          kind: "assistant_message",
+          status: "completed",
+          text: "Final answer after wake.",
+        },
+      },
+      { seq: 2, ts: at(3) },
+    );
+    expect(live.threads[T]?.itemIds).toEqual(["tool-1", earlyId]);
+    expect(live.items[earlyId]?.createdAt).toBe(at(3));
+    expect(live.items[earlyId]?.position).toBeUndefined();
+
+    const applied = applyTranscriptMessage(s0, {
+      type: "transcript",
+      sessionId: "s-early",
+      seq: 2,
+      threads: [],
+      turns: [],
+      items: [
+        {
+          sessionId: "s-early",
+          id: earlyId,
+          threadId: T,
+          turnId: "t1",
+          position: 4,
+          kind: "assistant_message",
+          status: "completed",
+          item: {
+            id: earlyId,
+            kind: "assistant_message",
+            status: "completed",
+            text: "Final answer after wake.",
+          },
+          createdAt: at(3),
+          updatedAt: at(3),
+        },
+      ],
+    });
+    expect(applied.threads[T]?.itemIds).toEqual(["tool-1", earlyId]);
+    expect(applied.items[earlyId]?.position).toBe(4);
   });
 });

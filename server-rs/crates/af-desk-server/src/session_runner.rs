@@ -98,7 +98,7 @@ pub use crate::cli_turn_types::{
     SessionCostTotal, ToolProfile, TurnPermissionPolicy,
 };
 pub use crate::cli_turn_types::{
-    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, TeamResults,
+    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, TeamResults, TurnReply,
     UsagePrecision, UsageSnapshotSink,
 };
 pub use crate::providers::drivers::{
@@ -1242,8 +1242,13 @@ fn prior_conversation_messages<'a>(
             continue;
         };
         match turn["status"].as_str() {
-            Some("queued" | "interrupted" | "cancelled") => {
+            Some("queued") => {
                 excluded_turn_ids.insert(id);
+            }
+            Some("interrupted" | "cancelled") => {
+                if !answered_turn_ids.contains(id) {
+                    excluded_turn_ids.insert(id);
+                }
             }
             Some("failed") => {
                 let code = turn
@@ -1424,10 +1429,19 @@ pub(crate) fn build_resumed_unseen_activity_delta(
             }
         }
         turn_order.sort_unstable_by_key(|(_, max_pos, rank, _, _)| (*rank, *max_pos));
+        let answered_turn_ids: HashSet<&str> = items
+            .iter()
+            .filter(|record| af_desk_db::write_sessions::is_unfinished_answer(&record["item"]))
+            .filter_map(|record| record["turnId"].as_str())
+            .collect();
         let mut unseen_turn_ids = HashSet::new();
         for (tid, _, _, has_mention, is_bot_reply) in turn_order.iter().rev() {
             let status = turn_status.get(tid).copied().unwrap_or("completed");
-            if status == "failed" || (*has_mention && *is_bot_reply) {
+            if status == "failed"
+                || (matches!(status, "interrupted" | "cancelled")
+                    && answered_turn_ids.contains(tid))
+                || (*has_mention && *is_bot_reply)
+            {
                 unseen_turn_ids.insert(*tid);
             } else {
                 break;
@@ -3425,6 +3439,24 @@ fn reset_retry_sinks(
     *usage_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *activity_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reset_file_evidence_sink(file_sink);
+}
+
+async fn persist_superseded_retry_attempt_usage(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    meta: SessionTurnUsageMeta<'_>,
+    outcome: Option<&Result<ProviderCliOutput, CliTurnError>>,
+    usage_sink: &UsageSnapshotSink,
+) {
+    let snapshot = match outcome {
+        Some(Ok(out)) => out.usage.clone(),
+        Some(Err(err)) => err.usage.as_deref().cloned(),
+        None => None,
+    }
+    .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()));
+    if snapshot.is_some() {
+        persist_session_turn_usage(db, session, meta, snapshot.as_ref()).await;
+    }
 }
 
 pub(crate) fn emit_turn_progress(
@@ -9936,6 +9968,13 @@ async fn run_gated_session_turn_attempt(
         }
         _ => None,
     };
+    let cli_tracker = crate::session_cli_process::tracker(
+        Arc::clone(ctx.db),
+        Arc::clone(ctx.realtime),
+        ctx.session_id.to_string(),
+        ctx.turn_id.to_string(),
+    );
+    let cancel_answer_sink = cli_tracker.shared_answer_sink();
     let outcome = {
         let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
@@ -9955,11 +9994,7 @@ async fn run_gated_session_turn_attempt(
                 }),
                 subagent_control: subagent_control_rx,
                 chat_id: Some(ctx.session_id.to_string()),
-                cli_process_tracker: Some(crate::session_cli_process::tracker(
-                    Arc::clone(ctx.db),
-                    ctx.session_id.to_string(),
-                    ctx.turn_id.to_string(),
-                )),
+                cli_process_tracker: Some(cli_tracker),
                 expected_session_identity,
             },
             |signal| {
@@ -9988,6 +10023,21 @@ async fn run_gated_session_turn_attempt(
                     let _ = tx.send(());
                 }
                 let _ = tokio::time::timeout(ctx.cancel_timeout, &mut cli_fut).await;
+                if let Some(answer) = cancel_answer_sink
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                {
+                    let sid = ctx.session_id.to_string();
+                    let tid = ctx.turn_id.to_string();
+                    let saved = run_db(ctx.db, move |d| {
+                        d.record_unfinished_turn_answer(&sid, &tid, &answer)
+                    })
+                    .await;
+                    if saved.is_ok() {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    }
+                }
                 GatedSessionAttemptOutcome::Cancelled
             }
             result = &mut cli_fut => {
@@ -14091,6 +14141,24 @@ pub fn spawn_session_turn_with_provenance(
                         will_start: true,
                         deny_reason: None,
                     });
+                    let fallback_retry_turn_id = format!("{turn_id}:retry:claude_auto_fallback");
+                    persist_superseded_retry_attempt_usage(
+                        &db,
+                        &session,
+                        SessionTurnUsageMeta {
+                            resolved_account_id: resolved_account_id.as_deref(),
+                            auth_generation: turn_auth_generation,
+                            thread_id: &thread_id,
+                            turn_id: &fallback_retry_turn_id,
+                            parsed_resume_token: None,
+                            prefix_sha256: prefix_sha256.as_deref(),
+                            started_at: Some(turn_started_at_ms),
+                            executed_model: model_executed.as_deref(),
+                        },
+                        maybe_outcome.as_ref(),
+                        &usage_sink,
+                    )
+                    .await;
                     reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
                     let (fallback_fut_cli, fallback_fut_transport) =
                         role_extras.exec_target(&cli, &fallback_transport);
@@ -14441,7 +14509,7 @@ pub fn spawn_session_turn_with_provenance(
             .unwrap_or(false)
         };
         if can_auto_retry {
-            for delay in auto_retry_delays {
+            for (retry_idx, delay) in auto_retry_delays.into_iter().enumerate() {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
                 };
@@ -14618,6 +14686,24 @@ pub fn spawn_session_turn_with_provenance(
                     skill_obs_tracker.finish_aborted_retry(&mut session_skill_mcp, "failed");
                     break;
                 };
+                let transient_retry_turn_id = format!("{turn_id}:retry:transient_{retry_idx}");
+                persist_superseded_retry_attempt_usage(
+                    &db,
+                    &session,
+                    SessionTurnUsageMeta {
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        auth_generation: turn_auth_generation,
+                        thread_id: &thread_id,
+                        turn_id: &transient_retry_turn_id,
+                        parsed_resume_token: None,
+                        prefix_sha256: prefix_sha256.as_deref(),
+                        started_at: Some(turn_started_at_ms),
+                        executed_model: model_executed.as_deref(),
+                    },
+                    maybe_outcome.as_ref(),
+                    &usage_sink,
+                )
+                .await;
                 reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
                 active_transport = apply_runtime_launch(retry_base);
                 let (tr_fut_cli, tr_fut_transport) =
@@ -15883,6 +15969,21 @@ pub fn spawn_session_turn_with_provenance(
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
             drop(limit_policy_guard);
             reseed_guard.revert_now().await;
+            if let Ok(output) = &outcome {
+                let answer = output.parsed.text.trim();
+                if !answer.is_empty() {
+                    let sid_ans = session.id.clone();
+                    let tid_ans = turn_id.clone();
+                    let ans_text = answer.to_string();
+                    let saved = run_db(&db, move |d| {
+                        d.record_unfinished_turn_answer(&sid_ans, &tid_ans, &ans_text)
+                    })
+                    .await;
+                    if saved.is_ok() {
+                        sync_db_events_and_notify(&db, &realtime).await;
+                    }
+                }
+            }
             persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
                 Ok(output) => (
@@ -16094,13 +16195,14 @@ pub fn spawn_session_turn_with_provenance(
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
                 let team_results = turn_team_results(provider, &output);
+                let reply = output.reply;
                 let (final_text, final_genui_blocks) = resolve_turn_output_with_inline_report(
-                    output.machine_fallback,
+                    reply != TurnReply::Answered,
                     output.parsed.text,
                     genui_blocks,
                     staged_inline_report.take(),
                 );
-                if output.machine_fallback || final_text.trim().is_empty() {
+                if let Some(failure) = reply.failure(&final_text) {
                     if has_one_shot_quotes {
                         let sid_clear = session.id.clone();
                         let _ = run_db(&db, move |d| {
@@ -16192,7 +16294,7 @@ pub fn spawn_session_turn_with_provenance(
                         provider: provider.id(),
                         account_id: resolved_account_id.as_deref(),
                         status: "failed",
-                        error_code: Some("empty_cli_response"),
+                        error_code: Some(failure.code),
                         model_requested: model_requested.as_deref(),
                         model_executed: model_executed.as_deref(),
                         model_observed: observed_for_empty.as_deref(),
@@ -16221,8 +16323,8 @@ pub fn spawn_session_turn_with_provenance(
                         &db,
                         &realtime,
                         &turn,
-                        "empty_cli_response",
-                        "모델이 답변을 반환하지 않았습니다.",
+                        failure.code,
+                        &failure.message,
                         None,
                         files,
                     )
@@ -18418,7 +18520,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             output.parsed.resume_token.as_deref(),
             Some("stream-thread-42")
         );
-        assert!(!output.machine_fallback);
+        assert_eq!(output.reply, super::TurnReply::Answered);
         assert!(
             recorded.iter().any(|s| s.heartbeat && !s.has_output),
             "expected silent alive heartbeat before first stdout line: {recorded:?}"
@@ -18668,7 +18770,7 @@ done
 
         assert_eq!(output.parsed.text, "ACP 응답");
         assert_eq!(output.parsed.resume_token.as_deref(), Some("acp-new-1"));
-        assert!(!output.machine_fallback);
+        assert_eq!(output.reply, super::TurnReply::Answered);
         assert_eq!(output.parsed.tool_events[0]["name"], "Search code");
         assert_eq!(output.parsed.tool_events[0]["detail"], "needle");
         let usage = output.usage.expect("usage");
@@ -20375,6 +20477,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     heartbeat_interval: std::time::Duration::from_millis(50),
                     startup_timeout: None,
                     inactivity_timeout: None,
+                    idle_team_timeout: None,
                 },
                 tracker,
                 |_| {},
@@ -21075,6 +21178,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: Some(std::time::Duration::from_millis(90)),
                 inactivity_timeout: None,
+                idle_team_timeout: None,
             },
             tracker,
             |_| {},
@@ -21127,6 +21231,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: None,
                 inactivity_timeout: Some(std::time::Duration::from_millis(120)),
+                idle_team_timeout: None,
             },
             active_tracker,
             |_| {},
@@ -21159,6 +21264,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 heartbeat_interval: std::time::Duration::from_millis(25),
                 startup_timeout: None,
                 inactivity_timeout: Some(std::time::Duration::from_millis(90)),
+                idle_team_timeout: None,
             },
             silent_tracker,
             |_| {},
@@ -26493,6 +26599,61 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(usage_sink.lock().expect("usage").is_none());
         assert!(activity_sink.lock().expect("activity").is_none());
         assert!(!file_sink.lock().expect("file sink").has_records());
+    }
+
+    #[tokio::test]
+    async fn persist_superseded_retry_attempt_usage_saves_attempt_one_before_reset() {
+        let mig = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&mig)).expect("mem db"));
+        let (session, _) = db
+            .create_session(
+                &serde_json::json!({ "provider": "claude", "startedBy": { "kind": "user" } }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("session");
+        let usage_sink: super::UsageSnapshotSink =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(super::CliUsageSnapshot {
+                input_tokens: 777,
+                output_tokens: 88,
+                usage_observed: true,
+                ..Default::default()
+            })));
+        let evidence_sink: crate::providers::TurnExecutionEvidenceSink = std::sync::Arc::new(
+            std::sync::Mutex::new(crate::providers::TurnExecutionEvidence::for_turn(true)),
+        );
+        let activity_sink: crate::providers::drivers::ActivityLabelSink =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let file_sink = super::FileEvidenceSink::default();
+        super::persist_superseded_retry_attempt_usage(
+            &db,
+            &session,
+            super::SessionTurnUsageMeta {
+                resolved_account_id: None,
+                auth_generation: None,
+                thread_id: "thread-1",
+                turn_id: "turn-1:retry:claude_auto_fallback",
+                parsed_resume_token: None,
+                prefix_sha256: None,
+                started_at: Some(1_000),
+                executed_model: Some("claude-sonnet-4-6"),
+            },
+            None,
+            &usage_sink,
+        )
+        .await;
+        super::reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
+        assert!(usage_sink.lock().expect("cleared").is_none());
+        let (inp, outp): (i64, i64) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT input_tokens, output_tokens FROM usage_ledger WHERE session_id = ?1 AND turn_id = 'turn-1:retry:claude_auto_fallback'",
+                    [session.id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .expect("attempt one persisted");
+        assert_eq!((inp, outp), (777, 88));
     }
 
     #[test]
