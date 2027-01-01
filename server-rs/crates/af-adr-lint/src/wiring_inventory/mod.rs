@@ -347,10 +347,8 @@ pub fn normalize_api_path(raw: &str) -> Option<String> {
         return normalize_slash_path(&format!("/{clean}"));
     } else if clean.starts_with("/api/") {
         return normalize_slash_path(clean);
-    } else if let Some(idx) = clean.find("/api/") {
-        &clean[idx..]
     } else {
-        return None;
+        &clean[clean.find("/api/")?..]
     };
     normalize_slash_path(without_scheme)
 }
