@@ -378,9 +378,9 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     const wideDetail = widePage.getByTestId("approval-review-detail");
     await expect(wideDetail).toBeVisible({ timeout: 15_000 });
     const filterBar = widePage.getByTestId("inbox-filter-bar");
-    await filterBar.getByRole("button", { name: /^(리뷰|Reviews)/ }).click();
+    await filterBar.getByRole("button", { name: /^(머지|Merge)/ }).click();
     await expect(widePage.getByTestId("inbox-inspector")).toHaveCount(0);
-    await filterBar.getByRole("button", { name: /^(응답 필요|Needs an answer)/ }).click();
+    await filterBar.getByRole("button", { name: /^(승인|Approve)/ }).click();
     await expect(wideDetail).toBeVisible();
     const allowBtn = wideDetail.getByTestId("approval-allow-once-btn");
     await expect(allowBtn).toBeDisabled();

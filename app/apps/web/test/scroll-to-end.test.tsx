@@ -155,6 +155,40 @@ describe("scroll-to-end", () => {
     stop();
   });
 
+  it("keeps the button when its own row shrinks a short conversation below the minimum height", () => {
+    document.documentElement.style.fontSize = "16px";
+    const scroller = document.createElement("div");
+    const content = document.createElement("div");
+    scroller.appendChild(content);
+    let roomWithoutButton = 170;
+    let shown = false;
+    Object.defineProperty(scroller, "clientHeight", {
+      configurable: true,
+      get: () => roomWithoutButton - (shown ? 52 : 0),
+    });
+    const changes: boolean[] = [];
+    const stop = observeScrollEnd({
+      scroller,
+      content,
+      distanceToEnd: () => 400,
+      isFollowing: () => false,
+      onChange: (v) => {
+        shown = v;
+        changes.push(v);
+      },
+    });
+    scroller.dispatchEvent(new Event("scroll"));
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(changes).toEqual([true]);
+
+    roomWithoutButton = 150;
+    scroller.dispatchEvent(new Event("scroll"));
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(changes).toEqual([true, false]);
+    stop();
+    document.documentElement.style.fontSize = "";
+  });
+
   it("hides the pill while a waiting ask card intersects and reveals it when resolved", async () => {
     const ioRef: { cb: IntersectionObserverCallback | null } = { cb: null };
     const observed = new Set<Element>();
