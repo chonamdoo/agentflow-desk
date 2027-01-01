@@ -35,6 +35,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         isolation_args: _,
         unrecorded_worker: _,
         cli_update: _,
+        team: _,
     } = *provider.descriptor();
     let ModelPolicy {
         reasoning_effort,

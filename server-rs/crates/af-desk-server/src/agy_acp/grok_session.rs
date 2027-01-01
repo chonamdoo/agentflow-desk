@@ -35,7 +35,7 @@ use crate::providers::drivers::{
     CliProcessTracker, clear_spawned_cli_process_if_gone, sandbox_exec_spawn_failure,
 };
 use crate::providers::live_progress::{
-    NormalizedItemStatus, NormalizedProgressEvent, NormalizedSubagentStats,
+    NormalizedProgressEvent, NormalizedSubagentStats, SubagentMember, SubagentState,
 };
 use crate::providers::login_dirs::{LoginDirs, wrapped_binary};
 use crate::providers::team_results::TeamResultLedger;
@@ -106,6 +106,7 @@ struct Teammate {
     parent: Option<String>,
     agent_type: Option<String>,
     description: Option<Arc<str>>,
+    member: Box<SubagentMember>,
     spawn_call: Option<String>,
 }
 
@@ -187,18 +188,18 @@ impl Team {
                     parent: parent.filter(|_| !works_for_lead),
                     agent_type: text_field(update, "subagent_type"),
                     description: text_field(update, "description").map(Arc::from),
+                    member: Box::new(SubagentMember {
+                        model: text_field(update, "model"),
+                        lead: lead.map(str::to_string),
+                        record_id: None,
+                        record: None,
+                    }),
                     spawn_call: works_for_lead.then(|| self.spawn_call()).flatten(),
                 };
                 if works_for_lead {
                     self.results.started(&child_id);
                 }
-                self.send(
-                    &child_id,
-                    &mate,
-                    NormalizedItemStatus::InProgress,
-                    None,
-                    None,
-                );
+                self.send(&child_id, &mate, SubagentState::Working, None, None);
                 self.sessions.insert(mate.session.clone());
                 self.open.insert(child_id, mate);
             }
@@ -207,16 +208,16 @@ impl Team {
                     return;
                 };
                 let status = match update.get("status").and_then(Value::as_str) {
-                    Some("completed") => NormalizedItemStatus::Completed,
-                    Some("cancelled") => NormalizedItemStatus::Cancelled,
-                    _ => NormalizedItemStatus::Failed,
+                    Some("completed") => SubagentState::Completed,
+                    Some("cancelled") => SubagentState::Cancelled,
+                    _ => SubagentState::Failed,
                 };
                 let waiting_tool = mate
                     .spawn_call
                     .as_ref()
                     .is_some_and(|id| self.tools.spawning.contains(id));
                 match status {
-                    NormalizedItemStatus::Cancelled => self.results.stopped(&child_id),
+                    SubagentState::Cancelled => self.results.stopped(&child_id),
                     _ if waiting_tool => self.results.settled(&child_id),
                     _ => self.results.finished(&child_id),
                 }
@@ -238,13 +239,7 @@ impl Team {
 
     fn cancel_open(&mut self) {
         for (child_id, mate) in std::mem::take(&mut self.open) {
-            self.send(
-                &child_id,
-                &mate,
-                NormalizedItemStatus::Cancelled,
-                None,
-                None,
-            );
+            self.send(&child_id, &mate, SubagentState::Cancelled, None, None);
         }
     }
 
@@ -252,7 +247,7 @@ impl Team {
         &self,
         child_id: &str,
         mate: &Teammate,
-        status: NormalizedItemStatus,
+        status: SubagentState,
         summary: Option<Arc<str>>,
         stats: Option<NormalizedSubagentStats>,
     ) {
@@ -267,6 +262,7 @@ impl Team {
                 summary,
                 stats: stats.filter(|stats| !stats.is_empty()),
                 claude_stop_task_id: None,
+                member: mate.member.clone(),
             });
         }
     }
@@ -1964,10 +1960,10 @@ mod tests {
         assert_eq!(
             seen,
             [
-                ("mate".to_string(), NormalizedItemStatus::InProgress),
-                ("other".to_string(), NormalizedItemStatus::InProgress),
-                ("mate".to_string(), NormalizedItemStatus::Completed),
-                ("other".to_string(), NormalizedItemStatus::Completed),
+                ("mate".to_string(), SubagentState::Working),
+                ("other".to_string(), SubagentState::Working),
+                ("mate".to_string(), SubagentState::Completed),
+                ("other".to_string(), SubagentState::Completed),
             ]
         );
     }

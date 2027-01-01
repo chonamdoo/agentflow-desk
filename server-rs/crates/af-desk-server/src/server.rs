@@ -6232,6 +6232,7 @@ async fn dispatch_in_request_scope(
             subagent_control: batch1_subagent_control,
             work_tasks: Some(Arc::clone(state.batch3_state.work_tasks())
                 as Arc<dyn crate::session_state::WorkTasksHost>),
+            session: Some(&state.batch3_state.session),
         };
         let file_viewer_ctx = crate::file_viewer::FileViewerContext {
             db,

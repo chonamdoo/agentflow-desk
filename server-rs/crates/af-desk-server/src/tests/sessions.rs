@@ -212,6 +212,7 @@ async fn revalidation_failure_terminates_owner_search_audit_and_source_with_401_
         ])),
         subagent_control: None,
         work_tasks: None,
+        session: None,
     };
     let scoped_search = handle_owner_transcript_search(
         &scoped_ctx,

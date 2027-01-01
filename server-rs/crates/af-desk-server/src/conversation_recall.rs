@@ -1516,6 +1516,7 @@ mod tests {
             recall_scope: Ok(RecallProjectScope::Projects(vec![proj_a.id.clone()])),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         };
 
         let missing_src = handle_get_item_source(&sess_b.id, "nonexistent-item", &scoped_ctx).await;
@@ -1781,6 +1782,7 @@ mod tests {
             recall_scope: Ok(RecallProjectScope::Unrestricted),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         };
 
         for query_project_id in [af_public_id, proj.id.as_str()] {

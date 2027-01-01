@@ -10,7 +10,6 @@ agy individual_logout #5012
 agy interactive_question #5001
 agy isolated_multi_profile #5012
 agy latest_version_check #5014
-agy live_subagent_stream #4987
 agy per_account_usage_source #5009
 agy reports_compaction #5008
 agy skill_switches #5007

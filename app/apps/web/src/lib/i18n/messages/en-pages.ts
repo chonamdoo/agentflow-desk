@@ -2560,6 +2560,7 @@ export const enPages = {
   "status.subagent.failed": "Failed",
   "status.subagent.declined": "Cancelled",
   "status.subagent.cancelled": "Cancelled",
+  "status.subagent.unconfirmed": "Can't confirm",
   "status.check.pending": "Waiting",
   "status.check.running": "Running",
   "status.check.passed": "Passed",

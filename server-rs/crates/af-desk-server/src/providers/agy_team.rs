@@ -1,0 +1,557 @@
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::{DateTime, FixedOffset};
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::live_progress::{
+    NormalizedProgressEvent, NormalizedSubagentStats, SubagentMember, SubagentState, SubagentWait,
+};
+use super::team_records::{
+    RecordBases, RecordCursor, RecordDigest, RecordError, RecordRange, RecordSummary, RecordedEnd,
+    TeamRecordRef, TeamRecordSpec, TeamSpec, open_record,
+};
+
+pub const UNSHIP_TRIGGER: &str = "Remove agy_team.rs, its TeamSpec in the agy descriptor and the TeamWatch calls in agy_acp.rs once agy acp sends each teammate's start, end and tokens itself (ADR-0041 §7.4). After removal the behavior must equal AFDESK_B_OFF=1.";
+
+pub const GEMINI_DIR_FLAG: &str = "--gemini-dir";
+pub const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
+const DEFAULT_APP_DATA_DIR: &str = "antigravity-cli";
+const DEFAULT_GEMINI_DIR: &str = ".gemini";
+const BRAIN_DIR: &str = "brain";
+const RECORDS_DIR: &str = ".system_generated";
+const MAX_ROSTER_BYTES: u64 = 4 * 1024 * 1024;
+const LEADER_ROLE: &str = "coordinator";
+const NOTICE_OPENING: &str = "\n<SYSTEM_MESSAGE>\n[Message] ";
+const WAITING_RESULT: &str = "Waiting for a message that calls on you by name";
+const ALL_STOPPED: &str = "[Notice] All your subagents and background tasks have been stopped";
+const GONE_IDLE: &str = "has gone idle";
+const TEAMMATE_ERROR: &str =
+    "encountered an error and has either stopped or failed to start execution";
+
+pub const TEAM: TeamSpec = TeamSpec {
+    command: Some("/swarm"),
+    records: Some(TeamRecordSpec {
+        locate,
+        digest: || Box::new(AgyTeammate::default()),
+    }),
+};
+
+fn transcript_path(brain: &Path, conversation: &str) -> PathBuf {
+    brain
+        .join(conversation)
+        .join(RECORDS_DIR)
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
+fn locate(root: &Path, _lead: Option<&str>, member: &str) -> Option<PathBuf> {
+    uuid::Uuid::parse_str(member).ok()?;
+    Some(transcript_path(root, member))
+}
+
+pub fn brain_dir<'a>(
+    args: impl Iterator<Item = &'a OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let args: Vec<&OsStr> = args.collect();
+    let value_of = |flag: &str| {
+        let at = args.iter().rposition(|arg| *arg == flag)?;
+        args.get(at + 1).map(PathBuf::from)
+    };
+    let gemini = value_of(GEMINI_DIR_FLAG).or_else(|| Some(home?.join(DEFAULT_GEMINI_DIR)))?;
+    let app_data =
+        value_of(APP_DATA_DIR_FLAG).unwrap_or_else(|| PathBuf::from(DEFAULT_APP_DATA_DIR));
+    Some(gemini.join(app_data).join(BRAIN_DIR))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Activity {
+    #[default]
+    Queued,
+    Working,
+    Resting,
+    OverLimit(String),
+    Broken(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LastRequest {
+    #[default]
+    Other,
+    WaitForMessage,
+}
+
+#[derive(Default)]
+pub struct AgyTeammate {
+    activity: Activity,
+    last_request: LastRequest,
+    last_at: Option<DateTime<FixedOffset>>,
+    tokens: Option<u64>,
+    tool_uses: Option<u64>,
+    model: Option<String>,
+    text: Option<String>,
+}
+
+impl AgyTeammate {
+    fn absorb_answer(&mut self, record: &Value) {
+        let calls = record["tool_calls"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let posted = calls
+            .iter()
+            .filter(|call| call["name"] == "post_message")
+            .filter_map(|call| call["args"]["text"].as_str())
+            .map(|raw| serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string()));
+        let said = record["content"].as_str().map(str::to_string);
+        self.text = said
+            .into_iter()
+            .chain(posted)
+            .rfind(|text| !text.trim().is_empty())
+            .or(self.text.take());
+        self.model = record["model"]
+            .as_str()
+            .map(str::to_string)
+            .or(self.model.take());
+        let spent: Vec<u64> = ["input_tokens", "cache_read_tokens", "output_tokens"]
+            .iter()
+            .filter_map(|key| record[*key].as_u64())
+            .collect();
+        if !spent.is_empty() {
+            self.tokens = Some(self.tokens.unwrap_or(0) + spent.iter().sum::<u64>());
+        }
+        self.tool_uses = Some(self.tool_uses.unwrap_or(0) + calls.len() as u64);
+        self.last_request = if calls.iter().any(|call| call["name"] == "swarm_wait") {
+            LastRequest::WaitForMessage
+        } else {
+            LastRequest::Other
+        };
+        self.activity = if calls.is_empty() && record["status"] == "DONE" {
+            Activity::Resting
+        } else {
+            Activity::Working
+        };
+    }
+
+    fn wait_has_begun(&self, record: &Value) -> bool {
+        self.last_request == LastRequest::WaitForMessage
+            && record["content"].as_str().is_some_and(|content| {
+                content
+                    .lines()
+                    .find(|line| {
+                        !line.starts_with("Created At:") && !line.starts_with("Completed At:")
+                    })
+                    .is_some_and(|line| line.starts_with(WAITING_RESULT))
+            })
+    }
+}
+
+impl RecordDigest for AgyTeammate {
+    fn absorb(&mut self, record: &Value) {
+        if let Some(at) = record["created_at"].as_str().and_then(parse_time) {
+            self.last_at = Some(self.last_at.map_or(at, |before| before.max(at)));
+        }
+        if record["source"] != "MODEL" {
+            return;
+        }
+        let kind = record["type"].as_str().unwrap_or_default();
+        let status = record["status"].as_str().unwrap_or_default();
+        if kind == "PLANNER_RESPONSE" {
+            self.absorb_answer(record);
+        } else if self.wait_has_begun(record) {
+            self.activity = Activity::Resting;
+        }
+        if matches!(status, "CANCELED" | "CANCELLED") {
+            self.activity = Activity::Cancelled;
+        } else if kind == "ERROR_MESSAGE" || status == "ERROR" {
+            let reason = record["content"].as_str().unwrap_or_default().to_string();
+            self.activity = if reason.contains("RESOURCE_EXHAUSTED") || reason.contains("429") {
+                Activity::OverLimit(reason)
+            } else {
+                Activity::Broken(reason)
+            };
+        }
+    }
+
+    fn start_turn(&mut self) {
+        self.tokens = None;
+        self.tool_uses = None;
+        self.text = None;
+    }
+
+    fn summary(&self) -> RecordSummary {
+        RecordSummary {
+            name: None,
+            role: None,
+            model: self.model.clone(),
+            tokens: self.tokens,
+            duration_ms: None,
+            text: self.text.as_deref().map(plain_report),
+            end: RecordedEnd::NotSeen,
+        }
+    }
+}
+
+fn plain_report(text: &str) -> String {
+    let mut rest = text.trim();
+    loop {
+        let next = if let Some(mention) = rest.strip_prefix('@') {
+            mention
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, after)| after)
+        } else if let Some(after) = rest.strip_prefix("[done]") {
+            after
+        } else if let Some((id, after)) = rest.split_once(':')
+            && uuid::Uuid::parse_str(id).is_ok()
+        {
+            after
+        } else {
+            return rest.to_string();
+        };
+        rest = next.trim();
+    }
+}
+
+fn parse_time(raw: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(raw).ok()
+}
+
+struct Notice<'a> {
+    at: DateTime<FixedOffset>,
+    content: &'a str,
+}
+
+impl<'a> Notice<'a> {
+    fn from_system(record: &'a Value) -> Option<Self> {
+        if record["source"] != "SYSTEM" || record["type"] != "SYSTEM_MESSAGE" {
+            return None;
+        }
+        let (_, body) = record["content"].as_str()?.split_once(NOTICE_OPENING)?;
+        let (header, content) = body.split_once(" content=")?;
+        let field = |name: &str| {
+            header
+                .split(' ')
+                .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+        };
+        if field("sender") != Some("system") {
+            return None;
+        }
+        Some(Self {
+            at: parse_time(field("timestamp")?)?,
+            content: content.trim_start(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Good,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attendance {
+    EarlierTurn,
+    ThisTurn,
+}
+
+struct Mate {
+    name: String,
+    role: String,
+    model: Option<String>,
+    start: u64,
+    cursor: RecordCursor,
+    record: AgyTeammate,
+    reading: Reading,
+    attendance: Attendance,
+    shown: Option<NormalizedProgressEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamEnd {
+    TurnFinished,
+    TurnStopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Roster {
+    Absent,
+    Present,
+    Unreadable,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeptRecords {
+    pub home: PathBuf,
+    pub data: PathBuf,
+}
+
+struct Place {
+    brain: PathBuf,
+    root: PathBuf,
+    kept: Option<KeptRecords>,
+    lead: String,
+    tx: UnboundedSender<NormalizedProgressEvent>,
+}
+
+impl Place {
+    fn record_of(&self, member: &str, turn: RecordRange) -> Option<TeamRecordRef> {
+        let kept = self.kept.as_ref()?;
+        let bases = RecordBases {
+            home: &kept.home,
+            data: &kept.data,
+        };
+        let provider = crate::providers::SupportedProvider::Agy.id();
+        TeamRecordRef::new(provider, &self.brain, bases, Some(&self.lead), member, turn)
+    }
+}
+
+pub struct AgyTeam {
+    place: Place,
+    lead_cursor: RecordCursor,
+    mates: BTreeMap<String, Mate>,
+    roster: Roster,
+}
+
+impl AgyTeam {
+    pub fn begin(
+        brain: &Path,
+        kept: Option<KeptRecords>,
+        lead: &str,
+        tx: UnboundedSender<NormalizedProgressEvent>,
+    ) -> Option<Self> {
+        uuid::Uuid::parse_str(lead).ok()?;
+        let root = std::fs::canonicalize(brain).unwrap_or_else(|_| brain.to_path_buf());
+        let mut team = Self {
+            lead_cursor: RecordCursor::at_end(&root, &transcript_path(&root, lead))
+                .unwrap_or_default(),
+            place: Place {
+                brain: brain.to_path_buf(),
+                root,
+                kept,
+                lead: lead.to_string(),
+                tx,
+            },
+            mates: BTreeMap::new(),
+            roster: Roster::Absent,
+        };
+        team.read_roster(Attendance::EarlierTurn);
+        for (id, mate) in &mut team.mates {
+            match RecordCursor::at_end(&team.place.root, &transcript_path(&team.place.root, id)) {
+                Ok(cursor) => {
+                    mate.start = cursor.offset();
+                    mate.cursor = cursor;
+                }
+                Err(RecordError::Missing) => {}
+                Err(RecordError::Unreadable) => mate.reading = Reading::Lost,
+            }
+        }
+        Some(team)
+    }
+
+    pub fn has_no_teammates(&self) -> bool {
+        self.roster != Roster::Unreadable
+            && !self.mates.values().any(|mate| {
+                let may_have_come =
+                    mate.attendance == Attendance::ThisTurn || mate.reading == Reading::Lost;
+                may_have_come && is_counted(&mate.role)
+            })
+    }
+
+    pub fn poll(&mut self, awaiting_approval: &HashSet<String>) {
+        self.read();
+        for (id, mate) in &mut self.mates {
+            let state = match &mate.record.activity {
+                _ if awaiting_approval.contains(id) => {
+                    SubagentState::Waiting(SubagentWait::Approval)
+                }
+                Activity::Queued | Activity::Resting => SubagentState::Waiting(SubagentWait::Turn),
+                Activity::OverLimit(_) => SubagentState::Waiting(SubagentWait::UsageLimit),
+                Activity::Working | Activity::Broken(_) | Activity::Cancelled => {
+                    SubagentState::Working
+                }
+            };
+            mate.show(id, state, None, &self.place);
+        }
+    }
+
+    pub fn end(&mut self, end: TeamEnd) {
+        self.read();
+        for (id, mate) in &mut self.mates {
+            let (state, text) = match (&mate.record.activity, mate.reading, end) {
+                (Activity::Resting, Reading::Good, _) => {
+                    (SubagentState::Completed, mate.record.summary().text)
+                }
+                (Activity::Broken(reason) | Activity::OverLimit(reason), Reading::Good, _) => {
+                    (SubagentState::Failed, Some(reason.clone()))
+                }
+                (Activity::Cancelled, Reading::Good, _) | (_, _, TeamEnd::TurnStopped) => {
+                    (SubagentState::Cancelled, None)
+                }
+                (Activity::Queued | Activity::Working, Reading::Good, TeamEnd::TurnFinished)
+                | (_, Reading::Lost, TeamEnd::TurnFinished) => (SubagentState::Unconfirmed, None),
+            };
+            mate.show(id, state, text, &self.place);
+        }
+    }
+
+    fn read(&mut self) {
+        self.read_roster(Attendance::ThisTurn);
+        if self.mates.is_empty() {
+            return;
+        }
+        for (id, mate) in &mut self.mates {
+            if mate.reading == Reading::Lost {
+                continue;
+            }
+            let path = transcript_path(&self.place.root, id);
+            match mate.cursor.read_all_growth(&self.place.root, &path) {
+                Ok(grown) => {
+                    for record in &grown {
+                        if record["source"] == "MODEL" && mate.attendance == Attendance::EarlierTurn
+                        {
+                            mate.attendance = Attendance::ThisTurn;
+                        }
+                        mate.record.absorb(record);
+                    }
+                }
+                Err(RecordError::Missing) => {}
+                Err(RecordError::Unreadable) => mate.reading = Reading::Lost,
+            }
+        }
+        let path = transcript_path(&self.place.root, &self.place.lead);
+        let notices = self
+            .lead_cursor
+            .read_all_growth(&self.place.root, &path)
+            .unwrap_or_default();
+        for notice in notices.iter().filter_map(Notice::from_system) {
+            self.heed(&notice);
+        }
+    }
+
+    fn heed(&mut self, notice: &Notice<'_>) {
+        for (id, mate) in &mut self.mates {
+            if mate.record.last_at.is_some_and(|last| last > notice.at) {
+                continue;
+            }
+            let first_line = notice.content.lines().next().unwrap_or_default();
+            let about_mate = first_line.contains(id.as_str());
+            if notice.content.starts_with(ALL_STOPPED) {
+                if mate.record.activity != Activity::Resting {
+                    mate.record.activity = Activity::Cancelled;
+                }
+            } else if about_mate
+                && let Some((_, reason)) = notice.content.split_once(TEAMMATE_ERROR)
+            {
+                let reason = reason.trim_start_matches(':').trim();
+                mate.record.activity = Activity::Broken(reason.to_string());
+            } else if about_mate && first_line.contains(GONE_IDLE) {
+                mate.record.activity = Activity::Resting;
+            }
+        }
+    }
+
+    fn read_roster(&mut self, attendance: Attendance) {
+        let path = self
+            .place
+            .root
+            .join(&self.place.lead)
+            .join(RECORDS_DIR)
+            .join("swarm")
+            .join("members.json");
+        let roster = match open_record(&self.place.root, &path) {
+            Ok(file) => af_skill_bundle::fs_no_follow::read_bounded(file, MAX_ROSTER_BYTES, &path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()),
+            Err(RecordError::Missing) => {
+                self.roster = Roster::Absent;
+                return;
+            }
+            Err(RecordError::Unreadable) => None,
+        };
+        let Some(members) = roster.as_ref().and_then(|file| file["members"].as_object()) else {
+            self.roster = Roster::Unreadable;
+            return;
+        };
+        self.roster = Roster::Present;
+        for (name, entry) in members {
+            let Some(id) = entry["conversation_id"]
+                .as_str()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            else {
+                continue;
+            };
+            let role = entry["role"].as_str().unwrap_or("worker");
+            if role == LEADER_ROLE || id == self.place.lead {
+                continue;
+            }
+            let model = ["applied_model", "model"]
+                .iter()
+                .find_map(|key| entry[*key].as_str())
+                .filter(|model| !model.is_empty())
+                .map(str::to_string);
+            let mate = self.mates.entry(id.to_string()).or_insert_with(|| Mate {
+                name: name.clone(),
+                role: role.to_string(),
+                model: None,
+                start: 0,
+                cursor: RecordCursor::default(),
+                record: AgyTeammate::default(),
+                reading: Reading::Good,
+                attendance,
+                shown: None,
+            });
+            mate.model = model.or(mate.model.take());
+        }
+    }
+}
+
+fn is_counted(role: &str) -> bool {
+    !matches!(role, "monitor" | "narrator")
+}
+
+impl Mate {
+    fn show(&mut self, id: &str, state: SubagentState, text: Option<String>, place: &Place) {
+        let ended = matches!(
+            &self.shown,
+            Some(NormalizedProgressEvent::Subagent { status, .. }) if status.is_terminal()
+        );
+        if ended || self.attendance == Attendance::EarlierTurn {
+            return;
+        }
+        let stats = NormalizedSubagentStats {
+            total_tokens: self.record.tokens,
+            tool_uses: self.record.tool_uses,
+            duration_ms: None,
+        };
+        let turn = RecordRange {
+            start: self.start,
+            end: self.cursor.offset(),
+        };
+        let event = NormalizedProgressEvent::Subagent {
+            child_id: id.to_string(),
+            parent_child_id: None,
+            status: state,
+            child_started: true,
+            agent_type: Some(self.role.clone()),
+            description: Some(Arc::from(self.name.as_str())),
+            summary: text.map(Arc::from),
+            stats: (!stats.is_empty()).then_some(stats),
+            claude_stop_task_id: None,
+            member: Box::new(SubagentMember {
+                model: self.model.clone().or_else(|| self.record.model.clone()),
+                lead: Some(place.lead.clone()),
+                record_id: None,
+                record: place.record_of(id, turn),
+            }),
+        };
+        if self.shown.as_ref() != Some(&event) {
+            let _ = place.tx.send(event.clone());
+            self.shown = Some(event);
+        }
+    }
+}

@@ -531,6 +531,7 @@ impl ProviderAdapter for GrokAdapter {
             editable_files: &[],
             write_root: ConfigWriteRoot::Home,
         }),
+        team: crate::providers::grok_team::TEAM,
         login_store: None,
         login_dir_rule: LoginDirRule::ArgvWithWrapper(deny_login_dirs, write_dirs),
         account_env: AccountEnvSpec {

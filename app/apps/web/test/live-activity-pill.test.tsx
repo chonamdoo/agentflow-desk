@@ -413,12 +413,18 @@ describe("AgentsSheet", () => {
       <AgentsSheet
         open
         sessionId="sess-1"
-        subagents={[makeSubagent({ id: "sub-nocontrol" })]}
+        subagents={[
+          makeSubagent({ id: "sub-nocontrol" }),
+          makeSubagent({ id: "sub-lost", status: "cancelled", unconfirmed: true }),
+          makeSubagent({ id: "sub-stopped", status: "cancelled" }),
+        ]}
         onClose={() => {}}
       />,
       createMockClient(),
     );
-    expect(screen.getAllByTestId("agents-sheet-row")).toHaveLength(1);
+    const [, lost, stopped] = screen.getAllByTestId("agents-sheet-row");
+    expect(lost?.textContent).toContain("확인할 수 없음");
+    expect(stopped?.textContent).not.toContain("확인할 수 없음");
     expect(screen.queryByTestId("agents-sheet-stop")).toBeNull();
   });
 });

@@ -159,6 +159,7 @@ impl<'a> AfHttpContext<'a> {
             },
             subagent_control: None,
             work_tasks: None,
+            session: None,
         }
     }
 }

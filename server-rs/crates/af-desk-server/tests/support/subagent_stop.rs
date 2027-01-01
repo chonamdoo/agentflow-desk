@@ -259,7 +259,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
         assert_eq!(after[key], before[key]);
     }
     fs::write(gate, "").unwrap();
-    let settled = wait_for(port, &id, &conn_id, "completed", "in_progress").await;
+    let settled = wait_for(port, &id, &conn_id, "completed", "cancelled").await;
     let sibling = child(&settled, "sibling").unwrap();
     assert_eq!(
         rejection(
@@ -269,7 +269,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
             json!({"itemId":sibling["id"], "controlId":"unissued"})
         )
         .await,
-        (409, "subagent_not_controllable".to_owned())
+        (409, "subagent_stale".to_owned())
     );
     assert_eq!(
         rejection(port, &path, owner, body).await,
@@ -514,10 +514,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
             .iter()
             .any(|entry| entry["item"] == *old)
     );
-    for (item, code) in [
-        (&old["id"], "subagent_stale"),
-        (active, "subagent_not_controllable"),
-    ] {
+    for item in [&old["id"], active] {
         assert_eq!(
             rejection(
                 port,
@@ -526,7 +523,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
                 json!({"itemId":item, "controlId":"unissued"})
             )
             .await,
-            (409, code.to_owned())
+            (409, "subagent_stale".to_owned())
         );
     }
     let after = snapshot(port, &id).await;

@@ -5,19 +5,23 @@ pub mod acp_tool_calls;
 pub mod agy;
 pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
+pub mod agy_team;
 pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_auth;
 pub mod claude_isolation;
+pub mod claude_team;
 mod claude_team_stdin;
 pub mod codex;
 pub mod codex_auth;
 mod codex_login_dirs;
+pub mod codex_team;
 pub mod contract;
 pub mod display_text;
 pub mod drivers;
 pub mod feature_flags;
 pub mod grok;
+pub mod grok_team;
 pub mod improvement_scope;
 pub mod live_progress;
 pub mod login_dirs;
@@ -26,6 +30,7 @@ pub mod runtime_settings;
 mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
+pub mod team_records;
 pub(crate) mod team_results;
 pub mod tool_calls;
 
@@ -1175,6 +1180,7 @@ pub struct ProviderDescriptor {
     pub min_usage_interval_secs: u64,
     pub cli_sync: Option<CliSyncSpec>,
     pub config_root: Option<ConfigRootSpec>,
+    pub team: team_records::TeamSpec,
     pub login_store: Option<LoginStoreSpec>,
     pub login_dir_rule: login_dirs::LoginDirRule,
     pub account_env: AccountEnvSpec,
@@ -1340,7 +1346,8 @@ impl ProviderDescriptor {
                 af_coding_delegation: self.capabilities.af_coding_delegation,
                 read_only: read_only_supported_for_lock(lock),
                 live_todo_stream: self.capabilities.live_todo_stream.is_supported(),
-                live_subagent_stream: self.capabilities.live_subagent_stream.is_supported(),
+                live_subagent_stream: self.capabilities.live_subagent_stream.is_supported()
+                    && !crate::mcp_schema_compat::is_class_b_off(),
                 official_login: multi.official_login,
                 identity_verification: multi.identity_verification,
                 isolated_multi_profile: multi.isolated_multi_profile,
@@ -3953,6 +3960,14 @@ pub enum TurnTransport {
 }
 
 impl TurnTransport {
+    pub fn account_runtime_env(&self) -> AccountRuntimeEnv {
+        let (Self::OneShotCli { spawn, .. } | Self::AcpSession { spawn, .. }) = self;
+        AccountRuntimeEnv {
+            env: spawn.env.clone(),
+            env_remove: spawn.env_remove.clone(),
+        }
+    }
+
     /// Returns `true` when this turn runs over a persistent ACP stdio connection.
     #[cfg(any(test, feature = "test-support"))]
     pub const fn is_acp(&self) -> bool {

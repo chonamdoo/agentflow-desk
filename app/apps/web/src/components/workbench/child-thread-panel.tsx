@@ -3,6 +3,7 @@ import { Bot, Loader2, Square } from "lucide-react";
 import { useSubagentStop } from "@/components/thread/cards/use-subagent-stop";
 import { Markdown } from "@/components/thread/markdown";
 import { Transcript } from "@/components/thread/transcript";
+import { subagentState } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useFocusedTranscript, useProjectArchived, useSession } from "@/lib/queries";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
@@ -49,7 +50,7 @@ export function ChildThreadPanel({
         ) : (
           <>
             <p className="text-2xs text-muted-foreground">
-              {t(`status.subagent.${taskItem.status}`)}
+              {t(`status.subagent.${subagentState(taskItem)}`)}
             </p>
             {taskItem.summary ? (
               <Markdown>{taskItem.summary}</Markdown>

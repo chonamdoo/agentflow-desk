@@ -1,4 +1,4 @@
-import type { SessionStatus, SubagentStats, UiLanguage } from "@codeden/contracts";
+import type { ItemOf, SessionStatus, SubagentStats, UiLanguage } from "@codeden/contracts";
 
 type AgeUnit = "now" | "minute" | "hour" | "day";
 
@@ -171,6 +171,12 @@ export function subagentStatsTitle(stats: SubagentStats | undefined, lang: UiLan
   if (durationMs !== undefined)
     parts.push(`${duration(durationMs, lang)} (${exact(durationMs)} ms)`);
   return parts.join(" · ");
+}
+
+export function subagentState(
+  item: ItemOf<"subagent">,
+): ItemOf<"subagent">["status"] | "unconfirmed" {
+  return item.unconfirmed && item.status === "cancelled" ? "unconfirmed" : item.status;
 }
 
 export type Tone = "running" | "waiting" | "done" | "failed" | "idle";

@@ -1559,7 +1559,8 @@ pub(crate) fn runner_provider_capabilities_from_caps(
         "skills": true,
         "vendorHistory": caps.history_hide,
         "liveTodoStream": caps.live_todo_stream.is_supported(),
-        "liveSubagentStream": caps.live_subagent_stream.is_supported(),
+        "liveSubagentStream": caps.live_subagent_stream.is_supported()
+            && !crate::mcp_schema_compat::is_class_b_off(),
         "discoveryStatus": status,
         "discoveryError": error,
         "fetchedAt": fetched_at,

@@ -1688,6 +1688,7 @@ impl<'a> Batch2RequestContext<'a> {
             ),
             subagent_control: None,
             work_tasks: None,
+            session: None,
         }
     }
 }

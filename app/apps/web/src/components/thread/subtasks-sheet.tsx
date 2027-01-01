@@ -2,7 +2,7 @@ import type { ItemOf } from "@codeden/contracts";
 import { useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { NaraRow, NaraSheet } from "@/components/nara";
-import { duration } from "@/lib/format";
+import { duration, subagentState } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useConnectionStore } from "@/stores/connection";
@@ -114,7 +114,7 @@ function SubtasksSheetBody({ subtasks, startedAtById, onSelect, onClose }: Subta
           const statusLabel =
             item.status === "in_progress"
               ? t("status.run.running")
-              : t(`status.subagent.${item.status}`);
+              : t(`status.subagent.${subagentState(item)}`);
           const elapsed = resolveElapsedLabel(item, startedAtById?.[item.id], now, lang);
           return (
             <NaraRow
