@@ -25,22 +25,29 @@ pub(crate) fn extra_headers() -> Vec<(&'static str, &'static str)> {
     vec![(ANTHROPIC_VERSION_HEADER, ANTHROPIC_API_VERSION)]
 }
 
-const ANTHROPIC_TOOL_NAME_MAX_LEN: usize = 128;
+const ANTHROPIC_PROPERTY_KEY_MAX_LEN: usize = 64;
 
-fn invalid_tool_name_reason(name: &str) -> Option<&'static str> {
-    if name.is_empty() {
-        return Some("empty tool name");
-    }
-    if name.len() > ANTHROPIC_TOOL_NAME_MAX_LEN {
-        return Some("tool name exceeds 128 bytes");
-    }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Some("tool name contains disallowed characters");
-    }
-    None
+fn is_valid_anthropic_property_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= ANTHROPIC_PROPERTY_KEY_MAX_LEN
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+fn redact_for_log(raw: &str) -> String {
+    af_redact::redact_sensitive_text(raw)
+        .chars()
+        .take(64)
+        .collect()
+}
+
+fn invalid_top_level_property_key(input_schema: &Value) -> Option<&str> {
+    let props = input_schema.get("properties")?.as_object()?;
+    props
+        .keys()
+        .find(|key| !is_valid_anthropic_property_key(key))
+        .map(String::as_str)
 }
 
 pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, DirectApiError> {
@@ -112,9 +119,12 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
     if !request.tools.is_empty() {
         let mut tools = Vec::with_capacity(request.tools.len());
         for tool in &request.tools {
-            if let Some(reason) = invalid_tool_name_reason(&tool.name) {
-                let logged_name: String = tool.name.chars().take(64).collect();
-                eprintln!("direct_api: dropped Anthropic tool {logged_name:?} ({reason})");
+            if let Some(bad_key) = invalid_top_level_property_key(&tool.input_schema) {
+                let logged_tool = redact_for_log(&tool.name);
+                let logged_key = redact_for_log(bad_key);
+                eprintln!(
+                    "direct_api: dropped Anthropic tool {logged_tool:?} (invalid top-level input property key {logged_key:?})"
+                );
                 continue;
             }
             tools.push(json!({

@@ -16,31 +16,34 @@ pub struct DirectApiUnfinishedResponse {
 pub fn next_step(
     response: &DirectApiResponse,
 ) -> Result<DirectApiNextStep, DirectApiUnfinishedResponse> {
-    let (code, what) = match response.stop_reason {
+    let (code, message_prefix) = match response.stop_reason {
         DirectApiStopReason::EndTurn
             if response.text.trim().is_empty() && response.tool_calls.is_empty() =>
         {
-            ("direct_api_response_empty", "was empty")
+            ("direct_api_response_empty", "답이 비어 있음")
+        }
+        DirectApiStopReason::EndTurn if !response.tool_calls.is_empty() => {
+            ("direct_api_response_incomplete", "응답이 끝나지 않음")
         }
         DirectApiStopReason::EndTurn => return Ok(DirectApiNextStep::Answer),
         DirectApiStopReason::ToolUse if !response.tool_calls.is_empty() => {
             return Ok(DirectApiNextStep::RunTools);
         }
         DirectApiStopReason::Refusal | DirectApiStopReason::Safety => {
-            ("direct_api_response_refused", "was refused")
+            ("direct_api_response_refused", "응답이 거절됨")
         }
         DirectApiStopReason::ToolUse
         | DirectApiStopReason::MaxTokens
         | DirectApiStopReason::Incomplete
-        | DirectApiStopReason::Other => ("direct_api_response_incomplete", "did not finish"),
+        | DirectApiStopReason::Other => ("direct_api_response_incomplete", "응답이 끝나지 않음"),
     };
     let reason = response
         .stop_reason_detail
         .as_deref()
-        .unwrap_or("no stop reason");
+        .unwrap_or("종료 사유 없음");
     Err(DirectApiUnfinishedResponse {
         code,
-        message: format!("Direct API response {what} ({reason}), so it was not saved as an answer"),
+        message: format!("{message_prefix} ({reason}). 답으로 저장하지 않았어요."),
     })
 }
 

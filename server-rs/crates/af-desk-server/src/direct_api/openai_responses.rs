@@ -183,30 +183,30 @@ fn parse_input_tokens_details(
     };
     let cached =
         optional_non_negative_i64(details, "input_tokens_details", "cached_tokens")?.unwrap_or(0);
-    let cache_write = if let Some(total) =
+    let total_cw =
         optional_non_negative_i64(details, "input_tokens_details", "cache_write_tokens")?
-    {
-        total
-    } else if let Some(ttl_details) = nested_usage_object(details, "cache_write_tokens_details")? {
-        let ttl_30m = optional_non_negative_i64(
-            ttl_details,
-            "input_tokens_details.cache_write_tokens_details",
-            "ttl_30m_tokens",
-        )?
-        .unwrap_or(0);
-        let ttl_12h = optional_non_negative_i64(
-            ttl_details,
-            "input_tokens_details.cache_write_tokens_details",
-            "ttl_12h_tokens",
-        )?
-        .unwrap_or(0);
-        ttl_30m.checked_add(ttl_12h).ok_or_else(|| {
-            DirectApiError::invalid_response("cache_write_tokens_details sum overflowed")
-        })?
-    } else {
-        0
-    };
-    Ok((cached, cache_write))
+            .unwrap_or(0);
+    let details_cw =
+        if let Some(ttl_details) = nested_usage_object(details, "cache_write_tokens_details")? {
+            let ttl_30m = optional_non_negative_i64(
+                ttl_details,
+                "input_tokens_details.cache_write_tokens_details",
+                "ttl_30m_tokens",
+            )?
+            .unwrap_or(0);
+            let ttl_12h = optional_non_negative_i64(
+                ttl_details,
+                "input_tokens_details.cache_write_tokens_details",
+                "ttl_12h_tokens",
+            )?
+            .unwrap_or(0);
+            ttl_30m.checked_add(ttl_12h).ok_or_else(|| {
+                DirectApiError::invalid_response("cache_write_tokens_details sum overflowed")
+            })?
+        } else {
+            0
+        };
+    Ok((cached, total_cw.max(details_cw)))
 }
 
 pub(crate) fn parse_response(
