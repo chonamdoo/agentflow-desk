@@ -2381,7 +2381,7 @@ for line in sys.stdin:
     bin
 }
 
-fn create_v3_fake_af_bin(dir: &Path) -> PathBuf {
+pub(crate) fn create_v3_fake_af_bin(dir: &Path) -> PathBuf {
     let bin = dir.join("af-v3");
     let script = r#"#!/usr/bin/env python3
 import hashlib
