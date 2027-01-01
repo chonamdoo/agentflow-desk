@@ -32,10 +32,13 @@ pub const HOME_CONFIG_ALLOWED_PREFIXES: &[&str] = &[
     ".agents/",
 ];
 
+pub const HOME_CONFIG_ALLOWED_FILES: &[&str] = &[".gemini/GEMINI.md"];
+
 pub fn is_allowed_home_config_relative_path(normalized_rel: &str) -> bool {
-    HOME_CONFIG_ALLOWED_PREFIXES
-        .iter()
-        .any(|prefix| normalized_rel.starts_with(prefix))
+    HOME_CONFIG_ALLOWED_FILES.contains(&normalized_rel)
+        || HOME_CONFIG_ALLOWED_PREFIXES
+            .iter()
+            .any(|prefix| normalized_rel.starts_with(prefix))
 }
 
 const AGENTFLOW_INSTRUCTIONS_FILE: &str = "INSTRUCTIONS.md";
