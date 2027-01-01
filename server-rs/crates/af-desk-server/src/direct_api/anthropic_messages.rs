@@ -25,6 +25,31 @@ pub(crate) fn extra_headers() -> Vec<(&'static str, &'static str)> {
     vec![(ANTHROPIC_VERSION_HEADER, ANTHROPIC_API_VERSION)]
 }
 
+const ANTHROPIC_PROPERTY_KEY_MAX_LEN: usize = 64;
+
+fn is_valid_anthropic_property_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= ANTHROPIC_PROPERTY_KEY_MAX_LEN
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+fn redact_for_log(raw: &str) -> String {
+    af_redact::redact_sensitive_text(raw)
+        .chars()
+        .take(64)
+        .collect()
+}
+
+fn invalid_top_level_property_key(input_schema: &Value) -> Option<&str> {
+    let props = input_schema.get("properties")?.as_object()?;
+    props
+        .keys()
+        .find(|key| !is_valid_anthropic_property_key(key))
+        .map(String::as_str)
+}
+
 pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, DirectApiError> {
     let model = request.model.trim();
     if model.is_empty() || model.eq_ignore_ascii_case("default") {
@@ -92,18 +117,25 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         body["system"] = Value::String(system.to_string());
     }
     if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
-            .tools
-            .iter()
-            .map(|tool| {
-                json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
-                })
-            })
-            .collect();
-        body["tools"] = Value::Array(tools);
+        let mut tools = Vec::with_capacity(request.tools.len());
+        for tool in &request.tools {
+            if let Some(bad_key) = invalid_top_level_property_key(&tool.input_schema) {
+                let logged_tool = redact_for_log(&tool.name);
+                let logged_key = redact_for_log(bad_key);
+                eprintln!(
+                    "direct_api: dropped Anthropic tool {logged_tool:?} (invalid top-level input property key {logged_key:?})"
+                );
+                continue;
+            }
+            tools.push(json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+            }));
+        }
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+        }
     }
     serde_json::to_vec(&body)
         .map_err(|_| DirectApiError::invalid_request("Failed to serialize Anthropic request"))
