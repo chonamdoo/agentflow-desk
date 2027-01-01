@@ -3,10 +3,12 @@ use std::collections::HashMap;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::agy_acp::extract_tool_call_exit_code;
+use crate::agy_acp::finished_exit_code;
 
 use super::acp_todos::is_steps_tool;
-use super::live_progress::{NormalizedProgressEvent, parse_item_status_for_event, value_to_id};
+use super::live_progress::{
+    NormalizedItemStatus, NormalizedProgressEvent, parse_item_status_for_event, value_to_id,
+};
 use super::tool_calls::{
     FileChange, FileChangeKind, NormalizedToolCall, ToolAction, describe_named_tool, edit_title,
     file_name, join_blocks, run_title, server_tool, text_at, text_blocks,
@@ -95,10 +97,11 @@ fn read_call(call_id: String, merged: &Value) -> Option<NormalizedToolCall> {
     let mut call = NormalizedToolCall::new(call_id, &tool_name, own_title, action);
     call.input = merged.get("rawInput").cloned();
     call.output = output_text(merged);
-    call.end_with(parse_item_status_for_event(
-        "",
-        merged.get("status").and_then(Value::as_str),
-    ));
+    let status = merged.get("status").and_then(Value::as_str);
+    call.end_with(match finished_exit_code(status, merged) {
+        Some(code) if code < 0 => NormalizedItemStatus::Failed,
+        _ => parse_item_status_for_event("", status),
+    });
     Some(call)
 }
 
@@ -113,7 +116,13 @@ fn read_action(
         Some("execute") => {
             let shown = title
                 .as_deref()
-                .map(|title| title.trim().trim_matches('`'))
+                .map(str::trim)
+                .map(|title| {
+                    title
+                        .strip_prefix('`')
+                        .and_then(|rest| rest.strip_suffix('`'))
+                        .unwrap_or(title)
+                })
                 .unwrap_or_default();
             let command = command_text(input).unwrap_or_else(|| shown.to_string());
             let repeats_command =
@@ -127,8 +136,8 @@ fn read_action(
                 ToolAction::Command {
                     command,
                     cwd: text_at(input, &["cwd", "workdir", "Cwd"]),
-                    exit_code: extract_tool_call_exit_code(merged)
-                        .filter(|code| *code >= 0 && merged["status"] != "in_progress"),
+                    exit_code: finished_exit_code(merged["status"].as_str(), merged)
+                        .filter(|code| *code >= 0),
                 },
             )
         }
@@ -407,6 +416,28 @@ mod tests {
                 exit_code: Some(4),
             }
         );
+    }
+
+    #[test]
+    fn command_without_a_real_exit_code_still_failed() {
+        let calls = read(&[
+            start("1", "execute", "Execute `run`", json!({ "command": "run" })),
+            end(
+                "1",
+                "completed",
+                json!({ "rawOutput": { "exit_code": -1 } }),
+            ),
+        ]);
+        let last = calls.last().expect("call");
+        assert_eq!(last.status, NormalizedItemStatus::Failed);
+        assert_eq!(last.title, "Execute `run`");
+        assert!(matches!(
+            last.action,
+            ToolAction::Command {
+                exit_code: None,
+                ..
+            }
+        ));
     }
 
     #[test]

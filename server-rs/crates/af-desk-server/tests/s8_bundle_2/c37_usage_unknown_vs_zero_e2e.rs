@@ -2517,6 +2517,8 @@ case "$*" in
       case "$line" in
         *'"method":"initialize"'*)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id" ;;
+        *'"method":"_x.ai/hooks/list"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"result":{"hooks":[{"name":"plugin/desk-ask-first/","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/","matcher":"^(Edit|Write|Delete|WebFetch|Task|mcp__.*)$","disabled":false}]}}}\n' "$id" ;;
         *'"method":"session/new"'*)
           printf 'OPEN new\n' >> "__LOG_PATH__"
           call_no=$(wc -l < "__LOG_PATH__" | tr -d ' ')

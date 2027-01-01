@@ -179,7 +179,6 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `supports_isolated_bot_resume` | 봇의 문맥을 잇는 방법이다. 닫힌 쪽은 대화를 다시 넣는다(`ADR-0015`) |
 | `read_only` | `Locked`는 실행 중에 확인하고 여는 잠금이다. 정적 값만으로는 닫혔는지 모른다 |
 | `usage_mode`, `usage_tokens`, `limit_scope`, `min_usage_interval_secs` | 사용량을 세고 조회하는 방식이다 |
-| `auto_edit_tool_approval` | 자동 편집에서 CLI가 묻는 것을 승인 카드로 잇는지다. 묻는 범위가 CLI마다 다르다. 승인 기능이 있는지는 `live_tool_approval`로 본다 |
 | `opt_in_auto_update` | 공식 근거와 실측 뒤에만 여는 안전 스위치다(`CONTRACTS.md` §32.4). 지금은 모든 프로바이더가 꺼져 있다 |
 | `models.refresh` | 모델 목록을 다시 읽는 때다. agy의 `ManualOnly`는 자동 호출을 줄이는 약관 경계다(`ADR-0028` T5). 사용자가 누르면 목록을 읽는다 |
 | `native_availability`, `capture_kind`, `can_disable_native` | CLI가 만드는 할 일의 모양이다. 화면에 보이는지는 `live_todo_stream`으로 본다 |

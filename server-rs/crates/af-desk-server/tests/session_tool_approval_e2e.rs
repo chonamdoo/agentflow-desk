@@ -382,6 +382,16 @@ impl ApprovalFixture {
         provider: &str,
         project_id: Option<&str>,
     ) -> String {
+        self.create_session(provider, "supervised", project_id)
+            .await
+    }
+
+    async fn create_session(
+        &self,
+        provider: &str,
+        autonomy: &str,
+        project_id: Option<&str>,
+    ) -> String {
         let (st, created) = send_json(
             self.port,
             "POST",
@@ -391,9 +401,9 @@ impl ApprovalFixture {
             Some(&json!({
                 "provider": provider,
                 "role": "worker",
-                "autonomy": "supervised",
+                "autonomy": autonomy,
                 "cwd": self.workspace.to_str().unwrap(),
-                "title": format!("G1 supervised {provider}"),
+                "title": format!("G1 {autonomy} {provider}"),
                 "projectId": project_id,
             })),
         )
@@ -475,6 +485,26 @@ impl ApprovalFixture {
             );
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
+    }
+
+    async fn teammates(&self, session_id: &str) -> Vec<Value> {
+        let (st, snap) = send_json(
+            self.port,
+            "GET",
+            &format!("/api/sessions/{session_id}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "get session: {snap}");
+        snap["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| row["item"].clone())
+            .filter(|item| item["kind"] == "subagent")
+            .collect()
     }
 
     async fn finish(self) {
@@ -1410,6 +1440,146 @@ async fn agy_acp_stop_closes_every_waiting_approval_without_a_late_allow() {
     let snap = wait_turns_terminal(&fx, &sid, 1).await;
     assert_eq!(snap["turns"][0]["status"], "interrupted", "{snap}");
     wait_acp_replies(&stage, &closed).await;
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+fn write_fake_grok_team_script(path: &Path) {
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def reply(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+def notify(method, update, meta=None):
+    params = {"sessionId": "lead", "update": update}
+    if meta:
+        params["_meta"] = meta
+    send({"jsonrpc": "2.0", "method": method, "params": params})
+
+def mate(event, **more):
+    notify("_x.ai/session_notification", {"sessionUpdate": event, "subagent_id": "mate-1",
+        "parent_session_id": "lead", "child_session_id": "mate-1",
+        "subagent_type": "explore", "description": "Check the build", **more})
+
+def say(text, prompt):
+    notify("session/update", {"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text}}, {"promptId": prompt})
+
+def ask(rid, requester, kind, title, raw, meta={}):
+    call = {"toolCallId": f"call-{rid}", "title": title, "kind": kind,
+        "_meta": {"x.ai/requestingSessionId": requester}}
+    if raw:
+        call["rawInput"] = raw
+    send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
+        "sessionId": "lead",
+        "toolCall": call,
+        "_meta": meta,
+        "options": [
+            {"optionId": "always", "kind": "allow_always"},
+            {"optionId": "once", "kind": "allow_once"},
+            {"optionId": "no", "kind": "reject_once"},
+        ],
+    }})
+    return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId", "closed")
+
+ON = [{"name": "plugin/desk-ask-first/", "matcher": matcher, "disabled": False}
+    for matcher in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|mcp__.*)$")]
+if "--no-memory" not in sys.argv:
+    sys.exit(0)
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        reply(rid, {"protocolVersion": 1})
+    elif method == "session/new":
+        reply(rid, {"sessionId": "lead"})
+    elif method == "_x.ai/hooks/list":
+        reply(rid, {"result": {"hooks": ON}})
+    elif method == "_x.ai/session/usage":
+        reply(rid, {"usage": {"inputTokens": 900, "outputTokens": 90}})
+    elif method == "session/prompt":
+        ask(300, "lead", "other", "Check the build", None, {"subagentInput": {"prompt": "Run make check"}})
+        mate("subagent_spawned")
+        edit = ask(301, "lead", "edit", "Edit `notes.txt`", {"file_path": "notes.txt"})
+        say("edit:" + edit, "first")
+        reply(rid, {"stopReason": "end_turn", "_meta": {"promptId": "first",
+            "usage": {"inputTokens": 100, "outputTokens": 10}}})
+        shell = ask(302, "mate-1", "execute", "Execute `make check`", {"command": "make check"})
+        follow_up = "subagent-completed-mate-1#1"
+        notify("session/update", {"sessionUpdate": "user_message_chunk",
+            "content": {"type": "text", "text": "<task>\ntask_id: mate-1\n"}}, {"promptId": follow_up})
+        mate("subagent_finished", status="completed", output="build checked")
+        say("teammate:" + shell, follow_up)
+        notify("_x.ai/session_notification", {"sessionUpdate": "turn_completed",
+            "prompt_id": follow_up, "stop_reason": "end_turn"})
+    elif method is not None and rid is not None:
+        reply(rid, {})
+"#;
+    write_executable(path, script);
+}
+
+#[tokio::test]
+async fn grok_asks_a_person_for_the_team_and_shows_the_teammate_to_the_end() {
+    let stage = temp_dir("grok-team-stage");
+    let fake_grok = stage.join("bin/grok");
+    write_fake_grok_team_script(&fake_grok);
+    let fx = ApprovalFixture::start("grok-team", fake_grok, None).await;
+
+    for (autonomy, edit_decision, shell_decision, said) in [
+        (
+            "supervised",
+            Some("deny"),
+            "approve",
+            ["edit:no", "teammate:once"],
+        ),
+        ("auto", None, "deny", ["edit:once", "teammate:no"]),
+    ] {
+        let sid = fx.create_session("grok", autonomy, None).await;
+        fx.send_message(&sid, "check the build with a teammate")
+            .await;
+        let card = fx.wait_pending_approval(&sid, "Check the build").await;
+        assert_eq!(card["toolInput"]["prompt"], "Run make check");
+        assert_eq!(
+            decide_card(&fx, &sid, &card, "approve").await.0,
+            StatusCode::OK
+        );
+        if let Some(decision) = edit_decision {
+            let card = fx.wait_pending_approval(&sid, "Edit `notes.txt`").await;
+            assert_eq!(card["provider"], "grok");
+            assert_eq!(
+                decide_card(&fx, &sid, &card, decision).await.0,
+                StatusCode::OK
+            );
+        }
+        let card = fx.wait_pending_approval(&sid, "Execute `make check`").await;
+        assert_eq!(card["riskLevel"], "high");
+        let board = fx.teammates(&sid).await;
+        assert_eq!(board.len(), 1, "{autonomy}: {board:?}");
+        assert_eq!(board[0]["status"], "in_progress", "{autonomy}: {board:?}");
+        assert_eq!(board[0]["description"], "Check the build");
+        assert_eq!(
+            decide_card(&fx, &sid, &card, shell_decision).await.0,
+            StatusCode::OK
+        );
+
+        let snap = fx.wait_turn_done(&sid).await;
+        assert_eq!(
+            snap["turns"][0]["status"], "completed",
+            "{autonomy}: {snap}"
+        );
+        for text in said {
+            assert!(snap["items"].to_string().contains(text), "{text}: {snap}");
+        }
+        let board = fx.teammates(&sid).await;
+        assert_eq!(board[0]["status"], "completed", "{autonomy}: {board:?}");
+        assert_eq!(board[0]["summary"], "build checked");
+    }
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);

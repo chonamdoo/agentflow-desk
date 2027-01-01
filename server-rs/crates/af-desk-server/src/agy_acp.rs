@@ -54,6 +54,7 @@ use crate::providers::{
 };
 use crate::tool_approvals::{LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext};
 
+mod grok_ask_hook;
 mod grok_session;
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
@@ -2134,6 +2135,20 @@ fn wait_for_approval(
     })
 }
 
+async fn settle_waiting_approvals<F>(
+    state: &mut TurnState<F>,
+    expire: Option<&TurnToolApprovalContext>,
+) {
+    state.approval_stop.send_replace(true);
+    let settle = async { while state.waiting_approvals.next().await.is_some() {} };
+    let expire = async {
+        if let Some(approval) = expire {
+            approval.expire_all_pending_for_turn("turn_cancelled").await;
+        }
+    };
+    tokio::join!(settle, expire);
+}
+
 struct TurnState<F> {
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
@@ -3328,7 +3343,7 @@ fn is_replay_notification(params: &Value, update: &Value) -> bool {
         == Some(true)
 }
 
-pub(crate) fn extract_tool_call_exit_code(update: &Value) -> Option<i64> {
+fn extract_tool_call_exit_code(update: &Value) -> Option<i64> {
     update
         .get("exitCode")
         .or_else(|| update.get("exit_code"))
@@ -3339,6 +3354,11 @@ pub(crate) fn extract_tool_call_exit_code(update: &Value) -> Option<i64> {
         .or_else(|| update.pointer("/_meta/exitCode"))
         .or_else(|| update.pointer("/_meta/exit_code"))
         .and_then(Value::as_i64)
+}
+
+pub(crate) fn finished_exit_code(status: Option<&str>, update: &Value) -> Option<i64> {
+    extract_tool_call_exit_code(update)
+        .filter(|_| !matches!(status, Some("pending" | "in_progress")))
 }
 
 fn apply_tool_call_update_fields(entry: &mut Value, update: &Value) -> bool {
@@ -3358,7 +3378,14 @@ fn apply_tool_call_update_fields(entry: &mut Value, update: &Value) -> bool {
             changed = true;
         }
     }
-    if let Some(exit_code) = extract_tool_call_exit_code(update)
+    let status = obj.get("status").and_then(Value::as_str);
+    let completed = status == Some("completed");
+    let exit_code = finished_exit_code(status, update);
+    if completed && exit_code.is_some_and(|code| code < 0) {
+        obj.insert("status".to_string(), Value::from("failed"));
+        changed = true;
+    }
+    if let Some(exit_code) = exit_code.filter(|code| *code >= 0)
         && (obj.get("exitCode").and_then(Value::as_i64) != Some(exit_code)
             || obj.get("exit_code").and_then(Value::as_i64) != Some(exit_code))
     {
@@ -6015,20 +6042,12 @@ where
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },
     };
-    state.approval_stop.send_replace(true);
-    let expire_pending = async {
-        if matches!(
-            outcome,
-            Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut)
-        ) && let Some(ctx) = &request.tool_approval
-        {
-            ctx.expire_all_pending_for_turn("turn_cancelled").await;
-        }
-    };
-    let drain_approvals = async {
-        while state.waiting_approvals.next().await.is_some() {}
-    };
-    tokio::join!(expire_pending, drain_approvals);
+    let interrupted = matches!(
+        outcome,
+        Err(TurnInterrupt::Cancelled | TurnInterrupt::TimedOut)
+    );
+    let approval = request.tool_approval.as_ref().filter(|_| interrupted);
+    settle_waiting_approvals(&mut state, approval).await;
     let should_block_history = match state.pending_identity_rejection {
         PendingIdentityRejection::None => false,
         PendingIdentityRejection::ConfirmedDifferent => true,
@@ -8144,6 +8163,39 @@ done
         .expect("write pending permission mock");
         std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
             .expect("chmod pending permission mock");
+    }
+
+    #[tokio::test]
+    async fn stop_finishes_while_an_approval_is_announcing_itself() {
+        let dir = std::env::temp_dir().join(format!("af-acp-announce-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (db, ctx, session_id) = seed_supervised_tool_approval_context("turn-announce", &dir);
+        let sink = Arc::new(std::sync::Mutex::new(None));
+        let heartbeat = Duration::from_secs(5);
+        let mut state = TurnState::new(ToolProfile::WriteWorker, sink, heartbeat, |_| {});
+        let params = json!({
+            "toolCall": { "toolCallId": "edit", "title": "Edit", "rawInput": { "path": "a.rs" } },
+        });
+        state.waiting_approvals.push(wait_for_approval(
+            ctx.clone(),
+            json!(1),
+            params,
+            state.approval_stop.subscribe(),
+        ));
+        for _ in 0..2 {
+            tokio::select! {
+                biased;
+                _ = state.waiting_approvals.next() => panic!("nobody answered"),
+                () = std::future::ready(()) => {}
+            }
+            wait_for_pending_approval_row(&db, &session_id, "1:edit").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let stop = settle_waiting_approvals(&mut state, Some(&ctx));
+        tokio::time::timeout(Duration::from_secs(10), stop)
+            .await
+            .expect("stop must not wait for a paused approval");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[tokio::test]

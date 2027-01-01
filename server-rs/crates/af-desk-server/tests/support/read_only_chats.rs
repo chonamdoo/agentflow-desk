@@ -71,6 +71,8 @@ if [ "${1:-}" = "acp" ] || [ "${1:-}" = "--no-memory" ]; then
       *'"method":"initialize"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
         ;;
+      *'"method":"_x.ai/hooks/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"result":{"hooks":[{"name":"plugin/desk-ask-first/","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/","matcher":"^(Edit|Write|Delete|WebFetch|Task|mcp__.*)$","disabled":false}]}}}\n' "$id" ;;
       *'"method":"session/new"'*|*'"method":"session/resume"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}}}\n' "$id"
         ;;

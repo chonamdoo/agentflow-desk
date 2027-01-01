@@ -133,7 +133,9 @@ impl Chat {
     async fn answers(&self) -> Vec<(String, String, String)> {
         let mut answers = answers_when_idle(&self.harness, &self.sid).await;
         for (_, _, text) in &mut answers {
-            if let Some((reply, _refused_tools)) = text.split_once("\n\n") {
+            if self.provider == SupportedProvider::Grok
+                && let Some((reply, _refused_tools)) = text.split_once("\n\n")
+            {
                 *text = reply.to_string();
             }
         }

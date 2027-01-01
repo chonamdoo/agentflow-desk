@@ -93,6 +93,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
    - 무인 세션은 승인 질문을 즉시 거절해 멈추지 않는다. 읽기 도구는 유지하고 `NoTools`로 낮추지 않는다(`CONTRACTS.md` §30.5, ADR-0035 `#671` 개정. 처음에는 무인 비-`full` 세션을 `NoTools`로 낮췄다).
    - 봇과 룸은 기본으로 `ToolProfile::ReadOnlyExplorer` 또는 `ToolProfile::NoTools`만 받는다. 소유자가 `workspace_write`로 바꾼 봇만 ADR-0024 조건에서 `BotWorkspaceWrite`를 받는다. Claude의 `WebSearch,WebFetch` 허용은 봇·룸에만 한정하며, 코딩 세션의 `ReadOnly`·`plan_mode`·`explorer`·`orchestrator`는 계속 로컬 전용 `--tools Read,Grep,Glob`로 격리한다.
    - `agy_acp.rs`는 `FullBypass`에서도 `cancelling`, `!capture_updates`, `!matches_active_session(params)`, `!has_tool_call_id` 요청을 계속 거절/취소하고, `WriteWorker`에서 `interaction_*` 요청이 무한 대기하지 않도록 즉시 `cancelled` 응답을 유지한다(`ADR-0011` 라우팅 예외는 기존 조건 그대로 보존).
+   - Grok은 `FullBypass`가 아닌 모든 정책에서 서버가 넘긴 `PreToolUse` 훅으로 먼저 묻게 한다(`#4946`). CLI가 `~/.claude/settings.json`과 Grok `config.toml`의 상시 허용을 읽어 `--permission-mode default`에서도 묻지 않고 실행하기 때문이다. 대화를 열 때 `_x.ai/hooks/list`로 훅이 켜졌는지 확인하고, 꺼져 있으면 시작하지 않는다. 사용자의 설정 파일은 고치지 않는다. 작업 폴더 안의 단순 읽기 명령만 CLI 판정에 맡긴다(`CONTRACTS.md` §26.7).
 
 ### 계약·불변식 (Contracts & Invariants)
 

@@ -1,4 +1,5 @@
 agy af_coding_delegation #5017
+agy auto_edit_tool_approval #5090
 agy auto_fallback #5004
 agy cli_memory #5050
 agy concurrent_multi_account #5012
@@ -20,9 +21,11 @@ agy subagent_stop #5016
 agy subagents #4987
 agy text_only_one_shot #4943
 agy visual_decision #5005
+claude auto_edit_tool_approval #5090
 claude history_hide #5010
 claude per_account_usage_source #5009
 claude quota_refresh #5009
+codex auto_edit_tool_approval #5090
 codex forbids_supervised_mutating_mcp #4996
 codex hooks #5006
 codex interactive_question #5001

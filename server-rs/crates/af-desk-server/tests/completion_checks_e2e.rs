@@ -1352,6 +1352,8 @@ if [ "${1:-}" = "acp" ] || [ "${1:-}" = "--no-memory" ]; then
     case "$line" in
       *'"method":"initialize"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}\n' "$id" ;;
+      *'"method":"_x.ai/hooks/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"result":{"hooks":[{"name":"plugin/desk-ask-first/","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/","matcher":"^(Edit|Write|Delete|WebFetch|Task|mcp__.*)$","disabled":false}]}}}\n' "$id" ;;
       *'"method":"session/new"'*|*'"method":"session/resume"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-s-1"}}\n' "$id" ;;
       *'"method":"session/prompt"'*)

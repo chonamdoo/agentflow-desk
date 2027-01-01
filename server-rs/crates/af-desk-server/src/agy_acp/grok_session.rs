@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,36 +15,39 @@ use super::{
     ACP_STOP_REASONS, ALLOW_ONCE_OR_REJECT_ONCE, AcpConnection, AcpFailure, AcpProcess,
     AcpTurnPlan, AcpTurnRequest, CHILD_EXIT_GRACE, JSONRPC_METHOD_NOT_FOUND, MAX_ACP_ERROR_CHARS,
     MAX_WAITING_APPROVALS, MODEL_CONFIG_ID, REJECT_ONCE_ONLY, SettledApproval, TurnInterrupt,
-    TurnState, absolute_cwd, acp_initialize_params, collect_stderr, config_option_current_value,
-    effective_model, find_config_option, json_i64_field,
+    TurnState, absolute_cwd, acp_initialize_params, child_home, collect_stderr,
+    config_option_current_value, effective_model, extract_acp_tool_approval_fields,
+    find_config_option, grok_ask_hook, is_interaction_tool_call, json_i64_field,
     permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
-    select_permission, spawn_acp_process, tail_chars, verify_protocol_version, wait_cancel,
-    wait_for_approval,
+    select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
+    verify_protocol_version, wait_cancel, wait_for_approval,
 };
 use crate::cli_output::{classify_cli_turn_error, inactivity_timeout_duration};
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, ParsedCliOutput, ProviderCliOutput, ToolProfile,
     TurnPermissionPolicy, pgid_reap_grace_duration, turn_timeout_duration,
 };
-use crate::process_group::{
-    descendant_process_groups, reap_child_process_group, reap_process_group_async,
-};
+use crate::process_group::{DescendantGroups, reap_child_process_group};
 use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::acp_tool_calls::AcpToolCallReader;
-use crate::providers::drivers::{clear_spawned_cli_process_if_gone, sandbox_exec_spawn_failure};
+use crate::providers::drivers::{
+    CliProcessTracker, clear_spawned_cli_process_if_gone, sandbox_exec_spawn_failure,
+};
 use crate::providers::live_progress::{
     NormalizedItemStatus, NormalizedProgressEvent, NormalizedSubagentStats,
 };
-use crate::providers::login_dirs::wrapped_binary;
+use crate::providers::login_dirs::{LoginDirs, wrapped_binary};
 use crate::providers::{ProviderError, SupportedProvider};
-use crate::tool_approvals::ToolApprovalVerdict;
+use crate::tool_approvals::{ToolApprovalVerdict, check_tool_hard_deny};
 
 const LABEL: &str = "Grok";
 const EFFORT_CONFIG_ID: &str = "reasoning_effort";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
+const AGENT_MODE_ID: &str = "default";
 const FOLLOW_UP_GRACE: Duration = Duration::from_secs(3);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_GROUP_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_TOOL_LABEL_CHARS: usize = 200;
 const MAX_TEAMMATE_SUMMARY_CHARS: usize = 4_000;
 const USED_UP_WORDS: [&str; 6] = [
@@ -55,6 +58,12 @@ const USED_UP_WORDS: [&str; 6] = [
     "quota",
     "credits",
 ];
+
+struct Opening<'a> {
+    cwd: &'a str,
+    system_prompt: Option<&'a str>,
+    ask_hook_dir: Option<&'a str>,
+}
 
 pub(super) struct SessionRules<'a> {
     pub(super) system_prompt: Option<&'a str>,
@@ -99,7 +108,7 @@ struct Teammate {
 struct Team {
     tx: Option<UnboundedSender<NormalizedProgressEvent>>,
     open: BTreeMap<String, Teammate>,
-    started: bool,
+    sessions: BTreeSet<String>,
 }
 
 impl Team {
@@ -124,7 +133,6 @@ impl Team {
         }
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("subagent_spawned") => {
-                self.started = true;
                 let mate = Teammate {
                     session: text_field(update, "child_session_id")
                         .unwrap_or_else(|| child_id.clone()),
@@ -139,6 +147,7 @@ impl Team {
                     None,
                     None,
                 );
+                self.sessions.insert(mate.session.clone());
                 self.open.insert(child_id, mate);
             }
             Some("subagent_finished") => {
@@ -202,17 +211,68 @@ impl Team {
     }
 }
 
+#[derive(Default)]
+struct Answers {
+    queued: Option<String>,
+    running: Option<String>,
+    first: Option<String>,
+    latest: Option<String>,
+    ended: Vec<(String, Option<String>)>,
+}
+
+impl Answers {
+    fn has_ended(&self, id: &str) -> bool {
+        self.ended.iter().any(|(ended, _)| ended == id)
+    }
+
+    fn sees(&mut self, id: &str) -> bool {
+        if self.has_ended(id) {
+            return false;
+        }
+        self.first.get_or_insert_with(|| id.to_string());
+        let is_new = self.latest.as_deref().is_some_and(|latest| latest != id);
+        self.latest = Some(id.to_string());
+        is_new
+    }
+
+    fn ends(&mut self, id: &str, stop_reason: Option<String>) -> bool {
+        if self.queued.as_deref() == Some(id) {
+            self.queued = None;
+        }
+        if self.running.as_deref() == Some(id) {
+            self.running = None;
+        }
+        if self.has_ended(id) {
+            return false;
+        }
+        self.first.get_or_insert_with(|| id.to_string());
+        self.ended.push((id.to_string(), stop_reason));
+        self.latest.as_deref().is_none_or(|latest| latest == id)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.queued.is_some() || self.running.is_some()
+    }
+
+    fn last_follow_up_stop(&self) -> Option<&str> {
+        self.ended
+            .iter()
+            .rev()
+            .find(|(id, _)| self.first.as_ref() != Some(id))
+            .and_then(|(_, stop_reason)| stop_reason.as_deref())
+    }
+}
+
 struct GrokTurn<F> {
     state: TurnState<F>,
     team: Team,
     asks_user: bool,
     denied: Vec<Denial>,
-    answers: Vec<String>,
+    said: Vec<String>,
     running_prompt: Option<u64>,
-    queued_answer: bool,
-    running_answer: Option<String>,
-    ended_answer: Option<String>,
-    follow_up_stop: Option<String>,
+    answers: Answers,
+    usage_is_partial: bool,
+    went_silent: bool,
 }
 
 impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
@@ -222,19 +282,18 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             team,
             asks_user,
             denied: Vec::new(),
-            answers: Vec::new(),
+            said: Vec::new(),
             running_prompt: None,
-            queued_answer: false,
-            running_answer: None,
-            ended_answer: None,
-            follow_up_stop: None,
+            answers: Answers::default(),
+            usage_is_partial: false,
+            went_silent: false,
         }
     }
 
     fn take_answer(&mut self) {
         let state = &mut self.state;
         if state.text_has_content {
-            self.answers.push(state.answer_text().trim().to_string());
+            self.said.push(state.answer_text().trim().to_string());
         }
         state.text_bytes.clear();
         state.text_truncated = false;
@@ -243,13 +302,21 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         state.saw_tool_activity = false;
     }
 
-    fn answer_ended(&mut self, prompt_id: Option<String>) {
-        self.queued_answer = false;
-        if prompt_id.is_none() || self.running_answer == prompt_id {
-            self.running_answer = None;
+    fn answer_ended(&mut self, id: Option<String>, stop_reason: Option<String>) {
+        let takes_text = match id {
+            Some(id) => self.answers.ends(&id, stop_reason),
+            None => true,
+        };
+        if takes_text {
+            self.take_answer();
         }
-        self.ended_answer = prompt_id;
-        self.take_answer();
+    }
+
+    fn answer_seen(&mut self, id: &str) -> bool {
+        if self.answers.sees(id) {
+            self.take_answer();
+        }
+        !self.answers.has_ended(id)
     }
 
     fn observe(&mut self, method: &str, message: &Value) {
@@ -260,6 +327,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             self.team.observe(self.state.session_id.as_deref(), message);
         }
         if !about_lead {
+            self.observe_teammate_files(method, params, update);
             return;
         }
         match method {
@@ -268,9 +336,9 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                     && let Some(prompt_id) = params
                         .get("_meta")
                         .and_then(|meta| text_field(meta, "promptId"))
-                    && self.ended_answer.as_ref() != Some(&prompt_id)
+                    && self.answer_seen(&prompt_id)
                 {
-                    self.running_answer = Some(prompt_id);
+                    self.answers.running = Some(prompt_id);
                 }
                 if starts_teammate(update)
                     && let Some(calls) = &mut self.state.tool_call_reader
@@ -284,13 +352,30 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 if update.get("sessionUpdate").and_then(Value::as_str)
                     == Some("turn_completed") =>
             {
-                self.answer_ended(text_field(update, "prompt_id"));
-                self.follow_up_stop = text_field(update, "stop_reason");
+                let id = text_field(update, "prompt_id").or_else(|| self.answers.running.clone());
+                self.answer_ended(id, text_field(update, "stop_reason"));
             }
-            "_x.ai/queue/changed" => {
-                self.queued_answer = text_field(params, "runningPromptId").is_some();
+            "_x.ai/queue/changed" if self.state.capture_updates => {
+                self.answers.queued =
+                    text_field(params, "runningPromptId").filter(|id| self.answer_seen(id));
             }
             _ => {}
+        }
+    }
+
+    fn observe_teammate_files(&self, method: &str, params: &Value, update: &Value) {
+        let from_teammate =
+            text_field(params, "sessionId").is_some_and(|id| self.team.sessions.contains(&id));
+        let is_tool_call = matches!(
+            update.get("sessionUpdate").and_then(Value::as_str),
+            Some("tool_call" | "tool_call_update")
+        );
+        if method == "session/update"
+            && from_teammate
+            && is_tool_call
+            && let Some(files) = &self.state.file_sink
+        {
+            files.lock().expect("file evidence").acp(update);
         }
     }
 
@@ -316,13 +401,25 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         let tool = tool_label(tool_call);
         let policy = self.state.permission_policy;
         let writes = self.state.tool_profile == ToolProfile::WriteWorker;
-        let outcome = if !self.state.capture_updates || !self.comes_from_team(params) {
+        let read_only = self.state.tool_profile == ToolProfile::ReadOnlyExplorer
+            || policy == TurnPermissionPolicy::ReadOnly;
+        let kind = tool_call.get("kind").and_then(Value::as_str);
+        let refused = !self.state.capture_updates
+            || !self.comes_from_team(params)
+            || self.state.touches_closed_login_dir(params)
+            || is_interaction_tool_call(tool_call)
+            || text_field(tool_call, "toolCallId").is_none()
+            || (read_only && matches!(kind, Some("fetch" | "web")));
+        let outcome = if refused {
             select_permission(params, &REJECT_ONCE_ONLY)
         } else if self.asks_user
             && let Some(approval) = &self.state.tool_approval
         {
+            let (_, tool_name, _, tool_input) =
+                extract_acp_tool_approval_fields(request_id, tool_call);
             let edits_workspace = policy == TurnPermissionPolicy::WorkspaceAutoEdit
-                && tool_call.get("kind").and_then(Value::as_str) == Some("edit");
+                && kind == Some("edit")
+                && check_tool_hard_deny(&tool_name, &tool_input, approval.cwd.as_deref()).is_none();
             let allowed = edits_workspace
                 .then(|| self.server_outcome(TurnPermissionPolicy::BotWorkspaceWrite, params))
                 .filter(|outcome| allows(params, outcome));
@@ -408,16 +505,14 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             "reasoningTokens",
         ]
         .map(count);
-        if usage.get("usageIsIncomplete").and_then(Value::as_bool) == Some(true) {
-            self.state.record_diagnostic(format!(
-                "{LABEL}이 중단 전까지의 사용량만 알려 줘서 실제보다 적을 수 있습니다"
-            ));
-        }
+        let is_partial = usage.get("usageIsIncomplete").and_then(Value::as_bool) == Some(true);
         let known = &mut self.state.usage;
         let seen = known.input_tokens + known.cache_read_tokens + known.output_tokens;
         if input + output <= 0 || input + output < seen {
+            self.usage_is_partial |= is_partial && seen == 0;
             return;
         }
+        self.usage_is_partial = is_partial;
         known.input_tokens = input.saturating_sub(cache_read);
         known.output_tokens = output;
         known.cache_read_tokens = cache_read;
@@ -432,6 +527,14 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         self.state
             .record_evidence(|evidence| evidence.absorb_usage(&snapshot));
         self.state.publish_usage();
+    }
+
+    fn report_partial_usage(&mut self) {
+        if self.usage_is_partial {
+            self.state.record_diagnostic(format!(
+                "{LABEL}이 중단 전까지의 사용량만 알려 줘서 실제보다 적을 수 있습니다"
+            ));
+        }
     }
 
     fn absorb_result(&mut self, result: &Value) {
@@ -453,6 +556,23 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         }
     }
 
+    fn silent_too_long(&mut self) -> AcpFailure {
+        self.went_silent = true;
+        AcpFailure::Protocol(format!(
+            "{LABEL} 응답이 {}초 동안 출력 없이 멈췄습니다",
+            inactivity_timeout_duration().as_secs()
+        ))
+    }
+
+    async fn keep_answer(&mut self, tracker: Option<&CliProcessTracker>) {
+        self.take_answer();
+        if let Some(tracker) = tracker
+            && !self.said.is_empty()
+        {
+            tracker.keep_unfinished_answer(self.said.join("\n\n")).await;
+        }
+    }
+
     fn finish(mut self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
         self.take_answer();
         let denied_by_user = self.denied.iter().any(|denial| denial.by_user);
@@ -462,7 +582,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             .map(|denial| denial.tool.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let answered = !self.answers.is_empty();
+        let answered = !self.said.is_empty();
         let error = match stop_reason {
             "end_turn" if self.denied.is_empty() || answered => None,
             "cancelled" if denied_by_user && answered => None,
@@ -492,14 +612,14 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             return Err(self.state.attach_usage(CliTurnError::new(code, message)));
         }
         if denied_by_user {
-            self.answers
+            self.said
                 .push(format!("도구 사용이 거부되어 멈췄습니다: {denied_tools}"));
         } else if !self.denied.is_empty() {
-            self.answers.push(format!(
+            self.said.push(format!(
                 "이 대화의 권한으로 쓸 수 없어 실행하지 않은 도구: {denied_tools}"
             ));
         }
-        let text = self.answers.join("\n\n");
+        let text = self.said.join("\n\n");
         Ok(ProviderCliOutput {
             machine_fallback: text.is_empty(),
             usage: self.state.usage_snapshot(),
@@ -521,6 +641,18 @@ fn text_field(value: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_string)
+}
+
+fn show_teammate_input(params: &mut Value) {
+    let Some(input) = params.pointer("/_meta/subagentInput").cloned() else {
+        return;
+    };
+    if let Some(tool_call) = params
+        .pointer_mut("/toolCall")
+        .and_then(Value::as_object_mut)
+    {
+        tool_call.entry("rawInput").or_insert(input);
+    }
 }
 
 fn starts_teammate(update: &Value) -> bool {
@@ -629,8 +761,10 @@ where
         return Ok(None);
     }
     turn.state.record_pending_permission(request_id);
-    let params = message.get("params").unwrap_or(&Value::Null);
-    if let Some(outcome) = turn.judge_permission(request_id, params) {
+    let mut params = message.get("params").cloned().unwrap_or(Value::Null);
+    grok_ask_hook::hide_note(&mut params);
+    show_teammate_input(&mut params);
+    if let Some(outcome) = turn.judge_permission(request_id, &params) {
         send_permission(conn, turn, request_id, &outcome).await?;
     }
     Ok(None)
@@ -664,7 +798,7 @@ where
 {
     loop {
         match next_frame(conn, turn, inactivity_timeout_duration()).await? {
-            Frame::Silent => return Err(silent_too_long()),
+            Frame::Silent => return Err(turn.silent_too_long()),
             Frame::Approval(settled) => {
                 let outcome = turn.settle_approval(&settled);
                 send_permission(conn, turn, &settled.request_id, &outcome).await?;
@@ -678,13 +812,6 @@ where
             }
         }
     }
-}
-
-fn silent_too_long() -> AcpFailure {
-    AcpFailure::Protocol(format!(
-        "{LABEL} 응답이 {}초 동안 출력 없이 멈췄습니다",
-        inactivity_timeout_duration().as_secs()
-    ))
 }
 
 async fn request<W, R, F>(
@@ -725,12 +852,44 @@ fn resume_failure(failure: AcpFailure, resume_id: &str) -> Stop {
     }
 }
 
+async fn require_ask_hook<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    turn: &mut GrokTurn<F>,
+    session_id: &str,
+) -> Result<(), Stop>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    let params = json!({ "sessionId": session_id });
+    let is_on = match request(conn, turn, "_x.ai/hooks/list", params).await {
+        Ok(listed) => grok_ask_hook::is_on(&listed),
+        Err(AcpFailure::Rpc { .. }) => false,
+        Err(failure) => return Err(failure.into()),
+    };
+    if is_on {
+        return Ok(());
+    }
+    if turn.state.resumed_session {
+        return Err(AcpFailure::SessionNotFound {
+            detail: "승인 질문 훅 없이 만든 대화".to_string(),
+        }
+        .into());
+    }
+    Err(Stop::Told(CliTurnError::new(
+        "cli_failed",
+        format!(
+            "{LABEL}이 승인 질문 훅을 켜지 않아 시작하지 않았습니다. {LABEL} CLI를 최신 버전으로 올리거나, 조직 정책이 플러그인 훅을 막는지 확인해 주세요."
+        ),
+    )))
+}
+
 async fn open<W, R, F>(
     conn: &mut AcpConnection<W, R>,
     turn: &mut GrokTurn<F>,
     plan: &AcpTurnPlan,
-    cwd: &str,
-    system_prompt: Option<&str>,
+    opening: &Opening<'_>,
 ) -> Result<String, Stop>
 where
     W: AsyncWrite + Unpin,
@@ -740,9 +899,12 @@ where
     let init = request(conn, turn, "initialize", acp_initialize_params()).await?;
     verify_protocol_version(&init)
         .map_err(|_| AcpFailure::Protocol(format!("{LABEL} CLI의 ACP 버전을 지원하지 않습니다")))?;
-    let mut params = json!({ "cwd": cwd, "mcpServers": [] });
-    if let Some(system_prompt) = system_prompt {
-        params["_meta"] = json!({ "systemPromptOverride": system_prompt });
+    let mut params = json!({ "cwd": opening.cwd, "mcpServers": [] });
+    if let Some(system_prompt) = opening.system_prompt {
+        params["_meta"]["systemPromptOverride"] = json!(system_prompt);
+    }
+    if let Some(dir) = opening.ask_hook_dir {
+        params["_meta"]["pluginDirs"] = json!([dir]);
     }
     let (session_id, mut setup) = if let Some(resume_id) = plan.resume_session_id.as_deref() {
         params["sessionId"] = json!(resume_id);
@@ -760,6 +922,16 @@ where
         (session_id, setup)
     };
     turn.state.session_id = Some(session_id.clone());
+    if turn.state.permission_policy != TurnPermissionPolicy::FullBypass {
+        require_ask_hook(conn, turn, &session_id).await?;
+    }
+    if setup
+        .pointer("/modes/currentModeId")
+        .is_some_and(|mode| mode != AGENT_MODE_ID)
+    {
+        let params = json!({ "sessionId": session_id, "modeId": AGENT_MODE_ID });
+        request(conn, turn, "session/set_mode", params).await?;
+    }
     for (config_id, wanted) in [
         (MODEL_CONFIG_ID, plan.model.as_deref()),
         (EFFORT_CONFIG_ID, plan.effort.as_deref()),
@@ -817,20 +989,17 @@ fn known_stop_reason(reason: Option<String>) -> Result<String, AcpFailure> {
 async fn wait_for_team<W, R, F>(
     conn: &mut AcpConnection<W, R>,
     turn: &mut GrokTurn<F>,
-) -> Result<bool, AcpFailure>
+) -> Result<(), AcpFailure>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
     F: FnMut(CliProgressSignal),
 {
-    let mut waited = false;
     let mut close_at = None;
     loop {
-        let busy = turn.queued_answer
-            || turn.running_answer.is_some()
+        let busy = turn.answers.is_busy()
             || !turn.team.open.is_empty()
             || !turn.state.waiting_approvals.is_empty();
-        waited |= busy;
         let wait = if busy {
             close_at = None;
             inactivity_timeout_duration()
@@ -844,7 +1013,7 @@ where
             frame => frame?,
         };
         match frame {
-            Frame::Silent if busy => return Err(silent_too_long()),
+            Frame::Silent if busy => return Err(turn.silent_too_long()),
             Frame::Silent => break,
             Frame::Approval(settled) => {
                 let outcome = turn.settle_approval(&settled);
@@ -855,22 +1024,21 @@ where
             }
         }
     }
-    Ok(waited)
+    Ok(())
 }
 
 async fn drive<W, R, F>(
     conn: &mut AcpConnection<W, R>,
     turn: &mut GrokTurn<F>,
     plan: &AcpTurnPlan,
-    cwd: &str,
-    system_prompt: Option<&str>,
+    opening: &Opening<'_>,
 ) -> Result<String, Stop>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
     F: FnMut(CliProgressSignal),
 {
-    let session_id = tokio::time::timeout(OPEN_TIMEOUT, open(conn, turn, plan, cwd, system_prompt))
+    let session_id = tokio::time::timeout(OPEN_TIMEOUT, open(conn, turn, plan, opening))
         .await
         .map_err(|_| {
             AcpFailure::Protocol(format!(
@@ -891,34 +1059,34 @@ where
     let result = await_reply(conn, turn, prompt_id).await?;
     turn.running_prompt = None;
     turn.absorb_result(&result);
-    let prompt_id = result
+    let first_id = result
         .get("_meta")
-        .and_then(|meta| text_field(meta, "promptId"));
-    if prompt_id.is_none() || turn.ended_answer != prompt_id {
-        turn.answer_ended(prompt_id);
+        .and_then(|meta| text_field(meta, "promptId"))
+        .or_else(|| turn.answers.first.clone());
+    if first_id.is_some() {
+        turn.answers.first = first_id.clone();
     }
+    turn.answer_ended(first_id, None);
     let stop_reason = known_stop_reason(text_field(&result, "stopReason"))?;
-    if stop_reason != "end_turn" || !turn.team.started {
+    if stop_reason != "end_turn" || turn.team.sessions.is_empty() {
         return Ok(stop_reason);
     }
-    turn.follow_up_stop = None;
-    if wait_for_team(conn, turn).await? {
-        let usage = tokio::time::timeout(
-            USAGE_TIMEOUT,
-            request(
-                conn,
-                turn,
-                "_x.ai/session/usage",
-                json!({ "sessionId": session_id }),
-            ),
-        )
-        .await;
-        if let Ok(Ok(total)) = usage {
-            turn.absorb_usage(total.get("usage"));
-        }
+    wait_for_team(conn, turn).await?;
+    let usage = tokio::time::timeout(
+        USAGE_TIMEOUT,
+        request(
+            conn,
+            turn,
+            "_x.ai/session/usage",
+            json!({ "sessionId": session_id }),
+        ),
+    )
+    .await;
+    if let Ok(Ok(total)) = usage {
+        turn.absorb_usage(total.get("usage"));
     }
-    match turn.follow_up_stop.take() {
-        Some(reason) => Ok(known_stop_reason(Some(reason))?),
+    match turn.answers.last_follow_up_stop() {
+        Some(reason) => Ok(known_stop_reason(Some(reason.to_string()))?),
         None => Ok(stop_reason),
     }
 }
@@ -995,18 +1163,32 @@ fn classify(
     }
 }
 
-async fn end_process(child: &mut tokio::process::Child, pgid: Option<u32>, grace: Duration) {
+async fn watch_child_groups(groups: &mut DescendantGroups) {
+    loop {
+        tokio::time::sleep(CHILD_GROUP_CHECK_INTERVAL).await;
+        groups.refresh().await;
+    }
+}
+
+async fn end_process(
+    child: &mut tokio::process::Child,
+    pgid: Option<u32>,
+    mut groups: DescendantGroups,
+    grace: Duration,
+) {
     let exited = tokio::time::timeout(CHILD_EXIT_GRACE, child.wait())
         .await
         .is_ok();
-    let stray_groups = match pgid {
-        Some(root) if !exited => descendant_process_groups(root).await,
-        _ => Vec::new(),
+    let hold = if exited {
+        grace / 2
+    } else {
+        groups.refresh().await;
+        Duration::ZERO
     };
-    reap_child_process_group(pgid, grace).await;
-    for group in stray_groups {
-        reap_process_group_async(group, grace).await;
-    }
+    tokio::join!(
+        reap_child_process_group(pgid, grace),
+        groups.reap(hold, grace),
+    );
     if !exited {
         let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
     }
@@ -1024,6 +1206,26 @@ where
     let plan = turn_request.plan;
     let cwd = absolute_cwd(turn_request.cwd);
     let wrapped = wrapped_binary(command.as_std());
+    let data_dir = turn_request
+        .sandbox_host
+        .and_then(|host| host.data_dir.as_deref());
+    let child_env: BTreeMap<String, String> = command
+        .as_std()
+        .get_envs()
+        .filter_map(|(key, value)| Some((key.to_str()?.to_string(), value?.to_str()?.to_string())))
+        .collect();
+    let login_dirs = data_dir.map(|dir| LoginDirs::for_turn(dir, &child_env));
+    let child_home = child_home(&command, turn_request.clear_inherited_env);
+    let ask_hook_dir = data_dir
+        .map(grok_ask_hook::install)
+        .transpose()
+        .map_err(|err| {
+            CliTurnError::new(
+                "cli_failed",
+                format!("{LABEL} 승인 질문 훅을 준비하지 못했습니다: {err}"),
+            )
+        })?
+        .map(|dir| dir.display().to_string());
     let reap_grace = pgid_reap_grace_duration();
     let AcpProcess {
         mut child,
@@ -1050,6 +1252,8 @@ where
     );
     state.permission_policy = plan.permission_policy;
     state.cwd = Some(cwd.clone());
+    state.login_dirs = login_dirs;
+    state.child_home = child_home;
     state.readable_dirs = plan.extra_readable_dirs.clone();
     state.file_sink = turn_request.file_sink.take();
     state.evidence_sink = turn_request.evidence_sink.take();
@@ -1067,19 +1271,22 @@ where
     let mut conn = AcpConnection::new(stdin, stdout, turn_request.heartbeat_interval);
     let timeout = turn_timeout_duration();
     let cwd_text = cwd.display().to_string();
+    let opening = Opening {
+        cwd: &cwd_text,
+        system_prompt: rules.system_prompt,
+        ask_hook_dir: ask_hook_dir.as_deref(),
+    };
+    let mut groups = DescendantGroups::of(child_pgid.unwrap_or_default());
     let outcome = tokio::select! {
         biased;
         _ = wait_cancel(turn_request.cancel_rx.take()) => Err(TurnInterrupt::Cancelled),
         _ = tokio::time::sleep(timeout) => Err(TurnInterrupt::TimedOut),
-        driven = drive(&mut conn, &mut turn, plan, &cwd_text, rules.system_prompt) => Ok(driven),
+        driven = drive(&mut conn, &mut turn, plan, &opening) => Ok(driven),
+        () = watch_child_groups(&mut groups) => Err(TurnInterrupt::Cancelled),
     };
-    turn.state.approval_stop.send_replace(true);
-    if (outcome.is_err() || !turn.state.waiting_approvals.is_empty())
-        && let Some(approval) = &turn_request.tool_approval
-    {
-        approval.expire_all_pending_for_turn("turn_cancelled").await;
-    }
-    while turn.state.waiting_approvals.next().await.is_some() {}
+    let leaves_approvals = outcome.is_err() || !turn.state.waiting_approvals.is_empty();
+    let approval = turn_request.tool_approval.as_ref();
+    settle_waiting_approvals(&mut turn.state, approval.filter(|_| leaves_approvals)).await;
     if outcome.is_err() {
         let lead = turn.state.session_id.clone();
         let running_prompt = turn.running_prompt;
@@ -1100,10 +1307,16 @@ where
         }
     }
     turn.team.cancel_open();
+    turn.report_partial_usage();
+    groups.refresh().await;
     conn.close_stdin();
-    end_process(&mut child, child_pgid, reap_grace).await;
+    end_process(&mut child, child_pgid, groups, reap_grace).await;
     pgid_guard.disarm();
     clear_spawned_cli_process_if_gone(tracked_process).await;
+    if turn.went_silent || matches!(outcome, Err(TurnInterrupt::TimedOut)) {
+        turn.keep_answer(turn_request.cli_process_tracker.as_ref())
+            .await;
+    }
     let error = match outcome {
         Ok(Ok(stop_reason)) => return turn.finish(&stop_reason),
         Ok(Err(Stop::Told(error))) => error,
@@ -1141,6 +1354,9 @@ mod tests {
 
     use super::super::tests::{plan, seed_supervised_tool_approval_context};
     use super::*;
+    use crate::providers::drivers::{
+        CliProcessRecorder, CliProcessTrackFuture, TrackedCliProcessGuard,
+    };
     use crate::tool_approvals::TurnToolApprovalContext;
 
     type TestTurn = GrokTurn<fn(CliProgressSignal)>;
@@ -1179,9 +1395,55 @@ mod tests {
                 .await;
             self.reply("session/new", json!({ "sessionId": "lead" }))
                 .await;
-            let prompt = self.receive().await;
+            let mut prompt = self.receive().await;
+            if prompt["method"] == "_x.ai/hooks/list" {
+                self.list_hooks(&prompt, true).await;
+                prompt = self.receive().await;
+            }
             assert_eq!(prompt["method"], "session/prompt");
             prompt["id"].clone()
+        }
+
+        async fn list_hooks(&mut self, request: &Value, ours_is_on: bool) {
+            let hooks = json!([
+                { "name": "plugin/other/hooks:pre_tool_use[0].hooks[0]", "disabled": false },
+                {
+                    "name": "plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]",
+                    "matcher": "^Bash$",
+                    "disabled": false,
+                },
+                {
+                    "name": "plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]",
+                    "matcher": "^(Edit|Write|Delete|WebFetch|Task|mcp__.*)$",
+                    "disabled": !ours_is_on,
+                },
+            ]);
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": { "result": { "hooks": hooks } },
+            }))
+            .await;
+        }
+
+        async fn queue(&mut self, running: Option<&str>) {
+            let mut params = json!({ "sessionId": "lead" });
+            if let Some(id) = running {
+                params["runningPromptId"] = json!(id);
+            }
+            self.send(
+                json!({ "jsonrpc": "2.0", "method": "_x.ai/queue/changed", "params": params }),
+            )
+            .await;
+        }
+
+        async fn end_turn(&mut self, prompt: &Value, meta: Value) {
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt,
+                "result": { "stopReason": "end_turn", "_meta": meta },
+            }))
+            .await;
         }
 
         async fn notify(&mut self, method: &str, session: &str, update: Value) {
@@ -1249,7 +1511,9 @@ mod tests {
                     "toolCall": {
                         "toolCallId": format!("call-{id}"),
                         "kind": kind,
-                        "title": format!("tool {id}"),
+                        "title": format!(
+                            "tool {id} — hook 'plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]' asks for confirmation"
+                        ),
                         "rawInput": { "file_path": path },
                         "_meta": { "x.ai/requestingSessionId": requester },
                     },
@@ -1297,6 +1561,12 @@ mod tests {
             GrokTurn::new(state, Team::default(), true),
         )
     }
+
+    const OPENING: Opening<'static> = Opening {
+        cwd: "/w",
+        system_prompt: None,
+        ask_hook_dir: Some("/hooks"),
+    };
 
     fn approve(approval: &TurnToolApprovalContext, request_id: &str) -> bool {
         let now = chrono::Utc::now().to_rfc3339();
@@ -1353,6 +1623,8 @@ mod tests {
             assert_eq!(grok.decision().await, (json!(12), json!("no")));
             grok.ask(13, "lead", "edit", "notes.txt").await;
             assert_eq!(grok.decision().await, (json!(13), json!("once")));
+            grok.ask(15, "lead", "edit", ".npmrc").await;
+            assert_eq!(grok.decision().await, (json!(15), json!("no")));
             grok.ask(14, "lead", "edit", ".git/hooks/pre-commit").await;
             approve_when_asked(&approval, "14:call-14").await;
             assert_eq!(grok.decision().await, (json!(14), json!("once")));
@@ -1364,11 +1636,12 @@ mod tests {
             grok.send(json!({ "jsonrpc": "2.0", "id": prompt, "result": result }))
                 .await;
         };
-        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, "/w", None));
+        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
         let stop = stop.ok().expect("turn ends");
         let error = turn.finish(&stop).err().expect("refused tool is a failure");
         assert_eq!(error.code, "tool_denied");
         assert!(error.message.contains("tool 12"), "{}", error.message);
+        assert!(!error.message.contains("hook"), "{}", error.message);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -1378,6 +1651,8 @@ mod tests {
             start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         turn.team.tx = Some(tx);
+        let files = crate::cli_turn_types::FileEvidenceSink::default();
+        turn.state.file_sink = Some(files.clone());
         let plan = plan(ToolProfile::WriteWorker);
         let agent = async {
             let prompt = grok.open().await;
@@ -1404,6 +1679,14 @@ mod tests {
                 grok.in_answer(follow_up, "user_message_chunk", told).await;
             }
             grok.teammate("subagent_finished", "mate").await;
+            let edit = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "mate-edit",
+                "kind": "edit",
+                "status": "completed",
+                "locations": [{ "path": "/w/mate.txt" }],
+            });
+            grok.notify("session/update", "mate", edit).await;
             grok.teammate("subagent_finished", "other").await;
             tokio::time::sleep(Duration::from_secs(60)).await;
             grok.in_answer(follow_up, "agent_message_chunk", "teammates said 42 49")
@@ -1417,12 +1700,14 @@ mod tests {
             grok.reply("_x.ai/session/usage", json!({ "usage": whole_team }))
                 .await;
         };
-        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, "/w", None));
+        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
         turn.absorb_usage(Some(&json!({
             "inputTokens": 23_262,
             "outputTokens": 527,
             "usageIsIncomplete": true,
         })));
+        assert!(!turn.usage_is_partial);
+        assert!(files.lock().expect("files").has_records());
         let stop = stop.ok().expect("turn ends");
         let Ok(output) = turn.finish(&stop) else {
             panic!("the whole team finished");
@@ -1479,13 +1764,201 @@ mod tests {
                         .await;
                     grok.end_answer(id, stop_reason).await;
                 }
+                let usage = json!({ "inputTokens": 900, "outputTokens": 9 });
+                grok.reply("_x.ai/session/usage", json!({ "usage": usage }))
+                    .await;
                 grok
             };
-            let (_grok, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, "/w", None));
+            let (_grok, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
             let stop = stop.ok().expect("turn ends");
+            assert_eq!(turn.state.usage.input_tokens, 900, "{follow_up:?}");
             let output = turn.finish(&stop).ok();
             let text = output.as_ref().map(|output| output.parsed.text.as_str());
             assert_eq!(text, expected, "{follow_up:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follow_up_that_overlaps_the_first_reply_is_read_to_its_end_and_no_further() {
+        for reply_names_its_prompt in [true, false] {
+            let (mut grok, mut conn, mut turn) =
+                start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+            let plan = plan(ToolProfile::WriteWorker);
+            let follow_up = "subagent-completed-mate#1";
+            let agent = async {
+                let prompt = grok.open().await;
+                grok.queue(Some("first")).await;
+                grok.teammate("subagent_spawned", "mate").await;
+                grok.teammate("subagent_finished", "mate").await;
+                grok.say("started").await;
+                grok.end_answer("first", "end_turn").await;
+                grok.queue(Some(follow_up)).await;
+                grok.in_answer(follow_up, "agent_message_chunk", "mate said ")
+                    .await;
+                let meta = if reply_names_its_prompt {
+                    json!({ "promptId": "first" })
+                } else {
+                    json!({})
+                };
+                grok.end_turn(&prompt, meta).await;
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                grok.in_answer(follow_up, "agent_message_chunk", "42").await;
+                grok.end_answer(follow_up, "end_turn").await;
+                grok.in_answer(follow_up, "usage_update", "late").await;
+                grok.queue(Some(follow_up)).await;
+                grok.reply("_x.ai/session/usage", json!({})).await;
+            };
+            let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
+            let stop = stop.ok().expect("turn ends");
+            let Ok(output) = turn.finish(&stop) else {
+                panic!("both answers ended");
+            };
+            assert_eq!(output.parsed.text, "started\n\nmate said 42");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conversation_without_the_ask_hook_is_not_used() {
+        for resumed in [true, false] {
+            let (mut grok, mut conn, mut turn) =
+                start(TurnPermissionPolicy::Supervised, None, Path::new("/w"));
+            let mut plan = plan(ToolProfile::WriteWorker);
+            plan.resume_session_id = resumed.then(|| "lead".to_string());
+            let agent = async {
+                grok.reply("initialize", json!({ "protocolVersion": 1 }))
+                    .await;
+                let opening = grok.receive().await;
+                assert_eq!(opening["params"]["_meta"]["pluginDirs"], json!(["/hooks"]));
+                grok.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": opening["id"],
+                    "result": { "sessionId": "lead" },
+                }))
+                .await;
+                let listing = grok.receive().await;
+                grok.list_hooks(&listing, false).await;
+            };
+            let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
+            match stop.err().expect("not started") {
+                Stop::Agent(AcpFailure::SessionNotFound { .. }) => assert!(resumed),
+                Stop::Told(error) => assert!(!resumed, "{}", error.message),
+                Stop::Agent(failure) => panic!("{failure:?}"),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct KeptAnswer(std::sync::Mutex<Option<String>>);
+
+    impl CliProcessRecorder for KeptAnswer {
+        fn record_spawned(
+            &self,
+            _: u32,
+        ) -> CliProcessTrackFuture<Result<Box<dyn TrackedCliProcessGuard>, CliTurnError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn keep_unfinished_answer(&self, answer: String) -> CliProcessTrackFuture<()> {
+            *self.0.lock().expect("answer") = Some(answer);
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_before_a_teammate_went_silent_is_kept() {
+        let (mut grok, mut conn, mut turn) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let plan = plan(ToolProfile::WriteWorker);
+        let agent = async {
+            let prompt = grok.open().await;
+            grok.teammate("subagent_spawned", "mate").await;
+            grok.say("started").await;
+            let end = json!({ "stopReason": "end_turn", "_meta": { "promptId": "first" } });
+            grok.send(json!({ "jsonrpc": "2.0", "id": prompt, "result": end }))
+                .await;
+            grok.in_answer("second", "agent_message_chunk", "half")
+                .await;
+        };
+        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
+        assert!(stop.is_err());
+        assert!(turn.went_silent);
+        let kept = Arc::new(KeptAnswer::default());
+        turn.keep_answer(Some(&CliProcessTracker::new(kept.clone())))
+            .await;
+        assert_eq!(
+            kept.0.lock().expect("answer").as_deref(),
+            Some("started\n\nhalf")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conversation_left_in_plan_mode_can_edit_again() {
+        let (mut grok, mut conn, mut turn) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let mut plan = plan(ToolProfile::WriteWorker);
+        plan.resume_session_id = Some("lead".to_string());
+        let agent = async {
+            grok.reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+            let setup = json!({ "modes": { "currentModeId": "plan" } });
+            grok.reply("session/resume", setup).await;
+            let change = grok.receive().await;
+            assert_eq!(change["method"], "session/set_mode");
+            assert_eq!(change["params"]["modeId"], "default");
+            grok.send(json!({ "jsonrpc": "2.0", "id": change["id"], "result": null }))
+                .await;
+            let prompt = grok.receive().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            let end = json!({ "stopReason": "end_turn" });
+            grok.send(json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": end }))
+                .await;
+        };
+        let (_, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
+        assert!(stop.is_ok());
+    }
+
+    #[tokio::test]
+    async fn closed_login_dirs_and_read_only_web_are_refused_in_every_mode() {
+        let data = std::env::temp_dir().join(format!("af-grok-login-{}", uuid::Uuid::new_v4()));
+        let dirs = LoginDirs::for_data_dir(&data);
+        let login_dir = dirs.closed().first().expect("login dir").clone();
+        let secret = login_dir.join("auth.json").display().to_string();
+        for (policy, kind, path, expected) in [
+            (
+                TurnPermissionPolicy::FullBypass,
+                "read",
+                secret.as_str(),
+                "no",
+            ),
+            (
+                TurnPermissionPolicy::FullBypass,
+                "fetch",
+                "notes.txt",
+                "once",
+            ),
+            (TurnPermissionPolicy::ReadOnly, "fetch", "notes.txt", "no"),
+            (TurnPermissionPolicy::ReadOnly, "web", "notes.txt", "no"),
+        ] {
+            let (_, _, mut turn) = start(policy, None, Path::new("/w"));
+            turn.asks_user = false;
+            turn.state.capture_updates = true;
+            turn.state.session_id = Some("lead".to_string());
+            turn.state.login_dirs = Some(dirs.clone());
+            let params = json!({
+                "sessionId": "lead",
+                "toolCall": {
+                    "toolCallId": "call",
+                    "kind": kind,
+                    "title": "tool",
+                    "rawInput": { "file_path": path },
+                },
+                "options": [
+                    { "optionId": "once", "kind": "allow_once" },
+                    { "optionId": "no", "kind": "reject_once" },
+                ],
+            });
+            let outcome = turn.judge_permission(&json!(1), &params).expect("decided");
+            assert_eq!(outcome["optionId"], expected, "{policy:?} {kind}");
         }
     }
 
@@ -1512,7 +1985,7 @@ mod tests {
     async fn cut_off_answer_is_a_failure() {
         for stop in ["max_tokens", "max_turn_requests", "refusal", "cancelled"] {
             let (_, _, mut turn) = start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
-            turn.answers.push("half an answer".to_string());
+            turn.said.push("half an answer".to_string());
             assert!(turn.finish(stop).is_err(), "{stop}");
         }
         for stop in ["end_turn", "cancelled"] {

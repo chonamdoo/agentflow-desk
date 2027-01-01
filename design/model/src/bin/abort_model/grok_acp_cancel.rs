@@ -39,13 +39,31 @@ enum Agent {
     AlreadyExited,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shell {
+    None,
+    OwnGroup,
+    TwoOwnGroups,
+    EndsAndNumberIsReused,
+}
+
+impl Shell {
+    fn groups_to_reap(self) -> u32 {
+        match self {
+            Self::None | Self::EndsAndNumberIsReused => 0,
+            Self::OwnGroup => 1,
+            Self::TwoOwnGroups => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Case {
     phase: Phase,
     approvals: [Approval; APPROVALS],
     child: Child,
     agent: Agent,
-    shell_in_own_group: bool,
+    shell: Shell,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +79,9 @@ enum Fault {
     ReviveConsumedApproval,
     KillGroupBeforeEof,
     ReapOnlyAgentGroup,
+    ReapGroupsOneByOne,
+    KillGroupWithoutOwnerCheck,
+    TrustAgentExitForShells,
     LeaveChildRowOpen,
     FinishTurnBeforeExit,
     WaitForReplyWithoutDeadline,
@@ -80,6 +101,7 @@ struct Outcome {
     child_row_open: bool,
     agent_alive: bool,
     shell_alive: bool,
+    foreign_group_signaled: bool,
     finished_while_agent_alive: bool,
     reported_success: bool,
     elapsed_ms: u32,
@@ -104,7 +126,7 @@ fn another_arrives(case: Case) -> bool {
 fn simulate(case: Case, fault: Fault) -> Outcome {
     let mut out = Outcome {
         agent_alive: case.agent != Agent::AlreadyExited,
-        shell_alive: case.shell_in_own_group && case.agent != Agent::AlreadyExited,
+        shell_alive: case.shell.groups_to_reap() > 0,
         child_row_open: case.child != Child::None,
         rows_pending: case.approvals.map(row_is_open),
         replies: case.approvals.map(|approval| {
@@ -202,18 +224,30 @@ fn simulate(case: Case, fault: Fault) -> Outcome {
     if fault == Fault::FinishTurnBeforeExit {
         out.finished_while_agent_alive = out.agent_alive;
     }
+    let agent_needs_signal = out.agent_alive && !exits_on_eof;
     if out.agent_alive {
-        if exits_on_eof {
-            out.agent_alive = false;
-            out.shell_alive = false;
-            out.elapsed_ms += 500;
-        } else {
-            out.elapsed_ms += EXIT_GRACE_MS + REAP_GRACE_MS;
-            out.agent_alive = false;
-            if fault != Fault::ReapOnlyAgentGroup {
-                out.shell_alive = false;
-            }
-        }
+        out.elapsed_ms += if exits_on_eof { 500 } else { EXIT_GRACE_MS };
+    }
+    out.agent_alive = false;
+    let shells_reaped = match fault {
+        Fault::ReapOnlyAgentGroup | Fault::KillGroupBeforeEof => false,
+        Fault::TrustAgentExitForShells => agent_needs_signal,
+        _ => true,
+    };
+    let shell_groups = if shells_reaped {
+        case.shell.groups_to_reap()
+    } else {
+        0
+    };
+    let reap_rounds = match fault {
+        Fault::ReapGroupsOneByOne => u32::from(agent_needs_signal) + shell_groups,
+        _ => u32::from(agent_needs_signal || shell_groups > 0),
+    };
+    out.elapsed_ms += REAP_GRACE_MS * reap_rounds;
+    out.foreign_group_signaled = fault == Fault::KillGroupWithoutOwnerCheck
+        && case.shell == Shell::EndsAndNumberIsReused;
+    if shells_reaped {
+        out.shell_alive = false;
     }
     out.reported_success = fault == Fault::ReportCancelAsSuccess;
     out
@@ -244,6 +278,9 @@ fn failure(case: Case, out: &Outcome) -> Option<&'static str> {
     if out.agent_alive || out.shell_alive {
         return Some("process_left");
     }
+    if out.foreign_group_signaled {
+        return Some("foreign_group_signaled");
+    }
     if out.reported_success {
         return Some("cancel_reported_as_success");
     }
@@ -265,7 +302,8 @@ fn failure(case: Case, out: &Outcome) -> Option<&'static str> {
         if case.phase == Phase::PromptRunning && another_arrives(case) && out.late_replies != 1 {
             return Some("late_approval_not_answered");
         }
-        if case.phase == Phase::WaitingForBackgroundChild && out.elapsed_ms > 500 {
+        let reap_ms = REAP_GRACE_MS * u32::from(case.shell.groups_to_reap() > 0);
+        if case.phase == Phase::WaitingForBackgroundChild && out.elapsed_ms > 500 + reap_ms {
             return Some("waited_for_finished_prompt");
         }
     }
@@ -324,8 +362,13 @@ fn cases(mut visit: impl FnMut(Case)) {
                     Agent::StdinStalled,
                     Agent::AlreadyExited,
                 ] {
-                    for shell_in_own_group in [false, true] {
-                        if before_session && shell_in_own_group {
+                    for shell in [
+                        Shell::None,
+                        Shell::OwnGroup,
+                        Shell::TwoOwnGroups,
+                        Shell::EndsAndNumberIsReused,
+                    ] {
+                        if before_session && shell != Shell::None {
                             continue;
                         }
                         visit(Case {
@@ -333,7 +376,7 @@ fn cases(mut visit: impl FnMut(Case)) {
                             approvals,
                             child,
                             agent,
-                            shell_in_own_group,
+                            shell,
                         });
                     }
                 }
@@ -375,6 +418,9 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::ReviveConsumedApproval, "consumed_approval_revived"),
         (Fault::KillGroupBeforeEof, "process_left"),
         (Fault::ReapOnlyAgentGroup, "process_left"),
+        (Fault::ReapGroupsOneByOne, "deadline_exceeded"),
+        (Fault::KillGroupWithoutOwnerCheck, "foreign_group_signaled"),
+        (Fault::TrustAgentExitForShells, "process_left"),
         (Fault::LeaveChildRowOpen, "child_row_open"),
         (Fault::FinishTurnBeforeExit, "finished_while_agent_alive"),
         (Fault::WaitForReplyWithoutDeadline, "deadline_exceeded"),

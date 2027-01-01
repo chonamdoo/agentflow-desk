@@ -54,6 +54,7 @@ const DENY_CHANGES_AND_WEB: &[&str] = &["Bash", "Edit", "MCPTool", "WebFetch", "
 const DENY_SHELL_AND_MCP: &[&str] = &["Bash", "MCPTool"];
 const AGENT_COMMAND: &str = "agent";
 const WORKFLOWS_ENV: &str = "GROK_WORKFLOWS";
+const OTHER_TOOLS_MCP_ENVS: [&str; 2] = ["GROK_CLAUDE_MCPS_ENABLED", "GROK_CURSOR_MCPS_ENABLED"];
 const LOGIN_DIR_DENY_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit", "Write"];
 const GROK_HOME_ENV: &str = "GROK_HOME";
 const GROK_API_KEY_ENV_REMOVALS: &[&str] =
@@ -986,20 +987,12 @@ impl PermissionMapping for GrokAdapter {
 
 impl TurnLauncher for GrokAdapter {
     fn checked_launch(&self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
-        if let Some(grok_home) = request
-            .account_env
-            .env
-            .get(GROK_HOME_ENV)
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            grok_leader_socket_arg(Path::new(grok_home)).map_err(|message| {
-                ProviderError::IsolationRejected {
-                    code: "grok_leader_socket_unavailable",
-                    message,
-                }
-            })?;
+        let grok_home = request.account_env.env.get(GROK_HOME_ENV);
+        if grok_home.is_some_and(|dir| dir.contains('\0')) {
+            return Err(ProviderError::IsolationRejected {
+                code: "grok_home_invalid",
+                message: "Grok 계정 폴더 경로가 잘못되었습니다".to_string(),
+            });
         }
         Ok(self.launch(request))
     }
@@ -1020,6 +1013,9 @@ impl TurnLauncher for GrokAdapter {
         .map(str::to_string)
         .to_vec();
         let mut env = request.account_env.env.clone();
+        for key in OTHER_TOOLS_MCP_ENVS {
+            env.insert(key.to_string(), "false".to_string());
+        }
         for tool in plan.denied_tools {
             args.extend(["--deny".to_string(), (*tool).to_string()]);
         }
@@ -1126,8 +1122,13 @@ pub fn parse_grok_whoami_status(
 
 pub fn parse_grok_models_output(stdout: &str) -> Vec<Value> {
     let mut out = Vec::new();
-    for raw in stdout.lines() {
-        let trimmed = raw.trim();
+    let listed = stdout
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "Available models:")
+        .skip(1)
+        .take_while(|line| !line.is_empty());
+    for trimmed in listed {
         let (is_marker_default, rest) = if let Some(after) = trimmed.strip_prefix('*') {
             (true, after.trim())
         } else if let Some(after) = trimmed.strip_prefix('-') {
@@ -1612,7 +1613,9 @@ mod tests {
         assert_eq!((neg_one.0, neg_one.1), ("missing", Some(false)));
         let unknown = parse_grok_whoami_status(Some(2), "", "boom token=sk-secret1234567890");
         assert_eq!((unknown.0, unknown.1), ("warning", None));
-        let models = parse_grok_models_output("* grok-4.7 (default)\n- grok-4.6\n");
+        let models = parse_grok_models_output(
+            "- notice\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.6\n\nTips:\n  - later\n",
+        );
         assert_eq!(models.len(), 2);
         assert_eq!(models[0]["id"], "grok-4.7");
         assert_eq!(models[0]["isDefault"], true);
@@ -1669,7 +1672,7 @@ mod tests {
         let bin = dir.join("grok");
         fs::write(
             &bin,
-            "#!/bin/sh\ncase \"$1\" in\n  whoami) echo 'Logged in as fake@example.com' ;;\n  models) printf '* grok-4.7 (default)\\n- grok-4.6\\n' ;;\n  usage) printf 'Plan: Pro\\nWeekly limit: 25%%\\nNext reset: 2027-01-01T00:00:00Z\\n' ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  whoami) echo 'Logged in as fake@example.com' ;;\n  models) printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n' ;;\n  usage) printf 'Plan: Pro\\nWeekly limit: 25%%\\nNext reset: 2027-01-01T00:00:00Z\\n' ;;\n  *) exit 1 ;;\nesac\n",
         )
         .expect("write fake grok");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -1942,7 +1945,7 @@ case "$1" in
       echo 'missing leader-socket' >&2
       exit 4
     fi
-    printf '* grok-4.7 (default)\n'
+    printf 'Available models:\n* grok-4.7 (default)\n'
     ;;
   usage)
     exit 1
@@ -2153,7 +2156,7 @@ esac
         assert!(matches!(
             GrokAdapter.checked_launch(&make_req(&instructions, &bad_rt, perm)),
             Err(ProviderError::IsolationRejected {
-                code: "grok_leader_socket_unavailable",
+                code: "grok_home_invalid",
                 ..
             })
         ));
