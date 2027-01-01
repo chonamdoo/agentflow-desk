@@ -1,5 +1,9 @@
 pub use desk_ui_kit::nara;
 
+pub type LayoutProbe = std::sync::Arc<
+    std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
+>;
+
 #[path = "ui_components/choice_menu.rs"]
 pub(crate) mod choice_menu;
 #[path = "ui_components/decision.rs"]

@@ -3432,9 +3432,7 @@ struct RoomComposerFocus {
     caret_visible: bool,
 }
 
-pub type LayoutProbe = std::sync::Arc<
-    std::sync::Mutex<std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
->;
+pub use crate::ui_components::LayoutProbe;
 
 impl BotsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: BotsPaneCallbacks) -> Self {
@@ -15379,8 +15377,8 @@ impl BotsPane {
                             .whitespace_nowrap()
                             .when(!can_fetch, |d| d.opacity(opacity::MUTED))
                             .when(can_fetch, |d| {
-                                d.cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                d.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         this.work_board_focus.focus(window);
                                         this.request_work_board_load(
                                             retry_bid.clone(),
@@ -15388,7 +15386,8 @@ impl BotsPane {
                                             None,
                                             cx,
                                         );
-                                    }))
+                                    },
+                                ))
                             })
                             .child("다시 시도"),
                     ),
@@ -15492,8 +15491,8 @@ impl BotsPane {
                             .text_color(rgb(palette.fg2))
                             .when(!can_fetch, |d| d.opacity(opacity::MUTED))
                             .when(can_fetch, |d| {
-                                d.cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                d.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         this.work_board_focus.focus(window);
                                         this.request_work_board_load(
                                             more_bid.clone(),
@@ -15501,7 +15500,8 @@ impl BotsPane {
                                             Some(cursor.clone()),
                                             cx,
                                         );
-                                    }))
+                                    },
+                                ))
                             })
                             .child(if self.work_board_loading {
                                 "불러오는 중…"
