@@ -115,9 +115,69 @@ pub const KNOWN_PLAINTEXT_SECRET_PREFIX_RULES: &[PlaintextSecretPrefixRule] = &[
         runtime_value: true,
         hyphen_min_tail: 6,
     },
+    PlaintextSecretPrefixRule {
+        prefix: "ya29.",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "xapp-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "lin_api_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "xai-",
+        runtime_value: true,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "ntn_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "sb_secret_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-auth-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-api-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-client-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-scim-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "tskey-webhook-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "ops_eyJ",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
 ];
 
-pub const RUNTIME_EXTRA_SECRET_VALUE_PREFIXES: &[&str] = &["-----begin ", "bearer ", "xai-"];
+pub const RUNTIME_EXTRA_SECRET_VALUE_PREFIXES: &[&str] = &["-----begin ", "bearer "];
 
 pub const HYPHEN_EXTRA_SECRET_PREFIX_RULES: &[PlaintextSecretPrefixRule] =
     &[PlaintextSecretPrefixRule {
@@ -4123,10 +4183,14 @@ mod tests {
             "sk-proj-canary1234567890abcdef",
             "x-api-key: CANARY_HDR_END",
             "\"secret\": \"CANARY_QUOTED_END\"",
+            "deploy --token CANARY_FLAG_END",
+            "ya29.a1b2c3d4e5f6g7h8",
         ] {
             let small_input = format!("{}{tail_canary}", unit.repeat(1_024));
+            let mid_input = format!("{}{tail_canary}", unit.repeat(8_192));
             let large_input = format!("{padding}{tail_canary}");
             let mut small_min = Duration::MAX;
+            let mut mid_min = Duration::MAX;
             let mut large_min = Duration::MAX;
             for _ in 0..3 {
                 let small_start = Instant::now();
@@ -4138,6 +4202,14 @@ mod tests {
                     "missed tail canary '{tail_canary}': got {small_verdict:?}"
                 );
 
+                let mid_start = Instant::now();
+                let mid_verdict = std::hint::black_box(inspect_text_for_persistence(&mid_input));
+                mid_min = mid_min.min(mid_start.elapsed());
+                assert!(
+                    matches!(mid_verdict, SecretVerdict::Sensitive { .. }),
+                    "missed tail canary '{tail_canary}': got {mid_verdict:?}"
+                );
+
                 let large_start = Instant::now();
                 let large_verdict =
                     std::hint::black_box(inspect_text_for_persistence(&large_input));
@@ -4147,6 +4219,10 @@ mod tests {
                     "missed tail canary '{tail_canary}': got {large_verdict:?}"
                 );
             }
+            let ratio_2x = large_min.as_secs_f64() / mid_min.as_secs_f64().max(1e-9);
+            eprintln!(
+                "linear_check canary={tail_canary:?} 32K={small_min:?} 256K={mid_min:?} 512K={large_min:?} ratio_2x={ratio_2x:.2}"
+            );
             assert!(
                 large_min < Duration::from_secs(5),
                 "absolute latency bound exceeded for '{tail_canary}': took {large_min:?}"
@@ -4156,6 +4232,19 @@ mod tests {
                 "expected linear scaling for '{tail_canary}': small={small_min:?}, large={large_min:?}"
             );
         }
+
+        let xai_small = "xai-".repeat(4_096);
+        let xai_large = "xai-".repeat(8_192);
+        let t1 = Instant::now();
+        assert!(!core_token_pattern(&xai_small));
+        let d1 = t1.elapsed();
+        let t2 = Instant::now();
+        assert!(!core_token_pattern(&xai_large));
+        let d2 = t2.elapsed();
+        eprintln!(
+            "linear_check core_token_xai 16K={d1:?} 32K={d2:?} ratio_2x={:.2}",
+            d2.as_secs_f64() / d1.as_secs_f64().max(1e-9)
+        );
 
         let oversized = "a".repeat(MAX_PERSISTENCE_INSPECT_BYTES + 1);
         assert_eq!(
@@ -4210,6 +4299,9 @@ mod tests {
             );
         }
 
+        let sntrys_sample = format!("sntrys_{}_{}", "a".repeat(12), "B".repeat(43));
+        let dp_pt_sample = format!("dp.pt.{}", "a1".repeat(20));
+        let dp_st_sample = format!("dp.st.prd.{}", "a1".repeat(20));
         for plain_secret in [
             "Bearer abcdef123456",
             "Authorization: Basic dXNlcjpwYXNz",
@@ -4219,6 +4311,21 @@ mod tests {
             "codeden_token_live_xyz",
             "xoxb-1234567890-abcdefghij",
             "password: hunter2",
+            "ya29.a1a1a1a1a1a1a1a1",
+            "xapp-1234567890",
+            "lin_api_a1a1a1a1a1a1a1a1",
+            "xai-a1a1a1a1a1a1a1a1",
+            "ntn_a1a1a1a1a1a1a1a1",
+            "sb_secret_a1a1a1a1a1a1a1a1",
+            "tskey-auth-1234567890",
+            "ops_eyJa1a1a1a1a1a1a1a1a1a1",
+            "curl -H 'Authorization: ya29.a1a1a1a1a1a1a1a1' https://example.com",
+            "deploy --token myfakevalue123",
+            "deploy --app AbCdEf1234567890",
+            "API_KEY='fake value with space'",
+            sntrys_sample.as_str(),
+            dp_pt_sample.as_str(),
+            dp_st_sample.as_str(),
         ] {
             assert!(
                 matches!(
