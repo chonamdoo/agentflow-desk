@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -65,7 +65,7 @@ pub struct SystemToolRunner;
 
 impl ToolRunner for SystemToolRunner {
     fn pnpm_licenses_json(&self, app_root: &Path) -> Result<String, String> {
-        run_command_stdout("pnpm", &pnpm_licenses_args(app_root))
+        run_command_stdout("pnpm", &pnpm_licenses_args(app_root)?)
     }
 
     fn cargo_metadata_json(&self, manifest_path: &Path) -> Result<String, String> {
@@ -73,8 +73,8 @@ impl ToolRunner for SystemToolRunner {
     }
 
     fn pnpm_prod_licenses_json(&self, app_root: &Path) -> Result<String, String> {
-        let mut args = pnpm_licenses_args(app_root).to_vec();
-        args.push(OsStr::new("--prod"));
+        let mut args = pnpm_licenses_args(app_root)?;
+        args.push(OsString::from("--prod"));
         run_command_stdout("pnpm", &args)
     }
 
@@ -103,14 +103,60 @@ impl ToolRunner for SystemToolRunner {
     }
 }
 
-fn pnpm_licenses_args(app_root: &Path) -> [&OsStr; 5] {
-    [
-        OsStr::new("--dir"),
-        app_root.as_os_str(),
-        OsStr::new("licenses"),
-        OsStr::new("list"),
-        OsStr::new("--json"),
-    ]
+fn pnpm_licenses_args(app_root: &Path) -> Result<Vec<OsString>, String> {
+    let mut args = vec![
+        OsString::from("--dir"),
+        app_root.as_os_str().to_owned(),
+        OsString::from("licenses"),
+        OsString::from("list"),
+        OsString::from("--json"),
+    ];
+    if let Some(store) = installed_virtual_store(app_root)? {
+        let mut option = OsString::from("--config.virtual-store-dir=");
+        option.push(store);
+        args.push(option);
+    }
+    Ok(args)
+}
+
+fn installed_virtual_store(app_root: &Path) -> Result<Option<PathBuf>, String> {
+    let Ok(modules_dir) = fs::canonicalize(app_root.join("node_modules")) else {
+        return Ok(None);
+    };
+    let state_path = modules_dir.join(".modules.yaml");
+    let state = match fs::read_to_string(&state_path) {
+        Ok(state) => state,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed to read {}: {err}", state_path.display())),
+    };
+    let recorded = recorded_virtual_store(&state).ok_or_else(|| {
+        format!(
+            "could not read virtualStoreDir from {}",
+            state_path.display()
+        )
+    })?;
+    Ok(Some(modules_dir.join(recorded)))
+}
+
+fn recorded_virtual_store(install_state: &str) -> Option<String> {
+    let recorded = if install_state.trim_start().starts_with('{') {
+        serde_json::from_str::<Value>(install_state)
+            .ok()?
+            .get("virtualStoreDir")?
+            .as_str()?
+            .to_string()
+    } else {
+        let scalar = install_state
+            .lines()
+            .find_map(|line| line.strip_prefix("virtualStoreDir:"))?
+            .trim();
+        match scalar.strip_prefix('\'') {
+            Some(quoted) => quoted.strip_suffix('\'')?.replace("''", "'"),
+            None if scalar.starts_with(['"', '>', '|']) => return None,
+            None => scalar.to_string(),
+        }
+    };
+    (!recorded.is_empty()).then_some(recorded)
 }
 
 fn cargo_metadata_args(manifest_path: &Path) -> [&OsStr; 7] {
@@ -125,7 +171,7 @@ fn cargo_metadata_args(manifest_path: &Path) -> [&OsStr; 7] {
     ]
 }
 
-fn run_command_stdout(program: &str, args: &[&OsStr]) -> Result<String, String> {
+fn run_command_stdout(program: &str, args: &[impl AsRef<OsStr>]) -> Result<String, String> {
     let output = Command::new(program)
         .args(args)
         .output()
@@ -980,5 +1026,26 @@ mod tests {
         assert_eq!(resolve_default_app_root(&nested, &runner), app_dir);
         assert_eq!(resolve_default_app_root(&server_dir, &runner), app_dir);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn virtual_store_is_read_from_recorded_install_state() {
+        let cases = [
+            ("layoutVersion: 5\nvirtualStoreDir: .pnpm\n", Some(".pnpm")),
+            ("{\n  \"virtualStoreDir\": \".pnpm\"\n}", Some(".pnpm")),
+            ("virtualStoreDir: '@store'\n", Some("@store")),
+            ("virtualStoreDir: 'a'': b'\n", Some("a': b")),
+            ("virtualStoreDir: ../my store\n", Some("../my store")),
+            ("virtualStoreDir: \"a\\tb\"\n", None),
+            ("virtualStoreDir: ''\n", None),
+            ("{\"storeDir\": \"x\"}", None),
+        ];
+        for (state, expected) in cases {
+            assert_eq!(
+                recorded_virtual_store(state).as_deref(),
+                expected,
+                "{state}"
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 # Embedded Core-Kit Skill Provenance & Licenses
 
-This file records the provenance and license notices for the **18 embedded kit skills** shipped inside `assets/skills/` (`agent-flow` entry skill + 17 Core-Kit node skills).
+This file records the provenance and license notices for the **16 embedded kit skills** shipped inside `assets/skills/` (`agent-flow` entry skill + 15 Core-Kit node skills).
 
 ## Summary
 
@@ -14,12 +14,10 @@ This file records the provenance and license notices for the **18 embedded kit s
 | `comment-authoring-discipline` | AgentFlow Core | MIT | Semantic code-comment discipline. |
 | `ddd-architecture` | AgentFlow Core | MIT | Bounded-context, aggregate, and domain-invariant modeling skill. |
 | `qa` | AgentFlow Core | MIT | Evidence-based user-facing verification discipline with 6 surface references. |
-| `solid-architecture-review` | AgentFlow Core | MIT | SOLID boundary review checklist. |
 | `code-review` | Adapted from `mattpocock/skills` (`engineering/code-review`) + `alibaba/open-code-review` (Apache-2.0) | MIT / Apache-2.0 | Two-axis (Standards + Spec) review reinforced with deterministic `(path, status)` coverage accounting, line verification, and Behavior Impact separation. |
 | `codebase-design` | Adapted from `mattpocock/skills` (`engineering/codebase-design`) | MIT | Deep-module design vocabulary with `references/{DEEPENING,DESIGN-IT-TWICE}.md`. |
 | `diagnosing-bugs` | Adapted from `mattpocock/skills` (`engineering/diagnosing-bugs`) | MIT | Root-cause diagnosis workflow with `scripts/hitl-loop.template.sh`. |
 | `domain-modeling` | Adapted from `mattpocock/skills` (`engineering/domain-modeling`) | MIT | Active glossary & ADR modeling with `references/{ADR-FORMAT,GLOSSARY-FORMAT}.md`. |
-| `grilling` | Adapted from `mattpocock/skills` (`productivity/grilling`) | MIT | Frontier-by-frontier design interview protocol. |
 | `resolving-merge-conflicts` | Rewritten from `mattpocock/skills` (`engineering/resolving-merge-conflicts`) | MIT | Intent-preserving git merge/rebase conflict resolution. |
 | `tdd` | Adapted from `mattpocock/skills` (`engineering/tdd`) | MIT | Vertical-slice red-green-refactor TDD with `references/{mocking,tests}.md`. |
 | `to-prd` | Adapted from `mattpocock/skills` (`engineering/to-spec`) | MIT | Conversation-to-PRD/spec synthesis with folded `references/product-brief.md` forcing questions. |

@@ -1,13 +1,12 @@
-# Flutter / Dart engineering playbook (Clean Architecture + SOLID review)
+# Flutter / Dart engineering playbook (Clean Architecture)
 schema: 1
 architecture: clean
 skills:
   - {name: code-generation-discipline, source: kit, lock: true}
   - {name: clean-architecture-core, source: kit}
   - {name: code-review, source: kit}
-  - {name: solid-architecture-review, source: kit}
 attach:
   core-stage1@1:
     work: [code-generation-discipline, clean-architecture-core]
     review:correctness: [code-review]
-    review:architecture: [solid-architecture-review, clean-architecture-core]
+    review:architecture: [clean-architecture-core]

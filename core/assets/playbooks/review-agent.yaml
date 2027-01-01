@@ -1,15 +1,14 @@
-# Multi-angle code review playbook (OCR-aligned coverage, SOLID, security audit)
+# Multi-angle code review playbook (OCR-aligned coverage, Clean Architecture, security audit)
 schema: 1
 architecture: custom
 skills:
   - {name: code-review, source: kit, lock: true}
   - {name: comment-authoring-discipline, source: kit}
-  - {name: solid-architecture-review, source: kit}
   - {name: clean-architecture-core, source: kit}
   - {name: security-audit, source: kit}
   - {name: qa, source: kit}
 attach:
   core-stage1@1:
     review:correctness: [code-review, comment-authoring-discipline]
-    review:architecture: [solid-architecture-review, clean-architecture-core]
+    review:architecture: [clean-architecture-core]
     review:io-safety: [security-audit]
