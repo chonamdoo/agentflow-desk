@@ -1,0 +1,17 @@
+{
+  "cli": "1.10.0",
+  "server": "1.32.2",
+  "python_sdk": "1.35.0",
+  "sqlite_integrity_check": "ok",
+  "source_main": "76653a015ca33abbc706f0d6d2e417d46ed17531",
+  "cli_sha256": "6968c86c97d91d4b49e19c0c9b0842bfb5eb2d356f22b989006d1e09164eab5b",
+  "archive_sha256": "521f461f3d108902763bb71e85cd0fd382dc9357b59604ae03da6ae734d16890",
+  "db_sha256_after_graceful_stop": "4c7732864da4e15a1b69bd2bb8bfe06cff8fd6ca56f8b2b5dcb5a104c74bf404",
+  "shutdown": "SIGINT and process exit0 observed",
+  "limitations": [
+    "single local devserver, not HA",
+    "Python SDK, not Rust SDK integration",
+    "synthetic failure to report completion, not packet-level ACK drop",
+    "no external service/model/provider execution"
+  ]
+}

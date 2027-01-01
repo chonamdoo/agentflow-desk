@@ -1,0 +1,25 @@
+{
+  "source": "62d3f0c2cc4253971ad14637da62b584a40222ec",
+  "binary_sha256": "93abebe784a10de2b57026cf061d1dabfc6f6bf870174edd10b06667b4df3e5c",
+  "scope": "Same implementer stdlib observer, no product imports; not separate independent parent/reviewer execution",
+  "ledgers": 72,
+  "verified_records": 1998,
+  "verified_receipts": 93,
+  "older_manual_fixture_verify_records_without_receipt": 83,
+  "tree_binding": "Every mapped receipt SHA matches immutable commit object and payload committed tree hash; provisioned full-content tree may include generated dependencies. Early unavailable receipts omit full-content tree.",
+  "T13_semantics": [
+    "same-base prefetch ran/ran/cached/ran",
+    "self-import green",
+    "actual UV fixture sees validated proxy env"
+  ],
+  "negative_controls": [
+    "actual observer rejects changed ledger payload",
+    "actual observer rejects changed receipt bytes"
+  ],
+  "junit": "103PASS+1optional realJDKskip;0FAIL/0ERROR",
+  "limitations": [
+    "Affected104-case suite, not fullCI",
+    "not Mac/ARM native/full paid model conformance",
+    "not actual downloads, JDK8 runtime, reboot or powerloss proof"
+  ]
+}

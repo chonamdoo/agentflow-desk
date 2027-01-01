@@ -1,0 +1,45 @@
+# The kit's work-type routing table (proposal docs/design/proposals/work-type-router.md §3.3).
+#
+# Read it before a run starts (`af composition list --routing` prints these bytes), pick the graph
+# that fits the task, and start the run with it:
+#
+#     af start --composition <id>@<v> --route <route.json>
+#     route.json = {"schema": 1, "choice": "<id>@<v>", "considered": ["<id>@<v>", ...],
+#                   "reason": "<why, at most 512 bytes, no credentials>", "supersedes": null}
+#
+# `choice` must be the `--composition` given; `considered` lists ids of this table only (at most 4,
+# no repeats); `supersedes` is null or the id of a run of this repository that was aborted (a
+# re-choice). The controller records the statement as `route.recorded` right after `run.created`.
+# It is advice only: no handler reads it, and it never changes a decision. This table is guidance,
+# not a gate — whether the choice was right shows in the chosen graph's own gates below.
+#
+# Only the kit's built-in graphs are listed (V19). A team pin (`.agent-flow/team.yaml`
+# `composition`) wins: a route that names another graph is refused (route_conflicts_team_pin).
+#
+# `ends_in: pr` marks a code graph. Every code graph here has all of core-stage1@1's nodes and the
+# same done premise (verify, two reviewers and spec_check before done), so a wrong choice among them
+# can only add a condition before done, never remove one (property P; the kit tests check it).
+# `ends_in: report` graphs end in a report and a person's decision, never a code change: they are
+# outside property P and are not counted as code completions.
+schema: 1
+entries:
+  - id: core-stage1@1
+    ends_in: pr
+    use_when: "a new feature or a change in behaviour that none of the entries below fits"
+    gate: "verify, two reviewers and spec_check (the gates every code graph here has)"
+    wrong_choice: "nothing extra catches a defect or a refactor run here: this is the weakest code graph, so choosing it for one of those is under-routing"
+  - id: bugfix@1
+    ends_in: pr
+    use_when: "a defect that can be reproduced: a failing test can be written before the fix"
+    gate: "test_first: the reproduction test fails at a commit that changes only tests and passes at HEAD"
+    wrong_choice: "no reproduction test can be written: test_first.missing sends the run back to work until rework_cap (abort, then start again with another graph)"
+  - id: refactor@1
+    ends_in: pr
+    use_when: "a structural change that keeps the observable behaviour"
+    gate: "contract: every test passing at the base passes at HEAD, and the test closure is unchanged"
+    wrong_choice: "the behaviour changes: contract.broken (cases_lost, head_not_green, closure_changed) sends the run back to work until rework_cap"
+  - id: figure-out@1
+    ends_in: report
+    use_when: "a question or an investigation: the answer is a report, and no code changes"
+    gate: "findings: a commit that changes only the report; a person approves or rejects exactly that report (outside property P)"
+    wrong_choice: "a code task run here ends at the person's decision without any code: done as a report, never a code completion"

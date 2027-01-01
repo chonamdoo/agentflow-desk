@@ -1,0 +1,12 @@
+name: app-shell-error-contract
+host_delivery: none
+inject: []
+skip_when:
+  mode:
+  - doc
+  - general
+  architecture:
+  - none
+  - compiler
+  - cli
+  - library

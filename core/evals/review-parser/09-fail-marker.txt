@@ -1,0 +1,4 @@
+## Completion Gate
+dependency-rule: fail
+
+verdict: approve

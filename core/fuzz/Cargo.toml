@@ -1,0 +1,78 @@
+# cargo-fuzz targets for the 1a bug-hunt stage (design §20.2 "1a 완료 후 검증
+# 단계", §32.x feat/1a-fuzz-kani). Not a workspace member: the root workspace
+# excludes `fuzz/`, so stable builds, clippy, tests and CI never see it. Run
+# with nightly: `cargo +nightly fuzz run <target>` (docs/fuzzing.md).
+[package]
+name = "af-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = "1"
+af-boundary = { path = "../crates/af-boundary" }
+af-core = { path = "../crates/af-core" }
+af-decl = { path = "../crates/af-decl" }
+af-host = { path = "../crates/af-host" }
+serde_json = { version = "1.0.154", default-features = false, features = ["std", "float_roundtrip"] }
+
+# Its own workspace root, so the parent workspace does not claim it.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "decl_yaml"
+path = "fuzz_targets/decl_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "boundary_judge"
+path = "fuzz_targets/boundary_judge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_normalize"
+path = "fuzz_targets/host_normalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ledger_read"
+path = "fuzz_targets/ledger_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ledger_resealed"
+path = "fuzz_targets/ledger_resealed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stack_detect"
+path = "fuzz_targets/stack_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secret_redact"
+path = "fuzz_targets/secret_redact.rs"
+test = false
+doc = false
+bench = false

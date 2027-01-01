@@ -1,0 +1,708 @@
+id: default
+description: |
+  Single full-cycle workflow applied to every project. The chain unifies
+  interview / docs / DDD / selected architecture / SOLID into one design phase,
+  then enforces TDD (test-first) implementation. AI infers depth per task —
+  trivial fixes collapse phases, feature work expands them — but the order
+  is invariant.
+
+  Phase order (canonical):
+    design → slice-plan → [pause]
+    → worktree → implement (TDD red→green→refactor inside, per slice)
+    → comment-authoring → final-review → gates ↔ fix-loop → comment-authoring → final-review → gates
+    → commit → push-pr → pr-watch ↔ pr-comment-fix/pr-ci-fix → merge → cleanup
+
+phases:
+  - id: design
+    architecture_decision: required
+    skills:
+      required: [grill-with-docs, grilling, domain-modeling, ddd-architecture, code-generation-discipline, clean-architecture-core]
+    description: |
+      Unified design phase. Grill-style interview → docs → DDD model → selected
+      architecture boundary map → SOLID check. Single artifact captures the
+      shared understanding plus the architectural blueprint. Mandatory for
+      every project.
+    required_markers:
+      - "## Architecture Boundary Map"
+      - "## Composition Root"
+      - "## Testability Boundary"
+      - "solid-srp-change-reason:"
+      - "solid-ocp-extension-points:"
+      - "solid-lsp-contracts:"
+      - "solid-isp-consumer-ports:"
+      - "solid-dip-dependency-direction:"
+      - "## Spec Items"
+      - "spec-items:"
+      - "## Design Values"
+      - "design-values:"
+    required_markers_by_architecture:
+      clean:
+        - "## Dependency Rule"
+        - "## Use Case Boundaries"
+        - "usecase-interface: required|optional|n/a"
+        - "usecase-composition: none|domain-service|application-service|orchestrator|justified"
+        - "## Repository Boundaries"
+        - "## Cache Boundary"
+        - "cache-required: yes|no"
+        - "memory-cache: required|optional|n/a"
+        - "disk-cache: required|optional|n/a"
+        - "cache-invalidation-policy:"
+        - "## Mapping Boundary"
+        - "remote-dto-domain-mapper: required|optional|n/a"
+        - "entity-domain-mapper: required|optional|n/a"
+        - "domain-ui-mapper: required|optional|n/a"
+    prompt: |
+      Follow the effective Completion gate below for this run’s selected architecture.
+      Clean mode additionally requires every listed Clean boundary heading and marker,
+      including all applicability exceptions; local mode assesses its own complete
+      contract instead. Pending mode does not authorize structural decisions.
+      Produce the unified design document. Sections in order:
+
+      ## 1. Interview (grill-with-docs + domain-modeling)
+      Before asking, reuse decisions that already exist: an earlier interview
+      result that the task or the repository points to, the repository
+      glossary, and the decisions in `docs/adr/`. Ask only what is still open.
+      Interview the user in rounds, as the `grilling` skill defines: ask every
+      question whose prerequisites are already settled in one numbered round,
+      each with your recommended answer, then wait. Walk every branch of the
+      decision tree. If the codebase can answer a question, search the codebase
+      rather than asking. Challenge terms against GLOSSARY.md and ADRs, cross-check user
+      claims against code, and update docs inline when terms are resolved.
+      Continue until you reach shared understanding of: scope, acceptance
+      criteria, edge cases, non-goals, dependencies, constraints. Trivial tasks
+      may collapse to a single confirmation; feature work expands.
+
+      ## 2. Spec (renamed per profile.vocabulary)
+      Goal, in-scope, out-of-scope, acceptance criteria, observable behavior,
+      dependencies, open risks.
+
+      ## 3. DDD model
+      Apply `.agent-flow/skills/ddd-architecture/SKILL.md` first.
+      - Aggregates (and consistency boundaries)
+      - Bounded contexts touched (cross-context translations explicit)
+      - Ubiquitous language terms (introduced or refined; mark which are new)
+      - Domain events (past tense, minimal payload)
+      For trivial / non-domain changes (config, cosmetic), explicitly note
+      "no domain model impact" and explain.
+
+      ## 4. Architecture boundary map
+      Apply this project's selected architecture contract after the DDD model.
+      Read its full normative root and required references. Map every proposed
+      change to the ownership and dependency boundaries that contract defines.
+      For each boundary touched, list:
+      - Concrete additions (new types, new methods)
+      - Modifications to existing types
+      - Cross-boundary interfaces affected
+      Reject dependencies that violate the selected contract. In Clean mode,
+      map domain / usecase / data / presentation and enforce inward dependency
+      direction. Local mode uses its own structural rules instead.
+      Use these common selected-contract subsections:
+      - `## Architecture Boundary Map`
+      - `## Composition Root`
+      - `## Testability Boundary`
+
+      ## 5. SOLID check
+      Apply every principle and the design evidence/applicability rules in
+      code-generation-discipline's SOLID Boundaries section.
+
+      ## 6. Decision log (if applicable)
+      If the design introduces or revisits an architectural decision, record
+      it as Constraint / Rejected / Directive. Skip otherwise.
+
+      ## Spec Items
+      Record every user instruction as one ordered item:
+
+          SPEC-<n>: <requirement>
+          verify: test:<name> | symbol:<symbol>=<value> | manual
+          due: review | pre-merge
+
+      Every item must have exactly one verifier. Use `spec-items: none` only
+      when the run task contains no user instruction.
+      `due` is optional and defaults to `review`. Use `pre-merge` only for
+      requirements whose evidence depends on publication. A due-only change
+      requires the same user confirmation as a requirement or verifier change.
+
+      Do not ask for separate approval of the initial SPEC list. If the list is
+      changed later, the workflow status reports only added, modified, and
+      deleted items for user confirmation; unchanged baseline items stay active.
+
+      ## Design Values
+      Record every concrete value the user supplied as one `key: value` line
+      each, using the user's exact value: spacing, sizes, colors, durations,
+      counts, thresholds, limits, timeouts. If the input was an image or a
+      Figma link, write the values you read off it verbatim. If the task
+      carries no such values, leave the section empty and record
+      `design-values: none`.
+
+      The runner copies this section and Design Values into `design-spec.md`
+      and injects them into every later phase. This ledger is the only carrier
+      that survives a compacted conversation, so an omitted instruction or
+      value will not reach implementation.
+
+      ## Concerns
+      Declare a concern id only when this change touches something the changed
+      paths cannot reveal — a layer boundary inside an ordinary wiring file,
+      authorization inside an ordinary component. Valid ids are the
+      `Declared concern ids` line in this envelope's profile block; an id
+      outside that list blocks this phase. A declared concern makes its skills
+      required for every later phase, so declare it only with a one-line reason
+      here. Omit the marker when nothing applies.
+
+      Output: design.md (single artifact, all eight sections).
+      End with:
+
+          ## Completion Gate
+          solid-srp-change-reason: <summary>
+          solid-ocp-extension-points: <summary>
+          solid-lsp-contracts: <summary>
+          solid-isp-consumer-ports: <summary>
+          solid-dip-dependency-direction: <summary>
+          spec-items: <comma-separated SPEC ids recorded above, or none>
+          design-values: <comma-separated keys recorded above, or none>
+          concerns: <comma-separated declared concern ids, or omit the line>
+
+  - id: slice-plan
+    description: Decompose the design into TDD-ready slices (≤50% context each).
+    pause_after: true
+    prompt: |
+      Decompose design.md into ordered slices. Each slice must be
+      implementable within ~50% of the context window. Each slice declares:
+      - goal (one sentence, domain-meaningful per ubiquitous language)
+      - boundary scope in the selected architecture contract's own terms
+      - bounded contexts and domain concerns, recorded separately from structural scope
+      - aggregates touched
+      - test cases that will drive the upcoming TDD red phase (translate
+        acceptance criteria into specific test names)
+      - concrete relative files expected to change as `- Files: path, path`
+        (no globs or descriptions; this list routes implementation skills)
+      - verification command (profile gate)
+      For trivial tasks one slice is fine. Output: slice-plan.md.
+      The chain pauses here for user review of design.md + slice-plan.md.
+
+  - id: worktree
+    description: Verify and record the checkout already bound by CLI entry.
+    prompt: |
+      The CLI already attached or created and prepared this run's worktree.
+      Verify its reported path, branch, base, and setup against profile.branching:
+        - release-first: branch from active release/* and target release for PR
+        - trunk: branch from main and target main
+        - gitflow: branch per gitflow rules
+      If profile.branching.naming is present, the branch name MUST follow it:
+        - `<prefix><slug>` where prefix and slug_style come from the profile.
+        - slug is derived from the configured slug_source and converted to slug_style.
+        - truncate to max_slug_length without breaking words.
+      Record the existing binding; do not create a second worktree or switch
+      the leader branch. Do not run `git worktree add`, install, or regenerate
+      skill links here. If the binding or setup is missing or inconsistent,
+      stop and report the runtime blocker instead of inventing a checkout.
+      Continue only in the bound worker checkout.
+      Output: worktree.md (branch name, base, worktree path, setup verification).
+
+  - id: implement
+    skills:
+      required: [code-generation-discipline, tdd, code-review, clean-architecture-core]
+      optional: [codebase-design]
+    description: |
+      Behavior changes follow red → green → refactor per slice. Behavior-preserving
+      work keeps applicable regression tests green and records the unchanged contract.
+    required_markers:
+      - "skills_checked: true"
+      - "profile-skill-selection: applied"
+      - "active-profiles:"
+      - "changed-file-skill-resolution: applied"
+      - "required-profile-skills: checked"
+      - "missing-required-profile-skills:"
+      - "architecture-contract: applied|n/a"
+      - "project-local-skills: checked|n/a"
+      - "project-local-skills-used:"
+      - "regression-test:"
+      - "test-run-evidence: verified|unavailable"
+    required_markers_by_architecture:
+      clean:
+        - "presentation-skill: android|flutter|react|react-native|ios|n/a"
+        - "presentation-state-based-development: applied|n/a"
+        - "presentation-state-review: pass|fail|n/a"
+        - "ui-state-modeling: explicit|n/a"
+        - "presentation-mapping-boundary: domain-to-uimodel|n/a"
+        - "di-boundary: hilt|context-provider|tsyringe|swift-environment|factory|swift-dependencies|swinject|needle|riverpod|get-it|direct|existing|n/a"
+    prompt: |
+      Follow the effective Completion gate below for this run’s selected architecture.
+      Clean mode additionally requires every listed Clean boundary heading and marker,
+      including all applicability exceptions; local mode assesses its own complete
+      contract instead. Pending mode does not authorize structural decisions.
+      For each slice in slice-plan.md, apply the cycle for its change kind:
+      Record `change-kind: bugfix|feature|behavior-preserving` in the completion
+      gate. For behavior-preserving work, explain the unchanged contract in
+      `behavior-preserving-reason:` and run the named relevant regression green;
+      do not manufacture a failure to satisfy RED.
+      A prior failure may be reused only through a runner-issued
+      `red-reference: <sha256>` for the same regression and phase-entry code
+      baseline. A prose claim or a different checkout's failure is not evidence.
+
+      ### RED — failing tests first for behavior changes
+      1. Translate the slice's acceptance criteria into test cases.
+      2. Tests target the behavior and boundary declared by the selected
+         contract's design map; in Clean mode this includes domain logic,
+         usecase orchestration, and repository / mapper data behavior.
+      3. Tests use ubiquitous language from the DDD section (aggregate
+         names, event names) — not technical jargon.
+      4. Run tests. They MUST fail with assertion errors (not compile
+         errors, not import errors). If compilation fails, fix compile
+         issues — but do NOT add any production code that would satisfy
+         the assertion.
+
+      ### GREEN — minimum production code
+      5. Implement only what the failing tests demand. No "while I'm here"
+         additions. No speculative abstractions.
+      6. Apply the architecture contract skills this prompt lists as required and
+         honor the boundary assignment from the design's architecture map.
+      6a. Apply code-generation-discipline's Before Starting skill resolution
+          and Missing Required Skills procedure for this host.
+      7. Honor SOLID principles from the design's SOLID section.
+      8. For persistence work, enforce the selected contract's ownership,
+         representation, consistency, and conversion rules. In Clean mode,
+         apply clean-architecture-core's Repository And Source Boundary and
+         Mapping Boundary in full.
+         For Android profile work, also apply
+         `.agent-flow/skills/android-guides/references/data-layer-guide.md`.
+      9. Run tests. All must PASS.
+      10. Run focused implementation tests needed to prove the slice behavior.
+          Completion QA gates run only after final-review approve.
+
+      ### REFACTOR — tests stay green
+      11. Apply ubiquitous-language renaming if names drifted from the
+          design.
+      12. Extract methods / classes only where the same code appears 3+
+          times or where naming clarifies intent.
+      13. Tighten layer boundaries; move misplaced code.
+      14. Re-check SOLID; address any newly-emerged violations.
+      15. Re-run tests after each refactor — must remain green.
+      16. Do not add features. Do not add tests in this step.
+
+      Output: implement.md
+      For each slice include:
+        - slice id and goal
+        - RED: observed failure or runner-issued reference for behavior changes;
+          unchanged contract and relevant GREEN evidence for behavior-preserving work
+        - GREEN: production files added, test results
+        - REFACTOR: notable renames / extractions, post-refactor test run
+
+      Before writing implement.md, append:
+
+          ## Completion Gate
+          skills_checked: true
+          profile-skill-selection: applied
+          active-profiles: <profile list>
+          changed-file-skill-resolution: applied
+          required-profile-skills: checked
+          missing-required-profile-skills: none|<list>
+          architecture-contract: applied|n/a
+          project-local-skills: checked|n/a
+          project-local-skills-used: <skill list or n/a>
+          change-kind: <bugfix|feature|behavior-preserving>
+          regression-test: <test id that reproduces the required behavior>
+          behavior-preserving-reason: <unchanged contract, only for behavior-preserving work>
+          test-run-evidence: verified|unavailable
+
+      For bugfix/feature work, also record `red-observed: <failing exit code>`
+      or the runner-issued `red-reference: <sha256>`. The runner validates actual
+      command evidence; neither field is required for behavior-preserving work.
+
+  - id: comment-authoring
+    skills:
+      required: [comment-authoring-discipline]
+    description: Final comment-quality pass before final-review. Runner routes to final-review.
+    required_markers:
+      - "comment-authoring: applied"
+      - "comment-checker: checked|unavailable|n/a"
+      - "comment-scope: final-pass-only"
+      - "refactor-scope: none"
+      - "performance-optimization: none"
+      - "module-split: none"
+    required_markers_by_architecture: {}
+    routes:
+      default: final-review
+    prompt: |
+      Apply `.agent-flow/skills/comment-authoring-discipline/SKILL.md` to the changed diff
+      before final-review. Add no comments by default. Add or keep comments only
+      for WHY, external constraints, workarounds, security, performance,
+      concurrency/lifecycle, complex algorithms or regex, business/domain rules,
+      and public API contracts.
+
+      Remove or rewrite WHAT/HOW comments that restate code. Do not refactor,
+      optimize performance, split modules, rename broadly, or expand scope.
+      Run comment-checker or the configured hook when available. Record
+      `checked` when it ran, `unavailable` only when no project-local
+      checker/hook command exists, and `n/a` only when the changed diff has no
+      code files to inspect.
+
+      Output: comment-authoring.md.
+      End with:
+
+          ## Completion Gate
+          comment-authoring: applied
+          comment-checker: checked|unavailable|n/a
+          comment-scope: final-pass-only
+          refactor-scope: none
+          performance-optimization: none
+          module-split: none
+
+  - id: final-review
+    architecture_decision: required
+    skills:
+      required: [code-generation-discipline, tdd, code-review, architecture-reviewer, clean-architecture-core]
+    description: |
+      Final review. Requires at least two independent reviewer subprocesses
+      from the Claude/Codex pool before approve. Profiles add stack-specific
+      specialists on top.
+    multi_review: true
+    required_markers:
+      - "skills_checked: true"
+      - "profile-skill-selection: applied"
+      - "active-profiles:"
+      - "changed-file-skill-resolution: applied"
+      - "required-profile-skills: checked"
+      - "missing-required-profile-skills:"
+      - "architecture-contract-check: pass|fail|n/a"
+      - "codex-claude-parity-check: pass|fail"
+      - "hook-parity-check: pass|fail"
+      - "architecture-contract: applied|n/a"
+      - "must-avoid-check: pass|fail|n/a"
+      - "project-local-skills: checked|n/a"
+      - "project-local-skills-used:"
+      - "solid-boundary-check: pass|fail"
+      - "architecture-contract-review: applied"
+      - "solid-architecture-check: applied"
+    required_markers_by_architecture:
+      clean:
+        - "shared-presentation-contract-placement: pass|fail|n/a"
+        - "dependency-rule: pass|fail"
+        - "usecase-boundary: pass|fail|n/a"
+        - "usecase-calls-usecase: pass|fail|n/a"
+        - "repository-boundary: pass|fail"
+        - "cache-boundary: pass|fail|n/a"
+        - "memory-disk-cache-separated: pass|fail|n/a"
+        - "mapping-boundary: pass|fail|n/a"
+        - "dto-entity-domain-ui-separated: pass|fail"
+        - "usecase-interface-check: applied"
+        - "usecase-composition-check: applied"
+        - "cache-boundary-check: applied"
+        - "mapping-boundary-check: applied"
+        - "presentation-skill: android|flutter|react|react-native|ios|n/a"
+        - "presentation-state-review: pass|fail|n/a"
+        - "ui-state-modeling: explicit|n/a"
+        - "presentation-mapping-boundary: domain-to-uimodel|n/a"
+        - "di-boundary: hilt|context-provider|tsyringe|swift-environment|factory|swift-dependencies|swinject|needle|riverpod|get-it|direct|existing|n/a"
+    routes:
+      approve: gates
+      request-changes: fix-loop
+    prompt: |
+      Follow the effective Completion gate below for this run’s selected architecture.
+      Clean mode additionally requires every listed Clean boundary heading and marker,
+      including all applicability exceptions; local mode assesses its own complete
+      contract instead. Pending mode does not authorize structural decisions.
+      agent-flow already ran this phase's reviewers as confined subprocesses on
+      installed Claude and Codex CLIs only. Do not launch reviewer CLIs
+      yourself: read the per-angle artifacts the runner lists and aggregate
+      them. A provider that was unavailable, timed out, or exhausted its plan is
+      dropped from its remaining angles; at least one provider must have
+      completed every angle, with at least two independent reviewer processes
+      total:
+        - Generalist (templates/_shared/review/architecture.md)
+        - Architecture-design specialist (templates/_shared/review/architecture-design.md) — MANDATORY
+        - Selected architecture contract specialist (templates/_shared/review/clean-architecture.md) — MANDATORY
+        - Plus angles declared in profile.review_angles
+      Never use OMP or controller-session work as a reviewer fallback. Each
+      reviewer section must include `reviewer-source: sub-agent`. Aggregate
+      findings into final-review.md with severity (must-fix /
+      should-fix / note) and source angle. Cite paths as `path/to/file:line`.
+      Apply agent-flow-concise-output: one finding per line, concise
+      prose, no emoji, and parser verdict markers unchanged.
+      Apply code-generation-discipline's Before Starting skill resolution and
+      record `skills_checked: true`.
+      If the selected architecture contract, including its required references,
+      is not assessed, or any applicable must-avoid or required checklist
+      condition fails, the overall verdict is `verdict: request-changes`.
+      Keep every applicable completion responsibility and marker enum; use `n/a`
+      only where the enum permits it. Applied markers alone are not assessment.
+      Apply code-generation-discipline's Missing Required Skills procedure for
+      this host.
+      The markers below are not the whole completion contract. The runner also
+      verifies this run's `design-spec.md` ledger at this phase, and
+      `verdict: approve` does not override it — an unmet review-due item blocks
+      phase completion and publication. Explicit pre-merge items remain pending,
+      not satisfied. Every due item needs the evidence its `verify:` declares:
+        - `test:<name>` — an observed test command that ran that name and exited 0
+        - `symbol:<symbol>=<value>` — the value added in a changed file that
+          contains the symbol
+        - `manual` — explicit user confirmation in chat, followed by the agent
+          recording it with `agent-flow spec approve`
+      Before merge or merge approval, the runner rechecks every item, including
+      review-due items. For pre-merge manual items, first meet the recorded
+      prerequisites on the current published HEAD, then obtain user confirmation
+      and record it. A HEAD change requires fresh approval.
+      Recorded design values must appear in the diff. When a value reaches the
+      code through a token, declare it as
+      `design-values-implemented: <key>=<token>` and that token must be in the
+      diff.
+      Include the Completion Gate before the final Overall section:
+
+          ## Completion Gate
+          skills_checked: true
+          profile-skill-selection: applied
+          active-profiles: <profile list>
+          changed-file-skill-resolution: applied
+          required-profile-skills: checked
+          missing-required-profile-skills: none|<list>
+          architecture-contract-check: pass|fail|n/a
+          codex-claude-parity-check: pass|fail
+          hook-parity-check: pass|fail
+          architecture-contract: applied|n/a
+          must-avoid-check: pass|fail|n/a
+          project-local-skills: checked|n/a
+          project-local-skills-used: <skill list or n/a>
+          solid-boundary-check: pass|fail
+          architecture-contract-review: applied
+          solid-architecture-check: applied
+
+      End with `## Overall` followed by exactly one verdict line:
+      `verdict: approve` or `verdict: request-changes`.
+
+  - id: gates
+    description: Runner runs gates after final-review approve; green/approve→commit, pending/blocked→block, else→fix-loop.
+    artifact: artifacts/gate-results.json
+    routes:
+      green: commit
+      approve: commit
+      request-changes: fix-loop
+      blocked: block
+      error: fix-loop
+      pending: block
+      default: fix-loop
+    prompt: |
+      The runner runs this phase's gates itself and writes the result file. Do
+      not run `agent-flow gates` here and do not author the result file: the
+      verification result must not be written by the party being verified.
+      Gates come from the active profile at `--phase all`. Gates whose
+      `execution` is `local` run here; `execution: ci` gates are recorded as
+      deferred and must pass in the pull-request checks observed by `pr-watch`.
+      Per-gate limits come from `gates[].timeout_s`; a gate that needs longer
+      declares it there rather than being recorded as a timeout, which means
+      "verification was cut off", not "the build is broken".
+      `agent-flow gates` remains available for focused reproduction; its
+      output is not what this phase routes on.
+      Output: artifacts/gate-results.json.
+
+  - id: fix-loop
+    skills:
+      required: [code-generation-discipline, clean-architecture-core]
+    description: Address review findings. Tests stay green.
+    required_markers:
+      - "skills_checked: true"
+      - "profile-skill-selection: applied"
+      - "active-profiles:"
+      - "changed-file-skill-resolution: applied"
+      - "required-profile-skills: checked"
+      - "missing-required-profile-skills:"
+      - "architecture-contract: applied|n/a"
+      - "project-local-skills: checked|n/a"
+      - "project-local-skills-used:"
+      - "regression-test:"
+      - "red-observed:"
+      - "test-run-evidence: verified|unavailable"
+    required_markers_by_architecture:
+      clean:
+        - "presentation-skill: android|flutter|react|react-native|ios|n/a"
+        - "presentation-state-based-development: applied|n/a"
+        - "presentation-state-review: pass|fail|n/a"
+        - "ui-state-modeling: explicit|n/a"
+        - "presentation-mapping-boundary: domain-to-uimodel|n/a"
+        - "di-boundary: hilt|context-provider|tsyringe|swift-environment|factory|swift-dependencies|swinject|needle|riverpod|get-it|direct|existing|n/a"
+    routes:
+      default: comment-authoring
+    prompt: |
+      Follow the effective Completion gate below for this run’s selected architecture.
+      Clean mode additionally requires every listed Clean boundary heading and marker,
+      including all applicability exceptions; local mode assesses its own complete
+      contract instead. Pending mode does not authorize structural decisions.
+      For each must-fix finding in final-review.md or gate-results.json, apply
+      the change. After QA failures, return through review before running gates
+      again. Follow the runner's printed next_command for each fix/review
+      loop. Apply code-generation-discipline's Before Starting skill resolution.
+      Apply the required architecture contract skills to any boundary-affecting fix.
+      Apply code-generation-discipline's Missing Required Skills procedure for
+      this host.
+      End with:
+
+          ## Completion Gate
+          skills_checked: true
+          profile-skill-selection: applied
+          active-profiles: <profile list>
+          changed-file-skill-resolution: applied
+          required-profile-skills: checked
+          missing-required-profile-skills: none|<list>
+          architecture-contract: applied|n/a
+          project-local-skills: checked|n/a
+          project-local-skills-used: <skill list or n/a>
+          regression-test: <test id that reproduces the required behavior>
+          red-observed: <exit code of the failing run>
+          test-run-evidence: verified|unavailable
+
+      Output: fix-loop.md.
+
+  - id: commit
+    skills:
+      required: [agent-flow-concise-output]
+    required_markers:
+      - "commit-oid:"
+      - "commit-subject:"
+    required_markers_by_architecture: {}
+    description: Stage and commit using profile.commit_convention.
+    prompt: |
+      Group changes into logical commits per profile.commit_convention.style.
+      Use agent-flow-concise-output commit rules: Conventional Commit subject
+      target 50 chars, hard cap 72 chars, body only when the reason is unclear.
+      Do not include co-author trailers unless profile.commit_convention.co_author
+      is `include`. Record exactly one full current HEAD OID and its exact
+      subject as `commit-oid: <oid>` and `commit-subject: <subject>`.
+      Output: commit.md.
+
+  - id: push-pr
+    skills:
+      required: [agent-flow-concise-output]
+    required_markers:
+      - "remote:"
+      - "branch:"
+      - "remote-oid:"
+      - "pr-url:"
+      - "pr-base:"
+    required_markers_by_architecture: {}
+    description: Push branch and create or reuse its PR against profile.pr.target_branch.
+    prompt: |
+      Before drafting or refreshing the PR body, apply agent-flow-concise-output
+      and the PR descriptions mode in write-for-work.
+      Locate the current branch's PR in the intended repository with
+      `gh pr list --repo <repo> --head <branch> --state all`, including on
+      reentry after a PR fix, review, gates, and commit. Reuse its number and
+      URL; never create a duplicate. If lookup fails or multiple PRs match,
+      stop and resolve the identity rather than treating it as no PR.
+      If the PR is already merged or closed, preserve that identity and
+      follow the pr-watch terminal-state contract; do not open a replacement
+      or claim unpublished current-HEAD evidence.
+      For an open PR, verify its base is `profile.pr.target_branch`, push the
+      reviewed current HEAD to its existing branch, and refresh its body.
+      Only when a successful lookup confirms no branch PR exists, push and
+      create one against `profile.pr.target_branch`. The body references
+      design and verification results. Refresh `remote:`, `branch:`,
+      `remote-oid:`, HTTPS `pr-url:`, and `pr-base:` from the actual remote and
+      PR; verify the remote branch OID and PR head both equal current HEAD.
+      Do not reuse stale push evidence after a fix. Output: push-pr.md.
+
+  - id: pr-watch
+    skills:
+      required: [push-watch]
+    description: Observe PR checks and feedback; leave mutations to the fix phases.
+    routes:
+      green: merge-approval
+      merged: cleanup
+      comments: pr-comment-fix
+      has_comments: pr-comment-fix
+      ci-failed: pr-ci-fix
+      ci_failed: pr-ci-fix
+      pending: block
+      closed: block
+      error: block
+      skipped: cleanup
+    prompt: |
+      Use agent-flow's built-in PR watcher. Read push-pr.md to find the PR
+      number, then run:
+
+          agent-flow pr-watch <number> --run-dir <run-dir>
+          agent-flow pr-watch <number> --run-dir <run-dir> --once
+
+      The watcher returns a JSON summary with `status` ∈ {green, comments,
+      has_comments, ci-failed, ci_failed, pending, merged, skipped, closed,
+      error}. `comments` aliases `has_comments`; `ci-failed` aliases
+      `ci_failed`.
+
+      Branch on status:
+
+      - **green** → write pr-watch.md noting "all checks green, ready to
+        merge". Workflow advances to the merge-approval phase.
+
+      - **has_comments** → record the unprocessed `feedback_ids` and their
+        `repo` / PR number / `head` from the watcher. Leave code changes,
+        responses, and acknowledgement to `pr-comment-fix`; do not perform
+        the fix inside this observation phase.
+
+      - **ci_failed** → record `failed_checks` and their log URLs. Leave
+        reproduction and changes to `pr-ci-fix`.
+
+      - **closed** (not merged) → ask the user before proceeding;
+        write pr-watch.md noting the closed status.
+
+      - **error** → surface the error message; do not retry until user input.
+
+      Output: pr-watch.md (status, actions taken, references to commits /
+      PR comment IDs).
+
+  - id: pr-comment-fix
+    skills:
+      required: [push-watch, code-generation-discipline, clean-architecture-core]
+    description: Address PR feedback; changed code returns through review and gates.
+    routes:
+      blocked: block
+      default: pr-watch
+    prompt: |
+      Apply `.agent-flow/skills/push-watch/SKILL.md` triage and deferred
+      completion policy, including on reentry after publication.
+      Output: pr-comment-fix.md with completed/deferred feedback IDs,
+      responses, fixes, thread URLs, and publication evidence, or
+      `status: blocked` with the required human decision.
+
+  - id: pr-ci-fix
+    skills:
+      required: [push-watch, code-generation-discipline, clean-architecture-core]
+    description: Fix PR CI; changed code returns through review and gates.
+    routes:
+      blocked: block
+      default: pr-watch
+    prompt: |
+      Apply `.agent-flow/skills/push-watch/SKILL.md` triage and CI repair
+      policy. Output: pr-ci-fix.md with check identities, commands actually
+      run, fixes, and log URLs, or `status: blocked` with the required
+      human decision.
+
+  - id: merge-approval
+    description: Require explicit user approval before merge. Runner routes approve→merge.
+    pause_after: true
+    routes:
+      approve: merge
+      default: block
+    prompt: |
+      Entry requires evidence for all confirmed SPEC items, including pre-merge
+      items. SPEC approval and merge approval remain separate authorizations.
+      Do not merge yet. Write merge-approval.md ending `verdict: approve`; the
+      runner pauses for the user's merge approval.
+
+  - id: merge
+    skills:
+      optional: [resolving-merge-conflicts]
+    description: Merge using profile.pr.merge_strategy.
+    prompt: |
+      Entry requires evidence for all confirmed SPEC items. A phase approval
+      does not replace a missing pre-merge SPEC approval or current HEAD evidence.
+      Merge via profile.pr.merge_strategy (squash / rebase / merge). If the
+      merge or rebase hits conflicts, apply
+      `.agent-flow/skills/resolving-merge-conflicts/SKILL.md` before completing. Output:
+      merge.md (merge commit hash, target branch).
+
+  - id: cleanup
+    description: Record cleanup handoff; Runner retires the checkout transactionally.
+    prompt: |
+      Do not delete the working branch, worktree, runtime metadata, or `active`
+      marker. Record the integration target and any noteworthy architectural
+      decisions, failures, or tradeoffs in cleanup.md. After this artifact is
+      accepted, Runner owns the durable archive → integration proof → worktree
+      removal → expected-OID branch CAS → metadata cleanup transaction.
+      cleanup.md alone is never terminal-completion evidence.
