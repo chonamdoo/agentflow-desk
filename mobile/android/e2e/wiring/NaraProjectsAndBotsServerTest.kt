@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
@@ -326,6 +327,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
         assertTrue(snapshot.bots.size >= 2)
 
+        var halted by mutableStateOf(false)
         var showSheet by mutableStateOf(true)
         var authExpired by mutableStateOf(false)
         var reconnectClicks = 0
@@ -337,6 +339,8 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         CreateRoomSheet(
                             installedBots = snapshot.bots.toImmutableList(),
                             isCreating = false,
+                            allowEdit = true,
+                            estopActive = halted,
                             onDismiss = { showSheet = false },
                             onCreate = { _, _, _ -> error("must not submit while expired") },
                             authExpired = authExpired,
@@ -351,6 +355,13 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         }
 
         compose.onNode(hasSetTextAction()).performTextInput("초안 보존 확인")
+        val submit = compose.onNode(hasText("그룹 대화 만들기") and hasClickAction())
+        submit.assertIsEnabled()
+        compose.runOnIdle { halted = true }
+        submit.assertIsNotEnabled()
+        compose.onNodeWithText("초안 보존 확인").assertIsDisplayed()
+        compose.runOnIdle { halted = false }
+        submit.assertIsEnabled()
         call("DELETE", "/api/mobile/devices/$deviceId")
         val expiredResult = runBlocking { device.snapshots.fetchSnapshot() }
         assertTrue(expiredResult.isFailure)

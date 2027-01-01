@@ -500,13 +500,14 @@ class NaraProjectsAndBotsTest {
             memberDetails = listOf(RoomMemberDetail(botId = "b1", state = "estopped"), RoomMemberDetail(botId = "b12", state = "paused")),
             members = bots.map { it.botId },
         )
+        var stopped by mutableStateOf(false)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 RoomThreadScreen(
                     state = RoomThreadUiState(roomId = "r1", room = room),
                     installedBots = bots.dropLast(1).toImmutableList(),
                     scope = MobileScope.MOBILE_STANDARD.wire,
-                    estopActive = false,
+                    estopActive = stopped,
                     hostMode = HostMode.NORMAL,
                     nowMs = 1_000L,
                     onEditInput = {},
@@ -535,7 +536,11 @@ class NaraProjectsAndBotsTest {
                 and hasAnyAncestor(hasTestTag("nara-part-sheet")),
             useUnmergedTree = true,
         ).assertExists()
-        val bounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val submit = compose.onNode(hasText("변경 사항 저장") and hasClickAction())
+        compose.runOnIdle { stopped = true }
+        submit.assertIsNotEnabled()
+        compose.runOnIdle { stopped = false }
+        val bounds = submit.assertIsEnabled().assertIsDisplayed().getUnclippedBoundsInRoot()
         val height = bounds.bottom - bounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
     }
@@ -547,6 +552,7 @@ class NaraProjectsAndBotsTest {
             BotSummary("b2", "bot-2", "검토 봇", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_3, 1),
         ).toImmutableList()
         var bots by mutableStateOf(initialBots)
+        var halted by mutableStateOf(false)
         var showSheet by mutableStateOf(true)
         var authExpired by mutableStateOf(false)
         var reconnectClicks = 0
@@ -560,6 +566,8 @@ class NaraProjectsAndBotsTest {
                         CreateRoomSheet(
                             installedBots = bots,
                             isCreating = false,
+                            allowEdit = true,
+                            estopActive = halted,
                             onDismiss = { showSheet = false },
                             onCreate = { _, _, _ -> createClicks++ },
                             authExpired = authExpired,
@@ -574,6 +582,13 @@ class NaraProjectsAndBotsTest {
         }
 
         compose.onNode(hasSetTextAction()).performTextInput("주간 릴리스 검토")
+        val submit = compose.onNode(hasText("그룹 대화 만들기") and hasClickAction())
+        submit.assertIsEnabled()
+        compose.runOnIdle { halted = true }
+        submit.assertIsNotEnabled()
+        compose.onNodeWithText("주간 릴리스 검토").assertIsDisplayed()
+        compose.runOnIdle { halted = false }
+        submit.assertIsEnabled()
         compose.onNodeWithText("참여 봇 선택 (2명 선택됨 · 최소 2명)").assertIsDisplayed()
         compose.onNodeWithTag("nara-reconnection-note").assertDoesNotExist()
 

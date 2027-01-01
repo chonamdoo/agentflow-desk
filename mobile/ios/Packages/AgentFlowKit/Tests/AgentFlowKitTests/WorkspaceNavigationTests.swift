@@ -677,7 +677,7 @@ final class WorkspaceNavigationTests: XCTestCase {
             members: ["bot-1", "bot-2"]
         )
         let createScreen = HostedScreen(
-            CreateRoomSheetView(bots: bots, isCreating: false, errorMessage: nil) { _, _, _, _ in },
+            CreateRoomSheetView(bots: bots, isCreating: false, errorMessage: nil, estopActive: false, scope: .standard) { _, _, _, _ in },
             width: 390,
             height: 640
         )
@@ -687,7 +687,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(createFrame?.height ?? 0, AgentFlowComponentSize.controlMd)
 
         let editScreen = HostedScreen(
-            EditRoomMembersSheetView(room: room, allBots: bots, isUpdating: false) { _, _, _ in },
+            EditRoomMembersSheetView(room: room, allBots: bots, isUpdating: false, estopActive: false, scope: .standard) { _, _, _ in },
             width: 390,
             height: 640
         )

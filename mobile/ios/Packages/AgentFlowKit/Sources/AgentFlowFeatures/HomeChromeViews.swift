@@ -1417,6 +1417,7 @@ struct HomeQuickAccessSheet: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("그룹 대화 만들기")
+                .disabled(estopActive)
                 .accessibilityIdentifier("home-drawer-new-group")
             }
             .padding(.top, AgentFlowSpace.u1)

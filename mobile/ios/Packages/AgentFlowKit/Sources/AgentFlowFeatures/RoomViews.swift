@@ -65,6 +65,7 @@ public struct CreateRoomSheetView: View {
     private let bots: [BotSummary]
     private let isCreating: Bool
     private let estopActive: Bool
+    private let scope: MobileScope?
     private let errorMessage: String?
     private let onCreate: (String, String, [String], String?) -> Void
 
@@ -77,18 +78,21 @@ public struct CreateRoomSheetView: View {
         bots: [BotSummary],
         isCreating: Bool,
         errorMessage: String?,
-        estopActive: Bool = false,
+        estopActive: Bool,
+        scope: MobileScope?,
         onCreate: @escaping (String, String, [String], String?) -> Void
     ) {
         self.bots = bots.filter(isRoomEligibleBot)
         self.isCreating = isCreating
         self.estopActive = estopActive
+        self.scope = scope
         self.errorMessage = errorMessage
         self.onCreate = onCreate
     }
 
     private var canSubmit: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        MobileBotActionGate.canMutateRoom(scope: scope, estopActive: estopActive)
+            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && selectedBotIds.count >= 2
             && !isCreating
     }
@@ -195,7 +199,7 @@ public struct CreateRoomSheetView: View {
                                         preset: bot.resolvedAvatarPreset,
                                         state: display.state,
                                         size: AgentFlowComponentSize.avatarMd,
-                                        groundColor: isSelected ? palette.sel : palette.sheetBg
+                                        groundColor: .clear
                                     )
                                 }
                                 .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -225,6 +229,7 @@ public struct CreateRoomSheetView: View {
             VStack(spacing: 0) {
                 Divider().overlay(palette.line)
                 Button {
+                    guard canSubmit else { return }
                     let prompt = starterPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                     onCreate(
                         name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -268,6 +273,7 @@ public struct EditRoomMembersSheetView: View {
     private let isUpdating: Bool
     private let liveRoom: RoomSummary
     private let estopActive: Bool
+    private let scope: MobileScope?
     private let errorMessage: String?
     private let onSave: (String?, [String], String?, Int) -> Void
 
@@ -297,7 +303,8 @@ public struct EditRoomMembersSheetView: View {
         isUpdating: Bool,
         errorMessage: String? = nil,
         liveRoom: RoomSummary? = nil,
-        estopActive: Bool = false,
+        estopActive: Bool,
+        scope: MobileScope?,
         onSave: @escaping (String?, [String], String?, Int) -> Void
     ) {
         self.room = room
@@ -305,6 +312,7 @@ public struct EditRoomMembersSheetView: View {
         self.isUpdating = isUpdating
         self.liveRoom = liveRoom.flatMap { $0.id == room.id ? $0 : nil } ?? room
         self.estopActive = estopActive
+        self.scope = scope
         self.errorMessage = errorMessage
         self.onSave = onSave
         let initialMembers = Self.initialMemberIds(for: room)
@@ -320,6 +328,8 @@ public struct EditRoomMembersSheetView: View {
         allBots: [BotSummary],
         isUpdating: Bool,
         errorMessage: String? = nil,
+        estopActive: Bool,
+        scope: MobileScope?,
         onSave: @escaping (String?, [String], String?) -> Void
     ) {
         self.init(
@@ -327,6 +337,8 @@ public struct EditRoomMembersSheetView: View {
             allBots: allBots,
             isUpdating: isUpdating,
             errorMessage: errorMessage,
+            estopActive: estopActive,
+            scope: scope,
             onSave: { name, botIds, mode, _ in
                 onSave(name, botIds, mode)
             }
@@ -334,7 +346,8 @@ public struct EditRoomMembersSheetView: View {
     }
 
     private var canSave: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        MobileBotActionGate.canMutateRoom(scope: scope, estopActive: estopActive)
+            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && selectedBotIds.count >= 2
             && !isUpdating
     }
@@ -415,7 +428,7 @@ public struct EditRoomMembersSheetView: View {
                                     preset: bot.resolvedAvatarPreset,
                                     state: display.state,
                                     size: AgentFlowComponentSize.avatarMd,
-                                    groundColor: isSelected ? palette.sel : palette.sheetBg
+                                    groundColor: .clear
                                 )
                             }
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -432,6 +445,7 @@ public struct EditRoomMembersSheetView: View {
             VStack(spacing: 0) {
                 Divider().overlay(palette.line)
                 Button {
+                    guard canSave else { return }
                     didSubmitSave = true
                     onSave(
                         name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1036,7 +1050,8 @@ public struct RoomDetailView: View {
                     isUpdating: state.isUpdatingMembers,
                     errorMessage: state.errorMessage,
                     liveRoom: room,
-                    estopActive: estopActive
+                    estopActive: estopActive,
+                    scope: requiresRepair ? nil : sessionScope
                 ) { nextName, nextBotIds, nextMode, expectedTurnSeq in
                     store.send(
                         .updateMembers(

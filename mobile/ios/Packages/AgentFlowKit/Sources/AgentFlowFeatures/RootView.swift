@@ -1161,7 +1161,8 @@ public struct RootView: View {
                         bots: stores.bots.state.bots,
                         isCreating: stores.bots.state.isCreatingRoom,
                         errorMessage: stores.bots.state.roomActionError,
-                        estopActive: stores.halt.state.estop.active
+                        estopActive: stores.halt.state.estop.active,
+                        scope: stores.connection.state.activeProfile?.scope
                     ) { roomName, mode, botIds, starterPrompt in
                         awaitingNavigation = true
                         stores.bots.send(
@@ -1489,6 +1490,10 @@ public struct RootView: View {
     }
 
     private func openCreateRoom() {
+        guard MobileBotActionGate.canMutateRoom(
+            scope: stores.connection.state.activeProfile?.scope,
+            estopActive: stores.halt.state.estop.active
+        ) else { return }
         if router.sheetCoordinator.presentSheet(id: "drawer-create-room") {
             createRoomPresented = true
         }

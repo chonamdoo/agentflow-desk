@@ -479,7 +479,9 @@ public struct ThreadsView: View {
             CreateRoomSheetView(
                 bots: state.bots,
                 isCreating: state.isCreatingRoom,
-                errorMessage: state.roomActionError
+                errorMessage: state.roomActionError,
+                estopActive: estopActive,
+                scope: connection.state.activeProfile?.scope
             ) { roomName, mode, botIds, starterPrompt in
                 bots.send(
                     .createRoom(

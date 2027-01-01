@@ -684,7 +684,7 @@ final class MobileParityV024Tests: XCTestCase {
     func testRoomAndCatalogViewsConstructCleanly() {
         let botsStore = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
         let roomStore = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { _, _ in }
-        let createSheet = CreateRoomSheetView(bots: [], isCreating: false, errorMessage: nil) { _, _, _, _ in }
+        let createSheet = CreateRoomSheetView(bots: [], isCreating: false, errorMessage: nil, estopActive: false, scope: .standard) { _, _, _, _ in }
         let roomView = RoomDetailView(
             roomId: "room-1",
             initialRoomName: "테스트 그룹",

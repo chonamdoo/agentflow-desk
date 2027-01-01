@@ -263,7 +263,7 @@ fun RoomThreadScreen(
         hostMode != HostMode.ADOPTING
     val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
     val connectionLost = state.isConnectionLost || HomeBriefingHelpers.isConnectivityError(state.errorMessage)
-    var showEditMembersSheet by remember { mutableStateOf(false) }
+    var showEditMembersSheet by remember(state.roomId) { mutableStateOf(false) }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
@@ -813,12 +813,11 @@ fun RoomThreadScreen(
             room = room,
             installedBots = installedBots,
             estopActive = estopActive,
+            canEdit = canMutate && !authExpired,
             isSaving = state.isUpdating,
+            saveError = state.errorMessage,
             onDismiss = { showEditMembersSheet = false },
-            onSave = { nextName, nextBotIds, nextMode ->
-                onUpdateRoom(nextName, nextBotIds, nextMode)
-                showEditMembersSheet = false
-            },
+            onSave = onUpdateRoom,
         )
     }
 }
@@ -1951,7 +1950,8 @@ fun CreateRoomSheet(
     onDismiss: () -> Unit,
     onCreate: (name: String, botIds: List<String>, mode: String) -> Unit,
     authExpired: Boolean = false,
-    estopActive: Boolean = false,
+    estopActive: Boolean,
+    allowEdit: Boolean,
     onReconnect: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -1972,7 +1972,7 @@ fun CreateRoomSheet(
             botSelectionInitialized = true
         }
     }
-    val canSubmit = !authExpired && !isCreating && eligibleBots.count { it.botId in selectedBotIds } >= 2
+    val canSubmit = allowEdit && !estopActive && !authExpired && !isCreating && eligibleBots.count { it.botId in selectedBotIds } >= 2
 
     NaraSheet(
         title = "새 그룹 대화",
@@ -1981,7 +1981,7 @@ fun CreateRoomSheet(
         primaryLabel = if (isCreating) "만드는 중…" else "그룹 대화 만들기",
         primaryEnabled = canSubmit,
         onPrimary = {
-            if (authExpired) return@NaraSheet
+            if (!canSubmit) return@NaraSheet
             val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
             val fallbackName = eligibleBots
                 .filter { it.botId in selectedBotIds }
@@ -2033,7 +2033,9 @@ private fun RoomMembersEditSheet(
     room: RoomSummary,
     installedBots: ImmutableList<BotSummary>,
     estopActive: Boolean,
+    canEdit: Boolean,
     isSaving: Boolean,
+    saveError: String?,
     onDismiss: () -> Unit,
     onSave: (name: String?, botIds: List<String>, mode: String?) -> Unit,
 ) {
@@ -2048,7 +2050,12 @@ private fun RoomMembersEditSheet(
     var selectedBotIds by remember(room.roomId, room.members) {
         mutableStateOf(room.members.toSet())
     }
-    val canSubmit = selectedBotIds.size >= 2 && !isSaving
+    val canSubmit = canEdit && selectedBotIds.size >= 2 && !isSaving
+    var wasSaving by remember(room.roomId) { mutableStateOf(false) }
+    LaunchedEffect(isSaving) {
+        if (wasSaving && !isSaving && saveError == null && canEdit) onDismiss()
+        wasSaving = isSaving
+    }
 
     val eligibleBots = remember(installedBots) {
         installedBots.filter(::isRoomEligibleBot)
@@ -2060,6 +2067,7 @@ private fun RoomMembersEditSheet(
         primaryLabel = if (isSaving) "저장 중…" else "변경 사항 저장",
         primaryEnabled = canSubmit,
         onPrimary = {
+            if (!canSubmit) return@NaraSheet
             val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
             val modeToSend = selectedMode.takeIf { mode ->
                 CANONICAL_ROOM_MODE_OPTIONS.any { it.first == mode }

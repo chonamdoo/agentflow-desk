@@ -104,7 +104,9 @@ public struct BotCharacterView: View {
                     width: notchRadius * 2,
                     height: notchRadius * 2
                 )
+                context.blendMode = .copy
                 context.fill(Path(ellipseIn: notchRect), with: .color(ground))
+                context.blendMode = .normal
 
                 let pipRect = CGRect(
                     x: center.x - pipRadius,
