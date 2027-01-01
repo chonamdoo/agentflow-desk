@@ -120,6 +120,7 @@ fn minimal_acp_plan(
         external_mcp: None,
         attachments: Vec::new(),
         extra_readable_dirs: Vec::new(),
+        extra_attachment_roots: Vec::new(),
     }
 }
 

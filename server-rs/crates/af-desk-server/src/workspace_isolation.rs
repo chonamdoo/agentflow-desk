@@ -1085,6 +1085,10 @@ impl StagedReadOnlyAttachments {
         }))
     }
 
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
     pub fn attachments(&self) -> &[SavedChatAttachment] {
         &self.attachments
     }
