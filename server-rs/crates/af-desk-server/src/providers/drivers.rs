@@ -3574,7 +3574,12 @@ where
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_startup_timeout"));
             }
             _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && !cancelled => {
-                return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
+                if !only_team_holds_stdin || !team_stdin_hold.waits_only_for_resting_agents() {
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
+                }
+                child_stdin = None;
+                stdin_alive_guard.mark_dead();
+                inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
             }
             _ = sleep_until_opt(cancel_kill_deadline), if cancel_kill_deadline.is_some() && exit_status.is_none() => {
                 if !cancel_sigkill_sent {

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -10,10 +10,11 @@ const FOLLOW_UP_TURN_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct ClaudeTeamStdinHold {
-    live_teams: HashSet<String>,
+    live_teams: HashMap<String, Option<String>>,
+    only_resting_agents: bool,
     team_seen: bool,
     turn_open: bool,
-    follow_up_owed: bool,
+    owed_follow_ups: HashSet<Option<String>>,
     release_at: Option<Instant>,
 }
 
@@ -21,20 +22,23 @@ impl ClaudeTeamStdinHold {
     pub(super) fn observe(&mut self, record: &Value, now: Instant) {
         if is_claude_terminal_record(record) {
             self.turn_open = false;
+            if let Some(run_id) = record["origin"]["runId"].as_str() {
+                self.owed_follow_ups.remove(&Some(run_id.to_string()));
+            }
         } else if record["type"] != "system" {
             return;
         } else if record["subtype"] == "init" {
             self.turn_open = true;
-            self.follow_up_owed = false;
+            self.owed_follow_ups.remove(&None);
         } else if record["subtype"] == "background_tasks_changed"
             && let Some(tasks) = record["tasks"].as_array()
         {
-            self.replace_live_teams(tasks);
+            self.replace_live_teams(tasks, &record["waiting_task_ids"]);
         } else {
             return;
         }
         let waits_for_follow_up =
-            self.follow_up_owed && self.live_teams.is_empty() && !self.turn_open;
+            !self.owed_follow_ups.is_empty() && self.live_teams.is_empty() && !self.turn_open;
         self.release_at = waits_for_follow_up.then(|| {
             self.release_at
                 .unwrap_or_else(|| now + FOLLOW_UP_TURN_GRACE)
@@ -52,8 +56,12 @@ impl ClaudeTeamStdinHold {
         self.live_teams.is_empty() && !self.turn_open && self.release_at.is_none_or(|at| now >= at)
     }
 
-    fn replace_live_teams(&mut self, tasks: &[Value]) {
-        let live_teams: HashSet<String> = tasks
+    pub(super) fn waits_only_for_resting_agents(&self) -> bool {
+        self.only_resting_agents && !self.turn_open
+    }
+
+    fn replace_live_teams(&mut self, tasks: &[Value], waiting_task_ids: &Value) {
+        let running: HashMap<String, Option<String>> = tasks
             .iter()
             .filter(|task| {
                 matches!(
@@ -61,11 +69,29 @@ impl ClaudeTeamStdinHold {
                     Some("local_workflow" | "local_agent")
                 )
             })
-            .filter_map(|task| task["task_id"].as_str().map(str::to_string))
+            .filter_map(|task| {
+                let task_id = task["task_id"].as_str()?.to_string();
+                Some((task_id, task["run_id"].as_str().map(str::to_string)))
+            })
             .collect();
-        self.follow_up_owed |= !self.live_teams.is_subset(&live_teams);
+        let resting = waiting_task_ids
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|task_id| {
+                let last_run_id = self.live_teams.get(task_id).cloned().flatten();
+                (task_id.to_string(), last_run_id)
+            });
+        let nothing_runs = running.is_empty();
+        let live_teams: HashMap<_, _> = resting.chain(running).collect();
+        self.only_resting_agents = nothing_runs && !live_teams.is_empty();
         self.team_seen |= !live_teams.is_empty();
-        self.live_teams = live_teams;
+        let ended_runs = std::mem::replace(&mut self.live_teams, live_teams)
+            .into_iter()
+            .filter(|(task_id, _)| !self.live_teams.contains_key(task_id))
+            .map(|(_, run_id)| run_id);
+        self.owed_follow_ups.extend(ended_runs);
     }
 }
 
@@ -82,11 +108,14 @@ mod tests {
     };
     use crate::providers::{ClaudeControlStdioSpec, StreamDialect};
 
-    const TEAM_THEN_FOLLOW_UP_TURN: &str = r#"
+    const EXPECT_ANSWER: &str = r#"
 expect_answer() {
   IFS= read -r answer || exit 41
   case "$answer" in *"$1"*) ;; *) exit 42 ;; esac
 }
+"#;
+
+    const TEAM_THEN_FOLLOW_UP_TURN: &str = r#"
 IFS= read -r prompt
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"a2827bb3-6e1f-4665-a75f-7c82c9ad9cd2","claude_code_version":"2.1.358"}'
 printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"w79bil0oq","run_id":"0mych9t36-121d3f3c","task_type":"local_workflow","start_time":1798776814722}]}'
@@ -112,9 +141,52 @@ printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[]}
 while IFS= read -r ignored; do :; done
 "#;
 
-    async fn run_fake_claude(script: &str) -> CollectedChildOutput {
+    const TWO_TEAMS_THEN_TWO_FOLLOW_UP_TURNS: &str = r#"
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a679f7b8ed8632607","run_id":"0myck12ev-a415d5bb","task_type":"local_agent"},{"task_id":"ac0ae9225fcb66eac","run_id":"0myck12f4-34860bfe","task_type":"local_agent"}]}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ac0ae9225fcb66eac","run_id":"0myck12f4-34860bfe","task_type":"local_agent"}]}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"waiting"}'
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"","origin":{"kind":"task-notification","producer":"session-task","runId":"0myck12ev-a415d5bb"}}'
+sleep 0.2
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"control_request","request_id":"second-turn","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status --short"},"tool_use_id":"toolu_fu1"}}'
+expect_answer second-turn
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"final","origin":{"kind":"task-notification","producer":"session-task","runId":"0myck12f4-34860bfe"}}'
+while IFS= read -r ignored; do :; done
+"#;
+
+    const AGENT_RESTS: &str = r#"
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a0bc9b2a82a09a067","run_id":"0myck34yf-f52f9f97","task_type":"local_agent"}]}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"waiting"}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b9mtg0y9y","run_id":"0myck3580-7358ebbc","task_type":"local_bash","parent_task_id":"a0bc9b2a82a09a067"}],"waiting_task_ids":["a0bc9b2a82a09a067"]}'
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"final","origin":{"kind":"task-notification","producer":"session-task","runId":"0myck34yf-f52f9f97"}}'
+"#;
+
+    const AGENT_WAKES: &str = r#"
+sleep 0.2
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[],"waiting_task_ids":["a0bc9b2a82a09a067"]}'
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a0bc9b2a82a09a067","run_id":"0myck37k4-c8451f0e","task_type":"local_agent"}]}'
+printf '%s\n' '{"type":"control_request","request_id":"woken-agent","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status --short"},"tool_use_id":"toolu_r1","agent_id":"a0bc9b2a82a09a067"}}'
+expect_answer woken-agent
+printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"final after waking","origin":{"kind":"task-notification","producer":"session-task","runId":"0myck37k4-c8451f0e"}}'
+while IFS= read -r ignored; do :; done
+"#;
+
+    const AGENT_NEVER_WAKES: &str = r#"
+while IFS= read -r ignored; do :; done
+"#;
+
+    async fn run_fake_claude(script: &[&str], inactivity: Duration) -> CollectedChildOutput {
         let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", script])
+            .args(["-c", &[EXPECT_ANSWER, &script.concat()].concat()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -133,7 +205,7 @@ while IFS= read -r ignored; do :; done
                 stderr_cap: 64 * 1024,
                 heartbeat_interval: Duration::from_millis(200),
                 startup_timeout: None,
-                inactivity_timeout: Some(Duration::from_secs(30)),
+                inactivity_timeout: Some(inactivity),
             },
             StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None),
             OneShotControlOptions {
@@ -157,10 +229,25 @@ while IFS= read -r ignored; do :; done
 
     #[tokio::test]
     async fn stdin_outlives_a_team_and_its_follow_up_turn_but_not_a_stopped_team() {
-        let (followed_up, stopped) = tokio::join!(
-            run_fake_claude(TEAM_THEN_FOLLOW_UP_TURN),
-            run_fake_claude(TEAM_STOPPED_WITHOUT_FOLLOW_UP_TURN),
+        let long = Duration::from_secs(30);
+        let (followed_up, stopped, two_teams, woken, never_woken) = tokio::join!(
+            run_fake_claude(&[TEAM_THEN_FOLLOW_UP_TURN], long),
+            run_fake_claude(&[TEAM_STOPPED_WITHOUT_FOLLOW_UP_TURN], long),
+            run_fake_claude(&[TWO_TEAMS_THEN_TWO_FOLLOW_UP_TURNS], long),
+            run_fake_claude(&[AGENT_RESTS, AGENT_WAKES], long),
+            run_fake_claude(&[AGENT_RESTS, AGENT_NEVER_WAKES], Duration::from_secs(2)),
         );
+        for (case, output, final_answer) in [
+            ("two teams", two_teams, "final"),
+            ("woken agent", woken, "final after waking"),
+            ("agent that never wakes", never_woken, "final"),
+        ] {
+            assert_eq!(output.status.code(), Some(0), "{case}");
+            assert_eq!(
+                output.claude_terminal.expect("final answer")["result"],
+                final_answer
+            );
+        }
         assert_eq!(followed_up.status.code(), Some(0));
         assert_eq!(
             followed_up.claude_terminal.expect("final answer")["result"],
@@ -184,5 +271,26 @@ while IFS= read -r ignored; do :; done
             hold.release_at(),
             Some(team_ended_at + FOLLOW_UP_TURN_GRACE)
         );
+
+        let mut hold = ClaudeTeamStdinHold::default();
+        hold.observe(
+            &tasks_changed(json!([
+                {"task_id": "a6588975c5e5c6341", "run_id": "0mych78ir-6ef7a086", "task_type": "local_agent"},
+                {"task_id": "acb520c3715a680d2", "run_id": "0mych796g-f732041f", "task_type": "local_agent"},
+            ])),
+            team_ended_at,
+        );
+        hold.observe(&tasks_changed(json!([])), team_ended_at);
+        hold.observe(&json!({"type": "system", "subtype": "init"}), team_ended_at);
+        hold.observe(
+            &json!({"type": "result", "origin": {"runId": "0mych78ir-6ef7a086"}}),
+            team_ended_at,
+        );
+        hold.observe(
+            &tasks_changed(json!([])),
+            team_ended_at + Duration::from_secs(2),
+        );
+        assert!(!hold.is_released(team_ended_at));
+        assert!(hold.is_released(team_ended_at + FOLLOW_UP_TURN_GRACE));
     }
 }
