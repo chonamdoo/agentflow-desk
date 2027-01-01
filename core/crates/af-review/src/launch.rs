@@ -600,6 +600,7 @@ pub fn unauthenticated(provider: &str, stdout: &[u8], stderr: &[u8]) -> bool {
             "Invalid API key",
             "Please run /login",
             "Not logged in",
+            "OAuth token revoked",
             "authentication_error",
         ],
         _ => &[],

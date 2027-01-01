@@ -1007,9 +1007,10 @@ fn decision_hints(
             category: af_core::taxonomy::ProviderCategory::Auth,
             exhausted: true,
             ..
-        }) => out.push(format!(
-            "provider_unavailable: a login failure is not retried — fix the login, then from the project root, outside the worker session, \
-             af policy override provider_retry.max <new value> --worktree {ws} --run {} and af continue --worktree {ws}",
+        }) if stopped_by_reviewer(records) => out.push(format!(
+            "provider_unavailable: stopped on a reviewer login failure — fix the login, then from the project root, outside the worker session, \
+             af policy override provider_retry.max <n> --worktree {ws} --run {} and af continue --worktree {ws} \
+             (<n>: not the current value, at least this review's provider errors so far, at most the run's pinned override_max)",
             ws.trim_start_matches("int-")
         )),
         Decision::Done => {
@@ -1025,6 +1026,17 @@ fn decision_hints(
         _ => {}
     }
     out
+}
+
+fn stopped_by_reviewer(records: &[Record]) -> bool {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match &record.payload {
+            Payload::ProviderError(error) => Some(error.kind),
+            _ => None,
+        })
+        .is_some_and(|kind| kind == af_core::taxonomy::ProviderKind::Reviewer)
 }
 
 fn target_changed_paths(records: &[Record]) -> Option<Vec<String>> {

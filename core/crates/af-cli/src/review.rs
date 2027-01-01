@@ -41,7 +41,9 @@ use std::time::Duration;
 
 use af_core::graph::Kind;
 use af_core::ledger::{Record, sha256_hex};
-use af_core::record::{BundleState, CostKind, CostStatus, Payload, StackPin, VerifierKind};
+use af_core::record::{
+    BundleState, CostKind, CostStatus, ObservedFrom, Payload, StackPin, VerifierKind,
+};
 use af_core::taxonomy::{ProviderCategory, ProviderKind};
 use af_install::kitjson::KitRecord;
 use af_review::launch::{self, Reviewer, Rule};
@@ -53,7 +55,7 @@ use serde_json::{Map, Value, json};
 
 use crate::gitctl::{Ctl, Mode};
 use crate::review_excerpt;
-use crate::review_unavailable::{self, Cause, Diagnosis, Observed};
+use crate::review_unavailable::{self, Cause, Diagnosis, Login, Observed};
 use crate::store::{RunDir, RunLock};
 use crate::verify::{self, Context};
 use crate::{VERSION, decl};
@@ -1091,7 +1093,11 @@ fn provider_observation(o: &af_sandbox::Outcome) -> Option<af_host::collect::Pro
         .provider_errors
         .pop()?;
     let category = match observed.category {
-        ProviderCategory::Unknown if claude_login_missing(o) => ProviderCategory::Auth,
+        ProviderCategory::Unknown
+            if observed.observed_from == ObservedFrom::Result && claude_login_missing(o) =>
+        {
+            ProviderCategory::Auth
+        }
         category => category,
     };
     Some(af_host::collect::ProviderObservation {
@@ -2471,7 +2477,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                         category,
                         retry_after_s,
                         request_id: None,
-                        observed_from: af_core::record::ObservedFrom::Stderr,
+                        observed_from: ObservedFrom::Stderr,
                     },
                 ),
             _ => None,
@@ -2507,12 +2513,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 Some(verify::rec("evidence.review", payload))
             }
         };
-        let diagnosis = (verdict == "unavailable").then(|| {
+        let diagnosis = (fact.is_none() || verdict == "unavailable").then(|| {
             review_unavailable::diagnose(
                 &slot.reviewer.provider,
                 &Observed {
                     outcome: outcome.as_ref(),
                     refusal,
+                    login: Login::of(outage.as_ref()),
                     leaked,
                     secrets: &secrets,
                 },
@@ -3039,6 +3046,7 @@ mod k4_review_post_r3_tests {
                 &Observed {
                     outcome: Some(outcome),
                     refusal: None,
+                    login: Login::Unclear,
                     leaked: false,
                     secrets: std::slice::from_ref(&secret),
                 },
@@ -3073,6 +3081,48 @@ mod k4_review_post_r3_tests {
         keep_diagnosis(&dir, &lock, Some(&left), &[9]);
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_diagnosis_names_a_login_failure_exactly_when_the_provider_error_is_auth() {
+        const NOTICE: &str = "Not logged in \u{b7} Please run /login";
+        let cause = |text: &str, fields: Value| {
+            let mut result = json!({"type": "result", "subtype": "success", "is_error": true,
+                                    "result": text});
+            for (key, value) in fields.as_object().unwrap() {
+                result[key] = value.clone();
+            }
+            let outcome = af_sandbox::Outcome {
+                exit_code: Some(1),
+                stdout: result.to_string().into_bytes(),
+                ..af_sandbox::Outcome::default()
+            };
+            let seen = provider_observation(&outcome).unwrap();
+            let observed = Observed {
+                outcome: Some(&outcome),
+                refusal: None,
+                login: Login::of(Some(&seen)),
+                leaked: false,
+                secrets: &[],
+            };
+            let cause = review_unavailable::diagnose("claude", &observed).cause;
+            (seen.category, cause)
+        };
+        let login = (ProviderCategory::Auth, Cause::NotAuthenticated);
+        for (text, fields) in [
+            (NOTICE, json!({})),
+            ("OAuth token revoked", json!({})),
+            ("refused", json!({"error_status": 401})),
+            ("refused", json!({"error_status": 403})),
+            ("refused", json!({"error": "authentication_failed"})),
+            ("refused", json!({"error": "permission_error"})),
+        ] {
+            assert_eq!(cause(text, fields.clone()), login, "{text} {fields}");
+        }
+        assert_eq!(
+            cause(NOTICE, json!({"error_status": 503})),
+            (ProviderCategory::ServerError, Cause::Exited)
+        );
     }
 
     #[test]

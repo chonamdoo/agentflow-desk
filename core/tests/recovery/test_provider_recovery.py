@@ -144,6 +144,31 @@ def test_a_login_failure_relaunches_no_reviewer_until_a_person_overrides(af_bin:
     assert json.loads(replay.stdout)["verdict"] == "reproduced", replay.stdout
 
 
+def test_every_recorded_auth_failure_is_named_as_one(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §21·§35 14(2027-01-02, agentflow-desk#5200): reviewer `provider.error{auth}`이면 문구와 무관하게 진단 사본은 `not_authenticated`이고 `review_auth:`가 나온다."""
+    for name, text, fields in (("revoked", "OAuth token revoked", {}), ("status", "refused", {"error_status": 401}),
+                               ("kind", "refused", {"error": "authentication_failed"})):
+        (tmp_path / name).mkdir()
+        rp, body, _ = _setup(af_bin, tmp_path / name, [0])
+        failing = {"stdout": text, "exit": 1, "usd": 0, "envelope": {"is_error": True, **fields}}
+        _, result = rh.to_review(rp, body, rh.config(tmp_path / name, {"claude": failing}))
+        assert [e["category"] for e in _errors(rp, body)] == ["auth"], name
+        [kept] = _diagnoses(rp, body).values()
+        assert json.loads(kept.read_text())["cause"] == "not_authenticated", name
+        assert [l for l in result.stderr.splitlines() if l.startswith("review_auth:")], (name, result.stderr)
+
+
+def test_an_outage_that_drops_a_verdict_still_keeps_a_diagnosis(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §21(2027-01-02, agentflow-desk#5200): 깨끗하게 끝나 판정을 냈어도 비소비 `provider.error`라 `evidence.review`가 없으면 진단 사본(`no_verdict`)이 남는다."""
+    rp, body, _ = _setup(af_bin, tmp_path, [30])
+    dropped = {**OVERLOADED, "stdout": "verdict: approve\n", "exit": 0}
+    rh.to_review(rp, body, rh.config(tmp_path, {"claude": dropped}))
+    [error] = vh.of_type(rp, body, "provider.error")
+    [(seq, kept)] = _diagnoses(rp, body).items()
+    assert seq == error["seq"] and json.loads(kept.read_text())["cause"] == "no_verdict"
+    assert "claude" not in [r["payload"]["reviewer"] for r in rh.reviews(rp, body)]
+
+
 def test_an_outage_keeps_its_redacted_diagnosis_and_its_retry(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §21(2027-01-02, agentflow-desk#5200): `evidence.review`가 없는 일시 장애도 `provider.error`의 seq로 `review/<seq>.unavailable.json`을 남기고(비밀 줄은 `<redacted>`), Decision은 지금처럼 backoff 재시도다."""
     secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
