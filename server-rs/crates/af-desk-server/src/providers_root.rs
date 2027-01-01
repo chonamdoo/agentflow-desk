@@ -59,6 +59,7 @@ pub use af_desk_core::mcp_schema_compat;
 pub use af_desk_core::mobile_project_scope;
 pub mod model_discovery;
 pub use af_desk_core::network_config_file;
+pub mod notebook_cell;
 pub use af_desk_core::oncall_repro_switch;
 pub use af_desk_core::p256_verify;
 pub use af_desk_core::personal_release;
