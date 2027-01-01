@@ -3789,18 +3789,11 @@ printf '%s\n' '{{"type":"result","result":"resumed ok","session_id":"sess-resume
         .lines()
         .count();
 
-    let (st, resumed) = http_req(
-        srv2.port,
-        Method::POST,
-        &format!("/api/sessions/{sid}/resume-recovery"),
-        Some(json!({})),
-    )
-    .await
-    .expect("resume recovery");
-    assert!(st.is_success(), "{st} {resumed}");
-
     wait_for_session_idle(srv2.port, &sid, 2).await;
-    assert!(log2.exists(), "resumed turn must have executed");
+    assert_eq!(
+        fs::read_to_string(&log2).expect("resumed turn must have executed"),
+        "second\n"
+    );
     let ticks_after_resume = fs::read_to_string(&log1)
         .unwrap_or_default()
         .lines()
@@ -4375,6 +4368,8 @@ case " $* " in
   *" --input-format "*) IFS= read -r line; printf '%s\n' "$line" > "$root/calls/$n" ;;
   *) /bin/cat > "$root/calls/$n" ;;
 esac
+printf '%s\n' "$*" > "$root/args-$n"
+if [ -e "$root/silent" ]; then exit 0; fi
 if [ -e "$root/hang" ] && /usr/bin/grep -qF -f "$root/hang" "$root/calls/$n"; then
   /bin/rm "$root/hang"
   printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-sess-3210"}}'
@@ -4387,6 +4382,7 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
             ),
         );
         let server = Self::boot(&root, class_b_off).await;
+        Self::continue_by_itself(&server, false).await;
         let (st, project) = http_req(
             server.port,
             Method::POST,
@@ -4444,6 +4440,46 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
         }
         chat.cut_input = chat.hung_call().await.1;
         chat
+    }
+
+    async fn continue_by_itself(server: &ChildServer, on: bool) {
+        let (st, reply) = http_req(
+            server.port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "sessions": { "continueAfterRestart": on } })),
+        )
+        .await
+        .expect("settings");
+        assert_eq!(st, StatusCode::OK, "{reply}");
+    }
+
+    async fn start_continuing() -> Self {
+        let chat = Self::start(false, false).await;
+        Self::continue_by_itself(&chat.server, true).await;
+        chat
+    }
+
+    fn end_server(&mut self) {
+        self.server.child.kill().expect("kill own server");
+        self.server.child.wait().expect("own server exit");
+    }
+
+    fn end_hung_call(&self, pid: &str) {
+        let _ = Command::new("kill")
+            .args(["-9", pid])
+            .stderr(Stdio::null())
+            .status();
+        fs::remove_file(self.root.join("hung")).expect("forget the old call");
+    }
+
+    async fn stays_at(&self, calls: usize) {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(self.calls(), calls);
+    }
+
+    fn input(&self, call: usize) -> String {
+        fs::read_to_string(self.root.join("calls").join(call.to_string())).expect("call input")
     }
 
     async fn post(&self, action: &str, body: Value) -> Value {
@@ -4546,6 +4582,185 @@ printf '%s\n' '{{"type":"result","result":"ok","session_id":"claude-sess-3210"}}
         drop(self.server);
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn cli_is_running(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .expect("look at own fake cli")
+        .success()
+}
+
+#[tokio::test]
+async fn a_stop_is_saved_before_its_cli_is_ended() {
+    let mut chat = CutChat::start_continuing().await;
+    let (pid, _) = chat.hung_call().await;
+    let writer =
+        af_desk_db::rusqlite::Connection::open(chat.root.join("data/agentflow.db")).expect("open");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold writes");
+    let port = chat.server.port;
+    let path = format!("/api/sessions/{}/interrupt", chat.sid);
+    let stop =
+        tokio::spawn(async move { http_req(port, Method::POST, &path, Some(json!({}))).await });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(cli_is_running(&pid), "the stop was not saved yet");
+    writer.execute_batch("ROLLBACK").expect("allow writes");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while cli_is_running(&pid) {
+        assert!(tokio::time::Instant::now() < deadline, "the stop never ran");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    chat.restart(ServerEnd::Killed).await;
+    stop.abort();
+
+    chat.stays_at(1).await;
+    assert_eq!(chat.listed().await, 0);
+    chat.finish();
+}
+
+#[tokio::test]
+async fn chats_cut_before_the_update_wait_for_a_person() {
+    let mut chat = CutChat::start(false, false).await;
+    chat.restart(ServerEnd::Killed).await;
+    CutChat::continue_by_itself(&chat.server, true).await;
+    chat.end_server();
+    let db = af_desk_db::rusqlite::Connection::open(chat.root.join("data/agentflow.db"))
+        .expect("open the old database");
+    db.execute_batch(
+        "DROP TABLE session_restart_continues;
+         DELETE FROM __drizzle_migrations WHERE name LIKE '%_session_restart_continues';",
+    )
+    .expect("back to the version before the update");
+    drop(db);
+    chat.server = CutChat::boot(&chat.root, false).await;
+
+    chat.stays_at(1).await;
+    assert_eq!(chat.listed().await, 1);
+    chat.finish();
+}
+
+#[tokio::test]
+async fn a_chat_that_cannot_go_on_waits_and_the_server_still_starts() {
+    for change in [
+        "UPDATE projects SET kill_switch = 1;",
+        "CREATE TRIGGER broken_reserve BEFORE INSERT ON session_restart_continues
+         BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+        "CREATE TRIGGER broken_start BEFORE UPDATE ON session_restart_continues
+         BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+    ] {
+        let mut chat = CutChat::start_continuing().await;
+        let (pid, _) = chat.hung_call().await;
+        chat.end_server();
+        chat.end_hung_call(&pid);
+        af_desk_db::rusqlite::Connection::open(chat.root.join("data/agentflow.db"))
+            .and_then(|db| db.execute_batch(change))
+            .expect("change the stored state");
+        chat.server = CutChat::boot(&chat.root, false).await;
+
+        chat.stays_at(1).await;
+        assert_eq!(chat.listed().await, 1, "{change}");
+        chat.finish();
+    }
+}
+
+#[tokio::test]
+async fn a_cut_turn_goes_on_once_when_the_server_ends_before_its_cli_starts() {
+    let mut chat = CutChat::start_continuing().await;
+    let (pid, _) = chat.hung_call().await;
+    chat.end_server();
+    chat.end_hung_call(&pid);
+    let db = DeskDb::open(
+        &chat.root.join("data/agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("first boot");
+    let cut = db
+        .next_restart_continue_except(&[])
+        .expect("reservations")
+        .expect("cut turn");
+    let started = db
+        .continue_session_after_restart(&chat.sid, &cut.cut_turn_id, None)
+        .expect("start the next turn");
+    drop(db);
+    chat.server = CutChat::boot(&chat.root, false).await;
+    let snap = wait_for_session_idle(chat.server.port, &chat.sid, 2).await;
+
+    chat.stays_at(2).await;
+    assert_eq!(snap["turns"].as_array().expect("turns").len(), 2, "{snap}");
+    let notices: Vec<&Value> = snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|record| record["item"]["code"] == "continued_after_restart")
+        .collect();
+    assert_eq!(notices.len(), 1, "{snap}");
+    assert_eq!(notices[0]["turnId"], started["turnId"]);
+    let resumed = chat.input(2);
+    assert!(resumed.contains("not a message, an answer, or an approval"));
+    assert_eq!(resumed.matches(CUT_REQUEST).count(), 1, "{resumed}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn the_message_after_a_continue_without_an_answer_keeps_the_provider_session() {
+    let mut chat = CutChat::start(true, false).await;
+    CutChat::continue_by_itself(&chat.server, true).await;
+    fs::write(chat.root.join("silent"), "").expect("silent marker");
+    chat.restart(ServerEnd::Killed).await;
+    let snap = wait_for_session_idle(chat.server.port, &chat.sid, 3).await;
+    let failed = snap["turns"].as_array().expect("turns").last().cloned();
+    assert_eq!(
+        failed.expect("automatic turn")["error"]["code"],
+        "cli_missing_result",
+        "{snap}"
+    );
+    fs::remove_file(chat.root.join("silent")).expect("answer again");
+    let next = chat.calls() + 1;
+    chat.send("3210 다음 말").await;
+    wait_for_session_idle(chat.server.port, &chat.sid, 4).await;
+
+    let args = fs::read_to_string(chat.root.join(format!("args-{next}"))).expect("call args");
+    assert!(args.contains("--resume claude-sess-3210"), "{args}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn a_waiting_message_goes_instead_of_the_cut_turn() {
+    let mut chat = CutChat::start_continuing().await;
+    let waiting = "3210 기다리던 말";
+    assert_eq!(chat.send(waiting).await["status"], "queued");
+    chat.restart(ServerEnd::Killed).await;
+    wait_for_session_idle(chat.server.port, &chat.sid, 2).await;
+
+    chat.stays_at(2).await;
+    let sent = chat.input(2);
+    assert!(sent.contains(waiting), "{sent}");
+    assert!(!sent.contains(RESTART_NOTICE), "{sent}");
+    chat.finish();
+}
+
+#[tokio::test]
+async fn a_chat_that_keeps_ending_the_server_stops_after_three_starts() {
+    let mut chat = CutChat::start_continuing().await;
+    for end in [
+        ServerEnd::Killed,
+        ServerEnd::Terminated,
+        ServerEnd::Terminated,
+    ] {
+        fs::write(chat.root.join("hang"), RESTART_NOTICE).expect("hang marker");
+        chat.restart(end).await;
+        let (_, resumed) = chat.hung_call().await;
+        assert_eq!(resumed.matches(RESTART_NOTICE).count(), 1, "{resumed}");
+    }
+    chat.restart(ServerEnd::Killed).await;
+
+    chat.stays_at(4).await;
+    assert_eq!(chat.listed().await, 1);
+    chat.finish();
 }
 
 #[tokio::test]

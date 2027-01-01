@@ -27,16 +27,24 @@ export const ToolApprovalTargetCellSchema = z.discriminatedUnion("status", [
 ]);
 export type ToolApprovalTargetCell = z.infer<typeof ToolApprovalTargetCellSchema>;
 
+export const ToolApprovalKindSchema = z
+  .enum(["edit", "delete", "move", "execute", "read", "search", "fetch", "think", "other"])
+  .catch("other");
+export type ToolApprovalKind = z.infer<typeof ToolApprovalKindSchema>;
+
 export const SessionToolApprovalRecordSchema = z.object({
   approvalId: Id,
   sessionId: Id,
   projectId: z.string().min(1).optional(),
   executionCwd: z.string().min(1).optional(),
+  notice: z.string().min(1).optional(),
   turnId: z.string().min(1),
   provider: z.string().min(1),
   requestId: z.string().min(1),
   toolName: z.string().min(1),
   toolInput: z.unknown(),
+  toolKind: ToolApprovalKindSchema.optional(),
+  requestText: z.string().optional(),
   targetCell: ToolApprovalTargetCellSchema.optional(),
   riskLevel: ToolApprovalRiskLevelSchema,
   mobileApprovable: z.boolean(),

@@ -1,12 +1,19 @@
-import type { InboxItem, ItemOf, ToolApprovalTargetCell } from "@codeden/contracts";
+import type {
+  InboxItem,
+  ItemOf,
+  SessionToolApprovalRecord,
+  ToolApprovalTargetCell,
+} from "@codeden/contracts";
 import { ChevronDown, ChevronRight, FileText } from "lucide-react";
 import { useState } from "react";
 import {
   type ApprovalFileChange,
   isToolInput,
+  readGivenArguments,
   readToolFileChanges,
   type ToolFileChanges,
 } from "@/lib/approval-tool-changes";
+import { isUnknownTool } from "@/lib/tool-approvals";
 
 export type ApprovalLifecyclePhase =
   | "received"
@@ -31,6 +38,7 @@ export interface ApprovalEvidenceSummary {
   readonly hasVerifiableEvidence: boolean;
   readonly hasConfirmedFileVersion: boolean;
   readonly hasUnusedArguments: boolean;
+  readonly needsAllArguments: boolean;
   readonly actionHash: string | null;
   readonly approvalBlockedReason: string | null;
 }
@@ -68,6 +76,11 @@ const CELL_BLOCKED_REASON: Readonly<
   cell_too_large:
     "셀이 너무 커서 지워질 내용을 모두 보여 줄 수 없습니다. 승인을 진행할 수 없습니다.",
 };
+
+const NO_EVIDENCE_REASON =
+  "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
+const NO_CONTENT_REASON =
+  "이 수정 요청에는 파일에 쓸 내용이 없어 무엇이 바뀌는지 확인할 수 없습니다. 승인을 진행할 수 없습니다.";
 
 const CELL_TYPE_NAMES: ReadonlyMap<string, string> = new Map([
   ["code", "코드"],
@@ -232,7 +245,7 @@ export function extractApprovalEvidence(
     readonly projectName?: string | null;
     readonly confirmedFileVersion?: string | number | null;
     readonly actionHash?: string | null;
-    readonly targetCell?: ToolApprovalTargetCell;
+    readonly toolApproval?: SessionToolApprovalRecord;
     readonly disconnected?: boolean;
     readonly requireStrictEvidence?: boolean;
   } = {},
@@ -259,12 +272,23 @@ export function extractApprovalEvidence(
     item.action === "file_change" ||
     item.action === "outside_worktree";
 
-  const toolChanges = readToolFileChanges(item.toolName, item.toolInput, opts.targetCell);
+  const record = opts.toolApproval;
+  const targetCell = record?.targetCell;
+  const toolChanges =
+    item.action === "file_change"
+      ? readToolFileChanges(item.toolName, item.toolInput, targetCell)
+      : null;
+  const given =
+    live && item.action === "file_change" && !toolChanges
+      ? readGivenArguments(item.toolInput, record?.toolKind)
+      : null;
   const genericChanges =
-    live && requiresStrictEvidenceGate ? [] : readGenericChanges(item.toolInput);
+    given?.changes ??
+    (live && requiresStrictEvidenceGate ? [] : readGenericChanges(item.toolInput));
   const files = listChangedFiles(toolChanges, paths, genericChanges);
   const hasCommand = Boolean(item.command?.trim());
-  const hasDiffOrVerbatim = toolChanges?.complete ?? (genericChanges.length > 0 || hasCommand);
+  const hasDiffOrVerbatim =
+    toolChanges?.complete ?? given?.complete ?? (genericChanges.length > 0 || hasCommand);
   const hasVerifiableEvidence = requiresStrictEvidenceGate
     ? files.length > 0 && hasDiffOrVerbatim
     : Boolean(
@@ -285,16 +309,20 @@ export function extractApprovalEvidence(
       "서버 연결이 끊겨 최신 상태를 확인할 수 없습니다. 재연결 후 다시 확인하세요.";
   } else if (requiresStrictEvidenceGate && !hasVerifiableEvidence) {
     approvalBlockedReason =
-      toolChanges && opts.targetCell?.status === "unavailable"
-        ? CELL_BLOCKED_REASON[opts.targetCell.reason]
-        : "변경 파일 경로와 확인 가능한 변경 전후 원문이 없어 승인을 진행할 수 없습니다.";
+      toolChanges && targetCell?.status === "unavailable"
+        ? CELL_BLOCKED_REASON[targetCell.reason]
+        : given?.complete === false
+          ? NO_CONTENT_REASON
+          : NO_EVIDENCE_REASON;
   } else if (requiresStrictEvidenceGate && !hasConfirmedFileVersion && !live) {
     approvalBlockedReason =
       "최신 파일·요청 버전을 확인할 수 없어 승인을 차단했습니다 (actionHash는 파일 버전이 아닙니다).";
   }
 
   return {
-    originalRequest: opts.session?.title?.trim() || opts.session?.purpose?.trim() || null,
+    originalRequest: record
+      ? (record.requestText ?? null)
+      : opts.session?.title?.trim() || opts.session?.purpose?.trim() || null,
     executor: opts.session?.provider?.trim() || null,
     projectName: opts.projectName?.trim() || null,
     files,
@@ -303,6 +331,7 @@ export function extractApprovalEvidence(
     hasVerifiableEvidence,
     hasConfirmedFileVersion,
     hasUnusedArguments: toolChanges?.hasUnusedFields ?? false,
+    needsAllArguments: given !== null || (record !== undefined && isUnknownTool(record)),
     actionHash,
     approvalBlockedReason,
   };
@@ -387,6 +416,23 @@ function FileChangeView({
           text={change.after}
         />
       ) : null}
+      {change.outcome === "empty" ? (
+        <p data-testid="approval-file-change-empty">
+          빈 파일을 만들어요. 같은 이름의 파일이 이미 있으면 그 내용이 모두 지워져요.
+        </p>
+      ) : null}
+      {change.lacksDestination ? (
+        <p data-testid="approval-move-destination-missing" className="font-semibold">
+          옮길 곳이 어디인지 확인하지 못했습니다. 파일 경로와 요청 인수를 확인하세요.
+        </p>
+      ) : null}
+      {change.given?.map((argument) => (
+        <ChangeExcerpt
+          key={argument.name}
+          label={argument.text === "" ? `${argument.name} (비어 있음)` : argument.name}
+          text={argument.text}
+        />
+      ))}
       {change.diff ? <ChangeExcerpt label="확인된 변경 diff" text={change.diff} /> : null}
     </div>
   );

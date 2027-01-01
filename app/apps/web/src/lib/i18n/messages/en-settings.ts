@@ -239,6 +239,9 @@ export const enSettings = {
   "settings.general.prFeedback": "Pass on pull request feedback",
   "settings.general.prFeedbackHelp":
     'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
+  "settings.general.continueAfterRestart": "Continue work after the server restarts",
+  "settings.general.continueAfterRestartHelp":
+    "On: chats and work assigned by a PM that were cut off by a server stop continue by themselves, which can make additional model requests. Work you stopped does not continue. Off: work continues only when you press Continue.",
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "On: retries short API overloads or dropped connections after 20 s, 90 s, and 5 min, and also auto-resumes after a usage limit resets while Nara is running (which can make additional model requests). Off: turns off both short transient retries and post-limit auto-resume.",
@@ -1324,6 +1327,7 @@ export const enSettings = {
   "mcp.custom.transport": "Connection",
   "mcp.custom.stdio": "Run on this computer",
   "mcp.custom.http": "Remote URL (HTTP)",
+  "mcp.custom.sse": "Remote URL (SSE)",
   "mcp.custom.command": "Command",
   "mcp.custom.args": "Arguments (one per line)",
   "mcp.custom.url": "Server URL",
@@ -1334,6 +1338,8 @@ export const enSettings = {
   "mcp.custom.envName": "Environment variable",
   "mcp.custom.headerName": "Header name",
   "mcp.custom.providers": "Coding agents to connect",
+  "mcp.custom.sseBlocked":
+    "SSE servers do not connect to {providers}. If the server has an HTTP address, add it as Remote URL (HTTP).",
   "mcp.custom.confirm": "I checked the command or URL above and approve running it.",
   "mcp.custom.test": "Test connection",
   "mcp.custom.testing": "Testing…",

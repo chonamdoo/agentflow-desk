@@ -160,6 +160,12 @@ for step in steps:
     tool_name = step["tool_name"]
     tool_input = step["input"]
     marker = step.get("marker_file")
+    call_id = step.get("tool_use_id")
+    if call_id:
+        sys.stdout.write(json.dumps({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": call_id, "name": tool_name, "input": tool_input}]},
+        }) + "\n")
     req = {
         "type": "control_request",
         "request_id": req_id,
@@ -188,6 +194,16 @@ for step in steps:
         results.append(f"{req_id}:allow")
     else:
         results.append(f"{req_id}:deny")
+    if call_id:
+        sys.stdout.write(json.dumps({
+            "type": "user",
+            "message": {"content": [{
+                "type": "tool_result",
+                "tool_use_id": call_id,
+                "content": "ok" if behavior == "allow" else "The user doesn't want to proceed with this tool use.",
+                "is_error": behavior != "allow",
+            }]},
+        }) + "\n")
 
 summary = ",".join(results)
 sys.stdout.write(json.dumps({
@@ -581,6 +597,7 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     );
     assert_eq!(bash_card["executionCwd"], edit_card["executionCwd"]);
     assert_eq!(bash_card["riskLevel"], "high");
+    assert_eq!(bash_card["toolKind"], "execute");
     assert_eq!(bash_card["mobileApprovable"], false);
     let bash_aid = bash_card["approvalId"].as_str().unwrap();
     let bash_hash = bash_card["actionHash"].as_str().unwrap();
@@ -680,6 +697,111 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
 }
 
 #[tokio::test]
+async fn two_chats_that_edited_one_file_in_one_folder_raise_one_overlap() {
+    let stage = temp_dir("same-folder-overlap-stage");
+    let fake_claude = stage.join("bin/claude");
+    write_fake_claude_stdio_script(
+        &fake_claude,
+        &stage.join("argv.json"),
+        &json!([
+            {
+                "request_id": "req-shared",
+                "tool_use_id": "call-shared",
+                "tool_name": "Write",
+                "input": { "file_path": "shared.rs", "content": "shared" },
+                "marker_file": "shared.rs",
+            },
+            {
+                "request_id": "req-denied",
+                "tool_use_id": "call-denied",
+                "tool_name": "Edit",
+                "input": { "file_path": "denied.rs", "old_string": "a", "new_string": "b" },
+            }
+        ]),
+    );
+    let fx = ApprovalFixture::start("same-folder-overlap", fake_claude, None).await;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+        &["commit", "-q", "--allow-empty", "-m", "start"],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&fx.workspace)
+            .status()
+            .unwrap();
+        assert!(git.success(), "{args:?}");
+    }
+    fs::write(fx.workspace.join("denied.rs"), "changed by hand").unwrap();
+    let (status, project) = send_json(
+        fx.port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "source": { "type": "local", "path": fx.workspace } })),
+    )
+    .await;
+    assert!(status.is_success(), "{project}");
+    let project_id = project["project"]["id"].as_str().unwrap();
+    let mut chats = Vec::new();
+    for _ in 0..2 {
+        let sid = fx
+            .create_supervised_session_for_project("claude", Some(project_id))
+            .await;
+        fx.send_message(&sid, "edit the shared file").await;
+        let card = fx.wait_pending_approval(&sid, "Write").await;
+        approve_card_as_owner(&fx, &sid, &card).await;
+        let card = fx.wait_pending_approval(&sid, "Edit").await;
+        let (status, denied) = send_json(
+            fx.port,
+            "POST",
+            &format!(
+                "/api/sessions/{sid}/tool-approvals/{}/decision",
+                card["approvalId"].as_str().unwrap()
+            ),
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "decision": "deny", "actionHash": card["actionHash"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{denied}");
+        fx.wait_turn_done(&sid).await;
+        chats.push(sid);
+    }
+    chats.sort();
+
+    let (status, report) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/projects/{project_id}/worktree-conflicts"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let conflicts = report["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{report}");
+    assert_eq!(conflicts[0]["sameWorktree"], true);
+    assert_eq!(conflicts[0]["overlappingPaths"], json!(["shared.rs"]));
+    for (side, chat) in ["sessionA", "sessionB"].into_iter().zip(&chats) {
+        assert_eq!(conflicts[0][side]["id"], chat.as_str());
+        assert_eq!(conflicts[0][side]["modifiedCount"], 1);
+    }
+    let db = fx.server.state().db.clone().unwrap();
+    for chat in &chats {
+        let edited = db.load_derived_source_snapshot(chat).unwrap().edited_paths;
+        assert_eq!(edited.len(), 1, "{edited:?}");
+        assert!(edited[0].ends_with("/shared.rs"), "{edited:?}");
+    }
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
 async fn notebook_cell_requests_show_the_current_cell_and_never_run_on_a_changed_one() {
     let stage = temp_dir("notebook-cell-stage");
     let fake_claude = stage.join("bin/claude");
@@ -759,6 +881,8 @@ async fn notebook_cell_requests_show_the_current_cell_and_never_run_on_a_changed
         let card = fx.wait_pending_approval(&sid, "NotebookEdit").await;
         assert_eq!(card["requestId"], request_id);
         assert_eq!(card["targetCell"], target_cell, "{request_id}");
+        assert_eq!(card["toolKind"], "edit");
+        assert_eq!(card["requestText"], "delete cells");
         if ["changed", "stuck"].contains(&request_id) {
             fs::write(
                 fx.workspace.join("work.ipynb"),
@@ -1171,6 +1295,7 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     assert_eq!(Path::new(&received), fx.workspace);
     assert_eq!(edit_card["executionCwd"].as_str(), Some(received.as_str()));
     assert!(edit_card.get("projectId").is_none());
+    assert!(edit_card.get("notice").is_none(), "{edit_card}");
     let (st_ok, _) = send_json(
         fx.port,
         "POST",
@@ -1191,6 +1316,12 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     let exec_card = fx.wait_pending_approval(&sid, "Bash").await;
     assert_eq!(exec_card["riskLevel"], "high");
     assert_eq!(exec_card["mobileApprovable"], false);
+    assert!(
+        exec_card["notice"]
+            .as_str()
+            .is_some_and(|notice| notice.contains("작업 폴더에 쓸 수 없어요")),
+        "{exec_card}"
+    );
     let (st_deny, _) = send_json(
         fx.port,
         "POST",
@@ -1229,9 +1360,10 @@ const PARALLEL_ACP_REQUEST_IDS: [i64; 2] = [201, 202];
 
 fn write_fake_agy_acp_parallel_script(path: &Path) {
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, sys, threading
 
 log = open(sys.argv[0] + ".replies", "a", encoding="utf-8")
+TEAMMATE_CALL = "04d33ae4-bc62-461e-a50c-b37506a4b18e:call-201"
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -1240,10 +1372,10 @@ def send(obj):
 def update(body):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-par", "update": body}})
 
-def ask(rid):
+def ask(rid, call_id=None):
     send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
         "sessionId": "agy-par",
-        "toolCall": {"toolCallId": f"call-{rid}", "title": f"Edit {rid}", "kind": "edit", "rawInput": {"file_path": f"{rid}.txt"}},
+        "toolCall": {"toolCallId": call_id or f"call-{rid}", "title": f"Edit {rid}", "kind": "edit", "rawInput": {"file_path": f"{rid}.txt"}},
         "options": [
             {"optionId": f"allow-{rid}", "kind": "allow_once"},
             {"optionId": f"reject-{rid}", "kind": "reject_once"},
@@ -1269,6 +1401,12 @@ for raw in sys.stdin:
         }})
     elif method == "session/prompt":
         prompt_id = rid
+        if "teammate gives up" in json.dumps(msg["params"]["prompt"]):
+            waiting.add("turn")
+            ask(201, TEAMMATE_CALL)
+            ask(202, TEAMMATE_CALL)
+            threading.Timer(1, update, [{"sessionUpdate": "tool_call_update", "toolCallId": TEAMMATE_CALL, "status": "failed"}]).start()
+            continue
         ask(201)
         ask(202)
         update({"sessionUpdate": "tool_call", "toolCallId": "call-bg", "title": "Background check", "kind": "execute", "status": "in_progress", "rawInput": {"command": "true"}})
@@ -1410,6 +1548,58 @@ async fn agy_acp_stop_closes_every_waiting_approval_without_a_late_allow() {
     let snap = wait_turns_terminal(&fx, &sid, 1).await;
     assert_eq!(snap["turns"][0]["status"], "interrupted", "{snap}");
     wait_acp_replies(&stage, &closed).await;
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn agy_acp_closes_the_card_when_the_cli_gives_up_while_the_turn_keeps_running() {
+    let stage = temp_dir("agy-gave-up-stage");
+    let fake_agy = stage.join("agy");
+    write_fake_agy_acp_parallel_script(&fake_agy);
+    let fx = ApprovalFixture::start("agy-gave-up", fake_agy, None).await;
+    let sid = fx.create_supervised_session("agy").await;
+    fx.send_message(&sid, "teammate gives up").await;
+    let card = fx.wait_pending_approval(&sid, "Edit 201").await;
+    let same_tool_card = fx.wait_pending_approval(&sid, "Edit 202").await;
+    let at = |key: &str| {
+        chrono::DateTime::parse_from_rfc3339(card[key].as_str().expect(key)).expect("timestamp")
+    };
+    assert_eq!((at("expiresAt") - at("createdAt")).num_seconds(), 60);
+
+    let both_rejected = || {
+        let log = fs::read_to_string(stage.join("agy.replies")).unwrap_or_default();
+        let mut lines: Vec<&str> = log.lines().collect();
+        lines.sort_unstable();
+        lines == ["201:reject-201", "202:reject-202"]
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !both_rejected() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both requests of the failed tool must be answered"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (_, list) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    for (row, card) in [&same_tool_card, &card].into_iter().enumerate() {
+        let closed = &list["approvals"][row];
+        assert_eq!(closed["status"], "expired", "{list}");
+        assert_eq!(closed["decisionReason"], "tool_ended", "{list}");
+        assert_eq!(closed["decidedBy"], "system:provider", "{list}");
+        let (st, body) = decide_card(&fx, &sid, card, "approve").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    }
+    assert!(both_rejected(), "a late approval must not reach the CLI");
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);

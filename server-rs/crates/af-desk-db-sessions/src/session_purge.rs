@@ -12,7 +12,8 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::models::SessionRecord;
 use af_desk_db_core::{MAINTENANCE_BATCH_ROWS, append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 23] = [
+const SESSION_OWNED_TABLES: [&str; 24] = [
+    "session_restart_continues",
     "session_limit_resumes",
     "session_limit_notifications",
     "session_cli_processes",

@@ -489,6 +489,7 @@ const SettingsObject = z.object({
       conversationQuote: z.boolean().optional(),
       approvedRecall: z.boolean().optional(),
       pmWorkTasks: z.boolean().optional(),
+      continueAfterRestart: z.boolean().optional(),
     })
     .prefault({}),
   /** The token saver note in agent system prompts (#602); see `TokenSaverSettings`. */

@@ -128,6 +128,8 @@ pub struct SetupCopyReport {
     pub rejected: Vec<RejectedSetupFile>,
 }
 
+pub type EditedPaths = BTreeMap<String, BTreeSet<String>>;
+
 struct WorktreeMeasurement {
     head_oid: Option<String>,
     uncommitted: BTreeSet<String>,
@@ -954,11 +956,27 @@ fn record_unmeasured_once(
         .or_insert_with(|| reason.to_string());
 }
 
+fn paths_in_worktree(paths: &BTreeSet<String>, root: &Path) -> BTreeSet<String> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let path = Path::new(path);
+            let (folder, real_folder) = path
+                .ancestors()
+                .skip(1)
+                .find_map(|folder| Some((folder, folder.canonicalize().ok()?)))?;
+            let real = real_folder.join(path.strip_prefix(folder).ok()?);
+            Some(real.strip_prefix(root).ok()?.to_str()?.to_string())
+        })
+        .collect()
+}
+
 fn compute_project_worktree_conflicts_uncached(
     project_id: &str,
     project_root: &Path,
     default_branch: Option<&str>,
     sessions: &[SessionRecord],
+    edited: &EditedPaths,
     deadline: Instant,
 ) -> CachedReport {
     let mut active: Vec<&SessionRecord> = sessions
@@ -1054,6 +1072,7 @@ fn compute_project_worktree_conflicts_uncached(
     let mut sanitized_paths: HashMap<String, String> = HashMap::new();
     let mut resolved: Vec<(&SessionRecord, PathBuf)> = Vec::new();
     let mut paths_by_session = BTreeMap::new();
+    let mut edited_here: HashMap<&str, BTreeSet<String>> = HashMap::new();
 
     for session in active {
         if Instant::now() >= deadline {
@@ -1095,6 +1114,9 @@ fn compute_project_worktree_conflicts_uncached(
             session.id.clone(),
             get_or_sanitize_conflict_path(&mut sanitized_paths, &canon_top.to_string_lossy()),
         );
+        if let Some(paths) = edited.get(&session.id) {
+            edited_here.insert(session.id.as_str(), paths_in_worktree(paths, &canon_top));
+        }
         resolved.push((session, canon_top));
     }
 
@@ -1131,7 +1153,6 @@ fn compute_project_worktree_conflicts_uncached(
     let mut mb_cache: BTreeMap<(String, String), Result<Option<String>, &'static str>> =
         BTreeMap::new();
     let mut diff_cache: BTreeMap<(String, String), DiffCacheEntry> = BTreeMap::new();
-    let mut same_overlaps: BTreeMap<PathBuf, (usize, Vec<String>)> = BTreeMap::new();
     let mut separate_conflicts = Vec::new();
     let mut same_conflicts = Vec::new();
 
@@ -1171,18 +1192,23 @@ fn compute_project_worktree_conflicts_uncached(
             }
             let same_worktree = root_a == root_b;
             let (mod_count_a, mod_count_b, overlap_page) = if same_worktree {
-                if uncomm_a.is_empty() {
+                let (Some(edited_a), Some(edited_b)) = (
+                    edited_here.get(sess_a.id.as_str()),
+                    edited_here.get(sess_b.id.as_str()),
+                ) else {
                     continue;
-                }
-                let shared = same_overlaps.entry(root_a.clone()).or_insert_with(|| {
-                    take_overlap_page(
-                        uncomm_a
-                            .iter()
-                            .map(|path| get_or_sanitize_conflict_path(&mut sanitized_paths, path))
-                            .collect(),
-                    )
-                });
-                (uncomm_a.len(), uncomm_a.len(), shared.clone())
+                };
+                let uncommitted = |path: &&String| uncomm_a.contains(*path);
+                let shared = edited_a
+                    .intersection(edited_b)
+                    .filter(uncommitted)
+                    .map(|path| get_or_sanitize_conflict_path(&mut sanitized_paths, path))
+                    .collect();
+                (
+                    edited_a.iter().filter(uncommitted).count(),
+                    edited_b.iter().filter(uncommitted).count(),
+                    take_overlap_page(shared),
+                )
             } else {
                 let (head_b, uncomm_b, trunc_ub) = match cache.get(root_b) {
                     Some(Ok(m)) => (m.head_oid.clone(), m.uncommitted.clone(), m.truncated),
@@ -1427,6 +1453,7 @@ pub fn detect_project_worktree_conflicts(
     project_root: &Path,
     default_branch: Option<&str>,
     sessions: &[SessionRecord],
+    edited: &EditedPaths,
     include_worktree_paths: bool,
 ) -> WorktreeConflictsReport {
     let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
@@ -1482,6 +1509,7 @@ pub fn detect_project_worktree_conflicts(
         project_root,
         default_branch,
         sessions,
+        edited,
         deadline,
     );
     let out = apply_worktree_path_visibility(
@@ -2073,6 +2101,17 @@ mod tests {
         }
     }
 
+    fn recorded(session_ids: &[&str], folder: &Path, files: &[&str]) -> EditedPaths {
+        let paths: BTreeSet<String> = files
+            .iter()
+            .map(|file| folder.join(file).to_string_lossy().into_owned())
+            .collect();
+        session_ids
+            .iter()
+            .map(|id| ((*id).to_string(), paths.clone()))
+            .collect()
+    }
+
     #[test]
     fn unship_trigger_documents_class_b_off_parity() {
         assert!(UNSHIP_TRIGGER.contains("AFDESK_B_OFF=1"));
@@ -2108,6 +2147,7 @@ mod tests {
                 &fx.repo(),
                 Some("main"),
                 &sessions,
+                &EditedPaths::new(),
                 true,
             );
             assert!(report.class_a);
@@ -2136,19 +2176,37 @@ mod tests {
             make_session("s-a", "A", "codex", &wt_a, "running", None),
             make_session("s-fork", "Fork", "claude", &wt_fork, "idle", None),
         ];
-        let fork_report =
-            detect_project_worktree_conflicts("proj-1", &fx.repo(), Some("main"), &sessions, true);
+        let fork_report = detect_project_worktree_conflicts(
+            "proj-1",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert!(fork_report.conflicts.is_empty(), "{fork_report:?}");
 
         fx.edit(&wt_a, "local.cfg", "same=1\n");
         fx.edit(&wt_fork, "local.cfg", "same=1\n");
-        let same_report =
-            detect_project_worktree_conflicts("proj-1", &fx.repo(), Some("main"), &sessions, true);
+        let same_report = detect_project_worktree_conflicts(
+            "proj-1",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert!(same_report.conflicts.is_empty(), "{same_report:?}");
 
         fx.edit(&wt_fork, "local.cfg", "diff=2\n");
-        let diff_report =
-            detect_project_worktree_conflicts("proj-1", &fx.repo(), Some("main"), &sessions, true);
+        let diff_report = detect_project_worktree_conflicts(
+            "proj-1",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert_eq!(diff_report.conflicts.len(), 1);
         assert_eq!(
             diff_report.conflicts[0].overlapping_paths,
@@ -2163,8 +2221,14 @@ mod tests {
         let wt_a = fx.add_worktree("a");
         fx.edit(&wt_a, SHARED, "changed\n");
         let sessions = vec![make_session("s-a", "A", "codex", &wt_a, "running", None)];
-        let report =
-            detect_project_worktree_conflicts("proj-sub", &sub, Some("main"), &sessions, true);
+        let report = detect_project_worktree_conflicts(
+            "proj-sub",
+            &sub,
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert!(report.conflicts.is_empty());
         assert_eq!(report.unmeasured.len(), 1);
         assert_eq!(report.unmeasured[0].reason, "project_not_git_repo_root");
@@ -2180,7 +2244,14 @@ mod tests {
             make_session("s-1", "One", "codex", &base, "running", None),
             make_session("s-2", "Two", "claude", &base, "running", None),
         ];
-        let report = detect_project_worktree_conflicts("proj-u", &base, None, &sessions, true);
+        let report = detect_project_worktree_conflicts(
+            "proj-u",
+            &base,
+            None,
+            &sessions,
+            &recorded(&["s-1", "s-2"], &base, &["draft.txt"]),
+            true,
+        );
         assert!(report.base_ref.is_none());
         assert!(report.unmeasured.is_empty());
         assert_eq!(report.conflicts.len(), 1);
@@ -2257,8 +2328,14 @@ mod tests {
             ),
             make_session("s-del", "Del", "codex", &wt_del, "deleted", None),
         ];
-        let report =
-            detect_project_worktree_conflicts("proj-1", &fx.repo(), Some("main"), &sessions, false);
+        let report = detect_project_worktree_conflicts(
+            "proj-1",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            false,
+        );
         assert_eq!(report.active_session_count, 2);
         assert!(report.conflicts.is_empty());
     }
@@ -2293,8 +2370,14 @@ mod tests {
                 None,
             ),
         ];
-        let report =
-            detect_project_worktree_conflicts("proj-1", &fx.repo(), Some("main"), &sessions, false);
+        let report = detect_project_worktree_conflicts(
+            "proj-1",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            false,
+        );
         assert_eq!(report.conflicts.len(), 1);
         assert!(report.conflicts[0].session_a.worktree_path.is_none());
         assert!(report.conflicts[0].session_b.worktree_path.is_none());
@@ -2307,16 +2390,39 @@ mod tests {
     #[test]
     fn same_worktree_dirty_sessions_report_same_worktree_flag() {
         let fx = RepoFixture::new();
+        fs::create_dir(fx.repo().join("gone")).expect("mkdir gone");
+        fx.edit(&fx.repo(), "gone/old.rs", "old\n");
+        git(&fx.repo(), &["add", "."]);
+        git(&fx.repo(), &["commit", "-q", "-m", "add gone"]);
+        fs::remove_dir_all(fx.repo().join("gone")).expect("remove gone");
         fx.edit(&fx.repo(), SHARED, "dirty\n");
         let sessions = vec![
             make_session("s-1", "One", "codex", &fx.repo(), "running", None),
             make_session("s-2", "Two", "claude", &fx.repo(), "running", None),
+            make_session("s-3", "Only reads", "grok", &fx.repo(), "running", None),
         ];
-        let report =
-            detect_project_worktree_conflicts("proj-1", &fx.repo(), Some("main"), &sessions, true);
+        let report = detect_project_worktree_conflicts(
+            "proj-1",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &recorded(
+                &["s-1", "s-2"],
+                &fx.repo(),
+                &[SHARED, "gone/old.rs", "src/a.rs"],
+            ),
+            true,
+        );
         assert_eq!(report.conflicts.len(), 1);
         assert!(report.conflicts[0].same_worktree);
-        assert_eq!(report.conflicts[0].overlapping_paths, vec![SHARED]);
+        assert_eq!(report.conflicts[0].session_a.id, "s-1");
+        assert_eq!(report.conflicts[0].session_b.id, "s-2");
+        assert_eq!(
+            report.conflicts[0].overlapping_paths,
+            vec!["gone/old.rs", SHARED]
+        );
+        assert_eq!(report.conflicts[0].session_a.modified_count, 2);
+        assert_eq!(report.conflicts[0].session_b.modified_count, 2);
     }
 
     #[test]
@@ -2337,8 +2443,17 @@ mod tests {
             make_session("s-2", "Two", "claude", &nested, "running", None),
             make_session("s-3", "Three", "agy", &nested, "running", None),
         ];
-        let scan =
-            || detect_project_worktree_conflicts("proj-1", &repo, Some("main"), &sessions, true);
+        let edited = recorded(&["s-1", "s-2", "s-3"], &repo, &["probe.txt"]);
+        let scan = || {
+            detect_project_worktree_conflicts(
+                "proj-1",
+                &repo,
+                Some("main"),
+                &sessions,
+                &edited,
+                true,
+            )
+        };
 
         let first = scan();
         assert!(!nested.exists());
@@ -2375,8 +2490,14 @@ mod tests {
             make_session("s-3", "Three", "codex", &link.join(""), "running", None),
             make_session("s-4", "Four", "codex", &link, "running", None),
         ];
-        let report =
-            detect_project_worktree_conflicts("proj-1", &fx.repo(), Some("main"), &sessions, true);
+        let report = detect_project_worktree_conflicts(
+            "proj-1",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &recorded(&["s-1", "s-3"], &wt_a, &[SHARED, "src/a.rs"]),
+            true,
+        );
         let pairs: Vec<(&str, &str, bool, usize)> = report
             .conflicts
             .iter()
@@ -2661,27 +2782,51 @@ mod tests {
             make_session("s-a", "A", "codex", &wt_a, "running", None),
             make_session("s-b", "B", "claude", &wt_b, "running", None),
         ];
-        let after_main_move =
-            detect_project_worktree_conflicts("proj-m", &fx.repo(), Some("main"), &sessions, true);
+        let after_main_move = detect_project_worktree_conflicts(
+            "proj-m",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert!(after_main_move.conflicts.is_empty(), "{after_main_move:?}");
 
         fx.edit(&wt_a, "src/a.rs", "pub fn a() { let _ = 7; }\n");
         git(&wt_a, &["commit", "-q", "-am", "a edit"]);
         fx.edit(&wt_b, "src/a.rs", "pub fn a() { let _ = 7; }\n");
         git(&wt_b, &["commit", "-q", "-am", "b same edit"]);
-        let same_committed =
-            detect_project_worktree_conflicts("proj-m", &fx.repo(), Some("main"), &sessions, true);
+        let same_committed = detect_project_worktree_conflicts(
+            "proj-m",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert!(same_committed.conflicts.is_empty(), "{same_committed:?}");
 
         fx.edit(&wt_a, "설계문서.md", "same content\n");
         fx.edit(&wt_b, "설계문서.md", "same content\n");
-        let same_hangul =
-            detect_project_worktree_conflicts("proj-m", &fx.repo(), Some("main"), &sessions, true);
+        let same_hangul = detect_project_worktree_conflicts(
+            "proj-m",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert!(same_hangul.conflicts.is_empty(), "{same_hangul:?}");
 
         fx.edit(&wt_b, "설계문서.md", "different content\n");
-        let diff_hangul =
-            detect_project_worktree_conflicts("proj-m", &fx.repo(), Some("main"), &sessions, true);
+        let diff_hangul = detect_project_worktree_conflicts(
+            "proj-m",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert_eq!(diff_hangul.conflicts.len(), 1);
         assert_eq!(
             diff_hangul.conflicts[0].overlapping_paths,
@@ -2702,8 +2847,14 @@ mod tests {
             make_session("s-a", "A", "codex", &wt_a, "idle", None),
             make_session("s-f", "F", "claude", &wt_f, "running", None),
         ];
-        let report_same_head =
-            detect_project_worktree_conflicts("proj-df", &fx.repo(), Some("main"), &sessions, true);
+        let report_same_head = detect_project_worktree_conflicts(
+            "proj-df",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert!(
             report_same_head.conflicts.is_empty(),
             "{report_same_head:?}"
@@ -2712,8 +2863,14 @@ mod tests {
         fx.edit(&wt_f, "src/b.rs", "pub fn b() { let _ = 3; }\n");
         git(&wt_f, &["add", "src/b.rs"]);
         git(&wt_f, &["commit", "-q", "-m", "f commits unrelated"]);
-        let report_child_ahead =
-            detect_project_worktree_conflicts("proj-df", &fx.repo(), Some("main"), &sessions, true);
+        let report_child_ahead = detect_project_worktree_conflicts(
+            "proj-df",
+            &fx.repo(),
+            Some("main"),
+            &sessions,
+            &EditedPaths::new(),
+            true,
+        );
         assert!(
             report_child_ahead.conflicts.is_empty(),
             "{report_child_ahead:?}"
@@ -2730,6 +2887,7 @@ mod tests {
             &fx.repo(),
             Some("no-such-branch"),
             &sessions,
+            &EditedPaths::new(),
             true,
         );
         assert!(report.base_ref.is_none());
@@ -2755,10 +2913,24 @@ mod tests {
         let repo_p1 = fx.repo();
         let repo_p2 = fx.repo();
         let t1 = thread::spawn(move || {
-            detect_project_worktree_conflicts("proj-one", &repo_p1, Some("main"), &s_p1, true)
+            detect_project_worktree_conflicts(
+                "proj-one",
+                &repo_p1,
+                Some("main"),
+                &s_p1,
+                &EditedPaths::new(),
+                true,
+            )
         });
         let t2 = thread::spawn(move || {
-            detect_project_worktree_conflicts("proj-two", &repo_p2, Some("main"), &s_p2, false)
+            detect_project_worktree_conflicts(
+                "proj-two",
+                &repo_p2,
+                Some("main"),
+                &s_p2,
+                &EditedPaths::new(),
+                false,
+            )
         });
         let r1 = t1.join().expect("p1");
         let r2 = t2.join().expect("p2");
@@ -2789,6 +2961,7 @@ mod tests {
                 &repo_waiter,
                 Some("main"),
                 &waiter_sessions,
+                &EditedPaths::new(),
                 false,
             )
         });
@@ -2800,6 +2973,7 @@ mod tests {
                 make_session("w-a", "W A", "codex", &wt_a, "running", None),
                 make_session("w-b", "W B", "claude", &wt_b, "running", None),
             ],
+            &EditedPaths::new(),
             Instant::now() + PROJECT_SCAN_DEADLINE,
         );
         let leader_report = apply_worktree_path_visibility(

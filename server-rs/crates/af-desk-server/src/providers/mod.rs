@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use af_desk_db::SessionRecord;
 pub use af_protocol::ProviderAccountCapabilities;
@@ -103,9 +104,21 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn teammate_approval_limit(self) -> Option<Duration> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TEAMMATE_APPROVAL_LIMIT),+
+                }
+            }
+
             pub const fn supports_session_work_tools_mcp(self) -> bool {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPPORTS_SESSION_WORK_TOOLS_MCP),+
+                }
+            }
+
+            pub const fn supervised_shell_notice(self) -> Option<&'static str> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPERVISED_SHELL_NOTICE),+
                 }
             }
 
@@ -1318,7 +1331,11 @@ impl ProviderDescriptor {
                 history_hide: self.capabilities.history_hide,
                 hooks: self.capabilities.hooks,
                 skill_switches: self.capabilities.skill_switches,
-                mcp_sse: self.capabilities.mcp_sse,
+                mcp_sse: self.capabilities.mcp_sse.is_native(),
+                mcp_sse_installs: self
+                    .capabilities
+                    .mcp_sse
+                    .attaches_installs(crate::mcp_schema_compat::is_class_b_off()),
                 visual_decision: self.models.visual_decision,
             },
             skills_dir: self.skills.user_dir.map(ToString::to_string),
@@ -1716,7 +1733,7 @@ pub struct Capabilities {
     pub history_hide: bool,
     pub hooks: bool,
     pub skill_switches: bool,
-    pub mcp_sse: bool,
+    pub mcp_sse: McpSseSupport,
     pub forbids_supervised_mutating_mcp: bool,
     pub config_dir_override: bool,
     pub cli_memory: CliMemory,
@@ -1997,6 +2014,7 @@ pub struct ProviderCapabilitiesDto {
     pub skill_switches: bool,
     #[serde(default)]
     pub mcp_sse: bool,
+    pub mcp_sse_installs: bool,
     pub visual_decision: VisualDecisionSupport,
 }
 
@@ -2292,8 +2310,10 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
+    const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = None;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = false;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
+    const SUPERVISED_SHELL_NOTICE: Option<&'static str> = None;
     const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =
         ProviderAccountCapabilities::DEFAULT_DISABLED;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
@@ -3436,6 +3456,27 @@ impl SkillMcpAttachment {
             "args": self.args,
             "env": [],
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSseSupport {
+    Native,
+    ServerRelay,
+    Unsupported,
+}
+
+impl McpSseSupport {
+    pub const fn is_native(self) -> bool {
+        matches!(self, Self::Native)
+    }
+
+    pub const fn attaches_installs(self, class_b_off: bool) -> bool {
+        match self {
+            Self::Native => true,
+            Self::ServerRelay => !class_b_off,
+            Self::Unsupported => false,
+        }
     }
 }
 

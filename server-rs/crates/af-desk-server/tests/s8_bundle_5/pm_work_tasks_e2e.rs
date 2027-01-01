@@ -264,6 +264,8 @@ fn python3_path() -> &'static str {
     .as_str()
 }
 
+const NEVER_ANSWERS: &str = "never answers";
+
 #[derive(Default)]
 struct Outbox {
     bodies: Mutex<Vec<Value>>,
@@ -276,6 +278,7 @@ async fn spawn_fake_slack() -> (SocketAddr, Arc<Outbox>) {
     let outbox = Arc::new(Outbox::default());
     let seen = Arc::clone(&outbox);
     tokio::spawn(async move {
+        let mut unanswered = Vec::new();
         while let Ok((mut sock, _)) = listener.accept().await {
             let mut raw = Vec::new();
             let mut buf = [0u8; 8192];
@@ -300,6 +303,10 @@ async fn spawn_fake_slack() -> (SocketAddr, Arc<Outbox>) {
                 .lock()
                 .expect("answer")
                 .unwrap_or(("200 OK", r#"{"ok":true,"ts":"1733600000.000100"}"#));
+            if status == NEVER_ANSWERS {
+                unanswered.push(sock);
+                continue;
+            }
             let _ = sock
                 .write_all(
                     format!(
@@ -861,7 +868,9 @@ impl Fx {
             &format!(
                 "/api/projects/{}/swarm/batches/{}/approve",
                 desk.project_id,
-                data["plan_id"].as_str().expect("plan id")
+                data["plan_id"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("plan id: {plan}"))
             ),
             Some(json!({ "planSha": data["plan_sha"] })),
         )
@@ -1033,11 +1042,7 @@ fn four_slices() -> Value {
             "claude",
             json!({ "kind": "design", "completion": "human_choice" })
         ),
-        slice(
-            "copy",
-            "codex",
-            json!({ "kind": "ad", "completion": "human_approval" })
-        ),
+        slice("copy", "codex", json!({ "completion": "human_approval" })),
         slice(
             "post",
             "claude",
@@ -1324,18 +1329,36 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
     fx.held("again").await;
 
     let starts_before = fx.af_calls("start").len();
+    let paused_again = task(&fx.tasks(&desk).await, "copy");
+    fx.rule(
+        "automatic notice from the server",
+        json!([{ "hold": "after" }]),
+    );
     fx.restart().await;
+    fx.held("after").await;
     let after = fx
         .until_status(
             &desk,
             &[
                 ("app", "running", None),
                 ("poster", "done", None),
-                ("copy", "paused", Some("server_restarted")),
+                ("copy", "running", None),
                 ("post", "waiting", Some("dependency")),
             ],
         )
         .await;
+    assert_eq!(fx.af_calls("start").len(), starts_before);
+    fx.ok(Method::POST, &desk.action(&paused_again, "pause"), None)
+        .await;
+    let turns_before = fx.turns().len();
+    fx.restart().await;
+    fx.until_status(
+        &desk,
+        &[("app", "running", None), ("copy", "paused", Some("user"))],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(fx.turns().len(), turns_before);
     assert_eq!(fx.af_calls("start").len(), starts_before);
     assert_eq!(task(&after, "copy")["sessionId"], copy["sessionId"]);
 
@@ -2987,6 +3010,102 @@ enum SendVerdict {
 }
 
 #[tokio::test]
+async fn after_a_restart_only_the_task_that_was_running_goes_on() {
+    let mut fx = Fx::start("restart").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# stopped", json!([{ "hold": "stopped" }]));
+    fx.rule("# cut", json!([{ "hold": "cut" }]));
+    let done = json!({ "completion": "human_approval" });
+    fx.run_plan(
+        &desk,
+        json!([
+            slice("stopped", "claude", done.clone()),
+            slice("cut", "codex", done)
+        ]),
+    )
+    .await;
+    fx.held("stopped").await;
+    fx.held("cut").await;
+    let stopped = task(&fx.tasks(&desk).await, "stopped");
+    fx.ok(Method::POST, &desk.action(&stopped, "pause"), None)
+        .await;
+    let before = fx.turns().len();
+    fx.rule("automatic notice from the server", json!([]));
+    fx.restart().await;
+    fx.until_status(
+        &desk,
+        &[
+            ("stopped", "paused", Some("user")),
+            ("cut", "needs_review", Some("no_result")),
+        ],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let turns = fx.turns();
+    assert_eq!(turns.len(), before + 1, "{turns:#?}");
+    assert_eq!(turns[before]["provider"], "codex");
+}
+
+#[tokio::test]
+async fn a_send_cut_by_a_restart_is_not_sent_again() {
+    let mut fx = Fx::start("cut-send").await;
+    fx.turn_on().await;
+    fx.send_channel().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "# post",
+        json!([work_tool(
+            "request_send",
+            json!({ "connectorId": "team-channel", "recipients": ["C_PROMO"], "body": "하나" })
+        )]),
+    );
+    fx.rule(
+        "# memo",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "보세요", "content": "첫 결과" })
+        )]),
+    );
+    fx.run_plan(
+        &desk,
+        json!([
+            slice("post", "claude", json!({ "completion": "human_approval" })),
+            slice("memo", "codex", json!({ "completion": "human_approval" }))
+        ]),
+    )
+    .await;
+    let waiting = fx
+        .until(&desk, "both tasks wait", |view| {
+            task(view, "post")["reason"] == "send" && task(view, "memo")["status"] == "needs_review"
+        })
+        .await;
+    *fx.outbox.answer.lock().unwrap() = Some((NEVER_ANSWERS, ""));
+    let post = task(&waiting, "post");
+    let (status, reply) = fx
+        .answer(
+            &post,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.outbox.bodies.lock().unwrap().is_empty() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("one send");
+    let turns_before = fx.turns().len();
+    fx.restart().await;
+    fx.until_status(&desk, &[("post", "needs_review", Some("send_check"))])
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(fx.outbox.bodies.lock().unwrap().len(), 1);
+    assert_eq!(fx.turns().len(), turns_before);
+}
+
+#[tokio::test]
 async fn a_send_the_provider_does_not_confirm_is_never_repeated_by_itself() {
     let fx = Fx::start("verdicts").await;
     fx.turn_on().await;
@@ -3063,11 +3182,7 @@ async fn a_send_the_provider_does_not_confirm_is_never_repeated_by_itself() {
         .plan(
             &desk,
             json!([
-                slice(
-                    "post",
-                    "claude",
-                    json!({ "kind": "ad", "completion": "human_approval" })
-                ),
+                slice("post", "claude", json!({ "completion": "human_approval" })),
                 slice("memo", "codex", json!({ "completion": "human_approval" }))
             ]),
         )
@@ -4607,11 +4722,7 @@ async fn a_plan_with_an_mcp_unsupported_provider_cannot_be_approved() {
                         "model": af_desk_server::providers::synthetic::SYNTHETIC_MODEL_ID
                     })
                 ),
-                slice(
-                    "follow",
-                    "codex",
-                    json!({ "kind": "ad", "completion": "human_approval" })
-                ),
+                slice("follow", "codex", json!({ "completion": "human_approval" })),
             ]),
         )
         .await;
@@ -4674,17 +4785,9 @@ async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed()
                 slice(
                     "blocked",
                     agy.id(),
-                    json!({
-                        "kind": "ad",
-                        "completion": "human_approval",
-                        "dependsOn": ["follow"]
-                    })
+                    json!({ "completion": "human_approval", "dependsOn": ["follow"] })
                 ),
-                slice(
-                    "follow",
-                    "codex",
-                    json!({ "kind": "ad", "completion": "human_approval" })
-                ),
+                slice("follow", "codex", json!({ "completion": "human_approval" })),
             ]),
         )
         .await;
@@ -4841,17 +4944,17 @@ async fn existing_session_provider_loss_refuses_resume_and_preserves_pending_del
                 slice(
                     "failed",
                     "claude",
-                    json!({ "kind": "ad", "completion": "human_approval" })
+                    json!({ "completion": "human_approval" })
                 ),
                 slice(
                     "interrupted",
                     "claude",
-                    json!({ "kind": "ad", "completion": "human_approval" })
+                    json!({ "completion": "human_approval" })
                 ),
                 slice(
                     "queued",
                     "claude",
-                    json!({ "kind": "ad", "completion": "human_approval" })
+                    json!({ "completion": "human_approval" })
                 ),
             ]),
         )
@@ -5060,7 +5163,7 @@ async fn mixed_checks_and_unsupported_human_plan_starts_nothing() {
                 slice(
                     "blocked",
                     unsupported.id(),
-                    json!({ "kind": "ad", "completion": "human_approval" })
+                    json!({ "completion": "human_approval" })
                 ),
             ]),
         )
@@ -5093,11 +5196,7 @@ async fn blocked_run_cannot_be_resumed() {
                         "acceptanceCommand": "cargo test"
                     })
                 ),
-                slice(
-                    "note",
-                    "claude",
-                    json!({ "kind": "ad", "completion": "human_approval" })
-                ),
+                slice("note", "claude", json!({ "completion": "human_approval" })),
             ]),
         )
         .await;
@@ -6151,6 +6250,12 @@ async fn task_changes_wake_their_pm_once_and_a_restart_gathers_the_missed_ones()
     fx.rule("오래 걸리는 일", json!([{ "hold": "pm" }]));
     fx.say(&desk.pm, "오래 걸리는 일").await;
     fx.held("pm").await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "continueAfterRestart": false } })),
+    )
+    .await;
     fx.restart().await;
     fx.gather_for(Duration::from_millis(300));
     fx.until_status(&desk, &[("cut", "paused", Some("server_restarted"))])

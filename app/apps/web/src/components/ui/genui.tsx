@@ -1294,7 +1294,6 @@ function GenUiProgressGroupRenderer({
                 seed={`${agentName}:${item.id}`}
                 size={20}
                 ground="s1"
-                showPip={false}
                 state={done ? "READY_TO_MERGE" : "WORKING"}
               />
             </span>

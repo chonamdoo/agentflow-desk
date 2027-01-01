@@ -1120,9 +1120,10 @@ async fn https_streamable_http_mcp_probe_succeeds_over_tls_and_enforces_safety()
     let history_path = root.join("https-requests.json");
     let server_script = root.join("https_mcp_fixture.py");
     let py_code = format!(
-        r#"import http.server, json, ssl, sys
+        r#"import http.server, json, queue, ssl, sys
 from pathlib import Path
 
+replies = queue.Queue()
 history = []
 hist_path = Path({hist:?})
 catalog_bytes = Path({cat_path:?}).read_bytes()
@@ -1142,9 +1143,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "/catalog.json")
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif self.path == "/sse":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"event: endpoint\ndata: /messages\n\n")
+            for _ in range(2):
+                self.wfile.write(b"data: " + replies.get(timeout=10) + b"\n\n")
         else:
             self.send_response(404)
             self.end_headers()
+    def reply(self, body, *headers):
+        over_sse = self.path == "/messages"
+        self.send_response(202 if over_sse else 200)
+        self.send_header("Content-Type", "application/json")
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(0 if over_sse else len(body)))
+        self.end_headers()
+        if over_sse:
+            replies.put(body)
+        else:
+            self.wfile.write(body)
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
@@ -1175,12 +1195,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "serverInfo": {{"name": "tls-remote-mcp", "version": "2.1.0"}}
                 }}
             }}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Mcp-Session-Id", "tls-sess-100")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.reply(body, ("Mcp-Session-Id", "tls-sess-100"))
         elif method == "tools/list":
             body = json.dumps({{
                 "jsonrpc": "2.0",
@@ -1192,16 +1207,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     ]
                 }}
             }}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.reply(body)
         else:
             self.send_response(400)
             self.end_headers()
 
-srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(certfile={cert:?}, keyfile={key:?})
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
@@ -1387,7 +1398,7 @@ srv.serve_forever()
         "/api/mcp-marketplace/preview-test",
         Some(json!({
             "confirmedByOwner": true,
-            "spec": { "type": "sse", "url": https_url },
+            "spec": { "type": "sse", "url": format!("https://127.0.0.1:{https_port}/sse") },
             "secrets": { "Authorization": "synthetic-https-token-987654" }
         })),
     )

@@ -102,6 +102,7 @@ import { FailoverTimelineLine } from "./failover-timeline-line";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
+import { RestartResume } from "./restart-resume";
 import { SessionSecretRequests } from "./session-secret-requests";
 import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
@@ -1208,6 +1209,9 @@ export function ThreadView({
             <QueuedMessages session={session} running={running} />
             <div className="nara-foot-wrap shrink-0 pt-4 pb-2">
               {aboveComposer}
+              {!archived && !sessionArchived && (
+                <RestartResume session={session} running={running} />
+              )}
               <LiveActivityPill
                 devicesCount={liveSurfaces.surfaces.length}
                 activeDeviceName={liveSurfaces.chipSurface?.displayName}

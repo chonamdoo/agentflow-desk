@@ -149,7 +149,8 @@ export function BotMentionPopup({
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <BotCharacter
-                  seed={`${candidate.botId}:${candidate.displayName}`}
+                  seed={candidate.avatarKey}
+                  fallbackKey={candidate.botId}
                   state="IDLE"
                   size={22}
                   ground={isActive ? "s2" : "s3"}

@@ -214,6 +214,22 @@ impl DeskDb {
             .pause_pm_work_task(task_id, crate::limit_resume::end_limit_resume_on_conn)
     }
 
+    pub fn record_pm_work_stop(
+        &self,
+        parents: &[String],
+        task_ids: &[String],
+    ) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).record_pm_work_stop(
+            parents,
+            task_ids,
+            crate::limit_resume::end_limit_resume_on_conn,
+        )
+    }
+
+    pub fn take_back_pm_stop(&self, turn_ids: &[String]) -> Result<(), DbError> {
+        SessionsDb(&self.handle).take_back_pm_stop(turn_ids)
+    }
+
     pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {
         SessionsDb(&self.handle).check_pm_work_task_resumable(task_id)
     }

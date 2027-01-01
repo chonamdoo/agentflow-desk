@@ -29,6 +29,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
             super::sv(&[
                 "id:settings-pr-feedback-row",
                 "PR 검사 실패 · 리뷰 자동 전달",
+                "id:settings-continue-after-restart-row",
+                "서버가 다시 켜지면 하던 일 이어 하기",
                 "기억과 스킬 자동 사용",
                 "개인정보 · 사용 통계",
                 "기기별 권한",
@@ -264,7 +266,10 @@ fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities)
         let mut pane = SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
         pane.set_capabilities(Some(caps), cx);
         pane.sync_from_snapshot(
-            &json!({ "appearance": { "language": "ko" } }),
+            &json!({
+                "appearance": { "language": "ko" },
+                "sessions": { "continueAfterRestart": true }
+            }),
             &[],
             &projects,
             None,

@@ -89,14 +89,7 @@ impl DeskDb {
         active: bool,
     ) -> Result<serde_json::Value, crate::DbError> {
         DeliveryDb(&self.handle).set_project_kill_switch(project_id, active, |tx, pid, now| {
-            crate::completion_checks::record_stop_for_project_on_conn(
-                tx,
-                pid,
-                crate::completion_checks::STOP_PROJECT_PAUSED,
-                Some(crate::completion_checks::STOP_PROJECT_PAUSED),
-                now,
-            )?;
-            Ok(())
+            crate::restart_continue::stop_work_of_paused_project_on_conn(tx, pid, now)
         })
     }
 
@@ -123,14 +116,7 @@ impl DeskDb {
             drain_limit_min,
             now_ts,
             |tx, pid, now| {
-                crate::completion_checks::record_stop_for_project_on_conn(
-                    tx,
-                    pid,
-                    crate::completion_checks::STOP_PROJECT_PAUSED,
-                    Some(crate::completion_checks::STOP_PROJECT_PAUSED),
-                    now,
-                )?;
-                Ok(())
+                crate::restart_continue::stop_work_of_paused_project_on_conn(tx, pid, now)
             },
         )
     }
@@ -144,14 +130,7 @@ impl DeskDb {
             project_id,
             now_ts,
             |tx, pid, now| {
-                crate::completion_checks::record_stop_for_project_on_conn(
-                    tx,
-                    pid,
-                    crate::completion_checks::STOP_PROJECT_PAUSED,
-                    Some(crate::completion_checks::STOP_PROJECT_PAUSED),
-                    now,
-                )?;
-                Ok(())
+                crate::restart_continue::stop_work_of_paused_project_on_conn(tx, pid, now)
             },
         )
     }

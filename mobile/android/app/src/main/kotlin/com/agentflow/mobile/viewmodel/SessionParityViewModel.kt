@@ -734,6 +734,10 @@ internal fun settledToolApprovalNotice(approval: SessionToolApproval, maybeMine:
     val tool = approval.toolName
     return when {
         approval.status == "expired" && approval.decisionReason == "expired" -> "답할 시간이 지나 $tool 요청이 자동으로 거절됐어요."
+        approval.status == "expired" && approval.decisionReason == "provider_timeout" ->
+            "기다리는 시간이 지나 CLI가 $tool 요청을 취소했어요."
+        approval.status == "expired" && approval.decisionReason == "tool_ended" ->
+            "도구가 먼저 끝나 $tool 요청에 답할 필요가 없어졌어요."
         approval.status == "expired" -> "작업이 멈춰 $tool 요청이 취소됐어요."
         maybeMine && approval.decision == "approve" -> "$tool 요청이 승인으로 처리됐어요."
         maybeMine -> "$tool 요청이 거절로 처리됐어요."

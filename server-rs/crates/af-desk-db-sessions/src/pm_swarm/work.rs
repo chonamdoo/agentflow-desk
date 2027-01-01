@@ -7,6 +7,7 @@ use crate::session_read::get_session_on_conn;
 use af_desk_db_core::LimitResumeReason;
 use af_desk_db_core::UsageInitiatorKind;
 use af_desk_db_core::append_event_on_conn;
+use af_desk_db_core::models::TURN_STOP_REASON_USER_STOP;
 
 pub const WORK_REQUEST_PREFIX: &str = "wreq-";
 pub const WORK_SESSION_PURPOSE: &str = "work_task";
@@ -394,6 +395,13 @@ fn attach_session_facts(conn: &Connection, task: &mut PmWorkTask) -> Result<(), 
         )
         .optional()?;
     Ok(())
+}
+
+pub fn pm_work_task_for_session_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<PmWorkTask>, DbError> {
+    load_work_task(conn, "session_id", session_id)
 }
 
 fn load_work_task(
@@ -2701,6 +2709,62 @@ impl SessionsDb<'_> {
                 end_limit_resume(conn, session_id, LimitResumeReason::Stopped)?;
             }
             require_work_task(conn, task_id)
+        })
+    }
+
+    pub fn record_pm_work_stop(
+        &self,
+        parents: &[String],
+        task_ids: &[String],
+        end_limit_resume: fn(&Connection, &str, LimitResumeReason) -> Result<(), DbError>,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_write_tx(|conn| {
+            let now = now_iso();
+            let mut stop_running = conn.prepare(
+                "UPDATE turns SET stop_reason = ?2 \
+                 WHERE session_id = ?1 AND status IN ('running', 'starting') \
+                   AND (stop_reason IS NULL OR stop_reason <> ?2) RETURNING id",
+            )?;
+            let mut stop = |session_id: &str| {
+                stop_running
+                    .query_map(params![session_id, TURN_STOP_REASON_USER_STOP], |r| {
+                        r.get(0)
+                    })?
+                    .collect::<Result<Vec<String>, _>>()
+            };
+            let mut parent_turns = Vec::new();
+            for parent in parents {
+                parent_turns.extend(stop(parent)?);
+            }
+            for task_id in task_ids {
+                let task = require_work_task(conn, task_id)?;
+                let waits_for_desk =
+                    task.runs_in_session() || task.slice.state == SliceState::Approved;
+                if !waits_for_desk || ensure_unfinished(&task).is_err() {
+                    continue;
+                }
+                if !task.is_paused_by_user() {
+                    mark_paused(conn, task_id, &now, PAUSED_BY_USER)?;
+                }
+                if let Some(session_id) = &task.session_id {
+                    end_limit_resume(conn, session_id, LimitResumeReason::Stopped)?;
+                    stop(session_id)?;
+                }
+            }
+            Ok(parent_turns)
+        })
+    }
+
+    pub fn take_back_pm_stop(&self, turn_ids: &[String]) -> Result<(), DbError> {
+        self.with_write_tx(|conn| {
+            for turn_id in turn_ids {
+                conn.execute(
+                    "UPDATE turns SET stop_reason = NULL \
+                     WHERE id = ?1 AND stop_reason = ?2 AND status IN ('running', 'starting')",
+                    params![turn_id, TURN_STOP_REASON_USER_STOP],
+                )?;
+            }
+            Ok(())
         })
     }
 

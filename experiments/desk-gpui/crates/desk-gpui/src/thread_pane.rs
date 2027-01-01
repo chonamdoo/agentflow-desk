@@ -5716,6 +5716,16 @@ impl ThreadPane {
         }
     }
 
+    pub fn keep_resumable_session(
+        &mut self,
+        entry: ResumableSessionEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recovery.keep_for_open_chat(entry) {
+            cx.notify();
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn resumable_session_id(&self) -> Option<&str> {
         self.recovery
@@ -17554,6 +17564,7 @@ impl Render for ThreadPane {
             if !approval_cards.is_empty() && !pending_collapsed {
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
                 let pending_total = approval_cards.len();
+                let now_ms = chrono::Utc::now().timestamp_millis();
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S3U));
                 for (ix, card_state) in approval_cards.into_iter().enumerate() {
                     let item = card_state.item.clone();
@@ -17696,8 +17707,15 @@ impl Render for ThreadPane {
                         crate::ui_components::nara::NaraAskCard {
                             question: format!("승인 필요 · {}", item.title),
                             body: String::new(),
-                            progress: (pending_total > 1)
-                                .then(|| format!("{}/{pending_total}", ix + 1)),
+                            progress: [
+                                card_state.expires_at.as_deref().and_then(|at| {
+                                    session_tool_approvals::time_left_ko(at, now_ms)
+                                }),
+                                (pending_total > 1).then(|| format!("{}/{pending_total}", ix + 1)),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|left, order| format!("{left} · {order}")),
                             primary_label: String::new(),
                             secondary_label: String::new(),
                             state: if can_approve || can_reject {
@@ -23346,9 +23364,30 @@ struct ThreadRecoveryState {
     resuming: bool,
     timer: Option<HoverPausableTimer>,
     dismissed: std::collections::VecDeque<(String, String)>,
+    timed_out: std::collections::VecDeque<(String, String)>,
 }
 
 impl ThreadRecoveryState {
+    fn keep_for_open_chat(&mut self, entry: ResumableSessionEntry) -> bool {
+        if is_recovery_session_dismissed(&self.dismissed, &entry.id, &entry.updated_at) {
+            return self.clear_active();
+        }
+        self.timer = None;
+        if self.resumable_session.as_ref() == Some(&entry) {
+            return false;
+        }
+        self.resuming = false;
+        self.resumable_session = Some(entry);
+        true
+    }
+
+    fn time_out(&mut self) {
+        if let Some(entry) = self.resumable_session.take() {
+            record_dismissed_recovery_session(&mut self.timed_out, entry.id, entry.updated_at);
+        }
+        self.clear_active();
+    }
+
     fn clear_active(&mut self) -> bool {
         let changed = self.resumable_session.is_some() || self.timer.is_some() || self.resuming;
         self.resumable_session = None;
@@ -23375,7 +23414,10 @@ impl ThreadRecoveryState {
             return self.clear_active();
         };
 
-        if is_recovery_session_dismissed(&self.dismissed, &incoming.id, &incoming.updated_at) {
+        if [&self.dismissed, &self.timed_out]
+            .into_iter()
+            .any(|hidden| is_recovery_session_dismissed(hidden, &incoming.id, &incoming.updated_at))
+        {
             return self.clear_active();
         }
 
@@ -23384,7 +23426,7 @@ impl ThreadRecoveryState {
             && current.updated_at == incoming.updated_at
         {
             if self.timer.as_ref().is_some_and(|t| t.is_expired(now_ms)) {
-                self.dismiss();
+                self.time_out();
                 return true;
             }
             if self.timer.is_none() {
@@ -23417,7 +23459,7 @@ impl ThreadRecoveryState {
         };
         timer.advance(now_ms);
         if timer.is_expired(now_ms) {
-            self.dismiss();
+            self.time_out();
             return true;
         }
         false
@@ -28290,9 +28332,12 @@ mod tests {
         assert!(state.resumable_session.is_none());
         assert!(!state.resuming);
 
-        assert!(!state.set_resumable_session(Some(s1_t1), 22_000));
+        assert!(!state.set_resumable_session(Some(s1_t1.clone()), 22_000));
         assert!(state.resumable_session.is_none());
-        assert!(state.set_resumable_session(Some(s1_t2.clone()), 23_000));
+        assert!(state.keep_for_open_chat(s1_t1.clone()));
+        assert!(!state.tick_timer(99_000));
+        assert_eq!(state.resumable_session.as_ref(), Some(&s1_t1));
+        assert!(state.set_resumable_session(Some(s1_t2.clone()), 100_000));
         assert_eq!(state.resumable_session.as_ref(), Some(&s1_t2));
     }
 

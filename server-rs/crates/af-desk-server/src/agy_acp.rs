@@ -17,7 +17,7 @@ use futures_util::stream::FuturesUnordered;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::agy_account::{
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, AgyAccountIdentity, AgyAcpConnectionBinding,
@@ -52,7 +52,9 @@ use crate::providers::{
     OrchestrationTransport, ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment,
     SkillMcpAttachment, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
 };
-use crate::tool_approvals::{LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext};
+use crate::tool_approvals::{
+    CliPatience, LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext,
+};
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
 pub const AGY_ACP_ARGS: [&str; 3] = ["acp", "--stdio", "--process-per-session"];
@@ -2089,6 +2091,12 @@ struct SettledApproval {
     verdict: ToolApprovalVerdict,
 }
 
+struct WaitingToolCall {
+    request_id: Value,
+    tool_call_id: String,
+    gave_up: oneshot::Sender<()>,
+}
+
 type ApprovalWait = Pin<Box<dyn Future<Output = SettledApproval> + Send>>;
 
 fn wait_for_approval(
@@ -2096,13 +2104,14 @@ fn wait_for_approval(
     request_id: Value,
     params: Value,
     stop: watch::Receiver<bool>,
+    patience: CliPatience,
 ) -> ApprovalWait {
     Box::pin(async move {
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
         let (approval_request_id, tool_name, acp_kind, tool_input) =
             extract_acp_tool_approval_fields(&request_id, tool_call);
         let verdict = ctx
-            .request_approval(
+            .request_approval_while_cli_waits(
                 LiveToolApprovalInput {
                     request_id: &approval_request_id,
                     tool_name: &tool_name,
@@ -2110,6 +2119,7 @@ fn wait_for_approval(
                     tool_input: &tool_input,
                 },
                 Some(stop),
+                Some(patience),
             )
             .await;
         SettledApproval {
@@ -2118,6 +2128,19 @@ fn wait_for_approval(
             verdict,
         }
     })
+}
+
+fn approval_tool_call_id(params: &Value) -> &str {
+    params
+        .pointer("/toolCall/toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn is_teammate_tool_call(tool_call_id: &str) -> bool {
+    tool_call_id
+        .split_once(':')
+        .is_some_and(|(conversation, _)| uuid::Uuid::parse_str(conversation).is_ok())
 }
 
 struct TurnState<F> {
@@ -2140,6 +2163,7 @@ struct TurnState<F> {
     last_permission_denied_by_user: bool,
     permission_rpcs: Vec<(Value, PermissionRpcState)>,
     waiting_approvals: FuturesUnordered<ApprovalWait>,
+    waiting_tool_calls: Vec<WaitingToolCall>,
     approval_stop: watch::Sender<bool>,
     skill_mcp: Option<SkillMcpAttachment>,
     external_mcp: Option<ExternalMcpAttachment>,
@@ -2211,6 +2235,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             last_permission_denied_by_user: false,
             permission_rpcs: Vec::new(),
             waiting_approvals: FuturesUnordered::new(),
+            waiting_tool_calls: Vec::new(),
             approval_stop: watch::Sender::new(false),
             skill_mcp: None,
             external_mcp: None,
@@ -2901,11 +2926,23 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             } else if let Some(ctx) = &self.tool_approval
                 && self.waiting_approvals.len() < MAX_WAITING_APPROVALS
             {
+                let tool_call_id = approval_tool_call_id(params);
+                let limit = SupportedProvider::from_id(&ctx.provider)
+                    .ok()
+                    .and_then(SupportedProvider::teammate_approval_limit)
+                    .filter(|_| is_teammate_tool_call(tool_call_id));
+                let (gave_up_tx, gave_up) = oneshot::channel();
+                self.waiting_tool_calls.push(WaitingToolCall {
+                    request_id: request_id.clone(),
+                    tool_call_id: tool_call_id.to_string(),
+                    gave_up: gave_up_tx,
+                });
                 self.waiting_approvals.push(wait_for_approval(
                     ctx.clone(),
                     request_id.clone(),
                     params.clone(),
                     self.approval_stop.subscribe(),
+                    CliPatience { limit, gave_up },
                 ));
                 return None;
             } else {
@@ -2918,6 +2955,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
 
     fn settle_approval(&mut self, settled: &SettledApproval) -> String {
         let params = &settled.params;
+        self.waiting_tool_calls
+            .retain(|waiting| waiting.request_id != settled.request_id);
         let outcome = match settled.verdict {
             ToolApprovalVerdict::Allow => select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE),
             ToolApprovalVerdict::DeniedByUser { .. } | ToolApprovalVerdict::Deny { .. } => {
@@ -3022,6 +3061,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             todos.observe(update);
         }
         self.observe_tool_call(update, suppress_replay);
+        if !suppress_replay {
+            self.close_approval_the_cli_gave_up(update);
+        }
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update" | "config_option_update") => {
                 self.sync_setup(update);
@@ -3052,6 +3094,21 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn close_approval_the_cli_gave_up(&mut self, update: &Value) {
+        let text = |key: &str| update.get(key).and_then(Value::as_str);
+        if text("sessionUpdate") == Some("tool_call_update")
+            && matches!(text("status"), Some("completed" | "failed"))
+            && let Some(tool_call_id) = text("toolCallId")
+        {
+            for ended in self
+                .waiting_tool_calls
+                .extract_if(.., |waiting| waiting.tool_call_id == tool_call_id)
+            {
+                let _ = ended.gave_up.send(());
+            }
         }
     }
 

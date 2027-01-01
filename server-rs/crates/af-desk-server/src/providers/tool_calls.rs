@@ -334,6 +334,17 @@ pub(super) fn describe_named_tool(name: &str, input: &Value) -> (String, ToolAct
     }
 }
 
+pub(super) fn named_tool_approval_kind(name: &str, input: &Value) -> &'static str {
+    match describe_named_tool(name, input).1 {
+        ToolAction::Command { .. } => "execute",
+        ToolAction::FileEdit { .. } => "edit",
+        ToolAction::FileRead { .. } => "read",
+        ToolAction::Search { .. } => "search",
+        ToolAction::Web { .. } => "fetch",
+        ToolAction::Mcp { .. } | ToolAction::Browser { .. } | ToolAction::Other => "other",
+    }
+}
+
 pub(super) fn without_shell_wrapper(command: &str) -> &str {
     let Some((shell, options)) = command.split_once(' ') else {
         return command;
@@ -439,6 +450,14 @@ mod tests {
             describe_named_tool("Write", &json!({ "file_path": "/w/new.txt" })).0,
             "Write new.txt"
         );
+        for (name, kind) in [
+            ("Write", "edit"),
+            ("Bash", "execute"),
+            ("mcp__fs__write_file", "other"),
+            ("never_seen_before", "other"),
+        ] {
+            assert_eq!(named_tool_approval_kind(name, &json!({})), kind);
+        }
         assert_eq!(describe_named_tool("Edit", &json!({})).0, "Edit");
     }
 
