@@ -16,5 +16,8 @@ rustix = { workspace = true, features = ["std", "fs", "process"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+af-sandbox.workspace = true
+
 [dev-dependencies]
 af-sandbox.workspace = true

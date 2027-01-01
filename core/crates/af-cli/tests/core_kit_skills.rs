@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
-const CORE_KIT_17: [&str; 17] = [
+const CORE_KIT_15: [&str; 15] = [
     "app-shell-error-contract",
     "clean-architecture-core",
     "code-generation-discipline",
@@ -20,17 +20,15 @@ const CORE_KIT_17: [&str; 17] = [
     "ddd-architecture",
     "diagnosing-bugs",
     "domain-modeling",
-    "grilling",
     "ideation-partner",
     "qa",
     "resolving-merge-conflicts",
     "security-audit",
-    "solid-architecture-review",
     "tdd",
     "to-prd",
 ];
 
-const CODING_13: [&str; 13] = [
+const CODING_12: [&str; 12] = [
     "app-shell-error-contract",
     "clean-architecture-core",
     "code-generation-discipline",
@@ -42,7 +40,6 @@ const CODING_13: [&str; 13] = [
     "qa",
     "resolving-merge-conflicts",
     "security-audit",
-    "solid-architecture-review",
     "tdd",
 ];
 
@@ -234,10 +231,10 @@ fn post_read_event(ws: &Path, path: &Path, session: &str) -> Value {
 }
 
 #[test]
-fn all_17_embedded_core_kit_skills_pass_skill_check_and_install_index() {
+fn all_15_embedded_core_kit_skills_pass_skill_check_and_install_index() {
     let f = Fixture::new();
 
-    // `af install` index must include agent-flow + all 17 Core-Kit skills with 0 conflicts,
+    // `af install` index must include agent-flow + all 15 Core-Kit skills with 0 conflicts,
     // and must NOT treat `assets/skills/UPSTREAM.md` as a skill directory.
     let index: Value =
         serde_json::from_slice(&fs::read(f.repo.join(".agent-flow/skills/index.json")).unwrap())
@@ -251,11 +248,11 @@ fn all_17_embedded_core_kit_skills_pass_skill_check_and_install_index() {
         .collect();
     assert!(names.contains(&"agent-flow"), "{names:?}");
     assert!(!names.contains(&"UPSTREAM.md"), "{names:?}");
-    for skill in CORE_KIT_17 {
+    for skill in CORE_KIT_15 {
         assert!(names.contains(&skill), "missing kit skill {skill}");
     }
 
-    // Verify `ideation-partner` is inline (<= 4096 B) with no skip_when, and all 13 coding
+    // Verify `ideation-partner` is inline (<= 4096 B) with no skip_when, and all 12 coding
     // skills carry skip_when.mode = [doc, general].
     let ideation_body = af_install::asset_bytes("skills/ideation-partner/SKILL.md").unwrap();
     assert!(
@@ -270,7 +267,7 @@ fn all_17_embedded_core_kit_skills_pass_skill_check_and_install_index() {
     .unwrap()
     .to_json();
     assert!(ideation_manifest["skip_when"].is_null());
-    for skill in CODING_13 {
+    for skill in CODING_12 {
         let m = af_decl::yaml::load(
             af_install::asset_bytes(&format!("skills/{skill}/manifest.yaml")).unwrap(),
             "manifest.yaml",
@@ -285,13 +282,13 @@ fn all_17_embedded_core_kit_skills_pass_skill_check_and_install_index() {
         );
     }
 
-    // Declare and attach all 17 embedded Core-Kit skills across nodes in team.yaml.
+    // Declare and attach all 15 embedded Core-Kit skills across nodes in team.yaml.
     let mut team = String::from("schema: 1\nskills:\n");
-    for skill in CORE_KIT_17 {
+    for skill in CORE_KIT_15 {
         team.push_str(&format!("  - {{ name: {skill}, source: kit }}\n"));
     }
     team.push_str(
-        "attach:\n  core-stage1@1:\n    plan: [ideation-partner, grilling, domain-modeling, to-prd, codebase-design, ddd-architecture]\n    work: [code-generation-discipline, tdd, comment-authoring-discipline, clean-architecture-core, app-shell-error-contract, diagnosing-bugs, resolving-merge-conflicts]\n    review: [code-review, solid-architecture-review, security-audit, qa]\n",
+        "attach:\n  core-stage1@1:\n    plan: [ideation-partner, domain-modeling, to-prd, codebase-design, ddd-architecture]\n    work: [code-generation-discipline, tdd, comment-authoring-discipline, clean-architecture-core, app-shell-error-contract, diagnosing-bugs, resolving-merge-conflicts]\n    review: [code-review, security-audit, qa]\n",
     );
     fs::write(f.repo.join(".agent-flow/team.yaml"), team).unwrap();
 

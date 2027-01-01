@@ -3,9 +3,8 @@ schema: 1
 architecture: none
 skills:
   - {name: ideation-partner, source: kit}
-  - {name: grilling, source: kit}
   - {name: domain-modeling, source: kit}
   - {name: to-prd, source: kit}
 attach:
   doc-stage1@1:
-    work: [ideation-partner, grilling, domain-modeling, to-prd]
+    work: [ideation-partner, domain-modeling, to-prd]

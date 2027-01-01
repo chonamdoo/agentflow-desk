@@ -224,7 +224,7 @@ def test_skill_metadata_parser_is_defined_once(repo: Path):
 
 
 def test_entry_skill_writes_the_spec_in_a_conversation_before_any_run(repo: Path):
-    """원장 해당 없음 — 설계 §11 C0(2026-10-29 spec-entry D′; 원본 mattpocock/skills grilling): 사실은 직접 찾고 결정만 추천 답과 함께 라운드로 묻고, 무응답·'그냥 진행'은 `## Assumptions`에 출처와 기록, 열린 질문은 항목이 아니며, 확인 뒤 `af start --flow … --spec`(자동 조립 이후 `--composition`은 스킬이 아니라 제어기 계약이다)."""
+    """원장 해당 없음 — 설계 §11 C0(2026-10-29 spec-entry D′; 원본은 설계 §11에 적은 mattpocock/skills 문서): 사실은 직접 찾고 결정만 추천 답과 함께 라운드로 묻고, 무응답·'그냥 진행'은 `## Assumptions`에 출처와 기록, 열린 질문은 항목이 아니며, 확인 뒤 `af start --flow … --spec`(자동 조립 이후 `--composition`은 스킬이 아니라 제어기 계약이다)."""
     rules = _rules(repo)
     section = rules[rules.index("**C0"):rules.index("**C1")]
     assert re.search(r"never ask for a fact you can look up", section, re.I)

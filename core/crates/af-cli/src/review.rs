@@ -2990,6 +2990,89 @@ mod k4_review_post_r3_tests {
     }
 
     #[test]
+    fn reviewer_argv_prefers_profile_model_and_effort_over_start_exec_args() {
+        let req = crate::control::StartRequested {
+            request_id: "0194b8c0-1234-7000-8000-000000000001".to_owned(),
+            origin: "card:demo".to_owned(),
+            run: "0194b8c0-1234-7000-8000-000000000002".to_owned(),
+            title: None,
+            provider: Some("claude".to_owned()),
+            host: None,
+            start_args: None,
+            reuse_checkout: None,
+            scope_root: None,
+            scope_delegated: None,
+            exec_args: Some(vec![
+                "--model".to_owned(),
+                "claude-sonnet-5-5".to_owned(),
+                "--effort".to_owned(),
+                "medium".to_owned(),
+                "--permission-mode".to_owned(),
+                "acceptEdits".to_owned(),
+            ]),
+            by: "human".to_owned(),
+        };
+
+        let profile_explicit = Reviewer {
+            provider: "claude".to_owned(),
+            model: Some("claude-opus-5-5".to_owned()),
+            effort: Some("high".to_owned()),
+        };
+        let explicit_argv = launch::argv_with_exec_args(
+            &profile_explicit,
+            "/c",
+            "/p",
+            "/s",
+            reviewer_exec_args(Some(&req), &profile_explicit.provider),
+        );
+        let m_idx = explicit_argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(explicit_argv[m_idx + 1], "claude-opus-5-5");
+        let e_idx = explicit_argv.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(explicit_argv[e_idx + 1], "high");
+        assert!(!explicit_argv.iter().any(|a| a == "claude-sonnet-5-5"));
+        assert!(!explicit_argv.iter().any(|a| a == "medium"));
+        assert!(!explicit_argv.iter().any(|a| a == "acceptEdits"));
+
+        let profile_model_only = Reviewer {
+            provider: "claude".to_owned(),
+            model: Some("claude-opus-5-5".to_owned()),
+            effort: None,
+        };
+        let model_only_argv = launch::argv_with_exec_args(
+            &profile_model_only,
+            "/c",
+            "/p",
+            "/s",
+            reviewer_exec_args(Some(&req), &profile_model_only.provider),
+        );
+        let mo_m = model_only_argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(model_only_argv[mo_m + 1], "claude-opus-5-5");
+        let mo_e = model_only_argv
+            .iter()
+            .position(|a| a == "--effort")
+            .unwrap();
+        assert_eq!(model_only_argv[mo_e + 1], "medium");
+        assert!(!model_only_argv.iter().any(|a| a == "claude-sonnet-5-5"));
+
+        let profile_unset = Reviewer {
+            provider: "claude".to_owned(),
+            model: None,
+            effort: None,
+        };
+        let unset_argv = launch::argv_with_exec_args(
+            &profile_unset,
+            "/c",
+            "/p",
+            "/s",
+            reviewer_exec_args(Some(&req), &profile_unset.provider),
+        );
+        let u_m = unset_argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(unset_argv[u_m + 1], "claude-sonnet-5-5");
+        let u_e = unset_argv.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(unset_argv[u_e + 1], "medium");
+    }
+
+    #[test]
     fn evaluate_review_output_enforces_coverage_contradiction_and_grounding() {
         let diff = "\
 diff --git a/src/lib.rs b/src/lib.rs
