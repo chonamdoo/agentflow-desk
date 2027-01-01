@@ -5801,7 +5801,39 @@ where
     if let Some(profile) = &profile {
         command.env("HOME", profile);
     }
-    if sandbox_session.is_none() && needs_server_review_home(request.plan.permission_policy) {
+    let _ephemeral_private_store_guard =
+        if sandbox_session.is_none() && request.plan.private_store && profile.is_none() {
+            let guard = crate::providers::agy_sandbox_profile::SandboxLeaderTmpGuard::create()
+                .map_err(|err| {
+                    CliTurnError::new(
+                        crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        err.to_string(),
+                    )
+                })?;
+            let settings = needs_server_review_home(request.plan.permission_policy).then(|| {
+                sandbox_data_dir
+                    .map(|data_dir| review_settings(&review_login_dirs(data_dir, None)))
+                    .unwrap_or_else(|| json!({ "toolPermission": "request-review" }))
+            });
+            let ephemeral_dir = crate::agy_account::prepare_private_gemini_dir(
+                &guard.path().join(REVIEW_HOME_DIR),
+                settings.as_ref(),
+            )
+            .map_err(|err| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    format!("Antigravity 임시 전용 폴더를 준비하지 못했습니다: {err}"),
+                )
+            })?;
+            command.args(crate::agy_account::private_gemini_dir_args(&ephemeral_dir));
+            Some(guard)
+        } else {
+            None
+        };
+    if sandbox_session.is_none()
+        && _ephemeral_private_store_guard.is_none()
+        && needs_server_review_home(request.plan.permission_policy)
+    {
         let review_home = request
             .sandbox_host
             .and_then(|host| host.data_dir.as_deref())

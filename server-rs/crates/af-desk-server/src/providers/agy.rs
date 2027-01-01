@@ -166,9 +166,6 @@ fn turn_off_agy_cli_memory(transport: &mut TurnTransport) -> Result<(), super::P
     let TurnTransport::AcpSession { plan, .. } = transport else {
         return Err(super::cli_memory_not_off());
     };
-    if !super::is_read_only_or_unattended_permission(plan.tool_profile, plan.permission_policy) {
-        return Err(super::cli_memory_not_off());
-    }
     if plan.resume_session_id.is_some() {
         let Some(fallback) = plan.fallback_prompt.take() else {
             return Err(super::cli_memory_not_off());
