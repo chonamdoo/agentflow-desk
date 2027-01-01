@@ -12,11 +12,13 @@ import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.domain.mvi.RoomMemberEdit
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.mvi.isConnectivityErrorMessage
 import com.agentflow.mobile.domain.repository.AccessForbiddenException
+import com.agentflow.mobile.domain.repository.RoomEditConflict
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
@@ -604,44 +606,53 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
-    fun updateRoom(
-        name: String? = null,
-        botIds: List<String>? = null,
-        mode: String? = null,
-    ) {
+    fun updateRoom(edit: RoomMemberEdit) {
         val current = mutableState.value
-        val roomId = current.roomId ?: current.room?.roomId ?: return
+        val roomId = edit.roomId
+        if (current.roomId != roomId || current.room?.roomId != roomId) return
         if (roomId in current.updatingRoomIds || current.isUpdating) return
+        if (edit.expectedTurnSeq != current.room?.turnSeq || edit.expectedTurnSeq == current.conflictingTurnSeq) {
+            mutableState.value = RoomThreadReducer.updateFailed(
+                current,
+                RoomEditConflict().message.orEmpty(),
+                conflictingTurnSeq = edit.expectedTurnSeq,
+            )
+            return
+        }
+        val botIds = edit.botIds
         if (botIds != null && botIds.distinct().size < 2) {
             messageChannel.trySend("그룹 대화는 2명 이상의 봇이 필요합니다")
             return
         }
-        val expectedTurnSeq = current.room?.turnSeq
+        val activeConnection = connection
         mutableState.value = RoomThreadReducer.updateStarted(current, roomId = roomId)
         viewModelScope.launch {
             roomRepository.updateRoom(
                 roomId = roomId,
-                name = name,
+                name = edit.name,
                 botIds = botIds,
-                mode = mode,
-                turnSeq = expectedTurnSeq,
+                mode = edit.mode,
+                turnSeq = edit.expectedTurnSeq,
             )
                 .onSuccess { updated ->
+                    if (connection != activeConnection) return@launch
                     mutableState.value = RoomThreadReducer.updateSucceeded(mutableState.value, updated, roomId = roomId)
                     mutatedChannel.trySend(roomId)
                     messageChannel.trySend("그룹 대화 멤버를 업데이트했습니다")
                 }
                 .onFailure { error ->
+                    if (connection != activeConnection) return@launch
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화 설정을 변경하지 못했습니다")
                     mutableState.value = RoomThreadReducer.updateFailed(
                         state = mutableState.value,
                         message = msg,
+                        conflictingTurnSeq = edit.expectedTurnSeq.takeIf { error is RoomEditConflict },
                         roomId = roomId,
                         isConnectionLost = mutableState.value.isConnectionLost || isOfflineError(error, msg),
                     )
                     if (mutableState.value.roomId == roomId) {
                         messageChannel.trySend(msg)
-                        if (msg.contains("다른 기기") || msg.contains("순서가 바뀌")) {
+                        if (error is RoomEditConflict || msg.contains("다른 기기") || msg.contains("순서가 바뀌")) {
                             refresh()
                         }
                     }

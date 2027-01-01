@@ -202,7 +202,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                     onSendMessage = {},
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
-                    onUpdateRoom = { _, _, _ -> },
+                    onUpdateRoom = {},
                     onStopRoom = { vm.stopRoom() },
                     onStopBot = { vm.stopRoom(botId = it) },
                     onRetry = {},

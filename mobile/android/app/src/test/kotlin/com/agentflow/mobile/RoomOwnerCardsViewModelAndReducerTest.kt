@@ -33,6 +33,7 @@ import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.formatRoomDurationBadgeKo
+import com.agentflow.mobile.domain.mvi.RoomMemberEdit
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
@@ -153,7 +154,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             }
             override suspend fun listRooms() = Result.success(listOf(room))
             override suspend fun createRoom(name: String, botIds: List<String>, mode: String, maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) = error("createRoom")
-            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?) = error("updateRoom")
+            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?, turnSeq: Int) = error("updateRoom")
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) = error("submit")
             override suspend fun stopRoom(roomId: String, reason: String?) = error("stopRoom")
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -248,7 +249,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
 
             override suspend fun listRooms() = Result.success(listOf(room))
             override suspend fun createRoom(name: String, botIds: List<String>, mode: String, maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) = error("createRoom")
-            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?) = error("updateRoom")
+            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?, turnSeq: Int) = error("updateRoom")
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) = error("submit")
             override suspend fun stopRoom(roomId: String, reason: String?) = error("stopRoom")
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -339,7 +340,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
 
             override suspend fun listRooms() = Result.success(listOf(room))
             override suspend fun createRoom(name: String, botIds: List<String>, mode: String, maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) = error("createRoom")
-            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?) = error("updateRoom")
+            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?, turnSeq: Int) = error("updateRoom")
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) = error("submit")
             override suspend fun stopRoom(roomId: String, reason: String?) = error("stopRoom")
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -452,6 +453,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(activeRoom)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
                 lastSendMode = submission.sendMode
@@ -733,6 +735,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
                 sentReplyTargets += submission.replyTarget
@@ -921,6 +924,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(roomBig)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) =
                 Result.success(RoomSendResult(room = roomBig))
@@ -1004,6 +1008,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
                 val roomId = context.roomId
@@ -1138,6 +1143,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(roomA)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
                 val roomId = context.roomId
@@ -1372,6 +1378,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> = Result.success(sendGate.await())
             override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
@@ -1450,6 +1457,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
                 Result.success(RoomSendResult(room = room1))
@@ -1551,6 +1559,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.failure(IOException("Failed to connect"))
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
                 Result.success(RoomSendResult(room = room1))
@@ -1571,7 +1580,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         runCurrent()
         assertFalse(vm.state.value.isConnectionLost)
 
-        vm.updateRoom(name = "변경 이름")
+        vm.updateRoom(RoomMemberEdit(room1.roomId, room1.turnSeq, name = "변경 이름"))
         runCurrent()
         assertTrue(vm.state.value.isConnectionLost)
         vm.editInput("업데이트 실패 후 입력")
@@ -1638,6 +1647,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = nextError?.let { Result.failure(it) } ?: Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
                 Result.success(RoomSendResult(room = room1))
@@ -1661,7 +1671,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertFalse(vm.state.value.isConnectionLost)
 
         nextError = IllegalStateException("요청 시간 초과가 발생했습니다")
-        vm.updateRoom(name = "시간 초과 확인")
+        vm.updateRoom(RoomMemberEdit(room1.roomId, room1.turnSeq, name = "시간 초과 확인"))
         runCurrent()
         assertTrue(vm.state.value.isConnectionLost)
 
@@ -1671,7 +1681,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertFalse(vm.state.value.isConnectionLost)
 
         nextError = IllegalStateException("연결 끊김")
-        vm.updateRoom(name = "연결 끊김 확인")
+        vm.updateRoom(RoomMemberEdit(room1.roomId, room1.turnSeq, name = "연결 끊김 확인"))
         runCurrent()
         assertTrue(vm.state.value.isConnectionLost)
 
@@ -1681,7 +1691,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertFalse(vm.state.value.isConnectionLost)
 
         nextError = IllegalStateException("권한이 없습니다")
-        vm.updateRoom(name = "비연결 오류")
+        vm.updateRoom(RoomMemberEdit(room1.roomId, room1.turnSeq, name = "비연결 오류"))
         runCurrent()
         assertFalse(vm.state.value.isConnectionLost)
     }

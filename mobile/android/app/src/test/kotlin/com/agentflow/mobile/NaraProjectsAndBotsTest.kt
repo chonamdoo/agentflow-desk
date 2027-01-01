@@ -518,8 +518,10 @@ class NaraProjectsAndBotsTest {
                     onSendMessage = {},
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
-                    onUpdateRoom = { _, ids, _ ->
-                        assertTrue(ids.orEmpty().contains("b12"))
+                    onUpdateRoom = { edit ->
+                        assertEquals(thread.room!!.roomId, edit.roomId)
+                        assertEquals(thread.room!!.turnSeq, edit.expectedTurnSeq)
+                        assertEquals(thread.room!!.members, edit.botIds)
                         thread = RoomThreadReducer.updateStarted(thread)
                     },
                     onStopRoom = {},
@@ -553,32 +555,49 @@ class NaraProjectsAndBotsTest {
         draft.performTextReplacement("이름 초안")
         submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle { assertTrue(thread.isUpdating) }
+        val updated = room.copy(name = "다른 이름", turnSeq = 2, members = room.members + "b13", memberCount = 13)
         compose.runOnIdle {
             val rejected = RoomThreadReducer.updateFailed(thread, "다른 기기에서 먼저 변경했어요")
-            thread = RoomThreadReducer.loaded(rejected, room.copy(name = "다른 이름", turnSeq = 2))
+            thread = RoomThreadReducer.loaded(rejected, updated)
         }
         compose.runOnIdle { assertEquals("다른 기기에서 먼저 변경했어요", thread.memberSaveError) }
         compose.onNodeWithText("그룹 대화를 저장하지 못했어요").assertExists().assertIsDisplayed()
         compose.onNodeWithText("이름 초안").assertIsDisplayed()
+        submit.assertIsNotEnabled()
+        fun reopen() {
+            compose.onNodeWithContentDescription("닫기").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+            compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+            compose.onNodeWithContentDescription("멤버 편집").performSemanticsAction(SemanticsActions.OnClick)
+        }
+        reopen()
+        compose.onNodeWithText("참여 봇 선택 (13명 선택됨 · 최소 2명)").assertExists()
+        compose.onNode(hasText("b13") and hasAnyAncestor(hasTestTag("nara-part-sheet"))).assertExists()
+        draft.performTextReplacement("이름 초안")
         submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle { assertTrue(thread.isUpdating) }
-        compose.onNodeWithContentDescription("닫기").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
-        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
-        compose.onNodeWithContentDescription("멤버 편집").performSemanticsAction(SemanticsActions.OnClick)
+        reopen()
         draft.assertIsDisplayed().performTextReplacement("새 창 초안")
         compose.onNodeWithText("새 창 초안").assertIsDisplayed()
-        compose.runOnIdle { thread = RoomThreadReducer.updateSucceeded(thread, room.copy(name = "이름 초안")) }
+        val saved = updated.copy(name = "이름 초안", turnSeq = 3)
+        compose.runOnIdle { thread = RoomThreadReducer.updateSucceeded(thread, saved) }
         compose.onNodeWithText("새 창 초안").assertIsDisplayed()
+        submit.assertIsNotEnabled()
+        reopen()
+        draft.performTextReplacement("새 창 초안")
         submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle { assertTrue(thread.isUpdating) }
         draft.performTextReplacement("저장 뒤 추가한 내용")
-        compose.runOnIdle { thread = RoomThreadReducer.updateSucceeded(thread, room.copy(name = "새 창 초안")) }
+        val next = saved.copy(name = "새 창 초안", turnSeq = 4)
+        compose.runOnIdle { thread = RoomThreadReducer.updateSucceeded(thread, next) }
         compose.onNodeWithText("저장 뒤 추가한 내용").assertIsDisplayed()
+        submit.assertIsNotEnabled()
+        reopen()
+        draft.performTextReplacement("저장 뒤 추가한 내용")
         submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle {
             assertTrue(thread.isUpdating)
             stopped = true
-            thread = RoomThreadReducer.updateSucceeded(thread, room.copy(name = "저장 뒤 추가한 내용"))
+            thread = RoomThreadReducer.updateSucceeded(thread, next.copy(name = "저장 뒤 추가한 내용", turnSeq = 5))
         }
         compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
     }

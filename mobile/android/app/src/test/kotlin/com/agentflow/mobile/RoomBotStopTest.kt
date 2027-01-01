@@ -83,6 +83,7 @@ class RoomBotStopTest {
             mode: String?,
             maxHops: Int?,
             coordinatorBotId: String?,
+            turnSeq: Int,
         ) = Result.success(room)
         override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
             error("Unexpected submit")
@@ -115,7 +116,7 @@ class RoomBotStopTest {
                     onSendMessage = {},
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
-                    onUpdateRoom = { _, _, _ -> },
+                    onUpdateRoom = {},
                     onStopRoom = { vm.stopRoom() },
                     onStopBot = { vm.stopRoom(botId = it) },
                     onRetry = {},

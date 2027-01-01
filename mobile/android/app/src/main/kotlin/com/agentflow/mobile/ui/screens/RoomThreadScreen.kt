@@ -164,6 +164,7 @@ import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.formatProviderModelBadge
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
+import com.agentflow.mobile.domain.mvi.RoomMemberEdit
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
@@ -193,9 +194,11 @@ private val RECOMMENDED_ROOM_PRESETS: List<RecommendedRoomPreset> = listOf(
     RecommendedRoomPreset("런칭 전 최종 점검실 (Go / No-Go)", "standup"),
 )
 
-internal fun isRoomEligibleBot(bot: BotSummary): Boolean {
-    val slug = bot.slug.trim().lowercase()
-    val role = bot.role.trim().lowercase()
+internal fun isRoomEligibleBot(bot: BotSummary): Boolean = isRoomEligible(bot.slug, bot.role)
+
+private fun isRoomEligible(rawSlug: String, rawRole: String): Boolean {
+    val slug = rawSlug.trim().lowercase()
+    val role = rawRole.trim().lowercase()
     val isScheduleOnly = slug in setOf("scheduler", "schedule", "cron") ||
         slug.startsWith("schedule-") ||
         slug.startsWith("scheduler-") ||
@@ -246,7 +249,7 @@ fun RoomThreadScreen(
         params: Map<String, String>?,
     ) -> Unit = { _, _, _, _ -> },
     onDismissCommitHandoff: () -> Unit = {},
-    onUpdateRoom: (name: String?, botIds: List<String>?, mode: String?) -> Unit,
+    onUpdateRoom: (RoomMemberEdit) -> Unit,
     onStopRoom: () -> Unit,
     onStopBot: ((String) -> Unit)? = null,
     onLoadOlderMessages: () -> Unit = {},
@@ -272,22 +275,7 @@ fun RoomThreadScreen(
             room?.memberDetails.orEmpty().map { it.botId }
         }
         memberIds.map { id ->
-            val installed = botsById[id]
-            val detail = room?.memberDetails?.firstOrNull { it.botId == id }
-            val inactiveDetail = detail?.state.equals("paused", ignoreCase = true) ||
-                detail?.state.equals("archived", ignoreCase = true) ||
-                detail?.state.equals("disabled", ignoreCase = true)
-            val active = !inactiveDetail && installed?.isPaused != true
-            RoomParticipantInfo(
-                botId = id,
-                displayName = installed?.displayName ?: detail?.displayName ?: id,
-                handle = installed?.slug?.takeIf { it.isNotBlank() } ?: id,
-                avatarSeed = BotIdentity.resolveSeed(installed?.identitySeed ?: detail?.avatarSeed, id),
-                characterState = roomMemberState(id, installed, room, estopActive),
-                providerModelBadge = detail?.providerModelBadge
-                    ?: formatProviderModelBadge(installed?.provider, installed?.model),
-                isActiveMember = active,
-            )
+            roomParticipant(id, botsById[id], room, estopActive)
         }.toImmutableList()
     }
     val activeMemberBots = remember(memberBots) { memberBots.filter { it.isActiveMember } }
@@ -817,6 +805,7 @@ fun RoomThreadScreen(
             isSaving = state.isUpdating,
             saveRevision = state.memberSaveRevision,
             saveError = state.memberSaveError,
+            conflictingTurnSeq = state.conflictingTurnSeq,
             onDismiss = { showEditMembersSheet = false },
             onSave = onUpdateRoom,
         )
@@ -833,6 +822,29 @@ internal data class RoomParticipantInfo(
     val providerModelBadge: String?,
     val isActiveMember: Boolean = true,
 )
+
+private fun roomParticipant(
+    id: String,
+    installed: BotSummary?,
+    room: RoomSummary?,
+    estopActive: Boolean,
+): RoomParticipantInfo {
+    val detail = room?.memberDetails?.firstOrNull { it.botId == id }
+    val inactiveDetail = detail?.state.equals("paused", ignoreCase = true) ||
+        detail?.state.equals("archived", ignoreCase = true) ||
+        detail?.state.equals("disabled", ignoreCase = true)
+    val active = !inactiveDetail && installed?.isPaused != true
+    return RoomParticipantInfo(
+        botId = id,
+        displayName = installed?.displayName ?: detail?.displayName ?: id,
+        handle = installed?.slug?.takeIf { it.isNotBlank() } ?: id,
+        avatarSeed = BotIdentity.resolveSeed(installed?.identitySeed ?: detail?.avatarSeed, id),
+        characterState = roomMemberState(id, installed, room, estopActive),
+        providerModelBadge = detail?.providerModelBadge
+            ?: formatProviderModelBadge(installed?.provider, installed?.model),
+        isActiveMember = active,
+    )
+}
 
 private fun roomMemberState(
     id: String,
@@ -2004,9 +2016,7 @@ fun CreateRoomSheet(
             onRoomNameChange = { roomName = it },
             selectedMode = selectedMode,
             onSelectMode = { selectedMode = it },
-            installedBots = eligibleBots,
-            room = null,
-            estopActive = estopActive,
+            participants = eligibleBots.map { roomParticipant(it.botId, it, null, estopActive) },
             selectedBotIds = selectedBotIds,
             showRecommendedPresets = true,
             onApplyPreset = { preset ->
@@ -2038,14 +2048,17 @@ private fun RoomMembersEditSheet(
     isSaving: Boolean,
     saveRevision: Long,
     saveError: String?,
+    conflictingTurnSeq: Int?,
     onDismiss: () -> Unit,
-    onSave: (name: String?, botIds: List<String>, mode: String?) -> Unit,
+    onSave: (RoomMemberEdit) -> Unit,
 ) {
+    val expectedTurnSeq = remember(room.roomId) { room.turnSeq }
+    val initialMembers = remember(room.roomId) { room.members.ifEmpty { room.memberDetails.map { it.botId } } }
     var roomName by remember(room.roomId) { mutableStateOf(room.name) }
     var selectedMode by remember(room.roomId) {
         mutableStateOf(CANONICAL_ROOM_MODE_OPTIONS.firstOrNull { it.first == room.mode }?.first.orEmpty())
     }
-    var selectedBotIds by remember(room.roomId) { mutableStateOf(room.members.toSet()) }
+    var selectedBotIds by remember(room.roomId) { mutableStateOf(initialMembers.toSet()) }
     var submittedRevision by remember(room.roomId) { mutableStateOf<Long?>(null) }
     var unchangedSinceSubmit by remember(room.roomId, roomName, selectedMode, selectedBotIds) {
         mutableStateOf(false)
@@ -2055,11 +2068,17 @@ private fun RoomMembersEditSheet(
     LaunchedEffect(saved) {
         if (saved) onDismiss()
     }
-    val eligibleBots = remember(installedBots) {
-        installedBots.filter(::isRoomEligibleBot)
+    val stale = expectedTurnSeq != room.turnSeq || conflictingTurnSeq == expectedTurnSeq
+    val byId = installedBots.associateBy { it.botId }
+    val eligibleIds = installedBots.filter(::isRoomEligibleBot).map { it.botId }
+    val visibleIds = (initialMembers + eligibleIds + selectedBotIds).distinct()
+    val ordered = visibleIds.filter { it in selectedBotIds }
+    val unavailable = ordered.filter { id ->
+        val bot = byId[id]
+        val detail = room.memberDetails.firstOrNull { it.botId == id }
+        (bot != null && !isRoomEligibleBot(bot)) || !isRoomEligible(bot?.slug ?: id, detail?.role.orEmpty())
     }
-    val ordered = (room.members + eligibleBots.map { it.botId }).distinct().filter { it in selectedBotIds }
-    val canSubmit = canEdit && ordered.size >= 2 && !isSaving && !saved
+    val canSubmit = canEdit && !stale && unavailable.isEmpty() && ordered.size >= 2 && !isSaving && !saved
     NaraSheet(
         title = "그룹 멤버 편집",
         sheetId = "room-members:${room.roomId}",
@@ -2073,14 +2092,35 @@ private fun RoomMembersEditSheet(
             }
             submittedRevision = saveRevision
             unchangedSinceSubmit = true
-            onSave(roomName.trim().takeIf { it.isNotEmpty() }, ordered, modeToSend)
+            onSave(
+                RoomMemberEdit(
+                    roomId = room.roomId,
+                    expectedTurnSeq = expectedTurnSeq,
+                    name = roomName.trim().takeIf { it.isNotEmpty() },
+                    botIds = ordered,
+                    mode = modeToSend,
+                ),
+            )
         },
     ) {
-        if (completed && saveError != null) {
+        if (!saved && stale) {
+            NoticeBox(
+                title = if (completed && saveError != null) "그룹 대화를 저장하지 못했어요" else "편집 중 그룹 대화가 바뀌었어요",
+                body = "입력한 내용은 이 창에 남아 있어요. 필요한 내용을 복사한 뒤 닫고 다시 열어 최신 내용을 확인해 주세요.",
+                tone = NoticeTone.WARN,
+            )
+        } else if (completed && saveError != null) {
             NoticeBox(
                 title = "그룹 대화를 저장하지 못했어요",
                 body = formatUserFacingNetworkError(saveError),
                 tone = NoticeTone.DANGER,
+            )
+        } else if (unavailable.isNotEmpty()) {
+            NoticeBox(
+                title = "그룹에 참여할 수 없는 봇이 있어요",
+                body = unavailable.joinToString(", ") { roomParticipant(it, byId[it], room, estopActive).displayName } +
+                    " 선택을 해제한 뒤 저장해 주세요.",
+                tone = NoticeTone.WARN,
             )
         }
         RoomEditorSheetBody(
@@ -2089,9 +2129,7 @@ private fun RoomMembersEditSheet(
             onRoomNameChange = { roomName = it },
             selectedMode = selectedMode,
             onSelectMode = { selectedMode = it },
-            installedBots = eligibleBots,
-            room = room,
-            estopActive = estopActive,
+            participants = visibleIds.map { roomParticipant(it, byId[it], room, estopActive) },
             selectedBotIds = selectedBotIds,
             onToggleBot = { botId ->
                 selectedBotIds = if (botId in selectedBotIds) {
@@ -2112,9 +2150,7 @@ private fun RoomEditorSheetBody(
     onRoomNameChange: (String) -> Unit,
     selectedMode: String,
     onSelectMode: (String) -> Unit,
-    installedBots: List<BotSummary>,
-    room: RoomSummary?,
-    estopActive: Boolean,
+    participants: List<RoomParticipantInfo>,
     selectedBotIds: Set<String>,
     showRecommendedPresets: Boolean = false,
     onApplyPreset: (RecommendedRoomPreset) -> Unit = {},
@@ -2193,20 +2229,16 @@ private fun RoomEditorSheetBody(
                 )
             }
         }
-        val selectedDisplayCount = if (installedBots.isEmpty()) {
-            selectedBotIds.size
-        } else {
-            installedBots.count { it.botId in selectedBotIds }
-        }
-        SectionLabel("참여 봇 선택 (${selectedDisplayCount}명 선택됨 · 최소 2명)")
-        if (installedBots.size < 2) {
+        SectionLabel("참여 봇 선택 (${selectedBotIds.size}명 선택됨 · 최소 2명)")
+        if (participants.size < 2) {
             NoticeBox(
                 title = "설치된 봇이 2명 미만입니다",
-                body = "데스크톱에서 봇을 2명 이상 설치하면 그룹 대화를 만들 수 있습니다.",
+                body = "그룹 대화에 참여할 수 있는 봇이 2명 이상 필요해요.",
                 tone = NoticeTone.WARN,
             )
-        } else {
-            installedBots.forEach { bot ->
+        }
+        if (participants.isNotEmpty()) {
+            participants.forEach { bot ->
                 val isSelected = bot.botId in selectedBotIds
                 DsCard(
                     selected = isSelected,
@@ -2219,8 +2251,8 @@ private fun RoomEditorSheetBody(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BotAvatar(
-                            seed = bot.identitySeed,
-                            state = roomMemberState(bot.botId, bot, room, estopActive),
+                            seed = bot.avatarSeed,
+                            state = bot.characterState,
                             size = AgentFlowComponentSize.avatarMd,
                             ground = if (isSelected) tokens.s2 else tokens.lift,
                         )
@@ -2229,7 +2261,7 @@ private fun RoomEditorSheetBody(
                             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                         ) {
                             Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            formatProviderModelBadge(bot.provider, bot.model)?.let { badge ->
+                            bot.providerModelBadge?.let { badge ->
                                 Text(
                                     text = badge,
                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),

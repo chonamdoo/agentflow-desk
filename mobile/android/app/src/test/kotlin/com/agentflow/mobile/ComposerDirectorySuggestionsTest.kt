@@ -812,7 +812,7 @@ class ComposerDirectorySuggestionsTest {
                                 onSendMessage = {},
                                 onRetryDelivery = {},
                                 onDiscardDelivery = {},
-                                onUpdateRoom = { _, _, _ -> },
+                                onUpdateRoom = {},
                                 onStopRoom = {},
                                 onRetry = {},
                                 onBack = {},

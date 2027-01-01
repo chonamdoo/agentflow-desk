@@ -43,6 +43,7 @@ import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.HomeReducer
 import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.RoomMemberEdit
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
@@ -599,6 +600,7 @@ class MobileParityViewModelsAndWorkingCardTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> {
                 lastUpdatedMembers = botIds
                 return Result.success(
@@ -740,7 +742,10 @@ class MobileParityViewModelsAndWorkingCardTest {
         runCurrent()
         assertNull(vm.state.value.activeProgress)
 
-        vm.updateRoom(name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c"))
+        val beforeEdit = requireNotNull(vm.state.value.room)
+        vm.updateRoom(
+            RoomMemberEdit(beforeEdit.roomId, beforeEdit.turnSeq, name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c")),
+        )
         runCurrent()
         assertEquals(listOf("bot-a", "bot-b", "bot-c"), lastUpdatedMembers)
         assertEquals(3, vm.state.value.room!!.members.size)
@@ -1114,6 +1119,7 @@ class MobileParityViewModelsAndWorkingCardTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ) = Result.failure<RoomSummary>(UnsupportedOperationException())
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) =
                 Result.failure<RoomSendResult>(UnsupportedOperationException())

@@ -37,6 +37,14 @@ data class RoomComposerDraft(
         get() = composerInput.isEmpty() && replyTarget is RoomReplyTarget.Auto && attachments.isEmpty()
 }
 
+data class RoomMemberEdit(
+    val roomId: String,
+    val expectedTurnSeq: Int,
+    val name: String? = null,
+    val botIds: List<String>? = null,
+    val mode: String? = null,
+)
+
 @Immutable
 data class RoomThreadUiState(
     val heldExecutions: ImmutableMap<String, HeldExecutionState> = persistentMapOf(),
@@ -50,6 +58,7 @@ data class RoomThreadUiState(
     val isUpdating: Boolean = false,
     val memberSaveRevision: Long = 0,
     val memberSaveError: String? = null,
+    val conflictingTurnSeq: Int? = null,
     val isStopping: Boolean = false,
     val isCreating: Boolean = false,
     val composerInput: String = "",
@@ -669,9 +678,13 @@ object RoomThreadReducer {
                 isUpdating = state.roomId in nextUpdatingIds,
             )
         }
-        return loaded(state.copy(updatingRoomIds = nextUpdatingIds), updatedRoom).copy(
+        val latest = state.room?.takeIf {
+            it.roomId == roomId && it.turnSeq > updatedRoom.turnSeq
+        } ?: updatedRoom
+        return loaded(state.copy(updatingRoomIds = nextUpdatingIds), latest).copy(
             memberSaveRevision = state.memberSaveRevision + 1,
             memberSaveError = null,
+            conflictingTurnSeq = null,
         )
     }
 
@@ -680,6 +693,7 @@ object RoomThreadReducer {
         message: String,
         roomId: String? = state.roomId,
         isConnectionLost: Boolean = state.isConnectionLost || isConnectivityErrorMessage(message),
+        conflictingTurnSeq: Int? = null,
     ): RoomThreadUiState {
         val targetRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() } ?: state.roomId
         val nextUpdatingIds = if (targetRoomId != null) {
@@ -697,6 +711,7 @@ object RoomThreadReducer {
             isUpdating = false,
             memberSaveRevision = state.memberSaveRevision + 1,
             memberSaveError = message,
+            conflictingTurnSeq = conflictingTurnSeq,
             updatingRoomIds = nextUpdatingIds,
             errorMessage = message,
             isConnectionLost = isConnectionLost,

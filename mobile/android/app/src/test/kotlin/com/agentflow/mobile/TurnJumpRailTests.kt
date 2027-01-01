@@ -706,6 +706,7 @@ class TurnJumpRailTests {
                         mode: String?,
                         maxHops: Int?,
                         coordinatorBotId: String?,
+                        turnSeq: Int,
                     ): Result<RoomSummary> = Result.success(room)
                     override suspend fun submit(
                         context: RoomDeliveryContext,

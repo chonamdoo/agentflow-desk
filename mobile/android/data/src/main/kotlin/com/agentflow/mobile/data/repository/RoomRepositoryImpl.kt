@@ -39,6 +39,7 @@ import com.agentflow.mobile.domain.repository.AccessForbiddenException
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.RoomEditConflict
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.isForbiddenScopeCode
@@ -489,16 +490,7 @@ class RoomRepositoryImpl @Inject constructor(
         mode: String?,
         maxHops: Int?,
         coordinatorBotId: String?,
-    ): Result<RoomSummary> = updateRoom(roomId, name, botIds, mode, maxHops, coordinatorBotId, null)
-
-    override suspend fun updateRoom(
-        roomId: String,
-        name: String?,
-        botIds: List<String>?,
-        mode: String?,
-        maxHops: Int?,
-        coordinatorBotId: String?,
-        turnSeq: Int?,
+        turnSeq: Int,
     ): Result<RoomSummary> = runSuspendCatching {
         val (active, snap) = requireMutableSession()
         val cleanMembers = botIds?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
@@ -525,6 +517,7 @@ class RoomRepositoryImpl @Inject constructor(
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
+            if (err?.code == "turn_seq_conflict") throw RoomEditConflict()
             throw IllegalStateException(
                 mapRoomError(response.code(), err?.code, err?.message, "그룹 대화 설정을 변경하지 못했습니다"),
             )
