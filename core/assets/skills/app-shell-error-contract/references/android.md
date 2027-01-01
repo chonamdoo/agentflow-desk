@@ -7,7 +7,7 @@ implementation or review.
 
 1. Use this for common errors whose UI or side effects must be owned above feature screens: `SessionExpired`, `Maintenance`, `Forbidden`, and server-wide business codes.
 2. Apply the required shared contract below before the Android-specific rules.
-3. If the task is ordinary screen `UiState`, ViewModel DI, `UiModel` mapping, or stateless Compose rendering without global hosts/root reset, use the selected contract's presentation guidance (`android-clean-presentation-architecture` in Clean mode) instead.
+3. If the task is ordinary screen `UiState`, ViewModel DI, `UiModel` mapping, or stateless Compose rendering without global hosts/root reset, use the selected contract's presentation guidance (**Shared Presentation Invariants** of `clean-architecture-core` in Clean mode) instead.
 
 
 ## When To Use
@@ -21,7 +21,7 @@ implementation or review.
 ## Do not use for
 
 - Feature-local validation or fetch errors that should render inline as screen `UiState`.
-- General ViewModel, Compose screen, DI, or presentation mapper design without AppShell-owned global error UI/root navigation; use the selected contract's presentation guidance (`android-clean-presentation-architecture` in Clean mode).
+- General ViewModel, Compose screen, DI, or presentation mapper design without AppShell-owned global error UI/root navigation; use the selected contract's presentation guidance (**Shared Presentation Invariants** of `clean-architecture-core` in Clean mode).
 
 
 ## Shared Error Contract

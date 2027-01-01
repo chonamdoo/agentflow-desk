@@ -25,9 +25,9 @@ reading it or opening a session starts nothing.
    command failed; suggest it only when `af status` reports the installation
    missing, damaged or pending recovery.
 5. When `af status` or `af continue` reports a blocked state, read the
-   reason and the printed exit before acting. Recovery commands (`af status`,
-   `af continue`, `af abort`) always work; never edit files under
-   `.agent-flow/`, the runtime root or `.git/` by hand.
+   reason and the printed exit before acting. `af status` and `af abort` always
+   run; `af continue` runs only on the run's own, verified kit. Never edit
+   files under `.agent-flow/`, the runtime root or `.git/` by hand.
 6. A git error naming `index.lock` in the run's workspace is a stale lock
    left by a killed process: run `af continue --clear-stale-lock` from that
    workspace instead of deleting the file.
