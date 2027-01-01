@@ -5818,6 +5818,7 @@ async fn archived_parent_suppresses_notices_and_manages_run_failed_inbox() {
         mk_task("s-done", "완료 작업", WorkCompletion::Checks, 4),
         mk_task("s-prefail", "이전 실패", WorkCompletion::Checks, 5),
         mk_task("s-turnfail", "세션 실패", WorkCompletion::HumanApproval, 6),
+        mk_task("s-pblock", "제공자 막힘", WorkCompletion::Checks, 7),
     ];
     db.create_pm_work_plan(&PmWorkPlanInput {
         parent_session_id: &desk.pm,
@@ -5837,6 +5838,7 @@ async fn archived_parent_suppresses_notices_and_manages_run_failed_inbox() {
         ("s-cancel", Some("run-cancel")),
         ("s-done", Some("run-done")),
         ("s-prefail", Some("run-prefail")),
+        ("s-pblock", Some("run-pblock")),
     ] {
         db.claim_pm_work_run(sid, &[]).expect("claim");
         if let Some(run_id) = run_id {
@@ -6227,6 +6229,130 @@ async fn archived_parent_suppresses_notices_and_manages_run_failed_inbox() {
     assert!(
         run_failed_ids(&after_new_turn_fail).contains(&turnfail_id),
         "new turn failure must reappear: {after_new_turn_fail:#}"
+    );
+
+    let pblock_id = af_desk_db::work_run_failed_inbox_id(&desk.project_id, "s-pblock");
+    let apply_pblock_board = |dir: &Path, run_entry: Value, card_state: &str| {
+        apply_board(
+            dir,
+            json!([
+                { "run": "run-prefail", "origin": "card:s-prefail", "desired": "paused", "card_state": "FAILED", "worktree": wt, "waiting": { "kind": "none" } },
+                { "run": "run-blocked", "origin": "card:s-blocked", "desired": "live", "card_state": "BLOCKED", "worktree": wt, "waiting": { "kind": "none" } },
+                { "run": "run-failed", "origin": "card:s-failed", "desired": "paused", "card_state": "FAILED", "worktree": wt, "waiting": { "kind": "none" }, "completed_at": "2026-12-27T02:02:00Z" },
+                { "run": "run-cancel", "origin": "card:s-cancel", "desired": "aborted", "card_state": "CANCELLED", "worktree": wt, "waiting": { "kind": "none" } },
+                { "run": "run-done", "origin": "card:s-done", "desired": "done", "card_state": "DONE", "worktree": wt, "waiting": { "kind": "none" } },
+                run_entry
+            ]),
+            json!([
+                { "key": "card:s-prefail", "origin": "card:s-prefail", "title": "PreFail", "provider": provider, "host": "host-1", "request_id": "req-prefail", "card_state": "FAILED", "run": "run-prefail" },
+                { "key": "card:s-blocked", "origin": "card:s-blocked", "title": "Blocked", "provider": provider, "host": "host-1", "request_id": "req-blocked", "card_state": "BLOCKED", "run": "run-blocked" },
+                { "key": "card:s-failed", "origin": "card:s-failed", "title": "Failed", "provider": provider, "host": "host-1", "request_id": "req-failed", "card_state": "FAILED", "run": "run-failed" },
+                { "key": "card:s-cancel", "origin": "card:s-cancel", "title": "Cancel", "provider": provider, "host": "host-1", "request_id": "req-cancel", "card_state": "CANCELLED", "run": "run-cancel" },
+                { "key": "card:s-done", "origin": "card:s-done", "title": "Done", "provider": provider, "host": "host-1", "request_id": "req-done", "card_state": "DONE", "run": "run-done" },
+                { "key": "card:s-pblock", "origin": "card:s-pblock", "title": "ProviderBlock", "provider": provider, "host": "host-1", "request_id": "req-pblock", "card_state": card_state, "run": "run-pblock" }
+            ]),
+            json!([
+                { "request_id": "s-refused", "origin": "card:s-refused", "state": "queued", "refused": "capacity" }
+            ]),
+            json!([
+                { "run": "run-done", "sha": "abc", "url": "https://github.com/o/r/pull/1", "number": 1, "merged": false }
+            ]),
+        );
+    };
+    apply_pblock_board(
+        &data_dir,
+        json!({
+            "run": "run-pblock",
+            "origin": "card:s-pblock",
+            "desired": "live",
+            "card_state": "IDLE",
+            "worktree": wt,
+            "attempt": { "task": "review", "n": 1 },
+            "waiting": { "kind": "provider_backoff", "since": 10 },
+            "provider_block": { "category": "auth", "exhausted": true, "retry_at": Value::Null, "error_seq": 42 }
+        }),
+        "IDLE",
+    );
+    let pblock_first_inbox = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        run_failed_ids(&pblock_first_inbox).contains(&pblock_id),
+        "provider_block exhausted must emit run_failed: {pblock_first_inbox:#}"
+    );
+    let pblock_first_item = pblock_first_inbox
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|item| item["id"] == pblock_id)
+        .expect("pblock item");
+    assert_eq!(
+        pblock_first_item["resolution"]["af"]["reason"], "run_blocked",
+        "{pblock_first_item:#}"
+    );
+    let (status, dismiss_pblock) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": pblock_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dismiss_pblock}");
+    assert_eq!(dismiss_pblock["updated"], 1, "{dismiss_pblock}");
+    let after_pblock_dismiss = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        !run_failed_ids(&after_pblock_dismiss).contains(&pblock_id),
+        "dismissed provider_block must be hidden: {after_pblock_dismiss:#}"
+    );
+    apply_pblock_board(
+        &data_dir,
+        json!({
+            "run": "run-pblock",
+            "origin": "card:s-pblock",
+            "desired": "live",
+            "card_state": "WORKING",
+            "worktree": wt,
+            "attempt": { "task": "review", "n": 1 },
+            "waiting": { "kind": "none", "since": 11 },
+            "provider_block": Value::Null
+        }),
+        "WORKING",
+    );
+    let after_pblock_clear = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        !run_failed_ids(&after_pblock_clear).contains(&pblock_id),
+        "cleared provider_block must stay hidden: {after_pblock_clear:#}"
+    );
+    apply_pblock_board(
+        &data_dir,
+        json!({
+            "run": "run-pblock",
+            "origin": "card:s-pblock",
+            "desired": "live",
+            "card_state": "IDLE",
+            "worktree": wt,
+            "attempt": { "task": "review", "n": 1 },
+            "waiting": { "kind": "provider_backoff", "since": 12 },
+            "provider_block": { "category": "auth", "exhausted": true, "retry_at": Value::Null, "error_seq": 45 }
+        }),
+        "IDLE",
+    );
+    let after_pblock_recur = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        run_failed_ids(&after_pblock_recur).contains(&pblock_id),
+        "provider_block recurring on same attempt with new error_seq must reappear: {after_pblock_recur:#}"
+    );
+    let (status, dismiss_pblock_again) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": pblock_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dismiss_pblock_again}");
+    assert_eq!(dismiss_pblock_again["updated"], 1, "{dismiss_pblock_again}");
+    let after_same_seq = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        !run_failed_ids(&after_same_seq).contains(&pblock_id),
+        "dismissed provider_block with same error_seq must stay hidden: {after_same_seq:#}"
     );
 
     let (status, pm_unarchive) = fx
@@ -9131,11 +9257,19 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
     let shown = task(&auth_view, "app");
     let activity = shown["activity"].as_str().unwrap_or("");
     assert!(activity.contains("격리된 HOME"), "{shown}");
+    assert!(activity.contains("인증 해결 후"), "{shown}");
     assert!(
-        activity.contains("af policy override provider_retry.max <n>"),
+        activity.contains("af policy override provider_retry.max <n> --worktree <경로>"),
         "{shown}"
     );
-    assert!(activity.contains("af continue"), "{shown}");
+    assert!(
+        activity.contains("af continue --worktree <경로>"),
+        "{shown}"
+    );
+    assert!(
+        activity.contains("현재 값 제외, 오류 수 이상·override_max 이하"),
+        "{shown}"
+    );
     assert!(!activity.contains("다시 붙여 주세요"), "{shown}");
     assert!(!activity.contains(secret), "{shown}");
     assert!(!activity.contains("/Users/"), "{shown}");
@@ -9237,6 +9371,18 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
             },
         )
         .await;
+    let oversized_shown = task(&oversized_view, "app");
+    let oversized_text = oversized_shown["activity"].as_str().unwrap_or("");
+    assert!(oversized_text.contains("원인 해결 후"), "{oversized_view}");
+    assert!(!oversized_text.contains("인증 해결 후"), "{oversized_view}");
+    assert!(
+        oversized_text.contains("af policy override provider_retry.max <n> --worktree <경로>"),
+        "{oversized_view}"
+    );
+    assert!(
+        oversized_text.contains("af continue --worktree <경로>"),
+        "{oversized_view}"
+    );
     assert_eq!(task(&oversized_view, "app")["canPause"], false);
 
     let outside_review_dir = fx.root.join("outside-review-dir");

@@ -1480,6 +1480,7 @@ struct BoardRunFacts {
     outcome: WorkRunOutcome,
     run_id: Option<String>,
     attempt_n: u64,
+    provider_block_error_seq: Option<u64>,
     ended_at: Option<String>,
     paused: bool,
 }
@@ -1623,6 +1624,7 @@ fn board_run_facts_for_slice(
             },
             run_id: slice.af_run_id.clone(),
             attempt_n: 0,
+            provider_block_error_seq: None,
             ended_at: None,
             paused: false,
         };
@@ -1712,16 +1714,24 @@ fn board_run_facts_for_slice(
     let ended_at = run
         .and_then(|r| r.get("completed_at").and_then(Value::as_str))
         .map(ToString::to_string);
+    let provider_block_exhausted = run.is_some_and(|r| {
+        r.get("provider_block")
+            .and_then(|b| b.get("exhausted"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    });
     let is_blocked = run
         .and_then(|r| r.get("card_state").and_then(Value::as_str))
         .or_else(|| card.and_then(|c| c.get("card_state").and_then(Value::as_str)))
         .is_some_and(|s| s.eq_ignore_ascii_case("blocked"))
-        || run.is_some_and(|r| {
-            r.get("provider_block")
-                .and_then(|b| b.get("exhausted"))
-                .and_then(Value::as_bool)
-                == Some(true)
-        });
+        || provider_block_exhausted;
+    let provider_block_error_seq = provider_block_exhausted
+        .then(|| {
+            run.and_then(|r| r.get("provider_block"))
+                .and_then(|b| b.get("error_seq"))
+                .and_then(Value::as_u64)
+        })
+        .flatten();
     let waits_for_person = run.is_some_and(|r| {
         r.get("waiting")
             .and_then(|w| w.get("kind"))
@@ -1761,6 +1771,7 @@ fn board_run_facts_for_slice(
         outcome,
         run_id,
         attempt_n,
+        provider_block_error_seq,
         ended_at,
         paused,
     }
@@ -1772,10 +1783,15 @@ fn failure_token_for_run(
     board_attempt_n: u64,
     run_id: Option<&str>,
     reason: &str,
+    error_seq: Option<u64>,
 ) -> String {
-    match run_id {
+    let base = match run_id {
         Some(id) => format!("run:{id}:{attempt}:{board_attempt_n}:{reason}"),
         None => format!("req:{}:{attempt}:{reason}", slice.request_id),
+    };
+    match error_seq {
+        Some(seq) => format!("{base}:err:{seq}"),
+        None => base,
     }
 }
 
@@ -1819,6 +1835,7 @@ fn compute_pm_work_failure(
                         facts.attempt_n,
                         facts.run_id.as_deref(),
                         reason,
+                        None,
                     ),
                     run_id: facts.run_id,
                     at,
@@ -1858,6 +1875,7 @@ fn compute_pm_work_failure(
                         facts.attempt_n,
                         facts.run_id.as_deref(),
                         reason,
+                        facts.provider_block_error_seq,
                     ),
                     run_id: facts.run_id,
                     at,
