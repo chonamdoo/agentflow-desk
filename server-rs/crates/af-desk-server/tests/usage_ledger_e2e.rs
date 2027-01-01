@@ -329,7 +329,7 @@ case "$*" in
         *'"method":"session/prompt"'*)
           printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-usage-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy thinking ok"}}}}}}}}
 '
-          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":600,"outputTokens":150,"thoughtTokens":40,"cachedReadTokens":300,"cachedWriteTokens":0}}}}}}
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":55940,"outputTokens":3745,"thoughtTokens":2699,"cachedReadTokens":100849,"cachedWriteTokens":0}}}}}}
 ' "$id" ;;
         *'"method":"session/close"'*)
           printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}
@@ -2349,12 +2349,12 @@ async fn agy_thinking_tokens_are_recorded_and_priced_end_to_end() {
         .request(Method::GET, &format!("/api/usage/sessions/{agy_sid}"), None)
         .await;
     assert_eq!(st, StatusCode::OK, "{agy_usage}");
-    assert_eq!(agy_usage["totals"]["totalTokens"], 1090, "{agy_usage}");
-    assert_eq!(agy_usage["totals"]["reasoningTokens"], 40, "{agy_usage}");
+    assert_eq!(agy_usage["totals"]["totalTokens"], 160_534, "{agy_usage}");
+    assert_eq!(agy_usage["totals"]["reasoningTokens"], 2_699, "{agy_usage}");
     let agy_cost = agy_usage["totals"]["costUsd"].as_f64().expect("agy cost");
     assert!(
-        (agy_cost - 0.0026875).abs() < 1e-9,
-        "expected agy cost including 40 thinking tokens 0.0026875, got {agy_cost}"
+        (agy_cost - 0.119981125).abs() < 1e-9,
+        "expected agy cost counting 2699 thinking tokens once 0.119981125, got {agy_cost}"
     );
 
     fx.finish().await;
