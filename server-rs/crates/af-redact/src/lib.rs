@@ -4262,6 +4262,7 @@ mod tests {
                 8_192,
                 true,
             ),
+            ("token_colon_comma", "token:a,", 4_096, 8_192, false),
         ] {
             let mid_in = piece.repeat(mid_reps);
             let large_in = piece.repeat(large_reps);
@@ -4296,12 +4297,30 @@ mod tests {
             );
         }
 
-        for (label, open, close, mid_reps, large_reps) in [
-            ("nested_flag_cmd_sub", "--a $( ", ")", 4_096, 8_192),
-            ("nested_token_cmd_sub", "--token $( ", ")", 4_096, 8_192),
+        for (label, open, mid_body, close, mid_reps, large_reps) in [
+            ("nested_flag_cmd_sub", "--a $( ", "", ")", 4_096, 8_192),
+            ("nested_token_cmd_sub", "--token $( ", "", ")", 4_096, 8_192),
+            (
+                "nested_output_cmd_sub",
+                "--output $(",
+                "a",
+                ")$(x)",
+                4_096,
+                8_192,
+            ),
         ] {
-            let mid_in = format!("{}{}", open.repeat(mid_reps), close.repeat(mid_reps));
-            let large_in = format!("{}{}", open.repeat(large_reps), close.repeat(large_reps));
+            let mid_in = format!(
+                "{}{}{}",
+                open.repeat(mid_reps),
+                mid_body,
+                close.repeat(mid_reps)
+            );
+            let large_in = format!(
+                "{}{}{}",
+                open.repeat(large_reps),
+                mid_body,
+                close.repeat(large_reps)
+            );
             let mut mid_min = Duration::MAX;
             let mut large_min = Duration::MAX;
             for _ in 0..5 {

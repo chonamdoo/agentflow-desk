@@ -1519,6 +1519,26 @@ mod tests {
                 vec![],
                 vec!["sh -c \"deploy --token=\" && echo \"ok\""],
             ),
+            (
+                "DB_PASSWORD='&x9Kfoo7' PASSWORD=\";Ab1secret\" API_KEY=\" realSecret123\" TOKEN='>abc123'\n".to_string(),
+                vec!["&x9Kfoo7", ";Ab1secret", "realSecret123", ">abc123"],
+                vec!["DB_PASSWORD='", "PASSWORD=\"", "API_KEY=\"", "TOKEN='"],
+            ),
+            (
+                "{\"command\": \"bash -lc 'deploy --token='\", \"cwd\": \"/tmp\"}\n".to_string(),
+                vec![],
+                vec!["{\"command\": \"bash -lc 'deploy --token='\", \"cwd\": \"/tmp\"}"],
+            ),
+            (
+                "{\"command\": \"sh -c \\\"deploy --token=\\\" && echo \\\"ok\\\"\"}\n".to_string(),
+                vec![],
+                vec!["{\"command\": \"sh -c \\\"deploy --token=\\\" && echo \\\"ok\\\"\"}"],
+            ),
+            (
+                "run --token \"`vault login --password hunter2Secret`\"\n".to_string(),
+                vec!["hunter2Secret"],
+                vec!["run --token \"`vault login --password "],
+            ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);
             for piece in hidden {

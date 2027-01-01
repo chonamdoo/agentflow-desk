@@ -1230,6 +1230,35 @@ fn scan_quoted_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
     }
 }
 
+fn is_closing_quote_delimiter(text: &str, after: usize) -> bool {
+    text[after..].chars().next().is_none_or(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                ',' | ';' | '&' | '|' | ')' | ']' | '}' | '>' | '<' | '`'
+            )
+    })
+}
+
+fn is_empty_flag_closing_quote(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    if pos >= bytes.len() {
+        return false;
+    }
+    let first = bytes[pos];
+    if first == b'\\' && bytes.get(pos + 1) == Some(&b'"') {
+        return is_closing_quote_delimiter(text, pos + 2);
+    }
+    if !matches!(first, b'"' | b'\'') {
+        return false;
+    }
+    if is_closing_quote_delimiter(text, pos + 1) {
+        return true;
+    }
+    first == b'\'' && bytes.get(pos + 1) == Some(&b'"') && is_closing_quote_delimiter(text, pos + 2)
+}
+
 fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
     if !text.contains('=') {
         return;
@@ -1275,17 +1304,7 @@ fn scan_unquoted_eq_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                         let first = bytes[v_start];
                         let is_escaped_quote =
                             first == b'\\' && bytes.get(v_start + 1) == Some(&b'"');
-                        if !is_escaped_quote
-                            && matches!(first, b'"' | b'\'')
-                            && text[v_start + 1..].chars().next().is_none_or(|ch| {
-                                ch.is_whitespace()
-                                    || ch.is_control()
-                                    || matches!(
-                                        ch,
-                                        ',' | ';' | '&' | '|' | ')' | ']' | '}' | '>' | '<' | '`'
-                                    )
-                            })
-                        {
+                        if raw_key.starts_with("--") && is_empty_flag_closing_quote(text, v_start) {
                             i += 1;
                             continue;
                         }
@@ -1370,6 +1389,8 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut cached_line_end = 0usize;
+    let mut cached_trimmed_end = 0usize;
+    let mut cached_next_ws = 0usize;
     while i < bytes.len() {
         if let Some(mlen) = marker_len_at(text, i) {
             i += mlen;
@@ -1425,9 +1446,18 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                             le += 1;
                         }
                         cached_line_end = le;
+                        cached_trimmed_end = v_start + text[v_start..le].trim_end().len();
+                        cached_next_ws = 0;
                     }
                     let line_end = cached_line_end;
-                    let rest = text[v_start..line_end].trim_end();
+                    let rest_end = cached_trimmed_end.max(v_start);
+                    let rest = &text[v_start..rest_end];
+                    if cached_next_ws < v_start {
+                        cached_next_ws = rest
+                            .find(char::is_whitespace)
+                            .map_or(rest_end, |rel| v_start + rel);
+                    }
+                    let rest_has_ws = cached_next_ws < rest_end;
                     if !is_non_secret_literal(rest) {
                         if is_hdr {
                             let span_end = if let Some(q) = open_quote {
@@ -1513,7 +1543,7 @@ fn scan_unquoted_colon_kv_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                                     end: span_end,
                                     kind,
                                 });
-                            } else if !rest.contains(char::is_whitespace) {
+                            } else if !rest_has_ws {
                                 if is_sensitive_key_value(key, rest) {
                                     spans.push(SecretSpan {
                                         start: v_start,
@@ -2056,37 +2086,28 @@ fn is_simple_braced_var(s: &str) -> bool {
         && bytes[1..].iter().all(|b| is_shell_ident_byte(*b))
 }
 
-fn is_single_command_sub(s: &str) -> bool {
-    if !s.starts_with("$(") || !s.ends_with(')') {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut idx = 1usize;
-    while idx < bytes.len() {
-        match bytes[idx] {
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return idx + 1 == bytes.len();
-                }
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    false
-}
-
-fn is_command_or_env_ref(val: &str, quote: ShellWordQuote) -> bool {
+fn is_command_or_env_ref(
+    line: &str,
+    inner_start: usize,
+    inner_end: usize,
+    quote: ShellWordQuote,
+    cmd_sub_closes: &HashMap<usize, usize>,
+) -> bool {
     if quote == ShellWordQuote::Single {
         return false;
     }
-    let trimmed = val.trim();
+    let slice = &line[inner_start..inner_end];
+    let trim_left = slice.len() - slice.trim_start().len();
+    let trim_right = slice.len() - slice.trim_end().len();
+    let trimmed_start = inner_start + trim_left;
+    let trimmed_end = inner_end.saturating_sub(trim_right);
+    if trimmed_start >= trimmed_end {
+        return false;
+    }
+    let trimmed = &line[trimmed_start..trimmed_end];
     is_single_env_var(trimmed)
         || is_simple_braced_var(trimmed)
-        || is_single_command_sub(trimmed)
+        || cmd_sub_closes.get(&trimmed_start) == Some(&trimmed_end)
         || (trimmed.len() >= 2
             && trimmed.starts_with('`')
             && trimmed.ends_with('`')
@@ -2549,24 +2570,6 @@ fn is_cmd_sub_at_word_end(
         .is_some_and(|ch| is_shell_word_stop(ch, sensitive_flag) || matches!(ch, ',' | ']' | '}'))
 }
 
-fn is_delimiter_after_quote(
-    line: &str,
-    after: usize,
-    sensitive_flag: bool,
-    outer: OuterQuoteContext,
-) -> bool {
-    if after >= line.len() {
-        return true;
-    }
-    if outer == OuterQuoteContext::DoubleThenSingle && line.as_bytes()[after] == b'"' {
-        return true;
-    }
-    line[after..]
-        .chars()
-        .next()
-        .is_some_and(|ch| is_shell_word_stop(ch, sensitive_flag) || matches!(ch, ',' | ']' | '}'))
-}
-
 fn scan_flag_value_forward(
     line: &str,
     v_start: usize,
@@ -2594,6 +2597,9 @@ fn scan_flag_value_forward(
     let mut pieces = 0usize;
     let mut single_inner: Option<(usize, usize, ShellWordQuote)> = None;
     let active_outer = outer.active_byte();
+    if active_outer.is_some() && is_empty_flag_closing_quote(line, v_start) {
+        return None;
+    }
 
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -2610,7 +2616,7 @@ fn scan_flag_value_forward(
             if pos == v_start
                 && sensitive_flag
                 && active_outer == Some(b)
-                && !is_delimiter_after_quote(line, pos + 1, sensitive_flag, outer)
+                && !is_empty_flag_closing_quote(line, pos)
             {
             } else {
                 break;
@@ -2856,7 +2862,13 @@ fn scan_cli_flag_line(line: &str, line_offset: usize, spans: &mut Vec<SecretSpan
                             || (!is_quoted && val.starts_with('-'))
                             || marker_len_at(line, word.inner_start).is_some()
                             || is_non_secret_literal(val)
-                            || is_command_or_env_ref(val, word.quote)
+                            || is_command_or_env_ref(
+                                line,
+                                word.inner_start,
+                                word.inner_end,
+                                word.quote,
+                                &cmd_sub_closes,
+                            )
                             || is_benign_cli_flag_value(&norm_flag, val, is_quoted)
                             || is_numeric_token_count_key_value(flag, val)
                             || val.eq_ignore_ascii_case("true")
@@ -2873,10 +2885,17 @@ fn scan_cli_flag_line(line: &str, line_offset: usize, spans: &mut Vec<SecretSpan
                                 kind: SecretKind::SensitiveKeyValue,
                             });
                             pos = word.next_pos;
-                        } else if let Some(sub_rel) = line[v_start..word.next_pos].find("$(") {
-                            pos = v_start + sub_rel + 2;
                         } else {
-                            pos = word.next_pos;
+                            let sub = line[v_start..word.next_pos].find("$(").map(|idx| idx + 2);
+                            let bt = line[v_start..word.next_pos].find('`').map(|idx| idx + 1);
+                            let next_inner = match (sub, bt) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            };
+                            pos = match next_inner {
+                                Some(rel) => v_start + rel,
+                                None => word.next_pos,
+                            };
                         }
                         continue;
                     }
