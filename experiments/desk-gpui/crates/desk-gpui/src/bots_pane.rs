@@ -1144,6 +1144,21 @@ pub struct BotTerminalStreamEvent<'a> {
     pub is_final: Option<bool>,
 }
 
+fn is_same_bot_turn_message_id(a: &str, b: &str) -> bool {
+    let left = a.trim();
+    let right = b.trim();
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    left == right
+        || left
+            .strip_prefix(right)
+            .is_some_and(|rest| rest.starts_with(':'))
+        || right
+            .strip_prefix(left)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
 pub fn should_release_bot_stream(
     stream: BotStreamDescriptor<'_>,
     merged: &[BotChatMessageView],
@@ -1153,14 +1168,14 @@ pub fn should_release_bot_stream(
         return false;
     };
     if let Some(ev) = terminal
-        && ev.message_id == stream.message_id
+        && is_same_bot_turn_message_id(ev.message_id, stream.message_id)
         && normalized_non_empty_id(Some(ev.conversation_id)) == Some(stream_conv)
         && is_final_phase(ev.phase, ev.is_final)
     {
         return true;
     }
     merged.iter().any(|row| {
-        row.message_id == stream.message_id
+        is_same_bot_turn_message_id(&row.message_id, stream.message_id)
             && normalized_non_empty_id(row.conversation_id.as_deref()) == Some(stream_conv)
             && is_final_bot_view_message(row)
     })
@@ -27461,8 +27476,7 @@ fn build_bot_working_card_data(
 
     let is_waiting_workspace = turn.is_some_and(|t| t.lifecycle.is_waiting_workspace());
     let is_late = is_active
-        && !is_waiting_workspace
-        && (silent_ms >= WORKING_LATE_THRESHOLD_MS
+        && ((!is_waiting_workspace && silent_ms >= WORKING_LATE_THRESHOLD_MS)
             || matches!(
                 liveness,
                 SessionLiveness::QuietProbing | SessionLiveness::Stalled
@@ -27652,7 +27666,10 @@ fn apply_bot_chat_progress_state(
         | BotChatPhase::Single => {
             let already_finished = finished_chat_messages_by_bot
                 .get(bot_id)
-                .is_some_and(|set| set.contains(&progress.message_id))
+                .is_some_and(|set| {
+                    set.iter()
+                        .any(|id| is_same_bot_turn_message_id(id, &progress.message_id))
+                })
                 || should_release_bot_stream(
                     BotStreamDescriptor {
                         message_id: &progress.message_id,
@@ -27735,7 +27752,9 @@ fn apply_bot_chat_progress_state(
                 .insert(progress.message_id.clone());
             let mut matched_tracked_pass = false;
             if let Some(passes) = chat_passes_by_bot.get_mut(bot_id) {
-                matched_tracked_pass = passes.remove(&progress.message_id);
+                let before = passes.len();
+                passes.retain(|id| !is_same_bot_turn_message_id(id, &progress.message_id));
+                matched_tracked_pass = passes.len() < before;
                 if !passes.is_empty() {
                     return BotChatProgressOutcome::Updated;
                 }
@@ -30148,7 +30167,7 @@ mod tests {
             &[],
             &[],
             &[],
-            SessionLiveness::Stalled,
+            SessionLiveness::Active,
             turns.get("bot-dd"),
             60_000,
             palette,
@@ -30158,6 +30177,21 @@ mod tests {
         assert_eq!(wait_card.stage, WorkingStage::Waiting);
         assert!(wait_card.note.is_none());
         assert_eq!(wait_card.header_status_label(), "앞 대화의 승인을 기다려요");
+
+        let stalled_wait_card = build_bot_working_card_data(
+            &bot,
+            &[],
+            &[],
+            &[],
+            SessionLiveness::Stalled,
+            turns.get("bot-dd"),
+            60_000,
+            palette,
+        )
+        .expect("stalled waiting bot card");
+        assert_eq!(stalled_wait_card.visual_state, WorkingVisualState::Late);
+        assert_eq!(stalled_wait_card.stage, WorkingStage::Waiting);
+        assert!(stalled_wait_card.note.is_some());
 
         let pending_placeholder = [BotChatMessageView {
             message_id: "msg-1".to_string(),
@@ -30284,6 +30318,57 @@ mod tests {
         );
         assert!(!passes.contains_key("bot-dd"));
         assert!(!watchers["bot-dd"].is_active());
+        turns.remove("bot-dd");
+
+        let reseed_wait = BotChatProgress {
+            message_id: "msg-reseed:reseed".to_string(),
+            phase: BotChatPhase::WaitingWorkspace,
+            is_final: Some(false),
+            label: Some("앞 대화의 승인을 기다려요".to_string()),
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: Some("conv-bot-dd"),
+                    event_conversation_id: Some("conv-bot-dd"),
+                    progress: &reseed_wait,
+                    now_ms: 50_000,
+                    messages: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Updated
+        );
+        let reseed_done = BotChatProgress {
+            message_id: "msg-reseed".to_string(),
+            phase: BotChatPhase::Done,
+            is_final: Some(true),
+            label: None,
+            heartbeat: false,
+        };
+        assert_eq!(
+            apply_bot_chat_progress_state(
+                BotChatProgressInput {
+                    bot_id: "bot-dd",
+                    active_conversation_id: Some("conv-bot-dd"),
+                    event_conversation_id: Some("conv-bot-dd"),
+                    progress: &reseed_done,
+                    now_ms: 51_000,
+                    messages: &[],
+                },
+                &mut passes,
+                &mut finished,
+                &mut watchers,
+                &mut turns,
+            ),
+            BotChatProgressOutcome::Finished(WorkingVisualState::Done)
+        );
+        assert!(!passes.contains_key("bot-dd"));
     }
 
     #[test]

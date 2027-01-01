@@ -1756,6 +1756,20 @@ impl RealJourneyHarness {
                             is_final: Some(true),
                         }),
                     );
+                    let reseed_stream_id = format!("{msg_id}:reseed");
+                    let released_from_reseed = should_release_bot_stream(
+                        BotStreamDescriptor {
+                            message_id: &reseed_stream_id,
+                            conversation_id: &conv_id,
+                        },
+                        &merged,
+                        Some(BotTerminalStreamEvent {
+                            message_id: &msg_id,
+                            conversation_id: &conv_id,
+                            phase: BotMessagePhase::Done,
+                            is_final: Some(true),
+                        }),
+                    );
                     let server_converged =
                         fetch_bot_converged(&base_url, &owner_token, APPROVAL_BOT_ID)?;
                     let current = merged.first();
@@ -1770,6 +1784,7 @@ impl RealJourneyHarness {
                     if still_streaming
                         || content_changed
                         || !released
+                        || !released_from_reseed
                         || !server_converged
                         || !real_interrupt_converged
                     {
@@ -1781,7 +1796,7 @@ impl RealJourneyHarness {
                                     .violation_code()
                                     .to_owned(),
                             detail: format!(
-                                "delayed chunk revived cancelled turn streaming={still_streaming} content_changed={content_changed} server_converged={server_converged} real_interrupt_converged={real_interrupt_converged} ({interrupt_diag})"
+                                "delayed chunk revived cancelled turn streaming={still_streaming} content_changed={content_changed} released={released} released_from_reseed={released_from_reseed} server_converged={server_converged} real_interrupt_converged={real_interrupt_converged} ({interrupt_diag})"
                             ),
                             accessibility_elements: elements,
                             side_effects: effects,

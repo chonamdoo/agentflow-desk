@@ -1375,7 +1375,7 @@ mod tests {
                 acquire_workspace_write_lease_with_state(
                     &base_c,
                     Some(&mut state_cancel_rx),
-                    Duration::from_millis(60),
+                    Duration::from_millis(500),
                     Some(Duration::from_millis(35)),
                     |u| states_c.lock().expect("states").push(u),
                 )

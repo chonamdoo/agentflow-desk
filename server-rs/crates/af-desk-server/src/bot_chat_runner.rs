@@ -3772,7 +3772,7 @@ impl BotCliTurn {
                             json!({
                                 "botId": self.bot_id,
                                 "conversationId": thread_id,
-                                "messageId": turn_id,
+                                "messageId": cancel_ctx.progress_message_id,
                                 "phase": "waiting_workspace",
                                 "label": wait_update.label(),
                                 "heartbeat": wait_update.heartbeat,
@@ -4743,6 +4743,7 @@ struct BotPassParams<'a> {
 struct BotPassCancel<'a> {
     runtime: &'a BotChatRuntime,
     conversation_id: &'a str,
+    progress_message_id: &'a str,
     estop_epoch: i64,
     targets: Vec<(String, Value)>,
     skill_request: &'a str,
@@ -4759,6 +4760,7 @@ impl<'a> BotPassCancel<'a> {
         Self {
             runtime,
             conversation_id: &turn.conversation_id,
+            progress_message_id: &turn.message_id,
             estop_epoch: turn.estop_epoch,
             targets: vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
             skill_request: &turn.prompt,
@@ -4939,6 +4941,7 @@ async fn run_delegated_bot_turn(
                 BotPassCancel {
                     runtime,
                     conversation_id: &host_turn.conversation_id,
+                    progress_message_id: &host_turn.message_id,
                     estop_epoch: host_turn.estop_epoch,
                     targets,
                     skill_request: task,
@@ -4988,6 +4991,7 @@ async fn run_delegated_bot_turn(
             BotPassCancel {
                 runtime,
                 conversation_id: &host_turn.conversation_id,
+                progress_message_id: &host_turn.message_id,
                 estop_epoch: host_turn.estop_epoch,
                 targets: targets.clone(),
                 skill_request: task,
@@ -5036,6 +5040,7 @@ async fn run_delegated_bot_turn(
             BotPassCancel {
                 runtime,
                 conversation_id: &host_turn.conversation_id,
+                progress_message_id: &host_turn.message_id,
                 estop_epoch: host_turn.estop_epoch,
                 targets,
                 skill_request: task,
@@ -15341,6 +15346,7 @@ for line in sys.stdin:
                 BotPassCancel {
                     runtime: &runtime,
                     conversation_id: "t-imp-swap",
+                    progress_message_id: "tr-imp-swap",
                     estop_epoch: 0,
                     targets: vec![(
                         "bot-gardener-runner".to_string(),
