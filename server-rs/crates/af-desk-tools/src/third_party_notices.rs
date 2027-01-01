@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -124,11 +124,11 @@ fn installed_virtual_store(app_root: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(None);
     };
     let state_path = modules_dir.join(".modules.yaml");
-    if !state_path.exists() {
-        return Ok(None);
-    }
-    let state = fs::read_to_string(&state_path)
-        .map_err(|err| format!("failed to read {}: {err}", state_path.display()))?;
+    let state = match fs::read_to_string(&state_path) {
+        Ok(state) => state,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed to read {}: {err}", state_path.display())),
+    };
     let recorded = recorded_virtual_store(&state).ok_or_else(|| {
         format!(
             "could not read virtualStoreDir from {}",
@@ -1029,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_store_is_read_from_every_install_state_pnpm_writes() {
+    fn virtual_store_is_read_from_recorded_install_state() {
         let cases = [
             ("layoutVersion: 5\nvirtualStoreDir: .pnpm\n", Some(".pnpm")),
             ("{\n  \"virtualStoreDir\": \".pnpm\"\n}", Some(".pnpm")),
