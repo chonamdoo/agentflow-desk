@@ -6,7 +6,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 
 # ADR-0013: 프로바이더는 정적 레지스트리와 계약 어댑터로만 추가한다
 
-지원 AI CLI 프로바이더(`claude`, `codex`, `agy`)의 메타데이터, 권한 매핑, 턴 실행, 설치·인증 진단, 모델 탐색, 계정 쿼터 프로브, 지침 주입, CLI 동기화 및 UI 표시 규칙을 호출부 문자열 분기가 아닌 닫힌 정적 enum 레지스트리(`SupportedProvider`)와 `Default` 구현 없는 필수 메타데이터(`ProviderDescriptor`) 및 5종 행위 계약 trait(`PermissionMapping`, `TurnLauncher`, `SetupProbe`, `ModelDiscoverer`, `QuotaProbe`) 조합(`ProviderAdapter`)으로 단일 진실 공급원(SSOT)화한다.
+지원 AI CLI 프로바이더(`claude`, `codex`, `agy`, `grok`)의 메타데이터, 권한 매핑, 턴 실행, 설치·인증 진단, 모델 탐색, 계정 쿼터 프로브, 지침 주입, CLI 동기화 및 UI 표시 규칙을 호출부 문자열 분기가 아닌 닫힌 정적 enum 레지스트리(`SupportedProvider`)와 `Default` 구현 없는 필수 메타데이터(`ProviderDescriptor`) 및 5종 행위 계약 trait(`PermissionMapping`, `TurnLauncher`, `SetupProbe`, `ModelDiscoverer`, `QuotaProbe`) 조합(`ProviderAdapter`)으로 단일 진실 공급원(SSOT)화한다.
 
 ## 1. 맥락
 
@@ -26,7 +26,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 
 - **공유 등록부(2026-12-22, `#2587`).** DB, 정책, 서버가 함께 읽는 사실은 `server-rs/crates/af-policy/src/providers.rs`의 `provider_registry!`에 한 번만 적는다. `af-policy`는 세 층이 이미 의존하는 가장 낮은 크레이트이며 `af-protocol`이 `af_protocol::providers`로 다시 내보낸다. 새 크레이트와 새 의존성은 없다. `af-desk-db`의 이름 목록(`KNOWN_PROVIDER_IDS`, `TRANSIT_PROVIDER_IDS`, `CLI_AUTO_UPDATE_PROVIDERS`, `ACCOUNT_FAILOVER_PROVIDERS`)은 이 등록부에서 계산한다.
 - 서버의 `SupportedProvider`와 등록부의 `ProviderId`는 `provider_id()`와 `from_provider_id()`로 서로 빠짐없이 대응한다. 한쪽에만 추가하면 컴파일되지 않는다.
-- `server-rs/crates/af-desk-server/src/providers/mod.rs`는 `supported_providers!` 매크로로 닫힌 enum `SupportedProvider::{Claude, Codex, Agy}`, 정적 슬라이스 `SupportedProvider::ALL`, 그리고 어댑터 위임 메서드(`descriptor`, `launch`, `probe_setup`, `discover_models`, `probe_quota`)를 동시 생성한다.
+- `server-rs/crates/af-desk-server/src/providers/mod.rs`는 `supported_providers!` 매크로로 닫힌 enum `SupportedProvider::{Claude, Codex, Agy, Grok}`(`grok`은 2026-12-29 `#4244`), 정적 슬라이스 `SupportedProvider::ALL`, 그리고 어댑터 위임 메서드(`descriptor`, `launch`, `probe_setup`, `discover_models`, `probe_quota`)를 동시 생성한다.
 - `SupportedProvider::from_id(raw)`는 공식 ID와 명시적 별칭(`"claude-code"` → `Claude`, `"antigravity"` → `Agy`)만 허용하고 그 외 모든 입력(`"gemini"`, `"cursor"`, `"unknown"` 등)에 대해 `Err(ProviderError::Unsupported)`로 즉시 실패(Fail-Fast)한다.
 - `providers` 모듈 전체에 `#![deny(clippy::wildcard_enum_match_arm)]`를 적용해 `cargo clippy` 단계에서 enum `_ =>` 와일드카드 매칭을 차단하고, 매크로 위임이나 명시적 비-와일드카드 `match`의 누락 팔은 `rustc`(`E0004`)가 컴파일 타임에 차단한다.
 
@@ -50,7 +50,8 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `login_dir_rule: LoginDirRule` | 대화를 실행할 때 다른 계정의 로그인 폴더를 막는 방법(`#2757`). `Argv`는 CLI가 막는 규칙을 실행 인자로 받는 프로바이더가 고르고, 규칙을 넣는 함수를 준다. `AcpSettings`는 ACP로 실행하며 서버가 설정 파일과 승인 응답으로 막는 프로바이더가 고른다. `NoFileTools`는 파일 도구가 없는 프로바이더만 고른다. 서버는 이 실행을 운영체제 샌드박스로 감싸지만 그 샌드박스는 macOS에만 있으므로, 파일 도구가 있는 프로바이더에는 쓰지 않는다 |
 | `account_env: AccountEnvSpec` | 격리 프로필 디렉터리 환경 변수(`ProfileDirEnv`), 구독 실행 시 제거할 호스트 키(`subscription_env_removals`, `isolated_only_subscription_removals`), API 키 바인딩(`ApiKeyEnv`), 격리 구독 프로필 지원 여부 |
 | `turn: TurnSpec` | 기동 타임아웃 정책(`StartupTimeout::{Standard, CodexAppServer}`), 출력 형식 `output: TurnOutput::{Stream(StreamDialect), AcpEvents}` |
-| `capabilities: Capabilities` | `BotRouting::{ResponseTags, DeskMcpTools}`, `auto_fallback`, `auto_fallback_priority`, `af_coding_delegation`, `text_only_one_shot`, `usage_mode: UsageMode`, `usage_tokens: UsageTokenOverlap`, `live_tool_approval`, `interactive_question`, `subagent_stop`, `history_hide`, `hooks`, `skill_switches` |
+| `capabilities: Capabilities` | `bot_routing`·`room_routing: BotRouting::{ResponseTags, DeskMcpTools}`, `read_only: ReadOnlySupport::{Native, Locked}`, `supports_session_continuation`, `auto_fallback`(지금은 하위 에이전트 자동 후보를 고르는 데만 쓴다), `af_coding_delegation`, `usage_mode`, `usage_tokens` 등. 전체 목록은 `providers/mod.rs`의 `struct Capabilities`가 정본이다 |
+| `af_worker`, `isolation_args`, `unrecorded_worker`, `cli_update`, `skills` | `af` 작업자 인자, 격리 인자, 기록 없는 작업자 여부, CLI 갱신, 스킬 폴더. 정본은 `providers/mod.rs`의 `struct ProviderDescriptor`다 |
 
 등록부 행(`ProviderRegistration`)도 `Default`가 없다. 아래 필드는 DB와 정책도 읽으므로 등록부에 두고, `ProviderDescriptor`는 같은 값을 가리킨다.
 
@@ -62,12 +63,13 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `managed_local_cli` | 서버가 설치 상태와 갱신을 관리하는 로컬 CLI인지. 참이면 소유자의 자동 갱신 동의(`providers.cliAutoUpdate`)를 저장할 수 있다. 실제 자동 실행은 따로 `cli_update.opt_in_auto_update`가 막는다 |
 | `stores_account_failover` | 예비 계정 설정을 저장하는 고정 필드가 있는지. 거짓이면 저장 요청을 거절한다 |
 | `usage_mode`, `usage_tokens`, `limit_scope` | 토큰 합산과 한도 판단의 기준 |
+| `in_default_review_pool`, `requires_review_opt_in` | 기본 리뷰 후보인지, 리뷰에 쓰려면 소유자 동의가 필요한지. 나머지 필드는 `providers.rs`의 `struct ProviderRegistration`이 정본이다 |
 
 모델의 문맥 크기, 계열, 화면 판단 가능 여부는 프로바이더와 무관하므로 같은 파일의 `model_traits(model)` 표에 둔다. 표에 없는 모델은 모르는 값으로 남긴다.
 
 ### 2.3 행위 계약 5종과 6대 계약 대응
 
-하나의 비대한 인터페이스로 인터페이스 분리 원칙(ISP)을 깨지 않기 위해 5개의 작은 trait을 조합한다.
+하나의 비대한 인터페이스로 인터페이스 분리 원칙(ISP)을 깨지 않기 위해 5개의 작은 trait을 조합한다. 아래는 핵심 모양만 보인다. 기본 구현이 있는 메서드와 상수는 `providers/mod.rs`에 있다.
 
 ```rust
 pub trait PermissionMapping {
@@ -95,6 +97,7 @@ pub trait QuotaProbe {
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
+    const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
     const DESCRIPTOR: ProviderDescriptor;
 }
 ```
@@ -102,23 +105,23 @@ pub trait ProviderAdapter:
 6대 불변 계약의 컴파일·타입 강제 매핑은 다음과 같다.
 
 1. **지침 주입(`EffectiveInstructions` · `TurnInstructions`)**: 호출부가 `EffectiveInstructions::load` → `TurnInstructions::compose`로만 `TurnRequest.instructions`를 구성하며 DB 원문을 변형하지 않는다. `InstructionChannel`이 매 턴(`--append-system-prompt`)·첫 턴(`FirstTurnPrompt`)·재개 폴백(`fallback_prompt`) 전달 방식을 결정한다.
-2. **권한 정책(`ResolvedPermission`)**: `ResolvedPermission::for_session_with_effective` 및 `ResolvedPermission::for_bot`(최대 `NoTools`/`ReadOnlyExplorer`, `ReadOnly`로 클램핑)만 생성자로 허용하고, 각 어댑터의 `PermissionMapping::permission_plan`이 `TurnPermissionPolicy` 5종을 전부 매치해 사후 인자 패치를 제거한다.
-3. **무인 비-`full` 가드**: `ResolvedPermission::rejects_interactive_prompts()`를 통해 Claude(`--permission-mode dontAsk`), Codex(`approval_policy="never"`를 프롬프트 앞 위치에 배치), AGY(`sandbox = true` 및 비대화식 ACP 거절)로 원천 인코딩한다.
+2. **권한 정책(`ResolvedPermission`)**: 세션은 `ResolvedPermission::from_session_policy*`, 봇은 `resolve_bot_turn_permission`(ADR-0024)으로 권한을 정하고, 각 어댑터의 `PermissionMapping::permission_plan`이 `TurnPermissionPolicy` 6종을 전부 매치해 사후 인자 패치를 제거한다.
+3. **무인 가드**: `ResolvedPermission::rejects_interactive_prompts()`를 통해 Claude(`--permission-mode dontAsk`), Codex(`approval_policy="never"`를 프롬프트 앞 위치에 배치), AGY(비대화식 ACP 거절), Grok(`--permission-mode dontAsk`)으로 원천 인코딩한다.
 4. **턴 수명·PGID 회수**: `drivers::run_turn`이 `TurnTransport`에 따라 `drivers::run_one_shot`(PGID 격리·회수 `ProcessGroupGuard`, 1MiB/64KiB 상한, 기동 타임아웃) 또는 `run_agy_acp_turn`으로 라우팅한다.
 5. **수동 CLI 동기화**: `agent_instructions.rs`가 `SupportedProvider::from_id` + `descriptor().cli_sync`만 조회하여 전역 전용 동기화·심볼릭 링크 차단·`.bak-<ts>` 백업을 수행한다.
 6. **메타·진단 일관성**: `all_provider_dtos`(`/api/snapshot`), `setup_status::run_all_checks`(`/api/setup/status`), `model_discovery.rs`, `routes_batch*`가 모두 `SupportedProvider::ALL`과 `DESCRIPTOR`를 단일 출처로 읽는다.
 
 ### 2.4 `TurnTransport`와 공통 `drivers` 엔진
 
-- `TurnLauncher::launch`는 `TurnTransport::OneShotCli { spawn, dialect, startup_timeout }` 또는 `TurnTransport::AcpSession { spawn, plan }`만 반환한다.
-- **직접 HTTP 전송 (2026-12-15, `#1386`·`#1394`).** 전송 종류에 공급사 공개 HTTPS API를 직접 부르는 직접 HTTP를 더한다. 이 전송은 `CONTRACTS.md` §26.6의 직접 API 런타임 3종(`anthropic-messages`, `openai-responses`, `google-generate-content`)이 쓰며 정책 판정은 §30의 `effective_policy`가 모델 호출 시작마다 맡는다. 위 `TurnTransport` 두 변형과 `SupportedProvider::ALL`(설치형 `claude`·`codex`·`agy`)은 이 개정으로 바뀌지 않는다. 전송 구현은 이 ADR이 정하지 않고 후속 전송 설계(`#1386` 후속 PR)의 결정 대상으로 남긴다. 현재 서버 크레이트에는 TLS 클라이언트가 없고 HTTPS 호출은 `curl` 자식 프로세스로 한다. 직접 API의 키는 `CONTRACTS.md` §26.6대로 명령 인자·환경변수·임시 파일로 넘기지 않으며, 자식 프로세스 전송을 택하면 표준입력 설정 채널로만 전달해야 한다. 직접 HTTP를 `TurnTransport`의 세 번째 변형으로 둘지 별도 어댑터 경로로 둘지, TLS 구현과 아키텍처 규칙(`.agent-flow/arch-rules.toml`)의 조정도 그때 정한다.
-- **직접 API 구현 순서 (`#2358`).** 직접 API 3종 어댑터는 비활성 상태로 두며, 키를 저장해도 호출은 허용되지 않는다. 구현과 개방은 승인된 계약(`#2418`), 비용 예약·정산(`#2419`), 호출별 어댑터 통제와 실과금 없는 격리 루프백 거절 시험(`#2420`), 런타임별 활성화 검증(`#2421`) 순서로만 진행한다.
+- `TurnLauncher::launch`는 `TurnTransport::OneShotCli { spawn, dialect, startup_timeout, interactive_control }` 또는 `TurnTransport::AcpSession { spawn, plan }`만 반환한다.
+- **직접 HTTP 전송 (2026-12-15, `#1386`·`#1394`, 구현 `#2420`).** 전송 종류에 공급사 공개 HTTPS API를 직접 부르는 직접 HTTP를 더했다. `CONTRACTS.md` §26.6의 직접 API 런타임 3종(`anthropic-messages`, `openai-responses`, `google-generate-content`)이 쓰며, 정책 판정은 §30의 `effective_policy`가 모델 호출 시작마다 맡는다. `TurnTransport`의 변형이 아니라 별도 경로 `server-rs/crates/af-desk-server/src/direct_api/`로 두고, 서버 프로세스 안의 TLS 클라이언트(`reqwest`, 리디렉션과 재시도 0건)로 부른다. `SupportedProvider::ALL`에는 넣지 않는다.
+- **직접 API 개방 조건 (`#2358`).** 승인된 계약(`#2418`), 비용 예약·정산(`#2419`), 호출별 어댑터 통제와 루프백 거절 시험(`#2420`), 런타임별 활성화 검증(`#2421`) 순서로 구현했다. 런타임마다 전송·단가·운영 승인·스키마·기동 정산·보관함이 모두 준비됐을 때만 표지가 열린다(`capability/misc.rs`의 `direct_api_state`). 키를 저장한 것만으로는 호출되지 않는다.
 - 공통 바이너리 탐색(`ProviderCli::resolve`), 프롬프트 프레이밍(`frame_prompt`), 계정 환경 바인딩(`resolve_account_env_for_spec`, `bind_api_key_env_for_spec`), 스트림 사용량·파일 증거 수집(`StreamingUsageTracker`), PGID 회수(`reap_child_process_group`, `ProcessGroupGuard`)는 `providers/drivers.rs`에 모은다.
 
 ### 2.5 `/api/snapshot` `providers[]`와 `SetupCheck` 확장 (하위 호환)
 
 - `/api/snapshot`은 최상위에 `providers: Vec<ProviderDescriptorDto>`를 `SupportedProvider::ALL` 순서로 무조건 방출하며, 기존 `runner.providers` 필드도 하위 호환을 위해 유지한다.
-- 각 `ProviderDescriptorDto`는 camelCase로 `id`, `displayName`, `aliases`, `enabled`, `setupLabel`, `setupSubtitle`, `loginCommand`, `loginDeferredToSession`, `manualRefreshOnly`, `modelRefresh`(`"background"` | `"manual"`), `capabilities`(`reasoningEffort`, `routingTools`, `autoFallback`, `afCodingDelegation`), `cliSyncSupported`, `cliSyncPath`, `configRoot`를 포함한다. `#2587`에서 더한 필드의 이름과 뜻은 `CONTRACTS.md` §28.1이 정한다.
+- 각 `ProviderDescriptorDto`는 camelCase로 `id`, `displayName`, `aliases`, `enabled`, `setupLabel`, `setupSubtitle`, `loginCommand`, `loginDeferredToSession`, `manualRefreshOnly`, `modelRefresh`(`"background"` | `"manual"`), `capabilities`(`reasoningEffort`, `routingTools`, `autoFallback`, `afCodingDelegation` 등), `cliSyncSupported`, `cliSyncPath`, `configRoot`를 포함한다. `#2587`에서 더한 필드의 이름과 뜻은 `CONTRACTS.md` §28.1이 정한다.
 - `SetupCheck`는 `login_deferred_to_session: bool`(`#[serde(default)]`)을 추가해 온보딩 UI가 `"세션 시작 시 확인"` 상태를 문자열 비교 없이 판별하도록 한다.
 
 ### 2.6 GPUI 렌더링 원칙
@@ -130,9 +133,9 @@ pub trait ProviderAdapter:
 
 Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한다.
 
-- **공식 런타임 Fail-Fast**: `SupportedProvider`와 `SupportedProvider::from_id()`는 공식 3종(`Claude`, `Codex`, `Agy`)과 별칭만 허용한다. 일반 세션(`session_runner.rs`), 셋업 진단(`setup_status.rs`), 모델 탐색(`model_discovery.rs`), CLI 동기화(`agent_instructions.rs`), 설정 루트 탐색(`network_mobile_config.rs`), 스냅샷 `providers[]`, `qa_summary_turn.rs`는 모두 `SupportedProvider`로 즉시 실패한다.
+- **공식 런타임 Fail-Fast**: `SupportedProvider`와 `SupportedProvider::from_id()`는 등록된 프로바이더와 별칭만 허용한다. 일반 세션(`session_runner.rs`), 셋업 진단(`setup_status.rs`), 모델 탐색(`model_discovery.rs`), CLI 동기화(`agent_instructions.rs`), 설정 루트 탐색(`network_mobile_config.rs`), 스냅샷 `providers[]`, `qa_summary_turn.rs`는 모두 `SupportedProvider`로 즉시 실패한다.
 - **대화를 만들 때도 같은 등록부로 판정한다 (2026-12-23, `#2587`)**: 새 대화, 갈라 쓰기, 곁가지 대화, 자동화가 만드는 대화, 대화의 프로바이더 바꾸기는 `af-desk-db`의 `is_registered_provider_id`로 판정한다. 등록되지 않은 ID는 `400 unknown_provider`이고 대화가 생기지 않는다. 설정에 저장된 은퇴한 기본값은 지우지 않고 건너뛴다. 이미 저장된 대화는 읽고 이름을 바꾸고 등록된 프로바이더로 옮길 수 있다.
-- **명시적 격리 호환 경계**: 기존 DB 설정 마이그레이션·이력 조회(`af-desk-db-base/src/settings.rs`의 `KNOWN_PROVIDER_IDS`, `read.rs`), `/api/providers*` GET/PATCH의 비활성화 토글(`is_known_provider_id`), `desk-protocol/src/mcp_marketplace.rs`의 `McpMarketplaceProviderTarget`(`#[serde(other)] Unknown` 안전 역직렬화 폴백), 그리고 `bot_chat_runner.rs` 내부의 `LegacySubagentHarness::{Gemini, Cursor}` 및 `legacy_readonly_subagent_invocation` 헬퍼(읽기 전용 `--approval-mode plan --sandbox` / `--mode plan` 전용)만 최소 격리 경계로 유지해 기존 회귀 테스트를 단언 약화 없이 보존한다. 레거시 코드는 `providers/` 모듈 내부로 섞지 않는다.
+- **명시적 격리 호환 경계**: 기존 DB 설정 마이그레이션·이력 조회(`af-desk-db-base/src/settings.rs`의 `KNOWN_PROVIDER_IDS`, `read.rs`), `/api/providers*` GET/PATCH의 비활성화 토글(`is_known_provider_id`), `desk-protocol/src/mcp_marketplace.rs`의 `McpMarketplaceProviderTarget`(모르는 이름도 문자열로 보존), 그리고 `bot_chat_runner.rs` 내부의 `LegacySubagentHarness::{Gemini, Cursor}` 및 `legacy_readonly_subagent_invocation` 헬퍼(읽기 전용 `--approval-mode plan --sandbox` / `--mode plan` 전용)만 최소 격리 경계로 유지해 기존 회귀 테스트를 단언 약화 없이 보존한다. 레거시 코드는 `providers/` 모듈 내부로 섞지 않는다.
 
 ### 2.8 어댑터 밖 이름 비교는 줄어들기만 한다 (2026-12-22, `#2587`)
 
@@ -145,24 +148,24 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 ### 계약·불변식
 
 - 호출부(`routes_batch*`, `session_runner.rs`, `room_runner.rs`, `setup_status.rs`, `model_discovery.rs`, `agent_instructions.rs`, `bot_chat_runner.rs` 공식 경로)에 프로바이더 ID 문자열 분기(`if id == "agy"` 등)를 두지 않는다.
-- ADR-0012의 기본 내장 지침(10+8), 전역 전용 CLI 동기화, `.bak-<ts>`, 심볼릭 링크 차단, 옵션 1 5단계 권한 우선순위 체인, `read_only` 강제, 무인 비-`full` 보호 불변식을 100% 유지한다.
-- `af start --provider` 코딩 세션 위임 가능 여부는 `POST /api/af/start`의 `build_af_op_argv`가 `SupportedProvider::from_id` 및 `capabilities.af_coding_delegation`으로 `400` Fail-Fast 검증한다(기본 `false`, `Claude`/`Codex`만 `true`, `CONTRACTS.md` 기준). 반면 다중 프로바이더 워크플로 스텝(`resolve_workflow_step_invocation`)은 각 스텝에서 `agy`를 포함한 전체 `SupportedProvider`를 계속 사용할 수 있다.
+- ADR-0012의 전역 전용 CLI 동기화, `.bak-<ts>`, 심볼릭 링크 차단, 권한 우선순위 체인, `read_only` 강제, 무인 보호 불변식을 유지한다.
+- `af start --provider` 코딩 세션 위임 가능 여부는 `POST /api/af/start`의 `build_af_op_argv`가 `SupportedProvider::from_id` 및 `capabilities.af_coding_delegation`으로 `400` Fail-Fast 검증한다(기본 `false`, `Claude`/`Codex`만 `true`, `CONTRACTS.md` 기준). 반면 다중 프로바이더 워크플로 스텝(`resolve_workflow_step_invocation`)은 각 스텝에서 전체 `SupportedProvider`를 계속 사용할 수 있다.
 - ADR-0001에 따라 일반 `//`·`/* */` 주석을 추가하지 않고 `///` rustdoc과 자기 서술적 타입으로 의도를 표현한다.
 
 ## 3. 결과
 
 - **장점**: 신규 프로바이더 추가 시 누락 가능한 분기는 `rustc`의 구조체 필드·trait 구현·exhaustive `match` 검사(`E0063`, `E0277`, `E0004`)와 `clippy`의 `#![deny(clippy::wildcard_enum_match_arm)]`로 빌드/린트 단계에서 즉시 차단된다. 공통 CLI 실행·PGID 회수·스트림 상한이 `drivers.rs`로 통합되어 중복과 버그 편차가 사라진다.
-- **남는 위험**: 컴파일러와 Clippy는 필드·trait 메서드·enum 팔의 **존재**를 강제하지만, 생성된 CLI 플래그가 ADR-0012 정책 표와 일치하는지, 무인 요청이 즉시 거절되는지, 취소 시 PGID와 손자 프로세스 및 `active_turns`가 실제로 해제되는지 같은 **행위 정확성**은 강제하지 못한다. 이는 `tests/provider_conformance.rs`의 `SupportedProvider::ALL` 전수 적합성 테스트로 보완한다.
+- **남는 위험**: 컴파일러와 Clippy는 필드·trait 메서드·enum 팔의 **존재**를 강제하지만, 생성된 CLI 플래그가 ADR-0012 정책 표와 일치하는지, 무인 요청이 즉시 거절되는지, 취소 시 PGID와 손자 프로세스 및 `active_turns`가 실제로 해제되는지 같은 **행위 정확성**은 강제하지 못한다. 이는 `tests/s8_bundle_4/provider_conformance.rs`의 `SupportedProvider::ALL` 전수 적합성 테스트로 보완한다.
 
 ## 4. 검토한 대안
 
 1. **`Box<dyn ProviderAdapter>` 런타임 동적 디스패치**: 연관 타입(`PermissionMapping::Plan`)을 직접 반환하기 어렵고, `ProviderAdapter::DESCRIPTOR`를 정적 상수로 컴파일 타임 검증하거나 `SupportedProvider::ALL`을 제로 코스트 배열로 순회하는 이점을 잃는다.
 2. **무작위 JS 플러그인 / 동적 매니페스트 로드**: 런타임에 임의 JS 모듈이나 JSON 플러그인을 읽어 프로바이더를 등록하면, 미검증 인자 조합·권한 승격(`--full-auto` 혼입)·PGID 회수 누락·ADR-0012 비대화식 거절 불변식을 컴파일러나 정적 적합성 테스트로 검증할 수 없어 보안·안정성 경계를 훼손한다. 따라서 서버 측 정적 레지스트리만 허용한다.
 3. **문자열 ID 유지 + 린트만 추가**: 오타와 누락을 빌드 타임에 막지 못하고, 호출부마다 정규화·표시명·기능 플래그 변환을 반복해야 한다.
-4. **`strum` 등 외부 파생 매크로 추가**: 약 67줄의 `supported_providers!` 매크로(`providers/mod.rs:29-95`)로 `SupportedProvider`, `ALL`, `ordinal`과 5종 어댑터 위임 메서드(`descriptor`, `launch`, `probe_setup`, `discover_models`, `probe_quota`)를 0 의존성으로 생성하고(`from_id`, `by_config_root`는 매크로 밖 `impl SupportedProvider`에 배치), 불필요한 외부 크레이트 의존성을 늘리지 않는다.
+4. **`strum` 등 외부 파생 매크로 추가**: `supported_providers!` 매크로(`providers/mod.rs`)로 `SupportedProvider`, `ALL`, `ordinal`과 5종 어댑터 위임 메서드(`descriptor`, `launch`, `probe_setup`, `discover_models`, `probe_quota`)를 0 의존성으로 생성하고(`from_id`, `by_config_root`는 매크로 밖 `impl SupportedProvider`에 배치), 불필요한 외부 크레이트 의존성을 늘리지 않는다.
 5. **`SupportedProvider`를 `desk-protocol` 공용 크레이트로 이동**: GPUI가 서버 내부 enum을 직접 의존하면 서버가 소유한 드라이버/실행 정책과 와이어 계약이 결합된다. GPUI는 `/api/snapshot`의 `ProviderDescriptorDto`만 소비하는 편이 결합도가 낮다.
 
-## 부록 A. 4번째 프로바이더 추가 체크리스트
+## 부록 A. 새 프로바이더 추가 체크리스트
 
 모델 이름이나 프로바이더 ID로 호출부에서 분기하지 않는다는 규칙(계약·불변식)은 아래 종료 훅, 서버 쪽 완료 검사, 스킬 참조 파일, 사용량 항목에도 똑같이 적용한다(`#2524`).
 
@@ -178,10 +181,10 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | 8 | GPUI 확인(`experiments/desk-gpui`: `setup_view.rs`, `add_bot_modal`, `agent_config_pane.rs`, `mcp_marketplace.rs`, `bots_pane.rs`) | 별도 프로바이더 하드코딩 추가 **0건 목표** — `/api/snapshot` `providers[]` 소비 확인(아이콘이 필요할 때만 `icons.rs` 보완, UI 실측 검증 수행) |
 | 9 | `af start` 위임 여부 검토 | 기본 `af_coding_delegation: false`(`POST /api/af/start`는 `false` 시 `400` 거부, 워크플로 스텝과는 분리). 활성화하려면 먼저 `design/SPEC/CONTRACTS.md` 개정 및 합의 필요 |
 | 10 | 종료 훅 확인: 지원 여부, 설정 파일, 계속 시키는 형식, 오류 시 막는지 여부, 제한 시간(미지원이면 재시도 없이 미검증 종료) | 세 CLI 공통 훅 `tools/dev-stop-hook.sh`의 어댑터 추가, 스모크 시험 `tools/test-dev-stop-hook-smoke.sh`, 목록에서 빠지면 실패하는 `tools/local-verification/provider-parity.test.mjs`(`#2523`) |
-| 11 | 서버 쪽 완료 검사 확인: 같은 세션에 다음 턴을 보낼 수 있는지, 취소와 정지(비상 정지·일시 정지·새 사용자 메시지)가 되는지 | 담당 `#2526`(`ProviderDescriptor` 필수 필드 여부와 `SupportedProvider::ALL` 순회 시험은 `#2526`에서 확정) |
-| 12 | 스킬 참조 파일 확인: 읽기 전용 폴더 접근(`extra_readable_dirs`), MCP 자원 읽기(`resources/read`), 둘 다 없을 때의 동작(`NoTools`·`UnattendedReject` 폴백 포함) | 기존 격리 시험 `three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak`(`server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:3129`), `provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_worker_and_no_tools`(`server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:523`), 참조 파일 공통 읽기 시험은 담당 `#2528` |
-| 13 | 사용량 확인: `Capabilities.usage_mode`(`UsageMode`, `server-rs/crates/af-policy/src/providers.rs`) 지정 및 입력·출력·캐시 토큰 기록 여부(관측값이 없으면 `unknown`으로 기록) | 필드·분기 누락 시 `rustc` `E0063`·`E0004`, 새 분기가 `None`만 돌려주면 컴파일러와 아래 시험이 잡지 못하므로 새 프로바이더의 사용량 사례를 `usage_ledger_e2e.rs`와 `c37_usage_unknown_vs_zero_e2e.rs`에 직접 추가한다. 기존 시험 `n02_response_style_and_usage_unknown_vs_zero_contract_holds_for_all_official_providers`(`server-rs/crates/af-desk-server/tests/s8_bundle_2/provider_contract_n02_e2e.rs:278`), `parses_claude_codex_and_agy_cli_usage_snapshots`(`server-rs/crates/af-desk-server/tests/usage_ledger_e2e.rs:333`), `c58_unknown_vs_zero_and_codex_model_switch_real_tokens_across_providers`(`server-rs/crates/af-desk-server/tests/s8_bundle_2/c37_usage_unknown_vs_zero_e2e.rs:1188`) |
+| 11 | 서버 쪽 완료 검사 확인: 같은 세션에 다음 턴을 보낼 수 있는지, 취소와 정지(비상 정지·일시 정지·새 사용자 메시지)가 되는지 | 필수 필드 `Capabilities.supports_session_continuation`을 빠뜨리면 `rustc` `E0063`. `SupportedProvider::ALL`을 순회하는 시험은 `server-rs/crates/af-desk-server/tests/completion_checks_e2e.rs`(`#2526`) |
+| 12 | 스킬 참조 파일 확인: 읽기 전용 폴더 접근(`extra_readable_dirs`), MCP 자원 읽기(`resources/read`), 둘 다 없을 때의 동작(`NoTools`·`UnattendedReject` 폴백 포함) | 기존 격리 시험 `three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak`(`server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs`), `provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_worker_and_no_tools`(`server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs`), 참조 파일 공통 읽기 시험은 담당 `#2528` |
+| 13 | 사용량 확인: `Capabilities.usage_mode`(`UsageMode`, `server-rs/crates/af-policy/src/providers.rs`) 지정 및 입력·출력·캐시 토큰 기록 여부(관측값이 없으면 `unknown`으로 기록) | 필드·분기 누락 시 `rustc` `E0063`·`E0004`, 새 분기가 `None`만 돌려주면 컴파일러와 아래 시험이 잡지 못하므로 새 프로바이더의 사용량 사례를 `usage_ledger_e2e.rs`와 `c37_usage_unknown_vs_zero_e2e.rs`에 직접 추가한다. 기존 시험 `n02_response_style_and_usage_unknown_vs_zero_contract_holds_for_all_official_providers`(`server-rs/crates/af-desk-server/tests/s8_bundle_2/provider_contract_n02_e2e.rs`), `parses_claude_codex_and_agy_cli_usage_snapshots`(`server-rs/crates/af-desk-server/tests/usage_ledger_e2e.rs`), `c58_unknown_vs_zero_and_codex_model_switch_real_tokens_across_providers`(`server-rs/crates/af-desk-server/tests/s8_bundle_2/c37_usage_unknown_vs_zero_e2e.rs`) |
 | 14 | 배포 뒤 감시와 되돌리기 확인: 모델을 부르지 않으므로 추가 구현 0건이 목표다. 프로바이더나 모델 이름 분기가 없어야 한다 | 담당 `#2568`, `#2569`(`SupportedProvider::ALL`을 순회해 상태, INBOX, `gh` 인자가 같은지 보는 시험은 두 이슈에서 만든다) |
 | 15 | 처음 보는 프로바이더 경로 확인 | 시험 전용 프로바이더 두 개(기능 `synthetic-provider`, 기본 꺼짐). `synthetic`은 로그인이 있고, `synthetic-local`은 로그인·요금·구독 한도·MCP·도구 호출이 없다. 시험 `server-rs/crates/af-desk-server/tests/fourth_provider_e2e.rs`가 등록, 스냅샷, 허용 목록, 첫 답변과 "없음" 표시를 확인한다. 다른 기능의 시험은 `server-rs/crates/af-desk-server/tests/fourth_provider/`에 파일 하나와 `mod.rs`의 `mod` 한 줄로 더한다. 새 `match` 자리가 생기면 이 기능을 켠 빌드가 먼저 실패한다 |
 | 16 | 통과 기준 확인 | `cargo test -p af-desk-db`, `-p af-desk-server --lib`, `provider_conformance` ①~⑥, 기존 회귀 테스트, `cargo clippy -- -D warnings`, `sh tools/lint-diff.sh --staged` 전부 통과 |
-| 별도 (직접 API) | 직접 API 런타임(`anthropic-messages`, `openai-responses`, `google-generate-content`)은 `SupportedProvider`가 아니다(`§2.4`, `CONTRACTS.md §26.6`). CLI 종료 훅·읽기 전용 스킬 폴더 대상에서 제외하고, 자동 완료 검사 재시도는 요금이 드는 호출이므로 별도 승인 없이 시작하지 않는다 | 비활성 표지 `direct_api_production_capabilities_remain_disabled`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs:583`)·`t8_direct_api_runtime_capabilities_are_always_disabled`(`server-rs/crates/af-desk-server/tests/capability_contract.rs:1043`), 사용량 예약·정산·자동 재시도 금지 `direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_usd`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs:691`)·`direct_api_redirect_and_post_dispatch_failures_retain_ceiling_without_retry`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs:998`), 서버 쪽 완료 검사 미재시도는 `#2526`(활성화 순서 `#2420`·`#2421`) |
+| 별도 (직접 API) | 직접 API 런타임(`anthropic-messages`, `openai-responses`, `google-generate-content`)은 `SupportedProvider`가 아니다(`§2.4`, `CONTRACTS.md §26.6`). CLI 종료 훅·읽기 전용 스킬 폴더 대상에서 제외하고, 자동 완료 검사 재시도는 요금이 드는 호출이므로 별도 승인 없이 시작하지 않는다 | 표지 `direct_api_production_capabilities_fail_closed_without_probe_and_open_when_ready`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs`)·`t8_direct_api_runtime_capabilities_track_dependencies_and_vault`(`server-rs/crates/af-desk-server/tests/capability_contract.rs`), 사용량 예약·정산·자동 재시도 금지 `direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_usd`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs`)·`direct_api_redirect_and_post_dispatch_failures_retain_ceiling_without_retry`(`server-rs/crates/af-desk-server/src/direct_api/tests.rs`), 서버 쪽 완료 검사 미재시도는 `#2526`(활성화 순서 `#2420`·`#2421`) |

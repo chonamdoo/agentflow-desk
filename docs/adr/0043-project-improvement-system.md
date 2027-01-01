@@ -1,13 +1,13 @@
 # ADR-0043 프로젝트 개선
 
-- **상태** 제안 (Proposed). 표시 이름은 `프로젝트 개선`으로 결정했다.
+- **상태** P0 구현 병합 완료(2026-12-29), P1·P2는 제안 (Proposed). 표시 이름은 `프로젝트 개선`으로 결정했다.
 - **날짜** 2026-12-28
 - **기준 커밋** `d4d3b7960e`
 - **구현 명세** [P0 이슈별 파일, 입출력과 수락 시험](../../design/SPEC/notes/project-improvement-p0.md)
 
 **코딩 점검은 코드 작업을 할 때만 실행한다.** 일반 프로젝트에서는 기록, 비용과 속도, 반복 실패, 문서와 교훈을 점검한다. 한 프로젝트에서 후보를 최대 3건까지 보여 준다. 독립 검토를 거쳐 소유자가 승인한 1건만 처리한다. 첫 코딩 적용 대상은 `agentflow-desk`다.
 
-이 문서는 구현 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). **`P0-05`·`P0-06`의 `§26`(`/api/projects/{projectId}/self-improvement/reports`·`/{reportId}`·`/{reportId}/refute`·`/{reportId}/select` 및 오류 코드)와 `§28`(`bots.project_improvement`·`bots.project_improvement_handoff`) 확장도 소유자 `design-change` 승인(2026-12-29 07:52 KST)을 기록하고 정본(`CONTRACTS.md`)에 반영했다.** `bots.project_improvement_handoff`는 `P0-06` 구현·검증이 끝날 때까지 `disabled`로 유지한다. P0-00a는 현행 계약 안에서 쓰기를 제한하므로 이 승인을 기다리지 않는다. 아래 예시와 기준값은 실측 결과가 아니다.
+P0 구현은 병합했다(§5). P1·P2는 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). **`P0-05`·`P0-06`의 `§26`(`/api/projects/{projectId}/self-improvement/reports`·`/{reportId}`·`/{reportId}/refute`·`/{reportId}/select` 및 오류 코드)와 `§28`(`bots.project_improvement`·`bots.project_improvement_handoff`) 확장도 소유자 `design-change` 승인(2026-12-29 07:52 KST)을 기록하고 정본(`CONTRACTS.md`)에 반영했다.** 지금 코드의 두 표지는 모두 `selfImprovement.enabled`가 `true`일 때만 `available`이며 기본값은 `disabled`다(`capability/bots.rs`의 `project_improvement_state`). S1~S5 전체 검증 기록은 [미확인]이다. 아래 예시와 기준값은 실측 결과가 아니다.
 
 ## 1. 사용자가 보는 이름과 동작
 
@@ -18,16 +18,16 @@
 | 프로젝트 점검 | 문제가 있는지 확인한다 | 읽기 전용 조사는 잘 드러나지만 고친 뒤 효과를 확인하는 단계가 빠져 보인다. |
 | 코드 다듬기 | 코드를 읽고 정리한다 | 코드 정리에는 맞지만 기록 보존, 비용과 CI는 찾기 어렵다. |
 
-`코드 정원사`를 네 플랫폼의 기본 표시 이름, 설명, 접근성 이름, 예시와 새 보고서에서 바꾼다. 이전 이름은 검색 별칭으로 받는다. 기존 봇은 템플릿 출처와 기본 이름이 모두 일치할 때만 새 이름으로 표시한다. 사용자가 붙인 이름, 과거 메시지, 스킬 버전 고정, 예약과 권한은 그대로 둔다.
+`코드 정원사`를 네 플랫폼의 기본 표시 이름, 설명, 접근성 이름, 예시와 새 보고서에서 바꿨다(`#4163`). 이전 이름은 검색 별칭으로 받는다. 기존 봇은 템플릿 출처와 기본 이름이 모두 일치할 때만 새 이름으로 표시한다. 사용자가 붙인 이름, 과거 메시지, 스킬 버전 고정, 예약과 권한은 그대로 둔다.
 
-- 템플릿 키 `codebase_gardener`, 기존 별칭, 슬러그 `codebase-gardener`와 번호 접미사, 스킬 ID `codebase-gardener`를 유지한다. 이름으로 권한을 판정하지 않는다. 서버가 기존 봇을 식별하고 설치 버전을 보존하는 근거는 `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:92`, `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:189`다.
-- [ADR-0003](0003-ui-copy-and-naming.md)과 [ADR-0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md)를 따른다. 프로젝트 설정의 **프로젝트 개선** 한 곳에서 설정한다. 기존 봇 추가 화면에서도 같은 기능을 연다. `대화`는 모든 프로젝트에 둔다. `작업 · PR`은 코딩 범위에서만 보인다. 봇과 스킬은 여러 프로젝트에서 재사용한다. 실행할 때마다 대상 프로젝트와 열람권을 확인한다(`design/SPEC/CONTRACTS.md:1694`).
+- 템플릿 키 `codebase_gardener`, 기존 별칭, 슬러그 `codebase-gardener`와 번호 접미사, 스킬 ID `codebase-gardener`를 유지한다. 이름으로 권한을 판정하지 않는다.
+- [ADR-0003](0003-ui-copy-and-naming.md)과 [ADR-0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md)를 따른다. 프로젝트 설정의 **프로젝트 개선** 한 곳에서 설정한다. 기존 봇 추가 화면에서도 같은 기능을 연다. `대화`는 모든 프로젝트에 둔다. `작업 · PR`은 코딩 범위에서만 보인다. 봇과 스킬은 여러 프로젝트에서 재사용한다. 실행할 때마다 대상 프로젝트와 열람권을 확인한다(`CONTRACTS.md` §25.1, §26.1).
 
 ### 1.1 프로젝트 용도별로 코딩 기능 열기
 
 소유자가 프로젝트 용도(`projectMode`)를 정한다. 기존 프로젝트는 업그레이드 때 한 번만 `is_git_repo = true`이면 `coding`, `false`이면 `general`로 채운다. 기존 Git 프로젝트의 `작업 · PR`과 코드 위임을 유지한다. 이후 Git 상태(`isGitRepo`)가 바뀌어도 저장한 용도는 바꾸지 않는다. 빈 프로젝트는 일반과 코딩 중 고른다. `POST /api/projects/empty`에서 용도를 생략하면 기존처럼 코딩으로 만든다. 빈 일반 프로젝트 생성은 개정된 §25.3에 따라 제공한다.
 
-**[ADR-0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md) D1 부분 개정(P0-00b, 소유자 `design-change` 승인·반영).** 두 탭을 고정한 결정과 기존 주소 연결 규칙에 일반 프로젝트 예외를 둔다(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md:96,115`). 일반에서는 `작업 · PR`을 숨긴다. `/projects/$projectId?tab=github`로 들어오면 같은 프로젝트의 `대화`를 연다. 현재 주소에서 `tab=github`만 제거하고 “일반 프로젝트에서는 대화에서 결과를 볼 수 있어요.”라고 한 번 알린다. 확인을 요구하거나 작업·PR 자료를 요청하지 않는다. 코딩과 혼합은 두 탭과 기존 주소를 유지한다. 혼합은 허용한 코드 범위의 작업만 보여 준다.
+**[ADR-0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md) D1 부분 개정(P0-00b, 소유자 `design-change` 승인·반영).** 두 탭을 고정한 결정과 기존 주소 연결 규칙에 일반 프로젝트 예외를 둔다. 일반에서는 `작업 · PR`을 숨긴다. `/projects/$projectId?tab=github`로 들어오면 같은 프로젝트의 `대화`를 연다. 현재 주소에서 `tab=github`만 제거하고 “일반 프로젝트에서는 대화에서 결과를 볼 수 있어요.”라고 한 번 알린다. 확인을 요구하거나 작업·PR 자료를 요청하지 않는다. 코딩과 혼합은 두 탭과 기존 주소를 유지한다. 혼합은 허용한 코드 범위의 작업만 보여 준다.
 
 | 용도 또는 대화 상태 | 허용할 점검과 안내 |
 |---|---|
@@ -40,7 +40,7 @@
 - **범용 점검**은 허용된 기록과 문서만 읽는다. 6개월 기록 보존, 구독·비용·속도 효율, 반복 실패에서 뽑은 평가 사례, 문서·교훈 정돈을 다룬다. 소유자는 교훈 추가, 문서 수정 초안 작성, 봇 지침 갱신 중 한 건을 승인한다. 코드 위임이나 PR을 만들지 않는다.
 - **원본 보호**는 모든 용도에 적용한다. 프로젝트에 연결한 폴더는 봇에 `ReadOnly`로만 제공한다. 서버가 직접 만든 격리 공간임을 확인해야 기존 쓰기 정책을 적용할 수 있다. 읽기 전용을 보장할 수 없으면 실행을 막는다. 소유자가 초안을 승인해도 봇에 원본 쓰기 권한을 주지 않는다.
 
-**[ADR-0024](0024-scoped-bot-workspace-write.md) §2.3·§2.5 부분 개정안(P0-00a).** 기존 `Isolated → BotWorkspaceWrite` 행에서 Git이 없는 프로젝트 폴더와 그 하위 경로를 뺀다(`docs/adr/0024-scoped-bot-workspace-write.md:54,72-74,108`). 서버가 직접 만든 격리 공간을 작업 폴더(`cwd`)로 쓸 때만 이 행을 적용한다. 기존 `workspace_write` 봇의 저장 설정은 유지한다. Git이 없는 프로젝트에 연결된 Claude·Codex 봇은 배포 후 첫 호출부터 `ReadOnly`로 실행한다. AGY는 `providers.agy_read_only`가 `disabled`이면 실행 전에 거절한다. 저장소와 확인할 수 없는 경로의 제한은 유지한다.
+**[ADR-0024](0024-scoped-bot-workspace-write.md) §2.3·§2.5 부분 개정(P0-00a, 반영됨).** 기존 `Isolated → BotWorkspaceWrite` 행에서 Git이 없는 프로젝트 폴더와 그 하위 경로를 뺐다. 서버가 직접 만든 격리 공간을 작업 폴더(`cwd`)로 쓸 때만 이 행을 적용한다. 기존 `workspace_write` 봇의 저장 설정은 유지한다. Git이 없는 프로젝트에 연결된 Claude·Codex 봇은 `ReadOnly`로 실행한다. AGY는 `providers.agy_read_only`가 `available`이 아니면 실행 전에 거절한다. 저장소와 확인할 수 없는 경로의 제한은 유지한다.
 
 | 선택 | 이점과 영향 | 비용과 판단 근거 |
 |---|---|---|
@@ -51,20 +51,12 @@
 
 ### 1.2 P0에서 고칠 네 가지 문제
 
-기준 커밋의 코드에서 다음 경로를 확인했다. 실제 문서 손상 여부와 오류 발생 횟수는 [미확인]이다.
+기준 커밋 `d4d3b7960e`에서 확인한 문제와 처리 결과다. 실제 문서 손상 여부와 오류 발생 횟수는 [미확인]이다. 경로의 `src/`는 `server-rs/crates/af-desk-server/src/`다.
 
-1. **일반 폴더에서 쓰기 권한이 넓어진다.** 경로를 확인할 수 있고 현재 폴더에 `.agent-flow`가 없으며 자신과 조상 폴더에 `.git`이 없으면 일반 폴더도 `BotCwdKind::Isolated`가 된다. 쓰기가 허용된 봇(1:1 대화와 쓰기 가능 세션의 @봇 호출)은 `BotWorkspaceWrite`를 유지한다. Git으로 복구할 수 없는 원본을 덮어쓸 위험이 있다. P0-00a에서 이 경로부터 닫는다.
-   - 폴더 판정과 세션 호출은 `server-rs/crates/af-desk-server/src/workspace_isolation.rs:436-456,480-499`와 `server-rs/crates/af-desk-server/src/session_runner.rs:7363-7377`에 있다.
-   - 쓰기 조건과 권한 판정은 `server-rs/crates/af-desk-server/src/providers/mod.rs:710-724,2664-2693`에 있다.
-2. **저장소가 필요한 점검이 먼저 실행될 수 있다.** `refresh`에서 `af retro`가 실패하면 `502 af_retro_failed`가 나온다. 로컬 경로는 `.git`이 없으면 새 제안을 만들지 않는다. `arch-proposals`의 규칙 검증이 실패하면 `400 arch_backtest_failed`가 나온다.
-   - `GET /api/af/retro/proposals?project=<id>`도 프로젝트를 조회한 뒤 `af retro`를 호출한다. 요청별 분기는 `server-rs/crates/af-desk-server/src/self_improvement/mod.rs:169-196,243-278,1371,1400-1408,1493-1518,2312-2330`에 있다.
-   - 서버는 `코드 정원사`의 기본 스킬로 `1.0.0`을 지정한다. 이 스킬은 대상 확인 없이 `git log -n 100 --stat`를 지시한다. 고정 버전에도 서버가 실행 전에 같은 제한을 적용해야 한다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:66-67,137-138`, `skills/desk/codebase-gardener/1.0.0/SKILL.md:24-30`).
-3. **프로젝트 생성과 네 플랫폼의 판단이 다르다.** 빈 프로젝트를 만들면 항상 Git을 초기화하고 빈 커밋을 만든다. 기존 `kind`와 `isGitRepo`로는 프로젝트 용도를 구분할 수 없다(`server-rs/crates/af-desk-server/src/routes_batch2/empty_project.rs:25-42,101-106`, `server-rs/crates/af-desk-db-core/src/models.rs:84-119`, `app/packages/contracts/src/entities/project.ts:40,118-123`).
-   - 웹은 `orchestrator`가 아닌 프로젝트 세션에서 봇 자동완성을 숨긴다. 서버는 직접 입력한 `@봇`을 처리한다(`app/apps/web/src/components/composer/composer.tsx:523-525`, `app/apps/web/src/components/composer/use-suggestions.ts:115-116`, `server-rs/crates/af-desk-server/src/session_runner.rs:7585-7589`).
-   - 웹의 프로젝트 설정은 Git 여부를 구분하지 않고 점검 화면을 연다. 코드 위임 창은 프로젝트 목록의 첫 항목을 기본으로 고른다(`app/apps/web/src/routes/project.tsx:879`, `app/apps/web/src/components/bots/bot-delegate-af.tsx:141,154,294-298`).
-   - Mac은 `is_git_repo`를 받지만 GPUI 화면 코드에서 읽는 곳은 0건이다. 점검 버튼도 이 값을 보지 않는다(`experiments/desk-gpui/crates/desk-protocol/src/types.rs:495-496`, `experiments/desk-gpui/crates/desk-gpui/src/main.rs:25814-25833`).
-   - Android `ProjectDto`에는 `isGitRepo`가 없다. iOS는 저장소 탭에서 Git 여부를 문구로 표시한다(`mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/dto/ApiDtos.kt:309-321`, `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ProjectWorkspace.swift:264-267`).
-4. **문서 작업도 코드 위임으로 보내면 막힌다.** 문서용 `doc-stage1`이 있어도 `delegation.rs`는 `is_real_git_repo`부터 확인한다. Git이 없으면 `not_a_git_repo`로 코딩 세션 초안을 돌려준다. 코드 위임 검사는 유지한다. 일반 문서 요청은 그 전에 비코딩 승인으로 보낸다(`server-rs/crates/af-desk-server/src/features/af_cli/compositions.rs:306-320`, `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1048-1069`).
+1. **일반 폴더에서 쓰기 권한이 넓어졌다.** `.git`과 `.agent-flow`가 없는 프로젝트 폴더도 `BotCwdKind::Isolated`가 되어 봇이 원본을 덮어쓸 수 있었다. P0-00a(`#4107`)가 이 경로를 닫았다. 지금은 `BotCwdProvenance::Isolated`로 서버가 만든 격리 공간임을 확인한 폴더만 `Isolated`다(`src/workspace_isolation.rs`의 `classify_with_provenance`).
+2. **저장소가 필요한 점검이 먼저 실행될 수 있었다.** 일반 프로젝트에서도 `502 af_retro_failed`와 `400 arch_backtest_failed`가 나올 수 있었다. P0-00b(`#4162`)부터 일반은 `general_project`, 범위를 강제할 수 없는 혼합은 `mixed_scope_unenforceable`로 건너뛴다(`src/self_improvement/mod.rs`). 봇 실행은 P0-04(`#4178`, `#4201`)의 범위 판정이 고정 스킬 버전까지 먼저 검사한다(`src/providers/improvement_scope.rs`). 새 봇의 기본 스킬은 `codebase-gardener` `2.0.0`이다. 일반 프로젝트에서는 두 오류를 내지 않는다.
+3. **프로젝트 생성과 네 플랫폼의 판단이 달랐다.** 빈 프로젝트는 항상 Git을 초기화했고 `kind`와 `isGitRepo`로는 용도를 구분할 수 없었다. P0-00b가 `projectMode`를 서버(`#4162`)에 저장하고 웹(`#4152`), iOS(`#4154`), Android(`#4155`), Mac(`#4157`)에 반영했다. 정의는 `af-desk-db-core`의 `ProjectMode`, 생성 입력 판정은 `src/routes_batch2/empty_project.rs`의 `parse_empty_project_mode`다.
+4. **문서 작업도 코드 위임으로 보내면 막혔다.** Git이 없으면 `not_a_git_repo`로 코딩 세션 초안을 돌려준다. 이 검사는 유지한다. 일반 문서 요청은 P0-00b(`#4175`)의 문서 초안과 비코딩 승인으로 처리한다(`af-desk-db-bots`의 `document_drafts.rs`).
 
 ### 1.3 설정은 세 가지다
 
@@ -81,7 +73,7 @@
 > 기기 3대 중 2대의 기록을 확인했어요. 한 대는 최근 30일 기록만 남아 있어요.
 > 같은 파일을 12번 읽는 데 총 40초가 걸렸어요. 몇 번을 줄일 수 있는지 더 살펴볼게요.
 
-결과는 요청한 **대화**에 보낸다. 조치할 수 있는 항목만 **확인**에 올린다. 두 화면이 같은 승인 ID를 써서 한 번만 처리한다. 대기 시간, 한도 대기, 단순 보고는 건수에서 뺀다. 앱만 승인·거절·전송·머지 버튼을 그린다. 읽기 전용 기기에는 결과만 보인다. 내부 동사, 식별자, 해시와 판정 원문은 접힌 진단 영역 **문제 해결 정보**에 둔다. 근거는 `docs/design/nara/README.md:27`, `docs/design/nara/README.md:30`, `docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md:98`, `docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md:269`다.
+결과는 요청한 **대화**에 보낸다. 조치할 수 있는 항목만 **확인**에 올린다. 두 화면이 같은 승인 ID를 써서 한 번만 처리한다. 대기 시간, 한도 대기, 단순 보고는 건수에서 뺀다. 앱만 승인·거절·전송·머지 버튼을 그린다. 읽기 전용 기기에는 결과만 보인다. 내부 동사, 식별자, 해시와 판정 원문은 접힌 진단 영역 **문제 해결 정보**에 둔다. 근거는 `docs/design/nara/README.md`, `docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md:98`, `docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md:269`다.
 
 ## 2. 열 가지 점검이 공유하는 경로
 
@@ -102,7 +94,7 @@
 
 ## 3. 공통 부품 일곱 가지
 
-아래는 제안하는 Rust 자료형이다. JSON 필드명은 `camelCase`, 열거값은 `snake_case`다. `Option<T>`의 빈 값은 `null`이다. 시각은 UTC Unix 밀리초, 구간은 시작 포함·끝 제외다. 버전이 다르거나 모르는 요청 필드가 있으면 거절한다. 공유 형식은 `af-protocol`에 한 번만 정의한다. 판정은 Rust 호스트가 맡는다.
+아래는 이 제안의 Rust 자료형이다. P0에서 `Span`, `HistorySource`, `Observation`, `ImprovementMeasurementRecord`, `RefutationVerdict`를 `af-protocol`의 `project_improvement.rs`에 구현했다. 구현 필드는 그 파일이 정본이다. `HistoryEvent`, `Refutation`, `Hunt`, `QuotaWindow`, `BudgetProbe`, `Admission`, `Proposal`, `CloseTarget`, `ClosePreview`, `EvalCase`는 아직 없다. JSON 필드명은 `camelCase`, 열거값은 `snake_case`다. `Option<T>`의 빈 값은 `null`이다. 시각은 UTC Unix 밀리초, 구간은 시작 포함·끝 제외다. 버전이 다르거나 모르는 요청 필드가 있으면 거절한다. 공유 형식은 `af-protocol`에 한 번만 정의한다. 판정은 Rust 호스트가 맡는다.
 
 ### ① 기기별 6개월 기록 수집과 보존 점검
 
@@ -170,7 +162,7 @@ struct Refutation {
 | `keep` | 실제 사용처, 회귀 방지 역할이나 비용 증가 등 반례가 있다 | 유지 이유를 남기고 이번 후보를 닫는다. |
 | `needs_check` | 검토 없음, 시간 초과, 독립성 미확인, 근거 부족, 알 수 없는 판정, 버전 불일치 | 확인할 내용을 대화에 남긴다. 승인 생성과 실행을 모두 막는다. |
 
-코드를 삭제하기 전에는 직접·간접 참조, 설정과 진입점, 생성 코드와 빌드, 동적 로딩, 외부 사용자, 회귀 방지 역할을 검사한다. 비용은 누락된 청구 항목과 다른 곳으로 옮긴 비용을 확인한다. 성능은 캐시, 입력량과 동시 작업 차이를 확인한다. 검토자는 검사별로 확인 방법과 근거 참조를 남긴다. 필수 항목이 하나라도 빠지거나 근거 참조가 비면 호스트가 `needs_check`로 판정한다. 후보 내용, 커밋, 근거가 바뀌면 다시 검토한다. 기존 자기 검토 금지를 유지한다(`server-rs/crates/af-desk-server/src/self_improvement/retro_proposals.rs:2057`). 선택형 검토가 꺼진 경우도 통과시키지 않는다(`server-rs/crates/af-desk-server/src/triangulation.rs:201`).
+코드를 삭제하기 전에는 직접·간접 참조, 설정과 진입점, 생성 코드와 빌드, 동적 로딩, 외부 사용자, 회귀 방지 역할을 검사한다. 비용은 누락된 청구 항목과 다른 곳으로 옮긴 비용을 확인한다. 성능은 캐시, 입력량과 동시 작업 차이를 확인한다. 검토자는 검사별로 확인 방법과 근거 참조를 남긴다. 필수 항목이 하나라도 빠지거나 근거 참조가 비면 호스트가 `needs_check`로 판정한다. 후보 내용, 커밋, 근거가 바뀌면 다시 검토한다. 기존 자기 검토 금지를 유지한다(`server-rs/crates/af-desk-server/src/self_improvement/retro_proposals.rs:2057`). 선택형 검토가 꺼진 경우도 통과시키지 않는다(`triangulation.rs`의 `class_b_off`).
 
 ### ④ 오래 걸리는 조사를 같은 대화에서 이어 가기
 
@@ -192,7 +184,7 @@ struct Hunt {
 4. 범위를 끝까지 읽고 새 후보가 없을 때만 빈 회차를 하나 더한다. 새 후보가 나오면 0으로 되돌린다. 오류, 보류, 같은 사전 검사 결과로 건너뛴 회차는 세지 않는다. **연속 2회 비면** 다음 예약을 지우고 조사를 끝낸다. 정기 점검 설정은 유지한다.
 5. 사용자가 멈추면 다음 재개를 취소한다. 진행 중인 코딩 작업의 중단은 기존 조작에 맡긴다. 조사 종료를 코딩 완료로 표시하지 않는다.
 
-기존 자동화의 중복 방지 기준과 봇 예약의 사전 검사 경로를 활용한다(`server-rs/crates/af-desk-server/src/automations_catalog.rs:35`, `server-rs/crates/af-desk-server/src/schedule.rs:4316`). 일반 자동화의 시간 예약은 하루 1회 기본값을 유지한다. 짧은 재개 주기는 활성 조사 안에서만 쓴다.
+기존 자동화의 중복 방지 기준과 봇 예약의 사전 검사 경로를 활용한다(`automations_catalog.rs`의 `overlapPolicy`, `schedule.rs`의 `PrecheckExecOutcome`). 일반 자동화의 시간 예약은 하루 1회 기본값을 유지한다. 짧은 재개 주기는 활성 조사 안에서만 쓴다.
 
 ### ⑤ 사용자가 직접 하는 작업에 자원 먼저 배정하기
 
@@ -212,9 +204,9 @@ enum Admission { Start, Wait, Reprobe }
 - 사용자가 직접 작업하면 새 백그라운드 작업은 기다린다. 실행 중인 조사는 다음 안전한 지점에서 양보한다. 전체 시험, 에뮬레이터 등 공유 자원을 쓰는 작업은 단독으로 실행한다.
 - 기본값으로 CPU 부하가 70% 이상이면 추가 병렬 실행을 보류한다. 메모리 사용률이 80% 이상이면 무거운 조사를 보류한다. 값이 없거나 오래됐으면 다시 측정한다. 서버의 기존 경고 기준 85%와 90%는 유지한다. CPU 값은 1분 평균 부하를 코어 수로 나눈 값이다(`server-rs/crates/af-desk-server/src/host_resources.rs:27`, `server-rs/crates/af-desk-server/src/host_resources.rs:436`).
 - 1bp는 0.01%다. 잔량과 작업 상한의 범위는 0~10,000bp다. 적용되는 5시간·주간·모델별 각 한도에서 이미 예약한 몫을 뺀 잔량이 보존량보다 커야 한다. 이번 작업의 상한을 빼도 `reservePct × 100` 이상 남아야 한다. 동시에 배정할 때 같은 몫을 두 번 쓰지 않도록 계정별로 한 번에 확보한다. 취소·정산 때 해제한다.
-- 잔량, 적용 한도, 초기화 시각이나 작업 상한을 모르면 구독을 쓰는 새 작업을 보류한다. 초기화 시각에는 다시 조회한다. 시작과 결과 채택 직전에 계정, 인증 세대, 이용권과 모든 한도를 확인한다. 사용 제한이 하나라도 남아 있으면 보류한다. 사용자 표시용 반올림 값은 배정에 쓰지 않는다(`design/SPEC/CONTRACTS.md:1156`, `server-rs/crates/af-desk-server/src/features/read_api/usage_summary.rs:233`).
+- 잔량, 적용 한도, 초기화 시각이나 작업 상한을 모르면 구독을 쓰는 새 작업을 보류한다. 초기화 시각에는 다시 조회한다. 시작과 결과 채택 직전에 계정, 인증 세대, 이용권과 모든 한도를 확인한다. 사용 제한이 하나라도 남아 있으면 보류한다. 사용자 표시용 반올림 값은 배정에 쓰지 않는다(`CONTRACTS.md` §26.7의 `limitingRemainingPercent`, `features/read_api/usage_summary.rs`).
 
-기존 한도별 관측값 저장과 이어 하기 대기를 재사용한다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:795`, `server-rs/crates/af-desk-server/src/limit_resume.rs:93`). 인증 세대가 바뀌면 이전 응답을 폐기한다. 예를 들어 5시간 한도에 60%가 남아도 주간 잔량이 30%면 보존량 30%에서 새 작업을 시작하지 않는다.
+기존 한도별 관측값 저장과 이어 하기 대기를 재사용한다(`rate_limit_windows` 표, `limit_resume.rs`의 `LimitResumeQueue`). 인증 세대가 바뀌면 이전 응답을 폐기한다. 예를 들어 5시간 한도에 60%가 남아도 주간 잔량이 30%면 보존량 30%에서 새 작업을 시작하지 않는다.
 
 ### ⑥ 효과와 위험에 따른 제안 순서와 소유자 승인
 
@@ -238,8 +230,8 @@ struct ClosePreview {
 2. 일괄 닫기는 목록 전체를 대조한 뒤 **20건과 댓글 초안 3개**를 먼저 보여 준다. 대상이 더 적으면 실제 건수만 보인다. 승인 범위는 보인 최대 20건으로 한정한다. 다음 묶음은 새로 승인받는다. 댓글은 초안으로만 두고 보내기는 별도로 승인받는다.
 3. 실행 직전에 대상 ID별 갱신 시각과 최근 7일 관리자 활동, 목록 버전을 다시 확인한다. 달라지면 남은 작업을 멈추고 다시 보여 준다. 일부 처리 뒤 결과가 불명확하면 자동 재전송하지 않는다.
 4. 호스트가 승인 원문, 프로젝트 용도와 범위, 원본 버전, 대상, 근거, 판정, 정책 세대, 만료와 정지를 다시 확인한다. 승인 한 건을 한 번만 소비한다.
-5. 코딩 변경은 기존 `delegate-af`만 쓴다. 변경 한 건마다 하위 이슈, 브랜치, PR을 하나씩 둔다. 완료는 해당 작업의 `run.done`과 기존 검증 조건으로 판단한다(`design/SPEC/CONTRACTS.md:1826-1827`).
-6. 범용 변경은 기존 봇의 행동별 승인을 쓴다. 일반 대화는 응답으로 끝낸다. 비코딩 산출물은 `deliverable.sealed`로 확인한다. 코딩 완료로 표시하지 않는다(`design/SPEC/CONTRACTS.md:1778-1783,1825`).
+5. 코딩 변경은 기존 `delegate-af`만 쓴다. 변경 한 건마다 하위 이슈, 브랜치, PR을 하나씩 둔다. 완료는 해당 작업의 `run.done`과 기존 검증 조건으로 판단한다(`CONTRACTS.md` §26.2).
+6. 범용 변경은 기존 봇의 행동별 승인을 쓴다. 일반 대화는 응답으로 끝낸다. 비코딩 산출물은 `deliverable.sealed`로 확인한다. 코딩 완료로 표시하지 않는다(`CONTRACTS.md` §26.1, §26.2).
 
 ### ⑦ 반복 실패를 편집 가능한 평가 사례로 만들기
 
@@ -274,22 +266,22 @@ struct EvalCase {
 | 제안 | 보호 대상, 승인 원문과 1회 소비, 완료 판정 | 점수와 정렬 | 기존 확인 목록에서 같은 후보 순서와 묶음 미리보기를 제공한다. |
 | 평가 | 사례 출처, 버전과 결과, 비용 승인 | 실패 묶기와 초안 작성 | 기본 평가기가 같은 실패를 한 번만 묶고 수정 이력과 회귀 결과를 보존한다. |
 
-보조 기능은 `self_improvement`의 단일 진입점에서 끈다(`server-rs/crates/af-desk-server/src/self_improvement/mod.rs:33`). `AFDESK_B_OFF=1`이면 새 탐색과 권유를 중단한다. 프로젝트 범위 검사와 원본 쓰기 차단은 Class A에 두고 계속 적용한다. 기존 근거 조회, 정지, 삭제, 승인 재검증과 차단 시험도 유지한다. Class A가 추천 기준값을 읽지 않는다. 3~6개월마다 또는 주요 도구 출시 때 같은 고정 입력으로 대조한다. 조건을 충족하면 보조 코드와 중복 시험만 함께 제거한다.
+보조 기능은 `self_improvement`의 단일 진입점에서 끈다(`self_improvement/mod.rs`의 `class_b_off`). `AFDESK_B_OFF=1`이면 새 탐색과 권유를 중단한다. 프로젝트 범위 검사와 원본 쓰기 차단은 Class A에 두고 계속 적용한다. 기존 근거 조회, 정지, 삭제, 승인 재검증과 차단 시험도 유지한다. Class A가 추천 기준값을 읽지 않는다. 3~6개월마다 또는 주요 도구 출시 때 같은 고정 입력으로 대조한다. 조건을 충족하면 보조 코드와 중복 시험만 함께 제거한다.
 
 ## 5. 구현 순서와 첫 적용
 
-**P0은 원본 보호를 먼저 적용한 뒤 읽기 전용 조사와 소유자가 승인한 한 건까지 연다.** P0-01~03은 로컬 파일만 읽는다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md)에 이슈별 수정 경로와 S1~S5 수락 기준을 적었다. 번호는 계획용이다.
+**P0은 원본 보호를 먼저 적용한 뒤 읽기 전용 조사와 소유자가 승인한 한 건까지 연다.** P0-01~03은 로컬 파일만 읽는다. [P0 구현 명세](../../design/SPEC/notes/project-improvement-p0.md)에 이슈별 수정 경로와 S1~S5 수락 기준을 적었다. **P0 이슈 8개의 구현은 모두 병합했다.**
 
-| 이슈 | 작업 단위 | 다음 단계로 넘어가는 조건 |
+| 이슈 (병합 PR) | 작업 단위 | 다음 단계로 넘어가는 조건 |
 |---|---|---|
-| P0-00a | 단독 긴급 PR로 Git이 없는 프로젝트의 원본 쓰기 차단과 ADR-0024 §2.3·§2.5 개정 | Rust에서 원본 보호와 격리 공간 쓰기를 검증하고 즉시 배포한다. §25.3·DB·화면 변경과 분리한다. |
-| P0-00b | §25.3·§26·§28 및 ADR-0005 D1 소유자 `design-change` 승인·정본 반영 완료. 용도 저장, 코딩 범위 판정, 문서 초안 승인 구현 | 서버와 네 앱에서 생성·이전, 웹 봇 자동완성, S1~S5의 허용·차단 경로를 확인한다. |
-| P0-01 | `af-protocol`, `af-desk-tools run-outcomes`에 측정 형식과 6개월 보존 점검 추가 | 누락 기간과 보존 설정을 구분하고 기존 출력은 바이트 단위로 유지한다. |
-| P0-02 | 기기 부하와 도구 시간 집계 | 같은 표본과 호출을 한 번만 세고, p95와 합계를 재현한다. |
-| P0-03 | 시험·CI 실행 시간과 변경 전후 비교 | 병렬 시간을 중복 계산하지 않고 실패한 실행으로 개선을 주장하지 않는다. |
-| P0-04 | 네 플랫폼의 이름과 범위 표시, 범용 점검 네 가지와 코딩 보고 연결 | 기존 봇을 다시 설치하지 않아도 찾는다. 두 범위에서 합쳐 최대 3건을 보고한다. |
-| P0-05 | 독립 검토와 근거 확인 | 서버가 독립성을 확인하지 못하면 보고만 한다. |
-| P0-06 | 한 건 승인 후 범용 행동 또는 코드 위임 실행 | 동시 승인에도 한 번만 처리한다. 두 경로의 결과를 구분하고 S1~S5 전체를 검증한다. |
+| P0-00a (`#4107`) | 단독 긴급 PR로 Git이 없는 프로젝트의 원본 쓰기 차단과 ADR-0024 §2.3·§2.5 개정 | Rust에서 원본 보호와 격리 공간 쓰기를 검증하고 즉시 배포한다. §25.3·DB·화면 변경과 분리한다. |
+| P0-00b (`#4147`, `#4152`, `#4154`, `#4155`, `#4157`, `#4162`, `#4175`) | §25.3·§26·§28 및 ADR-0005 D1 소유자 `design-change` 승인·정본 반영 완료. 용도 저장, 코딩 범위 판정, 문서 초안 승인 구현 | 서버와 네 앱에서 생성·이전, 웹 봇 자동완성, S1~S5의 허용·차단 경로를 확인한다. |
+| P0-01 (`#4117`) | `af-protocol`, `af-desk-tools run-outcomes`에 측정 형식과 6개월 보존 점검 추가 | 누락 기간과 보존 설정을 구분하고 기존 출력은 바이트 단위로 유지한다. |
+| P0-02 (`#4119`) | 기기 부하와 도구 시간 집계 | 같은 표본과 호출을 한 번만 세고, p95와 합계를 재현한다. |
+| P0-03 (`#4124`) | 시험·CI 실행 시간과 변경 전후 비교 | 병렬 시간을 중복 계산하지 않고 실패한 실행으로 개선을 주장하지 않는다. |
+| P0-04 (`#4161`, `#4163`, `#4178`, `#4201`) | 네 플랫폼의 이름과 범위 표시, 범용 점검 네 가지와 코딩 보고 연결 | 기존 봇을 다시 설치하지 않아도 찾는다. 두 범위에서 합쳐 최대 3건을 보고한다. |
+| P0-05 (`#4251`) | 독립 검토와 근거 확인 | 서버가 독립성을 확인하지 못하면 보고만 한다. |
+| P0-06 (`#4266`) | 한 건 승인 후 범용 행동 또는 코드 위임 실행 | 동시 승인에도 한 번만 처리한다. 두 경로의 결과를 구분하고 S1~S5 전체를 검증한다. |
 
 **P1**에서 기기별 자동 수집, 작업별 측정, 세 설정의 저장과 재조회, 잔량 기반 배정, 장기 조사와 순위 목록을 연결한다. 기기 두 대의 중복 기록, 서버 재시작, 동시 예약, 잔량 부족, 빈 회차 2회, 승인 대기를 재현한다. 설정을 바꾼 뒤 실제 실행이 달라져야 한다. 지원하지 않는 환경은 기존 `capabilities`로 진입을 막는다.
 
@@ -297,7 +289,7 @@ struct EvalCase {
 
 | 소유자가 별도로 승인할 계약 | 현재 거부 근거 | 열기 전에 필요한 일 |
 |---|---|---|
-| 자동 머지 | `auto_merge=true`는 검증에서 거절한다. `autoMerge: true`는 `409 auto_merge_unavailable`이다. `is_auto_merge_eligible()`은 항상 `false`다(`design/SPEC/CONTRACTS.md:829`, `server-rs/crates/af-factory-core/src/limits.rs:184`, `server-rs/crates/af-factory-core/src/state.rs:525`). | 사람만 머지한다. 소유자의 명시적 승인 후 설계 변경 절차로 §7.7과 §16.6을 개정한다. 중단·검증·공장 루프 모델에서 반례 0건과 변이 검출을 확인한다. |
+| 자동 머지 | `auto_merge=true`는 검증에서 거절한다. `autoMerge: true`는 `409 auto_merge_unavailable`이다. `is_auto_merge_eligible()`은 항상 `false`다(`CONTRACTS.md` §7.7, `server-rs/crates/af-factory-core/src/limits.rs:184`, `server-rs/crates/af-factory-core/src/state.rs:525`). | 사람만 머지한다. 소유자의 명시적 승인 후 설계 변경 절차로 §7.7과 §16.6을 개정한다. 중단·검증·공장 루프 모델에서 반례 0건과 변이 검출을 확인한다. |
 | 구독을 쓰는 반복 실시간 평가 | `af-factory-eval run`은 유효한 한도를 줘도 `live_eval_manual_only`, 종료 코드 2, 실제 호출 0회다(`server-rs/crates/af-factory-eval/src/lib.rs:391`, `server-rs/crates/af-factory-eval/src/lib.rs:518`). | 소유자가 대상, 비용 상한, 중단 조건과 실행 계약 변경을 명시적으로 승인해야 한다. 현행 실측 예외는 이슈에 소유자 승인을 기록한 뒤 칸마다 한 번만 허용한다. 자동 시험과 CI에서는 쓰지 않는다(`design/SPEC/IMPLEMENTER-GUIDE.md:65`). |
 
 일반 변경 승인, 남은 구독량, P2 진입으로 두 기능이 열리지 않는다. 계약과 충돌하면 해당 구현을 멈추고 [설계 변경 절차](../../design/SPEC/IMPLEMENTER-GUIDE.md#8-설계-변경-절차)를 따른다.
@@ -318,6 +310,6 @@ struct EvalCase {
 | 필요할 때 | 앱 성능 | 수동으로 시작한다. P1 전에는 사람이 1~2시간 간격으로 이어 간다. |
 | 변경 전후 | 같은 입력으로 효과 재측정 | 선별 시험 후 병합 전에 단독으로 전체 검증을 한다. 결과와 미확인 범위를 PR에 남긴다. |
 
-웹 설정에서 `일시적 실패 후 자동 재시도`를 확인한다. `PR 피드백 자동 전달`이 보이면 함께 확인한다(`app/apps/web/src/components/settings/sections-core.tsx:169`, `app/apps/web/src/lib/i18n/messages/ko-settings.ts:216`). 두 설정을 켜도 개선안을 자동으로 실행하지 않는다.
+웹 설정에서 `일시적 실패 후 자동 재시도`를 확인한다. `PR 피드백 자동 전달`이 보이면 함께 확인한다(`settings.general.autoRetry`, `settings.general.prFeedback`). 두 설정을 켜도 개선안을 자동으로 실행하지 않는다.
 
-예약 점검에는 읽기 전용 봇을 쓴다. 일반 자동화의 이슈 분류는 댓글 작성 기본값이 켜져 있다(`server-rs/crates/af-desk-server/src/automation_engine.rs:1737`). 미리보기는 `comment=false`, `closeRejected=false`, `autoStart=false`를 모두 확인할 때만 한다. 확인할 수 없으면 저장된 목록만 읽는다.
+예약 점검에는 읽기 전용 봇을 쓴다. 일반 자동화의 이슈 분류는 댓글 작성 기본값이 켜져 있다(`automation_engine.rs`의 `comment`). 미리보기는 `comment=false`, `closeRejected=false`, `autoStart=false`를 모두 확인할 때만 한다. 확인할 수 없으면 저장된 목록만 읽는다.
