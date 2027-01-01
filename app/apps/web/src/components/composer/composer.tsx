@@ -15,6 +15,7 @@ import {
   wasHomeProjectErrorShownInline,
 } from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
+import { DropdownMenuLabel } from "@/components/ui/dropdown-menu";
 import { usageKeys } from "@/components/usage/api";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -1099,6 +1100,14 @@ export function SessionComposer({
     );
   }
 
+  const showSideChatEntry =
+    !compact &&
+    session.role !== "orchestrator" &&
+    session.role !== "pm" &&
+    allowSideChat !== false &&
+    sideChatEntry.available;
+  const scope = session.scope.paths?.join(", ");
+  const showLocation = !compact && Boolean(session.branch || scope);
   return (
     <div ref={attachMountRef} className="contents">
       <Composer
@@ -1146,12 +1155,27 @@ export function SessionComposer({
           !compact && session.role !== "orchestrator" && session.role !== "pm" ? session : undefined
         }
         toolItems={
-          !compact &&
-          session.role !== "orchestrator" &&
-          session.role !== "pm" &&
-          allowSideChat !== false &&
-          sideChatEntry.available ? (
-            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" showIcon />
+          showSideChatEntry || showLocation ? (
+            <>
+              {showSideChatEntry && (
+                <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" showIcon />
+              )}
+              {showLocation && (
+                <DropdownMenuLabel className="max-w-56 whitespace-normal [overflow-wrap:anywhere]">
+                  {session.branch && (
+                    <div>
+                      {t("details.field.branch")} {session.branch}
+                      {session.baseBranch && <> → {session.baseBranch}</>}
+                    </div>
+                  )}
+                  {scope && (
+                    <div>
+                      {t("details.field.scope")} {scope}
+                    </div>
+                  )}
+                </DropdownMenuLabel>
+              )}
+            </>
           ) : undefined
         }
         pinnedBanner={

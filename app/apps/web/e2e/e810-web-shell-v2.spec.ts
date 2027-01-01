@@ -163,7 +163,10 @@ touchTest(
       ["@", "초안 그대로 @"],
       ["/", "/초안 그대로 @"],
     ] as const) {
-      if (shortcut === "/") await input.press("Home");
+      if (shortcut === "/") {
+        const mac = await page.evaluate(() => navigator.platform.startsWith("Mac"));
+        await input.press(mac ? "Meta+ArrowLeft" : "Home");
+      }
       for (let attempt = 0; attempt < 2; attempt++) {
         await input.pressSequentially(shortcut);
         await expect(input).toBeFocused();
