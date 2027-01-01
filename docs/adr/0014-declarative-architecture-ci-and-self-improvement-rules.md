@@ -72,7 +72,7 @@ Desk는 사용자 프로젝트에 아키텍처 규칙을 제안하지 않는다.
 - `POST /api/projects/:id/self-improvement/refresh`는 `af retro` 기록만 읽는다. `tools_lock_missing`이면 `502`로 끝나며 이력 역추적으로 넘어가지 않는다. 웹과 Mac은 `af` 도구 설정이 필요하다고 안내한다.
 - `mode`는 `retro`(기본)와 `auto`를 받는다. `auto`는 이미 설치된 앱을 위한 호환 값이며 `retro`와 똑같이 동작한다. `local`과 `arch`는 `400 invalid_refresh_mode`로 거절한다.
 - 저장된 `arch_rule_proposal`, `subtract_arch_rule` 행은 DB에 그대로 둔다. 목록, 단건 조회, 수정, 검토, 내보내기에서는 제외한다.
-- `codebase-gardener` 스킬의 `1.0.0`, `2.0.0`에는 규칙 초안 안내가 남아 있다. 배포한 스킬은 바꾸지 않는다. `3.0.0`은 이 안내를 뺐고 새 봇은 `3.0.0`을 쓴다(#4936). 이미 만든 봇은 고정한 버전을 유지한다.
+- `codebase-gardener` 스킬의 `1.0.0`, `2.0.0`에는 규칙 초안 안내가 남아 있다. 배포한 스킬은 바꾸지 않는다. #4936이 이 안내를 뺀 `3.0.0`을 만들고, 병합되면 새 봇은 `3.0.0`을 쓴다. 이미 만든 봇은 고정한 버전을 유지한다.
 - `af-arch-lint`의 `bootstrap`, `check`, `backtest`, `baseline` 명령과 이 저장소의 `.agent-flow/arch-rules.toml`은 그대로 쓴다.
 
 ### 3.5 무인 실행의 하네스 오류 보고 (#754)
