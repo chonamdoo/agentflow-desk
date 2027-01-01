@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use af_desk_db::truncate_utf8_chars;
@@ -437,31 +437,48 @@ struct TrackedClaudeSubagent {
 
 #[derive(Default)]
 struct CodexTeam {
-    spawned: HashSet<String>,
-    running: Vec<String>,
+    children: BTreeMap<String, NormalizedProgressEvent>,
     finish_notices: HashSet<String>,
-    count_unreliable: bool,
+    unproven: bool,
 }
 
 impl CodexTeam {
-    fn track_child(&mut self, child_id: &str, status: NormalizedItemStatus, started: bool) {
-        if !started {
-            self.spawned.remove(child_id);
-        }
-        if !started || status.is_terminal() {
-            self.running.retain(|running| running != child_id);
-        } else if self.spawned.insert(child_id.to_string()) {
-            self.running.push(child_id.to_string());
+    fn observe_tool_call(&mut self, item: &Map<String, Value>, events: &[NormalizedProgressEvent]) {
+        let field = |key| item.get(key).and_then(Value::as_str);
+        self.unproven |= match (field("tool"), field("status")) {
+            (Some("spawn_agent"), Some("completed")) => events.is_empty(),
+            (Some("spawn_agent"), Some("in_progress")) => false,
+            (Some("wait"), Some("in_progress" | "completed")) => false,
+            _ => true,
+        };
+        for event in events {
+            if let NormalizedProgressEvent::Subagent { child_id, .. } = event {
+                self.children.insert(child_id.clone(), event.clone());
+            }
         }
     }
 
-    fn take_all_finished(&mut self, notice_id: String) -> Vec<String> {
-        self.finish_notices.insert(notice_id);
-        self.count_unreliable |= self.finish_notices.len() > self.spawned.len();
-        if self.count_unreliable || self.finish_notices.len() < self.spawned.len() {
-            return Vec::new();
+    fn observe_activity(&mut self, item: &Map<String, Value>) {
+        let completed = item.get("kind").and_then(Value::as_str) == Some("completed");
+        let notice_id = item.get("id").and_then(value_to_id).filter(|_| completed);
+        self.unproven |= notice_id.is_none();
+        self.finish_notices.extend(notice_id);
+    }
+
+    fn close(self, out: &mut Vec<NormalizedProgressEvent>) {
+        let proven = !self.unproven && self.finish_notices.len() == self.children.len();
+        for mut event in self.children.into_values() {
+            if let NormalizedProgressEvent::Subagent { status, .. } = &mut event
+                && !status.is_terminal()
+            {
+                *status = if proven {
+                    NormalizedItemStatus::Completed
+                } else {
+                    NormalizedItemStatus::Cancelled
+                };
+                out.push(event);
+            }
         }
-        std::mem::take(&mut self.running)
     }
 }
 
@@ -652,6 +669,11 @@ impl LiveProgressParser {
             return;
         }
 
+        if matches!(event_type, "turn.completed" | "turn.failed") {
+            std::mem::take(&mut self.codex_team).close(out);
+            return;
+        }
+
         if !matches!(
             event_type,
             "item.started" | "item.updated" | "item.completed"
@@ -749,12 +771,15 @@ impl LiveProgressParser {
                     }
                 }
             }
-            Some("collab_agent_tool_call" | "collabAgentToolCall" | "collab_tool_call") => {
+            Some("collab_agent_tool_call" | "collabAgentToolCall") => {
                 self.observe_codex_collab_item(item, out);
             }
-            Some("sub_agent_activity") if event_type == "item.completed" => {
-                self.observe_codex_finish_notice(&item_val, out);
+            Some("collab_tool_call") => {
+                let first_new = out.len();
+                self.observe_codex_collab_item(item, out);
+                self.codex_team.observe_tool_call(item, &out[first_new..]);
             }
+            Some("sub_agent_activity") => self.codex_team.observe_activity(item),
             Some("subagent" | "sub_agent") => {
                 let Some(child_id) = extract_child_id(&item_val) else {
                     return;
@@ -787,36 +812,8 @@ impl LiveProgressParser {
         }
     }
 
-    fn observe_codex_finish_notice(
-        &mut self,
-        item: &Value,
-        out: &mut Vec<NormalizedProgressEvent>,
-    ) {
-        let finished = item
-            .get("kind")
-            .and_then(Value::as_str)
-            .and_then(map_subagent_activity_suffix)
-            == Some(NormalizedItemStatus::Completed);
-        let Some(notice_id) = item.get("id").and_then(value_to_id).filter(|_| finished) else {
-            return;
-        };
-        for child_id in self.codex_team.take_all_finished(notice_id) {
-            out.push(NormalizedProgressEvent::Subagent {
-                child_id,
-                parent_child_id: None,
-                status: NormalizedItemStatus::Completed,
-                child_started: true,
-                agent_type: None,
-                description: None,
-                summary: None,
-                stats: None,
-                claude_stop_task_id: None,
-            });
-        }
-    }
-
     fn observe_codex_collab_item(
-        &mut self,
+        &self,
         item: &Map<String, Value>,
         out: &mut Vec<NormalizedProgressEvent>,
     ) {
@@ -872,12 +869,6 @@ impl LiveProgressParser {
                 }
             }
         }
-        let spawning = matches!(tool, "spawn_agent" | "spawnAgent");
-        self.codex_team.count_unreliable |= if spawning {
-            child_ids.is_empty() && item_status.as_deref() == Some("completed")
-        } else {
-            !matches!(tool, "wait" | "close_agent" | "closeAgent")
-        };
         if child_ids.is_empty() {
             return;
         }
@@ -918,8 +909,6 @@ impl LiveProgressParser {
                 .and_then(|s| extract_subagent_stats(s.get("stats").unwrap_or(s)))
                 .or_else(|| extract_subagent_stats(item.get("stats").unwrap_or(&item_val)));
 
-            self.codex_team
-                .track_child(&child_id, status, child_started);
             out.push(NormalizedProgressEvent::Subagent {
                 child_id,
                 parent_child_id: None,
@@ -2664,53 +2653,73 @@ mod tests {
     }
 
     #[test]
-    fn codex_exec_team_ends_only_when_every_spawned_child_has_finished() {
-        let recorded = r#"{"type": "item.started", "item": {"id": "item_2", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-884d-7341-be24-681459ef837e"], "prompt": null, "agents_states": {}, "status": "in_progress"}}
-{"type": "item.completed", "item": {"id": "item_2", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-884d-7341-be24-681459ef837e"], "prompt": null, "agents_states": {}, "status": "completed"}}
-{"type": "item.started", "item": {"id": "item_3", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-9195-7932-8708-986810a10d55"], "prompt": null, "agents_states": {}, "status": "in_progress"}}
-{"type": "item.completed", "item": {"id": "item_3", "type": "collab_tool_call", "tool": "spawn_agent", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": ["01a2cf78-9195-7932-8708-986810a10d55"], "prompt": null, "agents_states": {}, "status": "completed"}}
-{"type": "item.started", "item": {"id": "item_4", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "in_progress"}}
-{"type": "item.started", "item": {"id": "item_5", "type": "sub_agent_activity", "kind": "completed"}}
-{"type": "item.completed", "item": {"id": "item_5", "type": "sub_agent_activity", "kind": "completed"}}
-{"type": "item.completed", "item": {"id": "item_4", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "completed"}}
-{"type": "item.started", "item": {"id": "item_6", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "in_progress"}}
-{"type": "item.started", "item": {"id": "item_7", "type": "sub_agent_activity", "kind": "completed"}}
-{"type": "item.completed", "item": {"id": "item_7", "type": "sub_agent_activity", "kind": "completed"}}
-{"type": "item.completed", "item": {"id": "item_6", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a2cf78-7424-7d41-8007-84f599720dbc", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "completed"}}"#;
-        let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
-        let seen: Vec<(usize, String, NormalizedItemStatus)> = recorded
-            .lines()
-            .enumerate()
-            .flat_map(|(line, raw)| {
-                let value: Value = serde_json::from_str(raw).expect("recorded line");
+    fn codex_exec_team_closes_at_turn_end_and_is_completed_only_with_full_proof() {
+        let spawn = |child: &str| json!({"type": "item.completed", "item": {"id": child, "type": "collab_tool_call", "tool": "spawn_agent", "receiver_thread_ids": [child], "agents_states": {}, "status": "completed"}});
+        let notice = |id: Value, kind: &str| json!({"type": "item.completed", "item": {"id": id, "type": "sub_agent_activity", "kind": kind}});
+        let tool = |tool: &str, status: &str| json!({"type": "item.completed", "item": {"id": "call", "type": "collab_tool_call", "tool": tool, "receiver_thread_ids": [], "agents_states": {}, "status": status}});
+        let completed = NormalizedItemStatus::Completed;
+        let cancelled = NormalizedItemStatus::Cancelled;
+        for (extra, turn_end, expected) in [
+            (tool("wait", "completed"), "turn.completed", completed),
+            (notice(json!("n2"), "completed"), "turn.failed", completed),
+            (
+                notice(json!("n3"), "completed"),
+                "turn.completed",
+                cancelled,
+            ),
+            (
+                notice(json!("n3"), "interacted"),
+                "turn.completed",
+                cancelled,
+            ),
+            (notice(json!("n3"), "failed"), "turn.completed", cancelled),
+            (notice(Value::Null, "completed"), "turn.failed", cancelled),
+            (
+                tool("spawn_agent", "completed"),
+                "turn.completed",
+                cancelled,
+            ),
+            (tool("spawn_agent", "failed"), "turn.completed", cancelled),
+            (
+                tool("close_agent", "completed"),
+                "turn.completed",
+                cancelled,
+            ),
+        ] {
+            let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
+            let mut statuses = |value: &Value| -> Vec<(String, NormalizedItemStatus)> {
                 parser
-                    .observe_value(&value)
+                    .observe_value(value)
                     .into_iter()
-                    .filter_map(move |event| match event {
+                    .filter_map(|event| match event {
                         NormalizedProgressEvent::Subagent {
                             child_id, status, ..
-                        } => Some((line, child_id, status)),
+                        } => Some((child_id, status)),
                         NormalizedProgressEvent::TodoList { .. }
                         | NormalizedProgressEvent::TodoPlanChange(_)
                         | NormalizedProgressEvent::ToolCall(_) => None,
                     })
-            })
-            .collect();
-        let alpha = "01a2cf78-884d-7341-be24-681459ef837e";
-        let beta = "01a2cf78-9195-7932-8708-986810a10d55";
-        let last_finish = recorded.lines().count() - 2;
-        assert_eq!(
-            seen,
-            [
-                (0, alpha, NormalizedItemStatus::InProgress),
-                (1, alpha, NormalizedItemStatus::InProgress),
-                (2, beta, NormalizedItemStatus::InProgress),
-                (3, beta, NormalizedItemStatus::InProgress),
-                (last_finish, alpha, NormalizedItemStatus::Completed),
-                (last_finish, beta, NormalizedItemStatus::Completed),
-            ]
-            .map(|(line, child, status)| (line, child.to_string(), status))
-        );
+                    .collect()
+            };
+            for child in ["alpha", "beta"] {
+                assert_eq!(
+                    statuses(&spawn(child)),
+                    [(child.to_string(), NormalizedItemStatus::InProgress)]
+                );
+            }
+            for running in [
+                notice(json!("n1"), "completed"),
+                notice(json!("n2"), "completed"),
+                extra.clone(),
+            ] {
+                assert_eq!(statuses(&running), [], "{running}");
+            }
+            assert_eq!(
+                statuses(&json!({"type": turn_end})),
+                ["alpha", "beta"].map(|child| (child.to_string(), expected)),
+                "{extra} {turn_end}"
+            );
+        }
     }
 
     #[test]
