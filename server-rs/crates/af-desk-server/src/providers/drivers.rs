@@ -27,7 +27,8 @@ use crate::cli_output::{
 };
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
-    ProviderCliOutput, UsageSnapshotSink, pgid_reap_grace_duration, turn_timeout_duration,
+    ProviderCliOutput, TeamResults, UsageSnapshotSink, pgid_reap_grace_duration,
+    turn_timeout_duration,
 };
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use crate::process_group::is_process_group_alive;
@@ -1006,6 +1007,7 @@ pub struct OneShotProcessOutput {
     pub(crate) claude_terminal: Option<Value>,
     pub stream_terminal: StreamTerminal,
     pub streamed_files: Option<bool>,
+    pub team_results: TeamResults,
 }
 
 pub async fn execute_managed_one_shot<F>(
@@ -1202,6 +1204,7 @@ where
         usage,
         claude_terminal,
         stream_terminal,
+        team_results,
     } = match collected {
         Ok(Ok(ChildCollectOutcome::Completed(output))) => {
             pgid_guard.disarm();
@@ -1292,6 +1295,7 @@ where
         claude_terminal,
         stream_terminal,
         streamed_files,
+        team_results,
     })
 }
 
@@ -1395,6 +1399,7 @@ where
         claude_terminal,
         stream_terminal,
         streamed_files,
+        team_results,
     } = execute_managed_one_shot_with_evidence_and_approval(
         cli,
         spawn,
@@ -1432,6 +1437,7 @@ where
                             usage,
                             routing_call: None,
                             observed_account_identity: None,
+                            team_results,
                         });
                     }
                 }
@@ -1486,6 +1492,7 @@ where
                     usage,
                     routing_call: None,
                     observed_account_identity: None,
+                    team_results,
                 });
             }
             let error_output = match stream_terminal.error_record() {
@@ -3188,6 +3195,7 @@ pub struct CollectedChildOutput {
     pub usage: Option<CliUsageSnapshot>,
     pub claude_terminal: Option<Value>,
     pub stream_terminal: StreamTerminal,
+    pub team_results: TeamResults,
 }
 
 pub(crate) enum ChildCollectOutcome {
@@ -3374,6 +3382,7 @@ where
     let mut pending_approvals: FuturesUnordered<PendingControlApprovalFut> =
         FuturesUnordered::new();
     let mut team_stdin_hold = ClaudeTeamStdinHold::default();
+    let reads_team = tracker.ingestor.captures_claude_terminal();
 
     let mut stdout_reader = child.stdout.take();
     let mut stderr_reader = child.stderr.take();
@@ -3529,7 +3538,7 @@ where
                         let bytes = &stdout_chunk[..n];
                         tracker.feed_bytes(bytes);
                         stdout_retainer.push(bytes);
-                        if child_stdin.is_some() || !pending_stop_requests.is_empty() {
+                        if reads_team || child_stdin.is_some() || !pending_stop_requests.is_empty() {
                             control_line_buf.extend_from_slice(bytes);
                             if control_line_buf.len() > MAX_USAGE_LINE_BYTES {
                                 control_line_buf.clear();
@@ -3753,6 +3762,7 @@ where
         usage,
         claude_terminal,
         stream_terminal,
+        team_results: team_stdin_hold.team_results(),
     }))
 }
 

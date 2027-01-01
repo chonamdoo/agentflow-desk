@@ -98,7 +98,8 @@ pub use crate::cli_turn_types::{
     SessionCostTotal, ToolProfile, TurnPermissionPolicy,
 };
 pub use crate::cli_turn_types::{
-    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, UsageSnapshotSink,
+    CliProgressSignal, CliTurnError, FileEvidenceSink, ProviderCliOutput, TeamResults,
+    UsagePrecision, UsageSnapshotSink,
 };
 pub use crate::providers::drivers::{
     build_enriched_path, build_enriched_path_with_system_dirs, finalize_capped_stream_bytes,
@@ -8411,9 +8412,55 @@ async fn complete_turn_and_notify(
         resume_and_checks,
         file_evidence,
         genui,
-        None,
+        TurnCompletion {
+            pm_delegation_isolated: None,
+            team_results: af_desk_db::write_sessions::TurnTeamResults::Collected,
+        },
     )
     .await
+}
+
+pub fn usage_total_tokens(provider: SupportedProvider, snapshot: &CliUsageSnapshot) -> i64 {
+    use af_desk_db::read::{UsageSample, sample_total_tokens, uncached_ledger_input};
+    let provider = provider.id();
+    let cache_writes = snapshot.cache_write_tokens.max(0);
+    sample_total_tokens(&UsageSample {
+        provider,
+        inp: uncached_ledger_input(provider, snapshot.input_tokens.max(0), cache_writes),
+        outp: snapshot.output_tokens.max(0),
+        cr: snapshot.cache_read_tokens.max(0),
+        cw: cache_writes,
+        reas: snapshot.reasoning_tokens,
+        tokens_observed: true,
+        cost: None,
+        cost_source: "unpriced",
+    })
+}
+
+struct TurnCompletion {
+    pm_delegation_isolated: Option<bool>,
+    team_results: af_desk_db::write_sessions::TurnTeamResults,
+}
+
+fn turn_team_results(
+    provider: SupportedProvider,
+    output: &ProviderCliOutput,
+) -> af_desk_db::write_sessions::TurnTeamResults {
+    use af_desk_db::write_sessions::{MissingTeamUsage, TurnTeamResults};
+    let total_tokens = output
+        .usage
+        .as_ref()
+        .map(|usage| usage_total_tokens(provider, usage))
+        .filter(|tokens| *tokens > 0);
+    match output.team_results {
+        TeamResults::Collected => TurnTeamResults::Collected,
+        TeamResults::Missing(UsagePrecision::Exact) => {
+            TurnTeamResults::Missing(MissingTeamUsage::Exact { total_tokens })
+        }
+        TeamResults::Missing(UsagePrecision::Approximate) => {
+            TurnTeamResults::Missing(MissingTeamUsage::Approximate { total_tokens })
+        }
+    }
 }
 
 async fn complete_turn_and_notify_with_pm_isolation(
@@ -8428,7 +8475,7 @@ async fn complete_turn_and_notify_with_pm_isolation(
     ),
     file_evidence: Option<Value>,
     genui: crate::session_genui::SessionGenuiBlocks,
-    pm_delegation_isolated: Option<bool>,
+    completion: TurnCompletion,
 ) -> (bool, bool) {
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let cards = if metrics_enabled {
@@ -8457,7 +8504,8 @@ async fn complete_turn_and_notify_with_pm_isolation(
             },
             compact_focus_delivery,
             human_check_finalize,
-            pm_delegation_isolated,
+            completion.pm_delegation_isolated,
+            completion.team_results,
         )
     })
     .await
@@ -16045,6 +16093,7 @@ pub fn spawn_session_turn_with_provenance(
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
+                let team_results = turn_team_results(provider, &output);
                 let (final_text, final_genui_blocks) = resolve_turn_output_with_inline_report(
                     output.machine_fallback,
                     output.parsed.text,
@@ -16268,7 +16317,10 @@ pub fn spawn_session_turn_with_provenance(
                                 (persisted_resume_token, focus_delivery, human_check_finalize),
                                 files,
                                 final_genui_blocks,
-                                pm_delegation_isolated,
+                                TurnCompletion {
+                                    pm_delegation_isolated,
+                                    team_results,
+                                },
                             )
                             .await;
                         if let Some(pending) = pending_turn_results.take() {
@@ -20310,6 +20362,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             usage,
             claude_terminal: terminal,
             stream_terminal: _,
+            team_results: _,
         } = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             crate::providers::drivers::collect_child_output_with_limits(

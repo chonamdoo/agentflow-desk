@@ -38,7 +38,7 @@ use crate::cli_output::{
 };
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
-    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
+    ProviderCliOutput, TeamResults, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink,
     pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::providers::acp_todos::AcpTodoReader;
@@ -3411,6 +3411,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     usage,
                     routing_call: None,
                     observed_account_identity: None,
+                    team_results: TeamResults::Collected,
                 })
             }
         }

@@ -954,6 +954,76 @@ fn open_request_on_conn(
     Ok(request)
 }
 
+fn turn_started_at(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT started_at FROM turns WHERE session_id = ?1 AND id = ?2",
+            params![session_id, turn_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn withdraw_requests_of_turn_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+    get_inbox: fn(&Connection, &str) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
+) -> Result<(), DbError> {
+    let Some(task) = pm_work_task_for_session_on_conn(conn, session_id)? else {
+        return Ok(());
+    };
+    let Some(started_at) = turn_started_at(conn, session_id, turn_id)? else {
+        return Ok(());
+    };
+    let Some(request) = task.open_request().filter(|request| {
+        matches!(
+            request.request_type,
+            WorkRequestType::Result | WorkRequestType::Send
+        ) && request.created_at >= started_at
+    }) else {
+        return Ok(());
+    };
+    store_request(conn, &task.slice.slice_id, None)?;
+    close_inbox_row(
+        conn,
+        &request.id,
+        &json!({ "kind": "team_result_missing" }),
+        get_inbox,
+    )
+}
+
+fn require_team_at_rest(
+    conn: &Connection,
+    task: &PmWorkTask,
+    request: &WorkRequest,
+) -> Result<(), DbError> {
+    let Some(turn) = task
+        .turn
+        .as_ref()
+        .filter(|turn| turn.is_active() && request.created_at >= turn.started_at)
+    else {
+        return Ok(());
+    };
+    let has_team: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1 AND turn_id = ?2 \
+         AND kind = 'subagent')",
+        params![task.session_id, turn.id],
+        |r| r.get(0),
+    )?;
+    if has_team {
+        return Err(conflict(
+            "team_still_working",
+            "팀이 아직 일하고 있어요. 팀이 끝난 뒤 승인해 주세요.",
+        ));
+    }
+    Ok(())
+}
+
 fn inbox_kind(completion: WorkCompletion, request_type: WorkRequestType) -> &'static str {
     match request_type {
         WorkRequestType::Send => "approval",
@@ -1075,6 +1145,15 @@ pub fn apply_work_answer_on_conn(
             )
         })?;
     let answer = read_answer(response)?;
+    if matches!(
+        (request.request_type, &answer),
+        (
+            WorkRequestType::Result,
+            WorkAnswer::Choice(_) | WorkAnswer::Allow
+        ) | (WorkRequestType::Send, WorkAnswer::Allow)
+    ) {
+        require_team_at_rest(conn, &task, &request)?;
+    }
     match (request.request_type, answer) {
         (WorkRequestType::Result, WorkAnswer::Choice(choice))
             if task.completion == WorkCompletion::HumanChoice =>

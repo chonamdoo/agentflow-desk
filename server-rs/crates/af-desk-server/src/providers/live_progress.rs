@@ -2232,7 +2232,7 @@ fn map_subagent_activity_suffix(suffix: &str) -> Option<NormalizedItemStatus> {
     }
 }
 
-fn map_claude_task_notification_status(raw: &str) -> Option<NormalizedItemStatus> {
+pub(super) fn map_claude_task_notification_status(raw: &str) -> Option<NormalizedItemStatus> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "completed" | "done" => Some(NormalizedItemStatus::Completed),
         "failed" | "error" => Some(NormalizedItemStatus::Failed),

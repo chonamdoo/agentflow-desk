@@ -97,7 +97,7 @@ D22 작업 세션 도달 가능성: 6 / 6
 D22 작업 세션 변이 검출: 10 / 10
 
 == #4835: 팀이 끝날 때까지 여는 턴 모델 ==
-팀 턴 모델  상태 904444  전이 1623466  반례 0  순환 0
+팀 턴 모델  상태 1883544  전이 4130320  반례 0  순환 0
   도달 team_answer_collected
   도달 one_follow_up_covers_both_members
   도달 missing_team_result_told
@@ -113,7 +113,8 @@ D22 작업 세션 변이 검출: 10 / 10
   도달 unsure_message_waits_for_person
   도달 server_message_held_after_budget_stop
   도달 person_accepts_result
-팀 턴 도달 가능성: 15 / 15
+  도달 missing_result_continued_then_accepted
+팀 턴 도달 가능성: 16 / 16
   CloseOnFirstAnswer -> TT1
   CloseOnStaleAnswer -> TT1
   CloseWithoutNotice -> TT1
@@ -139,8 +140,10 @@ D22 작업 세션 변이 검출: 10 / 10
   MarkDeliveredBeforeAck -> TT15
   ResendUnsureMessage -> TT16
   TellWhenCovered -> TT17
+  CloseWhileToolRuns -> TT18
+  AcceptMissingResult -> TT19
   WaitForUnreadable -> L_TT
-팀 턴 변이 검출: 26 / 26
+팀 턴 변이 검출: 28 / 28
 PM 깨우기 모델  상태 7120  전이 27792  반례 0  순환 0
   도달 limit_reached_and_waits_for_user
   도달 woken_after_restart

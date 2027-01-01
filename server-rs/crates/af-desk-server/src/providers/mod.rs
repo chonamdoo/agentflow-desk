@@ -26,6 +26,7 @@ pub mod runtime_settings;
 mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
+pub(crate) mod team_results;
 pub mod tool_calls;
 
 pub use feature_flags::{SkillOverrideStore, SkillSpec, SubagentFormat};

@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use af_desk_db::history_paging::{CHAIN_SUMMARY_MAX_BYTES, ChainPassReserveOutcome};
 use af_desk_db::material_refs::MaterialDelivery;
-use af_desk_db::read::{UsageSample, sample_total_tokens, uncached_ledger_input};
 use af_desk_db::room_summary::RoomQueuedLaunchTicket;
 use af_desk_db::rooms::reply::ReplyAttempt;
 use af_desk_db::rooms::{
@@ -51,7 +50,7 @@ use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ToolProfile,
     UsagePersistenceTarget, UsageSnapshotSink, compute_static_prefix_sha256,
     current_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
-    resolve_agy_env_for_session,
+    resolve_agy_env_for_session, usage_total_tokens,
 };
 
 pub(crate) use crate::bot_shared::ROOM_RESPONSE_GUIDANCE;
@@ -1515,22 +1514,6 @@ fn emit_room_progress(
             "hasOutput": signal.has_output,
         }),
     );
-}
-
-fn usage_total_tokens(provider: SupportedProvider, snapshot: &CliUsageSnapshot) -> i64 {
-    let provider = provider.id();
-    let cache_writes = snapshot.cache_write_tokens.max(0);
-    sample_total_tokens(&UsageSample {
-        provider,
-        inp: uncached_ledger_input(provider, snapshot.input_tokens.max(0), cache_writes),
-        outp: snapshot.output_tokens.max(0),
-        cr: snapshot.cache_read_tokens.max(0),
-        cw: cache_writes,
-        reas: snapshot.reasoning_tokens,
-        tokens_observed: true,
-        cost: None,
-        cost_source: "unpriced",
-    })
 }
 
 struct BotTurnOutput {

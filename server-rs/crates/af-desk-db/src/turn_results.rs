@@ -188,6 +188,118 @@ fn resolve_turn_item_anchor_on_conn(
     Ok(chosen.map(|(thread_id, item_id)| TurnItemAnchor { thread_id, item_id }))
 }
 
+fn notice_is_recorded(conn: &Connection, sid: &str, item_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1 AND id = ?2)",
+        params![sid, item_id],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn record_turn_notice_on_tx(
+    tx: &Connection,
+    input: &TurnNoticeInput<'_>,
+) -> Result<TurnNoticeRegistration, DbError> {
+    let sid = validate_non_empty(input.session_id, "invalid_session_id", "sessionId")?;
+    let tid = validate_non_empty(input.turn_id, "invalid_turn_id", "turnId")?;
+    let code = validate_non_empty(input.code, "invalid_notice_code", "code")?;
+    let message = validate_non_empty(input.message, "invalid_notice_message", "message")?;
+    if !matches!(input.level, "info" | "warning") {
+        return Err(DbError::InvalidInput {
+            code: "invalid_notice_level",
+            message: format!("Unsupported notice level: {}", input.level),
+        });
+    }
+    let explicit_thread = input
+        .thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0'));
+    let item_id = turn_notice_item_id(sid, tid, code);
+    let root_thread_id: Option<String> = tx
+        .query_row(
+            "SELECT root_thread_id FROM sessions WHERE id = ?1 LIMIT 1",
+            [sid],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "session_not_found",
+            message: format!("No session {sid}"),
+        })?;
+    let turn_thread_id: Option<String> = if explicit_thread.is_some() {
+        None
+    } else {
+        tx.query_row(
+            "SELECT thread_id FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+            params![sid, tid],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    let thread_id = explicit_thread
+        .map(ToString::to_string)
+        .or_else(|| {
+            turn_thread_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            root_thread_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| sid.to_string());
+    if notice_is_recorded(tx, sid, &item_id)? {
+        return Ok(TurnNoticeRegistration { inserted: false });
+    }
+    let now = now_iso();
+    tx.execute(
+        "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+        params![sid, thread_id, now],
+    )?;
+    let next_pos: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
+        [sid],
+        |row| row.get(0),
+    )?;
+    let mut item_json = json!({
+        "id": item_id,
+        "kind": "notice",
+        "status": "completed",
+        "level": input.level,
+        "code": code,
+        "message": message,
+    });
+    if let Some(data) = &input.data {
+        item_json["data"] = data.clone();
+    }
+    let data_json = serde_json::to_string(&item_json)?;
+    let changed = tx.execute(
+        "INSERT OR IGNORE INTO items
+         (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'notice', 'completed', ?6, ?7, ?7)",
+        params![sid, item_id, thread_id, tid, next_pos, data_json, now],
+    )?;
+    if changed == 1 {
+        sync_item_search_by_id_on_conn(tx, sid, &item_id)?;
+        append_event_on_conn(
+            tx,
+            Some(sid),
+            "agent.item.completed",
+            &json!({
+                "type": "item.completed",
+                "sessionId": sid,
+                "threadId": thread_id,
+                "turnId": tid,
+                "item": item_json,
+            }),
+        )?;
+    }
+    Ok(TurnNoticeRegistration {
+        inserted: changed == 1,
+    })
+}
+
 impl DeskDb {
     pub fn register_turn_results(
         &self,
@@ -336,114 +448,12 @@ impl DeskDb {
         let sid = validate_non_empty(input.session_id, "invalid_session_id", "sessionId")?;
         let tid = validate_non_empty(input.turn_id, "invalid_turn_id", "turnId")?;
         let code = validate_non_empty(input.code, "invalid_notice_code", "code")?;
-        let message = validate_non_empty(input.message, "invalid_notice_message", "message")?;
-        if !matches!(input.level, "info" | "warning") {
-            return Err(DbError::InvalidInput {
-                code: "invalid_notice_level",
-                message: format!("Unsupported notice level: {}", input.level),
-            });
-        }
-        let explicit_thread = input
-            .thread_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains('\0'));
         let item_id = turn_notice_item_id(sid, tid, code);
         self.with_conn(|conn| {
-            let recorded = |conn: &Connection| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1 AND id = ?2)",
-                    params![sid, item_id],
-                    |row| row.get::<_, bool>(0),
-                )
-            };
-            if recorded(conn)? {
+            if notice_is_recorded(conn, sid, &item_id)? {
                 return Ok(TurnNoticeRegistration { inserted: false });
             }
-            with_write_tx(conn, |tx| {
-                let root_thread_id: Option<String> = tx
-                    .query_row(
-                        "SELECT root_thread_id FROM sessions WHERE id = ?1 LIMIT 1",
-                        [sid],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or_else(|| DbError::NotFound {
-                        code: "session_not_found",
-                        message: format!("No session {sid}"),
-                    })?;
-                let turn_thread_id: Option<String> = if explicit_thread.is_some() {
-                    None
-                } else {
-                    tx.query_row(
-                        "SELECT thread_id FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                        params![sid, tid],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                };
-                let thread_id = explicit_thread
-                    .map(ToString::to_string)
-                    .or_else(|| {
-                        turn_thread_id
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or_else(|| {
-                        root_thread_id
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or_else(|| sid.to_string());
-                if recorded(tx)? {
-                    return Ok(TurnNoticeRegistration { inserted: false });
-                }
-                let now = now_iso();
-                tx.execute(
-                    "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
-                    params![sid, thread_id, now],
-                )?;
-                let next_pos: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1",
-                    [sid],
-                    |row| row.get(0),
-                )?;
-                let mut item_json = json!({
-                    "id": item_id,
-                    "kind": "notice",
-                    "status": "completed",
-                    "level": input.level,
-                    "code": code,
-                    "message": message,
-                });
-                if let Some(data) = &input.data {
-                    item_json["data"] = data.clone();
-                }
-                let data_json = serde_json::to_string(&item_json)?;
-                let changed = tx.execute(
-                    "INSERT OR IGNORE INTO items
-                     (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'notice', 'completed', ?6, ?7, ?7)",
-                    params![sid, item_id, thread_id, tid, next_pos, data_json, now],
-                )?;
-                if changed == 1 {
-                    sync_item_search_by_id_on_conn(tx, sid, &item_id)?;
-                    append_event_on_conn(
-                        tx,
-                        Some(sid),
-                        "agent.item.completed",
-                        &json!({
-                            "type": "item.completed",
-                            "sessionId": sid,
-                            "threadId": thread_id,
-                            "turnId": tid,
-                            "item": item_json,
-                        }),
-                    )?;
-                }
-                Ok(TurnNoticeRegistration {
-                    inserted: changed == 1,
-                })
-            })
+            with_write_tx(conn, |tx| record_turn_notice_on_tx(tx, input))
         })
     }
 }

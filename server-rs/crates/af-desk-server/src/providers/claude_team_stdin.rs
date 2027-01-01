@@ -4,9 +4,20 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::claude::is_claude_terminal_record;
+use super::claude::{is_claude_leftover_team_notice, is_claude_terminal_record};
+use super::live_progress::{NormalizedItemStatus, map_claude_task_notification_status};
+use super::team_results::TeamResultLedger;
+use crate::cli_turn_types::{TeamResults, UsagePrecision};
+use crate::providers::drivers::json_object_has_error_signal;
 
 const FOLLOW_UP_TURN_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LeaderReply {
+    #[default]
+    First,
+    FollowUp,
+}
 
 #[derive(Default)]
 pub(super) struct ClaudeTeamStdinHold {
@@ -15,29 +26,43 @@ pub(super) struct ClaudeTeamStdinHold {
     turn_open: bool,
     owed_follow_ups: HashSet<Option<String>>,
     release_at: Option<Instant>,
+    leader_tools: HashSet<String>,
+    next_reply: LeaderReply,
+    results: TeamResultLedger,
 }
 
 impl ClaudeTeamStdinHold {
     pub(super) fn observe(&mut self, record: &Value, now: Instant) {
-        if is_claude_terminal_record(record) {
-            self.turn_open = false;
-            if let Some(run_id) = record["origin"]["runId"].as_str() {
-                self.owed_follow_ups.remove(&Some(run_id.to_string()));
+        match (record["type"].as_str(), record["subtype"].as_str()) {
+            _ if is_claude_terminal_record(record) => {
+                self.turn_open = false;
+                self.reply_ended(record);
+                if let Some(run_id) = record["origin"]["runId"].as_str() {
+                    self.owed_follow_ups.remove(&Some(run_id.to_string()));
+                }
             }
-        } else if record["type"] != "system" {
-            return;
-        } else if record["subtype"] == "init" {
-            self.turn_open = true;
-            self.owed_follow_ups.remove(&None);
-        } else if record["subtype"] == "background_tasks_changed"
-            && let Some(tasks) = record["tasks"].as_array()
-        {
-            self.replace_live_teams(tasks, &record["waiting_task_ids"]);
-        } else {
-            return;
+            (Some("assistant" | "user"), _) if record["parent_tool_use_id"].is_null() => {
+                self.observe_leader_tools(record);
+            }
+            (Some("system"), Some("init")) => {
+                self.turn_open = true;
+                self.owed_follow_ups.remove(&None);
+            }
+            (Some("system"), Some("background_tasks_changed")) => {
+                let Some(tasks) = record["tasks"].as_array() else {
+                    return;
+                };
+                self.replace_live_teams(tasks, &record["waiting_task_ids"]);
+            }
+            (Some("system"), Some("task_notification")) => {
+                self.observe_stopped_member(record);
+                return;
+            }
+            _ => return,
         }
-        let waits_for_follow_up =
-            !self.owed_follow_ups.is_empty() && self.live_teams.is_empty() && !self.turn_open;
+        let waits_for_follow_up = !self.owed_follow_ups.is_empty()
+            && self.live_teams.is_empty()
+            && !self.leader_is_busy();
         self.release_at = waits_for_follow_up.then(|| {
             self.release_at
                 .unwrap_or_else(|| now + FOLLOW_UP_TURN_GRACE)
@@ -52,7 +77,60 @@ impl ClaudeTeamStdinHold {
         if !self.team_seen {
             return true;
         }
-        self.live_teams.is_empty() && !self.turn_open && self.release_at.is_none_or(|at| now >= at)
+        self.live_teams.is_empty()
+            && !self.leader_is_busy()
+            && self.release_at.is_none_or(|at| now >= at)
+    }
+
+    pub(super) fn team_results(&self) -> TeamResults {
+        if self.results.has_missing() {
+            TeamResults::Missing(UsagePrecision::Approximate)
+        } else {
+            TeamResults::Collected
+        }
+    }
+
+    fn leader_is_busy(&self) -> bool {
+        self.turn_open || !self.leader_tools.is_empty()
+    }
+
+    fn reply_ended(&mut self, record: &Value) {
+        if is_claude_leftover_team_notice(record) {
+            return;
+        }
+        if json_object_has_error_signal(record) {
+            self.leader_tools.clear();
+            return;
+        }
+        match self.next_reply {
+            LeaderReply::First => self.next_reply = LeaderReply::FollowUp,
+            LeaderReply::FollowUp => self.results.follow_up_answered(),
+        }
+    }
+
+    fn observe_leader_tools(&mut self, record: &Value) {
+        let blocks = record["message"]["content"].as_array();
+        for block in blocks.into_iter().flatten() {
+            if let ("tool_use", Some(id)) = (
+                block["type"].as_str().unwrap_or_default(),
+                block["id"].as_str(),
+            ) {
+                self.leader_tools.insert(id.to_string());
+            } else if let Some(id) = block["tool_use_id"].as_str() {
+                self.leader_tools.remove(id);
+            }
+        }
+    }
+
+    fn observe_stopped_member(&mut self, record: &Value) {
+        let status = record["status"]
+            .as_str()
+            .and_then(map_claude_task_notification_status);
+        if status == Some(NormalizedItemStatus::Cancelled)
+            && let Some(task_id) = record["task_id"].as_str()
+        {
+            self.results.stopped(task_id);
+        }
     }
 
     fn replace_live_teams(&mut self, tasks: &[Value], waiting_task_ids: &Value) {
@@ -80,11 +158,16 @@ impl ClaudeTeamStdinHold {
             });
         let live_teams: HashMap<_, _> = resting.chain(running).collect();
         self.team_seen |= !live_teams.is_empty();
+        for task_id in live_teams.keys() {
+            self.results.started(task_id);
+        }
         let ended_runs = std::mem::replace(&mut self.live_teams, live_teams)
             .into_iter()
-            .filter(|(task_id, _)| !self.live_teams.contains_key(task_id))
-            .map(|(_, run_id)| run_id);
-        self.owed_follow_ups.extend(ended_runs);
+            .filter(|(task_id, _)| !self.live_teams.contains_key(task_id));
+        for (task_id, run_id) in ended_runs {
+            self.results.finished(&task_id);
+            self.owed_follow_ups.insert(run_id);
+        }
     }
 }
 
@@ -235,12 +318,16 @@ while IFS= read -r ignored; do :; done
             run_fake_claude(AGENT_RESTS_AND_WAKES),
             run_fake_claude(RESUMED_AFTER_TEAM_WAS_KILLED),
         );
+        let missing = TeamResults::Missing(UsagePrecision::Approximate);
+        assert_eq!(stopped.team_results, missing);
+        assert_eq!(followed_up.team_results, TeamResults::Collected);
         for (case, output, final_answer) in [
             ("two teams", two_teams, "final"),
             ("woken agent", woken, "final after waking"),
             ("resumed turn", resumed, "resumed answer"),
         ] {
             assert_eq!(output.status.code(), Some(0), "{case}");
+            assert_eq!(output.team_results, TeamResults::Collected, "{case}");
             assert_eq!(
                 output.claude_terminal.expect("final answer")["result"],
                 final_answer
@@ -292,5 +379,46 @@ while IFS= read -r ignored; do :; done
             assert!(!hold.is_released(at(seconds)), "{seconds}");
         }
         assert!(hold.is_released(at(28.10) + FOLLOW_UP_TURN_GRACE));
+        assert_eq!(hold.team_results(), TeamResults::Collected);
+
+        let wakes_for_a_moment = [tasks_changed(json!([first])), tasks_changed(json!([]))];
+        for record in wakes_for_a_moment {
+            hold.observe(&record, at(40.0));
+        }
+        assert_eq!(hold.team_results(), TeamResults::Collected);
+
+        let third = json!({"task_id": "cancelled", "task_type": "local_agent"});
+        let stopped = json!({"type": "system", "subtype": "task_notification", "task_id": "cancelled", "status": "stopped"});
+        for records in [
+            [
+                tasks_changed(json!([third])),
+                stopped.clone(),
+                tasks_changed(json!([])),
+            ],
+            [
+                tasks_changed(json!([third])),
+                tasks_changed(json!([])),
+                stopped,
+            ],
+        ] {
+            hold.observe(&records[0], at(41.0));
+            assert_eq!(hold.team_results(), missing);
+            hold.observe(&records[1], at(42.0));
+            hold.observe(&records[2], at(42.0));
+            assert_eq!(hold.team_results(), TeamResults::Collected);
+        }
+
+        let leader_tool = |kind: &str, id_key: &str, block: &str| {
+            let mut content = json!({"type": block});
+            content[id_key] = json!("toolu_late");
+            json!({"type": kind, "message": {"content": [content]}})
+        };
+        hold.observe(&json!({"type": "system", "subtype": "init"}), at(50.0));
+        hold.observe(&leader_tool("assistant", "id", "tool_use"), at(51.0));
+        hold.observe(&json!({"type": "result"}), at(52.0));
+        assert!(!hold.is_released(at(90.0)));
+        assert_eq!(hold.release_at(), None);
+        hold.observe(&leader_tool("user", "tool_use_id", "tool_result"), at(91.0));
+        assert!(hold.is_released(at(91.0) + FOLLOW_UP_TURN_GRACE));
     }
 }

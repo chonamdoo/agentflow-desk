@@ -37,6 +37,12 @@ enum Item {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Tool {
+    Idle,
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Message {
     None,
     Queued,
@@ -61,6 +67,7 @@ struct State {
     input_open: bool,
     by_user: bool,
     leader: Leader,
+    tool: Tool,
     follow_up: bool,
     covered: bool,
     missing_told: bool,
@@ -89,6 +96,8 @@ enum Mutation {
     CloseOnStaleAnswer,
     CloseWithoutNotice,
     CloseWhileAnswering,
+    CloseWhileToolRuns,
+    AcceptMissingResult,
     TellWhenCovered,
     CloseInputEarly,
     LeaveItemsOnNormalClose,
@@ -113,7 +122,7 @@ enum Mutation {
     WaitForUnreadable,
 }
 
-const MUTATIONS: [(Mutation, &str); 26] = [
+const MUTATIONS: [(Mutation, &str); 28] = [
     (Mutation::CloseOnFirstAnswer, "TT1"),
     (Mutation::CloseOnStaleAnswer, "TT1"),
     (Mutation::CloseWithoutNotice, "TT1"),
@@ -139,6 +148,8 @@ const MUTATIONS: [(Mutation, &str); 26] = [
     (Mutation::MarkDeliveredBeforeAck, "TT15"),
     (Mutation::ResendUnsureMessage, "TT16"),
     (Mutation::TellWhenCovered, "TT17"),
+    (Mutation::CloseWhileToolRuns, "TT18"),
+    (Mutation::AcceptMissingResult, "TT19"),
     (Mutation::WaitForUnreadable, "L_TT"),
 ];
 
@@ -149,6 +160,7 @@ fn init(by_user: bool) -> State {
         input_open: true,
         by_user,
         leader: Leader::Answering { fresh: false },
+        tool: Tool::Idle,
         follow_up: false,
         covered: false,
         missing_told: false,
@@ -204,6 +216,12 @@ fn violation(prev: &State, next: &State, label: &str) -> Option<&'static str> {
     }
     if next.missing_told && !prev.missing_told && prev.covered {
         return Some("TT17 결과를 다룬 답이 있는데 빠졌다고 알림");
+    }
+    if next.turn == Turn::Completed && prev.turn == Turn::Open && prev.tool == Tool::Running {
+        return Some("TT18 리더가 시작한 도구가 도는데 턴을 닫음");
+    }
+    if next.card_done && !prev.card_done && prev.missing_told {
+        return Some("TT19 팀 결과가 빠진 턴을 완료로 셈");
     }
     if next.members.contains(&Member::AskingApproval) && !next.input_open {
         return Some("TT2 팀원이 승인을 묻는데 입력이 닫힘");
@@ -324,6 +342,7 @@ fn next_turn(s: &State, by_user: bool) -> State {
     next.by_user = by_user;
     next.starts_allowed = by_user;
     next.leader = Leader::Answering { fresh: false };
+    next.tool = Tool::Idle;
     next.follow_up = false;
     next.covered = false;
     next.missing_told = false;
@@ -434,6 +453,28 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             );
         }
 
+        if s.tool == Tool::Running {
+            let mut next = *s;
+            next.tool = Tool::Idle;
+            push(
+                &mut out,
+                s,
+                "prog:리더의 도구 끝".to_string(),
+                StepKind::Prog,
+                next,
+            );
+        } else if matches!(s.leader, Leader::Answering { .. }) && s.members != [Member::Absent; 2] {
+            let mut next = *s;
+            next.tool = Tool::Running;
+            push(
+                &mut out,
+                s,
+                "env:리더의 도구 시작".to_string(),
+                StepKind::Env,
+                next,
+            );
+        }
+
         match s.leader {
             Leader::Answering { fresh } => {
                 let mut next = *s;
@@ -483,7 +524,8 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             || (m == Mutation::CloseOnFirstAnswer && first_answer)
             || (m == Mutation::CloseOnStaleAnswer && quiet && first_answer);
         let read_ok = s.readable || m != Mutation::WaitForUnreadable;
-        if may_close && answered_message && read_ok {
+        let tool_ended = s.tool == Tool::Idle || m == Mutation::CloseWhileToolRuns;
+        if may_close && answered_message && read_ok && tool_ended {
             let mut next = *s;
             next.turn = Turn::Completed;
             next.input_open = false;
@@ -515,6 +557,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             && s.members.contains(&Member::Reported)
             && !final_answer
             && s.message != Message::Injected
+            && tool_ended
             && (!answering || m == Mutation::CloseWhileAnswering)
         {
             let mut next = *s;
@@ -740,6 +783,7 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
         if !moving {
             let mut next = *s;
             next.turn = Turn::Stopped;
+            next.tool = Tool::Idle;
             next.input_open = false;
             match s.message {
                 Message::Injected => next.message = Message::Handled,
@@ -793,7 +837,10 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 );
             }
         }
-        if s.budget_stop && !s.second && (s.message != Message::Queued || s.from_server) {
+        if (s.budget_stop || s.missing_told)
+            && !s.second
+            && (s.message != Message::Queued || s.from_server)
+        {
             push(
                 &mut out,
                 s,
@@ -811,7 +858,10 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 );
             }
         }
-        if s.turn == Turn::Completed && !s.card_done {
+        if s.turn == Turn::Completed
+            && !s.card_done
+            && (!s.missing_told || m == Mutation::AcceptMissingResult)
+        {
             let mut next = *s;
             next.card_done = true;
             next.approved_by_person = true;
@@ -1086,7 +1136,7 @@ pub(super) fn check(show_trace: bool) {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 15] = [
+    let goals: [Goal; 16] = [
         ("team_answer_collected", |s| {
             s.turn == Turn::Completed && s.items[0] == [Item::Completed; 2]
         }),
@@ -1136,6 +1186,9 @@ pub(super) fn check(show_trace: bool) {
             s.budget_stop && s.turn == Turn::Stopped && s.from_server && !s.second
         }),
         ("person_accepts_result", |s| s.card_done),
+        ("missing_result_continued_then_accepted", |s| {
+            s.second && !s.budget_stop && s.message == Message::None && s.card_done
+        }),
     ];
     for (name, pred) in goals {
         assert!(

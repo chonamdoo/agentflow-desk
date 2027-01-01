@@ -24,8 +24,8 @@ use super::{
 };
 use crate::cli_output::{classify_cli_turn_error, inactivity_timeout_duration};
 use crate::cli_turn_types::{
-    CliProgressSignal, CliTurnError, ParsedCliOutput, ProviderCliOutput, ToolProfile,
-    TurnPermissionPolicy, pgid_reap_grace_duration, turn_timeout_duration,
+    CliProgressSignal, CliTurnError, ParsedCliOutput, ProviderCliOutput, TeamResults, ToolProfile,
+    TurnPermissionPolicy, UsagePrecision, pgid_reap_grace_duration, turn_timeout_duration,
 };
 use crate::process_group::{DescendantGroups, reap_child_process_group};
 use crate::providers::acp_todos::AcpTodoReader;
@@ -37,6 +37,7 @@ use crate::providers::live_progress::{
     NormalizedItemStatus, NormalizedProgressEvent, NormalizedSubagentStats,
 };
 use crate::providers::login_dirs::{LoginDirs, wrapped_binary};
+use crate::providers::team_results::TeamResultLedger;
 use crate::providers::{ProviderError, SupportedProvider};
 use crate::tool_approvals::{ToolApprovalVerdict, check_tool_hard_deny};
 
@@ -102,6 +103,35 @@ struct Teammate {
     parent: Option<String>,
     agent_type: Option<String>,
     description: Option<Arc<str>>,
+    spawn_call: Option<String>,
+}
+
+#[derive(Default)]
+struct LeaderTools {
+    spawning: BTreeSet<String>,
+    running: BTreeSet<String>,
+}
+
+impl LeaderTools {
+    fn observe(&mut self, update: &Value) {
+        let Some(id) = text_field(update, "toolCallId") else {
+            return;
+        };
+        match update.get("status").and_then(Value::as_str) {
+            Some("completed" | "failed" | "cancelled") => {
+                self.spawning.remove(&id);
+                self.running.remove(&id);
+                return;
+            }
+            Some("in_progress") => {
+                self.running.insert(id.clone());
+            }
+            _ => {}
+        }
+        if starts_teammate(update) {
+            self.spawning.insert(id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -109,9 +139,20 @@ struct Team {
     tx: Option<UnboundedSender<NormalizedProgressEvent>>,
     open: BTreeMap<String, Teammate>,
     sessions: BTreeSet<String>,
+    tools: LeaderTools,
+    results: TeamResultLedger,
 }
 
 impl Team {
+    fn spawn_call(&self) -> Option<String> {
+        let taken = |id: &&String| {
+            self.open
+                .values()
+                .any(|mate| mate.spawn_call.as_ref() == Some(*id))
+        };
+        self.tools.spawning.iter().find(|id| !taken(id)).cloned()
+    }
+
     fn knows(&self, lead: Option<&str>, session: &str) -> bool {
         lead == Some(session) || self.open.values().any(|mate| mate.session == session)
     }
@@ -139,7 +180,9 @@ impl Team {
                     parent: parent.filter(|parent| Some(parent.as_str()) != lead),
                     agent_type: text_field(update, "subagent_type"),
                     description: text_field(update, "description").map(Arc::from),
+                    spawn_call: self.spawn_call(),
                 };
+                self.results.started(&child_id);
                 self.send(
                     &child_id,
                     &mate,
@@ -159,6 +202,15 @@ impl Team {
                     Some("cancelled") => NormalizedItemStatus::Cancelled,
                     _ => NormalizedItemStatus::Failed,
                 };
+                let waiting_tool = mate
+                    .spawn_call
+                    .as_ref()
+                    .is_some_and(|id| self.tools.spawning.contains(id));
+                match status {
+                    NormalizedItemStatus::Cancelled => self.results.stopped(&child_id),
+                    _ if waiting_tool => self.results.settled_by_tool(&child_id),
+                    _ => self.results.finished(&child_id),
+                }
                 let summary = text_field(update, "error")
                     .or_else(|| text_field(update, "output"))
                     .map(|text| redact_sensitive_text_untruncated(&text))
@@ -272,6 +324,7 @@ struct GrokTurn<F> {
     running_prompt: Option<u64>,
     answers: Answers,
     usage_is_partial: bool,
+    usage_precision: UsagePrecision,
 }
 
 impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
@@ -285,6 +338,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             running_prompt: None,
             answers: Answers::default(),
             usage_is_partial: false,
+            usage_precision: UsagePrecision::Exact,
         }
     }
 
@@ -307,6 +361,17 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         };
         if takes_text {
             self.take_answer();
+        }
+    }
+
+    fn follow_up_ended(&mut self, id: Option<&str>, stop_reason: Option<&str>) {
+        let is_follow_up = match (id, self.answers.first.as_deref()) {
+            (Some(id), _) if self.answers.has_ended(id) => false,
+            (Some(id), Some(first)) => id != first,
+            _ => self.state.prompt_dispatched && self.running_prompt.is_none(),
+        };
+        if is_follow_up && stop_reason == Some("end_turn") {
+            self.team.results.follow_up_answered();
         }
     }
 
@@ -338,6 +403,9 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 {
                     self.answers.running = Some(prompt_id);
                 }
+                if self.state.capture_updates {
+                    self.team.tools.observe(update);
+                }
                 if starts_teammate(update)
                     && let Some(calls) = &mut self.state.tool_call_reader
                 {
@@ -351,7 +419,9 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                     == Some("turn_completed") =>
             {
                 let id = text_field(update, "prompt_id").or_else(|| self.answers.running.clone());
-                self.answer_ended(id, text_field(update, "stop_reason"));
+                let stop_reason = text_field(update, "stop_reason");
+                self.follow_up_ended(id.as_deref(), stop_reason.as_deref());
+                self.answer_ended(id, stop_reason);
             }
             "_x.ai/queue/changed" if self.state.capture_updates => {
                 self.answers.queued =
@@ -608,6 +678,13 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             ));
         }
         let text = self.said.join("\n\n");
+        let team_results = if !self.team.results.has_missing() {
+            TeamResults::Collected
+        } else if self.usage_is_partial {
+            TeamResults::Missing(UsagePrecision::Approximate)
+        } else {
+            TeamResults::Missing(self.usage_precision)
+        };
         Ok(ProviderCliOutput {
             machine_fallback: text.is_empty(),
             usage: self.state.usage_snapshot(),
@@ -618,6 +695,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             },
             routing_call: None,
             observed_account_identity: None,
+            team_results,
         })
     }
 }
@@ -987,6 +1065,7 @@ where
     loop {
         let busy = turn.answers.is_busy()
             || !turn.team.open.is_empty()
+            || !turn.team.tools.running.is_empty()
             || !turn.state.waiting_approvals.is_empty();
         let wait = if busy {
             close_at = None;
@@ -1070,9 +1149,12 @@ where
         ),
     )
     .await;
-    if let Ok(Ok(total)) = usage {
-        turn.absorb_usage(total.get("usage"));
+    let total = usage.ok().and_then(Result::ok);
+    let total = total.as_ref().and_then(|total| total.get("usage"));
+    if total.is_none() {
+        turn.usage_precision = UsagePrecision::Approximate;
     }
+    turn.absorb_usage(total);
     match turn.answers.last_follow_up_stop() {
         Some(reason) => Ok(known_stop_reason(Some(reason.to_string()))?),
         None => Ok(stop_reason),
@@ -1482,6 +1564,16 @@ mod tests {
             self.notify("session/update", "lead", update).await;
         }
 
+        async fn lead_tool(&mut self, title: &str, status: &str) {
+            let update = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": format!("call-{title}"),
+                "title": title,
+                "status": status,
+            });
+            self.notify("session/update", "lead", update).await;
+        }
+
         async fn teammate(&mut self, event: &str, id: &str) {
             let update = json!({
                 "sessionUpdate": event,
@@ -1742,6 +1834,7 @@ mod tests {
             panic!("the whole team finished");
         };
         assert_eq!(output.parsed.text, "started\n\nteammates said 42 49");
+        assert_eq!(output.team_results, TeamResults::Collected);
         let usage = output.usage.expect("usage");
         assert_eq!(
             usage.input_tokens + usage.cache_read_tokens + usage.output_tokens,
@@ -1769,41 +1862,88 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn turn_closes_after_the_last_follow_up_answer_or_when_none_starts() {
-        for (follow_up, expected) in [
-            (Some("end_turn"), Some("started\n\nalready told")),
-            (Some("max_tokens"), None),
-            (None, Some("started")),
+        enum Case {
+            FollowUp(&'static str),
+            NoFollowUp { usage: Value },
+            LeaderWaitedForMate,
+        }
+        let usage = || json!({ "inputTokens": 900, "outputTokens": 9 });
+        let missing = |precision| Some(("started", TeamResults::Missing(precision)));
+        for (case, expected) in [
+            (
+                Case::FollowUp("end_turn"),
+                Some(("started\n\nalready told", TeamResults::Collected)),
+            ),
+            (Case::FollowUp("max_tokens"), None),
+            (
+                Case::NoFollowUp { usage: usage() },
+                missing(UsagePrecision::Exact),
+            ),
+            (
+                Case::NoFollowUp { usage: Value::Null },
+                missing(UsagePrecision::Approximate),
+            ),
+            (
+                Case::LeaderWaitedForMate,
+                Some(("started", TeamResults::Collected)),
+            ),
         ] {
             let (mut grok, mut conn, mut turn) =
                 start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
             let plan = plan(ToolProfile::WriteWorker);
+            let leader_waits = matches!(case, Case::LeaderWaitedForMate);
+            let total_input = match &case {
+                Case::NoFollowUp { usage } if usage.is_null() => 0,
+                _ => 900,
+            };
+            let opened_at = Instant::now();
             let agent = async {
                 let prompt = grok.open().await;
+                if leader_waits {
+                    grok.lead_tool("spawn_subagent", "in_progress").await;
+                    grok.lead_tool("late", "in_progress").await;
+                }
                 grok.teammate("subagent_spawned", "mate").await;
                 grok.teammate("subagent_finished", "mate").await;
+                if leader_waits {
+                    grok.lead_tool("spawn_subagent", "completed").await;
+                }
                 grok.say("started").await;
                 grok.end_answer("first", "end_turn").await;
                 let result = json!({ "stopReason": "end_turn", "_meta": { "promptId": "first" } });
                 grok.send(json!({ "jsonrpc": "2.0", "id": prompt, "result": result }))
                     .await;
-                if let Some(stop_reason) = follow_up {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    let id = "subagent-completed-mate#1";
-                    grok.in_answer(id, "agent_message_chunk", "already told")
-                        .await;
-                    grok.end_answer(id, stop_reason).await;
-                }
-                let usage = json!({ "inputTokens": 900, "outputTokens": 9 });
-                grok.reply("_x.ai/session/usage", json!({ "usage": usage }))
-                    .await;
+                let usage = match case {
+                    Case::FollowUp(stop_reason) => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let id = "subagent-completed-mate#1";
+                        grok.in_answer(id, "agent_message_chunk", "already told")
+                            .await;
+                        grok.end_answer(id, stop_reason).await;
+                        json!({ "usage": usage() })
+                    }
+                    Case::NoFollowUp { usage } if usage.is_null() => json!({}),
+                    Case::NoFollowUp { usage } => json!({ "usage": usage }),
+                    Case::LeaderWaitedForMate => {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        grok.lead_tool("late", "completed").await;
+                        json!({ "usage": usage() })
+                    }
+                };
+                grok.reply("_x.ai/session/usage", usage).await;
                 grok
             };
             let (_grok, stop) = tokio::join!(agent, drive(&mut conn, &mut turn, &plan, &OPENING));
             let stop = stop.ok().expect("turn ends");
-            assert_eq!(turn.state.usage.input_tokens, 900, "{follow_up:?}");
+            if leader_waits {
+                assert!(opened_at.elapsed() >= Duration::from_secs(10) + FOLLOW_UP_GRACE);
+            }
+            assert_eq!(turn.state.usage.input_tokens, total_input);
             let output = turn.finish(&stop).ok();
-            let text = output.as_ref().map(|output| output.parsed.text.as_str());
-            assert_eq!(text, expected, "{follow_up:?}");
+            let seen = output
+                .as_ref()
+                .map(|output| (output.parsed.text.as_str(), output.team_results));
+            assert_eq!(seen, expected);
         }
     }
 
@@ -1843,6 +1983,7 @@ mod tests {
                 panic!("both answers ended");
             };
             assert_eq!(output.parsed.text, "started\n\nmate said 42");
+            assert_eq!(output.team_results, TeamResults::Collected);
         }
     }
 

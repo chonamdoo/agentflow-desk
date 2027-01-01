@@ -203,12 +203,25 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
 pub type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
 pub type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagePrecision {
+    Exact,
+    Approximate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamResults {
+    Collected,
+    Missing(UsagePrecision),
+}
+
 pub struct ProviderCliOutput {
     pub parsed: ParsedCliOutput,
     pub machine_fallback: bool,
     pub usage: Option<CliUsageSnapshot>,
     pub routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
     pub observed_account_identity: Option<crate::agy_account::AgyAccountIdentity>,
+    pub team_results: TeamResults,
 }
 
 /// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.
