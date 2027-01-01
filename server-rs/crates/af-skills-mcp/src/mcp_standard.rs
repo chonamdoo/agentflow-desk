@@ -444,9 +444,11 @@ fn call_skills_get(catalog: &SkillCatalog, args: &Map<String, Value>) -> Result<
     let expected_digest = args.get("expectedDigest").and_then(Value::as_str);
 
     let entry = match (uri, id, version) {
-        (Some(u), None, None) => catalog
-            .get_by_uri(u)
-            .ok_or_else(|| (-32602, format!("Unknown or unapproved skill URI: {u}")))?,
+        (Some(u), None, None) => catalog.get_by_uri(u).ok_or_else(|| {
+            let message = crate::catalog::withdrawn_error_for_uri(u)
+                .unwrap_or_else(|| format!("Unknown or unapproved skill URI: {u}"));
+            (-32602, message)
+        })?,
         (Some(_), _, _) => {
             return Err((
                 -32602,

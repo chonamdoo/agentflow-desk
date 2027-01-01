@@ -1448,6 +1448,25 @@ fn database_design_resolves_for_rdb_nosql_concurrency_and_migration_queries_with
                 .collect::<Vec<_>>()
         );
     }
+
+    let withdrawn_query = resolve_auto_skills(
+        &ui_ws.root,
+        AutoSkillTaskKind::Coding,
+        Some("grill interview design-tree plan spec milestone review"),
+        DEFAULT_MAX_AUTO_SKILLS,
+    )
+    .expect("resolve withdrawn query");
+    for withdrawn_id in ["grilling", "plan-reviewer"] {
+        assert!(
+            !withdrawn_query.skills.iter().any(|s| s.id == withdrawn_id),
+            "{withdrawn_id} must not be recommended by auto_resolve: {:?}",
+            withdrawn_query
+                .skills
+                .iter()
+                .map(|s| &s.id)
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]

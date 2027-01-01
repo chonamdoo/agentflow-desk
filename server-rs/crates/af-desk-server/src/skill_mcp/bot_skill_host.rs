@@ -390,6 +390,16 @@ pub(super) struct SkippedPin {
     pub(super) reason_code: &'static str,
 }
 
+fn format_skipped_pin(pin: &SkippedPin) -> String {
+    if pin.reason_code == "skill_revoked"
+        && let Some(detail) =
+            af_skill_bundle::withdrawn_skills::format_withdrawn_skill_reason_detail(&pin.name)
+    {
+        return format!("{} ({}: {detail})", pin.name, pin.reason_code);
+    }
+    format!("{} ({})", pin.name, pin.reason_code)
+}
+
 async fn load(
     active: &ActiveSkillMcpSession,
     plan: &[(&Pin, Vec<&PinFile>)],
@@ -604,7 +614,7 @@ impl BotSkillContext {
         let prompt = &self.prompt;
         let summary = requested_skipped
             .iter()
-            .map(|pin| format!("{} ({})", pin.name, pin.reason_code))
+            .map(|pin| format_skipped_pin(pin))
             .collect::<Vec<_>>()
             .join(", ");
         self.prompt = format!(
@@ -659,7 +669,7 @@ impl BotSkillContext {
                     .map(|pin| format!("{} ({reason})", pin.name))
                     .collect();
                 for skipped in &requested_skipped {
-                    failed_summary.push(format!("{} ({})", skipped.name, skipped.reason_code));
+                    failed_summary.push(format_skipped_pin(skipped));
                 }
                 self.prompt = format!(
                     "Nara could not verify the requested skill ({}). Do not substitute local files or claim the skill was applied. Report this limitation.\n\n{prompt}",
@@ -695,7 +705,7 @@ impl BotSkillContext {
             }
         }
         for skipped in &requested_skipped {
-            failed.push(format!("{} ({})", skipped.name, skipped.reason_code));
+            failed.push(format_skipped_pin(skipped));
         }
         if verified.is_empty() {
             self.prompt = format!(

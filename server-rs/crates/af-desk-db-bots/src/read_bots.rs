@@ -1460,7 +1460,7 @@ impl BotsDb<'_> {
                             ),
                         });
                     }
-                    out.push(json!({
+                    let mut entry = json!({
                         "botId": bot_id,
                         "skillId": skill_id,
                         "gitCommit": pin_commit,
@@ -1475,9 +1475,22 @@ impl BotsDb<'_> {
                         "origin": origin,
                         "pinnedBy": pinned_by,
                         "pinnedAt": pinned_at
-                    }));
+                    });
+                    if let Some(notice) =
+                        af_skill_bundle::withdrawn_skills::withdrawn_skill_notice(&skill_id)
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert(
+                            "withdrawn".to_string(),
+                            json!({
+                                "reason": notice.reason,
+                                "replacement": notice.replacement,
+                            }),
+                        );
+                    }
+                    out.push(entry);
                 } else {
-                    out.push(json!({
+                    let mut entry = json!({
                         "botId": bot_id,
                         "skillId": skill_id,
                         "gitCommit": pin_commit,
@@ -1492,7 +1505,20 @@ impl BotsDb<'_> {
                         "origin": "owner",
                         "pinnedBy": pinned_by,
                         "pinnedAt": pinned_at
-                    }));
+                    });
+                    if let Some(notice) =
+                        af_skill_bundle::withdrawn_skills::withdrawn_skill_notice(&skill_id)
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert(
+                            "withdrawn".to_string(),
+                            json!({
+                                "reason": notice.reason,
+                                "replacement": notice.replacement,
+                            }),
+                        );
+                    }
+                    out.push(entry);
                 }
             }
             Ok(out)

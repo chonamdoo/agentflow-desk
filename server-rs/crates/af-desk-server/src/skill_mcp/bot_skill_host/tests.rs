@@ -1503,7 +1503,7 @@ async fn mixed_active_and_revoked_bot_pins_keep_only_active_pin() {
     seed_reviewed_release_pin(&db, &root, &bot_id, revoked);
 
     let session = super::super::prepare_bot_catalog(
-        db,
+        db.clone(),
         root.clone(),
         &bot_id,
         SkillTransport::Stdio,
@@ -1520,6 +1520,63 @@ async fn mixed_active_and_revoked_bot_pins_keep_only_active_pin() {
         session.pins[0].digest,
         sha256_lower_hex(active.raw_skill_md)
     );
+
+    for withdrawn_id in ["grilling", "plan-reviewer"] {
+        let withdrawn = af_skill_bundle::registry::find_reviewed_release(withdrawn_id, "1.0.0")
+            .expect("registry")
+            .expect("withdrawn release");
+        seed_reviewed_release_pin(&db, &root, &bot_id, withdrawn);
+
+        let listed = db.list_bot_skills(&bot_id).expect("list bot skills");
+        let entry = listed
+            .iter()
+            .find(|item| item["skillId"] == withdrawn_id)
+            .expect("withdrawn pin stays listed");
+        assert!(
+            entry["withdrawn"]["reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "list_bot_skills must expose withdrawn.reason for {withdrawn_id}: {entry}"
+        );
+        assert!(
+            entry["withdrawn"]["replacement"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "list_bot_skills must expose withdrawn.replacement for {withdrawn_id}: {entry}"
+        );
+
+        let session_after = super::super::prepare_bot_catalog(
+            db.clone(),
+            root.clone(),
+            &bot_id,
+            SkillTransport::Stdio,
+            "",
+            None,
+        )
+        .await
+        .expect("active pin must survive alongside withdrawn pin");
+        assert_eq!(session_after.pins.len(), 1);
+        assert_eq!(session_after.pins[0].name, active.id);
+
+        let query = format!("/skill {withdrawn_id}");
+        let ctx = BotSkillContext::prepare(
+            db.clone(),
+            root.clone(),
+            &bot_id,
+            Some(SkillTransport::Stdio),
+            ResolvedPermission::for_bot(crate::cli_turn_types::ToolProfile::ReadOnlyExplorer),
+            BotTurnContext::Direct,
+            (&query, &query),
+        )
+        .await;
+        assert!(
+            ctx.prompt
+                .contains(&format!("{withdrawn_id} (skill_revoked:"))
+                && ctx.prompt.contains("replacement:"),
+            "bot prompt must explain withdrawn reason and replacement for {withdrawn_id}: {}",
+            ctx.prompt
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1613,7 +1670,7 @@ async fn imported_revoked_reviewed_skill_is_blocked_and_active_sibling_allowed()
     seed_reviewed_release_pin(&db, &root, &bot_id, active_ui);
 
     let session = super::super::prepare_bot_catalog(
-        db,
+        db.clone(),
         root.clone(),
         &bot_id,
         SkillTransport::Stdio,

@@ -5015,6 +5015,86 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     );
     assert!(tamper_err.is_err(), "tampered skill must fail closed");
 
+    let bots_root = h.data_dir.join("bots");
+    for withdrawn_id in ["grilling", "plan-reviewer"] {
+        let rel = af_skill_bundle::registry::find_reviewed_release(withdrawn_id, "1.0.0")
+            .expect("registry")
+            .expect("withdrawn release");
+        let skill_dir = bots_root.join(&bot_id).join("skills").join(withdrawn_id);
+        fs::create_dir_all(&skill_dir).expect("mkdir withdrawn skill");
+        for &(rel_path, bytes) in &rel.files {
+            let dest = skill_dir.join(rel_path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).expect("mkdir parent");
+            }
+            fs::write(&dest, bytes).expect("write withdrawn file");
+        }
+        let now = now_millis();
+        let manifest_json = serde_json::to_string(
+            &rel.release
+                .files
+                .iter()
+                .map(|f| {
+                    json!({
+                        "relPath": f.rel_path,
+                        "role": "skill",
+                        "sha256": f.sha256,
+                        "bytes": f.bytes,
+                        "inert": false
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .expect("manifest");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'owner', ?5)",
+                af_desk_db::rusqlite::params![
+                    &bot_id,
+                    withdrawn_id,
+                    &rel.release.source.base_commit,
+                    &rel.release.tree.sha256,
+                    now
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_skill_catalog (bot_id, skill_id, git_commit, tree_sha256, name, description, triggers_json, allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?2, ?5, '[]', '[]', ?6, ?7, ?8, 'owner', 'owner', ?9)",
+                af_desk_db::rusqlite::params![
+                    &bot_id,
+                    withdrawn_id,
+                    &rel.release.source.base_commit,
+                    &rel.release.tree.sha256,
+                    &rel.parsed.description,
+                    &rel.release.version,
+                    &manifest_json,
+                    rel.raw_skill_md.len() as i64,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed withdrawn bot skill");
+        let wf_err = af_desk_server::workflow_runtime::resolve_and_verify_workflow_skills(
+            &db,
+            &bots_root,
+            &bot_id,
+            &[withdrawn_id.to_string()],
+        )
+        .expect_err("withdrawn workflow skill must be rejected with guidance");
+        match wf_err {
+            af_desk_db::DbError::Forbidden { code, message } => {
+                assert_eq!(code, "workflow_skill_revoked");
+                assert!(
+                    message.contains("withdrawn") && message.contains("Replacement:"),
+                    "workflow error must explain reason and replacement for {withdrawn_id}: {message}"
+                );
+            }
+            other => panic!("expected workflow_skill_revoked for {withdrawn_id}, got {other:?}"),
+        }
+    }
+
     drop(db);
     h.shutdown().await;
 }
