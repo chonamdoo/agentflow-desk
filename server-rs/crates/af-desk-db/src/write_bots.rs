@@ -879,6 +879,14 @@ impl DeskDb {
         self.bots().reconcile_orphaned_bot_routine_runs_on_boot()
     }
 
+    pub fn reconcile_orphaned_bot_routine_runs_on_boot_with_restart_policy(
+        &self,
+        restart_enabled: bool,
+    ) -> Result<usize, DbError> {
+        self.bots()
+            .reconcile_orphaned_bot_routine_runs_on_boot_with_restart_policy(restart_enabled)
+    }
+
     pub fn read_routine_precheck_state(
         &self,
         bot_id: &str,

@@ -12,6 +12,7 @@ use crate::BaseDb;
 pub type ApplyMigrationsStagingFn = fn(&Connection, Option<&Path>) -> Result<(), DbError>;
 pub type HideDeletedSessionFn = fn(&Connection, &str, i64) -> Result<(), DbError>;
 pub type PurgeSessionBatchFn = fn(&Connection, &str, usize, i64) -> Result<(usize, bool), DbError>;
+pub type ClosePendingBotRestartFn = fn(&Connection, &str) -> Result<usize, DbError>;
 
 #[derive(Clone, Copy)]
 struct RestoreHooks<'a> {
@@ -2032,6 +2033,7 @@ impl BaseDb<'_> {
         &self,
         canonical_bot_id: &str,
         conversation_id: &str,
+        close_pending_bot_restart: ClosePendingBotRestartFn,
     ) -> Result<(), DbError> {
         let trimmed_conv = conversation_id.trim();
         if trimmed_conv.is_empty() {
@@ -2074,6 +2076,7 @@ impl BaseDb<'_> {
                     params![trimmed_conv, now],
                 )?;
                 tombstone_conversation_refs_on_conn(tx, "bot_conversation", trimmed_conv)?;
+                let _ = close_pending_bot_restart(tx, trimmed_conv)?;
                 append_event_on_conn(
                     tx,
                     None,

@@ -5337,3 +5337,689 @@ for line in sys.stdin:
     drop(srv);
     let _ = fs::remove_dir_all(&root);
 }
+
+fn bot_restart_fake_cli_script(root: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+root="{root}"
+n=1
+while [ -e "$root/calls/$n" ]; do n=$((n+1)); done
+case " $* " in
+  *" --input-format "*) IFS= read -r line; printf '%s\n' "$line" > "$root/calls/$n" ;;
+  *) /bin/cat > "$root/calls/$n" ;;
+esac
+if [ -e "$root/hang" ]; then
+  /bin/rm "$root/hang"
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-bot-4952"}}'
+  printf '%s %s\n' "$$" "$n" > "$root/hung"
+  exec /bin/sleep 120
+fi
+printf '%s\n' '{{"type":"result","result":"bot-resumed-ok","session_id":"claude-bot-4952"}}'
+"#,
+        root = root.display()
+    )
+}
+
+fn count_bot_cli_calls(root: &Path) -> usize {
+    fs::read_dir(root.join("calls"))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+fn open_bot_restart_db(root: &Path) -> af_desk_db::DeskDb {
+    af_desk_db::DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open bot restart db")
+}
+
+async fn boot_bot_restart_server(root: &Path, class_b_off: bool) -> ChildServer {
+    let home = root.join("home");
+    let mut envs = vec![
+        ("HOME", home.as_path()),
+        ("PATH", Path::new("/usr/bin:/bin")),
+    ];
+    if class_b_off {
+        envs.push(("AFDESK_B_OFF", Path::new("1")));
+    }
+    spawn_server_subprocess_with_env(root, &root.join("fake-bot-cli"), &envs).await
+}
+
+fn kill_child_server(server: &mut ChildServer) {
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+}
+
+#[tokio::test]
+async fn a_cut_bot_reply_continues_once_after_force_kill_restart() {
+    let root = unique_temp_dir("bot-restart-cut");
+    for dir in ["calls", "home", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("case dir");
+    }
+    write_executable(
+        &root.join("fake-bot-cli"),
+        &bot_restart_fake_cli_script(&root),
+    );
+    fs::write(root.join("hang"), "1").expect("hang marker");
+
+    let mut server = boot_bot_restart_server(&root, false).await;
+    let (st, bot_reply) = http_req(
+        server.port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-e2e-cut",
+            "displayName": "Bot Cut",
+            "role": "researcher",
+            "harness": "claude"
+        })),
+    )
+    .await
+    .expect("create bot");
+    assert!(st.is_success(), "{st} {bot_reply}");
+
+    let (st, chat_reply) = http_req(
+        server.port,
+        Method::POST,
+        "/api/bots/bot-e2e-cut/messages",
+        Some(json!({
+            "conversationId": "conv-e2e-cut",
+            "content": "finish this report"
+        })),
+    )
+    .await
+    .expect("send bot message");
+    assert!(st.is_success(), "{st} {chat_reply}");
+    let cut_mid = chat_reply["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("cut assistant messageId")
+        .to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let provider_pid = loop {
+        if let Ok(raw) = fs::read_to_string(root.join("hung"))
+            && let Some((pid, _)) = raw.trim_end_matches('\n').split_once(' ')
+            && raw.ends_with('\n')
+        {
+            break pid.to_string();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fake bot CLI never hung"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(count_bot_cli_calls(&root), 1);
+
+    kill_child_server(&mut server);
+    let _ = Command::new("kill")
+        .args(["-9", &provider_pid])
+        .stderr(Stdio::null())
+        .status();
+    let _ = fs::remove_file(root.join("hung"));
+
+    let mut server = boot_bot_restart_server(&root, false).await;
+    let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let db = open_bot_restart_db(&root);
+        let resumed: Option<(String, String)> = db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::OptionalExtension as _;
+                Ok(conn
+                    .query_row(
+                        "SELECT message_id, phase FROM bot_chat_messages WHERE resumed_from = ?1",
+                        [&cut_mid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?)
+            })
+            .expect("query resumed bot message");
+        if let Some((resumed_mid, phase)) = resumed
+            && phase == "done"
+        {
+            let pending_is_final: Option<i64> = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT json_extract(payload, '$.isFinal') FROM events \
+                         WHERE type = 'bot.chat.message' \
+                           AND json_extract(payload, '$.messageId') = ?1 \
+                           AND json_extract(payload, '$.phase') = 'pending' \
+                         ORDER BY seq ASC LIMIT 1",
+                        [&resumed_mid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("read pending event isFinal");
+            assert_eq!(
+                pending_is_final,
+                Some(0),
+                "resumed pending event must carry isFinal = false"
+            );
+            let user_count: i64 = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM bot_chat_messages WHERE conversation_id = 'conv-e2e-cut' AND role = 'user'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("user count");
+            assert_eq!(user_count, 1, "resume must not duplicate user message");
+            assert_eq!(
+                count_bot_cli_calls(&root),
+                2,
+                "must call CLI once after restart"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < resume_deadline,
+            "resumed bot message did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    kill_child_server(&mut server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_cut_routine_run_restarts_once_without_duplicate_message_intake() {
+    let root = unique_temp_dir("routine-restart-cut");
+    for dir in ["calls", "home", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("case dir");
+    }
+    write_executable(
+        &root.join("fake-bot-cli"),
+        &bot_restart_fake_cli_script(&root),
+    );
+
+    let cut_run_id = {
+        let db = open_bot_restart_db(&root);
+        db.create_bot(&json!({
+            "botId": "bot-rt-e2e",
+            "displayName": "Routine Bot",
+            "role": "researcher",
+            "harness": "claude"
+        }))
+        .expect("create bot");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_watch_cursors
+                 (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json,
+                  consecutive_errors, watch_disabled, updated_at)
+                 VALUES ('w-rt-e2e', 'bot-rt-e2e', 'bot-rt-e2e:daily', 0, 0, '{}', 0, 0, 1000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed watch cursor");
+        let run = db
+            .create_bot_run(
+                "bot-rt-e2e",
+                &json!({ "domain": "custom", "routineId": "bot-rt-e2e:daily", "state": "RUNNING" }),
+                af_desk_db::UsageInitiatorKind::OwnerRoutine,
+            )
+            .expect("create routine run");
+        let run_id = run["runId"].as_str().expect("run id").to_string();
+        db.upsert_bot_chat_turn_with_initial_content(
+            "bot-rt-e2e",
+            &json!({
+                "conversationId": "conv-rt-e2e",
+                "clientMessageId": format!("routine:bot-rt-e2e:daily:{run_id}"),
+                "content": "daily digest",
+            }),
+            Some("running"),
+        )
+        .expect("create routine message");
+        run_id
+    };
+
+    let mut server = boot_bot_restart_server(&root, false).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let db = open_bot_restart_db(&root);
+        let resumed: Option<(String, String)> = db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::OptionalExtension as _;
+                Ok(conn
+                    .query_row(
+                        "SELECT run_id, state FROM bot_runs WHERE resumed_from = ?1",
+                        [&cut_run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?)
+            })
+            .expect("query resumed routine run");
+        if let Some((_, state)) = resumed
+            && state == "DONE"
+        {
+            let dup_msg_rows: i64 = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM bot_restart_continues WHERE kind = 'bot_message'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("dup msg rows");
+            assert_eq!(dup_msg_rows, 0, "routine reply must not double-enqueue");
+            let resumed_count: i64 = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM bot_runs WHERE resumed_from = ?1",
+                        [&cut_run_id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("resumed count");
+            assert_eq!(resumed_count, 1);
+            assert_eq!(count_bot_cli_calls(&root), 1);
+            let first_input = fs::read_to_string(root.join("calls").join("1")).expect("call 1");
+            assert!(
+                first_input.contains("This is an automatic notice from the server"),
+                "resumed routine prompt must carry duplicate-avoidance notice: {first_input}"
+            );
+            assert!(first_input.contains("daily digest"), "{first_input}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "resumed routine run did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    kill_child_server(&mut server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn bot_restart_blocks_external_effects_done_failed_routines_user_stop_and_class_b_off() {
+    let root = unique_temp_dir("bot-restart-guards");
+    for dir in ["calls", "home", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("case dir");
+    }
+    write_executable(
+        &root.join("fake-bot-cli"),
+        &bot_restart_fake_cli_script(&root),
+    );
+
+    let (done_run, failed_run, ext_run, mcp_mid, settled_mid, stopped_mid) = {
+        let db = open_bot_restart_db(&root);
+        db.create_bot(&json!({
+            "botId": "bot-guard",
+            "displayName": "Guard Bot",
+            "role": "researcher",
+            "harness": "claude"
+        }))
+        .expect("create bot");
+        for suffix in ["done", "failed", "ext"] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO bot_watch_cursors
+                     (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json,
+                      consecutive_errors, watch_disabled, updated_at)
+                     VALUES (?1, 'bot-guard', ?2, 0, 0, '{}', 0, 0, 1000)",
+                    [format!("wg-{suffix}"), format!("bot-guard:rt-{suffix}")],
+                )?;
+                Ok(())
+            })
+            .expect("seed cursor");
+        }
+        let mk_run = |suffix: &str, phase: &str, reason: Option<&str>| {
+            let rid = format!("bot-guard:rt-{suffix}");
+            let run = db
+                .create_bot_run(
+                    "bot-guard",
+                    &json!({ "domain": "custom", "routineId": rid, "state": "RUNNING" }),
+                    af_desk_db::UsageInitiatorKind::OwnerRoutine,
+                )
+                .expect("run");
+            let run_id = run["runId"].as_str().expect("runId").to_string();
+            let msg = db
+                .upsert_bot_chat_turn_with_initial_content(
+                    "bot-guard",
+                    &json!({
+                        "conversationId": format!("conv-g-{suffix}"),
+                        "clientMessageId": format!("routine:{rid}:{run_id}"),
+                        "content": suffix,
+                    }),
+                    Some("running"),
+                )
+                .expect("msg");
+            let mid = msg["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("mid")
+                .to_string();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE bot_chat_messages SET phase = ?2, reason_code = ?3 WHERE message_id = ?1",
+                    af_desk_db::rusqlite::params![mid, phase, reason],
+                )?;
+                Ok(())
+            })
+            .expect("phase");
+            (run_id, mid)
+        };
+        let (done_run, _) = mk_run("done", "done", None);
+        let (failed_run, _) = mk_run("failed", "failed", Some("cli_error"));
+        let (ext_run, _) = mk_run("ext", "pending", None);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_run_steps (step_id, run_id, seq, kind, action_class, side_effect, state)
+                 VALUES ('step-g-ext', ?1, 2, 'tool', 'send', 1, 'executing')",
+                [&ext_run],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_tool_intents
+                 (call_id, bot_id, turn_key, slot, step_id, tool_name, action_class, route,
+                  schema_sha256, payload_sha256, policy_epoch, binding_generation, created_at)
+                 VALUES ('call-g-ext', 'bot-guard', 'tk-g-ext', 0, 'step-g-ext', 'mail.send', 'send', 'host',
+                         ?1, ?1, 1, 1, 1000)",
+                ["c".repeat(64)],
+            )?;
+            Ok(())
+        })
+        .expect("seed ext intent");
+
+        let mcp_msg = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-guard",
+                &json!({ "conversationId": "conv-g-mcp", "content": "mcp" }),
+                Some("pending"),
+            )
+            .expect("mcp msg");
+        let mcp_mid = mcp_msg["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid")
+            .to_string();
+        db.record_bot_message_external_mcp_attached(&mcp_mid, &["ext_write".to_string()])
+            .expect("attach mcp");
+        db.update_bot_chat_message_content_with_phase_and_tool_events(
+            &mcp_mid,
+            "step",
+            af_desk_db::BotMessagePhase::Pass1,
+            &[json!({ "type": "tool_call", "name": "other" })],
+        )
+        .expect("overwrite");
+
+        let settled_msg = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-guard",
+                &json!({ "conversationId": "conv-g-settled", "content": "settled" }),
+                Some("pending"),
+            )
+            .expect("settled msg");
+        let settled_mid = settled_msg["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid")
+            .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO direct_api_budgets (bot_id, cap_micro_usd, active, budget_locked, revision, updated_at)
+                 VALUES ('bot-guard', 100000, 1, 0, 1, '2027-01-02T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO direct_api_call_reservations
+                 (bot_id, turn_id, call_index, runtime, model, account_id, binding_generation, key_generation,
+                  estop_epoch, rate_revision, reserved_micro_usd, actual_micro_usd, status, release_reason,
+                  input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, created_at, updated_at)
+                 VALUES ('bot-guard', ?1, 0, 'anthropic-messages', 'test-m', 'acct-1', 1, 1,
+                         0, 1, 100, 10, 'SETTLED', NULL, 1, 0, 0, 1, 0, '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z')",
+                [&settled_mid],
+            )?;
+            Ok(())
+        })
+        .expect("seed settled direct api");
+
+        let stop_msg = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-guard",
+                &json!({ "conversationId": "conv-g-stop", "content": "stop me" }),
+                Some("pending"),
+            )
+            .expect("stop msg");
+        let stopped_mid = stop_msg["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid")
+            .to_string();
+        db.stop_open_bot_conversation_turns("bot-guard", "conv-g-stop")
+            .expect("stop turn");
+
+        (
+            done_run,
+            failed_run,
+            ext_run,
+            mcp_mid,
+            settled_mid,
+            stopped_mid,
+        )
+    };
+
+    let mut server = boot_bot_restart_server(&root, false).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let db = open_bot_restart_db(&root);
+    assert_eq!(
+        db.get_bot_run_state(&done_run).unwrap().as_deref(),
+        Some("DONE")
+    );
+    assert_eq!(
+        db.get_bot_run_state(&failed_run).unwrap().as_deref(),
+        Some("FAILED")
+    );
+    assert_eq!(
+        db.get_bot_run_state(&ext_run).unwrap().as_deref(),
+        Some("NEEDS_YOU")
+    );
+    for (mid, expected) in [
+        (&mcp_mid, "external_effect"),
+        (&settled_mid, "external_effect"),
+        (&stopped_mid, "turn_cancelled"),
+    ] {
+        let reason: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT reason_code FROM bot_chat_messages WHERE message_id = ?1",
+                    [mid],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("reason");
+        assert_eq!(reason, expected, "{mid}");
+    }
+    let notices: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM inbox_items WHERE kind = 'run_failed'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("notices");
+    assert_eq!(notices, 0);
+    assert_eq!(count_bot_cli_calls(&root), 0);
+    kill_child_server(&mut server);
+    let _ = fs::remove_dir_all(&root);
+
+    let off_root = unique_temp_dir("bot-restart-af-b-off");
+    for dir in ["calls", "home", "data"] {
+        fs::create_dir_all(off_root.join(dir)).expect("off case dir");
+    }
+    write_executable(
+        &off_root.join("fake-bot-cli"),
+        &bot_restart_fake_cli_script(&off_root),
+    );
+    let pending_off_mid = {
+        let db = open_bot_restart_db(&off_root);
+        db.create_bot(&json!({
+            "botId": "bot-af-b-off",
+            "displayName": "Off Bot",
+            "role": "researcher",
+            "harness": "claude"
+        }))
+        .expect("create bot");
+        let off_msg = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-af-b-off",
+                &json!({ "conversationId": "conv-af-b-off", "content": "off" }),
+                Some("pending"),
+            )
+            .expect("off msg");
+        let mid = off_msg["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid")
+            .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_chat_messages SET phase = 'failed', reason_code = 'orphaned_on_boot' WHERE message_id = ?1",
+                [&mid],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_restart_continues
+                 (kind, cut_id, resumed_id, bot_id, conversation_id, routine_id, state, reason, starts, provider, account_id, estop_epoch, created_at_ms)
+                 VALUES ('bot_message', ?1, NULL, 'bot-af-b-off', 'conv-af-b-off', NULL, 'pending', NULL, 0, 'claude', NULL, 0, 1000)",
+                [&mid],
+            )?;
+            Ok(())
+        })
+        .expect("seed pending row for AF_B_OFF");
+        mid
+    };
+    let home = off_root.join("home");
+    let envs = vec![
+        ("HOME", home.as_path()),
+        ("PATH", Path::new("/usr/bin:/bin")),
+        ("AF_B_OFF", Path::new("1")),
+    ];
+    let mut off_server =
+        spawn_server_subprocess_with_env(&off_root, &off_root.join("fake-bot-cli"), &envs).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let off_db = open_bot_restart_db(&off_root);
+    let (off_state, off_reason): (String, Option<String>) = off_db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state, reason FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
+                [&pending_off_mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("off row");
+    assert_eq!(off_state, "closed");
+    assert_eq!(off_reason.as_deref(), Some("setting_off"));
+    assert_eq!(count_bot_cli_calls(&off_root), 0);
+    kill_child_server(&mut off_server);
+    let _ = fs::remove_dir_all(&off_root);
+}
+
+#[tokio::test]
+async fn bot_restart_prefix_scoped_process_check_ignores_other_and_resumed_rows() {
+    let root = unique_temp_dir("bot-restart-prefix");
+    for dir in ["calls", "home", "data"] {
+        fs::create_dir_all(root.join(dir)).expect("case dir");
+    }
+    write_executable(
+        &root.join("fake-bot-cli"),
+        &bot_restart_fake_cli_script(&root),
+    );
+
+    let mut server = boot_bot_restart_server(&root, false).await;
+    let mut unrelated_child = Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn unrelated sleep");
+    let unrelated_pid = unrelated_child.id();
+
+    let cut_mid = {
+        let db = open_bot_restart_db(&root);
+        db.create_bot(&json!({
+            "botId": "bot-pfx-e2e",
+            "displayName": "Prefix Bot",
+            "role": "researcher",
+            "harness": "claude"
+        }))
+        .expect("create bot");
+        let msg = db
+            .upsert_bot_chat_turn_with_initial_content(
+                "bot-pfx-e2e",
+                &json!({ "conversationId": "conv-pfx-e2e", "content": "resume alpha" }),
+                Some("pending"),
+            )
+            .expect("msg");
+        let mid = msg["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("mid")
+            .to_string();
+        db.save_bot_turn_resume_meta(&mid, &json!({ "unsupported": false }))
+            .expect("save resume meta");
+        db.reconcile_orphaned_bot_messages_on_boot()
+            .expect("reconcile cut message");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, unverified_at, created_at, updated_at)
+                 VALUES ('conv-pfx-e2e', 'other-msg-beta:direct', ?1, ?1, '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z')",
+                [i64::from(unrelated_pid)],
+            )?;
+            Ok(())
+        })
+        .expect("seed unrelated live row");
+        mid
+    };
+
+    let (st, reply) = http_req(
+        server.port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "continueAfterRestart": true } })),
+    )
+    .await
+    .expect("wake resume loop");
+    assert_eq!(st, StatusCode::OK, "{reply}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let db = open_bot_restart_db(&root);
+        let resumed: Option<String> = db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::OptionalExtension as _;
+                Ok(conn
+                    .query_row(
+                        "SELECT phase FROM bot_chat_messages WHERE resumed_from = ?1",
+                        [&cut_mid],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .expect("resumed phase");
+        if resumed.as_deref() == Some("done") {
+            let other_still_there: bool = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_cli_processes WHERE session_id = 'conv-pfx-e2e' AND turn_id = 'other-msg-beta:direct')",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("other row");
+            assert!(other_still_there, "unrelated row must remain untouched");
+            assert!(
+                unrelated_child.try_wait().expect("try_wait").is_none(),
+                "unrelated child process must not be killed"
+            );
+            assert_eq!(count_bot_cli_calls(&root), 1);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cut message blocked by unrelated process row"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let _ = unrelated_child.kill();
+    let _ = unrelated_child.wait();
+    kill_child_server(&mut server);
+    let _ = fs::remove_dir_all(&root);
+}

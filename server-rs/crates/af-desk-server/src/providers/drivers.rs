@@ -1040,6 +1040,37 @@ where
     .await
 }
 
+pub async fn execute_managed_one_shot_with_tracker<F>(
+    cli: &ProviderCli,
+    spawn: &ProcessSpec,
+    startup_timeout_policy: StartupTimeout,
+    handles: TurnHandles<'_>,
+    tracker: StreamingUsageTracker,
+    cli_process_tracker: Option<CliProcessTracker>,
+    on_progress: F,
+) -> Result<OneShotProcessOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    execute_managed_one_shot_with_evidence_and_approval(
+        cli,
+        spawn,
+        startup_timeout_policy,
+        handles,
+        tracker,
+        OneShotControlOptions {
+            evidence_sink: None,
+            interactive_control: None,
+            tool_approval: None,
+            live_progress: None,
+            subagent_control: None,
+            cli_process_tracker,
+        },
+        on_progress,
+    )
+    .await
+}
+
 pub(crate) async fn execute_managed_one_shot_with_evidence<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
