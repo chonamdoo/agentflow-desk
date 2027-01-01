@@ -680,6 +680,141 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
 }
 
 #[tokio::test]
+async fn notebook_cell_requests_show_the_current_cell_and_never_run_on_a_changed_one() {
+    let stage = temp_dir("notebook-cell-stage");
+    let fake_claude = stage.join("bin/claude");
+    let outside = stage.join("outside.ipynb");
+    let notebook = json!({ "cells": [
+        { "id": "intro", "cell_type": "markdown", "source": "hello" },
+        { "id": "sum", "cell_type": "code", "source": ["a = 1\n", "print(a)"] },
+    ]})
+    .to_string();
+    fs::write(&outside, &notebook).unwrap();
+    let steps: Vec<Value> = [
+        ("shown", "work.ipynb", "sum"),
+        ("by-index", "work.ipynb", "cell-0"),
+        ("no-cell", "work.ipynb", "gone"),
+        ("no-file", "missing.ipynb", "sum"),
+        ("outside", outside.to_str().unwrap(), "sum"),
+        ("link", "link.ipynb", "sum"),
+        ("huge", "huge.ipynb", "sum"),
+        ("changed", "work.ipynb", "sum"),
+        ("stuck", "work.ipynb", "sum"),
+    ]
+    .iter()
+    .map(|(request_id, path, cell_id)| {
+        json!({
+            "request_id": request_id,
+            "tool_name": "NotebookEdit",
+            "input": {
+                "notebook_path": path,
+                "cell_id": cell_id,
+                "edit_mode": "delete",
+                "new_source": "",
+            },
+            "marker_file": stage.join(request_id),
+        })
+    })
+    .collect();
+    write_fake_claude_stdio_script(&fake_claude, &stage.join("argv.json"), &json!(steps));
+
+    let fx = ApprovalFixture::start("notebook-cell", fake_claude, None).await;
+    fs::write(fx.workspace.join("work.ipynb"), &notebook).unwrap();
+    std::os::unix::fs::symlink("work.ipynb", fx.workspace.join("link.ipynb")).unwrap();
+    fs::write(
+        fx.workspace.join("huge.ipynb"),
+        notebook.replace("print(a)", &"x".repeat(256 * 1024)),
+    )
+    .unwrap();
+    af_desk_db::rusqlite::Connection::open(fx.data_dir.join("agentflow.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER keep_stuck_approved BEFORE UPDATE ON session_tool_approvals \
+             WHEN NEW.request_id = 'stuck' AND NEW.status = 'expired' \
+             BEGIN SELECT RAISE(ABORT, 'expiry failed'); END;",
+        )
+        .unwrap();
+    let sid = fx.create_supervised_session("claude").await;
+    fx.send_message(&sid, "delete cells").await;
+
+    let unavailable = |reason: &str| json!({ "status": "unavailable", "reason": reason });
+    let sum = json!({ "status": "read", "cellType": "code", "source": "a = 1\nprint(a)" });
+    for (request_id, target_cell) in [
+        ("shown", sum.clone()),
+        (
+            "by-index",
+            json!({ "status": "read", "cellType": "markdown", "source": "hello" }),
+        ),
+        ("no-cell", unavailable("cell_not_found")),
+        ("no-file", unavailable("file_unreadable")),
+        ("outside", unavailable("outside_workspace")),
+        ("link", unavailable("file_unreadable")),
+        ("huge", unavailable("cell_too_large")),
+        ("changed", sum),
+        (
+            "stuck",
+            json!({ "status": "read", "cellType": "code", "source": "a = changed\nprint(a)" }),
+        ),
+    ] {
+        let card = fx.wait_pending_approval(&sid, "NotebookEdit").await;
+        assert_eq!(card["requestId"], request_id);
+        assert_eq!(card["targetCell"], target_cell, "{request_id}");
+        if ["changed", "stuck"].contains(&request_id) {
+            fs::write(
+                fx.workspace.join("work.ipynb"),
+                notebook.replace("a = 1", &format!("a = {request_id}")),
+            )
+            .unwrap();
+        }
+        let decision = if target_cell["status"] == "read" {
+            "approve"
+        } else {
+            "deny"
+        };
+        let (status, decided) = send_json(
+            fx.port,
+            "POST",
+            &format!(
+                "/api/sessions/{sid}/tool-approvals/{}/decision",
+                card["approvalId"].as_str().unwrap()
+            ),
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "decision": decision, "actionHash": card["actionHash"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        assert!(decided["approval"].get("targetCell").is_none());
+    }
+
+    fx.wait_turn_done(&sid).await;
+    let (_, closed) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    let changed = closed["approvals"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["requestId"] == "changed"))
+        .unwrap();
+    assert_eq!(
+        [&changed["status"], &changed["decisionReason"]],
+        ["expired", "target_changed"]
+    );
+    let ran: Vec<bool> = ["shown", "by-index", "changed", "stuck"]
+        .iter()
+        .map(|request_id| stage.join(request_id).exists())
+        .collect();
+    assert_eq!(ran, [true, true, false, false]);
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
 async fn tampered_or_reused_action_hash_and_sensitive_paths_are_rejected_fail_closed() {
     let stage = temp_dir("tamper-replay-stage");
     let markers = stage.join("markers");
@@ -1302,7 +1437,11 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
             {
                 "request_id": "req-m-edit",
                 "tool_name": "Edit",
-                "input": { "file_path": edit_marker.to_str().unwrap() },
+                "input": {
+                    "file_path": edit_marker.to_str().unwrap(),
+                    "notebook_path": "cells.ipynb",
+                    "cell_id": "c1",
+                },
                 "marker_file": edit_marker.to_str().unwrap(),
             },
             {
@@ -1369,6 +1508,8 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     let mobile_std = pair_mobile("mobile:standard", "iphone-owner").await;
     let mobile_ro = pair_mobile("mobile:readonly", "ipad-viewer").await;
 
+    let cells = json!({ "cells": [{ "id": "c1", "cell_type": "code", "source": "print(1)" }] });
+    fs::write(fx.workspace.join("cells.ipynb"), cells.to_string()).unwrap();
     let sid = fx.create_supervised_session("claude").await;
     fx.send_message(&sid, "mobile approval workflow").await;
 
@@ -1387,6 +1528,8 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     .await;
     assert_eq!(st_ro_get, StatusCode::OK, "{ro_list}");
     assert_eq!(ro_list["approvals"][0]["approvalId"], edit_aid);
+    assert_eq!(edit_card["targetCell"]["source"], "print(1)");
+    assert!(ro_list["approvals"][0].get("targetCell").is_none());
     assert_eq!(
         ro_list["approvals"][0]["executionCwd"].as_str(),
         fx.workspace.to_str()

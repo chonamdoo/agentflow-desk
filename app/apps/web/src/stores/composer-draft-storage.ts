@@ -3,6 +3,11 @@ import {
   ImageMediaType,
   MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_CHECK_ROUNDS,
+  ProjectMaterialKind,
+  ProjectMaterialSha256,
+  QuoteRef,
+  RECALL_MAX_EXCLUDED_MEMORY_IDS,
+  RECALL_MAX_QUOTE_REFS,
   ReasoningEffort,
 } from "@codeden/contracts";
 import { z } from "zod";
@@ -54,6 +59,15 @@ const issueRef = z.object({
   syncedAt: z.string().nullable(),
 });
 
+const materialRef = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  sha256: ProjectMaterialSha256,
+  kind: ProjectMaterialKind,
+  relPath: z.string(),
+  title: z.string(),
+});
+
 const segment = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("text"), text: z.string() }),
   z.object({ kind: z.literal("chip"), id: z.string().min(1) }),
@@ -80,6 +94,19 @@ const envelope = z.object({
     z.object({
       workKey: z.string(),
       starterIssue: issueRef.nullish(),
+      materialRef: materialRef.nullish().catch(undefined),
+      quoteRefs: z
+        .array(QuoteRef)
+        .max(RECALL_MAX_QUOTE_REFS)
+        .readonly()
+        .optional()
+        .catch(undefined),
+      excludedMemoryIds: z
+        .array(z.string().min(1))
+        .max(RECALL_MAX_EXCLUDED_MEMORY_IDS)
+        .readonly()
+        .optional()
+        .catch(undefined),
       choice: z.object({
         provider: z.string().nullable(),
         accountId: z.string().nullish(),

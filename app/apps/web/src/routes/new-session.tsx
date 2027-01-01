@@ -31,7 +31,11 @@ import {
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
-import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
+import {
+  ExcludedMemoryHoldBanner,
+  NextChatMemories,
+  QuoteDraftBanner,
+} from "@/components/recall/recall-panels";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
@@ -693,8 +697,10 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             start.materialBlocked ||
             draft.materialRef ||
             quoteChecks.length > 0 ||
+            !excludesReady ||
             start.recallBlocked ? (
               <div className="flex flex-col divide-y divide-[var(--line)]">
+                {!excludesReady && <ExcludedMemoryHoldBanner memories={memories} />}
                 {start.startNotice && (
                   <div
                     role="status"

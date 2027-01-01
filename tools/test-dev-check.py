@@ -258,6 +258,22 @@ class BuildChecks(unittest.TestCase):
                     API["main"]()
                 self.assertEqual(error.exception.code, 2)
 
+    def test_refused_parallel_build_names_the_reason(self):
+        for args, reason in [
+            ([], "no -p/--package and no --bin <name> or --lib"),
+            (["--lib"], "no -p/--package;"),
+            (["-p", "af-redact"], "no --bin <name> or --lib;"),
+            (["-p", "af-redact", "--bin"], "--bin has no value;"),
+            (["-p", "af-*", "--lib"], "-p af-* is a glob;"),
+            (["-p", "af-redact", "--lib", "--profile=dist"], "--profile dist is not dev;"),
+            (["-p", "af-redact", "--lib", "--release"], "--release is not allowed;"),
+        ]:
+            output = io.StringIO()
+            with self.subTest(args=args), patch.object(sys, "argv", ["dev-check", "--parallel", "build", *args]), \
+                    contextlib.redirect_stderr(output), self.assertRaises(SystemExit):
+                API["main"]()
+            self.assertIn(f"build cannot run with --parallel: {reason}", output.getvalue())
+
     def test_parallel_rust_runs_serialize_same_target_dir_and_parallelize_distinct_target_dirs(self):
         shared = self.folder / "target-shared"
         other = self.folder / "target-other"
@@ -284,6 +300,10 @@ class BuildChecks(unittest.TestCase):
                 self.assertEqual(scope("build", {}, [f"--manifest-path={manifest}"]), scope(task, {}))
             with self.subTest(cwd=manifest), contextlib.chdir((root / manifest).parent):
                 self.assertEqual(scope("build", {}), scope(task, {}))
+        for crate in ("server-rs/crates/af-test-support-guard", "experiments/desk-gpui/crates/desk-test-support-guard"):
+            with self.subTest(excluded=crate):
+                self.assertEqual(scope("build", {}, ["--manifest-path", str(root / crate / "Cargo.toml")]),
+                                 (os.path.realpath(root / crate / "target"), "rust-target"))
         with contextlib.chdir(self.folder):
             expected = (os.path.realpath("out"), "rust-target")
             self.assertEqual(scope("build", {"CARGO_TARGET_DIR": "out"}), expected)

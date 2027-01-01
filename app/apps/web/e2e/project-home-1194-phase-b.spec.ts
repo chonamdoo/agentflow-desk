@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
-import { expectComposerValue } from "./support/composer";
+import { expectComposerValue, readComposerValue } from "./support/composer";
 import { LOST_CONNECTION, type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 
 const SESSION_TOGGLE_REPLY = [
@@ -747,5 +747,67 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     expect(pmRes.status()).toBeLessThan(300);
     expect(pmPosts).toHaveLength(1);
     expect(pageErrors).toEqual([]);
+  });
+
+  test("Scenario 6 (#5077): undoing a material switch restores the typed text, the image chip and the link, and a reload keeps them", async ({
+    page,
+  }) => {
+    await authenticateAndConfigureKo(page);
+    const { projectId, projectDir } = await createIsolatedMaterialProject(
+      page,
+      "b3-undo-chip-project",
+      "되돌리기 확인 폴더",
+    );
+    writeFileSync(join(projectDir, "second.md"), "# 둘째 자료\n", "utf8");
+    await page.goto(`${server.url}/projects/${projectId}/new`);
+    const cards = page.getByTestId("new-session-materials").locator("article[data-material-id]");
+    await expect(cards).toHaveCount(2);
+    const idOf = (title: string) =>
+      cards.filter({ hasText: title }).getAttribute("data-material-id");
+    const first = await idOf("가을 행사 준비 메모");
+    const second = await idOf("둘째 자료");
+    await page.getByTestId(`new-session-materials-select-${first}`).click();
+    const pill = page.getByTestId("new-session-material-draft-pill");
+    await expect(pill).toHaveAttribute("data-material-id", first as string);
+
+    const composer = page.getByLabel("메시지", { exact: true });
+    await composer.fill("[Image #1] 은 직접 쓴 글 ");
+    await page
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: "venue.png",
+        mimeType: "image/png",
+        buffer: Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          "base64",
+        ),
+      });
+    const chip = composer.locator("[data-composer-chip]");
+    await expect(chip).toHaveCount(1);
+    const before = await readComposerValue(composer);
+    expect(before).toMatch(/^\[Image #1\] 은 직접 쓴 글 .*\[Image #1\]/);
+
+    await page.getByTestId(`new-session-materials-select-${second}`).click();
+    await page.getByTestId("starter-overwrite-replace").click();
+    await expect(pill).toHaveAttribute("data-material-id", second as string);
+    await expect(composer).not.toContainText("은 직접 쓴 글");
+    await page.getByTestId("new-session-materials-undo-replace").click();
+
+    const expectRestored = async () => {
+      await expectComposerValue(composer, before);
+      await expect(chip).toHaveCount(1);
+      const textBeforeChip = await chip.evaluate((node) => {
+        const range = document.createRange();
+        range.setStart(node.closest("[data-composer-editor]") ?? document.body, 0);
+        range.setEndBefore(node);
+        return range.toString();
+      });
+      expect(textBeforeChip).toContain("[Image #1] 은 직접 쓴 글");
+      await expect(pill).toHaveAttribute("data-material-id", first as string);
+    };
+    await expectRestored();
+    await page.reload();
+    await expectRestored();
   });
 });
