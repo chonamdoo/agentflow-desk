@@ -583,7 +583,7 @@ pub(crate) fn format_tool_input_preview(value: &Value) -> String {
 }
 
 fn body_of(record: &SessionToolApprovalRecord) -> String {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = record.notice.iter().cloned().collect();
     let masked_input = mask_tool_input_value(&record.tool_input);
     match &masked_input {
         Value::Object(fields) => {

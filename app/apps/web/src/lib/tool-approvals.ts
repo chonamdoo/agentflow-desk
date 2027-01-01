@@ -264,7 +264,7 @@ export function toApprovalRequestItem(rec: SessionToolApprovalRecord): ItemOf<"a
     requestId: rec.requestId,
     action,
     title: `${rec.toolName} (${rec.riskLevel})`,
-    reason: rec.decisionReason ?? undefined,
+    reason: rec.notice ?? rec.decisionReason ?? undefined,
     command,
     cwd: rec.executionCwd ?? undefined,
     paths: paths.length > 0 ? paths : undefined,
