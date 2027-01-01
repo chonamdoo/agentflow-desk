@@ -170,6 +170,19 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
 while IFS= read -r ignored; do :; done
 "#;
 
+    const RESUMED_AFTER_TEAM_WAS_KILLED: &str = r#"
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"task_notification","status":"stopped","reason":"unfinished_at_resume"}'
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","origin":{"kind":"task-notification"}}'
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.358"}'
+sleep 0.2
+printf '%s\n' '{"type":"control_request","request_id":"resumed-turn","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status --short"},"tool_use_id":"toolu_k1"}}'
+expect_answer resumed-turn
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"resumed answer"}'
+while IFS= read -r ignored; do :; done
+"#;
+
     async fn run_fake_claude(script: &str) -> CollectedChildOutput {
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", &[EXPECT_ANSWER, script].concat()])
@@ -215,15 +228,17 @@ while IFS= read -r ignored; do :; done
 
     #[tokio::test]
     async fn stdin_outlives_a_team_and_its_follow_up_turn_but_not_a_stopped_team() {
-        let (followed_up, stopped, two_teams, woken) = tokio::join!(
+        let (followed_up, stopped, two_teams, woken, resumed) = tokio::join!(
             run_fake_claude(TEAM_THEN_FOLLOW_UP_TURN),
             run_fake_claude(TEAM_STOPPED_WITHOUT_FOLLOW_UP_TURN),
             run_fake_claude(TWO_TEAMS_THEN_TWO_FOLLOW_UP_TURNS),
             run_fake_claude(AGENT_RESTS_AND_WAKES),
+            run_fake_claude(RESUMED_AFTER_TEAM_WAS_KILLED),
         );
         for (case, output, final_answer) in [
             ("two teams", two_teams, "final"),
             ("woken agent", woken, "final after waking"),
+            ("resumed turn", resumed, "resumed answer"),
         ] {
             assert_eq!(output.status.code(), Some(0), "{case}");
             assert_eq!(

@@ -2643,6 +2643,10 @@ pub(crate) fn is_claude_terminal_record(value: &Value) -> bool {
             && (value["result"].is_string() || json_object_has_error_signal(value)))
 }
 
+pub(crate) fn is_claude_leftover_team_notice(result: &Value) -> bool {
+    result["num_turns"] == 0 && result["origin"]["kind"] == "task-notification"
+}
+
 impl QuotaProbe for ClaudeAdapter {
     async fn probe_quota(
         &self,

@@ -43,7 +43,8 @@ use crate::providers::agy::process_agy_auth_records;
 use crate::providers::agy_usage_probe::AgyProvenanceUsageCache;
 use crate::providers::claude::{
     CLAUDE_SESSION_NOT_FOUND_SIGNATURES, claude_answer_text, ingest_claude_value,
-    is_claude_terminal_record, matches_claude_session_not_found_signature, parse_claude_output,
+    is_claude_leftover_team_notice, is_claude_terminal_record,
+    matches_claude_session_not_found_signature, parse_claude_output,
 };
 use crate::providers::claude_team_stdin::ClaudeTeamStdinHold;
 use crate::providers::codex::{
@@ -636,6 +637,10 @@ impl CliProcessTracker {
             recorder: Arc::clone(&self.recorder),
             clear_flag: Some(flag),
         }
+    }
+
+    pub(crate) async fn keep_unfinished_answer(&self, answer: String) {
+        self.recorder.keep_unfinished_answer(answer).await;
     }
 
     pub async fn record_spawned(
@@ -1245,7 +1250,7 @@ async fn keep_unfinished_answer(tracker: Option<&CliProcessTracker>, answer_sink
     if let Some(tracker) = tracker
         && let Some(answer) = answer
     {
-        tracker.recorder.keep_unfinished_answer(answer).await;
+        tracker.keep_unfinished_answer(answer).await;
     }
 }
 
@@ -2604,7 +2609,9 @@ impl StreamingUsageTracker {
                 | Value::Number(_)
                 | Value::String(_) => is_claude_terminal_record(&value).then_some(value),
             };
-            if let Some(result) = terminal {
+            if let Some(result) = terminal
+                && (self.claude_terminal.is_some() || !is_claude_leftover_team_notice(&result))
+            {
                 if let Some(sink) = &self.answer_sink
                     && let Some(answer) = claude_answer_text(&result)
                     && let Ok(mut guard) = sink.lock()
