@@ -28269,9 +28269,9 @@ mod tests {
         .expect("check above target");
         let mut with_check = vec![ThreadItemView {
             id: "cc-above".to_string(),
-            badge: "검사 통과".to_string(),
+            badge: "검사 명령 통과".to_string(),
             role_kind: ThreadRoleKind::CompletionCheck(Arc::new(check)),
-            body: "검사 통과 — 자동 반환 0/3회".to_string(),
+            body: "검사 명령 통과 — 자동 반환 0/3회".to_string(),
             meta: None,
             error_summary: None,
             file_evidence: None,
@@ -29648,9 +29648,9 @@ mod tests {
             },
             ThreadItemView {
                 id: "cc-gate".to_string(),
-                badge: "검사 통과".to_string(),
+                badge: "검사 명령 통과".to_string(),
                 role_kind: ThreadRoleKind::CompletionCheck(Arc::new(check)),
-                body: "검사 통과 — 자동 반환 0/3회".to_string(),
+                body: "검사 명령 통과 — 자동 반환 0/3회".to_string(),
                 meta: None,
                 error_summary: None,
                 file_evidence: None,
@@ -29687,7 +29687,7 @@ mod tests {
         assert_eq!(
             search_matching_thread_indices_for(
                 &items,
-                "Checks passed",
+                "Check commands passed",
                 true,
                 crate::ui_components::nara::NaraDisplayLang::En
             ),
@@ -29699,7 +29699,7 @@ mod tests {
                 false,
                 crate::ui_components::nara::NaraDisplayLang::En
             )
-            .contains("Checks passed")
+            .contains("Check commands passed")
         );
         assert!(
             format_transcript_items(
@@ -29707,7 +29707,7 @@ mod tests {
                 true,
                 crate::ui_components::nara::NaraDisplayLang::En
             )
-            .contains("[Checks passed]\nChecks passed — Auto-returns 0/3 · Auto-turns 0")
+            .contains("[Check commands passed]\nCheck commands passed — Auto-returns 0/3 · Auto-turns 0\nBehavior not confirmed")
         );
         assert!(
             format_transcript_items(
@@ -29715,7 +29715,7 @@ mod tests {
                 true,
                 crate::ui_components::nara::NaraDisplayLang::Ko
             )
-            .contains("[검사 통과]\n검사 통과 — 자동 반환 0/3회 · 자동 턴 0회")
+            .contains("[검사 명령 통과]\n검사 명령 통과 — 자동 반환 0/3회 · 자동 턴 0회\n동작 확인 안 됨")
         );
     }
 

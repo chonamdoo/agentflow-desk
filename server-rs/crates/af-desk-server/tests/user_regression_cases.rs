@@ -2345,11 +2345,11 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
     let resumed_prompt = turns[2].1.last().unwrap();
     assert!(!resumed_prompt.contains("[Role & Workspace Context]"));
     assert!(!resumed_prompt.contains("[Auto-Loaded Stack Skills]"));
-    if resumed_prompt.contains("[Active Stack Skills Reminder]") {
-        assert!(resumed_prompt.ends_with("\n\n[User Message]\nturn three resumes"));
-    } else {
-        assert_eq!(resumed_prompt, "turn three resumes");
-    }
+    let (resumed_host_context, resumed_user_text) = resumed_prompt
+        .split_once("\n\n[User Message]\n")
+        .expect("resumed turn separates host context from user text");
+    assert!(resumed_host_context.starts_with("[Response Style]\n"));
+    assert_eq!(resumed_user_text, "turn three resumes");
 
     let (_, after_resume) =
         http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;

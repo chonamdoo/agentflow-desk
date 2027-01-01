@@ -470,7 +470,7 @@ case "$prompt" in
     *"OVER_BUDGET_USAGE"*)
         printf '%s\n' "{\"type\":\"thread.started\",\"thread_id\":\"t-budget-$count\"}"
         printf '%s\n' '{"type":"item.completed","item":{"id":"am-b1","type":"agent_message","text":"BUDGET_TURN_ONE_OUTPUT"}}'
-        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400,"output_tokens":250}}'
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400,"cache_write_input_tokens":50,"output_tokens":250,"reasoning_output_tokens":100}}'
         exit 0
         ;;
     *"DEEP_DRILL_BUDGET_OVER_ENTRY"*)

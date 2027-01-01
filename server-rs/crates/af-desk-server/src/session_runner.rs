@@ -11722,7 +11722,7 @@ pub fn spawn_session_turn_with_provenance(
             is_queued_recovery,
             turn_wake,
         } = params;
-        let mut auto_turn_end = crate::completion_checks::AutoTurnEndGuard::for_turn(
+        let mut auto_turn_end = crate::completion_checks::TurnEndGuard::for_turn(
             crate::completion_checks::CheckEnv {
                 db: Arc::clone(&db),
                 state: Arc::clone(&state),

@@ -489,11 +489,12 @@ pub struct UsageSample<'a> {
 }
 
 pub fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
-    sample.inp
-        + sample.outp
-        + sample.cr
-        + sample.cw
-        + additive_reasoning_tokens(sample.provider, sample.reas)
+    sample
+        .inp
+        .saturating_add(sample.outp)
+        .saturating_add(sample.cr)
+        .saturating_add(sample.cw)
+        .saturating_add(additive_reasoning_tokens(sample.provider, sample.reas))
 }
 
 pub fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {

@@ -19,7 +19,11 @@ use af_desk_db::completion_checks::{
     STATUS_PASSED, STOP_APPROVAL_CHANGED, STOP_CANCEL, STOP_ESTOP, STOP_FEATURE_DISABLED,
     STOP_POLICY_DENIED, STOP_PROJECT_PAUSED, STOP_PROVIDER_DISABLED, STOP_USAGE_LIMIT,
     STOP_USER_MESSAGE, StoredCheckProcessIdentity, TryStartAutoTurnOutcome, TryStartCheckOutcome,
-    build_completion_check_item_json, compute_commands_hash,
+    build_completion_check_item_json, compute_commands_hash, parse_last_result,
+};
+use af_desk_db::human_checks::{
+    AppendHumanCheckResultInput, HumanCheckApprovedByKind, HumanCheckVerdict, NewHumanCheckItem,
+    ReserveHumanCheckListOutcome, StoreHumanCheckListOutcome,
 };
 use af_desk_db::models::SessionRecord;
 use af_desk_db::project_config::ProjectCheckConfig;
@@ -1507,6 +1511,46 @@ impl Chat {
         serde_json::from_str(&raw).expect("item json")
     }
 
+    fn confirm_checked_code(&self, session: &str, checked: &CompletionCheckChainRecord) {
+        let code_state = parse_last_result(checked).code_state.expect("checked tree");
+        let ReserveHumanCheckListOutcome::Reserved(request) = self
+            .db
+            .reserve_human_check_list_request(session, "ask-person")
+            .expect("reserve list")
+        else {
+            panic!("expected a new list request");
+        };
+        let question = NewHumanCheckItem {
+            question: "저장되나요?".to_string(),
+            how: None,
+            device: None,
+        };
+        let StoreHumanCheckListOutcome::Stored { list, .. } = self
+            .db
+            .store_human_check_list(session, &request.id, &[question])
+            .expect("store list")
+        else {
+            panic!("expected a stored list");
+        };
+        self.db
+            .append_human_check_result_with_artifacts(
+                &AppendHumanCheckResultInput {
+                    session_id: session,
+                    check_id: &list.items[0].item.id,
+                    result: HumanCheckVerdict::Matches,
+                    note: None,
+                    attachment_ids: &[],
+                    commit_sha: None,
+                    code_state: Some(&code_state),
+                    current_code_state: Some(&code_state),
+                    approved_by: "desktop_owner:test",
+                    approved_by_kind: HumanCheckApprovedByKind::DesktopOwner,
+                },
+                &[],
+            )
+            .expect("save human result");
+    }
+
     async fn say(&self, session: &str) {
         self.call(
             Method::POST,
@@ -1757,8 +1801,28 @@ async fn n1_turns_that_change_nothing_read_only_turns_and_disabled_projects_run_
             assert!(chat.chains(&session).is_empty(), "{case}");
             if case == "no file change" {
                 end_user_turn(&env, &record, &turn, &thread, &chat.repo, "before").await;
-                assert_eq!(chat.reported(&session, 1).await.len(), 1);
+                let checked = chat.reported(&session, 1).await;
                 assert!(marker.exists(), "a changed file must start the check");
+
+                chat.confirm_checked_code(&session, &checked[0]);
+                assert_eq!(chat.result_item(&session)["behaviorCheck"], "confirmed");
+                chat.call(
+                    Method::PUT,
+                    &chat.checks_path(),
+                    json!({ "enabled": false }),
+                )
+                .await;
+                write_executable(
+                    &chat.root.join("work.sh"),
+                    &format!("#!/bin/sh\ntouch '{}/next.txt'\n", chat.repo.display()),
+                );
+                chat.say(&session).await;
+                wait_until("the old confirmation to be taken back", || {
+                    (chat.result_item(&session)["behaviorCheck"] == "unconfirmed").then_some(())
+                })
+                .await;
+                assert!(chat.repo.join("next.txt").exists());
+                assert_eq!(chat.chains(&session).len(), 1, "{case}");
             }
             chat.stop().await;
         },

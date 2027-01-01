@@ -76,6 +76,7 @@ test.describe("Completion checks fail-closed gate and enabled UI", () => {
         { index: 0, command: LONG_COMMAND, exitCode: 1, timedOut: false, logTailBytes: 10 },
       ],
       autoTurnIds: ["a", "b", "c"],
+      behaviorCheck: "unconfirmed",
       updatedAt: "2026-12-26T10:00:00Z",
       ...overrides,
     });
@@ -128,6 +129,7 @@ test.describe("Completion checks fail-closed gate and enabled UI", () => {
               failures: [],
               returnedCount: 1,
               autoTurnIds: ["a"],
+              behaviorCheck: "confirmed",
             }),
             makeCheck(3, {
               status: "not_run",
@@ -139,6 +141,7 @@ test.describe("Completion checks fail-closed gate and enabled UI", () => {
             makeCheck(4, {
               state: "check_running",
               status: null,
+              behaviorCheck: null,
               reason: null,
               failures: [],
               returnedCount: 0,
@@ -225,6 +228,17 @@ test.describe("Completion checks fail-closed gate and enabled UI", () => {
           const cards = page.getByTestId("completion-check-card");
           await expect(cards.first()).toBeVisible({ timeout: 10_000 });
           expect(await cards.count()).toBe(4);
+          await expect(cards.getByTestId("completion-check-status")).toHaveText([
+            "검사 실패",
+            "검사 명령 통과",
+            "실행하지 못함",
+            "검사 실행 중",
+          ]);
+          await expect(cards.getByTestId("completion-check-behavior")).toHaveText([
+            "동작 확인 안 됨",
+            "동작 확인",
+            "동작 확인 안 됨",
+          ]);
           await assertNoHorizontalOverflow(page);
           await page.screenshot({ path: join(evidenceDir, `cards-${theme}-${vp.label}.png`) });
 

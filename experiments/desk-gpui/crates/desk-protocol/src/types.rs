@@ -751,6 +751,8 @@ pub struct CompletionCheckItem {
     #[serde(default)]
     pub stop_detail: Option<String>,
     #[serde(default)]
+    pub behavior_check: Option<String>,
+    #[serde(default)]
     pub returned_count: u64,
     #[serde(default)]
     pub max_returns: u64,
@@ -854,6 +856,7 @@ impl CompletionCheckItem {
             reason: non_empty("reason"),
             stopped_by: non_empty("stoppedBy"),
             stop_detail: non_empty("stopDetail"),
+            behavior_check: non_empty("behaviorCheck"),
             returned_count: obj
                 .get("returnedCount")
                 .and_then(Value::as_u64)

@@ -295,4 +295,27 @@ agy 취소 대기 승인 #4187  경로 294  반례 0
   SendCancelWithoutSessionId -> unauth_cancel_notify
 agy 취소 대기 승인 변이 검출: 11 / 11
 
+== #4835: 팀 전체 멈춤과 남은 수 확인 모델 ==
+팀 전체 멈춤 모델  상태 12595  전이 33734  반례 0  순환 0
+  도달 both_members_stopped
+  도달 finished_result_kept
+  도달 late_member_stopped
+  도달 survivor_reported_not_stopped
+  도달 archived_after_stop
+  도달 next_turn_after_budget_stop
+  도달 per_member_stop_used
+팀 전체 멈춤 도달 가능성: 7 / 7
+  LeaderStopIsEnough -> TS1
+  BudgetStopsLeaderOnly -> TS1
+  TrustKnownMembersOnly -> TS1
+  SuccessWithoutCheck -> TS1
+  ArchiveOnFailure -> TS2
+  NoGateDuringStop -> TS3
+  NewTurnBeforeVerdict -> TS3
+  SkipMemberStop -> TS4
+  CancelFinishedMember -> TS5
+  WaitForMemberForever -> L_TS
+  LeaveItemsRunning -> L_TS
+팀 전체 멈춤 변이 검출: 11 / 11
+
 결과: 기대대로
