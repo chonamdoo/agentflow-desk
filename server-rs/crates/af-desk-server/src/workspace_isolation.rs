@@ -1,16 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch};
 
 use crate::chat_attachments::SavedChatAttachment;
 
 static WORKSPACE_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>> =
     OnceLock::new();
+static PAUSED_LEASE_LIMITS: LazyLock<watch::Sender<Vec<PathBuf>>> =
+    LazyLock::new(watch::Sender::default);
 
 pub const DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STAGED_RO_ATTACHMENT_FILES: usize = 16;
@@ -20,6 +22,44 @@ const GITDIR_READ_LIMIT: u64 = 4096;
 
 pub struct WorkspaceWriteLease {
     _guard: OwnedMutexGuard<()>,
+}
+
+pub struct LeaseLimitPause {
+    key: PathBuf,
+}
+
+impl LeaseLimitPause {
+    pub fn while_owner_asks_user(cwd: &Path) -> Self {
+        let key = canonical_workspace_lease_key(cwd);
+        PAUSED_LEASE_LIMITS.send_modify(|paused| paused.push(key.clone()));
+        Self { key }
+    }
+}
+
+impl Drop for LeaseLimitPause {
+    fn drop(&mut self) {
+        PAUSED_LEASE_LIMITS.send_modify(|paused| {
+            if let Some(index) = paused.iter().position(|key| *key == self.key) {
+                paused.swap_remove(index);
+            }
+        });
+    }
+}
+
+async fn lease_limit_reached(cwd: &Path, limit: Duration) {
+    let key = canonical_workspace_lease_key(cwd);
+    let mut paused = PAUSED_LEASE_LIMITS.subscribe();
+    let mut left = limit;
+    loop {
+        let _ = paused.wait_for(|keys| !keys.contains(&key)).await;
+        let resumed_at = tokio::time::Instant::now();
+        tokio::select! {
+            _ = paused.wait_for(|keys| keys.contains(&key)) => {
+                left = left.saturating_sub(resumed_at.elapsed());
+            }
+            _ = tokio::time::sleep(left) => return,
+        }
+    }
 }
 
 pub enum LeaseAcquireOutcome {
@@ -741,6 +781,24 @@ pub async fn acquire_workspace_write_lease_cancellable<F>(
 where
     F: FnOnce(),
 {
+    let limit = lease_limit_reached(cwd, timeout);
+    acquire_workspace_write_lease_before(cwd, cancel_rx, limit, on_waiting).await
+}
+
+pub async fn acquire_workspace_write_lease_for_request(
+    cwd: &Path,
+    cancel_rx: Option<&mut oneshot::Receiver<()>>,
+    timeout: Duration,
+) -> LeaseAcquireOutcome {
+    acquire_workspace_write_lease_before(cwd, cancel_rx, tokio::time::sleep(timeout), || {}).await
+}
+
+async fn acquire_workspace_write_lease_before(
+    cwd: &Path,
+    cancel_rx: Option<&mut oneshot::Receiver<()>>,
+    limit: impl Future<Output = ()>,
+    on_waiting: impl FnOnce(),
+) -> LeaseAcquireOutcome {
     let lock = get_or_insert_workspace_lock(cwd);
     if let Ok(guard) = lock.clone().try_lock_owned() {
         return LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { _guard: guard });
@@ -758,7 +816,7 @@ where
         biased;
         _ = cancel_fut => LeaseAcquireOutcome::Cancelled,
         guard = lock.lock_owned() => LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { _guard: guard }),
-        _ = tokio::time::sleep(timeout) => LeaseAcquireOutcome::TimedOut,
+        () = limit => LeaseAcquireOutcome::TimedOut,
     }
 }
 
