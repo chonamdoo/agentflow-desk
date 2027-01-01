@@ -847,6 +847,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       <BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />,
     );
     await waitFor(() => expect(reopened.getQueryState(setupKey)?.status).toBe("success"));
+    await waitFor(() => expect(reopened.isFetching()).toBe(0));
     await waitFor(() => {
       expect(screen.getByText("Daily Ops Report")).toBeTruthy();
     });

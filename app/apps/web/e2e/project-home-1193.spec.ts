@@ -926,6 +926,7 @@ for (const theme of ["dark", "light"] as const) {
         const permissions = page.locator('button[data-composer-picker="permissions"]');
         const permissionMenu = page.getByTestId("permissions-menu");
         const supervised = permissionMenu.getByRole("radio", { name: /먼저 묻기/ });
+        const automatic = permissionMenu.getByRole("radio", { name: /^자동/ });
         const effective = page.locator(
           '[data-composer-picker="permissions"] [data-permission-level], span[data-composer-picker="permissions"]',
         );
@@ -953,10 +954,12 @@ for (const theme of ["dark", "light"] as const) {
               .toBeGreaterThanOrEqual(44);
             await touchBox(supervised);
             if (await supervised.isChecked()) {
-              await page.getByRole("button", { name: "실행 권한", exact: true }).tap();
-            } else {
-              await supervised.tap();
+              await automatic.tap();
+              await expect(permissions).toContainText("자동");
+              await permissions.tap();
             }
+            await expect(supervised).not.toBeChecked();
+            await supervised.tap();
             await expect(permissions).toContainText("먼저 묻기");
             await expect(effective).toHaveAttribute("data-permission-level", "supervised");
           }
@@ -964,6 +967,20 @@ for (const theme of ["dark", "light"] as const) {
           await expect(page.getByTestId("model-picker")).toBeHidden();
         });
         await draft.clear();
+        await model.tap();
+        await expect(supervised).toBeChecked();
+        await automatic.tap();
+        await expect(automatic).toBeChecked();
+        await expect(effective).toHaveAttribute("data-permission-level", "auto");
+        await page.keyboard.press("Escape");
+        await expect(permissionMenu).toBeHidden();
+        await model.tap();
+        await expect(automatic).toBeChecked();
+        await supervised.tap();
+        await expect(supervised).toBeChecked();
+        await expect(effective).toHaveAttribute("data-permission-level", "supervised");
+        await page.keyboard.press("Escape");
+        await expect(permissionMenu).toBeHidden();
         await model.tap();
         await expect(supervised).toBeChecked();
         await expect(effective).toHaveAttribute("data-permission-level", "supervised");

@@ -1141,6 +1141,7 @@ export function NewSessionStarters({
                   <button
                     key={example.id}
                     type="button"
+                    data-starter-example={example.id}
                     data-testid={`starter-card-${example.id}`}
                     disabled={!canFillDraft}
                     onClick={(event) =>
