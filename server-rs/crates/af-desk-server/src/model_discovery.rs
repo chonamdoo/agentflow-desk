@@ -1384,9 +1384,14 @@ impl ModelDiscoveryCache {
                     .filter(|s| !s.is_empty() && *s != model)
                     .map(ToOwned::to_owned);
                 let is_default = m["isDefault"].as_bool() == Some(true);
-                let supports_visual = provider.supports_visual_decision(model);
-                let supports_boxing = supports_visual && provider.stream_dialect().is_none();
-                let supports_horizontal = supports_visual && provider.stream_dialect().is_some();
+                let supports_boxing =
+                    crate::providers::feature_flags::supports_boxing_visual_decision(
+                        provider, model,
+                    );
+                let supports_horizontal =
+                    crate::providers::feature_flags::supports_horizontal_visual_decision(
+                        provider, model,
+                    );
                 Some(SubscriptionModel {
                     host_default: account.is_none(),
                     model_alias: alias,
@@ -2758,14 +2763,14 @@ mod tests {
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
         assert!(!agy.supports_boxing);
-        assert!(!agy.supports_horizontal);
+        assert!(agy.supports_horizontal);
 
         let agy_neon = models
             .iter()
             .find(|m| m.provider == "agy" && m.model == "gemini-4-neon")
             .expect("agy neon model");
         assert!(agy_neon.supports_boxing);
-        assert!(!agy_neon.supports_horizontal);
+        assert!(agy_neon.supports_horizontal);
 
         let _ = fs::remove_dir_all(&root);
     }

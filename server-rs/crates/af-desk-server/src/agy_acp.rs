@@ -193,6 +193,7 @@ pub struct AcpTurnPlan {
     pub attachments: Vec<SavedChatAttachment>,
     pub extra_readable_dirs: Vec<PathBuf>,
     pub extra_attachment_roots: Vec<PathBuf>,
+    pub require_inline_image: bool,
 }
 
 pub(crate) struct AcpTurnRequest<'a, 'g> {
@@ -4815,6 +4816,30 @@ fn has_one_inline_image(blocks: &[Value]) -> bool {
     matches!(blocks,[text,image] if text["type"]=="text" && image["type"]=="image" && image["data"].as_str().is_some_and(|data|!data.is_empty()))
 }
 
+async fn build_verified_acp_prompt_blocks(
+    prompt: &str,
+    plan: &AcpTurnPlan,
+    can_image_prompt: bool,
+    allowed_roots: &[PathBuf],
+) -> Result<Vec<Value>, AcpFailure> {
+    let requires_image =
+        plan.require_inline_image || matches!(plan.routing, Some(RoutingToolset::Boxing));
+    if requires_image && !can_image_prompt {
+        return Err(AcpFailure::Protocol(format!(
+            "이 모델은 그림을 볼 수 없어 화면 판단을 실행하지 않았습니다. {}",
+            crate::providers::feature_flags::visual_decision_model_guidance()
+        )));
+    }
+    let prompt_blocks =
+        build_acp_prompt_blocks(prompt, &plan.attachments, can_image_prompt, allowed_roots).await?;
+    if requires_image && !has_one_inline_image(&prompt_blocks) {
+        return Err(AcpFailure::Protocol(
+            "Visual decision requires one verified inline image".to_owned(),
+        ));
+    }
+    Ok(prompt_blocks)
+}
+
 fn mcp_capabilities(init: &Value) -> (bool, bool) {
     let http_supported = init
         .pointer("/agentCapabilities/mcpCapabilities/http")
@@ -5106,19 +5131,13 @@ where
     }
     state.usage.model = effective_model_for_state(effective_plan, state, &opened.setup);
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
-    let prompt_blocks = build_acp_prompt_blocks(
+    let prompt_blocks = build_verified_acp_prompt_blocks(
         &guarded_prompt,
-        &plan.attachments,
+        plan,
         caps.can_image_prompt,
         &state.allowed_attachment_roots,
     )
     .await?;
-    if matches!(plan.routing, Some(RoutingToolset::Boxing)) && !has_one_inline_image(&prompt_blocks)
-    {
-        return Err(AcpFailure::Protocol(
-            "Boxing requires an inline image".to_owned(),
-        ));
-    }
     if opened.is_loaded_history() {
         let guard = LoadingHistoryGuard::enter(state);
         conn.drain_buffered_notifications(guard.state).await?;
@@ -6641,6 +6660,7 @@ mod tests {
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
             extra_attachment_roots: Vec::new(),
+            require_inline_image: false,
         }
     }
 
@@ -7379,6 +7399,7 @@ mod tests {
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
             extra_attachment_roots: Vec::new(),
+            require_inline_image: false,
         };
         let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
             .await
@@ -12406,6 +12427,55 @@ done
         }));
         assert!(!caps_no.can_image_prompt);
 
+        let mut required_plan = plan(ToolProfile::NoTools);
+        required_plan.require_inline_image = true;
+        required_plan.attachments = plan_with_img.attachments.clone();
+        let verified = build_verified_acp_prompt_blocks(
+            &required_plan.prompt,
+            &required_plan,
+            true,
+            &[root.join("chat-attachments")],
+        )
+        .await
+        .expect("verified inline image");
+        assert!(has_one_inline_image(&verified));
+        let no_vision = build_verified_acp_prompt_blocks(
+            &required_plan.prompt,
+            &required_plan,
+            false,
+            &[root.join("chat-attachments")],
+        )
+        .await
+        .expect_err("non-vision model must fail before prompt");
+        assert!(
+            matches!(no_vision, AcpFailure::Protocol(msg) if msg.contains("그림을 볼 수 있는 모델"))
+        );
+        let outside = build_verified_acp_prompt_blocks(
+            &required_plan.prompt,
+            &required_plan,
+            true,
+            &[root.join("other-root")],
+        )
+        .await
+        .expect_err("outside allowed root must be rejected");
+        assert!(matches!(outside, AcpFailure::Protocol(_)));
+        #[cfg(unix)]
+        {
+            let link_path = att_dir.join("link.png");
+            std::os::unix::fs::symlink(&png_path, &link_path).expect("symlink");
+            let mut link_plan = required_plan.clone();
+            link_plan.attachments[0].path = link_path;
+            let symlink_err = build_verified_acp_prompt_blocks(
+                &link_plan.prompt,
+                &link_plan,
+                true,
+                &[root.join("chat-attachments")],
+            )
+            .await
+            .expect_err("symlink image must be rejected");
+            assert!(matches!(symlink_err, AcpFailure::Protocol(_)));
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -14715,6 +14785,7 @@ for line in sys.stdin:
             extra_attachment_roots: Vec::new(),
             web_url: false,
             surface_session_not_found: false,
+            require_inline_image: false,
         };
         assert_eq!(
             effective_model_for_state(&plan, &state, &json!({})).as_deref(),

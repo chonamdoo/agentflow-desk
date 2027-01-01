@@ -1610,6 +1610,7 @@ pub struct ModelPolicy {
     pub reasoning_effort: bool,
     pub strict_live_effort_validation: bool,
     pub visual_decision: VisualDecisionSupport,
+    pub boxing_decision: VisualDecisionSupport,
 }
 
 /// Which of a provider's models may choose the next action from a screenshot.
@@ -1619,6 +1620,16 @@ pub enum VisualDecisionSupport {
     EveryModel,
     ListedModels,
     Unsupported,
+}
+
+impl VisualDecisionSupport {
+    pub fn supports(self, model: &str) -> bool {
+        match self {
+            Self::EveryModel => true,
+            Self::ListedModels => af_protocol::providers::model_traits(model).visual_decision,
+            Self::Unsupported => false,
+        }
+    }
 }
 
 /// Whether live model discovery refreshes automatically in the background or only on manual trigger.
@@ -4099,13 +4110,14 @@ impl SupportedProvider {
 
     /// Returns `true` when `model` may choose the next action from a screenshot.
     pub fn supports_visual_decision(self, model: &str) -> bool {
-        match self.descriptor().models.visual_decision {
-            VisualDecisionSupport::EveryModel => true,
-            VisualDecisionSupport::ListedModels => {
-                af_protocol::providers::model_traits(model).visual_decision
-            }
-            VisualDecisionSupport::Unsupported => false,
-        }
+        self.descriptor().capabilities.images
+            && self.descriptor().models.visual_decision.supports(model)
+    }
+
+    /// Returns `true` when `model` may submit boxing moves over a routing tool.
+    pub fn supports_boxing_decision(self, model: &str) -> bool {
+        self.descriptor().capabilities.images
+            && self.descriptor().models.boxing_decision.supports(model)
     }
 
     pub const fn supports_session_continuation(self) -> bool {

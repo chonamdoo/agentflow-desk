@@ -6773,25 +6773,28 @@ async fn handle_bot_subroute(
                         "Owner required",
                     ));
                 }
-                if mode
-                    != (if selection.as_ref().is_some_and(|m| {
-                        crate::providers::feature_flags::chooses_screen_action_by_move_calls(
-                            &m.provider,
+                let parsed_mode = mode
+                    .as_str()
+                    .and_then(crate::bot_chat_runner::visual_decision::VisualDecisionMode::parse);
+                let supported = parsed_mode.is_some_and(|parsed| {
+                    selection.as_ref().is_some_and(|sel| {
+                        crate::bot_chat_runner::visual_decision::supports_mode_for_subscription(
+                            sel, parsed,
                         )
-                    }) {
-                        "boxing"
-                    } else {
-                        "horizontal"
                     })
-                    || !selection.as_ref().is_some_and(
-                        crate::bot_chat_runner::visual_decision::supported_subscription,
-                    )
-                    || !matches!(uploads.files(), [image] if image.is_image)
-                {
+                });
+                if parsed_mode.is_none() || !matches!(uploads.files(), [image] if image.is_image) {
                     return Some(ctx.err(
                         StatusCode::BAD_REQUEST,
                         "invalid_visual_decision",
                         "Expected a matching decision mode, one image and a supported subscription model",
+                    ));
+                }
+                if !supported {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_visual_decision",
+                        &crate::bot_chat_runner::visual_decision::unsupported_model_message(),
                     ));
                 }
             }

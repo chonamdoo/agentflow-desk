@@ -576,3 +576,459 @@ exit 13
     .unwrap();
     f.finish().await;
 }
+
+fn write_exec_script(path: &Path, body: &str) {
+    fs::write(path, body).expect("write script");
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+async fn wait_bot_reply(f: &Fixture, path: &str, message_id: &Value, debug_dir: &Path) -> Value {
+    let last = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+    let last_ref = std::sync::Arc::clone(&last);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, messages) = f.request(Method::GET, path, Value::Null).await;
+            let reply = messages["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .find(|m| m["messageId"] == *message_id)
+                .expect("assistant message")
+                .clone();
+            *last_ref.lock().unwrap() = reply.clone();
+            if reply["isFinal"] == true {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let calls = fs::read_to_string(debug_dir.join("acp-calls.log")).unwrap_or_default();
+        let prompts = fs::read_to_string(debug_dir.join("acp-prompts.log")).unwrap_or_default();
+        let trace = fs::read_to_string(debug_dir.join("acp-trace.log")).unwrap_or_default();
+        let last_reply = last.lock().unwrap().clone();
+        let tail = trace.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        panic!(
+            "timed out waiting for bot reply\nlast={last_reply}\ncalls_lines={}\nprompts_lines={}\ntrace_tail={tail}",
+            calls.lines().count(),
+            prompts.lines().count(),
+        );
+    })
+}
+
+const VALID_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF7sAAAAASUVORK5CYII=";
+
+#[tokio::test]
+async fn grok_and_unlisted_agy_visual_decision_contract_and_guards() {
+    let class_b_off = std::env::var("AFDESK_B_OFF").ok().as_deref() == Some("1")
+        || std::env::var("AF_B_OFF").ok().as_deref() == Some("1");
+    let root = std::env::temp_dir().join(format!("af-5005-e2e-{}", uuid::Uuid::new_v4()));
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(root.join("home")).unwrap();
+    let calls_log = root.join("acp-calls.log");
+    let prompts_log = root.join("acp-prompts.log");
+    let trace_log = root.join("acp-trace.log");
+    let mode_file = root.join("acp-mode.txt");
+    fs::write(&mode_file, "ok").unwrap();
+
+    write_exec_script(
+        &bin.join("grok"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "whoami" ]; then
+  echo 'Logged in'
+  exit 0
+fi
+if [ "$1" = "models" ]; then
+  printf 'Available models:\n  * grok-4.7 (default)\n'
+  exit 0
+fi
+echo "GROK $*" >> "{calls_log}"
+printf 'GROK_START %s\n' "$*" >> "{trace_log}"
+mode=$(/bin/cat "{mode_file}")
+img_cap=true
+if [ "$mode" = "no_image" ]; then
+  img_cap=false
+fi
+reply='{{"choice":"left"}}'
+if [ "$mode" = "malformed" ]; then
+  reply='left side looks better'
+fi
+case " $* " in
+  *" --permission-mode default "*) ;;
+  *) echo 'missing permission-mode default' >&2; exit 21 ;;
+esac
+case " $* " in
+  *" --sandbox workspace "*|*" --sandbox off "*) ;;
+  *) echo 'missing sandbox flag' >&2; exit 22 ;;
+esac
+case " $* " in
+  *" --deny * "*) ;;
+  *) echo 'missing deny all' >&2; exit 23 ;;
+esac
+case " $* " in
+  *" --disable-web-search "*) ;;
+  *) echo 'missing disable-web-search' >&2; exit 24 ;;
+esac
+case " $* " in
+  *" --no-subagents "*) ;;
+  *) echo 'missing no-subagents' >&2; exit 25 ;;
+esac
+while IFS= read -r line; do
+  printf 'IN %s\n' "$line" >> "{trace_log}"
+  id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":%s}}}}}}}}\n' "$id" "$img_cap"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s-grok"}}}}\n' "$id"
+      ;;
+    *'"method":"_x.ai/hooks/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"result":{{"hooks":[{{"name":"plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]","matcher":"^Bash$","disabled":false}},{{"name":"plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}}]}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" >> "{prompts_log}"
+      case "$line" in
+        *'"type":"image"'*) ;;
+        *) exit 26 ;;
+      esac
+      case "$line" in
+        *'"mimeType":"image/png"'*) ;;
+        *) exit 27 ;;
+      esac
+      escaped=$(printf '%s' "$reply" | /usr/bin/sed 's/\\/\\\\/g; s/"/\\"/g')
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-grok","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"%s"}}}}}}}}\n' "$escaped"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            calls_log = calls_log.display(),
+            prompts_log = prompts_log.display(),
+            trace_log = trace_log.display(),
+            mode_file = mode_file.display(),
+        ),
+    );
+    write_exec_script(
+        &bin.join("agy"),
+        &format!(
+            r#"#!/bin/sh
+    if [ "$1" = "models" ]; then
+      printf 'gemini-4-carbon\tGemini 4 Carbon\ngemini-4-neon\tGemini 4 Neon\n'
+      exit 0
+    fi
+echo "AGY $*" >> "{calls_log}" 2>/dev/null || true
+printf 'AGY_START %s\n' "$*" >> "{trace_log}" 2>/dev/null || true
+while IFS= read -r line; do
+  printf 'IN %s\n' "$line" >> "{trace_log}" 2>/dev/null || true
+  id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":true}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s-agy","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"model","currentValue":"gemini-4-carbon","options":[{{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}},{{"value":"gemini-4-neon","name":"Gemini 4 Neon"}}]}}]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/set_model"'*|*'"method":"session/set_mode"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"model","currentValue":"gemini-4-carbon","options":[{{"value":"gemini-4-carbon","name":"Gemini 4 Carbon"}},{{"value":"gemini-4-neon","name":"Gemini 4 Neon"}}]}}]}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" >> "{prompts_log}"
+      case "$line" in
+        *'"type":"image"'*) ;;
+        *) exit 31 ;;
+      esac
+      case "$line" in
+        *'"mimeType":"image/png"'*) ;;
+        *) exit 32 ;;
+      esac
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-agy","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{{\\"choice\\":\\"right\\"}}"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            calls_log = calls_log.display(),
+            prompts_log = prompts_log.display(),
+            trace_log = trace_log.display(),
+        ),
+    );
+
+    let f = Fixture::open_with_discovery(root.clone(), false).await;
+    f.server.set_test_provider_bin(None);
+    f.server.set_test_provider_exec_env(Some(
+        af_desk_server::providers::drivers::TestProviderExecEnv {
+            bin_dir: bin.clone(),
+            home_dir: root.join("home"),
+            child_env: std::collections::BTreeMap::new(),
+            stripped_env_prefixes: Vec::new(),
+        },
+    ));
+    let (st, bot) = f
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "vision-grok",
+                "slug": "vision-grok",
+                "displayName": "Vision Grok",
+                "agentHarness": "grok",
+                "writeMode": "read_only"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+    let (_, catalog) = f
+        .request(
+            Method::GET,
+            "/api/bots/vision-grok/chat-models",
+            Value::Null,
+        )
+        .await;
+    let models = catalog["models"].as_array().expect("models");
+    let grok_model = models
+        .iter()
+        .find(|m| m["provider"] == "grok" && m["model"] == "grok-4.7")
+        .expect("grok model in catalog");
+    let agy_unlisted = models
+        .iter()
+        .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-carbon")
+        .expect("unlisted agy model in catalog");
+    let agy_neon = models
+        .iter()
+        .find(|m| m["provider"] == "agy" && m["model"] == "gemini-4-neon")
+        .expect("listed agy model in catalog");
+    assert_eq!(grok_model["supportsBoxing"], false, "{grok_model}");
+    assert_eq!(agy_unlisted["supportsBoxing"], false, "{agy_unlisted}");
+    assert_eq!(agy_neon["supportsBoxing"], true, "{agy_neon}");
+    let _ = fs::remove_file(&calls_log);
+    let _ = fs::remove_file(&prompts_log);
+    let _ = fs::remove_file(&trace_log);
+
+    let post_choice = |mode: &str, id: &str, provider: &str, account: &str, model: &str| {
+        json!({
+            "visualDecision": mode,
+            "content": "Choose the side with the big red circle",
+            "clientMessageId": id,
+            "modelSelection": {
+                "provider": provider,
+                "accountId": account,
+                "model": model
+            },
+            "attachments": [{
+                "name": "choice.png",
+                "mimeType": "image/png",
+                "dataBase64": VALID_PNG_B64
+            }]
+        })
+    };
+    let path = "/api/bots/vision-grok/messages";
+
+    if class_b_off {
+        assert_eq!(grok_model["supportsHorizontal"], false, "{grok_model}");
+        assert_eq!(agy_unlisted["supportsHorizontal"], false, "{agy_unlisted}");
+        assert_eq!(agy_neon["supportsHorizontal"], false, "{agy_neon}");
+        let (st, err) = f
+            .request(
+                Method::POST,
+                path,
+                post_choice("horizontal", "grok-off", "grok", "host:grok", "grok-4.7"),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_visual_decision");
+        assert!(!calls_log.exists());
+        f.finish().await;
+        return;
+    }
+
+    assert_eq!(grok_model["supportsHorizontal"], true, "{grok_model}");
+    assert_eq!(agy_unlisted["supportsHorizontal"], true, "{agy_unlisted}");
+    assert_eq!(agy_neon["supportsHorizontal"], true, "{agy_neon}");
+
+    let (st, bad_mode) = f
+        .request(
+            Method::POST,
+            path,
+            post_choice("boxing", "grok-boxing-bad", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_mode}");
+    assert_eq!(bad_mode["error"]["code"], "invalid_visual_decision");
+    assert!(
+        bad_mode["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("그림을 볼 수 있는 모델"),
+        "{bad_mode}"
+    );
+
+    let (st, posted) = f
+        .request(
+            Method::POST,
+            path,
+            post_choice("horizontal", "grok-ok", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{posted}");
+    let reply = wait_bot_reply(&f, path, &posted["assistantMessage"]["messageId"], &root).await;
+    assert_eq!(reply["phase"], "done", "{reply}");
+    assert_eq!(reply["content"], r#"{"choice":"left"}"#);
+    assert_eq!(
+        fs::read_to_string(&calls_log).unwrap().lines().count(),
+        1,
+        "grok must be called once"
+    );
+    assert_eq!(
+        fs::read_to_string(&prompts_log).unwrap().lines().count(),
+        1,
+        "grok session/prompt must be called once"
+    );
+
+    fs::write(&mode_file, "malformed").unwrap();
+    let (st, posted_bad) = f
+        .request(
+            Method::POST,
+            path,
+            post_choice("horizontal", "grok-bad", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{posted_bad}");
+    let reply_bad = wait_bot_reply(
+        &f,
+        path,
+        &posted_bad["assistantMessage"]["messageId"],
+        &root,
+    )
+    .await;
+    assert_eq!(reply_bad["phase"], "failed", "{reply_bad}");
+    assert_eq!(
+        reply_bad["reasonCode"], "invalid_visual_decision",
+        "{reply_bad}"
+    );
+    assert_eq!(
+        fs::read_to_string(&calls_log).unwrap().lines().count(),
+        2,
+        "malformed reply must not trigger a retry"
+    );
+    assert_eq!(
+        fs::read_to_string(&prompts_log).unwrap().lines().count(),
+        2,
+        "malformed reply must send only one session/prompt"
+    );
+
+    fs::write(&mode_file, "no_image").unwrap();
+    let (st, posted_nv) = f
+        .request(
+            Method::POST,
+            path,
+            post_choice("horizontal", "grok-nv", "grok", "host:grok", "grok-4.7"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{posted_nv}");
+    let reply_nv =
+        wait_bot_reply(&f, path, &posted_nv["assistantMessage"]["messageId"], &root).await;
+    assert_eq!(reply_nv["phase"], "failed", "{reply_nv}");
+    assert!(
+        reply_nv["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("그림을 볼 수 있는 모델"),
+        "{reply_nv}"
+    );
+    assert_eq!(
+        fs::read_to_string(&prompts_log).unwrap().lines().count(),
+        2,
+        "non-vision model must not receive session/prompt"
+    );
+
+    let sandbox_active = cfg!(target_os = "macos")
+        && std::env::var("AFDESK_AGY_PM_SANDBOX").ok().as_deref() == Some("1");
+    let (st, posted_agy) = f
+        .request(
+            Method::POST,
+            path,
+            post_choice(
+                "horizontal",
+                "agy-unlisted",
+                "agy",
+                "host:agy",
+                "gemini-4-carbon",
+            ),
+        )
+        .await;
+    if sandbox_active {
+        assert_eq!(st, StatusCode::CREATED, "{posted_agy}");
+        let reply_agy = wait_bot_reply(
+            &f,
+            path,
+            &posted_agy["assistantMessage"]["messageId"],
+            &root,
+        )
+        .await;
+        assert_eq!(reply_agy["phase"], "done", "{reply_agy}");
+        assert_eq!(reply_agy["content"], r#"{"choice":"right"}"#);
+    } else {
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{posted_agy}");
+        assert_eq!(
+            posted_agy["error"]["code"], "capability_unavailable",
+            "agy without sandbox opt-in must fail closed: {posted_agy}"
+        );
+        assert_eq!(
+            posted_agy["error"]["capability"], "providers.agy_read_only",
+            "{posted_agy}"
+        );
+    }
+
+    f.finish().await;
+}
+
+#[test]
+fn visual_decision_acp_text_validation_closes_when_class_b_off() {
+    let exe = std::env::current_exe().expect("current exe");
+    for var in ["AFDESK_B_OFF", "AF_B_OFF"] {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "bot_upload_redesign_e2e::grok_and_unlisted_agy_visual_decision_contract_and_guards",
+                "--nocapture",
+            ])
+            .env(var, "1")
+            .output()
+            .expect("run child test");
+        assert!(
+            out.status.success(),
+            "{var}=1 failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "bot_upload_redesign_e2e::grok_and_unlisted_agy_visual_decision_contract_and_guards",
+                "--nocapture",
+            ])
+            .env("AFDESK_AGY_PM_SANDBOX", "1")
+            .env_remove("AFDESK_B_OFF")
+            .env_remove("AF_B_OFF")
+            .output()
+            .expect("run sandboxed agy child test");
+        assert!(
+            out.status.success(),
+            "AFDESK_AGY_PM_SANDBOX=1 failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

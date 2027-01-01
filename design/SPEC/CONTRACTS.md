@@ -2680,7 +2680,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | `providers[].capabilities` | `skillSwitches` | 불리언 | 스킬을 하나씩 켜고 끌 수 있는지 |
 | `providers[].capabilities` | `mcpSse` | 불리언 | CLI가 SSE 방식 MCP 서버에 직접 연결하는지. CLI 자체 설정에 SSE를 쓸 수 있는지 고를 때 본다. 서버가 바꿔 주는 경우(§30.5)는 `false`다 |
 | `providers[].capabilities` | `mcpSseInstalls` | 불리언 | 마켓플레이스에 등록한 SSE 방식 MCP 서버를 턴에 붙일 수 있는지. 직접 연결과 서버가 바꿔 주는 경우(§30.5)가 `true`다 |
-| `providers[].capabilities` | `visualDecision` | `every_model`, `listed_models`, `unsupported` | 화면을 보고 다음 동작을 고를 수 있는 모델의 범위 |
+| `providers[].capabilities` | `visualDecision` | `every_model`, `listed_models`, `unsupported` | 화면을 보고 다음 동작을 고를 수 있는 모델의 범위 (`#5005`: 네 제공자 모두 `every_model`. `boxing_decision`은 별도 설명자 필드로 구분하며, `TurnOutput::AcpEvents` 답 글 형식 검사는 Class B 보완으로 `AFDESK_B_OFF=1`·`AF_B_OFF=1`에서 닫힌다. `promptCapabilities.image != true`이거나 미지원 모델이면 스폰·프롬프트 전에 그림을 볼 수 있는 모델을 안내하고, 응답 형식 오류 시 재호출 0회로 사용자 선택으로 넘긴다) |
 | `runner.providers[].capabilities` | `approvals` | 불리언 | 실행 중 도구 승인을 물어보고 답을 받을 수 있는지 (`Capabilities::live_tool_approval`에서 도출. `auto_edit_tool_approval`이 `true`여도 `live_tool_approval`이 전제다) |
 | `runner.providers[].capabilities` | `vendorHistory` | 불리언 | CLI 자체 앱 목록에서 이 서버가 시작한 대화를 숨길 수 있는지 (`Capabilities::history_hide`에서 도출. `providers[].capabilities.historyHide`와 같은 원천 필드다) |
 | `runner.providers[].models[]` | `contextWindow` | 토큰 수(정수) | 모델의 문맥 크기. CLI가 보고한 값이 서버 표보다 우선한다 |

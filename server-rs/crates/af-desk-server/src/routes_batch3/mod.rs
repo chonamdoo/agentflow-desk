@@ -1023,9 +1023,7 @@ impl<'a> Batch3Context<'a> {
             {
                 return Err(DbError::InvalidInput {
                     code: "invalid_visual_decision",
-                    message:
-                        "Expected a matching decision mode, one image and a supported subscription model"
-                            .into(),
+                    message: crate::bot_chat_runner::visual_decision::unsupported_model_message(),
                 });
             }
             let agy_class_b_disabled =

@@ -15,8 +15,8 @@ use super::{
     ACP_STOP_REASONS, ALLOW_ONCE_OR_REJECT_ONCE, AcpConnection, AcpFailure, AcpProcess,
     AcpTurnPlan, AcpTurnRequest, AgentCapabilities, CHILD_EXIT_GRACE, JSONRPC_METHOD_NOT_FOUND,
     MAX_ACP_ERROR_CHARS, MAX_WAITING_APPROVALS, MODEL_CONFIG_ID, REJECT_ONCE_ONLY, SettledApproval,
-    TurnInterrupt, TurnState, absolute_cwd, acp_initialize_params, build_acp_prompt_blocks,
-    build_allowed_attachment_roots, child_home, collect_stderr, config_option_current_value,
+    TurnInterrupt, TurnState, absolute_cwd, acp_initialize_params, build_allowed_attachment_roots,
+    build_verified_acp_prompt_blocks, child_home, collect_stderr, config_option_current_value,
     effective_model, extract_acp_tool_approval_fields, find_config_option, grok_ask_hook,
     is_interaction_tool_call, json_i64_field, mcp_capabilities,
     permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
@@ -1242,9 +1242,9 @@ where
                 OPEN_TIMEOUT.as_secs()
             ))
         })??;
-    let prompt_blocks = build_acp_prompt_blocks(
+    let prompt_blocks = build_verified_acp_prompt_blocks(
         &plan.prompt,
-        &plan.attachments,
+        plan,
         caps.can_image_prompt,
         &turn.state.allowed_attachment_roots,
     )
@@ -1597,6 +1597,7 @@ mod tests {
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
+    use super::super::build_acp_prompt_blocks;
     use super::super::tests::{plan, seed_supervised_tool_approval_context};
     use super::*;
     use crate::providers::drivers::{

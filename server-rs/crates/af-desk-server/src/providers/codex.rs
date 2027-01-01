@@ -418,6 +418,7 @@ impl ProviderAdapter for CodexAdapter {
             reasoning_effort: true,
             strict_live_effort_validation: false,
             visual_decision: VisualDecisionSupport::EveryModel,
+            boxing_decision: VisualDecisionSupport::Unsupported,
         },
         quota_refresh: QuotaRefreshPolicy::AutomaticProbe,
         limit_scope: REGISTRATION.limit_scope,
