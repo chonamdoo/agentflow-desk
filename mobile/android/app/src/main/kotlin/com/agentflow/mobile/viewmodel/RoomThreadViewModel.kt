@@ -114,7 +114,14 @@ class RoomThreadViewModel @Inject constructor(
                         limit = RoomRepository.DEFAULT_ROOM_MESSAGES_PAGE_SIZE,
                     )
                 }
-                roomDeferred.await() to pageDeferred.await()
+                val detail = roomDeferred.await()
+                ensureActive()
+                detail.getOrNull()?.let { snapshot ->
+                    if (snapshot.context?.let(roomRepository::isCurrentDelivery) != false) {
+                        observeRoomList(listOf(snapshot.room))
+                    }
+                }
+                detail to pageDeferred.await()
             }
             ensureActive()
             if (mutableState.value.roomId != roomId) return@launch
@@ -150,9 +157,8 @@ class RoomThreadViewModel @Inject constructor(
                             pending = if (clean.isSending) clean.pending else thread.pending,
                             heldExecutions = if (clean.delivery == context) clean.heldExecutions else kotlinx.collections.immutable.persistentMapOf(),
                         ),
-                        room = clean.room?.takeIf {
-                            it.roomId == roomId && initialMembers != memberRevision && it.turnSeq == thread.room.turnSeq
-                        } ?: thread.room,
+                        room = thread.room,
+                        preserveMembers = initialMembers != memberRevision,
                         initialPage = pageResult.getOrNull(),
                         pageLoadFailed = transientPageFailure,
                     ).let { next ->

@@ -98,13 +98,13 @@ public struct RoomDetailState: Sendable, Equatable {
         guard let save = memberSaves[snapshot.id], save.id == request, !save.changed,
               let source = save.source, snapshot.matchesMemberEdit(source) else { return false }
         guard roomId == snapshot.id, let room else { return true }
-        return room.matchesMemberEdit(source)
+        return room.turnSeq < source.turnSeq || room.matchesMemberEdit(source)
     }
 
     fileprivate mutating func observeMembers(_ incoming: RoomSummary) {
         if memberRead?.opening.id == incoming.id { memberRead?.observe(incoming) }
         if let save = memberSaves[incoming.id], !save.changed, let source = save.source,
-           !incoming.matchesMemberEdit(source) {
+           incoming.turnSeq >= source.turnSeq, !incoming.matchesMemberEdit(source) {
             memberSaves[incoming.id]?.changed = true
         }
     }
@@ -459,6 +459,7 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
 
         case .completedUsageLoaded(let snapshot):
+            next.observeMembers(snapshot)
             guard next.acceptsCompletedUsage(snapshot) else { return ReduceResult(state: next) }
             let chain = next.room?.replyChainId
             next.room?.replyProgress = snapshot.replyProgress.flatMap { $0.matches(chain) ? $0 : nil }
@@ -966,6 +967,7 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next, effects: [effect])
 
         case .messageSent(let updatedRoom, let explicitRoomId):
+            next.observeMembers(updatedRoom)
             let targetRoomId = explicitRoomId ?? updatedRoom.id
             next.sendingRoomIds.remove(targetRoomId)
             next.inFlightSendDraftsByRoomId.removeValue(forKey: targetRoomId)
@@ -1071,6 +1073,7 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next, effects: [.postStopBot(roomId: roomId, botId: cleanBotId)])
 
         case .roomStopped(let updatedRoom, let explicitRoomId):
+            next.observeMembers(updatedRoom)
             let targetRoomId = explicitRoomId ?? updatedRoom.id
             next.stoppingRoomIds.remove(targetRoomId)
             guard next.roomId == targetRoomId else {
@@ -1358,21 +1361,22 @@ public struct RoomDetailReducer: MviReducer {
         case .roomUpdated(let updatedRoom, let request):
             let targetRoomId = updatedRoom.id
             guard next.memberSaves[targetRoomId]?.id == request else { return ReduceResult(state: next) }
-            next.memberSaves.removeValue(forKey: targetRoomId)
+            let save = next.memberSaves.removeValue(forKey: targetRoomId)
             guard next.roomId == targetRoomId else { return ReduceResult(state: next) }
             next.isUpdatingMembers = false
-            if let request, next.memberRead?.id != request {
-                guard let live = next.room, live.id == updatedRoom.id, updatedRoom.turnSeq > live.turnSeq else {
-                    return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
-                }
-            } else {
+            let ownsEditor = request == nil || next.memberRead?.id == request
+            if ownsEditor {
                 next.memberSaveRevision += 1
                 next.memberSaveError = nil
             }
-            if request != nil, let live = next.room, live.id == updatedRoom.id,
-               live.turnSeq >= updatedRoom.turnSeq, !live.matchesMemberEdit(updatedRoom) {
-                next.needsMemberRefresh = true
-                return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
+            if let save {
+                let live = next.room
+                let stale = live.map { $0.turnSeq > updatedRoom.turnSeq } ?? false
+                let tied = live.map { $0.turnSeq == updatedRoom.turnSeq && (!$0.matchesMemberEdit(updatedRoom) || !ownsEditor) } ?? false
+                if save.changed || stale || tied || live == nil || updatedRoom.turnSeq < save.opening.turnSeq {
+                    next.needsMemberRefresh = true
+                    return ReduceResult(state: next, effects: [.fetchRoom(roomId: targetRoomId)])
+                }
             }
             let mergedRoom = Self.mergeIncomingRoom(
                 updatedRoom,
@@ -1414,7 +1418,7 @@ public struct RoomDetailReducer: MviReducer {
 
         case .realtimeEvent(let event, let receivedAt):
             if case .roomUpdated(let patch) = event, let save = next.memberSaves[patch.roomId],
-               let source = save.source, !save.changed {
+               let source = save.source, !save.changed, (patch.turnSeq ?? source.turnSeq) >= source.turnSeq {
                 next.observeMembers(source.applying(patch))
             }
             guard let currentRoomId = next.roomId, event.roomId == currentRoomId else {
@@ -1493,6 +1497,7 @@ public struct RoomDetailReducer: MviReducer {
 
         case .roomUpdated(let patch):
             if let existing = state.room {
+                if let sequence = patch.turnSeq, sequence < existing.turnSeq { return }
                 let updated = existing.applying(patch)
                 state.room = updated
                 state.replyTarget = Self.reconcileReplyTarget(state.replyTarget, against: updated)

@@ -150,8 +150,14 @@ final class RoomReadOrder {
         receivedUsage = ticket
     }
 
+    func observe(_ incoming: RoomSummary) {
+        guard let store, store.state.memberRead != nil || store.state.memberSaves[incoming.id] != nil else { return }
+        store.send(.observedRooms([incoming]))
+    }
+
     func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
         guard acceptsDetail(ticket), store?.state.roomId == incoming.id else { return nil }
+        observe(incoming)
         let live = store?.state.room
         let resolved: RoomSummary
         if current.usage == ticket.usage {
@@ -162,10 +168,10 @@ final class RoomReadOrder {
             ) else { return nil }
             resolved = completed
         }
-        if let live, live.id == incoming.id,
-           (live.turnSeq > incoming.turnSeq || (membersReceivedDuringDetail == ticket.detail && live.turnSeq == incoming.turnSeq)),
-           !live.matchesMemberEdit(incoming) {
-            return live
+        if let live, live.id == incoming.id, !live.matchesMemberEdit(incoming),
+           live.turnSeq > incoming.turnSeq || (membersReceivedDuringDetail == ticket.detail && live.turnSeq == incoming.turnSeq) {
+            if resolved.turnSeq < live.turnSeq { return live }
+            return resolved.preservingMembers(from: live)
         }
         return resolved
     }
@@ -1050,8 +1056,11 @@ public final class AppStores {
                 case .fetchMembers(let roomId, let request):
                     do {
                         let incoming = try await roomRepo.loadRoom(roomId: roomId).room
-                        guard scope.isCurrent, connection == selfRoomConnection.current,
-                              roomReads.store?.state.memberRead?.id == request else { return }
+                        guard scope.isCurrent, connection == selfRoomConnection.current else { return }
+                        guard roomReads.store?.state.memberRead?.id == request else {
+                            if roomReads.store?.state.memberSaves[roomId] != nil { roomReads.observe(incoming) }
+                            return
+                        }
                         dispatch(.receivedMembers(request: request, room: incoming))
                         if roomReads.store?.state.memberRead?.source != nil {
                             roomReads.recordMembers()
@@ -1076,6 +1085,8 @@ public final class AppStores {
                         async let roomTask = roomRepo.loadRoom(roomId: roomId)
                         async let pageTask = fetchFirstPage()
                         let (incoming, context) = try await roomTask
+                        guard scope.isCurrent, connection == selfRoomConnection.current else { return }
+                        roomReads.observe(incoming)
                         let page = await pageTask
                         var pending: PendingRoomDelivery?
                         if let context { pending = try await roomRepo.pendingRoomMessage(context) }
@@ -1263,9 +1274,11 @@ public final class AppStores {
                             turnSeq: source.turnSeq
                         )
                         guard scope.isCurrent, connection == selfRoomConnection.current,
-                              roomReads.store?.state.memberSaves[roomId]?.id == request else { return }
+                              let pending = roomReads.store?.state.memberSaves[roomId], pending.id == request else { return }
                         deliveryChanges[roomId, default: 0] += 1
                         dispatch(.roomUpdated(room, request: request))
+                        guard !pending.changed, room.turnSeq >= source.turnSeq else { return }
+                        if roomReads.store?.state.roomId == roomId, roomReads.store?.state.needsMemberRefresh == true { return }
                         if let latest = roomReads.store?.state.room, latest.id == roomId {
                             updateRoomList(latest)
                         } else if botsStore.state.rooms.first(where: { $0.id == roomId }).map({ $0.turnSeq < room.turnSeq }) ?? true {

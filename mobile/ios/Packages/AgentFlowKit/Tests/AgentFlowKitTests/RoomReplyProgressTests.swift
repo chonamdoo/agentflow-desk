@@ -41,6 +41,33 @@ final class RoomReplyProgressTests: XCTestCase {
     }
 
     @MainActor
+    func testDetailDuringEditKeepsProgressAndPreventsReplacingObservedMembers() throws {
+        let base = RoomSummary(
+            id: "r", name: "방", mode: "normal", state: "COMPLETED", memberCount: 2, maxHops: 8,
+            turnSeq: 7, activeChainId: "c", members: ["a", "b"]
+        )
+        let store = RoomDetailStore(initialState: RoomDetailState(roomId: "r", room: base), reducer: RoomDetailReducer()) { _, _ in }
+        let order = RoomReadOrder()
+        order.store = store
+        let ticket = order.start(.fetchRoom(roomId: "r"))
+        let request = UUID()
+        store.send(.readMembers(roomId: "r", request: request))
+        store.send(.receivedMembers(request: request, room: base))
+        order.recordMembers()
+        store.send(.updateMembers(name: base.name, botIds: ["a", "b", "d"], mode: base.mode, request: request))
+        XCTAssertTrue(store.state.canReplaceMembers(request: request, snapshot: base))
+        _ = order.start(.fetchCompletedUsage(roomId: "r"))
+        var extra = base.applying(RoomSummaryPatch(roomId: "r", members: ["a", "b", "c"]))
+        extra.replyProgress = try make(true, true)
+        let detail = try XCTUnwrap(order.resolve(extra, for: ticket))
+        store.send(.loaded(detail))
+        XCTAssertEqual(store.state.room?.replyProgress?.label, "답장 완료 4/4")
+        XCTAssertFalse(store.state.canReplaceMembers(request: request, snapshot: base))
+        XCTAssertEqual(store.state.memberRead?.changed, true)
+        XCTAssertEqual(store.state.memberRead?.source, base)
+    }
+
+    @MainActor
     func testCurrentDetailSurvivesEventButCannotRestoreMissingPermission() throws {
         var detail = RoomSummary(id: "r", name: "new", mode: "normal", state: "COMPLETED", memberCount: 2, maxHops: 8, turnSeq: 2, activeChainId: "c")
         let completed = detail

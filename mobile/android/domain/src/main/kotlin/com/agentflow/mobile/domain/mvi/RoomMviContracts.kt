@@ -145,7 +145,8 @@ data class RoomThreadUiState(
     fun canReplaceMembers(edit: RoomMemberEdit, snapshot: RoomSummary): Boolean {
         val save = memberSaves[edit.source.roomId] ?: return false
         if (save.changed || save.request != edit.request || save.source != edit.source || snapshot.editSource() != edit.source) return false
-        return roomId != edit.source.roomId || (!isAccessForbidden && (room == null || room.editSource() == edit.source))
+        return roomId != edit.source.roomId || (!isAccessForbidden &&
+            (room == null || room.turnSeq < edit.source.turnSeq || room.editSource() == edit.source))
     }
 }
 
@@ -154,7 +155,7 @@ object RoomThreadReducer {
         if (incoming == null) return this
         val read = memberRead?.takeIf { it.opening.roomId == incoming.roomId }?.observe(incoming) ?: memberRead
         val save = memberSaves[incoming.roomId]
-        if (save == null || save.changed || save.source == incoming.editSource()) {
+        if (save == null || save.changed || incoming.turnSeq < save.source.turnSeq || save.source == incoming.editSource()) {
             return if (read === memberRead) this else copy(memberRead = read)
         }
         return copy(
@@ -219,12 +220,25 @@ object RoomThreadReducer {
         room: RoomSummary,
         initialPage: RoomMessagesPage? = null,
         pageLoadFailed: Boolean = false,
+        preserveMembers: Boolean = false,
     ): RoomThreadUiState {
-        if (state.roomId != null && state.roomId != room.roomId) {
-            return state
+        val observed = state.observeMembers(room)
+        if (state.roomId != null && state.roomId != room.roomId) return observed
+        val live = state.room?.takeIf { it.roomId == room.roomId }
+        val detail = when {
+            live == null || live.turnSeq < room.turnSeq -> room
+            live.turnSeq > room.turnSeq -> live
+            preserveMembers && live.editSource() != room.editSource() -> room.copy(
+                name = live.name,
+                mode = live.mode,
+                members = live.members,
+                memberCount = live.memberCount,
+                memberDetails = live.memberDetails,
+                coordinatorBotId = live.coordinatorBotId,
+            )
+            else -> room
         }
-        val live = state.room?.takeIf { it.roomId == room.roomId && it.turnSeq > room.turnSeq }
-        return mergeLoaded(state, live ?: room, initialPage, pageLoadFailed)
+        return mergeLoaded(observed, detail, initialPage, pageLoadFailed)
     }
 
     private fun mergeLoaded(
@@ -620,7 +634,7 @@ object RoomThreadReducer {
                     }
                 else -> (state.draftsByRoomId + (targetRoomId to nextDraftForTarget)).toPersistentMap()
             }
-            return state.copy(
+            return state.observeMembers(updatedRoom).copy(
                 sendingRoomIds = nextSendingIds,
                 sendingAttachmentCountByRoom = nextCounts,
                 draftsByRoomId = nextDrafts,
@@ -794,15 +808,19 @@ object RoomThreadReducer {
             )
         }
         val current = state.room?.takeIf { it.roomId == roomId }
-        val ambiguous = current != null && current.turnSeq == updatedRoom.turnSeq &&
-            current.editSource() != updatedRoom.editSource()
-        val latest = current?.takeIf { ambiguous || it.turnSeq > updatedRoom.turnSeq } ?: updatedRoom
-        return loaded(state.copy(memberSaves = remaining), latest).copy(
-            needsMemberRefresh = ambiguous,
+        val save = state.memberSaves[roomId]
+        val ownsEditor = save?.request == null || state.memberRead?.request == save.request
+        val finished = state.copy(memberSaves = remaining, isUpdating = false)
+        val next = if (ownsEditor) finished.copy(
             memberSaveRevision = state.memberSaveRevision + 1,
             memberSaveError = null,
             conflictingTurnSeq = null,
-        )
+        ) else finished
+        if (save?.changed == true || (save != null && updatedRoom.turnSeq < save.source.turnSeq) ||
+            (current != null && (current.turnSeq > updatedRoom.turnSeq ||
+                (current.turnSeq == updatedRoom.turnSeq && (!ownsEditor || current.editSource() != updatedRoom.editSource()))))
+        ) return next.copy(needsMemberRefresh = true)
+        return loaded(next, updatedRoom)
     }
 
     fun updateFailed(
@@ -858,7 +876,7 @@ object RoomThreadReducer {
     ): RoomThreadUiState {
         val nextStoppingIds = (state.stoppingRoomIds - roomId).toImmutableSet()
         if (state.roomId != null && state.roomId != roomId) {
-            return state.copy(
+            return state.observeMembers(updatedRoom).copy(
                 stoppingRoomIds = nextStoppingIds,
                 isStopping = state.roomId in nextStoppingIds,
             )
@@ -908,7 +926,12 @@ object RoomThreadReducer {
     fun applyRealtime(state: RoomThreadUiState, event: DeskRealtimeEvent): RoomThreadUiState {
         if (event is DeskRealtimeEvent.RoomUpdated) {
             val save = state.memberSaves[event.roomId]
-            if (save != null && !save.changed && event.members != null && event.members != save.source.members) {
+            if (save != null && !save.changed && (event.turnSeq ?: save.source.turnSeq) >= save.source.turnSeq &&
+                ((event.turnSeq != null && event.turnSeq != save.source.turnSeq) ||
+                    (event.members != null && event.members != save.source.members) ||
+                    (!event.name.isNullOrBlank() && event.name != save.source.name) ||
+                    (!event.mode.isNullOrBlank() && event.mode != save.source.mode))
+            ) {
                 val changed = (state.memberSaves + (event.roomId to save.copy(changed = true))).toPersistentMap()
                 return applyRoomEvent(state.copy(memberSaves = changed), event)
             }
@@ -960,6 +983,7 @@ object RoomThreadReducer {
             is DeskRealtimeEvent.RoomUpdated -> {
                 if (event.roomId != targetRoomId) return state
                 val base = currentRoom ?: return state
+                if ((event.turnSeq ?: base.turnSeq) < base.turnSeq) return state
                 val nextState = event.state?.takeIf { it.isNotBlank() } ?: base.state
                 val nextMembers = event.members ?: base.members
                 val nextChainStatus = deriveChainStatus(nextState, base.chainStatus)

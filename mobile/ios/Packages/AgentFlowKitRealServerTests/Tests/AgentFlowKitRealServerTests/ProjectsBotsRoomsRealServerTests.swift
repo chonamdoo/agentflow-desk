@@ -77,6 +77,10 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
             )
             XCTAssertEqual(createdRoom.name, "Nara 4봇 점검실")
 
+            try await desk.wait("첫 대화 완료 후 편집") {
+                let room = try await repo.loadRoom(roomId: createdRoom.id).room
+                return room.isCompleted || room.isHalted
+            }
             let opening = try await repo.loadRoom(roomId: createdRoom.id).room
             let second = try await desk.pair(.standard)
             let updatedRoom = try await second.repository().updateRoom(

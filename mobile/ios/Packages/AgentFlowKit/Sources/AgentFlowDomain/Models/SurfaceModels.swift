@@ -2024,14 +2024,23 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public func withMessages(_ nextMessages: [RoomMessage]) -> RoomSummary {
+        copying(messages: nextMessages, membership: self)
+    }
+
+    public func preservingMembers(from source: RoomSummary) -> RoomSummary {
+        guard id == source.id, turnSeq == source.turnSeq else { return self }
+        return copying(messages: messages, membership: source)
+    }
+
+    private func copying(messages nextMessages: [RoomMessage], membership: RoomSummary) -> RoomSummary {
         var updated = RoomSummary(
             id: id,
-            name: name,
-            mode: mode,
+            name: membership.name,
+            mode: membership.mode,
             state: state,
-            memberCount: memberCount,
+            memberCount: membership.memberCount,
             maxHops: maxHops,
-            coordinatorBotId: coordinatorBotId,
+            coordinatorBotId: membership.coordinatorBotId,
             turnOwner: turnOwner,
             turnSeq: turnSeq,
             hopCount: hopCount,
@@ -2043,8 +2052,8 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             activeChainId: activeChainId,
             interruptRequested: interruptRequested,
             inRoomHandoff: inRoomHandoff,
-            members: members,
-            memberDetails: memberDetails,
+            members: membership.members,
+            memberDetails: membership.memberDetails,
             messages: nextMessages,
             activeChainTokensUsed: activeChainTokensUsed,
             activeChainTokenBudget: activeChainTokenBudget,
