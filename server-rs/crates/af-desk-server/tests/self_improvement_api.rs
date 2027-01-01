@@ -1037,7 +1037,7 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     fs::create_dir_all(&data_dir).expect("data dir");
     fs::create_dir_all(&lock_dir).expect("lock dir");
     fs::create_dir_all(&home_dir).expect("home dir");
-    fs::create_dir_all(&project_dir).expect("project dir");
+    init_test_git_repo_with_commit(&project_dir, "lib.rs", "pub fn a() {}\n");
 
     fs::write(
         data_dir.join("settings.json"),
@@ -1139,7 +1139,7 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     fs::create_dir_all(&no_af_data).expect("no-af data dir");
     fs::create_dir_all(&no_af_lock).expect("no-af lock dir");
     fs::create_dir_all(&no_af_home).expect("no-af home dir");
-    fs::create_dir_all(&no_af_proj_dir).expect("no-af proj dir");
+    init_test_git_repo_with_commit(&no_af_proj_dir, "lib.rs", "pub fn a() {}\n");
     fs::write(
         no_af_data.join("settings.json"),
         serde_json::to_string(&json!({
@@ -1245,7 +1245,7 @@ async fn refresh_with_real_af_bin_and_explicit_modes_works_end_to_end() {
     fs::create_dir_all(&fail_af_data).expect("fail-af data dir");
     fs::create_dir_all(&fail_af_lock).expect("fail-af lock dir");
     fs::create_dir_all(&fail_af_home).expect("fail-af home dir");
-    fs::create_dir_all(&fail_af_repo).expect("fail-af repo dir");
+    init_test_git_repo_with_commit(&fail_af_repo, "lib.rs", "pub fn a() {}\n");
     fs::write(
         fail_af_data.join("settings.json"),
         serde_json::to_string(&json!({
@@ -4132,7 +4132,11 @@ async fn run_improvement_refutation_scenario(expect_class_b_off: bool) {
     );
     assert_eq!(
         snap_on["capabilities"]["items"]["bots.project_improvement_handoff"]["state"],
-        "available"
+        "unavailable"
+    );
+    assert_eq!(
+        snap_on["capabilities"]["items"]["bots.project_improvement_handoff"]["reason"],
+        "disabled"
     );
 
     let (st_overview, overview) = http_req(
@@ -9033,6 +9037,42 @@ async fn improvement_select_once_and_handoff_e2e() {
     assert_eq!(st_snap_on, StatusCode::OK);
     assert_eq!(
         snap_on["capabilities"]["items"]["bots.project_improvement_handoff"]["state"],
+        "unavailable"
+    );
+    assert_eq!(
+        snap_on["capabilities"]["items"]["bots.project_improvement_handoff"]["reason"],
+        "disabled"
+    );
+
+    let (st_sel_still_off, _, sel_still_off) = http_req_full(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/rep-off/select"),
+        None,
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-still-off"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_sel_still_off,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{sel_still_off}"
+    );
+    assert_eq!(
+        sel_still_off["error"]["capability"],
+        "bots.project_improvement_handoff"
+    );
+
+    handle.set_test_project_improvement_handoff_state(Some(
+        af_desk_server::capability::State::Available,
+    ));
+    let (st_snap_test_on, snap_test_on) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_snap_test_on, StatusCode::OK);
+    assert_eq!(
+        snap_test_on["capabilities"]["items"]["bots.project_improvement_handoff"]["state"],
         "available"
     );
 

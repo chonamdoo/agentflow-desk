@@ -374,3 +374,105 @@ test("1:1 bot model picker discovers models, sends one-shot modelSelection witho
     await server.stop();
   }
 });
+
+test("1:1 bot target project picker sends selected projectId on first and follow-up turns", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => {
+      const binDir = join(base, "af-bin");
+      const claudeBin = join(binDir, "claude");
+      const provider = join(binDir, "project-picker-provider");
+      const escapedProvider = provider.replaceAll("'", "'\\''");
+      writeFileSync(
+        claudeBin,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then echo "2.1.300 (Claude Code)"; exit 0; fi',
+          `if [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"oauth","subscriptionType":"pro","email":"e2e@example.invalid"}'; exit 0; fi`,
+          `exec '${escapedProvider}' "$@"`,
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        provider,
+        `#!/bin/sh\ncat >/dev/null\nprintf '{"type":"result","subtype":"success","session_id":"s-proj","result":"OK","usage":{"input_tokens":10,"output_tokens":5}}\\n'\n`,
+        { mode: 0o755 },
+      );
+      const out: NodeJS.ProcessEnv = {};
+      for (const [key, value] of Object.entries(env)) {
+        const lower = key.toLowerCase();
+        if (lower === "path" || key === "AF_STATE_ROOT" || key === "AF_HOME") continue;
+        out[key] = value;
+      }
+      return {
+        ...out,
+        PATH: [binDir, "/usr/bin", "/bin"].join(":"),
+        AFDESK_ISOLATED_BIN_DIR: binDir,
+        AF_STUB_HOST_ID: "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
+        AFDESK_TEST_PROVIDER_BIN: provider,
+      };
+    },
+  });
+  try {
+    const call = async (method: string, path: string, data?: object) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${server.token}` },
+        data,
+      });
+      expect(res.ok(), `${method} ${path} ${res.status()}`).toBe(true);
+      return res.json();
+    };
+    await page.goto(server.launchUrl);
+    await call("POST", "/setup/complete", {});
+    const createdProj = (await call("POST", "/projects/empty", {
+      name: "Picker Target",
+      projectMode: "coding",
+    })) as { project: { id: string; name: string } };
+    const projectId = createdProj.project.id;
+    await call("POST", "/bots", {
+      botId: "project-picker-bot",
+      slug: "project-picker-bot",
+      displayName: "Project Picker Bot",
+      role: "assistant",
+      agentHarness: "claude",
+      model: discoveredModel,
+    });
+
+    await page.goto(`${server.url}/bots/project-picker-bot`);
+    const form = page.getByTestId("bot-run-form");
+    await expect(form).toBeVisible({ timeout: 15_000 });
+    const trigger = form.getByTestId("bot-project-select");
+    await expect(trigger).toBeVisible({ timeout: 15_000 });
+    await trigger.click();
+    await page.getByRole("option", { name: "Picker Target" }).click();
+
+    const sendAndCapture = async (text: string) => {
+      const [res] = await Promise.all([
+        page.waitForResponse(
+          (r) =>
+            r.request().method() === "POST" &&
+            new URL(r.url()).pathname === "/api/bots/project-picker-bot/messages",
+          { timeout: 15_000 },
+        ),
+        form
+          .getByTestId("bot-run-prompt-input")
+          .fill(text)
+          .then(() => form.getByTestId("bot-run-submit-btn").click()),
+      ]);
+      expect(res.status()).toBe(201);
+      return res.request().postDataJSON() as Record<string, unknown>;
+    };
+
+    const first = await sendAndCapture("TURN-1");
+    expect(first.projectId).toBe(projectId);
+    const second = await sendAndCapture("TURN-2");
+    expect(second.projectId).toBe(projectId);
+  } finally {
+    await server.stop();
+  }
+});
