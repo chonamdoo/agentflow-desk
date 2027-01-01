@@ -245,12 +245,11 @@
     for (const t of tasks) {
       const saved = persisted?.entries?.[t.id];
       t.resultEvidence = saved?.resultEvidence || evMap[t.id] || null;
-      if (saved?.turns && Array.isArray(saved.turns)) t.turns = saved.turns;
-      if (saved?.status) {
-        t.status = saved.status;
-      } else if (t.id === "slice-page") {
+      const savedTurns = Array.isArray(saved?.turns) ? saved.turns : null;
+      if (savedTurns) t.turns = savedTurns;
+      if (t.id === "slice-page") {
         t.status = "failed";
-        t.turns.push({ role: "assistant", text: "참고 파일 응답 오류로 실패했습니다. 이전 시도의 성공은 재사용하지 않습니다.", at: "14:06" });
+        if (!savedTurns) t.turns.push({ role: "assistant", text: "참고 파일 응답 오류로 실패했습니다. 이전 시도의 성공은 재사용하지 않습니다.", at: "14:06" });
       } else if (t.id === "slice-poster") {
         t.status = "needs_review";
         t.request = null;
@@ -261,8 +260,10 @@
         t.staleNotice = "사람 승인을 마친 예시입니다. 본문 응답 확인과 실제 읽기 확인은 따로 표시합니다.";
       } else if (t.id === "slice-mail") {
         t.status = "missing";
-        if (t.request) t.request.recipients = "recipient-1@example.invalid, recipient-2@example.invalid";
+        t.request = null;
+        t.staleNotice = "결과를 제출할 수 없어 발송 승인 요청을 열지 않았습니다.";
       }
+      if (saved?.status) t.status = saved.status;
     }
   };
 
@@ -475,7 +476,7 @@
     try {
       window.sessionStorage.removeItem(RESULTS_STORAGE_KEY);
     } catch {
-      return;
+      state.retriedIds = [];
     }
     state.tasks = makeFixture();
     state.retriedIds = [];
