@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::login_dirs::login_name_key;
-use super::{ProviderDescriptor, SupportedProvider, TurnOutput, registered_descriptors};
+use super::{ProviderDescriptor, SupportedProvider, registered_descriptors};
 
 pub const RUNTIME_SETTINGS_FILE_NAME: &str = "provider-runtime-settings.json";
 pub const RUNTIME_HOST_ID_FILE_NAME: &str = "runtime-host-id";
@@ -346,8 +346,7 @@ pub fn capabilities_for_provider(provider: SupportedProvider) -> ProviderRuntime
         profile_dir_supported: !profile_env.is_empty() && multi.isolated_multi_profile,
         profile_dir_env: (!profile_env.is_empty()).then(|| profile_env.to_string()),
         exact_profile_dir_required: provider.requires_exact_profile_dir(),
-        args_supported: matches!(desc.turn.output, TurnOutput::Stream(_))
-            && !allowed_arg_rules(provider).is_empty(),
+        args_supported: !allowed_arg_rules(provider).is_empty(),
         env_vars_supported: true,
     }
 }

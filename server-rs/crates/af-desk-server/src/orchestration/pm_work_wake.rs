@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use af_desk_db::pm_wake::{PM_WAKE_NOT_NOW, PmTurnHearing, PmWakeMark};
 use af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE;
-use af_desk_db::{DeskDb, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmWorkTask, SliceState};
+use af_desk_db::{
+    DeskDb, PAUSED_BY_INTERRUPT, PAUSED_BY_RESTART, PAUSED_BY_USER, PmWorkTask, SliceState,
+};
 use serde_json::Value;
 
 use super::pm_work::{RETRY_LATER, WorkSupervisor};
@@ -51,7 +53,12 @@ fn marks(changes: &[WorkChange]) -> Vec<PmWakeMark> {
         .collect()
 }
 
-fn needs_pm(task: &PmWorkTask, standing: &Standing, stopped_by_user: &HashSet<String>) -> bool {
+fn needs_pm(
+    task: &PmWorkTask,
+    standing: &Standing,
+    stopped_by_user: &HashSet<String>,
+    pending_restart: &HashSet<String>,
+) -> bool {
     let reason = standing.reason.as_deref().unwrap_or_default();
     match standing.status {
         WorkStatus::Failed => {
@@ -60,8 +67,9 @@ fn needs_pm(task: &PmWorkTask, standing: &Standing, stopped_by_user: &HashSet<St
         }
         WorkStatus::Paused => {
             !matches!(reason, PAUSED_BY_USER | "estop")
-                && !(reason == PAUSED_BY_INTERRUPT
-                    && stopped_by_user.contains(&task.slice.slice_id))
+                && !(matches!(reason, PAUSED_BY_INTERRUPT | PAUSED_BY_RESTART)
+                    && (stopped_by_user.contains(&task.slice.slice_id)
+                        || pending_restart.contains(&task.slice.slice_id)))
         }
         WorkStatus::NeedsReview => matches!(
             reason,
@@ -78,12 +86,16 @@ fn is_called_off(standing: &Standing) -> bool {
         && matches!(standing.reason.as_deref(), Some("cancelled" | "withdrawn"))
 }
 
-fn work_changes(snapshot: &WorkSnapshot, stopped_by_user: &HashSet<String>) -> Vec<WorkChange> {
+fn work_changes(
+    snapshot: &WorkSnapshot,
+    stopped_by_user: &HashSet<String>,
+    pending_restart: &HashSet<String>,
+) -> Vec<WorkChange> {
     let mut changes = Vec::new();
     let mut plans: Vec<(&str, Vec<(&PmWorkTask, Standing)>)> = Vec::new();
     for task in &snapshot.tasks {
         let standing = snapshot.standing(task);
-        if needs_pm(task, &standing, stopped_by_user) {
+        if needs_pm(task, &standing, stopped_by_user, pending_restart) {
             changes.push(WorkChange {
                 task_id: task.slice.slice_id.clone(),
                 key: format!(
@@ -161,7 +173,11 @@ impl PmWakes {
         session_id: &str,
         snapshot: &WorkSnapshot,
     ) {
-        let changes = work_changes(snapshot, &HashSet::new());
+        let lookup = session_id.to_string();
+        let Ok(state) = run_db(db, move |db| db.pm_wake_state(&lookup)).await else {
+            return;
+        };
+        let changes = work_changes(snapshot, &state.stopped_by_user, &state.pending_restart);
         if changes.is_empty() {
             return;
         }
@@ -239,7 +255,7 @@ impl WorkSupervisor {
             return false;
         };
         let (known, fresh): (Vec<WorkChange>, Vec<WorkChange>) =
-            work_changes(snapshot, &state.stopped_by_user)
+            work_changes(snapshot, &state.stopped_by_user, &state.pending_restart)
                 .into_iter()
                 .filter(|change| !state.seen.contains(&change.key))
                 .partition(|change| state.archived || state.unobserved.contains(&change.task_id));

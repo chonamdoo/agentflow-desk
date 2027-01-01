@@ -19,7 +19,7 @@ use crate::agent_instructions::{
     RESPONSE_STYLE_SECTION_HEADER, TOKEN_SAVER_SECTION_HEADER,
 };
 use crate::agy_account::resolve_user_home_dir;
-use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
+use crate::agy_acp::{AcpTurnRequest, run_acp_turn};
 use crate::cli_output::{
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
     classify_cli_turn_error, codex_startup_timeout_duration, collect_rate_limits_from_value,
@@ -455,13 +455,13 @@ impl ProviderCli {
                 inherits_env: !self.clear_inherited_env,
                 cwd: &self.cwd,
             };
-            let denied_by_cli = matches!(
-                spec.login_guard,
-                LoginDirGuard::Cli(provider)
-                    if provider.descriptor().login_dir_rule.closes(&mut args, &run)
-            );
-            if !denied_by_cli {
-                wrapper = dirs.wrapper_command();
+            let rule = match spec.login_guard {
+                LoginDirGuard::Cli(provider) => Some(provider.descriptor().login_dir_rule),
+                LoginDirGuard::Wrapper | LoginDirGuard::Unguarded => None,
+            };
+            if !rule.is_some_and(|rule| rule.closes(&mut args, &run)) {
+                let write_dirs = rule.map_or_else(Vec::new, |rule| rule.write_dirs(&run));
+                wrapper = dirs.wrapper_command(&write_dirs);
             }
         }
         let wrapped = wrapper.is_some();
@@ -922,7 +922,7 @@ where
             first
         }
         TurnTransport::AcpSession { spawn, plan } => {
-            Box::pin(run_agy_acp_turn(
+            Box::pin(run_acp_turn(
                 cli.command_from_spec(spawn),
                 AcpTurnRequest {
                     plan,
@@ -1015,7 +1015,7 @@ where
     .await
 }
 
-fn sandbox_exec_spawn_failure(
+pub(crate) fn sandbox_exec_spawn_failure(
     binary: &Path,
     status_code: Option<i32>,
     stdout: &str,

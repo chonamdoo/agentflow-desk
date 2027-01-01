@@ -454,30 +454,33 @@ done
     assert_eq!(codex_bot_b.attachment.servers.len(), 1);
     assert_eq!(codex_bot_b.attachment.servers[0].install_id, "ext-global");
 
-    let codex_launch = SupportedProvider::Codex.launch(&TurnRequest {
-        prompt: "hi",
-        resume_token: None,
-        model: None,
-        effort: None,
-        service_tier: None,
-        instructions: &instructions,
-        handoff_context: None,
-        permission: bot_write_perm,
-        isolation: IsolationScope::Bot,
-        account_env: &env,
-        routing: None,
-        readonly_mcp: None,
-        session_work_items_mcp: None,
-        lsp_bridge_mcp: None,
-        inline_report_mcp: None,
-        fallback_todo_mcp: None,
-        secret_request_mcp: None,
-        skill_mcp: None,
-        external_mcp: Some(codex_bot_a.attachment.clone()),
-        attachments: &[],
-        extra_readable_dirs: &[],
-        cwd: None,
-    });
+    let launch_codex_bot = |external_mcp| {
+        SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "hi",
+            resume_token: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: bot_write_perm,
+            isolation: IsolationScope::Bot,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: Some(external_mcp),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        })
+    };
+    let codex_launch = launch_codex_bot(codex_bot_a.attachment.clone());
     let codex_spec = codex_launch.spawn_spec();
     let sep_pos = codex_spec
         .args
@@ -507,6 +510,39 @@ done
             .any(|a| a.contains("secret-global-token-001") || a.contains("bot-http-secret-777")),
         "Codex argv must never expose vault secrets"
     );
+    for (name, value, token) in [
+        (
+            "Authorization",
+            "bearer  bot-http-secret-777 ",
+            Some("bot-http-secret-777"),
+        ),
+        ("authorization", "Bearer second-token", None),
+        ("mCp-SeSsIoN-Id", "forged-session", None),
+        ("cOnNeCtIoN", "close", None),
+        ("X Team", "desk", None),
+    ] {
+        let mut attachment = codex_bot_a.attachment.clone();
+        for server in &mut attachment.servers {
+            if let ExternalMcpTransport::Http { headers, .. } = &mut server.transport {
+                headers.insert(name.to_string(), value.to_string());
+            }
+        }
+        let launch = launch_codex_bot(attachment);
+        let spec = launch.spawn_spec();
+        let passes = |server: &str| spec.args.iter().any(|arg| arg.starts_with(server));
+        assert!(passes("mcp_servers.ext-global."), "{name}");
+        assert_eq!(
+            passes("mcp_servers.ext-bot-http."),
+            token.is_some(),
+            "{name}"
+        );
+        let sent_token = spec
+            .env
+            .iter()
+            .find(|(key, _)| key.starts_with("AFDESK_EXT_MCP_TOKEN_"))
+            .map(|(_, value)| value.as_str());
+        assert_eq!(sent_token, token, "{name}");
+    }
 
     let agy_bot_a = maybe_prepare_external_mcp_installs_with_class_b_off(
         &db,
@@ -1736,7 +1772,7 @@ done
 if [ "$HAS_MCP" -eq 1 ]; then
   /bin/mv -f "$MCP_TMP" "$ROOT/call-$N.mcp.json"
 fi
-if [ "${{1:-}}" = "acp" ]; then
+if [ "${{1:-}}" = "acp" ] || [ "${{1:-}}" = "--no-memory" ]; then
   while IFS= read -r line; do
     case "$line" in
       *'"id":'*)
@@ -1751,6 +1787,8 @@ if [ "${{1:-}}" = "acp" ]; then
       *'"method":"initialize"'*)
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id"
         ;;
+      *'"method":"_x.ai/hooks/list"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"result":{{"hooks":[{{"name":"plugin/desk-ask-first/","matcher":"^Bash$","disabled":false}},{{"name":"plugin/desk-ask-first/","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}}]}}}}}}\n' "$id" ;;
       *'"method":"session/new"'*|*'"method":"session/load"'*|*'"method":"session/resume"'*)
         printf '%s\n' "$line" > "$ROOT/call-$N.acp-new.json.tmp.$$"
         /bin/mv -f "$ROOT/call-$N.acp-new.json.tmp.$$" "$ROOT/call-$N.acp-new.json"
@@ -2728,6 +2766,35 @@ async fn custom_mcp_install_separates_secrets_into_vault_and_defaults_risk_tier(
         }
     }
 
+    for (header, attaches) in [("X-Team", true), ("uPgRaDe", false)] {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE mcp_marketplace_installs \
+                 SET spec_without_secrets_json = json_set(spec_without_secrets_json, '$.headers', json(?1)) \
+                 WHERE install_id = 'custom-http-no-type'",
+                [json!({ header: "stored-before-rule" }).to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("store header without the save check");
+        for provider in SupportedProvider::ALL {
+            let attached = maybe_prepare_external_mcp_installs_with_class_b_off(
+                &db,
+                &srv.data_dir,
+                Some(Arc::clone(&srv.state.vault)),
+                ExternalMcpScope {
+                    provider,
+                    isolation: IsolationScope::Session,
+                    permission: full_perm,
+                    bot_id: None,
+                },
+                false,
+            )
+            .await;
+            assert_eq!(attached.is_some(), attaches, "{header} {}", provider.id());
+        }
+    }
+
     srv.shutdown();
 }
 
@@ -3582,6 +3649,32 @@ async fn remote_http_mcp_oauth_routes_refresh_rotate_fail_closed_and_cleanup_vau
         .expect("listed install 2");
     assert_eq!(listed2["oauth"]["authStatus"], "needs_reauth");
     assert_eq!(listed2["oauth"]["hasRefreshToken"], false);
+
+    let (st_token, token_body) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": "e2e-http-token",
+                "catalogId": "custom",
+                "confirmedByOwner": true,
+                "transport": "streamable-http",
+                "spec": { "type": "http", "url": format!("{mock_base}/mcp") },
+                "secrets": { "authorization": "e2e-static-token" },
+            })),
+        )
+        .await;
+    assert_eq!(st_token, StatusCode::CREATED, "{token_body}");
+    let (st_second, second_body) = srv
+        .send(
+            Method::PUT,
+            "/api/mcp-marketplace/installs/e2e-http-token/oauth/token",
+            Some(json!({ "confirmedByOwner": true, "accessToken": "e2e-second-token" })),
+        )
+        .await;
+    assert_eq!(st_second, StatusCode::BAD_REQUEST, "{second_body}");
+    assert_eq!(second_body["error"]["code"], "invalid_headers");
+    assert!(!second_body.to_string().contains("e2e-second-token"));
 
     let (st_del, _) = srv
         .send(

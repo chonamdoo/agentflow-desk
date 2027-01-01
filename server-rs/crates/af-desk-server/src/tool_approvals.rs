@@ -21,9 +21,9 @@ use tokio::sync::{oneshot, watch};
 
 use crate::auth::try_decode_uri_component;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
-use crate::http_primitives::RouteRequest;
-use crate::http_primitives::db_error_response_opts;
-use crate::http_primitives::{parse_query_map, run_db};
+use crate::http_primitives::{
+    RouteRequest, db_error_response_opts, parse_query_map, run_db, with_no_store,
+};
 use crate::notebook_cell::{TargetCell, read_target_cell};
 use crate::providers::SupportedProvider;
 use crate::routes_wave0::json_response_opts;
@@ -1808,12 +1808,12 @@ pub async fn handle_route(
         })
         .await;
         return Some(match res {
-            Ok(list) => json_response_opts(
+            Ok(list) => with_no_store(json_response_opts(
                 StatusCode::OK,
                 &json!({ "approvals": list, "items": list }),
                 ctx.csp_host,
                 ctx.skip_csp,
-            ),
+            )),
             Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
         });
     }
@@ -1867,12 +1867,12 @@ pub async fn handle_route(
             })
             .await;
             return Some(match res {
-                Ok(list) => json_response_opts(
+                Ok(list) => with_no_store(json_response_opts(
                     StatusCode::OK,
                     &json!({ "approvals": list, "items": list }),
                     ctx.csp_host,
                     ctx.skip_csp,
-                ),
+                )),
                 Err(err) => db_error_response_opts(err, ctx.csp_host, ctx.skip_csp),
             });
         }

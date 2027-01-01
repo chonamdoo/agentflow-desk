@@ -33,6 +33,7 @@ case "${1:-}" in
   auth|login) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0 ;;
   models|mcp|update|features|debug) exit 0 ;;
 esac
+__ASK_TO_RUN__
 permission=""
 previous=""
 for arg in "$@"; do
@@ -52,7 +53,7 @@ done
 case "$permission" in
   *'"'*|*\\*) permission=$(printf '%s' "$permission" | tr -d '"\\') ;;
 esac
-if [ "${1:-}" = "acp" ]; then
+if [ "${1:-}" = "acp" ] || [ "${1:-}" = "--no-memory" ]; then
   mode=default
   while IFS= read -r line; do
     id=""
@@ -70,7 +71,9 @@ if [ "${1:-}" = "acp" ]; then
       *'"method":"initialize"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
         ;;
-      *'"method":"session/new"'*)
+      *'"method":"_x.ai/hooks/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"result":{"hooks":[{"name":"plugin/desk-ask-first/","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}]}}}\n' "$id" ;;
+      *'"method":"session/new"'*|*'"method":"session/resume"'*)
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}}}\n' "$id"
         ;;
       *'"method":"session/set_mode"'*)
@@ -89,6 +92,10 @@ if [ "${1:-}" = "acp" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"%s"}}}\n' "$mode"
         ;;
       *'"method":"session/prompt"'*)
+        if [ "$1" = "--no-memory" ]; then
+          ask_to_run
+          permission="$permission $answer"
+        fi
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"permission: mode=%s%s"}}}}\n' "$mode" "$permission"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         ;;
@@ -158,7 +165,10 @@ impl DerivedHarness {
 
     fn install_cli_that_answers_with_its_permission(&self, provider: SupportedProvider) {
         let cli = self.bin_dir.join(provider.descriptor().binary_name);
-        fs::write(&cli, CLI_THAT_ANSWERS_WITH_ITS_PERMISSION).expect("write fake cli");
+        let ask = include_str!("../fixtures/fake_acp_asks_to_run.sh");
+        let script = CLI_THAT_ANSWERS_WITH_ITS_PERMISSION
+            .replace("__ASK_TO_RUN__", &ask.replace("__SESSION__", "acp-1"));
+        fs::write(&cli, script).expect("write fake cli");
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod fake cli");
     }
 

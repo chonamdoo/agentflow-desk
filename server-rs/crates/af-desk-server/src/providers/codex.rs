@@ -477,6 +477,7 @@ impl ProviderAdapter for CodexAdapter {
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
             live_tool_approval: false,
+            auto_edit_tool_approval: false,
             interactive_question: false,
             subagents: true,
             fork_handoff: true,
@@ -1152,6 +1153,13 @@ fn append_codex_external_mcp_servers(
                 if *transport_kind != crate::providers::ExternalMcpHttpKind::StreamableHttp {
                     continue;
                 }
+                if let Err(reason) = crate::providers::check_mcp_user_header_names(headers.keys()) {
+                    eprintln!(
+                        "MCP server {} left out of the turn: {reason}",
+                        srv.install_id
+                    );
+                    continue;
+                }
                 let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
                 args.push("-c".to_string());
                 args.push(format!("mcp_servers.{server_name}.url={quoted_url}"));
@@ -1159,15 +1167,14 @@ fn append_codex_external_mcp_servers(
                 for (hk, hv) in headers {
                     let is_auth = hk.eq_ignore_ascii_case("authorization");
                     if is_auth
-                        && let Some(token) = hv
-                            .strip_prefix("Bearer ")
-                            .or_else(|| hv.strip_prefix("bearer "))
+                        && let Some((scheme, token)) = hv.trim().split_once(' ')
+                        && scheme.eq_ignore_ascii_case("bearer")
                     {
                         let env_var = format!(
                             "AFDESK_EXT_MCP_TOKEN_{idx}_{}",
                             sanitize_codex_env_suffix(server_name)
                         );
-                        env.insert(env_var.clone(), token.to_string());
+                        env.insert(env_var.clone(), token.trim().to_string());
                         args.push("-c".to_string());
                         args.push(format!(
                             "mcp_servers.{server_name}.bearer_token_env_var=\"{env_var}\""

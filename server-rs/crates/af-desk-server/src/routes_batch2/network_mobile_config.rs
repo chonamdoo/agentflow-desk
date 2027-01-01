@@ -3306,6 +3306,18 @@ async fn handle_mcp_marketplace(
                     ctx.skip_csp,
                 ));
             }
+            if let Err((code_num, code, msg)) =
+                crate::mcp_marketplace_runtime::check_oauth_is_only_authorization(&existing)
+            {
+                let status = StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                return Some(json_error_opts(
+                    status,
+                    code,
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             let persistence_mode = match body.get("rememberSecrets").and_then(Value::as_bool) {
                 Some(true) => crate::vault::PersistenceMode::Remember,
                 _ => crate::vault::PersistenceMode::MemoryOnly,

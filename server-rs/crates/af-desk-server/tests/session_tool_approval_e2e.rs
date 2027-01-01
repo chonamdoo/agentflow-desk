@@ -53,14 +53,14 @@ fn write_executable(path: &Path, script: &str) {
     fs::set_permissions(path, perms).expect("chmod");
 }
 
-async fn send_json(
+async fn send_json_with_headers(
     port: u16,
     method: &str,
     path: &str,
     host_header: Option<&str>,
     bearer: Option<&str>,
     body: Option<&Value>,
-) -> (StatusCode, Value) {
+) -> (StatusCode, http::HeaderMap, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect server");
@@ -87,6 +87,7 @@ async fn send_json(
     let req = builder.body(Full::new(payload)).expect("build request");
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let raw = resp
         .into_body()
         .collect()
@@ -94,6 +95,19 @@ async fn send_json(
         .expect("collect body")
         .to_bytes();
     let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, headers, parsed)
+}
+
+async fn send_json(
+    port: u16,
+    method: &str,
+    path: &str,
+    host_header: Option<&str>,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let (status, _, parsed) =
+        send_json_with_headers(port, method, path, host_header, bearer, body).await;
     (status, parsed)
 }
 
@@ -398,6 +412,16 @@ impl ApprovalFixture {
         provider: &str,
         project_id: Option<&str>,
     ) -> String {
+        self.create_session(provider, "supervised", project_id)
+            .await
+    }
+
+    async fn create_session(
+        &self,
+        provider: &str,
+        autonomy: &str,
+        project_id: Option<&str>,
+    ) -> String {
         let (st, created) = send_json(
             self.port,
             "POST",
@@ -407,9 +431,9 @@ impl ApprovalFixture {
             Some(&json!({
                 "provider": provider,
                 "role": "worker",
-                "autonomy": "supervised",
+                "autonomy": autonomy,
                 "cwd": self.workspace.to_str().unwrap(),
-                "title": format!("G1 supervised {provider}"),
+                "title": format!("G1 {autonomy} {provider}"),
                 "projectId": project_id,
             })),
         )
@@ -491,6 +515,26 @@ impl ApprovalFixture {
             );
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
+    }
+
+    async fn teammates(&self, session_id: &str) -> Vec<Value> {
+        let (st, snap) = send_json(
+            self.port,
+            "GET",
+            &format!("/api/sessions/{session_id}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "get session: {snap}");
+        snap["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| row["item"].clone())
+            .filter(|item| item["kind"] == "subagent")
+            .collect()
     }
 
     async fn finish(self) {
@@ -1600,6 +1644,146 @@ async fn agy_acp_stop_closes_every_waiting_approval_without_a_late_allow() {
     let _ = fs::remove_dir_all(&stage);
 }
 
+fn write_fake_grok_team_script(path: &Path) {
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def reply(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+def notify(method, update, meta=None):
+    params = {"sessionId": "lead", "update": update}
+    if meta:
+        params["_meta"] = meta
+    send({"jsonrpc": "2.0", "method": method, "params": params})
+
+def mate(event, **more):
+    notify("_x.ai/session_notification", {"sessionUpdate": event, "subagent_id": "mate-1",
+        "parent_session_id": "lead", "child_session_id": "mate-1",
+        "subagent_type": "explore", "description": "Check the build", **more})
+
+def say(text, prompt):
+    notify("session/update", {"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text}}, {"promptId": prompt})
+
+def ask(rid, requester, kind, title, raw, meta={}):
+    call = {"toolCallId": f"call-{rid}", "title": title, "kind": kind,
+        "_meta": {"x.ai/requestingSessionId": requester}}
+    if raw:
+        call["rawInput"] = raw
+    send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
+        "sessionId": "lead",
+        "toolCall": call,
+        "_meta": meta,
+        "options": [
+            {"optionId": "always", "kind": "allow_always"},
+            {"optionId": "once", "kind": "allow_once"},
+            {"optionId": "no", "kind": "reject_once"},
+        ],
+    }})
+    return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId", "closed")
+
+ON = [{"name": "plugin/desk-ask-first/", "matcher": matcher, "disabled": False}
+    for matcher in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$")]
+if "--no-memory" not in sys.argv:
+    sys.exit(0)
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        reply(rid, {"protocolVersion": 1})
+    elif method == "session/new":
+        reply(rid, {"sessionId": "lead"})
+    elif method == "_x.ai/hooks/list":
+        reply(rid, {"result": {"hooks": ON}})
+    elif method == "_x.ai/session/usage":
+        reply(rid, {"usage": {"inputTokens": 900, "outputTokens": 90}})
+    elif method == "session/prompt":
+        ask(300, "lead", "other", "Check the build", None, {"subagentInput": {"prompt": "Run make check"}})
+        mate("subagent_spawned")
+        edit = ask(301, "lead", "edit", "Edit `notes.txt`", {"file_path": "notes.txt"})
+        say("edit:" + edit, "first")
+        reply(rid, {"stopReason": "end_turn", "_meta": {"promptId": "first",
+            "usage": {"inputTokens": 100, "outputTokens": 10}}})
+        shell = ask(302, "mate-1", "execute", "Execute `make check`", {"command": "make check"})
+        follow_up = "subagent-completed-mate-1#1"
+        notify("session/update", {"sessionUpdate": "user_message_chunk",
+            "content": {"type": "text", "text": "<task>\ntask_id: mate-1\n"}}, {"promptId": follow_up})
+        mate("subagent_finished", status="completed", output="build checked")
+        say("teammate:" + shell, follow_up)
+        notify("_x.ai/session_notification", {"sessionUpdate": "turn_completed",
+            "prompt_id": follow_up, "stop_reason": "end_turn"})
+    elif method is not None and rid is not None:
+        reply(rid, {})
+"#;
+    write_executable(path, script);
+}
+
+#[tokio::test]
+async fn grok_asks_a_person_for_the_team_and_shows_the_teammate_to_the_end() {
+    let stage = temp_dir("grok-team-stage");
+    let fake_grok = stage.join("bin/grok");
+    write_fake_grok_team_script(&fake_grok);
+    let fx = ApprovalFixture::start("grok-team", fake_grok, None).await;
+
+    for (autonomy, edit_decision, shell_decision, said) in [
+        (
+            "supervised",
+            Some("deny"),
+            "approve",
+            ["edit:no", "teammate:once"],
+        ),
+        ("auto", None, "deny", ["edit:once", "teammate:no"]),
+    ] {
+        let sid = fx.create_session("grok", autonomy, None).await;
+        fx.send_message(&sid, "check the build with a teammate")
+            .await;
+        let card = fx.wait_pending_approval(&sid, "Check the build").await;
+        assert_eq!(card["toolInput"]["prompt"], "Run make check");
+        assert_eq!(
+            decide_card(&fx, &sid, &card, "approve").await.0,
+            StatusCode::OK
+        );
+        if let Some(decision) = edit_decision {
+            let card = fx.wait_pending_approval(&sid, "Edit `notes.txt`").await;
+            assert_eq!(card["provider"], "grok");
+            assert_eq!(
+                decide_card(&fx, &sid, &card, decision).await.0,
+                StatusCode::OK
+            );
+        }
+        let card = fx.wait_pending_approval(&sid, "Execute `make check`").await;
+        assert_eq!(card["riskLevel"], "high");
+        let board = fx.teammates(&sid).await;
+        assert_eq!(board.len(), 1, "{autonomy}: {board:?}");
+        assert_eq!(board[0]["status"], "in_progress", "{autonomy}: {board:?}");
+        assert_eq!(board[0]["description"], "Check the build");
+        assert_eq!(
+            decide_card(&fx, &sid, &card, shell_decision).await.0,
+            StatusCode::OK
+        );
+
+        let snap = fx.wait_turn_done(&sid).await;
+        assert_eq!(
+            snap["turns"][0]["status"], "completed",
+            "{autonomy}: {snap}"
+        );
+        for text in said {
+            assert!(snap["items"].to_string().contains(text), "{text}: {snap}");
+        }
+        let board = fx.teammates(&sid).await;
+        assert_eq!(board[0]["status"], "completed", "{autonomy}: {board:?}");
+        assert_eq!(board[0]["summary"], "build checked");
+    }
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
 #[tokio::test]
 async fn agy_acp_closes_the_card_when_the_cli_gives_up_while_the_turn_keeps_running() {
     let stage = temp_dir("agy-gave-up-stage");
@@ -1662,8 +1846,16 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     let bash_desktop_marker = markers.join("desktop_bash_approved.marker");
     let argv_log = stage.join("mobile_argv.json");
     let fake_secret = "ghp_fixture4951fixture4951fixture4951fix";
+    let fake_flag_secret = ["flag", "Val", "4963", "notReal", "99"].concat();
+    let fake_ya29 = format!("ya29.{}", "y1".repeat(8));
+    let fake_xapp = format!("xapp-{}", "x1".repeat(6));
+    let fake_lin = format!("lin_api_{}", "l1".repeat(8));
+    let fake_spaced_secret = format!("spaced {fake_xapp}");
+    let secret_tool_name = format!("Bash {fake_ya29}");
     let secret_input = json!({
-        "command": format!("TOKEN={fake_secret} deploy --key {TEST_TOKEN}; ./after.sh"),
+        "command": format!(
+            "TOKEN={fake_secret} API_KEY='{fake_spaced_secret}' deploy --token {fake_flag_secret} --key {TEST_TOKEN} -H 'Authorization: {fake_lin}'; ./after.sh"
+        ),
     });
     let fake_claude = stage.join("bin/claude");
 
@@ -1689,7 +1881,7 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
             },
             {
                 "request_id": "req-m-bash-2",
-                "tool_name": "Bash",
+                "tool_name": secret_tool_name,
                 "input": secret_input,
                 "marker_file": bash_desktop_marker.to_str().unwrap(),
             }
@@ -1838,21 +2030,29 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     .await;
     assert_eq!(st_m_deny, StatusCode::OK, "{m_deny_body}");
 
-    let bash2 = fx.wait_pending_approval(&sid, "Bash").await;
+    let bash2 = fx.wait_pending_approval(&sid, &secret_tool_name).await;
     assert!(
         !bash_denied_marker.exists(),
         "mobile-denied Bash must NOT execute"
     );
     let bash2_aid = bash2["approvalId"].as_str().unwrap();
     let bash2_hash = bash2["actionHash"].as_str().unwrap();
+    let secret_needles = [
+        fake_secret,
+        TEST_TOKEN,
+        fake_flag_secret.as_str(),
+        fake_ya29.as_str(),
+        fake_xapp.as_str(),
+        fake_lin.as_str(),
+    ];
     let holds_secret = |value: &Value| {
         let text = value.to_string();
-        text.contains(fake_secret) || text.contains(TEST_TOKEN)
+        secret_needles.iter().any(|secret| text.contains(secret))
     };
     let state = fx.server.state();
     let db = state.db.as_ref().unwrap();
     let recorded_secrets = || -> i64 {
-        [fake_secret, TEST_TOKEN]
+        secret_needles
             .iter()
             .map(|secret| -> i64 {
                 db.handle()
@@ -1861,7 +2061,9 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
                             "SELECT (SELECT COUNT(*) FROM session_tool_approvals \
                               WHERE session_id = ?1 AND instr(tool_name || tool_input_json, ?2) > 0) \
                              + (SELECT COUNT(*) FROM events \
-                              WHERE session_id = ?1 AND instr(payload, ?2) > 0)",
+                              WHERE session_id = ?1 AND instr(payload, ?2) > 0) \
+                             + (SELECT COUNT(*) FROM items \
+                              WHERE session_id = ?1 AND instr(data, ?2) > 0)",
                             [&sid, *secret],
                             |row| row.get(0),
                         )?)
@@ -1871,16 +2073,35 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
             .sum()
     };
     assert_eq!(recorded_secrets(), 0, "rows and events that hold a secret");
+    assert_eq!(bash2["toolName"], secret_tool_name);
     assert_eq!(bash2["toolInput"], secret_input);
     for (token, sees_original) in [(&mobile_std, true), (&mobile_ro, false)] {
         for path in [
             "/api/tool-approvals".to_string(),
             format!("/api/sessions/{sid}/tool-approvals?status=pending"),
         ] {
-            let (status, list) =
-                send_json(ingress_port, "GET", &path, Some(TS_HOST), Some(token), None).await;
+            let (status, headers, list) = send_json_with_headers(
+                ingress_port,
+                "GET",
+                &path,
+                Some(TS_HOST),
+                Some(token),
+                None,
+            )
+            .await;
             assert_eq!(status, StatusCode::OK, "{list}");
+            assert_eq!(
+                headers
+                    .get(http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{path} must send Cache-Control: no-store"
+            );
             assert_eq!(list["approvals"][0]["approvalId"], bash2_aid);
+            assert_eq!(
+                list["approvals"][0]["toolName"] == secret_tool_name,
+                sees_original
+            );
             assert_eq!(
                 list["approvals"][0]["toolInput"] == secret_input,
                 sees_original
