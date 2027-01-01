@@ -2676,7 +2676,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 | `providers[].capabilities` | `interactiveQuestion` | 불리언 | 실행 중 사용자에게 질문하고 답을 받는지 |
 | `providers[].capabilities` | `subagentStop` | 불리언 | 하위 에이전트 하나만 멈출 수 있는지. 설치된 CLI 판에 따라 실행 때 더 좁아질 수 있다 |
 | `providers[].capabilities` | `historyHide` | 불리언 | CLI가 가진 대화 기록을 숨길 수 있는지 |
-| `providers[].capabilities` | `hooks` | 불리언 | 훅 설정을 읽어 보여줄 수 있는지 |
+| `providers[].capabilities` | `hooks` | 불리언 | 훅 설정을 읽어 보여줄 수 있는지. 어댑터의 `HookSpec` 선언으로 모든 제공자를 순회해 각 제공자의 고유 훅 파일만 읽으며(`claude`: `.claude/settings.json`·`.claude/settings.local.json`, `codex`: `.codex/hooks.json`·`.codex/config.toml`, `agy`: `.gemini/config/hooks.json`, `grok`: `.grok/hooks/*.json`·`.grok/config.toml`), 호환 경로의 중복 항목은 복제하지 않고 `O_NOFOLLOW`·조상 심볼릭 링크 거부·단일 링크(`nlink == 1`)·비밀 마스킹을 적용한다 (`#5006`) |
 | `providers[].capabilities` | `skillSwitches` | 불리언 | 스킬을 하나씩 켜고 끌 수 있는지 |
 | `providers[].capabilities` | `mcpSse` | 불리언 | CLI가 SSE 방식 MCP 서버에 직접 연결하는지. CLI 자체 설정에 SSE를 쓸 수 있는지 고를 때 본다. 서버가 바꿔 주는 경우(§30.5)는 `false`다 |
 | `providers[].capabilities` | `mcpSseInstalls` | 불리언 | 마켓플레이스에 등록한 SSE 방식 MCP 서버를 턴에 붙일 수 있는지. 직접 연결과 서버가 바꿔 주는 경우(§30.5)가 `true`다 |

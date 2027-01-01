@@ -1452,6 +1452,25 @@ impl ProviderAdapter for ClaudeAdapter {
             subagent_format: super::SubagentFormat::MarkdownFrontmatter,
             override_store: Some(super::SkillOverrideStore::SettingsJson),
         },
+        hooks: super::HookSpec {
+            sources: &[
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::User,
+                    path: super::HookSourcePath::File(".claude/settings.json"),
+                    format: super::HookFormat::SettingsHooksJson,
+                },
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::Project,
+                    path: super::HookSourcePath::File(".claude/settings.json"),
+                    format: super::HookFormat::SettingsHooksJson,
+                },
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::Local,
+                    path: super::HookSourcePath::File(".claude/settings.local.json"),
+                    format: super::HookFormat::SettingsHooksJson,
+                },
+            ],
+        },
         unrecorded_worker: true,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,

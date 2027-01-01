@@ -575,7 +575,7 @@ impl ProviderAdapter for GrokAdapter {
             plan_mode: true,
             subagent_stop: false,
             history_hide: false,
-            hooks: false,
+            hooks: true,
             skill_switches: false,
             mcp_sse: super::McpSseSupport::Native,
             forbids_supervised_mutating_mcp: false,
@@ -603,6 +603,25 @@ impl ProviderAdapter for GrokAdapter {
             subagent_dir: None,
             subagent_format: super::SubagentFormat::None,
             override_store: None,
+        },
+        hooks: super::HookSpec {
+            sources: &[
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::User,
+                    path: super::HookSourcePath::JsonDir(".grok/hooks"),
+                    format: super::HookFormat::SettingsHooksJson,
+                },
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::User,
+                    path: super::HookSourcePath::File(".grok/config.toml"),
+                    format: super::HookFormat::ConfigToml,
+                },
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::Project,
+                    path: super::HookSourcePath::JsonDir(".grok/hooks"),
+                    format: super::HookFormat::SettingsHooksJson,
+                },
+            ],
         },
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {

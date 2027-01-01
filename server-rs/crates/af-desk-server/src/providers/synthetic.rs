@@ -244,6 +244,7 @@ impl ProviderAdapter for SyntheticAdapter {
             subagent_format: super::SubagentFormat::None,
             override_store: None,
         },
+        hooks: super::HookSpec::NONE,
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,

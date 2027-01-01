@@ -34,7 +34,10 @@ pub mod team_records;
 pub(crate) mod team_results;
 pub mod tool_calls;
 
-pub use feature_flags::{SkillOverrideStore, SkillSpec, SubagentFormat};
+pub use feature_flags::{
+    HookFormat, HookSourcePath, HookSourceScope, HookSourceSpec, HookSpec, SkillOverrideStore,
+    SkillSpec, SubagentFormat,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
@@ -1191,6 +1194,7 @@ pub struct ProviderDescriptor {
     pub unrecorded_worker: bool,
     pub cli_update: CliUpdateSpec,
     pub skills: SkillSpec,
+    pub hooks: HookSpec,
 }
 
 impl ProviderDescriptor {
@@ -2167,6 +2171,18 @@ const fn declares_one_login_rule(setup: &SetupSpec) -> bool {
     }
 }
 
+const fn has_guardable_hook_sources(descriptor: &ProviderDescriptor) -> bool {
+    let sources = descriptor.hooks.sources;
+    let mut index = 0;
+    while index < sources.len() {
+        if !is_guardable_login_dir(sources[index].path.rel_path()) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 const _: () = {
     let mut index = 0;
     while index < SupportedProvider::ALL.len() {
@@ -2181,6 +2197,10 @@ const _: () = {
         assert!(
             has_guardable_login_dirs(SupportedProvider::ALL[index].descriptor()),
             "login_store home_dirs must be lowercase dot paths without empty, `.` or `..` segments, and data_dirs must be single lowercase names"
+        );
+        assert!(
+            has_guardable_hook_sources(SupportedProvider::ALL[index].descriptor()),
+            "hook source paths must be lowercase dot paths without empty, `.` or `..` segments"
         );
         index += 1;
     }

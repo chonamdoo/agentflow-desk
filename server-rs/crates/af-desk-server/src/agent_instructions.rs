@@ -35,7 +35,10 @@ use crate::providers::feature_flags::{
     SHARED_PROJECT_SKILLS_DIR, capabilities_of, project_skill_dirs, reads_project_skill_dir,
     reads_user_skill_dir, user_skill_dirs,
 };
-use crate::providers::{SkillOverrideStore, SkillTransport, SupportedProvider};
+use crate::providers::{
+    HookFormat, HookSourcePath, HookSourceScope, HookSourceSpec, SkillOverrideStore,
+    SkillTransport, SupportedProvider,
+};
 
 /// Canonical filename for unified AgentFlow agent instructions.
 pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
@@ -6202,6 +6205,204 @@ pub fn discover_agent_config_files(
     })
 }
 
+const MAX_HOOK_DIR_ENTRIES: usize = 64;
+
+fn is_valid_hook_rel_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['/', '\\'])
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return false;
+    }
+    let mut has_segment = false;
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        has_segment = true;
+    }
+    has_segment && !af_protocol::policy::is_forbidden_provider_history_rel_path(trimmed)
+}
+
+fn read_hook_file_from_root(base_root: &Path, rel_path: &str) -> GuardedReadOutcome {
+    if !is_valid_hook_rel_path(rel_path) {
+        return GuardedReadOutcome::Rejected;
+    }
+    match read_pinned_config_file(base_root, rel_path, MAX_INSTRUCTIONS_BYTES) {
+        Ok(ConfigFileReadOutcome::Missing) => GuardedReadOutcome::NotFound,
+        Ok(ConfigFileReadOutcome::File(loaded)) => match String::from_utf8(loaded.bytes) {
+            Ok(text) => GuardedReadOutcome::Present(text),
+            Err(_) => GuardedReadOutcome::Rejected,
+        },
+        Err(_) => GuardedReadOutcome::Rejected,
+    }
+}
+
+enum HookDirListOutcome {
+    Entries {
+        entries: Vec<(String, bool)>,
+        truncated: bool,
+    },
+    NotFound,
+    Rejected,
+}
+
+fn list_hook_json_dir(base_root: &Path, rel_dir: &str) -> HookDirListOutcome {
+    if !is_valid_hook_rel_path(rel_dir) {
+        return HookDirListOutcome::Rejected;
+    }
+    let base_meta = match fs::symlink_metadata(base_root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return HookDirListOutcome::NotFound,
+        Err(_) => return HookDirListOutcome::Rejected,
+    };
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return HookDirListOutcome::Rejected;
+    }
+    let canonical_base = match fs::canonicalize(base_root) {
+        Ok(path) => path,
+        Err(err) if err.kind() == ErrorKind::NotFound => return HookDirListOutcome::NotFound,
+        Err(_) => return HookDirListOutcome::Rejected,
+    };
+    let (mut dir_handle, _) = match PinnedDirHandle::open_trusted_root(&canonical_base) {
+        Ok(opened) => opened,
+        Err(af_skill_bundle::SkillBundleError::Io(err)) if err.kind() == ErrorKind::NotFound => {
+            return HookDirListOutcome::NotFound;
+        }
+        Err(_) => return HookDirListOutcome::Rejected,
+    };
+    let Ok(root_id) = dir_handle.identity() else {
+        return HookDirListOutcome::Rejected;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if root_id.dev != base_meta.dev() || root_id.ino != base_meta.ino() {
+            return HookDirListOutcome::Rejected;
+        }
+    }
+    for segment in rel_dir.split('/') {
+        dir_handle = match dir_handle.open_child_dir_no_follow(segment) {
+            Ok(next) => next,
+            Err(af_skill_bundle::SkillBundleError::Io(err))
+                if err.kind() == ErrorKind::NotFound =>
+            {
+                return HookDirListOutcome::NotFound;
+            }
+            Err(_) => return HookDirListOutcome::Rejected,
+        };
+    }
+    let Ok((raw_entries, truncated)) = dir_handle.read_dir_entries_no_follow(MAX_HOOK_DIR_ENTRIES)
+    else {
+        return HookDirListOutcome::Rejected;
+    };
+    let Ok(recheck_meta) = fs::symlink_metadata(base_root) else {
+        return HookDirListOutcome::Rejected;
+    };
+    if recheck_meta.file_type().is_symlink() || !recheck_meta.is_dir() {
+        return HookDirListOutcome::Rejected;
+    }
+    let entries = raw_entries
+        .into_iter()
+        .filter(|entry| entry.name.ends_with(".json"))
+        .map(|entry| {
+            let is_regular = entry.kind == af_skill_bundle::fs_no_follow::DirEntryKind::RegularFile;
+            (entry.name, is_regular)
+        })
+        .collect();
+    HookDirListOutcome::Entries { entries, truncated }
+}
+
+fn redact_hook_handler_value(value: Value, key_hint: Option<&str>) -> Value {
+    match value {
+        Value::String(s) => {
+            if key_hint == Some("url") {
+                Value::String(af_redact::redact_sensitive_text_untruncated(
+                    &af_redact::redact_url_value(&s),
+                ))
+            } else {
+                Value::String(af_redact::redact_sensitive_text_untruncated(&s))
+            }
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k == "headers" {
+                    let headers = match v {
+                        Value::Object(hmap) => Value::Object(
+                            hmap.into_iter()
+                                .map(|(hk, hv)| {
+                                    let rv = match hv {
+                                        Value::String(hs) => {
+                                            if af_redact::is_sensitive_header_name(&hk) {
+                                                Value::String(af_redact::redacted_marker(&hs))
+                                            } else {
+                                                Value::String(
+                                                    af_redact::redact_sensitive_text_untruncated(
+                                                        &hs,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        other => redact_hook_handler_value(other, Some(&hk)),
+                                    };
+                                    (hk, rv)
+                                })
+                                .collect(),
+                        ),
+                        other => redact_hook_handler_value(other, Some(&k)),
+                    };
+                    out.insert(k, headers);
+                } else if k == "env" {
+                    let env = match v {
+                        Value::Object(emap) => Value::Object(
+                            emap.into_iter()
+                                .map(|(ek, ev)| {
+                                    let rv = match ev {
+                                        Value::String(es) => {
+                                            if af_redact::is_sensitive_json_key(&ek) {
+                                                Value::String(af_redact::redacted_marker(&es))
+                                            } else {
+                                                Value::String(
+                                                    af_redact::redact_sensitive_text_untruncated(
+                                                        &es,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        other => redact_hook_handler_value(other, Some(&ek)),
+                                    };
+                                    (ek, rv)
+                                })
+                                .collect(),
+                        ),
+                        other => redact_hook_handler_value(other, Some(&k)),
+                    };
+                    out.insert(k, env);
+                } else if af_redact::is_sensitive_json_key(&k) {
+                    let raw_str = match &v {
+                        Value::String(s) => s.as_str(),
+                        _ => "",
+                    };
+                    out.insert(k, Value::String(af_redact::redacted_marker(raw_str)));
+                } else {
+                    out.insert(k.clone(), redact_hook_handler_value(v, Some(&k)));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_hook_handler_value(item, key_hint))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn normalize_hook_handler(raw: &Value) -> Value {
     if let Some(obj) = raw.as_object() {
         let mut out = obj.clone();
@@ -6212,16 +6413,137 @@ fn normalize_hook_handler(raw: &Value) -> Value {
         if !has_type {
             out.insert("type".to_string(), Value::String("command".to_string()));
         }
-        Value::Object(out)
+        redact_hook_handler_value(Value::Object(out), None)
     } else {
         json!({ "type": "command" })
     }
 }
 
+fn toml_value_to_json(value: &toml_edit::Value) -> Value {
+    match value {
+        toml_edit::Value::String(s) => Value::String(s.value().clone()),
+        toml_edit::Value::Integer(i) => Value::Number((*i.value()).into()),
+        toml_edit::Value::Float(f) => serde_json::Number::from_f64(*f.value())
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        toml_edit::Value::Boolean(b) => Value::Bool(*b.value()),
+        toml_edit::Value::Datetime(dt) => Value::String(dt.value().to_string()),
+        toml_edit::Value::Array(arr) => Value::Array(arr.iter().map(toml_value_to_json).collect()),
+        toml_edit::Value::InlineTable(tbl) => Value::Object(
+            tbl.iter()
+                .map(|(k, v)| (k.to_string(), toml_value_to_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn toml_table_like_to_json(table: &dyn toml_edit::TableLike) -> Value {
+    let mut map = serde_json::Map::new();
+    for (key, item) in table.iter() {
+        if let Some(val) = item.as_value() {
+            map.insert(key.to_string(), toml_value_to_json(val));
+        } else if let Some(sub) = item.as_table_like() {
+            map.insert(key.to_string(), toml_table_like_to_json(sub));
+        } else if let Some(arr) = item.as_array_of_tables() {
+            map.insert(
+                key.to_string(),
+                Value::Array(arr.iter().map(|t| toml_table_like_to_json(t)).collect()),
+            );
+        }
+    }
+    Value::Object(map)
+}
+
+fn parse_hooks_document(
+    raw: &str,
+    format: HookFormat,
+    path: &Path,
+) -> Result<(Option<bool>, serde_json::Map<String, Value>), String> {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
+    if trimmed.is_empty() {
+        return Ok((None, serde_json::Map::new()));
+    }
+    match format {
+        HookFormat::SettingsHooksJson => {
+            let root = match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => return Err(format!("Expected JSON object in {}", path.display())),
+                Err(err) => return Err(format!("Invalid JSON in {}: {err}", path.display())),
+            };
+            let explicit_disable = root.get("disableAllHooks").and_then(Value::as_bool);
+            let hooks_map = root
+                .get("hooks")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            Ok((explicit_disable, hooks_map))
+        }
+        HookFormat::NamedEventGroupsJson => {
+            let root = match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => return Err(format!("Expected JSON object in {}", path.display())),
+                Err(err) => return Err(format!("Invalid JSON in {}: {err}", path.display())),
+            };
+            let explicit_disable = root.get("disableAllHooks").and_then(Value::as_bool);
+            let mut merged: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let mut groups: Vec<(&String, &Value)> = root
+                .iter()
+                .filter(|(k, _)| k.as_str() != "disableAllHooks")
+                .collect();
+            groups.sort_by(|a, b| a.0.cmp(b.0));
+            for (_, group_val) in groups {
+                let Some(event_map) = group_val.as_object() else {
+                    continue;
+                };
+                for (event, entries) in event_map {
+                    let Some(arr) = entries.as_array() else {
+                        continue;
+                    };
+                    merged
+                        .entry(event.clone())
+                        .or_default()
+                        .extend(arr.iter().cloned());
+                }
+            }
+            let hooks_map = merged
+                .into_iter()
+                .map(|(event, entries)| (event, Value::Array(entries)))
+                .collect();
+            Ok((explicit_disable, hooks_map))
+        }
+        HookFormat::ConfigToml => {
+            let doc = trimmed
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|err| format!("Invalid TOML in {}: {err}", path.display()))?;
+            let explicit_disable = doc
+                .get("disableAllHooks")
+                .or_else(|| doc.get("disable_all_hooks"))
+                .and_then(|item| item.as_bool());
+            let mut hooks_map = serde_json::Map::new();
+            if let Some(table) = doc.get("hooks").and_then(|item| item.as_table_like()) {
+                for (event, item) in table.iter() {
+                    if let Some(arr) = item.as_array_of_tables() {
+                        let groups = arr
+                            .iter()
+                            .map(|t| toml_table_like_to_json(t))
+                            .collect::<Vec<_>>();
+                        hooks_map.insert(event.to_string(), Value::Array(groups));
+                    } else if let Some(arr) = item.as_array() {
+                        let groups = arr.iter().map(toml_value_to_json).collect::<Vec<_>>();
+                        hooks_map.insert(event.to_string(), Value::Array(groups));
+                    }
+                }
+            }
+            Ok((explicit_disable, hooks_map))
+        }
+    }
+}
+
 struct HooksFile<'a> {
-    provider: &'a str,
-    path: &'a Path,
-    guard_dir: &'a Path,
+    provider: &'static str,
+    base_root: &'a Path,
+    rel_path: &'a str,
+    format: HookFormat,
     scope: &'a str,
     project_id: Option<&'a str>,
 }
@@ -6230,17 +6552,19 @@ fn push_hooks_source_and_entries(
     file: HooksFile<'_>,
     sources: &mut Vec<Value>,
     hooks: &mut Vec<Value>,
-    disabled_by: &mut Option<String>,
+    disabled_by_provider: &mut BTreeMap<&'static str, String>,
 ) {
     let HooksFile {
         provider,
-        path,
-        guard_dir,
+        base_root,
+        rel_path,
+        format,
         scope,
         project_id,
     } = file;
+    let path = base_root.join(rel_path);
     let file_str = path.display().to_string();
-    let raw = match read_regular_utf8_guarded_outcome(path, Some(guard_dir)) {
+    let raw = match read_hook_file_from_root(base_root, rel_path) {
         GuardedReadOutcome::Present(text) => text,
         GuardedReadOutcome::NotFound => {
             sources.push(json!({
@@ -6267,9 +6591,9 @@ fn push_hooks_source_and_entries(
         }
     };
 
-    let root = match serde_json::from_str::<Value>(&raw) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => {
+    let (explicit_disable, hooks_map) = match parse_hooks_document(&raw, format, &path) {
+        Ok(parsed) => parsed,
+        Err(error) => {
             sources.push(json!({
                 "provider": provider,
                 "scope": scope,
@@ -6277,29 +6601,16 @@ fn push_hooks_source_and_entries(
                 "file": file_str,
                 "exists": true,
                 "disableAllHooks": false,
-                "error": format!("Expected JSON object in {}", path.display()),
-            }));
-            return;
-        }
-        Err(err) => {
-            sources.push(json!({
-                "provider": provider,
-                "scope": scope,
-                "projectId": project_id,
-                "file": file_str,
-                "exists": true,
-                "disableAllHooks": false,
-                "error": format!("Invalid JSON in {}: {err}", path.display()),
+                "error": error,
             }));
             return;
         }
     };
 
-    let explicit_disable = root.get("disableAllHooks").and_then(Value::as_bool);
     if explicit_disable == Some(true) {
-        *disabled_by = Some(file_str.clone());
+        disabled_by_provider.insert(provider, file_str.clone());
     } else if explicit_disable == Some(false) {
-        *disabled_by = None;
+        disabled_by_provider.remove(provider);
     }
 
     sources.push(json!({
@@ -6311,9 +6622,6 @@ fn push_hooks_source_and_entries(
         "disableAllHooks": explicit_disable == Some(true),
     }));
 
-    let Some(Value::Object(hooks_map)) = root.get("hooks") else {
-        return;
-    };
     let mut events: Vec<(&String, &Value)> = hooks_map.iter().collect();
     events.sort_by(|a, b| a.0.cmp(b.0));
     for (event, entries) in events {
@@ -6370,6 +6678,166 @@ fn push_hooks_source_and_entries(
     }
 }
 
+fn collect_provider_hook_source(
+    provider: &'static str,
+    spec: &HookSourceSpec,
+    base_root: &Path,
+    project_id: Option<&str>,
+    sources: &mut Vec<Value>,
+    hooks: &mut Vec<Value>,
+    disabled_by_provider: &mut BTreeMap<&'static str, String>,
+) {
+    let scope = spec.scope.as_str();
+    match spec.path {
+        HookSourcePath::File(rel_path) => {
+            push_hooks_source_and_entries(
+                HooksFile {
+                    provider,
+                    base_root,
+                    rel_path,
+                    format: spec.format,
+                    scope,
+                    project_id,
+                },
+                sources,
+                hooks,
+                disabled_by_provider,
+            );
+        }
+        HookSourcePath::JsonDir(rel_dir) => {
+            let dir_display = base_root.join(rel_dir);
+            let pattern_label = format!("{}/*.json", dir_display.display());
+            match list_hook_json_dir(base_root, rel_dir) {
+                HookDirListOutcome::NotFound => {
+                    sources.push(json!({
+                        "provider": provider,
+                        "scope": scope,
+                        "projectId": project_id,
+                        "file": pattern_label,
+                        "exists": false,
+                        "disableAllHooks": false,
+                    }));
+                }
+                HookDirListOutcome::Rejected => {
+                    sources.push(json!({
+                        "provider": provider,
+                        "scope": scope,
+                        "projectId": project_id,
+                        "file": pattern_label,
+                        "exists": dir_display.exists(),
+                        "disableAllHooks": false,
+                        "error": format!("Cannot read {} (symlink or file limit rejected)", dir_display.display()),
+                    }));
+                }
+                HookDirListOutcome::Entries { entries, truncated } => {
+                    if entries.is_empty() && !truncated {
+                        sources.push(json!({
+                            "provider": provider,
+                            "scope": scope,
+                            "projectId": project_id,
+                            "file": pattern_label,
+                            "exists": true,
+                            "disableAllHooks": false,
+                        }));
+                    }
+                    for (name, is_regular) in entries {
+                        let rel_file = format!("{rel_dir}/{name}");
+                        if !is_regular {
+                            let file_str = base_root.join(&rel_file).display().to_string();
+                            sources.push(json!({
+                                "provider": provider,
+                                "scope": scope,
+                                "projectId": project_id,
+                                "file": file_str,
+                                "exists": true,
+                                "disableAllHooks": false,
+                                "error": format!("Cannot read {} (symlink or file limit rejected)", file_str),
+                            }));
+                            continue;
+                        }
+                        push_hooks_source_and_entries(
+                            HooksFile {
+                                provider,
+                                base_root,
+                                rel_path: &rel_file,
+                                format: spec.format,
+                                scope,
+                                project_id,
+                            },
+                            sources,
+                            hooks,
+                            disabled_by_provider,
+                        );
+                    }
+                    if truncated {
+                        sources.push(json!({
+                            "provider": provider,
+                            "scope": scope,
+                            "projectId": project_id,
+                            "file": pattern_label,
+                            "exists": true,
+                            "disableAllHooks": false,
+                            "error": format!("Hook directory {} exceeds {MAX_HOOK_DIR_ENTRIES} entries", dir_display.display()),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn discover_hooks_with_sources_for(
+    home: &Path,
+    project_dir: Option<&Path>,
+    local_project_dir: Option<&Path>,
+    project_id: Option<&str>,
+    only_provider: Option<&str>,
+) -> Value {
+    let mut sources = Vec::new();
+    let mut hooks = Vec::new();
+    let mut disabled_by_provider: BTreeMap<&'static str, String> = BTreeMap::new();
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+
+    for provider in SupportedProvider::ALL {
+        let descriptor = provider.descriptor();
+        if !descriptor.capabilities.hooks || descriptor.hooks.sources.is_empty() {
+            continue;
+        }
+        if only_provider.is_some_and(|filter| filter != descriptor.id) {
+            continue;
+        }
+        for spec in descriptor.hooks.sources {
+            let (base_root, scope_pid) = match spec.scope {
+                HookSourceScope::User => (home, None),
+                HookSourceScope::Project => match project_dir {
+                    Some(dir) => (dir, clean_pid),
+                    None => continue,
+                },
+                HookSourceScope::Local => match local_project_dir.or(project_dir) {
+                    Some(dir) => (dir, clean_pid),
+                    None => continue,
+                },
+            };
+            collect_provider_hook_source(
+                descriptor.id,
+                spec,
+                base_root,
+                scope_pid,
+                &mut sources,
+                &mut hooks,
+                &mut disabled_by_provider,
+            );
+        }
+    }
+
+    let disabled_by = disabled_by_provider.into_values().next();
+    json!({
+        "sources": sources,
+        "hooks": hooks,
+        "disabledBy": disabled_by,
+    })
+}
+
 /// Discovers read-only hooks and their source settings metadata (`sources`, `hooks`, `disabledBy`).
 pub fn discover_hooks_with_sources(
     home: &Path,
@@ -6377,71 +6845,7 @@ pub fn discover_hooks_with_sources(
     local_project_dir: Option<&Path>,
     project_id: Option<&str>,
 ) -> Value {
-    let mut sources = Vec::new();
-    let mut hooks = Vec::new();
-    let mut disabled_by: Option<String> = None;
-    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
-
-    let Some(hooks_provider) = SupportedProvider::ALL
-        .into_iter()
-        .find(|p| p.descriptor().capabilities.hooks)
-        .map(SupportedProvider::id)
-    else {
-        return json!({
-            "sources": sources,
-            "hooks": hooks,
-            "disabledBy": disabled_by,
-        });
-    };
-
-    let user_claude = home.join(".claude");
-    push_hooks_source_and_entries(
-        HooksFile {
-            provider: hooks_provider,
-            path: &user_claude.join("settings.json"),
-            guard_dir: &user_claude,
-            scope: "user",
-            project_id: None,
-        },
-        &mut sources,
-        &mut hooks,
-        &mut disabled_by,
-    );
-    if let Some(proj_dir) = project_dir {
-        let proj_claude = proj_dir.join(".claude");
-        push_hooks_source_and_entries(
-            HooksFile {
-                provider: hooks_provider,
-                path: &proj_claude.join("settings.json"),
-                guard_dir: &proj_claude,
-                scope: "project",
-                project_id: clean_pid,
-            },
-            &mut sources,
-            &mut hooks,
-            &mut disabled_by,
-        );
-    }
-    if let Some(local_dir) = local_project_dir.or(project_dir) {
-        let local_claude = local_dir.join(".claude");
-        push_hooks_source_and_entries(
-            HooksFile {
-                provider: hooks_provider,
-                path: &local_claude.join("settings.local.json"),
-                guard_dir: &local_claude,
-                scope: "local",
-                project_id: clean_pid,
-            },
-            &mut sources,
-            &mut hooks,
-            &mut disabled_by,
-        );
-    }
-    json!({
-        "sources": sources,
-        "hooks": hooks,
-        "disabledBy": disabled_by,
-    })
+    discover_hooks_with_sources_for(home, project_dir, local_project_dir, project_id, None)
 }
 
 fn read_claude_skill_override(
@@ -7083,7 +7487,13 @@ pub fn discover_loaded_session_config_with_context(
         .collect();
 
     let hooks = if capabilities_of(&norm_provider).is_some_and(|capabilities| capabilities.hooks) {
-        discover_hooks_with_sources(home, hooks_project_dir, project_dir, clean_pid)
+        discover_hooks_with_sources_for(
+            home,
+            hooks_project_dir,
+            project_dir,
+            clean_pid,
+            Some(&norm_provider),
+        )
     } else {
         Value::Null
     };

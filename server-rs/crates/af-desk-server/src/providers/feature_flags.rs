@@ -20,6 +20,65 @@ impl SubagentFormat {
     }
 }
 
+/// Native format of a provider's hook definition file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookFormat {
+    SettingsHooksJson,
+    NamedEventGroupsJson,
+    ConfigToml,
+}
+
+/// Scope of a provider hook source relative to the user home or project root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookSourceScope {
+    User,
+    Project,
+    Local,
+}
+
+impl HookSourceScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Project => "project",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// Relative path of a single hook definition file or a directory of `.json` hook files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookSourcePath {
+    File(&'static str),
+    JsonDir(&'static str),
+}
+
+impl HookSourcePath {
+    pub const fn rel_path(self) -> &'static str {
+        match self {
+            Self::File(path) | Self::JsonDir(path) => path,
+        }
+    }
+}
+
+/// One hook source declared by a provider adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookSourceSpec {
+    pub scope: HookSourceScope,
+    pub path: HookSourcePath,
+    pub format: HookFormat,
+}
+
+/// Hook sources a provider reads from disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookSpec {
+    pub sources: &'static [HookSourceSpec],
+}
+
+impl HookSpec {
+    pub const NONE: Self = Self { sources: &[] };
+}
+
 /// Where a provider records that the user switched one of its skills off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillOverrideStore {
@@ -202,11 +261,17 @@ mod tests {
                 "{}",
                 provider.id()
             );
-            if capabilities.subagent_stop || capabilities.hooks {
+            assert_eq!(
+                !descriptor.hooks.sources.is_empty(),
+                capabilities.hooks,
+                "{}",
+                provider.id()
+            );
+            if capabilities.subagent_stop {
                 assert_eq!(
                     provider.stream_dialect(),
                     Some(StreamDialect::ClaudeStreamJson),
-                    "{} needs its own subagent stop or hook reader",
+                    "{} needs its own subagent stop reader",
                     provider.id()
                 );
             }
