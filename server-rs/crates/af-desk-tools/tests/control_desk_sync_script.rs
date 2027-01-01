@@ -130,6 +130,8 @@ fn render(dynamic_id: &'static str) {
     context_menu_item_styled("wrapper-item-id", "menu-item-label", None, true, false, palette, cb);
     composer_chrome_with_height("wrapper-height-id", parts, false, palette);
     render_page_button("wrapper-page-id", button, palette, cb);
+    crate::ui_components::render_modal_close_button("wrapper-close-id", "close-label", palette, cb);
+    render_modal_close_button(id, "close-second-id", palette, cb);
     render_page_button(dynamic_id, text_button("ignored-button-label"), palette, cb);
     other_context_menu_container("wrong-context-menu-id", palette);
     secondary_btn(palette, "wrapper-secondary-btn-id", "secondary-label", false, cb);
@@ -152,11 +154,12 @@ mod tests {
     fn t() {
         nara_header_tab("cfg-test-only-id", "ignored", true, palette);
         small_btn(palette, "cfg-test-small-btn", "ignored", cb);
+        render_modal_close_button("test-close-id", "close", palette, cb);
     }
 }
 "#;
 
-const GPUI_VALID_IDS: [&str; 18] = [
+const GPUI_VALID_IDS: [&str; 19] = [
     "direct-gpui-id",
     "wrapper-tab-id",
     "wrapper-field-id",
@@ -168,6 +171,7 @@ const GPUI_VALID_IDS: [&str; 18] = [
     "wrapper-item-id",
     "wrapper-height-id",
     "wrapper-page-id",
+    "wrapper-close-id",
     "wrapper-secondary-btn-id",
     "wrapper-small-btn-id",
     "wrapper-composer-id",
@@ -177,8 +181,11 @@ const GPUI_VALID_IDS: [&str; 18] = [
     "pane-chat-direct-id",
 ];
 
-const GPUI_IGNORED_IDS: [&str; 24] = [
+const GPUI_IGNORED_IDS: [&str; 27] = [
     "second-arg-label",
+    "close-label",
+    "close-second-id",
+    "test-close-id",
     "dynamic-second-arg",
     "wrong-prefix-id",
     "wrong-suffix-id",
@@ -306,6 +313,22 @@ fn accepts_gpui_wrapper_ids_and_matches_rust_collector() {
         .collect();
     assert_eq!(script_ignored, expected);
     assert_eq!(rust_ignored, expected);
+
+    let (missing, _) = gpui_violations(
+        r##"
+#[cfg(test)]
+fn example() { render_modal_close_button("test-fn-close", "x", palette, cb); }
+const EXAMPLE: &str = r#"render_modal_close_button("raw-close", "x", palette, cb)"#;
+"##,
+        &["test-fn-close", "raw-close"],
+    );
+    assert_eq!(
+        missing,
+        [
+            "cited selector gpui-id:test-fn-close not found in repository sources",
+            "cited selector gpui-id:raw-close not found in repository sources",
+        ]
+    );
 }
 
 #[test]

@@ -37,7 +37,6 @@ GPUI_ID_WRAPPERS = (
     "context_menu_scroll_container",
     "context_menu_item_styled",
     "render_page_button",
-    "render_modal_close_button",
 )
 GPUI_SECOND_ARG_ID_WRAPPERS = (
     "secondary_btn",
@@ -577,6 +576,46 @@ def extract_second_quoted_arg_after_ident(text: str, fn_name: str, allowed: set)
     return out
 
 
+def modal_close_ids(src: str) -> set:
+    if "render_modal_close_button" not in src:
+        return set()
+    tokens = re.compile(
+        r'(?P<test>#\s*\[\s*(?:test|cfg\s*\(\s*test\s*\))\s*\])'
+        r'|//[^\n]*|/\*|(?:[bc]?r)(?P<hash>#{0,255})".*?"(?P=hash)'
+        r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\''
+        r'|(?P<call>\brender_modal_close_button\s*\(\s*"(?P<id>[A-Za-z0-9_.:-]+)"\s*,)'
+        r'|[{};]',
+        re.DOTALL,
+    )
+    ids = set()
+    test_depth = None
+    pos = 0
+    while token := tokens.search(src, pos):
+        pos = token.end()
+        if token[0] == "/*":
+            depth = 1
+            for mark in re.compile(r'/\*|\*/').finditer(src, pos):
+                depth += 1 if mark[0] == "/*" else -1
+                if not depth:
+                    pos = mark.end()
+                    break
+            if depth:
+                break
+            continue
+        if test_depth is not None:
+            if token[0] == "{":
+                test_depth += 1
+            elif token[0] == "}":
+                test_depth = test_depth - 1 if test_depth > 1 else None
+            elif token[0] == ";" and test_depth == 0:
+                test_depth = None
+        elif token["test"]:
+            test_depth = 0
+        elif token["call"]:
+            ids.add(token["id"])
+    return ids
+
+
 def collect_gpui_ids(root: Path) -> set:
     crates_root = root / "experiments/desk-gpui/crates"
     found = set()
@@ -586,7 +625,9 @@ def collect_gpui_ids(root: Path) -> set:
             rel = p.relative_to(base).as_posix()
             if is_rust_test_file(rel):
                 continue
-            prod = strip_rust_cfg_test(p.read_text(encoding="utf-8", errors="replace"))
+            source = p.read_text(encoding="utf-8", errors="replace")
+            found.update(modal_close_ids(source))
+            prod = strip_rust_cfg_test(source)
             found.update(extract_quoted_after(prod, ".id(", False, ")", False, SELECTOR_CH))
             for wrapper in GPUI_ID_WRAPPERS:
                 found.update(extract_first_quoted_arg(prod, wrapper, SELECTOR_CH))
