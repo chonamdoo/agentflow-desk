@@ -1,0 +1,4 @@
+```
+dependency-rule: fail
+```
+verdict: approve

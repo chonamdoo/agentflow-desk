@@ -1,7 +1,7 @@
 # ADR-0027: Desk 서버 기능 표지(`capabilities`)와 라우팅 전 거절 관문
 
 - **상태**: 채택 (Accepted)
-- **날짜**: 2026-12-05 (2026-12-06 K14 개정, 2026-12-22 `agy` 행 현행 정리)
+- **날짜**: 2026-12-05 (2026-12-06 K14 개정, 2026-12-22 `agy` 행 현행 정리, 2027-01-01 상태 현행 정리)
 - **적용 범위**: `server-rs/crates/af-desk-server`, `app/packages/contracts`, 웹·GPUI·iOS·Android 클라이언트
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0005`](0005-unified-product-ia-conversational-bots-and-invisible-core.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0028`](0028-agy-first-class-provider-and-terms-boundary.md)
 - **계약**: `design/SPEC/CONTRACTS.md` §28
@@ -42,18 +42,18 @@ TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를
 
 ### 2.4 초기 표
 
-설계 §2.5를 따른다. 예외와 보충은 다음과 같다.
+설계 §2.5를 따른다. 예외와 보충은 다음과 같다. 지금 행과 상태의 정본은 `capability/*.rs`와 `CONTRACTS.md` §28이다.
 
 - `bots.computer_control`의 범위는 설계 §2.5와 다르다. 막는 경로는 `POST /api/bots/*/computer/action`, `POST /api/computer/permissions/open`, `POST /api/computer/permissions/reset` 셋이다. 권한 초기화는 지원하지 않는 플랫폼에서 일하지 않고 200을 돌려주므로 막는다(`computer_use/helper_client.rs` `reset_tcc_permissions`). 상태 조회, 스트림, 정지, 넘겨받기는 도우미가 없어도 열어 둔다. 정지와 넘겨받기는 사람이 제어를 되찾는 안전 경로이고, 상태와 스트림은 `helperAvailable`을 있는 그대로 알린다. 상태 값은 macOS가 아니면 `unsupported_platform`, 도우미 실행 파일이 없으면 `missing_dependency`, 있으면 `available`이다.
-- 설계 §1.4의 가짜 응답 경로는 이름을 새로 붙여 `not_built`로 넣었다: `images.connection_test`, `automations.import`, `automations.starter`, `automations.templates`, `automations.upcoming`, `automations.power_gate`, `agent_config.diff`, `mcp_marketplace.preview`, `setup.claude_sdk`, `providers.history`, `studios.backup_verify`, `studios.bot_command`, `bots.onboarding`.
-- 설계 이후 찾은 가짜 응답 경로를 더 넣었다. `mcp_marketplace.install_test`(`POST /api/mcp-marketplace/installs/**/test`)는 `not_built`다. `POST /api/bots/workspace/scan`과 `/api/bots/media-slots`는 핸들러가 지워져 404이므로 행을 두지 않는다(설계 F2).
+- 설계 §1.4의 가짜 응답 경로는 이름을 새로 붙여 처음에 `not_built`로 넣었다. 지금은 모두 구현해 `available`이고, `automations.power_gate`만 macOS가 아니면 `unsupported_platform`이다. 지금 `not_built` 행은 없다. 대상은 다음과 같다: `images.connection_test`, `automations.import`, `automations.starter`, `automations.templates`, `automations.upcoming`, `automations.power_gate`, `agent_config.diff`, `mcp_marketplace.preview`, `setup.claude_sdk`, `providers.history`, `studios.backup_verify`, `studios.bot_command`, `bots.onboarding`.
+- 설계 이후 찾은 가짜 응답 경로를 더 넣었다. `mcp_marketplace.install_test`(`POST /api/mcp-marketplace/installs/**/test`)는 구현 뒤 `available`이 됐다. `POST /api/bots/workspace/scan`과 `/api/bots/media-slots`는 핸들러가 지워져 404이므로 행을 두지 않는다(설계 F2).
 - `images.remote_fetch`는 `available`이다. 원격 이미지 가져오기는 설계 P3에서 구현했다. 그래서 관문은 `POST /api/remote-image`와 `GET /api/remote-image/*`를 더는 막지 않는다. 행의 `routes`는 비어 있다. 행은 지우지 않는다. 클라이언트가 id 없는 표지를 `not_built`로 보고 닫기 때문이다(§3).
 - `af.gc_run`(`POST /api/af/gc`)의 상태는 `af_gc_run_state`가 코어의 `af gc --run` 지원을 살펴 정한다(`#2726`). 지원하지 않으면 `missing_dependency`(503)다. 살핀 값이 비어 있거나 낡았을 수 있어 `server.rs`가 누른 순간 관문 앞에서 코어를 한 번 살핀다. 살피기 자체가 실패해도 `503 capability_unavailable`(`missing_dependency`)이고 `af gc`를 부르지 않는다. 프로젝트 kit의 `afdesk/11`과 그 프로젝트가 쓰는 `af`는 표가 볼 수 없으므로 `features/af_cli/gc.rs`가 한 번 더 본다. `features/af_cli/cli.rs`에는 따로 거절하는 분기를 두지 않는다.
-- `providers.anthropic_messages`, `providers.openai_responses`, `providers.google_generate_content`는 `disabled`다(`#2358`). 키를 저장해도 모델 호출은 허용되지 않으며, `CONTRACTS.md` §26.6·§30과 `ADR-0013` §2.4 조건을 충족하기 전까지 닫아 둔다.
+- `providers.anthropic_messages`, `providers.openai_responses`, `providers.google_generate_content`는 상태 함수가 정한다(`#2421`). 런타임마다 전송, 단가, 운영 승인이 모두 있어야 하고 하나라도 없으면 `disabled`다. 스키마, 기동 정산, 보관함이 준비되지 않으면 `missing_dependency`다. 키를 저장한 것만으로는 열리지 않는다(`CONTRACTS.md` §26.6·§30, `ADR-0013` §2.4).
 - `app.self_update`는 `disabled`로 유지한다(`#2358`). `CONTRACTS.md` §38의 업데이트·복구 조건이 검증되기 전까지는 수동 외부 배포만 허용한다.
-- 막지 않는 경로: `POST`/`DELETE /api/mobile/push-token`은 이미 `mobile.push`(`not_built`)가 막는다. 고정 `{"ok":true}`를 돌려주는 핸들러는 지금 닿지 않는다. `DELETE /api/mobile/biometric-key`는 실제로 키를 지우고(`delete_mobile_biometric_key`), `POST /api/auth/sign-in`은 서버에서 지워졌으므로 행이 필요 없다.
-- 실행 환경을 살피는 행: `qa.headless_browser`는 QA 브라우저 관리자가 실행 파일을 찾았는지, `qa.mobile_tooling`은 `adb`나 `xcrun`이 있는지, `oncall.repro`는 `AFDESK_B_OFF`를 본다. 셋 다 없거나 꺼져 있으면 각각 `missing_dependency`, `missing_dependency`, `disabled`다. `qa.ios_simulator_input`은 `not_built`다. 실행 중인 Android 가상 기기가 없을 때 같은 실행 중 조건은 snapshot에 미리 나타나지 않고 호출할 때 `qa.mobile_tooling`/`missing_dependency`로 거절된다.
-- `providers.cli_auto_update`: 현재 세 프로바이더 모두 `opt_in_auto_update=false`를 선언하며, 하나라도 `true`면 `available`, 아니면 `disabled`다(`CONTRACTS.md` §28·§32.4). 실행에는 프로바이더 지원, 소유자 옵트인(기본값 꺼짐), §32 요건이 필요하며 수동 `providers.cli_update`와는 별개다.
+- `mobile.push`(`/api/mobile/push-token`)는 구현 뒤 `available`이 됐다. `DELETE /api/mobile/biometric-key`는 실제로 키를 지우고(`delete_mobile_biometric_key`), `POST /api/auth/sign-in`은 서버에서 지워졌으므로 행이 필요 없다.
+- 실행 환경을 살피는 행: `qa.headless_browser`는 QA 브라우저 관리자가 실행 파일을 찾았는지, `qa.mobile_tooling`은 `adb`나 `xcrun`이 있는지, `oncall.repro`는 `AFDESK_B_OFF`를 본다. 셋 다 없거나 꺼져 있으면 각각 `missing_dependency`, `missing_dependency`, `disabled`다. `qa.ios_simulator_input`은 macOS가 아니면 `unsupported_platform`, 입력 도구가 없으면 `missing_dependency`다. 실행 중인 Android 가상 기기가 없을 때 같은 실행 중 조건은 snapshot에 미리 나타나지 않고 호출할 때 `qa.mobile_tooling`/`missing_dependency`로 거절된다.
+- `providers.cli_auto_update`: 현재 등록된 프로바이더 모두 `opt_in_auto_update=false`를 선언하며, 하나라도 `true`면 `available`, 아니면 `disabled`다(`CONTRACTS.md` §28·§32.4). 실행에는 프로바이더 지원, 소유자 옵트인(기본값 꺼짐), §32 요건이 필요하며 수동 `providers.cli_update`와는 별개다.
 - 본문이나 메모리 상태에 따라 갈리는 §1.4의 두 경로는 경로만 보는 관문으로 막을 수 없어 표에 넣지 않았다. 담당은 설계 F5다. 모르는 id로 부른 `POST /api/channels/pairings/confirm`은 404 `pairing_not_found`로 고친다. triage 보고의 `recorded` 응답도 F5가 고친다.
 
 **`agy` 1급 프로바이더 행 ([`ADR-0028`](0028-agy-first-class-provider-and-terms-boundary.md), `design/SPEC/notes/agy-integration-tos-2026-12.md` §7.3·§10 K14):** K14 개정은 `providers.agy.usage_probe`, `af.worker.agy`, `af.reviewer.agy` 세 행을 제안했다. 현재 계약(`CONTRACTS.md` §28)에서는 다음과 같이 정리한다.
@@ -83,7 +83,7 @@ TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를
 | `oncall_repro` 상태 함수 | B (지울 수 있음) | 이 함수는 온콜 재현의 Class B 끄개 `AFDESK_B_OFF`(`oncall_repro.rs` `CLASS_B_OFF_ENV`)만 읽는다. 그 끄개를 지우면 이 함수를 `available`로 바꾸거나, 온콜 재현 자체를 지울 때 행과 id를 함께 지운다 |
 | `providers.agy_read_only` 상태 함수 | A (영구): 옵트인 허가, 플랫폼·샌드박스 실행 도구 검사, 닫는 쪽 판정 / B (지울 수 있음): Class B 끄개 `AFDESK_B_OFF` 분기 | A 부분은 없음. 옵트인이 없거나 지원하지 않는 플랫폼이거나 도구가 없으면 계속 닫는다. B 부분은 그 끄개를 지울 때 `disabled` 분기만 지운다. 끄개를 지워도 `available`로 바꾸지 않고 어떤 권한도 열지 않는다. 남은 A 판정이 그대로 닫는다 |
 | `providers.agy.usage_probe` (K14 제안, 은퇴) | 해당 없음 | 독립 id로 두지 않으므로 이 표의 부류와 삭제 조건이 없다. 호스트 사용량 프로브(`agy usage --json` 해석기, `AFDESK_B_OFF=1`로 끔)의 부류와 삭제 조건은 `ADR-0028` §4 B3를 따른다 |
-| 고정 답(`state: not_built`, `app.self_update`의 `state: disabled`)과 그 행의 `routes` | B (지울 수 있음) | 그 기능을 구현하면 `state`를 실제로 살피는 함수(또는 `available`)로 바꾸고 고정 답을 지운다. `app.self_update`는 자체 업데이트(설치·재시작·되돌리기)를 구현하고 켤 때다. 관문이 막을 필요가 없어진 `routes`도 지운다. 기능 자체를 지우면 행과 id를 함께 지우고 클라이언트 계약(`capabilities.ts`)에서도 뺀다 |
+| 고정 답(`app.self_update`의 `state: disabled` 등)과 그 행의 `routes` | B (지울 수 있음) | 그 기능을 구현하면 `state`를 실제로 살피는 함수(또는 `available`)로 바꾸고 고정 답을 지운다. `app.self_update`는 자체 업데이트(설치·재시작·되돌리기)를 구현하고 켤 때다. 관문이 막을 필요가 없어진 `routes`도 지운다. 기능 자체를 지우면 행과 id를 함께 지우고 클라이언트 계약(`capabilities.ts`)에서도 뺀다 |
 
 ## 4. 버린 대안
 

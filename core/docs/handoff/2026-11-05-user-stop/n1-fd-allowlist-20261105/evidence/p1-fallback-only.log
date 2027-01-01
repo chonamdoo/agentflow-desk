@@ -1,0 +1,7 @@
+== /opt/af-c2/wp-p1-fallback sha256=e15bdcb6f07fd6a8d305b9180441ea65a84d37489509d53dc54f34259898bb31
+test managed_worker_inherits_only_standard_streams ... ok
+test managed_worker_metadata_reach_on_controller_paths_is_measured ... ok
+test managed_worker_profile_confines_private_data_and_owner_first ... ok
+test managed_worker_signal_scope_matches_the_actual_backend ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.11s
+ACTUAL_MANAGED_FD backend=Landlock { abi: 7 }: FD_PROBE fds=0,1,2,3 write9=-1 errno=9

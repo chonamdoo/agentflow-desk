@@ -1,0 +1,13 @@
+{
+ "_about": "The payload the generated OMP/Pi extension hands to `af hook` (design §32.x feat/1b-codex-omp-adapters shim contract; the tool event fields follow the v1 v17 `tool_call`/`tool_result` shape). Unmeasured: no OMP or Pi install was available. A write `tool_call`.",
+ "payload": {
+  "hook_event_name": "tool_call",
+  "tool_name": "write",
+  "tool_input": {
+   "path": "${PATH}",
+   "content": "x\n"
+  },
+  "cwd": "${CWD}",
+  "session_id": "${SESSION}"
+ }
+}

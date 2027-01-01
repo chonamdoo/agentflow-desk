@@ -1,0 +1,20 @@
+{
+  "old_main": "299dcbd68ed52b75778ebc0f13c10898cf9a9901",
+  "accepted_feature_source": "c2159901a21056edd46444d4a77871e7ee239a64",
+  "main": "62d3f0c2cc4253971ad14637da62b584a40222ec",
+  "clean": true,
+  "changed_rust_paths": [
+    "crates/af-cli/src/verify.rs",
+    "crates/af-evidence/src/env.rs",
+    "crates/af-evidence/src/env/proxy.rs"
+  ],
+  "changed_rust_paths_exactly_candidate": true,
+  "all_other_rust_paths_preserved_from_old_main": true,
+  "merge_base": "1017e8ea9733bfaafca9368b28b1a0df908ed5d6",
+  "integration_provenance_correction": "Initial proof assertion incorrectly expected entire merged crates tree to equal c215; it failed because c215 was based1017, before acceptedT9/privateGit main merges. No source lost; three-way merge kept prior accepted changes. c21597PASS+1skip is feature-only evidence, fresh integrated checks pending. No stale-binary claim.",
+  "origin_main": "76653a015ca33abbc706f0d6d2e417d46ed17531",
+  "remote_publication": false,
+  "actual_feature_result": "/tmp/agentFlow-v2-audit/proxy-reviewed-final-result.json",
+  "actual_result_sha256": "4f1e3ceeaabdfd08cec4189c26770e010cac9bc08dcc2c65c91ba12c72cca6a2",
+  "managed_primitives": "UNMERGED,actual Opus reviewrunning846; fullCLI wiringpending"
+}

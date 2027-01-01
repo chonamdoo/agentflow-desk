@@ -1,0 +1,7 @@
+name: code-generation-discipline
+host_delivery: none
+inject: []
+skip_when:
+  mode:
+  - doc
+  - general

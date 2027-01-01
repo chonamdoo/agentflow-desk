@@ -1,0 +1,178 @@
+{
+  "coverage": {
+    "repository": "chonamdoo/agentFlow",
+    "numbers": [
+      74
+    ],
+    "read_complete": true,
+    "unread_ranges": [],
+    "source_limits": [
+      "packets/group-1.md 전체 2772행(본문 §0–22 + 댓글 6건: 6539349783·6539351720·6539801830·6539804835·6539820473·6539833264)을 1–200/200–450/450–700/700–932/932–1227/1227–1343/1343–1553/1553–1761/1761–1942/1942–2123/2123–2343/2343–2563/2563–2772 구간으로 분할해 끝까지 읽음. raw/74.json은 댓글 id 6건 일치만 grep으로 대조했고 바이트 단위 동일성은 검증하지 않음",
+      "collection-summary.json(28 issue, expected 28, failures [])과 groups.json(그룹1=[74], 그룹2=9건, 그룹3=18건, 합 28)을 대조: 누락·중복 없음. 다른 reviewer 출력(reviews/fable-group-2.*, astra-*)은 읽지 않음",
+      "68개 비교군 부록(소스 부록 A/B/C)은 원문으로 읽었으나 외부 저장소를 재감사하지 않음(계약 요건). 외부 URL은 열지 않음",
+      "코드는 /workspace/agentFlow-local-main(HEAD ref main=7749d61b305348ef307a2141529e38d4bcc1f534)만 직접 읽음. remote main 76653a0(.git/refs/heads/work), 원본 checkout 2acf052(.git/HEAD=feat/1b-install-exclude-warning), release-validation worktree(feat/1b-release-validation-plan=7749d61 + raw/current-v2-wip.patch)는 ref 파일로만 식별. 2db5300 기준 #74 본문의 행 번호는 local main과 다를 수 있어 local main 행 번호로 재인용",
+      "정본 docs/design/agent-flow-v2-design.md는 §0·§1·§4.3·§8.1·§21만 읽음(전체 2,600행 미독). docs/regression-ledger/v2-mapping.md는 1–110행만(461행 중). 나머지는 #74 판정에 필요한 범위 밖으로 두었으나 미독 범위임을 명시",
+      "private-evals는 lumi-app/README.md, validity-reports ref-run1.json·ref-1.json 머리 30행, results/stage-c-v2 README·RESUME·pins.json, handoff README만 읽음. 봉인 과제·정답·canary·score.py 내부는 읽지 않았고 내용을 복사하지 않음",
+      "시험 실행·빌드·네트워크·파일 수정 0회. 아래 모든 test_evidence_grade는 기록된 타인 실행(C) 또는 코드/문서 독해(D)이며 이 검토의 실행(A)은 없음"
+    ]
+  },
+  "issues": [
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 74,
+      "title": "[에픽/RFC] agentFlow 제품 확장 — #468 기반 Rust 설계·68개 비교군 소스 검토·적대적 리뷰",
+      "classification": "proposed-not-implemented",
+      "retained_requirements": [
+        "RQ74-1 제품 전체 목표 보존: 명시 호출→agent의 workflow 선택·분해·병렬 판단, 다중 CLI/adapter, 컨텍스트 복구, 검증된 경험 재사용. durable 축은 한 축이며 제품 전체가 아님(본문 §0·§20, 댓글6 EQ-01)",
+        "RQ74-2 기존 자산 비파괴: af-core next 순수성(INV-1/2), 단일 ledger writer, hash chain(INV-6), 증거 SHA/tree 결속(INV-5), pin 불변, 자기신고 비증거. 새 runtime이 두 번째 '진짜 상태'가 되지 않음(§2.1·§7.1)",
+        "RQ74-3 command/ActionRef/receipt 계약: 명령 identity+payload digest+run/invocation/attempt 결속, 재전달 시 원래 결과 조회(Applied/NotStarted/Conflict/Superseded/Rejected/Unknown), effect+receipt 동일 atomic batch, rename 뒤 dir fsync 실패는 fresh reopen+resolve(§10.3a·§10.4)",
+        "RQ74-4 whole-continue 비멱등 인정: ACK 유실 복구는 원래 ActionRef·open tail 안으로 제한, raw continue 자동 재전달 금지(§10.3 핵심, 댓글 재검토 FINAL_RECOMMENDATION)",
+        "RQ74-5 managed worker 소유권: INV-4 실제 running≤1 유지, lease 만료≠종료, 종료 확인 없는 같은 task/ws 재할당 금지, process identity(pid,start_time,pgid)+stop intent, 모든 mutation 진입점의 동일 ownership 검사(§7.2·§12·No-Go 목록)",
+        "RQ74-6 승인 계약: 승인자 identity·action·인자 digest·artifact/commit·challenge·policy version·expiry·single-use 결속, 승인 후 LLM 재판단 금지, timeout≠승인, CI/chat principal 소급 승격 금지(§11.3·§11.4·F04·F15·F16)",
+        "RQ74-7 외부효과: Pure/Idempotent/Reconcileable/Irreversible 분류, operation_id 고정, Unknown→조정 대기, 맹목 재발행 금지, retry owner 단일화(§13, F02·F08·F11–F13)",
+        "RQ74-8 복원·업그레이드: restore≠resume, runtime_replaced abort-only 유지, schema/kit pin 호환 block, 구 schema를 빈 상태로 읽지 않음(§15, F06·F09·F20·F21)",
+        "RQ74-9 배포 profile별 적용: per-user local은 SSO/HA/tenant 비의무, 중앙/HA/tenant 약속 시에만 해당 P0 적용(§5·§21, 댓글2 정정·EQ-04)",
+        "RQ74-10 측정 축 분리: contract_false_done/outcome_false_complete/false_block 세 지표, 하네스 on/native/off·runtime A/C·planner on/off 독립 축, 사전등록 재사용(§18·§19.2, EQ-02/03)",
+        "RQ74-11 장애주입 수용기준 F01–F30과 property/model/fuzz 검증(§19) — 실행 전 수용기준으로 보존",
+        "RQ74-12 재사용 12패턴(reserve/CAS, process identity+tombstone, epoch fence, 관측실패 보존, ws transaction, capability unknown/degrade, cancel→join→flush, checkpoint 경계 명시, report≠authority, lifetime budget 보존, offline 개선 후보, mock/real 시험 분리)을 회귀 반례로 차용(댓글6 표)",
+        "RQ74-13 Temporal 재검토는 정본 §21 조건(6단계 바깥 scheduler, ledger 단일 writer) 안에서 A/C 동일 조건 PoC; B 자체 분산은 별도 승인 전 보류; D(LangGraph)는 검증된 편익 있을 때만(§0.1·§4·§20)",
+        "RQ74-14 host label/conformance를 next/done 입력으로 넣지 않음; managed profile의 execution capability만 별도 admission(EQ-09 정정)",
+        "RQ74-15 #316 memory 결정 존중: 기본 store·자동 주입·consumerless PoC 부활 금지(§6)"
+      ],
+      "current_implementation": "local main 7749d61 기준. (a) RQ74-3의 부분 구현: `af continue --command/--inspect-action/--resolve-command`가 approve(leader drift·revision cap) 1건과 takeover 1건에 한해 ActionRef(run·head·invocation·attempt·kind·input_digest) 결속, command.applied receipt, 효과+receipt 단일 append_batch(≤4 record, fsync→rename→dir fsync, 실패 시 fresh reopen+lookup, Unknown 반환), run 디렉터리 (dev,ino) 재확인, 같은 ID 다른 payload Conflict, receipt_valid가 hash chain 재봉합 변형을 별도 결속 검사로 거부 — crates/af-cli/src/command.rs:1-586, crates/af-cli/src/store.rs:560-625. (b) RQ74-4/6의 부분: 승인 거부 시 take-over·advance·verify job·review job 모두 차단하고 exit 2(`approval and step execution skipped`) — lifecycle.rs:1060-1108, :1137, :1161, :1253, :1406-1414. (c) RQ74-5의 기반만: INV-4·7·8·9 정본 §4.3; §8.1 reserve/start/observe/cancel/collect 계약; af-sandbox supervise.rs가 setsid 그룹 SIGTERM→SIGKILL(5s)+subreaper 재수확·unreaped 보고(reviewer/verify 명령 1개/프로세스 전제). Decision::Spawn은 stage1 host attempt의 Effect::Reserve이지 managed launch가 아님(decision.rs:14, next.rs:1254-1262). graph.rs:156-170에서 FanOut/Integrate=stage3, Approval/Exec/Subgraph/Exit=stage5, CiWatch=stage6이며 V12가 task scope·비integration workspace를 거부(graph.rs:1125-1156). policy `attempt.budget_usd`는 양수/null 선언 검증만(af-decl policy.rs:143-192); 집행 코드 미확인. `run-tasks`는 main.rs:147 동사 목록 문자열만 있고 handler grep 0건. (d) RQ74-14: principal은 host marker/CI/TTY 유도(principal.rs:43-55), 정본 §21 L6이 env 위조 한계 명시. (e) RQ74-13: 정본 §0.3 비범위+§21 Temporal 재검토 조건 보존. (f) RQ74-9/10/11/12/15는 문서 상태(정본·동결·#32 사전등록)로만 보존.",
+      "proposed_or_unsupported": "미구현: managed enrollment/daemon/service·job submit·inbox/outbox/timer·SQLite projection(§8–§11, §14.1 crate 제안), 일반 Wake/Cancel/SubmitArtifact 명령·resolve_action 일반화(현재는 approve/takeover 2종 동기 API), EffectOutcome/Unknown 외부효과 조정(§13), lease/epoch/fencing(§12.2 — 설계상 A에서는 도입 보류), restore/import 프로토콜(§15.3), 회사 auth principal(§16.2), SLO/RPO/RTO·runbook(§18), F01–F30 중 F02·F06·F07·F09·F11–F14·F17·F18·F20·F25·F26·F28–F30(이 reviewer가 확인한 guard는 approve/takeover ACK 유실·동시 ID·SIGKILL·rename 오류·runtime 교체 범위뿐: COMMAND_IMPLEMENTATION.md 44행 기록). 미측정: A/C 동일 조건 dispatcher 비교, planner/병렬 순편익, 세 오류 지표의 실제 비율, TCO. Temporal 비교는 §21 조건(6단계 PR run)이 충족되기 전까지 보류. 주의: 본문 §3.1 표의 '#2 open·#30 open'은 2026-10-31 시점 기록이며 현재 collection-summary에서는 #2·#30 closed — 이 표를 현재 inventory로 재사용하지 않음.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/74 (본문 §0–22)",
+        "https://github.com/chonamdoo/agentFlow/issues/74#issuecomment-6539833264 (재검토 처분 Go=설계검토 진행, 구현/출시 승인 아님, 승자 inconclusive)",
+        "https://github.com/chonamdoo/agentFlow/issues/74#issuecomment-6539351720 (부록 B F01–F15: 신규 설계 반례, 현재 제품 재현 결함 아님)",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/command.rs:1-3",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/command.rs:94-176",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/command.rs:393-409",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/command.rs:526-584",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/store.rs:558-613",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/store.rs:616",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/lifecycle.rs:1060-1108",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/lifecycle.rs:1406-1414",
+        "/workspace/agentFlow-local-main/crates/af-core/src/decision.rs:9-14",
+        "/workspace/agentFlow-local-main/crates/af-core/src/next.rs:1247-1262",
+        "/workspace/agentFlow-local-main/crates/af-core/src/graph.rs:155-170",
+        "/workspace/agentFlow-local-main/crates/af-core/src/graph.rs:1125-1156",
+        "/workspace/agentFlow-local-main/crates/af-decl/src/policy.rs:143-192",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/main.rs:147",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/principal.rs:43-55",
+        "/workspace/agentFlow-local-main/crates/af-sandbox/src/supervise.rs:1-18",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:177-186 (INV-1~9)",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:328-336 (§8.1 worker 계약, supervisor lease 없음)",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:995 (§21 Temporal 재검토 조건)",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:1000 (L6 principal env 위조 한계)",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:1003 (valid-prefix 복원 미검출)",
+        "/workspace/agentFlow-local-main/docs/reviews/issue74-redelivery-2026-11-04/FINAL_RECOMMENDATION.md:17-24,85-91",
+        "/workspace/agentFlow-local-main/docs/reviews/issue74-redelivery-2026-11-04/COMMAND_IMPLEMENTATION.md:5-7,29,44-48",
+        "/workspace/agentFlow-local-main/docs/reviews/issue74-redelivery-2026-11-04/IMPLEMENTATION_REVIEW.md:9-14",
+        "/workspace/agentFlow-local-main/AGENTS.md:9-19"
+      ],
+      "test_evidence_grade": "C/D — 부모가 기록한 로컬 guard(approval-fix-validation.json: black-box 24 통과, Rust 355; command-validation.json: ACK 유실·동시 ID·SIGKILL·rename 오류·hook bind·runtime 교체 집중 guard)와 Astra/Fable 재전달 실험(36 fixture·continue 72·SIGKILL 6·replay 36)은 타인 실행 기록(C). 설계 §8–§19 대부분은 코드/문서 독해(D). 이 reviewer 실행(A) 0회. 설치 smoke review 완료 guard는 Landlock ENOSYS로 gate_unavailable 실패 기록이 있어 PASS로 세지 않음",
+      "uncertainty": "① `attempt.budget_usd` 집행 경로를 grep으로 찾지 못함 — 집행 코드가 다른 이름으로 존재하면 RQ74-5 budget 선행 판단이 바뀜. ② `run-tasks` handler 부재는 crates/*.rs grep 결과이며 다른 경로(스크립트·tests)에 있을 수 있음. ③ 정본 전체·v2-mapping 111행 이후를 읽지 않아 stage3 ws/cleanup 행의 guard 이름은 미확인. ④ 2db5300 대비 local main 행 번호 이동. ⑤ 본문 §3.1의 open/closed 상태는 2026-10-31 snapshot이라 현재와 다름(#2·#30 closed 확인). ⑥ Landlock ENOSYS 환경 기록은 문서 인용이며 이 검토가 커널을 probe하지 않음",
+      "recommended_disposition": "close-as-consolidated — 단 RQ74-1~15가 아래 master_section에 전부 매핑되고 부록 A/B/C·댓글6 EQ-01–09 처분표·12패턴 표가 #12에서 '설계 원자료(링크)'로 참조된 뒤에만. #74 자체는 삭제·PR 변경 없이 링크 보존",
+      "master_section": "#12 ▸ 'D. 명령·receipt·managed 실행(Stage 3→6 선행 계약)': D1 bounded approve/takeover receipt(구현됨, guard 목록 첨부) / D2 승인 거부 전진 차단(구현됨) / D3 whole-continue 자동 재전달 보류(intentional-limit) / D4 managed single-worker 선행조건(RQ74-5, 아래 finding F-1) / D5 외부효과·Unknown·restore(미구현, F02/F06/F11 수용기준) / D6 profile·auth·SLO 결정표(§5·§16·§18, 미결) / D7 A/C 비교 조건(§19.2·정본 §21, measurement-gap) / D8 재사용 12패턴→회귀 반례 백로그. 교차: #8(task ws·launcher), #3(budget·cost), #31(컨텍스트), #32(측정 축), #10(registry), #11(migration/restore)"
+    }
+  ],
+  "findings": [
+    {
+      "severity": "P1",
+      "claim": "managed single-worker 1개는 기존 설계 안에서 task ws 전체보다 먼저 가능하지만, 네 가지 선행조건이 코드에 없다: (1) launcher 측 `worker.started{pid,start_time,pgid}` append(§8.1은 3단계 명시), (2) cancel→positive 종료 확인→collect를 int ws attempt에 연결(현재 supervise.rs는 reviewer/verify 명령용이며 'af CLI는 프로세스당 명령 1개' 전제), (3) `attempt.budget_usd` 집행(현재 선언 검증만), (4) 첫 쓰기 owner = int ws의 running attempt≤1(INV-7)이므로 host 세션과 managed worker가 같은 int ws를 공유할 수 없고 takeover 회전으로만 소유 이전. sharedGit은 int ws가 단일이라 N=1에서는 발생하지 않음. Decision::Spawn 존재는 launch 증거가 아님",
+      "evidence": [
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:328-336",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:181 (INV-4 1단계 host attempt 예외)",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:184 (INV-7)",
+        "/workspace/agentFlow-local-main/crates/af-sandbox/src/supervise.rs:1-18",
+        "/workspace/agentFlow-local-main/crates/af-core/src/next.rs:1254-1262",
+        "/workspace/agentFlow-local-main/crates/af-decl/src/policy.rs:143-192",
+        "/workspace/agentFlow-local-main/crates/af-core/src/graph.rs:1147-1155"
+      ],
+      "minimal_change": "#12 D4에 '선행조건 4개 + guard 이름'으로 등재하고, 구현 순서를 (1)(2) → (3) → task ws/fan_out(stage3 kind 해제)로 고정. 정본 §8.1에 'N=1 managed in integration ws'를 3단계 전 중간 단계로 명시하는 §개정 PR 1개(코드 변경 전)",
+      "external_oracle": "black-box: managed attempt 실행 중 SIGKILL된 supervisor 뒤 `af status`가 task.unknown을 기록하고 `continue`가 종료 확인 없이는 새 attempt를 reserve하지 않음(/proc 기반 pid+start_time 대조); budget 초과 시 cost.call 합이 budget_usd를 넘기 전에 blocked 전환이 ledger에 남음; 정상/음성(종료 확인됨)/고장(pid 재사용) 세 변형",
+      "reversal_evidence": "crates에 budget_usd를 읽어 Decision을 바꾸는 코드, 또는 launcher가 worker.started를 append하는 코드가 실제로 존재하면 이 finding의 (1)(3)은 철회"
+    },
+    {
+      "severity": "P1",
+      "claim": "현재 bounded receipt는 approve/takeover 2종의 동기 명령에 한정되며, #74 §9–§13의 Wake/Cancel/SubmitArtifact·외부효과 Unknown·managed enrollment·사용자 인증·HA 해결을 뜻하지 않는다. 또한 takeover receipt 뒤 passive collect 실패는 stderr 경고만 남기므로 '효과 적용됨/수집 미완' 상태가 생긴다(설계상 허용, 재전달로 같은 receipt 반환)",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-cli/src/command.rs:1",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/command.rs:526-555",
+        "/workspace/agentFlow-local-main/docs/reviews/issue74-redelivery-2026-11-04/COMMAND_IMPLEMENTATION.md:29,48",
+        "https://github.com/chonamdoo/agentFlow/issues/74#issuecomment-6539833264 (§6 '문서 반영 완료≠capability gate 해소')"
+      ],
+      "minimal_change": "#12 D1에 '지원 action=approve·takeover 2종, 외부효과 0, response cache 0'을 범위 문장으로 고정하고 D3에 raw continue 재전달 보류를 intentional-limit로 기록. 기능 확대 없음",
+      "external_oracle": "같은 command_id로 3회 재전달(정상/응답 폐기/다른 payload)에서 ledger delta가 정확히 1 batch이고 Conflict가 새 효과 0인지 외부 파서(af import 없음)로 판정; takeover collect 실패 변형에서 다음 continue가 receipt를 재사용하는지",
+      "reversal_evidence": "command.rs에 Approve/Takeover 외 Action variant가 추가되거나 외부효과 adapter가 batch에 들어가면 범위 문장 갱신"
+    },
+    {
+      "severity": "P2",
+      "claim": "A/C(Temporal) 비교는 measurement-gap이다. 기록된 실험은 Temporal devserver Activity retry가 af 효과를 반복함을 보였고(가정5 기각), 정본 §21은 Temporal 재검토를 6단계 PR run의 바깥 scheduler로 한정한다. #74 §0.1의 'HA 필수면 Phase0에서 C 병렬 선행'은 배포 profile 결정(§5 미결표)이 없는 한 발동 조건이 없다",
+      "evidence": [
+        "/workspace/agentFlow-local-main/docs/reviews/issue74-redelivery-2026-11-04/FINAL_RECOMMENDATION.md:23,88-91",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:46 (§0.3 비범위)",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:995",
+        "https://github.com/chonamdoo/agentFlow/issues/74 (§5 미결표·§20 Phase0)"
+      ],
+      "minimal_change": "#12 D6에 profile 결정 질문(per-user/중앙, RTO 허용)을 사용자 결정 항목으로 두고, D7에 'C 비교는 D1–D4 통과 + profile이 host 이전/짧은 RTO를 요구할 때만'을 조건으로 적음. 로컬 제품에 HA/SSO/tenant 강제 없음",
+      "external_oracle": "동일 af pin·동일 workload·동일 완료 계약에서 dispatcher만 교체한 fixture의 effect 중복 수·recovery time·사람 개입 수; 사전등록 임계",
+      "reversal_evidence": "사용자가 다중 host/HA를 출시 요건으로 명시하면 C PoC를 D4와 병렬로 앞당김"
+    },
+    {
+      "severity": "P2",
+      "claim": "principal은 env marker(CLAUDECODE/AF_HOST_SESSION)·CI·TTY에서 유도되므로 #74 §11.3/§16.2의 회사 승인자 인증이 아니다. 이는 정본 §21 L6에 명시된 1단계 intentional-limit이며 현재 결함으로 재인용하지 않는다. managed profile(§5 중앙)에서만 새 auth authority가 필요",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-cli/src/principal.rs:43-55",
+        "/workspace/agentFlow-local-main/docs/design/agent-flow-v2-design.md:1000",
+        "/workspace/agentFlow-local-main/crates/af-cli/src/command.rs:437-474 (approve는 Human/Harness principal + token 결속)"
+      ],
+      "minimal_change": "#12 D6에 'local profile: env principal 유지, `start --no-approval` ci pin이 유일 장벽'을 한 줄로; 중앙 profile 항목은 미결로 둠",
+      "external_oracle": "CI env에서 CLAUDECODE=1 설정 후 approve 시도 → ci pin run은 거부, 비pin run은 통과함을 fixture로 고정(음성 대조)",
+      "reversal_evidence": "제품이 env marker를 '강한 인증'으로 문서화하거나 중앙 profile을 local 기본으로 켜면 P1로 상향"
+    },
+    {
+      "severity": "P2",
+      "claim": "#74 본문 §3.1 '열린 개발 항목 전수 매핑'(2026-10-31)은 현재 상태와 어긋난다: #2·#30은 현재 closed, #83/#84/#90/#100–#103 등은 표에 없다. 또한 '#73 draft PR·main CI failure·protected=false' 기술은 동결표 P1 집행(2026-11-02 보호 적용)으로 해소됨. 이 표를 v2 inventory로 재사용하면 안 된다",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/74 (§3.1 표, §3 '출시 증거의 현재 한계')",
+        "/workspace/reviews/agentFlow-v2-consolidation-20261105/raw/collection-summary.json (#2 closed 2026-11-02, #30 closed 2026-11-02)",
+        "/workspace/agentFlow-local-main/docs/design/freeze-decisions-2026-10-30.md:9,21"
+      ],
+      "minimal_change": "#12 통합 시 §3.1 표를 인용하지 말고 collection-summary 상태를 사용; #74 close 댓글에 '§3.1·§3 CI/보호 서술은 10-31 snapshot'을 1줄로 명시",
+      "external_oracle": "GitHub issue state API 대조(부모가 수행)",
+      "reversal_evidence": "없음(기록 사실)"
+    },
+    {
+      "severity": "P3",
+      "claim": "`run-tasks`는 main.rs의 동사 이름 목록에만 있고 crates에서 handler를 찾지 못했다. Stage 3 run-tasks(#8)를 '이름이 있으니 일부 구현됨'으로 세지 않아야 한다",
+      "evidence": [
+        "/workspace/agentFlow-local-main/crates/af-cli/src/main.rs:135-160"
+      ],
+      "minimal_change": "#12 #8 매핑 행에 'run-tasks: 예약 동사명, 구현 0'으로 표기",
+      "external_oracle": "`af run-tasks --help` 종료 코드·출력(부모 실행)",
+      "reversal_evidence": "handler가 다른 crate/파일에 있으면 철회"
+    }
+  ],
+  "execution_order": [
+    "0. #12 본문 개정(문서만): RQ74-1~15를 D1–D8에 매핑, #74·부록·EQ 처분표 링크, #3.1 stale 표 비인용. 그 뒤 #74 close-as-consolidated",
+    "1. 이미 local main에 있는 D1(approve/takeover receipt)·D2(승인 거부 차단) guard 목록을 #12에 등재 — 새 실행 성공 주장 없음, 부모 재실행 결과를 grade C로 기록",
+    "2. 현재 WIP(install 오탐 경고·receipt schema 목록 guard) 로컬 merge 완료 후 D4 선행조건 (1)(2): launcher 측 worker.started + supervise 기반 cancel/positive termination을 int ws N=1 managed attempt에 연결(정본 §8.1 개정 PR 선행)",
+    "3. D4 (3): budget_usd 집행을 continue 경로에 추가(비용 unknown은 0이 아님, #3와 공동)",
+    "4. Stage 3 task ws·fan_out/integrate kind 해제(#8), cleanup/보존 계약(12패턴 ④⑤)",
+    "5. D5 외부효과 Unknown·restore는 Stage 5/6(approval/exec/ci_watch kind) 시점에 재제안; 그 전까지 F02/F06/F11 수용기준만 보존",
+    "6. D7 A/C 비교는 2–4 통과 후 동일 workload로; profile 결정(D6) 없으면 C 보류, B 보류 유지",
+    "7. Mac 검증은 전 단계 종료 후 사용자 직접(terminal-mac 사용 금지), 12-02 전 원격 게시 없음"
+  ],
+  "limits": [
+    "이 검토는 시험·빌드·네트워크·모델 호출을 하지 않았다. 모든 '통과' 기술은 docs/reviews/issue74-redelivery-2026-11-04의 부모·Astra·Fable 기록 인용이며 이 실행의 결과가 아니다",
+    "68개 비교군·Temporal 3개·pstack·Workmate는 원문 부록을 읽었을 뿐 외부 저장소를 열지 않았다. 부록의 '채택/보류/기각'은 그대로 설계 원자료로 유지",
+    "정본 전체(2,600행)와 v2-mapping 111행 이후, lifecycle.rs의 abort 후반·interp.rs advance 본문은 읽지 않았다. stage3 cleanup guard 명과 abort의 stage1 token-only 예외 구현 상세는 미확인(설계 INV-4 문장으로만 판단)",
+    "Stage C v2는 420/600 partial(S1·S2 완료, S3 120, S4·S5 미시작), P1 retain 자료 부재, 컨테이너 재시작 유실분·계정 밖 비용 존재 — 완결 확증으로 보고하지 않음. host pin 2.1.314 vs cloud 2.1.317 drift 기록",
+    "private lumi-app: 초기 ref-run1(evaluator 142ef3…, R=false B=false, seed test 5건 누락)과 최종 ref-1/2/3(evaluator e56b9c…, S=1)은 다른 evaluator이며 seed S=0; mutant 검증 미수행 — 이 결과를 #74 §18 outcome_false_complete 측정으로 쓰지 않음",
+    "Landlock ENOSYS 환경에서 review 완료 guard가 gate_unavailable인 기록은 문서 인용이며 skip을 PASS로 세지 않음",
+    "branch 식별은 .git ref 파일 읽기로만: local main/release-validation=7749d61, work=76653a0(remote main pin), 원본 checkout HEAD=feat/1b-install-exclude-warning=2acf052. 원본의 미병합 Mac/skills/Gradle 내용은 읽지 않음",
+    "본 JSON의 행 번호는 local main 7749d61 기준이며 remote main 76653a0·2db5300과 다를 수 있다"
+  ]
+}

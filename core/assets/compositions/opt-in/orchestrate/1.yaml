@@ -1,0 +1,41 @@
+# orchestrate@1 — the first unit of orchestrate mode (proposal
+# docs/design/proposals/orchestrate-mode.md §4, §9). Opt-in and candidate: it
+# is not in the kit composition list or the routing table, and starts only as
+# `af start --managed --composition orchestrate@1`. The run's host session is
+# the orchestrator: it surveys (a report-only commit of .agent-flow/findings.md
+# the controller checks — code in it is `unbound{code_changed}`), splits the
+# work into at most two slices with disjoint write scopes and a `frozen` set
+# no slice may write (rule S), and plans the next round after a red
+# integrated tree (rounds ≤ 1 + max_plan_revs). Each slice runs the kit
+# subgraph task-verify@1 in its own managed worker; the controller joins,
+# integrates, verifies, reviews and spec-checks the integrated tree. The
+# orchestrator writes no code (int_moved during fan-out) and has no command
+# that marks a slice complete. The kit binary holds the same graph as data
+# (V19); the kit tests keep the two equal. Not measured.
+id: orchestrate
+version: 1
+kind: graph
+description: orchestrated fan-out run — spec, the orchestrator's report-only survey, controller report check, a plan of up to two disjoint slices with a frozen set, one managed worker and task verify per slice, controller join and integration, verify of the integrated tree (red opens the next round), two reviewers, spec check, done
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  survey:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/orchestrate-survey.md,
+               collector: true, rounds_max: policy.review_rounds_max}
+  findings:   {kind: findings, phase: planned}
+  plan:       {kind: plan, phase: planned, max_tasks: 2, collector: true, rounds_max: policy.max_plan_revs}
+  fan_out:    {kind: fan_out, phase: executing, each: {subgraph: task-verify@1}}
+  integrate:  {kind: integrate, phase: integrating}
+  verify_run: {kind: verify, phase: verifying, scope: run}
+  review_run: {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: survey}
+  survey:     {exited: findings}
+  findings:   {bound: plan, unbound: survey}
+  plan:       {validated: fan_out}
+  fan_out:    {joined: integrate}
+  integrate:  {merged: verify_run, conflict: fan_out}
+  verify_run: {green: review_run, fail: plan, error: '@blocked'}
+  review_run: {approve: spec_check, request-changes: plan}
+  spec_check: {met: done, unmet: plan}

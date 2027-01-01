@@ -1,0 +1,26 @@
+{
+  "_about": "Claude adapter host-value table for provider.error.category (design §5 provider.error rule (iii)): structured `error` values of api_retry events, error results and transcript API-error entries. Hand-written from documented shapes [추정]; refresh from captured fixtures in 1b (§32.5). Values not listed are `unknown`. The three consuming categories (context_limit, max_output_tokens, invalid_output) must never fall to `unknown`.",
+  "kinds": {
+    "api_error": "server_error",
+    "authentication_error": "auth",
+    "authentication_failed": "auth",
+    "billing_error": "spend_cap",
+    "context_limit": "context_limit",
+    "invalid_output": "invalid_output",
+    "max_output_tokens": "max_output_tokens",
+    "model_not_found": "model_not_found",
+    "not_found_error": "model_not_found",
+    "overloaded": "overloaded",
+    "overloaded_error": "overloaded",
+    "permission_error": "auth",
+    "prompt_too_long": "context_limit",
+    "rate_limit": "rate_limit",
+    "rate_limit_error": "rate_limit",
+    "response_incomplete": "response_incomplete",
+    "server_error": "server_error",
+    "spend_cap": "spend_cap",
+    "timeout": "timeout",
+    "timeout_error": "timeout"
+  },
+  "unmapped": ["invalid_request", "unknown", "Rate_Limit", "rate limit", ""]
+}

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-flow/plan-submit/1",
+  "title": "af plan submit",
+  "description": "The plan an agent submits for the active run. Routing only: every criterion of the bound spec revision is assigned to a task; the controller validates and records plan.validated or plan.rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "spec_rev", "tasks"],
+  "properties": {
+    "schema": {"const": 1},
+    "spec_rev": {"type": "integer", "minimum": 1},
+    "frozen": {
+      "description": "orchestrate@1 only (refused as an unknown key by every other graph): paths or globs no task may write while the tasks run (rule S). No task's write_scope may overlap them; a task commit that changes one is never published.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {"type": "string", "minLength": 1, "maxLength": 512}
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["task_id", "title", "criteria", "write_scope"],
+        "properties": {
+          "task_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 200},
+          "criteria": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1, "maxLength": 64}
+          },
+          "write_scope": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1, "maxLength": 512}
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"}
+          },
+          "notes": {"type": "string", "maxLength": 1024},
+          "test_first": {
+            "description": "Required by a graph with a test_first gate: the reproduction test the controller checks (absent or failing at the base, failing at a test-only commit, passing at HEAD). A target, never evidence.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "test_ids"],
+            "properties": {
+              "kind": {"enum": ["new", "repair"]},
+              "test_ids": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 256}}
+            }
+          }
+        }
+      }
+    }
+  }
+}

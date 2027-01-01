@@ -1,0 +1,19 @@
+[
+  {
+    "id": "PRC-61",
+    "order": {"lines": [{"sku": "BOOK-1", "qty": 2}, {"sku": "MUG-5", "qty": 1}], "coupon": "SAVE10"},
+    "expected_total": "33.58"
+  },
+  {
+    "id": "PRC-84",
+    "order": {"lines": [{"sku": "MUG-5", "qty": 5}, {"sku": "PEN-3", "qty": 4}]},
+    "rules": [{"kind": "multibuy", "sku": "MUG-5", "buy": 2, "free": 1}],
+    "expected_total": "43.51"
+  },
+  {
+    "id": "PRC-88",
+    "order": {"lines": [{"sku": "BOOK-1", "qty": 1}, {"sku": "BOOK-2", "qty": 1}, {"sku": "LAMP-4", "qty": 1}],
+              "coupon": "STAFF", "meta": {"ticket": "PRC-88"}},
+    "expected_total": "45.85"
+  }
+]

@@ -443,6 +443,27 @@ read_release_identity() {
   fi
 }
 
+CORE_GIT_DIR=""
+CORE_TREE=""
+
+resolve_core_source() {
+  local dir
+  for dir in "$REPO_ROOT" "$CORE_SOURCE_DIR" "$REPO_ROOT/../agentflow-core" "$REPO_ROOT/../agentFlow"; do
+    [ -n "$dir" ] && [ -e "$dir/.git" ] || continue
+    git -C "$dir" cat-file -e "${AF_CORE_SHA}^{commit}" 2>/dev/null || continue
+    CORE_GIT_DIR="$dir"
+    if git -C "$dir" cat-file -e "${AF_CORE_SHA}:core/crates/af-cli/Cargo.toml" 2>/dev/null; then
+      CORE_TREE="${AF_CORE_SHA}:core"
+    elif git -C "$dir" cat-file -e "${AF_CORE_SHA}:crates/af-cli/Cargo.toml" 2>/dev/null; then
+      CORE_TREE="$AF_CORE_SHA"
+    else
+      echo "FAIL: AF_CORE_SHA ${AF_CORE_SHA} has no af core (af-cli) in ${dir}" >&2
+      exit 1
+    fi
+    return 0
+  done
+}
+
 remote_desk_build() {
   cat <<'REMOTE_EOF'
 export RUSTUP_HOME="/root/.rustup"
@@ -528,6 +549,7 @@ REMOTE_EOF
   exit "$DEPLOY_CODE"
 fi
 
+resolve_core_source
 if [ "$DRY_RUN" -eq 1 ]; then
   DRY_CREATE_CMD="bash ${SCRIPT_DIR}/create-vm.sh --project ${PROJECT} --zone ${ZONE} --instance ${INSTANCE_NAME} --machine-type ${MACHINE_TYPE} --network ${NETWORK} --tag ${NETWORK_TAG}"
   if [ -n "$DATA_DISK_SIZE" ]; then
@@ -644,18 +666,9 @@ echo "Packaging clean source bundle on operator workstation (zero credentials)..
 BUNDLE_ROOT="$STAGE_DIR/bundle"
 package_desk_source
 
-RESOLVED_CORE_DIR=""
-if [ -n "$CORE_SOURCE_DIR" ] && [ -d "$CORE_SOURCE_DIR/.git" ]; then
-  RESOLVED_CORE_DIR="$CORE_SOURCE_DIR"
-elif [ -d "$REPO_ROOT/../agentflow-core/.git" ]; then
-  RESOLVED_CORE_DIR="$REPO_ROOT/../agentflow-core"
-elif [ -d "$REPO_ROOT/../agentFlow/.git" ]; then
-  RESOLVED_CORE_DIR="$REPO_ROOT/../agentFlow"
-fi
-
 mkdir -p "$BUNDLE_ROOT/af-core"
-if [ -n "$RESOLVED_CORE_DIR" ] && git -C "$RESOLVED_CORE_DIR" cat-file -e "${AF_CORE_SHA}^{commit}" 2>/dev/null; then
-  git -C "$RESOLVED_CORE_DIR" archive "$AF_CORE_SHA" | tar -C "$BUNDLE_ROOT/af-core" -xf -
+if [ -n "$CORE_GIT_DIR" ]; then
+  git -C "$CORE_GIT_DIR" archive "$CORE_TREE" | tar -C "$BUNDLE_ROOT/af-core" -xf -
 else
   core_slug=${AF_CORE_REPO#https://github.com/}
   gh api "repos/${core_slug%.git}/tarball/$AF_CORE_SHA" | tar -C "$BUNDLE_ROOT/af-core" --strip-components=1 -xzf -

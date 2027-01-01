@@ -1,0 +1,4 @@
+2026-03-01T08:15:02Z INFO msg="service started" version=4.2.0
+2026-03-01T08:15:03.250+01:00 debug msg="cache warm" entries=1200
+2026-03-01T08:16:44Z ERROR msg="upstream timeout" upstream=billing elapsed_ms=30000
+2026-10-29T12:00:00-05:00 WaRn msg="user  logged in" user=alice attempt=2

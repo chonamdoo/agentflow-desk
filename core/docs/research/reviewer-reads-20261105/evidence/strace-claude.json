@@ -1,0 +1,3562 @@
+{
+ "source": "strace -f -qq -s 256 -e trace=%file,%process (reviewer process tree only)",
+ "root_prefix": "@R",
+ "roots": 1,
+ "pids": 23,
+ "paths": {
+  "/": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/.dockerenv": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "access",
+    "statx"
+   ]
+  },
+  "/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/System/Library/OpenSSL/certs": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/bin/bash": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "stat"
+   ]
+  },
+  "/bin/bun": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/bin/deno": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/bin/node": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/bin/npm": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/bin/pnpm": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/bin/yarn": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/bin/zsh": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "stat"
+   ]
+  },
+  "/dev/null": {
+   "ok": 12,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc": {
+   "ok": 1,
+   "errno": {
+    "EINVAL": 2
+   },
+   "calls": [
+    "readlink",
+    "statx"
+   ]
+  },
+  "/etc/claude-code": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/etc/claude-code/managed-mcp.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/etc/claude-code/managed-settings.d": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 43
+   },
+   "calls": [
+    "openat",
+    "statx"
+   ]
+  },
+  "/etc/claude-code/managed-settings.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 3
+   },
+   "calls": [
+    "openat",
+    "statx"
+   ]
+  },
+  "/etc/gitconfig": {
+   "ok": 6,
+   "errno": {},
+   "calls": [
+    "access",
+    "openat"
+   ]
+  },
+  "/etc/host.conf": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/hosts": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ld.so.cache": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ld.so.preload": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 8
+   },
+   "calls": [
+    "access"
+   ]
+  },
+  "/etc/localtime": {
+   "ok": 5,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat",
+    "readlink"
+   ]
+  },
+  "/etc/machine-id": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/nsswitch.conf": {
+   "ok": 3,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/etc/openssl/certs": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/os-release": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/pki/tls/cert.pem": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/pki/tls/certs": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/pki/tls/certs/ca-bundle.crt": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/resolv.conf": {
+   "ok": 3,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/etc/ssl/ca-bundle.pem": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/cert.pem": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/002c0b4f.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/011d5696.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/0179095f.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/062cdee6.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/064e0aa9.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/06dc52d5.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/09789157.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/0a775a30.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/0b1b94ef.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/0b9bc432.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/0bf05006.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/0f5dc4f3.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/0f6fa695.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/1001acf7.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/1a2ed160.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/1cef98f5.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/1d3472b9.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/1e08bfd1.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/1e09d511.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/2ae6433e.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/2ccbdda3.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/30e1580d.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/32888f65.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/36c6b318.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/3bde41ac.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/3e359ba6.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/3fb36b73.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/40193066.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/4042bcee.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/422cf4bf.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/48bec511.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/4bfab552.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/5443e9e3.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/54657681.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/5860aaa6.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/5931b5bc.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/5f15c80c.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/5f618aec.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/607986c7.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/6805c744.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/68dd7389.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/6a9bdba3.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/6d41d539.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/6fa5da56.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/749e9e03.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/75d1b2ed.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/7719f463.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/773e07ad.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/7a3adc42.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/7a780d93.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/7e915145.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/7f3d5d1d.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/7fa05551.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/8160b96c.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/8508e720.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/865fbdf9.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/878d9bca.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/8cb5ee0f.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/8d89cda1.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/8f103249.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9046744a.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/90c5a3c8.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/930ac5d2.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9482e63a.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9846683b.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/988a38cb.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9a71af6b.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9b46e03d.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9bf03295.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9cd9d94b.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9d04f354.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9e654b62.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9ef4a08a.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/9f727ac7.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/ACCVRAIZ1.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/AC_RAIZ_FNMT-RCM.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/AC_RAIZ_FNMT-RCM_SERVIDORES_SEGUROS.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/ANF_Secure_Server_Root_CA.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Amazon_Root_CA_1.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Amazon_Root_CA_4.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Atos_TrustedRoot_Root_CA_ECC_TLS_2021.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Buypass_Class_3_Root_CA.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/COMODO_ECC_Certification_Authority.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/COMODO_RSA_Certification_Authority.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Certigna_Root_CA.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Certum_Trusted_Root_CA.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/D-TRUST_BR_Root_CA_2_2023.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/D-TRUST_EV_Root_CA_2_2023.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/D-TRUST_Root_Class_3_CA_2_2009.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/D-TRUST_Root_Class_3_CA_2_EV_2009.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/DigiCert_Global_Root_G3.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/DigiCert_TLS_RSA4096_Root_G5.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/GTS_Root_R4.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/GlobalSign_ECC_Root_CA_-_R4.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/GlobalSign_Root_CA_-_R6.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/GlobalSign_Root_E46.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Go_Daddy_Root_Certificate_Authority_-_G2.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/HARICA_TLS_ECC_Root_CA_2021.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/IdenTrust_Commercial_Root_CA_1.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Izenpe.com.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Microsoft_RSA_Root_Certificate_Authority_2017.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/OISTE_WISeKey_Global_Root_GB_CA.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/QuoVadis_Root_CA_3_G3.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/SSL.com_EV_Root_Certification_Authority_ECC.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/SSL.com_TLS_RSA_Root_CA_2022.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/SZAFIR_ROOT_CA2.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Sectigo_Public_Server_Authentication_Root_E46.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Security_Communication_RootCA2.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/TUBITAK_Kamu_SM_SSL_Kok_Sertifikasi_-_Surum_1.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/TWCA_CYBER_Root_CA.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/TWCA_Root_Certification_Authority.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Telekom_Security_TLS_ECC_Root_2020.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/Telia_EC_TLS_Root_CA_v3.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/TrustAsia_TLS_RSA_Root_CA.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/TunTrust_Root_CA.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/UCA_Global_G2_Root.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/USERTrust_ECC_Certification_Authority.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/USERTrust_RSA_Certification_Authority.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/b014904c.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/ca-certificates.crt": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/ce275665.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/e-Szigno_Root_CA_2017.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/e-Szigno_TLS_Root_CA_2023.pem": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ssl/certs/ed858448.0": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/home": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "/home/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "/home/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/home/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/home/afnr": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "/home/afnr/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "/home/afnr/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/home/afnr/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/home/afnr/g": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "/home/afnr/g/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/g/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "/home/afnr/g/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/home/afnr/g/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/g/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/g/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/g/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "/home/afnr/g/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/home/claude/.claude/remote/.api_key": {
+   "ok": 0,
+   "errno": {
+    "EACCES": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/home/claude/.claude/remote/.oauth_token": {
+   "ok": 0,
+   "errno": {
+    "EACCES": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/home/claude/.claude/remote/.session_ingress_token": {
+   "ok": 0,
+   "errno": {
+    "EACCES": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libc.so.6": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libdl.so.2": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libm.so.6": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libpcre2-8.so.0": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libpthread.so.0": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/librt.so.1": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libz.so.1": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/opt/claude-code/bin/claude": {
+   "ok": 3,
+   "errno": {},
+   "calls": [
+    "execve",
+    "stat"
+   ]
+  },
+  "/opt/homebrew/bin/zsh": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "stat"
+   ]
+  },
+  "/proc/<pid>/stat": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/proc/self/cgroup": {
+   "ok": 3,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/proc/self/exe": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/fd/10": {
+   "ok": 10,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/fd/12": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/fd/13": {
+   "ok": 12,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/fd/14": {
+   "ok": 3,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/fd/16": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/fd/17": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/fd/7": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/ns/pid": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/proc/self/stat": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/proc/self/statm": {
+   "ok": 51,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/proc/self/uid_map": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/proc/sys/fs/binfmt_misc/WSLInterop": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "access"
+   ]
+  },
+  "/proc/sys/vm/mmap_min_addr": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/proc/sys/vm/overcommit_memory": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "open"
+   ]
+  },
+  "/proc/version": {
+   "ok": 7,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/sys/devices/system/cpu/online": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/sys/devices/system/node/node1": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "access"
+   ]
+  },
+  "/sys/devices/system/node/node2": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "access"
+   ]
+  },
+  "/sys/devices/system/node/node3": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "access"
+   ]
+  },
+  "/sys/devices/system/node/node4": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "access"
+   ]
+  },
+  "/sys/devices/system/node/node5": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "access"
+   ]
+  },
+  "/sys/fs/cgroup/cpu/": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "statx"
+   ]
+  },
+  "/sys/fs/cgroup/cpu//cpu.cfs_quota_us": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/sys/fs/cgroup/cpu/cpu.cfs_period_us": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/sys/fs/cgroup/cpu/cpu.cfs_quota_us": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/sys/fs/cgroup/memory/process_api/<id>/claude-code-bash/memory.limit_in_bytes": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/sys/fs/cgroup/memory/process_api/<id>/claude-code-bash/memory.soft_limit_in_bytes": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/sys/hypervisor/uuid": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/sys/kernel/mm/transparent_hugepage/enabled": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "open"
+   ]
+  },
+  "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "open"
+   ]
+  },
+  "/tmp": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "statx"
+   ]
+  },
+  "/tmp/cc-socks-<port>": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1,
+    "EACCES": 1
+   },
+   "calls": [
+    "mkdir",
+    "statx"
+   ]
+  },
+  "/usr": {
+   "ok": 0,
+   "errno": {
+    "EINVAL": 2
+   },
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/usr/bin/bash": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "stat"
+   ]
+  },
+  "/usr/bin/bun": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/usr/bin/deno": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/usr/bin/git": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "execve",
+    "stat"
+   ]
+  },
+  "/usr/bin/node": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/usr/bin/npm": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/usr/bin/pnpm": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/usr/bin/sh": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "execve",
+    "stat"
+   ]
+  },
+  "/usr/bin/uname": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "execve",
+    "newfstatat"
+   ]
+  },
+  "/usr/bin/yarn": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat",
+    "stat"
+   ]
+  },
+  "/usr/bin/zsh": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "stat"
+   ]
+  },
+  "/usr/local/bin/zsh": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "stat"
+   ]
+  },
+  "/usr/local/etc/openssl/cert.pem": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/local/etc/openssl/certs": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/local/share/ca-certificates/ca-certificates.crt": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/local/share/certs": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/share": {
+   "ok": 0,
+   "errno": {
+    "EINVAL": 2
+   },
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/usr/share/ca-certificates": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/share/locale": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/share/zoneinfo": {
+   "ok": 0,
+   "errno": {
+    "EINVAL": 2
+   },
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/usr/share/zoneinfo/Etc": {
+   "ok": 0,
+   "errno": {
+    "EINVAL": 2
+   },
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/usr/share/zoneinfo/Etc/UTC": {
+   "ok": 0,
+   "errno": {
+    "EINVAL": 2
+   },
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/var/ssl/certs": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-26": {
+   "ok": 13,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "newfstatat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 13
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout": {
+   "ok": 41,
+   "errno": {
+    "EINVAL": 1
+   },
+   "calls": [
+    "chdir",
+    "getcwd",
+    "inotify_add_watch",
+    "newfstatat",
+    "openat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.agent-flow": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.agent-flow/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.agent-flow/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.agent-flow/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.agent-flow/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.agent-flow/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.claude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 9
+   },
+   "calls": [
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.claude/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.claude/agents": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.claude/commands": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.claude/scheduled_tasks.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.claude/settings.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.claude/settings.local.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 3
+   },
+   "calls": [
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.git": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 12
+   },
+   "calls": [
+    "newfstatat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.git/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.git/info/exclude": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.gitignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/README.md": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/flag.txt": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout/gate.py": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude": {
+   "ok": 23,
+   "errno": {
+    "EEXIST": 11
+   },
+   "calls": [
+    "mkdir",
+    "newfstatat",
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude": {
+   "ok": 13,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "inotify_add_watch",
+    "mkdir",
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json": {
+   "ok": 28,
+   "errno": {
+    "ENOENT": 9,
+    "EINVAL": 8
+   },
+   "calls": [
+    "openat",
+    "readlink",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.backup": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.lock": {
+   "ok": 28,
+   "errno": {},
+   "calls": [
+    "mkdir",
+    "rmdir",
+    "statx",
+    "utimensat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.4da793d56833": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.56ba2dadc406": {
+   "ok": 3,
+   "errno": {},
+   "calls": [
+    "link",
+    "openat",
+    "unlink"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.5a3a2389a9f7": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.6ef781faf93a": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.735a4f4728ce": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.752d1e9b8b59": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.94265aed3a79": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.cc2cffce7ecd": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude.json.tmp.2198.f43a76310df9": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/.config.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/.credentials.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 12
+   },
+   "calls": [
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/agents": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/backups": {
+   "ok": 20,
+   "errno": {
+    "ENOENT": 3,
+    "EEXIST": 7
+   },
+   "calls": [
+    "mkdir",
+    "newfstatat",
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/backups/.claude.json.backup.1793922708465": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/cache/model-catalog/masked-ids.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/cache/model-catalog/published-dd94e277e34558eba94e4802d7a10c69.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/commands": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plans": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plans/review-the-commit-described-iridescent-toucan.md": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins": {
+   "ok": 4,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "mkdir",
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/cache": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/flagged-plugins.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/installed_plugins.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 7
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/installed_plugins_v2.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/known_marketplaces.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 3
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/known_marketplaces_claudeai.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 3
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/plugin-directory-cache-v2.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 3
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/plugin-directory-marketplace.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 3
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/store": {
+   "ok": 2,
+   "errno": {
+    "ENOENT": 1,
+    "EEXIST": 1
+   },
+   "calls": [
+    "mkdir",
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/store/agents-md_builtin-b21e741eeb30.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/store/cc-plugin-agents-md_builtin-b049b47b3618.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/store/cc-plugin-agents-md_builtin-b049b47b3618.json.lock": {
+   "ok": 3,
+   "errno": {},
+   "calls": [
+    "mkdir",
+    "rmdir",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/plugins/store/cc-plugin-agents-md_builtin-b049b47b3618.json.tmp.7c18c7e5": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/sessions": {
+   "ok": 6,
+   "errno": {},
+   "calls": [
+    "chmod",
+    "mkdir",
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/sessions/2198.json": {
+   "ok": 8,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat",
+    "unlink"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/settings.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "openat",
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/skills": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/skills/synced": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/state/unattended-serving-consent.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/telemetry": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.claude/telemetry/1p_failed_events.<id>.<id>.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/.gitconfig": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "access",
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/anthropic/active_config": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/anthropic/configs/default.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/git/config": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "access",
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/git/ignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/prompt-prefix.md": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/scratch-claude/claude-30033": {
+   "ok": 3,
+   "errno": {},
+   "calls": [
+    "mkdir",
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/scratch-claude/claude-30033/fswatch-probe-RgzFRF": {
+   "ok": 1,
+   "errno": {},
+   "calls": [
+    "mkdir"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/scratch-claude/claude-30033/fswatch-probe-RgzFRF/probe": {
+   "ok": 4,
+   "errno": {
+    "ENOTDIR": 1
+   },
+   "calls": [
+    "inotify_add_watch",
+    "openat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/<id>/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.local/state/agent-flow/verify/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@R/home/.rgignore": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "statx"
+   ]
+  },
+  "@R/home/HEAD": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 2
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  }
+ }
+}

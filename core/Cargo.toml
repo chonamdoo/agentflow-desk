@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# cargo-fuzz targets build with nightly on their own (fuzz/Cargo.toml).
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "2.0.0-alpha.2"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+repository = "https://github.com/chonamdoo/agentflow-core"
+
+[workspace.dependencies]
+af-boundary = { path = "crates/af-boundary" }
+af-core = { path = "crates/af-core" }
+af-decl = { path = "crates/af-decl" }
+af-evidence = { path = "crates/af-evidence" }
+af-git = { path = "crates/af-git" }
+af-host = { path = "crates/af-host" }
+af-install = { path = "crates/af-install" }
+af-review = { path = "crates/af-review" }
+af-sandbox = { path = "crates/af-sandbox" }
+include_dir = "=0.7.4"
+landlock = "=0.4.7"
+libc = "=0.2.186"
+# Pure crates; af-core takes them without default features (packaging r1 §6.2).
+hex = { version = "0.4.3", default-features = false }
+hmac = { version = "0.13.0", default-features = false }
+# Verification-only signature check for managed user skills (design §32.x
+# feat/178-managed-user-skills 12): MIT, no_std, no runtime dependencies.
+ed25519-compact = { version = "=2.6.1", default-features = false }
+serde = { version = "1.0.229", default-features = false }
+serde_json = { version = "1.0.154", default-features = false, features = ["float_roundtrip"] }
+sha2 = { version = "0.11.1", default-features = false }
+rustix = { version = "1.1.6", default-features = false }
+# Event-level YAML 1.2 parser under the strict declaration loader (packaging r1
+# P14, decided in feat/1-profile-yaml); duplicate keys, merges, anchors, tags
+# and locations are checked by af-decl itself.
+yaml-rust2 = { version = "=0.10.4", default-features = false }
+toml = { version = "=1.2.1", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+# Kani proof harnesses (`cargo kani`, docs/fuzzing.md) live under `cfg(kani)`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unfulfilled_lint_expectations = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+opt-level = "z"
+strip = true
+lto = true
+codegen-units = 1
+panic = "unwind"

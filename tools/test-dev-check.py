@@ -640,10 +640,14 @@ class ChangeSelection(unittest.TestCase):
                                    changed_files=lambda base: ["app/apps/web/src/main.tsx"]), \
                         contextlib.redirect_stderr(output):
                     self.assertEqual(API["main"](), 0)
-                self.assertEqual(calls, [("web", []), ("web-shared", []), ("server", [])])
-                full_plan = json.loads(output.getvalue().splitlines()[0])
+                    API["changed_files"] = lambda base: ["core/tools/lint-no-comments.py"]
+                    self.assertEqual(API["main"](), 0)
+                self.assertEqual(calls, [("web", []), ("web-shared", []), ("server", []), ("server", []), ("core", [])])
+                full_plan, core_plan = map(json.loads, output.getvalue().splitlines())
                 self.assertEqual(full_plan["scope"], "full")
                 self.assertFalse(full_plan["skipped_full_server"])
+                self.assertIsNone(full_plan["core_pytest_command"])
+                self.assertIn("pytest", core_plan["core_pytest_command"])
 
     def test_changed_matches_sub_binary_modules_and_sibling_src_tests(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1058,6 +1062,38 @@ def literal_inputs(folder, tests=True):
             target = os.path.normpath(source.parent / relative)
             if target.startswith(str(ROOT) + os.sep) and os.path.exists(target):
                 yield source, os.path.relpath(target, ROOT)
+
+
+class CoreWorkspace(unittest.TestCase):
+    def test_core_uses_its_own_toolchain_and_build_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root, seen = Path(temp) / "repo", Path(temp) / "seen"
+            (root / "core").mkdir(parents=True)
+            child = ("import json, os, pathlib; pathlib.Path(os.environ['SEEN']).write_text(json.dumps("
+                     "[os.getcwd(), os.environ.get('RUSTUP_TOOLCHAIN'), os.environ.get('CARGO_BUILD_BUILD_DIR')]));"
+                     "print('test result: ok. 1 passed;')")
+            tasks = {"core": ("rust", "core", [sys.executable, "-c", child])}
+            with patch.dict(API, ROOT=root, TASKS=tasks, READS={}, pressure=lambda: 1), \
+                    patch.dict(os.environ, {"RUSTUP_TOOLCHAIN": "1.101.0", "SEEN": str(seen)}), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+                    os.environ.pop(name, None)
+                self.assertEqual(RUN("core", ["-p", "af-git", "--lib"], 5, True, folder=Path(temp)), 0)
+            real = os.path.realpath(root / "core")
+            self.assertEqual(json.loads(seen.read_text()), [real, None, f"{real}/target/.af-dev-check"])
+
+    def test_core_changes_select_the_crates_that_use_them(self):
+        changed = ["core/crates/af-git/src/lib.rs", "core/assets/skills/qa/SKILL.md", "core/tests/conftest.py",
+                   "core/assets/schemas/review-verdict.schema.json"]
+        for files, users, others in [(changed[:1], {"af-git", "af-cli"}, {"af-decl"}),
+                                     (changed[1:2], {"af-install", "af-cli"}, {"af-git", "af-review"}),
+                                     (changed[3:], {"af-install", "af-review", "af-cli"}, {"af-git"})]:
+            steps, info = API["select_changed"](files)
+            self.assertEqual(steps[-1][0], "core")
+            self.assertLessEqual(users, set(steps[-1][1]))
+            self.assertFalse(others & set(steps[-1][1]))
+            self.assertEqual(info["full_reasons"], files)
+        self.assertIn(changed[2], API["select_changed"](changed)[1]["full_reasons"])
 
 
 class ReadsMatchBuildInputs(unittest.TestCase):

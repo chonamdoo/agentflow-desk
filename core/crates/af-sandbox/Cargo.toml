@@ -1,0 +1,26 @@
+[package]
+name = "af-sandbox"
+description = "Landlock allow-list profiles, ABI probe and process supervision."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["std", "fs", "process", "termios", "stdio"] }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
+
+# Landlock is Linux only (design §32.x feat/1b-darwin-port).
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+
+[features]
+# Off by default; enables test-only disable hooks (e.g. AF_TEST_DISABLE=landlock).
+test-seams = []
+
+[lints]
+workspace = true

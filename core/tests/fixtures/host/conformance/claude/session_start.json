@@ -1,0 +1,10 @@
+{
+ "_about": "Claude Code SessionStart (hooks reference shape; source startup|resume|clear|compact|fork).",
+ "payload": {
+  "session_id": "${SESSION}",
+  "transcript_path": "${HOME}/.claude/projects/conformance/${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "hook_event_name": "SessionStart",
+  "source": "${SOURCE}"
+ }
+}

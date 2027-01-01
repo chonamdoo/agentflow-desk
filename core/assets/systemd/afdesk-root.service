@@ -1,0 +1,13 @@
+[Unit]
+Description=AgentFlow Desk Root Delegate Service
+
+[Service]
+Type=simple
+Delegate=yes
+KillMode=control-group
+ManagedOOMMemoryPressure=auto
+Restart=always
+ExecStart=:<af> scope keeper
+
+[Install]
+WantedBy=default.target

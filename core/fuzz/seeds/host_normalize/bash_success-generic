@@ -1,0 +1,1 @@
+{"event": "post_tool", "tool_name": "bash", "cwd": "/work/repo", "tool_input": {"command": "pytest -q tests"}}

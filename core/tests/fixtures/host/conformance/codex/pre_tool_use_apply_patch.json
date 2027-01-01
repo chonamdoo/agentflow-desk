@@ -1,0 +1,17 @@
+{
+ "_about": "Captured from Codex CLI 0.165.0 on 2026-10-29 (`codex exec --json` against a local Responses stand-in — no model call; design §32.x feat/1b-codex-omp-adapters); ids, paths and the command are placeholders filled by tests/conformance_ld.py. `apply_patch` goes through the shell tool as a heredoc (no PostToolUse follows); `${PATH}` is the patched file.",
+ "payload": {
+  "session_id": "${SESSION}",
+  "turn_id": "01a1896a-f49c-7fd2-8c83-724d811ea685",
+  "transcript_path": "${HOME}/.codex/sessions/2026/10/29/rollout-2026-10-29T20-41-26-${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "hook_event_name": "PreToolUse",
+  "model": "mock-model",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "Bash",
+  "tool_input": {
+   "command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ${PATH}\n+hello\n*** End Patch\nEOF"
+  },
+  "tool_use_id": "call_0"
+ }
+}

@@ -1,0 +1,7 @@
+name: comment-authoring-discipline
+host_delivery: none
+inject: []
+skip_when:
+  mode:
+  - doc
+  - general

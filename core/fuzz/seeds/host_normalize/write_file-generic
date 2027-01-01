@@ -1,0 +1,1 @@
+{"event": "pre_tool", "tool_name": "write_file", "cwd": "/work/repo", "tool_input": {"path": "/work/repo/src/app.py", "content": "print('hello')\n"}}
