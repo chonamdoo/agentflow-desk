@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -141,7 +143,8 @@ fun BotCharacter(
     val tile = (preset ?: BotIdentity.resolvePreset(null, "")).coerceIn(0, BotIdentity.PRESET_COUNT - 1)
     val profiles = ImageBitmap.imageResource(if (tokens.isDark) R.drawable.af_bot_profiles_dark else R.drawable.af_bot_profiles)
 
-    Canvas(modifier = modifier.size(size)) {
+    val face = modifier.size(size)
+    Canvas(modifier = if (showStatusPip) face.semantics { stateDescription = state.labelKo } else face) {
         val u = this.size.minDimension / 100f
         withTransform({ scale(u, u, pivot = Offset.Zero) }) {
             val side = profiles.width / 4

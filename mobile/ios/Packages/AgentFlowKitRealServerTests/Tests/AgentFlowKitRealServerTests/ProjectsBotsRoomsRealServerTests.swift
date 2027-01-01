@@ -57,6 +57,7 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
 
             let fetchedBots = try await repo.fetchBots()
             XCTAssertGreaterThanOrEqual(fetchedBots.count, 4)
+            XCTAssertTrue(Set(botIds).isSubset(of: Set(fetchedBots.map(\.id))))
             for bot in fetchedBots {
                 let face = NaraBotFaceMapper.preset(
                     for: bot.id,

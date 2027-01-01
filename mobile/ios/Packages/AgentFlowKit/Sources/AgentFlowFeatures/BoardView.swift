@@ -357,8 +357,7 @@ public struct BoardView: View {
                     preset: botsById[card.characterSeed]?.resolvedAvatarPreset,
                     state: estopActive ? .estopped : card.botCharacterState,
                     size: AgentFlowComponentSize.iconLg,
-                    groundColor: palette.bg,
-                    showPip: false
+                    groundColor: palette.bg
                 )
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(card.title)

@@ -84,7 +84,7 @@ public struct BotCatalogView: View {
                                 HStack(spacing: AgentFlowSpace.u2) {
                                     NaraRow(
                                         title: bot.displayName,
-                                        subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                        subtitle: "\(bot.state.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
                                         state: bot.state == .estopped ? .failed : .normal
                                     ) {
                                         NaraRemoteBotFace(

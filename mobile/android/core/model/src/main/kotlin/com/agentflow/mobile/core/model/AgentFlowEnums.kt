@@ -210,7 +210,7 @@ data class BotIdentity(val silhouette: BotSilhouette, val hue: AgentHueSlot, val
         private fun parsePresetIndex(avatarSeed: String?, paletteLen: Int): Int? {
             val trimmed = avatarSeed?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             if (!trimmed.startsWith(PRESET_SEED_PREFIX)) return null
-            val raw = trimmed.removePrefix(PRESET_SEED_PREFIX).trim()
+            val raw = trimmed.removePrefix(PRESET_SEED_PREFIX).trim().removePrefix("+")
             if (raw.isEmpty() || !raw.all { it in '0'..'9' }) return null
             val index = raw.toULongOrNull() ?: return null
             val len = paletteLen.coerceAtLeast(1).toULong()

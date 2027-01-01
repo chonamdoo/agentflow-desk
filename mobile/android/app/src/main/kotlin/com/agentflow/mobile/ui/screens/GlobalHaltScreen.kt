@@ -113,7 +113,7 @@ fun GlobalHaltScreen(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 BotAvatar(
-                    seed = "agentflow-halt",
+                    seed = "global-halt",
                     state = if (active) BotCharacterState.ESTOPPED else BotCharacterState.IDLE,
                     size = AgentFlowSpacing.s9u + AgentFlowSpacing.s3u,
                     ground = tokens.bg,

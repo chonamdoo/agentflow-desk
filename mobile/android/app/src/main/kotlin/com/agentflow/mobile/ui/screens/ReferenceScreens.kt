@@ -226,7 +226,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.characters() {
     item { ScreenTitle("봇 캐릭터") }
     item {
         Text(
-            "상태는 눈이 말합니다. path 3개, 색 2개. 눈은 올라앉은 표면의 색으로 뚫립니다.",
+            "캐릭터 오른쪽 아래 점으로 봇의 상태를 표시합니다.",
             style = MaterialTheme.typography.bodyMedium,
             color = AgentFlowTokens.colors.fg2,
         )

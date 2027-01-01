@@ -1077,7 +1077,7 @@ public struct RoomDetailView: View {
                         let resolvedName = member.displayName ?? botById[member.botId]?.displayName ?? member.botId
                         let isSpeaking = room.isActive && room.turnOwner == member.botId
                         HStack(spacing: AgentFlowLegacySpace.v5) {
-                            NaraBotFace(
+                            BotCharacterView(
                                 seed: member.botId,
                                 preset: botById[member.botId]?.resolvedAvatarPreset
                                     ?? BotProfilePreset.resolve(avatarSeed: member.avatarSeed, fallbackKey: member.botId),

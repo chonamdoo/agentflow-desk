@@ -139,6 +139,7 @@ import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.ui.components.AttachmentUploadProgressCard
+import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ComposerPickerChip
 import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
@@ -976,7 +977,7 @@ private fun RoomHeaderSection(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        NaraBotFace(
+                        BotAvatar(
                             seed = member.avatarSeed,
                             state = if (isSpeaking) BotCharacterState.WORKING else member.characterState,
                             size = AgentFlowComponentSize.avatarSm,

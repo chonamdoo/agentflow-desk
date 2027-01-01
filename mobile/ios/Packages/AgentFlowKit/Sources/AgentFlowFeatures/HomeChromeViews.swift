@@ -1353,8 +1353,7 @@ struct HomeQuickAccessSheet: View {
                                     preset: bot.resolvedAvatarPreset,
                                     state: estopActive ? .estopped : bot.state,
                                     size: 36,
-                                    groundColor: palette.drawerSurface,
-                                    showPip: false
+                                    groundColor: palette.drawerSurface
                                 )
                                 if bot.pendingApprovals > 0 {
                                     Circle()

@@ -616,7 +616,9 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "img:../etc/passwd.png", fallbackKey: "bot-alpha"))
         XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "preset:bad", fallbackKey: "bot-alpha"))
         XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "  ", fallbackKey: "bot-alpha"))
-        XCTAssertTrue((0..<BotProfilePreset.fallbackPaletteCount).contains(fallback.rawValue))
+        XCTAssertEqual(fallback, .shield)
+        XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:+8", fallbackKey: "bot-alpha"), .cat)
+        XCTAssertEqual(BotProfilePreset(seed: "preset:08"), .cat)
         XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "planner", id: "b-1"), "b-1")
         XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "  ", id: "b-1"), "b-1")
     }

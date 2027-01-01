@@ -385,26 +385,22 @@ public enum BotProfilePreset: Int, CaseIterable, Codable, Sendable {
         paletteLength: Int = fallbackPaletteCount
     ) -> BotProfilePreset {
         let len = max(paletteLength, 1)
-        if let seed = avatarSeed?.trimmingCharacters(in: .whitespacesAndNewlines), !seed.isEmpty,
-           seed.hasPrefix("preset:") {
-            let raw = seed.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }), let index = UInt64(raw) {
-                let resolved = index < UInt64(count) ? Int(index) : Int(index % UInt64(len))
-                if let preset = BotProfilePreset(rawValue: resolved) {
-                    return preset
-                }
-            }
+        if let preset = BotProfilePreset(seed: avatarSeed, paletteLength: len) {
+            return preset
         }
         return BotProfilePreset(rawValue: fallbackIndex(for: fallbackKey, paletteLength: len)) ?? .circle
     }
 
     public init?(seed: String?) {
-        guard let seed else { return nil }
-        let trimmed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("preset:") else { return nil }
+        self.init(seed: seed, paletteLength: Self.fallbackPaletteCount)
+    }
+
+    private init?(seed: String?, paletteLength: Int) {
+        guard let trimmed = seed?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.hasPrefix("preset:") else { return nil }
         let raw = trimmed.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }), let index = UInt64(raw) else { return nil }
-        let resolved = index < UInt64(Self.count) ? Int(index) : Int(index % UInt64(Self.fallbackPaletteCount))
+        guard raw.first != "-", let index = UInt64(raw) else { return nil }
+        let resolved = index < UInt64(Self.count) ? Int(index) : Int(index % UInt64(paletteLength))
         self.init(rawValue: resolved)
     }
 
