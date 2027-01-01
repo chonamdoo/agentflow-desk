@@ -3123,6 +3123,16 @@ async fn config_files_harden_hardlinks_history_permissions_and_concurrent_saves(
         "worktrees.db",
         "worktrees.db-wal",
         "daemon.log",
+        ".codex-global-state.json",
+        ".codex-global-state.json.bak",
+        "attachments/u1/pasted.txt",
+        "uploads/u1/img.png",
+        "app-server-daemon/daemon.stderr.log.previous",
+        "cli.log.1",
+        "daemon.log.2026-01-01",
+        "history.jsonl.1",
+        "history.jsonl.bak-170000",
+        "history.jsonl.gz",
         "log\u{017f}/session.log",
         "\u{017f}essions/s1.json",
         "project\u{017f}/p1/chat.json",
@@ -3200,6 +3210,43 @@ async fn config_files_harden_hardlinks_history_permissions_and_concurrent_saves(
             fs::read_to_string(&full).expect("bypass file intact"),
             "bypass-canary\n"
         );
+    }
+
+    let schema_db_ts = codex_dir.join("skills/x/scripts/schema.db.ts");
+    fs::create_dir_all(schema_db_ts.parent().expect("schema parent")).expect("mkdir schema");
+    fs::write(&schema_db_ts, "export const schema = 1;\n").expect("write schema.db.ts");
+    for allowed_url in [
+        "/api/files?root=codex&path=skills/x/scripts/schema.db.ts",
+        "/api/agent-config/file?root=codex&path=skills/x/scripts/schema.db.ts",
+        "/api/agent-config/file?root=home&path=.codex/skills/x/scripts/schema.db.ts",
+    ] {
+        let (st_ok, body_ok) = http_req(port, Method::GET, allowed_url, None).await;
+        assert_eq!(st_ok, StatusCode::OK, "GET {allowed_url}: {body_ok}");
+        assert_eq!(body_ok["content"], "export const schema = 1;\n");
+    }
+
+    for uncreated_apfs_bypass in [
+        "active_se\u{00df}ions.json",
+        "se\u{00df}ions/x.json",
+        "hi\u{fb06}ory.jsonl",
+    ] {
+        let (st_apfs, body_apfs) = http_req(
+            port,
+            Method::PUT,
+            "/api/agent-config/file",
+            Some(json!({
+                "root": "codex",
+                "path": uncreated_apfs_bypass,
+                "content": "tampered\n",
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_apfs,
+            StatusCode::FORBIDDEN,
+            "PUT {uncreated_apfs_bypass}: {body_apfs}"
+        );
+        assert_eq!(body_apfs["error"]["code"], "forbidden_file");
     }
 
     fs::write(

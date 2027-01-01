@@ -1357,7 +1357,12 @@ async fn write_config_file(body: &Value, ctx: &Batch2Context<'_>) -> Response<Fu
                             "Cannot read file: target is a directory".to_string(),
                         ));
                     }
-                    return Err((err.status, err.code, err.message));
+                    let code = if err.code == "file_changed" {
+                        "file_conflict"
+                    } else {
+                        err.code
+                    };
+                    return Err((err.status, code, err.message));
                 }
             }
         } else {

@@ -400,13 +400,41 @@ pub fn read_pinned_config_file(
             "Reading credential or daemon state files is not allowed",
         ));
     }
+    let base_meta = match fs::symlink_metadata(base_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(ConfigFileReadOutcome::Missing),
+        Err(err) => return Err(map_config_bundle_err(err.into())),
+    };
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Non-regular or symlinked path rejected",
+        ));
+    }
+    let canonical_base = match fs::canonicalize(base_dir) {
+        Ok(path) => path,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(ConfigFileReadOutcome::Missing),
+        Err(err) => return Err(map_config_bundle_err(err.into())),
+    };
     let (root_handle, _) =
-        match PinnedDirHandle::open_trusted_root(base_dir).map_err(map_config_bundle_err) {
+        match PinnedDirHandle::open_trusted_root(&canonical_base).map_err(map_config_bundle_err) {
             Ok(opened) => opened,
             Err(err) if err.code == "file_not_found" => return Ok(ConfigFileReadOutcome::Missing),
             Err(err) => return Err(err),
         };
     let root_id = root_handle.identity().map_err(map_config_bundle_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if root_id.dev != base_meta.dev() || root_id.ino != base_meta.ino() {
+            return Err(ConfigFileReadError::new(
+                http::StatusCode::FORBIDDEN,
+                "forbidden_file",
+                "Non-regular or symlinked path rejected",
+            ));
+        }
+    }
     let (mut file, meta) = match root_handle
         .traverse_and_open_regular_file_no_follow(&segments, |_, _| Ok(()))
         .map_err(map_config_bundle_err)
@@ -416,8 +444,22 @@ pub fn read_pinned_config_file(
         Err(err) => return Err(err),
     };
     let snap = verify_strict_regular_single_link_meta(&meta)?;
+    let recheck_meta = fs::symlink_metadata(base_dir).map_err(|_| {
+        ConfigFileReadError::new(
+            http::StatusCode::CONFLICT,
+            "file_changed",
+            "Project root changed during open",
+        )
+    })?;
+    if recheck_meta.file_type().is_symlink() || !recheck_meta.is_dir() {
+        return Err(ConfigFileReadError::new(
+            http::StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Non-regular or symlinked path rejected",
+        ));
+    }
     let (recheck_root, _) =
-        PinnedDirHandle::open_trusted_root(base_dir).map_err(map_config_bundle_err)?;
+        PinnedDirHandle::open_trusted_root(&canonical_base).map_err(map_config_bundle_err)?;
     let recheck_id = recheck_root.identity().map_err(map_config_bundle_err)?;
     if recheck_id != root_id {
         return Err(ConfigFileReadError::new(
@@ -5511,10 +5553,23 @@ fn clean_single_cli_target(home: &Path, target: &str) -> CliSyncTargetOutcome {
             return outcome_with_status(root, rel_path, "error", Some(err.into_message()), None);
         }
         let backup_path = Some(backup_dest.display().to_string());
+        let sha256 = af_desk_db::write::sha256_lower_hex(&existing.bytes);
         let write_outcome = if cleaned.trim().is_empty() {
-            fs::remove_file(&target_file).map_err(|err| err.to_string())
+            match read_pinned_config_file(&parent_dir, rel_path, MAX_INSTRUCTIONS_BYTES) {
+                Ok(ConfigFileReadOutcome::Missing) => Ok(()),
+                Ok(ConfigFileReadOutcome::File(current)) => {
+                    let current_sha = af_desk_db::write::sha256_lower_hex(&current.bytes);
+                    if !current.snap.same_snapshot(&existing.snap)
+                        || !current_sha.eq_ignore_ascii_case(&sha256)
+                    {
+                        Err("File changed on disk since it was loaded".to_string())
+                    } else {
+                        fs::remove_file(&target_file).map_err(|err| err.to_string())
+                    }
+                }
+                Err(err) => Err(err.message),
+            }
         } else {
-            let sha256 = af_desk_db::write::sha256_lower_hex(&existing.bytes);
             write_regular_file_atomic_checked(
                 &parent_dir,
                 rel_path,
@@ -9329,5 +9384,73 @@ mod tests {
         assert_eq!(clean_diag.reason, "prompt_budget_exceeded");
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_pinned_config_file_allows_symlink_ancestors_but_rejects_root_and_inner_links() {
+        let root =
+            std::env::temp_dir().join(format!("af-ancestor-symlink-test-{}", Uuid::new_v4()));
+        let real_parent = root.join("real_parent");
+        let symlink_parent = root.join("symlink_parent");
+        let real_data = real_parent.join("data");
+        let real_home = real_parent.join("home");
+        let real_claude = real_home.join(".claude");
+        fs::create_dir_all(&real_data).expect("mkdir data");
+        fs::create_dir_all(&real_claude).expect("mkdir claude");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).expect("symlink parent");
+
+        let linked_data = symlink_parent.join("data");
+        let linked_home = symlink_parent.join("home");
+        let linked_claude = linked_home.join(".claude");
+        fs::write(real_data.join("INSTRUCTIONS.md"), "# Ancestor Guide\n").expect("write instr");
+        fs::write(real_claude.join("CLAUDE.md"), "# Old Claude\n").expect("write CLAUDE.md");
+        fs::write(real_claude.join("settings.json"), "{}\n").expect("write settings.json");
+
+        assert!(
+            load_global_instructions_for_cli_sync(&linked_data)
+                .expect("load global instructions through symlink ancestor")
+                .contains("Ancestor Guide")
+        );
+        assert_eq!(
+            read_regular_utf8_guarded(&linked_claude.join("settings.json"), Some(&linked_claude))
+                .as_deref(),
+            Some("{}\n")
+        );
+        let sync_outcomes = sync_managed_instructions_to_installed_clis(
+            "# Synced Through Ancestor\n",
+            &linked_home,
+            Some(&["claude".to_string()]),
+        );
+        assert_eq!(sync_outcomes.len(), 1);
+        assert_eq!(sync_outcomes[0].status, "synced", "{sync_outcomes:?}");
+        assert!(
+            fs::read_to_string(real_claude.join("CLAUDE.md"))
+                .expect("read synced CLAUDE.md")
+                .contains("Synced Through Ancestor")
+        );
+
+        let symlink_root = symlink_parent.join("claude_link");
+        std::os::unix::fs::symlink(&real_claude, &symlink_root).expect("symlink root dir");
+        assert!(matches!(
+            read_pinned_config_file(&symlink_root, "CLAUDE.md", MAX_CONFIG_FILE_BYTES),
+            Err(err) if err.status == http::StatusCode::FORBIDDEN
+        ));
+
+        let outside = root.join("outside.md");
+        fs::write(&outside, "SECRET\n").expect("write outside");
+        std::os::unix::fs::symlink(&outside, real_claude.join("inner_symlink.md"))
+            .expect("inner symlink");
+        fs::hard_link(&outside, real_claude.join("inner_hardlink.md")).expect("inner hardlink");
+        assert!(matches!(
+            read_pinned_config_file(&linked_claude, "inner_symlink.md", MAX_CONFIG_FILE_BYTES),
+            Err(err) if err.status == http::StatusCode::FORBIDDEN
+        ));
+        assert!(matches!(
+            read_pinned_config_file(&linked_claude, "inner_hardlink.md", MAX_CONFIG_FILE_BYTES),
+            Err(err) if err.status == http::StatusCode::FORBIDDEN
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

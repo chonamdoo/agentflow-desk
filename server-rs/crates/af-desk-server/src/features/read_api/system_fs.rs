@@ -431,36 +431,39 @@ fn resolve_on_disk_path_components(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn collect_provider_config_roots(data_dir: &Path, home: &str) -> Vec<PathBuf> {
+fn collect_provider_config_roots(data_dir: &Path, home: &str) -> Vec<(PathBuf, bool)> {
     let home_path = PathBuf::from(home);
-    let mut roots = Vec::new();
-    let mut push_unique = |candidate: PathBuf| {
-        if let Some(resolved) = resolve_on_disk_path_components(&candidate) {
-            if !roots.contains(&resolved) {
-                roots.push(resolved);
-            }
-        } else if !roots.contains(&candidate) {
-            roots.push(candidate);
+    let mut roots: Vec<(PathBuf, bool)> = Vec::new();
+    let mut push_unique = |candidate: PathBuf, is_claude: bool| {
+        let key = resolve_on_disk_path_components(&candidate).unwrap_or(candidate);
+        if let Some((_, existing_claude)) = roots.iter_mut().find(|(r, _)| r == &key) {
+            *existing_claude |= is_claude;
+        } else {
+            roots.push((key, is_claude));
         }
     };
     for provider in SupportedProvider::ALL {
         let desc = provider.descriptor();
+        let is_auto_memory_owner = matches!(
+            desc.capabilities.cli_memory,
+            crate::providers::CliMemory::AutoSaves { .. }
+        );
         if let Some(cr) = desc.config_root {
-            push_unique(home_path.join(cr.dir));
+            push_unique(home_path.join(cr.dir), is_auto_memory_owner);
         }
         let env_name = desc.account_env.profile_dir.env_var_name();
         if !env_name.is_empty()
             && let Ok(val) = std::env::var(env_name)
             && !val.trim().is_empty()
         {
-            push_unique(PathBuf::from(val.trim()));
+            push_unique(PathBuf::from(val.trim()), is_auto_memory_owner);
         }
     }
     if let Ok(extra) =
         crate::providers::runtime_settings::configured_config_dirs(data_dir, &home_path)
     {
         for dir in extra {
-            push_unique(dir);
+            push_unique(dir, false);
         }
     }
     roots
@@ -544,11 +547,11 @@ pub(crate) fn is_forbidden_provider_history_target(
         return true;
     };
     let roots = collect_provider_config_roots(data_dir, home);
-    for root in roots {
+    for (root, is_claude_root) in roots {
         let Some(sub_rel) = rel_under_provider_root(&resolved_target, &root) else {
             continue;
         };
-        if allow_claude_auto_memory {
+        if allow_claude_auto_memory && is_claude_root {
             let parts: Vec<&str> = sub_rel
                 .split('/')
                 .filter(|seg| !seg.is_empty() && *seg != ".")
