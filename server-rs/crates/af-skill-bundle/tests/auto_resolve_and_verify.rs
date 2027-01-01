@@ -1569,6 +1569,12 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
         (AutoSkillTaskKind::General, Some("deep link routing")),
         (AutoSkillTaskKind::General, Some("PR 올려 줘")),
         (AutoSkillTaskKind::General, Some("CI 실패 고쳐 줘")),
+        (AutoSkillTaskKind::General, Some("CI timeout 오류 고쳐 줘")),
+        (AutoSkillTaskKind::General, Some("CI 시간 초과로 실패한 시험 고쳐 줘")),
+        (AutoSkillTaskKind::General, Some("CI 시간대 설정을 KST로 바꿔 줘")),
+        (AutoSkillTaskKind::General, Some("Fix stale props in the React form")),
+        (AutoSkillTaskKind::General, Some("PR 정리해서 올려 줘")),
+        (AutoSkillTaskKind::General, Some("불필요한 코드 없이 로그인 화면 만들어 줘")),
         (AutoSkillTaskKind::Coding, Some("테스트 추가해 줘")),
     ] {
         let res = resolve_auto_skills(&rust_ws.root, task_kind, query, DEFAULT_MAX_AUTO_SKILLS)
