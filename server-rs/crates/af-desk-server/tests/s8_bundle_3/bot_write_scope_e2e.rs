@@ -2022,3 +2022,250 @@ done
 
     fx.finish().await;
 }
+
+async fn assert_bww_numbered_image_reaches_acp(harness: &str, is_room: bool) {
+    let kind = if is_room { "room" } else { "bot" };
+    let root = std::env::temp_dir().join(format!(
+        "af-bww-img-{kind}-{harness}-{}",
+        uuid::Uuid::new_v4()
+    ));
+    assert_outside_git_tree(&root);
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let home = root.join("home");
+    let bin = root.join("bin");
+    let tmp = root.join("tmp");
+    for dir in [&data, &lock, &home, &bin, &tmp] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let bot_id = format!("bot-bww-img-{kind}-{harness}");
+    let room_id = format!("room-bww-img-{harness}");
+    let ws = if is_room {
+        root.join("data-workspaces/rooms").join(&room_id)
+    } else {
+        root.join("data-workspaces/bots").join(&bot_id)
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&ws)
+        .expect("ws");
+    fs::set_permissions(
+        root.join("data-workspaces"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("chmod ws root");
+    fs::set_permissions(
+        ws.parent().expect("ws parent"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("chmod ws parent");
+    fs::set_permissions(&ws, fs::Permissions::from_mode(0o700)).expect("chmod ws");
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock,
+        data_dir: Some(data.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "bww-img-test".into(),
+        instance_id: "bww-img-test".into(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let fake_bin = root.join(format!("fake-{harness}.sh"));
+    let script = r#"#!/bin/sh
+set -eu
+PATH=/usr/bin:/bin
+TMPLOG="$TMPDIR/bww-prompt.log"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"bww-img-sess","modes":{"availableModes":[{"id":"code","name":"Code"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"mode","type":"select","options":[{"value":"code"},{"value":"plan"}]}]}}\n' "$id"
+      ;;
+    *'"method":"_x.ai/hooks/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"result":{"hooks":[{"name":"plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}]}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" > "$TMPLOG"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bww-img-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"BWW_IMG_OK"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    fs::write(&fake_bin, script).expect("write fake acp");
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake acp");
+    let srv = spawn_server_with_isolated_discovery(cfg, home.clone(), bin.clone(), true)
+        .await
+        .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_bin));
+    let mut child_env = BTreeMap::new();
+    child_env.insert("PATH".to_string(), bin.display().to_string());
+    child_env.insert("HOME".to_string(), home.display().to_string());
+    child_env.insert("TMPDIR".to_string(), tmp.display().to_string());
+    srv.set_test_provider_exec_env(Some(TestProviderExecEnv {
+        bin_dir: bin,
+        home_dir: home,
+        child_env,
+        stripped_env_prefixes: ["XAI_", "GROK_"].map(String::from).to_vec(),
+    }));
+    provider_models::seed(&data, &[(harness, "offline-model")]);
+    let fx = Fx { srv, root };
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "role": "engineer",
+                "agentHarness": harness,
+                "model": "offline-model",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "{kind}/{harness} create: {created}"
+    );
+
+    let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let png_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes);
+    let att_payload = json!([{
+        "name": "probe.png",
+        "mimeType": "image/png",
+        "dataBase64": png_b64
+    }]);
+
+    let reply_summary = if is_room {
+        let (st, room) = fx
+            .req(
+                Method::POST,
+                "/api/bots/rooms",
+                Some(json!({
+                    "roomId": room_id,
+                    "name": room_id,
+                    "mode": "pipeline",
+                    "members": [bot_id],
+                    "autoRun": false
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{harness} room: {room}");
+        let (st, sent) = fx
+            .req(
+                Method::POST,
+                &format!("/api/bots/rooms/{room_id}/messages"),
+                Some(json!({
+                    "content": "describe [Image #1]",
+                    "replyTarget": { "mode": "bot", "botId": bot_id },
+                    "attachments": att_payload
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{harness} room msg: {sent}");
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, room_state) = fx
+                    .req(Method::GET, &format!("/api/bots/rooms/{room_id}"), None)
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{room_state}");
+                if let Some(msg) = room_state["messages"].as_array().and_then(|msgs| {
+                    msgs.iter().find(|m| {
+                        m["senderRole"].as_str() == Some("assistant")
+                            && m["isFinal"].as_bool() != Some(false)
+                    })
+                }) {
+                    return msg.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{harness}: room assistant message did not complete"))
+    } else {
+        let (st, sent) = fx
+            .req(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/messages"),
+                Some(json!({
+                    "content": "describe [Image #1]",
+                    "attachments": att_payload
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{harness} bot msg: {sent}");
+        let msg_id = sent["assistantMessage"]["messageId"]
+            .as_str()
+            .expect("assistant messageId");
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, thread) = fx
+                    .req(Method::GET, &format!("/api/bots/{bot_id}/messages"), None)
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{thread}");
+                if let Some(msg) = thread["messages"].as_array().and_then(|messages| {
+                    messages
+                        .iter()
+                        .find(|m| m["messageId"] == msg_id && m["isFinal"] == true)
+                }) {
+                    return msg.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{harness}: bot assistant message did not complete"))
+    };
+
+    let raw_prompt = fs::read_to_string(tmp.join("bww-prompt.log")).unwrap_or_else(|_| {
+        panic!("{kind}/{harness}: session/prompt log missing; reply={reply_summary}")
+    });
+    let prompt_json: Value =
+        serde_json::from_str(raw_prompt.trim()).expect("valid session/prompt json");
+    let blocks = prompt_json["params"]["prompt"]
+        .as_array()
+        .expect("prompt blocks");
+    let img_block = blocks
+        .iter()
+        .find(|b| b["type"].as_str() == Some("image"))
+        .unwrap_or_else(|| {
+            panic!("{kind}/{harness}: missing image block in session/prompt: {prompt_json}")
+        });
+    assert_eq!(img_block["mimeType"], "image/png", "{kind}/{harness}");
+    assert_eq!(img_block["data"], png_b64, "{kind}/{harness}");
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn bot_workspace_write_bot_numbered_image_reaches_agy_and_grok_acp() {
+    for harness in ["agy", "grok"] {
+        assert_bww_numbered_image_reaches_acp(harness, false).await;
+    }
+}
+
+#[tokio::test]
+async fn bot_workspace_write_room_numbered_image_reaches_agy_and_grok_acp() {
+    for harness in ["agy", "grok"] {
+        assert_bww_numbered_image_reaches_acp(harness, true).await;
+    }
+}

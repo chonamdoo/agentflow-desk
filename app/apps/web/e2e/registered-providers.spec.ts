@@ -171,7 +171,7 @@ test("grok plan mode toggle, image attachment, send, and reply work end-to-end o
       const script = [
         "#!/usr/bin/env python3",
         "import json, sys",
-        'args = sys.argv[1:]',
+        "args = sys.argv[1:]",
         'sys.stderr.write(f"FAKE_GROK args={args}\\n"); sys.stderr.flush()',
         'if args == ["models"]:',
         '    print("Available models:")',
@@ -184,7 +184,7 @@ test("grok plan mode toggle, image attachment, send, and reply work end-to-end o
         '    print("grok 2.0.31")',
         "    sys.exit(0)",
         'has_deny_edit = "Edit" in args and "--deny" in args',
-        'for line in sys.stdin:',
+        "for line in sys.stdin:",
         "    line = line.strip()",
         "    if not line:",
         "        continue",
@@ -245,7 +245,9 @@ test("grok plan mode toggle, image attachment, send, and reply work end-to-end o
     await expect
       .poll(
         async () => {
-          const snap = await (await page.request.get(`${server.url}/api/snapshot`, { headers })).json();
+          const snap = await (
+            await page.request.get(`${server.url}/api/snapshot`, { headers })
+          ).json();
           const grok = (snap.runner?.providers ?? []).find((p: { id: string }) => p.id === "grok");
           return grok?.models?.length ?? 0;
         },
@@ -265,7 +267,11 @@ test("grok plan mode toggle, image attachment, send, and reply work end-to-end o
     const picker = page.getByRole("button", { name: /제공자와 모델:/i }).first();
     await picker.click();
     await page.locator('[role=dialog] [aria-label*="Grok" i]').first().click();
-    await page.locator("[role=dialog] button, [role=dialog] [role=option]").filter({ hasText: /grok-4\.7/i }).first().click();
+    await page
+      .locator("[role=dialog] button, [role=dialog] [role=option]")
+      .filter({ hasText: /grok-4\.7/i })
+      .first()
+      .click();
     await page.keyboard.press("Escape");
 
     const planBtn = page.getByRole("button", { name: "계획 모드" });

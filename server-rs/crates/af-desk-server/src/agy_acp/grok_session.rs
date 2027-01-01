@@ -2682,17 +2682,31 @@ mod tests {
 
         let mut bad_paths = vec![outside_png.clone(), fake_png.clone(), oversized_png.clone()];
         #[cfg(unix)]
-        {
+        let ancestor_secret_png = {
             let link_png = att_dir.join("link.png");
             std::os::unix::fs::symlink(&outside_png, &link_png).expect("symlink");
             bad_paths.push(link_png);
 
-            let room_dir = att_root.join("rooms").join("room-b");
+            let rooms_root = att_root.join("rooms");
+            let room_dir = rooms_root.join("room-b");
             std::fs::create_dir_all(&room_dir).expect("room dir");
             std::fs::write(room_dir.join("secret-room.png"), png_bytes).expect("room png");
             let ancestor_link = att_root.join("sessions-v2").join("evil-ancestor");
-            std::os::unix::fs::symlink(&room_dir, &ancestor_link).expect("ancestor symlink");
-            bad_paths.push(ancestor_link.join("secret-room.png"));
+            std::os::unix::fs::symlink(&rooms_root, &ancestor_link).expect("ancestor symlink");
+            ancestor_link.join("room-b").join("secret-room.png")
+        };
+        #[cfg(unix)]
+        {
+            let ancestor_err = crate::chat_attachments::read_verified_image_attachment(
+                &make_att("bad-ancestor", &ancestor_secret_png, Some(1)),
+                std::slice::from_ref(&att_root),
+            )
+            .expect_err("intermediate ancestor symlink must be rejected");
+            assert!(
+                ancestor_err.contains("traverses a symbolic link"),
+                "expected intermediate ancestor symlink error, got: {ancestor_err}"
+            );
+            bad_paths.push(ancestor_secret_png);
         }
         let empty_root_err = crate::chat_attachments::read_verified_image_attachment(
             &make_att("empty-roots", &valid_png, Some(1)),
@@ -2774,19 +2788,17 @@ mod tests {
         assert!(format!("{err_without:?}").contains("#1"));
 
         let roots_with_staging = build_allowed_attachment_roots(Some(&data_dir), &bww_plan);
-        for provider in [SupportedProvider::Agy, SupportedProvider::Grok] {
-            let blocks =
-                build_acp_prompt_blocks("check", &bww_plan.attachments, true, &roots_with_staging)
-                    .await
-                    .unwrap_or_else(|e| panic!("{provider:?} staged image failed: {e:?}"));
-            assert_eq!(blocks.len(), 2, "{provider:?}");
-            assert_eq!(blocks[1]["type"], "image");
-            assert_eq!(blocks[1]["mimeType"], "image/png");
-            assert_eq!(
-                blocks[1]["data"],
-                crate::chat_attachments::encode_base64(&png_bytes)
-            );
-        }
+        let blocks =
+            build_acp_prompt_blocks("check", &bww_plan.attachments, true, &roots_with_staging)
+                .await
+                .expect("staged numbered image must be readable with explicit root");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(
+            blocks[1]["data"],
+            crate::chat_attachments::encode_base64(&png_bytes)
+        );
         let parent_dirs = collect_attachment_parent_dirs(&bww_plan.attachments);
         assert!(
             parent_dirs.contains(&staged.root_dir().to_path_buf()),
