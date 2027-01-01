@@ -336,11 +336,17 @@ impl BotsDb<'_> {
                         ),
                     });
                 }
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE bot_runs SET state = ?3, updated_at = ?4, finished_at = ?4 \
                      WHERE run_id = ?1 AND bot_id = ?2 AND state = 'WAITING_HUMAN_WALL'",
                     params![resolved_run_id, canonical_id, target_state, now],
                 )?;
+                if changed > 0 {
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key = ?1",
+                        [format!("routine_run_input:{resolved_run_id}")],
+                    )?;
+                }
                 let step_state = if target_state == "DONE" {
                     "succeeded"
                 } else {

@@ -1998,3 +1998,346 @@ fn bot_restart_continue_round3_guards() {
         .expect("estop flag");
     assert_eq!(estop_flag, 0);
 }
+
+#[test]
+fn bot_restart_continue_scheduler_and_purge_guards() {
+    let db = open_test_db();
+    seed_bot_with_provider(&db, "bot-r4", "claude");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_watch_cursors
+             (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json,
+              consecutive_errors, watch_disabled, updated_at)
+             VALUES ('w-r4', 'bot-r4', 'bot-r4:rt-r4', 0, 0, '{\"name\":\"R4\"}', 0, 0, 1000)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed routine r4");
+
+    let closed_cut = db
+        .create_bot_run(
+            "bot-r4",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r4:rt-r4",
+                "workflowId": "wf-r4-closed",
+                "state": "RUNNING",
+                "prompt": "do not promote closed resumed run",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create closed cut");
+    let closed_cut_id = closed_cut["runId"].as_str().expect("runId");
+    db.reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile closed cut");
+    let closed_resumed_id: String = db
+        .with_conn(|conn| {
+            let rid: String = conn.query_row(
+                "SELECT resumed_id FROM bot_restart_continues WHERE kind = 'routine_run' AND cut_id = ?1",
+                [closed_cut_id],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "UPDATE bot_restart_continues SET state = 'closed', reason = 'stopped' \
+                 WHERE kind = 'routine_run' AND cut_id = ?1",
+                [closed_cut_id],
+            )?;
+            Ok(rid)
+        })
+        .expect("mark brc closed while leaving queued run");
+    assert!(
+        !db.try_promote_queued_bot_run("bot-r4", "bot-r4:rt-r4", &closed_resumed_id)
+            .expect("try promote closed resumed run"),
+        "generic scheduler must never promote resumed_from IS NOT NULL even when brc is closed"
+    );
+    let ready_after_closed = db
+        .list_ready_queued_routine_runs_excluding(&std::collections::HashSet::new())
+        .expect("list ready after closed");
+    assert!(
+        ready_after_closed
+            .iter()
+            .all(|v| v["runId"].as_str() != Some(closed_resumed_id.as_str())),
+        "generic scheduler must never list resumed_from IS NOT NULL even when brc is closed"
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_runs SET state = 'CANCELLED', finished_at = 2000 WHERE run_id = ?1",
+            [&closed_resumed_id],
+        )?;
+        Ok(())
+    })
+    .expect("clean closed resumed run");
+
+    let purge_cut = db
+        .create_bot_run(
+            "bot-r4",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r4:rt-r4",
+                "workflowId": "wf-r4-purge",
+                "state": "RUNNING",
+                "prompt": "held routine linked to purged conversation",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create purge cut");
+    let purge_cut_id = purge_cut["runId"].as_str().expect("runId");
+    db.upsert_bot_chat_turn_with_initial_content(
+        "bot-r4",
+        &json!({
+            "conversationId": "conv-r4-purge",
+            "clientMessageId": format!("routine:bot-r4:rt-r4:{purge_cut_id}"),
+            "content": "routine message in purged conv",
+        }),
+        Some("생각 중…"),
+    )
+    .expect("seed linked routine msg");
+    let purge_extra_turn = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-r4",
+            &json!({
+                "conversationId": "conv-r4-purge",
+                "content": "bot message in purged conv",
+            }),
+            Some("생각 중…"),
+        )
+        .expect("seed bot message in purged conv");
+    let purge_msg_id = purge_extra_turn["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("assistant messageId");
+    db.save_bot_turn_resume_meta(purge_msg_id, &json!({ "unsupported": false }))
+        .expect("save resume meta");
+    db.reconcile_orphaned_bot_messages_on_boot()
+        .expect("reconcile purge bot messages");
+    db.reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile purge routine");
+    let (purge_resumed_id, purge_wf_run_id): (String, String) = db
+        .with_conn(|conn| {
+            let rid: String = conn.query_row(
+                "SELECT resumed_id FROM bot_restart_continues WHERE kind = 'routine_run' AND cut_id = ?1",
+                [purge_cut_id],
+                |r| r.get(0),
+            )?;
+            let wf_id: String = conn.query_row(
+                "SELECT json_extract(payload_json, '$.workflowRunId') FROM bot_run_events WHERE run_id = ?1 AND seq = 1",
+                [&rid],
+                |r| r.get(0),
+            )?;
+            Ok((rid, wf_id))
+        })
+        .expect("load resumed routine ids for purge");
+
+    db.enqueue_bot_conversation_purge("bot-r4", "conv-r4-purge")
+        .expect("enqueue conversation purge");
+
+    let (
+        msg_brc_state,
+        msg_brc_reason,
+        rt_brc_state,
+        rt_brc_reason,
+        rt_run_state,
+        rt_run_finished,
+        orphan_steps,
+        wf_status,
+        orphan_flags,
+    ): (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+        Option<i64>,
+        i64,
+        String,
+        i64,
+    ) = db
+        .with_conn(|conn| {
+            let (ms, mr) = conn.query_row(
+                "SELECT state, reason FROM bot_restart_continues WHERE kind = 'bot_message' AND cut_id = ?1",
+                [purge_msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (rs, rr) = conn.query_row(
+                "SELECT state, reason FROM bot_restart_continues WHERE kind = 'routine_run' AND cut_id = ?1",
+                [purge_cut_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (run_st, run_fin) = conn.query_row(
+                "SELECT state, finished_at FROM bot_runs WHERE run_id = ?1",
+                [&purge_resumed_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let steps: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM bot_run_steps WHERE run_id = ?1 AND ended_at IS NULL",
+                [&purge_resumed_id],
+                |r| r.get(0),
+            )?;
+            let wf_st: String = conn.query_row(
+                "SELECT status FROM workflow_runs WHERE workflow_run_id = ?1",
+                [&purge_wf_run_id],
+                |r| r.get(0),
+            )?;
+            let flags: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                [format!("routine_run_input:{purge_resumed_id}")],
+                |r| r.get(0),
+            )?;
+            Ok((ms, mr, rs, rr, run_st, run_fin, steps, wf_st, flags))
+        })
+        .expect("check purge cleanup");
+    assert_eq!(msg_brc_state, "closed");
+    assert_eq!(msg_brc_reason.as_deref(), Some("stopped"));
+    assert_eq!(rt_brc_state, "closed");
+    assert_eq!(rt_brc_reason.as_deref(), Some("stopped"));
+    assert_eq!(rt_run_state, "CANCELLED");
+    assert!(rt_run_finished.is_some());
+    assert_eq!(orphan_steps, 0);
+    assert_eq!(wf_status, "CANCELLED");
+    assert_eq!(orphan_flags, 0);
+    assert!(
+        !db.try_promote_queued_bot_run("bot-r4", "bot-r4:rt-r4", &purge_resumed_id)
+            .expect("try promote purged resumed routine"),
+    );
+    let ready_after_purge = db
+        .list_ready_queued_routine_runs_excluding(&std::collections::HashSet::new())
+        .expect("list ready after purge");
+    assert!(
+        ready_after_purge
+            .iter()
+            .all(|v| v["runId"].as_str() != Some(purge_resumed_id.as_str())),
+    );
+
+    let stop_rt = db
+        .create_bot_run(
+            "bot-r4",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r4:rt-r4",
+                "state": "RUNNING",
+                "prompt": "stop event check",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create stop rt");
+    let stop_rt_id = stop_rt["runId"].as_str().expect("runId");
+    db.upsert_bot_chat_turn_with_initial_content(
+        "bot-r4",
+        &json!({
+            "conversationId": "conv-r4-stop",
+            "clientMessageId": format!("routine:bot-r4:rt-r4:{stop_rt_id}"),
+            "content": "stop me",
+        }),
+        Some("생각 중…"),
+    )
+    .expect("stop rt msg");
+    db.stop_open_bot_conversation_turns("bot-r4", "conv-r4-stop")
+        .expect("stop routine conv");
+    let stop_sched_events: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM events \
+                 WHERE type = 'schedule.updated' \
+                   AND json_extract(payload, '$.runId') = ?1 \
+                   AND json_extract(payload, '$.action') = 'routine_run_failed'",
+                [stop_rt_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("check stop schedule.updated event");
+    assert_eq!(stop_sched_events, 1, "/stop must emit schedule.updated");
+
+    let fb_cut = db
+        .create_bot_run(
+            "bot-r4",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r4:rt-r4",
+                "workflowId": "wf-r4-fallback",
+                "state": "RUNNING",
+                "prompt": "fallback workflowId check",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create fb cut");
+    let fb_cut_id = fb_cut["runId"].as_str().expect("runId");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE desk_flags SET value = ?2 WHERE key = ?1",
+            rusqlite::params![
+                format!("routine_run_input:{fb_cut_id}"),
+                json!({
+                    "prompt": "fallback workflowId check",
+                    "deepDrill": false,
+                    "triggerSource": "schedule",
+                    "initiatorKind": "owner_routine",
+                })
+                .to_string()
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("strip workflowId from saved input");
+    db.reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile fb cut");
+    let claimed_fb = db
+        .claim_routine_run_continue(fb_cut_id)
+        .expect("claim fb routine");
+    assert_eq!(claimed_fb.workflow_id.as_deref(), Some("wf-r4-fallback"));
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_runs SET state = 'CANCELLED', finished_at = 2000 WHERE run_id = ?1",
+            [&claimed_fb.run_id],
+        )?;
+        Ok(())
+    })
+    .expect("clean fb run");
+
+    let deny_rt = db
+        .create_bot_run(
+            "bot-r4",
+            &json!({
+                "domain": "custom",
+                "routineId": "bot-r4:rt-r4",
+                "state": "RUNNING",
+                "prompt": "deny approval cleanup check",
+            }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create deny rt");
+    let deny_rt_id = deny_rt["runId"].as_str().expect("runId");
+    let appr = db
+        .create_bot_approval("bot-r4", deny_rt_id, "step-deny", "write_external", None)
+        .expect("create approval");
+    let appr_id = appr["approvalId"].as_str().expect("approvalId");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_runs SET state = 'WAITING_APPROVAL' WHERE run_id = ?1",
+            [deny_rt_id],
+        )?;
+        Ok(())
+    })
+    .expect("mark waiting approval");
+    db.deny_bot_approval(&af_desk_db::bot_approvals::DenyBotApprovalInput {
+        bot_id: Some("bot-r4"),
+        approval_id: appr_id,
+        expected_payload_sha256: None,
+        expected_policy_epoch: None,
+        actor: "desktop_owner:local-human",
+        reason: Some("nope"),
+    })
+    .expect("deny approval");
+    let deny_flag: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM desk_flags WHERE key = ?1",
+                [format!("routine_run_input:{deny_rt_id}")],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("check deny flag cleanup");
+    assert_eq!(
+        deny_flag, 0,
+        "deny_bot_approval must delete routine_run_input"
+    );
+}

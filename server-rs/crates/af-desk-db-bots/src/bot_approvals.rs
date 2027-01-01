@@ -337,11 +337,17 @@ pub(crate) fn deny_bot_approval_on_tx(
         params![aid, now],
     );
     if !is_skill_script_action(denied.action_id) {
-        let _ = tx.execute(
+        let cancelled = tx.execute(
             "UPDATE bot_runs SET state = 'CANCELLED', updated_at = ?2, finished_at = ?2 \
              WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'NEEDS_YOU', 'AWAITING_SIGNOFF')",
             params![denied.run_id, now],
-        );
+        )?;
+        if cancelled > 0 {
+            tx.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [format!("routine_run_input:{}", denied.run_id)],
+            )?;
+        }
     }
     crate::document_drafts::cancel_document_draft_for_approval_on_tx(tx, aid, now)?;
     crate::project_improvement::sync_improvement_selection_denied_on_tx(tx, aid, now)?;
