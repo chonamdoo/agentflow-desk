@@ -1,4 +1,9 @@
-import type { ApprovalDecision, ItemOf, Snapshot } from "@codeden/contracts";
+import type {
+  ApprovalDecision,
+  ItemOf,
+  SessionToolApprovalRecord,
+  Snapshot,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import {
@@ -78,7 +83,7 @@ export function ApprovalCard({
   confirmedFileVersion,
   approvalId,
   actionHash,
-  expiresAt,
+  toolApproval,
   disconnected,
   requireConfirmDialog = false,
   onOpenDetail,
@@ -93,7 +98,7 @@ export function ApprovalCard({
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
-  expiresAt?: string;
+  toolApproval?: SessionToolApprovalRecord;
   disconnected?: boolean;
   requireConfirmDialog?: boolean;
   onOpenDetail?: () => void;
@@ -120,7 +125,7 @@ export function ApprovalCard({
       confirmedFileVersion={confirmedFileVersion}
       approvalId={approvalId}
       actionHash={actionHash}
-      expiresAt={expiresAt}
+      toolApproval={toolApproval}
       disconnected={disconnected}
       requireConfirmDialog={requireConfirmDialog}
       onOpenDetail={onOpenDetail}
@@ -138,7 +143,7 @@ function ActionApprovalCard({
   confirmedFileVersion,
   approvalId,
   actionHash,
-  expiresAt,
+  toolApproval,
   disconnected: disconnectedProp,
   requireConfirmDialog,
   onOpenDetail,
@@ -152,7 +157,7 @@ function ActionApprovalCard({
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
   actionHash?: string | null;
-  expiresAt?: string;
+  toolApproval?: SessionToolApprovalRecord;
   disconnected?: boolean;
   requireConfirmDialog: boolean;
   onOpenDetail?: () => void;
@@ -204,6 +209,7 @@ function ActionApprovalCard({
     projectName: project?.name ?? null,
     confirmedFileVersion,
     actionHash,
+    targetCell: toolApproval?.targetCell,
     disconnected,
   });
   const needsConfirmDialog =
@@ -357,7 +363,7 @@ function ActionApprovalCard({
         <span className="ml-auto rounded-[var(--r-pill)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s1u)] text-3xs font-medium text-[var(--needs)]">
           {actionLabel[item.action]}
         </span>
-        {expiresAt ? <ApprovalTimeLeft expiresAt={expiresAt} /> : null}
+        {toolApproval ? <ApprovalTimeLeft expiresAt={toolApproval.expiresAt} /> : null}
       </AskCardHeader>
 
       <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s3_5u)] wrap-break-word">
@@ -677,6 +683,7 @@ const CORE_ARG_KEYS = new Set([
   "target_path",
   "notebook_path",
   "cell_id",
+  "cell_type",
   "edit_mode",
   "replace_all",
   "cwd",
