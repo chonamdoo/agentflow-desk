@@ -2294,6 +2294,10 @@ pub fn redact_sensitive_text_untruncated(text: &str) -> String {
     redact_text_secrets_untruncated_with_depth(text, is_plain_query_boundary, 0)
 }
 
+pub fn redact_plain_text_untruncated(text: &str) -> String {
+    redact_plain_segments_with_style(text, is_plain_query_boundary, MarkerStyle::Sha256, 0)
+}
+
 pub fn format_bytes_preview(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "<empty>".to_string();

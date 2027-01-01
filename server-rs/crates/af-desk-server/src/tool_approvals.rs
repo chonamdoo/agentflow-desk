@@ -25,6 +25,7 @@ use crate::http_primitives::RouteRequest;
 use crate::http_primitives::db_error_response_opts;
 use crate::http_primitives::{parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
+use crate::tool_approval_redaction::{redact_tool_input, redact_tool_text};
 pub use crate::turn_control_wire::{
     CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
     LiveToolApprovalInput, ToolApprovalVerdict, build_claude_control_response,
@@ -386,8 +387,8 @@ impl TurnToolApprovalContext {
                 turn_id: &tid_c,
                 provider: &prov_c,
                 request_id: &req_c,
-                tool_name: &tname_c,
-                tool_input: &tinput_c,
+                tool_name: &redact_tool_text(&tname_c),
+                tool_input: &redact_tool_input(&tinput_c),
                 risk_level,
                 action_hash: &hash_c,
                 created_at: &cat_c,

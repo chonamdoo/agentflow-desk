@@ -180,6 +180,8 @@ for step in steps:
     inner = resp.get("response", {}).get("response", {})
     behavior = inner.get("behavior", "deny")
     if behavior == "allow":
+        with open(__ARGV_LOG__ + ".updated", "a", encoding="utf-8") as uf:
+            uf.write(json.dumps(inner.get("updatedInput")) + "\n")
         if marker:
             with open(marker, "w", encoding="utf-8") as mf:
                 mf.write("executed:" + req_id)
@@ -490,6 +492,20 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     let denied_marker = ws_expected.join("denied.marker");
     let argv_log = stage.join("argv.json");
     let fake_claude = stage.join("bin/claude");
+    let fake_value = "fixture-4951-value";
+    let edit_input = json!({
+        "file_path": allowed_marker.to_str().unwrap(),
+        "content": format!("const config = {{ password: \"{fake_value}\" }};\nrun();"),
+    });
+    let bash_input = json!({
+        "command": format!(
+            "API_KEY={fake_value} DB_PASSWORD='two {fake_value}' deploy --token {fake_value} \
+             -H 'X-Api-Key: {fake_value}' --force ./site"
+        ),
+        "args": ["--token", fake_value, "--force"],
+        "env": [{ "name": "API_TOKEN", "value": fake_value }],
+        "timeout": 600,
+    });
 
     write_fake_claude_stdio_script(
         &fake_claude,
@@ -498,13 +514,13 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
             {
                 "request_id": "req-edit-1",
                 "tool_name": "Edit",
-                "input": { "file_path": allowed_marker.to_str().unwrap(), "content": "ok" },
+                "input": edit_input,
                 "marker_file": allowed_marker.to_str().unwrap(),
             },
             {
                 "request_id": "req-bash-2",
                 "tool_name": "Bash",
-                "input": { "command": "echo should-not-run" },
+                "input": bash_input,
                 "marker_file": denied_marker.to_str().unwrap(),
             }
         ]),
@@ -594,10 +610,57 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     .await;
     assert_eq!(st_d, StatusCode::OK, "deny bash: {dec_d}");
 
+    assert_eq!(
+        bash_hash,
+        af_desk_db::compute_tool_action_hash(
+            &sid,
+            bash_card["turnId"].as_str().unwrap(),
+            "claude",
+            "req-bash-2",
+            "Bash",
+            &bash_input,
+        )
+    );
+    let state = fx.server.state();
+    let db = state.db.as_ref().unwrap();
+    let stored_with_value = |sql: &str| -> i64 {
+        db.handle()
+            .with_conn(|conn| Ok(conn.query_row(sql, [&sid, fake_value], |row| row.get(0))?))
+            .unwrap()
+    };
+    let leaked_rows = stored_with_value(
+        "SELECT COUNT(*) FROM session_tool_approvals \
+         WHERE session_id = ?1 AND instr(tool_name || tool_input_json, ?2) > 0",
+    );
+    let leaked_events = stored_with_value(
+        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND instr(payload, ?2) > 0",
+    );
+    assert_eq!((leaked_rows, leaked_events), (0, 0), "(rows, events)");
+    let shown_command = bash_card["toolInput"]["command"].as_str().unwrap();
+    assert!(
+        shown_command.contains("deploy --token [REDACTED")
+            && shown_command.ends_with(" --force ./site"),
+        "{shown_command}"
+    );
+    assert_eq!(bash_card["toolInput"]["args"][2], "--force");
+    assert_eq!(bash_card["toolInput"]["timeout"], 600);
+    assert_eq!(edit_card["toolInput"]["file_path"], edit_input["file_path"]);
+    let shown_content = edit_card["toolInput"]["content"].as_str().unwrap();
+    assert!(
+        shown_content.starts_with("const config = { password: \"[REDACTED")
+            && shown_content.ends_with("run();"),
+        "{shown_content}"
+    );
+
     let snap = fx.wait_turn_done(&sid).await;
     assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
     assert!(allowed_marker.exists(), "approved tool must execute");
     assert!(!denied_marker.exists(), "denied tool must NOT execute");
+    let returned: Value = serde_json::from_str(
+        &fs::read_to_string(stage.join("argv.json.updated")).expect("read updatedInput log"),
+    )
+    .unwrap();
+    assert_eq!(returned, edit_input, "the CLI must run the original input");
 
     let logged: Value =
         serde_json::from_str(&fs::read_to_string(&argv_log).expect("read argv log")).unwrap();
