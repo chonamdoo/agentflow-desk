@@ -1019,13 +1019,18 @@ fn mcp_tools_list_descriptors_have_unique_names_and_valid_object_schemas() {
             }
         }
     }
-    let published = names
+    let published: std::collections::BTreeSet<&str> = names
         .iter()
         .map(String::as_str)
         .chain(af_desk_server::mcp_contract::SESSION_WORK_TASK_MCP_TOOLS)
         .chain(af_desk_server::lsp_manager::bridge::LSP_BRIDGE_TOOLS)
         .chain(af_desk_server::readonly_brief_mcp::READONLY_BRIEF_TOOLS)
-        .chain(af_desk_server::session_todos_fallback::FALLBACK_TODO_MCP_TOOLS);
+        .chain(af_desk_server::session_todos_fallback::FALLBACK_TODO_MCP_TOOLS)
+        .collect();
+    for legacy in af_desk_server::mcp_contract::LEGACY_DOTTED_MCP_TOOLS {
+        let current = af_desk_server::mcp_contract::current_mcp_tool_name(legacy);
+        assert!(published.contains(current.as_ref()), "{legacy}");
+    }
     for name in published {
         assert_eq!(
             af_desk_server::mcp_contract::validate_mcp_tool_name(name),
