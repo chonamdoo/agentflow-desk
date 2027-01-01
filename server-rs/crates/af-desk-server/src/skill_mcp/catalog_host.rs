@@ -239,7 +239,7 @@ pub(super) fn generate_host_key() -> Result<String, String> {
     Err("generated zero host key".to_string())
 }
 
-pub(super) fn validate_catalog_source(raw: &str) -> bool {
+pub fn validate_catalog_source(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= HOST_META_MAX_BYTES
@@ -250,7 +250,7 @@ pub(super) fn validate_catalog_source(raw: &str) -> bool {
         && !raw.contains("..")
 }
 
-pub(super) fn validate_catalog_version(raw: &str) -> bool {
+pub fn validate_catalog_version(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= HOST_META_MAX_BYTES
         && raw != "."

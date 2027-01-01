@@ -2014,6 +2014,74 @@ impl SessionsDb<'_> {
         })
     }
 
+    pub fn latest_pm_work_skill_telemetry(
+        &self,
+        parent_session_id: &str,
+        project_id: &str,
+        task_id: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<Value>, DbError> {
+        if parent_session_id.is_empty()
+            || project_id.is_empty()
+            || task_id.is_empty()
+            || session_id.is_empty()
+            || turn_id.is_empty()
+        {
+            return Ok(None);
+        }
+        self.with_conn(|conn| {
+            let owned: bool = conn.query_row(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM pm_swarm_slices s \
+                    JOIN sessions sess ON sess.id = s.session_id \
+                    JOIN turns t ON t.session_id = s.session_id AND t.id = ?5 \
+                    WHERE s.slice_id = ?3 \
+                      AND s.parent_session_id = ?1 \
+                      AND s.project_id = ?2 \
+                      AND s.session_id = ?4 \
+                      AND sess.parent_session_id = ?1 \
+                      AND sess.project_id = ?2 \
+                      AND sess.purpose = ?6 \
+                      AND sess.deleted_at IS NULL \
+                      AND sess.archived_at IS NULL \
+                )",
+                params![
+                    parent_session_id,
+                    project_id,
+                    task_id,
+                    session_id,
+                    turn_id,
+                    WORK_SESSION_PURPOSE,
+                ],
+                |r| r.get(0),
+            )?;
+            if !owned {
+                return Ok(None);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM events \
+                 WHERE session_id = ?1 AND type = 'provider.model_telemetry' \
+                 ORDER BY seq DESC LIMIT 64",
+            )?;
+            let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+                    return Ok(None);
+                };
+                if payload.get("scope").and_then(Value::as_str) == Some("session")
+                    && payload.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                    && payload.get("projectId").and_then(Value::as_str) == Some(project_id)
+                    && payload.get("turnId").and_then(Value::as_str) == Some(turn_id)
+                {
+                    return Ok(Some(payload));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     pub fn pm_answer_summary(&self, session_id: &str) -> Result<PmAnswerSummary, DbError> {
         self.with_conn(|conn| {
             Ok(conn.query_row(

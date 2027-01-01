@@ -22,6 +22,8 @@ use crate::routes_wave0::json_response_opts;
 
 #[path = "work_task_attempts.rs"]
 mod attempts;
+#[path = "work_task_skill_evidence.rs"]
+mod skill_evidence;
 
 type Reply = Response<Full<Bytes>>;
 
@@ -197,7 +199,16 @@ async fn task_detail(ctx: &Batch3Context<'_>, snapshot: &WorkSnapshot, task: &Pm
         Ok(attempts) => attempts,
         Err(err) => return db_error_response(err, &ctx.as_batch1()),
     };
-    let view = snapshot.one_task_json(&task.slice.slice_id, now);
+    let mut view = snapshot.one_task_json(&task.slice.slice_id, now);
+    if let Some(view_obj) = view.as_mut().and_then(Value::as_object_mut) {
+        match skill_evidence::load_skill_evidence(ctx, snapshot, task, true).await {
+            Ok(Some(evidence)) => {
+                view_obj.insert("skillEvidence".to_string(), evidence);
+            }
+            Ok(None) => {}
+            Err(err) => return db_error_response(err, &ctx.as_batch1()),
+        }
+    }
     let mut request = view
         .as_ref()
         .map(|view| view["request"].clone())

@@ -14,6 +14,16 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 
 `CONTRACTS.md` §7.6의 작업자별 조회 규칙이 아래 초기 결정과 §4의 과거 접근표보다 우선한다. 단일 코어·필수 인라인·직접 지정·기존 도구 제한은 유지한다. 선택형 본문을 먼저 보내는 폴백과 턴마다 모든 파일을 복사하는 방식은 퇴역 대상이다. 조회가 불가능하면 사유만 표시한다. 등록된 모든 어댑터는 동일하게 격리·승인·예산·철회 시험을 거친다. 스킬 조회가 PM 결과 제출 권한을 열지 않는다.
 
+### 2027-01-01 · #4781~#4783 작업별 스킬 근거 조회 계약
+
+`CONTRACTS.md` §26.7·§54.8의 호환 규칙을 따른다. 새 HTTP 경로·새 범용 이벤트·새 DB 원장 표를 만들지 않고, 기존 `GET /api/sessions/:id/work-tasks/:taskId` 응답(및 각 `attempts[]` 원소)에 선택 필드 `skillEvidence`(schema `1`)만 추가한다.
+
+- **데이터 경계:** 기존 `events`의 `provider.model_telemetry`(`skillObservation` schema `1` 및 `#4900` `ProductSkillCatalogObservation`)만 투영한다. 오프라인 평가(`#4901`, `skill_eval/ablation.rs`) 결과는 런타임 근거에 섞지 않는다. `desk-work-tasks/1` 목록 응답과 `revision`, `/ws` `work_tasks` 이벤트는 바꾸지 않는다.
+- **일치·차단:** `PmWorkTask` 검증 후 `(projectId, sessionId, turnId)`가 정확히 일치하는 최신 이벤트만 쓴다. 누락·불일치·비공개 지난 시도·구형 응답은 `"미확인"`(`unobservable`)으로 두고 이전 턴·이전 시도·다른 계획·다른 프로젝트의 성공을 재사용하지 않는다. 재연결 시 상세 조회를 다시 호출하고 연결 가드와 식별자 일치 검증을 통과한 응답만 표시한다.
+- **공개 허용 목록:** 호스트가 본문을 전달한 경우(`bodyStatus == "delivered"`)에만 출처·버전·승인 버전·바이트 수·본문 해시를 담는다. 참고 파일 바이트 수는 `referenceStatus == "delivered"`일 때만 담는다. 직접 지정한 본문이 실제로 프롬프트에 실리고 전송된 경우(`deliveryChannel == "inline_body"`, `promptDispatched`, `bodyDeliveredToWorker`)에도 검증한 출처와 버전만 함께 표시한다. 같은 이름이어도 직접 전달과 호스트 응답은 구분한다. 전송은 읽기나 사용을 증명하지 않는다. 정상 종료의 권한 회수로 전달 상태를 바꾸지 않으며 진행 중인 요청이 있으면 호스트의 미확인 또는 실패 판정을 따른다(`#4900`). 원문 본문·경로·제어/양방향/숨김 문자·자격 증명·원본 `events[]`·내부 `attemptId`·내부 추론은 제외한다.
+- **Class A / Class B:** 권한·프로젝트 범위(`may_see`)·식별자 일치·원문/경로 제외·미확인 기본값·완료 판정(`run.done`/사람 선택·승인) 분리는 Class A다. `skill_mcp.rs` 카탈로그 관측은 기존 Class B 경계(`AF_B_OFF=1`·`AFDESK_B_OFF=1`)를 유지한다. 끈 뒤 시작한 작업은 새 전달 성공을 기록하지 않는다. 이전 시도의 증거는 해당 시도에서만 읽는다.
+- **남은 격차 (`[미구현]`):** `선택형 미지원` vs `결과 제출 불가` 세부 구분 값과 실패 작업 1건 전용 `retry` 쓰기 경로는 현행 `pm_work_view.rs`·`routes_batch3/work_tasks.rs`에 없다.
+
 ### 초기 결정과 구현 근거
 
 1. **단일 코어 `af` 동사 재사용 (별도 lazy 서버 금지)**: Desk는 별도 스킬 lazy 서버를 두지 않고 `features/af_cli/cli.rs::resolve_af_executable`로 잠긴 `af` 실행 파일만 사용한다. `<af> skill mcp --help`가 `--pin-manifest`를 지원하는 경우에만 연결한다.
