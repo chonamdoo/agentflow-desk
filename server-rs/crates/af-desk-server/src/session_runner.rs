@@ -37,13 +37,13 @@ pub use crate::account_selection::{
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, ProjectSkillCatalogContext,
     RepoInstructionFiles, SkillDeliveryChannel, SkillDeliveryMode, SkillPinDiagnostic,
-    WorkerSkillCatalogSnapshot, append_bounded_skill_notes, format_resumed_turn_skill_reminder,
-    format_skill_pin_diagnostic_notes, has_notable_pin_diagnostics,
-    is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
-    read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
-    resolve_local_slash_command_for_provider, resolve_required_skills_injection_for_provider,
-    resolve_worker_product_skill_catalog_for_project, skill_receipt_set_fingerprint,
-    worker_skill_catalog_scope_key,
+    SkillWorkspace, WorkerSkillCatalogSnapshot, append_bounded_skill_notes,
+    format_resumed_turn_skill_reminder, format_skill_pin_diagnostic_notes,
+    has_notable_pin_diagnostics, is_class_b_auto_skills_disabled, persist_session_skill_receipts,
+    project_instructions_path, read_persisted_session_skill_fingerprint,
+    reset_session_skill_receipts, resolve_local_slash_command_for_provider,
+    resolve_required_skills_for_turn, resolve_worker_product_skill_catalog_for_project,
+    skill_receipt_set_fingerprint, worker_skill_catalog_scope_key,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -4468,7 +4468,7 @@ async fn resolve_session_project_metadata(
             project_name: None,
             project_path: None,
             instructions_dir: cwd_fallback,
-            skill_scan_dir: explicit_cwd_dir,
+            skill_scan_dir: None,
             no_comment_policy: false,
         };
     };
@@ -4502,7 +4502,7 @@ async fn resolve_session_project_metadata(
     } else {
         proj_path.clone()
     };
-    let skill_scan_dir = bounded_cwd_dir.or(proj_path);
+    let skill_scan_dir = project_path.as_ref().and(bounded_cwd_dir.or(proj_path));
     SessionProjectMetadata {
         project_name: Some(project.name),
         project_path,
@@ -5185,6 +5185,7 @@ fn sanitize_skill_pin_reason(raw: &str) -> &'static str {
         "not_regular_file" => "not_regular_file",
         "empty_body" => "empty_body",
         "pin_not_found" => "pin_not_found",
+        "workspace_unavailable" => "workspace_unavailable",
         "prompt_budget_exceeded" => "prompt_budget_exceeded",
         "inline_body_missing_or_truncated" => "inline_body_missing_or_truncated",
         "local_file_disappeared" => "local_file_disappeared",
@@ -5961,20 +5962,27 @@ async fn prepare_session_turn_context_with_options(
         .await
     };
 
-    let explicit_slash_skill = crate::slash_skill::parse_leading_slash_skill(prompt);
-    let explicit_slash_command = if explicit_slash_skill.is_none() {
+    let has_slash_skill = crate::slash_skill::parse_leading_slash_skill(prompt).is_some();
+    let explicit_slash_command = if !has_slash_skill {
         crate::slash_skill::parse_leading_slash_command(prompt)
     } else {
         None
     };
+    let has_project_id = session
+        .project_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+    let skill_workspace = if role_lower == "orchestrator" || is_everyday_session_record(session) {
+        None
+    } else {
+        project_meta.skill_scan_dir.clone()
+    };
+    let project_unavailable = has_project_id && project_meta.project_path.is_none();
     let slash_command_section = if !options.auto_skills_class_b_off
+        && !project_unavailable
         && let Some(cmd_name) = explicit_slash_command
     {
-        let ws = project_meta
-            .skill_scan_dir
-            .clone()
-            .or_else(|| project_meta.project_path.clone())
-            .or_else(|| (!is_placeholder_session_cwd(cwd)).then(|| PathBuf::from(cwd)));
+        let ws = skill_workspace.clone();
         let home_for_cmd = options.home_dir.clone();
         let cmd_owned = cmd_name.to_string();
         tokio::task::spawn_blocking(move || {
@@ -5997,15 +6005,6 @@ async fn prepare_session_turn_context_with_options(
     } else {
         None
     };
-    let skill_scan_dir = project_meta.skill_scan_dir.clone().or_else(|| {
-        explicit_slash_skill.map(|_| {
-            project_meta
-                .project_path
-                .clone()
-                .or_else(|| (!is_placeholder_session_cwd(cwd)).then(|| PathBuf::from(cwd)))
-                .unwrap_or_else(|| data_dir.to_path_buf())
-        })
-    });
     let catalog_attempt_id = format!("att-{}", uuid::Uuid::new_v4().simple());
     let catalog_turn_scope = match options
         .turn_id
@@ -6095,10 +6094,16 @@ async fn prepare_session_turn_context_with_options(
                 } else {
                     None
                 };
-                let injection = skill_scan_dir.and_then(|dir| {
-                    resolve_required_skills_injection_for_provider(
+                let workspace = match skill_workspace.as_deref() {
+                    Some(dir) => Some(SkillWorkspace::Project(dir)),
+                    None if project_unavailable => Some(SkillWorkspace::Unavailable),
+                    None if has_slash_skill => Some(SkillWorkspace::Global),
+                    None => None,
+                };
+                let injection = workspace.and_then(|scope| {
+                    resolve_required_skills_for_turn(
                         &data_dir_owned,
-                        &dir,
+                        scope,
                         home_for_skills.as_deref(),
                         Some(official),
                         &turn_policy,
