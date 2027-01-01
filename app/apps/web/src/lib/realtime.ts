@@ -965,12 +965,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const knownSession = queryClient
         .getQueryData<Snapshot>(snapshotKey)
         ?.sessions.find((s) => s.id === env.sessionId);
-      useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts, {
-        hostInstanceId: conn().hostInstanceId,
-        ...(knownSession !== undefined ? { projectId: knownSession.projectId ?? null } : {}),
-      });
-      const loadedSeq = useTranscriptsStore.getState().byId[env.sessionId]?.seq;
-      const isApplied = loadedSeq !== undefined && loadedSeq >= env.seq;
+      const isApplied = useTranscriptsStore
+        .getState()
+        .apply(env.sessionId, env.payload, env.seq, env.ts, {
+          hostInstanceId: conn().hostInstanceId,
+          ...(knownSession !== undefined ? { projectId: knownSession.projectId ?? null } : {}),
+        });
+      if (!isApplied) missedTranscriptEvents.add(env.sessionId);
       if (env.payload.type === "turn.failed" && env.payload.error.code === "usage_limit_reached") {
         limitedTurns.set(env.sessionId, env.payload.turnId);
       }
@@ -978,13 +979,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
       }
       if (
-        !isApplied &&
+        missedTranscriptEvents.has(env.sessionId) &&
         (env.payload.type === "turn.started" ||
           env.payload.type === "turn.completed" ||
           env.payload.type === "turn.failed" ||
           env.payload.type === "turn.interrupted")
       ) {
-        rereadFromStart(["session", env.sessionId]);
+        rereadTranscript(env.sessionId);
       }
       if (
         env.payload.type === "turn.completed" ||
@@ -1113,6 +1114,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     });
     refreshActiveSwarmBatches(queryClient);
     rereadFromStart(mobileAccessKey);
+  };
+
+  const missedTranscriptEvents = new Set<string>();
+  const queuedTranscriptRereads = new Set<string>();
+  const rereadTranscript = (sessionId: string) => {
+    missedTranscriptEvents.delete(sessionId);
+    if (queuedTranscriptRereads.has(sessionId)) return;
+    queuedTranscriptRereads.add(sessionId);
+    const queryKey = ["session", sessionId];
+    void queryClient
+      .cancelQueries({ queryKey, predicate: (query) => query.state.data === undefined })
+      .then(() => {
+        queuedTranscriptRereads.delete(sessionId);
+        return queryClient.invalidateQueries({ queryKey });
+      });
   };
 
   const rereadFromStart = (queryKey: QueryKey) => {
