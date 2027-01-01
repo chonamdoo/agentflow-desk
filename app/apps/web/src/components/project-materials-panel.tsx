@@ -13,10 +13,9 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { useBrowserOnline } from "@/lib/browser-online";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { type AppliedDraftText, applyDraftText, restoreDraftText } from "@/lib/draft-apply";
 import { ago } from "@/lib/format";
 import {
-  applySuggestionDraftText,
-  attachmentIdsOf,
   getStarterCopy,
   hasExistingDraftContent,
   sameAttachmentIds,
@@ -49,12 +48,9 @@ interface PendingMaterialChoice {
   readonly triggerEl: HTMLButtonElement | null;
 }
 
-interface MaterialUndoSnapshot {
+interface MaterialUndoSnapshot extends AppliedDraftText {
   readonly projectId: string;
   readonly draftKey: string;
-  readonly previousText: string;
-  readonly appliedText: string;
-  readonly appliedAttachmentIds: readonly string[];
   readonly previousMaterial: MaterialDraftRef | null;
 }
 
@@ -198,21 +194,17 @@ export function ProjectMaterialsPanel({
       return;
     }
     const store = useComposerStore.getState();
-    const liveDraft = getDraft(store, draftKey);
-    const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
+    const applied = applyDraftText(draftKey, prompt, mode);
     if (mode === "append" || mode === "replace") {
       setUndoSnapshot({
         projectId: project.id,
         draftKey,
-        previousText: liveDraft.text,
-        appliedText: nextText,
-        appliedAttachmentIds: attachmentIdsOf(liveDraft),
+        ...applied,
         previousMaterial: selectedMaterial,
       });
     } else {
       setUndoSnapshot(null);
     }
-    store.setText(draftKey, nextText);
     onSelectMaterial(material);
     store.focus();
   };
@@ -350,7 +342,7 @@ export function ProjectMaterialsPanel({
                 liveDraft.text === undoSnapshot.appliedText &&
                 sameAttachmentIds(liveDraft.attachments, undoSnapshot.appliedAttachmentIds)
               ) {
-                store.setText(draftKey, undoSnapshot.previousText);
+                restoreDraftText(draftKey, undoSnapshot);
                 onSelectMaterial(undoSnapshot.previousMaterial);
                 store.focus();
               }

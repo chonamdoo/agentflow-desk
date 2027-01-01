@@ -371,14 +371,18 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         }
         return snapshot;
       }),
-    getSessionSnapshot: (id, query = {}) => {
+    getSessionSnapshot: (id, query = {}, opts) => {
       const params = new URLSearchParams();
       if (query.turns !== undefined) params.set("turns", String(query.turns));
       if (query.countEarlier === false) params.set("countEarlier", "false");
       if (query.before) params.set("before", query.before);
       if (query.item) params.set("item", query.item);
       const qs = params.size ? `?${params}` : "";
-      return get(`/sessions/${enc(id)}/snapshot${qs}`, parseTranscriptSnapshot);
+      return get(
+        `/sessions/${enc(id)}/snapshot${qs}`,
+        parseTranscriptSnapshot,
+        opts?.signal ? { signal: opts.signal } : {},
+      );
     },
     subscribe: (fromSeq, onMessage) => liveSocket.subscribe(fromSeq, onMessage),
     onConnectionChange: (listener) => liveSocket.onState(listener),
@@ -447,16 +451,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       await post(`/sessions/${enc(id)}/interrupt`);
     },
     cancelLimitResume: (id, body) =>
-      post(
-        `/sessions/${enc(id)}/limit-resume/cancel`,
-        CancelLimitResumeRequest.parse(body),
-        (v) => LimitResumeMutationResponse.parse(v),
+      post(`/sessions/${enc(id)}/limit-resume/cancel`, CancelLimitResumeRequest.parse(body), (v) =>
+        LimitResumeMutationResponse.parse(v),
       ),
     changeLimitResume: (id, body) =>
-      post(
-        `/sessions/${enc(id)}/limit-resume/change`,
-        ChangeLimitResumeRequest.parse(body),
-        (v) => LimitResumeMutationResponse.parse(v),
+      post(`/sessions/${enc(id)}/limit-resume/change`, ChangeLimitResumeRequest.parse(body), (v) =>
+        LimitResumeMutationResponse.parse(v),
       ),
     stopSubagent(id, body) {
       const parsed = StopSubagentRequest.safeParse(body);

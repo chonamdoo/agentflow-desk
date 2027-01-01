@@ -161,6 +161,7 @@ python3 tools/dev-check.py --parallel --wait 60 web test/browser-viewport.test.t
 python3 tools/dev-check.py --parallel --wait 60 android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py --parallel --wait 60 ios
 python3 tools/dev-check.py --parallel --wait 60 core -p af-git --lib
+python3 tools/dev-check.py --parallel --wait 60 build --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server
 python3 tools/dev-check.py core-build
 python3 tools/dev-check.py server --workspace
 python3 tools/dev-check.py changed
@@ -170,7 +171,8 @@ python3 tools/dev-check.py changed-full main
 ```
 
 - 기기 없는 Android·iOS 선별 검사에 `--parallel`을 빼면 단독 실행으로 입장합니다. 실측(Rust `1.101.0`)에서 이 경우 병렬 GPUI·서버 선별이 120초 이상 대기했고, 단독 전체 시험 입장도 60초에 `admission` 만료됐습니다.
-- `--parallel --wait 60`은 기기·공유 자원을 쓰지 않는 독립 선별 검사에만 붙입니다(`server`/`gpui`의 `--lib`·글로브 없는 `--test`, `server-check`의 명시적 `-p`/`--package`, `web`/`web-shared`, 기기·설치·`cAT` 인수가 없는 `android`, `swift test` 패키지 시험인 `ios`).
+- `--parallel --wait 60`은 기기·공유 자원을 쓰지 않는 독립 선별 검사에만 붙입니다(`server`/`gpui`의 `--lib`·글로브 없는 `--test`, `server-check`의 명시적 `-p`/`--package`, `web`/`web-shared`, 기기·설치·`cAT` 인수가 없는 `android`, `swift test` 패키지 시험인 `ios`, 아래 조건의 `build`).
+- `build`는 글로브 없는 `-p`/`--package`와 `--bin <이름>` 또는 `--lib`를 모두 적은 개발 프로필 빌드만 `--parallel`을 받습니다. 병렬 시험과 같은 Rust 슬롯 1개를 씁니다. `--workspace`·`--all`·`--all-targets`·`--bins`·`--release`·`dev`가 아닌 `--profile`·`--config`·`-j`처럼 허용 목록(`BUILD_SWITCHES`·`BUILD_VALUE_FLAGS`)에 없는 인수가 있으면 거절하므로 `--parallel` 없이 단독으로 실행합니다. `build`의 `target` 잠금은 `--manifest-path`(없으면 현재 폴더)가 속한 작업 공간을 따르므로, 같은 `target`을 쓰는 시험과 차례로 실행합니다. GPUI 실제 서버 시험은 `server-rs/target`의 서버 실행 파일을 읽지만 그 `target`을 잠그지 않으므로, 같은 작업 트리에서 서버 빌드와 함께 실행하지 않습니다.
 - 기존 슬롯(Rust 최대 4건·별도 `client` 최대 2건), 메모리 압력(`pressure() == 1`일 때만 공유 입장), 경로 경합(`CARGO_TARGET_DIR`·작업 폴더별 플랫폼 잠금, `ios`는 작업 폴더가 달라도 전체 1건 직렬화) 규칙은 그대로 유지합니다.
 - 기기·에뮬레이터(`connected`·`deviceCheck`·`allDevicesCheck`·`install`·`uninstall`·`cAT`), 외부 포트·서버·공유 캐시, 전체 서버 시험(`server --workspace`, `changed-full`, `bash tools/server-tests.sh`)은 단독 실행합니다.
 

@@ -136,34 +136,77 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
         .map_err(|_| DirectApiError::invalid_request("Failed to serialize OpenAI request"))
 }
 
-fn nested_optional_non_negative_i64(
-    obj: &serde_json::Map<String, Value>,
+fn nested_usage_object<'a>(
+    obj: &'a serde_json::Map<String, Value>,
     parent: &str,
-    child: &str,
-) -> Result<i64, DirectApiError> {
+) -> Result<Option<&'a serde_json::Map<String, Value>>, DirectApiError> {
     let Some(parent_val) = obj.get(parent) else {
-        return Ok(0);
+        return Ok(None);
     };
     if parent_val.is_null() {
-        return Ok(0);
+        return Ok(None);
     }
-    let parent_obj = parent_val.as_object().ok_or_else(|| {
-        DirectApiError::invalid_response(format!("Invalid usage object '{parent}'"))
-    })?;
-    match parent_obj.get(child) {
-        None | Some(Value::Null) => Ok(0),
+    parent_val
+        .as_object()
+        .map(Some)
+        .ok_or_else(|| DirectApiError::invalid_response(format!("Invalid usage object '{parent}'")))
+}
+
+fn optional_non_negative_i64(
+    obj: &serde_json::Map<String, Value>,
+    parent_label: &str,
+    child: &str,
+) -> Result<Option<i64>, DirectApiError> {
+    match obj.get(child) {
+        None | Some(Value::Null) => Ok(None),
         Some(val) => {
             let parsed = val.as_i64().ok_or_else(|| {
-                DirectApiError::invalid_response(format!("Invalid usage field '{parent}.{child}'"))
+                DirectApiError::invalid_response(format!(
+                    "Invalid usage field '{parent_label}.{child}'"
+                ))
             })?;
             if parsed < 0 {
                 return Err(DirectApiError::invalid_response(format!(
-                    "Usage field '{parent}.{child}' must be non-negative"
+                    "Usage field '{parent_label}.{child}' must be non-negative"
                 )));
             }
-            Ok(parsed)
+            Ok(Some(parsed))
         }
     }
+}
+
+fn parse_input_tokens_details(
+    usage_obj: &serde_json::Map<String, Value>,
+) -> Result<(i64, i64), DirectApiError> {
+    let Some(details) = nested_usage_object(usage_obj, "input_tokens_details")? else {
+        return Ok((0, 0));
+    };
+    let cached =
+        optional_non_negative_i64(details, "input_tokens_details", "cached_tokens")?.unwrap_or(0);
+    let total_cw =
+        optional_non_negative_i64(details, "input_tokens_details", "cache_write_tokens")?
+            .unwrap_or(0);
+    let details_cw =
+        if let Some(ttl_details) = nested_usage_object(details, "cache_write_tokens_details")? {
+            let ttl_30m = optional_non_negative_i64(
+                ttl_details,
+                "input_tokens_details.cache_write_tokens_details",
+                "ttl_30m_tokens",
+            )?
+            .unwrap_or(0);
+            let ttl_12h = optional_non_negative_i64(
+                ttl_details,
+                "input_tokens_details.cache_write_tokens_details",
+                "ttl_12h_tokens",
+            )?
+            .unwrap_or(0);
+            ttl_30m.checked_add(ttl_12h).ok_or_else(|| {
+                DirectApiError::invalid_response("cache_write_tokens_details sum overflowed")
+            })?
+        } else {
+            0
+        };
+    Ok((cached, total_cw.max(details_cw)))
 }
 
 pub(crate) fn parse_response(
@@ -202,25 +245,32 @@ pub(crate) fn parse_response(
             DirectApiError::invalid_response("Missing usage object in OpenAI response")
         })?;
     let raw_input = required_non_negative_i64(usage_obj, "input_tokens")?;
-    let cached =
-        nested_optional_non_negative_i64(usage_obj, "input_tokens_details", "cached_tokens")?;
-    if cached > raw_input {
+    let (cached, cache_write) = parse_input_tokens_details(usage_obj)?;
+    let cached_and_written = cached.checked_add(cache_write).ok_or_else(|| {
+        DirectApiError::invalid_response("cached_tokens plus cache_write_tokens overflowed")
+    })?;
+    if cached_and_written > raw_input {
         return Err(DirectApiError::invalid_response(
-            "cached_tokens exceeded input_tokens",
+            "cached_tokens plus cache_write_tokens exceeded input_tokens",
         ));
     }
     let raw_output = required_non_negative_i64(usage_obj, "output_tokens")?;
-    let reasoning =
-        nested_optional_non_negative_i64(usage_obj, "output_tokens_details", "reasoning_tokens")?;
+    let reasoning = nested_usage_object(usage_obj, "output_tokens_details")?
+        .map(|details| {
+            optional_non_negative_i64(details, "output_tokens_details", "reasoning_tokens")
+        })
+        .transpose()?
+        .flatten()
+        .unwrap_or(0);
     if reasoning > raw_output {
         return Err(DirectApiError::invalid_response(
             "reasoning_tokens exceeded output_tokens",
         ));
     }
     let usage = DirectApiTokenUsage {
-        input_tokens: raw_input - cached,
+        input_tokens: raw_input - cached_and_written,
         cache_read_tokens: cached,
-        cache_write_tokens: 0,
+        cache_write_tokens: cache_write,
         output_tokens: raw_output - reasoning,
         reasoning_tokens: reasoning,
     };
