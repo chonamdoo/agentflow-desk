@@ -337,17 +337,17 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
         ) = match provider {
             SupportedProvider::Claude => (UsageMode::PerTurnDelta, true, true, false, true, true),
             SupportedProvider::Codex => {
-                (UsageMode::CumulativeThread, false, false, true, false, true)
+                (UsageMode::CumulativeThread, false, false, true, true, true)
             }
             SupportedProvider::Agy => (
                 UsageMode::DeduplicatedAcpSession,
                 false,
                 false,
                 false,
-                false,
+                true,
                 false,
             ),
-            SupportedProvider::Grok => (UsageMode::PerTurnDelta, false, false, false, false, false),
+            SupportedProvider::Grok => (UsageMode::PerTurnDelta, false, false, false, true, false),
             #[cfg(feature = "synthetic-provider")]
             _ => (UsageMode::PerTurnDelta, false, false, false, false, false),
         };

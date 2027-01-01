@@ -10,8 +10,8 @@ import { hookSummary, providerName, SCOPE_LABELS } from "./agent-config-labels";
 
 const chip = "chip px-2 py-px text-3xs";
 
-const sourceKey = (s: Pick<HookSource, "provider" | "scope" | "projectId">) =>
-  `${s.provider}:${s.scope}:${s.projectId ?? ""}`;
+const sourceKey = (s: Pick<HookSource, "provider" | "scope" | "projectId" | "file">) =>
+  `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.file}`;
 const hookKey = (h: HookEntry) =>
   h.shelfId ?? `${sourceKey(h)}:${h.event}:${h.groupIndex}:${h.handlerIndex}`;
 

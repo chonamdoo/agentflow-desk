@@ -482,7 +482,7 @@ impl ProviderAdapter for CodexAdapter {
             plan_mode: true,
             subagent_stop: false,
             history_hide: true,
-            hooks: false,
+            hooks: true,
             skill_switches: true,
             mcp_sse: super::McpSseSupport::ServerRelay,
             forbids_supervised_mutating_mcp: true,
@@ -518,6 +518,25 @@ impl ProviderAdapter for CodexAdapter {
             subagent_dir: Some(".codex/agents"),
             subagent_format: super::SubagentFormat::Toml,
             override_store: Some(super::SkillOverrideStore::ConfigToml),
+        },
+        hooks: super::HookSpec {
+            sources: &[
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::User,
+                    path: super::HookSourcePath::File(".codex/hooks.json"),
+                    format: super::HookFormat::SettingsHooksJson,
+                },
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::User,
+                    path: super::HookSourcePath::File(".codex/config.toml"),
+                    format: super::HookFormat::ConfigToml,
+                },
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::Project,
+                    path: super::HookSourcePath::File(".codex/hooks.json"),
+                    format: super::HookFormat::SettingsHooksJson,
+                },
+            ],
         },
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {

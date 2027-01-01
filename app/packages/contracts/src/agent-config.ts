@@ -34,8 +34,8 @@ export interface AgentConfigFeatures {
  */
 export const agentConfigFeatures: Readonly<Partial<Record<string, AgentConfigFeatures>>> = {
   claude: { hooks: true, skillSwitches: true },
-  codex: { hooks: false, skillSwitches: true },
-  agy: { hooks: false, skillSwitches: false },
+  codex: { hooks: true, skillSwitches: true },
+  agy: { hooks: true, skillSwitches: false },
 };
 
 /** The providers that have a given agent-config feature. */

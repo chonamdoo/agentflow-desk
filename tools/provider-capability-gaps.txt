@@ -4,7 +4,6 @@ agy auto_fallback #5004
 agy concurrent_multi_account #5012
 agy config_dir_override #5091
 agy history_hide #5010
-agy hooks #5006
 agy identity_verification #5012
 agy individual_logout #5012
 agy interactive_question #5001
@@ -24,7 +23,6 @@ claude per_account_usage_source #5009
 claude quota_refresh #5009
 codex auto_edit_tool_approval #5090
 codex forbids_supervised_mutating_mcp #4996
-codex hooks #5006
 codex interactive_question #5001
 codex live_tool_approval #4996
 codex reports_compaction #5008
@@ -33,7 +31,6 @@ grok af_coding_delegation #5017
 grok auto_fallback #5004
 grok cli_sync #5014
 grok history_hide #5010
-grok hooks #5006
 grok interactive_question #5001
 grok latest_version_check #5014
 grok per_account_usage_source #5009

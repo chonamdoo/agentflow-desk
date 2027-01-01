@@ -329,6 +329,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "toml_edit",
  "url",
  "uuid",
 ]

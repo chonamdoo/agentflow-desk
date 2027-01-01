@@ -666,9 +666,21 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
                 assert!(!loaded_a_str.contains("Beta reviewer"));
                 assert!(!loaded_a_str.contains("HOST_CWD_LEAK_HOOK"));
             } else {
-                assert_eq!(
-                    loaded_a["hooks"],
-                    Value::Null,
+                assert!(
+                    loaded_a["hooks"].is_object(),
+                    "{provider}: expected provider hook object: {loaded_a}"
+                );
+                assert!(
+                    loaded_a["hooks"]["sources"]
+                        .as_array()
+                        .expect("provider hook sources")
+                        .iter()
+                        .all(|s| s["provider"] == provider),
+                    "{provider}: must contain only its own hook sources: {loaded_a}"
+                );
+                assert!(
+                    !loaded_a_str.contains("alpha-proj-first")
+                        && !loaded_a_str.contains("HOST_CWD_LEAK_HOOK"),
                     "{provider}: non-Claude provider must not fabricate Claude hooks"
                 );
             }
@@ -2378,7 +2390,24 @@ async fn integrated_compaction_resume_preserves_instructions_and_hooks_while_bot
                 "claude loaded hooks must remain preserved after compaction and bot tone deletion: {loaded}"
             );
         } else {
-            assert_eq!(loaded["hooks"], Value::Null, "{loaded}");
+            assert!(
+                loaded["hooks"].is_object(),
+                "{provider}: expected provider hook object: {loaded}"
+            );
+            assert!(
+                loaded["hooks"]["sources"]
+                    .as_array()
+                    .expect("provider hook sources")
+                    .iter()
+                    .all(|s| s["provider"] == provider),
+                "{provider}: must contain only its own hook sources: {loaded}"
+            );
+            assert!(
+                !loaded["hooks"]
+                    .to_string()
+                    .contains("echo integrated-hook-8854"),
+                "{provider}: non-Claude provider must not fabricate Claude hooks: {loaded}"
+            );
         }
 
         let (st, hooks_resp) = http_req(

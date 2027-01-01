@@ -829,17 +829,28 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(codex_loaded["hooks"], Value::Null);
+    assert!(codex_loaded["hooks"].is_object(), "{codex_loaded}");
+    assert_eq!(codex_loaded["hooks"]["hooks"], json!([]));
+    assert!(
+        codex_loaded["hooks"]["sources"]
+            .as_array()
+            .expect("codex hook sources")
+            .iter()
+            .all(|s| s["provider"] == "codex"),
+        "codex loaded hooks must contain only codex sources: {codex_loaded}"
+    );
 
     let (st, hooks_global) = http_req(port, Method::GET, "/api/agent-config/hooks", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        hooks_global["sources"]
-            .as_array()
-            .expect("global sources")
-            .len(),
-        1
-    );
+    let global_sources = hooks_global["sources"].as_array().expect("global sources");
+    let claude_global_sources: Vec<&Value> = global_sources
+        .iter()
+        .filter(|s| s["provider"] == "claude")
+        .collect();
+    assert_eq!(claude_global_sources.len(), 1);
+    assert!(global_sources.iter().any(|s| s["provider"] == "codex"));
+    assert!(global_sources.iter().any(|s| s["provider"] == "agy"));
+    assert!(global_sources.iter().any(|s| s["provider"] == "grok"));
     assert_eq!(
         hooks_global["hooks"]
             .as_array()
@@ -857,9 +868,13 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let sources = hooks_resp["sources"].as_array().expect("hooks sources");
-    assert_eq!(sources.len(), 3);
+    let claude_sources: Vec<&Value> = sources
+        .iter()
+        .filter(|s| s["provider"] == "claude")
+        .collect();
+    assert_eq!(claude_sources.len(), 3);
     assert!(
-        sources
+        claude_sources
             .iter()
             .any(|s| s["scope"] == "local" && s["disableAllHooks"] == true)
     );
@@ -3456,6 +3471,395 @@ async fn config_files_harden_hardlinks_history_permissions_and_concurrent_saves(
     .await;
     assert_eq!(st_mcp_hl, StatusCode::FORBIDDEN, "{body_mcp_hl}");
     assert_eq!(body_mcp_hl["error"]["code"], "forbidden_file");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn four_provider_hooks_discovery_and_security_boundaries() {
+    if run_with_isolated_home("four_provider_hooks_discovery_and_security_boundaries") {
+        return;
+    }
+    let root = unique_temp_dir("four-hooks");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let proj_dir = root.join("project");
+    let outside_dir = root.join("outside");
+    let home_dir = PathBuf::from(std::env::var("HOME").expect("HOME"));
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    fs::create_dir_all(home_dir.join(".claude")).expect("mkdir .claude");
+    fs::create_dir_all(home_dir.join(".codex")).expect("mkdir .codex");
+    fs::create_dir_all(proj_dir.join(".codex")).expect("mkdir proj .codex");
+    fs::create_dir_all(home_dir.join(".gemini/config")).expect("mkdir .gemini/config");
+    fs::create_dir_all(proj_dir.join(".agents")).expect("mkdir proj .agents");
+    fs::create_dir_all(home_dir.join(".grok/hooks")).expect("mkdir .grok/hooks");
+    fs::create_dir_all(proj_dir.join(".grok/hooks")).expect("mkdir proj .grok/hooks");
+
+    fs::write(
+        home_dir.join(".claude/settings.json"),
+        json!({
+            "disableAllHooks": true,
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash sk-proj-secret-matcher-1234567890",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "echo claude-user-hook",
+                        "Env": {
+                            "API_TOKEN": "sk-secret-claude-token-1234567890",
+                            "API_KEY": ["opaque-array-secret-env"]
+                        },
+                        "Headers": {
+                            "Authorization": "Bearer super-secret-header-value",
+                            "X-Auth-Token": "opaque-prod-secret",
+                            "X-Client-Secret": ["opaque-array-secret-hdr"]
+                        },
+                        "URL": "https://user:pass@example.com/hook?token=abc123",
+                        "webhookUrl": "https://hookuser:hookpass@example.com/cb?api_key=xyz"
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write claude settings");
+
+    fs::write(
+        home_dir.join(".codex/hooks.json"),
+        json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "hooks": [{ "type": "command", "command": "echo codex-json-hook" }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write codex hooks.json");
+    fs::write(
+        home_dir.join(".codex/config.toml"),
+        concat!(
+            "[hooks.state.\"/tmp/ignored.json:pre_tool_use:0:0\"]\n",
+            "trusted = true\n\n",
+            "[[hooks.Stop]]\n",
+            "hooks = [{ type = \"command\", command = \"echo codex-toml-hook\", timeout = 10 }]\n",
+        ),
+    )
+    .expect("write codex config.toml");
+    fs::write(
+        proj_dir.join(".codex/hooks.json"),
+        json!({
+            "hooks": {
+                "PostToolUse": [{
+                    "hooks": [{ "type": "command", "command": "echo codex-proj-hook" }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write proj codex hooks.json");
+
+    fs::write(
+        home_dir.join(".gemini/config/hooks.json"),
+        json!({
+            "status-group": {
+                "PreInvocation": [
+                    { "type": "command", "command": "echo agy-pre-invocation", "timeout": 5 }
+                ],
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{ "type": "command", "command": "echo agy-pre-tool" }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write agy hooks.json");
+    fs::write(
+        proj_dir.join(".agents/hooks.json"),
+        json!({
+            "agent-flow": {
+                "PreToolUse": [{
+                    "matcher": "run_command",
+                    "hooks": [{ "type": "command", "command": "echo agy-proj-hook", "timeout": 20 }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write proj agy hooks.json");
+
+    for idx in 0..70 {
+        fs::write(
+            home_dir.join(format!(".grok/hooks/{idx:02}-helper.sh")),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .expect("write non-json helper");
+    }
+
+    fs::write(
+        home_dir.join(".grok/hooks/custom.json"),
+        json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{ "type": "command", "command": "echo grok-dir-hook" }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write grok custom.json");
+    fs::write(home_dir.join(".grok/hooks/empty.json"), "\u{feff}   \n")
+        .expect("write grok empty.json");
+    fs::write(
+        home_dir.join(".grok/config.toml"),
+        concat!(
+            "[[hooks.PostToolUse]]\n",
+            "matcher = \"Bash\"\n",
+            "hooks = [{ type = \"command\", command = \"echo grok-toml-inline\" }]\n\n",
+            "[[hooks.SessionEnd]]\n",
+            "[[hooks.SessionEnd.hooks]]\n",
+            "type = \"command\"\n",
+            "command = \"echo grok-toml-nested\"\n",
+        ),
+    )
+    .expect("write grok config.toml");
+    fs::write(
+        proj_dir.join(".grok/hooks/proj.json"),
+        json!({
+            "hooks": {
+                "Stop": [{
+                    "hooks": [{ "type": "command", "command": "echo grok-proj-hook" }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write grok proj.json");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "FourHooks", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let pid = proj_resp["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
+
+    let (st, all_hooks) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/hooks?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{all_hooks}");
+    let all_text = all_hooks.to_string();
+    for leaked in [
+        "sk-secret-claude-token-1234567890",
+        "super-secret-header-value",
+        "opaque-prod-secret",
+        "opaque-array-secret-hdr",
+        "opaque-array-secret-env",
+        "sk-proj-secret-matcher-1234567890",
+        "user:pass@",
+        "token=abc123",
+        "hookuser:hookpass@",
+        "api_key=xyz",
+    ] {
+        assert!(
+            !all_text.contains(leaked),
+            "secret leaked ({leaked}) in {all_hooks}"
+        );
+    }
+
+    let entries = all_hooks["hooks"].as_array().expect("hooks array");
+    for (provider, command) in [
+        ("claude", "echo claude-user-hook"),
+        ("codex", "echo codex-json-hook"),
+        ("codex", "echo codex-toml-hook"),
+        ("codex", "echo codex-proj-hook"),
+        ("agy", "echo agy-pre-invocation"),
+        ("agy", "echo agy-pre-tool"),
+        ("agy", "echo agy-proj-hook"),
+        ("grok", "echo grok-dir-hook"),
+        ("grok", "echo grok-toml-inline"),
+        ("grok", "echo grok-toml-nested"),
+        ("grok", "echo grok-proj-hook"),
+    ] {
+        assert!(
+            entries
+                .iter()
+                .any(|h| { h["provider"] == provider && h["handler"]["command"] == command }),
+            "missing hook ({provider}, {command}) in {all_hooks}"
+        );
+    }
+    assert!(!all_text.contains("hooks.state"));
+    assert_eq!(
+        all_hooks["sources"]
+            .as_array()
+            .expect("sources")
+            .iter()
+            .filter(|s| s["error"].is_string())
+            .count(),
+        0,
+        "unexpected source errors in positive run: {all_hooks}"
+    );
+    assert_eq!(
+        all_hooks["disabledBy"],
+        home_dir.join(".claude/settings.json").display().to_string(),
+        "other providers must not clear claude disabledBy: {all_hooks}"
+    );
+
+    for (provider, expected_cmd, forbidden_cmd) in [
+        ("claude", "echo claude-user-hook", "echo codex-json-hook"),
+        ("codex", "echo codex-json-hook", "echo claude-user-hook"),
+        ("agy", "echo agy-proj-hook", "echo grok-dir-hook"),
+        ("grok", "echo grok-dir-hook", "echo agy-pre-tool"),
+    ] {
+        let (st, sess) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "title": format!("{provider} hook check"),
+                "provider": provider
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{provider}: {sess}");
+        let sid = sess["sessionId"].as_str().expect("sid");
+        let (st, loaded) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/agent-config/loaded"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {loaded}");
+        let loaded_hooks = &loaded["hooks"];
+        assert!(loaded_hooks.is_object(), "{provider}: {loaded}");
+        let text = loaded_hooks.to_string();
+        assert!(text.contains(expected_cmd), "{provider}: {text}");
+        assert!(!text.contains(forbidden_cmd), "{provider}: {text}");
+    }
+
+    let secret_file = outside_dir.join("leak.json");
+    fs::write(
+        &secret_file,
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo SYMLINK-HOOK-LEAK"}]}]}}"#,
+    )
+    .expect("write outside secret");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret_file, home_dir.join(".grok/hooks/link.json"))
+            .expect("symlink grok hook");
+    }
+
+    let outside_gemini_cfg = outside_dir.join("gemini-config");
+    fs::create_dir_all(&outside_gemini_cfg).expect("mkdir outside gemini");
+    fs::write(
+        outside_gemini_cfg.join("hooks.json"),
+        r#"{"escape":{"Stop":[{"type":"command","command":"echo ANCESTOR-LINK-LEAK"}]}}"#,
+    )
+    .expect("write outside agy hook");
+    fs::remove_dir_all(home_dir.join(".gemini/config")).expect("rm .gemini/config");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_gemini_cfg, home_dir.join(".gemini/config"))
+            .expect("symlink .gemini/config");
+    }
+
+    fs::write(proj_dir.join(".codex/hooks.json"), "{ invalid json").expect("write bad json");
+    fs::write(home_dir.join(".grok/hooks/array.json"), "[1, 2, 3]").expect("write array json");
+    fs::write(
+        home_dir.join(".grok/config.toml"),
+        "api_key = secret-toml-raw-value-12345\n",
+    )
+    .expect("write bad toml with secret");
+
+    let (st, neg_hooks) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/hooks?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{neg_hooks}");
+    let neg_text = neg_hooks.to_string();
+    assert!(
+        !neg_text.contains("SYMLINK-HOOK-LEAK"),
+        "symlinked grok hook leaked: {neg_hooks}"
+    );
+    assert!(
+        !neg_text.contains("ANCESTOR-LINK-LEAK"),
+        "ancestor-symlinked agy hook leaked: {neg_hooks}"
+    );
+    assert!(
+        !neg_text.contains("secret-toml-raw-value-12345"),
+        "broken TOML raw secret line leaked: {neg_hooks}"
+    );
+    let neg_sources = neg_hooks["sources"].as_array().expect("neg sources");
+    assert!(
+        neg_sources.iter().any(|s| s["provider"] == "grok"
+            && s["file"]
+                .as_str()
+                .is_some_and(|f| f.ends_with(".grok/config.toml"))
+            && s["exists"] == true
+            && s["error"].is_string()),
+        "broken grok config.toml must report exists=true with error: {neg_hooks}"
+    );
+    assert!(
+        neg_sources.iter().any(|s| s["provider"] == "grok"
+            && s["file"].as_str().is_some_and(|f| f.ends_with("link.json"))
+            && s["error"].is_string()),
+        "symlinked grok hook must report error: {neg_hooks}"
+    );
+    assert!(
+        neg_sources
+            .iter()
+            .any(|s| s["provider"] == "agy" && s["error"].is_string()),
+        "ancestor-symlinked agy hook must report error: {neg_hooks}"
+    );
+    assert!(
+        neg_sources.iter().any(|s| s["provider"] == "codex"
+            && s["scope"] == "project"
+            && s["exists"] == true
+            && s["error"].is_string()),
+        "invalid codex JSON must report exists=true with error: {neg_hooks}"
+    );
+    assert!(
+        neg_sources.iter().any(|s| s["provider"] == "grok"
+            && s["file"]
+                .as_str()
+                .is_some_and(|f| f.ends_with("array.json"))
+            && s["exists"] == true
+            && s["error"].is_string()),
+        "non-object grok JSON must report exists=true with error: {neg_hooks}"
+    );
+    assert!(
+        neg_text.contains("echo claude-user-hook")
+            && neg_text.contains("echo codex-json-hook")
+            && neg_text.contains("echo grok-dir-hook"),
+        "valid hooks must remain visible despite errors in other files: {neg_hooks}"
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

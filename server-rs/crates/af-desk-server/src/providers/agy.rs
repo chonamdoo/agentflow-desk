@@ -350,7 +350,7 @@ impl ProviderAdapter for AgyAdapter {
             plan_mode: true,
             subagent_stop: false,
             history_hide: false,
-            hooks: false,
+            hooks: true,
             skill_switches: false,
             mcp_sse: super::McpSseSupport::ServerRelay,
             forbids_supervised_mutating_mcp: false,
@@ -381,6 +381,20 @@ impl ProviderAdapter for AgyAdapter {
             subagent_dir: None,
             subagent_format: super::SubagentFormat::None,
             override_store: None,
+        },
+        hooks: super::HookSpec {
+            sources: &[
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::User,
+                    path: super::HookSourcePath::File(".gemini/config/hooks.json"),
+                    format: super::HookFormat::NamedEventGroupsJson,
+                },
+                super::HookSourceSpec {
+                    scope: super::HookSourceScope::Project,
+                    path: super::HookSourcePath::File(".agents/hooks.json"),
+                    format: super::HookFormat::NamedEventGroupsJson,
+                },
+            ],
         },
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {
