@@ -348,6 +348,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "approval.alwaysAllowedSession": "이 세션에서 항상 허용됨",
   "approval.denied": "거절됨",
   "approval.cancelled": "취소됨",
+  "approval.expired": "시간이 지나 만료됨",
+  "approval.targetChanged": "내용이 바뀌어 실행하지 않음",
   "approval.providerTimedOut": "시간이 지나 {provider}가 취소했어요",
   "approval.toolEnded": "도구가 먼저 끝나 답이 필요 없어졌어요",
   "approval.secondsLeft": "{seconds}초 남음",
@@ -362,6 +364,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "approval.argsUnavailableBlock":
     "인수를 볼 수 없어 승인할 수 없어요. 상세 검토나 대화에서 확인하거나 거절해 주세요.",
   "approval.argsUnusedNotice": "이 도구가 쓰지 않는 인수가 섞여 있습니다. 전체 인수를 확인하세요.",
+  "approval.argsHidden": "일부만 보여요. 접힌 인수: {names}",
+  "approval.argsCut": "내용이 길어 앞부분만 보여요.",
   "approval.argsShowAll": "전체 인수 보기",
   "approval.openConversation": "대화에서 보기",
   "approval.openDetail": "상세 검토",

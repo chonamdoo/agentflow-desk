@@ -343,6 +343,8 @@ export const enShell = {
   "approval.alwaysAllowedSession": "Always allowed this session",
   "approval.denied": "Denied",
   "approval.cancelled": "Cancelled",
+  "approval.expired": "Expired without an answer",
+  "approval.targetChanged": "Not run because the content changed",
   "approval.providerTimedOut": "Timed out, so {provider} cancelled it",
   "approval.toolEnded": "The tool ended first, so no answer was needed",
   "approval.secondsLeft": "{seconds}s left",
@@ -358,6 +360,8 @@ export const enShell = {
     "Arguments cannot be displayed, so approval is blocked. Review details or open the conversation, or deny.",
   "approval.argsUnusedNotice":
     "This tool does not use some of these arguments. Check the full list.",
+  "approval.argsHidden": "Only part is shown. Hidden arguments: {names}",
+  "approval.argsCut": "Too long, so only the beginning is shown.",
   "approval.argsShowAll": "Show full arguments",
   "approval.openConversation": "View in conversation",
   "approval.openDetail": "Review details",
