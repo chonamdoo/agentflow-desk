@@ -2429,7 +2429,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"new-native-token"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"retried answer"}}'
 "#,
     );
-    let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).unwrap());
+    let db = Arc::new(af_desk_db::test_support::open_existing_install_in_memory());
     let state = Arc::new(Batch3State::default());
     *state.env.test_provider_bin.lock().unwrap() = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
