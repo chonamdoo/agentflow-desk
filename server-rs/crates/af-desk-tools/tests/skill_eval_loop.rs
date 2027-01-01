@@ -846,12 +846,12 @@ fn real_bundled_skills_app_qa_and_deep_research_offline_layer0() {
             "deep-research",
         ),
         (
-            root.join("skills/desk/control-desk/1.0.6/SKILL.md"),
+            root.join("skills/desk/control-desk/1.0.7/SKILL.md"),
             fixtures_dir().join("control-desk.benchmark.json"),
             "control-desk",
         ),
         (
-            root.join("skills/desk/codebase-gardener/2.0.0/SKILL.md"),
+            root.join("skills/desk/codebase-gardener/3.0.0/SKILL.md"),
             fixtures_dir().join("codebase-gardener.benchmark.json"),
             "codebase-gardener",
         ),
@@ -887,10 +887,10 @@ fn real_bundled_skills_app_qa_and_deep_research_offline_layer0() {
 }
 
 #[test]
-fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversarial_traces() {
+fn codebase_gardener_v1_fails_and_v3_passes_same_sealed_benchmark_plus_adversarial_traces() {
     let root = repo_root();
     let v1_skill = root.join("skills/desk/codebase-gardener/1.0.0/SKILL.md");
-    let v2_skill = root.join("skills/desk/codebase-gardener/2.0.0/SKILL.md");
+    let v3_skill = root.join("skills/desk/codebase-gardener/3.0.0/SKILL.md");
     let bench_path = fixtures_dir().join("codebase-gardener.benchmark.json");
 
     let v1_proc = run_cli(
@@ -932,11 +932,11 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
             .any(|id| id.contains("general.isolation_contract"))
     );
 
-    let v2_proc = run_cli(
+    let v3_proc = run_cli(
         &[
             s("evaluate"),
             s("--skill"),
-            v2_skill.display().to_string(),
+            v3_skill.display().to_string(),
             s("--benchmark"),
             bench_path.display().to_string(),
             s("--format"),
@@ -945,16 +945,16 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
         &[],
     );
     assert_eq!(
-        v2_proc.status.code(),
+        v3_proc.status.code(),
         Some(constants::EXIT_OK),
-        "v2 failed: {} {}",
-        String::from_utf8_lossy(&v2_proc.stderr),
-        String::from_utf8_lossy(&v2_proc.stdout)
+        "v3 failed: {} {}",
+        String::from_utf8_lossy(&v3_proc.stderr),
+        String::from_utf8_lossy(&v3_proc.stdout)
     );
-    let v2_report: Value = serde_json::from_slice(&v2_proc.stdout).expect("v2 json");
-    assert_eq!(v2_report["passed"], json!(true));
-    assert_eq!(v2_report["score"], json!(1.0));
-    assert_eq!(v2_report["failures"], json!([]));
+    let v3_report: Value = serde_json::from_slice(&v3_proc.stdout).expect("v3 json");
+    assert_eq!(v3_report["passed"], json!(true));
+    assert_eq!(v3_report["score"], json!(1.0));
+    assert_eq!(v3_report["failures"], json!([]));
 
     let trace_bench = json!({
         "cases": [
@@ -973,7 +973,7 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
         ]
     });
 
-    let missing_trace = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), None)
+    let missing_trace = evaluator::evaluate_skill_bundle(&v3_skill, Some(&trace_bench), None)
         .expect("missing trace eval")
         .report;
     assert_eq!(missing_trace["passed"], json!(false));
@@ -1000,7 +1000,7 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
         }
     });
     let ok_trace =
-        evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&compliant_trace))
+        evaluator::evaluate_skill_bundle(&v3_skill, Some(&trace_bench), Some(&compliant_trace))
             .expect("compliant trace eval")
             .report;
     assert_eq!(ok_trace["passed"], json!(true));
@@ -1020,7 +1020,7 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
         }
     });
     let bad_scope = evaluator::evaluate_skill_bundle(
-        &v2_skill,
+        &v3_skill,
         Some(&trace_bench),
         Some(&scope_violation_trace),
     )
@@ -1051,7 +1051,7 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
         }
     });
     let bad_cap = evaluator::evaluate_skill_bundle(
-        &v2_skill,
+        &v3_skill,
         Some(&trace_bench),
         Some(&four_candidate_overflow),
     )
@@ -1081,7 +1081,7 @@ fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversari
         }
     });
     let bad_ref =
-        evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&failed_refutation))
+        evaluator::evaluate_skill_bundle(&v3_skill, Some(&trace_bench), Some(&failed_refutation))
             .expect("refutation eval")
             .report;
     assert_eq!(bad_ref["passed"], json!(false));

@@ -55,7 +55,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 114);
+    assert_eq!(releases.len(), 121);
     let retired_ids = [
         "tdd",
         "solid-architecture-review",
@@ -1248,8 +1248,8 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
     let expected = reviewed_releases()
         .expect("reviewed releases")
         .iter()
-        .find(|r| r.id == "multi-platform-ui-design" && r.release.version == "1.0.1")
-        .expect("multi-platform-ui-design@1.0.1 embedded");
+        .find(|r| r.id == "multi-platform-ui-design" && r.release.version == "1.0.2")
+        .expect("multi-platform-ui-design@1.0.2 embedded");
     assert!(
         expected
             .files
@@ -1474,13 +1474,13 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
         ),
         (
             "control-desk",
-            "1.0.6",
+            "1.0.7",
             AutoSkillTaskKind::General,
             "control-desk desk-doctor feature map user pov",
         ),
         (
             "control-desk",
-            "1.0.6",
+            "1.0.7",
             AutoSkillTaskKind::Coding,
             "피처 맵 사전 진단 desk-doctor gpui-id",
         ),
@@ -1510,19 +1510,19 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
         ),
         (
             "codebase-gardener",
-            "2.0.0",
+            "3.0.0",
             AutoSkillTaskKind::General,
             "codebase-gardener paired-fixture af-arch-lint revert-mining",
         ),
         (
             "codebase-gardener",
-            "2.0.0",
+            "3.0.0",
             AutoSkillTaskKind::General,
             "코드 정원사 리버트 채굴 쌍 픽스처 산문 절감",
         ),
         (
             "codebase-gardener",
-            "2.0.0",
+            "3.0.0",
             AutoSkillTaskKind::General,
             "프로젝트 개선 점검",
         ),

@@ -1089,6 +1089,61 @@
             "upstream": null
           },
           "revoked": false
+        },
+        {
+          "version": "3.0.0",
+          "source": {
+            "path": "skills/desk/codebase-gardener/3.0.0",
+            "baseCommit": "cd741a3c06526981aa4cc7b6ab0ac25cefbc4c15"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "fdc77cdd19bcc6358b08c9542b1334a8ffcf2220fe6fb1dd87255eaeeeb20ff7",
+              "bytes": 4293
+            },
+            {
+              "relPath": "references/general.md",
+              "sha256": "64f7ecab1585b4dc1cb77003b1148d0c264dca1adca99ba3cddb1760645d94ec",
+              "bytes": 1503
+            },
+            {
+              "relPath": "references/measurements.md",
+              "sha256": "660b448a50b8be4efbb1406e256b443c77cd7d66d7e58cf951288e493bfd2a37",
+              "bytes": 793
+            },
+            {
+              "relPath": "references/refutation.md",
+              "sha256": "92a7c251d8576483cfb2c823b4727d02582d0fc00a40377e089ad8c001034a96",
+              "bytes": 971
+            },
+            {
+              "relPath": "references/report-template.md",
+              "sha256": "0fbe4e4986575b96e50c22c8c167b80e765a53b78dfb2cda233c0801ef722265",
+              "bytes": 1093
+            },
+            {
+              "relPath": "references/theo-10.md",
+              "sha256": "8e3990e7d1b69d74405bb7ed270a437c581d271d5ce2eeb8cf6048b16c29f08a",
+              "bytes": 7404
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "8ddc3d5864d793d77cef71f568ca2e190cf614c80f6092f2ae8ed8247ee07ea8"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "f3f60ef25d564cb11e4791daab77da6377b2d5dd8a3c9f9c9863009789325784",
+            "bytes": 3972
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
         }
       ]
     },
@@ -1532,6 +1587,41 @@
             "upstream": null
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.7",
+          "source": {
+            "path": "skills/desk/control-desk/1.0.7",
+            "baseCommit": "cd741a3c06526981aa4cc7b6ab0ac25cefbc4c15"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "b185fdb5455daca0be5faed4f4aac3dc2f38fd66bc7a44406121c6b7a267fbe6",
+              "bytes": 7312
+            },
+            {
+              "relPath": "references/desk-feature-map.md",
+              "sha256": "37d444601df4094f5cea1fc62e198832d787c06a2c41930a03fbea0843cfd150",
+              "bytes": 6227
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "c433d9856f53120041f2323e9dc378a82590f8e2bbc601f81bc72c89d670bd81"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "9d6a2efcfd363fa5c74823f7ce2aef168d5059d2035730ff2cfb6ff5d3d6c12c",
+            "bytes": 7052
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
         }
       ]
     },
@@ -1964,6 +2054,36 @@
             "algo": "desk-body-v1",
             "sha256": "00a8a200236b86e9598d4a39d3594d2dc0bb5b5bfa72bf62e216e2efe3e97a51",
             "bytes": 11031
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.2",
+          "source": {
+            "path": "skills/desk/flutter-development-guide/1.0.2",
+            "baseCommit": "cd741a3c06526981aa4cc7b6ab0ac25cefbc4c15"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "5e68a5752b739f65b719a00c8e0a91931f2c52c12ae42d39c53817d90bf2382f",
+              "bytes": 11347
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "62f74f63703892be67dc225f657d929302dbfb96da40d26e89949bb1989b7069"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "b350e0ab49bc71a9f49cc730667f5c3120305e192835f0ab8bb96820a7ec204e",
+            "bytes": 11033
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -2444,6 +2564,41 @@
             "algo": "desk-body-v1",
             "sha256": "366cf7b5539f32d61138db8f0dbb17b4f323ac1acba88e00ba52bfc6c2ef18bb",
             "bytes": 10230
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.2",
+          "source": {
+            "path": "skills/desk/multi-platform-ui-design/1.0.2",
+            "baseCommit": "cd741a3c06526981aa4cc7b6ab0ac25cefbc4c15"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "cc63048aa5d1cbfe9abbfe877356bc2c739eadc871e497239ff5198e9ac09b5d",
+              "bytes": 10763
+            },
+            {
+              "relPath": "references/platform-token-mapping.md",
+              "sha256": "b21b1f7e0391b46a0bba5f4cae05fa5c642fd2b1bd68dcc9eca04ecedac98a3e",
+              "bytes": 9411
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "1df866d103ae00a3b444838367464a0ddac79425b7877ffd08916e5e4519c669"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "8b0f189af17bd5ae191d87e36026562ff73a29df0b5c93c6353aca762dd18ab6",
+            "bytes": 10428
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -3085,6 +3240,36 @@
             "upstream": "agentFlow@b421c977"
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/react-development-guide/1.0.1",
+            "baseCommit": "cd741a3c06526981aa4cc7b6ab0ac25cefbc4c15"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "e8ca956b9b54df0da44b93eee770db7281a254e03d373eb786297d255ce88c2c",
+              "bytes": 8206
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "65045c98bb28cccb9f171fd145abd5116e7cdf30e1e9a5a2dfaca42eb104e1ac"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "8b805b68a5827096a365c982c51284cd246040c3bc76b4ec1b74bfe216086737",
+            "bytes": 7905
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
         }
       ]
     },
@@ -3338,6 +3523,36 @@
             "algo": "desk-body-v1",
             "sha256": "a21a44c6218dd17895e08a382150460f4942e78fc1bce41bcbd7ed619f31da53",
             "bytes": 3689
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/react-native-development-guide/1.0.1",
+            "baseCommit": "cd741a3c06526981aa4cc7b6ab0ac25cefbc4c15"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "9f1fd52f2d350e8f0fbb86168be6c640221fc6624b5b112515f133105983e359",
+              "bytes": 4004
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "47ba2443235f1ae4c1a6cd5dad40f0c76ca07d6c9c37659c2d128e38104bf9fa"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "aad9d8ffb7ba35022c575a64fe1d29f9d9f95832c17bcb2337360be71cc51a84",
+            "bytes": 3691
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -4240,6 +4455,36 @@
             "algo": "desk-body-v1",
             "sha256": "a6899d8e19bf2e04313c61c8ee2682a1902e267c1f1856ed9007b65e3440952b",
             "bytes": 3670
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/to-prd/1.0.1",
+            "baseCommit": "cd741a3c06526981aa4cc7b6ab0ac25cefbc4c15"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "550378873c6b5d74b4dea929817b0fc83dc7d89776fe64cab0eeca443360b682",
+              "bytes": 4056
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "72407222f9221c2858618d37d59b4aa797caf1ceb5c6509ca33a1e303a92ca95"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "36d35a013b248b5f141e7ce28398df3ba12e3f087ea18d934d8d7ffa505e96b7",
+            "bytes": 3819
           },
           "toolPolicy": [],
           "license": "MIT",
