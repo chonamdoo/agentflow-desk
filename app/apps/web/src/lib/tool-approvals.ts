@@ -6,6 +6,7 @@ import {
   type JsonValue,
   type SessionToolApprovalRecord,
   SessionToolApprovalsListResponseSchema,
+  type ToolApprovalKind,
 } from "@codeden/contracts";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { isMockMode } from "@/lib/api";
@@ -13,27 +14,31 @@ import { ApiRequestError } from "@/lib/api/http";
 import { snapshotKey } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
 
-const FILE_CHANGE_TOOLS = new Set([
-  "edit",
-  "write",
-  "multiedit",
-  "notebookedit",
-  "replace_file_content",
-  "write_to_file",
-  "move",
-  "delete",
-]);
+const ACTION_BY_KIND: Readonly<
+  Record<
+    ToolApprovalKind,
+    Extract<ItemOf<"approval_request">["action"], "file_change" | "command" | "tool">
+  >
+> = {
+  edit: "file_change",
+  delete: "file_change",
+  move: "file_change",
+  execute: "command",
+  read: "tool",
+  search: "tool",
+  fetch: "tool",
+  think: "tool",
+  other: "tool",
+};
 
-const COMMAND_TOOLS = new Set(["bash", "execute", "shell", "terminal", "run_command"]);
-
-const PATH_KEYS = [
+export const PATH_KEYS: readonly string[] = [
   "file_path",
   "filepath",
   "path",
   "target_file",
   "target_path",
   "notebook_path",
-] as const;
+];
 const COMMAND_KEYS = ["command", "cmd", "script", "shell_command"] as const;
 
 export const sessionToolApprovalsKey = (sessionId: string) =>
@@ -212,8 +217,15 @@ function extractPathsFromInput(toolInput: unknown): string[] {
   }
   const rec = toolInput as Record<string, unknown>;
   const out: string[] = [];
-  for (const key of PATH_KEYS) {
-    const val = rec[key];
+  const located = Array.isArray(rec.locations)
+    ? rec.locations.map((entry) => (entry as { path?: unknown } | null)?.path)
+    : [];
+  const named = PATH_KEYS.flatMap((name) =>
+    Object.entries(rec)
+      .filter(([key]) => key.toLowerCase() === name)
+      .map(([, value]) => value),
+  );
+  for (const val of [...named, ...located]) {
     if (typeof val === "string" && val.trim().length > 0 && !out.includes(val.trim())) {
       out.push(val.trim());
     }
@@ -243,26 +255,31 @@ function extractCommandFromInput(toolInput: unknown): string | undefined {
 }
 
 function extractExecutedCommand(rec: SessionToolApprovalRecord): string | undefined {
-  return mapToolAction(rec.toolName) === "file_change"
-    ? undefined
-    : extractCommandFromInput(rec.toolInput);
+  return toolAction(rec) === "file_change" ? undefined : extractCommandFromInput(rec.toolInput);
 }
 
-function mapToolAction(toolName: string): ItemOf<"approval_request">["action"] {
-  const normalized = toolName.trim().toLowerCase();
-  if (FILE_CHANGE_TOOLS.has(normalized)) return "file_change";
-  if (COMMAND_TOOLS.has(normalized)) return "command";
-  return "tool";
+function toolAction(rec: SessionToolApprovalRecord): ItemOf<"approval_request">["action"] {
+  return ACTION_BY_KIND[rec.toolKind ?? "other"];
+}
+
+export function isUnknownTool(rec: SessionToolApprovalRecord): boolean {
+  return (rec.toolKind ?? "other") === "other";
 }
 
 export function toApprovalRequestItem(rec: SessionToolApprovalRecord): ItemOf<"approval_request"> {
-  const action = mapToolAction(rec.toolName);
+  const action = toolAction(rec);
   const paths = extractPathsFromInput(rec.toolInput);
   const command = extractExecutedCommand(rec);
   const status: ItemOf<"approval_request">["status"] =
     rec.status === "pending" ? "in_progress" : rec.status === "denied" ? "declined" : "completed";
   const decision: ApprovalDecision | undefined =
-    rec.decision === "approve" ? "allow_once" : rec.decision === "deny" ? "deny" : undefined;
+    rec.status === "expired"
+      ? undefined
+      : rec.decision === "approve"
+        ? "allow_once"
+        : rec.decision === "deny"
+          ? "deny"
+          : undefined;
   const decidedBy: ItemOf<"approval_request">["decidedBy"] =
     rec.decidedBy === "policy" || rec.decidedBy === "pm"
       ? rec.decidedBy

@@ -126,6 +126,7 @@ import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
 import { httpRemoteWorkApi } from "./remote-work-api";
+import { ResumableSessionsSchema } from "./restart-resume-api";
 import { parseRiskBriefing } from "./risk-briefing-api";
 import { httpSecretRequestsApi } from "./secret-requests-api";
 import { httpSelfImprovementApi } from "./self-improvement-api";
@@ -449,6 +450,17 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     async interrupt(id) {
       await post(`/sessions/${enc(id)}/interrupt`);
+    },
+    restartResume: {
+      isResumable: async (id) => {
+        const { sessions } = await get("/sessions/resumable", (v) =>
+          ResumableSessionsSchema.parse(v),
+        );
+        return sessions.some((session) => session.id === id);
+      },
+      resume: async (id) => {
+        await post(`/sessions/${enc(id)}/resume-recovery`);
+      },
     },
     cancelLimitResume: (id, body) =>
       post(`/sessions/${enc(id)}/limit-resume/cancel`, CancelLimitResumeRequest.parse(body), (v) =>

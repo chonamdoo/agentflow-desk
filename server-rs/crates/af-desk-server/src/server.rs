@@ -568,6 +568,11 @@ impl ServerState {
                     if config.host_mode == HostMode::Normal {
                         crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
                     }
+                    if !crate::restart_resume::enabled()
+                        && let Err(err) = opened.forget_restart_continues()
+                    {
+                        eprintln!("waiting continues were not cleared: {err}");
+                    }
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
                     let _ =
@@ -1266,6 +1271,7 @@ impl ServerState {
                         realtime: Arc::clone(&batch4_state),
                         data_dir: dir.clone(),
                     },
+                    af_desk_routes::restart_continue::line(),
                     shutdown_tx.subscribe(),
                 );
             }

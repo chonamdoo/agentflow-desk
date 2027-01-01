@@ -8242,14 +8242,20 @@ done
             "toolCall": { "toolCallId": "edit", "title": "Edit", "rawInput": { "path": "a.rs" } },
         });
         state.ask_a_person(ctx.clone(), &json!(1), &params);
-        for _ in 0..2 {
+        let mut is_stored = false;
+        loop {
             tokio::select! {
                 biased;
                 _ = state.waiting_approvals.next() => panic!("nobody answered"),
                 () = std::future::ready(()) => {}
             }
-            wait_for_pending_approval_row(&db, &session_id, "1:edit").await;
             tokio::time::sleep(Duration::from_millis(50)).await;
+            if is_stored {
+                break;
+            }
+            let now = chrono::Utc::now().to_rfc3339();
+            let rows = db.list_session_tool_approvals(Some(&session_id), None, &now);
+            is_stored = !rows.expect("list approvals").is_empty();
         }
         let stop = settle_waiting_approvals(&mut state, Some(&ctx));
         tokio::time::timeout(Duration::from_secs(10), stop)

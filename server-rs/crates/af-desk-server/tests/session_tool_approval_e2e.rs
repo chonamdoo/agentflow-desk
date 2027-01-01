@@ -160,6 +160,12 @@ for step in steps:
     tool_name = step["tool_name"]
     tool_input = step["input"]
     marker = step.get("marker_file")
+    call_id = step.get("tool_use_id")
+    if call_id:
+        sys.stdout.write(json.dumps({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": call_id, "name": tool_name, "input": tool_input}]},
+        }) + "\n")
     req = {
         "type": "control_request",
         "request_id": req_id,
@@ -188,6 +194,16 @@ for step in steps:
         results.append(f"{req_id}:allow")
     else:
         results.append(f"{req_id}:deny")
+    if call_id:
+        sys.stdout.write(json.dumps({
+            "type": "user",
+            "message": {"content": [{
+                "type": "tool_result",
+                "tool_use_id": call_id,
+                "content": "ok" if behavior == "allow" else "The user doesn't want to proceed with this tool use.",
+                "is_error": behavior != "allow",
+            }]},
+        }) + "\n")
 
 summary = ",".join(results)
 sys.stdout.write(json.dumps({
@@ -611,6 +627,7 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     );
     assert_eq!(bash_card["executionCwd"], edit_card["executionCwd"]);
     assert_eq!(bash_card["riskLevel"], "high");
+    assert_eq!(bash_card["toolKind"], "execute");
     assert_eq!(bash_card["mobileApprovable"], false);
     let bash_aid = bash_card["approvalId"].as_str().unwrap();
     let bash_hash = bash_card["actionHash"].as_str().unwrap();
@@ -710,6 +727,111 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
 }
 
 #[tokio::test]
+async fn two_chats_that_edited_one_file_in_one_folder_raise_one_overlap() {
+    let stage = temp_dir("same-folder-overlap-stage");
+    let fake_claude = stage.join("bin/claude");
+    write_fake_claude_stdio_script(
+        &fake_claude,
+        &stage.join("argv.json"),
+        &json!([
+            {
+                "request_id": "req-shared",
+                "tool_use_id": "call-shared",
+                "tool_name": "Write",
+                "input": { "file_path": "shared.rs", "content": "shared" },
+                "marker_file": "shared.rs",
+            },
+            {
+                "request_id": "req-denied",
+                "tool_use_id": "call-denied",
+                "tool_name": "Edit",
+                "input": { "file_path": "denied.rs", "old_string": "a", "new_string": "b" },
+            }
+        ]),
+    );
+    let fx = ApprovalFixture::start("same-folder-overlap", fake_claude, None).await;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+        &["commit", "-q", "--allow-empty", "-m", "start"],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&fx.workspace)
+            .status()
+            .unwrap();
+        assert!(git.success(), "{args:?}");
+    }
+    fs::write(fx.workspace.join("denied.rs"), "changed by hand").unwrap();
+    let (status, project) = send_json(
+        fx.port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "source": { "type": "local", "path": fx.workspace } })),
+    )
+    .await;
+    assert!(status.is_success(), "{project}");
+    let project_id = project["project"]["id"].as_str().unwrap();
+    let mut chats = Vec::new();
+    for _ in 0..2 {
+        let sid = fx
+            .create_supervised_session_for_project("claude", Some(project_id))
+            .await;
+        fx.send_message(&sid, "edit the shared file").await;
+        let card = fx.wait_pending_approval(&sid, "Write").await;
+        approve_card_as_owner(&fx, &sid, &card).await;
+        let card = fx.wait_pending_approval(&sid, "Edit").await;
+        let (status, denied) = send_json(
+            fx.port,
+            "POST",
+            &format!(
+                "/api/sessions/{sid}/tool-approvals/{}/decision",
+                card["approvalId"].as_str().unwrap()
+            ),
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "decision": "deny", "actionHash": card["actionHash"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{denied}");
+        fx.wait_turn_done(&sid).await;
+        chats.push(sid);
+    }
+    chats.sort();
+
+    let (status, report) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/projects/{project_id}/worktree-conflicts"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let conflicts = report["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{report}");
+    assert_eq!(conflicts[0]["sameWorktree"], true);
+    assert_eq!(conflicts[0]["overlappingPaths"], json!(["shared.rs"]));
+    for (side, chat) in ["sessionA", "sessionB"].into_iter().zip(&chats) {
+        assert_eq!(conflicts[0][side]["id"], chat.as_str());
+        assert_eq!(conflicts[0][side]["modifiedCount"], 1);
+    }
+    let db = fx.server.state().db.clone().unwrap();
+    for chat in &chats {
+        let edited = db.load_derived_source_snapshot(chat).unwrap().edited_paths;
+        assert_eq!(edited.len(), 1, "{edited:?}");
+        assert!(edited[0].ends_with("/shared.rs"), "{edited:?}");
+    }
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
 async fn notebook_cell_requests_show_the_current_cell_and_never_run_on_a_changed_one() {
     let stage = temp_dir("notebook-cell-stage");
     let fake_claude = stage.join("bin/claude");
@@ -789,6 +911,8 @@ async fn notebook_cell_requests_show_the_current_cell_and_never_run_on_a_changed
         let card = fx.wait_pending_approval(&sid, "NotebookEdit").await;
         assert_eq!(card["requestId"], request_id);
         assert_eq!(card["targetCell"], target_cell, "{request_id}");
+        assert_eq!(card["toolKind"], "edit");
+        assert_eq!(card["requestText"], "delete cells");
         if ["changed", "stuck"].contains(&request_id) {
             fs::write(
                 fx.workspace.join("work.ipynb"),

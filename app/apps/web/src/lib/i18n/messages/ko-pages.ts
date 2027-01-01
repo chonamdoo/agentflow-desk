@@ -1257,6 +1257,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.lookupFailed": "세션을 불러오지 못했습니다.",
   "thread.searchHint": "보관된 세션도 대화 기록에서 검색할 수 있습니다.",
   "thread.subtasks": "하위 작업 {count}",
+  "thread.restartResume.text": "서버가 꺼져서 답변이 끊겼어요",
+  "thread.restartResume.button": "이어 하기",
   "thread.queue.sendNow": "지금 보내기",
   "thread.queue.sendNowStops": "지금 보내기: 하던 답변을 멈춥니다",
   "thread.queue.waitsForTurn": "지금 답변이 끝나면 하나씩 보냅니다",

@@ -6,6 +6,8 @@ mod d22_orchestration;
 mod encrypted_remote;
 #[path = "abort_model/grok_acp_cancel.rs"]
 mod grok_acp_cancel;
+#[path = "abort_model/session_stop.rs"]
+mod session_stop;
 #[path = "abort_model/subagent.rs"]
 mod subagent;
 #[path = "abort_model/team_stop.rs"]
@@ -4433,6 +4435,7 @@ fn main() -> ExitCode {
     allok &= agy_cancel_permission::check(tr);
     println!();
     allok &= grok_acp_cancel::check(tr);
+    allok &= session_stop::check(tr);
     println!();
     allok &= team_stop::check(tr);
     println!();

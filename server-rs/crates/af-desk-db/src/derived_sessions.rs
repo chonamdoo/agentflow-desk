@@ -1,9 +1,26 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::migrate::DeskDb;
 use af_desk_db_core::DbError;
 use af_desk_db_sessions::SessionsDb;
 pub use af_desk_db_sessions::derived_sessions::*;
 
 impl DeskDb {
+    pub fn turn_request_text(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        SessionsDb(&self.handle).turn_request_text(session_id, turn_id)
+    }
+
+    pub fn recorded_edit_paths(
+        &self,
+        session_ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, DbError> {
+        SessionsDb(&self.handle).recorded_edit_paths(session_ids)
+    }
+
     pub fn prior_session_reviews(
         &self,
         source_id: &str,

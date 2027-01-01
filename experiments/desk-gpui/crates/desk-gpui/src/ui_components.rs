@@ -2617,7 +2617,7 @@ pub fn render_restart_recovery_card(
     let resume_label = if submitting {
         "재개 중…"
     } else {
-        "이어서 진행"
+        "이어 하기"
     };
     div()
         .id(id)

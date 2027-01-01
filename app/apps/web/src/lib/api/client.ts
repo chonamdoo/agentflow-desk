@@ -132,6 +132,7 @@ import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
 import type { RemoteWorkApi } from "./remote-work-api";
+import type { RestartResumeApi } from "./restart-resume-api";
 import type { RiskBriefing } from "./risk-briefing-api";
 import type { SecretRequestsApi } from "./secret-requests-api";
 import type { SelfImprovementApi } from "./self-improvement-api";
@@ -331,6 +332,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     opts?: { materialRef?: MaterialRef; clientMessageId?: string; serviceTier?: string | null },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
+  readonly restartResume?: RestartResumeApi;
   cancelLimitResume?(
     sessionId: string,
     body: CancelLimitResumeRequest,
