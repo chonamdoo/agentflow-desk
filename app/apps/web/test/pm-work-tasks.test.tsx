@@ -235,7 +235,10 @@ describe("PM work tasks contracts and panel", () => {
       tone: "needs",
     });
     for (const reason of ["worker_permission", "worker_not_attached"]) {
-      expect(workTaskStatusMeta("needs_review", reason)).toEqual({ labelKo: "막힘", tone: "needs" });
+      expect(workTaskStatusMeta("needs_review", reason)).toEqual({
+        labelKo: "막힘",
+        tone: "needs",
+      });
     }
     expect(workTaskStatusMeta("future_unknown_state")).toEqual({
       labelKo: "확인 필요",
