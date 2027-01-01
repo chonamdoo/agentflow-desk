@@ -9802,8 +9802,7 @@ async fn run_gated_session_turn_attempt(
             .ok()
             .flatten()
     };
-    let known_secrets =
-        Arc::new(KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await);
+    let known_secrets = Arc::new(KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await);
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
             &ctx.state.subagent_control,
