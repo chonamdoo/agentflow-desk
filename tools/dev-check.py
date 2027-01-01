@@ -240,7 +240,12 @@ def build_workspace(args, cwd):
     start = Path(os.path.abspath(cwd / manifest)).parent if manifest else cwd
     packages = [folder for folder in (start, *start.parents) if (folder / "Cargo.toml").is_file()]
     for folder in packages:
-        if "workspace" in tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8")):
+        workspace = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8")).get("workspace")
+        if workspace is None:
+            continue
+        excluded, listed = (any(packages[0].is_relative_to(folder / path) for path in workspace.get(key, ()))
+                            for key in ("exclude", "members"))
+        if listed or not excluded:
             return folder
     return packages[0] if packages else start
 
@@ -415,7 +420,7 @@ def android_exclusive_arg(arg):
     return lower == "cat" or lower.endswith(":cat")
 
 
-def named_dev_build(args):
+def parallel_build_refusal(args):
     has_package = has_target = False
     it = iter(args)
     for flag in it:
@@ -424,18 +429,20 @@ def named_dev_build(args):
             continue
         name, joined, value = flag.partition("=")
         if name not in BUILD_VALUE_FLAGS:
-            return False
+            return f"{name} is not allowed"
         if not joined:
             value = next(it, "")
         if not value or value.startswith("-"):
-            return False
+            return f"{name} has no value"
         if name in ("-p", "--package", "--bin") and has_glob(value):
-            return False
+            return f"{name} {value} is a glob"
         if name == "--profile" and value != "dev":
-            return False
+            return f"--profile {value} is not dev"
         has_package = has_package or name in ("-p", "--package")
         has_target = has_target or name == "--bin"
-    return has_package and has_target
+    missing = [text for found, text in ((has_package, "no -p/--package"), (has_target, "no --bin <name> or --lib"))
+               if not found]
+    return " and ".join(missing) or None
 
 
 def parallel_eligible(task, args, in_changed=False):
@@ -451,7 +458,7 @@ def parallel_eligible(task, args, in_changed=False):
                     return False
         return True
     if task == "build":
-        return named_dev_build(args)
+        return parallel_build_refusal(args) is None
     flags = args[:args.index("--")] if "--" in args else args
     if {"--workspace", "--all", "--all-targets"}.intersection(flags):
         return False
@@ -2935,7 +2942,7 @@ def main():
         if task == "server-check":
             parser.error("parallel server-check requires explicit -p/--package without globs, --workspace, --all, or --all-targets")
         if task == "build":
-            parser.error("parallel build requires -p/--package and --bin or --lib, without globs, in the dev profile")
+            parser.error(f"build cannot run with --parallel: {parallel_build_refusal(args)}; run it without --parallel")
         parser.error(f"{task} cannot run with --parallel for these arguments")
     try:
         return run(task, args, opts.wait, opts.parallel, force=opts.force)
