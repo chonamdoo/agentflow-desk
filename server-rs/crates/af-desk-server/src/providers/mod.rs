@@ -193,6 +193,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn text_only_one_shot_effort(self) -> Option<&'static str> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TEXT_ONLY_ONE_SHOT_EFFORT),+
+                }
+            }
+
             pub const fn marks_stale_on_probe_failure(self) -> bool {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MARKS_STALE_ON_PROBE_FAILURE),+
@@ -2264,6 +2270,7 @@ pub trait ProviderAdapter:
     const REQUIRES_EXACT_PROFILE_DIR: bool = false;
     const USES_LEGACY_TOKEN_RESEED: bool = false;
     const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = false;
+    const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = None;
     const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
     const RUNTIME_SAFE_ARGS: &'static [runtime_settings::AllowedArgRule] = &[];
     const DESCRIPTOR: ProviderDescriptor;
