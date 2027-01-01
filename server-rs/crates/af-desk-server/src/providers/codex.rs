@@ -1259,12 +1259,8 @@ impl TurnLauncher for CodexAdapter {
             args.push("-i".to_string());
             args.push(att.path.display().to_string());
         }
-        if clean_resume.is_none() {
-            let mut readable_dirs = if request.permission.profile() == ToolProfile::NoTools {
-                Vec::new()
-            } else {
-                collect_attachment_parent_dirs(request.attachments)
-            };
+        if clean_resume.is_none() && request.permission.profile() != ToolProfile::NoTools {
+            let mut readable_dirs = collect_attachment_parent_dirs(request.attachments);
             for extra_dir in request.extra_readable_dirs {
                 if !extra_dir.as_os_str().is_empty()
                     && !readable_dirs.iter().any(|existing| existing == extra_dir)
@@ -3495,7 +3491,7 @@ mod tests {
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &attachments,
-                extra_readable_dirs: &[],
+                extra_readable_dirs: std::slice::from_ref(&dir),
                 cwd: Some(&dir),
             });
             let TurnTransport::OneShotCli { spawn, .. } = transport else {

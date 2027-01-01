@@ -5373,6 +5373,7 @@ fn is_reserved_internal_mcp_server_name(name: &str) -> bool {
             | crate::lsp_manager::bridge::LSP_BRIDGE_SERVER_NAME
             | crate::skill_mcp::SKILL_MCP_SERVER_NAME
             | crate::qa_mcp::NAME
+            | crate::attachment_mcp::SERVER_NAME
             | "agentflow-desk-mcp"
     )
 }
@@ -9610,6 +9611,13 @@ mod tests {
     fn side_chat_deliver_mcp_server_name_is_reserved() {
         assert!(super::is_reserved_internal_mcp_server_name(
             crate::mcp_contract::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
+        ));
+    }
+
+    #[test]
+    fn attachment_mcp_server_name_is_reserved() {
+        assert!(super::is_reserved_internal_mcp_server_name(
+            crate::attachment_mcp::SERVER_NAME
         ));
     }
 
