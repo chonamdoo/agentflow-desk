@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(not(target_os = "linux"))]
+use std::os::fd::AsFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
@@ -125,10 +127,7 @@ impl Dir {
         #[cfg(target_os = "linux")]
         command.current_dir(format!("/proc/self/fd/{}", self.fd.as_raw_fd()));
         #[cfg(not(target_os = "linux"))]
-        af_sandbox::supervise::enter_directory(
-            command,
-            rustix::io::fcntl_dupfd_cloexec(&self.fd, 0)?,
-        );
+        af_sandbox::supervise::enter_directory(command, self.fd.as_fd())?;
         Ok(())
     }
     fn names(&self, max_entries: u64) -> Result<Vec<String>> {
