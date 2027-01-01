@@ -71,6 +71,13 @@ const BOT_CHARACTER: Record<ReturnType<typeof sidebarBotStatus>, BotCharacterSta
   idle: "IDLE",
 };
 
+const BOT_STATUS_LABEL = {
+  working: "nav.botStatusWorking",
+  needs: "nav.botStatusNeeds",
+  paused: "nav.botStatusPaused",
+  stopped: "nav.botStatusStopped",
+} as const;
+
 function botRowStatusPill(
   status: ReturnType<typeof sidebarBotStatus>,
   t: ReturnType<typeof useI18n>["t"],
@@ -680,14 +687,14 @@ export function Sidebar({
                 >
                   {bots.map((bot) => {
                     const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
-                    const hasUnread = status === "needs" || status === "working";
                     const stoppedPill =
                       status === "paused" || status === "stopped"
                         ? botRowStatusPill(status, t)
                         : null;
-                    const botAccessibleName = stoppedPill
-                      ? `${bot.displayName} · ${t(status === "stopped" ? "nav.botStatusStopped" : "nav.botStatusPaused")}`
-                      : bot.displayName;
+                    const botAccessibleName =
+                      status === "idle"
+                        ? bot.displayName
+                        : `${bot.displayName} · ${t(BOT_STATUS_LABEL[status])}`;
                     const isCtxOpen = botCtxMenu?.botId === bot.botId;
                     const isSelectedBot = routeBotId === bot.botId;
                     const openMenuAtPoint = (anchor: HTMLElement, x: number, y: number) => {
@@ -736,15 +743,6 @@ export function Sidebar({
                                 ground="var(--bg)"
                                 showPip={status === "working" || status === "needs"}
                               />
-                              {hasUnread && (
-                                <span
-                                  aria-hidden="true"
-                                  className={cn(
-                                    "absolute -top-0.5 -right-0.5 size-2 rounded-full",
-                                    status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
-                                  )}
-                                />
-                              )}
                             </span>
                             <span className="min-w-0 flex-1">
                               <span className="block truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]">
@@ -812,15 +810,6 @@ export function Sidebar({
                               ground="var(--bg)"
                               showPip={status === "working" || status === "needs"}
                             />
-                            {hasUnread && (
-                              <span
-                                aria-hidden="true"
-                                className={cn(
-                                  "absolute -top-0.5 -right-0.5 size-2 rounded-full",
-                                  status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
-                                )}
-                              />
-                            )}
                           </span>
                           <span
                             className={cn(

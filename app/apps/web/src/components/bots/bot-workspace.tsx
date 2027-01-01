@@ -6341,6 +6341,12 @@ export function BotWorkspace({
                           label: phaseMeta.label,
                         }
                       : mapRunStateMeta(msg.statusCode ?? "completed");
+                  const avatarState =
+                    phaseMeta.isInProgress || statusMeta.tone === "running"
+                      ? "WORKING"
+                      : statusMeta.tone === "needs"
+                        ? "NEEDS_YOU"
+                        : "IDLE";
                   const showStatusBadge =
                     msg.phase !== undefined
                       ? phaseMeta.isInProgress ||
@@ -6426,16 +6432,10 @@ export function BotWorkspace({
                       <BotCharacter
                         seed={speaker.avatarSeed}
                         fallbackKey={speaker.ownerId}
-                        state={
-                          phaseMeta.isInProgress
-                            ? "WORKING"
-                            : statusMeta.tone === "needs"
-                              ? "NEEDS_YOU"
-                              : "IDLE"
-                        }
+                        state={avatarState}
                         size={24}
                         ground="var(--s1, var(--card))"
-                        showPip={phaseMeta.isInProgress || statusMeta.tone === "needs"}
+                        showPip={avatarState !== "IDLE"}
                         className="mt-0.5 shrink-0"
                       />
                       <div
