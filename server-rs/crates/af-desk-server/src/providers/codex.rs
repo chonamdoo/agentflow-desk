@@ -435,6 +435,7 @@ impl ProviderAdapter for CodexAdapter {
             dir: ".codex",
             write_root: ConfigWriteRoot::Codex,
             blocked_files: &["auth.json"],
+            editable_files: &[],
         }),
         login_store: None,
         login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
@@ -487,6 +488,7 @@ impl ProviderAdapter for CodexAdapter {
             skill_switches: true,
             mcp_sse: false,
             forbids_supervised_mutating_mcp: true,
+            config_dir_override: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         af_worker: super::AfWorkerSpec {

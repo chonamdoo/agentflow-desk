@@ -326,6 +326,16 @@ pub struct SelfImprovementProjectState {
     pub proposals: Vec<SelfImprovementProposal>,
     #[serde(default)]
     pub lessons: Vec<SelfImprovementLesson>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub skipped: bool,
 }
 
 impl Default for SelfImprovementProjectState {
@@ -337,6 +347,11 @@ impl Default for SelfImprovementProjectState {
             max_allowed_stage: default_max_allowed_stage(),
             proposals: Vec::new(),
             lessons: Vec::new(),
+            status: None,
+            reason_code: None,
+            notice: None,
+            message: None,
+            skipped: false,
         }
     }
 }

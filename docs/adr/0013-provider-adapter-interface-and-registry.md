@@ -45,7 +45,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `limit_scope: LimitScope` | 한도 창의 범위. `Account`이거나, 모델 하나에만 걸리는 창의 ID와 모델 낱말을 적은 `AccountAndModel` |
 | `min_usage_interval_secs` | 같은 계정의 사용량을 다시 조회하기까지의 최소 시간(초) |
 | `cli_sync: Option<CliSyncSpec>` | 수동 CLI 동기화 대상(`user_dir`, `file_name`, `project_legacy_file`) 또는 `None` |
-| `config_root: Option<ConfigRootSpec>` | 설정 파일 브라우저 루트(`dir`, `blocked_files`, 정책이 쓰는 `write_root`) 또는 `None`. 보호할 설정 폴더는 `config_root.dir`과 `cli_sync.user_dir`을 합친 `settings_dirs()`이고, 점으로 시작하는 소문자 한 단계 폴더가 아니면 컴파일되지 않는다. 로컬 LLM처럼 설정 폴더가 없으면 둘 다 `None`으로 둔다(`#2588`) |
+| `config_root: Option<ConfigRootSpec>` | 설정 파일 브라우저 루트(`dir`, `blocked_files`, `editable_files`, 정책이 쓰는 `write_root`) 또는 `None`. 보호할 설정 폴더는 `config_root.dir`과 `cli_sync.user_dir`을 합친 `settings_dirs()`다. `config_root.dir`은 점으로 시작하는 소문자 여러 단계 경로를 허용하고, `cli_sync.user_dir`은 소문자 한 단계 폴더만 허용한다. 로컬 LLM처럼 설정 폴더가 없으면 둘 다 `None`으로 둔다(`#2588`, `#5064`) |
 | `login_store: Option<LoginStoreSpec>` | `config_root` 밖에 있는 로그인 저장 위치(`home_dirs`, `files`, `data_dirs`) 또는 `None`. `data_dirs`는 서버 데이터 폴더 아래에 이 프로바이더가 계정 자료를 두는 하위 폴더다. 여기 적은 폴더는 다른 계정의 대화에서 막는다. 빈 배열도 컴파일되므로, 새 하위 폴더에 계정 자료를 두면 반드시 적는다. 이 값이 있으면 보호 목록을 만들 때 이 폴더와 `account_env.profile_dir` 환경 변수가 가리키는 폴더의 링크를 풀지 않고 이름으로 막는다. 로그인 파일 보호는 `credential_files()`, 폴더 보호는 `settings_dirs()`에 이 폴더를 더한 `private_home_dirs()`를 쓴다. DB의 봇 파일 단계는 서버가 `DeskDb::set_protected_login_dirs`로 넘긴 함수로 판정하고, 넘기지 않으면 거절한다(`#2588`) |
 | `login_dir_rule: LoginDirRule` | 대화를 실행할 때 다른 계정의 로그인 폴더를 막는 방법(`#2757`). `Argv`는 CLI가 막는 규칙을 실행 인자로 받는 프로바이더가 고르고, 규칙을 넣는 함수를 준다. `ArgvWithWrapper`는 실행 인자와 함께 서버의 macOS 샌드박스로도 막는 프로바이더가 고른다. 그 안에서는 CLI가 자기 샌드박스를 켜지 못하므로 쓰기를 허용할 폴더도 함께 준다(`#4946`). `AcpSettings`는 ACP로 실행하며 서버가 설정 파일과 승인 응답으로 막는 프로바이더가 고른다. `NoFileTools`는 파일 도구가 없는 프로바이더만 고른다. 서버는 이 실행을 운영체제 샌드박스로 감싸지만 그 샌드박스는 macOS에만 있으므로, 파일 도구가 있는 프로바이더에는 쓰지 않는다 |
 | `account_env: AccountEnvSpec` | 격리 프로필 디렉터리 환경 변수(`ProfileDirEnv`), 구독 실행 시 제거할 호스트 키(`subscription_env_removals`, `isolated_only_subscription_removals`), API 키 바인딩(`ApiKeyEnv`), 격리 구독 프로필 지원 여부 |
@@ -165,7 +165,8 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `quota_refresh` | `NotTracked`. 눌러야 보이는 `ManualOnly`는 열린 값이다. agy의 사용량 조회는 약관 경계 때문에 수동과 `300`초 캐시 하한을 지켜야 한다(`ADR-0028` T5). Claude는 조회하지 않고 대화에서 마지막으로 받은 값과 받은 시각을 보인다(`#5009`). 그때 이 뜻의 새 값을 더해 `NotTracked`에서 옮긴다 |
 | `reports_compaction` | `false`. agy는 CLI 알림이 없어 추정을 "추정"이라고 표시한다(`#5008`). 그때 참·거짓을 "CLI가 알림", "추정이라고 표시함", "없음" 세 값으로 바꾸고 "없음"만 닫힌 값으로 본다. 추정만으로 `true`를 쓰지 않는다. `response_style_delivery`가 `true`를 믿고 응답 방식을 다시 보내지 않기 때문이다 |
 | `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
-| `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못하고 설정 폴더도 지정하지 못한다 |
+| `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못한다 |
+| `config_dir_override` | `false`. 별도 설정 폴더를 지정해도 CLI가 읽지 않는다 |
 | `skill_transport` | `Host` |
 | `session_work_tools_mcp`, `todo_scoped_mcp` | 세션별 작업 도구, 할 일 도구를 MCP로 붙이지 못한다 |
 

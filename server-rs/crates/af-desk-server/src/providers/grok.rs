@@ -481,6 +481,7 @@ impl ProviderAdapter for GrokAdapter {
                 "mcp_credentials.json",
                 "auth-xai-subscription-token.json",
             ],
+            editable_files: &[],
             write_root: ConfigWriteRoot::Home,
         }),
         login_store: None,
@@ -529,6 +530,7 @@ impl ProviderAdapter for GrokAdapter {
             skill_switches: false,
             mcp_sse: false,
             forbids_supervised_mutating_mcp: false,
+            config_dir_override: true,
             cli_memory: crate::providers::CliMemory::NeverSaves,
         },
         af_worker: super::AfWorkerSpec {

@@ -502,12 +502,18 @@ describe("self-improvement over HTTP", () => {
   });
 
   it.each([
-    ["general_project", "Automatic code improvement is skipped for general projects."],
+    [
+      "general_project",
+      "Code checks were skipped because this is a general project. You can still check records and documents.",
+    ],
     [
       "mixed_scope_unenforceable",
-      "Automatic code improvement is skipped because the mixed project code scope can't be enforced.",
+      "Repository-wide code checks were skipped for this mixed project. Only tasks within the enforced code scope can run.",
     ],
-    ["git_unavailable", "Automatic code improvement is skipped because Git is unavailable."],
+    [
+      "git_unavailable",
+      "Code checks were skipped because a Git repository could not be verified. Initialize Git or connect a repository folder and try again.",
+    ],
     [
       "outside_code_scope",
       "Automatic code improvement is skipped because changes are outside the allowed code scope.",

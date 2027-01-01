@@ -22,8 +22,7 @@ pub const CODEBASE_GARDENER_CURRENT_VERSION: &str = "3.0.0";
 
 pub const GENERAL_PROJECT_SKIP_NOTICE: &str =
     "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.";
-pub const GIT_UNAVAILABLE_SKIP_NOTICE: &str =
-    "Git 저장소를 확인할 수 없어 코드 점검은 건너뛰었어요.";
+pub const GIT_UNAVAILABLE_SKIP_NOTICE: &str = "Git 저장소를 확인할 수 없어 코드 점검은 건너뛰었어요. Git을 초기화하거나 저장소 폴더를 연결한 뒤 다시 시도해 주세요.";
 pub const PROJECTLESS_SELECT_NOTICE: &str = "대상 코드 프로젝트를 먼저 골라 주세요.";
 pub const MIXED_SCOPE_UNENFORCEABLE_CODE: &str = "mixed_scope_unenforceable";
 pub const MIXED_SCOPE_TOO_LARGE_CODE: &str = "mixed_scope_too_large";
@@ -1277,7 +1276,9 @@ impl ImprovementPlan {
                 }
             }
             ImprovementScope::Coding => {
-                if !self.is_git_repo {
+                if !self.is_git_repo
+                    && (is_legacy_v1 || requested_phase == Some(ImprovementPhase::Code))
+                {
                     Some((
                         StatusCode::CONFLICT,
                         GIT_UNAVAILABLE_CODE,
@@ -1454,6 +1455,10 @@ fn evaluate_installed_gardener_pins(bot_skills: &[Value]) -> InstalledGardenerPi
     }
 }
 
+pub fn is_project_git_repo_live(project: &ProjectRecord) -> bool {
+    crate::git_env::is_real_git_repo(Path::new(&project.path))
+}
+
 pub fn resolve_bot_improvement_plan(
     db: &DeskDb,
     bot: &Value,
@@ -1495,7 +1500,12 @@ pub fn resolve_bot_improvement_plan(
     };
     let project = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pid) => match db.get_project(pid) {
-            Ok(proj) => Some(proj),
+            Ok(mut proj) => {
+                if proj.project_mode != ProjectMode::General {
+                    proj.is_git_repo = is_project_git_repo_live(&proj);
+                }
+                Some(proj)
+            }
             Err(DbError::NotFound { .. }) => None,
             Err(err) => return Err(err),
         },

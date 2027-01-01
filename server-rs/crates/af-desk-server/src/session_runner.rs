@@ -13415,18 +13415,22 @@ pub fn spawn_session_turn_with_provenance(
         let _write_lease = if permission.is_workspace_writable() {
             let workspace_wait_started = std::time::Instant::now();
             let lease_outcome =
-                crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+                crate::workspace_isolation::acquire_workspace_write_lease_with_state(
                     &cli.cwd,
                     Some(&mut cancel_rx),
                     crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-                    || {
+                    Some(state.progress_heartbeat_interval()),
+                    |wait_update| {
                         emit_turn_progress(
                             &realtime,
                             &session.id,
                             &turn_id,
-                            "작업 폴더 대기 중…",
+                            wait_update.label(),
                             Some("waiting_workspace"),
-                            CliProgressSignal::PHASE_START,
+                            CliProgressSignal {
+                                heartbeat: wait_update.heartbeat,
+                                has_output: false,
+                            },
                             Some(&trace),
                         );
                     },
