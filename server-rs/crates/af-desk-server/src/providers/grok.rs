@@ -471,8 +471,8 @@ impl ProviderAdapter for GrokAdapter {
         };
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability {
-            native_availability: af_protocol::session_todos::TodoNativeAvailability::Unavailable,
-            capture_kind: af_protocol::session_todos::TodoCaptureKind::None,
+            native_availability: af_protocol::session_todos::TodoNativeAvailability::Available,
+            capture_kind: af_protocol::session_todos::TodoCaptureKind::Snapshot,
             can_disable_native: false,
             scoped_mcp: false,
         };
@@ -563,7 +563,7 @@ impl ProviderAdapter for GrokAdapter {
             read_only: ReadOnlySupport::Native,
             usage_mode: REGISTRATION.usage_mode,
             usage_tokens: REGISTRATION.usage_tokens,
-            live_todo_stream: StructuredProgressSupport::Unsupported,
+            live_todo_stream: StructuredProgressSupport::Supported,
             live_subagent_stream: StructuredProgressSupport::Supported,
             live_tool_approval: true,
             auto_edit_tool_approval: true,
