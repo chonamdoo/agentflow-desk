@@ -499,7 +499,9 @@ export function designProbes({ root, scratch, scratchFor, changes = [] }) {
   const focusedScratch = scratchFor ? scratchFor('design-focused') : scratch
   const pairScratch = scratchFor ? scratchFor('design-pair') : scratch
   const checker = 'docs/design/nara/check.mjs'
-  const checkChanged = changes.some(({ path, oldPath }) => path === checker || oldPath === checker)
+  const checkChanged = changes.some(({ path, oldPath }) => [path, oldPath].some(file =>
+    file === checker || (file?.startsWith('docs/design/nara/') && !catalogFiles.includes(file) &&
+      /\.(js|css)$/.test(file) && file !== 'docs/design/nara/parts.js')))
   const composerChanged = changes.some(({ path, oldPath }) => [path, oldPath].includes('docs/design/nara/composer.css'))
   const commonChanged = changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/(?:common-parts\.(?:css|js)|icons\.js|parts\.js)$/.test(file)))
   return {

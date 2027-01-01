@@ -179,6 +179,7 @@ const zr = [
   "answerChoices",
   "answerDone",
   "answerClosed",
+  "answerSettled",
 ];
 const I9 = `휴대폰과 태블릿에서 모두 확인해 주세요.
 먼저 세로 화면에서 글자 크기를 키워 주세요.
@@ -209,7 +210,7 @@ const QC = () =>
             ? "long"
             : "many",
       );
-const pm = () => currentScreen === "answerClosed";
+const pm = () => currentScreen === "answerClosed" || currentScreen === "answerSettled";
 function C9() {
   const [l, i] = React.useState(() => ({
     at: 0,
@@ -226,7 +227,7 @@ function C9() {
 결과는 언제 알려 드릴까요?
 모두 끝난 뒤 한 번에`
         : pm()
-          ? "답변을 받기 전에 질문이 닫혔어요."
+          ? currentScreen === "answerSettled" ? "다른 창에서 이미 답했어요." : "답변을 받기 전에 질문이 닫혔어요."
           : null,
     picks: currentScreen === "answerMany" ? [["web"], ["chat", "ask"], []] : [[], [], []],
     texts:
@@ -1229,7 +1230,7 @@ function qC({
           x && L === lastIdx
             ? c.answers[0].submitted
               ? pm()
-                ? "닫힌 질문"
+                ? currentScreen === "answerSettled" ? "다른 창에서 답변 완료" : "닫힌 질문"
                 : "답변 완료"
               : "답변 대기 · " + QC().L[c.answers[0].current].q
             : j[L][1];

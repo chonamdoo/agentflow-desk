@@ -1,6 +1,6 @@
 # 검사 명령과 사람이 확인한 동작
 
-[시작점](START.md) · [공통 부품과 상태](design-system.html?part=verification) · [피처맵](Nara-피처맵.html?row=1278) · [검사 설정](Nara-설정-비교.html?screen=verification&platform=web&layout=b&proofCase=setup) · [대화 결과](Nara-설정-비교.html?screen=verification&platform=web&layout=b&proofCase=passed) · [직접 확인](Nara-설정-비교.html?screen=verification&platform=web&layout=b&proofCase=ready)
+[시작점](START.md) · [공통 부품과 상태](design-system.html?part=verification) · [피처맵](Nara-피처맵.html?feature=F1278) · [검사 설정](Nara-설정-비교.html?screen=verification&platform=web&layout=b&proofCase=setup) · [대화 결과](Nara-설정-비교.html?screen=verification&platform=web&layout=b&proofCase=passed) · [직접 확인](Nara-설정-비교.html?screen=verification&platform=web&layout=b&proofCase=ready)
 
 **검사 명령이 통과해도 사람이 직접 확인하기 전에는 ‘동작 확인 안 됨’이다.** 두 줄이 모두 좋아도 작업 완료를 만들지 않는다. 코드 작업은 `run.done`, 비개발 작업은 [계약 §54](../../../design/SPEC/CONTRACTS.md)의 판정을 따른다.
 
@@ -62,12 +62,12 @@
 | 위치 | 확인한 근거 | 설계에서 처리한 차이 |
 | --- | --- | --- |
 | 서버 | `server-rs/crates/af-desk-server/src/capability/sessions.rs:76`와 `:85` · `human_checks/routes.rs:345` | 두 기능 모두 기본 비활성이다. 목록과 결과 처리 경로가 있어도 사용자가 쓸 수 있다는 뜻은 아니다. |
-| 웹·모바일 웹 | `app/apps/web/src/components/project/completion-checks-settings.tsx:265` · `thread/cards/completion-check-card.tsx:121`, `:252` | 프로젝트 승인과 두 결과를 출력하는 코드가 있다. 켜진 상태의 저장·재접속은 [미확인]이다. [승인](Nara-피처맵.html?row=855) · [카드](Nara-피처맵.html?row=856) |
-| 웹 입력창 | `app/apps/web/src/components/composer/checks-toggle.tsx:18`, `:63` · `draft-options.tsx:102` · `session-options.tsx:171` | 웹은 1·2·3·5·10회를 제시한다. `server-rs/crates/af-desk-db/src/completion_checks.rs:24`, `:629`에서 3을 넘으면 낮춘다. [시안](Nara-피처맵.html?row=1280)은 실제 저장되는 1·2·3회만 보여 준다. |
+| 웹·모바일 웹 | `app/apps/web/src/components/project/completion-checks-settings.tsx:265` · `thread/cards/completion-check-card.tsx:121`, `:252` | 프로젝트 승인과 두 결과를 출력하는 코드가 있다. 켜진 상태의 저장·재접속은 [미확인]이다. [승인](Nara-피처맵.html?feature=F855) · [카드](Nara-피처맵.html?feature=F856) |
+| 웹 입력창 | `app/apps/web/src/components/composer/checks-toggle.tsx:18`, `:63` · `draft-options.tsx:102` · `session-options.tsx:171` | 웹은 1·2·3·5·10회를 제시한다. `server-rs/crates/af-desk-db/src/completion_checks.rs:24`, `:629`에서 3을 넘으면 낮춘다. [시안](Nara-피처맵.html?feature=F1280)은 실제 저장되는 1·2·3회만 보여 준다. |
 | Mac | `experiments/desk-gpui/crates/desk-protocol/src/types.rs:859` · `experiments/desk-gpui/crates/desk-gpui/src/completion_check.rs:69` | 값을 읽고 두 줄로 보이는 처리가 있다. 실제 Mac 카드 확인이 남았다. |
 | Android | `mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens/CompletionCheckWords.kt:84` | 기존 카드에 ‘검사 통과’가 있다. 사람의 확인을 분리하는 필드와 안내를 찾지 못했다. |
 | iPhone | `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/CompletionCheckPresentation.swift:106` | 기존 카드에 ‘검사 통과’가 있다. Android와 같은 차이다. |
-| 직접 확인 | `server-rs/crates/af-desk-server/src/human_checks/routes.rs:65`, `:345` · [§59](../../../design/SPEC/CONTRACTS.md) | 앱 소스에서 `human-checks`, `human_checks`, `humanCheck`에 해당하는 직접 확인 목록·저장·재요청 연결은 찾지 못했다. 별도 QA 체크리스트와 구분했다. [시안](Nara-피처맵.html?row=1285) |
+| 직접 확인 | `server-rs/crates/af-desk-server/src/human_checks/routes.rs:65`, `:345` · [§59](../../../design/SPEC/CONTRACTS.md) | 앱 소스에서 `human-checks`, `human_checks`, `humanCheck`에 해당하는 직접 확인 목록·저장·재요청 연결은 찾지 못했다. 별도 QA 체크리스트와 구분했다. [시안](Nara-피처맵.html?feature=F1285) |
 
 ## 4. 적용 순서와 선택 이유
 

@@ -145,3 +145,7 @@ dialog.navigationPrompt {
 .navigationPrompt .textAction[data-priority="danger"] { color:var(--red); }
 :is([data-surface="android"],[data-surface="web"]) dialog.navigationPrompt { --hit:var(--sz-touch-android); }
 [data-surface="ios"] dialog.navigationPrompt { --hit:var(--sz-touch-ios); }
+
+dialog.other.panelSurface[open] { max-height:calc(var(--pane-height,100dvh) - 2 * var(--s3u)); }
+dialog.panelSurface > .inside { height:auto; max-height:inherit; overflow-y:auto; overscroll-behavior:contain; }
+dialog.panelSurface > .inside > aside { display:flex; flex-direction:column; flex:none; gap:var(--s2u); min-width:0; padding:var(--s3u); border:0; border-radius:0; background:transparent; box-shadow:none; }

@@ -189,7 +189,7 @@ voicePicker.onchange=()=>{
 }
 const deviceCaseValues=NaraDeviceSettings.cases
 const deviceCasePicker=casePicker('deviceCase',Object.fromEntries(Object.entries(deviceCaseValues).map(([key,row])=>[key,{label:row[0]}])),'ready')
-const composerCaseValues={normal:["기본",35,58,811,814,916],single:["질문 한 개",58,916],multi:["질문 세 개",58,916,35,811,814],touch:["터치로 답변",58,916],settled:["다른 창에서 응답",58,916],ended:["작업 종료",58,916],compose:["한글 조합 중",814],mention:["목록 선택 중",814],immediate:["누르면 바로 보내기",814],idle:["답변 대기",811]}
+const composerCaseValues={normal:["기본",35,811,814],single:["질문 한 개",35,811,814],multi:["질문 세 개",35,811,814],touch:["터치로 답변",35,811,814],settled:["다른 창에서 응답",35,811,814],ended:["작업 종료",35,811,814],compose:["한글 조합 중",814],mention:["목록 선택 중",814],immediate:["누르면 바로 보내기",814],idle:["답변 대기",811]}
 const composerCasePicker=casePicker('composerCase',Object.fromEntries(Object.entries(composerCaseValues).map(([key,row])=>[key,{label:row[0]}])),'normal')
 const workboardCaseValues={"normal":["기본",458,460,461,462,463,464,465,466,467,468],"locked":["변경 잠금",458,460,461,463,464,466,467,468],"processing":["처리 중",458,460,461,463,464,466,467,468],"disconnect":["연결 끊김",461],"unknown":["접수 여부 미확인",461],"cleanup":["정리 남음",458],"uncertain":["병합 확인 실패",464],"merged":["병합 확인됨",460,465],"localLink":["내부 주소",465],"run":["실행 번호로 정리",466],"unverified":["완료 미확인",460,463,464,465]}
 const workboardCasePicker=casePicker('workboardCase',Object.fromEntries(Object.entries(workboardCaseValues).map(([key,row])=>[key,{label:row[0]}])),'normal')
@@ -204,7 +204,7 @@ function accountCases(current,search){
  else search.delete('memberCase')
  if(current.startsWith("action")&&[458,460,461,462,463,464,465,466,467,468].includes(Number(current.slice(6))))search.set('workboardCase',workboardCasePicker.value)
  else search.delete('workboardCase')
- if(['action35','action58','action811','action814','action916'].includes(current))search.set('composerCase',composerCasePicker.value)
+ if(['action35','action811','action814'].includes(current))search.set('composerCase',composerCasePicker.value)
  else search.delete('composerCase')
  if(['action629','action635','action766','action767'].includes(current))search.set('deviceCase',deviceCasePicker.value)
  else search.delete('deviceCase')
@@ -235,7 +235,12 @@ for(const [key,label] of Object.entries(ModelHandoff.states))handoffState.add(ne
 handoffState.value=params.get('handoff')||'pending'
 if(!handoffState.value)handoffState.value='pending'
 handoffState.onchange=draw
-if(['action58','action916'].includes(params.get('screen')))params.set('screen','answerOne')
+if(['action58','action916'].includes(params.get('screen'))){
+ const legacy=params.get('composerCase')
+ const destination={single:"answerSolo",settled:"answerSettled",ended:"answerClosed"}
+ if(legacy==="touch"&&!params.has('platform'))params.set("platform","phone")
+ params.set("screen",Object.hasOwn(destination,legacy)?destination[legacy]:"answerOne")
+}
 if(params.get('screen')==='detail552')params.set('screen','answerChoices')
 if(params.get('screen')==='detail165')params.set('screen','answerTask')
 if(Object.hasOwn(galleryScreens,params.get('screen'))){
@@ -342,7 +347,7 @@ function draw(){
   for(const option of deviceCasePicker.options)option.hidden=!deviceCaseValues[option.value].slice(1).includes(Number(screenPick.value.slice(6)))
   if(deviceCasePicker.selectedOptions[0]?.hidden)deviceCasePicker.value='ready'
  }
- composerCasePicker.hidden=!((current=>['action35','action58','action811','action814','action916'].includes(current))(screenPick.value))
+ composerCasePicker.hidden=!((current=>['action35','action811','action814'].includes(current))(screenPick.value))
  if(!composerCasePicker.hidden){
   for(const option of composerCasePicker.options)option.hidden=!composerCaseValues[option.value].slice(1).includes(Number(screenPick.value.slice(6)))
   if(composerCasePicker.selectedOptions[0]?.hidden)composerCasePicker.value='normal'
@@ -399,7 +404,7 @@ function draw(){
  const setRow=id=>featureUrl.searchParams.set("row",id)
  if(current==="modelModes")setRow(NaraScreens.caseRow(current,modeCase.value))
  if(current==="sidebarStatus")setRow(statusFocus==="updateState"?1172:1171)
- if(current==="answerOne")setRow(platform.value==="mac"?917:58)
+ if(current.startsWith("answer")&&NaraScreens.surfaces.get(current)?.group==="질문에 답하기")setRow(platform.value==="mac"?917:58)
  if(current==="accountBadge" && $("acctOpen").value==="add")setRow(1108)
  if(current==="noti"){
   const legacy=["noticeServer","noticeInstall"].some(key=>stateParams.get(key)==="legacy")

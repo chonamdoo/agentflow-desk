@@ -1,6 +1,6 @@
 # 설정 33항목 대조표
 
-[공식 시안](Nara-설정-비교.html?screen=conversation&platform=web&layout=b) · [피처맵](Nara-피처맵.html?row=1085) · [검토 원문](https://github.com/chonamdoo/agentflow-desk/issues/4724) · [메인 기준](https://github.com/chonamdoo/agentflow-desk/tree/cd741a3c06) · [새 세션 점검](START.md)
+[공식 시안](Nara-설정-비교.html?screen=conversation&platform=web&layout=b) · [피처맵](Nara-피처맵.html?feature=F1085) · [검토 원문](https://github.com/chonamdoo/agentflow-desk/issues/4724) · [메인 기준](https://github.com/chonamdoo/agentflow-desk/tree/cd741a3c06) · [새 세션 점검](START.md)
 
 2027-01-01에 상위 이슈의 A1–I3, 하위 이슈 29개와 별도 진단 이슈 #4289를 대조했다. 메인에 반영된 코드와 시안의 요구를 구별한다. 마지막 두 칸은 관련 구현과 검토 자료다. 링크한 줄은 확인을 시작할 위치다. 해당 화면의 모든 동작을 보증하지 않는다.
 

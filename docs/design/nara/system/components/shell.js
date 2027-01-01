@@ -38,14 +38,14 @@ function ThreadDock({ hidden, mobile, children }) {
   });
 }
 
-function PhoneHeader({ title, page, leading, back, filter, showFilter, chat, onFilter, onThread, expanded, docked, fixedList }) {
+function PhoneHeader({ title, page, leading, menuButton, back, filter, showFilter, chat, onFilter, onThread, expanded, docked, fixedList }) {
   const start = page ? "뒤로" : docked ? "메뉴 접기" : "메뉴";
   return e.jsxs("div", {
     className: "phoneheader",
     "data-part": "phone-header",
     children: [
       fixedList && !page ? e.jsx("span", { "data-spacer":true, "aria-hidden":true })
-        : e.jsx(NaraControls.Button, { "aria-label": start, onClick: back, children: leading }),
+        : e.jsx(NaraControls.Button, { ref: menuButton, "aria-label": start, onClick: back, children: leading }),
       e.jsx(NaraText, { as: "b", className: "cut", children: NaraText.example(title) }),
       showFilter
         ? e.jsx(Button, {

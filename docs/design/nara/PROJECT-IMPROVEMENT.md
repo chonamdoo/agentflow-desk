@@ -1,6 +1,6 @@
 # 프로젝트 개선
 
-[시작점](START.md) · [프로젝트 설정](design-system.html?part=projectProposals) · [점검과 승인](design-system.html?part=projectStudy) · [제안과 배운 것](Nara-피처맵.html?row=1308) · [점검의 피처맵](Nara-피처맵.html?row=1321)
+[시작점](START.md) · [프로젝트 설정](design-system.html?part=projectProposals) · [점검과 승인](design-system.html?part=projectStudy) · [제안과 배운 것](Nara-피처맵.html?feature=F1308) · [점검의 피처맵](Nara-피처맵.html?feature=F1321)
 
 **설정에서 제안을 검토해도 파일은 그대로다.** 프로젝트 개선 봇을 직접 부르면 점검 결과를 대화로 받는다. 변경하려면 근거와 위험을 확인한 뒤 한 건을 고르고 승인한다. 화면의 수치와 작업 기록은 동작을 비교하기 위한 예시다.
 

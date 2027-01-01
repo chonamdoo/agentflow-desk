@@ -29,3 +29,10 @@ function ModalDialog({ dismiss: l, children: i, label: r, cls: c = "", trigger }
     })
   );
 }
+
+function PanelSurface({ placement, label, dismiss, children, ...props }) {
+  const panel = e.jsx("aside", { ...props, "aria-label": label, "data-placement": placement, children });
+  if (placement === "docked" || placement === "column") return panel;
+  const cls = placement === "sheet-bottom" ? "taskSheetFrame" : "other";
+  return e.jsx(ModalDialog, { cls: cls+" panelSurface", label, dismiss, children: panel });
+}

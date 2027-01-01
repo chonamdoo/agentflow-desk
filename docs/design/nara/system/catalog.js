@@ -34,15 +34,10 @@ const NaraCatalog = (() => {
   }
   function screen(id, extra = {}, target = platform) {
     const mobile = ["android", "ios", "mobileWeb"].includes(target);
-    const params = new URLSearchParams({
-      screen: id,
-      platform: mobile ? "phone" : target,
-      layout: target === "android" ? "a" : "b",
-      theme,
-      ...extra,
-    });
-    if (target === "mobileWeb") params.set("device", "web");
-    return "Nara-설정-비교.html?" + params;
+    const view = mobile ? ({ chat:"paired", pinned:"drawerTop" }[id] ?? id) : id;
+    const url = NaraScreens.route(view, target, { theme, ...extra });
+    if (!url) throw new Error("지원하지 않는 시안 경로 " + target + " / " + id);
+    return url;
   }
   function open(url) { parent.location.href = url; }
   const item = (label, href, props = {}) => h("a", { href, target: "_top", ...props }, label);

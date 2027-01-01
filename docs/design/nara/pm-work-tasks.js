@@ -282,7 +282,7 @@
     lastOpenerTestId: null,
     attachSeq: 0,
     clockMin: 7,
-    scrollToBottom: false,
+    scrollToBottom: !demo,
   };
 
   const permission = TeamWork.permissionDemo(demo,state);

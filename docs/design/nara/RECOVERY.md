@@ -1,6 +1,6 @@
 # 서버가 다시 켜졌을 때
 
-[시작점](START.md) · [결정과 버전](DECISIONS.md) · [설정과 대화 사례](design-system.html?part=recovery) · [피처맵](Nara-피처맵.html?row=1261) · [팀의 중단과 사용량](TEAM-WORK.md) · [#4952](https://github.com/chonamdoo/agentflow-desk/issues/4952)
+[시작점](START.md) · [결정과 버전](DECISIONS.md) · [설정과 대화 사례](design-system.html?part=recovery) · [피처맵](Nara-피처맵.html?feature=F1261) · [팀의 중단과 사용량](TEAM-WORK.md) · [#4952](https://github.com/chonamdoo/agentflow-desk/issues/4952)
 
 **서버가 꺼져 끊긴 일은 이어 간다. 사용자가 멈춘 일은 멈춘다.** [계약 §30.9](../../../design/SPEC/CONTRACTS.md)와 [ADR-0041 §7](../../adr/0041-representative-pm-autonomous-orchestration.md)이 기준이다. main `da6736179f`에서 외부 작업과 중복 실행 조건을 확인했다. 이 문서는 사용자가 보는 상태와 점검 경로를 정리한다. 실제 서버를 끄거나 모델을 호출한 결과는 아니다.
 

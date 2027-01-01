@@ -539,6 +539,7 @@ function NM({ line: l }) {
     js = React.useRef([]),
     an = React.useRef(null),
     Rt = x.find(($) => $.id === p) || x[0],
+    memberLocked = g === "viewer" || g === "disconnected" || Rt.fsmState === "archived",
     Hs = Wa.filter(($) => $.active && !St[$.id]).length,
     ps = es.find(($) => $.id === fs) || es.find(($) => !$.archived) || es[0],
     Rn = Rt.fsmState === "loop_limit" || Rt.fsmState === "budget_limit",
@@ -638,8 +639,10 @@ function NM({ line: l }) {
       zt.current?.focus();
     },
     saveMembers = ids => {
-      j(rooms => rooms.map(room => room.id === Rt.id
-        ? { ...room, memberIds:ids, revision:(room.revision ?? 0)+1 } : room));
+      const original = memberDraft?.original;
+      if (memberLocked || NaraGroupMembers.changed(Rt, original) || ids.length < 2) return;
+      j(rooms => rooms.map(room => room.id === original.id && !NaraGroupMembers.changed(room, original)
+        ? { ...room, memberIds:ids, revision:original.revision+1 } : room));
       if (de.id !== "auto" && de.id !== "all" && !ids.includes(de.id))
         B({id:"auto",label:"자동 (기본)"});
       closeMembers();
@@ -938,10 +941,10 @@ function NM({ line: l }) {
                     e.jsx(NaraControls.Button, {
                       ref: zt,
                       type: "button",
-                      disabled: g === "viewer" || Rt.fsmState === "archived",
+                      disabled: memberLocked,
                       onClick: () => {
                         ne(false);
-                        if (!memberDraft) setMemberDraft(NaraGroupMembers.open(Rt));
+                        if (!memberDraft) setMemberDraft(NaraGroupMembers.request(Rt));
                       },
                       "aria-expanded": Boolean(memberDraft),
                       children: "멤버 편집",
@@ -957,7 +960,7 @@ function NM({ line: l }) {
                       children: Rt.memberIds
                         .map(($) => {
                           const Ye = Wa.find((yt) => yt.id === $);
-                          return Ye ? (St[$] ? `${Ye.name}(다음 실행 일시정지됨)` : Ye.name) : $;
+                          return Ye ? NaraGroupMembers.name(Ye, St) : $;
                         })
                         .join(", "),
                     }),
@@ -1112,7 +1115,7 @@ function NM({ line: l }) {
               }),
             memberDraft && e.jsx(NaraGroupMembers.Editor, {
               room: Rt, draft: memberDraft, setDraft: setMemberDraft, bots: Wa,
-              close: closeMembers, save: saveMembers, locked: g === "viewer" || Rt.fsmState === "archived",
+              close: closeMembers, save: saveMembers, paused: St, locked: memberLocked, offline: g === "disconnected",
             }),
             Rt.fsmState === "loop_limit" &&
               e.jsxs("div", {
@@ -8981,8 +8984,8 @@ const WM = `
 .af4324 textarea{min-height:108px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5}
 .af4324 input:focus-visible,.af4324 select:focus-visible,.af4324 textarea:focus-visible,.af4324 button:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
 .af4324 input:disabled,.af4324 select:disabled,.af4324 textarea:disabled{opacity:.5;cursor:not-allowed}
-.af4324 button{min-height:34px;padding:0 11px;border-radius:9px;border:1px solid var(--line);background:var(--s1);color:var(--fg2);font-size:13px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
-.af4324 button:hover:not(:disabled){background:var(--hov);color:var(--fg)}
+.af4324 button:where(:not(.naraMineCopyBtn,.textAction)){min-height:34px;padding:0 11px;border-radius:9px;border:1px solid var(--line);background:var(--s1);color:var(--fg2);font-size:13px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.af4324 button:where(:not(.naraMineCopyBtn,.textAction)):hover:not(:disabled){background:var(--hov);color:var(--fg)}
 .af4324 button.primary{background:var(--solid);color:var(--ink);border-color:transparent;font-weight:600}
 .af4324 button.primary:hover:not(:disabled){background:var(--fg2);color:var(--ink)}
 .af4324 button[aria-pressed=true],.af4324 button[aria-selected=true]{background:var(--sel);color:var(--fg);border-color:var(--edge);font-weight:600}
@@ -9020,12 +9023,18 @@ const WM = `
 .af4324 .af-drawer{flex:0 0 185px;display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:12px;background:var(--s1);border:1px solid var(--line)}
 .af4324 .af-drawer-row{width:100%;justify-content:flex-start;padding:7px 8px;gap:8px;background:var(--card);text-align:left}
 .af4324 .af-drawer-row .avatar{width:24px;height:24px;flex:none}
-.af4324 .af-chat-rail{display:flex;align-items:center;justify-content:center;writing-mode:vertical-rl;text-orientation:mixed;padding:12px 6px;min-height:110px;border-radius:12px;border:1px solid var(--edge);background:var(--s2);color:var(--fg);font-weight:600}
+.af4324 .af-chat-rail{display:flex;align-self:center;align-items:center;justify-content:center;writing-mode:vertical-rl;text-orientation:mixed;padding:12px 6px;min-height:110px;border-radius:12px;border:1px solid var(--edge);background:var(--s2);color:var(--fg);font-weight:600}
 .af4324 .af-chat-panel{flex:0 1 250px;display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:12px;border:1px solid var(--edge);background:var(--card);box-shadow:var(--sh1)}
-.af4324 .af-chat-panel[data-placement=sheet-bottom]{flex:1 1 100%;border-radius:16px 16px 10px 10px;box-shadow:var(--sh2)}
-.af4324 .af-chat-panel[data-placement=overlay]{position:relative;flex:1 1 100%;border-color:var(--blue);box-shadow:var(--sh2)}
+.af4324 .af-fac-main > .bar:has(> .af-chat-fab){position:sticky;bottom:var(--s2u);align-self:flex-end;z-index:1}
+.af4324 .af-chat-log{display:flex;flex-direction:column;gap:var(--s2u);min-width:0}
+.af4324 .af-chat-log > *{flex:none}
+@media(min-height:360px){
+  .af4324 dialog.panelSurface .af-chat-panel{max-height:inherit}
+  .af4324 .af-chat-panel > :is(.bar,.between){flex:none}
+  .af4324 .af-chat-panel .af-chat-log{overflow-y:auto;overscroll-behavior:contain;min-height:0}
+}
 .af4324 .af-chat-fab{margin-left:auto;border-radius:999px;padding:0 14px;box-shadow:var(--sh2)}
-.af4324 .af-msg{padding:8px 10px;border-radius:10px;background:var(--s1);font-size:12.5px;color:var(--fg2)}
+.af4324 .af-msg{overflow-wrap:anywhere;padding:8px 10px;border-radius:10px;background:var(--s1);font-size:12.5px;color:var(--fg2)}
 .af4324 .af-msg.mine{background:var(--s2);color:var(--fg);align-self:flex-end}
 .af4324 .af-sheet{padding:12px;border-radius:12px;border:1px solid var(--edge);background:var(--card);box-shadow:var(--sh1);display:flex;flex-direction:column;gap:8px}
 .af4324 .af-art-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px}
@@ -9707,10 +9716,43 @@ function VM() {
     ],
   });
 }
+function FactoryTurn({ message, compact }) {
+  if (message.who === "나") return e.jsx(SentMessage, { className:"af-msg", text:message.text, sentAt:message.sentAt });
+  return e.jsxs("div", {
+    className: "af-msg",
+    children: [
+      e.jsx(compact ? "small" : "b", { children: message.who }),
+      e.jsx("p", { children: message.text }),
+    ],
+  });
+}
+function FactoryInput({ value, change, send, placeholder, label, inputRef, action = "보내기" }) {
+  return e.jsxs(NaraControls.Form, {
+    className: "bar",
+    onSubmit: event => {
+      event.preventDefault();
+      const text = value.trim();
+      if (!text) return;
+      send({ who:"나", ...SentMessage.create(text) });
+      change("");
+    },
+    children: [
+      e.jsxs(NaraControls.Label, {
+        className: "af-field",
+        style: { flex: 1, minWidth: 0 },
+        children: [
+          e.jsx("span", { className: label ? undefined : "af-sr", children: label ?? "PM 채팅 입력" }),
+          e.jsx(NaraControls.Input, { ref:inputRef, type:"text", value, onChange:event=>change(event.target.value), placeholder }),
+        ],
+      }),
+      e.jsx(NaraControls.Button, { type:"submit", className:"primary", disabled:!value.trim(), children:action }),
+    ],
+  });
+}
 function KM({ line: l }) {
   var kt;
   const i = [667, 673, 675, 676, 677, 678, 679].includes(l) ? "floor" : "board",
-    r = [667, 672, 675].includes(l) ? "wide" : "narrow",
+    z = NaraLayout.usePaneWidth() >= 1024 ? "wide" : "narrow",
     c = l === 673 || l === 674,
     u = l === 679 ? "fig-anna" : null,
     d = l === 676 ? bp[0].id : null,
@@ -9719,7 +9761,6 @@ function KM({ line: l }) {
     [y, g] = React.useState(!0),
     [S, v] = React.useState(""),
     [k, A] = React.useState("both"),
-    [z, w] = React.useState(r),
     [N, T] = React.useState(!1),
     [D, Z] = React.useState("factory"),
     [H, U] = React.useState(null),
@@ -9733,11 +9774,10 @@ function KM({ line: l }) {
     [E, L] = React.useState(l === 677 ? 1.35 : 1),
     [re, pe] = React.useState([
       { id: "m1", who: "한결", text: "버튼 간격 맞추기 계획 승인을 기다리고 있어요." },
-      { id: "m2", who: "나", text: "어두운 화면 글자 작업은 얼마나 남았어?" },
+      { id: "m2", who: "나", sentAt: "14:02", text: "어두운 화면 글자 작업은 얼마나 남았어?" },
       { id: "m3", who: "한결", text: "지금 6분째 만들고 있어요. 곧 리뷰로 넘어갈게요." },
     ]),
     [Be, Ke] = React.useState(""),
-    [Xe, Ge] = React.useState(""),
     [De, Re] = React.useState(""),
     [Le, bt] = React.useState(FM),
     [Pe, jt] = React.useState(""),
@@ -9745,6 +9785,9 @@ function KM({ line: l }) {
     Ee = React.useRef(null),
     lt = React.useRef({}),
     Me = React.useRef(null),
+    chatOpener = React.useRef(null),
+    chatLog = React.useRef(null),
+    wasOpen = React.useRef(false),
     tt = React.useRef([]),
     it =
       z === "narrow"
@@ -9760,9 +9803,14 @@ function KM({ line: l }) {
     ft = z === "narrow" && k === "both" ? "workshop" : k,
     At = h === "floor" && !y ? "board" : h;
   React.useEffect(() => {
-    var ye;
-    F && At === "floor" && z === "wide" && ((ye = Me.current) == null || ye.focus());
+    if (F && At === "floor" && z === "wide") Me.current?.focus();
+    if (wasOpen.current && !F) chatOpener.current?.focus({ preventScroll:true });
+    wasOpen.current = F;
   }, [F, At, z]);
+  React.useLayoutEffect(() => {
+    const log = chatLog.current;
+    if (log && re.at(-1)?.who === "나") log.scrollTop = log.scrollHeight;
+  }, [re, F, D, z]);
   const Dt = (ye) => {
       if (ye === "floor" && !y) {
         x("board"), v("Factory floor needs WebGL; showing the board.");
@@ -9835,10 +9883,7 @@ function KM({ line: l }) {
     pt = wy.find((ye) => ye.id === H) || null,
     St = vo.find((ye) => ye.id === (oe || W)) || null,
     Et = bp.find((ye) => ye.id === se) || null,
-    Ze = (ye, ot) => {
-      const dt = ye.trim();
-      dt && (pe((ct) => [...ct, { id: `m-${ct.length + 1}`, who: "나", text: dt }]), ot(""));
-    };
+    sendPm = message => pe(items => [...items, { ...message, id: "m-" + (items.length+1) }]);
   if (D === "project")
     return e.jsxs("section", {
       className: "unit",
@@ -9920,40 +9965,8 @@ function KM({ line: l }) {
             e.jsx("p", { children: "실제 기기 확인 전까지는 보수적으로 진행하자." }),
           ],
         }),
-        re.map((ye) =>
-          e.jsxs(
-            "div",
-            {
-              className: `af-msg ${ye.who === "나" ? "mine" : ""}`,
-              children: [e.jsx("b", { children: ye.who }), e.jsx("p", { children: ye.text })],
-            },
-            ye.id,
-          ),
-        ),
-        e.jsxs("div", {
-          className: "bar",
-          children: [
-            e.jsxs(NaraControls.Label, {
-              className: "af-field",
-              style: { flex: 1 },
-              children: [
-                e.jsx("span", { children: "메시지 입력" }),
-                e.jsx(NaraControls.Input, {
-                  type: "text",
-                  value: Xe,
-                  onChange: (ye) => Ge(ye.target.value),
-                  placeholder: "PM 한결에게 메시지 보내기",
-                }),
-              ],
-            }),
-            e.jsx(NaraControls.Button, {
-              type: "button",
-              className: "primary",
-              onClick: () => Ze(Xe, Ge),
-              children: "보내기",
-            }),
-          ],
-        }),
+        re.map(message => e.jsx(FactoryTurn, { message }, message.id)),
+        e.jsx(FactoryInput, { value:Be, change:Ke, send:sendPm, label:"메시지 입력", placeholder:"PM 한결에게 메시지 보내기" }),
       ],
     });
   if (D === "session" && ce) {
@@ -9974,47 +9987,10 @@ function KM({ line: l }) {
           ],
         }),
         e.jsxs("span", { className: "af-badge info", children: ["세션 ID: ", ce] }),
-        ye.lines.map((ot, dt) =>
-          e.jsxs(
-            "div",
-            {
-              className: `af-msg ${ot.who === "나" ? "mine" : ""}`,
-              children: [e.jsx("b", { children: ot.who }), e.jsx("p", { children: ot.text })],
-            },
-            dt,
-          ),
-        ),
-        e.jsxs("div", {
-          className: "bar",
-          children: [
-            e.jsxs(NaraControls.Label, {
-              className: "af-field",
-              style: { flex: 1 },
-              children: [
-                e.jsx("span", { children: "세션 메시지" }),
-                e.jsx(NaraControls.Input, {
-                  type: "text",
-                  value: De,
-                  onChange: (ot) => Re(ot.target.value),
-                  placeholder: "세션에 후속 질문 남기기",
-                }),
-              ],
-            }),
-            e.jsx(NaraControls.Button, {
-              type: "button",
-              className: "primary",
-              onClick: () => {
-                const ot = De.trim();
-                ot &&
-                  (bt((dt) => ({
-                    ...dt,
-                    [ce]: { ...ye, lines: [...ye.lines, { who: "나", text: ot }] },
-                  })),
-                  Re(""));
-              },
-              children: "전송",
-            }),
-          ],
+        ye.lines.map((message, index) => e.jsx(FactoryTurn, { message }, index)),
+        e.jsx(FactoryInput, {
+          value: De, change: Re, label: "세션 메시지", placeholder: "세션에 후속 질문 남기기", action: "전송",
+          send: message => bt(sessions => ({ ...sessions, [ce]: { ...ye, lines: [...ye.lines, message] } })),
         }),
       ],
     });
@@ -10101,25 +10077,6 @@ function KM({ line: l }) {
           e.jsxs("div", {
             className: "bar",
             children: [
-              e.jsxs("div", {
-                className: "af-seg",
-                role: "group",
-                "aria-label": "화면 폭 기준",
-                children: [
-                  e.jsx(NaraControls.Button, {
-                    type: "button",
-                    "aria-pressed": z === "narrow",
-                    onClick: () => w("narrow"),
-                    children: "좁은 화면",
-                  }),
-                  e.jsx(NaraControls.Button, {
-                    type: "button",
-                    "aria-pressed": z === "wide",
-                    onClick: () => w("wide"),
-                    children: "넓은 화면",
-                  }),
-                ],
-              }),
               e.jsx(NaraControls.Button, {
                 type: "button",
                 "aria-pressed": !y,
@@ -10648,6 +10605,9 @@ function KM({ line: l }) {
                   children: e.jsx(NaraControls.Button, {
                     type: "button",
                     className: "primary af-chat-fab",
+                    ref: chatOpener,
+                    "data-testid": "factory-view-chat-open",
+                    "aria-label": "PM 채팅 열기",
                     onClick: () => de(!0),
                     children: "PM chat",
                   }),
@@ -10659,15 +10619,18 @@ function KM({ line: l }) {
             e.jsx(NaraControls.Button, {
               type: "button",
               className: "af-chat-rail",
-              "aria-label": "PM chat 세로 띠",
+              ref: chatOpener,
+              "data-testid": "factory-view-chat-show",
+              "aria-label": "PM 채팅 열기",
               onClick: () => de(!0),
               children: "PM chat",
             }),
           F &&
-            e.jsxs("aside", {
+            e.jsxs(PanelSurface, {
               className: "af-chat-panel",
-              "aria-label": Ce,
-              "data-placement": Ie,
+              dismiss: () => de(!1),
+              label: Ce,
+              placement: Ie,
               children: [
                 e.jsxs("div", {
                   className: "between",
@@ -10679,7 +10642,9 @@ function KM({ line: l }) {
                         At === "floor" &&
                           e.jsx(NaraControls.Button, {
                             type: "button",
-                            "aria-label": "Fold the PM chat",
+                            className: "textAction",
+                            "data-testid": "factory-view-pm-chat-fold",
+                            "aria-label": "PM 채팅 접기",
                             title: "Fold the PM chat",
                             onClick: () => de(!1),
                             children: "-",
@@ -10687,6 +10652,7 @@ function KM({ line: l }) {
                         At === "board" &&
                           e.jsx(NaraControls.Button, {
                             type: "button",
+                            className: "textAction",
                             onClick: () => de(!1),
                             children: "닫기",
                           }),
@@ -10694,49 +10660,24 @@ function KM({ line: l }) {
                     }),
                   ],
                 }),
-                e.jsx(NaraControls.Button, {
-                  type: "button",
-                  onClick: () => Z("pm-full-chat"),
-                  children: "3 earlier turns in the full chat",
-                }),
-                re.map((ye) =>
-                  e.jsxs(
-                    "div",
-                    {
-                      className: `af-msg ${ye.who === "나" ? "mine" : ""}`,
-                      children: [
-                        e.jsx("small", { children: ye.who }),
-                        e.jsx("p", { children: ye.text }),
-                      ],
-                    },
-                    ye.id,
-                  ),
-                ),
                 e.jsxs("div", {
-                  className: "bar",
+                  className: "af-chat-log",
+                  role: "log",
+                  "aria-label": "PM 대화",
+                  ref: chatLog,
                   children: [
-                    e.jsxs(NaraControls.Label, {
-                      className: "af-field",
-                      style: { flex: 1 },
-                      children: [
-                        e.jsx("span", { className: "af-sr", children: "PM 채팅 입력" }),
-                        e.jsx(NaraControls.Input, {
-                          ref: Me,
-                          type: "text",
-                          value: Be,
-                          onChange: (ye) => Ke(ye.target.value),
-                          placeholder: "PM에게 말 걸기",
-                        }),
-                      ],
-                    }),
                     e.jsx(NaraControls.Button, {
                       type: "button",
-                      className: "primary",
-                      onClick: () => Ze(Be, Ke),
-                      children: "보내기",
+                      className: "textAction",
+                      "data-testid": "factory-view-chat-earlier",
+                      title: "3 earlier turns in the full chat",
+                      onClick: () => Z("pm-full-chat"),
+                      children: "전체 대화에서 이전 메시지 3개 보기",
                     }),
+                    re.map(message => e.jsx(FactoryTurn, { message, compact:true }, message.id)),
                   ],
                 }),
+                e.jsx(FactoryInput, { value:Be, change:Ke, send:sendPm, inputRef:Me, placeholder:"PM에게 말 걸기" }),
               ],
             }),
         ],

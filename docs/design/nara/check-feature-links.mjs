@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 
 const startedAt = performance.now();
@@ -20,7 +20,7 @@ const settingsRoots = new Map([
 const composerPrefixes = ["", "browser-", "ios-", "android-", "web-"];
 const composerPurposes = ["attach", "listen", "inbox"];
 const phonePrefixes = ["ios-", "android-", "web-"];
-const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerTask", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
+const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerTask", "answerFold", "answerChoices", "answerDone", "answerClosed", "answerSettled", "jump", "reading", "rendered", "packing", "packingError", "packed",
   "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
   "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
 const galleryScreens = [
@@ -84,6 +84,61 @@ try {
   const index = await context.newPage();
   index.setDefaultTimeout(9000);
   const catalog = new URL("Nara-피처맵.html", import.meta.url);
+  const verifyParts = async () => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(4000);
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    page.on("requestfailed", r => errors.push(r.url()));
+    const show = async (part, platform) => {
+      const url = new URL("design-system.html", catalog);
+      url.search = new URLSearchParams({ part, platform });
+      await page.goto(url.href);
+      const frame = page.frameLocator("#catalog");
+      await frame.locator(".dsGrid > *").first().waitFor();
+      assert.deepEqual(errors, [], url.href);
+      const section = await frame.locator(".dsNav nav a[aria-current]").getAttribute("href");
+      assert.equal(new URL(section, catalog).searchParams.get("part"), part, url.href);
+      assert.equal(await frame.locator(".dsCatalog").evaluate(node => getComputedStyle(node).display), "grid", url.href);
+      return frame;
+    };
+    try {
+      const identity = await show("identity", "android");
+      const brand = await identity.locator('[data-example="brand"]').evaluate(async node => {
+        const logos = [NaraBrand.appLogo, ...NaraBrand.providerLogos, ...Object.values(NaraBrand.serviceLogos)];
+        await Promise.all(logos.map(src => {
+          const image = new Image();
+          image.src = src;
+          return image.decode();
+        }));
+        return [node.querySelectorAll("img").length, new Set(logos).size];
+      });
+      assert.equal(brand[1], 6);
+      assert.ok(brand[0] > 0);
+      const sizes = await show("sizes", "android");
+      assert.ok(await sizes.locator('[data-example="bounds-switch"]').isVisible());
+      if (mode === "all") {
+        const parts = await sizes.locator(".dsNav nav a").evaluateAll(links =>
+          links.map(a => new URL(a.href).searchParams.get("part")));
+        assert.ok(parts.includes("composer") && parts.includes("shell"));
+        for (const platform of ["android","mobileWeb","ios","mac","web"]) {
+          for (const part of parts) {
+            const view = await show(part, platform);
+            if (part !== "composer" && part !== "shell") continue;
+            const handheld = ["android","mobileWeb","ios"].includes(platform);
+            const ids = await view.locator(part === "shell" ? ".dsOptions a" : ".dsLabel a").evaluateAll(links =>
+              links.map(a => new URL(a.href).searchParams.get("screen")));
+            const expected = part === "composer" ? (handheld ? "paired" : "chat") : (handheld ? "drawerTop" : "pinned");
+            assert.ok(ids.includes(expected), platform + "/" + part + " " + ids);
+          }
+        }
+      }
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  };
+  if (mode !== "pair") await verifyParts();
   const legacy = (id, dev) => {
     const url = new URL("index.html", catalog);
     url.searchParams.set(id.startsWith("=") ? "example" : "at", id.replace(/^=/, ""));
@@ -264,8 +319,9 @@ try {
           await drop();
           if (!phone) await frame.getByRole("button", { name: "지금 업데이트", disabled: true }).waitFor();
         }
-      } else if (target === "answerDone" || target === "answerClosed") {
+      } else if (["answerDone", "answerClosed", "answerSettled"].includes(target)) {
         await frame.locator(target === "answerDone" ? ".replySent" : ".replyClosed").waitFor();
+        if (target === "answerSettled") assert.equal(await frame.locator(".replyClosed").innerText(), "다른 창에서 이미 답했어요.", label);
         assert.equal(await frame.locator(".replyDock").count(), 0, label);
         assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "검색 결과를 표로 정리해 줘.", label);
       } else if (target === "answerTask" || target === "answerSolo" || target === "answerChoices") {
@@ -2107,6 +2163,73 @@ try {
   await index.waitForURL(catalog.href);
   const documentLines = await index.evaluate(length =>
     Array.from({length: length + 1}, (_, key) => NaraScreens.sourceLine(key)), source.length);
+  if (mode === "all") {
+    const links = new Set();
+    for (const name of readdirSync(new URL(".", catalog)).filter(name => name.endsWith(".md"))) {
+      const doc = readFileSync(new URL(name, catalog), "utf8");
+      for (const [, href] of doc.matchAll(/\]\((Nara-피처맵\.html\?(?:feature|row)=[^)]*)\)/g)) {
+        assert.match(href, /\?feature=F\d+$/, name);
+        links.add(href);
+      }
+    }
+    const detail = await context.newPage();
+    try {
+      for (const href of links) {
+        const key = Number(href.split("=F")[1]);
+        const expected = documentLines[key];
+        await detail.goto(new URL(href, catalog).href);
+        const cards = detail.locator("#grid article");
+        assert.equal(await cards.count(), 1, href);
+        const heading = await cards.locator("h2").textContent();
+        assert.equal(await detail.locator("#q").inputValue(), expected + "행", href);
+        const name = source[expected - 1].split("|")[1].replaceAll("`", "").trim();
+        assert.ok(heading === name || heading === name.replace(/ \([^()]+\)$/, ""), href + " " + heading);
+      }
+    } finally {
+      await detail.close();
+    }
+  }
+  if (mode === "all") {
+    const demo = await context.newPage();
+    demo.setDefaultTimeout(7000);
+    const open = async (screen, width, extra = {}) => {
+      const url = new URL("Nara-설정-비교.html", catalog);
+      url.search = new URLSearchParams({ screen, platform:width === 320 ? "phone" : "web",
+        layout:"a", size:width + (width === 320 ? "x480" : "x900"), ...extra });
+      await demo.goto(url.href);
+      const frame = demo.frameLocator("#stage iframe").first();
+      assert.equal(await frame.locator("body").evaluate(() => innerWidth), width);
+      return frame;
+    };
+    try {
+      for (const width of [320, 1023, 1024]) {
+        const frame = await open("action667", width);
+        const compact = width < 1024;
+        const opener = frame.getByTestId(compact ? "factory-view-chat-open" : "factory-view-chat-show");
+        await opener.click();
+        const chat = frame.locator(".af-chat-panel");
+        assert.equal(await chat.getAttribute("data-placement"), compact ? "overlay" : "docked");
+        assert.ok(await chat.evaluate(n => n.getBoundingClientRect().top < innerHeight));
+        await chat.getByTestId("factory-view-pm-chat-fold").click();
+        await opener.waitFor();
+      }
+      for (const width of [767, 768, 1180, 1181]) {
+        const frame = await open("action796", width);
+        if (width <= 1180) await frame.getByTestId("host-resource-bar-view").click();
+        else await frame.getByTestId("host-location-row").waitFor();
+        await frame.getByTestId("host-server-row").first().waitFor();
+        assert.equal((await frame.getByTestId("host-server-copy").count()) > 0, width >= 768);
+      }
+      const side = await open("sideChat", 1440, { platform:"mac", layout:"b" });
+      await side.getByPlaceholder("질문 입력", { exact:true }).fill("질문 본문");
+      await side.getByRole("button", { name:"질문", exact:true }).click();
+      const sent = side.locator('[data-part="sent-message"]').last();
+      assert.equal(await sent.textContent(), "질문 본문");
+      assert.ok(await sent.evaluate(n => !!n.nextElementSibling?.querySelector("time + button")));
+    } finally {
+      await demo.close();
+    }
+  }
   let dimensions;
   if (mode === "all" || mode === "approvals") {
     const target = new URL("Nara-설정-비교.html", catalog);

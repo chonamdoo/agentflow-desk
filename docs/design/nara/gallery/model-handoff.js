@@ -35,7 +35,9 @@ function useConversationModels(initialState) {
     const current = threads[thread] ?? (pm ? {selected:{i:1,x:providerModels[1][0],email:"personal@example.com"}} : {});
     const { selected, pending, records = [] } = current;
     const update = (value) => setThreads((all) => ({ ...all, [thread]: value }));
+    const switching = pending?.state === "sending";
     const choose = (next, previous, at) => {
+      if (switching) return;
       const from = pending?.from ?? handoffModel(previous);
       const to = handoffModel(next);
       update({
@@ -60,8 +62,8 @@ function useConversationModels(initialState) {
       update({ selected, records: [...records, { ...pending, state: "done" }] });
     };
     const set = (value) => update({ selected: value, records });
-    const busy = pending?.state === "sending" || pending?.state === "failed";
-    return { selected, pending, records, choose, retry, restore, send, set, busy, role:pm && session.role };
+    const busy = switching || pending?.state === "failed";
+    return { selected, pending, records, choose, retry, restore, send, set, busy, switching, role:pm && session.role };
   };
 }
 

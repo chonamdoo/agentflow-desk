@@ -8,7 +8,7 @@ const NaraGroupMembers = (() => {
   };
   const sample = line => line === 107 && Object.hasOwn(cases, urlParams.get("memberCase"))
     ? urlParams.get("memberCase") : "closed";
-  const source = room => ({ id:room.id, revision:room.revision ?? 0, ids:room.memberIds });
+  const source = room => ({ id:room.id, revision:room.revision ?? 0, ids:[...room.memberIds] });
   function useRoomValue(id, initial) {
     const [items, set] = React.useState({});
     return [items[id] ?? initial, next => set(prev => ({...prev, [id]:
@@ -27,8 +27,21 @@ const NaraGroupMembers = (() => {
     const extra = bots.find(bot => !room.memberIds.includes(bot.id));
     return extra ? {...room, revision:(room.revision ?? 0)+1, memberIds:[...room.memberIds,extra.id]} : room;
   }
-  function Editor({room, draft, setDraft, bots, close, save, locked}) {
+  const request = room => ({variant:"loading", roomId:room.id});
+  const name = (bot, paused) => paused[bot.id] ? bot.name+"(다음 실행 일시정지됨)" : bot.name;
+  function changed(room, original) {
+    return !original || room.id !== original.id || (room.revision ?? 0) !== original.revision ||
+      room.memberIds.length !== original.ids.length || room.memberIds.some((id,i)=>id !== original.ids[i]);
+  }
+  function Editor({room, draft, setDraft, bots, paused, close, save, locked, offline}) {
     const {original, ids, variant} = draft;
+    React.useEffect(() => {
+      if (variant !== "loading" || draft.roomId !== room.id) return;
+      const timer = setTimeout(() => {
+        setDraft(active => active !== draft ? active : open(room, locked ? "readFailed" : "editing"));
+      }, locked ? 0 : 200);
+      return () => clearTimeout(timer);
+    }, [draft, room, locked, variant, setDraft]);
     if (!original) {
       const loading = variant === "loading";
       return h(NaraControls.DialogPanel, {
@@ -41,14 +54,13 @@ const NaraGroupMembers = (() => {
         h("div",{className:"textActions"},
           h(Button,{className:"textAction",onClick:close},"취소"),
           !loading && h(Button,{className:"textAction","data-priority":"primary",disabled:locked,
-            onClick:()=>setDraft(open(room))},"다시 시도")));
+            onClick:()=>setDraft(request(room))},"다시 시도")));
     }
-    const live = source(room);
-    const stale = live.id !== original.id || live.revision !== original.revision ||
-      live.ids.length !== original.ids.length || live.ids.some((id,i)=>id !== original.ids[i]);
+    const stale = changed(room, original);
     const busy = variant === "saving";
     const failed = variant === "failed";
     const message = stale ? "편집 중 그룹 대화가 바뀌었어요. 선택은 이 창에 남아 있어요. 닫고 다시 열어 최신 멤버를 확인해 주세요."
+      : offline ? "연결이 끊겨 저장할 수 없어요. 선택한 멤버는 그대로예요."
       : ids.length < 2 ? "봇을 2명 이상 선택하세요."
       : failed ? "저장하지 못했어요. 선택한 멤버는 그대로예요." : "";
     const disabled = locked || busy || stale || ids.length < 2;
@@ -63,7 +75,7 @@ const NaraGroupMembers = (() => {
         bots.map(bot => h(NaraControls.Label,{key:bot.id,className:"flowOption"},
           h(NaraControls.Input,{type:"checkbox",checked:ids.includes(bot.id),
             disabled:locked || busy || stale,onChange:()=>toggle(bot.id)}),
-          h(od,{preset:bot.preset,size:22}),h("span",null,bot.name)))),
+          h(od,{preset:bot.preset,size:22}),h("span",null,name(bot,paused))))),
       message && h("small",{role:"alert"},message),
       failed ? h("div",{className:"textActions"},
         h(Button,{className:"textAction",onClick:close},"취소"),
@@ -72,5 +84,5 @@ const NaraGroupMembers = (() => {
         h(Button,{className:"primary",disabled,onClick:()=>save(ids)},busy?"저장 중…":"저장"),
         h(Button,{onClick:close},stale || busy ? "닫기" : "취소")));
   }
-  return {cases, sample, useRoomValue, open, received, Editor};
+  return {cases, sample, useRoomValue, open, received, request, name, changed, Editor};
 })();

@@ -15,8 +15,8 @@ const SentMessage = (() => {
     if (!Number.isFinite(sent.getTime())) return null;
     return { dateTime: sent.toISOString(), label: clock.format(sent) };
   }
-  function create(text) {
-    return { text, sentAt: Date.now() };
+  function create(text, file) {
+    return { text, file, sentAt: Date.now() };
   }
   async function copy(text) {
     if (!navigator.clipboard?.writeText) return { ok: false, message: "이 화면에서는 복사할 수 없어요." };
@@ -61,10 +61,10 @@ const SentMessage = (() => {
       ],
     });
   }
-  function Message({ text, sentAt, className, initial, children }) {
+  function Message({ text, file, sentAt, className, initial, children }) {
     return e.jsxs(e.Fragment, {
       children: [
-        e.jsx("div", { className: joinClasses("mine", className), "data-part": "sent-message", children: children ?? text }),
+        e.jsx("div", { className: joinClasses("mine", className), "data-part": "sent-message", children: children ?? (file ? [file,text].filter(Boolean).join(" · ") : text) }),
         e.jsx(Footer, { sentAt, text, initial }),
       ],
     });

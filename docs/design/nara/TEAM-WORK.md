@@ -1,6 +1,6 @@
 # PM이 여러 작업을 맡기고 결과를 받는 방법
 
-[시작점](START.md) · [팀 작업 244가지 상태](design-system.html?part=orchestration) · [피처맵](Nara-피처맵.html?row=1225) · [계획 승인](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=plan) · [안내문과 발송](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=send) · [휴대폰 대화](Nara-설정-비교.html?screen=teamWork&teamCase=mixed&teamView=chat&platform=phone&layout=a&size=320x480)
+[시작점](START.md) · [팀 작업 244가지 상태](design-system.html?part=orchestration) · [피처맵](Nara-피처맵.html?feature=F1225) · [계획 승인](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=plan) · [안내문과 발송](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=send) · [휴대폰 대화](Nara-설정-비교.html?screen=teamWork&teamCase=mixed&teamView=chat&platform=phone&layout=a&size=320x480)
 
 2027-01-01 · A01 · 사용자 결정과 [봇 ReAct 루프 도입 검토](t3-thread://v2/cf52ae90-df9d-4d98-aa54-ffbad11bf25b/22a7d074-6a85-4861-8de0-357cf33e265b)를 대조했다. [최신 설계](DECISIONS.md)는 [PM과 제공자 팀](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/docs/adr/0041-representative-pm-autonomous-orchestration.md), [계약 §33.3](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L3217)과 [§54](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5075)다. 아래에서 제품에 반영된 범위와 개발할 범위를 구분한다. 그림과 상태 전환은 설계 예시다. 실제 팀 생성, 작업 제어, 외부 발송, 모델 호출은 하지 않는다.
 
@@ -78,7 +78,7 @@ flowchart TD
 
 ### 개발 작업이 하나일 때
 
-[계획 수와 승인](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5113) · [두 진입점](Nara-피처맵.html?row=1373) · [실행 상태](Nara-피처맵.html?row=1375) · [같은 폴더](Nara-피처맵.html?row=1376)
+[계획 수와 승인](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5113) · [두 진입점](Nara-피처맵.html?feature=F1373) · [실행 상태](Nara-피처맵.html?feature=F1375) · [같은 폴더](Nara-피처맵.html?feature=F1376)
 
 | 상황 | 보여 줄 내용과 다음 동작 |
 | --- | --- |
@@ -126,7 +126,7 @@ flowchart LR
 
 ## 4. 팀 명령과 대화
 
-[명령과 대화의 피처맵](Nara-피처맵.html?row=1245) · [팀원](Nara-피처맵.html?row=1246) · [진행 중에 보낸 말](Nara-피처맵.html?row=1251)
+[명령과 대화의 피처맵](Nara-피처맵.html?feature=F1245) · [팀원](Nara-피처맵.html?feature=F1246) · [진행 중에 보낸 말](Nara-피처맵.html?feature=F1251)
 
 | 시작 지점 | 배정과 권한 | 보드와 완료 |
 | --- | --- | --- |
@@ -158,7 +158,7 @@ flowchart LR
 
 ### 도구 승인과 답변이 겹칠 때
 
-[권한과 저장](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L2236) · [동시 요청과 시간](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5353) · [공통 승인 카드](system/components/tool-approval.js) · [피처맵](Nara-피처맵.html?row=1378)
+[권한과 저장](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L2236) · [동시 요청과 시간](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5353) · [공통 승인 카드](system/components/tool-approval.js) · [피처맵](Nara-피처맵.html?feature=F1378)
 
 | 상황 | 사용자에게 보이는 내용과 동작 | 지켜야 할 조건 |
 | --- | --- | --- |
@@ -252,7 +252,7 @@ flowchart TD
 
 ### 한 사람만 멈추는 경우
 
-[계약 §54.7](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5234) · [피처맵](Nara-피처맵.html?row=1382) · 이 흐름은 구현 전이다.
+[계약 §54.7](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5234) · [피처맵](Nara-피처맵.html?feature=F1382) · 이 흐름은 구현 전이다.
 
 1. [대상 확인](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=stopChild)에서 이름과 범위를 확인한다. [취소](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=stopAborted)하면 아무에게도 중단을 보내지 않는다. [지원 전](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=stopUnavailable)에는 한 명을 멈추는 버튼을 숨긴다.
 2. Codex의 `turn/interrupt`는 선택한 팀원의 스레드에만 보낸다. `interrupted`가 와도 실행한 명령이 남으면 [멈추는 중](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=stoppingChild)이다. `processId`로 운영체제의 프로세스를 직접 종료하지 않는다.
@@ -271,11 +271,11 @@ flowchart TD
 | iPhone | `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ProjectSessionView.swift:966`, 1549와 1957 부근에서 목록 진입과 작업 대화 경로를 확인했다. | 한 줄을 누르고 돌아올 때 초안과 선택을 유지하는지 기기에서 확인한다. |
 | Android | `mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens/ProjectSessionScreen.kt:1674`, 1814와 `viewmodel/PmWorkTasksViewModel.kt`의 요청을 확인했다. | 두 창 전환, 폴더블과 휴대폰에서 같은 작업을 중복 시작하지 않는지 확인한다. |
 
-서버가 보내는 `children`과 `team`은 보드·목록·요약·알림에서 같은 기준으로 계산해야 한다. 작업 수와 팀원 수를 합치지 않는다. 개발 순서는 ADR-0041 §7.5의 의존 관계를 따른다. 상태와 취소, 사용량, 보드 집계가 먼저다. 실제 동작을 확인한 제공자만 화면에서 열고, 마지막에 [피처맵](Nara-피처맵.html?row=1245)의 진입·동작·복구를 대조한다.
+서버가 보내는 `children`과 `team`은 보드·목록·요약·알림에서 같은 기준으로 계산해야 한다. 작업 수와 팀원 수를 합치지 않는다. 개발 순서는 ADR-0041 §7.5의 의존 관계를 따른다. 상태와 취소, 사용량, 보드 집계가 먼저다. 실제 동작을 확인한 제공자만 화면에서 열고, 마지막에 [피처맵](Nara-피처맵.html?feature=F1245)의 진입·동작·복구를 대조한다.
 
 ### 구현 이슈와 연결한 확인 항목
 
-아래 항목은 별도 개발 작업이다. 같은 시안을 읽고, 각 환경에서 같은 입력과 기대 결과로 확인한다. [기능 화면](Nara-피처맵.html?row=1245)에서 상태별로 열 수 있다.
+아래 항목은 별도 개발 작업이다. 같은 시안을 읽고, 각 환경에서 같은 입력과 기대 결과로 확인한다. [기능 화면](Nara-피처맵.html?feature=F1245)에서 상태별로 열 수 있다.
 
 | 화면·작업 | 구현 이슈 | 확인할 결과 |
 | --- | --- | --- |
@@ -289,7 +289,7 @@ flowchart TD
 
 ### PM의 대화와 작업 안의 팀을 나누는 방법
 
-[제품 요구와 시안 1247행](Nara-피처맵.html?row=1247) · [공용 견본](system/fixtures/team-summary.json) · [시안 부품](system/components/team.js) · [계약 §54.7](../../../design/SPEC/CONTRACTS.md) · [#4991](https://github.com/chonamdoo/agentflow-desk/issues/4991) · [#4992](https://github.com/chonamdoo/agentflow-desk/issues/4992)
+[팀 보기와 알림](Nara-피처맵.html?feature=F1247) · [공용 견본](system/fixtures/team-summary.json) · [시안 부품](system/components/team.js) · [계약 §54.7](../../../design/SPEC/CONTRACTS.md) · [#4991](https://github.com/chonamdoo/agentflow-desk/issues/4991) · [#4992](https://github.com/chonamdoo/agentflow-desk/issues/4992)
 
 한 답변에서 PM이 직접 조사한 팀원은 `pm.children`에 표시한다. 맡긴 작업 안의 팀원은 `tasks[].children`에 표시한다. 어느 쪽도 작업 건수나 완료 건수에 더하지 않는다. 넓으면 대화 오른쪽의 작업 목록을 쓴다. 좁으면 입력창 위 한 줄에서 같은 목록을 연다. 알림과 요약은 대화에서도 확인한다.
 

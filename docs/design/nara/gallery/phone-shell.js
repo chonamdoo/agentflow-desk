@@ -291,7 +291,7 @@ function DesktopWorkspace({ network: l }) {
                     Pe &&
                     (pt.file || tt.trim()) &&
                     (models.send(),
-                    de({ ...F, [W]: [...it, SentMessage.create([pt.file, tt.trim()].filter(Boolean).join(" · "))] }),
+                    de({ ...F, [W]: [...it, SentMessage.create(tt.trim(), pt.file)] }),
                     pt.changeFile(""),
                     At(""));
                 },
@@ -438,7 +438,7 @@ function PhoneApp({ network: l }) {
       h || models.busy ||
         (!W.file && !q.trim()) ||
         (models.send(),
-        se((Ce) => ({ ...Ce, [D]: [...X, SentMessage.create([W.file, q.trim()].filter(Boolean).join(" · "))] })),
+        se((Ce) => ({ ...Ce, [D]: [...X, SentMessage.create(q.trim(), W.file)] })),
         W.changeFile(""),
         oe(""));
     },
@@ -597,10 +597,14 @@ function PhoneApp({ network: l }) {
     [ze, st] = React.useState(!0),
     gt = React.useRef(null),
     le = React.useRef(null),
+    menuButton = React.useRef(null),
+    wasDrawer = React.useRef(false),
     { pinned: me, toggle: et } = l.library;
   React.useEffect(() => {
     if (wide && ne) ie(false);
     if (drawer && !document.querySelector('.naraPopupMenu')) le.current?.focus({ preventScroll: true });
+    if (wasDrawer.current && !drawer && !wide && !i.cover && !ce && document.activeElement === document.body) menuButton.current?.focus({ preventScroll: true });
+    wasDrawer.current = drawer;
     if (gt.current && currentScreen === "drawerEnd") gt.current.scrollTop = gt.current.scrollHeight;
   }, [wide, drawer, docked]);
   UsageTime.useOpen(O, pe);
@@ -1048,6 +1052,7 @@ function PhoneApp({ network: l }) {
             page: ce,
             title: ce === "bots" ? "내 봇과 그룹" : ce||S ? Pe : l.library.title(Pe),
             leading: lt,
+            menuButton,
             docked,
             fixedList: docked && !!layout.split,
             back: He,
@@ -1111,7 +1116,7 @@ function PhoneApp({ network: l }) {
                       : "보내기",
                   model: e.jsx(ModelModes.Trigger, {
                     library:l.accountExample,
-                    choice:currentModel, phone:true, disabled:h, onOpen:()=>setChooseOpen(true),
+                    choice:currentModel, phone:true, disabled:h || models.switching, onOpen:()=>setChooseOpen(true),
                   }),
                   placeholder: "메시지 입력",
                 }),
@@ -1121,7 +1126,7 @@ function PhoneApp({ network: l }) {
             network: l,
             values: l.preferences[0],
             accounts: l.accounts[0],
-            project: 0,
+            project: l.project[0],
             view: "model",
             dismiss: () => setChooseOpen(false),
             currentModel,

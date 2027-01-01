@@ -117,6 +117,7 @@ const designInputs = [
   'app/apps/web/src/styles/generated-spacing.css'
 ]
 const designFiles = [
+  'docs/design/nara/gallery/phone-shell.js',
   'docs/design/nara/system/tokens/color.css',
   'docs/design/nara/system/tokens/type.css',
   'docs/design/nara/system/tokens/radius.css',

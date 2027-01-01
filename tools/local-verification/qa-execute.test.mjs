@@ -15,7 +15,7 @@ const digest=value=>createHash('sha256').update(value).digest('hex')
 
 function setup(t) {
   const home=realpathSync(mkdtempSync(join(tmpdir(),'af-qa-execute-')))
-  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  t.after(()=>rmSync(home,{recursive:true,force:true,maxRetries:3}))
   const cwd=join(home,'repo'), evidence=join(home,'evidence')
   for (const path of [cwd,evidence]) mkdirSync(path)
   const env={HOME:home,PATH:process.env.PATH,TMPDIR:home}
@@ -547,11 +547,11 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
 test('official design assets select the catalog and require the feature and its pair',async()=>{
   const {catalogFiles,planQa}=await import('./qa-scope.mjs')
   const dir='docs/design/nara/'
-  const sources=['system/index.js','Nara-피처맵.html','Nara-설정-비교.html','index.html']
+  const sources=['system/index.js','system/brand.js','design-system.html','Nara-피처맵.html','Nara-설정-비교.html','index.html']
   const assets=new Set(sources)
   for (const file of sources) {
     const text=readFileSync(join(source,dir,file),'utf8')
-    for (const [,path] of text.matchAll(/["']((?:[\w-]+\/)*[\w-]+\.(?:js|css))["']/g)) assets.add(path)
+    for (const [,path] of text.matchAll(/["']((?:[\w-]+\/)*[\w-]+\.(?:js|css|svg|webp|png))["']/g)) assets.add(path)
   }
   const missing=[]
   for (const file of assets) {
@@ -633,8 +633,13 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   assert.deepEqual(actions(),[['focused','updates']])
   assert.ok(readCalls().some(([mode,query])=>mode==='pair'&&query==='updates'))
   resetCalls()
+  const shell=commit(dir+'gallery/phone-shell.js','const shell = true\n')
+  const reconnect=run(shell,{base:control,screens:'reconnect'})
+  assert.deepEqual([reconnect.result.state,reconnect.result.targets],['passed',['design-catalog','design-preview']])
+  assert.ok(reconnect.result.metrics.executed>=8)
+  resetCalls()
   const approvalsScript=commit(dir+'thread-approvals.js','const panel = true\n')
-  const approvalsRun=run(approvalsScript,{base:control})
+  const approvalsRun=run(approvalsScript,{base:shell})
   assert.deepEqual(approvalsRun.result.targets,['design-catalog'])
   assert.ok(approvalsRun.result.reasons.includes('uncovered:property:'+dir+'thread-approvals.js'))
   assert.ok(!approvalsRun.result.reasons.includes('failed:focused'))
@@ -1069,7 +1074,13 @@ test('modifying only docs/design/nara/app.js selects design-preview and runs foc
   const {cwd,evidence,commit,run}=setup(t)
   const setupBase=seedWebBase(commit,{
     'docs/design/nara/components.html':'<html><body>base</body></html>\n',
-    'docs/design/nara/app.js':'const state = 0\n'
+    'docs/design/nara/app.js':'const state = 0\n',
+    'docs/design/nara/check.mjs':`
+      import {readFileSync} from 'node:fs'
+      import assert from 'node:assert/strict'
+      assert.deepEqual(process.argv.slice(2),['pins','mirror'])
+      assert.match(readFileSync(new URL('app.js', import.meta.url),'utf8'),/state = 1/)
+    `
   })
   installFakeWebRuntime(cwd)
   const head=commit('docs/design/nara/app.js','const state = 1\n')
@@ -1079,4 +1090,8 @@ test('modifying only docs/design/nara/app.js selects design-preview and runs foc
   assert.deepEqual([pass.result.metrics.selected,pass.result.metrics.started,pass.result.metrics.passed,pass.result.metrics.missing],[2,2,2,0])
   assert.ok(pass.result.metrics.executed>=8)
   assert.equal(probeFolders(evidence).length,2)
+  const broken=commit('docs/design/nara/app.js','const state = 2\n')
+  const held=run(broken,{base:head})
+  assert.equal(held.result.state,'held')
+  assert.equal(held.result.metrics.passed<2,true)
 })

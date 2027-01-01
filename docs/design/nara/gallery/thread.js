@@ -249,7 +249,7 @@ function ComposerArea({
           placeholder: w + "에게 메시지 보내기",
           file: e.jsx(Pm, { ...i, blocked: d }),
           model: e.jsx(ModelModes.Trigger, {
-            choice, library:l.accountExample, title:p, bot:models.role || w, onOpen:()=>y("model"), disabled:d,
+            choice, library:l.accountExample, title:p, bot:models.role || w, onOpen:()=>y("model"), disabled:d || models.switching,
           }),
           onKeyDown: (D) => {
             !d &&
@@ -402,7 +402,10 @@ function MobileThreadSheet({ tab: l, set: i, dismiss: r, blocked: c }) {
         e.jsxs(NaraControls.Form, {
           className: "line",
           onSubmit: (g) => {
-            g.preventDefault(), c || (p(SentMessage.create(h)), x(""));
+            g.preventDefault();
+            if (c || !h.trim()) return;
+            p(SentMessage.create(h.trim()));
+            x("");
           },
           children: [
             e.jsx(NaraControls.Input, {
@@ -413,10 +416,8 @@ function MobileThreadSheet({ tab: l, set: i, dismiss: r, blocked: c }) {
             e.jsx(Button, {
               icon: mx,
               title: "질문",
-              disabled: c,
-              onClick: () => {
-                p(h), x("");
-              },
+              type: "submit",
+              disabled: c || !h.trim(),
             }),
           ],
         }),

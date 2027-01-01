@@ -84,9 +84,9 @@
 
 ## 계정이 바뀌거나 선택을 적용할 수 없을 때
 
-[계정과 모델](Nara-피처맵.html?row=805) · [실패와 복구](Nara-피처맵.html?row=1151) · [#4849](https://github.com/chonamdoo/agentflow-desk/issues/4849)
+[계정과 모델](Nara-피처맵.html?feature=F805) · [실패와 복구](Nara-피처맵.html?feature=F1151) · [#4849](https://github.com/chonamdoo/agentflow-desk/issues/4849)
 
-[현재 선택](Nara-설정-비교.html?screen=accountBadge&platform=phone&size=320x480&layout=a&acctCase=multi&acctOpen=1)은 ‘적용’을 눌러 확인되기 전까지 유지한다. [기기 상태](Nara-피처맵.html?row=804)에는 실행 호스트만 표시한다. 트래픽이나 사용량을 확인하는 화면으로 계정을 전환하지 않는다.
+[현재 선택](Nara-설정-비교.html?screen=accountBadge&platform=phone&size=320x480&layout=a&acctCase=multi&acctOpen=1)은 ‘적용’을 눌러 확인되기 전까지 유지한다. [기기 상태](Nara-피처맵.html?feature=F804)에는 실행 호스트만 표시한다. 트래픽이나 사용량을 확인하는 화면으로 계정을 전환하지 않는다.
 
 | 상황 | 화면에서 보이는 이유 | 사용자가 할 수 있는 일 |
 |---|---|---|

@@ -3920,7 +3920,8 @@ function SA() {
 }
 function kA({ line: l }) {
   const [i, r] = React.useState(l === 800 || l === 801 ? "ios" : l === 803 ? "android" : "web"),
-    [c, u] = React.useState(l === 795 ? "mobile" : "wide"),
+    paneWidth = NaraLayout.usePaneWidth(),
+    c = paneWidth < 768 ? "mobile" : paneWidth <= 1180 ? "narrow" : "wide",
     [d, h] = React.useState("local-mac"),
     [x, j] = React.useState(l !== 795),
     [p, y] = React.useState(l === 794),
@@ -4113,23 +4114,6 @@ function kA({ line: l }) {
               e.jsxs(NaraControls.Label, {
                 style: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 },
                 children: [
-                  "화면 폭",
-                  e.jsxs(NaraControls.Select, {
-                    "aria-label": "화면 폭 선택",
-                    value: c,
-                    onChange: (O) => u(O.target.value),
-                    style: { ...bi, width: "auto", minHeight: 30 },
-                    children: [
-                      e.jsx(NaraControls.Option, { value: "wide", children: "1181px 이상" }),
-                      e.jsx(NaraControls.Option, { value: "narrow", children: "1180px 이하" }),
-                      e.jsx(NaraControls.Option, { value: "mobile", children: "모바일 768px 미만" }),
-                    ],
-                  }),
-                ],
-              }),
-              e.jsxs(NaraControls.Label, {
-                style: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 },
-                children: [
                   "호스트",
                   e.jsxs(NaraControls.Select, {
                     "aria-label": "호스트 종류 선택",
@@ -4220,6 +4204,7 @@ function kA({ line: l }) {
         e.jsxs(e.Fragment, {
           children: [
             x &&
+              (c !== "wide" || p) &&
               !J &&
               e.jsxs("div", {
                 "data-testid": "host-resource-alert",
@@ -4395,21 +4380,17 @@ function kA({ line: l }) {
           ],
         }),
       g &&
-        e.jsxs("div", {
+        e.jsxs(PanelSurface, {
           "data-testid": "host-resources-sheet",
-          style: {
-            ...Vn,
-            padding: 12,
-            borderRadius: 12,
-            border: "1px solid var(--edge)",
-            background: "var(--card)",
-          },
+          placement: c === "mobile" ? "sheet-bottom" : "overlay",
+          label: "호스트 상태",
+          dismiss: () => S(!1),
           children: [
             e.jsxs("div", {
               className: "between",
               children: [
                 e.jsx("strong", { children: "호스트 상태 시트" }),
-                e.jsx(NaraControls.Button, { type: "button", onClick: () => S(!1), children: "닫기" }),
+                e.jsx(NaraControls.Button, { type: "button", className: "textAction", onClick: () => S(!1), children: "닫기" }),
               ],
             }),
             i === "web" &&
@@ -4448,10 +4429,12 @@ function kA({ line: l }) {
                 ],
               }),
             ce(i === "web" && !de, i === "ios"),
+            Z && e.jsxs("div", { role: "status", style: bl("ok"), children: ["주소 복사됨: ", Z] }),
+            U && e.jsx("div", { role: "status", style: bl("neutral"), children: U }),
           ],
         }),
-      Z && e.jsxs("div", { role: "status", style: bl("ok"), children: ["주소 복사됨: ", Z] }),
-      U && e.jsx("div", { role: "status", style: bl("neutral"), children: U }),
+      !g && Z && e.jsxs("div", { role: "status", style: bl("ok"), children: ["주소 복사됨: ", Z] }),
+      !g && U && e.jsx("div", { role: "status", style: bl("neutral"), children: U }),
     ],
   });
 }
@@ -8835,7 +8818,7 @@ ${g.body}`,
               }),
           ],
         }),
-      (l===58||l===916||sample==="multi") &&
+      (["single","multi","touch","settled","ended"].includes(sample)) &&
         e.jsxs("section", {
           className: "unit",
           "data-testid": "nara-question-dock",

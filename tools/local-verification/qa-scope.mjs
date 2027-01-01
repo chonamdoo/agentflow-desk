@@ -20,7 +20,10 @@ export const catalogScreens = {
   'settings-usage-time': ['usageTime']
 }
 
+const brandAssets = ['nara-logo.svg', 'provider-agy.png', 'provider-claude.png', 'provider-codex.webp', 'service-gmail.svg', 'service-slack.svg']
 export const catalogFiles = [
+  'docs/design/nara/design-system.html',
+  ...brandAssets.map(name => 'docs/design/nara/gallery/images/'+name),
   ...[
     'menu-examples.js','model-handoff.js','status.js'
   ].map(file => `docs/design/nara/gallery/${file}`),
@@ -108,6 +111,7 @@ export const table = {
     ['policy',String.raw`^(?:tools|skills|\.github|\.agent-flow|app/scripts|design/SPEC|docs/adr|docs/qa)/|^server-rs/crates/af-(?:adr-lint|arch-lint|desk-tools|factory-eval|journey-runner|qa-node|review-gate|shadow-verifier|skill[\w-]*|tamper-verdict)/|(?:^|/)(?:AGENTS|REVIEW|CLAUDE|GEMINI|SECURITY|CODEOWNERS)(?:\.md)?$|-policy\.md$|(?:^|/)(?:package\.json|pnpm-[\w.-]+|biome\.jsonc?|Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?|gradlew(?:\.bat)?|[\w.-]+\.gradle\.kts|gradle\.properties|Package\.(?:swift|resolved)|[\w.-]+\.config\.\w+|tsconfig[\w.-]*\.json|\.[\w.-]+)$|\.(?:lock|pbxproj|xcconfig|xcscheme|entitlements|plist)$`],
     ['policy',String.raw`^(?!(?:docs/)?evidence/).*\.(?:md|mdx|txt)$`,String.raw`\b(?:adrs?|polic(?:y|ies)|governance|compliance|security|rules?|guardrails?|runbooks?|playbooks?|instructions?|prompts?|contributing|codeowners|checklists?|verification|skills?|contracts?|specs?)\b`],
     ['guard',String.raw`^(?!(?:docs/)?evidence/)(?:.*/)?(?:tests?|\w*Tests?|e2e|__\w+__)/.*\.(?:md|mdx|txt)$`,null,''],
+    ['code','^docs/design/nara/gallery/images/(?:'+brandAssets.map(name=>name.replace('.', '\\.')).join('|')+')$',null,''],
     ['doc',String.raw`^(?!app/docs/factory-loop\.md$)(?:docs|app/docs|app/changes|evidence)/.*\.(?:md|txt|png|jpe?g|svg|webp|gif)$|(?:^|/)(?:readme|changelog|third_party_notices)\.md$|^design/(?:design|research)\.md$`],
     ['guard',fixtureSource],
     ['code',String.raw`^docs/design/nara/(?:ui|${catalogStyles.join('|')})\.css$`,null,''],

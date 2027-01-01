@@ -90,9 +90,14 @@ const NaraLayout = (() => {
     React.useLayoutEffect(() => listen(() => setView(measure())), []);
     return view;
   }
+  function usePaneWidth() {
+    const { split, gutter, region } = usePanes();
+    if (split) return innerWidth - split - gutter;
+    return region?.width ?? innerWidth;
+  }
   function style({ split, gutter, region }) {
     if (region) return { left: region.left, top: region.top, width: region.width, height: region.height };
     if (split) return { "--list-size": split + "px", "--fold-gap": gutter + "px" };
   }
-  return { minimum, support, sizesFor, populate, panes, measure, mobileSize, usePanes, watchSurface, style };
+  return { minimum, support, sizesFor, populate, panes, measure, mobileSize, usePanes, usePaneWidth, watchSurface, style };
 })();
