@@ -21,6 +21,16 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 const PROTECTED_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws"];
+pub const MAX_MODEL_ID_LEN: usize = 128;
+
+pub fn is_valid_model_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('-')
+        && raw.len() <= MAX_MODEL_ID_LEN
+        && !raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

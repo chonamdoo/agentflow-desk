@@ -1707,7 +1707,7 @@ pub fn parse_agy_models_output(stdout: &str) -> Result<Vec<Value>, String> {
             continue;
         };
         let id = raw_id.trim();
-        if id.is_empty() {
+        if !af_protocol::policy::is_valid_model_id(id) {
             continue;
         }
         let label = {

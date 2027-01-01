@@ -24,7 +24,7 @@ pub use af_protocol::settings::{
 
 pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
 pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
-pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
+pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = af_protocol::policy::MAX_MODEL_ID_LEN;
 pub const ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT: u8 = 1;
 pub const ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT: u8 = 50;
 pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
@@ -355,9 +355,7 @@ pub fn patch_touches_owner_account_failover_opt_in(
 }
 
 pub fn is_valid_fallback_model_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN
-        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    af_protocol::policy::is_valid_model_id(raw)
 }
 
 fn dedup_trimmed_fallback_models(values: &[Value]) -> Vec<String> {

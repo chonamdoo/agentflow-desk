@@ -236,6 +236,57 @@ pub struct ProvidersUpdatedEvent {
 pub type ProvidersUpdatedNotifier =
     Arc<dyn Fn(ProvidersUpdatedEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+pub type ModelsDiscoveredEnroller =
+    Arc<dyn Fn(String, Vec<String>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+const DERIVED_MODEL_TRAIT_KEYS: &[&str] =
+    &["contextWindow", "family", "visualDecision", "orchestration"];
+
+fn collect_discovered_model_ids(models: &[Value]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for model in models {
+        for key in ["id", "resolvedId"] {
+            if let Some(id) = non_empty_str(model.get(key))
+                && af_protocol::policy::is_valid_model_id(id)
+            {
+                let owned = id.to_string();
+                if !ids.contains(&owned) {
+                    ids.push(owned);
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn strip_derived_model_traits(mut models: Vec<Value>) -> Vec<Value> {
+    for model in &mut models {
+        if let Some(entry) = model.as_object_mut() {
+            for key in DERIVED_MODEL_TRAIT_KEYS {
+                entry.remove(*key);
+            }
+        }
+    }
+    models
+}
+
+pub fn ensure_model_labels(mut models: Vec<Value>) -> Vec<Value> {
+    for model in &mut models {
+        let Some(entry) = model.as_object_mut() else {
+            continue;
+        };
+        let id_name = non_empty_str(entry.get("id")).map(ToString::to_string);
+        if non_empty_str(entry.get("label")).is_none()
+            && let Some(label) = non_empty_str(entry.get("displayName"))
+                .map(ToString::to_string)
+                .or(id_name)
+        {
+            entry.insert("label".to_string(), Value::String(label));
+        }
+    }
+    models
+}
+
 struct CachedCliFingerprint {
     data_dir: PathBuf,
     accounts_key: [u8; 32],
@@ -287,6 +338,7 @@ pub struct ModelDiscoveryCache {
     isolated_bin_dir: Option<PathBuf>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
+    on_models_discovered: Arc<Mutex<Option<ModelsDiscoveredEnroller>>>,
 }
 
 impl ModelDiscoveryCache {
@@ -329,6 +381,7 @@ impl ModelDiscoveryCache {
             isolated_bin_dir: None,
             revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             on_updated: Mutex::new(None),
+            on_models_discovered: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -453,6 +506,41 @@ impl ModelDiscoveryCache {
         if let Ok(mut guard) = self.on_updated.lock() {
             *guard = notifier;
         }
+    }
+
+    pub fn set_on_models_discovered(&self, enroller: Option<ModelsDiscoveredEnroller>) {
+        if let Ok(mut guard) = self.on_models_discovered.lock() {
+            *guard = enroller;
+        }
+    }
+
+    async fn notify_models_discovered(&self, provider: &str, models: &[Value]) {
+        let model_ids = collect_discovered_model_ids(models);
+        if model_ids.is_empty() {
+            return;
+        }
+        let enroller = self
+            .on_models_discovered
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(cb) = enroller {
+            cb(provider.to_string(), model_ids).await;
+        }
+    }
+
+    pub fn cached_live_model_ids_by_provider(&self) -> Vec<(String, Vec<String>)> {
+        let Ok(guard) = self.entries.lock() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|entry| entry.status == "live")
+            .filter_map(|entry| {
+                let ids = collect_discovered_model_ids(&entry.models);
+                (!ids.is_empty()).then(|| (entry.provider.clone(), ids))
+            })
+            .collect()
     }
 
     fn effective_env(&self, data_dir: &Path) -> (PathBuf, Option<String>) {
@@ -655,9 +743,16 @@ impl ModelDiscoveryCache {
         } else {
             return;
         };
+        let persisted_snapshot: HashMap<String, CachedProviderModels> = snapshot
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.models = strip_derived_model_traits(ensure_model_labels(v.models));
+                (k, v)
+            })
+            .collect();
         let payload = PersistedModelCacheFile {
             version: CACHE_SCHEMA_VERSION,
-            providers: snapshot,
+            providers: persisted_snapshot,
         };
         if let Ok(val) = serde_json::to_value(payload) {
             let _ = write_json_atomic(&data_dir.join(CACHE_FILE_NAME), &val);
@@ -677,6 +772,11 @@ impl ModelDiscoveryCache {
             fetched_at: entry.fetched_at.clone(),
             reason,
         };
+        let discovered =
+            (entry.status == "live").then(|| (entry.provider.clone(), entry.models.clone()));
+        if let Some((provider, models)) = discovered {
+            self.notify_models_discovered(&provider, &models).await;
+        }
         self.upsert_and_persist(data_dir, entry);
         let notifier = self.on_updated.lock().ok().and_then(|guard| guard.clone());
         if let Some(cb) = notifier {
@@ -892,7 +992,7 @@ impl ModelDiscoveryCache {
         self.clear_failed_revalidation(norm);
         let result = RefreshProviderModelsResult {
             id: norm.to_string(),
-            models: entry.models.clone(),
+            models: with_model_traits(provider, entry.models.clone()),
             status: entry.status.clone(),
             error: entry.error.clone(),
             fetched_at: entry.fetched_at.clone(),
@@ -1240,6 +1340,8 @@ impl ModelDiscoveryCache {
                 .await;
                 if entry.status == "live" {
                     self.clear_failed_revalidation(&cooldown_key);
+                    self.notify_models_discovered(provider_id, &entry.models)
+                        .await;
                 } else {
                     self.record_failed_revalidation(&cooldown_key);
                 }
@@ -1336,6 +1438,7 @@ impl ModelDiscoveryCache {
         let failed_cooldowns = Arc::clone(&self.failed_revalidation_cooldowns);
         let provider_locks = Arc::clone(&self.provider_locks);
         let revision = Arc::clone(&self.revision);
+        let on_models_discovered = Arc::clone(&self.on_models_discovered);
         handle.spawn(async move {
             let _guard = guard;
             let _lock = provider_locks[provider.ordinal()].lock().await;
@@ -1362,8 +1465,20 @@ impl ModelDiscoveryCache {
                 if keep_prev {
                     return;
                 }
-            } else if let Ok(mut cooldowns) = failed_cooldowns.lock() {
-                cooldowns.remove(&key);
+            } else {
+                if let Ok(mut cooldowns) = failed_cooldowns.lock() {
+                    cooldowns.remove(&key);
+                }
+                let model_ids = collect_discovered_model_ids(&entry.models);
+                if !model_ids.is_empty() {
+                    let enroller = on_models_discovered
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone());
+                    if let Some(cb) = enroller {
+                        cb(provider.id().to_string(), model_ids).await;
+                    }
+                }
             }
             if let Ok(mut entries) = account_models.lock() {
                 entries.insert(account_id, entry);
@@ -1587,19 +1702,13 @@ pub fn resolve_model_orchestration_for_entry(
     })
 }
 
-pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) -> Vec<Value> {
+pub fn with_model_traits(provider: SupportedProvider, models: Vec<Value>) -> Vec<Value> {
+    let mut models = ensure_model_labels(models);
     for model in &mut models {
         let Some(entry) = model.as_object_mut() else {
             continue;
         };
         let id_name = non_empty_str(entry.get("id")).map(ToString::to_string);
-        if non_empty_str(entry.get("label")).is_none()
-            && let Some(label) = non_empty_str(entry.get("displayName"))
-                .map(ToString::to_string)
-                .or_else(|| id_name.clone())
-        {
-            entry.insert("label".to_string(), Value::String(label));
-        }
         let resolved_name = non_empty_str(entry.get("resolvedId")).map(ToString::to_string);
         let id_traits = id_name.as_deref().map(af_protocol::providers::model_traits);
         let resolved_traits = resolved_name
@@ -1617,12 +1726,11 @@ pub fn with_model_traits(provider: SupportedProvider, mut models: Vec<Value>) ->
             || id_name
                 .as_deref()
                 .is_some_and(|name| provider.supports_visual_decision(name));
-        if entry.get("contextWindow").is_none_or(Value::is_null) {
-            entry.remove("contextWindow");
-            if let Some(tokens) = context_window {
-                entry.insert("contextWindow".to_string(), json!(tokens));
-            }
+        entry.remove("contextWindow");
+        if let Some(tokens) = context_window {
+            entry.insert("contextWindow".to_string(), json!(tokens));
         }
+        entry.remove("family");
         if let Some(family) = family {
             entry.insert("family".to_string(), json!(family));
         }
@@ -1866,7 +1974,7 @@ async fn run_discovery_and_build_entry(
             status: "live".to_string(),
             error: None,
             fetched_at: Some(fetched_at),
-            models: with_model_traits(provider, models),
+            models: strip_derived_model_traits(ensure_model_labels(models)),
         },
         Err(err) => CachedProviderModels {
             provider: provider_id,
@@ -2770,7 +2878,7 @@ mod tests {
             );
             assert_eq!(models[0]["contextWindow"], 200_000, "{}", provider.id());
             assert_eq!(models[0]["family"], "claude");
-            assert_eq!(models[1]["contextWindow"], 7);
+            assert_eq!(models[1]["contextWindow"], 1_000_000, "{}", provider.id());
             assert_eq!(models[1]["family"], "gemini");
             assert!(models[2].get("contextWindow").is_none());
             assert!(models[2].get("family").is_none());
@@ -3852,5 +3960,139 @@ mod tests {
         assert!(!decoy_hit.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn disk_cache_omits_derived_traits_and_snapshot_recomputes_context_window() {
+        let root = temp_dir("raw-cache-derived-traits");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        write_exec(
+            &bin_dir.join("agy"),
+            "#!/bin/sh\nprintf 'gemini-4-neon\\tGemini 4 Neon\\n'\n",
+        );
+        write_exec(
+            &bin_dir.join("grok"),
+            "#!/bin/sh\n[ \"$1\" = models ] && printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n'\n",
+        );
+
+        let cache = ModelDiscoveryCache::new_with_isolated_live_enabled(
+            &data_dir,
+            home_dir.clone(),
+            &bin_dir,
+        );
+        let refreshed_agy = cache.refresh_provider(&data_dir, "agy", &[]).await;
+        assert_eq!(refreshed_agy.status, "live");
+        assert_eq!(refreshed_agy.models[0]["label"], "Gemini 4 Neon");
+        assert_eq!(refreshed_agy.models[0]["contextWindow"], 1_000_000);
+        assert_eq!(refreshed_agy.models[0]["family"], "gemini");
+
+        let refreshed_grok = cache.refresh_provider(&data_dir, "grok", &[]).await;
+        assert_eq!(refreshed_grok.status, "live");
+        assert_eq!(refreshed_grok.models[0]["label"], "grok-4.7");
+
+        let cache_path = data_dir.join(CACHE_FILE_NAME);
+        let mut persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache"))
+                .expect("parse cache");
+        for prov in ["agy", "grok"] {
+            let model = &persisted["providers"][prov]["models"][0];
+            assert!(model.get("label").and_then(Value::as_str).is_some());
+            for derived in ["contextWindow", "family", "visualDecision", "orchestration"] {
+                assert!(
+                    model.get(derived).is_none(),
+                    "disk cache for {prov} must not persist derived field {derived}: {model}"
+                );
+            }
+        }
+
+        persisted["providers"]["agy"]["models"][0]["contextWindow"] = json!(7);
+        persisted["providers"]["agy"]["models"][0]["family"] = json!("stale-family");
+        fs::write(&cache_path, persisted.to_string()).expect("write legacy stale cache");
+
+        let reloaded =
+            ModelDiscoveryCache::new_with_isolated_live_enabled(&data_dir, home_dir, &bin_dir);
+        let snap = reloaded.snapshot_providers(&data_dir, &[]);
+        let agy_entry = snap.iter().find(|p| p["id"] == "agy").expect("agy entry");
+        assert_eq!(agy_entry["capabilities"]["discoveryStatus"], "live");
+        assert_eq!(agy_entry["models"][0]["contextWindow"], 1_000_000);
+        assert_eq!(agy_entry["models"][0]["family"], "gemini");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_discovery_parsers_share_single_model_id_validator() {
+        let too_long = "m".repeat(af_protocol::policy::MAX_MODEL_ID_LEN + 1);
+        let bad_ids = [
+            "bad model",
+            "bad\\model",
+            "bad\x07model",
+            "--dangerously-skip-permissions",
+            "-c",
+            too_long.as_str(),
+        ];
+
+        let claude_payload = json!({
+            "response": {
+                "subtype": "success",
+                "response": {
+                    "models": [
+                        { "value": "claude-ok-1", "displayName": "OK", "resolvedModel": "claude-resolved-ok" },
+                        { "value": "claude-bad-resolved-1", "displayName": "Bad1", "resolvedModel": "--bad-resolved" },
+                        { "value": "claude-bad-resolved-2", "displayName": "Bad2", "resolvedModel": "bad\\resolved" },
+                        { "value": bad_ids[0] },
+                        { "value": bad_ids[1] },
+                        { "value": bad_ids[2] },
+                        { "value": bad_ids[3] },
+                        { "value": bad_ids[4] },
+                        { "value": bad_ids[5] }
+                    ]
+                }
+            }
+        });
+        let claude_models = parse_claude_control_models(&claude_payload).expect("claude parse");
+        assert_eq!(claude_models.len(), 3);
+        assert_eq!(claude_models[0]["id"], "claude-ok-1");
+        assert_eq!(claude_models[0]["resolvedId"], "claude-resolved-ok");
+        assert_eq!(claude_models[1]["id"], "claude-bad-resolved-1");
+        assert!(claude_models[1].get("resolvedId").is_none());
+        assert_eq!(claude_models[2]["id"], "claude-bad-resolved-2");
+        assert!(claude_models[2].get("resolvedId").is_none());
+
+        let codex_payload = json!({
+            "data": [
+                { "model": "codex-ok-1", "displayName": "OK" },
+                { "model": bad_ids[0] },
+                { "model": bad_ids[1] },
+                { "model": bad_ids[2] },
+                { "model": bad_ids[3] },
+                { "model": bad_ids[4] },
+                { "model": bad_ids[5] }
+            ]
+        });
+        let (codex_models, _) = parse_codex_model_list_page(&codex_payload).expect("codex parse");
+        assert_eq!(codex_models.len(), 1);
+        assert_eq!(codex_models[0]["id"], "codex-ok-1");
+
+        let agy_stdout = format!(
+            "agy-ok-1\tOK\n{}\tBad\n{}\tBad\n{}\tBad\n{}\tBad\n{}\tBad\n{}\tBad\n",
+            bad_ids[0], bad_ids[1], bad_ids[2], bad_ids[3], bad_ids[4], bad_ids[5]
+        );
+        let agy_models = parse_agy_models_output(&agy_stdout).expect("agy parse");
+        assert_eq!(agy_models.len(), 1);
+        assert_eq!(agy_models[0]["id"], "agy-ok-1");
+
+        let grok_stdout = format!(
+            "Available models:\n* grok-4.7 (default)\n- {}\n- {}\n- {}\n- {}\n- {}\n",
+            bad_ids[1], bad_ids[2], bad_ids[3], bad_ids[4], bad_ids[5]
+        );
+        let grok_models = crate::providers::grok::parse_grok_models_output(&grok_stdout);
+        assert_eq!(grok_models.len(), 1);
+        assert_eq!(grok_models[0]["id"], "grok-4.7");
     }
 }
