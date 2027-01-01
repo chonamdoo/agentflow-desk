@@ -72,7 +72,7 @@ Desk는 사용자 프로젝트에 아키텍처 규칙을 제안하지 않는다.
 - `POST /api/projects/:id/self-improvement/refresh`는 `af retro` 기록만 읽는다. `tools_lock_missing`이면 `502`로 끝나며 이력 역추적으로 넘어가지 않는다. 웹과 Mac은 `af` 도구 설정이 필요하다고 안내한다.
 - `mode`는 `retro`(기본)와 `auto`를 받는다. `auto`는 이미 설치된 앱을 위한 호환 값이며 `retro`와 똑같이 동작한다. `local`과 `arch`는 `400 invalid_refresh_mode`로 거절한다.
 - 저장된 `arch_rule_proposal`, `subtract_arch_rule` 행은 DB에 그대로 둔다. 목록, 단건 조회, 수정, 검토, 내보내기에서는 제외한다.
-- `codebase-gardener` 스킬의 `1.0.0`, `2.0.0`에는 규칙 초안 안내가 남아 있다. 배포한 스킬은 바꾸지 않는다. #4936이 이 안내를 뺀 `3.0.0`을 만들고, 병합되면 새 봇은 `3.0.0`을 쓴다. 이미 만든 봇은 고정한 버전을 유지한다.
+- `codebase-gardener` 스킬의 `1.0.0`, `2.0.0`에는 규칙 초안 안내가 남아 있다. 배포한 스킬은 바꾸지 않는다. #4936이 이 안내를 뺀 `3.0.0`을 만들어 `skills/skills.lock.json`에 등록했다. 이미 만든 봇은 고정한 버전을 유지한다.
 - `af-arch-lint`의 `bootstrap`, `check`, `backtest`, `baseline` 명령과 이 저장소의 `.agent-flow/arch-rules.toml`은 그대로 쓴다.
 
 ### 3.5 무인 실행의 하네스 오류 보고 (#754)
@@ -106,5 +106,6 @@ Desk는 사용자 프로젝트에 아키텍처 규칙을 제안하지 않는다.
 ## 5. 결과 (Consequences)
 
 - **장점**: 어떤 언어·빌드 시스템의 프로젝트라도 에이전트가 프로젝트 로컬 어댑터(`.agent-flow/checks/*`)를 생성해 즉시 연결할 수 있으며, `af-arch-lint`가 쌍 픽스처 증명·메타 약화 차단·단조 베이스라인·프로세스 그룹/경로 격리·0-LLM 결정론적 백테스트를 단일 바이너리로 일관 강제한다.
+- **이 저장소의 상태**: `.agent-flow/arch-rules.toml`에 규칙이 있고 `tools/check-adr-ci.sh` Stage 9가 검사한다. 동결한 기존 위반이 없어서 `.agent-flow/arch-baseline.json`은 아직 없다.
 - **제약**: 프로젝트 로컬 어댑터가 `af-arch-graph/1` 또는 `af-arch-check/1` 계약을 지키지 않거나 쌍 픽스처를 통과하지 못하면 CI가 `exit 2`로 실패하므로, 어댑터 작성 시 반드시 양/음성 픽스처를 함께 작성해야 한다.
 - **보안 경계**: 남은 Desk 자가개선 엔드포인트는 `M7/G7` 해제 전까지 `proposed` 이상으로 승격하거나 사용자 저장소에 파일을 쓸 수 없다.

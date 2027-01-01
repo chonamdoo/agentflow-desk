@@ -281,7 +281,7 @@ clientMessageId 중복 방지 끔                      상태     5307  전이  
 AUTH 전 0-RTT 업무 데이터 전송                       상태     4917  전이     22084  반례: ER6
 모델 17 변이 검출: 16 / 16
 
-agy 취소 대기 승인 #4187  경로 294  반례 0
+agy 취소 대기 승인 #4187  경로 490  반례 0
   NoTrackPendingIds -> pending_not_cancelled_once
   NoReplyPendingOnCancel -> pending_not_cancelled_once
   ReplyPendingBeforeCancelNotify -> cancel_after_pending_reply
@@ -292,8 +292,10 @@ agy 취소 대기 승인 #4187  경로 294  반례 0
   SkipDbExpireOnCancel -> db_pending_left
   SkipTurnIdCheck -> cross_turn_approval_reuse
   SendAllowOnCancelRace -> late_allow_sent
+  SendConsumedAllowOnCancel -> late_allow_sent
   SendCancelWithoutSessionId -> unauth_cancel_notify
-agy 취소 대기 승인 변이 검출: 11 / 11
+  RecordQueuedAfterStop -> db_pending_left
+agy 취소 대기 승인 변이 검출: 13 / 13
 
 == 대화 정지 #4952: 정지 저장 순서와 재시작 뒤 자동 이어 하기 ==
 설계(정지를 먼저 저장)                                상태     4027  전이     14797  반례 0

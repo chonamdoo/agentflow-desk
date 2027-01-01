@@ -12,7 +12,7 @@ use af_desk_db::{
     ToolApprovalRiskLevel, compute_tool_action_hash,
 };
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -30,11 +30,13 @@ pub use crate::turn_control_wire::{
     LiveToolApprovalInput, ToolApprovalVerdict, build_claude_control_response,
     parse_claude_can_use_tool_request,
 };
+use crate::workspace_isolation::LeaseLimitPause;
 
-pub const DEFAULT_TOOL_APPROVAL_TTL_MS: u64 = 120_000;
+pub const DEFAULT_TOOL_APPROVAL_TTL_MS: u64 = 900_000;
 pub const MIN_TOOL_APPROVAL_TTL_MS: u64 = 100;
-pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 600_000;
+pub const MAX_TOOL_APPROVAL_TTL_MS: u64 = 900_000;
 pub const TOOL_APPROVAL_TTL_ENV_VAR: &str = "AFDESK_TOOL_APPROVAL_TTL_MS";
+const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 const MAX_USER_QUESTIONS: usize = 16;
 const MAX_USER_QUESTION_OPTIONS: usize = 24;
@@ -146,6 +148,8 @@ impl Drop for WaiterRegistration<'_> {
 struct ApprovalWaiter {
     tx: oneshot::Sender<()>,
     target: LiveTarget,
+    tool_name: String,
+    tool_input: Value,
 }
 
 #[derive(serde::Serialize)]
@@ -255,14 +259,23 @@ impl ToolApprovalBroker {
         }
     }
 
-    fn listed(&self, records: Vec<SessionToolApprovalRecord>) -> Vec<ListedApproval> {
+    fn listed(
+        &self,
+        records: Vec<SessionToolApprovalRecord>,
+        show_original: bool,
+    ) -> Vec<ListedApproval> {
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         records
             .into_iter()
-            .map(|record| {
-                let target = (record.status == TOOL_APPROVAL_STATUS_PENDING)
+            .map(|mut record| {
+                let waiter = (record.status == TOOL_APPROVAL_STATUS_PENDING)
                     .then(|| waiters.get(&record.approval_id))
-                    .flatten()
+                    .flatten();
+                if show_original && let Some(waiter) = waiter {
+                    record.tool_name.clone_from(&waiter.tool_name);
+                    record.tool_input.clone_from(&waiter.tool_input);
+                }
+                let target = waiter
                     .map(|waiter| waiter.target.clone())
                     .unwrap_or_default();
                 ListedApproval { record, target }
@@ -274,10 +287,20 @@ impl ToolApprovalBroker {
         &'a self,
         approval_id: &'a str,
         target: LiveTarget,
+        tool_name: &str,
+        tool_input: &Value,
     ) -> (WaiterRegistration<'a>, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut guard) = self.waiters.lock() {
-            guard.insert(approval_id.to_string(), ApprovalWaiter { tx, target });
+            guard.insert(
+                approval_id.to_string(),
+                ApprovalWaiter {
+                    tx,
+                    target,
+                    tool_name: tool_name.to_string(),
+                    tool_input: tool_input.clone(),
+                },
+            );
         }
         (
             WaiterRegistration {
@@ -295,6 +318,8 @@ impl ToolApprovalBroker {
     }
 }
 
+pub type RecordRedactor = Arc<dyn Fn(&str, &Value) -> (String, Value) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TurnToolApprovalContext {
     pub broker: Arc<ToolApprovalBroker>,
@@ -306,6 +331,7 @@ pub struct TurnToolApprovalContext {
     pub public_project_id: Option<String>,
     pub cwd: Option<PathBuf>,
     pub execution_cwd: Option<PathBuf>,
+    pub redact_for_record: RecordRedactor,
 }
 
 pub async fn resolve_public_project_id(
@@ -327,6 +353,9 @@ impl TurnToolApprovalContext {
         input: LiveToolApprovalInput<'_>,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> ToolApprovalVerdict {
+        if cancel_rx.as_ref().is_some_and(|stop| *stop.borrow()) {
+            return ToolApprovalVerdict::Cancelled;
+        }
         let request_id = input.request_id.trim();
         let tool_name = input.tool_name.trim();
         if request_id.is_empty() || tool_name.is_empty() {
@@ -347,12 +376,8 @@ impl TurnToolApprovalContext {
             tool_name,
             input.tool_input,
         );
-        let ttl = self.broker.effective_ttl();
         let now = Utc::now();
-        let created_at = now.to_rfc3339();
-        let expires_at = (now
-            + ChronoDuration::milliseconds(i64::try_from(ttl.as_millis()).unwrap_or(120_000)))
-        .to_rfc3339();
+        let expires_at = now + self.broker.effective_ttl();
         let approval_id = format!("tapp-{}", new_uuid());
         let (registration, waiter_rx) = self.broker.register_waiter(
             &approval_id,
@@ -365,6 +390,8 @@ impl TurnToolApprovalContext {
                     .filter(|cwd| !cwd.is_empty())
                     .map(str::to_owned),
             },
+            tool_name,
+            input.tool_input,
         );
 
         let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c) = (
@@ -376,18 +403,20 @@ impl TurnToolApprovalContext {
             tool_name.to_string(),
             input.tool_input.clone(),
             action_hash.clone(),
-            created_at.clone(),
-            expires_at.clone(),
+            now.to_rfc3339(),
+            expires_at.to_rfc3339(),
         );
+        let redact_for_record = Arc::clone(&self.redact_for_record);
         let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
+            let (recorded_name, recorded_input) = redact_for_record(&tname_c, &tinput_c);
             d.create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
                 approval_id: &aid_c,
                 session_id: &sid_c,
                 turn_id: &tid_c,
                 provider: &prov_c,
                 request_id: &req_c,
-                tool_name: &tname_c,
-                tool_input: &tinput_c,
+                tool_name: &recorded_name,
+                tool_input: &recorded_input,
                 risk_level,
                 action_hash: &hash_c,
                 created_at: &cat_c,
@@ -422,12 +451,14 @@ impl TurnToolApprovalContext {
             TimedOut,
             Cancelled,
         }
+        let lease_limit_pause = self.pause_lease_limit();
         let wait_outcome = tokio::select! {
             biased;
             _ = wait_opt_cancel(cancel_rx) => WaitOutcome::Cancelled,
             _ = waiter_rx => WaitOutcome::Signalled,
-            _ = tokio::time::sleep(ttl) => WaitOutcome::TimedOut,
+            () = wait_until(expires_at) => WaitOutcome::TimedOut,
         };
+        drop(lease_limit_pause);
         drop(registration);
 
         match wait_outcome {
@@ -546,7 +577,7 @@ impl TurnToolApprovalContext {
         };
         let normalized_questions = validated.to_normalized_db_questions();
         let (title, body) = validated.inbox_title_and_body();
-        let ttl = self.broker.effective_ttl();
+        let expires_at = Utc::now() + self.broker.effective_ttl();
 
         let (sid_c, tid_c, req_c, title_c, body_c, questions_c) = (
             self.session_id.clone(),
@@ -604,6 +635,7 @@ impl TurnToolApprovalContext {
             TimedOut,
             Cancelled,
         }
+        let lease_limit_pause = self.pause_lease_limit();
         let wait_outcome = tokio::select! {
             biased;
             _ = wait_opt_cancel(cancel_rx) => WaitOutcome::Cancelled,
@@ -611,8 +643,9 @@ impl TurnToolApprovalContext {
                 Ok(()) => WaitOutcome::Signalled,
                 Err(_) => WaitOutcome::Cancelled,
             },
-            _ = tokio::time::sleep(ttl) => WaitOutcome::TimedOut,
+            () = wait_until(expires_at) => WaitOutcome::TimedOut,
         };
+        drop(lease_limit_pause);
         drop(registration);
 
         match wait_outcome {
@@ -711,6 +744,12 @@ impl TurnToolApprovalContext {
                 )
             }
         }
+    }
+
+    fn pause_lease_limit(&self) -> Option<LeaseLimitPause> {
+        self.cwd
+            .as_deref()
+            .map(LeaseLimitPause::while_owner_asks_user)
     }
 
     pub async fn expire_all_pending_for_turn(&self, reason: &str) {
@@ -842,6 +881,12 @@ impl TurnToolApprovalContext {
                 message: "Tool approval rejected or already consumed".to_string(),
             },
         }
+    }
+}
+
+async fn wait_until(deadline: DateTime<Utc>) {
+    while let Ok(left) = (deadline - Utc::now()).to_std() {
+        tokio::time::sleep(left.min(EXPIRY_CHECK_INTERVAL)).await;
     }
 }
 
@@ -1485,6 +1530,10 @@ pub fn is_mobile_standard_actor(actor: &str) -> bool {
     actor == "mobile:standard"
 }
 
+fn is_deciding_actor(actor: &str) -> bool {
+    is_desktop_owner_actor(actor) || is_mobile_standard_actor(actor)
+}
+
 pub fn check_actor_can_decide(
     actor: &str,
     decision: &str,
@@ -1520,13 +1569,15 @@ fn list_approvals(
     session: Option<&str>,
     status: Option<&str>,
     allowed: Option<&[String]>,
+    show_original: bool,
 ) -> Result<Vec<ListedApproval>, af_desk_db::DbError> {
-    Ok(broker.listed(db.list_session_tool_approvals_in_projects(
+    let records = db.list_session_tool_approvals_in_projects(
         session,
         status,
         allowed,
         &Utc::now().to_rfc3339(),
-    )?))
+    )?;
+    Ok(broker.listed(records, show_original))
 }
 
 pub async fn handle_route(
@@ -1553,6 +1604,7 @@ pub async fn handle_route(
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
         let broker = Arc::clone(broker);
+        let show_original = is_deciding_actor(ctx.actor);
         let res = run_db(ctx.db, move |d| {
             list_approvals(
                 d,
@@ -1560,6 +1612,7 @@ pub async fn handle_route(
                 session_filter.as_deref(),
                 status_filter.as_deref(),
                 scope.allowed_in(d)?.as_deref(),
+                show_original,
             )
         })
         .await;
@@ -1610,6 +1663,7 @@ pub async fn handle_route(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             let broker = Arc::clone(broker);
+            let show_original = is_deciding_actor(ctx.actor);
             let res = run_db(ctx.db, move |d| {
                 list_approvals(
                     d,
@@ -1617,6 +1671,7 @@ pub async fn handle_route(
                     Some(&session_id),
                     status_filter.as_deref(),
                     None,
+                    show_original,
                 )
             })
             .await;
@@ -1658,7 +1713,7 @@ async fn handle_decision(
     ctx: &RouteRequest<'_>,
     broker: &Arc<ToolApprovalBroker>,
 ) -> Response<Full<Bytes>> {
-    if !is_desktop_owner_actor(ctx.actor) && !is_mobile_standard_actor(ctx.actor) {
+    if !is_deciding_actor(ctx.actor) {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "tool_approval_actor_forbidden",
@@ -2018,7 +2073,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_approval_cancels_with_zero_rows_when_estop_active_for_non_af_session() {
+    async fn request_approval_cancels_with_zero_rows_when_turn_or_desk_is_already_stopped() {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open memory db"),
@@ -2034,9 +2089,6 @@ mod tests {
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
-        db.set_estop_with_expired_approvals(true)
-            .expect("enable estop");
-
         let broker = Arc::new(ToolApprovalBroker::default());
         let realtime = Arc::new(Batch4State::default());
         let ctx = TurnToolApprovalContext {
@@ -2049,19 +2101,23 @@ mod tests {
             public_project_id: None,
             cwd: Some(std::env::temp_dir()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
-        let verdict = ctx
-            .request_approval(
-                LiveToolApprovalInput {
-                    request_id: "req-blocked-by-estop",
-                    tool_name: "Bash",
-                    acp_kind: None,
-                    tool_input: &json!({ "command": "echo hi" }),
-                },
-                None,
-            )
-            .await;
-        assert_eq!(verdict, ToolApprovalVerdict::Cancelled);
+        let tool_input = json!({ "command": "echo hi" });
+        let request = || LiveToolApprovalInput {
+            request_id: "req-blocked-by-stop",
+            tool_name: "Bash",
+            acp_kind: None,
+            tool_input: &tool_input,
+        };
+        let (_stop, stopped) = watch::channel(true);
+        let after_stop = ctx.request_approval(request(), Some(stopped)).await;
+        db.set_estop_with_expired_approvals(true)
+            .expect("enable estop");
+        let after_estop = ctx.request_approval(request(), None).await;
+        for verdict in [after_stop, after_estop] {
+            assert_eq!(verdict, ToolApprovalVerdict::Cancelled);
+        }
         assert!(
             db.list_session_tool_approvals(Some(&sess.id), None, "2026-12-07T10:00:01Z")
                 .expect("list approvals")
@@ -2193,6 +2249,7 @@ mod tests {
             public_project_id: None,
             cwd: Some(std::env::temp_dir()),
             execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
 
         let ctx_bg = ctx.clone();
@@ -2255,5 +2312,156 @@ mod tests {
         let resolution: Value = serde_json::from_str(&resolution_raw).expect("parse resolution");
         assert_eq!(resolution["kind"], "expired");
         assert_eq!(resolution["reason"], "turn_cancelled");
+    }
+
+    fn running_turn_ctx(cwd: &Path, ttl: Duration) -> TurnToolApprovalContext {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open memory db"),
+        );
+        let (sess, _) = db
+            .create_session(
+                &json!({ "role": "agent", "provider": "claude", "title": "Waiting", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES (?1, 'th-1', '2026-12-07T00:00:00Z')",
+                [&sess.id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'turn-1', 'th-1', 'running', '2026-12-07T00:00:00Z')",
+                [&sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn");
+        let broker = Arc::new(ToolApprovalBroker::default());
+        broker.set_ttl_override(Some(ttl));
+        TurnToolApprovalContext {
+            db,
+            broker,
+            realtime: Arc::new(Batch4State::default()),
+            session_id: sess.id,
+            turn_id: "turn-1".to_string(),
+            provider: "claude".to_string(),
+            public_project_id: None,
+            cwd: Some(cwd.to_path_buf()),
+            execution_cwd: None,
+            redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+        }
+    }
+
+    async fn ask_user(ctx: TurnToolApprovalContext, as_question: bool) -> ToolApprovalVerdict {
+        if as_question {
+            let input = json!({
+                "questions": [{ "question": "유지할까요?", "options": [{ "label": "유지" }] }]
+            });
+            return ctx.request_user_question("req-q", &input, None).await.1;
+        }
+        ctx.request_approval(
+            LiveToolApprovalInput {
+                request_id: "req-a",
+                tool_name: "Bash",
+                acp_kind: None,
+                tool_input: &json!({ "command": "echo hi" }),
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn wait_until_asked(ctx: &TurnToolApprovalContext) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let asked: i64 = ctx
+                .db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT (SELECT COUNT(*) FROM session_tool_approvals WHERE status = 'pending') \
+                         + (SELECT COUNT(*) FROM inbox_items WHERE request_id = 'req-q' AND status = 'open')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(Into::into)
+                })
+                .expect("count waiting cards");
+            if asked == 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "card never opened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_lease_limit_does_not_run_while_its_owner_waits_for_the_user() {
+        use crate::workspace_isolation::{
+            LeaseAcquireOutcome, acquire_workspace_write_lease,
+            acquire_workspace_write_lease_cancellable,
+        };
+        const LIMIT: Duration = Duration::from_millis(100);
+        let cwd = std::env::temp_dir().join(format!("af-lease-ask-{}", new_uuid()));
+        std::fs::create_dir_all(&cwd).expect("workspace");
+        let owner = acquire_workspace_write_lease(&cwd).await;
+        for as_question in [false, true] {
+            let ctx = running_turn_ctx(&cwd, Duration::from_secs(60));
+            let asking = tokio::spawn(ask_user(ctx.clone(), as_question));
+            wait_until_asked(&ctx).await;
+
+            let (stop_tx, mut stop_rx) = oneshot::channel();
+            let waiting =
+                acquire_workspace_write_lease_cancellable(&cwd, Some(&mut stop_rx), LIMIT, || {});
+            tokio::pin!(waiting);
+            assert!(
+                tokio::time::timeout(LIMIT * 4, &mut waiting).await.is_err(),
+                "the limit ran while the owner waited, as_question={as_question}"
+            );
+            stop_tx.send(()).expect("stop the waiting turn");
+            assert!(matches!(
+                tokio::time::timeout(LIMIT, waiting).await,
+                Ok(LeaseAcquireOutcome::Cancelled)
+            ));
+
+            let resumed = acquire_workspace_write_lease_cancellable(&cwd, None, LIMIT, || {});
+            tokio::pin!(resumed);
+            assert!(
+                tokio::time::timeout(LIMIT * 2, &mut resumed).await.is_err(),
+                "the limit ran before the answer, as_question={as_question}"
+            );
+            ctx.expire_all_pending_for_turn("turn_cancelled").await;
+            asking.await.expect("asking turn");
+            assert!(matches!(
+                tokio::time::timeout(LIMIT * 4, resumed).await,
+                Ok(LeaseAcquireOutcome::TimedOut)
+            ));
+        }
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn waiting_cards_expire_by_wall_clock_after_the_machine_sleeps() {
+        const TTL: Duration = Duration::from_secs(3);
+        for as_question in [false, true] {
+            let ctx = running_turn_ctx(&std::env::temp_dir(), TTL);
+            let asking = tokio::spawn(ask_user(ctx.clone(), as_question));
+            wait_until_asked(&ctx).await;
+
+            tokio::time::pause();
+            std::thread::sleep(TTL);
+            tokio::time::resume();
+
+            let verdict = tokio::time::timeout(TTL / 2, asking)
+                .await
+                .expect("the turn kept waiting after the card expired")
+                .expect("asking turn");
+            assert!(
+                matches!(verdict, ToolApprovalVerdict::Deny { .. }),
+                "{verdict:?}"
+            );
+        }
     }
 }
