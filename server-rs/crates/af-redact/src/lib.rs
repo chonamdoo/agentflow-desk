@@ -2756,7 +2756,10 @@ fn inspect_json_value(val: &Value, depth: usize) -> SecretVerdict {
                                 && !is_exact_redacted_marker(trimmed)
                                 && is_sensitive_key_value(k, trimmed)
                         }
-                        Value::Number(_) => true,
+                        Value::Number(n) => {
+                            !(n.is_u64()
+                                && spans::is_numeric_token_count_key_value(k, &n.to_string()))
+                        }
                         Value::Array(arr) => !arr.is_empty(),
                         Value::Object(obj) => !obj.is_empty(),
                     };
@@ -4252,6 +4255,13 @@ mod tests {
             ),
             ("token_eq_squote_comma", "--token='a',", 4_096, 8_192, false),
             ("secret_eq_id_comma", "--secret=id=,", 4_096, 8_192, false),
+            (
+                "json_colon_line",
+                "\"t\":\"2027-01-01T12:00:00Z\",\"u\":\"https://x.invalid/a\",",
+                4_096,
+                8_192,
+                true,
+            ),
         ] {
             let mid_in = piece.repeat(mid_reps);
             let large_in = piece.repeat(large_reps);
@@ -4515,6 +4525,17 @@ mod tests {
         let clean_input = "Normal architectural decision summary with no credentials.";
         let clean = RedactedText::try_from_clean(clean_input).expect("clean text accepted");
         assert_eq!(clean.as_str(), clean_input);
+
+        let token_budget_json =
+            r#"{"command": "deploy --app AbCdEf1234567890", "max_output_tokens": 4096}"#;
+        let redacted_budget = RedactedText::redact(token_budget_json);
+        assert!(!redacted_budget.as_str().contains("AbCdEf1234567890"));
+        assert!(redacted_budget.as_str().contains("4096"));
+        assert!(inspect_text_clean(redacted_budget.as_str()).is_ok());
+        assert_eq!(
+            inspect_json_for_persistence(redacted_budget.as_str()),
+            SecretVerdict::Clean
+        );
     }
 
     #[test]

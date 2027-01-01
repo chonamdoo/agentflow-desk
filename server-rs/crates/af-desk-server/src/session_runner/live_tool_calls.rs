@@ -1484,6 +1484,41 @@ mod tests {
                 vec!["flagVal4963notReal99"],
                 vec!["--token ", "&& echo ok"],
             ),
+            (
+                "run --token \"$(vault login --password hunter2Secret)\" && run --output $(gen --token mySecret123)/file && run --url=https://$(gen --token mySecret123).x && run --password Ab1[xyz]Secret99\n".to_string(),
+                vec!["hunter2Secret", "mySecret123", "Ab1[xyz]Secret99"],
+                vec!["--password ", "--output $(gen --token ", "--url=https://$(gen --token ", "/file", ".x"],
+            ),
+            (
+                "jq -n '\n.foo\n' --token 'mySecret123' && rock 'n roll --token 'mySecret123'\n".to_string(),
+                vec!["mySecret123"],
+                vec!["--token '", "&& rock"],
+            ),
+            (
+                "{\"command\": \"bash -lc 'deploy --token mySecret123' && echo ok\"}\n".to_string(),
+                vec!["mySecret123"],
+                vec!["--token ", "' && echo ok\"}"],
+            ),
+            (
+                "{\"command\": \"bash -lc 'deploy --token \\\"mySecret123\\\"' && echo ok\"}\n".to_string(),
+                vec!["mySecret123"],
+                vec!["--token \\\"", "' && echo ok\"}"],
+            ),
+            (
+                "{\"command\": \"bash -lc 'deploy --token mySecret123' && echo 'ok'\", \"cwd\": \"/tmp\"}\n".to_string(),
+                vec!["mySecret123"],
+                vec!["--token ", "&& echo 'ok'\", \"cwd\": \"/tmp\"}"],
+            ),
+            (
+                "{\"command\": \"deploy --token=\", \"cwd\": \"/tmp\"}\n".to_string(),
+                vec![],
+                vec!["{\"command\": \"deploy --token=\", \"cwd\": \"/tmp\"}"],
+            ),
+            (
+                "sh -c \"deploy --token=\" && echo \"ok\"\n".to_string(),
+                vec![],
+                vec!["sh -c \"deploy --token=\" && echo \"ok\""],
+            ),
         ] {
             let shown = redact_text(&KnownSecrets::default(), &text);
             for piece in hidden {
