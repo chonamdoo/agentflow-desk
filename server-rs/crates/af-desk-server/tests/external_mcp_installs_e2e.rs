@@ -518,6 +518,7 @@ done
         ),
         ("authorization", "Bearer second-token", None),
         ("mCp-SeSsIoN-Id", "forged-session", None),
+        ("cOnNeCtIoN", "close", None),
         ("X Team", "desk", None),
     ] {
         let mut attachment = codex_bot_a.attachment.clone();
@@ -2760,6 +2761,35 @@ async fn custom_mcp_install_separates_secrets_into_vault_and_defaults_risk_tier(
                 assert_eq!(url, "https://mcp.example.com/no-type");
             }
             other => panic!("expected http transport, got {other:?}"),
+        }
+    }
+
+    for (header, attaches) in [("X-Team", true), ("uPgRaDe", false)] {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE mcp_marketplace_installs \
+                 SET spec_without_secrets_json = json_set(spec_without_secrets_json, '$.headers', json(?1)) \
+                 WHERE install_id = 'custom-http-no-type'",
+                [json!({ header: "stored-before-rule" }).to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("store header without the save check");
+        for provider in SupportedProvider::ALL {
+            let attached = maybe_prepare_external_mcp_installs_with_class_b_off(
+                &db,
+                &srv.data_dir,
+                Some(Arc::clone(&srv.state.vault)),
+                ExternalMcpScope {
+                    provider,
+                    isolation: IsolationScope::Session,
+                    permission: full_perm,
+                    bot_id: None,
+                },
+                false,
+            )
+            .await;
+            assert_eq!(attached.is_some(), attaches, "{header} {}", provider.id());
         }
     }
 

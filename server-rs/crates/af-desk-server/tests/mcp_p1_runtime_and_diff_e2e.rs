@@ -1512,6 +1512,10 @@ srv.serve_forever()
             json!({ "Authorization": token, "mCp-SeSsIoN-Id": "forged-session" }),
         ),
         (
+            json!({ "lAsT-eVeNt-Id": "forged-a" }),
+            json!({ "Authorization": token }),
+        ),
+        (
             json!({ "X-Team": "forged-a", "x-team": "forged-b" }),
             json!({ "Authorization": token }),
         ),

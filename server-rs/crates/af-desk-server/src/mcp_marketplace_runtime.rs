@@ -5606,7 +5606,8 @@ fn build_external_server_from_install(
     let spec_type =
         normalize_mcp_spec_with_transport(&mut normalized_spec, install.get("transport")).ok()?;
     let spec = &normalized_spec;
-    if validate_spec_safety(spec).is_err() {
+    if let Err((_, _, reason)) = validate_spec_safety(spec) {
+        eprintln!("MCP server {install_id} left out of the turn: {reason}");
         return None;
     }
     let resolved_secrets = resolve_install_vault_secrets(install, spec_type, vault)?;
@@ -9626,6 +9627,14 @@ mod tests {
             json!({ "accept": "text/plain" }),
             json!({ "mCp-SeSsIoN-Id": "val" }),
             json!({ "mcp-protocol-version": "2025-03-26" }),
+            json!({ "cOnNeCtIoN": "close" }),
+            json!({ "UPGRADE": "h2c" }),
+            json!({ "Te": "trailers" }),
+            json!({ "tRaIlEr": "Expires" }),
+            json!({ "Keep-alive": "timeout=5" }),
+            json!({ "PROXY-Connection": "close" }),
+            json!({ "eXpEcT": "100-continue" }),
+            json!({ "last-event-ID": "7" }),
             json!({ "X-Team": "a", "x-team": "b" }),
         ] {
             let err = prepare_install_payload(

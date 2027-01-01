@@ -3523,12 +3523,20 @@ pub enum ExternalMcpTransport {
     },
 }
 
-const MCP_TRANSPORT_HEADERS: [HeaderName; 7] = [
+const MCP_TRANSPORT_HEADERS: [HeaderName; 15] = [
     http::header::HOST,
     http::header::CONTENT_LENGTH,
     http::header::TRANSFER_ENCODING,
     http::header::CONTENT_TYPE,
     http::header::ACCEPT,
+    http::header::CONNECTION,
+    http::header::UPGRADE,
+    http::header::TE,
+    http::header::TRAILER,
+    http::header::EXPECT,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    HeaderName::from_static("last-event-id"),
     HeaderName::from_static("mcp-session-id"),
     HeaderName::from_static("mcp-protocol-version"),
 ];
