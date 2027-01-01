@@ -484,7 +484,8 @@ fn control_desk_modal_ids_follow_production_calls_only() {
     fs::write(
         src.join("main.rs"),
         r#"mod pane; mod modal; mod panel; mod shared; #[path="shared.rs"] mod alias;
-        mod moved; #[cfg(test)] mod debug;
+        mod moved; mod outside; mod chain; #[cfg(test)] mod debug;
+        #[cfg(test)] #[path="outside/corner.rs"] mod probe;
         #[path="panel/.."] mod nested { mod inside; }
         #[cfg_attr(not(test), path = "./actual.rs")] mod sample;
         #[cfg(test)] #[path = "preview/src/lib.rs"] mod preview;"#,
@@ -511,7 +512,16 @@ fn control_desk_modal_ids_follow_production_calls_only() {
     )
     .expect("inner path");
     fs::write(src.join("inside.rs"), r#"#![path="."] mod corner;"#).expect("parent path");
+    fs::write(src.join("outside.rs"), r#"#![path="../src/panel/leaf.rs"] pub mod corner; fn show() { render_modal_close_button("outside-direct-close", "x", palette); }"#).expect("outside path");
+    fs::write(
+        src.join("chain.rs"),
+        r#"#![path="a/b/../foo.rs"] pub mod sub;"#,
+    )
+    .expect("chained path");
+    fs::create_dir_all(src.join("a/b")).expect("chained directory");
+    fs::write(src.join("a/sub.rs"), r#"#![path="."] pub mod corner;"#).expect("nested parent");
     for dir in [
+        "outside",
         "parts",
         "panel/parts",
         "panel/implicit",
@@ -523,6 +533,8 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         fs::create_dir_all(src.join(dir)).expect("module directory");
     }
     for (name, id) in [
+        ("outside/corner.rs", "outside-shadow-close"),
+        ("a/b/corner.rs", "chain-close"),
         ("child.rs", "alias-child-close"),
         ("shared/child.rs", "shared-child-close"),
         ("local/close.rs", "local-close"),
@@ -590,6 +602,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         "local-shadow-close",
         "inner-shadow-close",
         "parent-shadow-close",
+        "outside-shadow-close",
         "false-close",
         "bool-close",
         "test-arg-close",
@@ -616,6 +629,8 @@ fn control_desk_modal_ids_follow_production_calls_only() {
             "local-close",
             "inner-path-close",
             "parent-close",
+            "chain-close",
+            "outside-direct-close",
         ],
     ]
     .concat();

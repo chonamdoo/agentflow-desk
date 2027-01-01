@@ -154,7 +154,6 @@ fn is_close_helper(expr: &Expr) -> bool {
     segments.all(|id| id == "crate" || id == "super" || id == "self")
 }
 
-#[derive(Default)]
 struct Module {
     implicit_base: PathBuf,
     explicit_base: PathBuf,
@@ -180,20 +179,25 @@ struct ModuleFile {
 }
 
 impl ModuleFile {
-    fn module(&self, file: &syn::File) -> Module {
+    fn module(&self, file: &syn::File) -> Option<Module> {
         if let Some(base) = &self.declared_in
             && let Some(name) = file.attrs.iter().find_map(|attr| module_path(&attr.meta))
-            && let Some(parent) = relative_path(base.join(name).parent().unwrap_or(Path::new("")))
         {
-            return Module {
-                implicit_base: parent.clone(),
-                explicit_base: parent,
-            };
+            let declared = base.join(name);
+            if declared.is_absolute() {
+                return None;
+            }
+            let parent = declared.parent().unwrap_or(Path::new(""));
+            relative_path(parent)?;
+            return Some(Module {
+                implicit_base: parent.to_owned(),
+                explicit_base: parent.to_owned(),
+            });
         }
-        Module {
+        Some(Module {
             implicit_base: self.directory.clone(),
-            explicit_base: self.path.parent().unwrap_or(&self.directory).to_owned(),
-        }
+            explicit_base: self.path.parent()?.to_owned(),
+        })
     }
 }
 
@@ -201,7 +205,7 @@ impl ModuleFile {
 struct ModalIds {
     ids: BTreeSet<String>,
     excluded: bool,
-    module: Module,
+    module: Option<Module>,
     pending: Vec<ModuleFile>,
 }
 
@@ -235,12 +239,13 @@ impl<'ast> Visit<'ast> for ModalIds {
         if self.excluded {
             return;
         }
-        let parent = std::mem::replace(
-            &mut self.module.implicit_base,
-            self.module.explicit_base.clone(),
-        );
+        let parent = self.module.as_mut().map(|module| {
+            std::mem::replace(&mut module.implicit_base, module.explicit_base.clone())
+        });
         visit::visit_block(self, block);
-        self.module.implicit_base = parent;
+        if let (Some(module), Some(parent)) = (&mut self.module, parent) {
+            module.implicit_base = parent;
+        }
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
@@ -252,15 +257,16 @@ impl<'ast> Visit<'ast> for ModalIds {
         {
             return;
         }
-        let (path, explicit) = self.module.child(item);
+        let Some(module) = &self.module else {
+            visit::visit_item_mod(self, item);
+            return;
+        };
+        let (path, explicit) = module.child(item);
         if let Some((_, items)) = &item.content {
-            let parent = std::mem::replace(
-                &mut self.module,
-                Module {
-                    explicit_base: path.clone(),
-                    implicit_base: path,
-                },
-            );
+            let parent = self.module.replace(Module {
+                explicit_base: path.clone(),
+                implicit_base: path,
+            });
             for child in items {
                 self.visit_item(child);
             }
@@ -280,7 +286,7 @@ impl<'ast> Visit<'ast> for ModalIds {
                 self.pending.push(ModuleFile {
                     path,
                     directory: dir.clone(),
-                    declared_in: Some(self.module.explicit_base.clone()),
+                    declared_in: Some(module.explicit_base.clone()),
                 });
             }
         }
@@ -368,22 +374,26 @@ pub fn run() -> ExitCode {
             .collect();
     }
     let mut collector = ModalIds::default();
+    let mut pending = Vec::new();
     let has_root = input.keys().any(|path| entry_point(path));
     for path in input.keys().filter(|path| !has_root || entry_point(path)) {
         if let Some(dir) = path.parent() {
-            collector.pending.push(ModuleFile {
-                path: path.clone(),
-                directory: dir.to_owned(),
-                declared_in: None,
-            });
+            pending.push((
+                ModuleFile {
+                    path: path.clone(),
+                    directory: dir.to_owned(),
+                    declared_in: None,
+                },
+                Vec::<PathBuf>::new(),
+            ));
         }
     }
     let mut visited = BTreeSet::new();
-    while let Some(entry) = collector.pending.pop() {
+    while let Some((entry, mut parents)) = pending.pop() {
         let Some(source) = input.get(&entry.path) else {
             continue;
         };
-        if !visited.insert(entry.clone()) {
+        if parents.contains(&entry.path) || !visited.insert(entry.clone()) {
             continue;
         }
         let file = match syn::parse_file(source) {
@@ -395,6 +405,13 @@ pub fn run() -> ExitCode {
         };
         collector.module = entry.module(&file);
         collector.visit_file(&file);
+        parents.push(entry.path);
+        pending.extend(
+            collector
+                .pending
+                .drain(..)
+                .map(|child| (child, parents.clone())),
+        );
     }
     println!("{}", serde_json::json!(collector.ids));
     ExitCode::SUCCESS
