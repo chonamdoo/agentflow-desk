@@ -347,7 +347,7 @@ public struct BoardView: View {
             card.waitingKind == .providerBackoff ? card.retryAt.map { "재시도 \(BoardCard.clock($0))" } : nil
         ].compactMap { $0 }
         let subtitle = subtitleParts.joined(separator: " · ")
-        let botsById = Dictionary(uniqueKeysWithValues: (bots?.state.bots ?? []).map { ($0.id, $0) })
+        let botsById = Dictionary((bots?.state.bots ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return Button {
             onOpenCard(card)
         } label: {

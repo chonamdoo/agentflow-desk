@@ -674,7 +674,7 @@ struct HomeAttentionCardsSection: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let previewCards = Array(cards.prefix(3))
-        let botsById = Dictionary(uniqueKeysWithValues: (bots?.state.bots ?? []).map { ($0.id, $0) })
+        let botsById = Dictionary((bots?.state.bots ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let hasNeedsYou = previewCards.contains { $0.cardState == .needsYou }
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
