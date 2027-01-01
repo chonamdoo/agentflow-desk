@@ -1003,6 +1003,15 @@ fn decision_hints(
                 "skill_read_pending: read required index-mode skill file(s) in full ({list}), then af continue --worktree {ws}"
             ));
         }
+        Decision::Blocked(Blocked::ProviderUnavailable {
+            category: af_core::taxonomy::ProviderCategory::Auth,
+            exhausted: true,
+            ..
+        }) => out.push(format!(
+            "provider_unavailable: a login failure is not retried — fix the login, then from the project root, outside the worker session, \
+             af policy override provider_retry.max <new value> --worktree {ws} --run {} and af continue --worktree {ws}",
+            ws.trim_start_matches("int-")
+        )),
         Decision::Done => {
             let left = af_core::decisions::open_non_blocking(records);
             if !left.is_empty() {

@@ -42,7 +42,7 @@ use std::time::Duration;
 use af_core::graph::Kind;
 use af_core::ledger::{Record, sha256_hex};
 use af_core::record::{BundleState, CostKind, CostStatus, Payload, StackPin, VerifierKind};
-use af_core::taxonomy::ProviderKind;
+use af_core::taxonomy::{ProviderCategory, ProviderKind};
 use af_install::kitjson::KitRecord;
 use af_review::launch::{self, Reviewer, Rule};
 use af_review::parse::{self, Verdict};
@@ -1087,9 +1087,29 @@ fn provider_observation(o: &af_sandbox::Outcome) -> Option<af_host::collect::Pro
         (None, Some(signal)) => ProcessEnd::Signaled(signal),
         (None, None) => ProcessEnd::Unobserved,
     };
-    af_host::collect::collect(af_host::Host::Claude, &o.stdout, end)
+    let observed = af_host::collect::collect(af_host::Host::Claude, &o.stdout, end)
         .provider_errors
-        .pop()
+        .pop()?;
+    let category = match observed.category {
+        ProviderCategory::Unknown if claude_login_missing(o) => ProviderCategory::Auth,
+        category => category,
+    };
+    Some(af_host::collect::ProviderObservation {
+        category,
+        ..observed
+    })
+}
+
+fn claude_login_missing(o: &af_sandbox::Outcome) -> bool {
+    let failed_by_itself = o.exit_code.is_some_and(|code| code != 0)
+        && o.signal.is_none()
+        && !o.timed_out
+        && !o.output_truncated;
+    failed_by_itself
+        && usage::claude_json(&o.stdout)
+            .filter(|result| result.is_error)
+            .and_then(|result| result.text)
+            .is_some_and(|text| launch::claude_login_missing(&text))
 }
 
 /// The respawn due for a reviewer outage (design §32.x PR 15): `None` when
@@ -2674,6 +2694,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         if let Some(error) = done.provider_error {
             let seqs = verify::append_held(cx.dir, &lock, cx.run, vec![error], &[None])?;
             keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
+            if done.review.is_none() {
+                keep_diagnosis(cx.dir, &lock, done.diagnosis.as_ref(), &seqs);
+            }
             appended.extend(seqs);
         }
         if let Some(fact) = done.review {
@@ -2691,15 +2714,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                     .dir
                     .write_in(&lock, "review", &format!("{seq}.txt"), &out);
             }
-            if let (Some(seq), Some(diagnosis)) = (seq.first(), done.diagnosis.take()) {
-                let _ = cx.dir.write_in(
-                    &lock,
-                    "review",
-                    &review_unavailable::file_name(*seq),
-                    &diagnosis.bytes(),
-                );
-                diagnoses.push(diagnosis);
-            }
+            keep_diagnosis(cx.dir, &lock, done.diagnosis.as_ref(), &seq);
+            diagnoses.extend(done.diagnosis.take());
             appended.extend(seq);
         }
         if let Some(diagnosis) = done.diagnosis.take()
@@ -2742,6 +2758,17 @@ fn keep_excerpt(cx: &Context<'_>, lock: &RunLock, excerpt: Option<&[u8]>, seqs: 
         let _ = cx
             .dir
             .write_in(lock, "review", &format!("{seq}.provider-error.json"), bytes);
+    }
+}
+
+fn keep_diagnosis(dir: &RunDir, lock: &RunLock, diagnosis: Option<&Diagnosis>, seqs: &[u64]) {
+    if let (Some(diagnosis), Some(seq)) = (diagnosis, seqs.first()) {
+        let _ = dir.write_in(
+            lock,
+            "review",
+            &review_unavailable::file_name(*seq),
+            &diagnosis.bytes(),
+        );
     }
 }
 
@@ -2793,6 +2820,7 @@ fn keep_observed_costs_locked(
                 &[None],
             )?;
             keep_excerpt(cx, lock, done.excerpt.as_deref(), &seqs);
+            keep_diagnosis(cx.dir, lock, done.diagnosis.as_ref(), &seqs);
             appended.extend(seqs);
         }
         appended.extend(verify::append_held_retaining_unscoped_cost(
@@ -2994,6 +3022,93 @@ fn redact_leaked_claude(mut c: usage::ClaudeResult, leaked: bool) -> usage::Clau
 #[cfg(test)]
 mod k4_review_post_r3_tests {
     use super::*;
+
+    #[test]
+    fn a_provider_error_keeps_a_private_diagnosis_of_left_processes_and_follows_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("af-keep-diagnosis-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let run = "0192f3a4-5b6c-7001-8000-0000000000c2";
+        fs::create_dir_all(base.join("agent-flow/runs").join(run)).unwrap();
+        let dir = RunDir::open(&base, run).unwrap();
+        let lock = dir.lock().unwrap();
+        let secret = "plain-value-the-shape-check-does-not-know".to_owned();
+        let of = |outcome: &af_sandbox::Outcome| {
+            review_unavailable::diagnose(
+                "claude",
+                &Observed {
+                    outcome: Some(outcome),
+                    refusal: None,
+                    leaked: false,
+                    secrets: std::slice::from_ref(&secret),
+                },
+            )
+        };
+        let left = of(&af_sandbox::Outcome {
+            exit_code: Some(0),
+            escaped: true,
+            ..af_sandbox::Outcome::default()
+        });
+        let denied = of(&af_sandbox::Outcome {
+            exit_code: Some(1),
+            stderr: format!("EPERM: cannot use {secret}").into_bytes(),
+            ..af_sandbox::Outcome::default()
+        });
+        let review = base.join("agent-flow/runs").join(run).join("review");
+        keep_diagnosis(&dir, &lock, Some(&left), &[7]);
+        keep_diagnosis(&dir, &lock, Some(&denied), &[8]);
+        let kept = |seq: u64| fs::read_to_string(review.join(format!("{seq}.unavailable.json")));
+        assert!(kept(7).unwrap().contains("\"cause\": \"left_processes\""));
+        assert!(kept(8).unwrap().contains("<redacted>") && !kept(8).unwrap().contains(&secret));
+        let mode = |seq: u64| {
+            let path = review.join(format!("{seq}.unavailable.json"));
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!((mode(7), mode(8)), (0o600, 0o600));
+
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::remove_dir_all(&review).unwrap();
+        std::os::unix::fs::symlink(&outside, &review).unwrap();
+        keep_diagnosis(&dir, &lock, Some(&left), &[9]);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_an_unknown_error_result_with_the_login_notice_is_an_auth_failure() {
+        use ProviderCategory as C;
+        const NOTICE: &str = "Not logged in \u{b7} Please run /login";
+        let category = |text: &str, status: Option<i64>, ended: af_sandbox::Outcome| {
+            let mut result = json!({"type": "result", "subtype": "success", "is_error": true,
+                                    "result": text});
+            if let Some(status) = status {
+                result["error_status"] = json!(status);
+            }
+            provider_observation(&af_sandbox::Outcome {
+                stdout: result.to_string().into_bytes(),
+                ..ended
+            })
+            .map(|seen| seen.category)
+        };
+        let exited = |code| af_sandbox::Outcome {
+            exit_code: Some(code),
+            ..af_sandbox::Outcome::default()
+        };
+        assert_eq!(category(NOTICE, None, exited(1)), Some(C::Auth));
+        assert_eq!(category(NOTICE, Some(503), exited(1)), Some(C::ServerError));
+        assert_eq!(category(NOTICE, Some(429), exited(1)), Some(C::RateLimit));
+        assert_eq!(category(NOTICE, None, exited(0)), Some(C::Unknown));
+        let timed_out = af_sandbox::Outcome {
+            timed_out: true,
+            ..exited(1)
+        };
+        assert_eq!(category(NOTICE, None, timed_out), Some(C::Unknown));
+        assert_eq!(
+            category("Request timed out", None, exited(1)),
+            Some(C::Unknown)
+        );
+    }
 
     #[test]
     fn next_review_seq_avoids_existing_preserved_dirs() {
