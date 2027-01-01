@@ -9571,6 +9571,14 @@ async fn refresh_session_skill_mcp_for_retry(
     };
     let host_counter = session_host_counter(args.state, args.db, args.data_dir, args.session).await;
     let home_dir = Some(resolve_turn_home_dir(&args.state.env, args.data_dir));
+    let permission = args.permission.with_unattended_skill_catalog(
+        crate::work_items::is_open_approved_pm_work_session(
+            args.db,
+            args.data_dir,
+            &args.session.id,
+        )
+        .await,
+    );
     let refreshed = prepare_session_turn_context_with_options(
         args.db,
         args.data_dir,
@@ -9579,7 +9587,7 @@ async fn refresh_session_skill_mcp_for_retry(
         args.prompt,
         chrono::Utc::now().date_naive(),
         permission_turn_options(
-            args.permission,
+            permission,
             host_counter,
             home_dir,
             Some(args.turn_id.to_string()),
@@ -12133,7 +12141,7 @@ pub fn spawn_session_turn_with_provenance(
         )
         .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt))
         .with_unattended_skill_catalog(
-            crate::work_items::is_pm_work_task_session(&db, &data_dir, &session.id).await,
+            crate::work_items::is_open_approved_pm_work_session(&db, &data_dir, &session.id).await,
         );
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             Some(&data_dir),
@@ -14109,6 +14117,14 @@ pub fn spawn_session_turn_with_provenance(
                     ev_snapshot.prompt_dispatched,
                 );
                 let reseed_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
+                let reseed_permission = permission.with_unattended_skill_catalog(
+                    crate::work_items::is_open_approved_pm_work_session(
+                        &db,
+                        &data_dir,
+                        &session.id,
+                    )
+                    .await,
+                );
                 let reseed_prepared = prepare_session_turn_context_with_options(
                     &db,
                     &data_dir,
@@ -14117,7 +14133,7 @@ pub fn spawn_session_turn_with_provenance(
                     &prompt,
                     chrono::Utc::now().date_naive(),
                     permission_turn_options(
-                        permission,
+                        reseed_permission,
                         session_host_counter(&state, &db, &data_dir, &session).await,
                         reseed_home_dir,
                         Some(turn_id.clone()),

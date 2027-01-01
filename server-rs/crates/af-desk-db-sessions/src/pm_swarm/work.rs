@@ -2356,6 +2356,17 @@ impl SessionsDb<'_> {
         self.with_conn(|conn| load_work_task(conn, "session_id", session_id))
     }
 
+    pub fn is_open_approved_pm_work_session(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let Some(task) = load_work_task(conn, "session_id", session_id)? else {
+                return Ok(false);
+            };
+            Ok(task.plan_approved
+                && attempts::session_is_visible(conn, Some(session_id))?
+                && !is_work_task_closed_on_conn(conn, session_id)?)
+        })
+    }
+
     pub fn refuse_pm_slice_start(&self, slice_id: &str) -> Result<(), DbError> {
         self.with_write_tx(|conn| {
             let slice = require_slice(conn, slice_id)?;

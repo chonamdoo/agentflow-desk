@@ -143,6 +143,20 @@ pub(crate) async fn is_pm_work_task_session(
         .is_some()
 }
 
+pub(crate) async fn is_open_approved_pm_work_session(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session_id: &str,
+) -> bool {
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
+        return false;
+    }
+    let sid = session_id.to_string();
+    run_db(db, move |db| db.is_open_approved_pm_work_session(&sid))
+        .await
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SessionMcpScope {
     WorkItems,
