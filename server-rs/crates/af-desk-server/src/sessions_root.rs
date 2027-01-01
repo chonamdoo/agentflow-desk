@@ -89,6 +89,7 @@ pub use af_desk_providers::process_group;
 pub mod project_materials;
 pub mod prompt_compaction;
 pub use af_desk_providers::attachment_mcp;
+pub use af_desk_providers::mcp_env_exec;
 pub use af_desk_providers::provider_headroom;
 pub use af_desk_providers::provider_kinds;
 pub use af_desk_providers::provider_secrets_store;
