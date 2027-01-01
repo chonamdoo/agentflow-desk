@@ -1,9 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, Lit, Meta, Token};
+
+struct Condition(Option<bool>);
+
+impl Parse for Condition {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(syn::LitBool) {
+            return Ok(Self(Some(input.parse::<syn::LitBool>()?.value)));
+        }
+        Ok(Self(cfg_value(&input.parse()?)))
+    }
+}
+
+fn single_condition(input: ParseStream<'_>) -> syn::Result<Condition> {
+    let cond: Condition = input.parse()?;
+    input.parse::<Option<Token![,]>>()?;
+    Ok(cond)
+}
 
 fn cfg_value(meta: &Meta) -> Option<bool> {
     match meta {
@@ -15,16 +34,16 @@ fn cfg_value(meta: &Meta) -> Option<bool> {
             Some(false)
         }
         Meta::List(list) if list.path.is_ident("not") => {
-            cfg_value(&list.parse_args().ok()?).map(|v| !v)
+            list.parse_args_with(single_condition).ok()?.0.map(|v| !v)
         }
         Meta::List(list) if list.path.is_ident("all") || list.path.is_ident("any") => {
             let all = list.path.is_ident("all");
             let args = list
-                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .parse_args_with(Punctuated::<Condition, Token![,]>::parse_terminated)
                 .ok()?;
             let mut result = Some(all);
             for arg in args {
-                match cfg_value(&arg) {
+                match arg.0 {
                     Some(value) if value != all => return Some(value),
                     None => result = None,
                     _ => {}
@@ -48,17 +67,47 @@ fn excludes_production(meta: &Meta) -> bool {
     let Meta::List(list) = meta else { return false };
     if list.path.is_ident("cfg") {
         return list
-            .parse_args::<Meta>()
-            .is_ok_and(|arg| cfg_value(&arg) == Some(false));
+            .parse_args_with(single_condition)
+            .is_ok_and(|cond| cond.0 == Some(false));
     }
-    if list.path.is_ident("cfg_attr")
-        && let Ok(args) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        && let Some(guard) = args.first()
-        && cfg_value(guard) == Some(true)
+    list.path.is_ident("cfg_attr")
+        && list
+            .parse_args_with(|input: ParseStream<'_>| {
+                let guard: Condition = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let args = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
+                Ok(guard.0 == Some(true) && args.iter().any(excludes_production))
+            })
+            .unwrap_or(false)
+}
+
+fn unparen(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(paren) = expr {
+        expr = &paren.expr;
+    }
+    expr
+}
+
+fn is_close_helper(expr: &Expr) -> bool {
+    let Expr::Path(func) = unparen(expr) else {
+        return false;
+    };
+    let mut segments = func.path.segments.iter().rev();
+    if func.qself.is_some()
+        || !segments
+            .next()
+            .is_some_and(|s| s.ident == "render_modal_close_button")
     {
-        return args.iter().skip(1).any(excludes_production);
+        return false;
     }
-    false
+    if let Some(parent) = segments.next()
+        && parent.ident != "ui_components"
+        && parent.ident != "super"
+        && parent.ident != "self"
+    {
+        return false;
+    }
+    segments.all(|s| s.ident == "crate" || s.ident == "super" || s.ident == "self")
 }
 
 #[derive(Default)]
@@ -94,20 +143,29 @@ impl<'ast> Visit<'ast> for ModalIds {
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        visit::visit_expr_call(self, call);
-        if !self.excluded
-            && let Expr::Path(func) = &*call.func
-            && func.qself.is_none()
-            && func
-                .path
-                .segments
-                .last()
-                .is_some_and(|end| end.ident == "render_modal_close_button")
-            && let Some(Expr::Lit(arg)) = call.args.first()
-            && !arg.attrs.iter().any(|attr| excludes_production(&attr.meta))
-            && let Lit::Str(id) = &arg.lit
-        {
-            self.ids.insert(id.value());
+        if !is_close_helper(&call.func) {
+            visit::visit_expr_call(self, call);
+            return;
+        }
+        for attr in &call.attrs {
+            self.visit_attribute(attr);
+        }
+        if self.excluded {
+            return;
+        }
+        let mut first = true;
+        for arg in &call.args {
+            visit::visit_expr(self, arg);
+            if std::mem::take(&mut self.excluded) {
+                continue;
+            }
+            if first
+                && let Expr::Lit(arg) = unparen(arg)
+                && let Lit::Str(id) = &arg.lit
+            {
+                self.ids.insert(id.value());
+            }
+            first = false;
         }
     }
 
@@ -128,23 +186,110 @@ impl<'ast> Visit<'ast> for ModalIds {
     }
 }
 
-pub fn run() -> ExitCode {
-    let input: BTreeMap<String, String> = match serde_json::from_reader(std::io::stdin().lock()) {
-        Ok(files) => files,
-        Err(error) => {
-            eprintln!("gpui-modal-ids: {error}");
-            return ExitCode::from(2);
+fn child_modules(
+    items: &[syn::Item],
+    dir: &Path,
+    path_base: &Path,
+    pending: &mut Vec<(PathBuf, PathBuf)>,
+) {
+    for item in items {
+        let syn::Item::Mod(module) = item else {
+            continue;
+        };
+        if module
+            .attrs
+            .iter()
+            .any(|attr| excludes_production(&attr.meta))
+        {
+            continue;
         }
+        let custom = module.attrs.iter().find_map(|attr| {
+            let Meta::NameValue(pair) = &attr.meta else {
+                return None;
+            };
+            let Expr::Lit(expr) = &pair.value else {
+                return None;
+            };
+            let Lit::Str(value) = &expr.lit else {
+                return None;
+            };
+            pair.path
+                .is_ident("path")
+                .then(|| path_base.join(value.value()))
+        });
+        let name = module.ident.to_string();
+        let child = dir.join(name.trim_start_matches("r#"));
+        if let Some((_, contents)) = &module.content {
+            let child = custom.as_deref().unwrap_or(&child);
+            child_modules(contents, child, child, pending);
+        } else if let Some(path) = custom {
+            pending.push((path.clone(), path.parent().unwrap_or(dir).to_owned()));
+        } else {
+            pending.push((child.join("mod.rs"), child.clone()));
+            pending.push((child.with_extension("rs"), child));
+        }
+    }
+}
+
+fn entry_point(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
     };
-    let mut collector = ModalIds::default();
-    for (path, source) in input {
-        match syn::parse_file(&source) {
-            Ok(file) => collector.visit_file(&file),
+    let source = |dir: &Path| dir.as_os_str().is_empty() || dir.ends_with("src");
+    let name = path.file_name().and_then(|name| name.to_str());
+    if source(dir) {
+        return matches!(name, Some("main.rs" | "lib.rs"));
+    }
+    let bin = |dir: &Path| dir.ends_with("bin") && dir.parent().is_some_and(source);
+    bin(dir) || name == Some("main.rs") && dir.parent().is_some_and(bin)
+}
+
+pub fn run() -> ExitCode {
+    let mut input: BTreeMap<PathBuf, String> =
+        match serde_json::from_reader(std::io::stdin().lock()) {
+            Ok(files) => files,
             Err(error) => {
-                eprintln!("gpui-modal-ids: {path}: {error}");
+                eprintln!("gpui-modal-ids: {error}");
                 return ExitCode::from(2);
             }
+        };
+    let mut collector = ModalIds::default();
+    let has_root = input.keys().any(|path| entry_point(path));
+    let mut pending: Vec<_> = input
+        .keys()
+        .filter(|path| !has_root || entry_point(path))
+        .map(|path| {
+            (
+                path.clone(),
+                path.parent().unwrap_or(Path::new("")).to_owned(),
+            )
+        })
+        .collect();
+    while let Some((path, dir)) = pending.pop() {
+        let Some(source) = input.remove(&path) else {
+            continue;
+        };
+        let file = match syn::parse_file(&source) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("gpui-modal-ids: {}: {error}", path.display());
+                return ExitCode::from(2);
+            }
+        };
+        if file
+            .attrs
+            .iter()
+            .any(|attr| excludes_production(&attr.meta))
+        {
+            continue;
         }
+        child_modules(
+            &file.items,
+            &dir,
+            path.parent().unwrap_or(&dir),
+            &mut pending,
+        );
+        collector.visit_file(&file);
     }
     println!("{}", serde_json::json!(collector.ids));
     ExitCode::SUCCESS

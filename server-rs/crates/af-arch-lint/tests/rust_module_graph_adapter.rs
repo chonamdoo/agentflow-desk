@@ -480,6 +480,17 @@ fn control_desk_modal_ids_follow_production_calls_only() {
     copy_fixture(&checks.join("fixtures/control-desk-sync/positive"), &root);
     let map = root.join("docs/qa/desk-feature-map.md");
     let sample = root.join("experiments/desk-gpui/crates/desk-gpui/src/modal.rs");
+    let src = sample.parent().expect("source directory");
+    fs::write(
+        src.join("main.rs"),
+        "mod pane; mod modal; #[cfg(test)] mod debug;",
+    )
+    .expect("crate");
+    fs::write(
+        src.join("debug.rs"),
+        r#"fn demo() { render_modal_close_button("debug-close", "x", palette); }"#,
+    )
+    .expect("test module");
     let check = |source: &str| {
         fs::write(&sample, source).expect("write Rust example");
         let out = std::process::Command::new("sh")
@@ -523,6 +534,11 @@ fn control_desk_modal_ids_follow_production_calls_only() {
         "disabled-arg-close",
         "nested-arm-close",
         "other-attribute-close",
+        "debug-close",
+        "false-close",
+        "bool-close",
+        "test-arg-close",
+        "other-type-close",
     ];
     let ids = [
         absent.as_slice(),
@@ -535,6 +551,7 @@ fn control_desk_modal_ids_follow_production_calls_only() {
             "after-callback-close",
             "vec-close",
             "repeat-close",
+            "active-arg-close",
         ],
     ]
     .concat();
@@ -562,6 +579,10 @@ mod tests {
 }
 #[cfg(not(test))]
 fn prod(#[cfg(test)] debug: bool) {
+    #[cfg(false)] render_modal_close_button("false-close", "x", palette);
+    #[cfg(all(test, true))] render_modal_close_button("bool-close", "x", palette);
+    Other::render_modal_close_button("other-type-close", "x", palette);
+    render_modal_close_button(#[cfg(test)] "test-arg-close", #[cfg(not(test))] "active-arg-close", "x", palette);
     crate::ui_components::render_modal_close_button("wrapper-close-id", "close-label", palette);
     render_modal_close_button(dynamic, "close-second-id", palette);
     other_render_modal_close_button("other-close", "x", palette);

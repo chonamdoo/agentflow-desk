@@ -582,9 +582,10 @@ def modal_close_ids(sources: dict) -> set:
     if not sources:
         return set()
     binary = os.environ.get("AF_ARCH_LINT_BIN")
+    repo = Path(os.environ.get("AF_ARCH_REPO_ROOT", CHECK_SCRIPT.parents[2]))
     cmd = [binary] if binary else [
         "cargo", "run", "--quiet", "--locked", "--manifest-path",
-        str(CHECK_SCRIPT.parents[2] / "server-rs/Cargo.toml"),
+        str(repo / "server-rs/Cargo.toml"),
         "-p", "af-arch-lint", "--bin", "af-arch-lint", "--",
     ]
     output = subprocess.check_output(cmd + ["gpui-modal-ids"], input=json.dumps(sources).encode())
@@ -597,23 +598,27 @@ def modal_close_ids(sources: dict) -> set:
 def collect_gpui_ids(root: Path) -> set:
     crates_root = root / "experiments/desk-gpui/crates"
     found = set()
-    modal_sources = {}
     for crate_name in GPUI_SOURCE_CRATES:
+        modal_sources = {}
+        uses_helper = False
         base = crates_root / crate_name / "src"
         for p in walk_ext(base, "rs"):
             rel = p.relative_to(base).as_posix()
             if is_rust_test_file(rel):
                 continue
             source = p.read_text(encoding="utf-8", errors="replace")
-            if "render_modal_close_button" in source:
-                modal_sources[p.relative_to(root).as_posix()] = source
+            has_call = "render_modal_close_button" in source
+            uses_helper |= has_call
+            if has_call or rel in ("main.rs", "lib.rs") or rel.startswith("bin/") or re.search(r"\bmod\b", source):
+                modal_sources[rel] = source
             prod = strip_rust_cfg_test(source)
             found.update(extract_quoted_after(prod, ".id(", False, ")", False, SELECTOR_CH))
             for wrapper in GPUI_ID_WRAPPERS:
                 found.update(extract_first_quoted_arg(prod, wrapper, SELECTOR_CH))
             for wrapper in GPUI_SECOND_ARG_ID_WRAPPERS:
                 found.update(extract_second_quoted_arg_after_ident(prod, wrapper, SELECTOR_CH))
-    found.update(modal_close_ids(modal_sources))
+        if uses_helper:
+            found.update(modal_close_ids(modal_sources))
     return found
 
 
