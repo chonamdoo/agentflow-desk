@@ -3135,7 +3135,10 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
             parsed.cache_write_tokens = w5m + w1h;
         }
     }
-    if let Some(model_usage) = res.get("modelUsage") {
+    if let Some(model_usage) = res
+        .get("model_usage_since_last_result")
+        .or_else(|| res.get("modelUsage"))
+    {
         apply_claude_model_usage(model_usage, &mut parsed);
     }
 
@@ -3198,6 +3201,7 @@ fn count_claude_usage_since_last_result(res: &Value, snapshot: &mut CliUsageSnap
     snapshot.output_tokens = total.output_tokens;
     snapshot.cache_read_tokens = total.cache_read_tokens;
     snapshot.cache_write_tokens = total.cache_write_tokens;
+    snapshot.reasoning_tokens = 0;
     snapshot.usage_observed = true;
     let metrics = snapshot.cache_metrics_mut();
     metrics.cache_write_1h_tokens = Some(total.cache_write_1h_tokens);
@@ -5126,6 +5130,20 @@ mod tests {
             counts_after(&[&second]),
             ([24, 4820, 276_846, 47_988, 0], Some(45_230), Some(2758))
         );
+
+        let resumed_result = |since_last_result: serde_json::Value| {
+            json!({"type": "result", "subtype": "success", "is_error": true,
+                "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0, "output_tokens": 0},
+                "modelUsage": {"claude-sonnet-5-6": {"inputTokens": 10, "outputTokens": 900,
+                    "thinkingTokens": 700, "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0}},
+                "model_usage_since_last_result": since_last_result})
+        };
+        assert_eq!(counts_after(&[&resumed_result(json!({}))]).0, [0; 5]);
+        let team_only = resumed_result(json!({"claude-sonnet-5-6": {"inputTokens": 3,
+            "outputTokens": 50, "thinkingTokens": 40}}));
+        assert_eq!(counts_after(&[&team_only]).0, [3, 50, 0, 0, 0]);
     }
 
     #[test]
