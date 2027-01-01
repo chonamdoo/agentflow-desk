@@ -41,6 +41,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -111,6 +112,7 @@ import com.agentflow.mobile.core.designsystem.components.MarkdownParser
 import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
@@ -250,6 +252,7 @@ fun RoomThreadScreen(
         params: Map<String, String>?,
     ) -> Unit = { _, _, _, _ -> },
     onDismissCommitHandoff: () -> Unit = {},
+    onEditMembers: ((Boolean) -> Unit)? = null,
     onUpdateRoom: (RoomMemberEdit) -> Unit,
     onStopRoom: () -> Unit,
     onStopBot: ((String) -> Unit)? = null,
@@ -267,16 +270,10 @@ fun RoomThreadScreen(
         hostMode != HostMode.ADOPTING
     val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
     val connectionLost = state.isConnectionLost || HomeBriefingHelpers.isConnectivityError(state.errorMessage)
-    var showEditMembersSheet by remember(state.roomId) { mutableStateOf(false) }
-    var reopenAfterRead by remember(state.roomId) { mutableStateOf<Long?>(null) }
-    val waitingForGroup = state.needsMemberRefresh || (room != null && room.turnSeq == state.conflictingTurnSeq)
-    val mayReopen = canMutate && !authExpired && !state.isAccessForbidden
-    LaunchedEffect(reopenAfterRead, state.memberReadRevision, waitingForGroup, mayReopen) {
-        val pending = reopenAfterRead ?: return@LaunchedEffect
-        if (!mayReopen || state.memberReadRevision != pending) {
-            reopenAfterRead = null
-            if (mayReopen && !waitingForGroup && room != null) showEditMembersSheet = true
-        }
+    val canEditMembers = canMutate && !authExpired && !state.isAccessForbidden
+    val currentEditMembers by rememberUpdatedState(onEditMembers)
+    DisposableEffect(state.roomId) {
+        onDispose { currentEditMembers?.invoke(false) }
     }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
@@ -476,19 +473,12 @@ fun RoomThreadScreen(
                     title = room?.name ?: "그룹 대화",
                     subtitle = null,
                     onBack = onBack,
-                    actions = if (room != null && canMutate) {
+                    actions = if (room != null && canEditMembers && onEditMembers != null) {
                         listOf(
                             NaraHeadAction(
                                 contentDescription = "멤버 편집",
                                 icon = DsIcons.EditNote,
-                                onClick = {
-                                    if (waitingForGroup) {
-                                        reopenAfterRead = state.memberReadRevision
-                                        if (!state.isLoading) onRetry()
-                                    } else {
-                                        showEditMembersSheet = true
-                                    }
-                                },
+                                onClick = { onEditMembers(true) },
                             ),
                         )
                     } else {
@@ -814,19 +804,48 @@ fun RoomThreadScreen(
         }
     }
 
-    if (showEditMembersSheet && room != null) {
-        RoomMembersEditSheet(
-            room = room,
-            installedBots = installedBots,
-            estopActive = estopActive,
-            canEdit = canMutate && !authExpired,
-            isSaving = state.isUpdating,
-            saveRevision = state.memberSaveRevision,
-            saveError = state.memberSaveError,
-            conflictingTurnSeq = state.conflictingTurnSeq,
-            onDismiss = { showEditMembersSheet = false },
-            onSave = onUpdateRoom,
-        )
+    val read = state.memberRead
+    if (read != null && room != null && read.opening.roomId == room.roomId && onEditMembers != null) {
+        key(read.request) {
+            val draft = read.source
+            val close = { onEditMembers(false) }
+            if (draft == null) {
+                NaraSheet(
+                    title = "그룹 멤버 편집",
+                    sheetId = "room-members:${room.roomId}",
+                    onDismiss = close,
+                ) {
+                    Text(
+                        if (read.failed) "멤버를 불러오지 못했어요." else "최신 멤버를 확인하고 있어요.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg2,
+                    )
+                    if (read.failed && canEditMembers) {
+                        TextAction(
+                            label = "다시 시도",
+                            onClick = { onEditMembers(true) },
+                            modifier = Modifier.align(Alignment.End).widthIn(min = NaraTouchMetrics.touchTarget),
+                        )
+                    }
+                }
+            } else {
+                RoomMembersEditSheet(
+                    room = room,
+                    draft = draft,
+                    request = read.request,
+                    installedBots = installedBots,
+                    estopActive = estopActive,
+                    canEdit = canEditMembers,
+                    isSaving = state.isUpdating,
+                    saveRevision = state.memberSaveRevision,
+                    saveError = state.memberSaveError,
+                    stale = read.changed || draft.editSource() != room.editSource() || state.needsMemberRefresh ||
+                        state.conflictingTurnSeq == draft.turnSeq,
+                    onDismiss = close,
+                    onSave = onUpdateRoom,
+                )
+            }
+        }
     }
 }
 
@@ -2060,21 +2079,23 @@ fun CreateRoomSheet(
 @Composable
 private fun RoomMembersEditSheet(
     room: RoomSummary,
+    draft: RoomSummary,
+    request: Long,
     installedBots: ImmutableList<BotSummary>,
     estopActive: Boolean,
     canEdit: Boolean,
     isSaving: Boolean,
     saveRevision: Long,
     saveError: String?,
-    conflictingTurnSeq: Int?,
+    stale: Boolean,
     onDismiss: () -> Unit,
     onSave: (RoomMemberEdit) -> Unit,
 ) {
-    val source = remember(room.roomId) { room.editSource() }
+    val source = remember(request) { draft.editSource() }
     val initialMembers = source.members
-    var roomName by remember(room.roomId) { mutableStateOf(room.name) }
+    var roomName by remember(request) { mutableStateOf(source.name) }
     var selectedMode by remember(room.roomId) {
-        mutableStateOf(CANONICAL_ROOM_MODE_OPTIONS.firstOrNull { it.first == room.mode }?.first.orEmpty())
+        mutableStateOf(CANONICAL_ROOM_MODE_OPTIONS.firstOrNull { it.first == source.mode }?.first.orEmpty())
     }
     var selectedBotIds by remember(room.roomId) { mutableStateOf(initialMembers.toSet()) }
     var submittedRevision by remember(room.roomId) { mutableStateOf<Long?>(null) }
@@ -2086,7 +2107,6 @@ private fun RoomMembersEditSheet(
     LaunchedEffect(saved) {
         if (saved) onDismiss()
     }
-    val stale = source != room.editSource() || conflictingTurnSeq == source.turnSeq
     val byId = installedBots.associateBy { it.botId }
     val eligibleIds = installedBots.filter(::isRoomEligibleBot).map { it.botId }
     val visibleIds = (initialMembers + eligibleIds + selectedBotIds).distinct()
@@ -2113,6 +2133,7 @@ private fun RoomMembersEditSheet(
             onSave(
                 RoomMemberEdit(
                     source = source,
+                    request = request,
                     name = roomName.trim().takeIf { it.isNotEmpty() && it != source.name },
                     botIds = ordered.takeIf { it != source.members },
                     mode = modeToSend?.takeIf { it != source.mode },

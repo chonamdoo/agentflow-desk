@@ -550,7 +550,8 @@ public struct RoomDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
-    @State private var editSheetDraftRoom: RoomSummary?
+    @State private var memberSheetRequest: UUID?
+    @State private var memberNoticeHeight = AgentFlowComponentSize.controlMd
     @State private var choosingMaterial = false
     @State private var scrollToEnd = ScrollToEndTracker()
     @State private var isReconnecting = false
@@ -665,10 +666,66 @@ public struct RoomDetailView: View {
     }
 
     private func presentMemberEditor() {
-        guard let currentRoom = store.state.room, currentRoom.id == roomId, canMutate else { return }
+        guard memberSheetRequest == nil, store.state.room?.id == roomId, canMutate, !requiresRepair else { return }
         guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
-        editSheetDraftRoom = currentRoom
-        if store.state.needsMemberRefresh { store.send(.refresh) }
+        readMembers()
+    }
+
+    private func readMembers() {
+        guard canMutate, !requiresRepair, store.state.room?.id == roomId else { return }
+        let request = UUID()
+        memberSheetRequest = request
+        store.send(.readMembers(roomId: roomId, request: request))
+    }
+
+    private func closeMemberEditor() {
+        guard let request = memberSheetRequest else { return }
+        memberSheetRequest = nil
+        store.send(.closeMembers(request: request))
+    }
+
+    @ViewBuilder private var memberEditor: some View {
+        let state = store.state
+        if let read = state.memberRead, read.id == memberSheetRequest {
+            if let draft = read.source {
+                EditRoomMembersSheetView(
+                    room: draft,
+                    allBots: allBots,
+                    isUpdating: state.isUpdatingMembers,
+                    errorMessage: state.memberSaveError,
+                    liveRoom: state.room,
+                    saveRevision: state.memberSaveRevision,
+                    refreshingMembers: read.changed || state.needsMemberRefresh || state.room?.id != draft.id,
+                    estopActive: estopActive,
+                    scope: requiresRepair ? nil : sessionScope
+                ) { name, botIds, mode, _ in
+                    guard canMutate, !requiresRepair else { return }
+                    store.send(.updateMembers(name: name, botIds: botIds, mode: mode, request: read.id))
+                }
+                .id(read.id)
+            } else {
+                NaraSheet(title: UserFacingCopy.editRoomMembersTitle, onClose: closeMemberEditor) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        Text(read.failed ? "멤버를 불러오지 못했어요." : "최신 멤버를 확인하고 있어요.")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if read.failed {
+                            Button(action: readMembers) {
+                                Text(NaraCopy.retryAction)
+                                    .frame(minWidth: AgentFlowComponentSize.controlLg, minHeight: AgentFlowComponentSize.controlLg)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canMutate || requiresRepair)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        memberNoticeHeight = max(height, AgentFlowComponentSize.controlMd)
+                    }
+                }
+                .presentationDetents([.height(AgentFlowLayout.phoneHeaderHeight + AgentFlowSpace.u3 + memberNoticeHeight + AgentFlowSpace.u4)])
+            }
+        }
     }
 
     public var body: some View {
@@ -1078,28 +1135,19 @@ public struct RoomDetailView: View {
             composerBar(room: room, candidates: candidates, palette: palette)
         }
         .sheet(
-            item: $editSheetDraftRoom,
+            isPresented: Binding(
+                get: { memberSheetRequest != nil },
+                set: { if !$0 { closeMemberEditor() } }
+            ),
             onDismiss: { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
-        ) { draftRoom in
-            EditRoomMembersSheetView(
-                room: draftRoom,
-                allBots: allBots,
-                isUpdating: state.isUpdatingMembers,
-                errorMessage: state.memberSaveError,
-                liveRoom: room,
-                saveRevision: state.memberSaveRevision,
-                refreshingMembers: state.needsMemberRefresh || room?.id != draftRoom.id,
-                estopActive: estopActive,
-                scope: requiresRepair ? nil : sessionScope
-            ) { nextName, nextBotIds, nextMode, _ in
-                store.send(.updateMembers(name: nextName, botIds: nextBotIds, mode: nextMode, source: draftRoom))
-            }
+        ) {
+            memberEditor
         }
         .onAppear {
             store.send(.open(roomId: roomId))
         }
         .onChange(of: store.state.roomId) { previous, current in
-            if current != roomId { editSheetDraftRoom = nil }
+            if current != roomId { closeMemberEditor() }
             if previous == roomId, current == nil {
                 store.send(.open(roomId: roomId))
             }

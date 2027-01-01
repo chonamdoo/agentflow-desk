@@ -504,6 +504,8 @@ class NaraProjectsAndBotsTest {
         )
         var stopped by mutableStateOf(false)
         var thread by mutableStateOf(RoomThreadUiState(roomId = "r1", room = room))
+        var request = 0L
+        var delayed = false
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 RoomThreadScreen(
@@ -518,7 +520,16 @@ class NaraProjectsAndBotsTest {
                     onSendMessage = {},
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
+                    onEditMembers = { open ->
+                        thread = if (open) {
+                            val started = RoomThreadReducer.startMemberRead(thread, ++request)
+                            if (delayed) started else RoomThreadReducer.finishMemberRead(started, request, thread.room)
+                        } else {
+                            thread.copy(memberRead = null)
+                        }
+                    },
                     onUpdateRoom = { edit ->
+                        assertEquals(thread.memberRead?.request, edit.request)
                         assertEquals(thread.room!!.roomId, edit.source.roomId)
                         assertEquals(thread.room!!.turnSeq, edit.source.turnSeq)
                         assertEquals(thread.room!!.members, edit.source.members)
@@ -560,6 +571,10 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithText("이름 초안").assertIsDisplayed()
         compose.onNodeWithText("편집 중 그룹 대화가 바뀌었어요").assertIsDisplayed()
         compose.runOnIdle { thread = RoomThreadReducer.loaded(thread, room) }
+        submit.assertIsNotEnabled()
+        compose.onNodeWithContentDescription("닫기").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithContentDescription("멤버 편집").performClick()
+        draft.performTextReplacement("이름 초안")
         submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle { assertTrue(thread.isUpdating) }
         val updated = room.copy(name = "다른 이름", turnSeq = 2, members = room.members + "cron-13", memberCount = 13)
@@ -577,9 +592,33 @@ class NaraProjectsAndBotsTest {
             compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
             compose.onNodeWithContentDescription("멤버 편집").performSemanticsAction(SemanticsActions.OnClick)
         }
+        delayed = true
         reopen()
-        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
-        compose.runOnIdle { thread = RoomThreadReducer.loaded(thread, updated) }
+        compose.onNodeWithText("최신 멤버를 확인하고 있어요.").assertIsDisplayed()
+        val previous = request
+        compose.runOnIdle {
+            thread = RoomThreadReducer.loaded(thread, updated)
+            thread = RoomThreadReducer.stopSucceeded(thread, room)
+        }
+        submit.assertDoesNotExist()
+        compose.runOnIdle { thread = RoomThreadReducer.finishMemberRead(thread, request, null) }
+        compose.onNodeWithText("멤버를 불러오지 못했어요.").assertIsDisplayed()
+        val retry = compose.onNode(hasText("다시 시도") and hasClickAction() and hasAnyAncestor(hasTestTag("nara-part-sheet")))
+        val retryBox = retry.assertIsEnabled().assertIsDisplayed().getUnclippedBoundsInRoot()
+        val panel = compose.onNodeWithTag("nara-part-sheet").getUnclippedBoundsInRoot()
+        assertTrue("retry $retryBox, panel $panel", retryBox.right <= panel.right && retryBox.left >= panel.left)
+        assertTrue("retry $retryBox", retryBox.right - retryBox.left >= 48.dp && retryBox.bottom - retryBox.top >= 48.dp)
+        retry.performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle {
+            assertTrue("retry $retryBox, panel $panel, request $request after $previous", request > previous)
+            thread = RoomThreadReducer.finishMemberRead(thread, previous, room)
+        }
+        submit.assertDoesNotExist()
+        compose.runOnIdle {
+            thread = RoomThreadReducer.finishMemberRead(thread, request, updated)
+            assertEquals(updated, thread.memberRead?.source)
+        }
+        delayed = false
         compose.onNodeWithText("참여 봇 선택 (13명 선택됨 · 최소 2명)").assertExists()
         compose.onNode(hasText("cron-13") and hasAnyAncestor(hasTestTag("nara-part-sheet"))).assertExists()
         draft.performTextReplacement("이름 초안")

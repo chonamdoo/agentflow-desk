@@ -569,9 +569,10 @@ class MobileParityViewModelsAndWorkingCardTest {
             ),
         )
 
+        var fetchedRoom = initialRoom
         val repo = object : TestRoomRepository {
             override suspend fun listRooms() = Result.success(listOf(initialRoom))
-            override suspend fun getRoom(roomId: String) = Result.success(initialRoom.copy(roomId = roomId))
+            override suspend fun getRoom(roomId: String) = Result.success(fetchedRoom.copy(roomId = roomId))
             override suspend fun createRoom(
                 name: String,
                 botIds: List<String>,
@@ -745,9 +746,24 @@ class MobileParityViewModelsAndWorkingCardTest {
         assertNull(vm.state.value.activeProgress)
 
         val beforeEdit = requireNotNull(vm.state.value.room)
-        vm.updateRoom(
-            RoomMemberEdit(beforeEdit.editSource(), name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c")),
-        )
+        fetchedRoom = beforeEdit
+        vm.editMembers(true)
+        runCurrent()
+        val request = requireNotNull(vm.state.value.memberRead).request
+        val edit = RoomMemberEdit(beforeEdit.editSource(), request, name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c"))
+        fetchedRoom = beforeEdit.copy(members = beforeEdit.members + "bot-other", memberCount = 3)
+        vm.updateRoom(edit)
+        runCurrent()
+        assertNull(lastUpdatedMembers)
+        assertTrue(requireNotNull(vm.state.value.memberRead).changed)
+        assertEquals(fetchedRoom.members, vm.state.value.room?.members)
+        fetchedRoom = beforeEdit
+        vm.editMembers(true)
+        runCurrent()
+        vm.updateRoom(edit)
+        runCurrent()
+        assertNull(lastUpdatedMembers)
+        vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
         runCurrent()
         assertEquals(listOf("bot-a", "bot-b", "bot-c"), lastUpdatedMembers)
         assertEquals(3, vm.state.value.room!!.members.size)

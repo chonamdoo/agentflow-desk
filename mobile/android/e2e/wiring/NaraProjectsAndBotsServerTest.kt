@@ -192,6 +192,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         onSendMessage = {},
                         onRetryDelivery = {},
                         onDiscardDelivery = {},
+                        onEditMembers = roomVm::editMembers,
                         onUpdateRoom = roomVm::updateRoom,
                         onStopRoom = {},
                         onRetry = {},
@@ -245,6 +246,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         compose.runOnIdle { screenMode = "room" }
         compose.onAllNodesWithText("영상 편집 방").assertCountEquals(1)
         compose.onNodeWithContentDescription("멤버 편집").performClick()
+        await { roomVm.state.value.memberRead?.source != null }
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
         val submitBounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val submitHeight = submitBounds.bottom - submitBounds.top
@@ -280,6 +282,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         save.assertIsNotEnabled()
         compose.onNodeWithContentDescription("닫기").performSemanticsAction(SemanticsActions.OnClick)
         compose.onNodeWithContentDescription("멤버 편집").performSemanticsAction(SemanticsActions.OnClick)
+        await { roomVm.state.value.memberRead?.source != null }
         compose.onNodeWithText("참여 봇 선택 (3명 선택됨 · 최소 2명)").assertExists()
         draft.performTextReplacement("확인 후 저장")
         save.assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
@@ -290,6 +293,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         assertEquals("확인 후 저장", result.name)
 
         compose.onNodeWithContentDescription("멤버 편집").performClick()
+        await { roomVm.state.value.memberRead?.source != null }
         draft.performTextReplacement("저장 직전 초안")
         val submitEdit = requireNotNull(save.assertIsEnabled().fetchSemanticsNode().config[SemanticsActions.OnClick].action)
         val concurrent = compose.runOnIdle {

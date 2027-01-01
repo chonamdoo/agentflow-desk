@@ -63,6 +63,8 @@ class RoomThreadViewModel @Inject constructor(
     private val botHandoffChannel = Channel<RoomBotHandoff>(Channel.BUFFERED)
     val botHandoffs: Flow<RoomBotHandoff> = botHandoffChannel.receiveAsFlow()
 
+    private var memberReadJob: Job? = null
+    private var memberRequest = 0L
     private var loadJob: Job? = null
     private var olderMessagesJob: Job? = null
     private var realtimeJob: Job? = null
@@ -73,6 +75,7 @@ class RoomThreadViewModel @Inject constructor(
 
     fun resetConnection() {
         connection++
+        memberReadJob?.cancel()
         loadJob?.cancel()
         olderMessagesJob?.cancel()
         realtimeJob?.cancel()
@@ -88,6 +91,7 @@ class RoomThreadViewModel @Inject constructor(
             mutableState.value = current.copy(room = current.room?.copy(replyProgress = null))
         }
         if (!sameRoom || current.room == null) {
+            memberReadJob?.cancel()
             olderMessagesJob?.cancel()
             val switched = RoomThreadReducer.switchRoom(current, roomId, cached)
             mutableState.value = if (sameRoom) {
@@ -607,12 +611,40 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
+    fun editMembers(open: Boolean) {
+        memberReadJob?.cancel()
+        val current = mutableState.value
+        if (!open) {
+            mutableState.value = current.copy(memberRead = null)
+            return
+        }
+        val roomId = current.roomId ?: return
+        if (current.room?.roomId != roomId || current.isAccessForbidden) return
+        val request = ++memberRequest
+        mutableState.value = RoomThreadReducer.startMemberRead(current, request)
+        memberReadJob = viewModelScope.launch {
+            val result = roomRepository.getRoom(roomId)
+            ensureActive()
+            val active = mutableState.value
+            if (active.memberRead?.request != request || active.roomId != roomId) return@launch
+            val error = result.exceptionOrNull()
+            val next = RoomThreadReducer.finishMemberRead(active, request, result.getOrNull())
+            mutableState.value = if (error is AccessForbiddenException || error is SecurityException) {
+                next.copy(isAccessForbidden = true)
+            } else {
+                next
+            }
+        }
+    }
+
     fun updateRoom(edit: RoomMemberEdit) {
         val current = mutableState.value
         val roomId = edit.source.roomId
         if (current.roomId != roomId || current.room?.roomId != roomId) return
         if (roomId in current.updatingRoomIds || current.isUpdating) return
-        if (current.needsMemberRefresh || current.room?.editSource() != edit.source || edit.source.turnSeq == current.conflictingTurnSeq) {
+        val read = current.memberRead ?: return
+        if (read.request != edit.request || read.source?.editSource() != edit.source || current.isAccessForbidden) return
+        if (read.changed || current.needsMemberRefresh || current.room?.editSource() != edit.source || edit.source.turnSeq == current.conflictingTurnSeq) {
             mutableState.value = RoomThreadReducer.updateFailed(
                 current,
                 RoomEditConflict().message.orEmpty(),
@@ -629,13 +661,26 @@ class RoomThreadViewModel @Inject constructor(
         val activeConnection = connection
         mutableState.value = RoomThreadReducer.updateStarted(current, roomId = roomId)
         viewModelScope.launch {
-            roomRepository.updateRoom(
-                roomId = roomId,
-                name = edit.name,
-                botIds = botIds,
-                mode = edit.mode,
-                turnSeq = edit.source.turnSeq,
-            )
+            val checked = if (botIds != null) roomRepository.getRoom(roomId) else null
+            if (connection != activeConnection) return@launch
+            val active = mutableState.value
+            val conflict = checked?.getOrNull()?.let {
+                it.editSource() != edit.source || active.room?.editSource() != edit.source ||
+                    active.memberRead?.request != edit.request || active.memberRead?.changed == true || active.isAccessForbidden
+            } == true
+            val failure = checked?.exceptionOrNull()
+            val result = when {
+                failure != null -> Result.failure(failure)
+                conflict -> Result.failure(RoomEditConflict())
+                else -> roomRepository.updateRoom(
+                    roomId = roomId,
+                    name = edit.name,
+                    botIds = botIds,
+                    mode = edit.mode,
+                    turnSeq = edit.source.turnSeq,
+                )
+            }
+            result
                 .onSuccess { updated ->
                     if (connection != activeConnection) return@launch
                     deliveryRevision++
@@ -648,9 +693,13 @@ class RoomThreadViewModel @Inject constructor(
                     if (connection != activeConnection) return@launch
                     val msg = formatUserFacingNetworkError(error.message ?: "그룹 대화 설정을 변경하지 못했습니다")
                     mutableState.value = RoomThreadReducer.updateFailed(
-                        state = mutableState.value,
+                        state = if (conflict && active.memberRead?.request == edit.request) {
+                            active.copy(memberRead = active.memberRead?.copy(changed = true))
+                        } else {
+                            mutableState.value
+                        },
                         message = msg,
-                        conflictingTurnSeq = edit.source.turnSeq.takeIf { error is RoomEditConflict },
+                        conflictingTurnSeq = edit.source.turnSeq.takeIf { error is RoomEditConflict && !conflict },
                         roomId = roomId,
                         isConnectionLost = mutableState.value.isConnectionLost || isOfflineError(error, msg),
                     )
@@ -698,6 +747,7 @@ class RoomThreadViewModel @Inject constructor(
             isConnectivityErrorMessage(formattedMessage)
 
     override fun onCleared() {
+        memberReadJob?.cancel()
         loadJob?.cancel()
         olderMessagesJob?.cancel()
         realtimeJob?.cancel()

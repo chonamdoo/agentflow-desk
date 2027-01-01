@@ -55,8 +55,22 @@ fun RoomSummary.editSource() = RoomEditSource(
     coordinatorBotId,
 )
 
+data class RoomMemberRead(
+    val request: Long,
+    val opening: RoomEditSource,
+    val source: RoomSummary? = null,
+    val failed: Boolean = false,
+    val changed: Boolean = false,
+) {
+    fun observe(room: RoomSummary?): RoomMemberRead {
+        if (changed || failed || room?.editSource() == (source?.editSource() ?: opening)) return this
+        return copy(changed = true)
+    }
+}
+
 data class RoomMemberEdit(
     val source: RoomEditSource,
+    val request: Long,
     val name: String? = null,
     val botIds: List<String>? = null,
     val mode: String? = null,
@@ -76,7 +90,7 @@ data class RoomThreadUiState(
     val memberSaveRevision: Long = 0,
     val memberSaveError: String? = null,
     val conflictingTurnSeq: Int? = null,
-    val memberReadRevision: Long = 0,
+    val memberRead: RoomMemberRead? = null,
     val needsMemberRefresh: Boolean = false,
     val isStopping: Boolean = false,
     val isCreating: Boolean = false,
@@ -228,7 +242,7 @@ object RoomThreadReducer {
         return state.copy(
             roomId = room.roomId,
             room = room.copy(messages = mergedMessages),
-            memberReadRevision = state.memberReadRevision + 1,
+            memberRead = state.memberRead?.observe(room),
             needsMemberRefresh = false,
             isLoading = false,
             isUpdating = room.roomId in state.updatingRoomIds,
@@ -306,7 +320,6 @@ object RoomThreadReducer {
         if (roomId != null && state.roomId != roomId) return state
         return state.copy(
             isLoading = false,
-            memberReadRevision = state.memberReadRevision + 1,
             errorMessage = message,
             isAccessForbidden = state.isAccessForbidden || isAccessForbidden,
             isConnectionLost = isConnectionLost,
@@ -614,6 +627,7 @@ object RoomThreadReducer {
         )
         return state.copy(
             room = mergedRoom,
+            memberRead = state.memberRead?.observe(mergedRoom),
             isSending = false,
             sendingAttachmentCount = 0,
             sendingRoomIds = nextSendingIds,
@@ -670,6 +684,33 @@ object RoomThreadReducer {
         )
     }
 
+    fun startMemberRead(state: RoomThreadUiState, request: Long): RoomThreadUiState {
+        val room = state.room?.takeIf { it.roomId == state.roomId } ?: return state
+        return state.copy(memberRead = RoomMemberRead(request, room.editSource()))
+    }
+
+    fun finishMemberRead(
+        state: RoomThreadUiState,
+        request: Long,
+        result: RoomSummary?,
+    ): RoomThreadUiState {
+        val read = state.memberRead ?: return state
+        val live = state.room ?: return state
+        if (read.request != request || read.source != null || read.failed ||
+            read.opening.roomId != state.roomId || live.roomId != state.roomId
+        ) return state
+        if (result == null || result.roomId != live.roomId || result.turnSeq < live.turnSeq ||
+            result.turnSeq == state.conflictingTurnSeq || state.isAccessForbidden ||
+            (read.observe(live).changed && result.editSource() != live.editSource())
+        ) return state.copy(memberRead = read.copy(failed = true))
+        val latest = if (result.editSource() == live.editSource()) state else loaded(state, result)
+        return latest.copy(
+            memberRead = read.copy(source = result, changed = false),
+            needsMemberRefresh = false,
+            conflictingTurnSeq = null,
+        )
+    }
+
     fun updateStarted(
         state: RoomThreadUiState,
         roomId: String? = state.roomId,
@@ -705,7 +746,6 @@ object RoomThreadReducer {
             current.editSource() != updatedRoom.editSource()
         val latest = current?.takeIf { ambiguous || it.turnSeq > updatedRoom.turnSeq } ?: updatedRoom
         return loaded(state.copy(updatingRoomIds = nextUpdatingIds), latest).copy(
-            memberReadRevision = state.memberReadRevision,
             needsMemberRefresh = ambiguous,
             memberSaveRevision = state.memberSaveRevision + 1,
             memberSaveError = null,
@@ -737,6 +777,7 @@ object RoomThreadReducer {
             memberSaveRevision = state.memberSaveRevision + 1,
             memberSaveError = message,
             conflictingTurnSeq = conflictingTurnSeq,
+            memberRead = if (conflictingTurnSeq == null) state.memberRead else state.memberRead?.copy(changed = true),
             updatingRoomIds = nextUpdatingIds,
             errorMessage = message,
             isConnectionLost = isConnectionLost,

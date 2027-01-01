@@ -2797,6 +2797,7 @@ fun AgentFlowAppShell(
                             roomThreadViewModel.commitOwnerCard(card, actionKind, optionId, params)
                         },
                         onDismissCommitHandoff = roomThreadViewModel::dismissCommitHandoff,
+                        onEditMembers = roomThreadViewModel::editMembers,
                         onUpdateRoom = roomThreadViewModel::updateRoom,
                         onStopRoom = { roomThreadViewModel.stopRoom() },
                         onStopBot = { botId -> roomThreadViewModel.stopRoom(botId = botId) },
