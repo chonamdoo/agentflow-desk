@@ -4,6 +4,15 @@ pub fn migrations_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")
 }
 
+pub fn open_existing_install_in_memory() -> crate::DeskDb {
+    let db = crate::DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    db.ensure_limit_resume_install_origin(
+        crate::settings::LimitResumeInstallOrigin::VerifiedExistingInstall,
+    )
+    .expect("record install origin");
+    db
+}
+
 pub fn seed_room_bots(db: &crate::DeskDb, ids: &[&str]) {
     for id in ids {
         db.create_bot(&serde_json::json!({"botId":id, "slug":id, "displayName":id}))

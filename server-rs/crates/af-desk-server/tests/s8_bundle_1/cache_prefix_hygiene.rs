@@ -192,6 +192,7 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
                 "provider": "claude",
                 "role": "pm",
                 "cwd": workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["android-clean-architecture"] },
             }),
             af_desk_db::UsageInitiatorKind::Unknown,
         )
@@ -258,7 +259,7 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
         &data_dir,
         &session,
         &session.cwd,
-        "Please do a code review and review PR diff for regressions",
+        "/skill:code-review Please do a code review and review PR diff for regressions",
     )
     .await;
 
@@ -322,7 +323,7 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
     assert!(prompt2.contains(AUTO_SKILLS_REMINDER_HEADER), "{prompt2}");
     assert!(!prompt2.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt2}");
     assert!(prompt3.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt3}");
-    assert!(prompt3.contains("code-review"), "{prompt3}");
+    assert!(prompt3.contains("code-review@sha256:"), "{prompt3}");
     assert_eq!(
         format!("{sys3}\n{prompt3}")
             .matches(AUTO_SKILLS_SECTION_HEADER)
