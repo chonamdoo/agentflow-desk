@@ -342,7 +342,7 @@ pub fn capabilities_for_provider(provider: SupportedProvider) -> ProviderRuntime
     let multi = provider.account_capabilities();
     ProviderRuntimeCapabilities {
         command_supported: true,
-        config_dir_supported: desc.config_root.is_some(),
+        config_dir_supported: desc.capabilities.config_dir_override,
         profile_dir_supported: !profile_env.is_empty() && multi.isolated_multi_profile,
         profile_dir_env: (!profile_env.is_empty()).then(|| profile_env.to_string()),
         exact_profile_dir_required: provider.requires_exact_profile_dir(),
@@ -353,7 +353,7 @@ pub fn capabilities_for_provider(provider: SupportedProvider) -> ProviderRuntime
 }
 
 pub fn config_dir_note_for_provider(provider: SupportedProvider) -> Option<String> {
-    if provider.descriptor().config_root.is_some() {
+    if provider.descriptor().capabilities.config_dir_override {
         return None;
     }
     Some("이 프로바이더는 별도 설정 폴더 지정을 지원하지 않습니다.".to_string())
@@ -367,7 +367,11 @@ pub fn args_note_for_provider(provider: SupportedProvider) -> Option<String> {
 }
 
 pub fn default_config_dir_display(desc: &ProviderDescriptor) -> Option<String> {
-    desc.config_root.map(|spec| format!("~/{}", spec.dir))
+    desc.capabilities
+        .config_dir_override
+        .then_some(desc.config_root)
+        .flatten()
+        .map(|spec| format!("~/{}", spec.dir))
 }
 
 pub fn reserved_env_vars_for_provider(provider: SupportedProvider) -> Vec<String> {

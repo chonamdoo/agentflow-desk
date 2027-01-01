@@ -1449,10 +1449,15 @@ impl AgentConfigPane {
                 return;
             }
         };
+        let content = if path.to_ascii_lowercase().ends_with(".json") {
+            "{}\n".to_string()
+        } else {
+            format!("# {path}\n\n")
+        };
         let req = WriteAgentConfigFileRequest {
             root: root.clone(),
             path: path.clone(),
-            content: format!("# {path}\n\n"),
+            content,
             project_id: self.selected_project_id.clone(),
             expected_sha256: None,
         };

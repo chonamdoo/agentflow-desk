@@ -58,6 +58,8 @@ interface ConnectionState {
   resetHostConnection: () => void;
 }
 
+export const BOT_SELECTED_PROJECT_STORAGE_KEY = "afdesk.bot-selected-project";
+
 export function draftsLocked(state: ConnectionState): boolean {
   return state.auth === "unauthorized" || state.checkingDrafts;
 }
@@ -101,24 +103,31 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
         state.viewOnly && !(socket === "open" && state.viewOnlyPeriod < state.connectionPeriod),
     })),
   setAuth: (auth) =>
-    set((state) => ({
-      auth,
-      hostOriginExpired: false,
-      ...(auth === "ok"
-        ? { accountScope: state.accountScope }
-        : {
-            draftScope: null,
-            checkingDrafts: false,
-            ...(auth === "unauthorized"
-              ? {
-                  accountScope: null,
-                  hostResources: null,
-                  hostServers: [],
-                  hostServersLoaded: false,
-                }
-              : { accountScope: state.accountScope }),
-          }),
-    })),
+    set((state) => {
+      if (auth === "unauthorized") {
+        try {
+          globalThis.sessionStorage?.removeItem(BOT_SELECTED_PROJECT_STORAGE_KEY);
+        } catch {}
+      }
+      return {
+        auth,
+        hostOriginExpired: false,
+        ...(auth === "ok"
+          ? { accountScope: state.accountScope }
+          : {
+              draftScope: null,
+              checkingDrafts: false,
+              ...(auth === "unauthorized"
+                ? {
+                    accountScope: null,
+                    hostResources: null,
+                    hostServers: [],
+                    hostServersLoaded: false,
+                  }
+                : { accountScope: state.accountScope }),
+            }),
+      };
+    }),
   setAccountScope: (accountScope) => set({ accountScope }),
   setSeq: (seq) => set({ seq }),
   setRunner: (runner, runners) => set(runners ? { runner, runners } : { runner }),
@@ -186,23 +195,28 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
         : { hostServers: state.hostServers, hostServersLoaded: state.hostServersLoaded }),
     })),
   resetHostConnection: () =>
-    set((state) => ({
-      disconnected: false,
-      hostOriginExpired: false,
-      disconnectedAt: null,
-      lastHealthyAt: null,
-      missedHeartbeats: 0,
-      hostMode: "normal",
-      hostCanResume: false,
-      headlessHost: false,
-      hostInstanceId: null,
-      hostResources: null,
-      hostServers: [],
-      hostServersLoaded: false,
-      draftScope: null,
-      checkingDrafts: false,
-      accountScope: null,
-      viewOnly: false,
-      connectionPeriod: state.connectionPeriod + 1,
-    })),
+    set((state) => {
+      try {
+        globalThis.sessionStorage?.removeItem(BOT_SELECTED_PROJECT_STORAGE_KEY);
+      } catch {}
+      return {
+        disconnected: false,
+        hostOriginExpired: false,
+        disconnectedAt: null,
+        lastHealthyAt: null,
+        missedHeartbeats: 0,
+        hostMode: "normal",
+        hostCanResume: false,
+        headlessHost: false,
+        hostInstanceId: null,
+        hostResources: null,
+        hostServers: [],
+        hostServersLoaded: false,
+        draftScope: null,
+        checkingDrafts: false,
+        accountScope: null,
+        viewOnly: false,
+        connectionPeriod: state.connectionPeriod + 1,
+      };
+    }),
 }));

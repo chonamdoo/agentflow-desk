@@ -1249,7 +1249,7 @@ async fn halt_running_role_turn(label: &str, halt: Halt) {
                         "jsonrpc": "2.0",
                         "id": 1,
                         "method": "tools/call",
-                        "params": { "name": "desk.bots.estop", "arguments": { "enabled": true } }
+                        "params": { "name": "desk_bots_estop", "arguments": { "enabled": true } }
                     })),
                 )
                 .await;
@@ -1295,7 +1295,7 @@ async fn mcp_estop(h: &Harness, enabled: bool) {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": { "name": "desk.bots.estop", "arguments": { "enabled": enabled } }
+                "params": { "name": "desk_bots_estop", "arguments": { "enabled": enabled } }
             })),
         )
         .await;

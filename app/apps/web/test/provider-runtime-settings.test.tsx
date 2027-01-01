@@ -187,9 +187,7 @@ describe("ProviderRuntimeSettings", () => {
       target: { value: "agy" },
     });
     await waitFor(() => {
-      expect((screen.getByTestId("runtime-config-dir-input") as HTMLInputElement).disabled).toBe(
-        true,
-      );
+      expect(screen.queryByTestId("runtime-config-dir-input")).toBeNull();
       expect((screen.getByTestId("runtime-args-input") as HTMLInputElement).disabled).toBe(true);
       expect((screen.getByTestId("runtime-account-dir-input") as HTMLInputElement).disabled).toBe(
         true,
