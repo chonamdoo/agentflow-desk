@@ -2,9 +2,7 @@ use af_desk_db_core::models::{
     SessionRecord, TURN_STOP_REASON_POLICY_STOP, TURN_STOP_REASON_SERVER_RESTART,
     TURN_STOP_REASON_USER_STOP,
 };
-use af_desk_db_core::{
-    DbError, estop_epoch_on_conn, has_table, now_iso, now_millis, with_write_tx,
-};
+use af_desk_db_core::{DbError, estop_epoch_on_conn, has_table, now_iso, with_write_tx};
 use af_desk_db_sessions::pm_swarm::work::{
     PmWorkTask, attempts::is_prior_work_attempt_on_conn, pm_work_task_for_session_on_conn,
 };
@@ -19,8 +17,8 @@ use crate::pm_swarm::SliceState;
 pub const MAX_STARTS: i64 = 3;
 pub const RECOVERY_TURN_KIND: &str = "resume_recovery";
 pub const GONE_CODE: &str = "restart_continue_gone";
-const START_WINDOW_MS: i64 = 5 * 60 * 1000;
 const WAITING_FOR_PERSON: &str = RestartContinueReason::WaitingForPerson.as_str();
+const START_LIMIT: &str = RestartContinueReason::StartLimit.as_str();
 const MAX_PARENT_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +120,14 @@ pub(crate) struct CutTurn {
     never_sent: bool,
 }
 
-pub(crate) fn cut_turns_on_conn(conn: &Connection) -> Result<Vec<CutTurn>, DbError> {
+pub(crate) fn cut_turns_on_conn(conn: &Connection) -> Vec<CutTurn> {
+    read_cut_turns(conn).unwrap_or_else(|err| {
+        eprintln!("the cut turns cannot continue after the restart: {err}");
+        Vec::new()
+    })
+}
+
+fn read_cut_turns(conn: &Connection) -> Result<Vec<CutTurn>, DbError> {
     if !has_table(conn, "session_restart_continues")? {
         return Ok(Vec::new());
     }
@@ -149,17 +154,45 @@ pub(crate) fn cut_turns_on_conn(conn: &Connection) -> Result<Vec<CutTurn>, DbErr
     Ok(cut)
 }
 
-pub(crate) fn reserve_cut_turns_on_tx(
-    tx: &Connection,
-    cut: &[CutTurn],
-    now: &str,
-) -> Result<(), DbError> {
-    if !has_table(tx, "session_restart_continues")? {
-        return Ok(());
-    }
+pub(crate) fn reserve_cut_turns_on_tx(tx: &Connection, cut: &[CutTurn], now: &str) {
     for turn in cut {
-        reserve_on_tx(tx, turn, now)?;
+        if let Err(err) = in_savepoint(tx, |tx| reserve_on_tx(tx, turn, now)) {
+            eprintln!(
+                "{}:{} cannot continue after the restart: {err}",
+                turn.session_id, turn.turn_id
+            );
+            if let Err(err) = in_savepoint(tx, |tx| reserve_unavailable_on_tx(tx, turn, now)) {
+                eprintln!("the reason was not saved for {}: {err}", turn.session_id);
+            }
+        }
     }
+}
+
+fn in_savepoint(
+    tx: &Connection,
+    change: impl FnOnce(&Connection) -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    tx.execute_batch("SAVEPOINT restart_continue_item")?;
+    let changed = change(tx);
+    if changed.is_err() {
+        tx.execute_batch("ROLLBACK TO SAVEPOINT restart_continue_item")?;
+    }
+    tx.execute_batch("RELEASE SAVEPOINT restart_continue_item")?;
+    changed
+}
+
+fn reserve_unavailable_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO session_restart_continues \
+         (session_id, cut_turn_id, state, reason, provider, estop_epoch, created_at) \
+         SELECT id, ?2, 'pending', ?3, provider, 0, ?4 FROM sessions WHERE id = ?1",
+        params![
+            cut.session_id,
+            cut.turn_id,
+            RestartContinueReason::Unavailable.as_str(),
+            now
+        ],
+    )?;
     Ok(())
 }
 
@@ -169,12 +202,12 @@ fn reserve_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbErro
         Err(DbError::NotFound { .. }) => return Ok(()),
         Err(err) => return Err(err),
     };
-    let earlier: Option<(i64, Option<i64>, Option<String>)> = tx
+    let earlier: Option<(i64, Option<String>)> = tx
         .query_row(
-            "SELECT starts, first_started_at, sender_device_id FROM session_restart_continues \
+            "SELECT starts, sender_device_id FROM session_restart_continues \
              WHERE session_id = ?1 AND turn_id = ?2",
             params![cut.session_id, cut.turn_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     tx.execute(
@@ -187,7 +220,7 @@ fn reserve_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbErro
     {
         return Ok(());
     }
-    let (starts, first_started_at, earlier_device) = earlier.unwrap_or_default();
+    let (starts, earlier_device) = earlier.unwrap_or_default();
     let reason = if waited_for_person_on_conn(tx, cut)? {
         Some(RestartContinueReason::WaitingForPerson)
     } else if starts >= MAX_STARTS {
@@ -198,8 +231,8 @@ fn reserve_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbErro
     tx.execute(
         "INSERT INTO session_restart_continues \
          (session_id, cut_turn_id, turn_id, state, starts, provider, account_id, \
-          sender_device_id, estop_epoch, created_at, reason, first_started_at) \
-         VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+          sender_device_id, estop_epoch, created_at, reason) \
+         VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             cut.session_id,
             cut.turn_id,
@@ -211,7 +244,6 @@ fn reserve_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbErro
             estop_epoch_on_conn(tx)?,
             now,
             reason.map(RestartContinueReason::as_str),
-            first_started_at,
         ],
     )?;
     Ok(())
@@ -299,6 +331,39 @@ fn device_removed_on_conn(conn: &Connection, session_id: &str) -> Result<bool, D
              WHERE r.session_id = ?1 AND r.sender_device_id IS NOT NULL \
                AND (d.device_id IS NULL OR d.state <> 'active' OR d.revoked_at IS NOT NULL))",
         [session_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn stop_open_turns_on_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
+    let open = conn
+        .prepare(
+            "SELECT DISTINCT session_id FROM turns \
+             WHERE status IN ('running', 'starting') AND stop_reason IS NULL",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for session_id in open {
+        let bound = match get_session_on_conn(conn, &session_id) {
+            Ok(session) => session.is_af_bound(),
+            Err(DbError::NotFound { .. }) => false,
+            Err(err) => return Err(err),
+        };
+        if !bound {
+            conn.execute(
+                "UPDATE turns SET stop_reason = ?2 WHERE session_id = ?1 \
+                 AND status IN ('running', 'starting') AND stop_reason IS NULL",
+                params![session_id, TURN_STOP_REASON_POLICY_STOP],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn is_project_stopped_on_conn(conn: &Connection, session: &SessionRecord) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND kill_switch <> 0)",
+        [&session.project_id],
         |r| r.get(0),
     )?)
 }
@@ -467,7 +532,9 @@ fn check_on_conn(
         return Ok(Gone);
     };
     let session = get_session_on_conn(conn, session_id)?;
-    if crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)? {
+    if crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)?
+        || is_project_stopped_on_conn(conn, &session)?
+    {
         return Ok(Refused(RestartContinueReason::Stopped));
     }
     let cut: Option<(String, String, Option<String>)> = conn
@@ -507,7 +574,8 @@ fn check_on_conn(
     }
     match reason.as_deref() {
         Some(WAITING_FOR_PERSON) => return Ok(Refused(RestartContinueReason::WaitingForPerson)),
-        Some(_) => return Ok(Refused(RestartContinueReason::StartLimit)),
+        Some(START_LIMIT) => return Ok(Refused(RestartContinueReason::StartLimit)),
+        Some(_) => return Ok(Refused(RestartContinueReason::Unavailable)),
         None => {}
     }
     if session.provider != provider || session.account_id != account_id {
@@ -539,18 +607,9 @@ pub(crate) fn claim_on_tx(
     }
     Ok(tx.query_row(
         "UPDATE session_restart_continues \
-         SET state = 'started', turn_id = COALESCE(turn_id, ?3), \
-             starts = CASE WHEN first_started_at > ?4 - ?5 THEN starts + 1 ELSE 1 END, \
-             first_started_at = \
-                 CASE WHEN first_started_at > ?4 - ?5 THEN first_started_at ELSE ?4 END \
+         SET state = 'started', turn_id = COALESCE(turn_id, ?3), starts = starts + 1 \
          WHERE session_id = ?1 AND cut_turn_id = ?2 AND state = 'pending' RETURNING turn_id",
-        params![
-            session_id,
-            cut_turn_id,
-            new_turn_id,
-            now_millis(),
-            START_WINDOW_MS
-        ],
+        params![session_id, cut_turn_id, new_turn_id],
         |r| r.get(0),
     )?)
 }

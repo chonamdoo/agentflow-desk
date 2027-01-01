@@ -2638,9 +2638,17 @@ impl ModelDiscoverer for ClaudeAdapter {
 }
 
 pub(crate) fn is_claude_terminal_record(value: &Value) -> bool {
-    matches!(value["type"].as_str(), Some("result" | "error"))
-        || (value.get("type").is_none()
-            && (value["result"].is_string() || json_object_has_error_signal(value)))
+    !is_empty_result_on_resume(value)
+        && (matches!(value["type"].as_str(), Some("result" | "error"))
+            || (value.get("type").is_none()
+                && (value["result"].is_string() || json_object_has_error_signal(value))))
+}
+
+fn is_empty_result_on_resume(value: &Value) -> bool {
+    value["type"] == "result"
+        && value["num_turns"] == 0
+        && value["origin"]["kind"] == "task-notification"
+        && !json_object_has_error_signal(value)
 }
 
 impl QuotaProbe for ClaudeAdapter {
@@ -3182,6 +3190,9 @@ fn session_cost_total_from_init(init: &Value) -> Option<SessionCostTotal> {
 }
 
 pub fn ingest_claude_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: &mut bool) {
+    if is_empty_result_on_resume(val) {
+        return;
+    }
     if val.get("type").and_then(Value::as_str) == Some("system") && snapshot.model.is_none() {
         snapshot.model = non_empty_trimmed(val.get("model"));
     }
@@ -5038,6 +5049,24 @@ mod tests {
         assert_eq!(snapshot.cache_read_tokens, 800);
         assert_eq!(snapshot.cache_write_tokens, 100);
         assert_eq!(snapshot.api_request_count(), Some(1));
+    }
+
+    #[test]
+    fn the_empty_result_sent_on_resume_is_not_the_answer_of_the_turn() {
+        let empty = json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": "",
+            "num_turns": 0, "origin": {"kind": "task-notification"}, "session_id": "s1",
+            "usage": {"input_tokens": 0, "output_tokens": 0}, "total_cost_usd": 0
+        });
+        let mut snapshot = crate::cli_turn_types::CliUsageSnapshot::default();
+        let mut saw_result = false;
+        super::ingest_claude_value(&empty, &mut snapshot, &mut saw_result);
+        assert!(!saw_result);
+        assert!(!super::is_claude_terminal_record(&empty));
+
+        let mut answer = empty;
+        answer["num_turns"] = json!(1);
+        assert!(super::is_claude_terminal_record(&answer));
     }
 
     #[test]

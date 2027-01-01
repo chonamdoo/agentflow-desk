@@ -871,6 +871,7 @@ pub(crate) fn end_limit_resume_on_conn(
 }
 
 pub(crate) fn stop_limit_resumes_on_estop_on_conn(conn: &Connection) -> Result<(), DbError> {
+    crate::restart_continue::stop_open_turns_on_estop_on_conn(conn)?;
     let scheduled = conn
         .prepare(
             "SELECT session_id FROM session_limit_resumes WHERE resume_at IS NOT NULL \
@@ -2256,6 +2257,25 @@ mod tests {
             assert_eq!(next.material, delivery.material, "{started}");
             assert_eq!(next.started(), started);
         }
+    }
+
+    #[test]
+    fn an_emergency_stop_is_saved_on_running_turns_with_the_stop_itself() {
+        let fx = Fixture::new();
+        let sid = fx.chat("acme-local");
+        let (_, turn_id) = fx.send(&sid);
+        fx.db.set_estop_with_expired_approvals(true).expect("estop");
+        let stop_reason: Option<String> = fx
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT stop_reason FROM turns WHERE id = ?1",
+                    [&turn_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("running turn");
+        assert_eq!(stop_reason.as_deref(), Some("policy_stop"));
     }
 
     #[test]

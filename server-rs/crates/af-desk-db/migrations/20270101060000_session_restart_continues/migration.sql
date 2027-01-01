@@ -18,7 +18,6 @@ CREATE TABLE session_restart_continues (
         )
     ),
     starts INTEGER NOT NULL DEFAULT 0 CHECK (starts >= 0),
-    first_started_at INTEGER,
     provider TEXT NOT NULL,
     account_id TEXT,
     sender_device_id TEXT,

@@ -57,6 +57,14 @@ fn write_fake_cli(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake cli");
 }
 
+fn finish_seeded_turns(db: &DeskDb) {
+    db.with_conn(|conn| {
+        conn.execute("UPDATE turns SET status = 'completed'", [])?;
+        Ok(())
+    })
+    .expect("finish seeded turns");
+}
+
 fn set_conversation_quote_enabled(data_dir: &Path, enabled: bool) {
     let path = data_dir.join("settings.json");
     let mut settings = fs::read_to_string(&path)
@@ -2661,6 +2669,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
                 TurnOrigin::Owner,
             )
             .expect("seed alias");
+        finish_seeded_turns(&db);
         (
             a["itemId"].as_str().expect("a").to_string(),
             b["itemId"].as_str().expect("b").to_string(),
@@ -3769,6 +3778,7 @@ async fn cr1_issue_1506_mobile_allowed_project_ids_scope_and_pre_validation_audi
                 TurnOrigin::Owner,
             )
             .expect("tb");
+        finish_seeded_turns(&db);
         (
             pa.id,
             pb.id,

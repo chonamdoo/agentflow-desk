@@ -347,7 +347,18 @@ impl DeskDb {
             .thread_id
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.contains('\0'));
+        let item_id = turn_notice_item_id(sid, tid, code);
         self.with_conn(|conn| {
+            let recorded = |conn: &Connection| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1 AND id = ?2)",
+                    params![sid, item_id],
+                    |row| row.get::<_, bool>(0),
+                )
+            };
+            if recorded(conn)? {
+                return Ok(TurnNoticeRegistration { inserted: false });
+            }
             with_write_tx(conn, |tx| {
                 let root_thread_id: Option<String> = tx
                     .query_row(
@@ -383,15 +394,7 @@ impl DeskDb {
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or_else(|| sid.to_string());
-                let item_id = turn_notice_item_id(sid, tid, code);
-                let exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                        params![sid, item_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if exists.is_some() {
+                if recorded(tx)? {
                     return Ok(TurnNoticeRegistration { inserted: false });
                 }
                 let now = now_iso();

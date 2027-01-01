@@ -4642,6 +4642,30 @@ async fn chats_cut_before_the_update_wait_for_a_person() {
 }
 
 #[tokio::test]
+async fn a_chat_that_cannot_go_on_waits_and_the_server_still_starts() {
+    for change in [
+        "UPDATE projects SET kill_switch = 1;",
+        "CREATE TRIGGER broken_reserve BEFORE INSERT ON session_restart_continues
+         BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+        "CREATE TRIGGER broken_start BEFORE UPDATE ON session_restart_continues
+         BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+    ] {
+        let mut chat = CutChat::start_continuing().await;
+        let (pid, _) = chat.hung_call().await;
+        chat.end_server();
+        chat.end_hung_call(&pid);
+        af_desk_db::rusqlite::Connection::open(chat.root.join("data/agentflow.db"))
+            .and_then(|db| db.execute_batch(change))
+            .expect("change the stored state");
+        chat.server = CutChat::boot(&chat.root, false).await;
+
+        chat.stays_at(1).await;
+        assert_eq!(chat.listed().await, 1, "{change}");
+        chat.finish();
+    }
+}
+
+#[tokio::test]
 async fn a_cut_turn_goes_on_once_when_the_server_ends_before_its_cli_starts() {
     let mut chat = CutChat::start_continuing().await;
     let (pid, _) = chat.hung_call().await;

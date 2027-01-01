@@ -37,6 +37,12 @@ pub const RESUME_PROMPT: &str =
     "Previous turn stopped (usage limit reached); continue where you left off.";
 const START_GAP: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(60);
+const OLD_RUN_WAITS: [Duration; 4] = [
+    START_GAP,
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    MAX_WAIT,
+];
 
 #[derive(Clone)]
 pub struct LimitResumeRuntime {
@@ -59,6 +65,7 @@ pub enum RestartStep {
     Settled,
     HandedOver(String, String),
     Later(String, String),
+    OldRunEnding(String, String),
 }
 
 pub type RestartStepFuture<'a> = Pin<Box<dyn Future<Output = RestartStep> + Send + 'a>>;
@@ -125,6 +132,7 @@ pub fn spawn_limit_resume_loop(
 #[derive(Default)]
 pub struct LimitResumeQueue {
     waiting_for_slot: HashMap<(String, String), Instant>,
+    old_run_checks: HashMap<(String, String), usize>,
     restart_line: Option<Arc<dyn RestartLine>>,
 }
 
@@ -140,7 +148,11 @@ impl LimitResumeQueue {
             .fold(MAX_WAIT, Duration::min);
         if let Some(line) = self.restart_line.clone() {
             match line.continue_next(runtime, skipped.clone()).await {
-                RestartStep::Nothing => {}
+                RestartStep::Nothing => {
+                    if skipped.is_empty() {
+                        self.old_run_checks.clear();
+                    }
+                }
                 RestartStep::Started => {
                     return Pause {
                         wait: gap_or(runtime, START_GAP),
@@ -163,6 +175,15 @@ impl LimitResumeQueue {
                         (session_id, turn_id),
                         Instant::now() + gap_or(runtime, MAX_WAIT),
                     );
+                    return Pause::at_most(Duration::ZERO);
+                }
+                RestartStep::OldRunEnding(session_id, turn_id) => {
+                    let cut = (session_id, turn_id);
+                    let checks = self.old_run_checks.entry(cut.clone()).or_default();
+                    let wait = OLD_RUN_WAITS[(*checks).min(OLD_RUN_WAITS.len() - 1)];
+                    *checks += 1;
+                    self.waiting_for_slot
+                        .insert(cut, Instant::now() + gap_or(runtime, wait));
                     return Pause::at_most(Duration::ZERO);
                 }
             }

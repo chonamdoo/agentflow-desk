@@ -64,6 +64,13 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
     let session_guard = session_lock.lock().await;
     let host_mode = runtime.state.current_host_mode();
     let later = || RestartStep::Later(cut.session_id.clone(), cut.cut_turn_id.clone());
+    let settle = |closed: Result<bool, DbError>| {
+        if closed.is_ok() {
+            RestartStep::Settled
+        } else {
+            later()
+        }
+    };
     if host_mode != HostMode::Normal {
         return later();
     }
@@ -97,11 +104,14 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
                     None,
                 )
                 .await;
+                return RestartStep::OldRunEnding(cut.session_id, cut.cut_turn_id);
             }
             return later();
         }
         Verdict::Refused(reason) => {
-            let drains = close(runtime, &cut, reason).await;
+            let Ok(drains) = close(runtime, &cut, reason).await else {
+                return later();
+            };
             drop(session_guard);
             drop(policy_guard);
             if drains {
@@ -114,8 +124,7 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
         Ok(WorkPlace::Chat) => None,
         Ok(WorkPlace::Admitted(slot)) => Some(slot),
         Ok(WorkPlace::Stopped) => {
-            close(runtime, &cut, RestartContinueReason::Stopped).await;
-            return RestartStep::Settled;
+            return settle(close(runtime, &cut, RestartContinueReason::Stopped).await);
         }
         Ok(WorkPlace::Full) | Err(_) => return later(),
     };
@@ -149,12 +158,10 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
             return later();
         }
         Err(DbError::Forbidden { .. }) => {
-            close(runtime, &cut, RestartContinueReason::PolicyDenied).await;
-            return RestartStep::Settled;
+            return settle(close(runtime, &cut, RestartContinueReason::PolicyDenied).await);
         }
         Err(DbError::Conflict { .. } | DbError::NotFound { .. } | DbError::InvalidInput { .. }) => {
-            close(runtime, &cut, RestartContinueReason::Unavailable).await;
-            return RestartStep::Settled;
+            return settle(close(runtime, &cut, RestartContinueReason::Unavailable).await);
         }
         Err(_) => return later(),
     };
@@ -251,13 +258,13 @@ async fn close(
     runtime: &LimitResumeRuntime,
     cut: &RestartContinue,
     reason: RestartContinueReason,
-) -> bool {
+) -> Result<bool, DbError> {
     let session_id = cut.session_id.clone();
     let drains = run_db(&runtime.db, move |db| {
         db.close_restart_continue(&session_id, reason)
     })
     .await
-    .unwrap_or(false);
+    .inspect_err(|err| eprintln!("{} was not closed: {err}", cut.session_id))?;
     if let Some(message) = why_not_continued(reason) {
         notice(
             runtime,
@@ -270,7 +277,7 @@ async fn close(
         .await;
     }
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
-    drains
+    Ok(drains)
 }
 
 const fn why_not_continued(reason: RestartContinueReason) -> Option<&'static str> {
@@ -320,10 +327,13 @@ async fn notice(
         })
     })
     .await;
-    if let Err(err) = recorded {
-        eprintln!("restart continue notice failed for {session_id}:{turn_id}: {err}");
+    match recorded {
+        Ok(notice) if !notice.inserted => {}
+        Ok(_) => sync_db_events_and_notify(&runtime.db, &runtime.realtime).await,
+        Err(err) => {
+            eprintln!("restart continue notice failed for {session_id}:{turn_id}: {err}");
+        }
     }
-    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
 }
 
 pub fn line() -> Arc<dyn RestartLine> {

@@ -2498,7 +2498,7 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
     };
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let now = now_iso();
-    let cut_turns = crate::restart_continue::cut_turns_on_conn(&tx)?;
+    let cut_turns = crate::restart_continue::cut_turns_on_conn(&tx);
     let turns_changed =
         if has_stop_reason {
             tx.execute(
@@ -2562,7 +2562,7 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
         )?
     };
     finalize_aborted_subagents_on_conn(&tx, None, &now)?;
-    crate::restart_continue::reserve_cut_turns_on_tx(&tx, &cut_turns, &now)?;
+    crate::restart_continue::reserve_cut_turns_on_tx(&tx, &cut_turns, &now);
     tx.commit()?;
     Ok(turns_changed + sessions_changed)
 }
