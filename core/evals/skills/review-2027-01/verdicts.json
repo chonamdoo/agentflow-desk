@@ -1275,86 +1275,6 @@
   "reason": "계층과 의존 방향 설명은 모델이 아는 내용이다. 이 저장소가 고른 예외와 역할 이름만 남긴다."
  },
  {
-  "skill": "code-review",
-  "repo": "core",
-  "version": null,
-  "verdict": "줄임",
-  "evidence": [
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 87,
-    "quote": "- `## Coverage` — pinned SHAs, `total_files`, `reviewed_files`, `skipped_files` (with reasons)."
-   },
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 17,
-    "quote": "build a complete `(path, status)` file list"
-   },
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 72,
-    "quote": "Never stop reviewing after finding the first critical bug; finish the entire file ledger."
-   },
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 90,
-    "quote": "- `## Behavior Impact` — caller-visible contract, API, schema, or workflow changes (including deletions)."
-   }
-  ],
-  "unique": "Desk에 없는 것: 전체 파일 장부, `## Coverage` 집계, 첫 결함에서 멈추지 않기, `## Behavior Impact` 분리, 파일별 위험 점검표.",
-  "generic_share": "73% (SKILL.md 본문 바이트 기준)",
-  "keep_lines": [
-   "17",
-   "34",
-   "45",
-   "53",
-   "72",
-   "76-81",
-   "87-91"
-  ],
-  "target": "코어",
-  "refs": [
-   "assets/playbooks/android-agent.yaml:10",
-   "assets/playbooks/android-agent.yaml:16",
-   "assets/playbooks/backend-agent.yaml:7",
-   "assets/playbooks/backend-agent.yaml:13",
-   "assets/playbooks/base-engineering.yaml:6",
-   "assets/playbooks/base-engineering.yaml:20",
-   "assets/playbooks/flutter-agent.yaml:7",
-   "assets/playbooks/flutter-agent.yaml:12",
-   "assets/playbooks/generic-bootstrap.yaml:6",
-   "assets/playbooks/generic-bootstrap.yaml:12",
-   "assets/playbooks/ios-agent.yaml:8",
-   "assets/playbooks/ios-agent.yaml:13",
-   "assets/playbooks/review-agent.yaml:5",
-   "assets/playbooks/review-agent.yaml:13",
-   "assets/playbooks/rn-agent.yaml:7",
-   "assets/playbooks/rn-agent.yaml:12",
-   "assets/playbooks/web-agent.yaml:7",
-   "assets/playbooks/web-agent.yaml:12",
-   "assets/skills/UPSTREAM.md:18",
-   "assets/skills/tdd/SKILL.md:38",
-   "crates/af-cli/src/playbook.rs:247",
-   "crates/af-cli/src/playbook.rs:302",
-   "crates/af-cli/src/playbook.rs:303",
-   "crates/af-cli/src/playbook.rs:318",
-   "crates/af-cli/src/playbook.rs:319",
-   "crates/af-cli/tests/core_kit_skills.rs:17",
-   "crates/af-cli/tests/core_kit_skills.rs:37",
-   "crates/af-cli/tests/core_kit_skills.rs:294"
-  ],
-  "problems": [
-   "55행은 안전과 무관한 린트 억제를 허용한다. Desk ADR-0001과 coding-and-review-principles 50행은 모든 억제를 금지한다.",
-   "심각도 이름이 네 가지로 갈린다: 이 스킬 `critical/high/medium`, assets/schemas/review-verdict.schema.json `blocker/major/minor/nit`, assets/templates/_shared/review/correctness.md `must-fix/should-fix/note`, Desk 스킬 `blocking/advisory/unverified`.",
-   "53행의 ADR-0001은 키트를 설치한 사용자 저장소에 없다."
-  ],
-  "reason": "파일 장부와 보고 형식만 이 저장소의 선택이다. 두 축 리뷰, git diff 사용법, Fowler 목록은 일반 지식이다."
- },
- {
   "skill": "diagnosing-bugs",
   "repo": "core",
   "version": null,
@@ -1591,95 +1511,6 @@
    "Desk의 다른 스킬 10여 개가 이 스킬을 먼저 읽으라고 하므로 줄일 때 남긴 절 이름을 유지해야 한다."
   ],
   "reason": "근거는 코어와 같고 확인 표식 35줄은 쓰이지 않는다. 고른 규칙과 플랫폼 스킬 이름표만 남긴다."
- },
- {
-  "skill": "code-review",
-  "repo": "desk",
-  "version": "1.2.0",
-  "verdict": "줄임",
-  "evidence": [
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 56,
-    "quote": "- **Low-value tests (`blocking`)**: Reject constant/token mirrors, mock-echo checks, source-grep tests suited for linters, and standalone per-issue files."
-   },
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 64,
-    "quote": "> Perform the assigned axis directly against the supplied snapshot. Do not invoke code-review again or delegate to additional agents."
-   },
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 77,
-    "quote": "- **Verdict**: one line with per-axis counts (`blocking`/`advisory`/`unverified`)"
-   },
-   {
-    "code": "E3",
-    "ref": "#4839",
-    "line": 56,
-    "why": "CSS 클래스만 보거나 Mock 응답을 되풀이하는 시험이 기존 검사에서 0건으로 통과한 사례를 기록한 이슈다. 커밋 e59ee06344(#4847)가 병합 차단을 보완했다."
-   }
-  ],
-  "unique": "코어에 없는 것: 54-57행 시험 규율, 63-64행 재호출 금지 문장, 71-77행 `blocking/advisory/unverified` 구분과 증거 확인.",
-  "generic_share": "62% (SKILL.md 본문 바이트 기준)",
-  "keep_lines": [
-   "12",
-   "37",
-   "55-57",
-   "61",
-   "64",
-   "71-77"
-  ],
-  "target": "코어",
-  "refs": [
-   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:49",
-   "docs/handoff/skills-over-mcp-77-migration.md:29",
-   "server-rs/crates/af-desk-server/src/session_runner.rs:4598",
-   "server-rs/crates/af-desk-server/src/session_runner.rs:22491",
-   "server-rs/crates/af-desk-server/src/session_runner.rs:22492",
-   "server-rs/crates/af-desk-server/src/session_runner.rs:22506",
-   "server-rs/crates/af-desk-server/src/session_runner.rs:22527",
-   "server-rs/crates/af-desk-server/tests/s8_bundle_1/cache_prefix_hygiene.rs:325",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:517",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:538",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1512",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1519",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1532",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1537",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2834",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2862",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2866",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4064",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4390",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4409",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4412",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4444",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4445",
-   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4448",
-   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:23",
-   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:277",
-   "server-rs/crates/af-skill-bundle/src/verify.rs:1279",
-   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:195",
-   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:248",
-   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1900",
-   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:70",
-   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:130",
-   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:178",
-   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:209",
-   "server-rs/crates/af-skills-mcp/publish.config.json:18",
-   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:98",
-   "tools/outer-loop/README.md:61",
-   "tools/skill-eval-loop/cases/worker-skills-inputs.json:5",
-   "tools/skill-eval-loop/qa-behavior.test.mjs:763"
-  ],
-  "problems": [
-   "심각도 이름이 저장소 REVIEW.md의 `blocking/major/minor/pre_existing`과 다르다.",
-   "12행이 coding-and-review-principles를 읽으라고 하므로 두 스킬을 함께 옮겨야 한다."
-  ],
-  "reason": "시험 규율과 보고 구분에 근거가 있다. 나머지 절반 이상은 일반 리뷰 절차와 Fowler 목록이다. 코어의 파일 장부와 합쳐 한 본문으로 줄인다."
  },
  {
   "skill": "diagnosing-bugs",
@@ -2967,6 +2798,86 @@
   "reason": "고유한 것은 시험 정책 몇 줄뿐이고 코딩 작업마다 함께 적용되는 스킬에 이미 있다. 없애려면 verify.rs:1286의 `any` 검사 연결을 먼저 옮겨야 한다."
  },
  {
+  "skill": "code-review",
+  "repo": "core",
+  "version": null,
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 87,
+    "quote": "- `## Coverage` — pinned SHAs, `total_files`, `reviewed_files`, `skipped_files` (with reasons)."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 17,
+    "quote": "build a complete `(path, status)` file list"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 72,
+    "quote": "Never stop reviewing after finding the first critical bug; finish the entire file ledger."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 90,
+    "quote": "- `## Behavior Impact` — caller-visible contract, API, schema, or workflow changes (including deletions)."
+   }
+  ],
+  "unique": "Desk에 없는 것: 전체 파일 장부, `## Coverage` 집계, 첫 결함에서 멈추지 않기, `## Behavior Impact` 분리, 파일별 위험 점검표.",
+  "generic_share": "73% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "17",
+   "34",
+   "45",
+   "53",
+   "72",
+   "76-81",
+   "87-91"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/android-agent.yaml:10",
+   "assets/playbooks/android-agent.yaml:16",
+   "assets/playbooks/backend-agent.yaml:7",
+   "assets/playbooks/backend-agent.yaml:13",
+   "assets/playbooks/base-engineering.yaml:6",
+   "assets/playbooks/base-engineering.yaml:20",
+   "assets/playbooks/flutter-agent.yaml:7",
+   "assets/playbooks/flutter-agent.yaml:12",
+   "assets/playbooks/generic-bootstrap.yaml:6",
+   "assets/playbooks/generic-bootstrap.yaml:12",
+   "assets/playbooks/ios-agent.yaml:8",
+   "assets/playbooks/ios-agent.yaml:13",
+   "assets/playbooks/review-agent.yaml:5",
+   "assets/playbooks/review-agent.yaml:13",
+   "assets/playbooks/rn-agent.yaml:7",
+   "assets/playbooks/rn-agent.yaml:12",
+   "assets/playbooks/web-agent.yaml:7",
+   "assets/playbooks/web-agent.yaml:12",
+   "assets/skills/UPSTREAM.md:18",
+   "assets/skills/tdd/SKILL.md:38",
+   "crates/af-cli/src/playbook.rs:247",
+   "crates/af-cli/src/playbook.rs:302",
+   "crates/af-cli/src/playbook.rs:303",
+   "crates/af-cli/src/playbook.rs:318",
+   "crates/af-cli/src/playbook.rs:319",
+   "crates/af-cli/tests/core_kit_skills.rs:17",
+   "crates/af-cli/tests/core_kit_skills.rs:37",
+   "crates/af-cli/tests/core_kit_skills.rs:294"
+  ],
+  "problems": [
+   "55행은 안전과 무관한 린트 억제를 허용한다. Desk ADR-0001과 coding-and-review-principles 50행은 모든 억제를 금지한다.",
+   "심각도 이름이 네 가지로 갈린다: 이 스킬 `critical/high/medium`, assets/schemas/review-verdict.schema.json `blocker/major/minor/nit`, assets/templates/_shared/review/correctness.md `must-fix/should-fix/note`, Desk 스킬 `blocking/advisory/unverified`.",
+   "53행의 ADR-0001은 키트를 설치한 사용자 저장소에 없다."
+  ],
+  "reason": "합친 판이 가장 많이 찾았지만 미리 정한 기준을 모두 만족하지 못했다(RESULTS.md). 새 사례로 확인한 뒤 정한다."
+ },
+ {
   "skill": "codebase-design",
   "repo": "core",
   "version": null,
@@ -3010,69 +2921,6 @@
    "원본은 mattpocock/skills이며 assets/skills/UPSTREAM.md:19에 적혀 있다."
   ],
   "reason": "일반 지식인지 팀이 고른 용어인지 본문만으로 확정할 수 없다. 확인법: 같은 모듈 설계 과제를 스킬 없이와 있이 각각 실행해 용어와 설계안이 달라지는지 비교한다. 이 작업에서는 모델 호출이 금지라 하지 않았다."
- },
- {
-  "skill": "grilling",
-  "repo": "core",
-  "version": null,
-  "verdict": "보류",
-  "evidence": [
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 17,
-    "quote": "→ <your recommended answer>"
-   },
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 10,
-    "quote": "Ask the whole frontier in one round: number each question and give your recommended answer."
-   }
-  ],
-  "unique": "라운드 형식과 권장 답 표기. 코드가 이 형식을 읽지는 않는다.",
-  "generic_share": "미확정. keep_lines가 모두 고유하다고 쳐도 19% 이상",
-  "keep_lines": [
-   "10",
-   "15-17",
-   "26-30"
-  ],
-  "target": "코어",
-  "refs": [
-   "assets/playbooks/base-engineering.yaml:10",
-   "assets/playbooks/base-engineering.yaml:18",
-   "assets/playbooks/doc-agent.yaml:5",
-   "assets/playbooks/doc-agent.yaml:10",
-   "assets/playbooks/general-assistant.yaml:6",
-   "assets/playbooks/general-assistant.yaml:11",
-   "assets/skills/UPSTREAM.md:22",
-   "assets/skills/ideation-partner/SKILL.md:32",
-   "assets/skills/to-prd/SKILL.md:3",
-   "assets/skills/to-prd/SKILL.md:13",
-   "assets/skills/to-prd/SKILL.md:16",
-   "assets/skills/to-prd/SKILL.md:26",
-   "crates/af-cli/src/skillset.rs:1974",
-   "crates/af-cli/src/skillset.rs:1984",
-   "crates/af-cli/src/skillset.rs:1987",
-   "crates/af-cli/src/skillset.rs:2004",
-   "crates/af-cli/src/skillset.rs:2023",
-   "crates/af-cli/src/skillset.rs:2036",
-   "crates/af-cli/src/skillset.rs:2083",
-   "crates/af-cli/src/skillset.rs:2086",
-   "crates/af-cli/src/skillset.rs:2099",
-   "crates/af-cli/src/skillset.rs:2131",
-   "crates/af-cli/tests/core_kit_skills.rs:23",
-   "crates/af-cli/tests/core_kit_skills.rs:294",
-   "docs/design/agent-flow-v2-design.md:674",
-   "docs/design/agent-flow-v2-design.md:845",
-   "docs/design/agent-flow-v2-design.md:1363",
-   "tests/test_skill_user.py:31",
-   "tests/test_skills.py:227"
-  ],
-  "problems": [
-   "agent-flow 53행은 질문을 최대 3라운드, 라운드당 5개로 제한한다. 이 스킬에는 상한이 없어 함께 쓰면 충돌한다. 상한을 정한 기록은 docs/design/agent-flow-v2-design.md:1363이다."
-  ],
-  "reason": "질문 형식이 소유자의 선택인지 일반 인터뷰 기법인지 본문만으로 확정할 수 없다. 확인법: 같은 모호한 요청을 스킬 없이와 있이 각각 실행해 질문 수, 권장 답 유무, 조회 가능한 사실을 묻는 횟수를 비교한다. 소유자에게 상한 적용 여부도 묻는다."
  },
  {
   "skill": "android-sdui-architecture",
@@ -3121,6 +2969,95 @@
    "references/sdui-review-checklist.md 3-4줄이 가리키는 `templates/_shared/review/sdui.md`는 Desk와 현재 코어에 없고 v1 사본에만 있다"
   ],
   "reason": "고유 계약은 분명하지만 이 계약을 쓰는 제품이 지금 있는지 확인할 수 없다. 확인 방법: 소유자에게 이 계약(PART 1~11)을 쓰는 앱 저장소가 있는지 묻고, 있으면 그 저장소에서 `REFRESH_SECTIONS`를 검색한다. 있으면 적은 줄만 남겨 줄이고, 없으면 제거한다."
+ },
+ {
+  "skill": "code-review",
+  "repo": "desk",
+  "version": "1.2.0",
+  "verdict": "보류",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 56,
+    "quote": "- **Low-value tests (`blocking`)**: Reject constant/token mirrors, mock-echo checks, source-grep tests suited for linters, and standalone per-issue files."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 64,
+    "quote": "> Perform the assigned axis directly against the supplied snapshot. Do not invoke code-review again or delegate to additional agents."
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 77,
+    "quote": "- **Verdict**: one line with per-axis counts (`blocking`/`advisory`/`unverified`)"
+   },
+   {
+    "code": "E3",
+    "ref": "#4839",
+    "line": 56,
+    "why": "CSS 클래스만 보거나 Mock 응답을 되풀이하는 시험이 기존 검사에서 0건으로 통과한 사례를 기록한 이슈다. 커밋 e59ee06344(#4847)가 병합 차단을 보완했다."
+   }
+  ],
+  "unique": "코어에 없는 것: 54-57행 시험 규율, 63-64행 재호출 금지 문장, 71-77행 `blocking/advisory/unverified` 구분과 증거 확인.",
+  "generic_share": "62% (SKILL.md 본문 바이트 기준)",
+  "keep_lines": [
+   "12",
+   "37",
+   "55-57",
+   "61",
+   "64",
+   "71-77"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/adr/0002-deletable-harness-working-bots-and-rust-core.md:49",
+   "docs/handoff/skills-over-mcp-77-migration.md:29",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:4598",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22491",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22492",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22506",
+   "server-rs/crates/af-desk-server/src/session_runner.rs:22527",
+   "server-rs/crates/af-desk-server/tests/s8_bundle_1/cache_prefix_hygiene.rs:325",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:517",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:538",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1512",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1519",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1532",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:1537",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2834",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2862",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:2866",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4064",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4390",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4409",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4412",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4444",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4445",
+   "server-rs/crates/af-desk-server/tests/skills_auto_loader_e2e.rs:4448",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:23",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:277",
+   "server-rs/crates/af-skill-bundle/src/verify.rs:1279",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:195",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:248",
+   "server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs:1900",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:70",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:130",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:178",
+   "server-rs/crates/af-skill-bundle/tests/publish_gate.rs:209",
+   "server-rs/crates/af-skills-mcp/publish.config.json:18",
+   "server-rs/crates/af-skills-mcp/tests/auto_search_and_verify.rs:98",
+   "tools/outer-loop/README.md:61",
+   "tools/skill-eval-loop/cases/worker-skills-inputs.json:5",
+   "tools/skill-eval-loop/qa-behavior.test.mjs:763"
+  ],
+  "problems": [
+   "심각도 이름이 저장소 REVIEW.md의 `blocking/major/minor/pre_existing`과 다르다.",
+   "12행이 coding-and-review-principles를 읽으라고 하므로 두 스킬을 함께 옮겨야 한다."
+  ],
+  "reason": "합친 판이 가장 많이 찾았지만 미리 정한 기준을 모두 만족하지 못했다(RESULTS.md). 새 사례로 확인한 뒤 정한다."
  },
  {
   "skill": "codebase-design",
@@ -3309,43 +3246,6 @@
   "reason": "인용한 두 줄이 소유자의 선택인지 일반적인 편집 원칙인지 확신하지 못한다. 확인 방법: 글쓰기 봇에서 이 스킬을 켠 경우와 끈 경우로 네 과제(메모 정리, 첫 독자 검토, 맞춤법만, 전해 들은 말이 있는 회고)를 비교한다. 차이가 없으면 제거한다."
  },
  {
-  "skill": "grilling",
-  "repo": "desk",
-  "version": "1.0.0",
-  "verdict": "보류",
-  "evidence": [
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 21,
-    "quote": "→ <your recommended answer>"
-   },
-   {
-    "code": "E1",
-    "file": "SKILL.md",
-    "line": 14,
-    "quote": "Ask the whole frontier in one round: number each question and give your recommended answer."
-   }
-  ],
-  "unique": "코어와 본문이 같다. Desk에만 있는 36-38행은 domain-modeling과 함께 쓰라는 안내이며 근거가 아니다.",
-  "generic_share": "미확정. keep_lines가 모두 고유하다고 쳐도 30% 이상",
-  "keep_lines": [
-   "14",
-   "19-21",
-   "30-34"
-  ],
-  "target": "코어",
-  "refs": [
-   "docs/handoff/skills-over-mcp-77-migration.md:26",
-   "docs/handoff/skills-over-mcp-77-migration.md:35",
-   "docs/handoff/skills-over-mcp-77-migration.md:54",
-   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1165",
-   "server-rs/crates/af-skills-mcp/publish.config.json:35"
-  ],
-  "problems": [],
-  "reason": "코어와 같은 이유와 확인법으로 보류한다."
- },
- {
   "skill": "push-watch",
   "repo": "desk",
   "version": "1.0.0",
@@ -3433,6 +3333,69 @@
    "제거를 막는 참조: backend-agent.yaml의 선언과 부착, crates/af-cli/src/skillset.rs와 playbook.rs 시험."
   ],
   "reason": "E1~E4에 해당하는 줄이 없다."
+ },
+ {
+  "skill": "grilling",
+  "repo": "core",
+  "version": null,
+  "verdict": "제거",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 17,
+    "quote": "→ <your recommended answer>"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 10,
+    "quote": "Ask the whole frontier in one round: number each question and give your recommended answer."
+   }
+  ],
+  "unique": "라운드 형식과 권장 답 표기. 코드가 이 형식을 읽지는 않는다.",
+  "generic_share": "미확정. keep_lines가 모두 고유하다고 쳐도 19% 이상",
+  "keep_lines": [
+   "10",
+   "15-17",
+   "26-30"
+  ],
+  "target": "코어",
+  "refs": [
+   "assets/playbooks/base-engineering.yaml:10",
+   "assets/playbooks/base-engineering.yaml:18",
+   "assets/playbooks/doc-agent.yaml:5",
+   "assets/playbooks/doc-agent.yaml:10",
+   "assets/playbooks/general-assistant.yaml:6",
+   "assets/playbooks/general-assistant.yaml:11",
+   "assets/skills/UPSTREAM.md:22",
+   "assets/skills/ideation-partner/SKILL.md:32",
+   "assets/skills/to-prd/SKILL.md:3",
+   "assets/skills/to-prd/SKILL.md:13",
+   "assets/skills/to-prd/SKILL.md:16",
+   "assets/skills/to-prd/SKILL.md:26",
+   "crates/af-cli/src/skillset.rs:1974",
+   "crates/af-cli/src/skillset.rs:1984",
+   "crates/af-cli/src/skillset.rs:1987",
+   "crates/af-cli/src/skillset.rs:2004",
+   "crates/af-cli/src/skillset.rs:2023",
+   "crates/af-cli/src/skillset.rs:2036",
+   "crates/af-cli/src/skillset.rs:2083",
+   "crates/af-cli/src/skillset.rs:2086",
+   "crates/af-cli/src/skillset.rs:2099",
+   "crates/af-cli/src/skillset.rs:2131",
+   "crates/af-cli/tests/core_kit_skills.rs:23",
+   "crates/af-cli/tests/core_kit_skills.rs:294",
+   "docs/design/agent-flow-v2-design.md:674",
+   "docs/design/agent-flow-v2-design.md:845",
+   "docs/design/agent-flow-v2-design.md:1363",
+   "tests/test_skill_user.py:31",
+   "tests/test_skills.py:227"
+  ],
+  "problems": [
+   "agent-flow 53행은 질문을 최대 3라운드, 라운드당 5개로 제한한다. 이 스킬에는 상한이 없어 함께 쓰면 충돌한다. 상한을 정한 기록은 docs/design/agent-flow-v2-design.md:1363이다."
+  ],
+  "reason": "평가에서 스킬 없음보다 나은 점이 없었다(RESULTS.md). 기준에 따라 유지 근거로 쓸 수 없다. 프리셋 3개와 agent-flow의 라운드 상한 참조를 먼저 정리해야 한다."
  },
  {
   "skill": "ideation-partner",
@@ -3896,6 +3859,43 @@
    "문서 확인일이 2026-09-11이고 항목 200개·맞춤 매개변수 27개 한도(SKILL.md:53)는 다시 확인하지 않았다."
   ],
   "reason": "저장소 고유 계약이나 막은 실패가 없다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단)"
+ },
+ {
+  "skill": "grilling",
+  "repo": "desk",
+  "version": "1.0.0",
+  "verdict": "제거",
+  "evidence": [
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 21,
+    "quote": "→ <your recommended answer>"
+   },
+   {
+    "code": "E1",
+    "file": "SKILL.md",
+    "line": 14,
+    "quote": "Ask the whole frontier in one round: number each question and give your recommended answer."
+   }
+  ],
+  "unique": "코어와 본문이 같다. Desk에만 있는 36-38행은 domain-modeling과 함께 쓰라는 안내이며 근거가 아니다.",
+  "generic_share": "미확정. keep_lines가 모두 고유하다고 쳐도 30% 이상",
+  "keep_lines": [
+   "14",
+   "19-21",
+   "30-34"
+  ],
+  "target": "코어",
+  "refs": [
+   "docs/handoff/skills-over-mcp-77-migration.md:26",
+   "docs/handoff/skills-over-mcp-77-migration.md:35",
+   "docs/handoff/skills-over-mcp-77-migration.md:54",
+   "server-rs/crates/af-skill-bundle/src/auto_resolve.rs:1165",
+   "server-rs/crates/af-skills-mcp/publish.config.json:35"
+  ],
+  "problems": [],
+  "reason": "평가에서 스킬 없음보다 나은 점이 없었다(RESULTS.md). 기준에 따라 유지 근거로 쓸 수 없다. 프리셋 3개와 agent-flow의 라운드 상한 참조를 먼저 정리해야 한다."
  },
  {
   "skill": "ios-clean-architecture",

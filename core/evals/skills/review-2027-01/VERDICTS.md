@@ -1,6 +1,6 @@
 # 스킬 판정표
 
-기준은 `CRITERIA.md`, 근거의 원문 인용과 참조는 `verdicts.json`에 있다. "일반 지식"은 검토자의 판단이며 실측이 아니다. `code-review`와 `grilling`의 최종 판정은 평가 결과를 따른다.
+기준은 `CRITERIA.md`, 근거의 원문 인용과 참조는 `verdicts.json`, 평가 결과는 `RESULTS.md`에 있다. "일반 지식"은 검토자의 판단이며 실측이 아니다. 제거는 제안이며 소유자 승인 뒤에 한다.
 
 ## 유지 (15)
 
@@ -22,17 +22,15 @@
 | desk | `qa-summary` | Desk | E1 | 본문 전체가 Desk 전용 도구와 판정 규칙이다. |
 | desk | `security-audit` | 코어 | E1, E4 | 스키마 파일을 실제 검사 명령이 읽으므로 E4가 있다. 형식과 종료 조건이 본문 중심이다. |
 
-## 줄임 (12)
+## 줄임 (10)
 
 | 저장소 | 스킬 | 옮길 곳 | 근거 | 이유 |
 | --- | --- | --- | --- | --- |
 | core | `clean-architecture-core` | 코어 | E1 | 계층과 의존 방향 설명은 모델이 아는 내용이다. 이 저장소가 고른 예외와 역할 이름만 남긴다. |
-| core | `code-review` | 코어 | E1 | 파일 장부와 보고 형식만 이 저장소의 선택이다. 두 축 리뷰, git diff 사용법, Fowler 목록은 일반 지식이다. |
 | core | `diagnosing-bugs` | 코어 | E1 | 114-128행은 반드시 남긴다. 재현 방법 10가지, 가설 세우기, 계측 도구 설명은 일반 디버깅 절차라 줄인다. |
 | core | `domain-modeling` | 코어 | E1 | 파일 형식 약속만 남긴다. 용어를 따지는 대화 방법과 ADR 조건 설명은 대부분 일반 지식이다. |
 | desk | `android-clean-architecture` | 코어 | E1 | 대부분 Hilt 기본 사용법과 코어 안내문이다. 소유자 선택 몇 줄만 남기고 android-clean-presentation-architecture의 고유 줄을 받는 자리로 쓴다. |
 | desk | `clean-architecture-core` | 코어 | E1 | 근거는 코어와 같고 확인 표식 35줄은 쓰이지 않는다. 고른 규칙과 플랫폼 스킬 이름표만 남긴다. |
-| desk | `code-review` | 코어 | E1, E3 | 시험 규율과 보고 구분에 근거가 있다. 나머지 절반 이상은 일반 리뷰 절차와 Fowler 목록이다. 코어의 파일 장부와 합쳐 한 본문으로 줄인다. |
 | desk | `diagnosing-bugs` | 코어 | E1 | 코어와 같은 판정이다. 코어 원본 하나로 옮긴다. |
 | desk | `domain-modeling` | 코어 | E1 | 코어와 같은 판정이다. |
 | desk | `multi-platform-ui-design` | Desk | E1 | 대응표와 산출물 계약은 고유하지만 HIG, Material 3, WCAG 설명과 낡은 색 값이 절반을 넘는다. bots_platform.rs:66-67이 1.0.1을 디자인 봇 기본 스킬로 고정하므로 새 버전과 함께 바꿔야 한다. |
@@ -67,19 +65,20 @@
 
 | 저장소 | 스킬 | 옮길 곳 | 근거 | 이유 |
 | --- | --- | --- | --- | --- |
+| core | `code-review` | 코어 | E1 | 합친 판이 가장 많이 찾았지만 미리 정한 기준을 모두 만족하지 못했다(RESULTS.md). 새 사례로 확인한 뒤 정한다. |
 | core | `codebase-design` | 코어 | E1 | 일반 지식인지 팀이 고른 용어인지 본문만으로 확정할 수 없다. 확인법: 같은 모듈 설계 과제를 스킬 없이와 있이 각각 실행해 용어와 설계안이 달라지는지 비교한다. 이 작업에서는 모델 호출이 금지라 하지 않았다. |
-| core | `grilling` | 코어 | E1 | 질문 형식이 소유자의 선택인지 일반 인터뷰 기법인지 본문만으로 확정할 수 없다. 확인법: 같은 모호한 요청을 스킬 없이와 있이 각각 실행해 질문 수, 권장 답 유무, 조회 가능한 사실을 묻는 횟수를 비교한다. 소유자에게 상한 적용 여부도 묻는다. |
 | desk | `android-sdui-architecture` | 코어 | E1 | 고유 계약은 분명하지만 이 계약을 쓰는 제품이 지금 있는지 확인할 수 없다. 확인 방법: 소유자에게 이 계약(PART 1~11)을 쓰는 앱 저장소가 있는지 묻고, 있으면 그 저장소에서 `REFRESH_SECTIONS`를 검색한다. 있으면 적은 줄만 남겨 줄이고, 없으면 제거한다. |
+| desk | `code-review` | 코어 | E1, E3 | 합친 판이 가장 많이 찾았지만 미리 정한 기준을 모두 만족하지 못했다(RESULTS.md). 새 사례로 확인한 뒤 정한다. |
 | desk | `codebase-design` | 코어 | E1 | 코어와 같은 이유로 보류한다. 확인법도 같다. |
 | desk | `edit-manuscript` | 코어 | E1 | 인용한 두 줄이 소유자의 선택인지 일반적인 편집 원칙인지 확신하지 못한다. 확인 방법: 글쓰기 봇에서 이 스킬을 켠 경우와 끈 경우로 네 과제(메모 정리, 첫 독자 검토, 맞춤법만, 전해 들은 말이 있는 회고)를 비교한다. 차이가 없으면 제거한다. |
-| desk | `grilling` | 코어 | E1 | 코어와 같은 이유와 확인법으로 보류한다. |
 | desk | `push-watch` | 코어 | E1 | 고유 규칙은 있지만 실행할 도구가 없다. 확인 방법: 소유자에게 v2 PR run을 만들지 묻는다. 만들면 새 명령에 맞춰 다시 쓰고, 만들지 않으면 68~70행의 순서 규칙만 REVIEW.md나 코어 진입 스킬로 옮기고 제거한다. |
 
-## 제거 (48)
+## 제거 (50)
 
 | 저장소 | 스킬 | 옮길 곳 | 근거 | 이유 |
 | --- | --- | --- | --- | --- |
 | core | `ddd-architecture` | - | 없음 | E1~E4에 해당하는 줄이 없다. |
+| core | `grilling` | - | E1 | 평가에서 스킬 없음보다 나은 점이 없었다(RESULTS.md). 기준에 따라 유지 근거로 쓸 수 없다. 프리셋 3개와 agent-flow의 라운드 상한 참조를 먼저 정리해야 한다. |
 | core | `ideation-partner` | - | 없음 | E1~E4에 해당하는 줄이 없다. 일반 대화 모드용으로 소유자가 고른 말투라면 말투 규칙 12-15행만 프리셋에 옮길 수 있다. |
 | core | `resolving-merge-conflicts` | - | 없음 | E1~E4에 해당하는 줄이 없다. |
 | core | `solid-architecture-review` | - | 없음 | E1~E4에 해당하는 줄이 없다. |
@@ -98,6 +97,7 @@
 | desk | `flutter-clean-architecture` | - | 없음 | Riverpod과 get_it의 일반 사용법에 코어 안내문을 더한 것이다. |
 | desk | `flutter-development-guide` | - | 없음 | 저장소 고유 이름, 소유자 선택, 실행 자산이 없다. |
 | desk | `ga4-ecommerce-events` | - | 없음 | 저장소 고유 계약이나 막은 실패가 없다. Desk 저장소(app/)는 이 라이브러리를 쓰지 않는다. 다른 사용자 프로젝트에서 쓴 기록은 미확인(E2). (일반 지식 판단은 실측이 아니라 검토자의 판단) |
+| desk | `grilling` | - | E1 | 평가에서 스킬 없음보다 나은 점이 없었다(RESULTS.md). 기준에 따라 유지 근거로 쓸 수 없다. 프리셋 3개와 agent-flow의 라운드 상한 참조를 먼저 정리해야 한다. |
 | desk | `ios-clean-architecture` | - | 없음 | E1~E4가 없다. 코어 계약을 읽으라는 안내와 일반 DI 지식이다. |
 | desk | `kotlin-backend-development-guide` | - | 없음 | E1~E4를 찾지 못했다. 이 저장소에는 Kotlin 서버 코드도 없다. |
 | desk | `kotlin-backend-hexagonal-architecture` | - | 없음 | E1~E4를 찾지 못했다. Exposed 1.x처럼 새로운 사실도 공개 문서의 사용법이라 근거로 세지 않았다. |
