@@ -60,11 +60,16 @@ import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPmTaskRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPmTaskRowModel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraStraightDivider
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowModelPickerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -170,7 +175,7 @@ fun PmWorkTasksMobileTriggerLine(
             onClick = onClick,
             shape = RoundedCornerShape(AgentFlowRadius.pill),
             color = tokens.lift,
-            shadowElevation = 2.dp,
+            shadowElevation = AgentFlowSpacing.s0_5u,
             modifier = Modifier
                 .heightIn(min = NaraTouchMetrics.touchTarget)
                 .testTag("pm-work-tasks-mobile-trigger"),
@@ -243,7 +248,7 @@ fun PmWorkTasksBackBar(
                         imageVector = DsIcons.Back,
                         contentDescription = null,
                         tint = tokens.fg2,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                     )
                     Text(
                         text = "PM 대화",
@@ -288,7 +293,7 @@ fun PmWorkTasksBackBar(
                 }
                 if (limitStoppedTask != null) {
                     PrimaryActionButton(
-                        label = if (isBusy) "이어 하는 중…" else "이어 하기",
+                        label = if (isBusy) "이어 하는 중…" else "이 작업 이어 하기",
                         enabled = canResume && !isBusy && limitStoppedTask.canResume,
                         onClick = onResume,
                         modifier = Modifier.testTag("work-task-session-continue"),
@@ -478,7 +483,7 @@ fun PmTeamSummaryStrip(
     team: WorkTaskTeamSummary?,
     children: WorkTaskChildrenCounts?,
     isChildrenUnobserved: Boolean,
-    title: String = "팀 상태",
+    title: String = "PM 팀 전체",
     testTag: String = "pm-team-summary",
     canContinueTeam: Boolean = false,
     isContinuingTeam: Boolean = false,
@@ -500,7 +505,7 @@ fun PmTeamSummaryStrip(
             .clip(shape)
             .background(tokens.s2, shape)
             .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .padding(AgentFlowSpacing.s2_5u)
+            .padding(AgentFlowSpacing.s3u)
             .testTag(testTag),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
@@ -542,7 +547,7 @@ fun PmTeamSummaryStrip(
         }
         if (limitStopped && onContinueTeam != null) {
             PrimaryActionButton(
-                label = if (isContinuingTeam) "이어 하는 중…" else "이어 하기",
+                label = if (isContinuingTeam) "팀 이어 하는 중…" else "팀 이어 하기",
                 enabled = canContinueTeam && !isContinuingTeam,
                 onClick = onContinueTeam,
                 modifier = Modifier.testTag("pm-team-continue-btn"),
@@ -592,6 +597,8 @@ fun PmWorkTasksListContent(
     val runningCount = tasks.count { it.displayStatusTone == StatusTone.RUNNING }
     val buckets = summarizeWorkTaskResults(tasks, state::taskResultVerification)
     val filtered = state.filteredTasks
+    var inspectingTaskId by remember(state.parentSessionId) { mutableStateOf<String?>(null) }
+    val inspectingTask = inspectingTaskId?.let { id -> tasks.firstOrNull { it.id == id } }
 
     Column(
         modifier = modifier
@@ -702,21 +709,18 @@ fun PmWorkTasksListContent(
             }
             else -> {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    filtered.forEach { task ->
+                    filtered.forEachIndexed { index, task ->
+                        if (index > 0) {
+                            NaraStraightDivider()
+                        }
                         val isActive = task.id == state.activeTaskId ||
                             (activeSessionId != null && task.sessionId == activeSessionId)
                         val evidence = resolveWorkTaskEvidence(
                             task = task,
                             resultVerification = state.taskResultVerification(task),
                         )
-                        val taskBusy = task.id in state.inFlightTaskIds
-                        val limitStopped = task.team?.isLimitStopped == true
-                        val continueBlockedReason = if (limitStopped) {
-                            workTaskContinueBlockedReasonKo(task) ?: if (!canMutateTasks) taskActionDisabledReason else null
-                        } else {
-                            null
-                        }
-                        val meta = buildList {
+                        val summaryLine = buildList {
+                            add("결과 ${evidence.bucket.labelKo}")
                             if (task.provider.isNotBlank()) add(task.provider)
                             add(evidence.workKindLabel)
                             add("시도 ${task.attempt}")
@@ -734,108 +738,150 @@ fun PmWorkTasksListContent(
                             }
                             formatWorkTaskChildrenSummaryKo(task.children, task.isChildrenUnobserved)?.let { add(it) }
                         }.joinToString(" · ")
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(if (isActive) tokens.sel else Color.Transparent)
-                                .clickable { onOpenTask(task) }
-                                .heightIn(min = NaraTouchMetrics.touchTarget)
-                                .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s2_5u)
-                                .testTag("pm-work-task-row-${task.id}"),
-                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = sanitizeWorkTaskEvidenceText(task.title),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = tokens.fg,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s2u),
-                                )
-                                PmWorkTaskStatusLabel(
-                                    label = task.displayStatusLabelKo,
-                                    tone = task.displayStatusTone,
-                                    modifier = Modifier.testTag("pm-work-task-status-${task.id}"),
-                                )
-                            }
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                            ) {
-                                Text(
-                                    text = "결과 ${evidence.bucket.labelKo}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = workTaskToneColor(evidence.bucket.tone),
-                                    maxLines = 1,
-                                    modifier = Modifier
-                                        .align(Alignment.CenterVertically)
-                                        .testTag("pm-result-outcome-${task.id}"),
-                                )
-                                if (evidence.submitTone != StatusTone.IDLE) {
-                                    StatusPill(
-                                        text = evidence.submitChipLabel,
-                                        tone = evidence.submitTone,
-                                        modifier = Modifier
-                                            .align(Alignment.CenterVertically)
-                                            .testTag("pm-result-submit-support-${task.id}"),
-                                    )
-                                }
-                                if (meta.isNotEmpty()) {
-                                    Text(
-                                        text = meta,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = tokens.fg3,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.align(Alignment.CenterVertically),
-                                    )
-                                }
-                            }
-                            if (limitStopped) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                                ) {
-                                    PrimaryActionButton(
-                                        label = if (taskBusy) "이어 하는 중…" else "이어 하기",
-                                        enabled = canMutateTasks && task.canResume && !taskBusy && onResumeTask != null,
-                                        onClick = { onResumeTask?.invoke(task) },
-                                        modifier = Modifier.testTag("pm-work-task-continue-${task.id}"),
-                                    )
-                                    if (!continueBlockedReason.isNullOrBlank()) {
-                                        Text(
-                                            text = continueBlockedReason,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = tokens.fg3,
-                                            modifier = Modifier
-                                                .align(Alignment.CenterVertically)
-                                                .testTag("pm-work-task-continue-reason-${task.id}"),
-                                        )
-                                    }
-                                }
-                            } else {
-                                val unblockTarget = task.unblock
-                                if (unblockTarget != null && onUnblock != null) {
-                                    SecondaryActionButton(
-                                        label = unblockTarget.labelKo,
-                                        onClick = { onUnblock(unblockTarget) },
-                                        modifier = Modifier.testTag("pm-unblock-${unblockTarget.wire}"),
-                                    )
-                                }
-                            }
-                        }
-                        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                        NaraPmTaskRow(
+                            model = NaraPmTaskRowModel(
+                                taskId = task.id,
+                                title = sanitizeWorkTaskEvidenceText(task.title),
+                                statusLabel = task.displayStatusLabelKo,
+                                statusTone = task.displayStatusTone,
+                                summary = summaryLine,
+                                selected = isActive,
+                            ),
+                            onOpenDetail = {
+                                inspectingTaskId = task.id
+                            },
+                        )
                     }
+                    NaraStraightDivider()
                 }
             }
+        }
+    }
+    inspectingTask?.let { task ->
+        PmWorkTaskControlDetailSheet(
+            task = task,
+            resultVerification = state.taskResultVerification(task),
+            taskBusy = task.id in state.inFlightTaskIds,
+            canMutateTasks = canMutateTasks,
+            taskActionDisabledReason = taskActionDisabledReason,
+            onOpenConversation = {
+                inspectingTaskId = null
+                onOpenTask(task)
+            },
+            onResumeTask = onResumeTask?.let { resume ->
+                {
+                    resume(task)
+                }
+            },
+            onUnblock = onUnblock?.let { unblock ->
+                { target ->
+                    inspectingTaskId = null
+                    unblock(target)
+                }
+            },
+            onDismiss = { inspectingTaskId = null },
+        )
+    }
+}
+
+@Composable
+private fun PmWorkTaskControlDetailSheet(
+    task: WorkTaskItem,
+    resultVerification: WorkTaskResultVerification,
+    taskBusy: Boolean,
+    canMutateTasks: Boolean,
+    taskActionDisabledReason: String?,
+    onOpenConversation: () -> Unit,
+    onResumeTask: (() -> Unit)?,
+    onUnblock: ((WorkTaskUnblockTarget) -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val evidence = resolveWorkTaskEvidence(task = task, resultVerification = resultVerification)
+    val limitStopped = task.team?.isLimitStopped == true
+    val continueBlockedReason = if (limitStopped) {
+        workTaskContinueBlockedReasonKo(task) ?: if (!canMutateTasks) taskActionDisabledReason else null
+    } else {
+        null
+    }
+    NaraSheet(
+        title = sanitizeWorkTaskEvidenceText(task.title),
+        sheetId = "pm-work-task-detail:${task.id}",
+        onDismiss = onDismiss,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = AgentFlowModelPickerMetrics.effortListMaxHeight)
+                .verticalScroll(rememberScrollState())
+                .testTag("pm-work-task-detail-sheet-${task.id}"),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "개별 작업 제어 · 근거",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tokens.fg2,
+                )
+                PmWorkTaskStatusLabel(
+                    label = task.displayStatusLabelKo,
+                    tone = task.displayStatusTone,
+                )
+            }
+            WorkTaskEvidencePairRow(
+                label = "실행 결과",
+                value = "결과 ${evidence.bucket.labelKo}",
+                valueColor = workTaskToneColor(evidence.bucket.tone),
+                valueModifier = Modifier.testTag("pm-result-outcome-${task.id}"),
+            )
+            WorkTaskEvidencePairRow(
+                label = "제출 지원",
+                value = evidence.submitChipLabel,
+                valueColor = workTaskToneColor(evidence.submitTone),
+                valueModifier = Modifier.testTag("pm-result-submit-support-${task.id}"),
+            )
+            WorkTaskEvidencePairRow("완료 기준", "${evidence.completionRule} · ${evidence.completionState}")
+            WorkTaskEvidencePairRow("다음 조치", evidence.nextAction)
+            if (limitStopped) {
+                PrimaryActionButton(
+                    label = if (taskBusy) "이어 하는 중…" else "이 작업 이어 하기",
+                    enabled = canMutateTasks && task.canResume && !taskBusy && onResumeTask != null,
+                    onClick = { onResumeTask?.invoke() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pm-work-task-continue-${task.id}"),
+                )
+                if (!continueBlockedReason.isNullOrBlank()) {
+                    Text(
+                        text = continueBlockedReason,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("pm-work-task-continue-reason-${task.id}"),
+                    )
+                }
+            }
+            task.unblock?.let { unblockTarget ->
+                if (onUnblock != null) {
+                    SecondaryActionButton(
+                        label = unblockTarget.labelKo,
+                        onClick = { onUnblock(unblockTarget) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pm-unblock-${unblockTarget.wire}"),
+                    )
+                }
+            }
+            SecondaryActionButton(
+                label = "작업 대화 열기",
+                onClick = onOpenConversation,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("pm-work-task-open-session-${task.id}"),
+            )
         }
     }
 }
@@ -864,7 +910,7 @@ fun PmWorkTasksSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 520.dp)
+                .heightIn(max = AgentFlowComponentSize.composerPanel + AgentFlowSpacing.s9u)
                 .verticalScroll(rememberScrollState()),
         ) {
             PmWorkTasksListContent(
@@ -1256,6 +1302,7 @@ private fun WorkTaskEvidencePairRow(
     label: String,
     value: String,
     valueColor: Color = AgentFlowTokens.colors.fg,
+    valueModifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     Row(
@@ -1272,7 +1319,7 @@ private fun WorkTaskEvidencePairRow(
             text = value,
             style = MaterialTheme.typography.bodySmall,
             color = valueColor,
-            modifier = Modifier.weight(0.68f),
+            modifier = valueModifier.weight(0.68f),
         )
     }
 }
@@ -1567,7 +1614,7 @@ private fun WorkTaskTodoProgressSection(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(4.dp)
+                .height(AgentFlowSpacing.s1u)
                 .clip(RoundedCornerShape(AgentFlowRadius.pill))
                 .background(tokens.s2),
         ) {

@@ -76,6 +76,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -98,7 +99,11 @@ import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
+import com.agentflow.mobile.core.designsystem.components.nara.NaraConfirmDanger
+import com.agentflow.mobile.core.designsystem.components.nara.NaraConfirmDangerModel
+import com.agentflow.mobile.core.designsystem.components.nara.NaraOverlay
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraStraightDivider
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
@@ -841,7 +846,8 @@ fun BotThreadScreen(
         didJumpInSearch = true
         searchJumpSignal += 1
     }
-    Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
+    Box(modifier = modifier.fillMaxSize().background(tokens.bg)) {
+    Column(modifier = Modifier.fillMaxSize().background(tokens.bg).imePadding()) {
         val value = search
         val config = LocalConfiguration.current
         val headerMinHeight = backHeaderMinHeight(config.screenWidthDp, config.screenHeightDp)
@@ -856,114 +862,158 @@ fun BotThreadScreen(
                     }
                 }
             }
-            BackHeader(
-                onBack = onBack,
-                label = "봇",
-                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
-                trailing = {
-                    if (bot != null) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (searchReady) {
-                                IconButton(
-                                    onClick = ::openSearch,
-                                    modifier = Modifier
-                                        .focusRequester(searchOpenButtonFocusRequester)
-                                        .focusProperties { canFocus = true }
-                                        .testTag("bot-search-open-btn"),
-                                ) {
-                                    Icon(DsIcons.Search, contentDescription = "대화 검색", tint = tokens.fg2)
-                                }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = headerMinHeight)
+                    .padding(horizontal = AgentFlowSpacing.s2u)
+                    .testTag("bot-thread-header-bar"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.size(NaraTouchMetrics.touchTarget),
+                ) {
+                    Icon(
+                        imageVector = DsIcons.Back,
+                        contentDescription = "뒤로",
+                        tint = tokens.fg2,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                    )
+                }
+                if (bot != null) {
+                    NaraBotFace(
+                        seed = bot.identitySeed,
+                        state = bot.characterState,
+                        size = AgentFlowComponentSize.avatarSm,
+                        ground = tokens.bg,
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                ) {
+                    Text(
+                        text = bot?.displayName?.takeIf { it.isNotBlank() } ?: "봇",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    bot?.characterState?.labelKo?.takeIf { it.isNotBlank() }?.let { statusText ->
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (bot != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (searchReady) {
+                            IconButton(
+                                onClick = ::openSearch,
+                                modifier = Modifier
+                                    .size(NaraTouchMetrics.touchTarget)
+                                    .focusRequester(searchOpenButtonFocusRequester)
+                                    .focusProperties { canFocus = true }
+                                    .testTag("bot-search-open-btn"),
+                            ) {
+                                Icon(DsIcons.Search, contentDescription = "대화 검색", tint = tokens.fg2)
                             }
-                            Box {
-                                IconButton(
-                                    onClick = { moreMenuOpen = true },
-                                    modifier = Modifier.testTag("bot-header-more-btn"),
-                                ) {
-                                    Icon(DsIcons.Dots, contentDescription = "봇 더보기", tint = tokens.fg2)
-                                }
-                                DropdownMenu(
-                                    expanded = moreMenuOpen,
-                                    onDismissRequest = { moreMenuOpen = false },
-                                    shape = RoundedCornerShape(AgentFlowRadius.md),
-                                    containerColor = tokens.sheetBg,
-                                    border = BorderStroke(AgentFlowBorder.hairline, tokens.line),
-                                    modifier = Modifier.testTag("bot-header-more-menu"),
-                                ) {
-                                    DropdownMenuItem(
-                                        text = {
+                        }
+                        Box {
+                            IconButton(
+                                onClick = { moreMenuOpen = true },
+                                modifier = Modifier
+                                    .size(NaraTouchMetrics.touchTarget)
+                                    .testTag("bot-header-more-btn"),
+                            ) {
+                                Icon(DsIcons.Dots, contentDescription = "봇 더보기", tint = tokens.fg2)
+                            }
+                            DropdownMenu(
+                                expanded = moreMenuOpen,
+                                onDismissRequest = { moreMenuOpen = false },
+                                shape = RoundedCornerShape(AgentFlowRadius.md),
+                                containerColor = tokens.sheetBg,
+                                border = BorderStroke(AgentFlowBorder.hairline, tokens.line),
+                                modifier = Modifier.testTag("bot-header-more-menu"),
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "봇 설정",
+                                            color = tokens.fg,
+                                        )
+                                    },
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        showBotSettingsSheet = true
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = NaraTouchMetrics.touchTarget)
+                                        .testTag("bot-menu-settings"),
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
                                             Text(
-                                                text = "봇 설정",
-                                                color = tokens.fg,
+                                                text = toggleLabel,
+                                                color = if (toggleEnabled) tokens.fg else tokens.fg4,
                                             )
-                                        },
-                                        onClick = {
-                                            moreMenuOpen = false
-                                            showBotSettingsSheet = true
-                                        },
-                                        modifier = Modifier
-                                            .heightIn(min = NaraTouchMetrics.touchTarget)
-                                            .testTag("bot-menu-settings"),
-                                    )
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
+                                            if (!toggleEnabled && !live.isTogglingBotState && !live.isDeletingBot && toggleBlockedReason != null) {
                                                 Text(
-                                                    text = toggleLabel,
-                                                    color = if (toggleEnabled) tokens.fg else tokens.fg4,
+                                                    text = toggleBlockedReason,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = tokens.fg3,
                                                 )
-                                                if (!toggleEnabled && !live.isTogglingBotState && !live.isDeletingBot && toggleBlockedReason != null) {
-                                                    Text(
-                                                        text = toggleBlockedReason,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = tokens.fg3,
-                                                    )
-                                                }
                                             }
-                                        },
-                                        enabled = toggleEnabled,
-                                        onClick = {
-                                            moreMenuOpen = false
-                                            requestToggleBotPaused()
-                                        },
-                                        modifier = Modifier
-                                            .heightIn(min = NaraTouchMetrics.touchTarget)
-                                            .testTag("bot-menu-toggle-pause"),
-                                    )
-                                    HorizontalDivider(
-                                        thickness = AgentFlowBorder.hairline,
-                                        color = tokens.line,
-                                    )
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
+                                        }
+                                    },
+                                    enabled = toggleEnabled,
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        requestToggleBotPaused()
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = NaraTouchMetrics.touchTarget)
+                                        .testTag("bot-menu-toggle-pause"),
+                                )
+                                NaraStraightDivider()
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = if (live.isDeletingBot) "삭제 중…" else "봇 삭제",
+                                                color = if (deleteEnabled) tokens.accessibleToneTextColor(StatusTone.REFUSAL) else tokens.fg4,
+                                            )
+                                            if (!deleteEnabled && !live.isDeletingBot && !live.isTogglingBotState && deleteBlockedReason != null) {
                                                 Text(
-                                                    text = if (live.isDeletingBot) "삭제 중…" else "봇 삭제",
-                                                    color = if (deleteEnabled) tokens.accessibleToneTextColor(StatusTone.REFUSAL) else tokens.fg4,
+                                                    text = deleteBlockedReason,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = tokens.fg3,
                                                 )
-                                                if (!deleteEnabled && !live.isDeletingBot && !live.isTogglingBotState && deleteBlockedReason != null) {
-                                                    Text(
-                                                        text = deleteBlockedReason,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = tokens.fg3,
-                                                    )
-                                                }
                                             }
-                                        },
-                                        enabled = deleteEnabled,
-                                        onClick = {
-                                            moreMenuOpen = false
-                                            showDeleteConfirm = true
-                                        },
-                                        modifier = Modifier
-                                            .heightIn(min = NaraTouchMetrics.touchTarget)
-                                            .testTag("bot-menu-delete"),
-                                    )
-                                }
+                                        }
+                                    },
+                                    enabled = deleteEnabled,
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        showDeleteConfirm = true
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = NaraTouchMetrics.touchTarget)
+                                        .testTag("bot-menu-delete"),
+                                )
                             }
                         }
                     }
-                },
-            )
+                }
+            }
+            NaraStraightDivider()
         } else {
             LaunchedEffect(Unit) {
                 withFrameNanos { }
@@ -1105,6 +1155,7 @@ fun BotThreadScreen(
                     }
                 }
             }
+            NaraStraightDivider()
         }
         val connection = conversationConnection(stream.connectionStatus, live.isLiveAttached)
         val messageToastHostState = remember { SnackbarHostState() }
@@ -1320,6 +1371,7 @@ fun BotThreadScreen(
     }
 
     if (showBotSettingsSheet && bot != null) {
+        BackHandler { showBotSettingsSheet = false }
         val modelLabel = listOfNotNull(bot.provider?.takeIf { it.isNotBlank() }, bot.model?.takeIf { it.isNotBlank() })
             .joinToString(" · ")
         val writeModeLabel = when (bot.writeMode?.trim()?.lowercase()) {
@@ -1327,10 +1379,12 @@ fun BotThreadScreen(
             "read_only" -> "읽기 전용"
             else -> null
         }
-        NaraSheet(
+        NaraOverlay(
             title = "봇 설정",
-            sheetId = "bot-settings:${bot.botId}",
+            subtitle = bot.displayName,
+            overlayId = "bot-settings:${bot.botId}",
             onDismiss = { showBotSettingsSheet = false },
+            modifier = Modifier.testTag("bot-settings-screen"),
         ) {
             Column(
                 modifier = Modifier
@@ -1354,10 +1408,7 @@ fun BotThreadScreen(
                     NaraRow(title = "쓰기 권한", subtitle = writeModeLabel)
                 }
                 NaraRow(title = "봇 ID", subtitle = bot.slug.ifBlank { bot.botId })
-                HorizontalDivider(
-                    thickness = AgentFlowBorder.hairline,
-                    color = tokens.line,
-                )
+                NaraStraightDivider()
                 SecondaryActionButton(
                     label = toggleLabel,
                     onClick = {
@@ -1413,20 +1464,22 @@ fun BotThreadScreen(
 
     if (showPauseConfirm && bot != null && !bot.isPaused && toggleEnabled) {
         val name = bot.displayName.trim().ifEmpty { "이 봇" }
-        val spec = NaraAlertSpec(
-            title = "이 봇 멈추기",
-            body = "${name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
-            confirmLabel = "멈추기",
-            cancelLabel = "취소",
+        NaraConfirmDanger(
+            model = NaraConfirmDangerModel(
+                title = "이 봇 멈추기",
+                summary = "${name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
+                confirmLabel = "멈추기",
+                cancelLabel = "취소",
+                testTag = "bot-pause-confirm",
+            ),
             onConfirm = {
                 if (showPauseConfirm) {
                     showPauseConfirm = false
                     onToggleBotPaused(true)
                 }
             },
-            onDismiss = { showPauseConfirm = false },
+            onCancel = { showPauseConfirm = false },
         )
-        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
     }
 
     if (showDeleteConfirm && bot != null && canDeleteBot) {
@@ -1436,18 +1489,21 @@ fun BotThreadScreen(
             botTarget.endsWith("봇") -> botTarget
             else -> stringResource(R.string.bot_subject_named, botTarget)
         }
-        val spec = NaraAlertSpec(
-            title = stringResource(R.string.bot_delete_confirm_title),
-            body = stringResource(R.string.bot_delete_confirm_body, botSubject),
-            confirmLabel = stringResource(R.string.bot_delete_confirm_action),
-            cancelLabel = stringResource(R.string.bot_delete_cancel_action),
+        NaraConfirmDanger(
+            model = NaraConfirmDangerModel(
+                title = stringResource(R.string.bot_delete_confirm_title),
+                summary = stringResource(R.string.bot_delete_confirm_body, botSubject),
+                confirmLabel = stringResource(R.string.bot_delete_confirm_action),
+                cancelLabel = stringResource(R.string.bot_delete_cancel_action),
+                testTag = "bot-delete-confirm",
+            ),
             onConfirm = {
                 showDeleteConfirm = false
                 onDeleteBot()
             },
-            onDismiss = { showDeleteConfirm = false },
+            onCancel = { showDeleteConfirm = false },
         )
-        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
+    }
     }
 }
 
@@ -2327,23 +2383,22 @@ private fun BotThreadHeader(
     connection: ConversationConnection,
 ) {
     val tokens = AgentFlowTokens.colors
-    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            NaraBotFace(seed = bot.identitySeed, state = bot.characterState, size = AgentFlowComponentSize.avatarMd, ground = tokens.bg)
-            Column(modifier = Modifier.weight(1f)) {
-                ScreenTitle(bot.displayName)
-                Text(bot.characterState.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-            }
+    val hasRole = bot.role.isNotBlank()
+    val showConnection = connection != ConversationConnection.CONNECTED
+    if (!hasRole && !showConnection) return
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (hasRole) {
+            Text(
+                text = bot.role,
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg3,
+            )
         }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            CardStateBadge(bot.cardState)
+        if (showConnection) {
             ConversationConnectionLine(connection)
         }
     }
@@ -2381,12 +2436,15 @@ internal fun WorkflowRunCard(
     ) {
         "${run.workflowRunId}:${run.status.name}:${run.completedSteps}:${run.currentStepIndex}:${run.updatedAtEpochMs}:${run.pendingHandoff?.handoffId.orEmpty()}:${run.pendingHandoff?.state.orEmpty()}"
     }
-    LaunchedEffect(replayExpanded, runSyncKey, reloadNonce, onLoadSteps) {
-        if (!replayExpanded || onLoadSteps == null) return@LaunchedEffect
+    val currentOnLoadSteps by rememberUpdatedState(onLoadSteps)
+    val hasLoadSteps = onLoadSteps != null
+    LaunchedEffect(replayExpanded, runSyncKey, reloadNonce, hasLoadSteps) {
+        val loader = currentOnLoadSteps
+        if (!replayExpanded || loader == null) return@LaunchedEffect
         if (loadedSyncKey == runSyncKey && loadedDetail != null) return@LaunchedEffect
         replayLoading = true
         replayError = null
-        onLoadSteps(run.workflowRunId)
+        loader(run.workflowRunId)
             .onSuccess { detail ->
                 loadedDetail = detail
                 loadedSyncKey = runSyncKey

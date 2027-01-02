@@ -408,6 +408,7 @@ data class SessionDto(
     val sessionMode: String? = null,
     val worktreeRemovedAt: String? = null,
     val parentSessionId: String? = null,
+    val rootThreadId: String? = null,
     val hostLoginInUse: JsonElement? = null,
     val contextHandoff: ContextHandoffDto? = null,
 )
@@ -416,6 +417,7 @@ data class SessionDto(
 data class SessionTurnDto(
     val id: String = "",
     val sessionId: String = "",
+    val threadId: String = "",
     val status: String = "",
     val stopReason: String? = null,
     val kind: String? = null,
@@ -499,7 +501,9 @@ data class SessionWindowResponseDto(
     val focused: SessionFocusedTurnDto? = null,
     val earlierTurns: Int = 0,
     val hasMoreTurns: Boolean = false,
+    val activeTodoPlan: JsonElement? = null,
     val turnTiming: JsonElement? = null,
+    val workTasks: JsonObject? = null,
 )
 
 @Serializable

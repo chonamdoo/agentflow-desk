@@ -266,8 +266,9 @@ fun RoomThreadScreen(
     var awaitingEditSave by remember(room?.roomId) { mutableStateOf(false) }
     var editSaveSeenInFlight by remember(room?.roomId) { mutableStateOf(false) }
     var editSaveError by remember(room?.roomId) { mutableStateOf<String?>(null) }
+    var editSaveAttemptSeq by remember(room?.roomId) { mutableStateOf(0) }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
-    LaunchedEffect(awaitingEditSave, state.isUpdating, state.errorMessage) {
+    LaunchedEffect(awaitingEditSave, editSaveAttemptSeq, state.isUpdating, state.errorMessage) {
         if (!awaitingEditSave) return@LaunchedEffect
         if (state.isUpdating) {
             editSaveSeenInFlight = true
@@ -282,6 +283,9 @@ fun RoomThreadScreen(
             } else {
                 editSaveError = state.errorMessage
             }
+        } else if (!state.errorMessage.isNullOrBlank()) {
+            awaitingEditSave = false
+            editSaveError = state.errorMessage
         }
     }
 
@@ -850,6 +854,7 @@ fun RoomThreadScreen(
             onSave = { nextName, nextBotIds, nextMode ->
                 editSaveError = null
                 editSaveSeenInFlight = false
+                editSaveAttemptSeq += 1
                 awaitingEditSave = true
                 onUpdateRoom(nextName, nextBotIds, nextMode)
             },

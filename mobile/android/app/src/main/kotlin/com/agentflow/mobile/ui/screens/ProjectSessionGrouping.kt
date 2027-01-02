@@ -378,7 +378,7 @@ internal fun PinnedSessionListRow(
         modifier.fillMaxWidth()
     }
     Row(
-        modifier = rowModifier,
+        modifier = rowModifier.padding(end = AgentFlowSpacing.s2u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         NaraRow(

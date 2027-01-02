@@ -307,19 +307,35 @@ internal fun FlowBrowser(
     val expandedRunIds = remember { mutableStateMapOf<String, Boolean>() }
     val replayDetails = remember { mutableStateMapOf<String, Result<WorkflowRunStepsDetail>>() }
     val replaySyncKeys = remember { mutableStateMapOf<String, String>() }
+    val latestRunSyncKeys = remember { mutableStateMapOf<String, String>() }
+    val latestRunsById = remember { mutableStateMapOf<String, WorkflowRunSummary>() }
     val loadingReplayIds = remember { mutableStateMapOf<String, Boolean>() }
 
     fun fetchReplay(run: WorkflowRunSummary) {
-        if (loadingReplayIds[run.workflowRunId] == true) return
-        val syncKey = workflowRunSyncKey(run)
-        loadingReplayIds[run.workflowRunId] = true
+        val id = run.workflowRunId
+        val requestKey = workflowRunSyncKey(run)
+        latestRunSyncKeys[id] = requestKey
+        latestRunsById[id] = run
+        if (loadingReplayIds[id] == true) return
+        loadingReplayIds[id] = true
         replayScope.launch {
-            val result = workspace.flowRunSteps(host, run.workflowRunId)
-            replayDetails[run.workflowRunId] = result
-            if (result.isSuccess) {
-                replaySyncKeys[run.workflowRunId] = syncKey
+            val result = workspace.flowRunSteps(host, id)
+            loadingReplayIds[id] = false
+            val currentExpectedKey = latestRunSyncKeys[id]
+            if (currentExpectedKey != null && currentExpectedKey != requestKey) {
+                if (expandedRunIds[id] == true) {
+                    latestRunsById[id]?.let { latest ->
+                        if (workflowRunSyncKey(latest) == currentExpectedKey) {
+                            fetchReplay(latest)
+                        }
+                    }
+                }
+                return@launch
             }
-            loadingReplayIds[run.workflowRunId] = false
+            replayDetails[id] = result
+            if (result.isSuccess) {
+                replaySyncKeys[id] = requestKey
+            }
         }
     }
 
@@ -327,8 +343,13 @@ internal fun FlowBrowser(
         freshRuns.forEach { fresh ->
             val id = fresh.workflowRunId
             val freshKey = workflowRunSyncKey(fresh)
+            val previousExpected = latestRunSyncKeys[id]
+            latestRunSyncKeys[id] = freshKey
+            latestRunsById[id] = fresh
             val cachedKey = replaySyncKeys[id]
-            if (cachedKey != null && cachedKey != freshKey) {
+            val invalidated = (cachedKey != null && cachedKey != freshKey) ||
+                (previousExpected != null && previousExpected != freshKey)
+            if (invalidated) {
                 replayDetails.remove(id)
                 replaySyncKeys.remove(id)
                 if (expandedRunIds[id] == true) {

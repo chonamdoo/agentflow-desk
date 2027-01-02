@@ -22,6 +22,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.CapabilityDecision
@@ -83,6 +84,15 @@ fun UpdateStatusSection(
             )
         }
 
+        if (host != null && !isOnline) {
+            NaraNote(
+                title = "연결이 끊겨 최신 서버·CLI 상태를 확인할 수 없어요",
+                reason = "오프라인에서는 마지막 확인 결과를 최신 버전으로 간주하지 않아요. 다시 연결한 뒤 상태를 새로 고쳐 주세요.",
+                tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("update-server-offline-notice"),
+            )
+        }
+
         SectionLabel("원격 Nara 서버 업데이트")
         if (host == null) {
             NoticeBox(
@@ -99,6 +109,7 @@ fun UpdateStatusSection(
                 isLoading = updatesState.isLoading,
                 isRefreshing = updatesState.isRefreshing,
                 isOnline = isOnline,
+                showOfflineNotice = false,
                 onRefreshUpdates = onRefreshUpdates,
             )
         }
@@ -120,6 +131,7 @@ fun UpdateStatusSection(
                 onRefreshUpdates = onRefreshUpdates,
                 showRefreshButton = false,
                 isOnline = isOnline,
+                showOfflineNotice = false,
             )
             if (overview.serverUpdate?.checkConfigured == false && overview.serverUpdateError.isNullOrBlank()) {
                 SecondaryActionButton(
@@ -199,6 +211,7 @@ private fun ServerUpdateCard(
     isLoading: Boolean,
     isRefreshing: Boolean,
     isOnline: Boolean = true,
+    showOfflineNotice: Boolean = true,
     onRefreshUpdates: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -249,7 +262,7 @@ private fun ServerUpdateCard(
             StatusPill(pillText, pillTone)
         }
 
-        if (!isOnline) {
+        if (!isOnline && showOfflineNotice) {
             NoticeBox(
                 title = "연결이 끊겨 최신 서버 상태를 확인할 수 없어요",
                 body = "오프라인에서는 마지막 확인 결과를 최신 버전으로 간주하지 않아요. 다시 연결한 뒤 상태를 새로 고쳐 주세요.",
@@ -627,6 +640,7 @@ fun ProviderCliUpdatesReadOnlySection(
     showRefreshButton: Boolean = true,
     modifier: Modifier = Modifier,
     isOnline: Boolean = true,
+    showOfflineNotice: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val effectiveScope = host?.scope ?: updatesState.activeScope
@@ -645,7 +659,7 @@ fun ProviderCliUpdatesReadOnlySection(
             color = tokens.fg3,
             modifier = Modifier.testTag("provider-cli-readonly-banner"),
         )
-        if (host == null || !isOnline) {
+        if (showOfflineNotice && (host == null || !isOnline)) {
             NoticeBox(
                 title = "연결이 끊겨 최신 CLI 상태를 확인할 수 없어요",
                 body = "오프라인에서는 마지막 확인 상태를 최신으로 간주하지 않아요. 연결이 복구된 뒤 다시 확인해 주세요.",

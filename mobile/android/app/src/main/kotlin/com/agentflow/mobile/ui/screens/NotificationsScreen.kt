@@ -166,10 +166,12 @@ fun NotificationsScreen(
             val unread = NotificationProjection.isUnread(entry, lastReadEpochMs)
             val route = routeFor(entry)
             val isProtected = NaraInboxSiftPolicy.isProtectedKind(entry.rawKind)
+            val compactWarning = com.agentflow.mobile.core.model.SecurityWarningText.normalizePlainText(entry.securityWarning)
             val subtitle = buildList {
                 add(entry.kindTag)
                 add(entry.cardState.labelKo)
                 if (isProtected) add("보호")
+                if (compactWarning != null) add("보안 경고")
             }.joinToString(" · ")
             NaraRow(
                 title = entry.title,
@@ -187,10 +189,14 @@ fun NotificationsScreen(
                 },
                 onClick = route?.let { { onOpenRoute(it) } },
             )
-            entry.securityWarning?.takeIf { it.isNotBlank() }?.let { warning ->
-                ToolApprovalSecurityWarningBanner(
-                    warning = warning,
-                    testTag = "inbox-security-warning-${entry.id}",
+            if (compactWarning != null) {
+                androidx.compose.material3.Text(
+                    text = compactWarning,
+                    style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                    color = tokens.failed,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("inbox-security-warning-${entry.id}"),
                 )
             }
             if (canResolveInboxEntry(entry) && onResolve != null) {

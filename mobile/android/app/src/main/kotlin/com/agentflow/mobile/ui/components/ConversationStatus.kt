@@ -132,9 +132,9 @@ internal fun OlderMessagesButton(
             if (isLoading) StatusSpinner()
             Text(
                 text = when {
-                    isLoading -> "이전 대화 불러오는 중…"
-                    hasFailed -> "불러오지 못했어요 · 다시 시도"
-                    else -> "이전 대화 더 보기"
+                    isLoading -> "이전 턴을 불러오는 중..."
+                    hasFailed -> "이전 턴을 불러오지 못했어요 · 다시 시도"
+                    else -> "이전 턴 더 보기"
                 },
                 style = MaterialTheme.typography.labelMedium,
                 color = AgentFlowTokens.colors.fg3,

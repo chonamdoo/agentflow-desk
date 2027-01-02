@@ -13,6 +13,8 @@ import com.agentflow.mobile.core.designsystem.components.*
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAttentionToastModel
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAttentionToastSlot
 import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFormToggleRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
@@ -353,12 +355,12 @@ private fun ProviderConnectedAccountsCard(
     val accounts = slice.allAccounts
     DsCard(modifier = modifier.testTag("connected-accounts-card-${slice.provider.wire}")) {
         val capabilitySubtitle = when {
+            !slice.usesLogin -> "호스트 환경 설정"
             management != null && slice.accountCapabilities.supportsMultiAccount -> "다중 계정 지원 · 휴대폰에서 로그인·관리"
             management != null && slice.accountCapabilities.officialLogin -> "단일 로그인 · 휴대폰에서 로그인·관리"
-
             slice.accountCapabilities.supportsMultiAccount -> "다중 계정 지원 · 호스트에서 로그인·등록"
             slice.accountCapabilities.officialLogin -> "단일 로그인 · 호스트에서 로그인·등록"
-            else -> "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가"
+            else -> "호스트 연결 안내"
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -368,7 +370,7 @@ private fun ProviderConnectedAccountsCard(
             ProviderBrandBadge(
                 providerId = slice.provider.wire,
                 displayName = slice.providerName,
-                size = 24.dp,
+                size = AgentFlowComponentSize.avatarSm,
                 showTile = true,
             )
             SettingsRow(
@@ -388,9 +390,13 @@ private fun ProviderConnectedAccountsCard(
         }
         HorizontalDivider(color = tokens.line)
         if (accounts.isNotEmpty()) SectionLabel(AccountRotationCopy.sectionTitle(slice))
-        if (accounts.isEmpty()) {
-            Text(if (slice.usesLogin) "연결된 컴퓨터에 등록된 계정이 없습니다." else "이 프로바이더는 로그인 계정을 쓰지 않습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-        } else {
+        if (accounts.isEmpty() && (slice.usesLogin || management == null)) {
+            Text(
+                if (slice.usesLogin) "연결된 컴퓨터에 등록된 계정이 없습니다." else "이 프로바이더는 로그인 계정을 쓰지 않습니다.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg3,
+            )
+        } else if (accounts.isNotEmpty()) {
             accounts.forEach { account ->
                 key(account.id) {
                     val recovery = AccountRecoveryClassifier.classify(account, AccountRotationCopy.billingInactiveDetail(slice))
@@ -483,19 +489,21 @@ fun FailoverToastBanner(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tokens = AgentFlowTokens.colors
     val providerName = providers.nameOf(event.fromProvider)
-    DsCard(modifier = modifier.testTag("account-limit-notice-banner")) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("$providerName 계정 상태 안내", style = MaterialTheme.typography.titleMedium, color = tokens.fg, modifier = Modifier.weight(1f))
-            StatusPill("확인 필요", StatusTone.NEEDS)
-        }
-        Text(FailoverTimelineCopy.line(event, System.currentTimeMillis()), style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onOpenSettings) { Text(FailoverNoticeCopy.OPEN_SETTINGS_LABEL) }
-            TextButton(onClick = onDismiss) { Text(FailoverNoticeCopy.DISMISS_LABEL) }
-        }
-    }
+    val summary = FailoverTimelineCopy.line(event, System.currentTimeMillis())
+    NaraAttentionToastSlot(
+        model = NaraAttentionToastModel(
+            targetId = event.fromProvider,
+            title = "$providerName 계정 상태 안내",
+            shortWarning = summary,
+            openLabel = FailoverNoticeCopy.OPEN_SETTINGS_LABEL,
+            dismissLabel = FailoverNoticeCopy.DISMISS_LABEL,
+            testTag = "account-limit-notice-banner",
+        ),
+        onOpen = onOpenSettings,
+        onDismiss = onDismiss,
+        modifier = modifier,
+    )
 }
 
 @Composable

@@ -77,6 +77,7 @@ class WorkspaceViewModel @Inject constructor(
     val messages: Flow<String> = messageChannel.receiveAsFlow()
     private val mutableProviderDiscovery = MutableStateFlow<Map<String, ProviderDiscoveryInfo>>(emptyMap())
     val providerDiscovery: StateFlow<Map<String, ProviderDiscoveryInfo>> = mutableProviderDiscovery.asStateFlow()
+    private var providerDiscoveryGeneration: Long = 0L
 
     internal val mutationScope: CoroutineScope
         get() = viewModelScope
@@ -96,6 +97,7 @@ class WorkspaceViewModel @Inject constructor(
     }
 
     internal fun clearProviderDiscovery() {
+        providerDiscoveryGeneration += 1L
         mutableProviderDiscovery.value = emptyMap()
     }
 
@@ -146,10 +148,14 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun flowRuns(host: HostProfile) = repository.flowRuns(host)
     suspend fun flowRunSteps(host: HostProfile, runId: String) = repository.flowRunSteps(host, runId)
-    suspend fun providerModelsDiscovery(host: HostProfile): Result<Map<String, ProviderDiscoveryInfo>> =
-        repository.providerModelsDiscovery(host).onSuccess { map ->
-            mutableProviderDiscovery.value = map
+    suspend fun providerModelsDiscovery(host: HostProfile): Result<Map<String, ProviderDiscoveryInfo>> {
+        val expectedGen = providerDiscoveryGeneration
+        return repository.providerModelsDiscovery(host).onSuccess { map ->
+            if (expectedGen == providerDiscoveryGeneration) {
+                mutableProviderDiscovery.value = map
+            }
         }
+    }
     suspend fun codingFlows(host: HostProfile, project: String) = repository.codingFlows(host, project)
     suspend fun saveCodingFlow(host: HostProfile, project: String, id: String, yaml: String, expectedSha256: String?) =
         repository.saveCodingFlow(host, project, id, yaml, expectedSha256)
@@ -182,24 +188,29 @@ class WorkspaceViewModel @Inject constructor(
         host: HostProfile,
         providerIds: List<String>,
         providerNames: Map<String, String>,
-    ): List<Pair<String, String?>> = coroutineScope {
-        providerIds.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().map { id ->
-            async {
-                val result = repository.refreshProviderModelsDetail(host, id)
-                val info = result.getOrNull()
-                if (info != null) {
-                    mutableProviderDiscovery.update { it + (id to info) }
-                    if (info.status == "failed") {
-                        val notice = ProviderDiscoveryFormatter.resolveNotice(info)
-                        (providerNames[id] ?: id) to (notice.lineKo.takeIf { it.isNotBlank() } ?: info.error)
+    ): List<Pair<String, String?>> {
+        val expectedGen = providerDiscoveryGeneration
+        return coroutineScope {
+            providerIds.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().map { id ->
+                async {
+                    val result = repository.refreshProviderModelsDetail(host, id)
+                    val info = result.getOrNull()
+                    if (info != null) {
+                        if (expectedGen == providerDiscoveryGeneration) {
+                            mutableProviderDiscovery.update { it + (id to info) }
+                        }
+                        if (info.status == "failed") {
+                            val notice = ProviderDiscoveryFormatter.resolveNotice(info)
+                            (providerNames[id] ?: id) to (notice.lineKo.takeIf { it.isNotBlank() } ?: info.error)
+                        } else {
+                            null
+                        }
                     } else {
-                        null
+                        result.exceptionOrNull()?.let { (providerNames[id] ?: id) to it.message?.trim()?.ifEmpty { null } }
                     }
-                } else {
-                    result.exceptionOrNull()?.let { (providerNames[id] ?: id) to it.message?.trim()?.ifEmpty { null } }
                 }
-            }
-        }.awaitAll().filterNotNull()
+            }.awaitAll().filterNotNull()
+        }
     }
 
     suspend fun generalSettings(host: HostProfile) = repository.generalSettings(host)

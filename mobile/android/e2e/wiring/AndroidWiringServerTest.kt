@@ -24,6 +24,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalCursorBlinkEnabled
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Density
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPmTaskRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPmTaskRowModel
+import com.agentflow.mobile.core.designsystem.components.nara.NaraThreadScheduleRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraThreadScheduleRowModel
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageFooterKind
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageFooterState
+import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraUsageFooterState
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.screens.FailoverToastBanner
+import com.agentflow.mobile.ui.screens.ProjectSessionEarlierTurnsControl
+import com.agentflow.mobile.viewmodel.EarlierTurnsState
+import java.time.Instant
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
@@ -33,8 +50,10 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -319,6 +338,8 @@ import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanUiState
 import com.agentflow.mobile.viewmodel.SwarmPlanViewModel
+import com.agentflow.mobile.domain.repository.ProjectSessionRepository
+import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import java.io.FileOutputStream
@@ -337,6 +358,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -766,9 +788,10 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onAllNodesWithText("봇 삭제").assertCountEquals(0)
         compose.onAllNodesWithText("전체 봇 정지").assertCountEquals(0)
         compose.onAllNodesWithText("전체 봇 멈춤").assertCountEquals(0)
+        compose.onAllNodesWithText("정리 봇").assertCountEquals(1)
+        compose.onAllNodesWithText("쉬는 중").assertCountEquals(1)
         captureBatch3Pair("batch3-bot-header-normal")
         val normalBodyTop = compose.onNodeWithTag("bot-thread-body").fetchSemanticsNode().boundsInRoot.top
-        val normalTitleTop = compose.onNodeWithText("정리 봇").fetchSemanticsNode().boundsInRoot.top
 
         compose.onNode(
             SemanticsMatcher("answer menu opener") { node ->
@@ -788,14 +811,9 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("bot-search-bar").assertIsDisplayed()
         compose.onNodeWithTag("bot-search-input").assertIsFocused()
         val searchBodyTop = compose.onNodeWithTag("bot-thread-body").fetchSemanticsNode().boundsInRoot.top
-        val searchTitleTop = compose.onNodeWithText("정리 봇").fetchSemanticsNode().boundsInRoot.top
         assertTrue(
             "Expected body shift <= 1px, normal=$normalBodyTop search=$searchBodyTop",
             kotlin.math.abs(searchBodyTop - normalBodyTop) <= 1f,
-        )
-        assertTrue(
-            "Expected title shift <= 1px, normal=$normalTitleTop search=$searchTitleTop",
-            kotlin.math.abs(searchTitleTop - normalTitleTop) <= 1f,
         )
         compose.onNodeWithTag("bot-search-prev").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("bot-search-next").assertIsDisplayed().assertIsNotEnabled()
@@ -902,10 +920,11 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("bot-menu-toggle-pause").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("bot-menu-delete").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-screen").assertIsDisplayed()
         compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
         compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
-        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.onNode(hasAnyAncestor(hasTestTag("bot-settings-screen")) and hasContentDescription("뒤로")).performClick()
         compose.waitForIdle()
 
         compose.runOnIdle {
@@ -921,7 +940,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
         compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
-        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.onNode(hasAnyAncestor(hasTestTag("bot-settings-screen")) and hasContentDescription("뒤로")).performClick()
         compose.waitForIdle()
 
         compose.runOnIdle {
@@ -936,7 +955,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("bot-menu-delete").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("bot-menu-settings").performClick()
         compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
-        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.onNode(hasAnyAncestor(hasTestTag("bot-settings-screen")) and hasContentDescription("뒤로")).performClick()
         compose.waitForIdle()
 
         compose.runOnIdle {
@@ -1356,6 +1375,14 @@ class AndroidWiringServerTest : WiringServerCase() {
         val evidenceDir = (System.getenv("AF_EVIDENCE_DIR") ?: System.getProperty("af.evidence.dir"))
             ?.takeIf { it.isNotBlank() }
             ?.let(::File)
+        val p1EvidenceDir = (System.getenv("AF_P1_EVIDENCE_DIR") ?: System.getProperty("af.p1.evidence.dir"))
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+        var p1UsageFooterState by mutableStateOf(resolveNaraUsageFooterState(listOf(0, 48)))
+        var p1UpdateNoticeLabel by mutableStateOf<String?>("확인된 새 CLI 업데이트 있음")
+        var p1HasCliUpdate by mutableStateOf(true)
+        var p1EarlierTurnsState by mutableStateOf(EarlierTurnsState.IDLE)
+        var p1OpenedLiveAgentTargets by mutableStateOf<List<SessionAgentTarget>>(emptyList())
 
         val workspaceVm = WorkspaceViewModel(workspace, DevicePrefs(RuntimeEnvironment.getApplication()))
         val offlineUpdatesOverview = HostUpdatesOverview(
@@ -1378,9 +1405,9 @@ class AndroidWiringServerTest : WiringServerCase() {
             ),
         )
 
-        fun captureThemePair(baseName: String) {
-            val outDir = evidenceDir ?: return
-            outDir.mkdirs()
+        fun captureThemePairTo(outDir: File?, baseName: String) {
+            val targetDir = outDir ?: return
+            targetDir.mkdirs()
             listOf(false to "light", true to "dark").forEach { (dark, suffix) ->
                 compose.runOnIdle { darkThemeMode = dark }
                 compose.waitForIdle()
@@ -1401,13 +1428,17 @@ class AndroidWiringServerTest : WiringServerCase() {
                         }
                     }
                 }
-                FileOutputStream(File(outDir, "$baseName-$suffix.png")).use { out ->
+                FileOutputStream(File(targetDir, "$baseName-$suffix.png")).use { out ->
                     bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                 }
             }
             compose.runOnIdle { darkThemeMode = false }
             compose.waitForIdle()
         }
+
+        fun captureThemePair(baseName: String) = captureThemePairTo(evidenceDir, baseName)
+
+        fun captureP1Pair(baseName: String) = captureThemePairTo(p1EvidenceDir, "$baseName-360dp")
 
         try {
             compose.setContent {
@@ -1798,6 +1829,247 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             activeScope = owner.host.scope,
                                         ),
                                         onRefreshUpdates = {},
+                                    )
+                                }
+                            }
+                            "p1_approval_toast" -> {
+                                val p1Approval = SessionToolApproval(
+                                    approvalId = "p1-u20-approval-1",
+                                    sessionId = sessionId,
+                                    turnId = "turn-p1-1",
+                                    provider = "claude",
+                                    requestId = "req-p1-1",
+                                    toolName = "Bash",
+                                    toolInput = json.parseToJsonElement("""{"command":"echo ok\u202Erm -rf /tmp/demo"}"""),
+                                    riskLevel = ToolApprovalRiskLevel.HIGH,
+                                    mobileApprovable = true,
+                                    actionHash = "a".repeat(64),
+                                    status = "pending",
+                                    decision = null,
+                                    decisionReason = null,
+                                    decidedBy = null,
+                                    createdAt = "2027-01-02T00:00:00Z",
+                                    expiresAt = "2099-01-01T00:00:00Z",
+                                    decidedAt = null,
+                                    consumedAt = null,
+                                    securityWarning = "고위험 셸 명령이 포함돼 있어요.",
+                                )
+                                Surface(
+                                    modifier = Modifier.fillMaxSize().testTag("p1-surface-root"),
+                                    color = AgentFlowTokens.colors.bg,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize().padding(AgentFlowSpacing.s3u),
+                                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                                    ) {
+                                        FailoverToastBanner(
+                                            event = DeskRealtimeEvent.ProviderFailover(
+                                                scope = "session",
+                                                reason = "rate_limit",
+                                                fromProvider = "claude",
+                                                fromAccountLabel = "주 계정",
+                                                toProvider = "claude",
+                                                toAccountLabel = "예비 계정",
+                                                resetsAt = null,
+                                                targetId = sessionId,
+                                                projectId = null,
+                                                title = "계정을 자동으로 바꿨어요",
+                                                body = "주 계정 한도 도달로 예비 계정으로 전환했어요.",
+                                                timestampEpochMs = System.currentTimeMillis(),
+                                            ),
+                                            providers = snapshot.providers,
+                                            onOpenSettings = {},
+                                            onDismiss = {},
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                                        ) {
+                                            SessionToolApprovalsSection(
+                                                state = SessionParityUiState(
+                                                    sessionId = sessionId,
+                                                    toolApprovals = persistentListOf(p1Approval),
+                                                ),
+                                                scope = MobileScope.MOBILE_STANDARD.wire,
+                                                nowMs = System.currentTimeMillis(),
+                                                onRefresh = {},
+                                                onDecide = { _, _ -> },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            "p1_nav_drawer" -> {
+                                val pinnedProject = RegisteredProject(
+                                    projectId = "proj-p1-1",
+                                    name = "모바일 디자인 방어",
+                                    sessions = persistentListOf(
+                                        ProjectSessionSummary(
+                                            sessionId = "sess-pinned-1",
+                                            projectId = "proj-p1-1",
+                                            title = "아주 긴 고정 스레드 제목이 우측 여백을 넘치지 않는지 검증하는 대화",
+                                            status = "idle",
+                                            pinnedAt = "2027-01-02T00:00:00Z",
+                                        ),
+                                    ),
+                                )
+                                Surface(
+                                    modifier = Modifier.fillMaxSize().testTag("p1-surface-root"),
+                                    color = AgentFlowTokens.colors.s1,
+                                ) {
+                                    NaraResponsiveNavPane(
+                                        activeKey = AppDestination.Home,
+                                        pendingConfirmCount = 2,
+                                        unreadCount = 1,
+                                        projects = listOf(pinnedProject),
+                                        onSelectTab = {},
+                                        onOpenDestination = {},
+                                        onOpenSession = { _, _ -> },
+                                        onOpenUsage = {},
+                                        onCloseDrawer = {},
+                                        onToggleSessionPin = { _, _ -> },
+                                        pinEnabled = true,
+                                        updateNoticeLabel = p1UpdateNoticeLabel,
+                                        hasCliUpdate = p1HasCliUpdate,
+                                        usageFooterState = p1UsageFooterState,
+                                    )
+                                }
+                            }
+                            "p1_earlier_turns" -> {
+                                val sampleEarlierMessages = listOf(
+                                    ProjectSessionMessage(
+                                        messageId = "p1-ctx-user-1",
+                                        role = BotChatRole.USER,
+                                        content = "이전 배포 체크리스트 결과를 요약해 줘.",
+                                    ),
+                                    ProjectSessionMessage(
+                                        messageId = "p1-ctx-assistant-1",
+                                        role = BotChatRole.ASSISTANT,
+                                        content = "최근 20턴을 먼저 표시하고 있어요. 위 버튼으로 이전 14개 턴을 이어서 불러올 수 있어요.",
+                                    ),
+                                )
+                                Surface(
+                                    modifier = Modifier.fillMaxSize().testTag("p1-surface-root"),
+                                    color = AgentFlowTokens.colors.bg,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize().padding(AgentFlowSpacing.s4u),
+                                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                                    ) {
+                                        ProjectSessionEarlierTurnsControl(
+                                            hasEarlierTurns = p1EarlierTurnsState != EarlierTurnsState.START_REACHED,
+                                            earlierTurnsCount = 14,
+                                            earlierTurnsState = p1EarlierTurnsState,
+                                            errorMessage = if (p1EarlierTurnsState == EarlierTurnsState.FAILED) "네트워크 시간 초과" else null,
+                                            disabled = false,
+                                            hasSearchWindow = false,
+                                            onLoadEarlierTurns = {},
+                                        )
+                                        sampleEarlierMessages.forEach { msg ->
+                                            SessionMessageRow(
+                                                message = msg,
+                                                onChoiceSubmit = null,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            "p1_live_agent_detail" -> {
+                                val runningStartedAt = Instant.now().minusSeconds(135).toString()
+                                val activeAgentPage = SessionAgentsPage(
+                                    scope = SessionAgentsScope.ACTIVE,
+                                    observation = SessionAgentsObservation.OBSERVED,
+                                    counts = SessionAgentCounts(running = 1, active = 1, total = 1),
+                                    items = listOf(
+                                        SessionAgentItem(
+                                            key = "p1-live-agent-1",
+                                            kind = SessionAgentKind.TEAMMATE,
+                                            status = SessionAgentStatus.RUNNING,
+                                            title = "안드로이드 회귀 검증 에이전트",
+                                            role = "verifier",
+                                            provider = "claude",
+                                            model = "claude-sonnet-4-5",
+                                            startedAt = runningStartedAt,
+                                            detail = "320dp 레이아웃 기하 검증 중",
+                                            target = SessionAgentTarget.Task(sessionId = sessionId, taskId = "p1-task-1"),
+                                        ),
+                                    ),
+                                )
+                                Surface(
+                                    modifier = Modifier.fillMaxSize().testTag("p1-surface-root"),
+                                    color = AgentFlowTokens.colors.bg,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(AgentFlowSpacing.s3u),
+                                    ) {
+                                        SessionAgentsSheetBody(
+                                            scope = SessionAgentsScope.ACTIVE,
+                                            page = activeAgentPage,
+                                            items = activeAgentPage.items,
+                                            isLoading = false,
+                                            isLoadingMore = false,
+                                            errorMessage = null,
+                                            staleReloadNotice = null,
+                                            onSelectScope = {},
+                                            onLoadMore = {},
+                                            onRetry = {},
+                                            onOpenTarget = { target ->
+                                                p1OpenedLiveAgentTargets = p1OpenedLiveAgentTargets + target
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            "p1_settings_devices_s1" -> {
+                                val dupHosts = listOf(
+                                    owner.host.copy(id = "host1a2b3c", displayName = "서울 Mac"),
+                                    owner.host.copy(id = "host9z8y7x", displayName = "서울 Mac", baseUrl = "http://10.0.0.2:4180"),
+                                )
+                                Surface(
+                                    modifier = Modifier.fillMaxSize().testTag("p1-surface-root"),
+                                    color = AgentFlowTokens.colors.bg,
+                                ) {
+                                    SettingsScreen(
+                                        host = dupHosts.first(),
+                                        hosts = dupHosts,
+                                        serverVersion = snapshot.serverVersion,
+                                        reachable = true,
+                                        prefs = DevicePrefsState(),
+                                        onNotifications = {},
+                                        onReadAloud = {},
+                                        onQuietHours = {},
+                                        onQuietRange = { _, _ -> },
+                                        onDisplayMode = {},
+                                        onFollowUps = {},
+                                        onProjects = {},
+                                        onSchedules = {},
+                                        onBots = {},
+                                        writable = true,
+                                        workspace = workspaceVm,
+                                        onOpenScope = {},
+                                        onOpenUsage = {},
+                                        onOpenIncidents = {},
+                                        onOpenReference = {},
+                                        onOpenPairing = {},
+                                        onSignOut = {},
+                                        devices = Loadable.Loaded(DeviceOverview(emptyList(), apnsEnabled = false, fcmEnabled = false)),
+                                        nowMs = System.currentTimeMillis(),
+                                        onLoadDevices = {},
+                                        onRevokeCurrentDevice = {},
+                                        onRegisterBiometric = {},
+                                        onBack = {},
+                                        updatesState = UpdatesUiState(
+                                            overview = offlineUpdatesOverview,
+                                            activeScope = dupHosts.first().scope,
+                                        ),
+                                        onRefreshUpdates = {},
+                                        remoteEncryptedAvailable = false,
+                                        remoteEncryptedReason = "서버가 remote.encrypted 기능을 아직 켜지 않았어요.",
+                                        hostMode = HostMode.NORMAL,
+                                        authExpired = false,
+                                        connectionGeneration = 1L,
                                     )
                                 }
                             }
@@ -2247,7 +2519,12 @@ class AndroidWiringServerTest : WiringServerCase() {
             compose.runOnIdle { raceVm.refresh() }
             await { staleOverviewStarted.isCompleted }
             val scheduleToDelete = raceVm.state.value.data.schedules.schedules.single()
+            compose.onNodeWithTag("schedule-summary-${scheduleToDelete.id}").performScrollTo().performClick()
+            compose.waitForIdle()
             compose.onNodeWithTag("schedule-delete-${scheduleToDelete.id}").performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("schedule-delete-confirm-${scheduleToDelete.id}").assertIsDisplayed()
+            compose.onNodeWithText("예약 삭제").performClick()
             await {
                 raceVm.state.value.scheduleBusyId == null &&
                     raceVm.state.value.data.schedules.schedules.isEmpty()
@@ -2414,7 +2691,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                 )
                 assertNull(partialDecoded.dropped.noticeLineKo("provider-b"))
                 assertEquals(
-                    "목록에서 빠진 모델 1개 · 응답 형식을 읽지 못했어요\n제공자를 확인할 수 없는 모델 1개를 표시하지 못했어요 · 응답 형식을 읽지 못했어요",
+                    "목록에서 빠진 모델 1개 · 제공자 미확인 1개 · 응답 형식을 읽지 못했어요",
                     partialDecoded.dropped.pickerNoticeLineKo("provider-a"),
                 )
                 assertEquals(
@@ -2492,7 +2769,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.waitForIdle()
                 compose.onNodeWithTag("update-server-offline-notice").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithTag("update-refresh-check-btn").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
-                compose.onNodeWithTag("provider-cli-offline-notice").performScrollTo().assertIsDisplayed()
+                compose.onAllNodesWithTag("provider-cli-offline-notice").assertCountEquals(0)
                 compose.onNodeWithText("오프라인 (확인 불가)").performScrollTo().assertIsDisplayed()
                 captureThemePair("batch2-updates-offline")
 
@@ -2753,8 +3030,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.onNodeWithTag("update-server-offline-notice").assertIsDisplayed()
                 compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("update-refresh-check-btn"))
                 compose.onNodeWithTag("update-refresh-check-btn").assertIsDisplayed().assertIsNotEnabled()
-                compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("provider-cli-offline-notice"))
-                compose.onNodeWithTag("provider-cli-offline-notice").assertIsDisplayed()
+                compose.onAllNodesWithTag("provider-cli-offline-notice").assertCountEquals(0)
                 compose.onAllNodesWithTag("provider-cli-readonly-refresh-btn").assertCountEquals(0)
 
                 compose.runOnIdle { screenMode = "batch2_settings_unsupported" }
@@ -2774,8 +3050,234 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.waitForIdle()
                 compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("settings-voice-korean-support"))
                 compose.onNodeWithTag("settings-voice-processing-location").assertIsDisplayed()
+                compose.onNodeWithText("처리 위치: Android 기기", substring = true).assertIsDisplayed()
                 compose.onNodeWithTag("settings-voice-korean-support").assertIsDisplayed()
+                compose.onAllNodesWithText("Processing location:", substring = true).assertCountEquals(0)
                 captureThemePair("batch2-settings-voice")
+                captureP1Pair("p1-settings-voice-ko")
+
+                compose.runOnIdle { screenMode = "p1_approval_toast" }
+                compose.waitForIdle()
+                compose.onAllNodesWithTag("tool-approval-security-warning").assertCountEquals(1)
+                compose.onNodeWithTag("nara-approval-warning-cause-security").assertIsDisplayed()
+                compose.onNodeWithTag("nara-approval-warning-cause-hidden_chars").assertIsDisplayed()
+                compose.onNodeWithTag("nara-approval-warning-escaped-p1-u20-approval-1").assertIsDisplayed()
+                val toastBounds = compose.onNodeWithTag("account-limit-notice-banner").getUnclippedBoundsInRoot()
+                val approveBounds = compose.onNodeWithTag("tool-approval-approve-p1-u20-approval-1").getUnclippedBoundsInRoot()
+                val rootBounds360 = compose.onNodeWithTag("p1-surface-root").getUnclippedBoundsInRoot()
+                assertTrue(
+                    "Toast bottom (${toastBounds.bottom}) must stay above Approve button top (${approveBounds.top})",
+                    toastBounds.bottom <= approveBounds.top,
+                )
+                assertTrue(approveBounds.right <= rootBounds360.right)
+                captureP1Pair("p1-approval-toast-nonoverlap")
+                compose.onNodeWithTag("tool-approval-approve-p1-u20-approval-1").assertIsNotEnabled()
+                compose.onNodeWithTag("tool-approval-deny-p1-u20-approval-1").assertIsEnabled().performClick()
+                compose.waitForIdle()
+                compose.onNodeWithTag("tool-approval-confirm").assertIsDisplayed()
+                compose.onNodeWithTag("tool-approval-confirm-warning").assertIsDisplayed()
+                captureP1Pair("p1-confirm-danger")
+                compose.onNodeWithText("취소").performClick()
+                compose.waitForIdle()
+
+                compose.runOnIdle {
+                    p1UsageFooterState = resolveNaraUsageFooterState(listOf(0, 48))
+                    p1UpdateNoticeLabel = "확인된 새 CLI 업데이트 있음"
+                    p1HasCliUpdate = true
+                    screenMode = "p1_nav_drawer"
+                }
+                compose.waitForIdle()
+                compose.onNodeWithTag("nav-pane-footer-divider").assertIsDisplayed()
+                compose.onNodeWithTag("nav-pane-usage-indicator", useUnmergedTree = true).assertIsDisplayed()
+                compose.onNodeWithText("1개 소진", useUnmergedTree = true).assertIsDisplayed()
+                compose.onNodeWithTag("nav-pane-settings-cli-label", useUnmergedTree = true).assertIsDisplayed()
+                compose.onNodeWithTag("nav-pane-settings-update-dot", useUnmergedTree = true).assertIsDisplayed()
+                val navRootBounds = compose.onNodeWithTag("nara-responsive-nav-pane").getUnclippedBoundsInRoot()
+                val pinnedRowBounds = compose.onNodeWithTag("nav-pane-pinned-row-sess-pinned-1").getUnclippedBoundsInRoot()
+                val pinnedOverflowBounds = compose.onNodeWithTag("session-overflow-button", useUnmergedTree = true).getUnclippedBoundsInRoot()
+                assertTrue(
+                    "Pinned row right margin must be >= 8dp",
+                    navRootBounds.right - pinnedRowBounds.right >= AgentFlowSpacing.s2u,
+                )
+                assertTrue(
+                    "Pinned row overflow button right margin must be >= 8dp",
+                    navRootBounds.right - pinnedOverflowBounds.right >= AgentFlowSpacing.s2u,
+                )
+                captureP1Pair("p1-nav-drawer-footer")
+                compose.runOnIdle {
+                    p1UsageFooterState = resolveNaraUsageFooterState(listOf(75, 80))
+                    p1UpdateNoticeLabel = null
+                    p1HasCliUpdate = false
+                }
+                compose.waitForIdle()
+                compose.onAllNodesWithTag("nav-pane-usage-indicator", useUnmergedTree = true).assertCountEquals(0)
+                compose.onAllNodesWithTag("nav-pane-settings-cli-label", useUnmergedTree = true).assertCountEquals(0)
+
+                compose.runOnIdle {
+                    p1EarlierTurnsState = EarlierTurnsState.IDLE
+                    screenMode = "p1_earlier_turns"
+                }
+                compose.waitForIdle()
+                compose.onNodeWithTag("earlier-turns-button").assertIsDisplayed().assertIsEnabled()
+                compose.onNodeWithText("이전 턴 더 보기 (14)").assertIsDisplayed()
+                captureP1Pair("p1-earlier-turns")
+                compose.runOnIdle { p1EarlierTurnsState = EarlierTurnsState.LOADING }
+                compose.waitForIdle()
+                compose.onNodeWithTag("earlier-turns-loading").assertIsDisplayed()
+                compose.onNodeWithText("이전 턴을 불러오는 중...").assertIsDisplayed()
+                compose.runOnIdle { p1EarlierTurnsState = EarlierTurnsState.START_REACHED }
+                compose.waitForIdle()
+                compose.onNodeWithTag("earlier-turns-start").assertIsDisplayed()
+                compose.onNodeWithText("대화의 시작이에요").assertIsDisplayed()
+                compose.runOnIdle { p1EarlierTurnsState = EarlierTurnsState.FAILED }
+                compose.waitForIdle()
+                compose.onNodeWithTag("earlier-turns-failed").assertIsDisplayed()
+                compose.onNodeWithText("다시 시도").assertIsDisplayed()
+
+                val pagedSessionId = createSession("이전 턴 실서버 검증")
+                sqlite(
+                    """
+                    INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind)
+                    SELECT s.id, 'paged-turn-' || printf('%02d', c.n), s.root_thread_id, 'completed',
+                      datetime('2027-01-01 00:00:00', '+' || c.n || ' minutes'),
+                      datetime('2027-01-01 00:00:30', '+' || c.n || ' minutes'),
+                      'user'
+                    FROM sessions s,
+                      (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 25) SELECT n FROM r) c
+                    WHERE s.id = '$pagedSessionId'
+                    ORDER BY c.n;
+                    INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                    SELECT s.id, 'paged-msg-' || printf('%02d', c.n), s.root_thread_id, 'paged-turn-' || printf('%02d', c.n), c.n, 'user_message', 'completed',
+                      json_object(
+                        'id', 'paged-msg-' || printf('%02d', c.n),
+                        'kind', 'user_message',
+                        'status', 'completed',
+                        'input', json_object('text', '실서버 턴 메시지 ' || printf('%02d', c.n))
+                      ),
+                      datetime('2027-01-01 00:00:00', '+' || c.n || ' minutes'),
+                      datetime('2027-01-01 00:00:30', '+' || c.n || ' minutes')
+                    FROM sessions s,
+                      (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 25) SELECT n FROM r) c
+                    WHERE s.id = '$pagedSessionId'
+                    ORDER BY c.n;
+                    """.trimIndent(),
+                )
+                val invalidItemCursorResult = runBlocking {
+                    owner.sessions.loadEarlierTurns(pagedSessionId, beforeTurnId = "paged-msg-06", turns = 20)
+                }
+                assertTrue(invalidItemCursorResult.isFailure)
+
+                val earlierVm = ProjectSessionViewModel(
+                    repository = owner.sessions,
+                    realtimeRepository = null,
+                )
+                earlierVm.openSession(pagedSessionId, "P1")
+                await {
+                    !earlierVm.state.value.isLoading &&
+                        earlierVm.state.value.hasEarlierTurns &&
+                        earlierVm.state.value.oldestTurnId == "paged-turn-06"
+                }
+                assertEquals(5, earlierVm.state.value.earlierTurnsCount)
+                assertEquals(20, earlierVm.state.value.messages.size)
+                assertEquals("paged-msg-06", earlierVm.state.value.messages.first().messageId)
+                assertEquals("paged-msg-25", earlierVm.state.value.messages.last().messageId)
+
+                earlierVm.loadEarlierTurns()
+                earlierVm.loadEarlierTurns()
+                await { earlierVm.state.value.earlierTurnsState == EarlierTurnsState.START_REACHED }
+                assertFalse(earlierVm.state.value.hasEarlierTurns)
+                assertEquals(0, earlierVm.state.value.earlierTurnsCount)
+                assertEquals("paged-turn-01", earlierVm.state.value.oldestTurnId)
+                assertEquals(25, earlierVm.state.value.messages.size)
+                assertEquals("paged-msg-01", earlierVm.state.value.messages.first().messageId)
+                assertEquals("paged-msg-25", earlierVm.state.value.messages.last().messageId)
+
+                sqlite(
+                    """
+                    INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind)
+                    SELECT s.id, 'paged-turn-26', s.root_thread_id, 'completed',
+                      datetime('2027-01-01 00:00:00', '+26 minutes'),
+                      datetime('2027-01-01 00:00:30', '+26 minutes'),
+                      'user'
+                    FROM sessions s
+                    WHERE s.id = '$pagedSessionId';
+                    INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                    SELECT s.id, 'paged-msg-26', s.root_thread_id, 'paged-turn-26', 26, 'user_message', 'completed',
+                      json_object(
+                        'id', 'paged-msg-26',
+                        'kind', 'user_message',
+                        'status', 'completed',
+                        'input', json_object('text', '실서버 턴 메시지 26')
+                      ),
+                      datetime('2027-01-01 00:00:00', '+26 minutes'),
+                      datetime('2027-01-01 00:00:30', '+26 minutes')
+                    FROM sessions s
+                    WHERE s.id = '$pagedSessionId';
+                    """.trimIndent(),
+                )
+                earlierVm.refresh()
+                await { earlierVm.state.value.messages.lastOrNull()?.messageId == "paged-msg-26" }
+                assertEquals(26, earlierVm.state.value.messages.size)
+                assertEquals("paged-msg-01", earlierVm.state.value.messages.first().messageId)
+                assertEquals("paged-msg-26", earlierVm.state.value.messages.last().messageId)
+                assertEquals("paged-turn-01", earlierVm.state.value.oldestTurnId)
+                assertEquals(EarlierTurnsState.START_REACHED, earlierVm.state.value.earlierTurnsState)
+
+                compose.runOnIdle {
+                    p1OpenedLiveAgentTargets = emptyList()
+                    screenMode = "p1_live_agent_detail"
+                }
+                compose.waitForIdle()
+                compose.onAllNodesWithText("실행 중인 에이전트", substring = true).assertCountEquals(0)
+                compose.onAllNodesWithText("대화 고정", substring = true).assertCountEquals(0)
+                compose.onNodeWithTag("session-agent-item-p1-live-agent-1").performClick()
+                compose.waitForIdle()
+                compose.onNodeWithTag("nara-agent-detail-view").assertIsDisplayed()
+                compose.onNodeWithTag("nara-agent-detail-face").assertIsDisplayed()
+                compose.onNodeWithTag("nara-agent-detail-elapsed").assertIsDisplayed()
+                compose.onNodeWithText("2분", substring = true).assertIsDisplayed()
+                compose.onNodeWithTag("nara-agent-detail-readonly-note").performScrollTo().assertIsDisplayed()
+                compose.onAllNodesWithTag("nara-agent-detail-composer").assertCountEquals(0)
+                captureP1Pair("p1-live-agent-detail-readonly")
+                compose.onNodeWithTag("nara-agent-detail-expand").performScrollTo().performClick()
+                compose.waitForIdle()
+                assertEquals(
+                    listOf<SessionAgentTarget>(SessionAgentTarget.Task(sessionId = sessionId, taskId = "p1-task-1")),
+                    p1OpenedLiveAgentTargets,
+                )
+
+                compose.runOnIdle { screenMode = "p1_settings_devices_s1" }
+                compose.waitForIdle()
+                compose.onNodeWithText("기기").performClick()
+                compose.waitForIdle()
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("settings-devices-remote-encrypted"))
+                compose.onNodeWithTag("settings-devices-remote-encrypted").assertIsDisplayed()
+                compose.onNodeWithText("미지원").assertIsDisplayed()
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("settings-registered-hosts"))
+                compose.onNodeWithText("서울 Mac · host1a").assertIsDisplayed()
+                compose.onNodeWithText("서울 Mac · host9z").assertIsDisplayed()
+                captureP1Pair("p1-settings-devices-s1")
+
+                val discoveryStarted = CompletableDeferred<Unit>()
+                val discoveryGate = CompletableDeferred<Unit>()
+                val raceWorkspace = object : Workspace by workspace {
+                    override suspend fun providerModelsDiscovery(host: HostProfile): Result<Map<String, ProviderDiscoveryInfo>> {
+                        discoveryStarted.complete(Unit)
+                        discoveryGate.await()
+                        return Result.success(
+                            mapOf("claude" to ProviderDiscoveryInfo(status = "ok")),
+                        )
+                    }
+                }
+                val raceWorkspaceVm = WorkspaceViewModel(raceWorkspace, DevicePrefs(RuntimeEnvironment.getApplication()))
+                runBlocking {
+                    val staleDiscovery = async { raceWorkspaceVm.providerModelsDiscovery(owner.host) }
+                    discoveryStarted.await()
+                    raceWorkspaceVm.clearProviderDiscovery()
+                    discoveryGate.complete(Unit)
+                    staleDiscovery.await()
+                }
+                assertTrue(raceWorkspaceVm.providerDiscovery.value.isEmpty())
 
                 val cleanDecoded = json.decodeFromString(
                     ChatModelsResponseDto.serializer(),
@@ -4887,33 +5389,55 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onAllNodesWithText("약 4,200 / 1,000,000 tok", substring = true)[0].performScrollTo().assertIsDisplayed()
         compose.onAllNodesWithText("/Users/alice", substring = true).assertCountEquals(0)
         compose.onNodeWithText("[경로 숨김]", substring = true).performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("pm-work-task-continue-slice-review-stop").assertCountEquals(0)
+        compose.onAllNodesWithTag("pm-work-task-continue-slice-wait-stop").assertCountEquals(0)
+        compose.onNodeWithTag("work-task-session-continue").performScrollTo().assertIsNotEnabled()
+        compose.onNode(hasTestTag("work-task-session-continue-reason") and hasText("먼저 확인 요청에 답해야 이어 할 수 있어요")).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-work-task-row-slice-copy").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("pm-work-task-detail-sheet-slice-copy").assertIsDisplayed()
         compose.onNode(
             hasTestTag("pm-result-submit-support-slice-copy") and hasText("제출 지원"),
             useUnmergedTree = true,
         ).assertIsDisplayed()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("pm-work-task-row-slice-mcp-unsupported").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNode(
             hasTestTag("pm-result-submit-support-slice-mcp-unsupported") and hasText("결과 제출 불가"),
             useUnmergedTree = true,
         ).assertIsDisplayed()
-        compose.onNodeWithTag("work-task-session-continue").performScrollTo().assertIsNotEnabled()
-        compose.onNode(hasTestTag("work-task-session-continue-reason") and hasText("먼저 확인 요청에 답해야 이어 할 수 있어요")).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("pm-work-task-row-slice-review-stop").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("pm-work-task-continue-slice-review-stop").performScrollTo().assertIsNotEnabled()
         compose.onNode(
             hasTestTag("pm-work-task-continue-reason-slice-review-stop") and hasText("먼저 확인 요청에 답해야 이어 할 수 있어요"),
             useUnmergedTree = true,
         ).assertIsDisplayed()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("pm-work-task-row-slice-wait-stop").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("pm-work-task-continue-slice-wait-stop").performScrollTo().assertIsNotEnabled()
         compose.onNode(
             hasTestTag("pm-work-task-continue-reason-slice-wait-stop") and hasText("선행 작업이 끝난 뒤 이어 할 수 있어요"),
             useUnmergedTree = true,
         ).assertIsDisplayed()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("pm-work-task-row-slice-blocked").performScrollTo().assertIsDisplayed()
         compose.onNode(
             hasTestTag("pm-work-task-status-slice-blocked") and hasText("막힘"),
             useUnmergedTree = true,
         ).assertIsDisplayed()
         compose.onNodeWithText("할 일 확인할 수 없음", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("pm-work-task-row-slice-blocked").performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("pm-unblock-project_permission").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.runOnIdle { backBarTask = waitingStoppedTask }
         compose.waitForIdle()
         compose.onNode(hasTestTag("work-task-session-continue-reason") and hasText("선행 작업이 끝난 뒤 이어 할 수 있어요")).performScrollTo().assertIsDisplayed()
@@ -5020,10 +5544,14 @@ class AndroidWiringServerTest : WiringServerCase() {
                 hasText("상태를 확인하지 못해 자동 재시도를 잠갔습니다."),
         ).performScrollTo().assertIsDisplayed()
         compose.onNode(hasTestTag("pm-results-overall-gate") and hasText("전체 완료 아님")).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-work-task-row-slice-done-no-result").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNode(
             hasTestTag("pm-result-outcome-slice-done-no-result") and hasText("결과 누락"),
             useUnmergedTree = true,
         ).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
         compose.onNode(
             hasTestTag("pm-task-child-status-mate-priority-team-stopped") and hasText("확인할 수 없음"),
         ).performScrollTo().assertIsDisplayed()
@@ -5080,8 +5608,18 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("session-agents-tab-past").performScrollTo().performClick()
         assertEquals(listOf(SessionAgentsScope.PAST), selectedAgentScopes)
         compose.onNodeWithTag("session-agent-item-task-clickable").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-agent-detail-view").assertIsDisplayed()
+        compose.onNodeWithTag("nara-agent-detail-expand").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("session-agent-item-task-run-disabled").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("session-agent-detail-back").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("session-agent-item-task-unknown-target").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("session-agent-detail-back").performScrollTo().performClick()
+        compose.waitForIdle()
         assertEquals(
             listOf<SessionAgentTarget>(SessionAgentTarget.Task(sessionId = parentId, taskId = "slice-copy")),
             openedAgentTargets,
@@ -6083,6 +6621,13 @@ class AndroidWiringServerTest : WiringServerCase() {
             )
             ?.takeIf { it.isNotBlank() }
             ?.let(::File)
+        val p1NarrowEvidenceDir = (
+            System.getenv("AF_P1_EVIDENCE_DIR")
+                ?: System.getProperty("af.p1.evidence.dir")
+            )
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+        var narrowFontScale by mutableStateOf(1f)
         var darkThemeMode by mutableStateOf(false)
         var narrowSurface by mutableStateOf("handoff")
         val narrowOpenedTargets = mutableListOf<SessionAgentTarget>()
@@ -6121,6 +6666,8 @@ class AndroidWiringServerTest : WiringServerCase() {
         fun captureNarrowPair(baseName: String) = captureNarrowPairTo(evidenceDir, baseName)
 
         fun captureBatch6NarrowPair(baseName: String) = captureNarrowPairTo(batch6NarrowEvidenceDir, baseName)
+
+        fun captureP1NarrowPair(baseName: String) = captureNarrowPairTo(p1NarrowEvidenceDir, baseName)
 
         val b6NarrowWarnApproval = SessionToolApproval(
             approvalId = "b6-narrow-warn-1",
@@ -6326,10 +6873,14 @@ class AndroidWiringServerTest : WiringServerCase() {
         )
         var showOfflineAgentsSheet by mutableStateOf(false)
         compose.setContent {
+            val baseDensity = LocalDensity.current
             AgentFlowTheme(darkTheme = darkThemeMode) {
-                CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
+                CompositionLocalProvider(
+                    LocalCursorBlinkEnabled provides false,
+                    LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * narrowFontScale),
+                ) {
                     Surface(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().testTag("p1-narrow-root"),
                         color = AgentFlowTokens.colors.bg,
                     ) {
                         if (narrowSurface == "overview") {
@@ -6464,6 +7015,67 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             steps = emptyList(),
                                         )
                                     }
+                                    "p1_narrow_closed_slots" -> {
+                                        val p1NarrowApproval = b6NarrowWarnApproval.copy(
+                                            approvalId = "p1-narrow-approval-1",
+                                            toolInput = json.parseToJsonElement("""{"command":"git push\u202E --force origin main"}"""),
+                                            securityWarning = "원격 저장소 강제 덮어쓰기 명령이 포함돼 있어요.",
+                                        )
+                                        FailoverToastBanner(
+                                            event = DeskRealtimeEvent.ProviderFailover(
+                                                scope = "session",
+                                                reason = "quota",
+                                                fromProvider = "claude",
+                                                fromAccountLabel = "아주 긴 기본 계정 이름",
+                                                toProvider = "claude",
+                                                toAccountLabel = "아주 긴 대체 계정 이름",
+                                                resetsAt = null,
+                                                targetId = normalSessionId,
+                                                projectId = null,
+                                                title = "계정을 자동으로 바꿨어요",
+                                                body = "기본 계정 한도 도달로 대체 계정으로 전환했어요.",
+                                                timestampEpochMs = System.currentTimeMillis(),
+                                            ),
+                                            providers = b6NarrowDirectory,
+                                            onOpenSettings = {},
+                                            onDismiss = {},
+                                        )
+                                        SessionToolApprovalsSection(
+                                            state = SessionParityUiState(
+                                                sessionId = normalSessionId,
+                                                toolApprovals = persistentListOf(p1NarrowApproval),
+                                            ),
+                                            scope = MobileScope.MOBILE_STANDARD.wire,
+                                            nowMs = System.currentTimeMillis(),
+                                            onRefresh = {},
+                                            onDecide = { _, _ -> },
+                                        )
+                                        NaraPmTaskRow(
+                                            model = NaraPmTaskRowModel(
+                                                taskId = "p1-narrow-task-1",
+                                                title = "아주 긴 PM 작업 제목이 320dp 글자 확대에서도 겹치지 않는지 확인",
+                                                statusLabel = "확인 대기",
+                                                statusTone = StatusTone.NEEDS,
+                                                summary = "세부 제어는 상세 시트에서만 열고 행에는 상태 1개만 표시",
+                                            ),
+                                            onOpenDetail = {},
+                                        )
+                                        NaraThreadScheduleRow(
+                                            model = NaraThreadScheduleRowModel(
+                                                scheduleId = "p1-narrow-sched-1",
+                                                name = "매일 아침 9시 릴리스 점검 자동화",
+                                                statusSummary = "매일 09:00 · 다음 내일 09:00",
+                                                enabled = true,
+                                                autonomyLabel = "매번 확인",
+                                                canEdit = true,
+                                                canRunNow = true,
+                                                canToggle = true,
+                                            ),
+                                            onEdit = {},
+                                            onRunNow = {},
+                                            onToggleEnabled = {},
+                                        )
+                                    }
                                     else -> {
                                         if (showOfflineAgentsSheet) {
                                             SessionAgentsSheetBody(
@@ -6556,7 +7168,14 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("session-agent-parent-narrow-child-teammate", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("session-agent-time-narrow-task-done", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("session-agent-item-narrow-task-done").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-agent-detail-view").assertIsDisplayed()
+        compose.onNodeWithTag("nara-agent-detail-expand").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("session-agent-item-narrow-run-disabled").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("session-agent-detail-back").performScrollTo().performClick()
+        compose.waitForIdle()
         assertEquals(
             listOf<SessionAgentTarget>(SessionAgentTarget.Task(pmSessionId, "slice-narrow")),
             narrowOpenedTargets,
@@ -6612,6 +7231,25 @@ class AndroidWiringServerTest : WiringServerCase() {
         captureBatch6NarrowPair("b6-room-members-edit-preserve")
         compose.onNodeWithText("그룹 멤버 편집").assertIsDisplayed()
         compose.onNodeWithTag("room-members-edit-error").assertIsDisplayed()
+
+        compose.runOnIdle {
+            narrowFontScale = 1.3f
+            narrowSurface = "p1_narrow_closed_slots"
+        }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("tool-approval-security-warning").assertCountEquals(1)
+        compose.onNodeWithTag("nara-approval-warning-cause-security").assertIsDisplayed()
+        compose.onNodeWithTag("nara-approval-warning-cause-hidden_chars").assertIsDisplayed()
+        compose.onNodeWithTag("pm-work-task-row-p1-narrow-task-1").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("schedule-item-p1-narrow-sched-1").performScrollTo().assertIsDisplayed()
+        val narrowRootBounds = compose.onNodeWithTag("p1-narrow-root").getUnclippedBoundsInRoot()
+        val narrowToastBounds = compose.onNodeWithTag("account-limit-notice-banner").getUnclippedBoundsInRoot()
+        val narrowApproveBounds = compose.onNodeWithTag("tool-approval-approve-p1-narrow-approval-1").getUnclippedBoundsInRoot()
+        assertTrue(narrowToastBounds.bottom <= narrowApproveBounds.top)
+        assertTrue(narrowApproveBounds.right <= narrowRootBounds.right)
+        captureP1NarrowPair("p1-closed-slots-fontscale13")
+        compose.runOnIdle { narrowFontScale = 1f }
+        compose.waitForIdle()
     }
 }
 

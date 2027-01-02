@@ -75,7 +75,7 @@ class SearchHitJumpServerTest : WiringServerCase() {
             """.trimIndent(),
         )
         val loaded = runBlocking { owner.sessions.loadSession(sessionId) }.getOrThrow()
-        val projects = listOf(RegisteredProject(projectId = "p1", name = "책방", sessions = persistentListOf(loaded.session)))
+        val projects = listOf(RegisteredProject(projectId = "p1", name = "책방", sessions = persistentListOf(loaded.session.copy(projectId = "p1"))))
 
         val registry = ActiveHostRegistry().apply { update(owner.host.baseUrl, token, owner.host.id, owner.host.pairedAtEpochMs) }
         val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
@@ -130,12 +130,13 @@ class SearchHitJumpServerTest : WiringServerCase() {
             }
         }
         compose.runOnIdle { conversation.openSession(sessionId) }
-        await { conversation.state.value.messages.size > 40 }
+        await { conversation.state.value.messages.size == 20 && conversation.state.value.hasEarlierTurns }
         compose.runOnIdle {
             conversation.editInput("쓰던 글")
             conversation.closeSession(sessionId)
         }
-        assertTrue(whole in asked)
+        assertTrue("$whole/snapshot" in asked)
+        assertTrue(asked.toString(), whole !in asked)
         asked.clear()
         compose.onNode(hasSetTextAction()).performTextInput("찾을바늘")
         await { compose.onAllNodesWithText("책방 · 긴 대화").fetchSemanticsNodes().isNotEmpty() }

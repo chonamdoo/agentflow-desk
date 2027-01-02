@@ -384,6 +384,12 @@ interface QuickInstructionRepository {
 interface ProjectSessionRepository {
     suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
     suspend fun loadSessionAround(sessionId: String, itemId: String): Result<ProjectSessionDetail> = loadSession(sessionId)
+    suspend fun loadEarlierTurns(
+        sessionId: String,
+        beforeTurnId: String? = null,
+        turns: Int = 20,
+    ): Result<ProjectSessionDetail> =
+        Result.failure(UnsupportedOperationException("이전 턴 조회를 지원하지 않습니다"))
     suspend fun loadWorktreeConflicts(
         projectId: String,
         sessionId: String,

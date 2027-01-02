@@ -88,6 +88,7 @@ import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.IncidentOverview
@@ -95,6 +96,8 @@ import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.U19HostAvailabilityKind
+import com.agentflow.mobile.core.model.U19RemoteWriteGate
 import com.agentflow.mobile.core.model.UpdateAccessPolicy
 import com.agentflow.mobile.core.model.UpdatesUiState
 import com.agentflow.mobile.core.model.UsageSnapshot
@@ -110,10 +113,11 @@ import com.agentflow.mobile.prefs.ReadAloudScope
 import com.agentflow.mobile.push.approvalAlertWording
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.AndroidSpeechBackend
 import com.agentflow.mobile.ui.components.LocalMobileMenu
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.components.SubscriptionLinks
 import com.agentflow.mobile.ui.components.resolveDeviceSpeechBackend
-import com.agentflow.mobile.ui.components.speechServiceStatusRes
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
@@ -172,6 +176,11 @@ fun SettingsScreen(
     onRemoveHost: (String) -> Unit = {},
     realtimeEvents: Flow<DeskRealtimeEvent>? = null,
     accountManagement: AccountManagementBinding? = null,
+    remoteEncryptedAvailable: Boolean = false,
+    remoteEncryptedReason: String? = null,
+    hostMode: HostMode = HostMode.NORMAL,
+    authExpired: Boolean = false,
+    connectionGeneration: Long = 0L,
 ) {
     val tokens = AgentFlowTokens.colors
     val sheetController = LocalNaraSheetController.current
@@ -221,12 +230,16 @@ fun SettingsScreen(
     }
     var query by rememberSaveable { mutableStateOf("") }
     var quiet by rememberSaveable { mutableStateOf(false) }
-    var account by remember(host?.id) { mutableStateOf(false) }
-    var images by remember(host?.id) { mutableStateOf(false) }
-    var accountCreated by remember(host?.id) { mutableStateOf(false) }
-    var sheetSaveError by remember(host?.id) { mutableStateOf<String?>(null) }
+    var account by remember(host?.id, connectionGeneration) { mutableStateOf(false) }
+    var images by remember(host?.id, connectionGeneration) { mutableStateOf(false) }
+    var accountCreated by remember(host?.id, connectionGeneration) { mutableStateOf(false) }
+    var sheetSaveError by remember(host?.id, connectionGeneration) { mutableStateOf<String?>(null) }
     var modelsTab by rememberSaveable(host?.id) { mutableStateOf("accounts") }
-    var workspacePage by remember(host, page) { mutableStateOf<String?>(null) }
+    var workspacePage by remember(host, page, connectionGeneration) { mutableStateOf<String?>(null) }
+    LaunchedEffect(connectionGeneration) {
+        quiet = false
+        confirmSignOut = false
+    }
     val configuration = LocalConfiguration.current
     val current = page
     if (current == null) {
@@ -328,6 +341,22 @@ fun SettingsScreen(
         )
         return
     }
+    val remoteEncryptedGate = U19RemoteWriteGate.evaluate(
+        hasHost = host != null,
+        isOnline = reachable,
+        authExpired = authExpired,
+        scope = host?.scope,
+        hostMode = hostMode,
+        remoteEncryptedAvailable = remoteEncryptedAvailable,
+        requiresEncryptedCapability = true,
+        remoteEncryptedReason = remoteEncryptedReason,
+    )
+    val remoteEncryptedTone = when (remoteEncryptedGate.availability) {
+        U19HostAvailabilityKind.SUPPORTED_ONLINE -> StatusTone.DONE
+        U19HostAvailabilityKind.UNSUPPORTED -> StatusTone.IDLE
+        U19HostAvailabilityKind.OFFLINE -> StatusTone.NEEDS
+        U19HostAvailabilityKind.UNAUTHENTICATED -> StatusTone.FAILED
+    }
     SettingsLayerList(onClose = onBack, modifier = modifier, onBack = { page = null }) {
         item { ScreenTitle(current.title, subtitle = current.detail) }
         if (current == SettingsPage.GENERAL) {
@@ -404,7 +433,13 @@ fun SettingsScreen(
                 )
                 SettingsRow("프로젝트 관리", onClick = onProjects)
                 SettingsRow("확인 기준", subtitle = PrimaryUiLabels.APPROVAL_MODES_SUMMARY, leading = DsIcons.Shield, locked = true)
-                SettingsRow("네트워크 접근", leading = DsIcons.QrGrid, locked = true)
+                SettingsRow(
+                    title = "네트워크 접근 · 암호화 원격",
+                    subtitle = remoteEncryptedGate.lockReasonKo ?: "암호화 원격(remote.encrypted) 지원됨",
+                    leading = DsIcons.QrGrid,
+                    locked = !remoteEncryptedGate.allowed,
+                    modifier = Modifier.testTag("settings-access-remote-encrypted"),
+                )
             }
         }
         if (current == SettingsPage.ALERTS) {
@@ -469,26 +504,31 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                 ) {
                     Text(
-                        text = stringResource(R.string.voice_input_label),
+                        text = "음성 입력",
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.fg2,
                     )
                     Text(
-                        text = stringResource(R.string.voice_input_settings_hint),
+                        text = "음성 입력은 대화 입력창의 마이크에서 시작합니다. 마이크 권한은 기기 설정에서 바꿀 수 있습니다.",
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                     )
-                    val speechServiceStatusResId = remember(context) {
-                        speechServiceStatusRes(resolveDeviceSpeechBackend(context))
+                    val speechBackend = remember(context) {
+                        resolveDeviceSpeechBackend(context)
+                    }
+                    val speechStatusKo = if (speechBackend == AndroidSpeechBackend.UNAVAILABLE) {
+                        "이 기기에서 음성 인식 서비스를 찾지 못했어요 (기기 음성 설정에서 확인)"
+                    } else {
+                        "기기 음성 인식 서비스 확인됨 (한국어 지원 여부는 기기 음성 설정에서 확인)"
                     }
                     Text(
-                        text = stringResource(R.string.voice_processing_location_android),
+                        text = "처리 위치: Android 기기 또는 연결된 음성 서비스 (기기 밖 전송 여부 보장 안 됨)",
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                         modifier = Modifier.testTag("settings-voice-processing-location"),
                     )
                     Text(
-                        text = stringResource(speechServiceStatusResId),
+                        text = speechStatusKo,
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                         modifier = Modifier.testTag("settings-voice-korean-support"),
@@ -541,6 +581,15 @@ fun SettingsScreen(
                             title = "권한 범위",
                             subtitle = PrimaryUiLabels.mobileScopeLabelKo(host.scope),
                             onClick = onOpenScope,
+                        )
+                        HorizontalDivider(color = tokens.line)
+                        SettingsRow(
+                            title = "암호화 원격 (remote.encrypted)",
+                            subtitle = remoteEncryptedGate.lockReasonKo ?: "이 서버에서 암호화 원격 연결을 지원합니다.",
+                            trailing = {
+                                StatusPill(remoteEncryptedGate.availability.labelKo, remoteEncryptedTone)
+                            },
+                            modifier = Modifier.testTag("settings-devices-remote-encrypted"),
                         )
                         HorizontalDivider(color = tokens.line)
                         SettingsRow(

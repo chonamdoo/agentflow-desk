@@ -801,6 +801,9 @@ data class DeskSnapshot(
     val sessionSchedulesAvailable: Boolean = false,
     val sessionsHandoffAvailable: Boolean = false,
     val sessionsAgentsAvailable: Boolean = false,
+    val remoteEncryptedAvailable: Boolean = false,
+    val remoteEncryptedState: String? = null,
+    val remoteEncryptedReason: String? = null,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -1505,6 +1508,8 @@ data class ProjectSessionDetail(
     val reportedTodo: ReportedTodoList? = null,
     val resumesAtMessageId: String? = null,
     val hasEarlierTurns: Boolean = false,
+    val earlierTurnsCount: Int = 0,
+    val oldestTurnId: String? = null,
     val activeTodoPlan: ActiveTodoPlan? = null,
     val activeTodoPlanOuterTurnState: TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<QueuedSessionMessage> = persistentListOf(),

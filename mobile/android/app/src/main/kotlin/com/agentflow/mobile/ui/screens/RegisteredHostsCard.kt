@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.U19HostDisplayFormatter
 
 @Composable
 internal fun RegisteredHostsCard(
@@ -39,13 +40,19 @@ internal fun RegisteredHostsCard(
     val tokens = AgentFlowTokens.colors
     val sheetController = LocalNaraSheetController.current
     var removingId by rememberSaveable { mutableStateOf<String?>(null) }
+    val allHostNames = hosts.map { it.displayName }
     DsCard(modifier.testTag("settings-registered-hosts"), contentPadding = 0) {
         Column(Modifier.padding(horizontal = AgentFlowSpacing.s3_5u)) {
             hosts.forEachIndexed { index, profile ->
                 val active = profile.id == activeHostId
+                val hostLabel = U19HostDisplayFormatter.formatHostLabel(
+                    name = profile.displayName,
+                    hostId = profile.id,
+                    allNames = allHostNames,
+                )
                 if (index > 0) HorizontalDivider(color = tokens.line)
                 SettingsRow(
-                    title = profile.displayName,
+                    title = hostLabel,
                     subtitle = profile.baseUrl,
                     subtitleMono = true,
                     trailing = if (active) {

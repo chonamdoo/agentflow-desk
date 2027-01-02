@@ -225,6 +225,14 @@ enum class SessionCompactionPhase {
     INTERRUPTED,
 }
 
+enum class EarlierTurnsState {
+    IDLE,
+    LOADING,
+    LOADED,
+    START_REACHED,
+    FAILED,
+}
+
 @Immutable
 data class SessionCompactionUiState(
     val phase: SessionCompactionPhase = SessionCompactionPhase.IDLE,
@@ -269,6 +277,10 @@ data class ProjectSessionUiState(
     val awaitingRefresh: Boolean = false,
     val resumesAtMessageId: String? = null,
     val hasEarlierTurns: Boolean = false,
+    val earlierTurnsCount: Int = 0,
+    val oldestTurnId: String? = null,
+    val earlierTurnsState: EarlierTurnsState = EarlierTurnsState.IDLE,
+    val earlierTurnsError: String? = null,
     val reportedTodo: ReportedTodoList? = null,
     val activeTodoPlan: com.agentflow.mobile.core.model.ActiveTodoPlan? = null,
     val workTasks: com.agentflow.mobile.core.model.WorkTaskListSnapshot? = null,
@@ -429,6 +441,8 @@ class ProjectSessionViewModel internal constructor(
     }
 
     private var loadJob: Job? = null
+    private var earlierTurnsJob: Job? = null
+    private var earlierTurnsGeneration: Long = 0L
     private var pollJob: Job? = null
     private var pollJobIsActiveMode: Boolean = false
     private var sideChatPollJob: Job? = null
@@ -974,6 +988,9 @@ class ProjectSessionViewModel internal constructor(
         draftsBySessionId.clear()
         loadJob?.cancel()
         loadJob = null
+        earlierTurnsJob?.cancel()
+        earlierTurnsJob = null
+        earlierTurnsGeneration += 1L
         pollJob?.cancel()
         pollJob = null
         pollJobIsActiveMode = false
@@ -1019,6 +1036,86 @@ class ProjectSessionViewModel internal constructor(
         failedModelHandoffRetry = null
         compactionBySession.clear()
         mutableState.value = ProjectSessionUiState()
+    }
+
+    fun loadEarlierTurns(turns: Int = 20) {
+        val current = mutableState.value
+        if (earlierTurnsJob?.isActive == true || current.earlierTurnsState == EarlierTurnsState.LOADING) {
+            return
+        }
+        val sessionId = current.sessionId.trim()
+        if (sessionId.isEmpty() || current.isDeleted) return
+        if (!current.hasEarlierTurns) {
+            mutableState.value = current.copy(
+                earlierTurnsState = EarlierTurnsState.START_REACHED,
+                earlierTurnsError = null,
+            )
+            return
+        }
+        val beforeTurnId = current.oldestTurnId
+        if (beforeTurnId.isNullOrBlank()) {
+            mutableState.value = current.copy(
+                hasEarlierTurns = false,
+                earlierTurnsState = EarlierTurnsState.START_REACHED,
+                earlierTurnsError = null,
+            )
+            return
+        }
+        val expectedGen = ++earlierTurnsGeneration
+        val expectedConnGen = connectionGeneration
+        mutableState.value = current.copy(
+            earlierTurnsState = EarlierTurnsState.LOADING,
+            earlierTurnsError = null,
+        )
+        val job = viewModelScope.launch {
+            repository.loadEarlierTurns(sessionId, beforeTurnId, turns)
+                .onSuccess { older ->
+                    if (expectedGen != earlierTurnsGeneration ||
+                        expectedConnGen != connectionGeneration ||
+                        mutableState.value.sessionId != sessionId
+                    ) {
+                        return@onSuccess
+                    }
+                    val latest = mutableState.value
+                    val existingIds = latest.messages.mapTo(HashSet()) { it.messageId }
+                    val prepended = older.messages.filter { it.messageId !in existingIds }
+                    val combined = (prepended + latest.messages).toImmutableList()
+                    val nextOldestId = older.oldestTurnId ?: latest.oldestTurnId
+                    val nextHasEarlier = older.hasEarlierTurns &&
+                        prepended.isNotEmpty() &&
+                        nextOldestId != null &&
+                        nextOldestId != beforeTurnId
+                    mutableState.value = latest.copy(
+                        messages = combined,
+                        hasEarlierTurns = nextHasEarlier,
+                        earlierTurnsCount = if (nextHasEarlier) older.earlierTurnsCount else 0,
+                        oldestTurnId = nextOldestId,
+                        earlierTurnsState = if (nextHasEarlier) EarlierTurnsState.LOADED else EarlierTurnsState.START_REACHED,
+                        earlierTurnsError = null,
+                    )
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (expectedGen != earlierTurnsGeneration ||
+                        expectedConnGen != connectionGeneration ||
+                        mutableState.value.sessionId != sessionId
+                    ) {
+                        return@onFailure
+                    }
+                    mutableState.value = mutableState.value.copy(
+                        earlierTurnsState = EarlierTurnsState.FAILED,
+                        earlierTurnsError = formatUserFacingNetworkError(
+                            err.message ?: "이전 턴을 불러오지 못했어요.",
+                        ),
+                    )
+                }
+        }
+        earlierTurnsJob = job
+        job.invokeOnCompletion {
+            if (earlierTurnsJob === job) {
+                earlierTurnsJob = null
+            }
+        }
     }
 
     private fun cancelRecallJobs() {
@@ -1117,6 +1214,9 @@ class ProjectSessionViewModel internal constructor(
             terminalTurnIds.clear()
             loadJob?.cancel()
             loadJob = null
+            earlierTurnsJob?.cancel()
+            earlierTurnsJob = null
+            earlierTurnsGeneration += 1L
             pollJob?.cancel()
             pollJob = null
             pollJobIsActiveMode = false
@@ -1219,6 +1319,9 @@ class ProjectSessionViewModel internal constructor(
         expectActivePollsRemaining = 0
         loadJob?.cancel()
         loadJob = null
+        earlierTurnsJob?.cancel()
+        earlierTurnsJob = null
+        earlierTurnsGeneration += 1L
         pollJob?.cancel()
         pollJob = null
         pollJobIsActiveMode = false
@@ -5255,10 +5358,28 @@ class ProjectSessionViewModel internal constructor(
         } else {
             current.modelHandoffState
         }
+        val preservePreloadedEarlier = current.sessionId == targetSessionId &&
+            (current.earlierTurnsState == EarlierTurnsState.LOADED || current.earlierTurnsState == EarlierTurnsState.START_REACHED) &&
+            current.messages.isNotEmpty() &&
+            detail.messages.isNotEmpty()
+        val firstIncomingId = detail.messages.firstOrNull()?.messageId
+        val overlapIndex = if (preservePreloadedEarlier && firstIncomingId != null) {
+            current.messages.indexOfFirst { it.messageId == firstIncomingId }
+        } else {
+            -1
+        }
+        val mergedMessages = if (overlapIndex > 0) {
+            val incomingIds = detail.messages.mapTo(HashSet()) { it.messageId }
+            val preservedPrefix = current.messages.subList(0, overlapIndex).filter { it.messageId !in incomingIds }
+            (preservedPrefix + detail.messages).toImmutableList()
+        } else {
+            detail.messages
+        }
+        val preservedEarlierActive = overlapIndex > 0
         mutableState.value = current.copy(
             historyEpoch = freshEpoch,
             session = mergedSession,
-            messages = detail.messages,
+            messages = mergedMessages,
             modelHandoffState = reconciledHandoffState,
             compaction = nextCompaction,
             completionChecks = detail.completionChecks,
@@ -5268,7 +5389,20 @@ class ProjectSessionViewModel internal constructor(
             isDeleted = false,
             awaitingRefresh = false,
             resumesAtMessageId = detail.resumesAtMessageId,
-            hasEarlierTurns = detail.hasEarlierTurns,
+            hasEarlierTurns = if (preservedEarlierActive) current.hasEarlierTurns else detail.hasEarlierTurns,
+            earlierTurnsCount = if (preservedEarlierActive) current.earlierTurnsCount else detail.earlierTurnsCount,
+            oldestTurnId = if (preservedEarlierActive) {
+                current.oldestTurnId
+            } else {
+                detail.oldestTurnId
+            },
+            earlierTurnsState = when {
+                preservedEarlierActive -> current.earlierTurnsState
+                !detail.hasEarlierTurns && current.earlierTurnsState == EarlierTurnsState.LOADED -> EarlierTurnsState.START_REACHED
+                current.earlierTurnsState == EarlierTurnsState.LOADING -> EarlierTurnsState.LOADING
+                else -> EarlierTurnsState.IDLE
+            },
+            earlierTurnsError = null,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,

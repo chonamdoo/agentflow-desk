@@ -42,7 +42,10 @@ import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccess
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageFooterKind
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageFooterState
 import com.agentflow.mobile.core.designsystem.components.nara.rememberTurnJumpBookmarkStore
+import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraUsageFooterState
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpHostOwnerKey
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
@@ -927,6 +930,7 @@ fun AgentFlowAppShell(
     }
     var lastHost by remember { mutableStateOf(activeHost) }
     var lastAuthExpired by remember { mutableStateOf(false) }
+    var hostConnectionGeneration by remember { mutableStateOf(0L) }
     val turnJumpBookmarkStore = rememberTurnJumpBookmarkStore()
     LaunchedEffect(activeHost, homeState.authExpired) {
         workspace.forgetNotesOutside(activeHost?.takeUnless { homeState.authExpired })
@@ -943,9 +947,11 @@ fun AgentFlowAppShell(
         val authJustExpired = homeState.authExpired && !lastAuthExpired
         if (lastHost != activeHost || homeState.authExpired) {
             if (hostIdentityChanged || authJustExpired) {
-                if (hostIdentityChanged) {
-                    showCreateRoomSheet = false
-                }
+                hostConnectionGeneration += 1L
+                showCreateRoomSheet = false
+                hostResourcesViewModel.closeSheet()
+                sessionOverviewViewModel.resetConnection()
+                accountManagementViewModel.cancelLogin()
                 briefingViewModel.resetConnection()
                 botLiveViewModel.resetConnection()
                 projectSessionViewModel.resetConnection()
@@ -1297,6 +1303,7 @@ fun AgentFlowAppShell(
     ) {
         if (activeHost != null && !homeState.isHostOffline && !homeState.connectionLost && !homeState.authExpired) {
             updatesViewModel.load(refresh = false)
+            usageViewModel.load()
         }
     }
     val hostUpdateStatus = hostUpdatesState.overview.serverUpdate
@@ -1315,12 +1322,25 @@ fun AgentFlowAppShell(
     val hasConfirmedAppUpdate = !homeState.isHostOffline &&
         appReleaseUpdateState.shouldShowHomeNotice &&
         appReleaseUpdateState.availableRelease != null
-    val updateNoticeLabel = if (hasConfirmedAppUpdate || hasHostCliUpdate) {
-        "확인된 새 버전 업데이트 있음"
-    } else {
-        null
+    val updateNoticeLabel = when {
+        hasConfirmedAppUpdate && hasHostCliUpdate -> "확인된 새 앱 · CLI 업데이트 있음"
+        hasHostCliUpdate -> "확인된 새 CLI 업데이트 있음"
+        hasConfirmedAppUpdate -> "확인된 새 버전 업데이트 있음"
+        else -> null
+    }
+    val usageFooterState = remember(usageState, hostOnline) {
+        val loadedUsage = (usageState as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value
+        if (hostOnline && loadedUsage != null) {
+            resolveNaraUsageFooterState(
+                remainingPercents = loadedUsage.windows.map { it.remainingPercent },
+                warnThresholdPercent = loadedUsage.warnRemainingPercent,
+            )
+        } else {
+            NaraUsageFooterState(NaraUsageFooterKind.NORMAL, null)
+        }
     }
     val showAdaptivePanes = currentKey != AppDestination.Pairing
+    val hasTopNotice = showShellReconnectNotice || activeFailoverToast != null
     ShellScreen(
         state = shellUiState(
             currentKey,
@@ -1372,6 +1392,8 @@ fun AgentFlowAppShell(
                     onToggleSessionPin = toggleSessionPin,
                     pinEnabled = pinAllowed,
                     updateNoticeLabel = updateNoticeLabel,
+                    hasCliUpdate = hasHostCliUpdate,
+                    usageFooterState = usageFooterState,
                 )
             }
         } else {
@@ -1391,13 +1413,30 @@ fun AgentFlowAppShell(
         } else {
             null
         },
-        topNotice = if (showShellReconnectNotice) {
+        topNotice = if (hasTopNotice) {
             {
-                NaraReconnectionNote(
-                    draftCleared = false,
-                    onReconnect = { push(AppDestination.Pairing) },
+                Column(
                     modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-                )
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    if (showShellReconnectNotice) {
+                        NaraReconnectionNote(
+                            draftCleared = false,
+                            onReconnect = { push(AppDestination.Pairing) },
+                        )
+                    }
+                    activeFailoverToast?.let { toastEvent ->
+                        FailoverToastBanner(
+                            event = toastEvent,
+                            providers = snapshot?.providers ?: ProviderDirectory(),
+                            onOpenSettings = {
+                                settingsViewModel.dismissFailoverToast()
+                                push(AppDestination.Settings())
+                            },
+                            onDismiss = settingsViewModel::dismissFailoverToast,
+                        )
+                    }
+                }
             }
         } else {
             null
@@ -2676,6 +2715,7 @@ fun AgentFlowAppShell(
                                 liveSurfaceViewModel.refreshSurfaces()
                                 sessionOverviewViewModel.refresh()
                             },
+                            onLoadEarlierTurns = projectSessionViewModel::loadEarlierTurns,
                             onBack = ::pop,
                             onReconnect = { push(AppDestination.Pairing) },
                             workItemsActions = projectSessionViewModel.workItemsActions,
@@ -3802,6 +3842,11 @@ fun AgentFlowAppShell(
                             actions = accountManagementViewModel,
                             onDenied = settingsViewModel::revokeAccountManagement,
                         ),
+                        remoteEncryptedAvailable = snapshot?.remoteEncryptedAvailable == true,
+                        remoteEncryptedReason = snapshot?.remoteEncryptedReason,
+                        hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        authExpired = homeState.authExpired,
+                        connectionGeneration = hostConnectionGeneration,
                     )
                 }
                 entry<AppDestination.Reference> { key ->
@@ -3991,20 +4036,6 @@ fun AgentFlowAppShell(
             },
             )
             }
-            activeFailoverToast?.let { toastEvent ->
-                FailoverToastBanner(
-                    event = toastEvent,
-                    providers = snapshot?.providers ?: ProviderDirectory(),
-                    onOpenSettings = {
-                        settingsViewModel.dismissFailoverToast()
-                        push(AppDestination.Settings())
-                    },
-                    onDismiss = settingsViewModel::dismissFailoverToast,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(AgentFlowSpacing.s4u),
-                )
-            }
         }
 
         activeLimitNotice?.let { limitNotice ->
@@ -4089,6 +4120,53 @@ fun AgentFlowAppShell(
             sessionOverviewState.agents.available
         ) {
             val agentsState = sessionOverviewState.agents
+            val subagentsState = projectSessionState.subagents
+            val sameSession = projectSessionState.sessionId == activeSessionId
+            val parentTurnActive = sameSession &&
+                (projectSessionState.session?.isActiveTurn == true || projectSessionState.isSending)
+            val canWriteSessionAgents = allowEdit &&
+                sameSession &&
+                projectSessionState.session?.isArchived != true &&
+                !sessionOverviewState.isOffline &&
+                !homeState.authExpired
+            val stoppableItemIdsByKey = remember(
+                agentsState.items,
+                subagentsState,
+                canWriteSessionAgents,
+                parentTurnActive,
+                sessionOverviewState.isOffline,
+                homeState.authExpired,
+            ) {
+                if (!canWriteSessionAgents) {
+                    emptyMap()
+                } else {
+                    buildMap {
+                        agentsState.items.forEach { agent ->
+                            val targetItemId = (agent.target as? com.agentflow.mobile.core.model.SessionAgentTarget.Teammate)?.itemId
+                            val matched = subagentsState.items.firstOrNull { sub ->
+                                (targetItemId != null && sub.itemId == targetItemId) ||
+                                    agent.key == sub.itemId ||
+                                    agent.key.endsWith(":${sub.itemId}") ||
+                                    agent.key == sub.childThreadId
+                            } ?: return@forEach
+                            val canStop = com.agentflow.mobile.core.model.SubagentControlPolicy.canShowStopControl(
+                                item = matched,
+                                canWrite = canWriteSessionAgents,
+                                isOffline = sessionOverviewState.isOffline,
+                                authExpired = homeState.authExpired,
+                                isArchived = projectSessionState.session?.isArchived == true,
+                                isStopping = matched.itemId in subagentsState.stoppingItemIds,
+                                isStopRequested = matched.itemId in subagentsState.stopRequestedItemIds,
+                                isStopUnknown = matched.itemId in subagentsState.stopUnknownItemIds,
+                                parentTurnActive = parentTurnActive,
+                            )
+                            if (canStop) {
+                                put(agent.key, matched.itemId)
+                            }
+                        }
+                    }
+                }
+            }
             SessionAgentsSheet(
                 scope = agentsState.scope,
                 page = agentsState.page,
@@ -4127,6 +4205,9 @@ fun AgentFlowAppShell(
                 },
                 onDismiss = sessionOverviewViewModel::closeAgentsSheet,
                 isOffline = sessionOverviewState.isOffline,
+                stoppableItemIdsByKey = stoppableItemIdsByKey,
+                stoppingItemIds = subagentsState.stoppingItemIds,
+                onStopAgent = if (canWriteSessionAgents) projectSessionViewModel.subagentActions.onStopSubagent else null,
             )
         }
         if (sessionOverviewState.todoSheetOpen &&
