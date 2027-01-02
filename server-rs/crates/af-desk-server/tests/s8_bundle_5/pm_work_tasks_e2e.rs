@@ -2366,6 +2366,15 @@ async fn one_team_count_reaches_the_list_the_summary_and_the_notice_even_without
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
         fx.hides(&stranger, Method::GET, path, &desk.pm, None).await;
     }
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    let (status, read) = fx.call_as(&reader, Method::GET, &one, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["childItems"], opened["childItems"], "{read}");
+    for action in ["pause", "resume"] {
+        let path = desk.action(&survey, action);
+        let (status, denied) = fx.call_as(&reader, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    }
     fx.refused(
         Method::GET,
         &one.replace(&desk.pm, &other.pm),
@@ -2416,6 +2425,86 @@ async fn one_team_count_reaches_the_list_the_summary_and_the_notice_even_without
     fx.until(&desk, "a lost end does not undo a known one", |view| {
         task(view, "survey")["children"] == counts(0, 2)
     })
+    .await;
+
+    fx.rule_with(json!({
+        "when": "한 번만 더 봐 줘",
+        "steps": [{ "emit": recorded[..both_started] }],
+        "fail": true,
+    }));
+    let survey_session = survey["sessionId"].as_str().expect("session");
+    fx.say(survey_session, "한 번만 더 봐 줘").await;
+    let team_is = |state: &'static str, reason: Option<&'static str>| {
+        move |view: &Value| {
+            let team = &task(view, "survey")["team"];
+            team["state"] == state && team["stopReason"].as_str() == reason
+        }
+    };
+    let broken = fx
+        .until(&desk, "a failed team is stopped", team_is("stopped", None))
+        .await;
+    let broken = task(&broken, "survey");
+    assert_eq!(broken["status"], "failed", "{broken}");
+    let mut both_failed = counts(0, 0);
+    both_failed["failed"] = json!(2);
+    assert_eq!(broken["children"], both_failed, "{broken}");
+    let db = fx.db();
+    let change = |sql: &str| {
+        let changed = db
+            .with_conn(|conn| Ok(conn.execute(sql, [survey_session])?))
+            .expect("change the last turn");
+        assert_eq!(changed, 1, "{sql}");
+    };
+    let code: Option<String> = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT json_extract(error, '$.code') FROM turns \
+                 WHERE session_id = ?1 AND status = 'failed'",
+                [survey_session],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("failed turn");
+    assert_eq!(code.as_deref(), Some("cli_exit_nonzero"));
+    change(
+        "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, \
+         unverified_at, created_at, updated_at) SELECT session_id, id, 999999999, 999999999, \
+         completed_at, completed_at, completed_at FROM turns \
+         WHERE session_id = ?1 AND status = 'failed'",
+    );
+    fx.until(
+        &desk,
+        "an unchecked process is stopping",
+        team_is("stopping", None),
+    )
+    .await;
+    change("DELETE FROM session_cli_processes WHERE session_id = ?1");
+    fx.until(
+        &desk,
+        "the process is known to be gone",
+        team_is("stopped", None),
+    )
+    .await;
+    change(
+        "UPDATE turns SET status = 'interrupted', stop_reason = 'policy_stop', \
+         error = json_set(error, '$.code', 'estop_active') \
+         WHERE session_id = ?1 AND status = 'failed'",
+    );
+    fx.until(
+        &desk,
+        "the stop switch is named",
+        team_is("stopped", Some("estop")),
+    )
+    .await;
+    change(
+        "UPDATE turns SET error = json_set(error, '$.code', 'host_boot_hold') \
+         WHERE session_id = ?1 AND stop_reason = 'policy_stop'",
+    );
+    fx.until(
+        &desk,
+        "another hold is not the stop switch",
+        team_is("stopped", None),
+    )
     .await;
 }
 

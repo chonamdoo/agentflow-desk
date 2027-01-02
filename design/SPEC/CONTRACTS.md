@@ -5401,12 +5401,12 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - **팀과 팀원(`#4991`, 서버 구현됨).** 아래 선택 필드를 더한다. 없는 서버에서는 화면이 지금과 같다. 화면은 아직 이 필드를 쓰지 않는다.
   - `tasks[].children`과 `pm.children`: `{"running","waiting","blocked","done","failed","cancelled","unconfirmed"}`의 수다. `waiting`은 차례와 승인, `blocked`는 한도다. 작업 수와 완료 수에 더하지 않는다. `pm.children`은 지금 도는 턴과 바로 앞에 끝난 턴의 팀원을 센다. `tasks[].children`은 그 작업 세션의 모든 턴을 센다.
-    - 같은 팀원은 `childThreadId`로 한 번만 세고 마지막 카드를 쓴다. 끝난 턴에 열린 채 남은 카드는 `unconfirmed`다. 센 턴 안에서 이미 본 끝(`done`, `failed`, `cancelled`)은 나중의 `unconfirmed`로 바꾸지 않는다.
+    - 같은 팀원은 `childThreadId`로 한 번만 세고 마지막 카드를 쓴다. 끝난 턴에 열린 채 남은 카드는 `unconfirmed`다. 센 턴 안에서 이미 본 끝(`done`, `failed`, `cancelled`)은 나중의 `unconfirmed`나 같은 턴에 다시 열린 카드로 바꾸지 않는다.
     - §33.3의 감독 역할(`coordinator`, `monitor`, `narrator`)은 수에 넣지 않고 `childItems`에만 보인다.
     - 볼 수 있는데 팀원이 없으면 모든 칸이 `0`이다. 볼 수 없거나 세션이 없으면 `null`이다. 둘은 `unobserved`에 `children`이 있는지로 가른다.
   - `tasks[].team`과 `pm.team`: `{"state":"running"|"stopping"|"stopped"|"finished","stopReason":null|"user"|"estop"|"budget"|"timeout"|"server_restarted"|"denied","usedTokens":n,"limitTokens":1000000,"usageComplete":true}`. `usageComplete: false`면 정확하지 않은 값이다. 팀이 없으면 `null`이다.
     - **한계(`#4990` 전까지).** `usage_ledger.team_key`가 아직 없다. 그래서 `usedTokens`는 센 턴 가운데 팀원이 있던 턴의 환산값 합계다. 같은 팀 키의 합계(§54.10)는 `#4990`에서 바꾼다. `limitTokens`는 보여 주는 값이며 아직 멈추지 않는다. `stopReason: "budget"`은 아직 나오지 않는다. 표에 없는 까닭으로 멈추면 `stopReason`은 `null`이다.
-    - 멈춘 턴의 CLI가 아직 살아 있는지 확인하지 못했으면 `stopping`이다(§30.9).
+    - 실패한 턴의 팀도 `finished`가 아니라 `stopped`다. 멈추거나 실패한 턴의 CLI가 아직 살아 있는지 확인하지 못했으면 `stopping`이다(§30.9). `policy_stop`은 오류 코드가 없거나 `estop_active`일 때만 `estop`이고, 나머지는 `null`이다.
   - `tasks[].unobserved`와 `pm.unobserved`: 서버가 볼 수 없는 칸의 이름이다(`todo`, `children`, `changedFiles`). 개발 작업은 시작 신호를 본 칸만 넣는다. 지금 서버는 `children`과 `changedFiles`만 넣는다. 화면은 `확인할 수 없음`으로 보인다.
   - 작업 하나를 읽는 응답은 `childItems`를 더한다: `[{"id","parentId","title","role","model","status","waiting","unconfirmed","summary","totalTokens","startedAt","endedAt"}]`. `id`는 `childThreadId`이고, `parentId`는 부모가 다른 팀원일 때만 그 `id`다. 팀이 없으면 `[]`이다. 수와 같은 집계에서 나온다.
   - 목록 응답, `GET /api/sessions/:id`의 `workTasks`, PM 요약, 알림은 `subagent` 카드를 읽는 집계 하나(`DeskDb::read_session_team`)를 쓴다. 작업이 0개여도 나온다. PM 요약에는 팀이 있을 때만 `team=<상태> teammates="<수>"`를 적는다. 알림은 `revision`만 싣는다.

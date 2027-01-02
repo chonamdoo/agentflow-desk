@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::SessionsDb;
+use crate::session_cli_processes::is_session_stopping_on_conn;
 use af_desk_db_core::DbError;
 
 const RAN_TURNS_SQL: &str = "SELECT id, status, stop_reason, \
@@ -147,11 +148,11 @@ pub enum TeamStopReason {
 }
 
 impl TeamStopReason {
-    fn of_stop(raw: &str) -> Self {
-        match raw {
-            "user_stop" => Self::User,
-            "policy_stop" => Self::Estop,
-            "server_restart" => Self::ServerRestarted,
+    fn of_stop(raw: &str, error_code: Option<&str>) -> Self {
+        match (raw, error_code) {
+            ("user_stop", _) => Self::User,
+            ("policy_stop", None | Some("" | "estop_active")) => Self::Estop,
+            ("server_restart", _) => Self::ServerRestarted,
             _ => Self::Other,
         }
     }
@@ -252,8 +253,7 @@ impl SessionTeam {
 
 enum TurnPhase {
     Open { stop: Option<TeamStopReason> },
-    Interrupted(TeamStopReason),
-    Failed(Option<TeamStopReason>),
+    CutShort(TeamStopReason),
     Completed,
 }
 
@@ -273,18 +273,16 @@ fn ran_turns(
     let mut turns = Vec::new();
     while let Some(row) = rows.next()? {
         let status: String = row.get(1)?;
+        let error_code: Option<String> = row.get(3)?;
+        let error_code = error_code.as_deref();
         let stop = row
             .get::<_, Option<String>>(2)?
-            .as_deref()
-            .map(TeamStopReason::of_stop);
-        let failure = row
-            .get::<_, Option<String>>(3)?
-            .as_deref()
-            .and_then(TeamStopReason::of_failure);
+            .map(|raw| TeamStopReason::of_stop(&raw, error_code));
+        let failure = error_code.and_then(TeamStopReason::of_failure);
         let phase = match status.as_str() {
             "starting" | "running" => TurnPhase::Open { stop },
-            "interrupted" => TurnPhase::Interrupted(stop.unwrap_or(TeamStopReason::Other)),
-            "failed" => TurnPhase::Failed(failure),
+            "interrupted" => TurnPhase::CutShort(stop.unwrap_or(TeamStopReason::Other)),
+            "failed" => TurnPhase::CutShort(failure.unwrap_or(TeamStopReason::Other)),
             _ => TurnPhase::Completed,
         };
         let is_over = !matches!(phase, TurnPhase::Open { .. });
@@ -350,7 +348,10 @@ fn latest_by_teammate(cards: Vec<Teammate>) -> Vec<Teammate> {
             Some(known) => {
                 let has_known_end =
                     !known.state.is_open() && known.state != TeammateState::Unconfirmed;
-                if !(has_known_end && card.state == TeammateState::Unconfirmed) {
+                let is_reopened_here = known.turn_id == card.turn_id && card.state.is_open();
+                let is_stale =
+                    has_known_end && (card.state == TeammateState::Unconfirmed || is_reopened_here);
+                if !is_stale {
                     *known = card;
                 }
             }
@@ -364,51 +365,60 @@ fn team_state(turn: &RanTurn, has_live_cli: bool) -> TeamState {
     match turn.phase {
         TurnPhase::Open { stop: None } => TeamState::Running,
         TurnPhase::Open { stop: Some(reason) } => TeamState::Stopping(reason),
-        TurnPhase::Interrupted(reason) | TurnPhase::Failed(Some(reason)) => {
+        TurnPhase::CutShort(reason) => {
             if has_live_cli {
                 TeamState::Stopping(reason)
             } else {
                 TeamState::Stopped(reason)
             }
         }
-        TurnPhase::Failed(None) | TurnPhase::Completed => TeamState::Finished,
+        TurnPhase::Completed => TeamState::Finished,
     }
 }
 
-impl SessionsDb<'_> {
-    pub fn session_team(&self, session_id: &str, scope: TeamScope) -> Result<SessionTeam, DbError> {
-        let has_live_cli = self.is_session_stopping(session_id)?;
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let turns = ran_turns(&tx, session_id, scope)?;
-            let by_id: HashMap<&str, &RanTurn> =
-                turns.iter().map(|turn| (turn.id.as_str(), turn)).collect();
-            let ids: Vec<&str> = turns.iter().map(|turn| turn.id.as_str()).collect();
-            let mut cards = Vec::new();
-            let mut stmt = tx.prepare_cached(CARDS_SQL)?;
-            let mut rows = stmt.query(params![session_id, serde_json::to_string(&ids)?])?;
-            while let Some(row) = rows.next()? {
-                cards.extend(teammate(row, &by_id)?);
-            }
-            let team_turns: Vec<&RanTurn> = turns
-                .iter()
-                .filter(|turn| {
-                    cards
-                        .iter()
-                        .any(|card| card.turn_id == turn.id && card.kind == TeammateKind::Member)
-                })
-                .collect();
-            let state = team_turns.last().map(|turn| team_state(turn, has_live_cli));
-            let turn_ids = team_turns.iter().map(|turn| turn.id.clone()).collect();
-            cards.sort_by_key(|card| ids.iter().position(|id| *id == card.turn_id));
-            Ok(SessionTeam {
-                members: latest_by_teammate(cards),
-                state,
-                turn_ids,
-            })
-        })
+pub fn session_team_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    scope: TeamScope,
+) -> Result<SessionTeam, DbError> {
+    let has_live_cli = is_session_stopping_on_conn(conn, session_id)?;
+    let turns = ran_turns(conn, session_id, scope)?;
+    let by_id: HashMap<&str, &RanTurn> =
+        turns.iter().map(|turn| (turn.id.as_str(), turn)).collect();
+    let ids: Vec<&str> = turns.iter().map(|turn| turn.id.as_str()).collect();
+    let mut cards = Vec::new();
+    let mut stmt = conn.prepare_cached(CARDS_SQL)?;
+    let mut rows = stmt.query(params![session_id, serde_json::to_string(&ids)?])?;
+    while let Some(row) = rows.next()? {
+        cards.extend(teammate(row, &by_id)?);
     }
+    let team_turns: Vec<&RanTurn> = turns
+        .iter()
+        .filter(|turn| {
+            cards
+                .iter()
+                .any(|card| card.turn_id == turn.id && card.kind == TeammateKind::Member)
+        })
+        .collect();
+    cards.sort_by_key(|card| ids.iter().position(|id| *id == card.turn_id));
+    let members = latest_by_teammate(cards);
+    if !members
+        .iter()
+        .any(|member| member.kind == TeammateKind::Member)
+    {
+        return Ok(SessionTeam {
+            members,
+            ..SessionTeam::default()
+        });
+    }
+    Ok(SessionTeam {
+        members,
+        state: team_turns.last().map(|turn| team_state(turn, has_live_cli)),
+        turn_ids: team_turns.iter().map(|turn| turn.id.clone()).collect(),
+    })
+}
 
+impl SessionsDb<'_> {
     pub fn list_pm_team_parents(&self) -> Result<Vec<String>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(TEAM_PARENTS_SQL)?;

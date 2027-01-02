@@ -98,6 +98,9 @@ impl TeamSight {
         .filter(|(_, count)| *count > 0)
         .map(|(name, count)| format!("{name} {count}"))
         .collect();
+        if seen.is_empty() {
+            return None;
+        }
         Some(format!(
             "team={} teammates=\"{}\"",
             state.as_str(),
