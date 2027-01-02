@@ -5419,6 +5419,20 @@ async fn race_limit_resume(renew_before_due: bool) {
     )
     .await;
     if renew_before_due {
+        use af_desk_db::limit_resume::{LimitResumeCheck, LimitResumeReason};
+        let check = || {
+            db.check_limit_resume(
+                sid,
+                &reservation.failed_turn_id,
+                chrono::Utc::now(),
+                af_desk_server::session_runner::next_turn_account,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            check(),
+            LimitResumeCheck::Refused(LimitResumeReason::PolicyDenied)
+        ));
         assert!(db.is_team_spent(sid).unwrap());
         fx.ok(Method::POST, &desk.action(&quiet, "resume"), None)
             .await;
@@ -5428,6 +5442,7 @@ async fn race_limit_resume(renew_before_due: bool) {
             reservation.revision
         );
         assert!(!db.is_team_spent(sid).unwrap());
+        assert!(matches!(check(), LimitResumeCheck::Ready(_)));
         return;
     }
     wait_for("policy_denied").await;

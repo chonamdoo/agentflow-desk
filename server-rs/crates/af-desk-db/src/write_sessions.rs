@@ -26,9 +26,11 @@ use crate::restart_continue::RestartContinueReason;
 use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize_provider_id};
 use crate::team_budget::{
-    TEAM_BUDGET_SPENT, is_idle_and_spent_on_conn, is_running_on_conn, is_running_turn_on_conn,
-    is_stopping_at_limit_on_conn, is_team_spent_on_conn, refuse_spent_team_on_conn,
+    TEAM_BUDGET_SPENT, TeamSlot, is_idle_and_spent_on_conn, is_running_on_conn,
+    is_running_turn_on_conn, is_stopping_at_limit_on_conn, is_team_spent_on_conn,
+    previous_turn_was_cut_by_restart_on_conn, refuse_spent_team_on_conn,
     renew_team_for_started_turn_on_conn, renew_team_to_continue_on_conn, require_team_slot_on_conn,
+    team_slot_on_conn,
 };
 use crate::tool_call_items::cancel_open_tool_calls_on_conn;
 use crate::worktree_claims::{
@@ -2239,8 +2241,12 @@ fn record_turn_dequeue(
 
 fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbError> {
     tx.execute(
-        "DELETE FROM desk_flags WHERE key = ?1",
-        [format!("queued_recovery:{sid}")],
+        "DELETE FROM desk_flags
+         WHERE key = ?1 AND json_extract(value, '$.turnId') IN (
+             SELECT id FROM turns WHERE session_id = ?2 AND status = 'queued'
+               AND kind = 'resume_recovery' AND held_state IS NULL
+         )",
+        params![format!("queued_recovery:{sid}"), sid],
     )?;
     let mut stmt = tx.prepare(
         "SELECT t.id FROM turns t
@@ -2435,20 +2441,27 @@ fn queued_session_turn_with_attachments_on_conn(
     if turn_item_raw.is_none()
         && let Some(prompt) = conn
             .query_row(
-                "SELECT json_extract(value, '$.prompt') FROM desk_flags \
-             WHERE key = ?1 AND json_extract(value, '$.turnId') = ?2",
+                "SELECT json_extract(value, '$.prompt') FROM desk_flags
+                 WHERE key = ?1 AND json_extract(value, '$.turnId') = ?2",
                 params![format!("queued_recovery:{session_id}"), turn_id],
                 |r| r.get::<_, String>(0),
             )
             .optional()?
     {
         let source = crate::material_refs::load_recovery_source(conn, session_id, &turn_id)?;
-        let attachments = conn.query_row(
-            "SELECT data FROM items WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' \
-             ORDER BY position LIMIT 1",
-            params![session_id,source], |r| r.get::<_,String>(0),
-        ).optional()?.as_deref().and_then(prompt_and_attachments_from_item_json)
-            .map(|(_, attachments)| attachments).unwrap_or_default();
+        let attachments = conn
+            .query_row(
+                "SELECT data FROM items
+                 WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'
+                 ORDER BY position LIMIT 1",
+                params![session_id, source],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            .and_then(prompt_and_attachments_from_item_json)
+            .map(|(_, attachments)| attachments)
+            .unwrap_or_default();
         return Ok(Some((thread_id, turn_id, prompt, attachments)));
     }
     let (prompt, attachments) = turn_item_raw
@@ -5849,10 +5862,11 @@ impl DeskDb {
                         require_team_slot_on_conn(tx, &sid, team_turn_limit)?;
                     }
                 }
-                let owner_after_restart = origin == TurnOrigin::Owner && !should_queue
-                    && crate::team_budget::previous_turn_was_cut_by_restart_on_conn(tx, &sid, None)?;
+                let owner_after_restart = origin == TurnOrigin::Owner
+                    && !should_queue
+                    && previous_turn_was_cut_by_restart_on_conn(tx, &sid, None)?;
                 if owner_after_restart
-                    && crate::team_budget::team_slot_on_conn(tx, &sid, None, team_turn_limit)? == crate::team_budget::TeamSlot::Full
+                    && team_slot_on_conn(tx, &sid, None, team_turn_limit)? == TeamSlot::Full
                 {
                     should_queue = true;
                     interrupt_queued = false;
