@@ -17,9 +17,59 @@ use gpui::{
 };
 
 use super::composer_real_server_journey::http_post_json;
-use crate::bots_pane::{BotListItemView, BotsPane, LayoutProbe, room_message_meta};
-use crate::scenarios::room_composer_layout::noop_callbacks;
+use crate::bots_pane::{
+    BotListItemView, BotsPane, BotsPaneCallbacks, LayoutProbe, room_message_meta,
+};
 use crate::theme::ThemeMode;
+
+fn noop_callbacks() -> BotsPaneCallbacks {
+    BotsPaneCallbacks {
+        on_run_prompt: Arc::new(|_, _| {}),
+        on_toggle_state: Arc::new(|_, _| {}),
+        on_set_approval_mode: Arc::new(|_, _, _| {}),
+        on_toggle_estop: Arc::new(|_| {}),
+        on_refresh: Arc::new(|| {}),
+        on_resync_bot: Arc::new(|_| {}),
+        on_open_web_bots: Arc::new(|| {}),
+        on_open_confirm: Arc::new(|| {}),
+        on_open_new_session: Arc::new(|| {}),
+        on_submit_genui: Arc::new(|_, _, _| {}),
+        on_set_browser_capabilities: Arc::new(|_, _, _| {}),
+        on_resolve_browser_wall: Arc::new(|_, _, _| {}),
+        on_open_routine_modal: Arc::new(|_, _| {}),
+        on_delete_routine: Arc::new(|_, _| {}),
+        on_dry_run_routine: Arc::new(|_, _| {}),
+        on_open_workflow_modal: Arc::new(|_, _| {}),
+        on_dry_run_workflow: Arc::new(|_, _| {}),
+        on_run_workflow: Arc::new(|_, _| {}),
+        on_delete_workflow: Arc::new(|_, _| {}),
+        on_inspect_workflow_run: Arc::new(|_| {}),
+        on_cancel_workflow_run: Arc::new(|_, _| {}),
+        on_complete_workflow_handoff: Arc::new(|_, _, _, _| {}),
+        on_upsert_binding: Arc::new(|_, _, _, _| {}),
+        on_delete_binding: Arc::new(|_, _| {}),
+        on_approve_send_preview: Arc::new(|_| {}),
+        on_decide_bot_approval: Arc::new(|_, _| {}),
+        on_deny_bot_approval: Arc::new(|_| {}),
+        on_update_execution_mode: Arc::new(|_, _| {}),
+        on_edit_bot_instructions: Arc::new(|_, _| {}),
+        on_update_bot_avatar: Arc::new(|_, _| {}),
+        on_update_bot_model: Arc::new(|_, _, _| {}),
+        on_delete_bot: Arc::new(|_| {}),
+        on_open_connections: Arc::new(|| {}),
+        on_approve_qa_request: Arc::new(|_, _| {}),
+        on_discard_qa_request: Arc::new(|_| {}),
+        on_rerun_qa_job: Arc::new(|_, _| {}),
+        on_open_task_qa: Arc::new(|_| {}),
+        on_send_room_message: Arc::new(|_, _, _| {}),
+        on_advance_room: Arc::new(|_, _| {}),
+        on_halt_room: Arc::new(|_| {}),
+        on_update_room: Arc::new(|_, _, _| {}),
+        on_archive_room: Arc::new(|_| {}),
+        on_open_image_preview: Arc::new(|_, _| {}),
+        on_open_loopback_url: Arc::new(|_| {}),
+    }
+}
 
 const VIEWPORT_W: f32 = 900.0;
 const VIEWPORT_H: f32 = 760.0;

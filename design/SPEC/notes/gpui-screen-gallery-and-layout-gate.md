@@ -33,9 +33,9 @@ method: 파일 읽기, grep 집계, `git log`/`git diff` 읽기. `cargo` 빌드�
 
 ## 1. 지금 상태
 
-- 시험 16개가 `harness = false`로 등록돼 있고(크레이트 `Cargo.toml`의 `[[test]]` 16개), 전부 실제 `Application`과 숨긴 창(`show: false`, 900×640)을 띄운 뒤 루트 `canvas`에서 검사하고 `std::process::exit`로 끝낸다(`tests/ui_layout_audit.rs:1640-1691`). 요소는 `prepaint_as_root`로 배치만 하고 그리지는 않는다(`tests/ui_layout_audit.rs:346-350`).
-- 크레이트에 `lib.rs`가 없어 시험은 `#[path]`로 src 모듈을 끌어오고 `backend` 같은 모듈은 시험 안에 대역을 따로 만든다(`tests/pane_layout_audit.rs:86-104`). 화면이 늘면 대역도 같이 손봐야 한다.
-- 검사는 화면별 손 코드다: 스크림 맞춤, 세로 찌그러짐(`tests/ui_layout_audit.rs:267-323`), 다크·라이트 반복(`:1628-1638`). 좌표는 `LayoutProbe`(`src/bots_pane.rs:2423`)에 `on_children_prepainted`로 채우며, 제품 코드 19개 파일에 `layout_probe`가, src에 `on_children_prepainted` 118곳이 박혀 있다.
+- 시험 16개가 `harness = false`로 등록돼 있고(크레이트 `Cargo.toml`의 `[[test]]` 16개), 전부 실제 `Application`과 숨긴 창(`show: false`, 900×640)을 띄운 뒤 루트 `canvas`에서 검사하고 `std::process::exit`로 끝낸다(`tests/ui_layout_audit.rs`, 삭제됨). 요소는 `prepaint_as_root`로 배치만 하고 그리지는 않는다(`tests/ui_layout_audit.rs`, 삭제됨).
+- 크레이트에 `lib.rs`가 없어 시험은 `#[path]`로 src 모듈을 끌어오고 `backend` 같은 모듈은 시험 안에 대역을 따로 만든다(`tests/pane_layout_audit.rs`, 삭제됨). 화면이 늘면 대역도 같이 손봐야 한다.
+- 검사는 화면별 손 코드다: 스크림 맞춤, 세로 찌그러짐(`tests/ui_layout_audit.rs`, 삭제됨), 다크·라이트 반복(`:1628-1638`). 좌표는 `LayoutProbe`(`src/bots_pane.rs:2423`)에 `on_children_prepainted`로 채우며, 제품 코드 19개 파일에 `layout_probe`가, src에 `on_children_prepainted` 118곳이 박혀 있다.
 - 실제 `Application`을 쓰는 이유: gpui 시험 플랫폼의 글자 측정이 `NoopTextSystem`이다(`gpui:src/platform/test/platform.rs:105`).
 - 디자인 값: `theme.rs`를 뺀 src에 `px(숫자)` 5,370개, 원시 `rgb(0x..)`/`rgba(0x..)` 11개. 여백·간격 숫자 헬퍼(`.p_2()`, `.gap_1()` 등, `_0` 제외) 790개, `text_xs()` 249개, `rounded_md()` 53개. `text_size(px(숫자))` 1,094개 중 11.5가 260, 10.5가 182로 `type_scale`(`theme.rs:274-298`)에 없는 값이다 `[전달]`.
 - 이미 있는 강제: `af-adr-lint`가 GPUI 컴포넌트의 색 리터럴을 추가된 줄에서 막는다(`server-rs/crates/af-adr-lint/src/rules.rs:1264-1275`, 대상 판정 `:2045-2056`). 숫자 여백·글자 크기를 막는 규칙은 없다. `ADR-0008`은 글로만 요구한다.
@@ -143,7 +143,7 @@ pub struct LayoutNode {
 
 | # | 이름 | 실패 조건 | 예외 | 출처 |
 |---|---|---|---|---|
-| L01 | `window-overflow` | 보이는 노드가 창 밖으로 나간다. 모달은 창 가장자리에서 24px 안쪽 상자를 벗어난다 | 스크롤 컨테이너의 내용 | `tests/ui_layout_audit.rs:124,267-306` |
+| L01 | `window-overflow` | 보이는 노드가 창 밖으로 나간다. 모달은 창 가장자리에서 24px 안쪽 상자를 벗어난다 | 스크롤 컨테이너의 내용 | `tests/ui_layout_audit.rs` (삭제됨) |
 | L02 | `text-crush` | `Text` 노드(2자 이상)가 `width < 28px && height > 44px` | 없음 | `ADR-0001:72`, `skills/desk/control-desk/1.0.3/SKILL.md:40` |
 | L03 | `text-clipped` | `Text`의 bounds와 shaped 줄 크기(`WrappedLine::size`) 가운데 큰 쪽이 조상 클립의 교집합을 0.5px 넘게 벗어난다. 가운데·오른쪽 정렬로 옮겨진 글자 시작점은 아직 계산하지 않는다(ADR-0026 §2.4) | 그 축의 스크롤 컨테이너 안, 말줄임이 켜진 글자 | `regression-scenarios.md` UI-3("프로젝트 제" 잘림) |
 | L04 | `sibling-overlap` | 같은 부모의 `InFlow` 형제 둘이 가로·세로 모두 0.5px 넘게 겹친다 | `Absolute`, `Overlay` | 사용자 보고(겹침) |
@@ -171,7 +171,7 @@ L11은 세로 중심으로 정의했다. S0에서 관측 패치가 글자 노드
 | 묶음 | 예 | 처리 |
 |---|---|---|
 | 공용 규칙과 겹치는 손 assert | 스크림 맞춤, 세로 찌그러짐, 뷰포트 경계 | 그 화면이 갤러리에 올라 같은 결함을 변이 픽스처로 잡는 것을 본 뒤 삭제(G7) |
-| 화면 고유 치수 계약 | 사이드바 260/340px, 열 전환 폭(`tests/pane_layout_audit.rs:2484-2486,2706`) | 갤러리 항목의 `expect`(id와 기대 치수의 표)로 옮긴다. 손 코드가 아니라 자료가 된다 |
+| 화면 고유 치수 계약 | 사이드바 260/340px, 열 전환 폭(`tests/pane_layout_audit.rs`, 삭제됨) | 갤러리 항목의 `expect`(id와 기대 치수의 표)로 옮긴다. 손 코드가 아니라 자료가 된다 |
 | 동작 시험 | 스크롤 도달, 전송 복구 흐름 | L10으로 옮길 수 있는 것은 옮기고, 상태 전이가 섞인 것은 남긴다 |
 
 - 옮기는 동안은 둘 다 돈다. 삭제는 "같은 결함을 갤러리가 잡는다"를 본 PR에서만 한다(시험 약화 금지).
