@@ -524,13 +524,6 @@ class AndroidWiringServerTest : WiringServerCase() {
         val evidenceDir = (System.getenv("AF_EVIDENCE_DIR") ?: System.getProperty("af.evidence.dir"))
             ?.takeIf { it.isNotBlank() }
             ?.let(::File)
-        val p1EvidenceDir = (System.getenv("AF_P1_EVIDENCE_DIR") ?: System.getProperty("af.p1.evidence.dir"))
-            ?.takeIf { it.isNotBlank() }
-            ?.let(::File)
-        var p1UsageFooterState by mutableStateOf(resolveNaraUsageFooterState(listOf(0, 48)))
-        var p1UpdateNoticeLabel by mutableStateOf<String?>("확인된 새 CLI 업데이트 있음")
-        var p1EarlierTurnsState by mutableStateOf(EarlierTurnsState.IDLE)
-        var p1CanWriteAgents by mutableStateOf(false)
         var darkThemeMode by mutableStateOf(false)
         var batch3Surface by mutableStateOf("room")
         var activeBotForHeader by mutableStateOf<BotSummary?>(null)
@@ -1387,8 +1380,9 @@ class AndroidWiringServerTest : WiringServerCase() {
             ?.let(::File)
         var p1UsageFooterState by mutableStateOf(resolveNaraUsageFooterState(listOf(0, 48)))
         var p1UpdateNoticeLabel by mutableStateOf<String?>("확인된 새 CLI 업데이트 있음")
+        var p1HasCliUpdate by mutableStateOf(true)
         var p1EarlierTurnsState by mutableStateOf(EarlierTurnsState.IDLE)
-        var p1CanWriteAgents by mutableStateOf(false)
+        var p1OpenedLiveAgentTargets by mutableStateOf<List<SessionAgentTarget>>(emptyList())
 
         val workspaceVm = WorkspaceViewModel(workspace, DevicePrefs(RuntimeEnvironment.getApplication()))
         val offlineUpdatesOverview = HostUpdatesOverview(
@@ -1935,11 +1929,24 @@ class AndroidWiringServerTest : WiringServerCase() {
                                         onToggleSessionPin = { _, _ -> },
                                         pinEnabled = true,
                                         updateNoticeLabel = p1UpdateNoticeLabel,
+                                        hasCliUpdate = p1HasCliUpdate,
                                         usageFooterState = p1UsageFooterState,
                                     )
                                 }
                             }
                             "p1_earlier_turns" -> {
+                                val sampleEarlierMessages = listOf(
+                                    ProjectSessionMessage(
+                                        messageId = "p1-ctx-user-1",
+                                        role = BotChatRole.USER,
+                                        content = "이전 배포 체크리스트 결과를 요약해 줘.",
+                                    ),
+                                    ProjectSessionMessage(
+                                        messageId = "p1-ctx-assistant-1",
+                                        role = BotChatRole.ASSISTANT,
+                                        content = "최근 20턴을 먼저 표시하고 있어요. 위 버튼으로 이전 14개 턴을 이어서 불러올 수 있어요.",
+                                    ),
+                                )
                                 Surface(
                                     modifier = Modifier.fillMaxSize().testTag("p1-surface-root"),
                                     color = AgentFlowTokens.colors.bg,
@@ -1957,6 +1964,12 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             hasSearchWindow = false,
                                             onLoadEarlierTurns = {},
                                         )
+                                        sampleEarlierMessages.forEach { msg ->
+                                            SessionMessageRow(
+                                                message = msg,
+                                                onChoiceSubmit = null,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1977,6 +1990,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             model = "claude-sonnet-4-5",
                                             startedAt = runningStartedAt,
                                             detail = "320dp 레이아웃 기하 검증 중",
+                                            target = SessionAgentTarget.Task(sessionId = sessionId, taskId = "p1-task-1"),
                                         ),
                                     ),
                                 )
@@ -2001,9 +2015,9 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             onSelectScope = {},
                                             onLoadMore = {},
                                             onRetry = {},
-                                            onOpenTarget = null,
-                                            canWriteAgents = p1CanWriteAgents,
-                                            onSendInstruction = if (p1CanWriteAgents) { { _, _ -> } } else null,
+                                            onOpenTarget = { target ->
+                                                p1OpenedLiveAgentTargets = p1OpenedLiveAgentTargets + target
+                                            },
                                         )
                                     }
                                 }
@@ -3069,6 +3083,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.runOnIdle {
                     p1UsageFooterState = resolveNaraUsageFooterState(listOf(0, 48))
                     p1UpdateNoticeLabel = "확인된 새 CLI 업데이트 있음"
+                    p1HasCliUpdate = true
                     screenMode = "p1_nav_drawer"
                 }
                 compose.waitForIdle()
@@ -3092,6 +3107,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.runOnIdle {
                     p1UsageFooterState = resolveNaraUsageFooterState(listOf(75, 80))
                     p1UpdateNoticeLabel = null
+                    p1HasCliUpdate = false
                 }
                 compose.waitForIdle()
                 compose.onAllNodesWithTag("nav-pane-usage-indicator", useUnmergedTree = true).assertCountEquals(0)
@@ -3118,75 +3134,97 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.onNodeWithTag("earlier-turns-failed").assertIsDisplayed()
                 compose.onNodeWithText("다시 시도").assertIsDisplayed()
 
-                val earlierCalls = AtomicInteger(0)
-                val earlierGate = CompletableDeferred<Unit>()
-                val earlierRepo = object : ProjectSessionRepository by owner.sessions {
-                    override suspend fun loadSession(
-                        sessionId: String,
-                    ): Result<ProjectSessionDetail> = owner.sessions.loadSession(sessionId).map { detail ->
-                        detail.copy(
-                            hasEarlierTurns = true,
-                            earlierTurnsCount = 5,
-                            oldestTurnId = "msg-current-1",
-                            messages = persistentListOf(
-                                ProjectSessionMessage(
-                                    messageId = "msg-current-1",
-                                    role = BotChatRole.ASSISTANT,
-                                    content = "최근 답변",
-                                ),
-                            ),
-                        )
-                    }
-
-                    override suspend fun loadEarlierTurns(
-                        sessionId: String,
-                        beforeTurnId: String?,
-                        turns: Int,
-                    ): Result<ProjectSessionDetail> {
-                        earlierCalls.incrementAndGet()
-                        earlierGate.await()
-                        return Result.success(
-                            ProjectSessionDetail(
-                                session = ProjectSessionSummary(
-                                    sessionId = sessionId,
-                                    projectId = "proj-p1-1",
-                                    title = "이전 대화",
-                                    status = "idle",
-                                ),
-                                messages = persistentListOf(
-                                    ProjectSessionMessage(
-                                        messageId = "msg-older-1",
-                                        role = BotChatRole.USER,
-                                        content = "이전 질문",
-                                    ),
-                                ),
-                                hasEarlierTurns = false,
-                                earlierTurnsCount = 0,
-                                oldestTurnId = "msg-older-1",
-                            ),
-                        )
-                    }
+                val pagedSessionId = createSession("이전 턴 실서버 검증")
+                sqlite(
+                    """
+                    INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind)
+                    SELECT s.id, 'paged-turn-' || printf('%02d', c.n), s.root_thread_id, 'completed',
+                      datetime('2027-01-01 00:00:00', '+' || c.n || ' minutes'),
+                      datetime('2027-01-01 00:00:30', '+' || c.n || ' minutes'),
+                      'user'
+                    FROM sessions s,
+                      (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 25) SELECT n FROM r) c
+                    WHERE s.id = '$pagedSessionId'
+                    ORDER BY c.n;
+                    INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                    SELECT s.id, 'paged-msg-' || printf('%02d', c.n), s.root_thread_id, 'paged-turn-' || printf('%02d', c.n), c.n, 'user_message', 'completed',
+                      json_object(
+                        'id', 'paged-msg-' || printf('%02d', c.n),
+                        'kind', 'user_message',
+                        'status', 'completed',
+                        'input', json_object('text', '실서버 턴 메시지 ' || printf('%02d', c.n))
+                      ),
+                      datetime('2027-01-01 00:00:00', '+' || c.n || ' minutes'),
+                      datetime('2027-01-01 00:00:30', '+' || c.n || ' minutes')
+                    FROM sessions s,
+                      (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 25) SELECT n FROM r) c
+                    WHERE s.id = '$pagedSessionId'
+                    ORDER BY c.n;
+                    """.trimIndent(),
+                )
+                val invalidItemCursorResult = runBlocking {
+                    owner.sessions.loadEarlierTurns(pagedSessionId, beforeTurnId = "paged-msg-06", turns = 20)
                 }
+                assertTrue(invalidItemCursorResult.isFailure)
+
                 val earlierVm = ProjectSessionViewModel(
-                    repository = earlierRepo,
+                    repository = owner.sessions,
                     realtimeRepository = null,
                 )
-                earlierVm.openSession(sessionId, "P1")
-                await { earlierVm.state.value.hasEarlierTurns && earlierVm.state.value.oldestTurnId == "msg-current-1" }
+                earlierVm.openSession(pagedSessionId, "P1")
+                await {
+                    !earlierVm.state.value.isLoading &&
+                        earlierVm.state.value.hasEarlierTurns &&
+                        earlierVm.state.value.oldestTurnId == "paged-turn-06"
+                }
+                assertEquals(5, earlierVm.state.value.earlierTurnsCount)
+                assertEquals(20, earlierVm.state.value.messages.size)
+                assertEquals("paged-msg-06", earlierVm.state.value.messages.first().messageId)
+                assertEquals("paged-msg-25", earlierVm.state.value.messages.last().messageId)
+
                 earlierVm.loadEarlierTurns()
                 earlierVm.loadEarlierTurns()
-                await { earlierCalls.get() == 1 }
-                assertEquals(EarlierTurnsState.LOADING, earlierVm.state.value.earlierTurnsState)
-                assertEquals(1, earlierCalls.get())
-                earlierGate.complete(Unit)
                 await { earlierVm.state.value.earlierTurnsState == EarlierTurnsState.START_REACHED }
-                assertEquals(listOf("msg-older-1", "msg-current-1"), earlierVm.state.value.messages.map { it.messageId })
+                assertFalse(earlierVm.state.value.hasEarlierTurns)
+                assertEquals(0, earlierVm.state.value.earlierTurnsCount)
+                assertEquals("paged-turn-01", earlierVm.state.value.oldestTurnId)
+                assertEquals(25, earlierVm.state.value.messages.size)
+                assertEquals("paged-msg-01", earlierVm.state.value.messages.first().messageId)
+                assertEquals("paged-msg-25", earlierVm.state.value.messages.last().messageId)
+
+                sqlite(
+                    """
+                    INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind)
+                    SELECT s.id, 'paged-turn-26', s.root_thread_id, 'completed',
+                      datetime('2027-01-01 00:00:00', '+26 minutes'),
+                      datetime('2027-01-01 00:00:30', '+26 minutes'),
+                      'user'
+                    FROM sessions s
+                    WHERE s.id = '$pagedSessionId';
+                    INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                    SELECT s.id, 'paged-msg-26', s.root_thread_id, 'paged-turn-26', 26, 'user_message', 'completed',
+                      json_object(
+                        'id', 'paged-msg-26',
+                        'kind', 'user_message',
+                        'status', 'completed',
+                        'input', json_object('text', '실서버 턴 메시지 26')
+                      ),
+                      datetime('2027-01-01 00:00:00', '+26 minutes'),
+                      datetime('2027-01-01 00:00:30', '+26 minutes')
+                    FROM sessions s
+                    WHERE s.id = '$pagedSessionId';
+                    """.trimIndent(),
+                )
                 earlierVm.refresh()
-                await { !earlierVm.state.value.isLoading }
-                assertEquals(listOf("msg-older-1", "msg-current-1"), earlierVm.state.value.messages.map { it.messageId })
+                await { earlierVm.state.value.messages.lastOrNull()?.messageId == "paged-msg-26" }
+                assertEquals(26, earlierVm.state.value.messages.size)
+                assertEquals("paged-msg-01", earlierVm.state.value.messages.first().messageId)
+                assertEquals("paged-msg-26", earlierVm.state.value.messages.last().messageId)
+                assertEquals("paged-turn-01", earlierVm.state.value.oldestTurnId)
+                assertEquals(EarlierTurnsState.START_REACHED, earlierVm.state.value.earlierTurnsState)
 
                 compose.runOnIdle {
-                    p1CanWriteAgents = false
+                    p1OpenedLiveAgentTargets = emptyList()
                     screenMode = "p1_live_agent_detail"
                 }
                 compose.waitForIdle()
@@ -3201,6 +3239,12 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.onNodeWithTag("nara-agent-detail-readonly-note").performScrollTo().assertIsDisplayed()
                 compose.onAllNodesWithTag("nara-agent-detail-composer").assertCountEquals(0)
                 captureP1Pair("p1-live-agent-detail-readonly")
+                compose.onNodeWithTag("nara-agent-detail-expand").performScrollTo().performClick()
+                compose.waitForIdle()
+                assertEquals(
+                    listOf<SessionAgentTarget>(SessionAgentTarget.Task(sessionId = sessionId, taskId = "p1-task-1")),
+                    p1OpenedLiveAgentTargets,
+                )
 
                 compose.runOnIdle { screenMode = "p1_settings_devices_s1" }
                 compose.waitForIdle()
@@ -5564,8 +5608,18 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("session-agents-tab-past").performScrollTo().performClick()
         assertEquals(listOf(SessionAgentsScope.PAST), selectedAgentScopes)
         compose.onNodeWithTag("session-agent-item-task-clickable").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-agent-detail-view").assertIsDisplayed()
+        compose.onNodeWithTag("nara-agent-detail-expand").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("session-agent-item-task-run-disabled").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("session-agent-detail-back").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("session-agent-item-task-unknown-target").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("session-agent-detail-back").performScrollTo().performClick()
+        compose.waitForIdle()
         assertEquals(
             listOf<SessionAgentTarget>(SessionAgentTarget.Task(sessionId = parentId, taskId = "slice-copy")),
             openedAgentTargets,
@@ -7114,7 +7168,14 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("session-agent-parent-narrow-child-teammate", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("session-agent-time-narrow-task-done", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("session-agent-item-narrow-task-done").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-agent-detail-view").assertIsDisplayed()
+        compose.onNodeWithTag("nara-agent-detail-expand").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("session-agent-item-narrow-run-disabled").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("session-agent-detail-back").performScrollTo().performClick()
+        compose.waitForIdle()
         assertEquals(
             listOf<SessionAgentTarget>(SessionAgentTarget.Task(pmSessionId, "slice-narrow")),
             narrowOpenedTargets,

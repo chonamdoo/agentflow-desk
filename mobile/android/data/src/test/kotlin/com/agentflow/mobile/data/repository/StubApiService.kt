@@ -198,6 +198,13 @@ open class StubApiService : AgentFlowApiService {
         beforeTurnId: String?,
         countEarlier: Boolean,
     ): Response<SessionWindowResponseDto> = unused()
+    override suspend fun getSessionEarlierTurnsIfNoneMatch(
+        sessionId: String,
+        ifNoneMatch: String,
+        turns: Int,
+        beforeTurnId: String?,
+        countEarlier: Boolean,
+    ): Response<SessionWindowResponseDto> = unused()
     override suspend fun getSessionQueue(sessionId: String): Response<SessionQueueResponseDto> = Response.success(SessionQueueResponseDto())
     override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
     override suspend fun getSessionDetailIfNoneMatch(sessionId: String, ifNoneMatch: String): Response<SessionDetailResponseDto> = unused()

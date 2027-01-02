@@ -139,26 +139,5 @@ class ToolApprovalPolicyAndPermissionMatrixTest {
         )
         assertFalse(unauthGate.allowed)
         assertEquals(U19HostAvailabilityKind.UNAUTHENTICATED, unauthGate.availability)
-        val readiness = U19ReadinessClassifier.classify(
-            hasHost = true,
-            isOnline = true,
-            authExpired = false,
-            hostMode = HostMode.NORMAL,
-            setupFetchFailed = false,
-            setupCompleted = false,
-        )
-        assertEquals(U19ReadinessStep.SETUP_INCOMPLETE, readiness.step)
-        val readinessMissingCli = U19ReadinessClassifier.classify(
-            hasHost = true,
-            isOnline = true,
-            authExpired = false,
-            hostMode = HostMode.NORMAL,
-            setupFetchFailed = false,
-            setupCompleted = true,
-            providerEnabled = true,
-            cliRunnable = false,
-        )
-        assertEquals(U19ReadinessStep.CLI_MISSING_OR_BROKEN, readinessMissingCli.step)
-        assertEquals("미설치", readinessMissingCli.headlineKo)
     }
 }

@@ -1303,6 +1303,7 @@ fun AgentFlowAppShell(
     ) {
         if (activeHost != null && !homeState.isHostOffline && !homeState.connectionLost && !homeState.authExpired) {
             updatesViewModel.load(refresh = false)
+            usageViewModel.load()
         }
     }
     val hostUpdateStatus = hostUpdatesState.overview.serverUpdate
@@ -1332,6 +1333,7 @@ fun AgentFlowAppShell(
         if (hostOnline && loadedUsage != null) {
             resolveNaraUsageFooterState(
                 remainingPercents = loadedUsage.windows.map { it.remainingPercent },
+                warnThresholdPercent = loadedUsage.warnRemainingPercent,
             )
         } else {
             NaraUsageFooterState(NaraUsageFooterKind.NORMAL, null)
@@ -1390,6 +1392,7 @@ fun AgentFlowAppShell(
                     onToggleSessionPin = toggleSessionPin,
                     pinEnabled = pinAllowed,
                     updateNoticeLabel = updateNoticeLabel,
+                    hasCliUpdate = hasHostCliUpdate,
                     usageFooterState = usageFooterState,
                 )
             }
@@ -4117,6 +4120,53 @@ fun AgentFlowAppShell(
             sessionOverviewState.agents.available
         ) {
             val agentsState = sessionOverviewState.agents
+            val subagentsState = projectSessionState.subagents
+            val sameSession = projectSessionState.sessionId == activeSessionId
+            val parentTurnActive = sameSession &&
+                (projectSessionState.session?.isActiveTurn == true || projectSessionState.isSending)
+            val canWriteSessionAgents = allowEdit &&
+                sameSession &&
+                projectSessionState.session?.isArchived != true &&
+                !sessionOverviewState.isOffline &&
+                !homeState.authExpired
+            val stoppableItemIdsByKey = remember(
+                agentsState.items,
+                subagentsState,
+                canWriteSessionAgents,
+                parentTurnActive,
+                sessionOverviewState.isOffline,
+                homeState.authExpired,
+            ) {
+                if (!canWriteSessionAgents) {
+                    emptyMap()
+                } else {
+                    buildMap {
+                        agentsState.items.forEach { agent ->
+                            val targetItemId = (agent.target as? com.agentflow.mobile.core.model.SessionAgentTarget.Teammate)?.itemId
+                            val matched = subagentsState.items.firstOrNull { sub ->
+                                (targetItemId != null && sub.itemId == targetItemId) ||
+                                    agent.key == sub.itemId ||
+                                    agent.key.endsWith(":${sub.itemId}") ||
+                                    agent.key == sub.childThreadId
+                            } ?: return@forEach
+                            val canStop = com.agentflow.mobile.core.model.SubagentControlPolicy.canShowStopControl(
+                                item = matched,
+                                canWrite = canWriteSessionAgents,
+                                isOffline = sessionOverviewState.isOffline,
+                                authExpired = homeState.authExpired,
+                                isArchived = projectSessionState.session?.isArchived == true,
+                                isStopping = matched.itemId in subagentsState.stoppingItemIds,
+                                isStopRequested = matched.itemId in subagentsState.stopRequestedItemIds,
+                                isStopUnknown = matched.itemId in subagentsState.stopUnknownItemIds,
+                                parentTurnActive = parentTurnActive,
+                            )
+                            if (canStop) {
+                                put(agent.key, matched.itemId)
+                            }
+                        }
+                    }
+                }
+            }
             SessionAgentsSheet(
                 scope = agentsState.scope,
                 page = agentsState.page,
@@ -4155,6 +4205,9 @@ fun AgentFlowAppShell(
                 },
                 onDismiss = sessionOverviewViewModel::closeAgentsSheet,
                 isOffline = sessionOverviewState.isOffline,
+                stoppableItemIdsByKey = stoppableItemIdsByKey,
+                stoppingItemIds = subagentsState.stoppingItemIds,
+                onStopAgent = if (canWriteSessionAgents) projectSessionViewModel.subagentActions.onStopSubagent else null,
             )
         }
         if (sessionOverviewState.todoSheetOpen &&

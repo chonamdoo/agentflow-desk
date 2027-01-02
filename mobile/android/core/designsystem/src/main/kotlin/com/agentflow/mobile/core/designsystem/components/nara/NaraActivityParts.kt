@@ -37,7 +37,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -67,7 +66,6 @@ import com.agentflow.mobile.core.designsystem.components.BotCharacter
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
-import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -114,7 +112,6 @@ data class NaraAgentRowItem(
     val elapsedLabel: String? = null,
     val startedAtEpochMs: Long? = null,
     val logLines: List<String> = emptyList(),
-    val canInstruct: Boolean = false,
     val parentLabel: String? = null,
     val timeLabel: String? = null,
     val hasUnobservedChildren: Boolean = false,
@@ -438,7 +435,6 @@ fun NaraAgentsSheet(
     modifier: Modifier = Modifier,
     onStopAgent: ((String) -> Unit)? = null,
     onDismissNotice: ((String) -> Unit)? = null,
-    onSendInstruction: ((String, String) -> Unit)? = null,
     sheetId: String = "nara-agents-sheet",
     listTestTag: String = "nara-agents-sheet",
     initialSelectedId: String? = null,
@@ -454,12 +450,13 @@ fun NaraAgentsSheet(
         }
     }
     val runningCount = items.count { it.status == NaraAgentItemStatus.RUNNING }
-    val title = if (selectedItem != null) selectedItem.title else "작업 중인 에이전트 · ${runningCount}개"
+    val title = if (selectedItem != null) "작업 중인 에이전트" else "작업 중인 에이전트 · ${runningCount}개"
 
     if (expandedFullScreen && selectedItem != null) {
+        val fullScreenElapsed = rememberLiveAgentElapsedSubtitle(selectedItem)
         NaraOverlay(
             title = selectedItem.title,
-            subtitle = selectedItem.elapsedLabel ?: selectedItem.meta,
+            subtitle = fullScreenElapsed.takeIf { it.isNotBlank() },
             onDismiss = { expandedFullScreen = false },
             overlayId = "$sheetId:fullscreen:${selectedItem.id}",
             modifier = Modifier.testTag("nara-agent-detail-fullscreen"),
@@ -477,7 +474,6 @@ fun NaraAgentsSheet(
                 onExpandFullScreen = null,
                 onStopAgent = onStopAgent,
                 onDismissNotice = onDismissNotice,
-                onSendInstruction = onSendInstruction,
                 showInlineHeader = false,
             )
         }
@@ -540,7 +536,6 @@ fun NaraAgentsSheet(
                     onExpandFullScreen = { expandedFullScreen = true },
                     onStopAgent = onStopAgent,
                     onDismissNotice = onDismissNotice,
-                    onSendInstruction = onSendInstruction,
                     showInlineHeader = true,
                 )
             } else if (items.isEmpty()) {
@@ -783,17 +778,7 @@ fun NaraActivityAgentRow(
 }
 
 @Composable
-fun NaraAgentDetailBody(
-    item: NaraAgentRowItem,
-    onBackToList: (() -> Unit)? = null,
-    onClose: (() -> Unit)? = null,
-    onExpandFullScreen: (() -> Unit)? = null,
-    onStopAgent: ((String) -> Unit)? = null,
-    onDismissNotice: ((String) -> Unit)? = null,
-    onSendInstruction: ((String, String) -> Unit)? = null,
-    showInlineHeader: Boolean = true,
-) {
-    val tokens = AgentFlowTokens.colors
+fun rememberLiveAgentElapsedSubtitle(item: NaraAgentRowItem): String {
     val isRunning = item.status == NaraAgentItemStatus.RUNNING
     val motionPaused = LocalNaraMotionPaused.current
     val initialElapsedSec = remember(item.id, item.startedAtEpochMs) {
@@ -805,8 +790,6 @@ fun NaraAgentDetailBody(
         }
     }
     var elapsedSec by remember(item.id, item.startedAtEpochMs, isRunning) { mutableIntStateOf(initialElapsedSec) }
-    var draftText by remember(item.id) { mutableStateOf("") }
-    var instructionNotice by remember(item.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(item.id, item.startedAtEpochMs, isRunning, motionPaused) {
         if (!isRunning || motionPaused) return@LaunchedEffect
@@ -821,15 +804,7 @@ fun NaraAgentDetailBody(
         }
     }
 
-    val identity = remember(item.botSeed, item.id) {
-        BotIdentity.of(item.botSeed?.takeIf { it.isNotBlank() } ?: item.id)
-    }
-    val botState = when (item.status) {
-        NaraAgentItemStatus.RUNNING -> BotCharacterState.WORKING
-        NaraAgentItemStatus.FAILED -> BotCharacterState.BLOCKED
-        NaraAgentItemStatus.DONE, NaraAgentItemStatus.STOPPED -> BotCharacterState.IDLE
-    }
-    val liveElapsedSubtitle = remember(item.elapsedLabel, item.startedAtEpochMs, item.meta, isRunning, elapsedSec) {
+    return remember(item.elapsedLabel, item.startedAtEpochMs, item.meta, isRunning, elapsedSec) {
         val formattedElapsed = when {
             elapsedSec >= 3600 -> "${elapsedSec / 3600}시간 ${(elapsedSec % 3600) / 60}분"
             elapsedSec >= 60 -> "${elapsedSec / 60}분 ${elapsedSec % 60}초"
@@ -847,6 +822,29 @@ fun NaraAgentDetailBody(
             else -> listOfNotNull(item.elapsedLabel, item.meta).firstOrNull().orEmpty()
         }
     }
+}
+
+@Composable
+fun NaraAgentDetailBody(
+    item: NaraAgentRowItem,
+    onBackToList: (() -> Unit)? = null,
+    onClose: (() -> Unit)? = null,
+    onExpandFullScreen: (() -> Unit)? = null,
+    onStopAgent: ((String) -> Unit)? = null,
+    onDismissNotice: ((String) -> Unit)? = null,
+    showInlineHeader: Boolean = true,
+) {
+    val tokens = AgentFlowTokens.colors
+    val isRunning = item.status == NaraAgentItemStatus.RUNNING
+    val identity = remember(item.botSeed, item.id) {
+        BotIdentity.of(item.botSeed?.takeIf { it.isNotBlank() } ?: item.id)
+    }
+    val botState = when (item.status) {
+        NaraAgentItemStatus.RUNNING -> BotCharacterState.WORKING
+        NaraAgentItemStatus.FAILED -> BotCharacterState.BLOCKED
+        NaraAgentItemStatus.DONE, NaraAgentItemStatus.STOPPED -> BotCharacterState.IDLE
+    }
+    val liveElapsedSubtitle = rememberLiveAgentElapsedSubtitle(item)
 
     Column(
         modifier = Modifier
@@ -1010,54 +1008,15 @@ fun NaraAgentDetailBody(
                 )
             }
         }
-        if (isRunning && item.canInstruct && onSendInstruction != null) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("nara-agent-detail-composer"),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-            ) {
-                instructionNotice?.let { note ->
-                    Text(
-                        text = note,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.fg3,
-                    )
-                }
-                OutlinedTextField(
-                    value = draftText,
-                    onValueChange = { draftText = it },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("nara-agent-detail-command-input"),
-                    placeholder = {
-                        Text("${item.botName ?: "에이전트"}에게 추가 지시")
-                    },
-                    singleLine = true,
-                )
-                PrimaryActionButton(
-                    label = "보내기",
-                    onClick = {
-                        val trimmed = draftText.trim()
-                        if (trimmed.isNotEmpty()) {
-                            onSendInstruction(item.id, trimmed)
-                            draftText = ""
-                            instructionNotice = "지시 전송을 요청했어요."
-                        }
-                    },
-                    enabled = draftText.trim().isNotEmpty(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("nara-agent-detail-command-send"),
-                )
-            }
-        } else {
-            Text(
-                text = "관찰 전용 · 작업 기록만 볼 수 있어요.",
-                style = MaterialTheme.typography.labelMedium,
-                color = tokens.fg3,
-                modifier = Modifier.testTag("nara-agent-detail-readonly-note"),
-            )
-        }
+        Text(
+            text = if (isRunning && item.canStop && onStopAgent != null) {
+                "실시간 관찰 중 · 중지만 지원해요."
+            } else {
+                "관찰 전용 · 작업 기록만 볼 수 있어요."
+            },
+            style = MaterialTheme.typography.labelMedium,
+            color = tokens.fg3,
+            modifier = Modifier.testTag("nara-agent-detail-readonly-note"),
+        )
     }
 }

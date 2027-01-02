@@ -1084,12 +1084,42 @@ private suspend fun fetchSessionDetailWithSnapshot(
     hostRepository.requireHost()
     val detail = cache.details.revalidate(
         key = cache.binding()?.let { SessionDetailCache.Key(it, sessionId) },
-        fetch = { api.getSessionDetail(sessionId) },
-        fetchIfNoneMatch = { etag -> api.getSessionDetailIfNoneMatch(sessionId, etag) },
+        fetch = {
+            api.getSessionEarlierTurns(
+                sessionId = sessionId,
+                turns = 20,
+                beforeTurnId = null,
+                countEarlier = true,
+            )
+        },
+        fetchIfNoneMatch = { etag ->
+            api.getSessionEarlierTurnsIfNoneMatch(
+                sessionId = sessionId,
+                ifNoneMatch = etag,
+                turns = 20,
+                beforeTurnId = null,
+                countEarlier = true,
+            )
+        },
         weigh = { response -> response.raw().body?.contentLength()?.takeIf { it >= 0L } ?: Long.MAX_VALUE },
-        decode = { response -> DeskMappers.mapSessionDetail(sessionBody(response), sessionId) },
+        decode = { response -> DeskMappers.mapSessionWindow(sessionBody(response), sessionId) },
     )
-    return withLinkedCardState(api, cache, detail)
+    val queuedMessages = try {
+        val queueResponse = api.getSessionQueue(sessionId)
+        if (queueResponse.code() == 401) throw UnauthorizedSessionException()
+        queueResponse.takeIf { it.isSuccessful }?.body()?.messages.orEmpty()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: UnauthorizedSessionException) {
+        throw e
+    } catch (_: Throwable) {
+        emptyList()
+    }
+    val mappedQueued = DeskMappers.mapSessionDetail(
+        com.agentflow.mobile.core.network.dto.SessionDetailResponseDto(queuedMessages = queuedMessages),
+        sessionId,
+    ).queuedMessages
+    return withLinkedCardState(api, cache, detail.copy(queuedMessages = mappedQueued))
 }
 
 private fun <T> sessionBody(response: retrofit2.Response<T>): T {

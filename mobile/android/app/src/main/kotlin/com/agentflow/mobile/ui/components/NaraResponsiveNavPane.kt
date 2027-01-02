@@ -71,6 +71,7 @@ internal fun NaraResponsiveNavPane(
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
     updateNoticeLabel: String? = null,
+    hasCliUpdate: Boolean = false,
     usageFooterState: NaraUsageFooterState = NaraUsageFooterState(NaraUsageFooterKind.NORMAL, null),
 ) {
     val tokens = AgentFlowTokens.colors
@@ -323,7 +324,7 @@ internal fun NaraResponsiveNavPane(
             val settingsNotice = updateNoticeLabel?.takeIf {
                 it.isNotBlank() && activeKey !is AppDestination.Settings && activeKey != AppDestination.AppUpdates
             }
-            val cliBadgeLabel = settingsNotice?.takeIf { it.contains("CLI", ignoreCase = true) }?.let { "CLI" }
+            val showCliBadge = hasCliUpdate && settingsNotice != null
             NaraRow(
                 title = "설정",
                 selected = activeKey is AppDestination.Settings,
@@ -333,9 +334,9 @@ internal fun NaraResponsiveNavPane(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                         ) {
-                            if (cliBadgeLabel != null) {
+                            if (showCliBadge) {
                                 Text(
-                                    text = cliBadgeLabel,
+                                    text = "CLI",
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = tokens.amb,
                                     modifier = Modifier.testTag("nav-pane-settings-cli-label"),

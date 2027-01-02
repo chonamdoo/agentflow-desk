@@ -1595,7 +1595,9 @@ object DeskMappers {
                 threads = dto.focused?.threads.orEmpty() + dto.threads,
                 turns = dto.focused?.turns.orEmpty() + dto.turns,
                 queuedMessages = queuedMessages,
+                activeTodoPlan = dto.activeTodoPlan,
                 turnTiming = dto.turnTiming,
+                workTasks = dto.workTasks,
             ),
             fallbackSessionId,
         )
@@ -1607,8 +1609,20 @@ object DeskMappers {
         val adjacent = onlyOneOlderTurn ||
             (older.isNotEmpty() && dto.items.minOfOrNull { it.position } == older.maxOf { it.position } + 1)
         val skipsTurns = !adjacent && detail.messages.any { it.messageId !in recent }
-        val oldestTurnId = dto.turns.firstOrNull { it.id.isNotBlank() }?.id
-            ?: dto.items.firstOrNull { it.turnId.isNotBlank() }?.turnId
+        val rootThreadId = dto.session?.rootThreadId?.takeIf { it.isNotBlank() }
+            ?: dto.threads.firstOrNull { it.parentThreadId.isNullOrBlank() && it.id.isNotBlank() }?.id
+        val childThreadIds = dto.threads
+            .filter { !it.parentThreadId.isNullOrBlank() }
+            .map { it.id }
+            .toSet()
+        val oldestTurnId = dto.turns
+            .firstOrNull { turn ->
+                turn.id.isNotBlank() && when {
+                    rootThreadId != null -> turn.threadId.isBlank() || turn.threadId == rootThreadId
+                    else -> turn.threadId.isBlank() || turn.threadId !in childThreadIds
+                }
+            }
+            ?.id
         return detail.copy(
             resumesAtMessageId = if (skipsTurns) detail.messages.firstOrNull { it.messageId in recent }?.messageId else null,
             hasEarlierTurns = dto.hasMoreTurns && !onlyOneOlderTurn,

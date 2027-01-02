@@ -63,6 +63,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraStraightDivide
 import com.agentflow.mobile.core.designsystem.components.nara.NaraThreadScheduleRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraThreadScheduleRowModel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.rememberLiveAgentElapsedSubtitle
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -844,6 +845,9 @@ fun SessionAgentsSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     isOffline: Boolean = false,
+    stoppableItemIdsByKey: Map<String, String> = emptyMap(),
+    stoppingItemIds: Set<String> = emptySet(),
+    onStopAgent: ((String) -> Unit)? = null,
 ) {
     NaraSheet(
         title = "작업 중인 에이전트",
@@ -864,6 +868,9 @@ fun SessionAgentsSheet(
             onRetry = onRetry,
             onOpenTarget = onOpenTarget,
             isOffline = isOffline,
+            stoppableItemIdsByKey = stoppableItemIdsByKey,
+            stoppingItemIds = stoppingItemIds,
+            onStopAgent = onStopAgent,
             modifier = Modifier
                 .verticalScroll(rememberScrollState())
                 .padding(bottom = AgentFlowSpacing.s2u),
@@ -886,15 +893,22 @@ internal fun SessionAgentsSheetBody(
     onOpenTarget: ((SessionAgentTarget) -> Unit)?,
     modifier: Modifier = Modifier,
     isOffline: Boolean = false,
+    stoppableItemIdsByKey: Map<String, String> = emptyMap(),
+    stoppingItemIds: Set<String> = emptySet(),
     onStopAgent: ((String) -> Unit)? = null,
-    onSendInstruction: ((String, String) -> Unit)? = null,
-    canWriteAgents: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val tabShape = RoundedCornerShape(AgentFlowRadius.md)
     var inspectedAgentKey by remember(scope) { mutableStateOf<String?>(null) }
     var expandedAgentFullScreen by remember(scope) { mutableStateOf(false) }
     val inspectedItem = inspectedAgentKey?.let { key -> items.firstOrNull { it.key == key } }
+    val stopByKey: ((String) -> Unit)? = if (onStopAgent != null) {
+        { key ->
+            stoppableItemIdsByKey[key]?.let(onStopAgent)
+        }
+    } else {
+        null
+    }
 
     fun toUnifiedRow(
         item: SessionAgentItem,
@@ -933,36 +947,39 @@ internal fun SessionAgentsSheetBody(
             timeLine?.let { add("시간" to it) }
             parentLabel?.let { add("상위 작업" to it) }
         }
-        val targetNavigable = item.target?.isNavigable == true
         val parsedStartedAtMs = item.startedAt?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
             runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
         }
+        val matchedStopItemId = stoppableItemIdsByKey[item.key]
+        val isStopping = matchedStopItemId != null && matchedStopItemId in stoppingItemIds
+        val canStop = !isOffline && stopByKey != null && matchedStopItemId != null && !isStopping
         return NaraAgentRowItem(
             id = item.key,
             title = item.title,
             status = status,
             meta = metaLine,
             detailFields = fields,
-            canStop = false,
+            canStop = canStop,
+            isStopping = isStopping,
             botSeed = item.key,
             botName = item.role?.takeIf { it.isNotBlank() } ?: item.kind.labelKo,
             elapsedLabel = timeLine ?: item.status.labelKo,
             startedAtEpochMs = parsedStartedAtMs,
             logLines = detailLines,
-            canInstruct = status == NaraAgentItemStatus.RUNNING && canWriteAgents && !isOffline && onSendInstruction != null,
             parentLabel = parentLabel,
             timeLabel = timeLine,
             hasUnobservedChildren = item.hasUnobservedChildren,
             rowTestTag = "session-agent-item-${item.key}",
-            isNavigable = targetNavigable || onOpenTarget == null,
+            isNavigable = true,
         )
     }
 
     if (expandedAgentFullScreen && inspectedItem != null) {
         val rowModel = toUnifiedRow(inspectedItem, null)
+        val liveElapsed = rememberLiveAgentElapsedSubtitle(rowModel)
         NaraOverlay(
             title = rowModel.title,
-            subtitle = rowModel.elapsedLabel,
+            subtitle = liveElapsed.takeIf { it.isNotBlank() },
             overlayId = "overview-agent-detail:${inspectedItem.key}",
             onDismiss = { expandedAgentFullScreen = false },
             modifier = Modifier.testTag("session-agent-live-fullscreen"),
@@ -975,8 +992,7 @@ internal fun SessionAgentsSheetBody(
                 },
                 onClose = { expandedAgentFullScreen = false },
                 onExpandFullScreen = null,
-                onStopAgent = onStopAgent,
-                onSendInstruction = onSendInstruction,
+                onStopAgent = stopByKey,
                 showInlineHeader = false,
             )
         }
@@ -995,6 +1011,7 @@ internal fun SessionAgentsSheetBody(
                     parentKey = inspectedItem.parentKey,
                     parentTitle = inspectedItem.parentKey?.let(itemTitleByKey::get),
                 )
+                val navigableTarget = inspectedItem.target?.takeIf { it.isNavigable }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1030,9 +1047,15 @@ internal fun SessionAgentsSheetBody(
                 NaraAgentDetailBody(
                     item = toUnifiedRow(inspectedItem, parentLabel),
                     onBackToList = { inspectedAgentKey = null },
-                    onExpandFullScreen = { expandedAgentFullScreen = true },
-                    onStopAgent = onStopAgent,
-                    onSendInstruction = onSendInstruction,
+                    onExpandFullScreen = {
+                        if (navigableTarget != null && onOpenTarget != null) {
+                            inspectedAgentKey = null
+                            onOpenTarget(navigableTarget)
+                        } else {
+                            expandedAgentFullScreen = true
+                        }
+                    },
+                    onStopAgent = stopByKey,
                     showInlineHeader = true,
                 )
                 return@Column
@@ -1194,7 +1217,6 @@ internal fun SessionAgentsSheetBody(
                     if (index > 0) {
                         NaraStraightDivider()
                     }
-                    val navigableTarget = item.target?.takeIf { it.isNavigable }
                     val parentLabel = SessionOverviewFormatter.formatAgentParentLabel(
                         parentKey = item.parentKey,
                         parentTitle = item.parentKey?.let(itemTitleByKey::get),
@@ -1202,12 +1224,8 @@ internal fun SessionAgentsSheetBody(
                     val rowModel = toUnifiedRow(item, parentLabel)
                     NaraActivityAgentRow(
                         item = rowModel,
-                        onOpenDetail = when {
-                            navigableTarget != null && onOpenTarget != null -> { { onOpenTarget(navigableTarget) } }
-                            onOpenTarget == null -> { { inspectedAgentKey = item.key } }
-                            else -> null
-                        },
-                        onStopAgent = onStopAgent,
+                        onOpenDetail = { inspectedAgentKey = item.key },
+                        onStopAgent = stopByKey,
                     )
                 }
             }

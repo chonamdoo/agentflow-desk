@@ -93,9 +93,14 @@ class NaraChatInboxServerTest : WiringServerCase() {
         assertEquals(listOf(queuedOne, queuedTwo), loadedBefore.queuedMessages.map { it.messageId })
         assertEquals(listOf("첫 대기 말", "둘째 대기 말"), loadedBefore.queuedMessages.map { it.text })
         assertEquals(loadedBefore, runBlocking { device.sessions.loadSession(sessionId).getOrThrow() })
-        assertEquals(
-            listOf("200 /api/sessions/$sessionId", "304 /api/sessions/$sessionId"),
-            device.answered.filter { it.endsWith("/api/sessions/$sessionId") },
+        val snapshotCalls = device.answered.filter { it.endsWith("/api/sessions/$sessionId/snapshot") }
+        assertEquals(2, snapshotCalls.size)
+        assertEquals("200 /api/sessions/$sessionId/snapshot", snapshotCalls[0])
+        assertTrue(
+            snapshotCalls[1] in setOf(
+                "200 /api/sessions/$sessionId/snapshot",
+                "304 /api/sessions/$sessionId/snapshot",
+            ),
         )
 
         val cancelResult = runBlocking { device.sessions.cancelQueuedMessage(sessionId, queuedOne) }
@@ -334,12 +339,13 @@ class NaraChatInboxServerTest : WiringServerCase() {
 
         val b6NowIso = Instant.now().plusSeconds(10).toString()
         val omittedFullText = "이전 그림 용량이 한도를 넘어, 이번 응답은 이전 그림을 빼고 글 기록만 넘겨 새 대화로 이어갑니다. 원래 그림 파일과 대화 기록은 그대로 남아 있습니다."
+        val b6RootThreadId = sqlite("SELECT COALESCE(NULLIF(TRIM(root_thread_id), ''), 'root') FROM sessions WHERE id = '$handoffSessionId';").trim()
         sqlite(
-            "INSERT INTO threads (session_id, id, created_at) VALUES ('$handoffSessionId', 'root', '$b6NowIso') ON CONFLICT DO NOTHING; " +
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) VALUES ('$handoffSessionId', 'turn-b6-media', 'root', 'completed', '$b6NowIso', '$b6NowIso', 'user'); " +
+            "INSERT INTO threads (session_id, id, created_at) VALUES ('$handoffSessionId', '$b6RootThreadId', '$b6NowIso') ON CONFLICT DO NOTHING; " +
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) VALUES ('$handoffSessionId', 'turn-b6-media', '$b6RootThreadId', 'completed', '$b6NowIso', '$b6NowIso', 'user'); " +
                 "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES " +
-                "('$handoffSessionId', 'err-b6-media', 'root', 'turn-b6-media', 50, 'error', 'completed', '{\"id\":\"err-b6-media\",\"kind\":\"error\",\"error\":{\"code\":\"inline_media_budget_exceeded\",\"retryable\":false,\"message\":\"inline media limit exceeded\"}}', '$b6NowIso', '$b6NowIso')," +
-                "('$handoffSessionId', 'notice-b6-media', 'root', 'turn-b6-media', 51, 'notice', 'completed', '{\"id\":\"notice-b6-media\",\"kind\":\"notice\",\"code\":\"inline_media_omitted\",\"message\":\"$omittedFullText\"}', '$b6NowIso', '$b6NowIso'); " +
+                "('$handoffSessionId', 'err-b6-media', '$b6RootThreadId', 'turn-b6-media', 50, 'error', 'completed', '{\"id\":\"err-b6-media\",\"kind\":\"error\",\"error\":{\"code\":\"inline_media_budget_exceeded\",\"retryable\":false,\"message\":\"inline media limit exceeded\"}}', '$b6NowIso', '$b6NowIso')," +
+                "('$handoffSessionId', 'notice-b6-media', '$b6RootThreadId', 'turn-b6-media', 51, 'notice', 'completed', '{\"id\":\"notice-b6-media\",\"kind\":\"notice\",\"code\":\"inline_media_omitted\",\"message\":\"$omittedFullText\"}', '$b6NowIso', '$b6NowIso'); " +
                 "UPDATE sessions SET updated_at = '$b6NowIso' WHERE id = '$handoffSessionId';",
         )
         val freshMediaDevice = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)

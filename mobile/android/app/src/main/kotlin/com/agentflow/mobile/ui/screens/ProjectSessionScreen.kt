@@ -2107,10 +2107,6 @@ fun ProjectSessionScreen(
                     }
                     notice?.message?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
-                val canInstructAgent = canSendRole &&
-                    session?.isArchived != true &&
-                    item.controllable &&
-                    status == NaraAgentItemStatus.RUNNING
                 NaraAgentRowItem(
                     id = item.itemId,
                     title = item.title,
@@ -2126,7 +2122,6 @@ fun ProjectSessionScreen(
                     botName = item.agentType?.takeIf { it.isNotBlank() } ?: item.title,
                     elapsedLabel = elapsedLabel,
                     logLines = logLines,
-                    canInstruct = canInstructAgent,
                 )
             }
             NaraAgentsSheet(
@@ -2137,16 +2132,6 @@ fun ProjectSessionScreen(
                 },
                 onStopAgent = subagentActions.onStopSubagent,
                 onDismissNotice = subagentActions.onDismissNotice,
-                onSendInstruction = if (canSendRole && session?.isArchived != true) {
-                    { agentId, instruction ->
-                        val agentTitle = state.subagents.items.firstOrNull { it.itemId == agentId }?.title.orEmpty()
-                        val prefix = if (agentTitle.isNotBlank()) "[$agentTitle] " else ""
-                        onEditInput(appendUnsentTextToDraft(state.inputText, "$prefix$instruction"))
-                        onSendMessage()
-                    }
-                } else {
-                    null
-                },
                 sheetId = "session-subagents:${state.sessionId}",
                 listTestTag = "session-subagents-sheet",
                 initialSelectedId = selectedSubagentId,

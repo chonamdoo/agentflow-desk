@@ -1053,7 +1053,6 @@ class ProjectSessionViewModel internal constructor(
             return
         }
         val beforeTurnId = current.oldestTurnId
-            ?: current.messages.firstOrNull()?.messageId
         if (beforeTurnId.isNullOrBlank()) {
             mutableState.value = current.copy(
                 hasEarlierTurns = false,
@@ -1081,11 +1080,10 @@ class ProjectSessionViewModel internal constructor(
                     val existingIds = latest.messages.mapTo(HashSet()) { it.messageId }
                     val prepended = older.messages.filter { it.messageId !in existingIds }
                     val combined = (prepended + latest.messages).toImmutableList()
-                    val nextOldestId = older.oldestTurnId
-                        ?: prepended.firstOrNull()?.messageId
-                        ?: combined.firstOrNull()?.messageId
+                    val nextOldestId = older.oldestTurnId ?: latest.oldestTurnId
                     val nextHasEarlier = older.hasEarlierTurns &&
                         prepended.isNotEmpty() &&
+                        nextOldestId != null &&
                         nextOldestId != beforeTurnId
                     mutableState.value = latest.copy(
                         messages = combined,
@@ -5394,9 +5392,9 @@ class ProjectSessionViewModel internal constructor(
             hasEarlierTurns = if (preservedEarlierActive) current.hasEarlierTurns else detail.hasEarlierTurns,
             earlierTurnsCount = if (preservedEarlierActive) current.earlierTurnsCount else detail.earlierTurnsCount,
             oldestTurnId = if (preservedEarlierActive) {
-                current.oldestTurnId ?: mergedMessages.firstOrNull()?.messageId
+                current.oldestTurnId
             } else {
-                detail.oldestTurnId ?: detail.messages.firstOrNull()?.messageId
+                detail.oldestTurnId
             },
             earlierTurnsState = when {
                 preservedEarlierActive -> current.earlierTurnsState

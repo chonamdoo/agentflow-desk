@@ -467,7 +467,13 @@ fun NaraConfirmDanger(
                 model.warningModel?.let { warn ->
                     NaraApprovalWarning(model = warn)
                 }
-                if (!model.codePreview.isNullOrBlank()) {
+                val duplicatedByWarningPreview = model.codePreview?.trim()?.let { code ->
+                    model.warningModel?.causes?.any { cause ->
+                        cause.kind == NaraApprovalWarningKind.HIDDEN_CHARS &&
+                            cause.escapedPreview?.trim() == code
+                    } == true
+                } == true
+                if (!model.codePreview.isNullOrBlank() && !duplicatedByWarningPreview) {
                     Text(
                         text = model.codePreview,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
