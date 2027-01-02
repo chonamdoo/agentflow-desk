@@ -121,7 +121,6 @@ public struct ContextHandoffRequest: Encodable, Sendable, Equatable, Hashable {
     public let model: String?
     public let accountPatch: ContextHandoffAccountPatch
     public let effort: String?
-    public let serviceTier: String?
     public let note: String?
 
     public init(
@@ -129,7 +128,6 @@ public struct ContextHandoffRequest: Encodable, Sendable, Equatable, Hashable {
         model: String? = nil,
         accountPatch: ContextHandoffAccountPatch = .omit,
         effort: String? = nil,
-        serviceTier: String? = nil,
         note: String? = nil
     ) {
         self.provider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -138,8 +136,6 @@ public struct ContextHandoffRequest: Encodable, Sendable, Equatable, Hashable {
         self.accountPatch = accountPatch
         let cleanEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.effort = (cleanEffort?.isEmpty == false) ? cleanEffort : nil
-        let cleanServiceTier = serviceTier?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.serviceTier = (cleanServiceTier?.isEmpty == false) ? cleanServiceTier : nil
         let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.note = (cleanNote?.isEmpty == false) ? note : nil
     }
@@ -150,7 +146,6 @@ public struct ContextHandoffRequest: Encodable, Sendable, Equatable, Hashable {
         accountId: String?,
         clearAccount: Bool = false,
         effort: String? = nil,
-        serviceTier: String? = nil,
         note: String? = nil
     ) {
         let cleanAccount = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -167,13 +162,12 @@ public struct ContextHandoffRequest: Encodable, Sendable, Equatable, Hashable {
             model: model,
             accountPatch: patch,
             effort: effort,
-            serviceTier: serviceTier,
             note: note
         )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case provider, model, accountId, effort, serviceTier, note
+        case provider, model, accountId, effort, note
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -189,7 +183,6 @@ public struct ContextHandoffRequest: Encodable, Sendable, Equatable, Hashable {
             try container.encode(id, forKey: .accountId)
         }
         try container.encodeIfPresent(effort, forKey: .effort)
-        try container.encodeIfPresent(serviceTier, forKey: .serviceTier)
         try container.encodeIfPresent(note, forKey: .note)
     }
 }

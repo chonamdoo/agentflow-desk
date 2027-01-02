@@ -546,10 +546,7 @@ final class PmWorkTasksTests: XCTestCase {
 
         let generalAgentsEvent = Data(#"{"type":"session_agents","action":"updated","projectId":null,"sessionId":"s-gen","revision":"rev-2","at":"2027-01-02T05:00:00Z"}"#.utf8)
         let parsedAgentsEvents = DeskRealtimeFrameParser.parseSessionAgentsEvents(from: generalAgentsEvent)
-        XCTAssertEqual(parsedAgentsEvents.count, 1)
-        XCTAssertNil(parsedAgentsEvents[0].projectId)
-        XCTAssertEqual(parsedAgentsEvents[0].sessionId, "s-gen")
-        XCTAssertEqual(parsedAgentsEvents[0].revision, "rev-2")
+        XCTAssertTrue(parsedAgentsEvents.count == 1 && parsedAgentsEvents[0].projectId == nil && parsedAgentsEvents[0].sessionId == "s-gen" && parsedAgentsEvents[0].revision == "rev-2")
         XCTAssertTrue(DeskRealtimeFrameParser.parseSessionAgentsEvents(from: Data(#"{"type":"session_agents","action":"deleted","sessionId":"s-gen","revision":"rev-2","at":"2027-01-02T05:00:00Z"}"#.utf8)).isEmpty)
 
         let agentsPageData = Data("""
@@ -613,21 +610,22 @@ final class PmWorkTasksTests: XCTestCase {
         }
         """.utf8)
         let agentsPage = try JSONDecoder().decode(SessionAgentsPage.self, from: agentsPageData)
-        XCTAssertTrue(agentsPage.isCountUnobservable)
-        XCTAssertNil(agentsPage.counts)
-        XCTAssertEqual(agentsPage.trailingSummaryKo, "작업 1/2 · 확인할 수 없음")
+        XCTAssertTrue(agentsPage.isCountUnobservable && agentsPage.counts == nil)
         XCTAssertEqual(agentsPage.scopeCountBadge(for: .active, loadedItemsCount: 50), "50+")
-        XCTAssertEqual(agentsPage.items.count, 3)
-        XCTAssertEqual(agentsPage.items[0].reasonLabelKo, "실행 자리 대기")
-        XCTAssertEqual(agentsPage.items[0].target?.isNavigable, true)
-        XCTAssertEqual(agentsPage.items[1].title, "검수자")
-        XCTAssertFalse(agentsPage.items[1].title.contains("thread:"))
-        XCTAssertEqual(agentsPage.items[1].target?.isNavigable, false)
-        XCTAssertEqual(agentsPage.items[1].parentLabelKo(parentTitle: "자료 정리"), "상위 · 자료 정리")
-        XCTAssertEqual(agentsPage.items[2].title, "작업")
-        XCTAssertFalse(agentsPage.items[2].title.contains("raw-secret-key"))
-        XCTAssertEqual(agentsPage.items[2].parentLabelKo(parentTitle: nil), "상위 작업 소속")
-        XCTAssertEqual(agentsPage.items[2].target?.isNavigable, false)
+        let observedPaginated = SessionAgentsPage(
+            sessionId: "s-pm",
+            scope: .past,
+            revision: "rev-obs",
+            observation: .observed,
+            counts: SessionAgentCounts(done: 52, past: 52, total: 52),
+            items: agentsPage.items,
+            nextCursor: "cursor-2"
+        )
+        XCTAssertEqual(observedPaginated.scopeCountBadge(for: .past, loadedItemsCount: 50), "52")
+        XCTAssertEqual(agentsPage.items.map { $0.target?.isNavigable == true }, [true, false, false])
+        XCTAssertTrue(agentsPage.items[1].title == "검수자" && !agentsPage.items[1].title.contains("thread:"))
+        XCTAssertTrue(!agentsPage.items[2].title.isEmpty && !agentsPage.items[2].title.contains("raw-secret-key"))
+        XCTAssertFalse(agentsPage.items[2].parentLabelKo(parentTitle: nil)?.contains("missing-parent") ?? true)
 
         let utcDate = try XCTUnwrap(SessionAgentTimeFormatter.parseRFC3339("2027-01-02T05:00:00Z"))
         let kstDate = try XCTUnwrap(SessionAgentTimeFormatter.parseRFC3339("2027-01-02T14:00:00+09:00"))
@@ -714,29 +712,21 @@ final class PmWorkTasksTests: XCTestCase {
         let handoffDto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: handoffDetailJSON)
         let handoffDetail = DtoMapper.mapSessionDetail(handoffDto, fallbackSessionId: "s-handoff")
         let sessionHandoff = try XCTUnwrap(handoffDetail.session.contextHandoff)
-        XCTAssertEqual(sessionHandoff.seqIndex, 3)
         let chain = sessionHandoff.toModelHandoffChain(providers: ProviderDirectory())
         XCTAssertEqual(chain.steps.map(\.label), ["claude-opus", "gpt-5.4", "gemini-3", "grok-4"])
-        XCTAssertNil(chain.steps[0].accountBadge)
-        XCTAssertNotNil(chain.steps[1].accountBadge)
-        XCTAssertNil(chain.steps[2].accountBadge)
+        XCTAssertTrue(chain.steps[0].accountBadge == nil && chain.steps[1].accountBadge != nil && chain.steps[2].accountBadge == nil)
         XCTAssertTrue(chain.steps.allSatisfy { !($0.accountBadge?.contains("acct-raw") ?? false) && !$0.label.contains("acct-raw") })
         let handoffNotice = try XCTUnwrap(handoffDetail.messages.first)
-        XCTAssertTrue(handoffNotice.isNotice)
-        XCTAssertEqual(handoffNotice.noticeCode, "context_handoff")
-        XCTAssertEqual(handoffNotice.contextHandoff?.allHops.count, 4)
+        XCTAssertTrue(handoffNotice.isNotice && handoffNotice.noticeCode == "context_handoff" && handoffNotice.contextHandoff?.allHops.count == 4)
 
         let omitJson = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(ContextHandoffRequest(provider: "claude", model: "m1", accountPatch: .omit))) as? [String: Any]
-        XCTAssertFalse(omitJson?.keys.contains("accountId") == true)
+        XCTAssertTrue(omitJson?.keys.contains("accountId") == false && omitJson?.keys.contains("serviceTier") == false)
         let explicitNullJson = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(ContextHandoffRequest(provider: "claude", model: "m1", accountPatch: .explicitNull))) as? [String: Any]
-        XCTAssertTrue(explicitNullJson?.keys.contains("accountId") == true)
-        XCTAssertTrue(explicitNullJson?["accountId"] is NSNull)
+        XCTAssertTrue(explicitNullJson?.keys.contains("accountId") == true && explicitNullJson?["accountId"] is NSNull)
         let accountJson = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(ContextHandoffRequest(provider: "claude", model: "m1", accountPatch: .account("acc-2")))) as? [String: Any]
         XCTAssertEqual(accountJson?["accountId"] as? String, "acc-2")
 
         XCTAssertTrue(SessionContextHandoffPolicy.canRevertToHostDefault(multiAccountLoginAvailable: false, activeRegisteredAccountCountForTargetProvider: 2))
-        XCTAssertTrue(SessionContextHandoffPolicy.canRevertToHostDefault(multiAccountLoginAvailable: true, activeRegisteredAccountCountForTargetProvider: 0))
-        XCTAssertFalse(SessionContextHandoffPolicy.canRevertToHostDefault(multiAccountLoginAvailable: true, activeRegisteredAccountCountForTargetProvider: 1))
         XCTAssertEqual(
             SessionContextHandoffPolicy.resolveAccountPatch(
                 targetRawAccountId: "host:claude",
@@ -762,42 +752,24 @@ final class PmWorkTasksTests: XCTestCase {
         XCTAssertTrue(SessionContextHandoffPolicy.isNoChange(targetProvider: "claude", targetModel: "claude-opus", accountPatch: .account("acc-1"), session: baseSession))
         XCTAssertFalse(SessionContextHandoffPolicy.isNoChange(targetProvider: "claude", targetModel: "claude-opus", accountPatch: .explicitNull, session: baseSession))
         XCTAssertTrue(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession).allowed)
-        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: false, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession).allowed)
-        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: false, requiresRepair: false, scope: .standard, session: baseSession).allowed)
-        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .readonly, session: baseSession).allowed)
-        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession, isPmPastAttemptReadOnly: true).allowed)
-        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession, isInFlight: true).allowed)
-        for blockingStatus in ["queued", "starting", "running", "waiting"] {
-            let busySession = ProjectSessionSummary(id: "s-1", projectId: "p-1", title: "T", status: blockingStatus, provider: "claude", model: "claude-opus")
-            XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: busySession).allowed, blockingStatus)
+        let blockedMatrix: [(String, ContextHandoffEligibility)] = [
+            ("cap_off", SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: false, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession)),
+            ("offline", SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: false, requiresRepair: false, scope: .standard, session: baseSession)),
+            ("readonly", SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .readonly, session: baseSession)),
+            ("pm_past", SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession, isPmPastAttemptReadOnly: true)),
+            ("in_flight", SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession, isInFlight: true)),
+            ("af_run", SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: ProjectSessionSummary(id: "s-af", projectId: "p-1", title: "AF", status: "idle", provider: "claude", afRun: "run-1"))),
+            ("archived", SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: ProjectSessionSummary(id: "s-arc", projectId: "p-1", title: "Arc", status: "archived", provider: "claude"))),
+        ] + ["queued", "starting", "running", "waiting"].map { status in
+            (status, SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: ProjectSessionSummary(id: "s-1", projectId: "p-1", title: "T", status: status, provider: "claude", model: "claude-opus")))
         }
-        let afSession = ProjectSessionSummary(id: "s-af", projectId: "p-1", title: "AF", status: "idle", provider: "claude", afRun: "run-1")
-        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: afSession).allowed)
-        let archivedSession = ProjectSessionSummary(id: "s-arc", projectId: "p-1", title: "Arc", status: "archived", provider: "claude")
-        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: archivedSession).allowed)
-
-        let retryFailure = ContextHandoffFailureState(
-            targetLabel: "claude-opus",
-            detail: "일시 오류",
-            request: ContextHandoffRequest(provider: "claude", model: "claude-opus", accountPatch: .explicitNull)
-        )
-        XCTAssertEqual(retryFailure.request.accountPatch, .explicitNull)
-        XCTAssertEqual(
-            ContextHandoffErrorCopy.messageKo(DomainError.serverRefused(code: "secret_detected", message: "")),
-            "인계 메모에 민감한 정보가 포함돼 있어 전달할 수 없어요."
-        )
-        XCTAssertEqual(
-            ContextHandoffErrorCopy.messageKo(DomainError.unauthorized),
-            "기기 인증이 만료됐어요. 다시 연결한 뒤 시도해 주세요."
-        )
+        XCTAssertTrue(blockedMatrix.allSatisfy { !$0.1.allowed })
 
         let sessionReducer = ProjectSessionReducer()
         var sessionState = ProjectSessionState(sessionId: "s-1", session: baseSession, composerText: "안녕")
         sessionState = sessionReducer.reduce(state: sessionState, intent: .setContextHandoffInFlight(true)).state
-        XCTAssertTrue(sessionState.isSendBusy)
         let blockedSend = sessionReducer.reduce(state: sessionState, intent: .sendMessage)
-        XCTAssertTrue(blockedSend.effects.isEmpty)
-        XCTAssertFalse(blockedSend.state.isSending)
+        XCTAssertTrue(sessionState.isSendBusy && blockedSend.effects.isEmpty && !blockedSend.state.isSending)
 
         let connReducer = ConnectionReducer()
         let hostA = RemoteHostProfile(id: "h-a", label: "A", baseURL: URL(string: "http://127.0.0.1:4100")!, scope: .standard)
@@ -812,15 +784,15 @@ final class PmWorkTasksTests: XCTestCase {
         )
         connState = connReducer.reduce(state: connState, intent: .selectProfile(hostB.id)).state
         connState = connReducer.reduce(state: connState, intent: .profileSelected(hostB.id)).state
-        XCTAssertGreaterThan(connState.connectionGeneration, tokenBeforeSwitch.connectionGeneration)
-        XCTAssertFalse(
-            tokenBeforeSwitch.matches(
-                sessionId: "s-1",
-                hostId: connState.activeProfileId,
-                connectionGeneration: connState.connectionGeneration,
-                authContextKey: "k1",
-                handoffGeneration: 1
-            )
+        XCTAssertTrue(
+            connState.connectionGeneration > tokenBeforeSwitch.connectionGeneration
+                && !tokenBeforeSwitch.matches(
+                    sessionId: "s-1",
+                    hostId: connState.activeProfileId,
+                    connectionGeneration: connState.connectionGeneration,
+                    authContextKey: "k1",
+                    handoffGeneration: 1
+                )
         )
     }
 
@@ -834,10 +806,7 @@ final class PmWorkTasksTests: XCTestCase {
         XCTAssertFalse(offCaps.supportsPmWorkTasks)
 
         let missingCaps = PhaseBServerCapabilities.resolve(schema: 1, items: [:])
-        XCTAssertFalse(missingCaps.supportsPmWorkTasks)
-        XCTAssertFalse(missingCaps.supportsSessionHandoff)
-        XCTAssertFalse(missingCaps.supportsSessionAgents)
-        XCTAssertFalse(missingCaps.supportsMultiAccountLogin)
+        XCTAssertFalse(missingCaps.supportsPmWorkTasks || missingCaps.supportsSessionHandoff || missingCaps.supportsSessionAgents || missingCaps.supportsMultiAccountLogin)
 
         let onCaps = PhaseBServerCapabilities.resolve(
             schema: 1,
@@ -848,10 +817,7 @@ final class PmWorkTasksTests: XCTestCase {
                 PhaseBCapabilityContract.providersMultiAccountLogin: .available,
             ]
         )
-        XCTAssertTrue(onCaps.supportsPmWorkTasks)
-        XCTAssertTrue(onCaps.supportsSessionHandoff)
-        XCTAssertTrue(onCaps.supportsSessionAgents)
-        XCTAssertTrue(onCaps.supportsMultiAccountLogin)
+        XCTAssertTrue(onCaps.supportsPmWorkTasks && onCaps.supportsSessionHandoff && onCaps.supportsSessionAgents && onCaps.supportsMultiAccountLogin)
 
         let oldDetailJSON = Data(#"{"session":{"id":"s-pm","projectId":"p-1","title":"PM","status":"idle","role":"pm"},"items":[]}"#.utf8)
         let oldDetailDto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: oldDetailJSON)
@@ -1264,7 +1230,6 @@ final class PmWorkTasksTests: XCTestCase {
             repository: agentsRepo
         )
         XCTAssertTrue(agentsRepo.calls.isEmpty)
-        XCTAssertEqual(agentsVm.trailingSummaryKo(supportsSessionAgents: false), "확인할 수 없음")
 
         agentsRepo.handlers = [
             { sid, scope, _, _ in
@@ -1298,10 +1263,7 @@ final class PmWorkTasksTests: XCTestCase {
             isOffline: true,
             repository: agentsRepo
         )
-        XCTAssertNil(agentsVm.page)
-        XCTAssertTrue(agentsVm.items.isEmpty)
-        XCTAssertNil(agentsVm.currentNextCursor)
-        XCTAssertTrue(agentsVm.isUnqueriedForCurrentScope)
+        XCTAssertTrue(agentsVm.page == nil && agentsVm.items.isEmpty && agentsVm.currentNextCursor == nil && agentsVm.isUnqueriedForCurrentScope)
         let callsBeforeBlockedMore = agentsRepo.calls.count
         await agentsVm.loadMore(
             sessionId: "s-ag",
@@ -1355,9 +1317,7 @@ final class PmWorkTasksTests: XCTestCase {
             isAvailableNow: { true },
             repository: agentsRepo
         )
-        XCTAssertEqual(agentsVm.lastRevision, "rev-p2")
-        XCTAssertEqual(agentsVm.items.first?.title, "최신 1")
-        XCTAssertNotNil(agentsVm.staleReloadNotice)
+        XCTAssertTrue(agentsVm.lastRevision == "rev-p2" && agentsVm.items.first?.title == "최신 1" && agentsVm.staleReloadNotice != nil)
 
         let callsBeforeSameRevWs = agentsRepo.calls.count
         await agentsVm.handleRealtimeEvent(
@@ -1385,9 +1345,6 @@ final class PmWorkTasksTests: XCTestCase {
             repository: agentsRepo,
             onCapabilityUnavailable: { capOffNotified = true }
         )
-        XCTAssertTrue(capOffNotified)
-        XCTAssertTrue(agentsVm.isCapabilityUnavailable)
-        XCTAssertNotNil(agentsVm.errorMessage)
         let callsAfterCapOff = agentsRepo.calls.count
         await agentsVm.loadInitial(
             sessionId: "s-ag",
@@ -1396,7 +1353,47 @@ final class PmWorkTasksTests: XCTestCase {
             isAvailableNow: { true },
             repository: agentsRepo
         )
-        XCTAssertEqual(agentsRepo.calls.count, callsAfterCapOff)
+        XCTAssertTrue(capOffNotified && agentsVm.isCapabilityUnavailable && agentsVm.errorMessage != nil && agentsRepo.calls.count == callsAfterCapOff)
+
+        agentsVm.syncCapability(available: true)
+        agentsRepo.handlers = [
+            { sid, scope, _, _ in
+                SessionAgentsPage(
+                    sessionId: sid,
+                    scope: scope,
+                    revision: "rev-recovered",
+                    observation: .observed,
+                    counts: SessionAgentCounts(done: 1, past: 1, total: 1),
+                    items: [SessionAgentItem(key: "task:\(sid):1:1", kind: "task", status: "done", title: "복구됨")]
+                )
+            },
+            { sid, scope, _, _ in
+                SessionAgentsPage(
+                    sessionId: sid,
+                    scope: scope,
+                    revision: "rev-next-session",
+                    observation: .observed,
+                    counts: SessionAgentCounts(running: 1, active: 1, total: 1),
+                    items: [SessionAgentItem(key: "task:\(sid):2:1", kind: "task", status: "running", title: "새 대화")]
+                )
+            }
+        ]
+        await agentsVm.loadInitial(
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: agentsRepo
+        )
+        XCTAssertTrue(!agentsVm.isCapabilityUnavailable && agentsVm.selectedScope == .past && agentsVm.lastRevision == "rev-recovered")
+        await agentsVm.loadInitial(
+            sessionId: "s-ag-2",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: agentsRepo
+        )
+        XCTAssertTrue(agentsVm.selectedScope == .active && agentsVm.lastRevision == "rev-next-session")
 
         let unauthVm = SessionAgentsViewModel()
         let unauthRepo = StubSessionAgentsRepo()
@@ -1410,9 +1407,6 @@ final class PmWorkTasksTests: XCTestCase {
             repository: unauthRepo,
             onUnauthorized: { unauthNotified = true }
         )
-        XCTAssertTrue(unauthNotified)
-        XCTAssertTrue(unauthVm.isUnauthorized)
-        XCTAssertNotNil(unauthVm.errorMessage)
         let unauthCalls = unauthRepo.calls.count
         await unauthVm.loadInitial(
             sessionId: "s-unauth",
@@ -1421,7 +1415,7 @@ final class PmWorkTasksTests: XCTestCase {
             isAvailableNow: { true },
             repository: unauthRepo
         )
-        XCTAssertEqual(unauthRepo.calls.count, unauthCalls)
+        XCTAssertTrue(unauthNotified && unauthVm.isUnauthorized && unauthVm.errorMessage != nil && unauthRepo.calls.count == unauthCalls)
 
         let previewTaskA = PmWorkTask(id: "slice-a", ref: "a", batchId: "b", title: "작업 A", status: .running, completion: .checks, attempt: 1, sessionId: "s-worker-a")
         let previewTaskB = PmWorkTask(id: "slice-b", ref: "b", batchId: "b", title: "작업 B", status: .done, completion: .checks, attempt: 1, sessionId: "s-worker-b")

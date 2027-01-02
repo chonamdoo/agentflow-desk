@@ -702,15 +702,15 @@ public struct SessionAgentsPage: Codable, Sendable, Equatable, Hashable {
         for tabScope: SessionAgentsScope,
         loadedItemsCount: Int? = nil
     ) -> String? {
+        if !isCountUnobservable, let counts {
+            let value = tabScope == .active ? counts.active : counts.past
+            return String(value)
+        }
         let loadedCount = max(loadedItemsCount ?? items.count, items.count)
         if tabScope == scope && nextCursor != nil && loadedCount > 0 {
             return "\(loadedCount)+"
         }
-        guard !isCountUnobservable, let counts else {
-            return nil
-        }
-        let value = tabScope == .active ? counts.active : counts.past
-        return String(value)
+        return nil
     }
 
     public var summaryCountsLineKo: String? {
@@ -729,7 +729,6 @@ public struct SessionAgentsPage: Codable, Sendable, Equatable, Hashable {
     }
 
     public func trailingSummaryKo(loadedItemsCount: Int? = nil) -> String {
-        let loadedCount = max(loadedItemsCount ?? items.count, items.count)
         if isCountUnobservable {
             if let taskCounts, taskCounts.total > 0 {
                 return "작업 \(taskCounts.active)/\(taskCounts.total) · 확인할 수 없음"
@@ -738,25 +737,6 @@ public struct SessionAgentsPage: Codable, Sendable, Equatable, Hashable {
         }
         guard let counts else {
             return "확인할 수 없음"
-        }
-        if nextCursor != nil && loadedCount > 0 {
-            if scope == .active {
-                if counts.failed > 0 {
-                    return "작업 중 \(loadedCount)+ · 실패 \(counts.failed)"
-                }
-                if counts.past > 0 {
-                    return "작업 중 \(loadedCount)+ · 이전 \(counts.past)"
-                }
-                return "작업 중 \(loadedCount)+"
-            } else {
-                if counts.failed > 0 {
-                    return "이전 \(loadedCount)+ · 실패 \(counts.failed)"
-                }
-                if counts.active > 0 {
-                    return "작업 중 \(counts.active) · 이전 \(loadedCount)+"
-                }
-                return "이전 \(loadedCount)+"
-            }
         }
         if counts.total <= 0 {
             return "없음"

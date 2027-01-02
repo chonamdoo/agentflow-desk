@@ -250,7 +250,7 @@ final class SessionWorkItemsRealServerTests: XCTestCase {
             )
             XCTAssertEqual(agentsVm.items.count, 50)
             XCTAssertNotNil(agentsVm.currentNextCursor)
-            XCTAssertEqual(agentsVm.matchingPage?.scopeCountBadge(for: .past, loadedItemsCount: agentsVm.items.count), "50+")
+            XCTAssertEqual(agentsVm.matchingPage?.scopeCountBadge(for: .past, loadedItemsCount: agentsVm.items.count), "51")
             let firstPageCursor = try XCTUnwrap(agentsVm.currentNextCursor)
             let revBefore52 = try XCTUnwrap(agentsVm.lastRevision)
 

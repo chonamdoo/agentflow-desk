@@ -765,6 +765,19 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func resolvedLatestContextHandoff(session: ProjectSessionSummary?) -> SessionContextHandoff? {
+        switch (latestContextHandoff, session?.contextHandoff) {
+        case let (local?, server?):
+            return server.seqIndex >= local.seqIndex ? server : local
+        case let (local?, nil):
+            return local
+        case let (nil, server?):
+            return server
+        case (nil, nil):
+            return nil
+        }
+    }
+
     private func resetContextHandoffState() {
         contextHandoffGeneration &+= 1
         latestContextHandoff = nil
@@ -2290,6 +2303,13 @@ public struct ProjectSessionView: View {
                     pendingTeammateTarget = nil
                 }
             }
+            .onChange(of: store.state.session?.contextHandoff) { _, serverHandoff in
+                if let serverHandoff,
+                   let localHandoff = latestContextHandoff,
+                   serverHandoff.seqIndex >= localHandoff.seqIndex {
+                    latestContextHandoff = nil
+                }
+            }
     }
 
     private func conversation(proxy: ScrollViewProxy) -> some View {
@@ -2694,11 +2714,12 @@ public struct ProjectSessionView: View {
                 onRetry: failoverRetryHandler
             )
         }
-        if let sessionHandoff = latestContextHandoff ?? session?.contextHandoff,
+        if let sessionHandoff = resolvedLatestContextHandoff(session: session),
            sessionHandoff.hasChain,
            !regularMessages.contains(where: {
                $0.isNotice
                    && $0.noticeCode?.caseInsensitiveCompare(ContextHandoffContract.noticeCode) == .orderedSame
+                   && $0.contextHandoff?.seqIndex == sessionHandoff.seqIndex
            }) {
             NaraModelHandoffView(
                 chain: sessionHandoff.toModelHandoffChain(providers: providers)
@@ -4310,7 +4331,7 @@ public struct ProjectSessionView: View {
             NaraNote(message: "실행 오류", reason: message.content, tone: .failed)
         } else if message.isNotice {
             if message.noticeCode?.caseInsensitiveCompare(ContextHandoffContract.noticeCode) == .orderedSame,
-               let handoff = message.contextHandoff ?? latestContextHandoff ?? (store.state.session ?? cachedSession)?.contextHandoff,
+               let handoff = message.contextHandoff ?? resolvedLatestContextHandoff(session: store.state.session ?? cachedSession),
                handoff.hasChain {
                 NaraModelHandoffView(
                     chain: handoff.toModelHandoffChain(providers: providers)
@@ -5056,7 +5077,6 @@ public struct ProjectSessionView: View {
             model: nextModel.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : nextModel.model,
             accountPatch: accountPatch,
             effort: nextModel.clearEffort ? nil : nextModel.effort,
-            serviceTier: nextModel.clearServiceTier ? nil : nextModel.serviceTier,
             note: nil
         )
         performContextHandoff(request: request, targetLabel: targetLabel, retryModel: nextModel)
@@ -5125,7 +5145,11 @@ public struct ProjectSessionView: View {
                       ) else {
                     return
                 }
-                latestContextHandoff = result.contextHandoff
+                if let existing = latestContextHandoff, existing.seqIndex > result.contextHandoff.seqIndex {
+                    latestContextHandoff = existing
+                } else {
+                    latestContextHandoff = result.contextHandoff
+                }
                 contextHandoffFailure = nil
                 contextHandoffBlockedNotice = nil
                 store.send(

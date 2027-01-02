@@ -1968,7 +1968,7 @@ struct OverviewAgentsSheet: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let matchingPage = agentsModel.matchingPage
         let items = agentsModel.items
-        let titleByKey = Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0.title) })
+        let titleByKey = Dictionary(items.map { ($0.key, $0.title) }, uniquingKeysWith: { first, _ in first })
         let activeBadge = matchingPage?.scopeCountBadge(for: .active, loadedItemsCount: items.count)
         let pastBadge = matchingPage?.scopeCountBadge(for: .past, loadedItemsCount: items.count)
         let activeLabel = activeBadge.map { "작업 중 (\($0))" } ?? "작업 중"

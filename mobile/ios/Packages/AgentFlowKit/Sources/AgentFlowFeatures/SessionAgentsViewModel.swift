@@ -67,7 +67,12 @@ public final class SessionAgentsViewModel {
     }
 
     public func syncCapability(available: Bool) {
-        guard !available else { return }
+        if available {
+            guard isCapabilityUnavailable else { return }
+            isCapabilityUnavailable = false
+            errorMessage = nil
+            return
+        }
         loadGeneration &+= 1
         appliedGeneration = loadGeneration
         page = nil
@@ -132,12 +137,12 @@ public final class SessionAgentsViewModel {
         onUnauthorized: (@MainActor () -> Void)? = nil,
         onCapabilityUnavailable: (@MainActor () -> Void)? = nil
     ) async {
-        let targetScope = scope ?? selectedScope
         if activeSessionId != sessionId
             || activeHostId != hostId
             || activeAuthContextKey != authContextKey {
             reset(sessionId: sessionId, hostId: hostId, authContextKey: authContextKey)
         }
+        let targetScope = scope ?? selectedScope
         selectedScope = targetScope
         guard isAvailableNow() else {
             syncCapability(available: false)
