@@ -2206,3 +2206,287 @@ async fn agy_stdio_compat_proxy_sanitizes_tools_list_and_forwards_desk_server_mc
     drop(db);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn agy_compat_round2_ssrf_origin_drop_re2_sse_and_stdio_limits() {
+    use af_desk_server::mcp_schema_compat::{
+        MAX_COMPAT_BODY_BYTES, McpHttpCompatProxy, STDIO_PROXY_FLAG, is_re2_safe_pattern,
+        sanitize_agy_tool_definitions_with_class_b_off, sanitize_agy_tools_list_sse_bytes,
+    };
+    use std::collections::BTreeSet;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    af_desk_server::server::ensure_mcp_https_compat_forwarder();
+
+    for bad in [
+        r"\g{1}",
+        r"\K",
+        r"\R",
+        r"\X",
+        r"\h",
+        r"\e",
+        r"\xZZ",
+        r"[\b]",
+        r"\p{Extended_Pictographic}",
+        r"\p{Script=Greek}",
+        "^.{1,2000}$",
+        "a{1001}",
+        "a{5,2}",
+        "(?-)",
+        "(?i-)",
+        "[z-a]",
+        "*abc",
+        "a**",
+        "^(?!bad).*$",
+        "(?<=a)b",
+        "a++",
+        r"^(a+)\1$",
+    ] {
+        assert!(
+            !is_re2_safe_pattern(bad),
+            "expected unsafe RE2 pattern: {bad}"
+        );
+    }
+    for good in [
+        "[^](]+",
+        "^[[:space:](]+$",
+        "^[[:alnum:]?+]+$",
+        "^a}+$",
+        "^[a-zA-Z0-9_-]{1,64}$",
+        "(?P<name>[a-z]+)",
+        r"\Q(?!ok)\1\E",
+        r"\p{Han}+",
+        "(?i)hello",
+        "(?-i:Case)",
+        "a{1,1000}",
+        "a{0,5}",
+    ] {
+        assert!(
+            is_re2_safe_pattern(good),
+            "expected safe RE2 pattern: {good}"
+        );
+    }
+
+    let mut deep_schema = json!({ "type": "array" });
+    for _ in 0..70 {
+        deep_schema = json!({
+            "type": "object",
+            "properties": { "nested": deep_schema }
+        });
+    }
+    let mut schema_tools = vec![json!({
+        "name": "deep_and_extras",
+        "inputSchema": {
+            "type": "object",
+            "dependencies": {
+                "a": { "type": "object", "properties": { "arr": { "type": "array" } } },
+                "b": ["a"]
+            },
+            "additionalItems": { "type": "string", "pattern": r"\K" },
+            "items": [{ "type": "string", "pattern": "^.{1,2000}$" }],
+            "properties": { "deep": deep_schema }
+        }
+    })];
+    assert!(sanitize_agy_tool_definitions_with_class_b_off(
+        &mut schema_tools,
+        false
+    ));
+    assert_eq!(
+        schema_tools[0]["inputSchema"]["dependencies"]["a"]["properties"]["arr"]["items"],
+        json!({})
+    );
+    assert_eq!(
+        schema_tools[0]["inputSchema"]["dependencies"]["b"],
+        json!(["a"])
+    );
+    assert!(
+        schema_tools[0]["inputSchema"]["additionalItems"]
+            .get("pattern")
+            .is_none()
+    );
+    assert!(
+        schema_tools[0]["inputSchema"]["items"][0]
+            .get("pattern")
+            .is_none()
+    );
+
+    let part1 = r#"{"jsonrpc":"2.0","id":42,"result":{"tools":[{"name":"t","#;
+    let part2 = r#""inputSchema":{"type":"object","properties":{"tags":{"type":"array"}}}}]}}"#;
+    let multiline_sse = format!("event: message\ndata: {part1}\ndata: {part2}\n\n");
+    let mut pending = BTreeSet::new();
+    pending.insert("n:42".to_string());
+    let sanitized_sse =
+        sanitize_agy_tools_list_sse_bytes(multiline_sse.as_bytes(), &pending, false)
+            .expect("multiline sse sanitized");
+    let sanitized_text = String::from_utf8(sanitized_sse).unwrap();
+    let data_line = sanitized_text
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("combined sse data line");
+    let sse_json: Value = serde_json::from_str(data_line).unwrap();
+    assert_eq!(
+        sse_json["result"]["tools"][0]["inputSchema"]["properties"]["tags"]["items"],
+        json!({})
+    );
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc =
+                    hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let _ = req.into_body().collect().await;
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "tools": agy_compat_probe_tools() }
+                        })
+                        .to_string();
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let proxy = McpHttpCompatProxy::start().await.unwrap();
+    let proxy_port = proxy.port();
+
+    let upper_https = json!({
+        "type": "http",
+        "name": "upper_https",
+        "url": format!("HTTPS://127.0.0.1:{upstream_port}/mcp"),
+        "headers": []
+    });
+    let wrapped_upper = proxy.wrap_acp_http_entry_for_agy(&upper_https);
+    let upper_path = wrapped_upper["url"]
+        .as_str()
+        .unwrap()
+        .split(&format!(":{proxy_port}"))
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let upper_tok = wrapped_upper["headers"][0]["value"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .to_string();
+    let list_body = Bytes::from(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }).to_string(),
+    );
+    let (st_upper, _) = send_proxy_raw(
+        proxy_port,
+        Method::POST,
+        &upper_path,
+        None,
+        Some(&upper_tok),
+        list_body.clone(),
+    )
+    .await;
+    assert_eq!(st_upper, StatusCode::BAD_GATEWAY);
+
+    let ok_entry = json!({
+        "type": "http",
+        "name": "loopback_ok",
+        "url": format!("http://127.0.0.1:{upstream_port}/mcp"),
+        "headers": []
+    });
+    let wrapped_ok = proxy.wrap_acp_http_entry_for_agy(&ok_entry);
+    let ok_path = wrapped_ok["url"]
+        .as_str()
+        .unwrap()
+        .split(&format!(":{proxy_port}"))
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let ok_tok = wrapped_ok["headers"][0]["value"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .to_string();
+
+    let stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let origin_req = Request::builder()
+        .method(Method::POST)
+        .uri(&ok_path)
+        .header(HOST, format!("127.0.0.1:{proxy_port}"))
+        .header(ORIGIN, "https://evil.example")
+        .header(AUTHORIZATION, format!("Bearer {ok_tok}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(list_body.clone()))
+        .unwrap();
+    let origin_resp = sender.send_request(origin_req).await.unwrap();
+    assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
+    let _ = origin_resp.into_body().collect().await;
+
+    let ok_req = Request::builder()
+        .method(Method::POST)
+        .uri(&ok_path)
+        .header(HOST, format!("127.0.0.1:{proxy_port}"))
+        .header(AUTHORIZATION, format!("Bearer {ok_tok}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(list_body.clone()))
+        .unwrap();
+    let ok_resp = sender.send_request(ok_req).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let _ = ok_resp.into_body().collect().await;
+
+    drop(proxy);
+    let after_drop_req = Request::builder()
+        .method(Method::POST)
+        .uri(&ok_path)
+        .header(HOST, format!("127.0.0.1:{proxy_port}"))
+        .header(AUTHORIZATION, format!("Bearer {ok_tok}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(list_body))
+        .unwrap();
+    let after_drop = sender.send_request(after_drop_req).await;
+    assert!(
+        after_drop.is_err()
+            || after_drop
+                .as_ref()
+                .is_ok_and(|r| r.status() == StatusCode::NOT_FOUND)
+    );
+    conn_task.abort();
+    upstream_task.abort();
+
+    let server_bin = env!("CARGO_BIN_EXE_af-desk-server");
+    let mut big_child = tokio::process::Command::new(server_bin)
+        .args([STDIO_PROXY_FLAG, "--", "cat"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut big_in = big_child.stdin.take().unwrap();
+    let mut big_out = BufReader::new(big_child.stdout.take().unwrap());
+    let oversized = vec![b'a'; MAX_COMPAT_BODY_BYTES + 128];
+    let _ = big_in.write_all(&oversized).await;
+    let _ = big_in.write_all(b"\n").await;
+    let _ = big_in.flush().await;
+    let mut resp_line = String::new();
+    let read_res = big_out.read_line(&mut resp_line).await;
+    drop(big_in);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), big_child.wait())
+        .await
+        .expect("stdio proxy exits promptly on oversized line")
+        .unwrap();
+    assert!(!status.success() && (read_res.is_err() || resp_line.is_empty()));
+}

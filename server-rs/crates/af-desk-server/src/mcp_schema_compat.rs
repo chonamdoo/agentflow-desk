@@ -10,18 +10,19 @@ use std::time::Duration;
 use af_redact::redact_sensitive_text_untruncated;
 use bytes::Bytes;
 use futures_util::Stream;
-use http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST};
+use http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Map, Value};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::task::AbortHandle;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::{AbortHandle, JoinSet};
 use url::Url;
 use uuid::Uuid;
 
@@ -355,10 +356,20 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 pub const STDIO_PROXY_FLAG: &str = "--internal-mcp-compat-stdio-proxy";
-const MAX_COMPAT_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_COMPAT_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const COMPAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const COMPAT_TOOLS_LIST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const COMPAT_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(630);
 const MAX_PENDING_TOOLS_LIST_IDS: usize = 256;
+const MAX_SCHEMA_DEPTH: usize = 64;
+const MAX_RE2_REPEAT: u32 = 1000;
+const MAX_COMPAT_CONNECTIONS: usize = 32;
+const COMPAT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const COMPAT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
-const COMPAT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+const COMPAT_ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
+const STDIO_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const STDIO_KILL_WAIT: Duration = Duration::from_secs(1);
+const STDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 static STDIO_PROXY_HOST: OnceLock<PathBuf> = OnceLock::new();
 static HTTPS_FORWARDER: OnceLock<Arc<dyn McpHttpForwarder>> = OnceLock::new();
@@ -484,7 +495,7 @@ pub fn sanitize_agy_tool_definitions_with_class_b_off(
     let mut changed = false;
     for tool in tools {
         if let Some(schema) = tool.get_mut("inputSchema") {
-            changed |= sanitize_agy_schema_node(schema);
+            changed |= sanitize_agy_schema_node(schema, 0);
         }
     }
     changed
@@ -500,7 +511,10 @@ fn schema_declares_array(map: &Map<String, Value>) -> bool {
     }
 }
 
-fn sanitize_agy_schema_node(node: &mut Value) -> bool {
+fn sanitize_agy_schema_node(node: &mut Value, depth: usize) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
     let Value::Object(map) = node else {
         return false;
     };
@@ -564,22 +578,37 @@ fn sanitize_agy_schema_node(node: &mut Value) -> bool {
             changed = true;
         }
     }
+    let next_depth = depth + 1;
     for container in [
         "properties",
         "patternProperties",
         "$defs",
         "definitions",
         "dependentSchemas",
+        "dependencies",
     ] {
         if let Some(Value::Object(entries)) = map.get_mut(container) {
             for sub_schema in entries.values_mut() {
-                changed |= sanitize_agy_schema_node(sub_schema);
+                if sub_schema.is_object() {
+                    changed |= sanitize_agy_schema_node(sub_schema, next_depth);
+                }
             }
         }
     }
+    if let Some(items_val) = map.get_mut("items") {
+        match items_val {
+            Value::Object(_) => changed |= sanitize_agy_schema_node(items_val, next_depth),
+            Value::Array(items) => {
+                for sub_schema in items.iter_mut() {
+                    changed |= sanitize_agy_schema_node(sub_schema, next_depth);
+                }
+            }
+            _ => {}
+        }
+    }
     for single in [
-        "items",
         "additionalProperties",
+        "additionalItems",
         "not",
         "if",
         "then",
@@ -590,144 +619,684 @@ fn sanitize_agy_schema_node(node: &mut Value) -> bool {
         "unevaluatedItems",
     ] {
         if let Some(sub_schema) = map.get_mut(single) {
-            changed |= sanitize_agy_schema_node(sub_schema);
+            changed |= sanitize_agy_schema_node(sub_schema, next_depth);
         }
     }
     for list_kw in ["anyOf", "oneOf", "allOf", "prefixItems"] {
         if let Some(Value::Array(items)) = map.get_mut(list_kw) {
             for sub_schema in items.iter_mut() {
-                changed |= sanitize_agy_schema_node(sub_schema);
+                changed |= sanitize_agy_schema_node(sub_schema, next_depth);
             }
         }
     }
     changed
 }
 
-pub fn is_re2_safe_pattern(pattern: &str) -> bool {
-    let bytes = pattern.as_bytes();
-    let mut i = 0usize;
-    let mut in_class = false;
-    let mut class_start = false;
-    let mut paren_depth = 0usize;
-    let mut in_quote = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_quote {
-            if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'E' {
-                in_quote = false;
-                i += 2;
+#[derive(Clone, Copy)]
+struct Re2GroupFrame {
+    have_atom: bool,
+    prev_was_repeat: bool,
+}
+
+enum Re2Escape {
+    Char(char),
+    Class,
+    Assertion,
+    Quoted,
+}
+
+fn is_go_posix_class(name: &str) -> bool {
+    matches!(
+        name,
+        "alnum"
+            | "alpha"
+            | "ascii"
+            | "blank"
+            | "cntrl"
+            | "digit"
+            | "graph"
+            | "lower"
+            | "print"
+            | "punct"
+            | "space"
+            | "upper"
+            | "word"
+            | "xdigit"
+    )
+}
+
+fn is_go_unicode_property(name: &str) -> bool {
+    matches!(
+        name,
+        "C" | "Cc"
+            | "Cf"
+            | "Co"
+            | "Cs"
+            | "L"
+            | "Ll"
+            | "Lm"
+            | "Lo"
+            | "Lt"
+            | "Lu"
+            | "M"
+            | "Mc"
+            | "Me"
+            | "Mn"
+            | "N"
+            | "Nd"
+            | "Nl"
+            | "No"
+            | "P"
+            | "Pc"
+            | "Pd"
+            | "Pe"
+            | "Pf"
+            | "Pi"
+            | "Po"
+            | "Ps"
+            | "S"
+            | "Sc"
+            | "Sk"
+            | "Sm"
+            | "So"
+            | "Z"
+            | "Zl"
+            | "Zp"
+            | "Zs"
+            | "Adlam"
+            | "Ahom"
+            | "Anatolian_Hieroglyphs"
+            | "Arabic"
+            | "Armenian"
+            | "Avestan"
+            | "Balinese"
+            | "Bamum"
+            | "Bassa_Vah"
+            | "Batak"
+            | "Bengali"
+            | "Bhaiksuki"
+            | "Bopomofo"
+            | "Brahmi"
+            | "Braille"
+            | "Buginese"
+            | "Buhid"
+            | "Canadian_Aboriginal"
+            | "Carian"
+            | "Caucasian_Albanian"
+            | "Chakma"
+            | "Cham"
+            | "Cherokee"
+            | "Chorasmian"
+            | "Common"
+            | "Coptic"
+            | "Cuneiform"
+            | "Cypriot"
+            | "Cypro_Minoan"
+            | "Cyrillic"
+            | "Deseret"
+            | "Devanagari"
+            | "Dives_Akuru"
+            | "Dogra"
+            | "Duployan"
+            | "Egyptian_Hieroglyphs"
+            | "Elbasan"
+            | "Elymaic"
+            | "Ethiopic"
+            | "Georgian"
+            | "Glagolitic"
+            | "Gothic"
+            | "Grantha"
+            | "Greek"
+            | "Gujarati"
+            | "Gunjala_Gondi"
+            | "Gurmukhi"
+            | "Han"
+            | "Hangul"
+            | "Hanifi_Rohingya"
+            | "Hanunoo"
+            | "Hatran"
+            | "Hebrew"
+            | "Hiragana"
+            | "Imperial_Aramaic"
+            | "Inherited"
+            | "Inscriptional_Pahlavi"
+            | "Inscriptional_Parthian"
+            | "Javanese"
+            | "Kaithi"
+            | "Kannada"
+            | "Katakana"
+            | "Kawi"
+            | "Kayah_Li"
+            | "Kharoshthi"
+            | "Khitan_Small_Script"
+            | "Khmer"
+            | "Khojki"
+            | "Khudawadi"
+            | "Lao"
+            | "Latin"
+            | "Lepcha"
+            | "Limbu"
+            | "Linear_A"
+            | "Linear_B"
+            | "Lisu"
+            | "Lycian"
+            | "Lydian"
+            | "Mahajani"
+            | "Makasar"
+            | "Malayalam"
+            | "Mandaic"
+            | "Manichaean"
+            | "Marchen"
+            | "Masaram_Gondi"
+            | "Medefaidrin"
+            | "Meetei_Mayek"
+            | "Mende_Kikakui"
+            | "Meroitic_Cursive"
+            | "Meroitic_Hieroglyphs"
+            | "Miao"
+            | "Modi"
+            | "Mongolian"
+            | "Mro"
+            | "Multani"
+            | "Myanmar"
+            | "Nabataean"
+            | "Nag_Mundari"
+            | "Nandinagari"
+            | "New_Tai_Lue"
+            | "Newa"
+            | "Nko"
+            | "Nushu"
+            | "Nyiakeng_Puachue_Hmong"
+            | "Ogham"
+            | "Ol_Chiki"
+            | "Old_Hungarian"
+            | "Old_Italic"
+            | "Old_North_Arabian"
+            | "Old_Permic"
+            | "Old_Persian"
+            | "Old_Sogdian"
+            | "Old_South_Arabian"
+            | "Old_Turkic"
+            | "Old_Uyghur"
+            | "Oriya"
+            | "Osage"
+            | "Osmanya"
+            | "Pahawh_Hmong"
+            | "Palmyrene"
+            | "Pau_Cin_Hau"
+            | "Phags_Pa"
+            | "Phoenician"
+            | "Psalter_Pahlavi"
+            | "Rejang"
+            | "Runic"
+            | "Samaritan"
+            | "Saurashtra"
+            | "Sharada"
+            | "Shavian"
+            | "Siddham"
+            | "SignWriting"
+            | "Sinhala"
+            | "Sogdian"
+            | "Sora_Sompeng"
+            | "Soyombo"
+            | "Sundanese"
+            | "Syloti_Nagri"
+            | "Syriac"
+            | "Tagalog"
+            | "Tagbanwa"
+            | "Tai_Le"
+            | "Tai_Tham"
+            | "Tai_Viet"
+            | "Takri"
+            | "Tamil"
+            | "Tangsa"
+            | "Tangut"
+            | "Telugu"
+            | "Thaana"
+            | "Thai"
+            | "Tibetan"
+            | "Tifinagh"
+            | "Tirhuta"
+            | "Toto"
+            | "Ugaritic"
+            | "Vai"
+            | "Vithkuqi"
+            | "Wancho"
+            | "Warang_Citi"
+            | "Yezidi"
+            | "Yi"
+            | "Zanabazar_Square"
+    )
+}
+
+fn parse_re2_escape(bytes: &[u8], i: &mut usize, in_class: bool) -> Option<Re2Escape> {
+    if *i >= bytes.len() {
+        return None;
+    }
+    let next = bytes[*i];
+    *i += 1;
+    match next {
+        b'a' => Some(Re2Escape::Char('\u{0007}')),
+        b'f' => Some(Re2Escape::Char('\u{000C}')),
+        b't' => Some(Re2Escape::Char('\t')),
+        b'n' => Some(Re2Escape::Char('\n')),
+        b'r' => Some(Re2Escape::Char('\r')),
+        b'v' => Some(Re2Escape::Char('\u{000B}')),
+        b'd' | b'D' | b's' | b'S' | b'w' | b'W' => Some(Re2Escape::Class),
+        b'A' | b'z' | b'b' | b'B' => {
+            if in_class {
+                None
             } else {
-                i += 1;
+                Some(Re2Escape::Assertion)
             }
-            continue;
         }
-        if b == b'\\' {
-            if i + 1 >= bytes.len() {
-                return false;
+        b'Q' => {
+            if in_class {
+                return None;
             }
-            let next = bytes[i + 1];
-            if next == b'Q' && !in_class {
-                in_quote = true;
-                i += 2;
-                continue;
+            while *i < bytes.len() {
+                if bytes[*i] == b'\\' && *i + 1 < bytes.len() && bytes[*i + 1] == b'E' {
+                    *i += 2;
+                    return Some(Re2Escape::Quoted);
+                }
+                *i += 1;
             }
-            if matches!(next, b'1'..=b'9' | b'k' | b'Z' | b'G' | b'N' | b'c' | b'u') {
-                return false;
-            }
-            i += 2;
-            continue;
+            None
         }
-        if in_class {
-            if class_start && b == b'^' {
-                class_start = false;
-                i += 1;
-                continue;
+        b'p' | b'P' => {
+            if *i >= bytes.len() {
+                return None;
             }
-            if b == b']' && !class_start {
-                in_class = false;
-                i += 1;
-                continue;
+            if bytes[*i] == b'{' {
+                let start = *i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
+                }
+                if end >= bytes.len() || end == start {
+                    return None;
+                }
+                let name = std::str::from_utf8(&bytes[start..end]).ok()?;
+                let name = name.strip_prefix('^').unwrap_or(name);
+                if !is_go_unicode_property(name) {
+                    return None;
+                }
+                *i = end + 1;
+                Some(Re2Escape::Class)
+            } else {
+                let ch = bytes[*i];
+                if matches!(ch, b'C' | b'L' | b'M' | b'N' | b'P' | b'S' | b'Z') {
+                    *i += 1;
+                    Some(Re2Escape::Class)
+                } else {
+                    None
+                }
             }
-            class_start = false;
-            i += 1;
-            continue;
         }
-        match b {
-            b'[' => {
-                in_class = true;
-                class_start = true;
-                i += 1;
+        b'x' => {
+            if *i >= bytes.len() {
+                return None;
             }
-            b'(' => {
-                paren_depth += 1;
-                if i + 1 < bytes.len() && bytes[i + 1] == b'?' {
-                    if i + 2 >= bytes.len() {
-                        return false;
-                    }
-                    let flag = bytes[i + 2];
-                    if flag == b':' {
-                        i += 3;
-                        continue;
-                    }
-                    if flag == b'P' {
-                        if i + 3 < bytes.len() && bytes[i + 3] == b'<' {
-                            let mut j = i + 4;
-                            let name_start = j;
-                            while j < bytes.len() && bytes[j] != b'>' {
-                                let ch = bytes[j];
-                                if !(ch.is_ascii_alphanumeric() || ch == b'_') {
-                                    return false;
-                                }
-                                j += 1;
-                            }
-                            if j == name_start || j >= bytes.len() {
-                                return false;
-                            }
-                            i = j + 1;
-                            continue;
-                        }
-                        return false;
-                    }
-                    if matches!(
-                        flag,
-                        b'=' | b'!' | b'<' | b'>' | b'(' | b'|' | b'R' | b'0' | b'&'
-                    ) {
-                        return false;
-                    }
-                    let mut j = i + 2;
-                    while j < bytes.len() && matches!(bytes[j], b'i' | b'm' | b's' | b'U' | b'-') {
-                        j += 1;
-                    }
-                    if j == i + 2 || j >= bytes.len() || !matches!(bytes[j], b':' | b')') {
-                        return false;
-                    }
-                    if bytes[j] == b')' {
-                        paren_depth -= 1;
-                    }
-                    i = j + 1;
-                    continue;
+            if bytes[*i] == b'{' {
+                let start = *i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
                 }
-                i += 1;
-            }
-            b')' => {
-                if paren_depth == 0 {
-                    return false;
+                if end >= bytes.len() || end == start || end - start > 6 {
+                    return None;
                 }
-                paren_depth -= 1;
-                i += 1;
-            }
-            b'+' | b'*' | b'?' | b'}' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'+' {
-                    return false;
+                let hex = std::str::from_utf8(&bytes[start..end]).ok()?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
                 }
-                i += 1;
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                let ch = char::from_u32(code)?;
+                *i = end + 1;
+                Some(Re2Escape::Char(ch))
+            } else {
+                if *i + 2 > bytes.len() {
+                    return None;
+                }
+                let hex = std::str::from_utf8(&bytes[*i..*i + 2]).ok()?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                let ch = char::from_u32(code)?;
+                *i += 2;
+                Some(Re2Escape::Char(ch))
             }
-            _ => {
-                i += 1;
+        }
+        b'0' => {
+            let mut val: u32 = 0;
+            let mut count = 0usize;
+            while count < 2 && *i < bytes.len() && matches!(bytes[*i], b'0'..=b'7') {
+                val = val * 8 + u32::from(bytes[*i] - b'0');
+                *i += 1;
+                count += 1;
+            }
+            char::from_u32(val).map(Re2Escape::Char)
+        }
+        b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~' => {
+            Some(Re2Escape::Char(next as char))
+        }
+        _ => None,
+    }
+}
+
+fn next_utf8_char(s: &str, i: &mut usize) -> Option<char> {
+    let rest = s.get(*i..)?;
+    let ch = rest.chars().next()?;
+    *i += ch.len_utf8();
+    Some(ch)
+}
+
+fn parse_re2_class_atom(s: &str, bytes: &[u8], i: &mut usize) -> Option<Option<char>> {
+    if bytes[*i] == b'\\' {
+        *i += 1;
+        return match parse_re2_escape(bytes, i, true)? {
+            Re2Escape::Char(c) => Some(Some(c)),
+            Re2Escape::Class => Some(None),
+            Re2Escape::Assertion | Re2Escape::Quoted => None,
+        };
+    }
+    if bytes[*i] == b'[' && *i + 1 < bytes.len() && bytes[*i + 1] == b':' {
+        let mut start = *i + 2;
+        if start < bytes.len() && bytes[start] == b'^' {
+            start += 1;
+        }
+        let mut end = start;
+        while end + 1 < bytes.len() && !(bytes[end] == b':' && bytes[end + 1] == b']') {
+            end += 1;
+        }
+        if end + 1 < bytes.len() && end > start {
+            let name = std::str::from_utf8(&bytes[start..end]).ok()?;
+            if is_go_posix_class(name) {
+                *i = end + 2;
+                return Some(None);
             }
         }
     }
-    !in_quote && !in_class && paren_depth == 0
+    next_utf8_char(s, i).map(Some)
+}
+
+fn parse_re2_char_class(s: &str, bytes: &[u8], i: &mut usize) -> bool {
+    if *i >= bytes.len() {
+        return false;
+    }
+    if bytes[*i] == b'^' {
+        *i += 1;
+        if *i >= bytes.len() {
+            return false;
+        }
+    }
+    let mut first = true;
+    while *i < bytes.len() {
+        if bytes[*i] == b']' && !first {
+            *i += 1;
+            return true;
+        }
+        first = false;
+        let Some(lo) = parse_re2_class_atom(s, bytes, i) else {
+            return false;
+        };
+        if *i < bytes.len() && bytes[*i] == b'-' && *i + 1 < bytes.len() && bytes[*i + 1] != b']' {
+            let Some(lo_char) = lo else {
+                return false;
+            };
+            *i += 1;
+            let Some(Some(hi_char)) = parse_re2_class_atom(s, bytes, i) else {
+                return false;
+            };
+            if lo_char > hi_char {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn parse_re2_repeat_brace(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut i = start + 1;
+    let m_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == m_start {
+        return None;
+    }
+    let m_str = std::str::from_utf8(&bytes[m_start..i]).ok()?;
+    let m = m_str.parse::<u32>().ok()?;
+    if i >= bytes.len() {
+        return None;
+    }
+    let valid = if bytes[i] == b'}' {
+        i += 1;
+        m <= MAX_RE2_REPEAT
+    } else if bytes[i] == b',' {
+        i += 1;
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'}' {
+            i += 1;
+            m <= MAX_RE2_REPEAT
+        } else {
+            let n_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == n_start || i >= bytes.len() || bytes[i] != b'}' {
+                return None;
+            }
+            let n_str = std::str::from_utf8(&bytes[n_start..i]).ok()?;
+            let n = n_str.parse::<u32>().ok()?;
+            i += 1;
+            m <= n && n <= MAX_RE2_REPEAT
+        }
+    } else {
+        return None;
+    };
+    Some((i, valid))
+}
+
+pub fn is_re2_safe_pattern(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut stack = vec![Re2GroupFrame {
+        have_atom: false,
+        prev_was_repeat: false,
+    }];
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\\' => {
+                i += 1;
+                let Some(esc) = parse_re2_escape(bytes, &mut i, false) else {
+                    return false;
+                };
+                if let Some(frame) = stack.last_mut() {
+                    match esc {
+                        Re2Escape::Assertion => {
+                            frame.have_atom = false;
+                            frame.prev_was_repeat = false;
+                        }
+                        Re2Escape::Char(_) | Re2Escape::Class | Re2Escape::Quoted => {
+                            frame.have_atom = true;
+                            frame.prev_was_repeat = false;
+                        }
+                    }
+                }
+            }
+            b'[' => {
+                i += 1;
+                if !parse_re2_char_class(pattern, bytes, &mut i) {
+                    return false;
+                }
+                if let Some(frame) = stack.last_mut() {
+                    frame.have_atom = true;
+                    frame.prev_was_repeat = false;
+                }
+            }
+            b'(' => {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'?' {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return false;
+                    }
+                    let tag = bytes[i];
+                    if tag == b':' {
+                        i += 1;
+                        stack.push(Re2GroupFrame {
+                            have_atom: false,
+                            prev_was_repeat: false,
+                        });
+                    } else if tag == b'P' {
+                        i += 1;
+                        if i >= bytes.len() || bytes[i] != b'<' {
+                            return false;
+                        }
+                        i += 1;
+                        let name_start = i;
+                        while i < bytes.len() && bytes[i] != b'>' {
+                            let ch = bytes[i];
+                            if !(ch.is_ascii_alphanumeric() || ch == b'_') {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        if i == name_start || i >= bytes.len() {
+                            return false;
+                        }
+                        i += 1;
+                        stack.push(Re2GroupFrame {
+                            have_atom: false,
+                            prev_was_repeat: false,
+                        });
+                    } else {
+                        let mut saw_flag = false;
+                        let mut saw_minus = false;
+                        let mut saw_after_minus = false;
+                        while i < bytes.len() && !matches!(bytes[i], b':' | b')') {
+                            match bytes[i] {
+                                b'i' | b'm' | b's' | b'U' => {
+                                    saw_flag = true;
+                                    if saw_minus {
+                                        saw_after_minus = true;
+                                    }
+                                    i += 1;
+                                }
+                                b'-' if !saw_minus => {
+                                    saw_minus = true;
+                                    i += 1;
+                                }
+                                _ => return false,
+                            }
+                        }
+                        if !saw_flag || (saw_minus && !saw_after_minus) || i >= bytes.len() {
+                            return false;
+                        }
+                        let close = bytes[i];
+                        i += 1;
+                        if close == b':' {
+                            stack.push(Re2GroupFrame {
+                                have_atom: false,
+                                prev_was_repeat: false,
+                            });
+                        } else if let Some(frame) = stack.last_mut() {
+                            frame.have_atom = false;
+                            frame.prev_was_repeat = false;
+                        }
+                    }
+                } else {
+                    stack.push(Re2GroupFrame {
+                        have_atom: false,
+                        prev_was_repeat: false,
+                    });
+                }
+            }
+            b')' => {
+                if stack.len() <= 1 {
+                    return false;
+                }
+                stack.pop();
+                if let Some(frame) = stack.last_mut() {
+                    frame.have_atom = true;
+                    frame.prev_was_repeat = false;
+                }
+                i += 1;
+            }
+            b'|' => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.have_atom = false;
+                    frame.prev_was_repeat = false;
+                }
+                i += 1;
+            }
+            b'^' | b'$' => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.have_atom = false;
+                    frame.prev_was_repeat = false;
+                }
+                i += 1;
+            }
+            b'*' | b'+' | b'?' => {
+                let Some(frame) = stack.last_mut() else {
+                    return false;
+                };
+                if !frame.have_atom || frame.prev_was_repeat {
+                    return false;
+                }
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'?' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'+' {
+                    return false;
+                }
+                frame.prev_was_repeat = true;
+            }
+            b'{' => {
+                if let Some((next_i, valid)) = parse_re2_repeat_brace(bytes, i) {
+                    if !valid {
+                        return false;
+                    }
+                    let Some(frame) = stack.last_mut() else {
+                        return false;
+                    };
+                    if !frame.have_atom || frame.prev_was_repeat {
+                        return false;
+                    }
+                    i = next_i;
+                    if i < bytes.len() && bytes[i] == b'?' {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'+' {
+                        return false;
+                    }
+                    frame.prev_was_repeat = true;
+                } else {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.have_atom = true;
+                        frame.prev_was_repeat = false;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                if next_utf8_char(pattern, &mut i).is_none() {
+                    return false;
+                }
+                if let Some(frame) = stack.last_mut() {
+                    frame.have_atom = true;
+                    frame.prev_was_repeat = false;
+                }
+            }
+        }
+    }
+    stack.len() == 1
 }
 
 fn jsonrpc_id_key(id: &Value) -> Option<String> {
@@ -830,6 +1399,64 @@ pub fn sanitize_agy_tools_list_response_bytes(
     }
 }
 
+fn flush_sse_event(
+    event_lines: &mut Vec<(String, String)>,
+    pending_ids: &BTreeSet<String>,
+    class_b_off: bool,
+    out: &mut String,
+) -> bool {
+    if event_lines.is_empty() {
+        return false;
+    }
+    let mut data_parts: Vec<&str> = Vec::new();
+    let mut first_data_idx: Option<usize> = None;
+    for (idx, (line, _eol)) in event_lines.iter().enumerate() {
+        if let Some(payload) = line
+            .strip_prefix("data:")
+            .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+        {
+            if first_data_idx.is_none() {
+                first_data_idx = Some(idx);
+            }
+            data_parts.push(payload);
+        }
+    }
+    if !data_parts.is_empty() {
+        let combined = data_parts.join("\n");
+        if let Some((sanitized, _)) =
+            sanitize_agy_tools_list_response_bytes(combined.as_bytes(), pending_ids, class_b_off)
+            && sanitized != combined.as_bytes()
+            && let Ok(sanitized_str) = std::str::from_utf8(&sanitized)
+        {
+            let eol = event_lines
+                .first()
+                .map(|(_, e)| e.as_str())
+                .filter(|e| !e.is_empty())
+                .unwrap_or("\n");
+            let insert_idx = first_data_idx.unwrap_or(0);
+            for (idx, (line, line_eol)) in event_lines.iter().enumerate() {
+                if line.starts_with("data:") {
+                    if idx == insert_idx {
+                        out.push_str("data: ");
+                        out.push_str(sanitized_str);
+                        out.push_str(eol);
+                    }
+                    continue;
+                }
+                out.push_str(line);
+                out.push_str(line_eol);
+            }
+            event_lines.clear();
+            return true;
+        }
+    }
+    for (line, line_eol) in event_lines.drain(..) {
+        out.push_str(&line);
+        out.push_str(&line_eol);
+    }
+    false
+}
+
 pub fn sanitize_agy_tools_list_sse_bytes(
     raw: &[u8],
     pending_ids: &BTreeSet<String>,
@@ -840,6 +1467,7 @@ pub fn sanitize_agy_tools_list_sse_bytes(
     }
     let text = std::str::from_utf8(raw).ok()?;
     let mut out = String::with_capacity(text.len());
+    let mut event_lines: Vec<(String, String)> = Vec::new();
     let mut changed = false;
     for chunk in text.split_inclusive('\n') {
         let (line, eol) = if let Some(stripped) = chunk.strip_suffix("\r\n") {
@@ -849,27 +1477,14 @@ pub fn sanitize_agy_tools_list_sse_bytes(
         } else {
             (chunk, "")
         };
-        if let Some(payload) = line
-            .strip_prefix("data:")
-            .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
-            && let Some((sanitized, _)) =
-                sanitize_agy_tools_list_response_bytes(payload.as_bytes(), pending_ids, class_b_off)
-            && sanitized != payload.as_bytes()
-            && let Ok(sanitized_str) = std::str::from_utf8(&sanitized)
-        {
-            let prefix = if line.starts_with("data: ") {
-                "data: "
-            } else {
-                "data:"
-            };
-            out.push_str(prefix);
-            out.push_str(sanitized_str);
+        if line.is_empty() {
+            changed |= flush_sse_event(&mut event_lines, pending_ids, class_b_off, &mut out);
             out.push_str(eol);
-            changed = true;
-            continue;
+        } else {
+            event_lines.push((line.to_string(), eol.to_string()));
         }
-        out.push_str(chunk);
     }
+    changed |= flush_sse_event(&mut event_lines, pending_ids, class_b_off, &mut out);
     if changed {
         Some(out.into_bytes())
     } else {
@@ -898,9 +1513,118 @@ impl PendingIds {
     }
 
     fn remove_all(&mut self, ids: &[String]) {
+        let removed: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
         for id in ids {
             self.set.remove(id);
         }
+        self.order.retain(|item| !removed.contains(item.as_str()));
+    }
+}
+
+fn read_line_bounded_sync<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    out.clear();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(!out.is_empty());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stdio MCP line exceeded size limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(true);
+        }
+        let take = buf.len();
+        if out.len().saturating_add(take) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stdio MCP line exceeded size limit",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(take);
+    }
+}
+
+async fn read_line_bounded_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    out.clear();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(!out.is_empty());
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stdio MCP line exceeded size limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(true);
+        }
+        let take = buf.len();
+        if out.len().saturating_add(take) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stdio MCP line exceeded size limit",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(take);
+    }
+}
+
+async fn wait_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                if let Some(s) = sigterm.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(s) = sigint.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn terminate_stdio_child(child: &mut tokio::process::Child) -> i32 {
+    let _ = child.start_kill();
+    match tokio::time::timeout(STDIO_KILL_WAIT, child.wait()).await {
+        Ok(Ok(status)) => status.code().unwrap_or(1),
+        _ => 1,
     }
 }
 
@@ -915,35 +1639,48 @@ pub async fn run_stdio_compat_proxy(command: &str, args: &[String]) -> Result<i3
         .spawn()
         .map_err(|err| format!("failed to spawn stdio MCP server '{command}': {err}"))?;
     let Some(mut child_stdin) = child.stdin.take() else {
+        let _ = terminate_stdio_child(&mut child).await;
         return Err("missing child stdin".to_string());
     };
     let Some(child_stdout) = child.stdout.take() else {
+        let _ = terminate_stdio_child(&mut child).await;
         return Err("missing child stdout".to_string());
     };
     let pending = Arc::new(Mutex::new(PendingIds::default()));
     let pending_in = Arc::clone(&pending);
     let class_b_off = is_class_b_disabled();
 
-    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(32);
     std::thread::spawn(move || {
-        use std::io::BufRead;
         let stdin = std::io::stdin();
         let mut reader = std::io::BufReader::new(stdin.lock());
         let mut line = Vec::new();
         loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if in_tx.blocking_send(line.clone()).is_err() {
+            match read_line_bounded_sync(&mut reader, MAX_COMPAT_BODY_BYTES, &mut line) {
+                Ok(false) => break,
+                Ok(true) => {
+                    let owned = std::mem::take(&mut line);
+                    if in_tx.blocking_send(Ok(owned)).is_err() {
                         break;
                     }
+                }
+                Err(err) => {
+                    let _ = in_tx.blocking_send(Err(err.to_string()));
+                    break;
                 }
             }
         }
     });
-    let in_task = tokio::spawn(async move {
-        while let Some(line) = in_rx.recv().await {
+    let mut in_task = tokio::spawn(async move {
+        let mut fatal: Option<String> = None;
+        while let Some(item) = in_rx.recv().await {
+            let line = match item {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    fatal = Some(err);
+                    break;
+                }
+            };
             if !class_b_off {
                 let trimmed = trim_ascii_eol(&line);
                 let ids = collect_tools_list_request_ids(trimmed);
@@ -953,25 +1690,23 @@ pub async fn run_stdio_compat_proxy(command: &str, args: &[String]) -> Result<i3
                     guard.insert_all(ids);
                 }
             }
-            if child_stdin.write_all(&line).await.is_err() {
-                break;
-            }
-            if child_stdin.flush().await.is_err() {
+            if child_stdin.write_all(&line).await.is_err() || child_stdin.flush().await.is_err() {
                 break;
             }
         }
         let _ = child_stdin.shutdown().await;
+        fatal
     });
 
-    let out_task = tokio::spawn(async move {
+    let mut out_task = tokio::spawn(async move {
         use std::io::Write;
         let mut reader = BufReader::new(child_stdout);
         let mut line = Vec::new();
+        let mut fatal: Option<String> = None;
         loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
+            match read_line_bounded_async(&mut reader, MAX_COMPAT_BODY_BYTES, &mut line).await {
+                Ok(false) => break,
+                Ok(true) => {
                     let eol_len = eol_byte_len(&line);
                     let payload = &line[..line.len() - eol_len];
                     let eol = &line[line.len() - eol_len..];
@@ -988,7 +1723,9 @@ pub async fn run_stdio_compat_proxy(command: &str, args: &[String]) -> Result<i3
                                 guard.remove_all(&matched);
                             }
                             if sanitized != payload {
-                                Some(sanitized)
+                                let mut out = sanitized;
+                                out.extend_from_slice(eol);
+                                Some(out)
                             } else {
                                 None
                             }
@@ -998,13 +1735,7 @@ pub async fn run_stdio_compat_proxy(command: &str, args: &[String]) -> Result<i3
                     } else {
                         None
                     };
-                    let out_bytes = match replacement {
-                        Some(mut bytes) => {
-                            bytes.extend_from_slice(eol);
-                            bytes
-                        }
-                        None => line.clone(),
-                    };
+                    let out_bytes = replacement.unwrap_or_else(|| std::mem::take(&mut line));
                     let write_ok = tokio::task::spawn_blocking(move || {
                         let stdout = std::io::stdout();
                         let mut handle = stdout.lock();
@@ -1016,20 +1747,64 @@ pub async fn run_stdio_compat_proxy(command: &str, args: &[String]) -> Result<i3
                     .await
                     .unwrap_or(false);
                     if !write_ok {
+                        fatal = Some("stdout closed".to_string());
                         break;
                     }
                 }
+                Err(err) => {
+                    fatal = Some(err.to_string());
+                    break;
+                }
             }
         }
+        fatal
     });
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|err| format!("failed waiting for stdio MCP server: {err}"))?;
-    let _ = out_task.await;
-    in_task.abort();
-    Ok(status.code().unwrap_or(1))
+    let mut in_done = false;
+    let mut out_done = false;
+    let exit_result: Result<i32, String> = loop {
+        tokio::select! {
+            status = child.wait() => {
+                let code = status
+                    .map_err(|err| format!("failed waiting for stdio MCP server: {err}"))?
+                    .code()
+                    .unwrap_or(1);
+                break Ok(code);
+            }
+            _ = wait_termination_signal() => {
+                break Ok(terminate_stdio_child(&mut child).await);
+            }
+            res = &mut in_task, if !in_done => {
+                in_done = true;
+                if let Ok(Some(err)) = res {
+                    let _ = terminate_stdio_child(&mut child).await;
+                    break Err(err);
+                }
+                match tokio::time::timeout(STDIO_SHUTDOWN_GRACE, child.wait()).await {
+                    Ok(Ok(status)) => break Ok(status.code().unwrap_or(1)),
+                    _ => break Ok(terminate_stdio_child(&mut child).await),
+                }
+            }
+            res = &mut out_task, if !out_done => {
+                out_done = true;
+                if let Ok(Some(err)) = res {
+                    let _ = terminate_stdio_child(&mut child).await;
+                    if err == "stdout closed" {
+                        break Ok(1);
+                    }
+                    break Err(err);
+                }
+            }
+        }
+    };
+    if !out_done {
+        let _ = tokio::time::timeout(STDIO_DRAIN_TIMEOUT, &mut out_task).await;
+        out_task.abort();
+    }
+    if !in_done {
+        in_task.abort();
+    }
+    exit_result
 }
 
 fn eol_byte_len(line: &[u8]) -> usize {
@@ -1059,11 +1834,16 @@ struct ProxyState {
 
 pub struct McpHttpCompatProxy {
     state: Arc<ProxyState>,
+    shutdown_tx: watch::Sender<bool>,
     abort_handle: AbortHandle,
 }
 
 impl Drop for McpHttpCompatProxy {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.routes.lock() {
+            guard.clear();
+        }
+        let _ = self.shutdown_tx.send_replace(true);
         self.abort_handle.abort();
     }
 }
@@ -1081,25 +1861,55 @@ impl McpHttpCompatProxy {
             port,
             routes: Mutex::new(HashMap::new()),
         });
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let accept_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
+            let permits = Arc::new(Semaphore::new(MAX_COMPAT_CONNECTIONS));
+            let mut connections = JoinSet::new();
             loop {
-                let Ok((stream, _addr)) = listener.accept().await else {
-                    break;
+                let permit = tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    acquired = Arc::clone(&permits).acquire_owned() => match acquired {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    }
+                };
+                let stream = loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            drop(permit);
+                            connections.abort_all();
+                            return;
+                        }
+                        accepted = listener.accept() => match accepted {
+                            Ok((stream, _)) => break stream,
+                            Err(_) => tokio::time::sleep(COMPAT_ACCEPT_RETRY_DELAY).await,
+                        },
+                        Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                    }
                 };
                 let conn_state = Arc::clone(&accept_state);
-                tokio::spawn(async move {
+                let mut conn_shutdown = shutdown_rx.clone();
+                connections.spawn(async move {
                     let service = hyper::service::service_fn(move |req| {
                         handle_compat_http_request(req, Arc::clone(&conn_state))
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
+                    let conn = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(COMPAT_HEADER_READ_TIMEOUT)
+                        .serve_connection(TokioIo::new(stream), service);
+                    tokio::select! {
+                        _ = conn => {}
+                        _ = conn_shutdown.changed() => {}
+                    }
+                    drop(permit);
                 });
             }
+            connections.abort_all();
         });
         Ok(Self {
             state,
+            shutdown_tx,
             abort_handle: task.abort_handle(),
         })
     }
@@ -1113,10 +1923,13 @@ impl McpHttpCompatProxy {
         upstream_url: &str,
         upstream_headers: Vec<(String, String)>,
     ) -> (String, String) {
+        let normalized_url = Url::parse(upstream_url)
+            .map(|parsed| parsed.as_str().to_string())
+            .unwrap_or_else(|_| upstream_url.to_string());
         let route_id = Uuid::new_v4().simple().to_string();
         let proxy_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let route = Arc::new(ProxyRoute {
-            upstream_url: upstream_url.to_string(),
+            upstream_url: normalized_url,
             upstream_headers,
             proxy_token: proxy_token.clone(),
         });
@@ -1159,7 +1972,7 @@ impl McpHttpCompatProxy {
                 }
             }
         }
-        let (proxy_url, proxy_token) = self.register_route(url, upstream_headers);
+        let (proxy_url, proxy_token) = self.register_route(parsed.as_str(), upstream_headers);
         let mut out = obj.clone();
         out.insert("url".to_string(), Value::String(proxy_url));
         out.insert(
@@ -1201,6 +2014,15 @@ fn is_valid_loopback_host(headers: &HeaderMap, port: u16) -> bool {
         && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
 }
 
+fn is_loopback_url_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 fn bearer_matches(headers: &HeaderMap, expected: &str) -> bool {
     let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -1229,7 +2051,9 @@ async fn handle_compat_http_request(
     request: Request<Incoming>,
     state: Arc<ProxyState>,
 ) -> Result<Response<CompatBoxBody>, Infallible> {
-    if !is_valid_loopback_host(request.headers(), state.port) {
+    if !is_valid_loopback_host(request.headers(), state.port)
+        || request.headers().contains_key(ORIGIN)
+    {
         return Ok(status_resp(StatusCode::FORBIDDEN));
     }
     let method = request.method().clone();
@@ -1280,20 +2104,25 @@ async fn handle_compat_http_request(
         BTreeSet::new()
     };
     let buffer_response = !pending_ids.is_empty();
+    let Ok(parsed_upstream) = Url::parse(&route.upstream_url) else {
+        return Ok(status_resp(StatusCode::BAD_GATEWAY));
+    };
     let upstream_req = McpHttpForwardRequest {
         method,
-        url: route.upstream_url.clone(),
+        url: parsed_upstream.as_str().to_string(),
         headers: forward_headers,
         body,
         buffer_response,
     };
-    let upstream_res = if upstream_req.url.starts_with("https://") {
-        let Some(forwarder) = HTTPS_FORWARDER.get() else {
-            return Ok(status_resp(StatusCode::BAD_GATEWAY));
-        };
-        forwarder.forward(upstream_req).await
-    } else {
-        forward_plain_http(upstream_req).await
+    let upstream_res = match parsed_upstream.scheme() {
+        "https" => {
+            let Some(forwarder) = HTTPS_FORWARDER.get() else {
+                return Ok(status_resp(StatusCode::BAD_GATEWAY));
+            };
+            forwarder.forward(upstream_req).await
+        }
+        "http" => forward_plain_http(upstream_req).await,
+        _ => Err("unsupported upstream scheme".to_string()),
     };
     let Ok(resp) = upstream_res else {
         return Ok(status_resp(StatusCode::BAD_GATEWAY));
@@ -1351,6 +2180,9 @@ async fn handle_compat_http_request(
 
 async fn forward_plain_http(req: McpHttpForwardRequest) -> Result<McpHttpForwardResponse, String> {
     let url = Url::parse(&req.url).map_err(|err| err.to_string())?;
+    if url.scheme() != "http" || !is_loopback_url_host(&url) {
+        return Err("plain HTTP upstream must be a loopback address".to_string());
+    }
     let host = url
         .host_str()
         .ok_or_else(|| "missing upstream host".to_string())?;
@@ -1359,15 +2191,26 @@ async fn forward_plain_http(req: McpHttpForwardRequest) -> Result<McpHttpForward
         .ok_or_else(|| "missing upstream port".to_string())?;
     let connect_host = host.trim_matches(['[', ']']);
     let addr = if let Ok(ip) = connect_host.parse::<std::net::IpAddr>() {
+        if !ip.is_loopback() {
+            return Err("plain HTTP upstream IP must be loopback".to_string());
+        }
         SocketAddr::new(ip, port)
     } else {
-        tokio::net::lookup_host((connect_host, port))
-            .await
-            .map_err(|err| err.to_string())?
-            .next()
-            .ok_or_else(|| "upstream DNS lookup returned no addresses".to_string())?
+        {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((connect_host, port))
+                .await
+                .map_err(|err| err.to_string())?
+                .collect();
+            if addrs.is_empty() || addrs.iter().any(|candidate| !candidate.ip().is_loopback()) {
+                return Err(
+                    "plain HTTP upstream DNS lookup must resolve only to loopback addresses"
+                        .to_string(),
+                );
+            }
+            addrs[0]
+        }
     };
-    let stream = tokio::time::timeout(COMPAT_UPSTREAM_TIMEOUT, TcpStream::connect(addr))
+    let stream = tokio::time::timeout(COMPAT_CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| "upstream connect timed out".to_string())?
         .map_err(|err| err.to_string())?;
@@ -1412,7 +2255,12 @@ async fn forward_plain_http(req: McpHttpForwardRequest) -> Result<McpHttpForward
     let hyper_req = builder
         .body(Full::new(req.body))
         .map_err(|err| err.to_string())?;
-    let resp = tokio::time::timeout(COMPAT_UPSTREAM_TIMEOUT, sender.send_request(hyper_req))
+    let op_timeout = if req.buffer_response {
+        COMPAT_TOOLS_LIST_TIMEOUT
+    } else {
+        COMPAT_TOOL_CALL_TIMEOUT
+    };
+    let resp = tokio::time::timeout(op_timeout, sender.send_request(hyper_req))
         .await
         .map_err(|_| "upstream response timed out".to_string())?
         .map_err(|err| err.to_string())?;
@@ -1445,7 +2293,7 @@ async fn forward_plain_http(req: McpHttpForwardRequest) -> Result<McpHttpForward
         McpHttpForwardBody::Stream(Box::pin(stream))
     } else {
         let collected = tokio::time::timeout(
-            COMPAT_UPSTREAM_TIMEOUT,
+            op_timeout,
             Limited::new(resp.into_body(), MAX_COMPAT_BODY_BYTES).collect(),
         )
         .await

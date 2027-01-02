@@ -292,7 +292,6 @@ impl ServerState {
         bound_port: u16,
         resume_handler: Option<ResumeHandler>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        ensure_mcp_https_compat_forwarder();
         let mut state = Self::from_config_inner(
             config,
             BoundListenAddr {
@@ -482,6 +481,7 @@ impl ServerState {
             test_hooks,
         } = options;
         let _ = &test_hooks;
+        ensure_mcp_https_compat_forwarder();
         let bound_port = bound_addr.port;
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
@@ -6733,6 +6733,202 @@ fn attach_cookie<B>(mut response: Response<B>, set_cookie: Option<String>) -> Re
     response
 }
 
+fn is_disallowed_compat_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_compat_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DisallowedCompatDnsAddress;
+
+impl std::fmt::Display for DisallowedCompatDnsAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP destination resolved to a disallowed IP address")
+    }
+}
+
+impl std::error::Error for DisallowedCompatDnsAddress {}
+
+struct CompatPublicDnsResolver;
+
+impl reqwest::dns::Resolve for CompatPublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let public_addrs: Vec<SocketAddr> = resolved
+                .filter(|addr| !is_disallowed_compat_ip(addr.ip()))
+                .collect();
+            if public_addrs.is_empty() {
+                return Err(Box::new(DisallowedCompatDnsAddress)
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(public_addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+struct ReqwestMcpHttpsForwarder {
+    client: reqwest::Client,
+}
+
+impl crate::mcp_schema_compat::McpHttpForwarder for ReqwestMcpHttpsForwarder {
+    fn forward(
+        &self,
+        request: crate::mcp_schema_compat::McpHttpForwardRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::mcp_schema_compat::McpHttpForwardResponse, String>,
+                > + Send
+                + 'static,
+        >,
+    > {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let parsed_url = url::Url::parse(&request.url).map_err(|err| err.to_string())?;
+            if parsed_url.scheme() != "https" {
+                return Err("HTTPS forwarder requires https scheme".to_string());
+            }
+            match parsed_url.host() {
+                Some(url::Host::Ipv4(ip)) if is_disallowed_compat_ip(IpAddr::V4(ip)) => {
+                    return Err("disallowed IPv4 MCP destination".to_string());
+                }
+                Some(url::Host::Ipv6(ip)) if is_disallowed_compat_ip(IpAddr::V6(ip)) => {
+                    return Err("disallowed IPv6 MCP destination".to_string());
+                }
+                None => return Err("missing MCP host".to_string()),
+                _ => {}
+            }
+            let method = reqwest::Method::from_bytes(request.method.as_str().as_bytes())
+                .map_err(|err| err.to_string())?;
+            let mut builder = client.request(method, parsed_url);
+            let mut has_accept = false;
+            for (name, value) in request.headers {
+                if name.eq_ignore_ascii_case("accept") {
+                    has_accept = true;
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(&value),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            if !has_accept {
+                builder = builder.header(
+                    reqwest::header::ACCEPT,
+                    "application/json, text/event-stream",
+                );
+            }
+            if !request.body.is_empty() {
+                builder = builder.body(request.body);
+            }
+            let op_timeout = if request.buffer_response {
+                crate::mcp_schema_compat::COMPAT_TOOLS_LIST_TIMEOUT
+            } else {
+                crate::mcp_schema_compat::COMPAT_TOOL_CALL_TIMEOUT
+            };
+            let resp = tokio::time::timeout(op_timeout, builder.send())
+                .await
+                .map_err(|_| "upstream response timed out".to_string())?
+                .map_err(|err| err.to_string())?;
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut headers = Vec::new();
+            let mut is_sse = false;
+            for (name, value) in resp.headers() {
+                if let Ok(val) = value.to_str() {
+                    if name.as_str().eq_ignore_ascii_case("content-type")
+                        && val.to_ascii_lowercase().contains("text/event-stream")
+                    {
+                        is_sse = true;
+                    }
+                    headers.push((name.as_str().to_string(), val.to_string()));
+                }
+            }
+            let body = if !request.buffer_response && is_sse {
+                let stream = futures_util::stream::unfold(resp, |mut r| async move {
+                    match r.chunk().await {
+                        Ok(Some(chunk)) => Some((Ok(chunk), r)),
+                        Ok(None) => None,
+                        Err(err) => Some((Err(err.to_string()), r)),
+                    }
+                });
+                crate::mcp_schema_compat::McpHttpForwardBody::Stream(Box::pin(stream))
+            } else {
+                let mut resp = resp;
+                let collect = async {
+                    let mut buf = bytes::BytesMut::new();
+                    while let Some(chunk) = resp.chunk().await.map_err(|err| err.to_string())? {
+                        if buf.len().saturating_add(chunk.len())
+                            > crate::mcp_schema_compat::MAX_COMPAT_BODY_BYTES
+                        {
+                            return Err("upstream response exceeded limit".to_string());
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok::<bytes::Bytes, String>(buf.freeze())
+                };
+                let bytes = tokio::time::timeout(op_timeout, collect)
+                    .await
+                    .map_err(|_| "upstream body timed out".to_string())??;
+                crate::mcp_schema_compat::McpHttpForwardBody::Buffered(bytes)
+            };
+            Ok(crate::mcp_schema_compat::McpHttpForwardResponse {
+                status,
+                headers,
+                body,
+            })
+        })
+    }
+}
+
+pub fn ensure_mcp_https_compat_forwarder() {
+    if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .dns_resolver(Arc::new(CompatPublicDnsResolver))
+        .connect_timeout(crate::mcp_schema_compat::COMPAT_CONNECT_TIMEOUT)
+        .build()
+    {
+        crate::mcp_schema_compat::install_https_forwarder(Arc::new(ReqwestMcpHttpsForwarder {
+            client,
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7885,104 +8081,5 @@ mod tests {
         drop(legacy_boot);
 
         let _ = fs::remove_dir_all(&root);
-    }
-}
-
-struct ReqwestMcpHttpsForwarder {
-    client: reqwest::Client,
-}
-
-impl crate::mcp_schema_compat::McpHttpForwarder for ReqwestMcpHttpsForwarder {
-    fn forward(
-        &self,
-        request: crate::mcp_schema_compat::McpHttpForwardRequest,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<crate::mcp_schema_compat::McpHttpForwardResponse, String>,
-                > + Send
-                + 'static,
-        >,
-    > {
-        let client = self.client.clone();
-        Box::pin(async move {
-            let method = reqwest::Method::from_bytes(request.method.as_str().as_bytes())
-                .map_err(|err| err.to_string())?;
-            let mut builder = client.request(method, &request.url);
-            let mut has_accept = false;
-            for (name, value) in request.headers {
-                if name.eq_ignore_ascii_case("accept") {
-                    has_accept = true;
-                }
-                if let (Ok(hn), Ok(hv)) = (
-                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                    reqwest::header::HeaderValue::from_str(&value),
-                ) {
-                    builder = builder.header(hn, hv);
-                }
-            }
-            if !has_accept {
-                builder = builder.header(
-                    reqwest::header::ACCEPT,
-                    "application/json, text/event-stream",
-                );
-            }
-            if !request.body.is_empty() {
-                builder = builder.body(request.body);
-            }
-            let resp = builder.send().await.map_err(|err| err.to_string())?;
-            let status =
-                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut headers = Vec::new();
-            let mut is_sse = false;
-            for (name, value) in resp.headers() {
-                if let Ok(val) = value.to_str() {
-                    if name.as_str().eq_ignore_ascii_case("content-type")
-                        && val.to_ascii_lowercase().contains("text/event-stream")
-                    {
-                        is_sse = true;
-                    }
-                    headers.push((name.as_str().to_string(), val.to_string()));
-                }
-            }
-            let body = if !request.buffer_response && is_sse {
-                let stream = futures_util::stream::unfold(resp, |mut r| async move {
-                    match r.chunk().await {
-                        Ok(Some(chunk)) => Some((Ok(chunk), r)),
-                        Ok(None) => None,
-                        Err(err) => Some((Err(err.to_string()), r)),
-                    }
-                });
-                crate::mcp_schema_compat::McpHttpForwardBody::Stream(Box::pin(stream))
-            } else {
-                let mut resp = resp;
-                let mut buf = bytes::BytesMut::new();
-                while let Some(chunk) = resp.chunk().await.map_err(|err| err.to_string())? {
-                    if buf.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
-                        return Err("upstream response exceeded limit".to_string());
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-                crate::mcp_schema_compat::McpHttpForwardBody::Buffered(buf.freeze())
-            };
-            Ok(crate::mcp_schema_compat::McpHttpForwardResponse {
-                status,
-                headers,
-                body,
-            })
-        })
-    }
-}
-
-pub fn ensure_mcp_https_compat_forwarder() {
-    if let Ok(client) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .build()
-    {
-        crate::mcp_schema_compat::install_https_forwarder(Arc::new(ReqwestMcpHttpsForwarder {
-            client,
-        }));
     }
 }
