@@ -1706,8 +1706,10 @@ pub(crate) fn runner_provider_capabilities_json(
     error: Option<String>,
     fetched_at: Option<String>,
 ) -> Value {
+    let mut caps = desc.capabilities;
+    caps.interactive_question &= crate::providers::question_mcp::available(desc.id);
     runner_provider_capabilities_from_caps(
-        &desc.capabilities,
+        &caps,
         desc.models.reasoning_effort,
         read_only,
         status,
@@ -3406,7 +3408,7 @@ mod tests {
         );
         assert_eq!(grok["approvals"], true);
         assert_eq!(grok["vendorHistory"], false);
-        assert_eq!(grok["userQuestions"], false);
+        assert_eq!(grok["userQuestions"], true);
         assert_eq!(grok["subagents"], true);
         assert_eq!(grok["fork"], true);
         assert_eq!(grok["images"], true);
@@ -3421,7 +3423,7 @@ mod tests {
         );
         assert_eq!(agy_locked["approvals"], true);
         assert_eq!(agy_locked["vendorHistory"], false);
-        assert_eq!(agy_locked["userQuestions"], false);
+        assert_eq!(agy_locked["userQuestions"], true);
         assert_eq!(agy_locked["subagents"], false);
         assert_eq!(agy_locked["fork"], true);
         assert_eq!(agy_locked["images"], true);

@@ -26,6 +26,7 @@ pub mod improvement_scope;
 pub mod live_progress;
 pub mod login_dirs;
 pub mod mcp_call_deadline;
+pub mod question_mcp;
 pub mod runtime_settings;
 mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
@@ -139,6 +140,12 @@ macro_rules! supported_providers {
             pub const fn supervised_shell_notice(self) -> Option<&'static str> {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPERVISED_SHELL_NOTICE),+
+                }
+            }
+
+            pub const fn question_mcp(self) -> Option<question_mcp::Channel> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::QUESTION_MCP),+
                 }
             }
 
@@ -1402,7 +1409,8 @@ impl ProviderDescriptor {
                 per_account_usage_source: multi.per_account_usage_source,
                 latest_version_check: multi.latest_version_check,
                 opt_in_auto_update: multi.opt_in_auto_update,
-                interactive_question: self.capabilities.interactive_question,
+                interactive_question: self.capabilities.interactive_question
+                    && question_mcp::available(self.id),
                 subagent_stop: self.capabilities.subagent_stop
                     && !crate::mcp_schema_compat::is_class_b_disabled(),
                 history_hide: self.capabilities.history_hide,
@@ -2462,6 +2470,7 @@ pub struct RouteSubscriptionProbeOutcome {
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
+    const QUESTION_MCP: Option<question_mcp::Channel> = None;
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = None;
     const MCP_CALL_DEADLINE: McpCallDeadline = McpCallDeadline::Unverified;

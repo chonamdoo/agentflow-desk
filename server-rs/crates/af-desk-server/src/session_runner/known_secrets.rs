@@ -46,6 +46,11 @@ impl KnownSecrets {
         transport: &TurnTransport,
     ) -> Self {
         let mut known = Self::stored(state, data_dir).await;
+        if let TurnTransport::AcpSession { plan, .. } = transport
+            && let Some(mcp) = &plan.question_mcp
+        {
+            known.add(&mcp.token);
+        }
         let (TurnTransport::OneShotCli { spawn, .. } | TurnTransport::AcpSession { spawn, .. }) =
             transport;
         for (name, value) in &spawn.env {
