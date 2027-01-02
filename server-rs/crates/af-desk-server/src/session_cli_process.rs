@@ -360,6 +360,7 @@ impl CliProcessRecorder for SessionCliProcessRecorder {
             match saved {
                 Ok(_) => sync_db_events_and_notify(&recorder.db, &recorder.realtime).await,
                 Err(err) => {
+                    crate::session_runner::turn_db_failed();
                     eprintln!("Failed to keep the answer of an unfinished turn: {err}");
                 }
             }

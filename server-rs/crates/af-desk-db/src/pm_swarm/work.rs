@@ -123,7 +123,20 @@ impl DeskDb {
                     "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
                     rusqlite::params![sid, now],
                 )?;
+                crate::write::append_event_on_conn(
+                    tx, Some(sid), "agent.item.completed",
+                    &serde_json::json!({
+                        "type":"item.completed", "sessionId":sid, "threadId":thread_id,
+                        "turnId":turn_id, "itemId":item_id, "bodyOmitted":true
+                    }),
+                )?;
+                let updated = af_desk_db_sessions::session_read::get_session_on_conn(tx, sid)?;
+                let seq = crate::write::append_event_on_conn(
+                    tx, Some(sid), "session.updated",
+                    &serde_json::json!({"session":crate::models::serialize_session_record_value(&updated)?}),
+                )?;
                 Ok(serde_json::json!({
+                    "seq":seq,
                     "sessionId": sid,
                     "threadId": thread_id,
                     "turnId": turn_id,

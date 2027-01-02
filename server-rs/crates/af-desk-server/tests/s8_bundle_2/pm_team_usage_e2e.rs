@@ -1272,6 +1272,8 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
     fs::create_dir_all(&user_gemini).expect("user gemini");
     fs::write(user_gemini.join("sentinel.txt"), "unchanged").expect("sentinel");
     fs::write(project_dir.join("project.txt"), "clean").expect("project file");
+    let policy = "Report any missing release notes.";
+    fs::write(room.root.join("data/INSTRUCTIONS.md"), policy).expect("shared instructions");
     let before_project = dir_snapshot(&project_dir);
     let before_home = dir_snapshot(&room.root.join("home"));
 
@@ -1390,6 +1392,7 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
     let next = captures.last().expect("followup capture");
     let followup = next["prompt"].as_str().expect("followup");
     assert!(followup.contains(change), "{followup}");
+    assert!(followup.contains(policy), "{followup}");
     assert!(
         followup.contains("[User Message]") || followup.contains("[Turn Context]"),
         "{followup}"
@@ -1398,14 +1401,37 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
     room.release("followup");
 
     let no_roster_room = Room::idle("agy", &[no_members_turn], env).await;
-    let (_, no_pm_id) = no_roster_room.project_pm("agy").await;
+    let cwd = no_roster_room.root.join("work");
+    let project = no_roster_room
+        .ask(
+            Method::POST,
+            "/api/projects",
+            json!({"name":"missing team", "path":cwd}),
+        )
+        .await;
+    no_roster_room.with_db(|db| {
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER reject_unfinished BEFORE INSERT ON items
+                WHEN NEW.id LIKE 'unfinished-answer:%'
+                BEGIN SELECT RAISE(ABORT, 'unfinished answer storage unavailable'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("reject unfinished answer");
+    });
     let no_sent = no_roster_room
         .ask(
             Method::POST,
-            &format!("/api/sessions/{no_pm_id}/messages"),
-            json!({"input": {"text": "/swarm no members"}}),
+            "/api/sessions",
+            json!({
+                "role":"pm", "provider":"agy", "projectId":project["project"]["id"], "cwd":cwd,
+                "input":{"text":"/swarm no members"}
+            }),
         )
         .await;
+    assert_eq!(no_sent["pmModelCalls"], 0, "{no_sent}");
+    let no_pm_id = no_sent["sessionId"].as_str().expect("pm session");
     let no_task_id = no_sent["taskId"].as_str().expect("task id").to_string();
     let no_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let no_view = loop {
@@ -1435,6 +1461,13 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
         "pm_work_wake must not wake PM on failed team command: {no_pm_snap}"
     );
     assert_eq!(no_pm_turns[0]["kind"], "pm_team_command", "{no_pm_snap}");
+    let no_sid = no_view["task"]["sessionId"].as_str().expect("work session");
+    let no_turn = no_roster_room.get(&format!("/api/sessions/{no_sid}")).await;
+    let tid = no_turn["turns"][0]["id"].as_str().expect("work turn");
+    let unfinished_dir =
+        private_team_turn_gemini_dir(&no_roster_room.root.join("data"), no_sid, tid)
+            .expect("turn dir");
+    assert!(unfinished_dir.is_dir(), "unfinished answer save failed");
     no_roster_room.stop().await;
 
     let claude_room = Room::idle("claude", &[], &[]).await;
@@ -1494,6 +1527,40 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
     )
     .await;
     assert!(!arch_dir.exists(), "archive must clean up team turn dir");
+
+    let pending = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider":"agy","cwd":project_dir}),
+        )
+        .await;
+    let pending_sid = pending["sessionId"].as_str().expect("pending sid");
+    let pending_dir = prepare_private_team_turn_gemini_dir(&data_dir, pending_sid, "pending", None)
+        .expect("pending dir");
+    room.with_db(|db| {
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '{}', 0)",
+                [af_desk_db::write_usage::usage_open_turn_key(
+                    pending_sid,
+                    "pending",
+                )],
+            )?;
+            Ok(())
+        })
+        .expect("unsettled usage");
+    });
+    room.ask(
+        Method::POST,
+        &format!("/api/sessions/{pending_sid}/archive"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        pending_dir.is_dir(),
+        "unsettled usage needs the original records"
+    );
 
     let del_resp = room
         .ask(
@@ -1666,6 +1733,42 @@ async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
     let room = Room::idle("agy", &[embedded_marker_turn], env).await;
     let project_dir = room.root.join("work");
     let (project_id, pm_id) = room.project_pm("agy").await;
+    let ordinary = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider":"agy", "cwd":project_dir}),
+        )
+        .await;
+    let ordinary_sid = ordinary["sessionId"].as_str().expect("ordinary session");
+    for path in [
+        "/api/sessions".to_owned(),
+        format!("/api/sessions/{ordinary_sid}/messages"),
+    ] {
+        let (status, response) = http_req(room.port, Method::POST, &path, Some(json!({
+            "provider":"agy", "cwd":project_dir, "input":{"text":"/swarm extras", "attachments":[{
+                "name":"a.txt","mimeType":"text/plain","dataBase64":"YQ=="
+            }]}
+        }))).await.expect("non-PM command");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(
+            response["error"]["code"], "team_command_attachments_unsupported",
+            "{response}"
+        );
+    }
+    let (status, response) = http_req(
+        room.port,
+        Method::POST,
+        &format!("/api/sessions/{pm_id}/steer"),
+        Some(json!({"text":"/swarm steer"})),
+    )
+    .await
+    .expect("steer command");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(
+        response["error"]["code"], "team_command_steer_unsupported",
+        "{response}"
+    );
     let (att_status, att_body) = http_req(
         room.port,
         Method::POST,

@@ -880,6 +880,14 @@ pub enum TurnPromptPayload<'a> {
 }
 
 impl TurnPromptPayload<'_> {
+    pub fn classify(provider: super::SupportedProvider, text: &str) -> TurnPromptPayload<'_> {
+        if provider.descriptor().team.is_command(text) {
+            TurnPromptPayload::VerbatimTeamCommand(text)
+        } else {
+            TurnPromptPayload::Framed
+        }
+    }
+
     pub fn for_launch<'a>(&'a self, effective: &'a str) -> &'a str {
         match self {
             Self::Framed => effective,
@@ -890,6 +898,7 @@ impl TurnPromptPayload<'_> {
 
 pub struct SessionTurnInput<'a> {
     pub prompt: TurnPromptPayload<'a>,
+    pub command_handoff: Option<&'a str>,
     pub team_turn_dir: Option<std::path::PathBuf>,
 }
 

@@ -9890,6 +9890,7 @@ impl TurnSettlement {
 
 struct GatedSessionAttemptCtx<'a> {
     prompt: TurnPromptPayload<'a>,
+    command_handoff: Option<String>,
     cli_settled: &'a CliSettledSignal,
     db: &'a Arc<DeskDb>,
     state: &'a SessionRuntimeState,
@@ -10412,6 +10413,7 @@ async fn run_gated_session_turn_attempt(
             },
             SessionTurnInput {
                 prompt: ctx.prompt,
+                command_handoff: ctx.command_handoff.as_deref(),
                 team_turn_dir
             },
             |signal| {
@@ -11177,7 +11179,7 @@ fn spawn_live_todo_plan_worker(
     cfg: LiveTodoPlanConfig,
 ) -> LiveTodoPlanWorker {
     let (tx, mut rx) = tokio::sync::mpsc::channel(LIVE_TODO_PLAN_QUEUE_CAP);
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(team_turn::track_turn_saves(async move {
         let mut op_seq: u64 = 0;
         while let Some(change) = rx.recv().await {
             op_seq = op_seq.saturating_add(1);
@@ -11240,21 +11242,25 @@ fn spawn_live_todo_plan_worker(
                     );
                 }
                 Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::SkippedAborted)) => {
+                    turn_db_failed();
                     eprintln!(
                         "Skipped live session todo plan after abort/timeout for {session_id}:{turn_id}"
                     );
                 }
                 Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::Error(err))) => {
+                    turn_db_failed();
                     eprintln!(
                         "Failed to persist live session todo plan for {session_id}:{turn_id}: {err}"
                     );
                 }
                 Ok(Err(err)) => {
+                    turn_db_failed();
                     eprintln!(
                         "Failed to run live session todo plan task for {session_id}:{turn_id}: {err}"
                     );
                 }
                 Err(_) => {
+                    turn_db_failed();
                     eprintln!(
                         "Timed out persisting live session todo plan for {session_id}:{turn_id}"
                     );
@@ -11267,7 +11273,7 @@ fn spawn_live_todo_plan_worker(
                 )) => {}
             }
         }
-    });
+    }));
     LiveTodoPlanWorker { tx, handle }
 }
 
@@ -12150,7 +12156,7 @@ fn spawn_live_progress_consumer(
     let handled = Arc::new(AtomicUsize::new(0));
     let handled_by_task = Arc::clone(&handled);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(team_turn::track_turn_saves(async move {
         let todo_worker = todo_plan_config.map(|cfg| {
             spawn_live_todo_plan_worker(
                 Arc::clone(&db),
@@ -12252,6 +12258,7 @@ fn spawn_live_progress_consumer(
                 .is_err()
             {
                 abort_handle.abort();
+                turn_db_failed();
                 eprintln!(
                     "Timed out draining live session todo plan worker for {}:{}",
                     projector.session_id, projector.turn_id
@@ -12259,7 +12266,7 @@ fn spawn_live_progress_consumer(
             }
         }
         report
-    });
+    }));
     (tx, handle, handled)
 }
 
@@ -13734,11 +13741,8 @@ pub fn spawn_session_turn_holding_workspace(
         let mut session_skill_mcp = prepared_turn.skill_mcp;
         let mut persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
         let mut loaded_receipt = prepared_turn.loaded_receipt;
-        let payload = if provider.descriptor().team.is_command(&prompt) {
-            TurnPromptPayload::VerbatimTeamCommand(&prompt)
-        } else {
-            TurnPromptPayload::Framed
-        };
+        let payload = TurnPromptPayload::classify(provider, &prompt);
+        let framed = matches!(payload, TurnPromptPayload::Framed);
         let mut instructions = prepared_turn.instructions;
         let mut prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let mut token_saver_delivery = prepared_turn.token_saver_delivery;
@@ -14846,7 +14850,15 @@ pub fn spawn_session_turn_holding_workspace(
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
         let first_prefix_sha256 = prefix_sha256.clone();
-        let attempt_ctx = GatedSessionAttemptCtx {
+        let command_handoff = |context: &Option<String>| {
+            if framed || session.purpose == af_desk_db::WORK_SESSION_PURPOSE {
+                None
+            } else {
+                context.clone()
+            }
+        };
+        let mut attempt_ctx = GatedSessionAttemptCtx {
+            command_handoff: command_handoff(&handoff_context),
             prompt: payload,
             cli_settled,
             db: &db,
@@ -15406,6 +15418,7 @@ pub fn spawn_session_turn_holding_workspace(
                         ));
                         let (reseed_fut_cli, reseed_fut_transport) =
                             role_extras.exec_target(&cli, &active_transport);
+                        attempt_ctx.command_handoff = command_handoff(&handoff_context);
                         maybe_outcome = match run_gated_session_turn_attempt(
                             &attempt_ctx,
                             &reseed_fut_cli,
@@ -16383,6 +16396,7 @@ pub fn spawn_session_turn_holding_workspace(
                             ));
                             let retry_turn_id = format!("{turn_id}:retry:{_attempt_idx}");
                             let b_attempt_ctx = GatedSessionAttemptCtx {
+                                command_handoff: command_handoff(&handoff_context),
                                 requested_account: b_resolved_id.as_deref(),
                                 session: active_session,
                                 usage_meta: SessionTurnUsageMeta {
@@ -17055,26 +17069,29 @@ pub fn spawn_session_turn_holding_workspace(
                     )
                 };
 
-                if let Some(ts_delivery) = token_saver_delivery {
-                    ts_delivery.commit_delivered(delivered_resume_token);
-                }
-                if let Some(style_delivery) = response_style_delivery {
-                    style_delivery.commit_delivered(delivered_resume_token);
-                }
-                if let Some(core_delivery) = core_instructions_delivery {
-                    core_delivery.commit_delivered(delivered_resume_token);
-                }
-                if let Some(delivery) = work_items_delivery {
-                    delivery.commit_delivered(delivered_resume_token);
-                }
-                if let Some(delivery) = ai_plan_delivery {
-                    delivery.commit_delivered(delivered_resume_token);
+                if framed {
+                    if let Some(ts_delivery) = token_saver_delivery {
+                        ts_delivery.commit_delivered(delivered_resume_token);
+                    }
+                    if let Some(style_delivery) = response_style_delivery {
+                        style_delivery.commit_delivered(delivered_resume_token);
+                    }
+                    if let Some(core_delivery) = core_instructions_delivery {
+                        core_delivery.commit_delivered(delivered_resume_token);
+                    }
+                    if let Some(delivery) = work_items_delivery {
+                        delivery.commit_delivered(delivered_resume_token);
+                    }
+                    if let Some(delivery) = ai_plan_delivery {
+                        delivery.commit_delivered(delivered_resume_token);
+                    }
                 }
                 let prompt_dispatched = evidence_sink
                     .lock()
                     .ok()
                     .is_some_and(|ev| ev.prompt_dispatched);
-                if prompt_dispatched
+                if framed
+                    && prompt_dispatched
                     && persist_loaded_receipt
                     && !loaded_receipt.is_empty()
                     && !has_one_shot_quotes
@@ -17437,6 +17454,8 @@ pub fn spawn_session_turn_holding_workspace(
                                 &db,
                                 &realtime,
                                 &session.id,
+                                &turn_id,
+                                framed,
                                 &text,
                             )
                             .await;

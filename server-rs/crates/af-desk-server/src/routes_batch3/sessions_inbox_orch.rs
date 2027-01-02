@@ -1430,23 +1430,37 @@ async fn dispatch_session_turn_action_locked(
     .map(|(val, _)| val)
 }
 
-fn pm_team_command_text(
-    session: &SessionRecord,
+fn team_command_text(
     provider: &str,
     body: &Value,
-    data_dir: &Path,
-) -> Option<String> {
-    if session.role != "pm" || session.project_id.is_none() {
-        return None;
-    }
-    let spec = crate::providers::SupportedProvider::from_id(provider)
-        .ok()?
-        .descriptor()
-        .team;
+    action: &str,
+) -> Result<Option<String>, DbError> {
+    use crate::providers::drivers::TurnPromptPayload;
+    let Ok(provider) = crate::providers::SupportedProvider::from_id(provider) else {
+        return Ok(None);
+    };
     let text = af_desk_db::write_sessions::extract_message_text(body);
-    (spec.is_command(&text)
-        && crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)))
-    .then_some(text)
+    if matches!(
+        TurnPromptPayload::classify(provider, &text),
+        TurnPromptPayload::Framed
+    ) {
+        return Ok(None);
+    }
+    if action == "steer" {
+        return Err(DbError::InvalidInput {
+            code: "team_command_steer_unsupported",
+            message: "Send a team command as a new message".to_string(),
+        });
+    }
+    reject_unsupported_team_command_extras(body)?;
+    Ok(Some(text))
+}
+
+fn team_project<'a>(session: &'a SessionRecord, data_dir: &Path) -> Option<&'a String> {
+    session.project_id.as_ref().filter(|_| {
+        session.role == "pm"
+            && crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir))
+    })
 }
 
 fn reject_unsupported_team_command_extras(body: &Value) -> Result<(), DbError> {
@@ -1967,14 +1981,13 @@ async fn dispatch_session_turn_action_locked_inner(
                     mint_user_grant,
                 )?,
             };
-            if act == "messages"
+            if matches!(act.as_str(), "messages" | "steer")
+                && let Some(text) = team_command_text(req_provider, &body, &act)?
                 && send_now_mid_for_db.is_none()
                 && side_chat_delivery_for_db.is_none()
-                && let Some(project_id) = current.project_id.as_ref()
+                && let Some(project_id) = team_project(&current, &data_dir_for_db)
                 && (origin == TurnOrigin::Owner || grants.1.as_ref().is_some_and(|g| g.provenance() == WakeProvenance::User))
-                && let Some(text) = pm_team_command_text(&current, req_provider, &body, &data_dir_for_db)
             {
-                reject_unsupported_team_command_extras(&body)?;
                 let effort = match selection.as_ref() {
                     Some(sel) => sel.effort.clone().or_else(|| {
                         current.effort.clone().filter(|_| !sel.clear_effort
@@ -2469,7 +2482,8 @@ async fn dispatch_session_turn_action_locked_inner(
     if action == "messages" && val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         let team_command = val.get("teamCommand").and_then(Value::as_bool) == Some(true);
         if team_command || origin == TurnOrigin::Owner {
-            crate::session_runner::clear_idle_team_turn_dirs(env.state, env.data_dir, &sid);
+            crate::session_runner::clear_idle_team_turn_dirs(env.db, env.state, env.data_dir, &sid)
+                .await;
         }
         if team_command && let Some(host) = env.state.work_tasks_host.get() {
             host.nudge();
@@ -3888,6 +3902,11 @@ pub async fn handle(
         if let Err(att_err) = validate_chat_attachments(&body) {
             return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
         }
+        if let Some(provider) = body.get("provider").and_then(Value::as_str)
+            && let Err(err) = team_command_text(provider, &body, "messages")
+        {
+            return Some(db_error_response(err, &b1));
+        }
         let guard_ctx = ctx.as_material_guard();
         let target_project_id = body
             .get("projectId")
@@ -4478,6 +4497,14 @@ pub async fn handle(
         if let Some(obj) = resolved.as_object_mut() {
             obj.remove("appliedQuotes");
         }
+        let initial_command = match team_command_text(
+            resolved["provider"].as_str().unwrap_or_default(),
+            &body,
+            "messages",
+        ) {
+            Ok(command) => command,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
         let create_project_id = resolved
             .get("projectId")
             .and_then(Value::as_str)
@@ -4621,7 +4648,45 @@ pub async fn handle(
         };
         let mut created_applied_quotes: Option<Value> = None;
         let mut created_planned_memory_ids: Vec<String> = Vec::new();
-        if has_initial_turn {
+        let mut created_command = None;
+        if let Some(text) = initial_command
+            && let Some(project_id) = team_project(&session, ctx.data_dir)
+        {
+            let command = PmTeamCommand {
+                project_id: project_id.clone(),
+                provider: session.provider.clone(),
+                model: session
+                    .model
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_owned()),
+                account: session.account_id.clone(),
+                effort: session.effort.clone(),
+                text,
+            };
+            let lock = ctx.state.session_lock(&session.id);
+            let _guard = lock.lock().await;
+            let key = session.id.clone();
+            let approve = crate::http_primitives::is_owner_approval_actor(ctx.actor)
+                || ctx.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD;
+            let recorded = run_db(ctx.db, move |db| {
+                let result =
+                    command.record(db, &key, &body, approve, initial_guard.as_ref(), None)?;
+                Ok((db.get_session(&key)?, result))
+            })
+            .await;
+            let (refreshed, result) = match recorded {
+                Ok(pair) => pair,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            session = refreshed;
+            seq = result["seq"].as_i64().unwrap_or(seq);
+            created_command = Some(result);
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            if let Some(host) = ctx.state.session.work_tasks_host.get() {
+                host.nudge();
+            }
+        } else if has_initial_turn {
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
             let raw_body = body;
@@ -4812,6 +4877,20 @@ pub async fn handle(
             "session": session_value,
             "seq": seq
         });
+        if let Some(result) = created_command {
+            for key in [
+                "taskId",
+                "planId",
+                "turnId",
+                "threadId",
+                "itemId",
+                "teamCommand",
+                "pmModelCalls",
+                "approved",
+            ] {
+                resp_payload[key] = result[key].clone();
+            }
+        }
         if let Some(applied) = created_applied_quotes {
             resp_payload["appliedQuotes"] = applied;
         }
@@ -5371,8 +5450,7 @@ pub async fn handle(
                 if action == "interrupt" && body.get("checkOnly") == Some(&Value::Bool(true)) {
                     return Some(handle_stop_check(ctx, &sid, &b1).await);
                 }
-                if action == "messages"
-                    && let Err(extra) = reject_unsupported_team_command_extras(&body)
+                if matches!(action, "messages" | "steer")
                     && let Some(text) = message_text(&body)
                     && crate::providers::SupportedProvider::ALL
                         .iter()
@@ -5390,8 +5468,8 @@ pub async fn handle(
                     let provider = selection
                         .as_ref()
                         .map_or(session.provider.as_str(), |sel| &sel.provider);
-                    if pm_team_command_text(&session, provider, &body, ctx.data_dir).is_some() {
-                        return Some(db_error_response(extra, &b1));
+                    if let Err(err) = team_command_text(provider, &body, action) {
+                        return Some(db_error_response(err, &b1));
                     }
                 }
                 if matches!(action, "messages" | "steer") {
@@ -5528,10 +5606,12 @@ pub async fn handle(
                         cancel_active_turn(&state_task.session, &sid_task);
                         realtime_task.pty_sessions.kill_for_session(&sid_task).await;
                         crate::session_runner::clear_idle_team_turn_dirs(
+                            &db_task,
                             &state_task.session,
                             &data_dir_archive,
                             &sid_task,
-                        );
+                        )
+                        .await;
                         let db_sr = Arc::clone(&db_task);
                         let sid_sr = sid_task.clone();
                         let vault_sr = state_task.vault();

@@ -26,7 +26,41 @@ pub(super) fn track_turn_saves<F: std::future::Future>(
     }
 }
 
-pub fn clear_idle_team_turn_dirs(state: &SessionRuntimeState, data_dir: &Path, sid: &str) {
+fn pending_usage(db: &DeskDb, sid: &str) -> Result<bool, DbError> {
+    let prefix = af_desk_db::write_usage::usage_open_turn_key_prefix(Some(sid));
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE substr(key, 1, length(?1)) = ?1)",
+            [prefix],
+            |row| row.get(0),
+        )?)
+    })
+}
+
+pub async fn clear_idle_team_turn_dirs(
+    db: &Arc<DeskDb>,
+    state: &SessionRuntimeState,
+    data_dir: &Path,
+    sid: &str,
+) {
+    if !crate::agy_account::private_team_turn_session_dir(data_dir, sid)
+        .is_some_and(|dir| dir.is_dir())
+        || has_active_turn(state, sid)
+        || !state
+            .team_turns
+            .lock()
+            .is_ok_and(|turns| !turns.contains_key(sid))
+    {
+        return;
+    }
+    crate::cut_turn_usage::recover_cut_turns(db, Some(sid)).await;
+    let key = sid.to_owned();
+    if !matches!(
+        run_db(db, move |db| pending_usage(db, &key)).await,
+        Ok(false)
+    ) {
+        return;
+    }
     let Ok(turns) = state.team_turns.lock() else {
         return;
     };
@@ -80,7 +114,7 @@ impl TeamTurnDirGuard {
         let tid = self.tid.clone();
         self.confirmed = matches!(
             run_db(&self.db, move |db| {
-                if db.session_cut_by_restart(&sid)? {
+                if db.session_cut_by_restart(&sid)? || pending_usage(db, &sid)? {
                     return Ok(false);
                 }
                 db.with_conn(|conn| Ok(conn.query_row(
@@ -209,6 +243,8 @@ pub(super) async fn maybe_open_team_command_result_request(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     session_id: &str,
+    turn_id: &str,
+    framed: bool,
     leader_text: &str,
 ) {
     let trimmed = leader_text.trim();
@@ -217,11 +253,18 @@ pub(super) async fn maybe_open_team_command_result_request(
     }
     let sid = session_id.to_string();
     let text = trimmed.to_string();
+    let tid = turn_id.to_owned();
     let opened = run_db(db, move |d| {
         let Some(task) = d.pm_work_task_for_session(&sid)? else {
             return Ok(false);
         };
         if !task.is_team_command() || task.is_accepted() || task.open_request().is_some() {
+            return Ok(false);
+        }
+        if framed && !d.with_conn(|conn| Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'subagent')",
+            [&sid, &tid], |row| row.get::<_,bool>(0),
+        )?))? {
             return Ok(false);
         }
         let redacted = af_redact::redact_sensitive_text(&text);

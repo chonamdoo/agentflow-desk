@@ -2439,7 +2439,7 @@ enum AskedFor {
 struct TurnState<F> {
     asked_for: AskedFor,
     roster_root: Option<PathBuf>,
-    verbatim_command: Option<String>,
+    verbatim_command: Option<(String, Option<String>)>,
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
     asks_user: bool,
@@ -5729,11 +5729,11 @@ where
         });
     }
     state.usage.model = effective_model_for_state(effective_plan, state, &opened.setup);
-    let guarded_prompt = state
+    let (guarded_prompt, handoff) = state
         .verbatim_command
         .take()
-        .unwrap_or_else(|| guard_non_user_slash_commands(&opened.prompt));
-    let prompt_blocks = build_verified_acp_prompt_blocks(
+        .unwrap_or_else(|| (guard_non_user_slash_commands(&opened.prompt), None));
+    let mut prompt_blocks = build_verified_acp_prompt_blocks(
         &guarded_prompt,
         plan,
         caps.can_image_prompt,
@@ -5741,6 +5741,11 @@ where
         state.data_dir.as_deref(),
     )
     .await?;
+    if !opened.is_loaded_history()
+        && let Some(context) = handoff
+    {
+        prompt_blocks.push(json!({"type": "text", "text": escape_bare_slash_tokens(&context)}));
+    }
     if opened.is_loaded_history() {
         let guard = LoadingHistoryGuard::enter(state);
         conn.drain_buffered_notifications(guard.state).await?;
@@ -7050,9 +7055,12 @@ where
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
     state.roster_root = raw_team_brain;
-    match input.map(|input| input.prompt) {
+    match input.as_ref().map(|input| input.prompt) {
         Some(crate::providers::drivers::TurnPromptPayload::VerbatimTeamCommand(raw)) => {
-            state.verbatim_command = Some(raw.to_owned());
+            state.verbatim_command = Some((
+                raw.to_owned(),
+                input.and_then(|i| i.command_handoff.map(str::to_owned)),
+            ));
             state.asked_for = AskedFor::Team;
         }
         None if request
