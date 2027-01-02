@@ -344,7 +344,7 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
     성질별 반례 수: S6=136  순환=0
 
 == #4835: 팀 전체 멈춤과 남은 수 확인 모델 ==
-팀 전체 멈춤 모델  상태 12595  전이 33734  반례 0  순환 0
+팀 전체 멈춤 모델  상태 134290  전이 432056  반례 0  순환 0
   도달 both_members_stopped
   도달 finished_result_kept
   도달 late_member_stopped
@@ -352,7 +352,17 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   도달 archived_after_stop
   도달 next_turn_after_budget_stop
   도달 per_member_stop_used
-팀 전체 멈춤 도달 가능성: 7 / 7
+  도달 outside_process_ended
+  도달 late_outside_process_listed
+  도달 outside_survivor_reported
+  도달 reused_pid_left_alone
+  도달 orphan_ended_from_list
+  도달 listed_process_ended_after_restart
+  도달 unsure_reported_not_stopped
+  도달 unread_orphan_missed
+  도달 child_born_after_group_end_ended
+  도달 group_mate_reported_not_stopped
+팀 전체 멈춤 도달 가능성: 17 / 17
   LeaderStopIsEnough -> TS1
   BudgetStopsLeaderOnly -> TS1
   TrustKnownMembersOnly -> TS1
@@ -362,8 +372,39 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   NewTurnBeforeVerdict -> TS3
   SkipMemberStop -> TS4
   CancelFinishedMember -> TS5
+  EndGroupOnly -> TS6
+  SkipReadAtStart -> TS6
+  SkipReadBeforeEnd -> TS6
+  SkipReadAfterEnd -> TS6
+  ReadFromCliOnly -> TS6
+  IgnoreGroupMates -> TS6
+  ListInMemory -> TS6
+  ListNotCounted -> TS6
+  UnsureIsGone -> TS6
+  SignalByPidOnly -> TS7
+  SignalWhenUnsure -> TS7
+  SignalOutsideGroup -> TS7
+  CountByPidOnly -> TS8
   WaitForMemberForever -> L_TS
   LeaveItemsRunning -> L_TS
-팀 전체 멈춤 변이 검출: 11 / 11
+팀 전체 멈춤 변이 검출: 24 / 24
+
+== #4989: 멈춤 기록, 다시 켜기, 다시 확인하기 모델 ==
+멈춤 확인 모델  상태 181  전이 404  반례 0  순환 0
+  도달 archived_after_every_process_ended
+  도달 unproven_reported_with_pid
+  도달 stopping_kept_after_restart
+  도달 checked_again_then_archived_after_restart
+  도달 both_stops_survive_a_crash
+멈춤 확인 도달 가능성: 5 / 5
+  RecordOneByOne -> SC1
+  ArchiveWhileLeft -> SC2
+  AnswerWithoutCheck -> SC2
+  ForgetStoppingOnRestart -> SC3
+  CheckOnlySignals -> SC4,L_SC
+  SignalUnproven -> SC5
+  HidePid -> SC6
+  NoCheckAgain -> L_SC
+멈춤 확인 변이 검출: 8 / 8
 
 결과: 기대대로

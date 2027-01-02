@@ -95,8 +95,9 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 | **RT-7** | 라이브 모델 탐색 후 `GET /api/snapshot` 계약 파싱 | 백그라운드 라이브 모델 탐색 완료 후(Codex raw `ultra` 등 신규 effort 값, 홈 러너 미연결 `responsive`/`capabilities`, `claude`/`codex` agent-config root 포함) Web 클라이언트 로드 | `app/packages/contracts` `Snapshot.safeParse`와 `agent-config` 파싱이 오류 없이 통과하고 UI 설정 변경·저장이 정상 동작한다. |
 | **RT-8** | 팀 결과가 빠진 채 끝난 턴의 알림과 작업 요청 (#5062) | 화면을 연 채 팀원을 띄운 작업 턴이 결과를 낸 뒤, ① 후속 답 없이 끝남 ② 실패하거나 멈춤 ③ 줄 선 다음 턴에서만 팀 결과가 빠짐 (`pm_work_tasks_e2e`의 `a_result_handed_in_without_its_team_is_told_and_not_counted`, `only_the_turn_that_lost_its_team_loses_its_request`) | ①은 새로고침 없이 답 **아래**에 `팀 결과가 빠졌을 수 있어요`가 보이고 그 턴의 요청을 거둔다. ②도 요청을 거두며, 팀이 없던 턴의 요청은 남는다. ③에서 앞 턴의 요청은 그대로 승인할 수 있다. 팀이 도는 턴의 요청은 `409 team_still_working`이다. |
 | **RT-9** | 팀원까지 합친 사용량과 끊긴 턴 (#4988) | 팀원을 띄운 턴에서 대화의 사용량을 연 채 ① 도는 중에 본다 ② 정상으로 끝난다 ③ 도는 중에 서버를 강제로 끄고 다시 켠 뒤 이어 한다 ④ 멈춘다 ⑤ `agy` 봇이 답하는 방을 멈춘다 (`pm_team_usage_e2e`) | ① 도는 값에 `약`이 붙고 까닭이 한 줄 보인다. ② 확정값 하나로 바뀌고 `약`이 사라진다. 팀원 몫을 두 번 더하지 않는다. ③ 꺼지기 전의 몫이 남고, 다음 턴은 늘어난 만큼만 더하며, `약`은 남는다. ④·⑤ 그때까지 쓴 값이 `0`으로 바뀌지 않고 `약`이 붙는다. |
+| **RT-10** | 팀원까지 멈춘 것을 확인하고 답하기 (#4989) | ① 도는 팀원이 있는 대화를 멈춘다 ② 신호 없이 남는 프로세스가 있는 PM 대화(작업 0개 포함)를 `"workTasks":"stop"`으로 보관한다 ③ 그 상태로 서버를 다시 켠다 ④ `checkOnly: true`로 다시 확인한다 ⑤ 작업 둘을 멈추는 중에 서버를 강제로 끈다 (`pm_work_tasks_e2e`의 `a_conversation_without_tasks_is_put_away_only_after_its_whole_team_ended`, `checking_again_sends_no_signal_even_to_a_proven_teammate`, `a_server_killed_while_stopping_leaves_no_task_half_stopped`) | ① 팀원까지 끝난 뒤 답한다. 정상으로 끝난 턴의 개발 서버는 남는다. ② `409 work_tasks_not_stopped`이고 보관은 0건이며 PID와 끝내는 방법이 보인다. ③ `stopping`이 그대로다. ④ 신호를 보내지 않고, 사람이 직접 끝내면 풀린다. ⑤ 일부만 멈춘 작업이 없고 다시 켜도 시작하지 않는다. |
 
-- [ ] **RT-1 ~ RT-9** GPUI, Web, Server 실시간 동기화 회귀 검증 통과
+- [ ] **RT-1 ~ RT-10** GPUI, Web, Server 실시간 동기화 회귀 검증 통과
 
 ---
 

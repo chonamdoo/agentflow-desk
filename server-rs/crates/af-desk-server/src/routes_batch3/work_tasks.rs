@@ -1,6 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use af_desk_db::session_cli_processes::{
+    LeftProcess, ProcessGuide, SessionCliProcessRecord, left_process_guide, left_processes,
+};
 use af_desk_db::{DbError, DeskDb, PmWorkTask, SliceState};
 use af_protocol::host_mode::HostMode;
 use bytes::Bytes;
@@ -20,6 +23,7 @@ use crate::http_primitives::{SCOPE_MOBILE_STANDARD, is_owner_approval_actor, run
 use crate::orchestration::pm_work::{READ_BOARD_MAX_AGE, change_run_pause, holds_work_tasks};
 use crate::orchestration::pm_work_view::{RunFacts, WorkSnapshot};
 use crate::routes_wave0::json_response_opts;
+use crate::session_cli_process::{self, StopState};
 
 #[path = "work_task_attempts.rs"]
 mod attempts;
@@ -414,18 +418,49 @@ async fn change_locked_pause(
             return Err(err);
         }
     };
-    if pause
-        && changed.has_active_turn()
-        && let Some(session_id) = changed.session_id.as_deref()
-    {
-        interrupt_work_session(ctx.db, ctx.state, ctx.realtime, ctx.data_dir, session_id)
-            .await
-            .map_err(|(_, message)| DbError::Conflict {
-                code: "work_task_still_running",
-                message,
-            })?;
+    if pause && let Some(session_id) = changed.session_id.as_deref() {
+        stop_conversation(ctx, session_id, changed.has_active_turn()).await?;
     }
     Ok(())
+}
+
+async fn stop_conversation(
+    ctx: &Batch3Context<'_>,
+    session_id: &str,
+    has_active_turn: bool,
+) -> Result<(), DbError> {
+    let still_running = |message: String| DbError::Conflict {
+        code: "work_task_still_running",
+        message,
+    };
+    if has_active_turn {
+        let reply =
+            interrupt_work_session(ctx.db, ctx.state, ctx.realtime, ctx.data_dir, session_id)
+                .await
+                .map_err(|(_, message)| still_running(message))?;
+        if reply["stopping"] != json!(true) {
+            return Ok(());
+        }
+        return Err(still_running(
+            reply["howToEnd"]
+                .as_str()
+                .unwrap_or("The conversation is still stopping")
+                .to_string(),
+        ));
+    }
+    match session_cli_process::finish_stop(ctx.db, session_id).await? {
+        StopState::Stopped => Ok(()),
+        StopState::Stopping(left) => Err(still_running(left_process_guide(
+            ProcessGuide::StopLeft,
+            &left,
+        ))),
+    }
+}
+
+async fn stop_parent(ctx: &Batch3Context<'_>, session_id: &str) -> Result<(), DbError> {
+    let lookup = session_id.to_string();
+    let has_active_turn = run_db(ctx.db, move |db| db.has_active_session_turn(&lookup)).await?;
+    stop_conversation(ctx, session_id, has_active_turn).await
 }
 
 fn stop_requested(body: &Value) -> Result<bool, DbError> {
@@ -546,22 +581,51 @@ fn work_parents(db: &DeskDb, project_id: &str, archived: bool) -> Result<Vec<Str
             parents.push(id);
         }
     }
+    for id in db.list_open_pm_conversations(project_id)? {
+        if !parents.contains(&id) && (archived || db.get_session(&id)?.archived_at.is_none()) {
+            parents.push(id);
+        }
+    }
     Ok(parents)
 }
 
-fn tasks_not_stopped(ctx: &Batch3Context<'_>, open_count: usize) -> Reply {
-    json_response_opts(
-        StatusCode::CONFLICT,
-        &json!({
-            "error": {
-                "code": "work_tasks_not_stopped",
-                "message": "Some work tasks could not be stopped. Send the request again without workTasks to go on",
-            },
-            "openCount": open_count,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+fn stopping_rows(
+    db: &DeskDb,
+    session_ids: &[String],
+) -> Result<Vec<SessionCliProcessRecord>, DbError> {
+    let mut rows = Vec::new();
+    for id in session_ids {
+        rows.extend(db.list_stopping_cli_processes(id)?);
+    }
+    Ok(rows)
+}
+
+#[derive(Default)]
+struct StillOpen {
+    tasks: usize,
+    conversations: Vec<String>,
+    left: Vec<LeftProcess>,
+}
+
+fn tasks_not_stopped(ctx: &Batch3Context<'_>, still: &StillOpen) -> Reply {
+    let mut message =
+        "Some work tasks could not be stopped. Send the request again without workTasks to go on"
+            .to_string();
+    let mut body = json!({
+        "error": { "code": "work_tasks_not_stopped" },
+        "openCount": still.tasks,
+    });
+    if !still.conversations.is_empty() {
+        body["openConversations"] = json!(still.conversations);
+    }
+    if !still.left.is_empty() {
+        let guide = left_process_guide(ProcessGuide::StopLeft, &still.left);
+        message = format!("{message}. {guide}");
+        body["leftProcesses"] = json!(still.left);
+        body["howToEnd"] = json!(guide);
+    }
+    body["error"]["message"] = json!(message);
+    json_response_opts(StatusCode::CONFLICT, &body, ctx.csp_host, ctx.skip_csp)
 }
 
 async fn stop_open_tasks<F>(
@@ -606,26 +670,64 @@ where
         }
     }
     let only_task = leaving.only_task.as_deref();
-    let open: Vec<&PmWorkTask> = snapshots
+    let task_sessions: Vec<String> = snapshots
+        .iter()
+        .flat_map(|snapshot| &snapshot.tasks)
+        .filter_map(|task| task.session_id.clone())
+        .collect();
+    let watched = task_sessions.clone();
+    let stopping_sessions: HashSet<String> =
+        match run_db(ctx.db, move |db| stopping_rows(db, &watched)).await {
+            Ok(rows) => rows.into_iter().map(|row| row.session_id).collect(),
+            Err(err) => return db_reply(err),
+        };
+    let is_stopping = |task: &PmWorkTask| {
+        task.session_id
+            .as_ref()
+            .is_some_and(|id| stopping_sessions.contains(id))
+    };
+    let mut open: Vec<&PmWorkTask> = snapshots
         .iter()
         .flat_map(|snapshot| {
             snapshot
                 .tasks
                 .iter()
                 .filter(move |task| snapshot.is_unfinished(task))
-                .filter(move |task| {
+                .filter(|task| {
                     let board_live = !task.runs_in_session()
                         && snapshot
                             .runs
                             .get(&task.slice.slice_id)
                             .is_some_and(|run| run.board_paused == Some(false));
-                    !task.is_paused_by_user() || task.has_active_turn() || board_live
+                    !task.is_paused_by_user()
+                        || task.has_active_turn()
+                        || board_live
+                        || is_stopping(task)
                 })
         })
         .filter(|task| only_task.is_none_or(|only| only == task.slice.slice_id))
         .collect();
     if !may_answer(ctx.actor) {
-        return (!open.is_empty()).then(|| owner_required(ctx));
+        let watched = if only_task.is_some() {
+            Vec::new()
+        } else {
+            parents
+        };
+        let has_open_parent = run_db(ctx.db, move |db| {
+            for id in &watched {
+                if db.has_active_session_turn(id)? {
+                    return Ok(true);
+                }
+            }
+            Ok(!stopping_rows(db, &watched)?.is_empty())
+        })
+        .await;
+        return match has_open_parent {
+            Ok(has_open_parent) => {
+                (has_open_parent || !open.is_empty()).then(|| owner_required(ctx))
+            }
+            Err(err) => db_reply(err),
+        };
     }
     let stopped_parents = if only_task.is_some() {
         Vec::new()
@@ -639,36 +741,62 @@ where
     if stopped_parents.is_empty() && stopped_tasks.is_empty() {
         return None;
     }
-    let parent_turns = match run_db(ctx.db, move |db| {
-        db.record_pm_work_stop(&stopped_parents, &stopped_tasks)
+    open.sort_by(|a, b| a.slice.slice_id.cmp(&b.slice.slice_id));
+    let mut guards = Vec::new();
+    for task in &open {
+        let lock = ctx.state.work_tasks().pause_lock(&task.slice.slice_id);
+        guards.push(lock.lock_owned().await);
+    }
+    let recorded_parents = stopped_parents.clone();
+    let mut recorded = match run_db(ctx.db, move |db| {
+        db.record_pm_work_stop(&recorded_parents, &stopped_tasks)
     })
     .await
     {
-        Ok(turns) => turns,
+        Ok(recorded) => recorded,
         Err(err) => return db_reply(err),
     };
-    let mut still_open = 0;
+    let mut still = StillOpen::default();
     let mut failed = None;
-    for task in open {
-        match change_pause(ctx, task, true).await {
-            Ok(()) => {}
-            Err(DbError::Conflict { .. }) => still_open += 1,
-            Err(err) => {
-                failed = Some(err);
-                break;
+    for task in &open {
+        match change_locked_pause(ctx, task, true).await {
+            Ok(()) => {
+                recorded
+                    .runs
+                    .retain(|run| run.task_id != task.slice.slice_id);
             }
+            Err(DbError::Conflict { .. }) => still.tasks += 1,
+            Err(err) => failed = failed.or(Some(err)),
         }
     }
-    if (still_open > 0 || failed.is_some())
-        && let Err(err) = run_db(ctx.db, move |db| db.take_back_pm_stop(&parent_turns)).await
+    if (still.tasks > 0 || failed.is_some())
+        && let Err(err) = run_db(ctx.db, move |db| db.take_back_pm_stop(&recorded)).await
     {
         return db_reply(err);
     }
+    drop(guards);
     if let Some(err) = failed {
         return db_reply(err);
     }
+    if still.tasks == 0 {
+        for parent in &stopped_parents {
+            match stop_parent(ctx, parent).await {
+                Ok(()) => {}
+                Err(DbError::Conflict { .. }) => still.conversations.push(parent.clone()),
+                Err(err) => return db_reply(err),
+            }
+        }
+    }
     ctx.state.work_tasks().nudge();
-    (still_open > 0).then(|| tasks_not_stopped(ctx, still_open))
+    if still.tasks == 0 && still.conversations.is_empty() {
+        return None;
+    }
+    let watched = [task_sessions, still.conversations.clone()].concat();
+    match run_db(ctx.db, move |db| stopping_rows(db, &watched)).await {
+        Ok(rows) => still.left = left_processes(&rows),
+        Err(err) => return db_reply(err),
+    }
+    Some(tasks_not_stopped(ctx, &still))
 }
 
 #[cfg(test)]

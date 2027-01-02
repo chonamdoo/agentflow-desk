@@ -1,16 +1,23 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use af_desk_db::session_cli_processes::{RecordSessionCliProcessInput, SessionCliProcessRecord};
+use af_desk_db::session_cli_processes::{
+    FamilyTie, LeftProcess, ProcessGuide, RecordSessionCliProcessInput, SessionCliProcessRecord,
+    left_process_guide, left_processes,
+};
 use af_desk_db::{DbError, DeskDb};
 use af_qa_node::process_identity::{
     RestartReapOutcome, VerifiedCliProcessIdentity, capture_verified_cli_process_identity,
-    probe_verified_cli_process_state, reap_verified_cli_process_group_async,
+    current_boot_id, probe_verified_cli_process_state, reap_verified_cli_process_group_async,
 };
+use serde_json::{Value, json};
 
-use crate::cli_turn_types::CliTurnError;
+use crate::cli_turn_types::{CliTurnError, pgid_reap_grace_duration};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
+use crate::process_group::{ProcessRow, list_processes, signal_process};
 use crate::providers::drivers::{
     CliProcessRecorder, CliProcessTrackFuture, TrackedCliProcessGuard,
 };
@@ -20,6 +27,208 @@ const RESTART_REAP_GRACE: Duration = Duration::from_secs(2);
 const CLEAR_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CLEAR_REAP_POLL_WINDOW: Duration = Duration::from_millis(250);
 const BOOT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
+const FAMILY_READ_DELAY: Duration = Duration::from_millis(300);
+const FAMILY_READ_TRIES: usize = 3;
+const FAMILY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FAMILY_KILLED_WAIT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Touch {
+    Look,
+    End,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopState {
+    Stopped,
+    Stopping(Vec<LeftProcess>),
+}
+
+impl StopState {
+    pub fn of(rows: &[SessionCliProcessRecord]) -> Self {
+        if rows.is_empty() {
+            Self::Stopped
+        } else {
+            Self::Stopping(left_processes(rows))
+        }
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        matches!(self, Self::Stopping(_))
+    }
+
+    pub fn describe(&self, body: &mut Value) {
+        if let Self::Stopping(left) = self {
+            body["stopping"] = Value::Bool(true);
+            if !left.is_empty() {
+                body["leftProcesses"] = json!(left);
+                body["howToEnd"] = json!(left_process_guide(ProcessGuide::StopLeft, left));
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FamilyWatch {
+    db: Arc<DeskDb>,
+    session_id: String,
+    turn_id: String,
+    is_waiting: Arc<AtomicBool>,
+}
+
+impl FamilyWatch {
+    pub(crate) fn new(db: &Arc<DeskDb>, session_id: &str, turn_id: &str) -> Self {
+        Self {
+            db: Arc::clone(db),
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+            is_waiting: Arc::default(),
+        }
+    }
+
+    pub(crate) fn nudge(&self) {
+        if self.is_waiting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let watch = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(FAMILY_READ_DELAY).await;
+            watch.is_waiting.store(false, Ordering::Release);
+            read_turn_family(&watch.db, &watch.session_id, &watch.turn_id).await;
+        });
+    }
+}
+
+async fn turn_rows(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Vec<SessionCliProcessRecord>, DbError> {
+    let sid = session_id.to_string();
+    let mut rows = run_db(db, move |d| d.list_session_cli_processes(Some(&sid))).await?;
+    rows.retain(|row| row.turn_id == turn_id);
+    Ok(rows)
+}
+
+async fn read_turn_family(db: &Arc<DeskDb>, session_id: &str, turn_id: &str) {
+    match turn_rows(db, session_id, turn_id).await {
+        Ok(mut rows) => {
+            for row in &mut rows {
+                read_family(db, row).await;
+            }
+        }
+        Err(err) => eprintln!("session_cli_process family read warning: {err}"),
+    }
+}
+
+async fn listed_processes() -> Option<Vec<ProcessRow>> {
+    for _ in 0..FAMILY_READ_TRIES {
+        if let Some(listed) = list_processes().await {
+            return Some(listed);
+        }
+        tokio::time::sleep(FAMILY_POLL_INTERVAL).await;
+    }
+    None
+}
+
+async fn read_family(db: &Arc<DeskDb>, row: &mut SessionCliProcessRecord) -> bool {
+    let Some(listed) = listed_processes().await else {
+        return false;
+    };
+    let family = crate::cli_family::read(row, &listed);
+    if family != row.family {
+        row.family = family;
+        let saved = row.clone();
+        let stored = run_db(db, move |d| {
+            d.save_session_cli_family(
+                &saved.session_id,
+                &saved.turn_id,
+                saved.cli_pid,
+                &saved.family,
+            )
+        })
+        .await;
+        if let Err(err) = stored {
+            eprintln!("session_cli_process family save warning: {err}");
+        }
+    }
+    true
+}
+
+async fn end_family(db: &Arc<DeskDb>, row: &mut SessionCliProcessRecord) -> bool {
+    let kill_at = tokio::time::Instant::now() + pgid_reap_grace_duration();
+    let mut give_up_at = None;
+    let mut told = BTreeSet::new();
+    loop {
+        if !read_family(db, row).await {
+            return false;
+        }
+        let proven: Vec<u32> = row
+            .family
+            .iter()
+            .filter(|process| process.tie == FamilyTie::Descendant)
+            .map(|process| process.pid)
+            .collect();
+        let now = tokio::time::Instant::now();
+        if proven.is_empty() || give_up_at.is_some_and(|at| now >= at) {
+            return true;
+        }
+        let (signal, targets) = if now >= kill_at {
+            give_up_at.get_or_insert(now + FAMILY_KILLED_WAIT);
+            ("KILL", proven)
+        } else {
+            let fresh = proven.into_iter().filter(|pid| told.insert(*pid));
+            ("TERM", fresh.collect::<Vec<_>>())
+        };
+        if !targets.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for pid in targets {
+                    let _ = signal_process(pid, signal);
+                }
+            })
+            .await;
+        }
+        tokio::time::sleep(FAMILY_POLL_INTERVAL).await;
+    }
+}
+
+pub(crate) async fn end_cut_turn(db: &Arc<DeskDb>, session_id: &str, turn_id: &str) {
+    match turn_rows(db, session_id, turn_id).await {
+        Ok(rows) => {
+            for row in &rows {
+                reconcile_single_record(db, row, Touch::End).await;
+            }
+        }
+        Err(err) => eprintln!("session_cli_process stop warning: {err}"),
+    }
+}
+
+async fn stopping_rows(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+) -> Result<Vec<SessionCliProcessRecord>, DbError> {
+    let sid = session_id.to_string();
+    run_db(db, move |d| d.list_stopping_cli_processes(&sid)).await
+}
+
+async fn settle_stopping(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    touch: Touch,
+) -> Result<StopState, DbError> {
+    for row in &stopping_rows(db, session_id).await? {
+        reconcile_single_record(db, row, touch).await;
+    }
+    Ok(StopState::of(&stopping_rows(db, session_id).await?))
+}
+
+pub async fn check_stop(db: &Arc<DeskDb>, session_id: &str) -> Result<StopState, DbError> {
+    settle_stopping(db, session_id, Touch::Look).await
+}
+
+pub async fn finish_stop(db: &Arc<DeskDb>, session_id: &str) -> Result<StopState, DbError> {
+    settle_stopping(db, session_id, Touch::End).await
+}
 
 pub(crate) fn tracker(
     db: Arc<DeskDb>,
@@ -32,6 +241,7 @@ pub(crate) fn tracker(
         realtime,
         session_id,
         turn_id,
+        is_stopping: Arc::default(),
     }))
 }
 
@@ -41,6 +251,7 @@ struct SessionCliProcessRecorder {
     realtime: Arc<Batch4State>,
     session_id: String,
     turn_id: String,
+    is_stopping: Arc<AtomicBool>,
 }
 
 impl CliProcessRecorder for SessionCliProcessRecorder {
@@ -53,6 +264,15 @@ impl CliProcessRecorder for SessionCliProcessRecorder {
             record_spawned_cli_process_inner(recorder, child_pid)
                 .await
                 .map(|rec| Box::new(rec) as Box<dyn TrackedCliProcessGuard>)
+        })
+    }
+
+    fn begin_stop(&self) -> CliProcessTrackFuture<()> {
+        let recorder = self.clone();
+        Box::pin(async move {
+            if !recorder.is_stopping.swap(true, Ordering::AcqRel) {
+                read_turn_family(&recorder.db, &recorder.session_id, &recorder.turn_id).await;
+            }
         })
     }
 
@@ -130,7 +350,18 @@ async fn record_spawned_cli_process_inner(
     Ok(RecordedCliProcess { tracker, ident })
 }
 
+async fn end_recorded_cli(rec: &RecordedCliProcess) -> bool {
+    let tracker = &rec.tracker;
+    end_cut_turn(&tracker.db, &tracker.session_id, &tracker.turn_id).await;
+    turn_rows(&tracker.db, &tracker.session_id, &tracker.turn_id)
+        .await
+        .is_ok_and(|rows| rows.is_empty())
+}
+
 async fn clear_spawned_cli_process_if_gone_inner(rec: RecordedCliProcess) -> bool {
+    if rec.tracker.is_stopping.load(Ordering::Acquire) {
+        return end_recorded_cli(&rec).await;
+    }
     let ident = rec.ident;
     let probe = |id: VerifiedCliProcessIdentity| async move {
         tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&id))
@@ -159,6 +390,12 @@ async fn clear_spawned_cli_process_if_gone_inner(rec: RecordedCliProcess) -> boo
         .await;
         true
     } else {
+        if let Ok(rows) = turn_rows(&rec.tracker.db, &sid, &tid).await {
+            for mut row in rows {
+                row.family.clear();
+                read_family(&rec.tracker.db, &mut row).await;
+            }
+        }
         let _ = run_db(&rec.tracker.db, move |d| {
             d.mark_session_cli_process_unverified(&sid, &tid, pid)
         })
@@ -178,44 +415,61 @@ fn record_to_identity(row: &SessionCliProcessRecord) -> Option<VerifiedCliProces
     })
 }
 
+fn has_same_boot(row: &SessionCliProcessRecord) -> Option<bool> {
+    let recorded = row
+        .cli_boot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    Some(current_boot_id()? == recorded)
+}
+
 async fn reconcile_single_record(
     db: &Arc<DeskDb>,
     row: &SessionCliProcessRecord,
-    allow_signal: bool,
-) -> RestartReapOutcome {
+    touch: Touch,
+) -> StopState {
     let sid = row.session_id.clone();
     let tid = row.turn_id.clone();
     let Some(ident) = record_to_identity(row) else {
         let _ = run_db(db, move |d| d.clear_session_cli_process(&sid, &tid, None)).await;
-        return RestartReapOutcome::ClearMismatch;
+        return StopState::Stopped;
     };
     let pid = ident.pid;
-    let outcome = if allow_signal {
-        reap_verified_cli_process_group_async(&ident, RESTART_REAP_GRACE).await
-    } else {
-        tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&ident))
-            .await
-            .unwrap_or(RestartReapOutcome::UnprovableAlive)
-    };
-    match outcome {
-        RestartReapOutcome::Reaped
-        | RestartReapOutcome::AlreadyGone
-        | RestartReapOutcome::ClearMismatch => {
-            let _ = run_db(db, move |d| {
-                d.clear_session_cli_process(&sid, &tid, Some(pid))
-            })
-            .await;
-        }
-        RestartReapOutcome::UnprovableAlive => {
-            if row.unverified_at.is_none() {
-                let _ = run_db(db, move |d| {
-                    d.mark_session_cli_process_unverified(&sid, &tid, pid)
-                })
-                .await;
-            }
-        }
+    let mut row = row.clone();
+    let same_boot = has_same_boot(&row);
+    let mut was_read = true;
+    if same_boot != Some(false) {
+        was_read = read_family(db, &mut row).await;
     }
-    outcome
+    let outcome = match touch {
+        Touch::End => reap_verified_cli_process_group_async(&ident, RESTART_REAP_GRACE).await,
+        Touch::Look => {
+            tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&ident))
+                .await
+                .unwrap_or(RestartReapOutcome::UnprovableAlive)
+        }
+    };
+    if same_boot != Some(false) {
+        was_read = was_read
+            && match touch {
+                Touch::End if same_boot == Some(true) => end_family(db, &mut row).await,
+                Touch::End | Touch::Look => read_family(db, &mut row).await,
+            };
+    }
+    let has_family = same_boot != Some(false) && (!was_read || !row.family.is_empty());
+    if outcome == RestartReapOutcome::UnprovableAlive || has_family {
+        let _ = run_db(db, move |d| {
+            d.mark_session_cli_process_unverified(&sid, &tid, pid)
+        })
+        .await;
+        return StopState::of(std::slice::from_ref(&row));
+    }
+    let _ = run_db(db, move |d| {
+        d.clear_session_cli_process(&sid, &tid, Some(pid))
+    })
+    .await;
+    StopState::Stopped
 }
 
 async fn reconcile_boot_records(db: &Arc<DeskDb>, rows: Vec<SessionCliProcessRecord>) {
@@ -223,7 +477,7 @@ async fn reconcile_boot_records(db: &Arc<DeskDb>, rows: Vec<SessionCliProcessRec
     for row in rows {
         let db = Arc::clone(db);
         set.spawn(async move {
-            reconcile_single_record(&db, &row, true).await;
+            reconcile_single_record(&db, &row, Touch::End).await;
         });
     }
     while set.join_next().await.is_some() {}
@@ -274,7 +528,19 @@ pub async fn try_refresh_unverified_for_session(
     db: &Arc<DeskDb>,
     session_id: &str,
 ) -> Result<bool, DbError> {
-    settle_unverified_for_session(db, session_id, false).await
+    let sid = session_id.to_string();
+    let rows = run_db(db, move |d| d.list_session_cli_processes(Some(&sid))).await?;
+    let mut clear = true;
+    for row in &rows {
+        if row.unverified_at.is_some()
+            && reconcile_single_record(db, row, Touch::Look)
+                .await
+                .is_stopping()
+        {
+            clear = false;
+        }
+    }
+    Ok(clear)
 }
 
 pub async fn try_refresh_unverified_for_session_turn_prefix(
@@ -291,33 +557,9 @@ pub async fn try_refresh_unverified_for_session_turn_prefix(
     let mut clear = true;
     for row in &rows {
         if row.turn_id.starts_with(&prefix)
-            && reconcile_single_record(db, row, false).await == RestartReapOutcome::UnprovableAlive
-        {
-            clear = false;
-        }
-    }
-    Ok(clear)
-}
-
-pub async fn end_unverified_for_session(
-    db: &Arc<DeskDb>,
-    session_id: &str,
-) -> Result<bool, DbError> {
-    settle_unverified_for_session(db, session_id, true).await
-}
-
-async fn settle_unverified_for_session(
-    db: &Arc<DeskDb>,
-    session_id: &str,
-    allow_signal: bool,
-) -> Result<bool, DbError> {
-    let sid = session_id.to_string();
-    let rows = run_db(db, move |d| d.list_session_cli_processes(Some(&sid))).await?;
-    let mut clear = true;
-    for row in &rows {
-        if row.unverified_at.is_some()
-            && reconcile_single_record(db, row, allow_signal).await
-                == RestartReapOutcome::UnprovableAlive
+            && reconcile_single_record(db, row, Touch::Look)
+                .await
+                .is_stopping()
         {
             clear = false;
         }
@@ -331,26 +573,29 @@ pub async fn refresh_unverified_for_session(db: &Arc<DeskDb>, session_id: &str) 
         .unwrap_or(false)
 }
 
-pub async fn ensure_session_cli_clear_before_turn(
+pub async fn block_before_turn(
     db: &Arc<DeskDb>,
     session_id: &str,
     current_turn_id: &str,
-) -> bool {
+) -> Option<String> {
+    let blocked = |left: &[LeftProcess]| left_process_guide(ProcessGuide::BlockedTurn, left);
     let sid = session_id.to_string();
     let rows = match run_db(db, move |d| d.list_session_cli_processes(Some(&sid))).await {
         Ok(rows) => rows,
         Err(err) => {
             eprintln!("session_cli_process pre-turn check warning: {err}");
-            return false;
+            return Some(blocked(&[]));
         }
     };
     for row in &rows {
-        let allow_signal = row.unverified_at.is_none() && row.turn_id != current_turn_id;
-        if reconcile_single_record(db, row, allow_signal).await
-            == RestartReapOutcome::UnprovableAlive
-        {
-            return false;
+        let touch = if row.unverified_at.is_none() && row.turn_id != current_turn_id {
+            Touch::End
+        } else {
+            Touch::Look
+        };
+        if let StopState::Stopping(left) = reconcile_single_record(db, row, touch).await {
+            return Some(blocked(&left));
         }
     }
-    true
+    None
 }

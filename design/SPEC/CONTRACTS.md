@@ -1434,6 +1434,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **결과물의 출처 (`artifacts.thread_id`·`item_id`, `#3224`).** 턴에서 등록한 결과물은 두 값을 채운다. `NULL`은 사람 첨부, 그 밖의 서버 등록, 이 규칙 전의 자료다. 열을 더하지 않는다.
 - **직접 확인 (`session_human_checks`, `session_human_check_results`, `#3223`).** 확인 항목과 확인 결과를 `<home>/agentflow.db`에 둔다. 결과는 더하기만 한다. 요청 `requestId`와 처리 결과도 함께 저장해 서버를 다시 켜도 한 번만 보낸다. 마이그레이션은 §26.4의 단일 체인을 따른다.
 - **세션 CLI 고아 추적과 재시작 회수 (`session_cli_processes`, #3258).** 서버가 일반 세션 턴을 위해 CLI 프로세스 그룹을 띄울 때마다 `(session_id, turn_id)` 단위로 `cli_pid`, `cli_pgid`, `cli_start_time`, `cli_boot_id`를 `session_cli_processes`에 기록한다. 기록에 실패하거나 기존 `unverified_at` 행과 충돌하면 방금 띄운 프로세스 그룹을 즉시 정리하고 턴을 실패(fail-closed)시킨다. 서버 재시작 시(`HostMode::Normal` 진입 뒤) 남은 행은 부팅 ID·시작 시각·PGID·자기 프로세스 그룹 제외가 모두 일치할 때만 `TERM`→유예→`KILL`로 회수하고, `TERM` 뒤 리더가 먼저 종료돼도 비-좀비 그룹원이 남아 있으면 유예 후 `KILL`까지 확인한다. 불일치나 비-좀비 없음이 확인된 행만 지우며, 생존 여부를 증명할 수 없으면 `unverified_at`으로 남기고 `409 previous_cli_unverified`로 같은 세션의 새 턴·재개·같은 턴 내 재시도·전환·페일오버를 차단한다. 대기가 끝난 뒤의 큐 드레인 대기는 일시 DB 오류에 백오프로 재시도한다.
+- **CLI가 띄운 프로세스 목록 (`session_cli_processes.family`, #4989).** 행마다 `family`(JSON 배열, 기본 `[]`)를 둔다. 한 칸은 `{"pid","pgid","startTime","name","tie"}`다. `tie`는 `cli`(CLI 자신), `descendant`(부모와 자식으로 이어져 우리 것이 증명됨), `sameGroup`(그룹만 같고 증명하지 못함) 중 하나다. `name`은 실행 파일 이름만 적고 경로와 인수는 적지 않는다. 읽는 때와 신호 규칙은 §54.7이다. 턴이 정상으로 끝나면 목록을 보지 않고 행을 지운다.
 - **재시작 뒤 이어 하기의 저장 자리 (`#4952`·`#4835`).** `session_restart_continues`, `bot_restart_continues`, `bot_runs.resumed_from`, `bot_chat_messages.resumed_from`, `usage_ledger.provisional`은 구현됐다. 팀이 쓰는 나머지 열은 구현 전이다. 모두 `<home>/agentflow.db`다. 규칙은 §30.9와 §54.10이다.
   - `session_restart_continues`: 대화마다 한 행이다. `session_id`(기본 키), `cut_turn_id`, `turn_id`(새 턴), `state`(`pending`·`started`·`closed`), `reason`, `starts`, `provider`, `account_id`, `sender_device_id`, `estop_epoch`, `created_at`. 대화를 삭제하면 함께 지운다.
   - `bot_restart_continues`: 봇 답과 루틴 실행마다 한 행이다. `(kind, cut_id)`(기본 키, `kind`는 `bot_message`·`routine_run`), `resumed_id`, `bot_id`, `conversation_id`, `routine_id`, `state`(`pending`·`started`·`closed`), `reason`, `starts`, `provider`, `account_id`, `estop_epoch`, `created_at_ms`. 봇을 삭제하면 함께 지운다.
@@ -2930,7 +2931,11 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **③ 예약과 시작.** 예약은 `session_restart_continues`에 대화마다 한 행이다(§20.2).
   1. **예약.** ①의 2와 같은 트랜잭션에서, 이번에 켤 때 끊긴 턴에만 `pending`을 남긴다. 예약이 없는 턴은 스스로 시작하지 않는다. 그래서 기능을 켜기 전의 옛 기록은 시작하지 않는다.
   2. **닫기.** 아래 표의 까닭이 있으면 예약을 `closed`로 닫고 시작하지 않는다. 프로젝트 멈춤, 보관, 비상 정지는 그것을 저장하는 트랜잭션에서 바로 닫는다. 켤 때 이미 멈춘 프로젝트의 예약은 처음부터 `closed`로 남긴다. 까닭이 나중에 풀려도 다시 열지 않는다. 사람이 `이어 하기`를 눌러야 한다.
-  3. **프로세스.** 이전 프로세스가 0개인지 확인한다(`session_cli_processes`). 자동 시작, PM 깨우기, 줄 선 말, 사람의 시작이 같은 검사를 쓴다(`server-rs/crates/af-desk-server/src/session_cli_process.rs:268`, `try_refresh_unverified_for_session`). 확인하기 전에는 예약을 `pending`으로 두고, 세션 응답에 선택 필드 `stopping: true`를 싣는다. 다시 켠 뒤에도 같다. 사람은 `POST /api/sessions/:id/interrupt`를 다시 보내 다시 멈추거나, 본문에 `checkOnly: true`를 넣어 신호 없이 다시 확인한다.
+  3. **프로세스.** 이전 프로세스가 0개인지 확인한다(`session_cli_processes`). 자동 시작, PM 깨우기, 줄 선 말, 사람의 시작이 같은 검사를 쓴다(`server-rs/crates/af-desk-server/src/session_cli_process.rs:526`, `try_refresh_unverified_for_session`). 확인하기 전에는 예약을 `pending`으로 두고, 세션 응답에 선택 필드 `stopping: true`를 싣는다. 다시 켠 뒤에도 같다. 사람은 `POST /api/sessions/:id/interrupt`를 다시 보내 다시 멈추거나, 본문에 `checkOnly: true`를 넣어 신호 없이 다시 확인한다.
+     - **답하는 때(`#4989`).** `interrupt`와 `stop`은 CLI와 그 목록(§54.7)이 끝났는지 확인한 뒤 답한다. 기다리는 시간에는 상한이 있고, 넘으면 `stopping: true`로 답한다. 세션 잠금을 놓고 기다린다.
+     - **세는 행.** `unverified_at`이 있는 행과, 턴이 이미 `interrupted`·`failed`·`completed`인데 남은 행이다. 도는 턴의 행은 세지 않는다.
+     - **PID 안내.** `stopping: true`이면 세션 조회, `interrupt`, `checkOnly` 응답에 선택 필드 `leftProcesses`(`[{"pid","name"}]`)와 `howToEnd`(직접 끝내는 방법)를 함께 싣는다. `409 previous_cli_unverified`의 `message`에도 같은 안내가 있다. 안내는 `ps -p`로 같은 프로그램인지 본 뒤 `kill`, 그래도 남으면 `kill -9`, 다시 확인하기 순서다.
+     - **`checkOnly`.** 프로세스를 읽고 목록과 행만 고친다. 신호는 보내지 않는다.
   4. **시작.** 한 트랜잭션에서 조건을 다시 보고, 예약을 `started`로 바꾸고, `starts`를 1 늘리고, 새 턴을 적는다. 이것이 "보내는 중"의 기록이다. CLI는 그 뒤에 띄운다. 띄우기 직전에 멈춤과 정지를 한 번 더 본다. 여기서 또 꺼지면 새로 적은 턴이 끊긴 턴이 된다. 그래서 끊긴 턴 하나는 한 번만 시작한다.
   5. **횟수.** 같은 일을 서버가 스스로 세 번 시작했는데 또 끊기면 `start_limit`으로 닫는다. 첫 시작부터 얼마가 지났는지는 보지 않는다. 실패한 시작도 센다. 닫힌 턴은 시간이 지나도 풀리지 않는다. 턴이 정상으로 끝난 뒤, 사람이 시작한 뒤, 한도 예약(§30.1)으로 새 `turn_id`가 생긴 뒤에만 0부터 센다.
   6. **속도.** 한 번에 하나씩 5초 간격으로 시작한다. 자리가 없으면 예약을 `pending`으로 두고 기다린다.
@@ -5300,14 +5305,26 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 끝나지 않은 작업이 있어도 보관과 제거를 거절하지 않는다. 대화 보관(`POST /api/sessions/:id/archive`), PM 새로 시작(`POST /api/orchestration/projects/:id/pm/start-fresh`), 프로젝트 제거(`DELETE /api/projects/:id`, `POST /api/af/project-remove`)는 `workTasks`를 보내지 않으면 작업을 보지 않고 바로 진행한다. 부모 대화가 보관돼도 작업은 계속된다.
 - 같은 요청의 본문에 `"workTasks":"stop"`을 넣으면 멈출 수 있는 작업을 모두 멈춘 뒤 진행한다. 작업 세션을 보관하면 그 작업만, 프로젝트를 제거하면 보관된 부모 대화의 작업까지 멈춘다. 다른 값은 `400 invalid_work_tasks`다.
 - `stop`을 보냈는데 멈추지 못한 작업(예: 시작 결과를 모르는 run)이 있으면 진행하지 않고 `409 work_tasks_not_stopped`를 준다. 본문은 `{"error":{"code","message"},"openCount":n}`이고 `openCount`는 멈추지 못한 작업의 수다. `workTasks` 없이 다시 부르면 그대로 진행한다.
-- **팀까지 멈춘다(`#4835`, 설계, 구현 전. 모델 `abort_model`의 `TS1`~`TS5`).** 사용자의 멈춤, 비상 정지, 사용량 상한, 60분 상한이 모두 아래 한 길을 쓴다.
-  1. 멈춤 칸을 먼저 적고(§30.9 ①) 그 대화의 새 턴을 막는다. 그사이 온 말은 줄을 선다. 대화 하나의 정지는 이미 이 순서다(`server-rs/crates/af-desk-server/src/routes_batch3/sessions_inbox_orch.rs:1394`).
-  2. 리더에게 멈춤을 보낸다. 리더의 멈춤이 팀원에게 닿지 않는 연결은 아는 팀원마다 보낸다. 멈추는 동안 늦게 발견한 팀원에게도 하나씩 보낸다. Codex `app-server`가 그렇다.
-  3. 정해진 시간이 지나면 그 턴의 프로세스 그룹을 끝낸다. 신호를 놓친 팀원과 막 시작한 팀원도 여기서 끝난다.
-  4. 남은 프로세스가 0개인지 센다. 0개일 때만 멈췄다고 답한다. 남으면 `stopping`이라고 답하고 다음 턴과 보관을 시작하지 않는다. 다시 멈추기와 다시 확인하기는 §30.9 ③이다.
+- **대화도 확인한다(`#4989`).** `"workTasks":"stop"`은 아래 순서로 멈춘다. 작업이 0개인 PM 대화도 같다.
+  1. 닿은 대화의 `turns.stop_reason`과 작업의 `stopped_at`·`stop_reason`을 한 트랜잭션에서 적는다. 이미 도는 `checks` 작업도 함께 적는다. 그래서 중간에 서버가 꺼져도 일부만 멈춘 상태가 없다. `af pause`를 부르기 전에 꺼졌으면 다시 켠 뒤 감독 루프가 부른다.
+  2. 작업을 하나씩 멈춘다. `af pause`가 거절한 작업은 적은 멈춤을 되돌린다. 하나라도 멈추지 못하면 부모 대화의 `stop_reason`도 되돌리고 부모의 턴은 끊지 않는다.
+  3. 작업이 모두 멈췄으면 부모 대화를 멈추고 남은 프로세스를 확인한다.
+  4. 남으면 `409 work_tasks_not_stopped`이고 보관은 0건이다. `openCount`는 멈추지 못한 작업 수 그대로다. 멈추지 못한 부모 대화는 `openConversations`(세션 ID 배열)에, 남은 프로세스는 `leftProcesses`와 `howToEnd`에 싣는다.
+  5. 이미 멈춘 작업도 프로세스가 남아 있으면 다시 확인한다. 도는 부모 대화나 작업이 있는데 소유자나 `mobile:standard`가 아니면 `403 owner_required`다.
+- **팀까지 멈춘다(`#4835`, `#4989`. 모델 `abort_model`의 `TS1`~`TS8`, `SC1`~`SC6`).** 사용자의 멈춤, 비상 정지, 사용량 상한, 60분 상한, 600초 무응답이 모두 아래 한 길을 쓴다.
+  1. 멈춤 칸을 먼저 적고(§30.9 ①) 그 대화의 새 턴을 막는다. 그사이 온 말은 줄을 선다.
+  2. 리더에게 멈춤을 보낸다. 리더의 멈춤이 팀원에게 닿지 않는 연결은 아는 팀원마다 보낸다. 멈추는 동안 늦게 발견한 팀원에게도 하나씩 보낸다. Codex `app-server`가 그렇다(구현 전).
+  3. 정해진 시간이 지나면 그 턴의 CLI 그룹과 **목록의 프로세스**(§20.2 `family`)를 끝낸다. 신호를 놓친 팀원과 막 시작한 팀원도 여기서 끝난다.
+     - **까닭.** Codex와 Claude가 돌리던 명령, Grok의 도우미는 CLI와 그룹이 달라 CLI 그룹만 끝내면 남는다.
+     - **목록.** CLI와 목록에 살아 있는 프로세스에서 부모와 자식으로 이어진 것을 적는다(`server-rs/crates/af-desk-server/src/cli_family.rs:61`). 그래서 CLI가 먼저 끝나도 남은 명령이 새로 띄운 것을 찾는다. `af`와 그 아래 프로세스는 적지도 세지도 않고 신호도 보내지 않는다. `af` run은 `af` 동사로만 멈춘다.
+     - **읽는 때.** 도구나 팀원 소식이 온 뒤 0.3초(겹치면 한 번), 2에서 멈춤을 보내기 전, CLI 그룹을 끝내기 직전과 끝낸 뒤, 서버를 다시 켰을 때다. 그 밖에는 읽지 않는다. 모델을 부르지 않는다.
+     - **신호.** 그룹 전체에 보내는 신호는 서버가 만든 CLI 전용 그룹에만 쓴다. 목록의 프로세스에는 `descendant`일 때만 하나씩 `TERM`, 유예 뒤 `KILL`을 보낸다.
+     - **같은 프로세스인지.** 신호를 보내기 직전과 셀 때마다 프로세스 목록을 새로 읽어 PID와 시작 시각을 견준다. 부팅 ID는 처음에 견준다. 다르면 PID를 물려받은 남의 것이므로 신호를 보내지 않고 세지도 않는다. 확인할 수 없으면 신호를 보내지 않고 남은 것으로 센다. 사람이 직접 끝낸 뒤 다시 확인하면 풀린다.
+     - **환경 변수 표지를 쓰지 않는 까닭.** 세션 ID를 환경 변수로 붙여 찾는 방법은 쓰지 않는다. macOS는 시스템 실행 파일의 환경을 보여 주지 않고, `af`가 띄운 워커도 그 값을 물려받아 `af` run에 신호가 갈 수 있다.
+     - **놓치는 경우.** 목록을 읽기 전에 부모가 먼저 끝났고 그룹도 목록의 프로세스와 다르면 찾지 못한다. `sameGroup` 프로세스가 다른 그룹으로 띄운 것도 찾지 못한다. 승인이 필요 없던 `agy` 팀원의 명령은 시작 신호가 없어 다음에 읽을 때까지 목록에 없다.
+     - **개발 서버(2027-01-01 소유자 결정).** 멈췄거나 끊긴 턴이 켠 개발 서버도 목록에 있으면 함께 끈다. 정상으로 끝난 턴의 것은 남기고, 다음 턴과 보관을 막지 않는다.
+  4. CLI 그룹과 목록에서 남은 프로세스를 센다. 목록의 프로세스와 그룹이 같은데 부모로 이어지지 않은 것(`sameGroup`)도 신호 없이 남은 것으로 센다. 모두 0개일 때만 멈췄다고 답한다. 남으면 `stopping`이라고 답하고 다음 턴과 보관을 시작하지 않는다. 좀비는 끝난 것으로 본다. 다시 멈추기와 다시 확인하기는 §30.9 ③이다.
   5. 이미 끝난 팀원의 결과는 그대로 둔다. 나머지는 `cancelled`다.
-- **남은 프로세스(`#4989`).** 우리 것인지 증명하지 못한 프로세스에는 신호를 보내지 않는다. 남은 것이 있으면 멈췄다고 답하지 않는다. CLI와 그룹이 다른 프로세스를 찾는 법은 `#4989`가 모델과 함께 적는다.
-- **개발 서버(`#4989`, 2027-01-01 소유자 결정).** 대화를 멈추면 그 대화가 켠 개발 서버도 함께 끈다. 정상으로 끝난 턴이 켠 것은 남긴다.
 - **Codex 팀원 한 명만 멈추기(`#4996`, 설계, 구현 전).** 팀 전체 멈춤과 다른 길이고 위 1~5를 바꾸지 않는다. 단추는 네 제공자를 함께 연다(ADR-0041 §7.3).
   1. 그 팀원의 스레드에만 `turn/interrupt`를 보낸다. 다른 팀원과 리더는 계속한다.
   2. `turn/completed`의 `interrupted`가 와도 그 팀원이 돌리던 명령은 끝까지 돈다. 그 명령의 `item/completed`가 올 때까지 `in_progress`로 두고 `멈추는 중`으로 보인다. 그 뒤 `cancelled`로 바꾼다.
@@ -5550,7 +5567,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 사용자가 아닌 출처로 깨어난 턴은 읽고 말하기만 한다.
 
-**모델.** 턴과 항목, 말 넣기, 상한, 깨우기는 `pm_work_tasks_model`의 `TT1`~`TT19`·`RQ1`~`RQ3`·`WK1`~`WK5`, 재시작은 같은 모델의 `RR1`~`RR10`·`RF1`~`RF5`, 멈춤은 `abort_model`의 `TS1`~`TS5`가 검사한다. Grok ACP와 Codex `app-server`의 전송, 승인을 함께 받으며 바뀌는 취소 순서는 각 PR이 `abort_model`을 먼저 고친다. 부류와 지울 조건은 ADR-0041 §7.4다.
+**모델.** 턴과 항목, 말 넣기, 상한, 깨우기는 `pm_work_tasks_model`의 `TT1`~`TT19`·`RQ1`~`RQ3`·`WK1`~`WK5`, 재시작은 같은 모델의 `RR1`~`RR10`·`RF1`~`RF5`, 멈춤은 `abort_model`의 `TS1`~`TS8`과 `SC1`~`SC6`이 검사한다. Grok ACP와 Codex `app-server`의 전송, 승인을 함께 받으며 바뀌는 취소 순서는 각 PR이 `abort_model`을 먼저 고친다. 부류와 지울 조건은 ADR-0041 §7.4다.
 
 ## 55. 일반 Desk 대화 삭제 (`#2977`)
 
@@ -6849,3 +6866,11 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 2 | §54.10에 팀원 몫을 합치는 곳, Claude의 리더 몫과 팀원 몫을 가르는 법, 끊긴 턴을 되찾는 표시와 한계를 적었다. | `agy`와 Codex의 팀원 몫이 빠졌고, 끊긴 턴의 사용량은 이어 해도 오지 않는다. | `af-desk-server`(`af-desk-providers`, `af-desk-sessions`) |
 | 3 | §54.10의 Codex 누적 규칙에 늦은 값을 버리는 칸과 가르는 기준을 더했다. 스레드 ID를 읽지 못한 턴의 규칙을 적었다. | 늦은 작은 값을 다시 센 것으로 보면 같은 사용량을 두 번 센다. | `af-desk-db-usage` |
 | 4 | Codex 팀원 기록과 Grok `_x.ai/session/usage`의 `[미확인]`을 잰 값으로 바꿨다. | 모델을 부르지 않고 확인했다. | 문서만 |
+
+### 2027-01-02 · 팀원까지 멈춘 것을 확인하고 답하기 (#4989)
+
+- §20.2: `session_cli_processes.family`를 더한다. CLI와 그룹이 다른 프로세스도 PID, 시작 시각, 이어진 근거와 함께 적는다.
+- §30.9 ③: 멈춤은 남은 프로세스를 확인한 뒤 답한다. `stopping: true`에 `leftProcesses`와 `howToEnd`를 함께 싣는다. `checkOnly`는 신호를 보내지 않는다.
+- §54.7: 멈추는 길의 3번과 4번을 구현에 맞춘다. 도는 `checks` 작업도 같은 트랜잭션에서 적는다. `409 work_tasks_not_stopped`에 `openConversations`, `leftProcesses`, `howToEnd`를 더한다. 작업이 0개인 PM 대화도 확인한다.
+- 소유자가 멈춘 턴을 호스트가 이어서 끊어도 `stop_reason`은 `user_stop`으로 남는다.
+- 정상으로 끝난 턴의 동작과 `workTasks` 없이 보내는 보관·제거는 그대로다.

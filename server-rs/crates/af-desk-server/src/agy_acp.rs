@@ -6485,6 +6485,15 @@ where
     if let Some(server) = &routing_server {
         server.close_and_take();
     }
+    let was_cut = matches!(
+        &outcome,
+        Err(TurnInterrupt::Cancelled
+            | TurnInterrupt::TimedOut
+            | TurnInterrupt::Failure(AcpFailure::Silent(_)))
+    );
+    if was_cut {
+        crate::providers::drivers::begin_cli_stop(request.cli_process_tracker.as_ref()).await;
+    }
     let mut cancel_permission_detail: Option<String> = None;
     match &outcome {
         Ok(_) => conn.close_session(&mut state).await,

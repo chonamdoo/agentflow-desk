@@ -4598,8 +4598,9 @@ impl BotCliTurn {
                 Arc::clone(&self.db),
                 Arc::clone(&cancel_ctx.runtime.realtime),
                 cancel_ctx.conversation_id.to_owned(),
-                cli_tracker_turn_id,
+                cli_tracker_turn_id.clone(),
             );
+            let stopped_cli = cli_process_tracker.clone();
             let mut cli_fut = std::pin::pin!(async {
                 match &exec_transport {
                     BotPassTransport::Official(transport) => {
@@ -4643,10 +4644,17 @@ impl BotCliTurn {
             tokio::select! {
                 biased;
                 _ = cancelled => {
+                    stopped_cli.begin_stop().await;
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
                     let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
+                    crate::session_cli_process::end_cut_turn(
+                        &self.db,
+                        cancel_ctx.conversation_id,
+                        &cli_tracker_turn_id,
+                    )
+                    .await;
                     BotPassOutcome::Cancelled
                 }
                 error = wait_for_bots_stop(
@@ -4654,10 +4662,17 @@ impl BotCliTurn {
                     cancel_ctx.estop_epoch,
                     cancel_ctx.targets,
                 ) => {
+                    stopped_cli.begin_stop().await;
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
                     let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
+                    crate::session_cli_process::end_cut_turn(
+                        &self.db,
+                        cancel_ctx.conversation_id,
+                        &cli_tracker_turn_id,
+                    )
+                    .await;
                     BotPassOutcome::Stopped(error)
                 }
                 result = &mut cli_fut => BotPassOutcome::Finished(Box::new(result)),

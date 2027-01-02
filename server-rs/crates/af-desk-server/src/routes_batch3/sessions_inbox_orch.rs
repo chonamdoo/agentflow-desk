@@ -805,10 +805,11 @@ async fn dispatch_session_turn_action_inner(
         (raw_body, PendingUploads::default())
     };
     let lock = ctx.state.session_lock(&sid);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let env = TurnDispatchEnv::with_scope(ctx, recall_scope)
         .map_err(SessionTurnDispatchError::MobileDevice)?;
-    dispatch_session_turn_action_locked(
+    let stopped_sid = sid.clone();
+    let reply = dispatch_session_turn_action_locked(
         &env,
         sid,
         action,
@@ -817,7 +818,14 @@ async fn dispatch_session_turn_action_inner(
         saved_attachments,
         (grant, mint_user_grant, origin),
     )
-    .await
+    .await;
+    drop(guard);
+    env.confirm_stop(&stopped_sid, reply).await
+}
+
+enum StopRequest {
+    NotAsked,
+    Asked(Option<crate::session_runner::CancelledTurn>),
 }
 
 struct TurnDispatchEnv<'a> {
@@ -830,9 +838,46 @@ struct TurnDispatchEnv<'a> {
     recall_scope: crate::approved_recall::RecallProjectScope,
     sender_device: Option<af_desk_db::held_queue::VerifiedSenderDevice>,
     side_chat_delivery: Option<Value>,
+    stop_request: std::sync::Mutex<StopRequest>,
 }
 
 impl<'a> TurnDispatchEnv<'a> {
+    async fn confirm_stop(
+        &self,
+        sid: &str,
+        reply: Result<Value, SessionTurnDispatchError>,
+    ) -> Result<Value, SessionTurnDispatchError> {
+        let asked = std::mem::replace(
+            &mut *self
+                .stop_request
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            StopRequest::NotAsked,
+        );
+        let StopRequest::Asked(cancelled) = asked else {
+            return reply;
+        };
+        let has_settled = match cancelled {
+            Some(turn) => turn.cli_settled().await,
+            None => true,
+        };
+        let stop = crate::session_cli_process::finish_stop(self.db, sid).await;
+        let mut reply = reply?;
+        match stop {
+            Ok(stop) => {
+                stop.describe(&mut reply);
+                if !has_settled {
+                    reply["stopping"] = Value::Bool(true);
+                }
+            }
+            Err(err) => {
+                eprintln!("stop confirmation warning for session {sid}: {err}");
+                reply["stopping"] = Value::Bool(true);
+            }
+        }
+        Ok(reply)
+    }
+
     fn with_scope(
         ctx: &Batch3Context<'a>,
         recall_scope: crate::approved_recall::RecallProjectScope,
@@ -848,6 +893,7 @@ impl<'a> TurnDispatchEnv<'a> {
             recall_scope,
             sender_device,
             side_chat_delivery: None,
+            stop_request: std::sync::Mutex::new(StopRequest::NotAsked),
         })
     }
 }
@@ -1187,6 +1233,7 @@ pub async fn deliver_side_chat_message_to_parent(
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         sender_device: None,
         side_chat_delivery: Some(side_chat_delivery),
+        stop_request: std::sync::Mutex::new(StopRequest::NotAsked),
     };
     let lock = state.session_lock(&parent_id);
     let _guard = lock.lock().await;
@@ -1249,6 +1296,7 @@ async fn deliver_host_turn(
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         sender_device: None,
         side_chat_delivery: None,
+        stop_request: std::sync::Mutex::new(StopRequest::NotAsked),
     };
     let sid = session_id.to_string();
     let lookup = sid.clone();
@@ -1270,8 +1318,8 @@ async fn deliver_host_turn(
         ));
     }
     let lock = state.session_lock(&sid);
-    let _guard = lock.lock().await;
-    dispatch_session_turn_action_locked_inner(
+    let guard = lock.lock().await;
+    let reply = dispatch_session_turn_action_locked_inner(
         &env,
         sid,
         (action.to_string(), None),
@@ -1286,8 +1334,11 @@ async fn deliver_host_turn(
         clear_auto_pause,
     )
     .await
-    .map(|(val, _)| val)
-    .map_err(dispatch_error_pair)
+    .map(|(val, _)| val);
+    drop(guard);
+    env.confirm_stop(session_id, reply)
+        .await
+        .map_err(dispatch_error_pair)
 }
 
 pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, String) {
@@ -2119,12 +2170,11 @@ async fn dispatch_session_turn_action_locked_inner(
         }
     })
     .await;
-    let mut is_stopping = false;
     if is_stop {
-        cancel_active_turn(env.state, &sid);
-        is_stopping = !crate::session_cli_process::end_unverified_for_session(env.db, &sid)
-            .await
-            .unwrap_or(false);
+        let cancelled = crate::session_runner::stop_active_turn(env.state, &sid);
+        *env.stop_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = StopRequest::Asked(cancelled);
         let _ = env
             .state
             .secret_requests
@@ -2226,9 +2276,6 @@ async fn dispatch_session_turn_action_locked_inner(
             turn_provenance,
         );
     }
-    if is_stopping {
-        val["stopping"] = Value::Bool(true);
-    }
     if action == "compact"
         && let Some(obj) = val.as_object_mut()
     {
@@ -2246,13 +2293,12 @@ async fn handle_stop_check(
     if let Err(err) = run_db(ctx.db, move |db| db.get_session(&lookup).map(|_| ())).await {
         return db_error_response(err, b1);
     }
-    match crate::session_cli_process::try_refresh_unverified_for_session(ctx.db, sid).await {
-        Ok(is_clear) => json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "sessionId": sid, "stopping": !is_clear }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+    match crate::session_cli_process::check_stop(ctx.db, sid).await {
+        Ok(stop) => {
+            let mut body = json!({ "ok": true, "sessionId": sid, "stopping": stop.is_stopping() });
+            stop.describe(&mut body);
+            json_response_opts(StatusCode::OK, &body, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, b1),
     }
 }
@@ -2638,6 +2684,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
                 sender_device: None,
                 side_chat_delivery: None,
+                stop_request: std::sync::Mutex::new(StopRequest::NotAsked),
             };
             let mut val = dispatch_session_turn_action_locked(
                 &env,
@@ -9745,6 +9792,7 @@ mod tests {
             recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
             sender_device: None,
             side_chat_delivery: None,
+            stop_request: std::sync::Mutex::new(super::StopRequest::NotAsked),
         };
         super::dispatch_session_turn_action_locked(
             &env,
@@ -10099,6 +10147,7 @@ mod tests {
                     turn_id: queued_id.clone(),
                     cancel_tx,
                     done_rx: Some(done_rx),
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );
@@ -10348,6 +10397,7 @@ mod tests {
                     turn_id: "turn-running-focus".to_string(),
                     cancel_tx,
                     done_rx: Some(done_rx),
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );

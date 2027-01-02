@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(40);
 
 const SCRIPTED_PROVIDER: &str = r#"#!__PY__
-import json, os, sys, time, urllib.request
+import json, os, subprocess, sys, time, urllib.request
 log = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))), "logs")
 argv = sys.argv[1:]
 
@@ -111,7 +112,42 @@ def save(finished):
     json.dump(turn, open(tmp, "w"))
     os.replace(tmp, record)
 
+TEAMMATE = '''
+import os, signal, sys, time
+log, name = sys.argv[1], sys.argv[2]
+
+def watch(role):
+    def told(number, frame):
+        open(os.path.join(log, "signal-%s-%s" % (name, role)), "a").write("%d " % number)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, told)
+    path = os.path.join(log, "pid-%s-%s" % (name, role))
+    open(path + ".part", "w").write(str(os.getpid()))
+    os.rename(path + ".part", path)
+    deadline = time.time() + 90
+    while os.path.isdir(log) and time.time() < deadline:
+        time.sleep(0.05)
+    os._exit(0)
+
+if "loose" in sys.argv[3:]:
+    middle = os.fork()
+    if middle == 0:
+        if os.fork() == 0:
+            watch("loose")
+        os._exit(0)
+    os.waitpid(middle, 0)
+watch("member")
+'''
+
+def start_teammate(name, roles):
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    subprocess.Popen([sys.executable, "-c", TEAMMATE, log, name] + roles, start_new_session=True, **quiet)
+    while not all(os.path.exists(os.path.join(log, "pid-%s-%s" % (name, role))) for role in roles):
+        time.sleep(0.02)
+
 for step in rule.get("steps", []):
+    if "teammate" in step:
+        start_teammate(step["teammate"], step["roles"])
     if "todos" in step:
         emit({"type": "assistant", "message": {"id": "todo-" + sid, "content": [{"type": "tool_use", "id": "tu-" + sid, "name": "TodoWrite", "input": {"todos": step["todos"]}}]}})
         emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-" + sid, "is_error": False, "content": "Todos updated"}]}})
@@ -406,10 +442,12 @@ struct Fx {
     slack: SocketAddr,
     keystore: Arc<InMemoryKeyStore>,
     outbox: Arc<Outbox>,
+    process: Option<(Child, u16)>,
 }
 
 impl Drop for Fx {
     fn drop(&mut self) {
+        self.kill_process();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -439,6 +477,7 @@ impl Fx {
             slack,
             keystore: Arc::new(InMemoryKeyStore::new()),
             outbox,
+            process: None,
         };
         fx.boot().await;
         fx
@@ -509,7 +548,71 @@ impl Fx {
         self.boot().await;
     }
 
+    fn kill_process(&mut self) {
+        if let Some((mut process, _)) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+
+    async fn restart_as_process(&mut self) {
+        self.server.take().expect("running").shutdown().await;
+        let token = self.root.join("token");
+        fs::write(&token, TEST_TOKEN).expect("token");
+        fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("token mode");
+        let mut process = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ))
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
+        )
+        .env("HOME", self.root.join("home"))
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_TEST_PROVIDER_BIN", self.root.join("bin/claude"))
+        .env("AFDESK_VAULT_KEY", "0123456789abcdef".repeat(4))
+        .env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .args(["--host", "127.0.0.1", "--port", "0", "--token-file"])
+        .arg(&token)
+        .arg("--lock-home")
+        .arg(self.root.join("lock"))
+        .arg("--data-dir")
+        .arg(self.root.join("data"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("server process");
+        let mut ready = String::new();
+        BufReader::new(process.stdout.take().expect("stdout"))
+            .read_line(&mut ready)
+            .expect("ready line");
+        let ready: Value = serde_json::from_str(ready.trim()).expect("ready json");
+        let port = ready["port"].as_u64().expect("port") as u16;
+        self.process = Some((process, port));
+    }
+
+    fn pid(&self, teammate: &str, role: &str) -> u32 {
+        fs::read_to_string(self.root.join(format!("logs/pid-{teammate}-{role}")))
+            .expect("pid file")
+            .parse()
+            .expect("pid")
+    }
+
+    fn signals(&self, teammate: &str, role: &str) -> String {
+        fs::read_to_string(self.root.join(format!("logs/signal-{teammate}-{role}")))
+            .unwrap_or_default()
+    }
+
     fn port(&self) -> u16 {
+        if let Some((_, port)) = &self.process {
+            return *port;
+        }
         self.server.as_ref().expect("running").port()
     }
 
@@ -2792,6 +2895,288 @@ async fn putting_away_a_work_session_or_its_project_can_stop_its_tasks() {
         (StatusCode::CONFLICT, "project_archived"),
     )
     .await;
+}
+
+fn is_running(pid: u32) -> bool {
+    let listed = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let stat = String::from_utf8_lossy(&listed.stdout).trim().to_string();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+fn end_by_hand(pid: u32) {
+    let ended = Command::new("/bin/kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(ended.success());
+}
+
+fn left_pids(reply: &Value) -> Vec<u32> {
+    reply["leftProcesses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|process| process["pid"].as_u64().expect("pid") as u32)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_conversation_without_tasks_is_put_away_only_after_its_whole_team_ended() {
+    let mut fx = Fx::start("whole-team").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    fx.rule(
+        "개발 서버 켜 줘",
+        json!([{ "teammate": "dev", "roles": ["member"] }]),
+    );
+    fx.say(&desk.pm, "개발 서버 켜 줘").await;
+    fx.turn("개발 서버 켜 줘").await;
+    let dev = fx.pid("dev", "member");
+
+    fx.rule(
+        "팀으로 해 줘",
+        json!([
+            { "teammate": "team", "roles": ["member", "loose"] },
+            { "hold": "team" }
+        ]),
+    );
+    fx.say(&desk.pm, "팀으로 해 줘").await;
+    fx.held("team").await;
+    let (member, loose) = (fx.pid("team", "member"), fx.pid("team", "loose"));
+
+    let conversation = format!("/api/sessions/{}", desk.pm);
+    let interrupt = format!("{conversation}/interrupt");
+    let archive = format!("{conversation}/archive");
+    let fresh = format!(
+        "/api/orchestration/projects/{}/pm/start-fresh",
+        desk.project_id
+    );
+    let stop = Some(json!({ "workTasks": "stop" }));
+    let check = Some(json!({ "checkOnly": true }));
+    let running = fx.ok(Method::POST, &interrupt, check.clone()).await;
+    assert_eq!(running["stopping"], false, "{running}");
+    assert!(is_running(member) && is_running(loose));
+
+    for path in [&archive, &fresh] {
+        let refused = fx
+            .refused(
+                Method::POST,
+                path,
+                stop.clone(),
+                (StatusCode::CONFLICT, "work_tasks_not_stopped"),
+            )
+            .await;
+        assert_eq!(refused["openCount"], 0, "{refused}");
+        assert_eq!(refused["openConversations"], json!([desk.pm]), "{refused}");
+        assert_eq!(left_pids(&refused), [loose], "{refused}");
+        let message = refused["error"]["message"].as_str().expect("message");
+        assert!(message.contains(&format!("kill -9 {loose}")), "{message}");
+    }
+    assert!(!is_running(member), "the proven teammate was left running");
+    assert!(is_running(loose) && is_running(dev));
+    assert_eq!(fx.signals("team", "loose"), "");
+
+    let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    for (path, body) in [(&archive, stop.clone()), (&interrupt, check.clone())] {
+        let (status, denied) = fx.call_as(&stranger, Method::POST, path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {denied}");
+        assert!(denied.get("leftProcesses").is_none(), "{path}: {denied}");
+    }
+
+    for restarted in [false, true] {
+        if restarted {
+            fx.restart().await;
+        }
+        let shown = fx.ok(Method::GET, &conversation, None).await;
+        assert!(shown["session"]["archivedAt"].is_null(), "{shown}");
+        assert_eq!(shown["session"]["stopping"], true, "{shown}");
+        assert_eq!(left_pids(&shown["session"]), [loose], "{shown}");
+        for body in [check.clone(), Some(json!({}))] {
+            let left = fx.ok(Method::POST, &interrupt, body).await;
+            assert_eq!(left["stopping"], true, "{left}");
+            assert_eq!(left_pids(&left), [loose], "{left}");
+        }
+        let blocked = fx
+            .refused(
+                Method::POST,
+                &format!("{conversation}/messages"),
+                Some(json!({ "text": "이어서 해 줘" })),
+                (StatusCode::CONFLICT, "previous_cli_unverified"),
+            )
+            .await;
+        let message = blocked["error"]["message"].as_str().expect("message");
+        assert!(message.contains(&format!("kill {loose}")), "{message}");
+    }
+    assert!(is_running(loose));
+    assert_eq!(fx.signals("team", "loose"), "");
+
+    end_by_hand(loose);
+    let clear = fx.ok(Method::POST, &interrupt, check).await;
+    assert_eq!(clear["stopping"], false, "{clear}");
+    assert!(clear.get("leftProcesses").is_none(), "{clear}");
+    fx.ok(Method::POST, &archive, stop).await;
+    let shown = fx.ok(Method::GET, &conversation, None).await;
+    assert!(shown["session"]["archivedAt"].is_string(), "{shown}");
+    assert!(is_running(dev));
+    assert_eq!(fx.signals("dev", "member"), "");
+    end_by_hand(dev);
+}
+
+#[tokio::test]
+async fn checking_again_sends_no_signal_even_to_a_proven_teammate() {
+    let mut fx = Fx::start("check-only").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.restart_as_process().await;
+    fx.rule(
+        "팀으로 해 줘",
+        json!([
+            { "emit": [{ "type": "assistant", "message": { "id": "m", "content": [
+                { "type": "tool_use", "id": "t", "name": "Bash", "input": { "command": "team" } }
+            ] } }] },
+            { "teammate": "team", "roles": ["member"] },
+            { "hold": "team" }
+        ]),
+    );
+    fx.say(&desk.pm, "팀으로 해 줘").await;
+    fx.held("team").await;
+    let member = fx.pid("team", "member");
+    let data = fx.root.join("data");
+    let family = || {
+        let conn = af_desk_db::rusqlite::Connection::open(data.join("agentflow.db")).expect("db");
+        conn.query_row("SELECT family FROM session_cli_processes", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap_or_default()
+    };
+    let listed = tokio::time::timeout(TIMEOUT, async {
+        while !family().contains(&member.to_string()) {
+            tokio::time::sleep(POLL).await;
+        }
+    });
+    listed.await.expect("the running teammate was never listed");
+    fx.kill_process();
+    {
+        let conn = af_desk_db::rusqlite::Connection::open(data.join("agentflow.db")).expect("db");
+        conn.execute(
+            "UPDATE turns SET status = 'interrupted' WHERE status = 'running'",
+            [],
+        )
+        .expect("cut turn");
+        conn.execute(
+            "UPDATE session_cli_processes SET unverified_at = '2027-01-01T00:00:00.000Z'",
+            [],
+        )
+        .expect("unverified");
+    }
+    assert!(is_running(member));
+    let db = DeskDb::open(
+        &data.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .map(Arc::new)
+    .expect("open db");
+    let looked = af_desk_server::session_cli_process::check_stop(&db, &desk.pm)
+        .await
+        .expect("check");
+    assert!(looked.is_stopping(), "{looked:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(is_running(member));
+    assert_eq!(fx.signals("team", "member"), "");
+    let ended = af_desk_server::session_cli_process::finish_stop(&db, &desk.pm)
+        .await
+        .expect("stop");
+    assert!(!ended.is_stopping(), "{ended:?}");
+    assert!(!is_running(member));
+    assert_eq!(fx.signals("team", "member"), "15 ");
+}
+
+#[tokio::test]
+async fn a_server_killed_while_stopping_leaves_no_task_half_stopped() {
+    let mut fx = Fx::start("killed-stop").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let done = json!({ "completion": "human_approval" });
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice("one", "claude", done.clone()),
+                slice("two", "codex", done)
+            ]),
+        )
+        .await;
+    fx.restart_as_process().await;
+    for name in ["one", "two"] {
+        fx.rule(
+            &format!("# {name}"),
+            json!([{ "teammate": name, "roles": ["member"] }, { "hold": name }]),
+        );
+    }
+    fx.rule("기다려 줘", json!([{ "hold": "pm" }]));
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("one").await;
+    fx.held("two").await;
+    fx.say(&desk.pm, "기다려 줘").await;
+    fx.held("pm").await;
+    let members = ["one", "two"].map(|name| fx.pid(name, "member"));
+
+    let archive = format!("/api/sessions/{}/archive", desk.pm);
+    tokio::select! {
+        reply = fx.call(Method::POST, &archive, Some(json!({ "workTasks": "stop" }))) => {
+            panic!("answered before the stubborn teammate ended: {reply:?}");
+        }
+        () = async {
+            while fx.signals("one", "member").is_empty() && fx.signals("two", "member").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    fx.kill_process();
+    assert!(members.into_iter().any(is_running));
+    let (paused, stopped_turns): (i64, i64) = {
+        let conn =
+            af_desk_db::rusqlite::Connection::open(fx.root.join("data/agentflow.db")).expect("db");
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM pm_swarm_slices \
+                     WHERE stopped_at IS NOT NULL AND stop_reason = 'user'), \
+                    (SELECT COUNT(*) FROM turns WHERE stop_reason = 'user_stop')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("recorded stop")
+    };
+    assert_eq!((paused, stopped_turns), (2, 3));
+
+    let turns = fx.turns().len();
+    fx.boot().await;
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "paused", Some("user")),
+            ("two", "paused", Some("user")),
+        ],
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        while members.into_iter().any(is_running) {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let rows = fx.db().list_session_cli_processes(None).expect("rows");
+        panic!("teammates {members:?} were left after the restart: {rows:#?}")
+    });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(fx.turns().len(), turns, "{:#?}", fx.turns());
+    fx.ok(Method::POST, &archive, Some(json!({ "workTasks": "stop" })))
+        .await;
 }
 
 #[tokio::test]

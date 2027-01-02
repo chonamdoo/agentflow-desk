@@ -1353,6 +1353,19 @@ fn mark_paused(conn: &Connection, task_id: &str, at: &str, reason: &str) -> Resu
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedRunStop {
+    pub task_id: String,
+    stopped_at: String,
+    was: (Option<String>, Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedPmStop {
+    pub parent_turns: Vec<String>,
+    pub runs: Vec<RecordedRunStop>,
+}
+
 pub fn clear_auto_pause_for_session_on_conn(
     conn: &Connection,
     session_id: &str,
@@ -2798,6 +2811,23 @@ impl SessionsDb<'_> {
         })
     }
 
+    pub fn list_open_pm_conversations(&self, project_id: &str) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.id FROM sessions s \
+                 WHERE s.project_id = ?1 AND s.role = 'pm' AND s.deleted_at IS NULL \
+                   AND (EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.id \
+                                AND t.status IN ('running', 'starting')) \
+                        OR EXISTS (SELECT 1 FROM session_cli_processes p \
+                                   WHERE p.session_id = s.id)) \
+                 ORDER BY s.id",
+            )?;
+            Ok(stmt
+                .query_map([project_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     pub fn pause_pm_work_task(
         &self,
         task_id: &str,
@@ -2822,7 +2852,7 @@ impl SessionsDb<'_> {
         parents: &[String],
         task_ids: &[String],
         end_limit_resume: fn(&Connection, &str, LimitResumeReason) -> Result<(), DbError>,
-    ) -> Result<Vec<String>, DbError> {
+    ) -> Result<RecordedPmStop, DbError> {
         self.with_write_tx(|conn| {
             let now = now_iso();
             let mut stop_running = conn.prepare(
@@ -2841,12 +2871,22 @@ impl SessionsDb<'_> {
             for parent in parents {
                 parent_turns.extend(stop(parent)?);
             }
+            let mut runs = Vec::new();
             for task_id in task_ids {
                 let task = require_work_task(conn, task_id)?;
                 let waits_for_desk =
                     task.runs_in_session() || task.slice.state == SliceState::Approved;
-                if !waits_for_desk || ensure_unfinished(&task).is_err() {
+                let has_run =
+                    task.slice.state == SliceState::Submitted && task.slice.af_run_id.is_some();
+                if !(waits_for_desk || has_run) || ensure_unfinished(&task).is_err() {
                     continue;
+                }
+                if !waits_for_desk && !task.is_paused_by_user() {
+                    runs.push(RecordedRunStop {
+                        task_id: task_id.clone(),
+                        stopped_at: now.clone(),
+                        was: (task.stopped_at.clone(), task.stop_reason.clone()),
+                    });
                 }
                 if !task.is_paused_by_user() {
                     mark_paused(conn, task_id, &now, PAUSED_BY_USER)?;
@@ -2856,13 +2896,27 @@ impl SessionsDb<'_> {
                     stop(session_id)?;
                 }
             }
-            Ok(parent_turns)
+            Ok(RecordedPmStop { parent_turns, runs })
         })
     }
 
-    pub fn take_back_pm_stop(&self, turn_ids: &[String]) -> Result<(), DbError> {
+    pub fn take_back_pm_stop(&self, recorded: &RecordedPmStop) -> Result<(), DbError> {
         self.with_write_tx(|conn| {
-            for turn_id in turn_ids {
+            for run in &recorded.runs {
+                conn.execute(
+                    "UPDATE pm_swarm_slices SET stopped_at = ?2, stop_reason = ?3, updated_at = ?4 \
+                     WHERE slice_id = ?1 AND stopped_at = ?5 AND stop_reason = ?6",
+                    params![
+                        run.task_id,
+                        run.was.0,
+                        run.was.1,
+                        now_iso(),
+                        run.stopped_at,
+                        PAUSED_BY_USER
+                    ],
+                )?;
+            }
+            for turn_id in &recorded.parent_turns {
                 conn.execute(
                     "UPDATE turns SET stop_reason = NULL \
                      WHERE id = ?1 AND stop_reason = ?2 AND status IN ('running', 'starting')",

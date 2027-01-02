@@ -119,6 +119,7 @@ pub use live_tool_calls::{redact_tool_record_text, redact_tool_record_value};
 pub use running_usage::stage_of_error;
 use running_usage::{AttemptSinks, RunningUsage, RunningUsageCfg, move_running_usage};
 const DEFAULT_CANCEL_TIMEOUT_MS: u64 = 600;
+const STOP_CONFIRM_MARGIN: Duration = Duration::from_secs(2);
 const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
@@ -3350,6 +3351,26 @@ async fn drain_next_queued_turn_once(
 
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
+    stop_active_turn(state, session_id).is_some()
+}
+
+pub struct CancelledTurn {
+    cli_settled_rx: Option<oneshot::Receiver<()>>,
+}
+
+impl CancelledTurn {
+    pub async fn cli_settled(self) -> bool {
+        let Some(settled) = self.cli_settled_rx else {
+            return true;
+        };
+        let limit = cancel_timeout_duration()
+            + crate::cli_turn_types::pgid_reap_grace_duration() * 3
+            + STOP_CONFIRM_MARGIN;
+        tokio::time::timeout(limit, settled).await.is_ok()
+    }
+}
+
+pub fn stop_active_turn(state: &SessionRuntimeState, session_id: &str) -> Option<CancelledTurn> {
     let (handle, pm_close) = {
         let mut guard = state
             .active_turns
@@ -3361,15 +3382,15 @@ pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool
             .and_then(|h| state.take_pm_turn_close_flag(session_id, &h.turn_id));
         (handle, pm_close)
     };
-    let Some(handle) = handle else {
-        return false;
-    };
+    let handle = handle?;
     if let Some(flag) = pm_close {
         flag.store(true, std::sync::atomic::Ordering::Release);
     }
     state.unregister_active_account_turn(session_id);
     let _ = handle.cancel_tx.send(());
-    true
+    Some(CancelledTurn {
+        cli_settled_rx: handle.cli_settled_rx,
+    })
 }
 
 pub fn cancel_non_af_active_turns_on_estop(
@@ -9606,7 +9627,10 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
     });
 }
 
+type CliSettledSignal = Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>;
+
 struct GatedSessionAttemptCtx<'a> {
+    cli_settled: &'a CliSettledSignal,
     db: &'a Arc<DeskDb>,
     state: &'a SessionRuntimeState,
     realtime: &'a Arc<Batch4State>,
@@ -9767,17 +9791,13 @@ async fn run_gated_session_turn_attempt(
             active.revoke_product_catalog();
         }
     };
-    if !crate::session_cli_process::ensure_session_cli_clear_before_turn(
-        ctx.db,
-        ctx.session_id,
-        ctx.turn_id,
-    )
-    .await
+    if let Some(message) =
+        crate::session_cli_process::block_before_turn(ctx.db, ctx.session_id, ctx.turn_id).await
     {
         revoke_skill_mcp();
         return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
             af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
-            af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+            message,
         ))));
     }
     crate::cut_turn_usage::recover_cut_turns(ctx.db, Some(ctx.session_id)).await;
@@ -9995,6 +10015,11 @@ async fn run_gated_session_turn_attempt(
             todo_plan_config,
             team_records,
             team_usage: Arc::clone(&team_usage),
+            family: crate::session_cli_process::FamilyWatch::new(
+                ctx.db,
+                ctx.session_id,
+                ctx.turn_id,
+            ),
         });
     let expected_session_identity = match transport {
         TurnTransport::AcpSession { plan, .. } => {
@@ -10027,6 +10052,7 @@ async fn run_gated_session_turn_attempt(
         ctx.turn_id.to_string(),
     );
     let cancel_answer_sink = cli_tracker.shared_answer_sink();
+    let stopped_cli = cli_tracker.clone();
     let running_usage = RunningUsage::start(RunningUsageCfg {
         db: Arc::clone(ctx.db),
         realtime: Arc::clone(ctx.realtime),
@@ -10086,6 +10112,7 @@ async fn run_gated_session_turn_attempt(
             biased;
             _ = cancel_rx => {
                 revoke_skill_mcp();
+                stopped_cli.begin_stop().await;
                 if let Some(tx) = acp_cancel_tx.take() {
                     let _ = tx.send(());
                 }
@@ -10113,6 +10140,15 @@ async fn run_gated_session_turn_attempt(
             }
         }
     };
+    if matches!(outcome, GatedSessionAttemptOutcome::Cancelled) {
+        crate::session_cli_process::end_cut_turn(ctx.db, ctx.session_id, ctx.turn_id).await;
+        let settled = ctx
+            .cli_settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(settled);
+    }
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, &handled, LIVE_PROGRESS_DRAIN_TIMEOUT)
             .await;
@@ -11726,6 +11762,7 @@ struct LiveProgressConsumerCfg {
     todo_plan_config: Option<LiveTodoPlanConfig>,
     team_records: Option<FollowedTeam>,
     team_usage: TeamUsageSink,
+    family: crate::session_cli_process::FamilyWatch,
 }
 
 fn spawn_live_progress_consumer(
@@ -11746,6 +11783,7 @@ fn spawn_live_progress_consumer(
         todo_plan_config,
         team_records,
         team_usage,
+        family,
     } = cfg;
     let count_team_usage = move |event: &NormalizedProgressEvent| {
         team_usage
@@ -11803,6 +11841,14 @@ fn spawn_live_progress_consumer(
                     None => Ok(rx.recv().await),
                 },
             };
+            if matches!(
+                next,
+                Ok(Some(
+                    NormalizedProgressEvent::ToolCall(_) | NormalizedProgressEvent::Subagent { .. }
+                ))
+            ) {
+                family.nudge();
+            }
             match next {
                 Ok(Some(NormalizedProgressEvent::ToolCall(call))) => {
                     let (calls, other) = queued_tool_calls(*call, &mut rx);
@@ -12137,6 +12183,7 @@ pub fn spawn_session_turn_with_provenance(
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
+    let (cli_settled_tx, cli_settled_rx) = oneshot::channel::<()>();
     {
         let mut guard = params
             .state
@@ -12166,6 +12213,7 @@ pub fn spawn_session_turn_with_provenance(
                 turn_id: params.turn_id.clone(),
                 cancel_tx,
                 done_rx: Some(done_rx),
+                cli_settled_rx: Some(cli_settled_rx),
                 af_bound: params.session.is_af_bound(),
             },
         );
@@ -12235,6 +12283,7 @@ pub fn spawn_session_turn_with_provenance(
 
     tokio::spawn(async move {
         let _done_tx = done_tx;
+        let cli_settled: CliSettledSignal = Arc::new(std::sync::Mutex::new(Some(cli_settled_tx)));
         let SpawnTurnParams {
             db,
             state,
@@ -12275,12 +12324,9 @@ pub fn spawn_session_turn_with_provenance(
                 slot_guard.leave_to_next_turn();
                 return;
             }
-            if !crate::session_cli_process::ensure_session_cli_clear_before_turn(
-                &db,
-                &session.id,
-                &turn_id,
-            )
-            .await
+            if crate::session_cli_process::block_before_turn(&db, &session.id, &turn_id)
+                .await
+                .is_some()
             {
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     spawn_cli_clear_drain_waiter(&db, &state, &realtime, &data_dir, &session.id);
@@ -12370,12 +12416,8 @@ pub fn spawn_session_turn_with_provenance(
             .map(|pg| pg.hold_for_active_turn_with_settings("session-turn", &data_dir));
 
         if !is_queued_recovery
-            && !crate::session_cli_process::ensure_session_cli_clear_before_turn(
-                &db,
-                &session.id,
-                &turn_id,
-            )
-            .await
+            && let Some(message) =
+                crate::session_cli_process::block_before_turn(&db, &session.id, &turn_id).await
         {
             let session_lock = state.session_lock(&session.id);
             let _session_guard = session_lock.lock().await;
@@ -12385,7 +12427,7 @@ pub fn spawn_session_turn_with_provenance(
                     &realtime,
                     &turn,
                     af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
-                    af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+                    &message,
                     None,
                     None,
                 )
@@ -14338,6 +14380,7 @@ pub fn spawn_session_turn_with_provenance(
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
         let first_prefix_sha256 = prefix_sha256.clone();
         let attempt_ctx = GatedSessionAttemptCtx {
+            cli_settled: &cli_settled,
             db: &db,
             state: &state,
             realtime: &realtime,
@@ -30448,6 +30491,7 @@ sys.stdout.flush()
                     turn_id: t1_id.clone(),
                     cancel_tx,
                     done_rx: None,
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );

@@ -1,4 +1,5 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
 
 use crate::SessionsDb;
 use af_desk_db_core::DbError;
@@ -6,6 +7,81 @@ use af_desk_db_core::{now_iso, with_write_tx};
 
 pub const PREVIOUS_CLI_UNVERIFIED_CODE: &str = "previous_cli_unverified";
 pub const PREVIOUS_CLI_UNVERIFIED_MESSAGE: &str = "Nara가 이전에 띄운 CLI가 아직 살아 있는지 확인하지 못해 새 턴을 막았습니다. 이전 CLI가 끝난 뒤 다시 시도해 주세요.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FamilyTie {
+    Cli,
+    Descendant,
+    SameGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliFamilyProcess {
+    pub pid: u32,
+    pub pgid: u32,
+    pub start_time: String,
+    pub name: String,
+    pub tie: FamilyTie,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeftProcess {
+    pub pid: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessGuide {
+    BlockedTurn,
+    StopLeft,
+}
+
+pub fn left_processes(rows: &[SessionCliProcessRecord]) -> Vec<LeftProcess> {
+    let mut left: Vec<LeftProcess> = Vec::new();
+    for row in rows {
+        let mut add = |pid: i64, name: &str| {
+            if !left.iter().any(|known| known.pid == pid) {
+                left.push(LeftProcess {
+                    pid,
+                    name: name.to_string(),
+                });
+            }
+        };
+        if row.family.is_empty() {
+            add(row.cli_pid, "cli");
+        }
+        for process in &row.family {
+            add(i64::from(process.pid), &process.name);
+        }
+    }
+    left
+}
+
+pub fn left_process_guide(kind: ProcessGuide, left: &[LeftProcess]) -> String {
+    let opening = match kind {
+        ProcessGuide::BlockedTurn => PREVIOUS_CLI_UNVERIFIED_MESSAGE,
+        ProcessGuide::StopLeft => "아직 끝나지 않은 프로세스가 있어 멈췄다고 확인하지 못했습니다.",
+    };
+    if left.is_empty() {
+        return opening.to_string();
+    }
+    let shown = left
+        .iter()
+        .map(|process| format!("PID {}({})", process.pid, process.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pids = left
+        .iter()
+        .map(|process| process.pid.to_string())
+        .collect::<Vec<_>>();
+    format!(
+        "{opening} 남은 프로세스: {shown}. 터미널에서 `ps -p {}`로 같은 프로그램인지 본 뒤 `kill {spaced}`로 끝내 주세요. 그래도 남으면 `kill -9 {spaced}`를 실행하고 다시 확인해 주세요.",
+        pids.join(","),
+        spaced = pids.join(" "),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCliProcessRecord {
@@ -16,6 +92,7 @@ pub struct SessionCliProcessRecord {
     pub cli_start_time: Option<String>,
     pub cli_boot_id: Option<String>,
     pub unverified_at: Option<String>,
+    pub family: Vec<CliFamilyProcess>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,26 +105,42 @@ pub struct RecordSessionCliProcessInput<'a> {
     pub cli_boot_id: Option<&'a str>,
 }
 
+const ROW_COLUMNS: &str = "p.session_id, p.turn_id, p.cli_pid, p.cli_pgid, p.cli_start_time, \
+                           p.cli_boot_id, p.unverified_at, p.family";
+
+fn blocked_by(rows: &[SessionCliProcessRecord]) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    Err(DbError::Conflict {
+        code: PREVIOUS_CLI_UNVERIFIED_CODE,
+        message: left_process_guide(ProcessGuide::BlockedTurn, &left_processes(rows)),
+    })
+}
+
+fn select_rows(
+    conn: &Connection,
+    condition: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<SessionCliProcessRecord>, DbError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ROW_COLUMNS} FROM session_cli_processes p WHERE {condition} \
+         ORDER BY p.created_at ASC, p.session_id ASC, p.turn_id ASC"
+    ))?;
+    Ok(stmt
+        .query_map(args, map_row)?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 pub fn ensure_no_unverified_cli_process_on_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<(), DbError> {
-    let blocked: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM session_cli_processes \
-             WHERE session_id = ?1 AND unverified_at IS NOT NULL \
-             LIMIT 1",
-            [session_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if blocked.is_some() {
-        return Err(DbError::Conflict {
-            code: PREVIOUS_CLI_UNVERIFIED_CODE,
-            message: PREVIOUS_CLI_UNVERIFIED_MESSAGE.to_string(),
-        });
-    }
-    Ok(())
+    blocked_by(&select_rows(
+        conn,
+        "p.session_id = ?1 AND p.unverified_at IS NOT NULL",
+        [session_id],
+    )?)
 }
 
 pub fn ensure_no_unverified_cli_process_for_prefix_on_conn(
@@ -62,23 +155,11 @@ pub fn ensure_no_unverified_cli_process_for_prefix_on_conn(
         });
     }
     let prefix = format!("{turn_id_prefix}:");
-    let blocked: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM session_cli_processes \
-             WHERE session_id = ?1 \
-               AND substr(turn_id, 1, length(?2)) = ?2 \
-             LIMIT 1",
-            params![session_id, prefix],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if blocked.is_some() {
-        return Err(DbError::Conflict {
-            code: PREVIOUS_CLI_UNVERIFIED_CODE,
-            message: PREVIOUS_CLI_UNVERIFIED_MESSAGE.to_string(),
-        });
-    }
-    Ok(())
+    blocked_by(&select_rows(
+        conn,
+        "p.session_id = ?1 AND substr(p.turn_id, 1, length(?2)) = ?2",
+        params![session_id, prefix],
+    )?)
 }
 
 fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionCliProcessRecord> {
@@ -90,6 +171,9 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionCliProcessRecord>
         cli_start_time: row.get(4)?,
         cli_boot_id: row.get(5)?,
         unverified_at: row.get(6)?,
+        family: serde_json::from_str(&row.get::<_, String>(7)?).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err))
+        })?,
     })
 }
 
@@ -117,6 +201,7 @@ impl SessionsDb<'_> {
                        cli_start_time = excluded.cli_start_time, \
                        cli_boot_id = excluded.cli_boot_id, \
                        unverified_at = NULL, \
+                       family = '[]', \
                        updated_at = excluded.updated_at \
                      WHERE session_cli_processes.unverified_at IS NULL",
                     params![sid, tid, pid, pgid, start_time, boot_id, now],
@@ -159,14 +244,37 @@ impl SessionsDb<'_> {
         })
     }
 
-    pub fn is_session_stopping(&self, session_id: &str) -> Result<bool, DbError> {
-        self.with_conn(
-            |conn| match ensure_no_unverified_cli_process_on_conn(conn, session_id) {
-                Ok(()) => Ok(false),
-                Err(DbError::Conflict { .. }) => Ok(true),
-                Err(err) => Err(err),
-            },
-        )
+    pub fn list_stopping_cli_processes(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionCliProcessRecord>, DbError> {
+        self.with_conn(|conn| {
+            select_rows(
+                conn,
+                "p.session_id = ?1 AND (p.unverified_at IS NOT NULL OR EXISTS \
+                 (SELECT 1 FROM turns t WHERE t.id = p.turn_id \
+                  AND t.status IN ('interrupted', 'failed', 'completed')))",
+                [session_id],
+            )
+        })
+    }
+
+    pub fn save_session_cli_family(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        cli_pid: i64,
+        family: &[CliFamilyProcess],
+    ) -> Result<(), DbError> {
+        let family = serde_json::to_string(family)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE session_cli_processes SET family = ?4, updated_at = ?5 \
+                 WHERE session_id = ?1 AND turn_id = ?2 AND cli_pid = ?3 AND family <> ?4",
+                params![session_id, turn_id, cli_pid, family, now_iso()],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn mark_session_cli_process_unverified(
@@ -196,32 +304,9 @@ impl SessionsDb<'_> {
         &self,
         session_id: Option<&str>,
     ) -> Result<Vec<SessionCliProcessRecord>, DbError> {
-        let sid = session_id.map(ToString::to_string);
-        self.with_conn(|conn| {
-            if let Some(sid) = sid {
-                let mut stmt = conn.prepare(
-                    "SELECT session_id, turn_id, cli_pid, cli_pgid, cli_start_time, cli_boot_id, \
-                            unverified_at \
-                     FROM session_cli_processes \
-                     WHERE session_id = ?1 \
-                     ORDER BY created_at ASC, turn_id ASC",
-                )?;
-                let rows = stmt
-                    .query_map([sid], map_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT session_id, turn_id, cli_pid, cli_pgid, cli_start_time, cli_boot_id, \
-                            unverified_at \
-                     FROM session_cli_processes \
-                     ORDER BY created_at ASC, session_id ASC, turn_id ASC",
-                )?;
-                let rows = stmt
-                    .query_map([], map_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            }
+        self.with_conn(|conn| match session_id {
+            Some(sid) => select_rows(conn, "p.session_id = ?1", [sid]),
+            None => select_rows(conn, "1 = 1", []),
         })
     }
 }

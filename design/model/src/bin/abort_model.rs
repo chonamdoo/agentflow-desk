@@ -8,6 +8,8 @@ mod encrypted_remote;
 mod grok_acp_cancel;
 #[path = "abort_model/session_stop.rs"]
 mod session_stop;
+#[path = "abort_model/stop_check.rs"]
+mod stop_check;
 #[path = "abort_model/subagent.rs"]
 mod subagent;
 #[path = "abort_model/team_stop.rs"]
@@ -4438,6 +4440,8 @@ fn main() -> ExitCode {
     allok &= session_stop::check(tr);
     println!();
     allok &= team_stop::check(tr);
+    println!();
+    allok &= stop_check::check(tr);
     println!();
     println!(
         "결과: {}",

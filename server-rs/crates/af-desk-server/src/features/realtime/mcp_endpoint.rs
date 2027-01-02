@@ -3760,6 +3760,7 @@ mod tests {
                         .to_string(),
                     cancel_tx: parent_cancel_tx,
                     done_rx: None,
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );
@@ -4136,6 +4137,7 @@ mod tests {
                     turn_id: rec_busy["turnId"].as_str().expect("turn id").to_string(),
                     cancel_tx: rec_cancel_tx,
                     done_rx: None,
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );

@@ -5283,6 +5283,12 @@ impl DeskDb {
                     let interrupt_error_json = interrupt_error
                         .as_ref()
                         .and_then(|v| serde_json::to_string(v).ok());
+                    let was_stopped_by_owner: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
+                         AND status IN ('running', 'starting') AND stop_reason = ?2)",
+                        params![sid, TURN_STOP_REASON_USER_STOP],
+                        |r| r.get(0),
+                    )?;
                     let last_open_turn: Option<(String, String)> = tx
                         .query_row(
                             "SELECT id, thread_id FROM turns \
@@ -5295,7 +5301,7 @@ impl DeskDb {
                         .optional()?;
                     let stop_reason = if origin == TurnOrigin::Host && interrupt_reason.is_some() {
                         TURN_STOP_REASON_POLICY_STOP
-                    } else if origin == TurnOrigin::Owner {
+                    } else if origin == TurnOrigin::Owner || was_stopped_by_owner {
                         TURN_STOP_REASON_USER_STOP
                     } else {
                         TURN_STOP_REASON_SYSTEM_INTERRUPTED
