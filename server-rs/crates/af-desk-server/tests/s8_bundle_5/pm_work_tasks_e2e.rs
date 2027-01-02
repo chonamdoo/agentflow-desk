@@ -2976,6 +2976,8 @@ async fn a_conversation_without_tasks_is_put_away_only_after_its_whole_team_ende
         assert_eq!(refused["openConversations"], 1, "{refused}");
         assert_eq!(left_pids(&refused), [loose], "{refused}");
         let message = refused["error"]["message"].as_str().expect("message");
+        let guide = refused["howToEnd"].as_str().expect("guide");
+        assert!(message.ends_with(guide), "{refused}");
         assert!(message.contains(&format!("kill -9 {loose}")), "{message}");
         assert!(
             message.starts_with("The conversation could not be stopped"),
@@ -3016,6 +3018,8 @@ async fn a_conversation_without_tasks_is_put_away_only_after_its_whole_team_ende
             let left = fx.ok(Method::POST, &interrupt, body).await;
             assert_eq!(left["stopping"], true, "{left}");
             assert_eq!(left_pids(&left), [loose], "{left}");
+            let guide = left["howToEnd"].as_str().expect("guide");
+            assert!(guide.contains(&format!("kill -9 {loose}")), "{left}");
         }
         let blocked = fx
             .refused(
