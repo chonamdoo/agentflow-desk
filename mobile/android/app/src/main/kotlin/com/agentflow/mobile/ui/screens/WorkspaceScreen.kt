@@ -64,6 +64,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
@@ -72,8 +73,10 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowSegmentedTabs
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -184,6 +187,9 @@ internal fun WorkspaceScreen(
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pendingQaCount: Int = 0,
     onOpenQaList: (() -> Unit)? = null,
+    openAddProjectPending: Boolean = false,
+    onConsumeOpenAddProject: () -> Unit = {},
+    onStartWithoutProject: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
@@ -246,6 +252,14 @@ internal fun WorkspaceScreen(
         form = next
         error = null
         emptyConflict = null
+    }
+    LaunchedEffect(openAddProjectPending) {
+        if (openAddProjectPending) {
+            onConsumeOpenAddProject()
+            if (writable && !busy) {
+                show(ProjectForm.ADD)
+            }
+        }
     }
     fun createEmptyProject(name: String, projectMode: ProjectMode? = null) {
         val createWithMode = onCreateEmptyProjectWithMode
@@ -573,18 +587,18 @@ internal fun WorkspaceScreen(
                     ) {
                         item {
                             if (snapshot.projects.isEmpty()) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s4u),
-                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                                ) {
-                                    Text("등록된 프로젝트가 없습니다", color = tokens.fg3)
-                                    if (writable && !busy) {
-                                        TextButton(onClick = { show(ProjectForm.ADD) }) {
-                                            Text("프로젝트 추가")
-                                        }
-                                    }
+                                if (!splitProjects) {
+                                    FirstProjectEmptyGuide(
+                                        writable = writable,
+                                        busy = busy,
+                                        online = online,
+                                        authExpired = authExpired,
+                                        onAddProject = { show(ProjectForm.ADD) },
+                                        onStartWithoutProject = onStartWithoutProject,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s6u),
+                                    )
                                 }
                             } else {
                                 NaraNote(
@@ -615,14 +629,6 @@ internal fun WorkspaceScreen(
                             trailing = waitingCount.takeIf { it > 0 }?.toString(),
                             trailingIsWaitingCount = waitingCount > 0,
                             selected = selected == p.projectId,
-                            leading = {
-                                Icon(
-                                    imageVector = DsIcons.Folder,
-                                    contentDescription = null,
-                                    tint = tokens.fg3,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            },
                             modifier = Modifier.testTag("project-${p.projectId}"),
                             onClick = {
                                 open(p.projectId)
@@ -939,6 +945,24 @@ internal fun WorkspaceScreen(
                         }
                     }
                 }
+            } else if (splitProjects && snapshot.projects.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(tokens.bg)
+                        .padding(horizontal = AgentFlowSpacing.s6u),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    FirstProjectEmptyGuide(
+                        writable = writable,
+                        busy = busy,
+                        online = online,
+                        authExpired = authExpired,
+                        onAddProject = { show(ProjectForm.ADD) },
+                        onStartWithoutProject = onStartWithoutProject,
+                    )
+                }
             }
         }
     }
@@ -1003,6 +1027,56 @@ internal fun WorkspaceScreen(
                 },
                 busyEmptyProject = busyEmptyProject,
             )
+        }
+    }
+}
+
+@Composable
+private fun FirstProjectEmptyGuide(
+    writable: Boolean,
+    busy: Boolean,
+    online: Boolean,
+    authExpired: Boolean,
+    onAddProject: () -> Unit,
+    onStartWithoutProject: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    Column(
+        modifier = modifier.testTag("first-project-empty-guide"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+    ) {
+        Text(
+            text = "첫 프로젝트를 추가하세요",
+            style = MaterialTheme.typography.titleMedium,
+            color = tokens.fg,
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            text = when {
+                authExpired -> "연결을 다시 확인하면 첫 프로젝트를 추가할 수 있어요."
+                !online -> "컴퓨터가 연결되면 첫 프로젝트를 추가할 수 있어요."
+                !writable -> "보기만 권한에서는 프로젝트를 추가할 수 없어요."
+                else -> "프로젝트마다 대화와 작업이 따로 모여요."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg3,
+            textAlign = TextAlign.Center,
+        )
+        if (writable && !busy) {
+            PrimaryActionButton(
+                label = "프로젝트 추가",
+                onClick = onAddProject,
+                modifier = Modifier.testTag("first-project-add-btn"),
+            )
+            if (onStartWithoutProject != null) {
+                SecondaryActionButton(
+                    label = "프로젝트 없이 시작",
+                    onClick = onStartWithoutProject,
+                    modifier = Modifier.testTag("first-project-new-chat-btn"),
+                )
+            }
         }
     }
 }

@@ -964,6 +964,7 @@ fun AgentFlowAppShell(
     ) {
         rememberSaveable { mutableStateOf<String?>(null) }
     }
+    val pendingOpenAddProject = remember { mutableStateOf(false) }
     val directoryHost = activeHost?.takeIf {
         allowEdit &&
             !homeState.authExpired &&
@@ -1313,6 +1314,13 @@ fun AgentFlowAppShell(
                     onCloseDrawer = onCloseDrawer,
                     onNewChat = {
                         push(AppDestination.Projects(ProjectStart.NEW_CHAT))
+                    },
+                    onAddProject = {
+                        projectTabSelection.value = null
+                        if (allowEdit && !homeState.isHostOffline && !homeState.authExpired) {
+                            pendingOpenAddProject.value = true
+                        }
+                        selectTab(TopLevelTab.PROJECTS)
                     },
                     onToggleSessionPin = toggleSessionPin,
                     pinEnabled = pinAllowed,
@@ -1874,6 +1882,12 @@ fun AgentFlowAppShell(
                             onOpenQaList = {
                                 qaViewModel.loadRequests()
                                 push(AppDestination.QaList)
+                            },
+                            openAddProjectPending = pendingOpenAddProject.value,
+                            onConsumeOpenAddProject = { pendingOpenAddProject.value = false },
+                            onStartWithoutProject = {
+                                briefingViewModel.selectProjectTarget(null)
+                                selectTab(TopLevelTab.HOME)
                             },
                         )
                     }

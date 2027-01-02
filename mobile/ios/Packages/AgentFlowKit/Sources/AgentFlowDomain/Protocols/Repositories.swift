@@ -118,10 +118,15 @@ public struct SessionAccessDeniedError: Error, LocalizedError, Sendable, Equatab
 
 public protocol ComposerModelRepository: Sendable {
     func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel]
+    func fetchComposerModelCatalog(for target: ComposerModelTarget) async throws -> ComposerModelCatalog
     func fetchModelPreferences() async throws -> ModelPreferences
 }
 
 public extension ComposerModelRepository {
+    func fetchComposerModelCatalog(for target: ComposerModelTarget) async throws -> ComposerModelCatalog {
+        ComposerModelCatalog(models: try await fetchComposerModels(for: target), omitted: nil)
+    }
+
     func fetchModelPreferences() async throws -> ModelPreferences {
         .empty
     }

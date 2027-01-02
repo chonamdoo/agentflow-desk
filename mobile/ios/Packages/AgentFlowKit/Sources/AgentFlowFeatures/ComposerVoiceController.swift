@@ -37,6 +37,12 @@ struct VoiceFirstUse {
     }
 }
 
+public enum VoiceSpeechServiceStatus: Equatable, Sendable {
+    case available
+    case unavailable
+    case unverified
+}
+
 public enum VoiceProcessingLocationNotice {
     static func alert(for locale: Locale) -> NaraAlertModel {
         let english = isEnglish(locale: locale)
@@ -54,6 +60,42 @@ public enum VoiceProcessingLocationNotice {
             return "Processing location: iOS speech recognition (on-device-only mode is not set; audio may leave this device)."
         }
         return "처리 위치: iOS 음성 인식 (기기 내 전용 미설정 · 기기 밖 전송 가능)"
+    }
+
+    public static func deviceSpeechServiceStatus() -> VoiceSpeechServiceStatus {
+        #if os(iOS)
+        if let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ko-KR")),
+           recognizer.isAvailable {
+            return .available
+        }
+        return .unavailable
+        #else
+        return .unverified
+        #endif
+    }
+
+    public static func deviceStatusNote(
+        for locale: Locale = .autoupdatingCurrent,
+        status: VoiceSpeechServiceStatus = deviceSpeechServiceStatus()
+    ) -> String {
+        if isEnglish(locale: locale) {
+            switch status {
+            case .available:
+                return "Device speech recognition service is available. Check device speech settings to confirm Korean support."
+            case .unavailable:
+                return "Speech recognition service is currently unavailable on this device. Check dictation and Korean settings on this device."
+            case .unverified:
+                return "Check speech recognition availability and Korean support in iOS device settings."
+            }
+        }
+        switch status {
+        case .available:
+            return "기기 음성 인식 서비스가 확인됐습니다. 한국어 지원 여부는 기기 음성 설정에서 확인하세요."
+        case .unavailable:
+            return "지금 이 기기에서 음성 인식 서비스를 쓸 수 없습니다. 기기 음성 설정에서 받아쓰기와 한국어 지원 여부를 확인하세요."
+        case .unverified:
+            return "음성 인식 상태와 한국어 지원 여부는 iOS 기기의 음성 설정에서 확인하세요."
+        }
     }
 
     private static func isEnglish(locale: Locale) -> Bool {

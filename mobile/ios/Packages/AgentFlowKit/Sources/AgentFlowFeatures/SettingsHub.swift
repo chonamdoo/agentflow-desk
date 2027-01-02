@@ -517,6 +517,7 @@ struct SettingsHub: View {
                 on: detail,
                 router: router,
                 images: images,
+                isOnline: isOnline,
                 onSelectPage: { next in
                     SettingsHubDetailNavigation.select(
                         next,
@@ -643,6 +644,7 @@ struct PreferenceControls: View {
     let failover: AccountFailoverStore?
     let router: AppRouter
     let images: ImagePreferences
+    var isOnline: Bool = true
     let onSelectPage: ((DeskPreference) -> Void)?
     var title: String { page.title(utilityModelAvailable: images.utilityModelAvailable) }
     @AppStorage("desk.appearance") private var appearance = "system"
@@ -688,7 +690,7 @@ struct PreferenceControls: View {
             .pickerStyle(.segmented)
             .accessibilityIdentifier("ios-models-subtab-picker")
             if accountsSubTab == "cli-updates" {
-                ProviderCliUpdateReadOnlySection(connection: connection)
+                ProviderCliUpdateReadOnlySection(connection: connection, isOnline: isOnline)
             } else {
                 SectionHeading(text: "역할별 기본 모델")
                 if let roles = images.settings?.roles {
@@ -721,6 +723,11 @@ struct PreferenceControls: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("settings-voice-processing-location")
+            Text(VoiceProcessingLocationNotice.deviceStatusNote(for: locale))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("settings-voice-device-status")
         case .privacy:
             SettingsPrivacyView(connection: connection, router: router)
         case .shortcuts:
@@ -754,7 +761,7 @@ struct PreferenceControls: View {
             } label: {
                 NavRowLabel(
                     title: "CLI 업데이트 · 도구별 버전 보기",
-                    subtitle: "설정 → 모델 · 계정 → CLI 업데이트에서 도구별 버전을 확인합니다"
+                    subtitle: "설정 → 프로바이더와 계정 → CLI 업데이트에서 도구별 버전을 확인합니다"
                 )
                 .agentFlowCard()
             }

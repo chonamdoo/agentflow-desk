@@ -364,16 +364,18 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(canManageAccounts ? "이 휴대폰에서 로그인·계정 관리" : "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가")
+                    Text(!slice.usesLogin
+                        ? "로그인 계정이 필요 없는 로컬 CLI"
+                        : (canManageAccounts ? "이 휴대폰에서 로그인·계정 관리" : "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가"))
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
                 if slice.hasReportedCapabilities {
-                    let multiUnlocked = multiAccountLoginAvailable && slice.capabilities.supportsMultiAccount
+                    let multiUnlocked = slice.usesLogin && multiAccountLoginAvailable && slice.capabilities.supportsMultiAccount
                     StatusPill(
-                        text: multiUnlocked ? "다중 계정 지원" : "단일 로그인",
+                        text: !slice.usesLogin ? "로그인 불필요" : (multiUnlocked ? "다중 계정 지원" : "단일 로그인"),
                         tone: multiUnlocked ? .done : .idle
                     )
                     .fixedSize()
@@ -383,15 +385,24 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
             if let err = slice.errorMessage { Text(err).font(AgentFlowFont.xxs).foregroundStyle(palette.failed) }
             if slice.hasNoUsableAccount { NoUsableAccountNote(slice: slice) }
             Rectangle().fill(palette.line).frame(height: 1)
-            if let policy = slice.rotationPolicy {
+            if !slice.usesLogin {
+                NaraUnavailableFeatureRow(
+                    title: "자동 전환",
+                    reason: "로그인 계정을 쓰지 않는 로컬 CLI는 구독 한도 자동 전환을 지원하지 않아요.",
+                    systemImage: "arrow.triangle.2.circlepath"
+                )
+                .accessibilityIdentifier("connected-account-autorotate-unavailable-\(slice.provider.wire)")
+            } else if let policy = slice.rotationPolicy {
                 OwnerAutoRotateStatusView(providerWire: slice.provider.wire, policy: policy)
                 Rectangle().fill(palette.line).frame(height: 1)
             }
             if accounts.isEmpty {
-                Text(slice.usesLogin ? "연결된 컴퓨터에 등록된 계정이 없습니다." : ProviderDirectory.noLoginNotice)
-                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("connected-accounts-empty")
+                if slice.usesLogin {
+                    Text("연결된 컴퓨터에 등록된 계정이 없습니다.")
+                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("connected-accounts-empty")
+                }
             } else {
                 Text(OwnerAutoRotateCopy.accountsTitle(isOn: slice.ownerAutoRotate))
                     .font(AgentFlowFont.xxs.weight(.semibold))
@@ -457,6 +468,24 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .frame(minHeight: AgentFlowComponentSize.composerButton)
                     .accessibilityIdentifier("connected-account-add-\(slice.provider.wire)")
+            } else if !slice.usesLogin {
+                NaraUnavailableFeatureRow(
+                    title: "계정 추가",
+                    reason: ProviderDirectory.noLoginNotice,
+                    systemImage: "person.badge.plus"
+                )
+                .accessibilityIdentifier("connected-account-add-unavailable-\(slice.provider.wire)")
+            } else if canManageAccounts,
+                      slice.hasReportedCapabilities {
+                let addUnavailableReason = (!accounts.isEmpty && !(multiAccountLoginAvailable && slice.capabilities.supportsMultiAccount))
+                    ? "단일 로그인만 지원해 추가 계정을 등록할 수 없어요."
+                    : "이 제공자는 모바일 계정 추가를 지원하지 않아요."
+                NaraUnavailableFeatureRow(
+                    title: "계정 추가",
+                    reason: addUnavailableReason,
+                    systemImage: "person.badge.plus"
+                )
+                .accessibilityIdentifier("connected-account-add-unavailable-\(slice.provider.wire)")
             }
         }
         .padding(AgentFlowSpace.u3)

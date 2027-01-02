@@ -243,6 +243,7 @@ public struct RootView: View {
     @State private var sidebarChoosingFor: SidebarProjectAction?
     @State private var sidebarPinErrorMessage: String?
     @State private var hostCliUpdateAvailable = false
+    @State private var hostCliUpdateGeneration: UInt64 = 0
     @State private var overviewModel = OverviewPanelModel()
     @State private var overviewHostSwitcherPresented = false
     @State private var pendingOpenPairingFromHostSwitcher = false
@@ -370,9 +371,9 @@ public struct RootView: View {
 
     private var isHostUnreachable: Bool {
         let state = stores.connection.state
-        return state.activeProfile != nil
-            && !state.requiresRepair
-            && state.health == nil
+        guard state.activeProfile != nil, !state.requiresRepair else { return false }
+        if state.health?.ok == false { return true }
+        return state.health == nil
             && !state.isCheckingHealth
             && state.errorMessage != nil
     }
@@ -381,6 +382,7 @@ public struct RootView: View {
         stores.networkReachability.isOnline
             && !stores.connection.state.requiresRepair
             && !isHostUnreachable
+            && stores.hostLink.phase == .connected
     }
 
     @MainActor
@@ -392,11 +394,13 @@ public struct RootView: View {
     }
 
     private var hostCliUpdateTaskId: String {
-        "\(stores.connection.state.activeProfile?.id ?? "")|\(stores.networkReachability.isOnline)|\(stores.connection.state.requiresRepair)|\(isHostUnreachable)|\(stores.appUpdates.state.alertsEnabled)|\(scenePhase == .active)"
+        "\(stores.connection.state.activeProfile?.id ?? "")|\(stores.connection.state.pairedGeneration)|\(stores.networkReachability.isOnline)|\(stores.connection.state.requiresRepair)|\(isHostUnreachable)|\(stores.hostLink.phase)|\(stores.appUpdates.state.alertsEnabled)|\(scenePhase == .active)"
     }
 
     @MainActor
     private func refreshHostCliUpdateAvailability() async {
+        hostCliUpdateGeneration &+= 1
+        let generation = hostCliUpdateGeneration
         hostCliUpdateAvailable = false
         guard stores.appUpdates.state.alertsEnabled,
               isHostReachableOnline,
@@ -404,12 +408,17 @@ public struct RootView: View {
               let workspace = stores.connection.state.workspace else {
             return
         }
+        let requestedPairedGeneration = stores.connection.state.pairedGeneration
         let hasUpdate = await workspace.hasConfirmedCliUpdateForNotice()
         guard !Task.isCancelled,
+              generation == hostCliUpdateGeneration,
               stores.appUpdates.state.alertsEnabled,
               isHostReachableOnline,
-              stores.connection.state.activeProfile?.id == requestedHostId else {
-            hostCliUpdateAvailable = false
+              stores.connection.state.activeProfile?.id == requestedHostId,
+              stores.connection.state.pairedGeneration == requestedPairedGeneration else {
+            if generation == hostCliUpdateGeneration {
+                hostCliUpdateAvailable = false
+            }
             return
         }
         hostCliUpdateAvailable = hasUpdate
@@ -435,7 +444,12 @@ public struct RootView: View {
                 sawInitialHostResync: &sawInitialHostResync,
                 sendHostResources: { stores.hostResources.send($0) },
                 shouldPoll: stores.shouldPoll,
-                refreshData: { stores.refreshData() }
+                refreshData: { stores.refreshData() },
+                recheckHealthIfNeeded: {
+                    if AppStores.shouldRecheckHealthOnRecovery(stores.connection.state) {
+                        stores.connection.send(.checkHealth)
+                    }
+                }
             )
         }
     }
@@ -1090,10 +1104,7 @@ public struct RootView: View {
         .task(id: hostResourcesStreamKey) {
             await runHostResourcesStream()
         }
-        .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
-            let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
-            stores.hostResources.send(.setOffline(offline))
-        }
+        .modifier(HostHealthRecoveryModifier(stores: stores))
         .task(id: hostCliUpdateTaskId) {
             await refreshHostCliUpdateAvailability()
         }
@@ -2307,6 +2318,7 @@ public struct RootView: View {
             AppUpdateView(
                 store: stores.appUpdates,
                 isOnline: stores.networkReachability.isOnline,
+                isHostOnline: isHostReachableOnline,
                 connection: stores.connection,
                 onDismissAfterDefer: router.dismissal(for: route)
             )
@@ -2398,20 +2410,51 @@ public struct RootView: View {
         sawInitialHostResync: inout Bool,
         sendHostResources: (HostResourcesIntent) -> Void,
         shouldPoll: Bool,
-        refreshData: () -> Void
+        refreshData: () -> Void,
+        recheckHealthIfNeeded: () -> Void = {}
     ) {
         switch event {
         case .changed(let payload):
             sendHostResources(.realtimeChanged(hostId: hostId, payload: payload))
+            if shouldPoll {
+                recheckHealthIfNeeded()
+            }
         case .reconnected:
             sendHostResources(.reconnected)
             if sawInitialHostResync, shouldPoll {
                 refreshData()
+            } else if shouldPoll {
+                recheckHealthIfNeeded()
             }
             sawInitialHostResync = true
         case .disconnected:
             sendHostResources(.setOffline(true))
         }
+    }
+}
+
+private struct HostHealthRecoveryModifier: ViewModifier {
+    let stores: AppStores
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: stores.networkReachability.isOnline, initial: true) { wasOnline, isOnline in
+                let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
+                stores.hostResources.send(.setOffline(offline))
+                if !wasOnline,
+                   isOnline,
+                   stores.shouldPoll,
+                   AppStores.shouldRecheckHealthOnRecovery(stores.connection.state) {
+                    stores.connection.send(.checkHealth)
+                }
+            }
+            .onChange(of: stores.hostLink.phase) { _, phase in
+                if phase == .connected,
+                   stores.shouldPoll,
+                   AppStores.shouldRecheckHealthOnRecovery(stores.connection.state) {
+                    stores.connection.send(.checkHealth)
+                }
+            }
     }
 }
 

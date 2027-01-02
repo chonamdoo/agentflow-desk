@@ -489,3 +489,100 @@ public protocol SessionCompactionPolicyRepository: Sendable {
     ) async throws
     func compactSessionNow(for scope: ComposerUsageScope) async throws
 }
+
+public struct ComposerOmittedModelsInfo: Hashable, Sendable {
+    public static let unreadableReasonKo = "응답 형식을 읽지 못했어요"
+
+    public let count: Int
+    public let byProvider: [String: Int]
+    public let unattributedCount: Int
+    public let reason: String
+
+    public init(
+        count: Int,
+        byProvider: [String: Int] = [:],
+        unattributedCount: Int = 0,
+        reason: String = Self.unreadableReasonKo
+    ) {
+        var normalizedByProvider: [String: Int] = [:]
+        for (provider, value) in byProvider where value > 0 {
+            let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty {
+                normalizedByProvider[key, default: 0] += value
+            }
+        }
+        let attributedSum = normalizedByProvider.values.reduce(0, +)
+        let clampedUnattributed = max(0, unattributedCount)
+        let derivedTotal = attributedSum + clampedUnattributed
+        self.byProvider = normalizedByProvider
+        self.unattributedCount = derivedTotal > 0 ? clampedUnattributed : max(0, count)
+        self.count = max(max(0, count), derivedTotal)
+        let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reason = cleanReason.isEmpty ? Self.unreadableReasonKo : cleanReason
+    }
+
+    public func count(
+        forProvider provider: String,
+        providers: ProviderDirectory = ProviderDirectory()
+    ) -> Int {
+        let targetKey = providers.key(for: provider)
+        guard !targetKey.isEmpty else { return 0 }
+        return byProvider.reduce(0) { partial, entry in
+            providers.key(for: entry.key) == targetKey ? partial + entry.value : partial
+        }
+    }
+
+    public func unrepresentedProviderCount(
+        visibleProviders: Set<String>,
+        providers: ProviderDirectory = ProviderDirectory()
+    ) -> Int {
+        byProvider.reduce(0) { partial, entry in
+            let normalized = providers.key(for: entry.key)
+            return (!normalized.isEmpty && !visibleProviders.contains(normalized)) ? partial + entry.value : partial
+        }
+    }
+
+    public func noticeTextKo(
+        forProvider provider: String? = nil,
+        visibleProviders: Set<String> = [],
+        providers: ProviderDirectory = ProviderDirectory(),
+        allModelsDropped: Bool = false
+    ) -> String? {
+        guard count > 0 else { return nil }
+        if allModelsDropped {
+            return "표시할 수 있는 모델이 없어요 · 모델 \(count)개를 목록에서 제외했어요 · \(reason)"
+        }
+        if let provider {
+            let attributed = count(forProvider: provider, providers: providers)
+            let hiddenOthers = visibleProviders.isEmpty
+                ? 0
+                : unrepresentedProviderCount(visibleProviders: visibleProviders, providers: providers)
+            var lines: [String] = []
+            if attributed > 0 {
+                lines.append("모델 \(attributed)개를 목록에서 제외했어요 · \(reason)")
+            }
+            if unattributedCount > 0 {
+                lines.append("제공자를 알 수 없는 모델 \(unattributedCount)개를 목록에서 제외했어요 · \(reason)")
+            }
+            if hiddenOthers > 0 {
+                lines.append("다른 제공자 모델 \(hiddenOthers)개를 목록에서 제외했어요 · \(reason)")
+            }
+            return lines.isEmpty ? nil : lines.joined(separator: "\n")
+        }
+        return "모델 \(count)개를 목록에서 제외했어요 · \(reason)"
+    }
+}
+
+public struct ComposerModelCatalog: Hashable, Sendable {
+    public let models: [ComposerModel]
+    public let omitted: ComposerOmittedModelsInfo?
+
+    public init(models: [ComposerModel], omitted: ComposerOmittedModelsInfo? = nil) {
+        self.models = models
+        if let omitted, omitted.count > 0 {
+            self.omitted = omitted
+        } else {
+            self.omitted = nil
+        }
+    }
+}

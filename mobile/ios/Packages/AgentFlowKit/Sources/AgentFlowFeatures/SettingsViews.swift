@@ -224,6 +224,7 @@ public struct SettingsView: View {
         on page: DeskPreference,
         router: AppRouter,
         images: ImagePreferences,
+        isOnline: Bool = true,
         onSelectPage: ((DeskPreference) -> Void)? = nil
     ) -> Self {
         var detail = self
@@ -233,6 +234,7 @@ public struct SettingsView: View {
             failover: accountFailover,
             router: router,
             images: images,
+            isOnline: isOnline,
             onSelectPage: onSelectPage
         )
         return detail

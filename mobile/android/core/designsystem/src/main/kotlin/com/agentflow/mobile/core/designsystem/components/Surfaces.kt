@@ -140,7 +140,7 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
     }
 }
 
-internal fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
+fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
     if (screenHeightDp <= 760 && screenWidthDp <= 760) AgentFlowTopBarMetrics.compactMinHeight else AgentFlowTopBarMetrics.minHeight
 
 @Composable
