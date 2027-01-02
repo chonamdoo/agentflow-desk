@@ -17815,7 +17815,7 @@ impl Render for ThreadPane {
                                 .child(session_tool_approvals::TRUNCATED_NOTICE),
                         );
                     }
-                    if !item.body.trim().is_empty() {
+                    if !desk_protocol::trim_ascii_whitespace(&item.body).is_empty() {
                         ask_body = ask_body.child(
                             div()
                                 .w_full()
@@ -22828,7 +22828,7 @@ fn render_folded_approval_row(
     };
     let summary_text = {
         let outcome = record.person_outcome_text();
-        let raw = if record.title.trim().is_empty() {
+        let raw = if desk_protocol::trim_ascii_whitespace(&record.title).is_empty() {
             outcome
         } else {
             format!("{} · {outcome}", record.title)
@@ -22953,7 +22953,7 @@ pub(crate) fn resolve_relogin_provider_id(
 pub fn humanize_approval_reason_ko(text: &str) -> String {
     text.split('\n')
         .map(|line| {
-            let trimmed = line.trim();
+            let trimmed = desk_protocol::trim_ascii_whitespace(line);
             if trimmed.starts_with('$') {
                 return line.to_string();
             }

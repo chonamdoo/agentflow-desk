@@ -646,6 +646,13 @@ fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
     }
 }
 
+pub const HIDDEN_BIDI_NOTICE_KO: &str =
+    "숨은 방향·제어 문자가 포함되어 <U+XXXX>로 표시했어요. 실행되는 원문 순서를 확인하세요.";
+
+pub fn trim_ascii_whitespace(input: &str) -> &str {
+    input.trim_matches(|ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n'))
+}
+
 pub fn is_bidi_or_invisible_control(ch: char) -> bool {
     matches!(
         ch,
@@ -659,35 +666,120 @@ pub fn is_bidi_or_invisible_control(ch: char) -> bool {
     )
 }
 
-fn is_emoji_zwj_neighbor(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{231A}'..='\u{23FA}'
-            | '\u{25AA}'..='\u{25FE}'
-            | '\u{2600}'..='\u{27BF}'
-            | '\u{2934}'..='\u{2935}'
-            | '\u{2B05}'..='\u{2B55}'
-            | '\u{3030}'
-            | '\u{303D}'
-            | '\u{3297}'
-            | '\u{3299}'
-            | '\u{20E3}'
-            | '\u{FE0F}'
-            | '\u{1F000}'..='\u{1FAFF}'
-    )
+fn is_emoji_skin_tone_modifier(ch: char) -> bool {
+    matches!(ch, '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+fn is_emoji_zwj_left_modifier(ch: char) -> bool {
+    ch == '\u{FE0F}' || is_emoji_skin_tone_modifier(ch)
+}
+
+fn is_emoji_zwj_left_base(ch: char) -> bool {
+    !is_emoji_skin_tone_modifier(ch)
+        && matches!(
+            ch,
+            '\u{1F300}'..='\u{1FAFF}' | '\u{26D3}' | '\u{26F9}' | '\u{2764}'
+        )
+}
+
+fn is_emoji_zwj_right_base(ch: char) -> bool {
+    !is_emoji_skin_tone_modifier(ch)
+        && matches!(
+            ch,
+            '\u{1F300}'..='\u{1FAFF}'
+                | '\u{2194}'..='\u{2195}'
+                | '\u{2620}'
+                | '\u{2640}'
+                | '\u{2642}'
+                | '\u{2695}'
+                | '\u{2696}'
+                | '\u{26A7}'
+                | '\u{2708}'
+                | '\u{2744}'
+                | '\u{2764}'
+                | '\u{27A1}'
+                | '\u{2B1B}'
+        )
+}
+
+fn regional_flag_tag_end(chars: &[char], start: usize) -> Option<usize> {
+    const RGI_REGIONAL_FLAG_TAGS: [[char; 6]; 3] = [
+        [
+            '\u{E0067}',
+            '\u{E0062}',
+            '\u{E0065}',
+            '\u{E006E}',
+            '\u{E0067}',
+            '\u{E007F}',
+        ],
+        [
+            '\u{E0067}',
+            '\u{E0062}',
+            '\u{E0073}',
+            '\u{E0063}',
+            '\u{E0074}',
+            '\u{E007F}',
+        ],
+        [
+            '\u{E0067}',
+            '\u{E0062}',
+            '\u{E0077}',
+            '\u{E006C}',
+            '\u{E0073}',
+            '\u{E007F}',
+        ],
+    ];
+    if chars.get(start) != Some(&'\u{1F3F4}') {
+        return None;
+    }
+    let rest = chars.get(start + 1..start + 7)?;
+    RGI_REGIONAL_FLAG_TAGS
+        .iter()
+        .any(|seq| rest == seq)
+        .then_some(start + 7)
+}
+
+fn is_valid_emoji_zwj(chars: &[char], idx: usize) -> bool {
+    if chars.get(idx) != Some(&'\u{200D}') || idx == 0 {
+        return false;
+    }
+    let Some(&next) = chars.get(idx + 1) else {
+        return false;
+    };
+    if !is_emoji_zwj_right_base(next) {
+        return false;
+    }
+    let prev = chars[idx - 1];
+    let left_base = if is_emoji_zwj_left_modifier(prev) {
+        if idx < 2 {
+            return false;
+        }
+        chars[idx - 2]
+    } else {
+        prev
+    };
+    is_emoji_zwj_left_base(left_base)
+        || (matches!(left_base, '\u{2640}' | '\u{2642}') && next == '\u{27A1}')
 }
 
 pub fn visualize_bidi_and_invisible_chars(input: &str) -> (String, bool) {
+    if !input.chars().any(is_bidi_or_invisible_control) {
+        return (input.to_string(), false);
+    }
+    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut changed = false;
-    let mut chars = input.chars().peekable();
-    let mut prev: Option<char> = None;
-    while let Some(ch) = chars.next() {
-        let next = chars.peek().copied();
-        if ch == '\u{200D}'
-            && prev.is_some_and(is_emoji_zwj_neighbor)
-            && next.is_some_and(is_emoji_zwj_neighbor)
-        {
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        if let Some(end) = regional_flag_tag_end(&chars, idx) {
+            for &ch in &chars[idx..end] {
+                out.push(ch);
+            }
+            idx = end;
+            continue;
+        }
+        let ch = chars[idx];
+        if ch == '\u{200D}' && is_valid_emoji_zwj(&chars, idx) {
             out.push(ch);
         } else if is_bidi_or_invisible_control(ch) {
             changed = true;
@@ -695,7 +787,7 @@ pub fn visualize_bidi_and_invisible_chars(input: &str) -> (String, bool) {
         } else {
             out.push(ch);
         }
-        prev = Some(ch);
+        idx += 1;
     }
     if changed {
         (out, true)
@@ -3444,11 +3536,39 @@ mod tests {
             vis_bidi,
             "run <U+202E>txt.exe<U+2066>x<U+2069><U+200B><U+FEFF><U+E0041> a<U+200D>b"
         );
+        for (spoofed, expected) in [
+            ("echo ★\u{200D}★", "echo ★<U+200D>★"),
+            (
+                "echo x\u{FE0F}\u{200D}\u{FE0F}y",
+                "echo x\u{FE0F}<U+200D>\u{FE0F}y",
+            ),
+            ("echo x\u{FE0F}\u{200D}🔥", "echo x\u{FE0F}<U+200D>🔥"),
+            ("echo 🔥\u{200D}\u{FE0F}y", "echo 🔥<U+200D>\u{FE0F}y"),
+            ("echo ♀\u{200D}♂", "echo ♀<U+200D>♂"),
+            ("\u{E0067}\u{E0062}\u{E007F}", "<U+E0067><U+E0062><U+E007F>"),
+            ("🏴\u{E0067}\u{E0062}", "🏴<U+E0067><U+E0062>"),
+            ("🏴\u{E007F}", "🏴<U+E007F>"),
+            ("🏴\u{E0061}\u{E007F}", "🏴<U+E0061><U+E007F>"),
+            (
+                "🏴\u{E0061}\u{E0062}\u{E0063}\u{E0064}\u{E0065}\u{E0066}\u{E0067}\u{E007F}",
+                "🏴<U+E0061><U+E0062><U+E0063><U+E0064><U+E0065><U+E0066><U+E0067><U+E007F>",
+            ),
+        ] {
+            let (shown, changed) = visualize_bidi_and_invisible_chars(spoofed);
+            assert!(changed, "{spoofed:?}");
+            assert_eq!(shown, expected, "{spoofed:?}");
+            assert!(contains_visible_bidi_or_invisible(spoofed), "{spoofed:?}");
+        }
+        let line_sep_trimmed = trim_ascii_whitespace("  \u{2028}echo x\u{2029}\n");
+        let (vis_sep, changed_sep) = visualize_bidi_and_invisible_chars(line_sep_trimmed);
+        assert!(changed_sep);
+        assert_eq!(vis_sep, "<U+2028>echo x<U+2029>");
         for intact in [
             "한글 명령어 확인\n다음 줄",
             "مرحبا بالعالم",
             "שלום עולם",
-            "👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 ❤️‍🔥",
+            "👨‍👩‍👧‍👦 👩‍💻 👩🏽‍💻 🏳️‍🌈 🏳️‍⚧️ 🏴‍☠️ ❤️‍🔥 🏃‍♀️‍➡️ 🐻‍❄️ 🐈‍⬛",
+            "🏴󠁧󠁢󠁥󠁮󠁧󠁿 🏴󠁧󠁢󠁳󠁣󠁴󠁿 🏴󠁧󠁢󠁷󠁬󠁳󠁿",
         ] {
             let (shown, changed) = visualize_bidi_and_invisible_chars(intact);
             assert!(!changed, "{intact:?}");

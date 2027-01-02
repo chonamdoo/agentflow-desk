@@ -38,7 +38,7 @@ pub(crate) fn payload_from_session_question(
                         description: o
                             .description
                             .as_deref()
-                            .map(str::trim)
+                            .map(desk_protocol::trim_ascii_whitespace)
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned),
                         recommended: marker_rec,
@@ -55,7 +55,7 @@ pub(crate) fn payload_from_session_question(
         })
         .collect();
     let title = {
-        let trimmed = meta.title.trim();
+        let trimmed = desk_protocol::trim_ascii_whitespace(&meta.title);
         (!trimmed.is_empty() && trimmed != "질문").then(|| trimmed.to_string())
     };
     QuestionDockPayload {
@@ -634,10 +634,10 @@ impl QuestionDockController {
                 self.mark_outcome_uncertain(key, Some(pending.sent_text));
             } else {
                 self.clear_open_outcome_notice(&key);
-                self.draft_mut(&key).inline_error = Some(
-                    error_message
-                        .unwrap_or_else(|| "답을 보내지 못했어요. 다시 시도해 주세요.".to_string()),
-                );
+                self.draft_mut(&key).inline_error =
+                    Some(error_message.unwrap_or_else(|| {
+                        "답을 보내지 못했어요. 다시 시도해 주세요.".to_string()
+                    }));
             }
             (true, None)
         } else {
@@ -944,7 +944,13 @@ mod tests {
         ctrl.toggle_option_for_current("a", QuestionDockEditLock::Open);
 
         assert_eq!(
-            ctrl.finish_respond("sess-1", "req-1", false, None, Some("일시 오류".to_string())),
+            ctrl.finish_respond(
+                "sess-1",
+                "req-1",
+                false,
+                None,
+                Some("일시 오류".to_string())
+            ),
             None
         );
         assert!(ctrl.active_payload.is_some());
@@ -978,8 +984,11 @@ mod tests {
             ctrl.sync_active_payload("sess-a", Some(p_a), "original draft A"),
             Some(String::new())
         );
-        let restored_for_select_chat =
-            ctrl.prepare_session_switch("sess-a", "question free text A", QuestionDockEditLock::Open);
+        let restored_for_select_chat = ctrl.prepare_session_switch(
+            "sess-a",
+            "question free text A",
+            QuestionDockEditLock::Open,
+        );
         assert_eq!(
             restored_for_select_chat.as_deref(),
             Some("original draft A")

@@ -2531,7 +2531,7 @@ fn estimate_composer_rows(text: &str) -> usize {
 pub fn humanize_bot_summary(raw: &str) -> String {
     let raw = read_firing(raw).unwrap_or(raw);
     let cleaned = clean_bot_response(raw);
-    let mut text = strip_bracketed_project_tags(cleaned.trim());
+    let mut text = strip_bracketed_project_tags(desk_protocol::trim_ascii_whitespace(&cleaned));
     text = strip_autonomy_level_tags(&text);
     text = scrub_legacy_bot_jargon(&text);
     text = collapse_inline_spaces(&text);
@@ -2542,9 +2542,9 @@ pub fn humanize_bot_summary(raw: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let prefix = "owner confirmation required";
     if lower.starts_with(prefix) {
-        let mut rest = text[prefix.len()..].trim();
+        let mut rest = desk_protocol::trim_ascii_whitespace(&text[prefix.len()..]);
         if let Some(after_colon) = rest.strip_prefix(':') {
-            rest = after_colon.trim();
+            rest = desk_protocol::trim_ascii_whitespace(after_colon);
         }
         rest = strip_matching_outer_quotes(rest);
         if rest.is_empty() {
@@ -2656,23 +2656,31 @@ fn strip_bracketed_project_tags(input: &str) -> String {
     let mut rest = input;
     while let Some(open_ix) = rest.find('[') {
         let after_open = &rest[open_ix + 1..];
-        let trimmed_lower = after_open.trim_start().to_ascii_lowercase();
+        let trimmed_lower = after_open
+            .trim_start_matches(|ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n'))
+            .to_ascii_lowercase();
         if trimmed_lower.starts_with("project:")
             && let Some(close_rel) = after_open.find(']')
         {
-            out.push_str(rest[..open_ix].trim_end());
+            out.push_str(
+                rest[..open_ix].trim_end_matches(|ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n')),
+            );
             let remainder = &after_open[close_rel + 1..];
-            if !out.is_empty() && !remainder.trim_start().is_empty() {
+            if !out.is_empty()
+                && !remainder
+                    .trim_start_matches(|ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n'))
+                    .is_empty()
+            {
                 out.push(' ');
             }
-            rest = remainder.trim_start();
+            rest = remainder.trim_start_matches(|ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n'));
             continue;
         }
         out.push_str(&rest[..open_ix + 1]);
         rest = after_open;
     }
     out.push_str(rest);
-    out.trim().to_string()
+    desk_protocol::trim_ascii_whitespace(&out).to_string()
 }
 
 fn strip_autonomy_level_tags(input: &str) -> String {
@@ -2701,7 +2709,7 @@ fn collapse_inline_spaces(input: &str) -> String {
     for line in input.lines() {
         let mut collapsed = String::with_capacity(line.len());
         let mut prev_space = false;
-        for ch in line.trim().chars() {
+        for ch in desk_protocol::trim_ascii_whitespace(line).chars() {
             if ch == ' ' || ch == '\t' {
                 if !prev_space {
                     collapsed.push(' ');
@@ -2715,16 +2723,16 @@ fn collapse_inline_spaces(input: &str) -> String {
         let fixed = collapsed.replace(" :", ":");
         lines.push(fixed);
     }
-    lines.join("\n").trim().to_string()
+    desk_protocol::trim_ascii_whitespace(&lines.join("\n")).to_string()
 }
 
 fn strip_matching_outer_quotes(input: &str) -> &str {
-    let trimmed = input.trim();
+    let trimmed = desk_protocol::trim_ascii_whitespace(input);
     if trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
             || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
     {
-        return trimmed[1..trimmed.len() - 1].trim();
+        return desk_protocol::trim_ascii_whitespace(&trimmed[1..trimmed.len() - 1]);
     }
     trimmed
 }
@@ -16670,22 +16678,31 @@ impl BotsPane {
                     .text_size(px(type_scale::UI))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child(format!("모바일 QA · {}", req.suite_id))
+                    .child(format!(
+                        "모바일 QA · {}",
+                        desk_protocol::format_visible_bidi_and_invisible(&req.suite_id)
+                    ))
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(palette.fg3))
-                            .child(format!("{} · 커밋 {}", req.af_run, short_sha)),
+                            .child(format!(
+                                "{} · 커밋 {}",
+                                desk_protocol::format_visible_bidi_and_invisible(&req.af_run),
+                                short_sha
+                            )),
                     ),
             );
 
         if let Some(note) = req
             .bot_note
             .as_deref()
-            .map(str::trim)
+            .map(desk_protocol::trim_ascii_whitespace)
             .filter(|s| !s.is_empty())
         {
+            let (visible_note, note_has_hidden) =
+                desk_protocol::visualize_bidi_and_invisible_chars(note);
             card = card.child(
                 div()
                     .w_full()
@@ -16705,11 +16722,23 @@ impl BotsPane {
                             .text_color(rgb(palette.fg3))
                             .child("봇 메모 (판정 입력 아님)"),
                     )
+                    .when(note_has_hidden, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(
+                                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
-                            .child(note.to_string()),
+                            .child(visible_note),
                     ),
             );
         }
@@ -17305,6 +17334,39 @@ impl BotsPane {
             let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             let stopped_run = card.is_stopped_run();
+            let inline_has_hidden_bidi = !stopped_run
+                && (desk_protocol::contains_visible_bidi_or_invisible(&card.bot_name)
+                    || desk_protocol::contains_visible_bidi_or_invisible(&card.descriptor.tool)
+                    || desk_protocol::contains_visible_bidi_or_invisible(&card.descriptor.target)
+                    || card
+                        .descriptor
+                        .artifact_filename
+                        .as_deref()
+                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
+                    || card
+                        .descriptor
+                        .amount_label
+                        .as_deref()
+                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
+                    || card
+                        .bot_explanation
+                        .as_deref()
+                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
+                    || runs
+                        .iter()
+                        .find(|run| run.run_id == card.run_id)
+                        .is_some_and(|run| {
+                            run.summary
+                                .as_deref()
+                                .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
+                                || desk_protocol::contains_visible_bidi_or_invisible(&run.prompt)
+                        })
+                    || card.skill_script.as_ref().is_some_and(|info| {
+                        desk_protocol::contains_visible_bidi_or_invisible(&info.skill_name)
+                            || info.files.iter().any(|f| {
+                                desk_protocol::contains_visible_bidi_or_invisible(&f.rel_path)
+                            })
+                    }));
             let question = if stopped_run {
                 stopped_run_notice(self.english).to_string()
             } else {
@@ -17358,7 +17420,26 @@ impl BotsPane {
                     .child(render_approval_reason_callout(
                         palette,
                         explain_bot_approval_reason_ko(card),
-                    ));
+                    ))
+                    .when(inline_has_hidden_bidi, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .flex_shrink_0()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::SM))
+                                .bg(palette.tint_bg(palette.needs))
+                                .border_1()
+                                .border_color(palette.tint_border(palette.needs))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(
+                                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                ),
+                        )
+                    });
                 if self.read_only_send {
                     script_card = script_card.child(
                         div()
@@ -17521,6 +17602,25 @@ impl BotsPane {
                             palette,
                             explain_bot_approval_reason_ko(card),
                         ))
+                    })
+                    .when(inline_has_hidden_bidi, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .flex_shrink_0()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::SM))
+                                .bg(palette.tint_bg(palette.needs))
+                                .border_1()
+                                .border_color(palette.tint_border(palette.needs))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(
+                                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                ),
+                        )
                     })
                     .child(
                         div()

@@ -29,8 +29,7 @@ const MOBILE_RISK: &str = "이 기기에서는 위험한 요청을 승인할 수
 const DECIDE_FAILED: &str = "답을 저장하지 못했어요. 상태를 확인한 뒤 다시 눌러 주세요.";
 pub(crate) const TRUNCATED_NOTICE: &str =
     "내용이 길어 일부를 줄였어요. 전체 보기를 눌러 끝까지 확인한 뒤 승인할 수 있어요.";
-pub(crate) const HIDDEN_BIDI_NOTICE: &str =
-    "숨은 방향·제어 문자가 포함되어 <U+XXXX>로 표시했어요. 실행되는 원문 순서를 확인하세요.";
+pub(crate) const HIDDEN_BIDI_NOTICE: &str = desk_protocol::HIDDEN_BIDI_NOTICE_KO;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ToolApprovalGate {

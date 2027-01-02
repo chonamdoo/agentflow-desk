@@ -3104,7 +3104,7 @@ pub fn render_skill_script_files_panel(
     palette: &'static ThemePalette,
 ) -> Option<Div> {
     let info = card.skill_script.as_ref()?;
-    let skill_name = info.skill_name.trim();
+    let skill_name = desk_protocol::trim_ascii_whitespace(&info.skill_name);
     if skill_name.is_empty() && info.files.is_empty() {
         return None;
     }

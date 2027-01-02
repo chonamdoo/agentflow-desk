@@ -291,7 +291,7 @@ pub fn clean_bot_response(raw: &str) -> String {
     let mut cleaner = BotResponseStreamCleaner::new();
     let mut out = cleaner.push(raw);
     out.push_str(&cleaner.finish());
-    out.trim().to_string()
+    crate::trim_ascii_whitespace(&out).to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

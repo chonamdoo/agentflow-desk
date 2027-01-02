@@ -2020,7 +2020,7 @@ fn render_question_card_with_origin<V: 'static>(
         if let Some(header) = question
             .header
             .as_deref()
-            .map(str::trim)
+            .map(desk_protocol::trim_ascii_whitespace)
             .filter(|s| !s.is_empty())
         {
             q_section = q_section.child(
@@ -2182,7 +2182,7 @@ fn render_question_card_with_origin<V: 'static>(
             if let Some(desc) = opt
                 .description
                 .as_deref()
-                .map(str::trim)
+                .map(desk_protocol::trim_ascii_whitespace)
                 .filter(|s| !s.is_empty())
             {
                 opt_btn = opt_btn.child(

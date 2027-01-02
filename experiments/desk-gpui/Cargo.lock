@@ -1565,6 +1565,7 @@ name = "desk-ui-kit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "desk-protocol",
  "gpui",
  "image",
  "serde",
