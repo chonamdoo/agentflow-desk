@@ -25,10 +25,10 @@ use uuid::Uuid;
 use crate::af_exec::resolve_af_executable;
 use crate::agent_instructions::project_skill_trust::{
     Approval as ProjectSkillApproval, ApprovedProjectSkillPin, PROJECT_APPROVED_CATALOG_SOURCE,
-    ProjectSkillApprovalBinding, ProjectSkillCatalogSnapshot, ProjectSkillExposureSnapshot,
-    ProjectSkillVerifyError, allowed_catalog_snapshot, catalog_origin_for_source,
-    persist_project_skill_exposures, verify_and_read_project_skill_file,
-    verify_project_approval_for_list,
+    ProjectSkillApprovalBinding, ProjectSkillCatalogSnapshot, ProjectSkillExclusionKind,
+    ProjectSkillExposureSnapshot, ProjectSkillVerifyError, allowed_catalog_snapshot,
+    catalog_origin_for_source, persist_project_skill_exposures, project_verify_error_reason,
+    verify_and_read_project_skill_file, verify_project_approval_for_list,
 };
 use crate::agent_instructions::{
     AutoSkillsInjection, SkillDeliveryChannel, WorkerSkillCatalogSnapshot,
@@ -143,6 +143,8 @@ pub enum ProductSkillCatalogError {
     BudgetExhausted { required: u64, remaining: u64 },
     PendingLimitExceeded,
     IntegrityMismatch,
+    ExcludedSecurity,
+    ExcludedCapacity,
     Io(String),
 }
 
@@ -2808,6 +2810,12 @@ impl ProductSkillCatalogState {
                 Err(ProjectSkillVerifyError::UnknownFile) => {
                     return Err(ProductSkillCatalogError::UnknownFile);
                 }
+                Err(ProjectSkillVerifyError::Excluded(ProjectSkillExclusionKind::Security(_))) => {
+                    return Err(ProductSkillCatalogError::ExcludedSecurity);
+                }
+                Err(ProjectSkillVerifyError::Excluded(ProjectSkillExclusionKind::Capacity(_))) => {
+                    return Err(ProductSkillCatalogError::ExcludedCapacity);
+                }
                 Err(_) => return Err(ProductSkillCatalogError::IntegrityMismatch),
             };
             Cow::Owned(bytes)
@@ -3436,6 +3444,46 @@ impl ProductSkillCatalogState {
                         reason: Some("revoked"),
                     });
                     return Err(ProductSkillCatalogError::Revoked);
+                }
+                Err(err) => {
+                    let (reason, catalog_err) = match err {
+                        ProjectSkillVerifyError::Excluded(ProjectSkillExclusionKind::Security(
+                            _,
+                        )) => (
+                            "excluded_security",
+                            ProductSkillCatalogError::ExcludedSecurity,
+                        ),
+                        ProjectSkillVerifyError::Excluded(ProjectSkillExclusionKind::Capacity(
+                            _,
+                        )) => (
+                            "excluded_capacity",
+                            ProductSkillCatalogError::ExcludedCapacity,
+                        ),
+                        _ => (
+                            "integrity_mismatch",
+                            ProductSkillCatalogError::IntegrityMismatch,
+                        ),
+                    };
+                    Self::remove_pending_reservation(
+                        &mut state.pending_reads,
+                        &key,
+                        reservation_id,
+                    );
+                    state.push_event(ProductSkillCatalogEvent {
+                        op: ProductSkillCatalogOpKind::Delivered,
+                        outcome: ProductSkillCatalogOutcome::Denied,
+                        skill_id: Some(item.id.clone()),
+                        file_kind,
+                        source: Some(source),
+                        version: Some(version),
+                        bytes: Some(bytes),
+                        sha256: Some(sha256),
+                        approval_version,
+                        truncated: false,
+                        unobservable: false,
+                        reason: Some(reason),
+                    });
+                    return Err(catalog_err);
                 }
                 _ => {
                     Self::remove_pending_reservation(
@@ -4747,17 +4795,6 @@ enum BotProjectSnapshotOutcome {
     UnboundOrUnauthorized,
     Approved(ProjectSkillCatalogSnapshot),
     SnapshotError(&'static str),
-}
-
-fn project_verify_error_reason(err: ProjectSkillVerifyError) -> &'static str {
-    match err {
-        ProjectSkillVerifyError::RootUnavailable => "project_skills_root_unavailable",
-        ProjectSkillVerifyError::Excluded(_) => "project_skills_excluded",
-        ProjectSkillVerifyError::Revoked
-        | ProjectSkillVerifyError::VersionChanged
-        | ProjectSkillVerifyError::IntegrityMismatch
-        | ProjectSkillVerifyError::UnknownFile => "project_skills_reapproval_required",
-    }
 }
 
 fn verified_bot_project_snapshot(

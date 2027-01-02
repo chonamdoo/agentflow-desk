@@ -903,23 +903,11 @@ pub fn resolve_worker_product_skill_catalog_for_project(
                     (embedded.clone(), None, Some("project_skills_unavailable"))
                 }
             }
-            Err(err) => {
-                let reason = match err {
-                    project_skill_trust::ProjectSkillVerifyError::RootUnavailable => {
-                        "project_skills_root_unavailable"
-                    }
-                    project_skill_trust::ProjectSkillVerifyError::Excluded(_) => {
-                        "project_skills_excluded"
-                    }
-                    project_skill_trust::ProjectSkillVerifyError::Revoked
-                    | project_skill_trust::ProjectSkillVerifyError::VersionChanged
-                    | project_skill_trust::ProjectSkillVerifyError::IntegrityMismatch
-                    | project_skill_trust::ProjectSkillVerifyError::UnknownFile => {
-                        "project_skills_reapproval_required"
-                    }
-                };
-                (embedded.clone(), None, Some(reason))
-            }
+            Err(err) => (
+                embedded.clone(),
+                None,
+                Some(project_skill_trust::project_verify_error_reason(err)),
+            ),
         },
         None => (embedded.clone(), None, None),
     };

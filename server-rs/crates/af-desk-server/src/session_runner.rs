@@ -5971,6 +5971,12 @@ fn format_project_skill_catalog_unavailable_note(reason: &str) -> String {
             "approved project skill metadata is missing or invalid; owner re-approval is required"
         }
         "project_skills_root_unavailable" => "project directory could not be verified",
+        "project_skills_excluded_security" => {
+            "approved project skills were excluded by security checks"
+        }
+        "project_skills_excluded_capacity" => {
+            "approved project skills were excluded by size or count limits"
+        }
         "project_skills_excluded" => {
             "approved project skills were excluded by security or size checks"
         }
