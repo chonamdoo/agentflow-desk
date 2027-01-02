@@ -1601,6 +1601,7 @@ async fn session_question_validation_isolation_and_rights_e2e() {
         })
         .expect("count events after");
     assert_eq!(responded_count_after, 3);
+    check_plan_responses(&h).await;
 
     h.shutdown().await;
 }
@@ -2581,4 +2582,429 @@ fn every_new_waiting_approval_is_announced_where_it_is_saved() {
         "send bot.approval.created in the same function as the new bot_approvals row:\n{}",
         silent.join("\n")
     );
+}
+
+async fn check_plan_responses(h: &Harness) {
+    let p = h.port();
+    let db = h.db();
+
+    let (st, proj_resp) = req_json(
+        p,
+        "POST",
+        "/api/projects",
+        Some(json!({ "path": h.data_dir })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let project_id = proj_resp["project"]["id"].as_str().unwrap().to_string();
+
+    let (st, sess_resp) = req_json(
+        p,
+        "POST",
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "planMode": true,
+            "title": "Plan approval guard",
+            "cwd": h.data_dir,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_resp}");
+    let sid = sess_resp["session"]["id"].as_str().unwrap().to_string();
+    let thread_id = sess_resp["session"]["rootThreadId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, pol_before) = req_json(
+        p,
+        "POST",
+        "/api/policy/evaluate",
+        Some(json!({
+            "surface": "session",
+            "provider": "claude",
+            "planMode": true,
+            "projectId": project_id,
+            "autonomy": "supervised",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pol_before}");
+    assert_eq!(pol_before["effectiveAutonomy"], "read_only", "{pol_before}");
+    assert!(
+        pol_before["autonomyRestrictions"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(|r| r["reason"] == "plan_mode")),
+        "{pol_before}"
+    );
+
+    let now = "2027-01-02T12:00:00Z";
+    let seed_turn = |turn_id: &str| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) \
+                 VALUES (?1, ?2, ?3, 'completed', ?4, ?4)",
+                af_desk_db::rusqlite::params![&sid, turn_id, &thread_id, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn");
+    };
+    let seed_item = |id: &str, turn_id: &str, pos: i64, kind: &str, data: Value| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'in_progress', ?7, ?8, ?8)",
+                af_desk_db::rusqlite::params![&sid, id, &thread_id, turn_id, pos, kind, data.to_string(), now],
+            )?;
+            Ok(())
+        })
+        .expect("seed item");
+    };
+    let seed_inbox = |inbox_id: &str, item_id: Option<&str>, req_id: &str| {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at) \
+                 VALUES (?1, 'approval', 'open', 'high', 'needs_you', 'Plan approval', '', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                af_desk_db::rusqlite::params![inbox_id, &project_id, &sid, &thread_id, item_id, req_id, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed inbox");
+    };
+    let read_inbox = |inbox_id: &str| -> (String, Option<String>) {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT status, resolution FROM inbox_items WHERE id = ?1",
+                [inbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read inbox")
+    };
+    let pair_mobile = |scope: &str, device_id: &str| {
+        let sid_dev = device_id.to_string();
+        let sc = scope.to_string();
+        async move {
+            let (st, pair_code) = req_json(
+                p,
+                "POST",
+                "/api/network/mobile-pair",
+                Some(json!({ "allowLoopback": true, "scope": sc })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{pair_code}");
+            let (st, auth) = send_raw(
+                p,
+                "POST",
+                "/api/auth/pair/exchange",
+                None,
+                &[],
+                Some(json!({
+                    "code": pair_code["code"],
+                    "env": pair_code["environmentId"],
+                    "deviceId": sid_dev,
+                    "deviceName": sid_dev,
+                    "platform": "ios",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{auth}");
+            auth["sessionToken"]
+                .as_str()
+                .or_else(|| auth["accessToken"].as_str())
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let seed_approval =
+        |name: &str, req_id: &str, linked: Option<&str>, data: Value, plans: &[&str]| {
+            seed_turn(name);
+            for (pos, text) in plans.iter().enumerate() {
+                seed_item(
+                    &format!("p-{name}-{pos}"),
+                    name,
+                    pos as i64,
+                    "plan",
+                    json!({"text":text}),
+                );
+            }
+            seed_item(name, name, plans.len() as i64, "approval_request", data);
+            seed_inbox(&format!("inb-{name}"), linked, req_id);
+        };
+    let respond = format!("/api/sessions/{sid}/respond");
+    let approve = |id: &str, decision: &str| {
+        req_json(
+            p,
+            "POST",
+            &respond,
+            Some(json!({"requestId":id, "response":{"kind":"approval","decision":decision}})),
+        )
+    };
+    let check_empty = async |name: &str, req_id: &str| {
+        let inbox_id = format!("inb-{name}");
+        for decision in ["allow_once", "allow_session"] {
+            let (st, body) = approve(req_id, decision).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{name}/{decision}: {body}");
+            assert_eq!(body["error"]["code"], "empty_plan_approval", "{body}");
+            assert_eq!(read_inbox(&inbox_id), ("open".into(), None));
+        }
+        let (st, body) = req_json(p, "POST", &format!("/api/inbox/{inbox_id}/resolve"), None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{name}/resolve: {body}");
+        assert_eq!(body["error"]["code"], "empty_plan_approval", "{body}");
+        assert_eq!(read_inbox(&inbox_id), ("open".into(), None));
+    };
+    for (name, plans, input) in [
+        ("nbsp", vec![], json!({"plan":"{\u{00A0}}"})),
+        ("braces", vec!["{}"], Value::Null),
+        ("whitespace", vec!["   \n\t  "], Value::Null),
+        ("fenced", vec!["```json\n{}\n```"], Value::Null),
+        ("invisible", vec!["\u{200B}\u{FEFF}  "], Value::Null),
+        ("missing", vec![], Value::Null),
+        ("title", vec![], json!({"title":"Exit"})),
+        ("space", vec![], json!({"plan":"   \n  "})),
+        ("json-plan", vec!["{\"plan\":\"  \"}"], Value::Null),
+        ("joiner", vec!["\u{2060}"], Value::Null),
+        ("bom", vec!["\u{FEFF}{}"], Value::Null),
+        ("zwsp", vec!["\u{200B}{}"], Value::Null),
+        ("fenced-bom", vec!["```json\n\u{FEFF}{}\n```"], Value::Null),
+        ("nested", vec!["[{},[]]"], Value::Null),
+        ("array-null", vec!["[null]"], Value::Null),
+        ("array-str", vec!["[\"\"]"], Value::Null),
+        ("nested-tool", vec![], json!({"plan":"[{},[]]"})),
+        ("wj-tool", vec![], json!({"plan":"\u{2060}"})),
+        ("title-only", vec!["{\"title\":\"Exit\"}"], Value::Null),
+        ("title-str", vec![], json!("{\"title\":\"Exit\"}")),
+        ("prompts", vec![], json!("{\"allowedPrompts\":[]}")),
+        ("inner-wj", vec![], json!({"plan":"{\u{2060}}"})),
+        (
+            "inner-nested",
+            vec![],
+            json!({"plan":"[{\u{2060}},[\u{200B}]]"}),
+        ),
+        ("inner-bom", vec!["\u{FEFF}{\u{2060}}"], Value::Null),
+        ("null-plan", vec![], json!({"plan":null})),
+        ("latest", vec!["1. Old valid", "{}"], Value::Null),
+    ] {
+        let name = format!("empty-{name}");
+        let req_id = format!("req-{name}");
+        let data = json!({"requestId":req_id,"action":"plan","toolInput":input});
+        seed_approval(&name, &req_id, Some(&name), data, &plans);
+        check_empty(&name, &req_id).await;
+    }
+    for (name, id, link, data) in [
+        (
+            "tab",
+            "r",
+            None,
+            json!({"requestId":"\tr\t","action":"plan"}),
+        ),
+        (
+            "unicode",
+            "wide",
+            None,
+            json!({"request_id":"\n\u{3000}wide\u{00a0}","action":"plan"}),
+        ),
+        (
+            "missing-link",
+            "snake",
+            Some("missing-item"),
+            json!({"request_id":"snake","action":"plan"}),
+        ),
+        (
+            "blank",
+            "b",
+            None,
+            json!({"requestId":"","request_id":"b","toolName":null,"tool_name":"ExitPlanMode","toolInput":null,"tool_input":{}}),
+        ),
+        (
+            "invalid",
+            "i",
+            None,
+            json!({"requestId":42,"request_id":"i","toolKind":"  ","tool_kind":"plan"}),
+        ),
+        (
+            "name",
+            "n",
+            None,
+            json!({"requestId":"n","toolName":"","tool_name":"ExitPlanMode"}),
+        ),
+    ] {
+        seed_approval(name, id, link, data, &[]);
+        check_empty(name, id).await;
+    }
+    for (id, link, data) in [
+        (
+            "mixed",
+            None,
+            json!({"requestId":"other","request_id":"mixed","action":"plan"}),
+        ),
+        (
+            "mismatch",
+            Some("mismatch"),
+            json!({"requestId":null,"request_id":"req-other","action":"plan"}),
+        ),
+    ] {
+        seed_approval(id, id, link, data, &[]);
+        let (st, body) = approve(id, "allow_once").await;
+        assert_eq!(st, StatusCode::CONFLICT, "{id}: {body}");
+        assert_eq!(body["error"]["code"], "request_id_mismatch", "{body}");
+        assert_eq!(read_inbox(&format!("inb-{id}")), ("open".into(), None));
+    }
+    let mobile_std = pair_mobile("mobile:standard", "dev-plan-std").await;
+    let mobile_ro = pair_mobile("mobile:readonly", "dev-plan-ro").await;
+    let (st_std, body_std) = send_raw(
+        p,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        Some(&mobile_std),
+        &[],
+        Some(json!({
+            "requestId": "req-empty-braces",
+            "response": { "kind": "approval", "decision": "allow_once" },
+        })),
+    )
+    .await;
+    assert_eq!(st_std, StatusCode::BAD_REQUEST, "{body_std}");
+    assert_eq!(
+        body_std["error"]["code"], "empty_plan_approval",
+        "{body_std}"
+    );
+    assert_eq!(read_inbox("inb-empty-braces"), ("open".to_string(), None));
+
+    let (st_ro, body_ro) = send_raw(
+        p,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        Some(&mobile_ro),
+        &[],
+        Some(json!({
+            "requestId": "req-empty-braces",
+            "response": { "kind": "approval", "decision": "allow_once" },
+        })),
+    )
+    .await;
+    assert_eq!(st_ro, StatusCode::FORBIDDEN, "{body_ro}");
+    assert_eq!(read_inbox("inb-empty-braces"), ("open".to_string(), None));
+
+    let (st, rev_empty) = req_json(
+        p,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        Some(json!({
+            "requestId": "req-empty-braces",
+            "response": { "kind": "approval", "decision": "deny", "message": "계획 본문을 채워 주세요" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rev_empty}");
+    assert_eq!(rev_empty["status"], "dismissed");
+    let (rev_st, rev_res) = read_inbox("inb-empty-braces");
+    assert_eq!(rev_st, "dismissed");
+    let rev_json: Value = serde_json::from_str(rev_res.as_deref().unwrap()).unwrap();
+    assert_eq!(rev_json["decision"], "deny");
+    assert_eq!(rev_json["message"], "계획 본문을 채워 주세요");
+
+    let (st, stop_empty) = req_json(
+        p,
+        "POST",
+        &format!("/api/sessions/{sid}/respond"),
+        Some(json!({
+            "requestId": "req-empty-whitespace",
+            "response": { "kind": "cancel" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{stop_empty}");
+    assert_eq!(stop_empty["status"], "dismissed");
+    let (stop_st, stop_res) = read_inbox("inb-empty-whitespace");
+    assert_eq!(stop_st, "dismissed");
+    let stop_json: Value = serde_json::from_str(stop_res.as_deref().unwrap()).unwrap();
+    assert_eq!(stop_json["kind"], "cancel");
+
+    for dismissed_id in ["inb-empty-braces", "inb-empty-whitespace"] {
+        let (st_reopen, body_reopen) = req_json(
+            p,
+            "POST",
+            &format!("/api/inbox/{dismissed_id}/resolve"),
+            Some(json!({ "status": "resolved" })),
+        )
+        .await;
+        assert_eq!(
+            st_reopen,
+            StatusCode::BAD_REQUEST,
+            "{dismissed_id}: {body_reopen}"
+        );
+        assert_eq!(
+            body_reopen["error"]["code"], "empty_plan_approval",
+            "{body_reopen}"
+        );
+        assert_eq!(read_inbox(dismissed_id).0, "dismissed");
+    }
+
+    let plan_mode_flag: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT plan_mode FROM sessions WHERE id = ?1",
+                [&sid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read plan_mode");
+    assert_eq!(plan_mode_flag, 1);
+
+    seed_approval(
+        "visible",
+        "visible",
+        Some("visible"),
+        json!({"requestId":"visible","action":"plan"}),
+        &["1. 파일 \u{202E}구조 정리"],
+    );
+    let ids = ["inb-visible".to_owned(), "inb-empty-braces".to_owned()];
+    let (st, body) = req_json(
+        p,
+        "POST",
+        "/api/inbox/batch",
+        Some(json!({"ids":ids,"status":"resolved"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+    assert!(matches!(
+        db.mutate_inbox_items(&ids, "resolved", None),
+        Err(af_desk_db::DbError::InvalidInput {
+            code: "empty_plan_approval",
+            ..
+        })
+    ));
+    assert_eq!(read_inbox(&ids[0]), ("open".into(), None));
+    assert_eq!(read_inbox(&ids[1]).0, "dismissed");
+    for (id, input) in [
+        ("null", Value::Null),
+        ("blank-input", json!("")),
+        ("spaces", json!("  \t")),
+    ] {
+        seed_approval(
+            id,
+            id,
+            Some(id),
+            json!({"requestId":id,"action":"plan","toolInput":input,"tool_input":{"plan":"1. 검증 실행"}}),
+            &["{}"],
+        );
+    }
+    for id in ["visible", "null", "blank-input", "spaces"] {
+        let (st, body) = approve(id, "allow_once").await;
+        assert_eq!(st, StatusCode::OK, "{id}: {body}");
+        assert_eq!(body["status"], "resolved");
+        let (status, resolution) = read_inbox(&format!("inb-{id}"));
+        assert_eq!(status, "resolved");
+        assert_eq!(
+            serde_json::from_str::<Value>(&resolution.unwrap()).unwrap()["decision"],
+            "allow_once"
+        );
+    }
 }

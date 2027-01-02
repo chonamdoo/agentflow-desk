@@ -530,6 +530,13 @@ impl TurnToolApprovalContext {
         {
             return ToolApprovalVerdict::Deny { message: reason };
         }
+        if let Err(err) =
+            af_desk_db::validation::validate_plan_tool(tool_name, input.acp_kind, input.tool_input)
+        {
+            return ToolApprovalVerdict::Deny {
+                message: err.to_string(),
+            };
+        }
         let risk_level = classify_tool_risk(tool_name, input.acp_kind, input.tool_input);
         let action_hash = compute_tool_action_hash(
             &self.session_id,

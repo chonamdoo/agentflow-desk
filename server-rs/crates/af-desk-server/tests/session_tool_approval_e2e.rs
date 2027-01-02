@@ -2447,6 +2447,7 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
         "the CLI must run the original input"
     );
 
+    check_plan_tools(&fx, &sid, ingress_port, &mobile_std, &mobile_ro).await;
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
 }
@@ -5217,4 +5218,371 @@ async fn agy_security_warning_rejects_immediately_in_unattended_and_non_interact
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
+}
+
+async fn check_plan_tools(
+    fx: &ApprovalFixture,
+    sid: &str,
+    ingress_port: u16,
+    mobile_std: &str,
+    mobile_ro: &str,
+) {
+    use std::sync::Arc;
+
+    use af_desk_db::test_support::migrations_dir;
+    use af_desk_db::{
+        CreateSessionToolApprovalInput, ToolApprovalRiskLevel, compute_tool_action_hash,
+    };
+    use af_desk_server::tool_approvals::{
+        LiveToolApprovalInput, ToolApprovalBroker, ToolApprovalOrigin, ToolApprovalVerdict,
+        TurnToolApprovalContext,
+    };
+
+    let db =
+        DeskDb::open(&fx.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let live_db =
+        DeskDb::open(&fx.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let now = chrono::Utc::now();
+    let created_at = now.to_rfc3339();
+    let expires_at = (now + chrono::Duration::minutes(10)).to_rfc3339();
+
+    for (idx, bad_input) in [
+        json!({"plan":"{\u{00A0}}"}),
+        json!({"raw_input":"{\u{2003}\u{3000}}"}),
+        json!({}),
+        json!({ "plan": "   \n\t  " }),
+        json!({ "plan": "```json\n{}\n```" }),
+        json!({ "title": "no plan key" }),
+        json!({ "plan": "[{},[]]" }),
+        json!({ "plan": "[null]" }),
+        json!({ "plan": "[\"\"]" }),
+        json!({ "plan": "\u{2060}" }),
+        json!({ "plan": "\u{FEFF}{}" }),
+        json!("{\"title\":\"Exit\"}"),
+        json!("{\"allowedPrompts\":[]}"),
+        json!({ "rawInput": "{}" }),
+        json!({ "rawInput": "\u{FEFF}{}" }),
+        json!({ "plan": "{\u{2060}}" }),
+        json!({ "plan": "[{\u{2060}},[\u{200B}]]" }),
+        json!({ "plan": "\u{FEFF}{\u{2060}}" }),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let req_id = format!("req-create-empty-{idx}");
+        let hash =
+            compute_tool_action_hash(sid, "t-plan", "claude", &req_id, "ExitPlanMode", bad_input);
+        let err = db
+            .create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
+                security_warning: None,
+                approval_id: &format!("tapp-create-empty-{idx}"),
+                session_id: sid,
+                turn_id: "t-plan",
+                provider: "claude",
+                request_id: &req_id,
+                tool_name: "ExitPlanMode",
+                tool_input: bad_input,
+                risk_level: ToolApprovalRiskLevel::High,
+                action_hash: &hash,
+                created_at: &created_at,
+                expires_at: &expires_at,
+            })
+            .expect_err("empty plan create must fail");
+        assert!(
+            matches!(
+                err,
+                af_desk_db::DbError::InvalidInput {
+                    code: "empty_plan_approval",
+                    ..
+                }
+            ),
+            "unexpected err: {err:?}"
+        );
+    }
+
+    let live_ctx = TurnToolApprovalContext {
+        broker: Arc::new(ToolApprovalBroker::new()),
+        db: Arc::new(live_db),
+        realtime: Arc::new(af_desk_server::event_hub::Batch4State::default()),
+        session_id: sid.to_string(),
+        turn_id: "t-live-plan".to_string(),
+        provider: "claude".to_string(),
+        public_project_id: None,
+        cwd: Some(fx.workspace.clone()),
+        execution_cwd: None,
+        shell_sandboxed: true,
+        redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+    };
+    let live_verdict_tool = live_ctx
+        .request_approval_while_cli_waits(
+            LiveToolApprovalInput {
+                origin: ToolApprovalOrigin::Standard,
+                security_warning: None,
+                request_id: "req-live-empty-1",
+                tool_name: "ExitPlanMode",
+                acp_kind: None,
+                tool_input: &json!({}),
+            },
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(live_verdict_tool, ToolApprovalVerdict::Deny { .. }),
+        "live empty ExitPlanMode must deny: {live_verdict_tool:?}"
+    );
+    let live_verdict_kind = live_ctx
+        .request_approval_while_cli_waits(
+            LiveToolApprovalInput {
+                origin: ToolApprovalOrigin::Standard,
+                security_warning: Some("Review this tool"),
+                request_id: "req-live-empty-2",
+                tool_name: "generic_exit",
+                acp_kind: Some("plan"),
+                tool_input: &json!({ "plan": "   " }),
+            },
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(live_verdict_kind, ToolApprovalVerdict::Deny { .. }),
+        "live empty plan kind must deny: {live_verdict_kind:?}"
+    );
+
+    let raw_valid = json!({ "rawInput": "1. 파일 \u{202E}구조 정리" });
+    let raw_valid_hash = compute_tool_action_hash(
+        sid,
+        "t-plan",
+        "claude",
+        "req-create-raw-valid",
+        "ExitPlanMode",
+        &raw_valid,
+    );
+    let (raw_valid_rec, _) = db
+        .create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
+            security_warning: None,
+            approval_id: "tapp-create-raw-valid",
+            session_id: sid,
+            turn_id: "t-plan",
+            provider: "claude",
+            request_id: "req-create-raw-valid",
+            tool_name: "ExitPlanMode",
+            tool_input: &raw_valid,
+            risk_level: ToolApprovalRiskLevel::High,
+            action_hash: &raw_valid_hash,
+            created_at: &created_at,
+            expires_at: &expires_at,
+        })
+        .expect("valid ACP rawInput string plan must succeed");
+    assert_eq!(raw_valid_rec.status, "pending");
+
+    assert_eq!(raw_valid_rec.tool_input, raw_valid);
+    for (call, expected) in [
+        (
+            json!({"name":"ExitPlanMode","title":"검토","rawInput":{}}),
+            "reject-1",
+        ),
+        (
+            json!({"_meta":{"mcp":{"tool":"ExitPlanMode"}},"name":"think","rawInput":{}}),
+            "reject-1",
+        ),
+        (
+            json!({"_meta":{"mcp":{"tool":"think"}},"name":"ExitPlanMode","rawInput":{}}),
+            "reject-1",
+        ),
+        (
+            json!({"name":"ExitPlanMode","title":"검토","rawInput":"1. 검증 실행"}),
+            "allow-1",
+        ),
+        (
+            json!({"name":"think","rawInput":{"thought":"checking"}}),
+            "allow-1",
+        ),
+    ] {
+        let mut tool_call = call;
+        tool_call["toolCallId"] = json!("thinking");
+        tool_call["kind"] = json!("think");
+        let params = json!({
+            "toolCall": tool_call,
+            "options": [
+                { "optionId": "allow-1", "kind": "allow_once" },
+                { "optionId": "reject-1", "kind": "reject_once" }
+            ]
+        });
+        let outcome = af_desk_server::agy_acp::permission_outcome_for_policy_with_context(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            &params,
+            Some(&fx.workspace),
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(outcome["optionId"], expected, "{params}: {outcome}");
+    }
+
+    let seed_row = |aid: &str, req_id: &str, risk: ToolApprovalRiskLevel, input: &Value| {
+        let hash = compute_tool_action_hash(sid, "t-plan", "claude", req_id, "ExitPlanMode", input);
+        db.create_session_tool_approval(&CreateSessionToolApprovalInput {
+            security_warning: None,
+            approval_id: aid,
+            session_id: sid,
+            turn_id: "t-plan",
+            provider: "claude",
+            request_id: req_id,
+            tool_name: "ExitPlanMode",
+            tool_input: input,
+            risk_level: risk,
+            action_hash: &hash,
+            created_at: &created_at,
+            expires_at: &expires_at,
+        })
+        .expect("seed pending row");
+        hash
+    };
+
+    let hash_empty_high = seed_row(
+        "tapp-plan-empty-high",
+        "req-plan-empty-high",
+        ToolApprovalRiskLevel::High,
+        &json!({}),
+    );
+    let hash_empty_ws_low = seed_row(
+        "tapp-plan-empty-ws-low",
+        "req-plan-empty-ws-low",
+        ToolApprovalRiskLevel::Low,
+        &json!({ "plan": "  \n\t  " }),
+    );
+    let hash_valid = seed_row(
+        "tapp-plan-valid",
+        "req-plan-valid",
+        ToolApprovalRiskLevel::High,
+        &json!({ "plan": "1. Fix guard\n2. Run E2E" }),
+    );
+
+    for (path, hash) in [
+        (
+            format!("/api/sessions/{sid}/tool-approvals/tapp-plan-empty-high/decision"),
+            &hash_empty_high,
+        ),
+        (
+            "/api/tool-approvals/tapp-plan-empty-high/decision".to_string(),
+            &hash_empty_high,
+        ),
+        (
+            format!("/api/sessions/{sid}/tool-approvals/tapp-plan-empty-ws-low/decision"),
+            &hash_empty_ws_low,
+        ),
+    ] {
+        let (st, body) = send_json(
+            fx.port,
+            "POST",
+            &path,
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "decision": "approve", "actionHash": hash })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "empty_plan_approval", "{body}");
+    }
+
+    let (st_std, body_std) = send_json(
+        ingress_port,
+        "POST",
+        "/api/tool-approvals/tapp-plan-empty-ws-low/decision",
+        Some(TS_HOST),
+        Some(mobile_std),
+        Some(&json!({ "decision": "approve", "actionHash": hash_empty_ws_low })),
+    )
+    .await;
+    assert_eq!(st_std, StatusCode::BAD_REQUEST, "{body_std}");
+    assert_eq!(
+        body_std["error"]["code"], "empty_plan_approval",
+        "{body_std}"
+    );
+
+    let (st_ro, body_ro) = send_json(
+        ingress_port,
+        "POST",
+        "/api/tool-approvals/tapp-plan-empty-ws-low/decision",
+        Some(TS_HOST),
+        Some(mobile_ro),
+        Some(&json!({ "decision": "approve", "actionHash": hash_empty_ws_low })),
+    )
+    .await;
+    assert_eq!(st_ro, StatusCode::FORBIDDEN, "{body_ro}");
+    assert_eq!(body_ro["error"]["code"], "forbidden", "{body_ro}");
+
+    let pending_high = db
+        .get_session_tool_approval("tapp-plan-empty-high")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_high.status, "pending");
+    assert_eq!(pending_high.decision, None);
+
+    let (st_deny, body_deny) = send_json(
+        fx.port,
+        "POST",
+        "/api/tool-approvals/tapp-plan-empty-high/decision",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": hash_empty_high,
+            "reason": "empty plan",
+        })),
+    )
+    .await;
+    assert_eq!(st_deny, StatusCode::OK, "{body_deny}");
+    assert_eq!(body_deny["approval"]["status"], "denied");
+    assert_eq!(body_deny["approval"]["decision"], "deny");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE session_tool_approvals SET status = 'approved', decision = 'approve' \
+             WHERE approval_id = 'tapp-plan-empty-ws-low'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let consumed_empty = db
+        .consume_approved_session_tool_action(&ConsumeSessionToolApprovalInput {
+            approval_id: "tapp-plan-empty-ws-low",
+            session_id: sid,
+            turn_id: "t-plan",
+            provider: "claude",
+            request_id: "req-plan-empty-ws-low",
+            action_hash: &hash_empty_ws_low,
+            now_rfc3339: &created_at,
+        })
+        .unwrap();
+    assert!(!consumed_empty);
+
+    let (st_ok, body_ok) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/tapp-plan-valid/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "approve", "actionHash": hash_valid })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{body_ok}");
+    assert_eq!(body_ok["approval"]["status"], "approved");
+    assert_eq!(body_ok["approval"]["decision"], "approve");
+    let consumed_valid = db
+        .consume_approved_session_tool_action(&ConsumeSessionToolApprovalInput {
+            approval_id: "tapp-plan-valid",
+            session_id: sid,
+            turn_id: "t-plan",
+            provider: "claude",
+            request_id: "req-plan-valid",
+            action_hash: &hash_valid,
+            now_rfc3339: &created_at,
+        })
+        .unwrap();
+    assert!(consumed_valid);
 }

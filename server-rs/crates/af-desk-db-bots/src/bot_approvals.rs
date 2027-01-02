@@ -1076,6 +1076,10 @@ impl BotsDb<'_> {
                     }
                 }
 
+                if row.kind == "approval" && target_status == "resolved" {
+                    af_desk_db_core::validation::validate_inbox_approval(tx, sid, row.item_id.as_deref(), Some(req_id))?;
+                }
+
                 let updated = tx.execute(
                     "UPDATE inbox_items \
                      SET status = ?3, resolution = ?4, resolved_at = ?5, updated_at = ?5 \
