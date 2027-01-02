@@ -416,3 +416,33 @@ export function useSchedulePreview(opts: {
   }
   return { status: "loading" };
 }
+
+export function renderLocalPreviewText(
+  state: SchedulePreviewState,
+  timezone: string,
+  lang: "ko" | "en",
+  formatTime: (ms: number, timezone: string, lang: "ko" | "en") => string | null,
+): SchedulePreviewNotice {
+  const ko = lang === "ko";
+  if (state.status !== "ready") {
+    return schedulePreviewStatusNotice(
+      state,
+      lang,
+      ko ? "다음 3회: 서버에서 계산 중..." : "Next 3 runs: calculating on server...",
+    );
+  }
+  if (state.response.nextRunsMs.length === 0) {
+    return {
+      text: ko ? "다음 3회: 예정된 실행 시각 없음" : "Next 3 runs: no upcoming runs",
+      tone: "muted",
+    };
+  }
+  const formatted = state.response.nextRunsMs
+    .map((ms) => formatTime(ms, timezone, lang))
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    text: ko ? `다음 3회: ${formatted}` : `Next 3 runs: ${formatted}`,
+    tone: "muted",
+  };
+}

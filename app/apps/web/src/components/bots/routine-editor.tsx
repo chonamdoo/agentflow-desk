@@ -30,10 +30,9 @@ import {
   LOCAL_MAX_INTERVAL_MINUTES,
   type LocalPreviewDraftInput,
   parseStrictTimeOfDay,
+  renderLocalPreviewText,
   type SchedulePreviewBuildResult,
   type SchedulePreviewNotice,
-  type SchedulePreviewState,
-  schedulePreviewStatusNotice,
   scheduleValidationMessage,
   timezoneDisplayLabel,
   timezoneRuleOptions,
@@ -263,33 +262,43 @@ function toLocalPreviewInput(opts: {
   }
 }
 
-function renderLocalPreviewText(
-  state: SchedulePreviewState,
-  timezone: string,
-  lang: "ko" | "en",
-): SchedulePreviewNotice {
-  const ko = lang === "ko";
-  if (state.status !== "ready") {
-    return schedulePreviewStatusNotice(
-      state,
-      lang,
-      ko ? "다음 3회: 서버에서 계산 중..." : "Next 3 runs: calculating on server...",
-    );
-  }
-  if (state.response.nextRunsMs.length === 0) {
-    return {
-      text: ko ? "다음 3회: 예정된 실행 시각 없음" : "Next 3 runs: no upcoming runs",
-      tone: "muted",
-    };
-  }
-  const formatted = state.response.nextRunsMs
-    .map((ms) => formatRoutineNextRun(ms, timezone, lang))
-    .filter(Boolean)
-    .join(" · ");
-  return {
-    text: ko ? `다음 3회: ${formatted}` : `Next 3 runs: ${formatted}`,
-    tone: "muted",
-  };
+export function SchedulePreviewSurface({
+  testId,
+  role,
+  header,
+  notice,
+  children,
+}: {
+  readonly testId: string;
+  readonly role: "status" | "alert";
+  readonly header?: ReactNode;
+  readonly notice?: SchedulePreviewNotice;
+  readonly children?: ReactNode;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      role={role}
+      className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+    >
+      {header}
+      {notice ? (
+        <div
+          className={
+            notice.tone === "error"
+              ? "text-[var(--failed,var(--status-failed))]"
+              : notice.tone === "warn"
+                ? "text-[var(--needs,var(--status-waiting))]"
+                : undefined
+          }
+        >
+          {notice.text}
+        </div>
+      ) : (
+        children
+      )}
+    </div>
+  );
 }
 
 export interface RoutineDraftFormProps {
@@ -681,7 +690,7 @@ export function RoutineDraftForm({
 
   const shownError = localError ?? externalError;
   const localPreviewView = isLocalPreview
-    ? renderLocalPreviewText(serverPreview, timezoneDraft, lang)
+    ? renderLocalPreviewText(serverPreview, timezoneDraft, lang, formatRoutineNextRun)
     : null;
 
   return (
@@ -899,40 +908,28 @@ export function RoutineDraftForm({
         ) : null}
 
         {needsPreview ? (
-          <div
-            data-testid="routine-next-runs-preview"
+          <SchedulePreviewSurface
+            testId="routine-next-runs-preview"
             role={localPreviewView?.tone === "error" ? "alert" : "status"}
-            className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+            header={
+              <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
+                {scheduleMode === "interval" && !previewCron && intervalValid
+                  ? `${intervalValue}${intervalUnit === "minutes" ? "분" : "시간"}마다`
+                  : `Cron: ${previewCron ?? "-"}`}
+              </div>
+            }
+            notice={localPreviewView ?? undefined}
           >
-            <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
-              {scheduleMode === "interval" && !previewCron && intervalValid
-                ? `${intervalValue}${intervalUnit === "minutes" ? "분" : "시간"}마다`
-                : `Cron: ${previewCron ?? "-"}`}
+            <div>
+              다음 3회:{" "}
+              {legacyPreviewRuns.length > 0
+                ? legacyPreviewRuns
+                    .map((d) => formatRoutineNextRun(d.getTime(), timezoneDraft, lang))
+                    .filter(Boolean)
+                    .join(" · ")
+                : "표현식을 확인해 주세요"}
             </div>
-            {localPreviewView ? (
-              <div
-                className={
-                  localPreviewView.tone === "error"
-                    ? "text-[var(--failed,var(--status-failed))]"
-                    : localPreviewView.tone === "warn"
-                      ? "text-[var(--needs,var(--status-waiting))]"
-                      : undefined
-                }
-              >
-                {localPreviewView.text}
-              </div>
-            ) : (
-              <div>
-                다음 3회:{" "}
-                {legacyPreviewRuns.length > 0
-                  ? legacyPreviewRuns
-                      .map((d) => formatRoutineNextRun(d.getTime(), timezoneDraft, lang))
-                      .filter(Boolean)
-                      .join(" · ")
-                  : "표현식을 확인해 주세요"}
-              </div>
-            )}
-          </div>
+          </SchedulePreviewSurface>
         ) : null}
 
         <div className="grid grid-cols-2 gap-2">

@@ -23,8 +23,9 @@ import {
   COMMON_TIMEZONES,
   dstTransitionNote,
   isValidLocalIanaTimezone,
+  renderLocalPreviewText,
   type SchedulePreviewBuildResult,
-  schedulePreviewStatusNotice,
+  type SchedulePreviewNotice,
   scheduleValidationMessage,
   timezoneDisplayLabel,
   useSchedulePreview,
@@ -61,7 +62,11 @@ import {
   type WorkflowStepWeb,
   type WorkflowTriggerWeb,
 } from "./bot-templates-api";
-import { formatRoutineNextRun, normalizeRoutineTimezone } from "./routine-editor";
+import {
+  formatRoutineNextRun,
+  normalizeRoutineTimezone,
+  SchedulePreviewSurface,
+} from "./routine-editor";
 
 export interface WorkflowBuilderProps {
   readonly botId: string;
@@ -809,7 +814,6 @@ function SingleBotWorkflowBuilder({
   const [triggerType, setTriggerType] = useState<WorkflowTriggerWeb["type"]>("manual");
   const [triggerCron, setTriggerCron] = useState("0 9 * * 1-5");
   const [triggerTimezone, setTriggerTimezone] = useState(defaultTimezone);
-  const [triggerRawTimezone, setTriggerRawTimezone] = useState("");
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [stepsDraft, setStepsDraft] = useState<WorkflowStepDraft[]>(() => [
     createDefaultStepDraft("check", 0),
@@ -1044,7 +1048,6 @@ function SingleBotWorkflowBuilder({
     setTriggerType("manual");
     setTriggerCron("0 9 * * 1-5");
     setTriggerTimezone(defaultTimezone);
-    setTriggerRawTimezone("");
     setSelectedSkills([]);
     setStepsDraft([createDefaultStepDraft("check", 0), createDefaultStepDraft("ask_owner", 1)]);
     setErrorMsg(null);
@@ -1060,7 +1063,6 @@ function SingleBotWorkflowBuilder({
     setDescDraft(def.description);
     setTriggerType(def.trigger.type);
     setTriggerCron(def.trigger.cron ?? "0 9 * * 1-5");
-    setTriggerRawTimezone(storedTz);
     setTriggerTimezone(isSchedule ? storedTz : defaultTimezone);
     setSelectedSkills([...def.skillIds]);
     setStepsDraft(def.definition.steps.map((step) => toStoredStepDraft(step, legacyMsg)));
@@ -1068,8 +1070,17 @@ function SingleBotWorkflowBuilder({
   };
 
   const isEditingExistingSchedule = editing?.trigger.type === "schedule";
+  const storedScheduleTimezone = isEditingExistingSchedule
+    ? (editing.trigger.timezone?.trim() ?? "")
+    : "";
   const isScheduleEditorOpen = (creating || editing !== null) && triggerType === "schedule";
   const isUsingServerTimezone = isScheduleEditorOpen && triggerTimezone === "";
+  const isStoredNonIanaTimezone =
+    isScheduleEditorOpen &&
+    !isUsingServerTimezone &&
+    isEditingExistingSchedule &&
+    triggerTimezone === storedScheduleTimezone &&
+    !isValidLocalIanaTimezone(triggerTimezone);
   const scheduleIntlTimeZone = triggerTimezone ? toIntlTimeZone(triggerTimezone) : null;
   const scheduleTzChoices = useMemo(() => {
     const set = new Set<string>([
@@ -1077,12 +1088,18 @@ function SingleBotWorkflowBuilder({
       "UTC",
       ...COMMON_TIMEZONES,
     ]);
+    if (storedScheduleTimezone) set.add(storedScheduleTimezone);
     if (triggerTimezone) set.add(triggerTimezone);
     return [...set];
-  }, [defaultTimezone, triggerTimezone]);
+  }, [defaultTimezone, storedScheduleTimezone, triggerTimezone]);
+  const schedulePreviewEnabled =
+    triggersSkillsAvailable &&
+    isScheduleEditorOpen &&
+    !isUsingServerTimezone &&
+    !isStoredNonIanaTimezone;
   const schedulePreviewRequest = useMemo<SchedulePreviewBuildResult>(
     () =>
-      isScheduleEditorOpen && !isUsingServerTimezone
+      schedulePreviewEnabled
         ? buildLocalPreviewRequest(
             {
               scheduleMode: "custom",
@@ -1092,13 +1109,21 @@ function SingleBotWorkflowBuilder({
             lang,
           )
         : { ok: false, message: "" },
-    [isScheduleEditorOpen, isUsingServerTimezone, lang, triggerCron, triggerTimezone],
+    [lang, schedulePreviewEnabled, triggerCron, triggerTimezone],
   );
   const serverSchedulePreview = useSchedulePreview({
-    enabled: triggersSkillsAvailable && isScheduleEditorOpen && !isUsingServerTimezone,
+    enabled: schedulePreviewEnabled,
     request: schedulePreviewRequest,
     targetKey: `workflow:${editing?.workflowId ?? "new"}`,
   });
+  const schedulePreviewNotice: SchedulePreviewNotice = isUsingServerTimezone
+    ? { tone: "muted", text: t("bots.workflows.schedule.serverTzPreviewUnavailable") }
+    : isStoredNonIanaTimezone
+      ? {
+          tone: "muted",
+          text: t("bots.workflows.schedule.nonIanaPreviewUnavailable", { tz: triggerTimezone }),
+        }
+      : renderLocalPreviewText(serverSchedulePreview, triggerTimezone, lang, formatRoutineNextRun);
 
   const buildTrigger = (): WorkflowTriggerWeb => {
     const stored = editing?.trigger.type === triggerType ? editing.trigger : null;
@@ -1497,7 +1522,6 @@ function SingleBotWorkflowBuilder({
                       setTriggerType(nextType);
                       if (nextType === "schedule" && !isEditingExistingSchedule) {
                         setTriggerTimezone(defaultTimezone);
-                        setTriggerRawTimezone("");
                       }
                     }}
                     className={AF_INPUT_CLASS}
@@ -1534,7 +1558,7 @@ function SingleBotWorkflowBuilder({
                       onChange={(e) => setTriggerTimezone(e.target.value)}
                       className={AF_INPUT_CLASS}
                     >
-                      {isEditingExistingSchedule && triggerRawTimezone === "" ? (
+                      {isEditingExistingSchedule && storedScheduleTimezone === "" ? (
                         <option value="">{t("bots.workflows.schedule.serverTzOption")}</option>
                       ) : null}
                       {scheduleTzChoices.map((tz) => (
@@ -1553,6 +1577,7 @@ function SingleBotWorkflowBuilder({
                     </div>
                   ) : null}
                   {!isUsingServerTimezone &&
+                  !isStoredNonIanaTimezone &&
                   scheduleIntlTimeZone &&
                   zoneObservesDst(scheduleIntlTimeZone) ? (
                     <div
@@ -1562,49 +1587,11 @@ function SingleBotWorkflowBuilder({
                       {dstTransitionNote(lang)}
                     </div>
                   ) : null}
-                  <div
-                    data-testid="workflow-schedule-preview"
-                    className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
-                  >
-                    {(() => {
-                      if (isUsingServerTimezone) {
-                        return (
-                          <span>{t("bots.workflows.schedule.serverTzPreviewUnavailable")}</span>
-                        );
-                      }
-                      if (serverSchedulePreview.status !== "ready") {
-                        const notice = schedulePreviewStatusNotice(
-                          serverSchedulePreview,
-                          lang,
-                          t("bots.workflows.schedule.nextRunsLoading"),
-                        );
-                        return (
-                          <span
-                            className={
-                              notice.tone === "error"
-                                ? "text-[var(--failed,var(--status-failed))]"
-                                : notice.tone === "warn"
-                                  ? "text-[var(--needs,var(--status-waiting))]"
-                                  : undefined
-                            }
-                          >
-                            {notice.text}
-                          </span>
-                        );
-                      }
-                      const runsText = serverSchedulePreview.response.nextRunsMs
-                        .map((ms) => formatRoutineNextRun(ms, triggerTimezone, lang))
-                        .filter(Boolean)
-                        .join(" · ");
-                      return (
-                        <span>
-                          {runsText
-                            ? t("bots.workflows.schedule.nextRunsLabel", { runs: runsText })
-                            : t("bots.workflows.schedule.nextRunsEmpty")}
-                        </span>
-                      );
-                    })()}
-                  </div>
+                  <SchedulePreviewSurface
+                    testId="workflow-schedule-preview"
+                    role={schedulePreviewNotice.tone === "error" ? "alert" : "status"}
+                    notice={schedulePreviewNotice}
+                  />
                 </>
               ) : null}
             </div>
