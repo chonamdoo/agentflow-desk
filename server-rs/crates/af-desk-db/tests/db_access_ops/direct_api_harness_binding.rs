@@ -1364,6 +1364,7 @@ mod direct_api_call_ledger_tests {
             input_tokens: input,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_tokens_by_ttl: None,
             output_tokens: output,
             reasoning_tokens: 0,
         }
@@ -1375,6 +1376,7 @@ mod direct_api_call_ledger_tests {
             input_micro_usd_per_m: 1_000_000,
             cache_read_micro_usd_per_m: 1_000_000,
             cache_write_micro_usd_per_m: 1_000_000,
+            cache_write_micro_usd_per_m_by_ttl: None,
             output_micro_usd_per_m: 1_000_000,
             reasoning_micro_usd_per_m: 1_000_000,
         }
@@ -1456,6 +1458,7 @@ mod direct_api_call_ledger_tests {
             input_micro_usd_per_m: 3_000_000,
             cache_read_micro_usd_per_m: 0,
             cache_write_micro_usd_per_m: 0,
+            cache_write_micro_usd_per_m_by_ttl: None,
             output_micro_usd_per_m: 15_000_000,
             reasoning_micro_usd_per_m: 0,
         };
@@ -1471,6 +1474,7 @@ mod direct_api_call_ledger_tests {
             input_micro_usd_per_m: 1,
             cache_read_micro_usd_per_m: 0,
             cache_write_micro_usd_per_m: 0,
+            cache_write_micro_usd_per_m_by_ttl: None,
             output_micro_usd_per_m: 1,
             reasoning_micro_usd_per_m: 0,
         };
@@ -1530,6 +1534,7 @@ mod direct_api_call_ledger_tests {
                 input_tokens: i64::MAX,
                 cache_read_tokens: i64::MAX,
                 cache_write_tokens: i64::MAX,
+                cache_write_tokens_by_ttl: None,
                 output_tokens: i64::MAX,
                 reasoning_tokens: i64::MAX,
             },
@@ -1538,6 +1543,7 @@ mod direct_api_call_ledger_tests {
                 input_micro_usd_per_m: i64::MAX,
                 cache_read_micro_usd_per_m: i64::MAX,
                 cache_write_micro_usd_per_m: i64::MAX,
+                cache_write_micro_usd_per_m_by_ttl: None,
                 output_micro_usd_per_m: i64::MAX,
                 reasoning_micro_usd_per_m: i64::MAX,
             },
@@ -1953,6 +1959,7 @@ mod direct_api_call_ledger_tests {
             input_micro_usd_per_m: 0,
             cache_read_micro_usd_per_m: 0,
             cache_write_micro_usd_per_m: 0,
+            cache_write_micro_usd_per_m_by_ttl: None,
             output_micro_usd_per_m: 0,
             reasoning_micro_usd_per_m: 0,
         };
@@ -1960,6 +1967,7 @@ mod direct_api_call_ledger_tests {
             input_tokens: i64::MAX,
             cache_read_tokens: 1,
             cache_write_tokens: 0,
+            cache_write_tokens_by_ttl: None,
             output_tokens: 0,
             reasoning_tokens: 0,
         };
@@ -2036,6 +2044,7 @@ mod direct_api_call_ledger_tests {
                 input_tokens: 40,
                 cache_read_tokens: 5,
                 cache_write_tokens: 5,
+                cache_write_tokens_by_ttl: None,
                 output_tokens: 20,
                 reasoning_tokens: 5,
             },
