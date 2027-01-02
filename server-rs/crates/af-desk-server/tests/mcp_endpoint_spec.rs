@@ -11,7 +11,7 @@ use af_desk_server::routes_batch4::mcp_endpoint::{
 use af_desk_server::server::spawn_server;
 use bytes::Bytes;
 use http::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
-use http::{HeaderMap, Method, Request, StatusCode};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -1642,4 +1642,567 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
     assert_eq!(key1.json()["status"], "executed");
     assert_eq!(key2.json()["status"], "executed");
     assert_eq!(keys, "유지\n유지\na\na\n");
+}
+
+fn agy_compat_probe_tools() -> Value {
+    json!([
+        {
+            "name": "good_tool",
+            "description": "Valid tool with a property literally named pattern",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$" },
+                    "named": { "type": "string", "pattern": "(?P<name>[a-z]+)" },
+                    "quoted": { "type": "string", "pattern": "\\Q(?!ok)\\1\\E" },
+                    "big_default": { "type": "integer", "default": 9007199254740993i64 }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bad_array_no_items",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tags": { "type": "array" },
+                    "nullable_tags": { "type": ["array", "null"] },
+                    "nested": { "type": "array", "items": { "type": "array" } },
+                    "bool_items": { "type": "array", "items": true }
+                }
+            }
+        },
+        {
+            "name": "bad_regex_lookahead",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lookahead": { "type": "string", "pattern": "^(?!bad).*$" },
+                    "lookbehind": { "type": "string", "pattern": "(?<=a)b" },
+                    "possessive": { "type": "string", "pattern": "a++" },
+                    "backref": { "type": "string", "pattern": "^(a+)\\1$" }
+                }
+            }
+        },
+        {
+            "name": "bad_pattern_props",
+            "inputSchema": {
+                "type": "object",
+                "patternProperties": {
+                    "^(a+)\\1$": { "type": "string" },
+                    "^ok_": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "all_bad_pattern_props",
+            "inputSchema": {
+                "type": "object",
+                "patternProperties": {
+                    "^(?!no)": { "type": "string" }
+                }
+            }
+        }
+    ])
+}
+
+async fn send_proxy_raw(
+    port: u16,
+    method: Method,
+    path: &str,
+    host_override: Option<&str>,
+    bearer: Option<&str>,
+    body: Bytes,
+) -> (StatusCode, String) {
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let host = host_override
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, host)
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(tok) = bearer {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = builder.body(Full::new(body)).unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let collected = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(collected.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn agy_http_compat_proxy_sanitizes_tools_list_preserves_big_ints_and_isolates_other_callers()
+{
+    use af_desk_server::mcp_schema_compat::{
+        McpHttpCompatProxy, sanitize_agy_tool_definitions_with_class_b_off,
+    };
+
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let captured_call_body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_call_body_srv = std::sync::Arc::clone(&captured_call_body);
+    let captured_upstream_auth = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_upstream_auth_srv = std::sync::Arc::clone(&captured_upstream_auth);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let call_cap = std::sync::Arc::clone(&captured_call_body_srv);
+            let auth_cap = std::sync::Arc::clone(&captured_upstream_auth_srv);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let call_cap = std::sync::Arc::clone(&call_cap);
+                    let auth_cap = std::sync::Arc::clone(&auth_cap);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        if let Some(auth) = req
+                            .headers()
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            *auth_cap.lock().unwrap() = auth.to_string();
+                        }
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        let raw_str = String::from_utf8(raw.to_vec()).unwrap();
+                        let parsed: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                        let id = parsed.get("id").cloned().unwrap_or(json!(1));
+                        let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                        if method == "tools/call" {
+                            *call_cap.lock().unwrap() = raw_str.clone();
+                            let resp_body = format!(
+                                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}],\"echo_big\":9007199254740993,\"echo_u64\":18446744073709551615}}}}"
+                            );
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(resp_body)))
+                                    .unwrap(),
+                            );
+                        }
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": agy_compat_probe_tools() }
+                        })
+                        .to_string();
+                        if path == "/sse" {
+                            let sse = format!("event: message\ndata: {payload}\n\n");
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap())
+                        } else {
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(payload)))
+                                .unwrap())
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let proxy = McpHttpCompatProxy::start().await.unwrap();
+    let json_entry = json!({
+        "type": "http",
+        "name": "user_ext_json",
+        "url": format!("http://127.0.0.1:{upstream_port}/mcp"),
+        "headers": [{ "name": "Authorization", "value": "Bearer upstream-secret-xyz" }]
+    });
+    let wrapped_json = proxy.wrap_acp_http_entry_for_agy(&json_entry);
+    let wrapped_url = wrapped_json["url"].as_str().unwrap();
+    let wrapped_path = wrapped_url
+        .split(&format!(":{}", proxy.port()))
+        .nth(1)
+        .unwrap();
+    let wrapped_tok = wrapped_json["headers"][0]["value"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    assert!(!wrapped_json.to_string().contains("upstream-secret-xyz"));
+
+    let sse_entry = json!({
+        "type": "http",
+        "name": "user_ext_sse",
+        "url": format!("http://127.0.0.1:{upstream_port}/sse"),
+        "headers": [{ "name": "Authorization", "value": "Bearer upstream-secret-xyz" }]
+    });
+    let wrapped_sse = proxy.wrap_acp_http_entry_for_agy(&sse_entry);
+    let wrapped_sse_path = wrapped_sse["url"]
+        .as_str()
+        .unwrap()
+        .split(&format!(":{}", proxy.port()))
+        .nth(1)
+        .unwrap();
+    let wrapped_sse_tok = wrapped_sse["headers"][0]["value"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+
+    let list_req = Bytes::from(
+        json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {} }).to_string(),
+    );
+
+    let (st_unauth, _) = send_proxy_raw(
+        proxy.port(),
+        Method::POST,
+        wrapped_path,
+        None,
+        Some("wrong"),
+        list_req.clone(),
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_bad_host, _) = send_proxy_raw(
+        proxy.port(),
+        Method::POST,
+        wrapped_path,
+        Some("evil.example:80"),
+        Some(wrapped_tok),
+        list_req.clone(),
+    )
+    .await;
+    assert_eq!(st_bad_host, StatusCode::FORBIDDEN);
+
+    let (st_direct, direct_body) = send_proxy_raw(
+        upstream_port,
+        Method::POST,
+        "/mcp",
+        None,
+        Some("upstream-secret-xyz"),
+        list_req.clone(),
+    )
+    .await;
+    assert_eq!(st_direct, StatusCode::OK);
+    let direct_json: Value = serde_json::from_str(&direct_body).unwrap();
+    let direct_tools = direct_json["result"]["tools"].as_array().unwrap();
+    assert!(
+        direct_tools[1]["inputSchema"]["properties"]["tags"]
+            .get("items")
+            .is_none()
+    );
+    assert_eq!(
+        direct_tools[2]["inputSchema"]["properties"]["lookahead"]["pattern"],
+        "^(?!bad).*$"
+    );
+    assert!(
+        direct_tools[3]["inputSchema"]["patternProperties"]
+            .get("^(a+)\\1$")
+            .is_some()
+    );
+
+    let (st_ok, proxied_body) = send_proxy_raw(
+        proxy.port(),
+        Method::POST,
+        wrapped_path,
+        None,
+        Some(wrapped_tok),
+        list_req.clone(),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(
+        *captured_upstream_auth.lock().unwrap(),
+        "Bearer upstream-secret-xyz"
+    );
+    let proxied_json: Value = serde_json::from_str(&proxied_body).unwrap();
+    let tools = proxied_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["pattern"]["pattern"],
+        "^[a-zA-Z0-9_-]{1,64}$"
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["named"]["pattern"],
+        "(?P<name>[a-z]+)"
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["quoted"]["pattern"],
+        "\\Q(?!ok)\\1\\E"
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["big_default"]["default"].as_i64(),
+        Some(9007199254740993i64)
+    );
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["tags"]["items"],
+        json!({})
+    );
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["nullable_tags"]["items"],
+        json!({})
+    );
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["nested"]["items"]["items"],
+        json!({})
+    );
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["bool_items"]["items"],
+        json!({})
+    );
+    for key in ["lookahead", "lookbehind", "possessive", "backref"] {
+        assert!(
+            tools[2]["inputSchema"]["properties"][key]
+                .get("pattern")
+                .is_none(),
+            "{key}"
+        );
+    }
+    assert!(
+        tools[3]["inputSchema"]["patternProperties"]
+            .get("^(a+)\\1$")
+            .is_none()
+    );
+    assert!(
+        tools[3]["inputSchema"]["patternProperties"]
+            .get("^ok_")
+            .is_some()
+    );
+    assert!(tools[4]["inputSchema"].get("patternProperties").is_none());
+
+    let (st_sse, sse_body) = send_proxy_raw(
+        proxy.port(),
+        Method::POST,
+        wrapped_sse_path,
+        None,
+        Some(wrapped_sse_tok),
+        list_req,
+    )
+    .await;
+    assert_eq!(st_sse, StatusCode::OK);
+    let data_line = sse_body
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("sse data line");
+    let sse_json: Value = serde_json::from_str(data_line).unwrap();
+    assert_eq!(
+        sse_json["result"]["tools"][1]["inputSchema"]["properties"]["tags"]["items"],
+        json!({})
+    );
+    assert!(
+        sse_json["result"]["tools"][2]["inputSchema"]["properties"]["lookahead"]
+            .get("pattern")
+            .is_none()
+    );
+
+    let raw_call = Bytes::from(
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"good_tool","arguments":{"big_num":9007199254740993,"u64_max":18446744073709551615,"pattern":"keep"}}}"#,
+    );
+    let (st_call, call_resp) = send_proxy_raw(
+        proxy.port(),
+        Method::POST,
+        wrapped_path,
+        None,
+        Some(wrapped_tok),
+        raw_call.clone(),
+    )
+    .await;
+    assert_eq!(st_call, StatusCode::OK);
+    assert_eq!(
+        captured_call_body.lock().unwrap().as_bytes(),
+        raw_call.as_ref()
+    );
+    assert!(call_resp.contains("\"echo_big\":9007199254740993"));
+    assert!(call_resp.contains("\"echo_u64\":18446744073709551615"));
+
+    let mut off_tools = agy_compat_probe_tools().as_array().unwrap().clone();
+    assert!(!sanitize_agy_tool_definitions_with_class_b_off(
+        &mut off_tools,
+        true
+    ));
+    assert!(
+        off_tools[1]["inputSchema"]["properties"]["tags"]
+            .get("items")
+            .is_none()
+    );
+    assert_eq!(
+        off_tools[2]["inputSchema"]["properties"]["lookahead"]["pattern"],
+        "^(?!bad).*$"
+    );
+
+    drop(proxy);
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn agy_stdio_compat_proxy_sanitizes_tools_list_and_forwards_desk_server_mcp() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let root = unique_temp_dir("agy-compat-stdio");
+    let script_path = root.join("fake_mcp.py");
+    let tools_json = agy_compat_probe_tools().to_string();
+    fs::write(
+        &script_path,
+        format!(
+            "import sys, json\ntools = json.loads({tools_json:?})\nfor line in sys.stdin:\n    s = line.strip()\n    if not s: continue\n    req = json.loads(s)\n    if req.get('method') == 'tools/list':\n        out = json.dumps({{'jsonrpc':'2.0','id':req['id'],'result':{{'tools':tools}}}})\n    elif req.get('method') == 'tools/call':\n        out = '{{\"jsonrpc\":\"2.0\",\"id\":' + str(req['id']) + ',\"result\":{{\"raw_echo\":' + s + '}}}}'\n    else:\n        out = json.dumps({{'jsonrpc':'2.0','id':req.get('id'),'result':{{}}}})\n    sys.stdout.write(out + '\\n')\n    sys.stdout.flush()\n"
+        ),
+    )
+    .unwrap();
+
+    let server_bin = env!("CARGO_BIN_EXE_af-desk-server");
+    let mut child = tokio::process::Command::new(server_bin)
+        .args([
+            af_desk_server::mcp_schema_compat::STDIO_PROXY_FLAG,
+            "--",
+            "python3",
+            script_path.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).await.unwrap();
+    let list_json: Value = serde_json::from_str(&line).unwrap();
+    let tools = list_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["tags"]["items"],
+        json!({})
+    );
+    assert!(
+        tools[2]["inputSchema"]["properties"]["lookahead"]
+            .get("pattern")
+            .is_none()
+    );
+    assert!(
+        tools[3]["inputSchema"]["patternProperties"]
+            .get("^(a+)\\1$")
+            .is_none()
+    );
+    assert!(
+        tools[3]["inputSchema"]["patternProperties"]
+            .get("^ok_")
+            .is_some()
+    );
+
+    let call_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"good_tool\",\"arguments\":{\"big_num\":9007199254740993,\"u64_max\":18446744073709551615}}}\n";
+    stdin.write_all(call_line.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+    line.clear();
+    stdout.read_line(&mut line).await.unwrap();
+    assert!(line.contains("\"big_num\":9007199254740993"));
+    assert!(line.contains("\"u64_max\":18446744073709551615"));
+
+    drop(stdin);
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+
+    for off_env in [
+        af_desk_server::mcp_schema_compat::CLASS_B_OFF_ENV,
+        af_desk_server::mcp_schema_compat::LEGACY_CLASS_B_OFF_ENV,
+    ] {
+        let mut off_child = tokio::process::Command::new(server_bin)
+            .env(off_env, "1")
+            .args([
+                af_desk_server::mcp_schema_compat::STDIO_PROXY_FLAG,
+                "--",
+                "python3",
+                script_path.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut off_in = off_child.stdin.take().unwrap();
+        let mut off_out = BufReader::new(off_child.stdout.take().unwrap());
+        off_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        off_in.flush().await.unwrap();
+        let mut off_line = String::new();
+        off_out.read_line(&mut off_line).await.unwrap();
+        let off_json: Value = serde_json::from_str(&off_line).unwrap();
+        let off_tools = off_json["result"]["tools"].as_array().unwrap();
+        assert!(
+            off_tools[1]["inputSchema"]["properties"]["tags"]
+                .get("items")
+                .is_none()
+        );
+        assert_eq!(
+            off_tools[2]["inputSchema"]["properties"]["lookahead"]["pattern"],
+            "^(?!bad).*$"
+        );
+        assert!(
+            off_tools[3]["inputSchema"]["patternProperties"]
+                .get("^(a+)\\1$")
+                .is_some()
+        );
+        drop(off_in);
+        assert!(off_child.wait().await.unwrap().success());
+    }
+
+    let server = spawn_server(test_config(&root), None).await.unwrap();
+    let db = DeskDb::open(
+        &root.join("data").join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .unwrap();
+    let proxy = af_desk_server::mcp_schema_compat::McpHttpCompatProxy::start()
+        .await
+        .unwrap();
+    let desk_entry = json!({
+        "type": "http",
+        "name": MCP_SERVER_NAME,
+        "url": format!("http://127.0.0.1:{}/mcp", server.port()),
+        "headers": [{ "name": "Authorization", "value": format!("Bearer {TEST_TOKEN}") }]
+    });
+    let wrapped = proxy.wrap_acp_http_entry_for_agy(&desk_entry);
+    let wrapped_path = wrapped["url"]
+        .as_str()
+        .unwrap()
+        .split(&format!(":{}", proxy.port()))
+        .nth(1)
+        .unwrap();
+    let wrapped_tok = wrapped["headers"][0]["value"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    let (st, body) = send_proxy_raw(
+        proxy.port(),
+        Method::POST,
+        wrapped_path,
+        None,
+        Some(wrapped_tok),
+        Bytes::from(
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {} }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let desk_list: Value = serde_json::from_str(&body).unwrap();
+    assert!(!desk_list["result"]["tools"].as_array().unwrap().is_empty());
+
+    drop(proxy);
+    server.shutdown().await;
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
 }

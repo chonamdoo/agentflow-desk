@@ -36,6 +36,9 @@ fn read_test_bot_fixture_ports() -> Result<Vec<u16>, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Some(status) = af_desk_server::mcp_schema_compat::stdio_proxy_entry().await {
+        return status;
+    }
     if let Some(status) = af_desk_server::qa_mcp::stdio_entry().await {
         return status;
     }
@@ -48,6 +51,7 @@ async fn main() -> ExitCode {
     if let Some(status) = af_desk_server::attachment_mcp::stdio_entry() {
         return status;
     }
+    af_desk_server::server::ensure_mcp_https_compat_forwarder();
     let config = match Config::from_args(std::env::args()) {
         Ok(cfg) => cfg,
         Err(err) => {

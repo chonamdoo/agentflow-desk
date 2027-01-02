@@ -2235,6 +2235,7 @@ struct TurnState<F> {
     approval_stop: watch::Sender<bool>,
     skill_mcp: Option<SkillMcpAttachment>,
     external_mcp: Option<ExternalMcpAttachment>,
+    mcp_http_proxy: Option<Arc<crate::mcp_schema_compat::McpHttpCompatProxy>>,
     session_id: Option<String>,
     observed_identity: Option<AgyAccountIdentity>,
     pending_identity_rejection: PendingIdentityRejection,
@@ -2313,6 +2314,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             approval_stop: watch::Sender::new(false),
             skill_mcp: None,
             external_mcp: None,
+            mcp_http_proxy: None,
             session_id: None,
             observed_identity: None,
             pending_identity_rejection: PendingIdentityRejection::None,
@@ -2825,6 +2827,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         for (name, entry) in self.external_mcp_server_entries(http_supported, sse_supported) {
             servers.push(entry);
             eager.push(Value::String(name));
+        }
+        if !crate::mcp_schema_compat::is_class_b_disabled() {
+            for entry in &mut servers {
+                if entry.get("type").and_then(Value::as_str) == Some("http") {
+                    if let Some(proxy) = &self.mcp_http_proxy {
+                        *entry = proxy.wrap_acp_http_entry_for_agy(entry);
+                    }
+                } else if entry.get("command").and_then(Value::as_str).is_some() {
+                    *entry = crate::mcp_schema_compat::wrap_acp_stdio_entry_for_agy(entry);
+                }
+            }
         }
         if eager.is_empty() {
             Ok(json!({ "mcpServers": servers }))
@@ -6065,6 +6078,30 @@ where
             })?;
         command.args(args);
     }
+    let has_any_http_mcp = routing_server.is_some()
+        || request.plan.readonly_mcp.is_some()
+        || request.plan.session_work_items_mcp.is_some()
+        || request.plan.lsp_bridge_mcp.is_some()
+        || request.plan.inline_report_mcp.is_some()
+        || request.plan.fallback_todo_mcp.is_some()
+        || request.plan.secret_request_mcp.is_some()
+        || request.plan.external_mcp.as_deref().is_some_and(|ext| {
+            ext.servers.iter().any(|srv| {
+                matches!(
+                    srv.transport,
+                    crate::providers::ExternalMcpTransport::Http { .. }
+                )
+            })
+        });
+    let mcp_http_proxy = if has_any_http_mcp && !crate::mcp_schema_compat::is_class_b_disabled() {
+        Some(Arc::new(
+            crate::mcp_schema_compat::McpHttpCompatProxy::start()
+                .await
+                .map_err(|err| CliTurnError::new("cli_failed", err))?,
+        ))
+    } else {
+        None
+    };
     let is_sandboxed = crate::providers::is_read_only_or_unattended_permission(
         request.plan.tool_profile,
         request.plan.permission_policy,
@@ -6120,6 +6157,9 @@ where
     }
     let sandbox_session = if is_sandboxed {
         let mut allowed_loopback_ports = Vec::new();
+        if let Some(proxy) = mcp_http_proxy.as_ref() {
+            allowed_loopback_ports.push(proxy.port());
+        }
         if let Some(server) = routing_server.as_ref() {
             allowed_loopback_ports.push(server.port());
         }
@@ -6451,6 +6491,7 @@ where
     }
     state.skill_mcp = request.plan.skill_mcp.as_deref().cloned();
     state.external_mcp = request.plan.external_mcp.as_deref().cloned();
+    state.mcp_http_proxy = mcp_http_proxy;
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let timeout = turn_timeout_duration();
     let cancel_rx = request.cancel_rx.take();

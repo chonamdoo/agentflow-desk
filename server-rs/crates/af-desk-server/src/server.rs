@@ -292,6 +292,7 @@ impl ServerState {
         bound_port: u16,
         resume_handler: Option<ResumeHandler>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        ensure_mcp_https_compat_forwarder();
         let mut state = Self::from_config_inner(
             config,
             BoundListenAddr {
@@ -7884,5 +7885,104 @@ mod tests {
         drop(legacy_boot);
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+struct ReqwestMcpHttpsForwarder {
+    client: reqwest::Client,
+}
+
+impl crate::mcp_schema_compat::McpHttpForwarder for ReqwestMcpHttpsForwarder {
+    fn forward(
+        &self,
+        request: crate::mcp_schema_compat::McpHttpForwardRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::mcp_schema_compat::McpHttpForwardResponse, String>,
+                > + Send
+                + 'static,
+        >,
+    > {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let method = reqwest::Method::from_bytes(request.method.as_str().as_bytes())
+                .map_err(|err| err.to_string())?;
+            let mut builder = client.request(method, &request.url);
+            let mut has_accept = false;
+            for (name, value) in request.headers {
+                if name.eq_ignore_ascii_case("accept") {
+                    has_accept = true;
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(&value),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            if !has_accept {
+                builder = builder.header(
+                    reqwest::header::ACCEPT,
+                    "application/json, text/event-stream",
+                );
+            }
+            if !request.body.is_empty() {
+                builder = builder.body(request.body);
+            }
+            let resp = builder.send().await.map_err(|err| err.to_string())?;
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut headers = Vec::new();
+            let mut is_sse = false;
+            for (name, value) in resp.headers() {
+                if let Ok(val) = value.to_str() {
+                    if name.as_str().eq_ignore_ascii_case("content-type")
+                        && val.to_ascii_lowercase().contains("text/event-stream")
+                    {
+                        is_sse = true;
+                    }
+                    headers.push((name.as_str().to_string(), val.to_string()));
+                }
+            }
+            let body = if !request.buffer_response && is_sse {
+                let stream = futures_util::stream::unfold(resp, |mut r| async move {
+                    match r.chunk().await {
+                        Ok(Some(chunk)) => Some((Ok(chunk), r)),
+                        Ok(None) => None,
+                        Err(err) => Some((Err(err.to_string()), r)),
+                    }
+                });
+                crate::mcp_schema_compat::McpHttpForwardBody::Stream(Box::pin(stream))
+            } else {
+                let mut resp = resp;
+                let mut buf = bytes::BytesMut::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|err| err.to_string())? {
+                    if buf.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
+                        return Err("upstream response exceeded limit".to_string());
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                crate::mcp_schema_compat::McpHttpForwardBody::Buffered(buf.freeze())
+            };
+            Ok(crate::mcp_schema_compat::McpHttpForwardResponse {
+                status,
+                headers,
+                body,
+            })
+        })
+    }
+}
+
+pub fn ensure_mcp_https_compat_forwarder() {
+    if let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .build()
+    {
+        crate::mcp_schema_compat::install_https_forwarder(Arc::new(ReqwestMcpHttpsForwarder {
+            client,
+        }));
     }
 }
