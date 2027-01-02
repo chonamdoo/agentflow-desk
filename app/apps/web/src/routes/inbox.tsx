@@ -38,6 +38,7 @@ import {
   usePendingToolApprovals,
   withToolApprovals,
 } from "@/components/shell/sidebar/sidebar-bots";
+import { findPlanBeforeApproval } from "@/components/thread/cards/plan-approval-card";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge } from "@/components/ui/badge";
 import { BotCharacter } from "@/components/ui/bot-character";
@@ -182,6 +183,9 @@ function InboxApprovalInspectorDetail({
       ? mirrored
       : null;
 
+  const planText =
+    approvalItem?.action === "plan" ? findPlanBeforeApproval(source, item.itemId) : undefined;
+
   const handleDecide =
     matchedToolApproval && targetSessionId
       ? (decision: ApprovalDecision) =>
@@ -192,6 +196,7 @@ function InboxApprovalInspectorDetail({
     <ApprovalReviewDetail
       inboxItem={item}
       approvalItem={approvalItem}
+      plan={planText}
       approvalId={matchedToolApproval?.approvalId ?? null}
       actionHash={matchedToolApproval?.actionHash ?? null}
       toolApproval={matchedToolApproval}

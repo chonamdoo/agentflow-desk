@@ -340,6 +340,14 @@ export function BotPinnedSkillsSection({
                         <span className="rounded-sm border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-(--s1u) font-mono text-3xs text-foreground">
                           고정됨
                         </span>
+                        {skill.withdrawn ? (
+                          <span
+                            data-testid={`bot-pinned-skill-withdrawn-badge-${skill.skillId}`}
+                            className="rounded-sm border border-[var(--failed)]/40 bg-[var(--failed)]/10 px-(--s1u) font-mono text-3xs font-semibold text-[var(--failed)]"
+                          >
+                            철회됨
+                          </span>
+                        ) : null}
                         {skill.version ? (
                           <span className="font-mono text-3xs text-muted-foreground">
                             v{skill.version}
@@ -350,6 +358,25 @@ export function BotPinnedSkillsSection({
                         <p className="mt-(--s1u) truncate text-3xs text-muted-foreground">
                           {skill.description}
                         </p>
+                      ) : null}
+                      {skill.withdrawn ? (
+                        <div
+                          role="status"
+                          data-testid={`bot-pinned-skill-withdrawn-notice-${skill.skillId}`}
+                          className="mt-(--s1_5u) space-y-0.5 rounded-sm border border-[var(--failed)]/40 bg-[var(--failed)]/10 px-(--s2u) py-(--s1_5u) text-3xs text-[var(--failed)]"
+                        >
+                          <p className="break-words font-medium">
+                            철회된 스킬입니다 · 사유: {skill.withdrawn.reason}
+                          </p>
+                          {skill.withdrawn.replacement ? (
+                            <p className="break-words text-foreground">
+                              대체 스킬:{" "}
+                              <span className="font-mono font-semibold">
+                                {skill.withdrawn.replacement}
+                              </span>
+                            </p>
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
                     <button

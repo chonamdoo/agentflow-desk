@@ -28,6 +28,8 @@ import {
   fetchPmWorkTasks,
   formatRequestContentSummary,
   formatWorkTaskElapsedKo,
+  hasUnobservedField,
+  isTeamLimitStopped,
   isWorkTaskSession,
   pausePmWorkTask,
   pmWorkTasksKeys,
@@ -35,6 +37,9 @@ import {
   recordPmAnswerCountSeen,
   resolveWorkTaskSessionAccess,
   resumePmWorkTask,
+  summarizeTeamChildrenParts,
+  teamStateMeta,
+  teamStopReasonLabelKo,
   type WorkTaskItem,
   type WorkTaskRequestDetail,
   type WorkTaskSessionAccess,
@@ -267,6 +272,12 @@ export function WorkTaskSessionBar({
           : { labelKo: "확인 필요", tone: "needs" as const };
   const elapsed = task ? formatWorkTaskElapsedKo(task.elapsedMs) : null;
   const doneTodos = liveTodos ? liveTodos.filter((item) => item.status === "completed").length : 0;
+  const limitStopped = isTeamLimitStopped(task?.team);
+  const teamState = task?.team ? teamStateMeta(task.team.state) : null;
+  const teamStopLabel = task?.team ? teamStopReasonLabelKo(task.team.stopReason) : null;
+  const teamMemberParts = task ? summarizeTeamChildrenParts(task.children, task.unobserved) : [];
+  const unobservedTodo = task ? hasUnobservedField(task.unobserved, "todo") : false;
+  const unobservedFiles = task ? hasUnobservedField(task.unobserved, "changedFiles") : false;
 
   return (
     <div
@@ -315,10 +326,26 @@ export function WorkTaskSessionBar({
                 <span className="tabular-nums">
                   할 일 {task.todo.done}/{task.todo.total}
                 </span>
+              ) : unobservedTodo ? (
+                <span>할 일 확인할 수 없음</span>
               ) : null}
               {elapsed ? <span className="tabular-nums">{elapsed}</span> : null}
               {task.changedFiles !== null ? (
                 <span className="tabular-nums">바뀐 파일 {task.changedFiles}</span>
+              ) : unobservedFiles ? (
+                <span>바뀐 파일 확인할 수 없음</span>
+              ) : null}
+              {teamState || teamMemberParts.length > 0 ? (
+                <span
+                  data-testid="work-task-session-team"
+                  className="font-medium text-[var(--fg2)]"
+                >
+                  {[
+                    ...(teamState ? [teamState.labelKo] : ["팀원"]),
+                    ...(teamStopLabel ? [teamStopLabel] : []),
+                    ...teamMemberParts,
+                  ].join(" · ")}
+                </span>
               ) : null}
               {task.waitingFor.length > 0 ? (
                 <span>기다림: {task.waitingFor.map((item) => item.title).join(", ")}</span>
@@ -327,7 +354,51 @@ export function WorkTaskSessionBar({
           ) : null}
         </div>
 
-        {task && parentSessionId && (task.canPause || task.canResume) ? (
+        {task && parentSessionId && limitStopped ? (
+          (() => {
+            const continueBlockedReason = !task.canResume
+              ? task.status === "needs_review"
+                ? "먼저 확인 요청에 답해야 이어 할 수 있어요"
+                : task.waitingFor.length > 0
+                  ? "선행 작업이 끝난 뒤 이어 할 수 있어요"
+                  : "지금은 이어 할 수 없는 상태예요"
+              : null;
+            return (
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {continueBlockedReason ? (
+                  <span
+                    data-testid="work-task-session-continue-reason"
+                    className="text-[length:var(--t-3xs)] text-[var(--fg3)]"
+                  >
+                    {continueBlockedReason}
+                  </span>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="default"
+                  size="xs"
+                  data-testid="work-task-session-continue"
+                  disabled={!canMutate || !task.canResume || actionMutation.isPending}
+                  title={continueBlockedReason ?? undefined}
+                  onClick={() => {
+                    if (!canMutate || !task.canResume || actionMutation.isPending) return;
+                    actionMutation.mutate({
+                      mode: "resume",
+                      targetParentId: parentSessionId,
+                      targetTaskId: task.id,
+                      targetSessionId: session.id,
+                      guard: captureConnectionResponseGuard(),
+                    });
+                  }}
+                  className="min-h-8 shrink-0 pointer-coarse:min-h-11"
+                >
+                  <Play className="size-3" aria-hidden="true" />
+                  <span>이어 하기</span>
+                </Button>
+              </div>
+            );
+          })()
+        ) : task && parentSessionId && (task.canPause || task.canResume) ? (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button

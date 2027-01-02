@@ -5,6 +5,7 @@ import {
   type UserInputInit,
 } from "@codeden/contracts";
 import { create } from "zustand";
+import { dedupeSkillIds } from "@/components/composer/skill-selection";
 import { type DraftChoice, emptyChoice } from "@/lib/new-session";
 import type { MaterialDraftRef } from "@/lib/project-materials";
 import { draftsLocked, useConnectionStore } from "./connection";
@@ -23,6 +24,7 @@ export interface NewSessionDraft {
   materialRef?: MaterialDraftRef | null;
   quoteRefs?: readonly QuoteRef[];
   excludedMemoryIds?: readonly string[];
+  pinnedSkills?: readonly string[];
 }
 
 export const emptyNewSessionDraft: NewSessionDraft = {
@@ -40,6 +42,8 @@ interface NewSessionState {
   addQuoteRef: (projectId: string, ref: QuoteRef) => void;
   removeQuoteRef: (projectId: string, ref: Pick<QuoteRef, "sessionId" | "itemId">) => void;
   setExcludedMemoryIds: (projectId: string, ids: readonly string[]) => void;
+  setPinnedSkills: (projectId: string, ids: readonly string[]) => void;
+  togglePinnedSkill: (projectId: string, skillId: string) => void;
   reset: (projectId: string) => void;
   setFirstMessage: (sessionId: string, input: UserInputInit) => void;
 }
@@ -141,6 +145,34 @@ export const useNewSessionStore = create<NewSessionState>()((set) => {
           drafts: {
             ...s.drafts,
             [projectId]: unique.length ? { ...rest, excludedMemoryIds: unique } : rest,
+          },
+        };
+      }),
+    setPinnedSkills: (projectId, ids) =>
+      update((s) => {
+        const { pinnedSkills: _prev, ...rest } = getNewSessionDraft(s, projectId);
+        const unique = dedupeSkillIds(ids);
+        return {
+          drafts: {
+            ...s.drafts,
+            [projectId]: unique.length ? { ...rest, pinnedSkills: unique } : rest,
+          },
+        };
+      }),
+    togglePinnedSkill: (projectId, skillId) =>
+      update((s) => {
+        const current = getNewSessionDraft(s, projectId);
+        const existing = current.pinnedSkills ?? [];
+        const trimmed = skillId.trim();
+        if (!trimmed) return {};
+        const next = existing.includes(trimmed)
+          ? existing.filter((id) => id !== trimmed)
+          : dedupeSkillIds([...existing, trimmed]);
+        const { pinnedSkills: _prev, ...rest } = current;
+        return {
+          drafts: {
+            ...s.drafts,
+            [projectId]: next.length ? { ...rest, pinnedSkills: next } : rest,
           },
         };
       }),

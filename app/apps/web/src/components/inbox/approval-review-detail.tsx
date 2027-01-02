@@ -30,6 +30,7 @@ export {
 export function ApprovalReviewDetail({
   inboxItem,
   approvalItem,
+  plan,
   approvalId,
   actionHash,
   toolApproval,
@@ -42,6 +43,7 @@ export function ApprovalReviewDetail({
 }: {
   readonly inboxItem: InboxItem | undefined | null;
   readonly approvalItem?: ItemOf<"approval_request"> | null;
+  readonly plan?: string;
   readonly approvalId?: string | null;
   readonly actionHash?: string | null;
   readonly toolApproval?: SessionToolApprovalRecord;
@@ -110,6 +112,8 @@ export function ApprovalReviewDetail({
         key={`${safeTarget.sessionId}:${approvalItem.requestId}:${inboxItem?.updatedAt ?? "v0"}`}
         item={approvalItem}
         sessionId={safeTarget.sessionId}
+        plan={plan}
+        showPlanBody={approvalItem.action === "plan"}
         approvalId={approvalId ?? undefined}
         actionHash={actionHash ?? undefined}
         toolApproval={toolApproval}

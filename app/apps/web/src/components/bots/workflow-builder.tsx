@@ -72,7 +72,14 @@ export interface WorkflowBuilderProps {
   readonly botId: string;
   readonly estopActive?: boolean;
   readonly bootHold?: boolean;
-  readonly availableSkills?: ReadonlyArray<{ readonly skillId: string; readonly name: string }>;
+  readonly availableSkills?: ReadonlyArray<{
+    readonly skillId: string;
+    readonly name: string;
+    readonly withdrawn?: {
+      readonly reason: string;
+      readonly replacement: string | null;
+    } | null;
+  }>;
   readonly skillsState?: BotPinnedSkillsState;
   readonly onDefinitionsChanged?: (workflows: readonly WorkflowDefinitionRecordWeb[]) => void;
 }
@@ -1630,14 +1637,25 @@ function SingleBotWorkflowBuilder({
                 <div className="flex flex-wrap gap-1">
                   {availableSkills.map((sk) => {
                     const active = selectedSkills.includes(sk.skillId);
+                    const blockedWithdrawn = Boolean(sk.withdrawn && !active);
                     return (
                       <button
                         key={sk.skillId}
                         type="button"
-                        onClick={() => toggleSkill(sk.skillId)}
-                        className={`${active ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-2xs`}
+                        data-testid={`workflow-skill-toggle-${sk.skillId}`}
+                        disabled={blockedWithdrawn}
+                        onClick={() => {
+                          if (!blockedWithdrawn) toggleSkill(sk.skillId);
+                        }}
+                        title={
+                          sk.withdrawn
+                            ? `${sk.withdrawn.reason}${sk.withdrawn.replacement ? ` · 대체: ${sk.withdrawn.replacement}` : ""}`
+                            : undefined
+                        }
+                        className={`${active ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-2xs disabled:cursor-not-allowed disabled:opacity-55`}
                       >
                         {sk.name}
+                        {sk.withdrawn ? " · 철회됨" : ""}
                       </button>
                     );
                   })}

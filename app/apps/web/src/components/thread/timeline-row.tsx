@@ -32,6 +32,7 @@ import { ApprovalCard } from "./cards/approval-card";
 import { CheckRunCard } from "./cards/check-run-card";
 import { CompletionCheckCard, completionCheckOf } from "./cards/completion-check-card";
 import { NoticeBatchCard, noticeBatchOf } from "./cards/notice-cards";
+import { findPlanBeforeApproval } from "./cards/plan-approval-card";
 import { QuestionCard } from "./cards/question-card";
 import { SharedArtifactCard, sharedArtifactOf } from "./cards/shared-artifact-card";
 import { ErrorCard, isTodoListActive, NoticeCard, PlanCard, TodoCard } from "./cards/simple-cards";
@@ -457,8 +458,11 @@ export function TimelineRowView({
     case "card": {
       const item = row.item;
       switch (item.kind) {
-        case "approval_request":
-          return <ApprovalCard item={item} sessionId={sessionId} />;
+        case "approval_request": {
+          const planText =
+            item.action === "plan" ? findPlanBeforeApproval(transcript, item.id) : undefined;
+          return <ApprovalCard item={item} sessionId={sessionId} plan={planText} />;
+        }
         case "user_question":
           return (
             <QuestionCard
@@ -468,8 +472,16 @@ export function TimelineRowView({
               closed={closedQuestionRequestIds?.has(item.requestId) ?? false}
             />
           );
-        case "subagent":
-          return <SubagentCard item={item} sessionId={sessionId} />;
+        case "subagent": {
+          const entry = transcript?.items[item.id];
+          const parentTurn = entry ? transcript?.turns[entry.turnId] : undefined;
+          const staleUnconfirmed =
+            item.status === "in_progress" &&
+            !item.unconfirmed &&
+            Boolean(parentTurn && parentTurn.status !== "running");
+          const displayItem = staleUnconfirmed ? { ...item, unconfirmed: true } : item;
+          return <SubagentCard item={displayItem} sessionId={sessionId} />;
+        }
         case "plan":
           return <PlanCard item={item} />;
         case "todo_list":

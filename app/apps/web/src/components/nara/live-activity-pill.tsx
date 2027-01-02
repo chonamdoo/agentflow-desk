@@ -1,5 +1,13 @@
 import type { ItemOf, LiveSurfaceKind, LiveSurfaceState } from "@codeden/contracts";
-import { ArrowLeft, ChevronDown, ChevronRight, Globe, Smartphone, Square, Users } from "lucide-react";
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  Globe,
+  Smartphone,
+  Square,
+  Users,
+} from "lucide-react";
 import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSubagentStop } from "@/components/thread/cards/use-subagent-stop";
@@ -31,7 +39,8 @@ function formatDeviceAriaLabel(
 ): string {
   const displayName = name?.trim() || "기기";
   if (state === "reconnecting") return `다시 연결하는 중 · ${displayName}, 실행 화면 열기`;
-  if (state === "ended" || state === "error") return `실행 화면 끊김 · ${displayName}, 실행 화면 열기`;
+  if (state === "ended" || state === "error")
+    return `실행 화면 끊김 · ${displayName}, 실행 화면 열기`;
   if (count > 1) return `기기 ${count}대 열림, 실행 화면 열기`;
   return `${displayName}, 실행 화면 열기`;
 }
@@ -235,7 +244,12 @@ export function LiveActivityPill({
 function agentStateLabel(item: ItemOf<"subagent">): string {
   const status = subagentState(item);
   if (status === "unconfirmed") return "확인할 수 없음";
-  if (status === "in_progress") return "작업 중";
+  if (status === "in_progress") {
+    if (item.waiting === "approval") return "승인 대기";
+    if (item.waiting === "usage_limit") return "한도 대기";
+    if (item.waiting === "turn") return "차례 대기";
+    return "작업 중";
+  }
   if (status === "completed") return "완료";
   if (status === "failed") return "실패";
   return "멈춤";
@@ -296,7 +310,10 @@ function AgentSheetRow({
           </span>
           <span className="mt-1 flex items-center gap-1.5 text-[length:var(--t-2xs)] text-[var(--fg3)]">
             {providerLabel && (
-              <NaraProviderMark name={providerLabel} className="size-4 text-[length:var(--t-3xs)]" />
+              <NaraProviderMark
+                name={providerLabel}
+                className="size-4 text-[length:var(--t-3xs)]"
+              />
             )}
             <span className="truncate tabular-nums">{metaParts.join(" · ")}</span>
           </span>

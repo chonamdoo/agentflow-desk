@@ -55,10 +55,11 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   const { canStop, stopPhase, requestStop } = useSubagentStop(sessionId, item);
   const { lang, t } = useI18n();
   const connectionLost = useLiveConnectionLost();
-  const running = item.status === "in_progress";
-  const failed = item.status === "failed";
-  const finished = item.status === "completed";
-  const statusText = t(`status.subagent.${subagentState(item)}`);
+  const state = subagentState(item);
+  const running = state === "in_progress";
+  const failed = state === "failed";
+  const finished = state === "completed";
+  const statusText = t(`status.subagent.${state}`);
   const costText = running ? null : subagentCostText(cost);
   const stats = running
     ? []

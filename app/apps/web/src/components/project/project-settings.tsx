@@ -15,6 +15,7 @@ import { useProjectActions } from "@/lib/project-actions";
 import { isProjectsModesAvailable, parseCodeScopeGlobs } from "@/lib/project-mode";
 import { useEnabledProviders, useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { CompletionChecksSettings } from "./completion-checks-settings";
+import { ProjectSkillsApproval } from "./project-skills-approval";
 import { SessionsKeepingLevel } from "./sessions-keeping-level";
 
 const SETTINGS_DEFAULT = "default";
@@ -222,6 +223,7 @@ export function ProjectSettings({ project }: { project: Project }) {
         <ProjectTokenSaverRow project={project} />
       </SettingsSection>
       <CompletionChecksSettings project={project} />
+      <ProjectSkillsApproval key={project.id} projectId={project.id} />
     </>
   );
 }

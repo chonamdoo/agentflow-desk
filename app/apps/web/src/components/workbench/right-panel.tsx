@@ -44,6 +44,7 @@ import { useLivePollInterval } from "@/lib/live-poll";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import {
   fetchPmWorkTasks,
+  hasVisibleTeamState,
   isWorkTaskSession,
   pmWorkTasksKeys,
   resolvePmWorkTasksParentId,
@@ -856,13 +857,16 @@ export function RightPanel({
     enabled: Boolean(pmWorkParentId),
     retry: false,
   });
-  const pmWorkTaskCount =
+  const pmWorkTaskData =
     pmWorkParentId && pmWorkTasksQuery.data?.sessionId === pmWorkParentId
-      ? pmWorkTasksQuery.data.tasks.length
-      : 0;
+      ? pmWorkTasksQuery.data
+      : undefined;
+  const pmWorkTaskCount = pmWorkTaskData ? pmWorkTaskData.tasks.length : 0;
+  const hasPmTeamState = Boolean(pmWorkTaskData && hasVisibleTeamState(pmWorkTaskData.pm));
   const hasPmWorkTasksTab = Boolean(
     pmWorkParentId &&
       (pmWorkTaskCount > 0 ||
+        hasPmTeamState ||
         (pmWorkTasksQuery.isError && (hasWorkbench || !showSideChat || tab !== "side-chat"))),
   );
   const selectTab = (nextTab: RightTab) => {
@@ -908,7 +912,14 @@ export function RightPanel({
       ? [
           {
             id: "work-tasks" as const,
-            label: locale === "ko" ? "작업 목록" : "Work tasks",
+            label:
+              pmWorkTaskCount > 0
+                ? locale === "ko"
+                  ? "작업 목록"
+                  : "Work tasks"
+                : locale === "ko"
+                  ? "팀 현황"
+                  : "Team",
             icon: ListChecks,
             ...(pmWorkTaskCount > 0 ? { count: formatTabCount(pmWorkTaskCount) } : {}),
           },
