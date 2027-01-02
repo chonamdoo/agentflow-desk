@@ -735,7 +735,7 @@ pub fn counts_against_capacity(kind: &str) -> bool {
     !matches!(kind, "human" | "provider_backoff" | "ci")
 }
 
-fn parse_ts_secs(ts: &str) -> u64 {
+pub(crate) fn parse_ts_secs(ts: &str) -> u64 {
     af_host::time::parse_rfc3339(ts)
         .and_then(|inst| u64::try_from(inst.secs).ok())
         .unwrap_or(0)
