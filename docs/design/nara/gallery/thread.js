@@ -66,6 +66,9 @@ function OfflineNotice({ blocked: l, resume: i, done: r }) {
             }),
       });
 }
+const bodySlot = document.getElementById("body-slot");
+const mountBodySlot = node => node?.replaceChildren(bodySlot.content.cloneNode(true));
+
 function ComposerArea({
   network: l,
   composer: i,
@@ -124,7 +127,12 @@ function ComposerArea({
     e.jsxs("div", {
       className: "chat",
       children: [
-        z && pmIllustration
+        bodySlot
+          ? e.jsx("div", {
+              className: "scroll",
+              children: e.jsx("article", { ref: mountBodySlot }),
+            })
+          : z && pmIllustration
           ? e.jsx(PmHistory, { models, blocked:d })
           : z && conversationExample
           ? e.jsx(NaraFlows.Chat, { preview:l.skillPreview, messages:S, models, blocked:d })

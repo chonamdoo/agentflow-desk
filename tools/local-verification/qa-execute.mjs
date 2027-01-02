@@ -108,7 +108,26 @@ const designInputs = [
   'app/apps/web/src/styles/generated-tokens.css',
   'app/apps/web/src/styles/generated-spacing.css'
 ]
+const shellFiles = [
+  'docs/design/nara/template-slot.html',
+  'docs/design/nara/composer.js',
+  'docs/design/nara/system/index.js',
+  'docs/design/nara/system/brand.js',
+  'docs/design/nara/system/bots.js',
+  'docs/design/nara/system/components/bot-face.js',
+  'docs/design/nara/system/components/sidebar.js',
+  'docs/design/nara/system/components/navigation.js',
+  'docs/design/nara/system/components/navigation-footer.js',
+  'docs/design/nara/system/components/shell.css',
+  'docs/design/nara/system/components/thread-panel.js',
+  'docs/design/nara/system/components/composer.js',
+  'docs/design/nara/gallery/styles/shell.css',
+  'docs/design/nara/gallery/features.js',
+  'docs/design/nara/gallery/phone-shell.js',
+  'docs/design/nara/gallery/thread.js'
+]
 const designFiles = [
+  ...shellFiles,
   'docs/design/nara/composer.css',
   'docs/design/nara/check.mjs',
   'docs/design/nara/components.html',
@@ -423,7 +442,7 @@ const catalog = [{
 },{
   id:'design-catalog',files:catalogFiles,inputs:designInputs,checks:['focused','pair'],probes:designCatalogProbes
 },{
-  id:'design-preview',files:designFiles,inputs:designInputs,checks:['focused','pair'],probes:designProbes
+  id:'design-preview',files:designFiles,inputs:designInputs,checks:['focused','pair'],probes:context => designProbes(context, shellFiles)
 },{
   id:'execution',files:commandFiles,checks:every,probes:commandProbes
 },{

@@ -13,6 +13,7 @@
 | 파일 | 내용 |
 | --- | --- |
 | [index.html](index.html) | 최신 시안과 피처맵, 세부 동작, 후속 지시와 이슈, [동작 대조](Nara-피처맵.html#동작%20대조) |
+| [template-slot.html](template-slot.html) | 새 대화 시안은 이 파일을 같은 폴더에 복사한 뒤 `<template id="body-slot">` 안의 본문만 바꾼다. 왼쪽 목록, 입력창, 오른쪽 스레드는 공용 부품을 그대로 쓴다. |
 | [components.html](components.html) | 이전 주소에서 공식 시안과 공통 부품으로 이동한다. 별도 화면을 그리지 않는다. |
 | [디자인 시스템](design-system.html) · [부품 규칙](PARTS.md) | 부품의 상태와 예시, 공통 범위, 문구 길이와 크기를 대조한다. |
 | [조합 순서](system/index.js) · [공통 부품](system/components/) · [시안](gallery/) | 공식 화면과 부품 확인 화면이 같은 원본을 읽는다. |
@@ -981,7 +982,9 @@ node docs/design/nara/check-feature-links.mjs onboarding
 
 현재 수락 검사는 위의 `check-feature-links.mjs`로 공식 시안을 연다. `sizes`의 `checked`는 주소와 지원 크기를 대조한 횟수다. `measured`는 실제로 표시해 잰 화면 수다. `measuredControls`는 두 테마에서 따로 잰 버튼 수다. 320px의 미러링 탭 세 개가 한 줄에 들어가는지, 폴더블과 태블릿에서 대화 분기 창의 터치 영역이 유지되는지도 확인한다.
 
-아래 `check.mjs`는 이전 화면의 동작을 비교할 때 쓴다. 검사할 때만 메모리에 이전 진입 화면을 만들고 현재 색상·크기 토큰과 공통 스위치를 함께 불러온다. 이 검사에 통과해도 공식 시안이나 제품 시험을 대신하지 않는다. 아래에 적은 예전 실행 횟수와 시간은 당시의 측정값이다.
+`node docs/design/nara/check.mjs shell`은 본문 시안의 고정 대화, 봇 얼굴, 하단 메뉴, 입력 도구와 스레드 항목을 검사한다. 모바일에서는 320px와 390px에서 입력창과 스레드를 확인한다.
+
+`check.mjs`의 나머지 묶음은 이전 화면의 동작을 비교할 때 쓴다. 검사할 때만 메모리에 이전 진입 화면을 만들고 현재 색상·크기 토큰과 공통 스위치를 함께 불러온다. 이 검사에 통과해도 공식 시안이나 제품 시험을 대신하지 않는다. 아래에 적은 예전 실행 횟수와 시간은 당시의 측정값이다.
 
 웹 의존성과 Playwright Chromium을 설치한 뒤 저장소 루트에서 실행합니다.
 
@@ -989,7 +992,7 @@ node docs/design/nara/check-feature-links.mjs onboarding
 node docs/design/nara/check.mjs
 ```
 
-한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `common`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
+한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `shell`, `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `common`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
 
 기존 `load`는 과거 21개 분류와 별도 진입점을 검사한다. 현재 상태별 확인은 [공식 디자인 시스템](design-system.html)과 [공통 부품 목록](system/tokens/components.js)을 기준으로 한다.
 

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nara 본문 시안</title>
+<style>
+  iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; }
+</style>
+<body>
+<template id="body-slot">
+  <h2>새 시안</h2>
+  <p>이곳에 대화 본문을 작성하세요.</p>
+</template>
+<iframe title="Nara 대화"></iframe>
+<script src="system/index.js"></script>
+<script>
+const params = new URLSearchParams({ screen: "pinned", mode: "overlay", botRoom: "1" });
+const bodySlot = document.getElementById("body-slot");
+document.querySelector("iframe").srcdoc = NaraSystem.frame(params, { bodySlot });
+</script>
+</body>
+</html>

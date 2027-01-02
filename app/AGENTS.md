@@ -33,6 +33,7 @@ Node 24 이상, pnpm 10(`corepack enable`).
 
 ## 규칙
 
+- 새 UI 부품을 만들기 전에 저장소 루트의 `design/tokens/shared-parts.json`을 확인하고 `docs/design/nara/template-slot.html`로 만든 시안을 먼저 승인받는다.
 - **계약 먼저.** 새 메시지, 이벤트, 엔티티, 설정은 쓰기 전에 `packages/contracts`에 더한다.
 - **무거운 UI는 필요할 때 읽는다.** 터미널, diff 뷰어, 코드 편집기는 `apps/web/src/components/on-demand.tsx`로만 불러온다. `apps/web/test/entry-chunk.test.ts`가 검사한다.
 - **다른 제품 이름을 쓰지 않는다**(`docs/adr/0008-design-system-ssot-and-shared-components.md`).

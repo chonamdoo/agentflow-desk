@@ -551,6 +551,557 @@
           ]
         }
       }
+    },
+    {
+      "id": "left_sidebar",
+      "label": "왼쪽 대화 목록",
+      "forbidden_suffixes": [
+        "Sidebar",
+        "LeftNavPane",
+        "NaraResponsiveNavPane",
+        "HomeQuickAccessSheet",
+        "render_sidebar"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/shell/sidebar/sidebar.tsx",
+          "symbol": "Sidebar",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/shell/sidebar/sidebar.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/task_pane.rs",
+          "symbol": "render_sidebar",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/task_pane.rs"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraResponsiveNavPane.kt",
+          "symbol": "NaraResponsiveNavPane",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraResponsiveNavPane.kt"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/HomeChromeViews.swift",
+          "symbol": "HomeQuickAccessSheet",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/HomeChromeViews.swift",
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/RootView.swift"
+          ]
+        }
+      }
+    },
+    {
+      "id": "right_panel",
+      "label": "오른쪽 스레드 패널",
+      "forbidden_suffixes": [
+        "ThreadPanel",
+        "ThreadDock",
+        "NaraRightPanel",
+        "RightPanelView",
+        "HostResourcesSheetBody",
+        "render_overview",
+        "render_thread_panel"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/workbench/right-panel.tsx",
+          "symbol": "RightPanel",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/workbench/right-panel.tsx",
+            "app/apps/web/src/components/workbench/child-thread-panel.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/overview_rail.rs",
+          "symbol": "render_overview",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/overview_rail.rs"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/HostResourcesSheet.kt",
+          "symbol": "HostResourcesSheetBody",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/HostResourcesSheet.kt"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/OverviewPanelView.swift",
+          "symbol": "OverviewRightPanelView",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/OverviewPanelView.swift"
+          ]
+        }
+      }
+    },
+    {
+      "id": "thread_header",
+      "label": "대화 헤더",
+      "forbidden_suffixes": [
+        "ThreadHeader",
+        "NaraHead",
+        "render_thread_header",
+        "nara_head"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/thread/thread-header.tsx",
+          "symbol": "ThreadHeader",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/thread/thread-header.tsx",
+            "app/apps/web/src/components/shell/ambient-bar.tsx",
+            "app/apps/web/src/components/nara"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/nara/shell_parts.rs",
+          "symbol": "nara_head",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-ui-kit"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraShellParts.kt",
+          "symbol": "NaraHead",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem",
+            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens/ThreadsScreens.kt"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/NaraShellParts.swift",
+          "symbol": "NaraHead",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        }
+      }
+    },
+    {
+      "id": "dialog_surface",
+      "label": "대화상자와 시트",
+      "forbidden_suffixes": [
+        "NaraSheet",
+        "NaraDialog",
+        "ModalSurface",
+        "DialogSurface",
+        "render_modal_scrim",
+        "dialog_surface"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-sheet.tsx",
+          "symbol": "NaraSheet",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/nara"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs",
+          "symbol": "render_modal_scrim",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs",
+            "experiments/desk-gpui/crates/desk-ui-kit/src/nara"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraShellParts.kt",
+          "symbol": "NaraSheet",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/NaraShellParts.swift",
+          "symbol": "NaraSheet",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        }
+      }
+    },
+    {
+      "id": "action_button",
+      "label": "동작 버튼",
+      "forbidden_suffixes": [
+        "NaraButton",
+        "NaraActionButton",
+        "PrimaryActionButton",
+        "SecondaryActionButton",
+        "ResultButton",
+        "nara_action_button"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/button.tsx",
+          "symbol": "Button",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/ui/button.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/nara/mod.rs",
+          "symbol": "nara_action_button",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-ui-kit"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/ActionButtons.kt",
+          "symbol": "PrimaryActionButton",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/StatusBadges.swift",
+          "symbol": "ResultButton",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        }
+      }
+    },
+    {
+      "id": "form_control",
+      "label": "입력 컨트롤",
+      "forbidden_suffixes": [
+        "FormControl",
+        "DsCheckbox",
+        "DsSwitch",
+        "NaraCheckbox",
+        "NaraFormRow",
+        "render_settings_switch",
+        "form_control"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/switch.tsx",
+          "symbol": "Switch",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/ui/switch.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs",
+          "symbol": "render_settings_switch",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs",
+            "experiments/desk-gpui/crates/desk-ui-kit/src/nara"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/Surfaces.kt",
+          "symbol": "DsSwitch",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/NaraDetailParts.swift",
+          "symbol": "NaraFormRow",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        }
+      }
+    },
+    {
+      "id": "notice_banner",
+      "label": "알림 배너",
+      "forbidden_suffixes": [
+        "NaraNote",
+        "NaraNoticeBanner",
+        "NaraWarningBanner",
+        "nara_note"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-note.tsx",
+          "symbol": "NaraNote",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/nara"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/nara/chat_parts.rs",
+          "symbol": "NaraNote",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-ui-kit"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraStructureParts.kt",
+          "symbol": "NaraNote",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/NaraShellParts.swift",
+          "symbol": "NaraNote",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        }
+      }
+    },
+    {
+      "id": "approval_card",
+      "label": "도구 승인 카드",
+      "forbidden_suffixes": [
+        "ToolApprovalCard",
+        "NaraApprovalCard",
+        "ToolApprovalConfirmationPanel",
+        "SessionToolApprovalsSection",
+        "render_tool_approval_card"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/thread/cards/approval-card.tsx",
+          "symbol": "ApprovalCard",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/thread/cards/approval-card.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/session_tool_approvals.rs",
+          "symbol": "ToolApprovalCard",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/session_tool_approvals.rs"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens/SessionParitySection.kt",
+          "symbol": "SessionToolApprovalsSection",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens/SessionParitySection.kt"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ToolApprovalConfirmationPanel.swift",
+          "symbol": "ToolApprovalConfirmationPanel",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ToolApprovalConfirmationPanel.swift"
+          ]
+        }
+      }
+    },
+    {
+      "id": "attention_toast",
+      "label": "긴급 알림 토스트",
+      "forbidden_suffixes": [
+        "AttentionToast",
+        "FailoverToastBanner",
+        "AccountFailoverToastHost",
+        "render_failover_toast",
+        "attention_toast"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/shell/attention-toast.tsx",
+          "symbol": "showAttentionToast",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/shell/attention-toast.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/failover_toast.rs",
+          "symbol": "render_failover_toast",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/failover_toast.rs"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens/AccountFailoverSection.kt",
+          "symbol": "FailoverToastBanner",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens/AccountFailoverSection.kt"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/AccountFailoverViews.swift",
+          "symbol": "AccountFailoverToastHost",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/AccountFailoverViews.swift"
+          ]
+        }
+      }
+    },
+    {
+      "id": "bot_face",
+      "label": "봇 캐릭터",
+      "forbidden_suffixes": [
+        "BotCharacter",
+        "BotCharacterView",
+        "bot_face",
+        "bot_character_avatar"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/bot-character.tsx",
+          "symbol": "BotCharacter",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/ui/bot-character.tsx",
+            "app/apps/web/src/components/bots/bot-character.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/nara/bot_face.rs",
+          "symbol": "nara_bot_face",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-ui-kit"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/BrandLogo.kt",
+          "symbol": "BotCharacter",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/BotCharacterView.swift",
+          "symbol": "BotCharacterView",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        }
+      }
     }
   ]
 }

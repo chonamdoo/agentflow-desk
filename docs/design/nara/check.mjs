@@ -3156,7 +3156,92 @@ const commonParts = async light => {
   await page.close();
 };
 
+const shell = async () => {
+  const errors = [];
+  const page = await newPage(1440, { viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(5000);
+  page.on("pageerror", error => errors.push(error.message));
+  const frame = page.frameLocator("iframe").first();
+  const panel = frame.locator('[data-part="thread-panel"]');
+  const input = frame.locator('[data-part="input"]');
+  const excluded = async () => {
+    const labels = await frame.locator("body").evaluate(body => [
+      body.innerText,
+      ...Array.from(body.querySelectorAll("[aria-label],[title]"), el => [el.ariaLabel, el.title].join(" ")),
+    ].join("\n"));
+    assert.doesNotMatch(labels, /전체 봇 (?:멈춤|중지)|모든 봇 (?:멈춤|중지)|\bE-?Stop\b|자동\s*린트/i);
+  };
+  const thread = async () => {
+    await panel.waitFor();
+    for (const name of ["스레드 자동화", "실행 중인 에이전트"]) {
+      assert.ok(await panel.getByRole("button", { name: new RegExp("^" + name) }).isVisible(), name);
+    }
+    assert.doesNotMatch(await panel.textContent(), /대화 고정/);
+    assert.equal(await panel.locator('[aria-label*="대화 고정"],[title*="대화 고정"]').count(), 0);
+    await excluded();
+  };
+  const composer = async () => {
+    await input.waitFor();
+    assert.ok(await input.locator("textarea").isVisible());
+    assert.ok(await input.evaluate(el => {
+      const container = el.closest(".compose") || el;
+      const next = container.nextElementSibling;
+      const bottom = next ? next.getBoundingClientRect().top - parseFloat(getComputedStyle(next).marginTop)
+        : container.parentElement.getBoundingClientRect().bottom;
+      return (!next || next.matches(".phonetabs")) && (!el.closest(".compose") || !el.nextElementSibling)
+        && Math.abs(bottom - container.getBoundingClientRect().bottom) <= 1;
+    }), "입력창 밑에 고정 안내나 여백이 있음");
+  };
+  try {
+    await page.goto(new URL("template-slot.html", import.meta.url).href);
+    await thread();
+    await composer();
+    const sidebar = frame.locator('[data-part="sidebar"]');
+    const labels = selector => sidebar.locator(selector).evaluateAll(nodes => nodes.map(node =>
+      [...node.childNodes].filter(child => child.nodeType === Node.TEXT_NODE).map(child => child.textContent).join("").trim()));
+    const logo = sidebar.locator('header img[src="gallery/images/nara-logo.svg"]');
+    assert.ok(await logo.isVisible() && await logo.evaluate(img => img.complete && img.naturalWidth > 0), "Nara 로고");
+    assert.deepEqual(await labels("nav > button:visible"), ["새 대화", "검색", "확인"]);
+    assert.deepEqual(await labels(".botGroup .caption:visible, nav > .caption:visible"), ["봇", "프로젝트", "대화"]);
+    assert.deepEqual(await labels("footer button:visible"), ["사용량", "설정"]);
+    assert.equal(await sidebar.locator("footer button").count(), 2);
+    assert.doesNotMatch(await sidebar.textContent(), /작업 도구/);
+    const pins = sidebar.locator('nav > [data-part="pinned-threads"]');
+    const pinned = pins.locator('button:has([aria-label="고정된 대화"]) .threadName .cut');
+    assert.ok(await pinned.isVisible() && await pins.locator("~ .botGroup").isVisible(), "상단 고정 대화");
+    assert.equal(await sidebar.getByText(await pinned.innerText(), { exact: true }).count(), 1, "고정 대화 중복");
+    for (const [name, preset] of Object.entries({ 한결: 8, 보리: 15, 하루: 12 })) {
+      const face = sidebar.getByRole("button", { name, exact: true }).locator("[data-avatar-seed]");
+      assert.equal(await face.evaluate((node, key) => NaraBots.presetFor(key), name), preset, name);
+      assert.equal(await face.getAttribute("data-avatar-seed"), "preset:" + preset, name);
+      assert.ok(await face.locator("img:visible").evaluate(img => img.complete && img.naturalWidth > 0), name);
+    }
+    assert.ok(await input.locator('button[aria-label="첨부"] svg.lucide-plus').isVisible(), "입력 도구 +");
+    const reply = input.locator('button[data-part="reply-target"]');
+    assert.ok(await reply.isVisible() && /^답장:/.test(await reply.innerText()), "답장 대상");
+    for (const width of [320, 390]) {
+      for (const screen of ["paired", "thread"]) {
+        const url = new URL("Nara-설정-비교.html", import.meta.url);
+        url.search = new URLSearchParams({ screen, platform: "phone", layout: "b", size: width + "x844" });
+        await page.goto(url.href);
+        if (screen === "thread") await thread();
+        else {
+          await composer();
+          await excluded();
+          assert.equal(await input.evaluate(el => el.ownerDocument.defaultView.innerWidth), width);
+          assert.equal(await frame.locator('.waypoints,.jumpIndex,[data-testid^="turn-rail-"]:visible').count(), 0, "모바일 대화 바로가기");
+        }
+      }
+    }
+    assert.deepEqual(errors, []);
+    return "정본 대화 틀과 모바일 스레드 통과";
+  } finally {
+    await page.close();
+  }
+};
+
 const groups = {
+  shell,
   v2Rubric: async () => {
     const errors = [];
     const results = [];
