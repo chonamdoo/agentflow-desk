@@ -254,13 +254,10 @@ fn validate_model_rates(
     rates: &DirectApiTokenRates,
 ) -> Result<(), DirectApiError> {
     if runtime == DirectApiRuntime::OpenaiResponses
-        && let Some(version) = model
-            .trim()
-            .strip_prefix("gpt-")
-            .and_then(|s| s.split('-').next())
-        && let (major, minor) = version.split_once('.').unwrap_or((version, "0"))
-        && let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>())
-        && (major, minor) >= (5, 6)
+        && !matches!(
+            model.trim(),
+            "gpt-5" | "gpt-5-mini" | "gpt-5.4-nano" | "gpt-5.4-mini"
+        )
         && rates.cache_write_micro_usd_per_m_by_ttl.is_none()
     {
         return Err(pricing_unavailable(
@@ -272,9 +269,11 @@ fn validate_model_rates(
 
 pub(crate) fn validate_rates(rates: &DirectApiTokenRates) -> Result<(), DirectApiError> {
     if let Some(prices) = rates.cache_write_micro_usd_per_m_by_ttl
-        && (prices.ttl_30m <= 0 || prices.ttl_12h <= 0)
+        && (prices.ttl_30m <= 0 || prices.ttl_12h <= 0 || rates.cache_write_micro_usd_per_m != 0)
     {
-        return Err(pricing_unavailable("cache write rates must be positive"));
+        return Err(pricing_unavailable(
+            "retention rates must be positive and exclude flat pricing",
+        ));
     }
     if rates.rate_revision <= 0 {
         return Err(pricing_unavailable("rate_revision must be positive"));

@@ -317,7 +317,7 @@ pub mod test_helpers {
             let account_id = "acc-direct-1".to_string();
             let model = match runtime {
                 DirectApiRuntime::AnthropicMessages => "claude-test-model".to_string(),
-                DirectApiRuntime::OpenaiResponses => "gpt-test-model".to_string(),
+                DirectApiRuntime::OpenaiResponses => "gpt-5".to_string(),
                 DirectApiRuntime::GoogleGenerateContent => "gemini-test-model".to_string(),
             };
             write_settings(&data_dir, &base_settings(runtime, &model, &account_id));

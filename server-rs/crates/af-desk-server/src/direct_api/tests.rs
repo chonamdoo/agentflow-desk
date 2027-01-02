@@ -2044,7 +2044,15 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
             super::pricing::lookup_verified_rates(&catalog, runtime, model).expect(model);
         }
     }
-    for model in ["gpt-5.6", "gpt-5.10-mini", "gpt-6-sol"] {
+    for model in [
+        "gpt-5.6",
+        "gpt-5.10-mini",
+        "gpt-6-sol",
+        "gpt-5.6.1",
+        "gpt-6o",
+        "gpt-5-6-sol",
+        "GPT-5.6-sol",
+    ] {
         let incomplete: StaticDirectApiPricingCatalog = [(runtime, model.to_owned(), test_rates())]
             .into_iter()
             .collect();
@@ -2052,6 +2060,23 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
         let err = super::pricing::lookup_verified_rates(&incomplete, runtime, model)
             .expect_err("missing retention rates");
         assert_eq!(err.code(), af_desk_db::DIRECT_API_PRICING_UNAVAILABLE);
+    }
+    let model = "gpt-5.6-sol";
+    let rates = super::pricing::lookup_verified_rates(&catalog, runtime, model).unwrap();
+    for (short, long, flat) in [(1, 0, 0), (0, 1, 0), (1, 2, 1)] {
+        let invalid = DirectApiTokenRates {
+            cache_write_micro_usd_per_m: flat,
+            cache_write_micro_usd_per_m_by_ttl: Some(
+                af_desk_db::direct_api_ledger::CacheWriteByTtl {
+                    ttl_30m: short,
+                    ttl_12h: long,
+                },
+            ),
+            ..rates
+        };
+        let invalid_catalog: StaticDirectApiPricingCatalog =
+            [(runtime, model.to_owned(), invalid)].into_iter().collect();
+        assert!(super::pricing::lookup_verified_rates(&invalid_catalog, runtime, model).is_err());
     }
     let invalid_catalog: StaticDirectApiPricingCatalog = [(
         DirectApiRuntime::OpenaiResponses,
@@ -2232,6 +2257,29 @@ fn parse_response_accepts_live_verified_payloads() {
             DeskDb::compute_direct_api_charge_micro_usd(&parse_usage(&example), &rates).is_err()
         );
     }
+
+    for details in [
+        json!({"cache_write_tokens": 0}),
+        json!({"cache_write_tokens": 0, "cache_write_tokens_details": null}),
+    ] {
+        example["usage"]["input_tokens_details"] = details;
+        assert_eq!(
+            DeskDb::compute_direct_api_charge_micro_usd(&parse_usage(&example), &rates).unwrap(),
+            60_000
+        );
+    }
+    example["usage"]["input_tokens_details"]["cache_write_tokens_details"] =
+        json!({"ttl_30m_tokens": 0});
+    assert!(DeskDb::compute_direct_api_charge_micro_usd(&parse_usage(&example), &rates).is_err());
+    example["usage"]["input_tokens_details"]["cache_write_tokens_details"] =
+        json!({"ttl_30m_tokens": 0, "ttl_12h_tokens": 0, "ttl_24h_tokens": 0});
+    assert!(
+        super::openai_responses::parse_response(&DirectApiHttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&example).unwrap(),
+        })
+        .is_err()
+    );
 
     let openai_cw_details = DirectApiHttpResponse {
         status: 200,

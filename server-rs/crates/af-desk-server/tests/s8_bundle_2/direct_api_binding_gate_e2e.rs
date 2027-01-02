@@ -777,7 +777,7 @@ fn runtime_host(runtime: DirectApiRuntime) -> &'static str {
 fn runtime_model(runtime: DirectApiRuntime) -> &'static str {
     match runtime {
         DirectApiRuntime::AnthropicMessages => "claude-e2e-model",
-        DirectApiRuntime::OpenaiResponses => "gpt-4.1-e2e",
+        DirectApiRuntime::OpenaiResponses => "gpt-5-mini",
         DirectApiRuntime::GoogleGenerateContent => "gemini-e2e-model",
     }
 }
@@ -2928,7 +2928,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
 
     let other_only: StaticDirectApiPricingCatalog = [(
         DirectApiRuntime::OpenaiResponses,
-        "gpt-other-only".to_string(),
+        "gpt-5.4-mini".to_string(),
         e2e_rates(),
     )]
     .into_iter()
