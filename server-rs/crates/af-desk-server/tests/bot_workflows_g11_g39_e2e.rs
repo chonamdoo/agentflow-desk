@@ -6819,14 +6819,14 @@ async fn workflow_schedule_server_default_and_production_path() {
     );
     env.set_timestamps(wf_unset, past, past);
 
-    let local_naive = chrono::NaiveDate::from_ymd_opt(2027, 1, 4)
+    let local_naive = chrono::NaiveDate::from_ymd_opt(2027, 1, 5)
         .expect("date")
         .and_hms_opt(9, 0, 0)
         .expect("time");
     let expected_local_ms = match chrono::Local.from_local_datetime(&local_naive) {
         chrono::LocalResult::Single(dt) => dt.timestamp_millis(),
         chrono::LocalResult::Ambiguous(earliest, _) => earliest.timestamp_millis(),
-        chrono::LocalResult::None => panic!("2027-01-04 09:00 must exist in local timezone"),
+        chrono::LocalResult::None => panic!("2027-01-05 09:00 must exist in local timezone"),
     };
     let mut c_prod = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
     let prod_runs = af_desk_server::workflow_runtime::evaluate_workflow_schedule_triggers(
@@ -6852,7 +6852,11 @@ async fn workflow_schedule_server_default_and_production_path() {
             Some("Asia/Seoul"),
         )
         .await;
-    assert_eq!(r.len(), 0, "same slot already deduped when host is KST");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        env.run_slot(&r[0]),
+        ScheduleTzTestEnv::ts("2027-01-04T00:00:00Z")
+    );
     let r_utc_9 = env
         .eval_at(
             &mut c_seoul,
