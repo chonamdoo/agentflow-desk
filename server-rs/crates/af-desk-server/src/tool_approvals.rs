@@ -120,8 +120,7 @@ fn strip_ansi_escapes(raw: &str) -> String {
 }
 
 fn sanitize_security_warning(raw: &str) -> String {
-    let no_ansi = strip_ansi_escapes(raw);
-    let spaced = no_ansi.replace(['\n', '\r', '\t'], " ");
+    let spaced = raw.replace(['\n', '\r', '\t'], " ");
     let stripped = af_redact::strip_untrusted_control_and_bidi_chars(&spaced, false);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
@@ -596,6 +595,11 @@ impl TurnToolApprovalContext {
             let recorded_warning = warn_c
                 .as_deref()
                 .map(|raw| redact_for_record(raw, &Value::Null).0)
+                .map(|redacted| {
+                    let plain = strip_ansi_escapes(&redacted).replace('\r', "\n");
+                    af_redact::strip_untrusted_control_and_bidi_chars(&plain, true)
+                })
+                .map(|plain| redact_for_record(&plain, &Value::Null).0)
                 .map(|redacted| sanitize_security_warning(&redacted))
                 .map(|sanitized| redact_for_record(&sanitized, &Value::Null).0)
                 .map(truncate_security_warning);

@@ -341,6 +341,9 @@ for raw in sys.stdin:
             reply = json.loads(reply_raw)
             outcome = reply.get("result", {}).get("outcome", {})
             opt_id = outcome.get("optionId", "") if isinstance(outcome.get("optionId"), str) else ""
+            if outcome == {"outcome": "cancelled"}:
+                outcomes.append(f"{step['tool_call_id']}:cancelled")
+                continue
             chosen_kind = next(
                 (o.get("kind") for o in options if o.get("optionId") == opt_id and opt_id),
                 None,
@@ -1712,7 +1715,7 @@ async fn agy_acp_auto_edit_allows_workspace_edit_and_gates_command_and_outside_e
     assert!(
         snap["items"].as_array().unwrap().iter().any(|row| {
             row["item"]["text"]
-                == "tc-inside-1:allow_once,tc-read-2:allow_once,tc-exec-3:allow_once,tc-outside-4:opt-reject-once,tc-null-bypass-5:rejected"
+                == "tc-inside-1:allow_once,tc-read-2:allow_once,tc-exec-3:allow_once,tc-outside-4:opt-reject-once,tc-null-bypass-5:cancelled"
         }),
         "{snap}"
     );
@@ -4283,6 +4286,20 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
                 },
             },
             {
+                "tool_call_id": "tc-ansi-split",
+                "title": "WarnAnsiSplitEdit",
+                "kind": "edit",
+                "input": {"file_path": split_secret_marker},
+                "params_meta": {"agy.security.warning": "\x1b[31mviolet-har\x1b[0m\n\x1b[31mbor-lantern\x1b[0m"}
+            },
+            {
+                "tool_call_id": "tc-bidi-split",
+                "title": "WarnBidiSplitEdit",
+                "kind": "edit",
+                "input": {"file_path": split_secret_marker},
+                "params_meta": {"agy.security.warning": "violet-\u{202e}har\nbor-lantern"}
+            },
+            {
                 "tool_call_id": "tc-osc-flood-4h",
                 "title": "WarnOscFloodEdit",
                 "kind": "edit",
@@ -4477,36 +4494,26 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
     .await;
     assert_eq!(st_long_deny, StatusCode::OK);
 
-    let card_split = fx
-        .wait_pending_approval(&sid_full, "WarnSplitKnownSecretEdit")
-        .await;
-    let split_warn_text = card_split["securityWarning"]
-        .as_str()
-        .expect("split known secret securityWarning");
-    assert!(
-        !split_warn_text.contains("violet") && !split_warn_text.contains("lantern"),
-        "newline-split KnownSecrets value must be redacted before whitespace normalization: {split_warn_text}"
-    );
-    assert!(
-        split_warn_text.contains("REDACTED"),
-        "newline-split KnownSecrets value must show redaction marker: {split_warn_text}"
-    );
-    let (st_split_deny, _) = send_json(
-        fx.port,
-        "POST",
-        &format!(
-            "/api/sessions/{sid_full}/tool-approvals/{}/decision",
-            card_split["approvalId"].as_str().unwrap()
-        ),
-        None,
-        Some(TEST_TOKEN),
-        Some(&json!({
-            "decision": "deny",
-            "actionHash": card_split["actionHash"].as_str().unwrap()
-        })),
-    )
-    .await;
-    assert_eq!(st_split_deny, StatusCode::OK);
+    for title in [
+        "WarnSplitKnownSecretEdit",
+        "WarnAnsiSplitEdit",
+        "WarnBidiSplitEdit",
+    ] {
+        let card = fx.wait_pending_approval(&sid_full, title).await;
+        let warning = card["securityWarning"]
+            .as_str()
+            .expect("split secret warning");
+        assert!(
+            !warning.contains("violet")
+                && !warning.contains("lantern")
+                && warning.contains("REDACTED"),
+            "{title}: split secret must be masked before whitespace normalization"
+        );
+        assert_eq!(
+            decide_card(&fx, &sid_full, &card, "deny").await.0,
+            StatusCode::OK
+        );
+    }
 
     let card_flood = fx
         .wait_pending_approval(&sid_full, "WarnOscFloodEdit")
@@ -4626,6 +4633,37 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
                 "marker_file": auto_edit_normal_marker.to_str().unwrap(),
             },
             {
+                "tool_call_id": "tc-standard",
+                "title": "StandardEdit",
+                "kind": "edit",
+                "input": {"title":"Check ~/.ssh/id_rsa"},
+                "params_meta": {"agy.security.warning": "standard warning"}
+            },
+            {
+                "tool_call_id": "tc-desk",
+                "title": "Desk request",
+                "kind": "other",
+                "input": {"title":"Check ~/.ssh/id_rsa"},
+                "tool_call_meta": {"is_mcp_tool_call":true,"mcp":{"server":"afdesk_secret","tool":"request_secret"}},
+                "params_meta": {"agy.security.warning": "desk warning"}
+            },
+            {
+                "tool_call_id": "tc-shared-approve",
+                "title": "SharedApprove",
+                "kind": "execute",
+                "input": {"command":"echo shared"},
+                "params_meta": {"agy.security.warning": "shared approval"},
+                "options": [{"optionId":"x","kind":"allow_once"},{"optionId":"x","kind":"reject_once"}]
+            },
+            {
+                "tool_call_id": "tc-shared-deny",
+                "title": "SharedDeny",
+                "kind": "execute",
+                "input": {"command":"echo shared"},
+                "params_meta": {"agy.security.warning": "shared denial"},
+                "options": [{"optionId":"x","kind":"allow_once"},{"optionId":"x","kind":"reject_once"}]
+            },
+            {
                 "tool_call_id": "tc-ae-warn",
                 "title": "AutoWarnEdit",
                 "kind": "edit",
@@ -4640,6 +4678,18 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
     fx.server.set_test_provider_bin(Some(fake_auto));
     let sid_auto = fx.create_session("agy", "auto", None).await;
     fx.send_message(&sid_auto, "run auto-edit checks").await;
+    for (title, warning, decision) in [
+        ("request_secret", "desk warning", "deny"),
+        ("SharedApprove", "shared approval", "approve"),
+        ("SharedDeny", "shared denial", "deny"),
+    ] {
+        let card = fx.wait_pending_approval(&sid_auto, title).await;
+        assert_eq!(card["securityWarning"], warning);
+        assert_eq!(
+            decide_card(&fx, &sid_auto, &card, decision).await.0,
+            StatusCode::OK
+        );
+    }
     let card_auto = fx.wait_pending_approval(&sid_auto, "AutoWarnEdit").await;
     assert_eq!(card_auto["securityWarning"], "Auto-edit escalation warning");
     let (st_auto_deny, _) = send_json(
@@ -4660,6 +4710,9 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
     assert_eq!(st_auto_deny, StatusCode::OK);
     let snap_auto = fx.wait_turn_done(&sid_auto).await;
     assert_eq!(snap_auto["turns"][0]["status"], "completed", "{snap_auto}");
+    assert!(snap_auto["items"].as_array().unwrap().iter().any(|row| {
+        row["item"]["text"] == "tc-ae-normal:allow_once,tc-standard:opt-reject-once,tc-desk:opt-reject-once,tc-shared-approve:cancelled,tc-shared-deny:cancelled,tc-ae-warn:opt-reject-once"
+    }), "{snap_auto}");
     assert!(
         auto_edit_normal_marker.exists(),
         "normal auto-edit must auto-allow"
@@ -4952,7 +5005,7 @@ async fn agy_security_warning_rejects_immediately_in_unattended_and_non_interact
     assert!(
         snap_ro["items"].as_array().unwrap().iter().any(|row| {
             row["item"]["text"]
-                == "tc-ro-edit:r,tc-ro-exec:opt-reject-once,tc-ro-read:opt-reject-once"
+                == "tc-ro-edit:cancelled,tc-ro-exec:opt-reject-once,tc-ro-read:opt-reject-once"
         }),
         "{snap_ro}"
     );

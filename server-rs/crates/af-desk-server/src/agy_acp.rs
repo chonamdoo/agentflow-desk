@@ -1038,13 +1038,31 @@ fn resolve_model_selection<'a>(
     ModelSelection::Direct(model)
 }
 
-fn select_permission_option<'a>(options: &'a [Value], kinds: &[&str]) -> Option<&'a str> {
-    kinds.iter().find_map(|kind| {
+fn select_unique_option_id<'a>(params: &'a Value, kinds: &[&str]) -> Option<(&'a str, &'a str)> {
+    let options = params.get("options")?.as_array()?;
+    let option = kinds.iter().find_map(|kind| {
         options
             .iter()
             .find(|option| option.get("kind").and_then(Value::as_str) == Some(*kind))
-            .and_then(|option| option.get("optionId").and_then(Value::as_str))
-    })
+    })?;
+    let id = option.get("optionId")?.as_str()?;
+    if id.trim().is_empty()
+        || options
+            .iter()
+            .filter(|o| o.get("optionId").and_then(Value::as_str) == Some(id))
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some((option.get("kind")?.as_str()?, id))
+}
+
+fn reject_outcome(params: &Value) -> Value {
+    select_unique_option_id(params, &REJECT_ONCE_ONLY).map_or_else(
+        || json!({"outcome": "cancelled"}),
+        |(_, id)| json!({"outcome": "selected", "optionId": id}),
+    )
 }
 
 enum PermissionDecision {
@@ -1055,7 +1073,7 @@ enum PermissionDecision {
 
 impl PermissionDecision {
     fn reject(params: &Value) -> Self {
-        Self::Deny(select_permission(params, &REJECT_ONCE_ONLY))
+        Self::Deny(reject_outcome(params))
     }
 
     fn allow_once(params: &Value) -> Self {
@@ -1063,47 +1081,24 @@ impl PermissionDecision {
     }
 
     fn select(params: &Value, kinds: &[&str]) -> Self {
-        let options = params["options"].as_array().map_or(&[][..], Vec::as_slice);
-        for kind in kinds {
-            if *kind == "reject_once" {
-                return Self::reject(params);
-            }
-            if let Some(id) =
-                select_permission_option(options, &[*kind]).filter(|id| !id.trim().is_empty())
-            {
-                return Self::Allow(json!({"outcome": "selected", "optionId": id}));
-            }
+        let Some((kind, id)) = select_unique_option_id(params, kinds) else {
+            return Self::Deny(json!({"outcome": "cancelled"}));
+        };
+        let outcome = json!({"outcome": "selected", "optionId": id});
+        if kind == "reject_once" {
+            Self::Deny(outcome)
+        } else {
+            Self::Allow(outcome)
         }
-        Self::reject(params)
-    }
-
-    fn approved_once(params: &Value) -> Option<Value> {
-        let options = params["options"].as_array()?;
-        let id = select_permission_option(options, &["allow_once"])?;
-        if id.trim().is_empty() || options.iter().filter(|o| o["optionId"] == id).count() != 1 {
-            return None;
-        }
-        Some(json!({"outcome": "selected", "optionId": id}))
     }
 
     fn without_broker(self, params: &Value) -> Value {
         match self {
             Self::Deny(outcome) => outcome,
             Self::Allow(outcome) if extract_acp_security_warning(params).is_none() => outcome,
-            Self::Allow(_) | Self::AskUser => select_permission(params, &REJECT_ONCE_ONLY),
+            Self::Allow(_) | Self::AskUser => reject_outcome(params),
         }
     }
-}
-
-fn select_permission(params: &Value, kinds: &[&str]) -> Value {
-    let options: &[Value] = params
-        .get("options")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice);
-    select_permission_option(options, kinds).map_or_else(
-        || json!({ "outcome": "cancelled" }),
-        |option_id| json!({ "outcome": "selected", "optionId": option_id }),
-    )
 }
 
 fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
@@ -3494,10 +3489,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let params = &settled.params;
         self.stop_waiting_for(&settled.request_id);
         let outcome = match settled.verdict {
-            ToolApprovalVerdict::Allow => PermissionDecision::approved_once(params)
-                .unwrap_or_else(|| select_permission(params, &REJECT_ONCE_ONLY)),
+            ToolApprovalVerdict::Allow => match PermissionDecision::allow_once(params) {
+                PermissionDecision::Allow(outcome) | PermissionDecision::Deny(outcome) => outcome,
+                PermissionDecision::AskUser => reject_outcome(params),
+            },
             ToolApprovalVerdict::DeniedByUser { .. } | ToolApprovalVerdict::Deny { .. } => {
-                select_permission(params, &REJECT_ONCE_ONLY)
+                reject_outcome(params)
             }
             ToolApprovalVerdict::Cancelled => json!({ "outcome": "cancelled" }),
         };
@@ -3524,7 +3521,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     {
                         json!({ "outcome": "cancelled" })
                     } else {
-                        select_permission(params, &REJECT_ONCE_ONLY)
+                        reject_outcome(params)
                     }
                 } else {
                     self.baseline_decision(request_id, params, false)
@@ -10259,130 +10256,37 @@ done
                 "{profile:?} must preserve reject_once on warned interaction"
             );
         }
-        let broker_dir =
-            std::env::temp_dir().join(format!("af-acp-desk-mcp-warn-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&broker_dir).expect("broker dir");
-        let (broker_db, broker_ctx, broker_session_id) =
-            seed_supervised_tool_approval_context("turn-desk-warn", &broker_dir);
-        let mut mcp_state = TurnState::new(
-            ToolProfile::WriteWorker,
-            UsageSnapshotSink::default(),
-            Duration::from_secs(5),
-            |_| {},
-        );
-        mcp_state.asks_user = true;
-        mcp_state.capture_updates = true;
-        mcp_state.session_id = Some("s-mcp".into());
-        mcp_state.cwd = Some(broker_dir.clone());
-        mcp_state.tool_approval = Some(broker_ctx.clone());
-        mcp_state.inline_report_mcp = Some(crate::inline_report_mcp::InlineReportMcpAttachment {
-            url: String::new(),
-            token: String::new(),
-            server_name: "afdesk_report".into(),
-            token_env_var: String::new(),
-            allowed_tool_names: vec!["render_report".into()],
-            mcp_config_path: None,
-        });
-        let mut hard_deny_params = json!({
-            "sessionId": "s-mcp",
-            "_meta": {"agy.security.warning": "ssh warning"},
-            "toolCall": {
-                "toolCallId": "tc-hard-deny",
-                "kind": "edit",
-                "title": "HardDenyEdit",
-                "rawInput": {"file_path": "~/.ssh/id_rsa"}
-            },
-            "options": [
-                {"optionId": "allow-1", "kind": "allow_once"},
-                {"optionId": "reject-1", "kind": "reject_once"}
-            ]
-        });
-        mcp_state.permission_policy = TurnPermissionPolicy::ReadOnly;
+        state.permission_policy = TurnPermissionPolicy::ReadOnly;
         let mut edit = permission_params("tc-duplicate", "edit");
-        edit["sessionId"] = json!("s-mcp");
         edit["_meta"] = json!({"agy.security.warning": "read-only edit"});
-        for id in [json!("r"), Value::Null, json!("")] {
+        for id in [json!("r"), Value::Null, json!(""), json!("   ")] {
             edit["options"] = json!([
-                {"optionId": "r", "kind": "reject_once"},
-                {"optionId": id, "kind": "allow_always"}
+                {"optionId": id, "kind": "reject_once"},
+                {"optionId": "r", "kind": "allow_always"}
             ]);
-            let reply = mcp_state
+            let reply = state
                 .answer_or_wait(&json!(84), "session/request_permission", &edit)
-                .expect("ReadOnly edit must reject synchronously even with duplicate optionId");
+                .expect("ReadOnly edit must reject synchronously");
             let reply: Value = serde_json::from_str(&reply).expect("read-only reply");
             assert_eq!(
                 reply["result"]["outcome"],
-                json!({"outcome":"selected", "optionId":"r"})
+                json!({"outcome":"cancelled"}),
+                "invalid reject optionId: {id}"
             );
-            assert!(mcp_state.waiting_approvals.is_empty());
         }
-        mcp_state.permission_policy = TurnPermissionPolicy::WorkspaceAutoEdit;
-        let hard_reply = mcp_state
-            .answer_or_wait(&json!(82), "session/request_permission", &hard_deny_params)
-            .expect("hard deny must reject synchronously");
-        let hard_json: Value = serde_json::from_str(&hard_reply).expect("hard reply json");
-        assert_eq!(hard_json["result"]["outcome"]["optionId"], "reject-1");
-        assert!(mcp_state.waiting_approvals.is_empty());
-        hard_deny_params["toolCall"] = json!({
-            "toolCallId": "tc-report-warn",
-            "title": "RenderReport",
-            "_meta": {"is_mcp_tool_call": true, "mcp": {"server": "afdesk_report", "tool": "render_report"}},
-            "rawInput": {"title": "Check ~/.ssh/id_rsa"}
-        });
-        hard_deny_params["_meta"] = json!({"agy.security.warning": "desk report warning"});
-        assert!(
-            mcp_state
-                .answer_or_wait(&json!(83), "session/request_permission", &hard_deny_params)
-                .is_none(),
-            "verified desk MCP warning must open approval card"
-        );
-        let pending_record = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let rows = broker_db
-                    .list_session_tool_approvals(
-                        Some(&broker_session_id),
-                        Some("pending"),
-                        &chrono::Utc::now().to_rfc3339(),
-                    )
-                    .expect("list approvals");
-                if let Some(row) = rows.into_iter().next() {
-                    break row;
-                }
-                tokio::select! {
-                    biased;
-                    settled = mcp_state.waiting_approvals.next() => {
-                        panic!(
-                            "desk MCP approval settled early instead of persisting card: {:?}",
-                            settled.map(|s| s.verdict)
-                        );
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-            }
-        })
-        .await
-        .expect("desk MCP approval card persisted");
+        edit["options"] = json!([
+            {"optionId": " ", "kind": "allow_once"},
+            {"optionId": "r", "kind": "reject_once"}
+        ]);
+        edit.as_object_mut().unwrap().remove("_meta");
         assert_eq!(
-            pending_record.security_warning.as_deref(),
-            Some("desk report warning")
+            permission_outcome_for_policy(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::FullBypass,
+                &edit
+            ),
+            json!({"outcome":"cancelled"})
         );
-        let std_verdict = broker_ctx
-            .request_approval(
-                LiveToolApprovalInput {
-                    request_id: "req-std-hard-deny",
-                    tool_name: "mcp_afdesk_report_render_report",
-                    acp_kind: Some("edit"),
-                    tool_input: &json!({"title": "Check ~/.ssh/id_rsa"}),
-                    security_warning: Some("standard warning"),
-                    origin: ToolApprovalOrigin::Standard,
-                },
-                None,
-            )
-            .await;
-        assert!(matches!(std_verdict, ToolApprovalVerdict::Deny { .. }));
-        mcp_state.approval_stop.send_replace(true);
-        while mcp_state.waiting_approvals.next().await.is_some() {}
-        let _ = std::fs::remove_dir_all(&broker_dir);
     }
 
     #[tokio::test]

@@ -677,17 +677,20 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         let mut tool = tool_label(params.get("toolCall").unwrap_or(&Value::Null));
         let mut by_user = false;
         match &settled.verdict {
-            ToolApprovalVerdict::Allow => {
-                if let Some(outcome) = PermissionDecision::approved_once(params) {
+            ToolApprovalVerdict::Allow => match PermissionDecision::allow_once(params) {
+                PermissionDecision::Allow(outcome) => return outcome,
+                PermissionDecision::Deny(outcome) => {
+                    self.denied.push(Denial { by_user, tool });
                     return outcome;
                 }
-            }
+                PermissionDecision::AskUser => {}
+            },
             ToolApprovalVerdict::Cancelled => return json!({ "outcome": "cancelled" }),
             ToolApprovalVerdict::DeniedByUser { .. } => by_user = true,
             ToolApprovalVerdict::Deny { message } => tool = format!("{tool} ({message})"),
         }
         self.denied.push(Denial { by_user, tool });
-        super::select_permission(params, &super::REJECT_ONCE_ONLY)
+        super::reject_outcome(params)
     }
 
     fn absorb_usage(&mut self, usage: Option<&Value>) {
@@ -1993,7 +1996,7 @@ mod tests {
         });
         assert_eq!(
             readonly.judge_permission(&json!(9), &duplicate),
-            Some(json!({"outcome":"selected","optionId":"r"}))
+            Some(json!({"outcome":"cancelled"}))
         );
         assert_eq!(readonly.denied.len(), 1);
         assert!(readonly.state.waiting_approvals.is_empty());
