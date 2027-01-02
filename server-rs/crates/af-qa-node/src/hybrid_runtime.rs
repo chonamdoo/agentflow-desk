@@ -1031,7 +1031,7 @@ pub struct HybridExecInput {
     pub evidence_payloads: Vec<HybridEvidencePayloadInput>,
 }
 
-fn decode_hex(raw: &str, field: &'static str) -> Result<Vec<u8>, HybridRuntimeError> {
+pub(crate) fn decode_hex(raw: &str, field: &'static str) -> Result<Vec<u8>, HybridRuntimeError> {
     if !raw.len().is_multiple_of(2) {
         return Err(HybridRuntimeError::InvalidHex(field.to_string()));
     }
@@ -1051,7 +1051,7 @@ fn decode_hex(raw: &str, field: &'static str) -> Result<Vec<u8>, HybridRuntimeEr
     Ok(out)
 }
 
-fn parse_pubkey_hex(
+pub(crate) fn parse_pubkey_hex(
     raw: &str,
     field: &'static str,
 ) -> Result<IdentityPublicKey, HybridRuntimeError> {
@@ -1177,7 +1177,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), HybridRuntimeError> {
     Ok(())
 }
 
-fn verify_private_file(path: &Path) -> Result<(), HybridRuntimeError> {
+pub(crate) fn verify_private_file(path: &Path) -> Result<(), HybridRuntimeError> {
     let meta =
         fs::symlink_metadata(path).map_err(|err| HybridRuntimeError::StateIo(err.to_string()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {

@@ -531,6 +531,11 @@ impl QaNodeRunner {
             Err(err) if is_terminal_report_conflict(&err) => {
                 (ReportDelivery::TerminalRejected, "report_terminal")
             }
+            Err(err @ (ClientError::Unauthorized { .. } | ClientError::Forbidden { .. }))
+                if self.transport_kind() == TransportKind::EncryptedRemote =>
+            {
+                return Err(err.into());
+            }
             Err(err) if is_bounded_report_client_error(&err) => {
                 let next_retries = client_error_retries.saturating_add(1);
                 if next_retries >= RECOVERY_REPORT_4XX_MAX_ATTEMPTS {
@@ -625,7 +630,16 @@ impl QaNodeRunner {
 
     pub async fn run_loop(&self) -> Result<(), RunnerError> {
         loop {
-            let outcome = self.run_once().await?;
+            let outcome = match self.run_once().await {
+                Err(RunnerError::Client(ref err))
+                    if !self.options.once
+                        && self.transport_kind() == TransportKind::EncryptedRemote
+                        && is_transient_error(err) =>
+                {
+                    RunOnceOutcome::Idle
+                }
+                result => result?,
+            };
             if let RunOnceOutcome::HygieneBlocked { findings } = outcome {
                 return Err(RunnerError::HygieneBlocked(findings.len()));
             }

@@ -21,11 +21,7 @@ use crate::client::{
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const LEGACY_CLASS_B_OFF_ENV: &str = "AF_B_OFF";
-pub const UNSHIP_TRIGGER: &str = "Remove EncryptedRemoteTransportStub once the live encrypted-remote Noise IK outbound adapter replaces this stub and passes end-to-end verification.";
 pub const ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE: &str = "encrypted_remote_transport_disabled";
-pub const ENCRYPTED_REMOTE_TRANSPORT_UNAVAILABLE_CODE: &str =
-    "encrypted_remote_transport_unavailable";
-
 pub type TransportFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ClientError>> + Send + 'a>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,141 +239,6 @@ impl QaNodeTransport for HttpTailscaleTransport {
         req: &'a ReportAttemptRequest,
     ) -> TransportFuture<'a, Value> {
         Box::pin(self.client.report(request_id, platform, attempt, req))
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct EncryptedRemoteTransportStub {
-    coordinator_host_id: String,
-    class_b_enabled: bool,
-}
-
-impl EncryptedRemoteTransportStub {
-    pub fn new(coordinator_host_id: String) -> Self {
-        Self {
-            coordinator_host_id,
-            class_b_enabled: !is_class_b_disabled(),
-        }
-    }
-
-    pub fn with_class_b_enabled(mut self, enabled: bool) -> Self {
-        self.class_b_enabled = enabled;
-        self
-    }
-
-    pub fn coordinator_host_id(&self) -> &str {
-        &self.coordinator_host_id
-    }
-
-    fn fail_closed(&self) -> ClientError {
-        if !self.class_b_enabled {
-            ClientError::Forbidden {
-                code: ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE.to_string(),
-                message: "encrypted-remote transport adapter is disabled".to_string(),
-            }
-        } else {
-            ClientError::Forbidden {
-                code: ENCRYPTED_REMOTE_TRANSPORT_UNAVAILABLE_CODE.to_string(),
-                message: "encrypted-remote outbound transport is not wired in this build"
-                    .to_string(),
-            }
-        }
-    }
-}
-
-impl QaNodeTransport for EncryptedRemoteTransportStub {
-    fn kind(&self) -> TransportKind {
-        TransportKind::EncryptedRemote
-    }
-
-    fn health<'a>(&'a self) -> TransportFuture<'a, HealthResponse> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
-    }
-
-    fn register<'a>(
-        &'a self,
-        _req: &'a RegisterNodeRequest,
-    ) -> TransportFuture<'a, RegisterNodeResponse> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
-    }
-
-    fn claim<'a>(&'a self, _req: &'a ClaimJobRequest) -> TransportFuture<'a, Option<ClaimedJob>> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
-    }
-
-    fn started<'a>(
-        &'a self,
-        _job: &'a ClaimedJob,
-        _node_id: &'a str,
-        _device_id: &'a str,
-        _lease_ttl_ms: u64,
-    ) -> TransportFuture<'a, LeaseActionResponse> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
-    }
-
-    fn heartbeat<'a>(
-        &'a self,
-        _request_id: &'a str,
-        _platform: &'a str,
-        _attempt: i64,
-        _lease_id: &'a str,
-        _node_id: &'a str,
-        _lease_ttl_ms: u64,
-    ) -> TransportFuture<'a, LeaseActionResponse> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
-    }
-
-    fn cancel_ack<'a>(
-        &'a self,
-        _request_id: &'a str,
-        _platform: &'a str,
-        _attempt: i64,
-        _lease_id: &'a str,
-        _node_id: &'a str,
-    ) -> TransportFuture<'a, Value> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
-    }
-
-    fn release<'a>(
-        &'a self,
-        _request_id: &'a str,
-        _platform: &'a str,
-        _attempt: i64,
-        _lease_id: &'a str,
-        _node_id: &'a str,
-    ) -> TransportFuture<'a, Value> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
-    }
-
-    fn upload_artifact<'a>(
-        &'a self,
-        _request_id: &'a str,
-        _platform: &'a str,
-        _attempt: i64,
-        _rel_path: &'a str,
-        _content_type: &'a str,
-        _bytes: Vec<u8>,
-    ) -> TransportFuture<'a, ArtifactUploadResponse> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
-    }
-
-    fn report<'a>(
-        &'a self,
-        _request_id: &'a str,
-        _platform: &'a str,
-        _attempt: i64,
-        _req: &'a ReportAttemptRequest,
-    ) -> TransportFuture<'a, Value> {
-        let err = self.fail_closed();
-        Box::pin(async move { Err(err) })
     }
 }
 
@@ -1561,28 +1422,6 @@ mod tests {
             Err(EvidenceGuardError::Protocol(
                 HybridWorkerError::InsufficientFreeSpace { .. }
             ))
-        ));
-    }
-
-    #[tokio::test]
-    async fn encrypted_remote_stub_fails_closed_regardless_of_class_b_flag() {
-        let disabled = EncryptedRemoteTransportStub::new("gcp-pm-seoul".to_string())
-            .with_class_b_enabled(false);
-        assert_eq!(disabled.kind(), TransportKind::EncryptedRemote);
-        let err = disabled.health().await.unwrap_err();
-        assert!(matches!(
-            err,
-            ClientError::Forbidden { ref code, .. }
-                if code == ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE
-        ));
-
-        let enabled = EncryptedRemoteTransportStub::new("gcp-pm-seoul".to_string())
-            .with_class_b_enabled(true);
-        let err = enabled.health().await.unwrap_err();
-        assert!(matches!(
-            err,
-            ClientError::Forbidden { ref code, .. }
-                if code == ENCRYPTED_REMOTE_TRANSPORT_UNAVAILABLE_CODE
         ));
     }
 }

@@ -2227,3 +2227,340 @@ async fn encrypted_remote_qa_node_enforces_lifecycle_routes_and_scope_boundaries
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn qa_relay_two_nodes_reconnect_and_replay_into_original_room() {
+    use af_desk_server::{
+        encrypted_remote_ingress::{
+            HostRelaySigningKey, IdentityKeypair, RemoteNoiseStaticKeypair,
+        },
+        remote_relay_egress::{
+            RELAY_HOST_WS_PATH, RemoteRelayAuthMode, RemoteRelayEgressConfig, SEOUL_REGION,
+        },
+    };
+    use af_protocol::{ApprovedDeviceRecord, KeyProtectionLevel, RedactedArray};
+    use af_qa_node::{
+        client::{ClaimJobRequest, ClientError, RegisterNodeRequest, ReportAttemptRequest},
+        config::NodeConfig,
+        executor::AppQaCliExecutor,
+        hybrid_runtime::{HybridTrustStore, save_trust_store},
+        journal::{JobJournal, JournalEntry, JournalState},
+        probe::SystemDeviceProbe,
+        relay::load_relay,
+        remote_transport::{QaSigningKey, verify_hybrid_trust_store_for_qa_node},
+        runner::{QaNodeRunner, RunOptions},
+        transport::QaNodeTransport,
+    };
+    use af_remote_relay::{
+        ClientTicket, RelayConfig, RelayServer, SecretBytes, client_ticket_message,
+    };
+    use std::{os::unix::fs::OpenOptionsExt, time::Duration};
+    const HOST: &str = "qa-host";
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+    fn issue(dir: &std::path::Path, id: &str, seq: u64, expiry: u64) {
+        let jti = format!("ticket-{id}-{seq}");
+        let msg = client_ticket_message(HOST, id, &jti, expiry);
+        let mac = hex(&HostRelaySigningKey::hmac(vec![17; 32])
+            .unwrap()
+            .sign_host_proof(&msg)
+            .unwrap());
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("qa-relay-ticket.json"))
+            .unwrap();
+        serde_json::to_writer(
+            f,
+            &ClientTicket {
+                host_id: HOST.into(),
+                session_slot: id.into(),
+                jti,
+                expires_at_unix_secs: expiry,
+                mac,
+            },
+        )
+        .unwrap();
+    }
+    async fn post(port: u16, path: &str, body: Value) -> Value {
+        let (status, value) =
+            send_json_auth(port, "POST", path, Some(TEST_TOKEN), Some(&body)).await;
+        assert!(status.is_success(), "{path} {status} {value}");
+        value
+    }
+    let (root, port, state, task) = spawn_server_with_mode("relay-room", HostMode::Normal).await;
+    let db = state.db.as_ref().unwrap();
+    assert!(!state.encrypted_remote_hub.lock().unwrap().is_enabled());
+    let signing = HostRelaySigningKey::ed25519_seed([42; 32]);
+    let mut cfg = RelayConfig::with_ed25519_allowlist(
+        "127.0.0.1:0".parse().unwrap(),
+        [(HOST.to_owned(), signing.ed25519_public_key_bytes().unwrap())].into(),
+    );
+    cfg.client_ticket_secret = Some(SecretBytes::new(vec![17; 32]));
+    let relay = RelayServer::start(cfg).await.unwrap();
+    let addr = relay.local_addr();
+    let host_noise = Arc::new(RemoteNoiseStaticKeypair::generate().unwrap());
+    let host_key = IdentityKeypair::generate().unwrap();
+    let owner = IdentityKeypair::generate().unwrap();
+    state.remote_relay_egress.configure_for_test(
+        RemoteRelayEgressConfig {
+            enabled: true,
+            url: format!("ws://{addr}{RELAY_HOST_WS_PATH}"),
+            allowed_hosts: [addr.to_string()].into(),
+            host_id: HOST.into(),
+            auth_mode: RemoteRelayAuthMode::Ed25519,
+            key_file: root.join("host"),
+            noise_key_file: root.join("noise"),
+            host_key_epoch: 1,
+            kr_only: true,
+            region: Some(SEOUL_REGION.into()),
+            reconnect_initial: Duration::from_millis(50),
+            reconnect_max: Duration::from_millis(150),
+            max_routes: 8,
+        },
+        signing,
+        host_noise.clone(),
+    );
+    state.remote_relay_egress.start(&state);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.remote_relay_egress.status().connected {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for id in ["bot-a", "bot-b"] {
+        post(
+            port,
+            "/api/bots",
+            json!({"botId":id,"slug":id,"displayName":id}),
+        )
+        .await;
+    }
+    post(
+        port,
+        "/api/rooms",
+        json!({
+            "roomId":"original","name":"original","mode":"pipeline","members":["bot-a","bot-b"]
+        }),
+    )
+    .await;
+    let mut workers = Vec::new();
+    for id in ["node-a", "node-b", "unapproved", "expired"] {
+        let dir = root.join(id);
+        let project = post(
+            port,
+            "/api/projects",
+            json!({"name":id,"path":root.join(format!("repo-{id}"))}),
+        )
+        .await["project"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let key = IdentityKeypair::generate().unwrap();
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).unwrap();
+        let noise = RemoteNoiseStaticKeypair::from_private(secret).unwrap();
+        let store: HybridTrustStore = serde_json::from_value(json!({
+            "localNodeId":id,"expectedNodeRole":"mac_qa_node","expectedProjectId":project,"currentEstopEpoch":1,
+            "ownerDevice":{"ownerDeviceId":"owner","ownerKeyEpoch":1,"publicKeyHex":hex(owner.public_key().as_bytes())},
+            "coordinatorHost":{"coordinatorHostId":HOST,"hostKeyEpoch":1,"publicKeyHex":hex(host_key.public_key().as_bytes())},
+            "approvedNodes":[{"nodeId":id,"role":"mac_qa_node","hostKeyEpoch":1,
+                "publicKeyHex":hex(key.public_key().as_bytes()),"approved":true,"allowedPermissionScopes":["qa:node"]}],
+            "authSession":{"authSessionId":id,"nodeId":id,"active":true}
+        })).unwrap();
+        save_trust_store(&dir, &store).unwrap();
+        let verified =
+            verify_hybrid_trust_store_for_qa_node(&store, id, HOST, std::slice::from_ref(&project))
+                .unwrap();
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("qa-relay.json"))
+            .unwrap();
+        serde_json::to_writer(file,&json!({
+            "relayAddr":addr,"hostId":HOST,"hostKeyEpoch":1,"hostNoisePublic":host_noise.public_key(),
+            "deviceId":id,"deviceKeyEpoch":1,"permissionEpoch":1,
+            "noisePrivate":secret
+        })).unwrap();
+        issue(&dir, id, 1, now() / 1000 + 30);
+        let record = ApprovedDeviceRecord {
+            device_id: id.into(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*key.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: "qa:node".into(),
+            can_approve_enrollments: false,
+            project_scope_restricted: true,
+            allowed_project_ids: vec![project.clone()],
+            approved_by: "qr:test".into(),
+            approved_at_ms: now() - 1000,
+            expires_at_ms: (id == "expired").then(|| now() - 1),
+            revoked_at_ms: None,
+        };
+        let (channel, mut identity) = load_relay(&dir, store, &verified).unwrap();
+        assert!(
+            matches!(&identity.signing_key,QaSigningKey::SecureEnclave{node_id,public_key} if node_id==id && public_key.ct_eq(&key.public_key()))
+        );
+        identity.signing_key = QaSigningKey::InMemory(key);
+        let transport = Arc::new(channel.into_transport(identity));
+        let claim = ClaimJobRequest {
+            node_id: id.into(),
+            platforms: vec!["android".into()],
+            project_ids: vec![project.clone()],
+            lease_ttl_ms: 60000,
+        };
+        if id == "unapproved" {
+            assert!(transport.claim(&claim).await.is_err());
+            continue;
+        }
+        state
+            .encrypted_remote_hub
+            .lock()
+            .unwrap()
+            .seed_approved_device(record)
+            .unwrap();
+        if id == "expired" {
+            assert!(transport.claim(&claim).await.is_err());
+            assert!(
+                state
+                    .encrypted_remote_hub
+                    .lock()
+                    .unwrap()
+                    .active_generation(id)
+                    .is_none()
+            );
+            continue;
+        }
+        db.register_qa_node(&json!({"nodeId":id,"sessionId":id,"label":id,"platforms":["android"],"projectIds":[project]})).unwrap();
+        let device = format!("emu-{id}");
+        let reg: RegisterNodeRequest = serde_json::from_value(json!({
+            "nodeId":id,"label":id,"platforms":["android"],"projectIds":[project],
+            "simulators":[{"platform":"android","udidOrAvd":device,"name":device,"state":"device"}]
+        }))
+        .unwrap();
+        transport.register(&reg).await.unwrap();
+        let rid = format!("req-{id}");
+        post(port,"/api/qa/requests",json!({"requestId":rid,"projectId":project,"afRun":format!("run-{id}"),"roomId":"original","commitSha":"abc1234","suiteId":"smoke","requiredPlatforms":["android"]})).await;
+        post(
+            port,
+            &format!("/api/qa/requests/{rid}/approve"),
+            json!({"approvedBy":"owner"}),
+        )
+        .await;
+        let job = transport.claim(&claim).await.unwrap().unwrap();
+        assert_eq!(job.request_id, rid);
+        transport.started(&job, id, &device, 60000).await.unwrap();
+        workers.push((dir, transport, claim, job, device));
+    }
+    for (dir, transport, claim, job, device) in workers {
+        let id = &claim.node_id;
+        let rid = &job.request_id;
+        let lid = &job.lease_id;
+        assert!(
+            transport
+                .heartbeat(rid, "android", 1, lid, id, 60000)
+                .await
+                .unwrap()
+                .confirms_running_lease()
+        );
+        let mut report:ReportAttemptRequest=serde_json::from_value(json!({
+            "nodeId":id,"leaseId":lid,"deviceId":device,"devices":[{"id":device,"platform":"android"}],
+            "verdict":"BLOCKED","reasonCode":"interrupted"
+        })).unwrap();
+        let digest = af_redact::sha256_hex(&serde_json::to_vec(&report).unwrap());
+        report.result_sha256 = Some(digest.clone());
+        let options = RunOptions::from_config_path(&dir.join("config.json"));
+        let journal = JobJournal::for_coordinator(&options.journal_dir, HOST).unwrap();
+        let entry = JournalEntry::new_reserved(
+            rid.clone(),
+            "android".into(),
+            1,
+            "qa-run".into(),
+            lid.clone(),
+        );
+        journal.reserve_exclusive(&entry).unwrap();
+        journal
+            .update_atomic(&entry.with_reporting(lid.clone(), report.clone(), digest))
+            .unwrap();
+        transport.report(rid, "android", 1, &report).await.unwrap();
+        let generation = transport.active_connection_generation().await.unwrap();
+        let mut revoked = af_qa_node::hybrid_runtime::load_trust_store(&dir).unwrap();
+        let approved = revoked.clone();
+        revoked.revoke_auth_session();
+        save_trust_store(&dir, &revoked).unwrap();
+        assert!(
+            matches!(transport.claim(&claim).await,Err(ClientError::Forbidden{ref code,..}) if code=="qa_remote_not_approved")
+        );
+        save_trust_store(&dir, &approved).unwrap();
+        issue(&dir, id, 2, now() / 1000 - 1);
+        assert!(
+            matches!(transport.claim(&claim).await,Err(ClientError::Forbidden{ref code,..}) if code=="qa_remote_not_approved")
+        );
+        issue(&dir, id, 3, now() / 1000 + 30);
+        let runner = QaNodeRunner::with_coordinator_transport(
+            NodeConfig {
+                url: String::new(),
+                node_id: id.clone(),
+                session_id: id.clone(),
+                bearer_token: String::new(),
+                device_name: id.clone(),
+                platforms: claim.platforms.clone(),
+                project_ids: claim.project_ids.clone(),
+                paired_at: String::new(),
+            },
+            HOST,
+            transport.clone(),
+            Arc::new(SystemDeviceProbe::default()),
+            Arc::new(AppQaCliExecutor::new("app-qa")),
+            options,
+        )
+        .unwrap();
+        assert_eq!(runner.recover_stale_journals().await.unwrap(), 1);
+        assert!(
+            matches!(&journal.list_entries().unwrap()[0].state,JournalState::Completed{outcome,..} if outcome=="reported")
+        );
+        assert!(transport.active_connection_generation().await.unwrap() > generation);
+        assert_eq!(runner.recover_stale_journals().await.unwrap(), 0);
+        let events = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type='qa.result' AND json_extract(payload,'$.requestId')=?1",
+                [rid],|r|r.get::<_,i64>(0)
+            )?)
+        }).unwrap();
+        assert_eq!(events, 1);
+        state
+            .encrypted_remote_hub
+            .lock()
+            .unwrap()
+            .revoke_device(id, now())
+            .unwrap();
+        assert!(transport.claim(&claim).await.is_err());
+    }
+    let (status, room) =
+        send_json_auth(port, "GET", "/api/rooms/original", Some(TEST_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let requests = room["qaRequests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(request["attempts"][0]["verdict"], "BLOCKED");
+    }
+    state.remote_relay_egress.shutdown().await;
+    relay.shutdown().await;
+    task.abort();
+    let _ = task.await;
+    state.release_lock();
+    fs::remove_dir_all(root).unwrap();
+}

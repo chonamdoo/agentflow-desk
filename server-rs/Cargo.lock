@@ -564,9 +564,11 @@ version = "0.1.0"
 dependencies = [
  "af-protocol",
  "af-redact",
+ "af-remote-relay",
  "af-remote-secure",
  "bytes",
  "chrono",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
@@ -576,6 +578,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "uuid",
 ]

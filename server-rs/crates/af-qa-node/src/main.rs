@@ -19,9 +19,7 @@ use af_qa_node::runner::{
     DEFAULT_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, DEFAULT_POLL_MS, PairParams, QaNodeRunner,
     RunOptions, RunnerError, run_once_exit_code, run_pair, run_status,
 };
-use af_qa_node::transport::{
-    ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE, EncryptedRemoteTransportStub, is_class_b_disabled,
-};
+use af_qa_node::transport::{ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE, is_class_b_disabled};
 
 const USAGE: &str = "\
 Usage:
@@ -431,13 +429,17 @@ async fn cmd_run(args: &[String]) -> u8 {
                 return 4;
             }
         };
-        let stub = Arc::new(EncryptedRemoteTransportStub::new(
-            verified.coordinator_host_id().to_string(),
-        ));
+        let transport = match af_qa_node::relay::load_relay(&state_dir, store, &verified) {
+            Ok((channel, identity)) => Arc::new(channel.into_transport(identity)),
+            Err(err) => {
+                eprintln!("encrypted-remote configuration rejected: {err}");
+                return 4;
+            }
+        };
         match QaNodeRunner::with_coordinator_transport(
             cfg,
             verified.coordinator_host_id(),
-            stub,
+            transport,
             Arc::new(SystemDeviceProbe::default()),
             Arc::new(AppQaCliExecutor::new(app_qa_bin)),
             opts,

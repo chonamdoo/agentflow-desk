@@ -203,6 +203,8 @@ pub struct RemoteHandshakeChallenge {
     pub expires_at_ms: u64,
 }
 
+pub type ReceiveFrame<'a> = dyn FnMut(&[u8]) -> Result<bool, ClientError> + Send + 'a;
+
 pub trait EncryptedRemoteChannel: Send + Sync {
     fn open_handshake<'a>(
         &'a self,
@@ -219,14 +221,38 @@ pub trait EncryptedRemoteChannel: Send + Sync {
         &'a self,
         connection_id: &'a str,
         request_frames: Vec<Vec<u8>>,
-    ) -> TransportFuture<'a, Vec<Vec<u8>>>;
+        receive: &'a mut ReceiveFrame<'a>,
+    ) -> TransportFuture<'a, ()>;
+}
+
+pub enum QaSigningKey {
+    InMemory(IdentityKeypair),
+    SecureEnclave {
+        node_id: String,
+        public_key: af_remote_secure::IdentityPublicKey,
+    },
+}
+
+impl QaSigningKey {
+    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, ClientError> {
+        match self {
+            Self::InMemory(key) => key
+                .sign(message)
+                .map(|sig| sig.to_vec())
+                .map_err(map_secure_error),
+            Self::SecureEnclave {
+                node_id,
+                public_key,
+            } => crate::relay::sign_auth(node_id, public_key, message).await,
+        }
+    }
 }
 
 pub struct EncryptedRemoteIdentity {
     pub device_id: String,
     pub device_key_epoch: u64,
     pub permission_epoch: u64,
-    pub identity_keypair: IdentityKeypair,
+    pub signing_key: QaSigningKey,
     pub noise_keypair: NoiseStaticKeypair,
     pub host_pin: HostPin,
 }
@@ -237,7 +263,6 @@ impl fmt::Debug for EncryptedRemoteIdentity {
             .field("device_id", &self.device_id)
             .field("device_key_epoch", &self.device_key_epoch)
             .field("permission_epoch", &self.permission_epoch)
-            .field("identity_keypair", &self.identity_keypair)
             .field("noise_keypair", &self.noise_keypair)
             .field("host_pin", &self.host_pin)
             .finish()
@@ -518,19 +543,27 @@ fn map_tunnel_error_frame(code: String, message: String) -> ClientError {
     }
 }
 
-fn decrypt_tunnel_http_response_inner(
+fn decode_frames(
+    transport: &mut SecureTransport,
+    frames: &[Vec<u8>],
+) -> Result<Vec<af_protocol::RemoteInnerFrame>, ClientError> {
+    frames
+        .iter()
+        .map(|ct| transport.decrypt_frame(ct).map_err(map_secure_error))
+        .collect()
+}
+
+fn validate_response(
     transport: &mut SecureTransport,
     expected_stream_id: u32,
-    ciphertexts: &[Vec<u8>],
+    frames: &[af_protocol::RemoteInnerFrame],
 ) -> Result<DecodedTunnelReply, ClientError> {
-    if ciphertexts.is_empty() {
+    if frames.is_empty() {
         return Err(ClientError::Transport(
             "empty encrypted tunnel response".to_string(),
         ));
     }
-    let header_frame = transport
-        .decrypt_frame(&ciphertexts[0])
-        .map_err(map_secure_error)?;
+    let header_frame = &frames[0];
     if header_frame.header.kind == RemoteFrameKind::Error {
         if header_frame.header.stream_id != expected_stream_id && header_frame.header.stream_id != 0
         {
@@ -539,7 +572,7 @@ fn decrypt_tunnel_http_response_inner(
                 "unexpected encrypted Error frame stream_id".to_string(),
             ));
         }
-        if ciphertexts.len() != 1 {
+        if frames.len() != 1 {
             transport.close();
             return Err(ClientError::Transport(
                 "unexpected encrypted frame after Error".to_string(),
@@ -560,9 +593,8 @@ fn decrypt_tunnel_http_response_inner(
         .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
     let mut body = Vec::new();
     let mut ended = false;
-    let remaining = &ciphertexts[1..];
-    for (idx, ct) in remaining.iter().enumerate() {
-        let frame = transport.decrypt_frame(ct).map_err(map_secure_error)?;
+    let remaining = &frames[1..];
+    for (idx, frame) in remaining.iter().enumerate() {
         if ended {
             transport.close();
             return Err(ClientError::Transport(
@@ -621,7 +653,8 @@ pub fn decrypt_tunnel_http_response(
     expected_stream_id: u32,
     ciphertexts: &[Vec<u8>],
 ) -> Result<(TunnelHttpResponseHeader, Vec<u8>), ClientError> {
-    match decrypt_tunnel_http_response_inner(transport, expected_stream_id, ciphertexts)? {
+    let frames = decode_frames(transport, ciphertexts)?;
+    match validate_response(transport, expected_stream_id, &frames)? {
         DecodedTunnelReply::Http { header, body } => Ok((header, body)),
         DecodedTunnelReply::Error { code, message } => {
             if is_tunnel_error_connection_closing(&code) {
@@ -865,7 +898,7 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             .read_msg2(
                 challenge.msg2.as_slice(),
                 *challenge.session_id.as_bytes(),
-                0,
+                1,
                 now_secs,
                 RekeyPolicy::default(),
             )
@@ -911,12 +944,8 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             };
             let transcript =
                 resume_signing_transcript(&resume_payload).map_err(map_secure_error)?;
-            let sig = self
-                .identity
-                .identity_keypair
-                .sign(&transcript)
-                .map_err(map_secure_error)?;
-            resume_payload.signature = RedactedBytes(sig.to_vec());
+            let sig = self.identity.signing_key.sign(&transcript).await?;
+            resume_payload.signature = RedactedBytes(sig);
             let encoded = resume_payload
                 .encode()
                 .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
@@ -1023,12 +1052,8 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             signature: RedactedBytes(Vec::new()),
         };
         let transcript = auth_signing_transcript(&auth_payload).map_err(map_secure_error)?;
-        let sig = self
-            .identity
-            .identity_keypair
-            .sign(&transcript)
-            .map_err(map_secure_error)?;
-        auth_payload.signature = RedactedBytes(sig.to_vec());
+        let sig = self.identity.signing_key.sign(&transcript).await?;
+        auth_payload.signature = RedactedBytes(sig);
         let encoded = auth_payload
             .encode()
             .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
@@ -1194,42 +1219,50 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             }
         };
         let guard = InFlightSessionGuard::new(&mut state);
-        let resp_frames = match self
+        let active = guard
+            .state
+            .active
+            .as_mut()
+            .ok_or_else(|| ClientError::Transport("encrypted-remote session closed".into()))?;
+        let mut resp_frames = Vec::new();
+        let mut receive = |ct: &[u8]| {
+            let frame = active
+                .transport
+                .decrypt_frame(ct)
+                .map_err(map_secure_error)?;
+            let end = matches!(
+                frame.header.kind,
+                RemoteFrameKind::End | RemoteFrameKind::Error
+            );
+            resp_frames.push(frame);
+            Ok(end)
+        };
+        if let Err(err) = self
             .channel
-            .exchange_encrypted_frames(&conn_id, req_frames)
+            .exchange_encrypted_frames(&conn_id, req_frames, &mut receive)
             .await
         {
-            Ok(frames) => frames,
-            Err(err) => {
-                if !is_transport_error(&err) {
-                    self.maybe_invalidate_on_error(guard.state, &err);
-                }
-                return Err(err);
+            if !is_transport_error(&err) {
+                self.maybe_invalidate_on_error(guard.state, &err);
             }
-        };
-        let active =
-            guard.state.active.as_mut().ok_or_else(|| {
-                ClientError::Transport("encrypted-remote session closed".to_string())
-            })?;
-        let (resp_header, resp_body) = match decrypt_tunnel_http_response_inner(
-            &mut active.transport,
-            stream_id,
-            &resp_frames,
-        )? {
-            DecodedTunnelReply::Http { header, body } => (header, body),
-            DecodedTunnelReply::Error { code, message } => {
-                if is_revocation_code(&code) {
-                    guard.state.invalidate(code.clone());
-                    return Err(ClientError::Forbidden { code, message });
-                }
-                if is_tunnel_error_connection_closing(&code) {
-                    guard.state.clear_session_and_ticket();
+            return Err(err);
+        }
+        let (resp_header, resp_body) =
+            match validate_response(&mut active.transport, stream_id, &resp_frames)? {
+                DecodedTunnelReply::Http { header, body } => (header, body),
+                DecodedTunnelReply::Error { code, message } => {
+                    if is_revocation_code(&code) {
+                        guard.state.invalidate(code.clone());
+                        return Err(ClientError::Forbidden { code, message });
+                    }
+                    if is_tunnel_error_connection_closing(&code) {
+                        guard.state.clear_session_and_ticket();
+                        return Err(map_tunnel_error_frame(code, message));
+                    }
+                    guard.commit();
                     return Err(map_tunnel_error_frame(code, message));
                 }
-                guard.commit();
-                return Err(map_tunnel_error_frame(code, message));
-            }
-        };
+            };
         guard.commit();
         if resp_header.status == 401 {
             let (code, message) = extract_error_fields(&resp_body, "http_error");
@@ -1314,6 +1347,17 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
                 ));
             }
             self.check_claimed_job_scope(&job).await?;
+            if job
+                .node_id
+                .as_ref()
+                .is_some_and(|id| id != &self.identity.device_id)
+                || !req.platforms.contains(&job.platform)
+            {
+                return Err(ClientError::Forbidden {
+                    code: "claim_scope_mismatch".into(),
+                    message: "Claim does not match requested node or platform".into(),
+                });
+            }
             Ok(Some(job))
         })
     }
@@ -1640,7 +1684,6 @@ mod tests {
     use crate::journal::{JobJournal, JournalEntry, JournalState};
     use crate::probe::{DeviceProbe, DeviceProbeResult, HygieneReport, ProbedDevice};
     use crate::runner::{QaNodeRunner, RunOnceOutcome, RunOptions, RunnerError};
-    use crate::transport::EncryptedRemoteTransportStub;
 
     struct TestDir {
         path: PathBuf,
@@ -1988,7 +2031,7 @@ mod tests {
                 device_id: device_id.to_string(),
                 device_key_epoch: 1,
                 permission_epoch: 1,
-                identity_keypair: id_kp,
+                signing_key: QaSigningKey::InMemory(id_kp),
                 noise_keypair: noise_kp,
                 host_pin,
             }
@@ -2289,7 +2332,7 @@ mod tests {
                 let challenge = [0x77u8; REMOTE_CHALLENGE_LEN];
                 let now_ms = st.clock_ms;
                 let (msg2, unauth, _) = verified
-                    .write_msg2(session_id, 0, now_ms / 1_000, RekeyPolicy::default())
+                    .write_msg2(session_id, 1, now_ms / 1_000, RekeyPolicy::default())
                     .map_err(map_secure_error)?;
                 st.next_generation += 1;
                 let session_generation = st
@@ -2505,7 +2548,8 @@ mod tests {
             &'a self,
             connection_id: &'a str,
             request_frames: Vec<Vec<u8>>,
-        ) -> TransportFuture<'a, Vec<Vec<u8>>> {
+            receive: &'a mut ReceiveFrame<'a>,
+        ) -> TransportFuture<'a, ()> {
             Box::pin(async move {
                 let mut st = self.state.lock().await;
                 st.exchange_count += 1;
@@ -2636,7 +2680,7 @@ mod tests {
                         {
                             closed_conn.transport.close();
                         }
-                        return Ok(frames);
+                        return frames.iter().try_for_each(|ct| receive(ct).map(|_| ()));
                     }
                 }
                 if st.fail_next_exchange_with_session_closed {
@@ -2672,7 +2716,7 @@ mod tests {
                             )
                             .map_err(map_secure_error)?,
                     ];
-                    return Ok(frames);
+                    return frames.iter().try_for_each(|ct| receive(ct).map(|_| ()));
                 }
                 let delay_ms = st.delay_next_exchange_ms.take();
                 let corrupt = st.corrupt_next_response;
@@ -2727,7 +2771,7 @@ mod tests {
                 if let Some(ms) = delay_ms {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
-                Ok(frames)
+                frames.iter().try_for_each(|ct| receive(ct).map(|_| ()))
             })
         }
     }
@@ -2964,13 +3008,6 @@ mod tests {
                 if code == ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE
         ));
         assert_eq!(coord.state.lock().await.handshake_count, 0);
-
-        let stub = EncryptedRemoteTransportStub::new("gcp-pm-seoul".to_string());
-        assert_eq!(stub.kind(), TransportKind::EncryptedRemote);
-        assert!(matches!(
-            stub.health().await,
-            Err(ClientError::Forbidden { .. })
-        ));
     }
 
     #[tokio::test]
@@ -3731,15 +3768,25 @@ mod tests {
     #[tokio::test]
     async fn runner_with_coordinator_transport_rejects_empty_project_ids() {
         let dir = TestDir::new("af-qa-empty-projects");
-        let stub = Arc::new(EncryptedRemoteTransportStub::new(
-            "gcp-pm-seoul".to_string(),
+        let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
+        let identity = coord
+            .enroll_device(
+                "mac-qa-empty",
+                RemoteRole::QaNode,
+                vec!["proj-1".to_owned()],
+            )
+            .await;
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            identity,
+            EncryptedRemoteTransportConfig::disabled("gcp-pm-seoul".to_owned()),
+            coord,
         ));
         let mut cfg = make_node_config("mac-qa-empty");
         cfg.project_ids.clear();
         let res = QaNodeRunner::with_coordinator_transport(
             cfg,
             "gcp-pm-seoul",
-            stub,
+            transport,
             Arc::new(FakeProbe {
                 device_id: "emulator-e".to_string(),
             }),
@@ -3853,7 +3900,7 @@ mod tests {
             .read_msg2(
                 ch.msg2.as_slice(),
                 *ch.session_id.as_bytes(),
-                0,
+                1,
                 10,
                 RekeyPolicy::default(),
             )
@@ -3872,8 +3919,7 @@ mod tests {
             signature: RedactedBytes(Vec::new()),
         };
         let transcript = auth_signing_transcript(&auth_payload).expect("tx");
-        auth_payload.signature =
-            RedactedBytes(id_bad.identity_keypair.sign(&transcript).unwrap().to_vec());
+        auth_payload.signature = RedactedBytes(id_bad.signing_key.sign(&transcript).await.unwrap());
         let mut unauth_c = unauth_c;
         let auth_ct = unauth_c
             .encrypt_control_frame(RemoteFrameKind::Auth, &auth_payload.encode().unwrap(), 10)
@@ -3935,7 +3981,7 @@ mod tests {
                 .read_msg2(
                     ch2.msg2.as_slice(),
                     *ch2.session_id.as_bytes(),
-                    0,
+                    1,
                     10,
                     RekeyPolicy::default(),
                 )
@@ -3954,7 +4000,7 @@ mod tests {
                 signature: RedactedBytes(Vec::new()),
             };
             let tx2 = auth_signing_transcript(&ap2).unwrap();
-            ap2.signature = RedactedBytes(id_bad2.identity_keypair.sign(&tx2).unwrap().to_vec());
+            ap2.signature = RedactedBytes(id_bad2.signing_key.sign(&tx2).await.unwrap());
             let ct2 = unauth2
                 .encrypt_control_frame(RemoteFrameKind::Auth, &ap2.encode().unwrap(), 10)
                 .unwrap();

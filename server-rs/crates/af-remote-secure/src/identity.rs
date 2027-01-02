@@ -57,26 +57,31 @@ impl NoiseStaticKeypair {
         private: [u8; REMOTE_X25519_KEY_LEN],
         public: [u8; REMOTE_X25519_KEY_LEN],
     ) -> Result<Self, SecureError> {
-        let priv_is_zero: bool = private.ct_eq(&[0u8; REMOTE_X25519_KEY_LEN]).into();
-        if priv_is_zero {
-            return Err(SecureError::InvalidKey("x25519_private_zero"));
-        }
+        let key = Self::from_private(private)?;
         let pub_is_zero: bool = public.ct_eq(&[0u8; REMOTE_X25519_KEY_LEN]).into();
         if pub_is_zero {
             return Err(SecureError::InvalidKey("x25519_public_zero"));
+        }
+        let matches: bool = key.public.ct_eq(&public).into();
+        if !matches {
+            return Err(SecureError::InvalidKey("x25519_keypair_mismatch"));
+        }
+        Ok(key)
+    }
+
+    pub fn from_private(private: [u8; REMOTE_X25519_KEY_LEN]) -> Result<Self, SecureError> {
+        let priv_is_zero: bool = private.ct_eq(&[0u8; REMOTE_X25519_KEY_LEN]).into();
+        if priv_is_zero {
+            return Err(SecureError::InvalidKey("x25519_private_zero"));
         }
         let mut dh = DefaultResolver
             .resolve_dh(&DHChoice::Curve25519)
             .ok_or(SecureError::HandshakeFailed)?;
         dh.set(&private);
-        let derived: [u8; REMOTE_X25519_KEY_LEN] = dh
+        let public: [u8; REMOTE_X25519_KEY_LEN] = dh
             .pubkey()
             .try_into()
             .map_err(|_| SecureError::InvalidKey("x25519_public_len"))?;
-        let matches: bool = derived.ct_eq(&public).into();
-        if !matches {
-            return Err(SecureError::InvalidKey("x25519_keypair_mismatch"));
-        }
         Ok(Self {
             private: Zeroizing::new(private),
             public,

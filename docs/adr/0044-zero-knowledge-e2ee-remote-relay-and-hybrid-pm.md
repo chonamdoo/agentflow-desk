@@ -104,6 +104,7 @@
   - E2EE 분할 증거 업로드(논리 조각 `256 KiB`, 내부 `12 KiB`, 중계 레코드 `16 KiB` 제안)는 시작 시 전체 크기를 예약해 기존 한도(파일 `20 MiB`, 작업 `200 MiB`, 전체 `5 GiB`, 최소 여유 `2 GiB`)를 유지하고, 과거 임대 기록이 아닌 **현재 활성 임대·`leaseId`·노드·인증 세션**을 전송 시작과 최종 저장 양쪽에서 검사한다.
   - `NSWorkspace` 잠자기/깨어남 알림 및 로컬 감독자로 잠자기 시 신규 작업 수락을 중지한다. 클라우드 코딩 작업은 MacBook 상태와 무관하게 계속 실행한다.
   - 실시간 Simulator/Emulator 미러링은 `qa:node`에 합치지 않고 별도 화면 공급자 신원으로 **휴대폰 ↔ MacBook 직접 E2EE 채널**(LAN → P2P → 서울 중계)을 구성하며, 기존 `/ws/live-surface`·`AFLS` 헤더·`controlEpoch`·민감 화면 차단을 그대로 적용한다.
+- **클라우드 웹 검사**는 기본으로 끈다. 소유자가 명시적으로 승인한 프로젝트·커밋·작업에서만 전용 권한과 `FixedCloudExecutor::CloudWebE2e`를 사용한다. 기존 역할이나 연결로 권한을 추가하지 않는다. 클라우드에서 `FixedMacExecutor`를 거절한다. 승인 만료·철회와 재접속은 해당 기기에만 적용한다.
 - **초기 출시 우선 범위**: 코딩 에이전트는 정본 호스트 감독 아래 Cloud Sandbox에서 실행하고, 맥북은 승인된 빌드·시험·QA 노드로 참여한다. 원격 코딩 워커는 `af` 코어 감독·취소·회수 계약 확장 후 연다.
 
 ### 2.6 웹 정적 번들 출처 분리
@@ -153,7 +154,7 @@
 | `R0` | 계약(#4158), 중단·임대 모델(#4165) |
 | `R1` | 원격 프레임과 암호화 크레이트 `af-remote-secure`(#4164), 중계 크레이트 `af-remote-relay`(#4167), 기기 등록과 키 교체(#4232), 서버 진입(#4248), Mac(#4240)·iOS(#4256)·Android(#4242)·웹(#4239) 연결 부품 |
 | `R2`·`R3` | 연결 유지와 등록 보안(#4246) |
-| `H0`–`H6` | 이중 서명 임대와 저널 분리(#4229), 실행 노드(#4260), 실행 컴퓨터 화면(#4372) |
+| `H0`–`H6` | 이중 서명 임대와 저널 분리(#4229), 실행 노드(#4260), 실행 컴퓨터 화면(#4372), 독립 QA 실행기의 루프백 중계 및 보고 복구(#4300) |
 | `S1` (선행 경계 강화) | 원격 셋업·전용 프로필 결속 모델 `remote_setup_binding_model.rs`, 모바일 `/api/setup/*` 쓰기 차단(`auth.rs`·`mobile_project_writes.rs` `DeniedForMobile`·`providers_secrets.rs`/`smalls.rs` 소유자/SSH-attach 가드) 및 `PATCH /api/settings` `setupCompleted`/`setup` 비소유자 차단(`projects_settings.rs`), `setup_status.rs` 4종(`claude`·`codex`·`agy`·`grok`) 구독 API 키 env 제거·`disabled_providers` 제외·`GrokAdapter::probe` JSON/`api_key_auth` 거부, `provider_login_sessions.rs`·`mobile_oauth_callback_relay.rs` 정규 `provider_id`·`profile_dir` 결속 및 불일치 시 리스너 즉시 회수(#5328) |
 
 병합은 출시가 아니다. 기능 표지 `remote.encrypted`는 아직 `unavailable(disabled)`이다. 중계 서버 배포, 외부 감사, §5의 실기기·성능 수락 기준은 통과했다는 기록이 없다(`[미확인]`).
