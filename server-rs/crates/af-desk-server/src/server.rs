@@ -4432,8 +4432,13 @@ pub async fn dispatch_encrypted_remote_http_request(
     }
 
     if let IngressMode::EncryptedRemote { session } = &ingress_mode
-        && let Err(err) =
-            crate::encrypted_remote_ingress::enforce_body_project_scope(session, &body)
+        && let Err(err) = crate::encrypted_remote_ingress::enforce_body_project_scope_for_request(
+            session,
+            &parts.method,
+            &auth_parts.decoded_path,
+            parts.headers.get(http::header::CONTENT_TYPE),
+            &body,
+        )
     {
         return Ok(finalize_local_response(
             err.into_response(skip_csp),

@@ -804,6 +804,15 @@ pub struct SweepExpiredRemoteWorkLeasesReport {
     pub marked_unknown: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkLeaseCounts {
+    pub total: usize,
+    pub active: usize,
+    pub queued: usize,
+    pub unknown: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpdateRemoteDevicePermissionsInput<'a> {
     pub host_id: &'a str,
@@ -4507,6 +4516,72 @@ impl crate::AccessDb<'_> {
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()?
         };
+        Ok(rows)
+    }
+
+    pub fn count_remote_work_leases(
+        &self,
+        host_id: &str,
+    ) -> Result<RemoteWorkLeaseCounts, DbError> {
+        validate_id(host_id, "hostId")?;
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT state, COUNT(*)
+             FROM remote_work_leases
+             WHERE host_id = ?1
+             GROUP BY state",
+        )?;
+        let mut counts = RemoteWorkLeaseCounts::default();
+        let rows = stmt.query_map([host_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for item in rows {
+            let (state, raw_count) = item?;
+            let count = usize::try_from(raw_count.max(0)).unwrap_or(0);
+            counts.total = counts.total.saturating_add(count);
+            match state.as_str() {
+                "leased" | "running" => counts.active = counts.active.saturating_add(count),
+                "queued" => counts.queued = counts.queued.saturating_add(count),
+                "unknown" => counts.unknown = counts.unknown.saturating_add(count),
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
+    pub fn list_active_remote_work_leases(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<RemoteWorkLeaseRow>, DbError> {
+        validate_id(host_id, "hostId")?;
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "{LEASE_SELECT} WHERE host_id = ?1 AND state IN ('leased', 'running') ORDER BY created_at_ms ASC, lease_id ASC"
+        ))?;
+        let rows = stmt
+            .query_map([host_id], |r| Ok(map_lease_row(r)))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_remote_work_leases_for_target_node(
+        &self,
+        host_id: &str,
+        target_node_id: &str,
+    ) -> Result<Vec<RemoteWorkLeaseRow>, DbError> {
+        validate_id(host_id, "hostId")?;
+        validate_id(target_node_id, "targetNodeId")?;
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "{LEASE_SELECT} WHERE host_id = ?1 AND target_node_id = ?2 ORDER BY created_at_ms ASC, lease_id ASC"
+        ))?;
+        let rows = stmt
+            .query_map(params![host_id, target_node_id], |r| Ok(map_lease_row(r)))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 

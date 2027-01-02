@@ -354,6 +354,27 @@ pub async fn handle(
     }
 
     if path == "/auth/status" && *method == Method::GET {
+        if let IngressMode::EncryptedRemote { session } = ctx.ingress_mode {
+            let identity = session.caller_identity();
+            let mut payload = json!({
+                "authenticated": true,
+                "signedIn": true,
+                "remote": true,
+                "mode": "encrypted-remote",
+                "scope": identity.permission_scope,
+            });
+            if let Some(device_id) = identity.device_id
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("deviceId".to_string(), json!(device_id));
+            }
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &payload,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let request_host = ctx.tailscale_ingress_host.or(ctx.csp_host);
         let current_mobile_device_id = if ctx.attach_session.is_none()
             && (ctx.tailscale_ingress_host.is_none() || ctx.tailscale_authenticated)

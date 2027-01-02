@@ -1078,6 +1078,14 @@ fn parse_json_or_empty(ctx: &Batch3Context<'_>) -> Result<Value, Box<Response<Fu
 }
 
 fn verified_mobile_session_id(ctx: &Batch3Context<'_>) -> Option<String> {
+    if let Ok(Some(device)) = crate::auth::verified_mobile_device_for_ingress(
+        ctx.ingress_mode,
+        ctx.actor,
+        ctx.bearer_token,
+        |token| ctx.b2.verify_cds_token(token),
+    ) {
+        return Some(device.session_id);
+    }
     ctx.bearer_token
         .and_then(|token| ctx.b2.verify_cds_token(token))
         .map(|session| session.session_id)

@@ -427,6 +427,28 @@ impl DeskDb {
         AccessDb(&self.handle).list_remote_work_leases(host_id, plan_id)
     }
 
+    pub fn count_remote_work_leases(
+        &self,
+        host_id: &str,
+    ) -> Result<RemoteWorkLeaseCounts, crate::DbError> {
+        AccessDb(&self.handle).count_remote_work_leases(host_id)
+    }
+
+    pub fn list_active_remote_work_leases(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<RemoteWorkLeaseRow>, crate::DbError> {
+        AccessDb(&self.handle).list_active_remote_work_leases(host_id)
+    }
+
+    pub fn list_remote_work_leases_for_target_node(
+        &self,
+        host_id: &str,
+        target_node_id: &str,
+    ) -> Result<Vec<RemoteWorkLeaseRow>, crate::DbError> {
+        AccessDb(&self.handle).list_remote_work_leases_for_target_node(host_id, target_node_id)
+    }
+
     pub fn list_remote_work_lease_history(
         &self,
         host_id: &str,

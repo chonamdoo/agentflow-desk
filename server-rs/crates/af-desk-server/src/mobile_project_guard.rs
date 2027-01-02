@@ -180,8 +180,13 @@ pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Respon
     let is_read = matches!(req.parts.method, Method::GET | Method::HEAD);
     if !is_read
         && let crate::auth::IngressMode::EncryptedRemote { session } = req.ingress_mode
-        && let Err(err) =
-            crate::encrypted_remote_ingress::enforce_body_project_scope(session, req.body)
+        && let Err(err) = crate::encrypted_remote_ingress::enforce_body_project_scope_for_request(
+            session,
+            &req.parts.method,
+            req.path,
+            req.parts.headers.get(http::header::CONTENT_TYPE),
+            req.body,
+        )
     {
         return Err(Box::new(err.into_response(req.skip_csp)));
     }

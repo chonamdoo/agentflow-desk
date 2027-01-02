@@ -3856,3 +3856,190 @@ async fn remote_work_parallel_mac_qa_cloud_isolation_reconnect_stop_and_expiry()
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_status() {
+    let (root, server) = spawn_isolated_server("s2-a1-e2e").await;
+    let state = server.state();
+    let port = state.auth.port;
+    let db = state.db.as_ref().expect("db");
+    let start = now_ms();
+
+    seed_session(&state, SESSION_ID, PROJECT_ID);
+
+    let (mobile_hub, mobile_sessions) =
+        af_desk_server::encrypted_remote_ingress::handshake_hub_and_sessions_for_test(
+            &[(
+                "phone-s2-a1",
+                af_desk_server::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_STANDARD,
+                vec![PROJECT_ID.to_owned()],
+            )],
+            start,
+        );
+    let mobile_sess = mobile_sessions[0].1.clone();
+    *state.encrypted_remote_hub.lock().unwrap() = mobile_hub;
+
+    let (auth_st, auth_body) =
+        remote_http(&state, &mobile_sess, Method::GET, "/api/auth/status", None).await;
+    assert_eq!(auth_st, StatusCode::OK, "auth status body: {auth_body}");
+    assert_eq!(auth_body["mode"], "encrypted-remote");
+    assert_eq!(auth_body["deviceId"], "phone-s2-a1");
+    assert_eq!(auth_body["scope"], "mobile:standard");
+
+    let (push_st, push_body) = remote_http(
+        &state,
+        &mobile_sess,
+        Method::POST,
+        "/api/mobile/push-token",
+        Some(&json!({ "platform": "apns", "token": "apns-token-s2-a1" })),
+    )
+    .await;
+    assert_eq!(push_st, StatusCode::OK, "push token body: {push_body}");
+    assert_eq!(push_body["registered"], true);
+    assert_eq!(push_body["platform"], "apns");
+
+    let mut bad_headers = HeaderMap::new();
+    bad_headers.insert("content-type", "text/plain".parse().unwrap());
+    let bad_ct_resp = dispatch_encrypted_remote_http_request(
+        Arc::clone(&state),
+        mobile_sess.clone(),
+        Method::POST,
+        "/api/sessions".parse().unwrap(),
+        bad_headers,
+        Bytes::from_static(br#"{"projectId":"proj-4291"}"#),
+    )
+    .await
+    .expect("dispatch");
+    assert_eq!(bad_ct_resp.status(), StatusCode::BAD_REQUEST);
+
+    let mut json_headers = HeaderMap::new();
+    json_headers.insert("content-type", "application/json".parse().unwrap());
+    let bad_json_resp = dispatch_encrypted_remote_http_request(
+        Arc::clone(&state),
+        mobile_sess.clone(),
+        Method::POST,
+        "/api/sessions".parse().unwrap(),
+        json_headers,
+        Bytes::from_static(b"not-valid-json"),
+    )
+    .await
+    .expect("dispatch");
+    assert_eq!(bad_json_resp.status(), StatusCode::BAD_REQUEST);
+
+    let mut cluster = RemoteWorkTestCluster::setup(db, HOST_ID, PROJECT_ID, start);
+    let qa_sess = cluster.qa_session.clone();
+    let qa_node_id = cluster.qa_node_id.clone();
+    let owner_device_id = cluster.owner_device_id.clone();
+    let enabled_hub = std::mem::replace(
+        &mut cluster.hub,
+        af_desk_server::encrypted_remote_ingress::EncryptedRemoteSessionHub::disabled(HOST_ID, 1)
+            .unwrap(),
+    );
+    *state.encrypted_remote_hub.lock().unwrap() = enabled_hub;
+
+    let mut plan = make_plan(&owner_device_id, start, "plan-s2-a1");
+    cluster.sign_plan(&mut plan);
+    let (plan_st, _) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/plans",
+        Some(&serde_json::to_value(&plan).unwrap()),
+    )
+    .await;
+    assert_eq!(plan_st, StatusCode::CREATED);
+
+    let mut qa_caps = SignedWorkerCapabilities {
+        worker_node_id: qa_node_id.clone(),
+        host_key_epoch: 1,
+        role: WorkerNodeRole::MacQaNode,
+        capabilities: vec![
+            WorkerCapabilityTag::Macos,
+            WorkerCapabilityTag::IosSimulator,
+        ],
+        allowed_executors: vec![FixedMacExecutor::IosSimulatorQa],
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    cluster.sign_qa_caps(&mut qa_caps);
+    let (cap_st, _) = remote_http(
+        &state,
+        &qa_sess,
+        Method::POST,
+        "/api/qa-node/capabilities",
+        Some(&serde_json::to_value(&qa_caps).unwrap()),
+    )
+    .await;
+    assert_eq!(cap_st, StatusCode::OK);
+
+    let mut lease = make_lease(LeaseSpec {
+        lease_id: "lease-s2-a1-expired",
+        target_node_id: &qa_node_id,
+        request_id: "req-s2-a1",
+        platform: "ios",
+        attempt: 1,
+        plan_id: "plan-s2-a1",
+        slice_id: "slice-a1",
+        executor: FixedMacExecutor::IosSimulatorQa,
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(60_000),
+    });
+    cluster.sign_lease(&mut lease);
+    let (lease_st, lease_body) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases",
+        Some(&json!({
+            "projectId": PROJECT_ID,
+            "sessionId": SESSION_ID,
+            "plan": plan,
+            "lease": lease,
+            "ownedPaths": ["mobile/ios/**"],
+            "requiredCapabilities": ["macos", "ios_simulator"],
+        })),
+    )
+    .await;
+    assert_eq!(lease_st, StatusCode::CREATED, "lease body: {lease_body}");
+
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE remote_work_leases SET issued_at_ms = 1, expires_at_ms = 2 WHERE host_id = ?1 AND lease_id = 'lease-s2-a1-expired'",
+            [HOST_ID],
+        )?)
+    })
+    .unwrap();
+
+    let (status_code, status_body) = owner_http(port, "GET", "/api/remote-work/status", None).await;
+    assert_eq!(status_code, StatusCode::OK, "status body: {status_body}");
+    assert_eq!(status_body["leaseCounts"]["total"], 1);
+    assert_eq!(status_body["leaseCounts"]["active"], 1);
+    assert_eq!(status_body["leaseCounts"]["queued"], 0);
+    assert_eq!(
+        db.get_remote_work_lease(HOST_ID, "lease-s2-a1-expired")
+            .unwrap()
+            .unwrap()
+            .state,
+        "leased",
+        "GET /api/remote-work/status must stay read-only and not mutate expired leases"
+    );
+
+    let (sweep_st, sweep_body) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases/sweep",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(sweep_st, StatusCode::OK, "sweep body: {sweep_body}");
+    assert_eq!(sweep_body["requeued"], 1);
+
+    let (status_after_st, status_after_body) =
+        owner_http(port, "GET", "/api/remote-work/status", None).await;
+    assert_eq!(status_after_st, StatusCode::OK);
+    assert_eq!(status_after_body["leaseCounts"]["total"], 1);
+    assert_eq!(status_after_body["leaseCounts"]["active"], 0);
+    assert_eq!(status_after_body["leaseCounts"]["queued"], 1);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
