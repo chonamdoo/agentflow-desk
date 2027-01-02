@@ -100,7 +100,11 @@ pub fn retire_legacy_estop_in_staged_db(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA wal_checkpoint(TRUNCATE);
+         PRAGMA journal_mode = DELETE;",
+    )?;
     let was_active = live.estop_active || is_legacy_estop_active_on_conn(&conn)?;
     with_write_tx(&conn, |tx| {
         let current = estop_epoch_on_conn(tx)?;

@@ -1913,8 +1913,10 @@ fn seed_legacy_estop_home(home: &Path, estop: &str) -> Connection {
         INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at) VALUES
             ('s-running', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k1', '{{}}', 'claude', 'supervised', 'running', '/nonexistent/m', '{at}', '{at}'),
             ('s-recovery', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k2', '{{}}', 'claude', 'supervised', 'queued', '/nonexistent/m', '{at}', '{at}'),
-            ('s-limited', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k3', '{{}}', 'claude', 'supervised', 'idle', '/nonexistent/m', '{at}', '{at}');
+            ('s-limited', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k3', '{{}}', 'claude', 'supervised', 'idle', '/nonexistent/m', '{at}', '{at}'),
+            ('af:p-manual:card:coding', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k4', '{{}}', 'claude', 'supervised', 'running', '/nonexistent/m', '{at}', '{at}');
         INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES
+            ('af:p-manual:card:coding', 't-coding', 'th', 'running', '{at}', NULL),
             ('s-running', 't-running', 'th', 'running', '{at}', NULL),
             ('s-recovery', 't-recovery', 'th', 'queued', '{at}', 'resume_recovery');
         INSERT INTO session_restart_continues (session_id, cut_turn_id, turn_id, state, provider, estop_epoch, created_at) VALUES
@@ -1926,6 +1928,10 @@ fn seed_legacy_estop_home(home: &Path, estop: &str) -> Connection {
         INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, authorized_estop_epoch, request_id, pinned_provider, pinned_model, created_at, updated_at) VALUES
             ('slice-approved', 'p-manual', 'single', 'approved', 'user', '[]', 5, 'req-1', 'claude', 'm', '{at}', '{at}'),
             ('slice-submitted', 'p-manual', 'single', 'submitted', 'user', '[]', 5, 'req-2', 'claude', 'm', '{at}', '{at}');
+        INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, authorized_estop_epoch, request_id, pinned_provider, pinned_model, created_at, updated_at, executor, completion_kind, parent_session_id) VALUES
+            ('work-approved', 'p-manual', 'plan', 'approved', 'user', '[]', 5, 'req-3', 'claude', 'm', '{at}', '{at}', 'desk_session', 'human_choice', 's-limited'),
+            ('work-coding', 'p-manual', 'plan', 'submitted', 'user', '[]', 5, 'req-4', 'claude', 'm', '{at}', '{at}', 'af_run', 'checks', 's-limited'),
+            ('work-submitted', 'p-manual', 'plan', 'submitted', 'user', '[]', 5, 'req-5', 'claude', 'm', '{at}', '{at}', 'desk_session', 'human_choice', 's-limited');
         INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_sha256, bot_id, status, step_count, state_json, state_sha256, created_at, updated_at) VALUES
             ('wf-1', 'wf', '{hex}', 'b-active', 'WAITING_HANDOFF', 2, '{{}}', '{hex}', 1, 1);
         INSERT INTO workflow_handoffs (handoff_id, workflow_run_id, step_index, generation, kind, token_sha256, goal_json, deadline_at, state, created_at, updated_at) VALUES
@@ -2007,8 +2013,12 @@ fn assert_legacy_stop_retired(conn: &Connection, generation: &str) {
             strings(&["auto-off=0", "auto-on=null", "auto-unset=null"]),
         ),
         (
-            "SELECT id || '=' || COALESCE(stop_reason, 'null') FROM turns ORDER BY 1",
-            strings(&["t-recovery=policy_stop", "t-running=policy_stop"]),
+            "SELECT id || '=' || COALESCE(NULLIF(stop_reason, 'server_restart'), 'null') FROM turns ORDER BY 1",
+            strings(&[
+                "t-coding=null",
+                "t-recovery=policy_stop",
+                "t-running=policy_stop",
+            ]),
         ),
         (
             "SELECT session_id FROM session_restart_continues WHERE state <> 'closed'",
@@ -2023,8 +2033,15 @@ fn assert_legacy_stop_retired(conn: &Connection, generation: &str) {
             strings(&["estop"]),
         ),
         (
-            "SELECT slice_id || '=' || state FROM pm_swarm_slices ORDER BY 1",
-            strings(&["slice-approved=withdrawn", "slice-submitted=submitted"]),
+            "SELECT slice_id || '=' || state || ':' || COALESCE(stop_reason, 'null') || ':' || (stopped_at IS NOT NULL) \
+             FROM pm_swarm_slices ORDER BY 1",
+            strings(&[
+                "slice-approved=withdrawn:null:0",
+                "slice-submitted=submitted:null:0",
+                "work-approved=approved:user:1",
+                "work-coding=submitted:null:0",
+                "work-submitted=submitted:user:1",
+            ]),
         ),
         (
             "SELECT status FROM workflow_runs UNION ALL SELECT state FROM workflow_handoffs",
@@ -2143,6 +2160,11 @@ fn restored_db_retires_legacy_estop_in_staging_and_always_advances_the_generatio
         assert_eq!(read_settings(&home), LEGACY_ESTOP_SETTINGS, "{label}");
 
         let conn = Connection::open(home.join("agentflow.db")).expect("reopen staged db");
+        assert_eq!(
+            lookup(&conn, "PRAGMA journal_mode"),
+            strings(&["delete"]),
+            "{label}"
+        );
         if result.was_active {
             assert_legacy_stop_retired(&conn, expected);
         } else {
