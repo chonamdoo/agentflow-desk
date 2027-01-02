@@ -28332,9 +28332,15 @@ sys.stdout.flush()
         })
         .expect("finish source turn");
 
-        let before = super::load_side_chat_parent_handoff_context(&db, &plain.id, None, None)
-            .await
-            .expect("context before");
+        let before = super::load_side_chat_parent_handoff_context(
+            &db,
+            &plain.id,
+            None,
+            None,
+            super::HandoffAttachmentMode::OmitPaths,
+        )
+        .await
+        .expect("context before");
         assert!(before.is_some_and(|context| context.contains("SOURCE-ONLY")));
         let settings = json!({});
         let caps = || {
@@ -28366,9 +28372,15 @@ sys.stdout.flush()
             resolve_parent_cap_by_id(&db, &settings, Some("s-never")),
             AutonomyLevel::ReadOnly
         );
-        let after = super::load_side_chat_parent_handoff_context(&db, &plain.id, None, None)
-            .await
-            .expect("context after");
+        let after = super::load_side_chat_parent_handoff_context(
+            &db,
+            &plain.id,
+            None,
+            None,
+            super::HandoffAttachmentMode::OmitPaths,
+        )
+        .await
+        .expect("context after");
         assert_eq!(after, None);
     }
 
@@ -28436,7 +28448,8 @@ sys.stdout.flush()
                 &db,
                 &parent.id,
                 None,
-                Some("missing-turn")
+                Some("missing-turn"),
+                super::HandoffAttachmentMode::OmitPaths,
             )
             .await
             .expect("missing cutoff"),
@@ -28447,17 +28460,23 @@ sys.stdout.flush()
                 &db,
                 &parent.id,
                 None,
-                Some(&other_turn_id)
+                Some(&other_turn_id),
+                super::HandoffAttachmentMode::OmitPaths,
             )
             .await
             .expect("cross-session cutoff"),
             None
         );
-        let valid =
-            super::load_side_chat_parent_handoff_context(&db, &parent.id, None, Some(&t1_id))
-                .await
-                .expect("valid cutoff")
-                .expect("valid context");
+        let valid = super::load_side_chat_parent_handoff_context(
+            &db,
+            &parent.id,
+            None,
+            Some(&t1_id),
+            super::HandoffAttachmentMode::OmitPaths,
+        )
+        .await
+        .expect("valid cutoff")
+        .expect("valid context");
         assert!(valid.contains("PARENT-TURN-ONE"), "{valid}");
         assert!(!valid.contains("PARENT-TURN-TWO"), "{valid}");
         assert!(!valid.contains("OTHER-SECRET"), "{valid}");
@@ -28551,6 +28570,7 @@ sys.stdout.flush()
             Some("nonexistent-turn"),
             &child.id,
             "",
+            super::HandoffAttachmentMode::OmitPaths,
         )
         .await
         .expect("missing turnId");
@@ -28563,6 +28583,7 @@ sys.stdout.flush()
             Some(&parent_turn_ids[11]),
             &child.id,
             "current-turn",
+            super::HandoffAttachmentMode::OmitPaths,
         )
         .await
         .expect("first turn ctx")
@@ -28628,6 +28649,7 @@ sys.stdout.flush()
             Some(&parent_turn_ids[11]),
             &child.id,
             "child-turn-2",
+            super::HandoffAttachmentMode::OmitPaths,
         )
         .await
         .expect("combined ctx")
@@ -28706,9 +28728,15 @@ sys.stdout.flush()
             Some(json!({ "sessionId": parent_a.id, "kind": "fork" })),
         );
         assert_eq!(
-            super::load_side_chat_parent_handoff_context(&db, &parent_a.id, Some(&proj_b.id), None)
-                .await
-                .expect("cross-project side_chat"),
+            super::load_side_chat_parent_handoff_context(
+                &db,
+                &parent_a.id,
+                Some(&proj_b.id),
+                None,
+                super::HandoffAttachmentMode::OmitPaths,
+            )
+            .await
+            .expect("cross-project side_chat"),
             None
         );
         assert_eq!(
@@ -28719,6 +28747,7 @@ sys.stdout.flush()
                 None,
                 &crafted_b.id,
                 "cur",
+                super::HandoffAttachmentMode::OmitPaths,
             )
             .await
             .expect("cross-project fork"),
@@ -28781,6 +28810,7 @@ sys.stdout.flush()
             None,
             &same_a.id,
             "child-cur",
+            super::HandoffAttachmentMode::OmitPaths,
         )
         .await
         .expect("cutoff ctx")
@@ -28868,6 +28898,7 @@ sys.stdout.flush()
             None,
             &legacy_a.id,
             "legacy-cur",
+            super::HandoffAttachmentMode::OmitPaths,
         )
         .await
         .expect("legacy ctx")
