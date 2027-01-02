@@ -4037,5 +4037,89 @@ async fn native_skill_and_subagent_crud() {
         );
         assert!(!home.join(path).exists());
     }
+    let endpoint = "/api/agent-config/file";
+    let legacy = ".gemini/antigravity-cli/skills/legacy/SKILL.md";
+    let file = home.join(legacy);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "original").unwrap();
+    let url = format!("{endpoint}?root=home&path={legacy}");
+    let (status, read) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["content"], "original");
+    let edit =
+        json!({"root":"home", "path":legacy, "content":"changed", "expectedSha256":read["sha256"]});
+    let (status, updated) = http_req(port, Method::PUT, endpoint, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "changed");
+    let relative = "skills/legacy/SKILL.md";
+    let files_url = format!("/api/files?root=agy&path={relative}");
+    let (status, read) = http_req(port, Method::GET, &files_url, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["content"], "changed");
+    let edit = json!({"root":"agy", "path":relative, "content":"revised"});
+    for (method, route) in [
+        (Method::POST, "/api/agent-config/diff"),
+        (Method::PUT, "/api/files"),
+    ] {
+        let (status, result) = http_req(port, method, route, Some(edit.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {result}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "revised");
+    let (_, deleted) = http_req(port, Method::DELETE, &url, None).await;
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    assert!(!file.exists());
+    for (input, filename) in [
+        (r"/.gemini\config\agents\normalized.md", "normalized.md"),
+        (".agents/agents/direct.md", "direct.md"),
+    ] {
+        let rel = format!(".agents/agents/{filename}");
+        let req = json!({
+            "root":"project", "projectId":format!(" {pid} "), "path":input,
+            "content":"---\nname: sample\ndescription: sample\ntools: Read, Grep, Glob\n---\nCheck files.\n"
+        });
+        let (status, write) = http_req(port, Method::POST, endpoint, Some(req)).await;
+        assert_eq!(status, StatusCode::OK, "{write}");
+        let saved = &write["file"];
+        assert_eq!(saved["path"], rel);
+        assert_eq!(saved["projectId"], pid);
+        assert_eq!(
+            saved["absolutePath"],
+            project.join(&rel).display().to_string()
+        );
+        assert!(
+            saved["content"]
+                .as_str()
+                .unwrap()
+                .contains("tools: [view_file, grep_search, find_by_name]")
+        );
+        assert_eq!(
+            saved["content"],
+            fs::read_to_string(project.join(rel)).unwrap()
+        );
+    }
+    #[cfg(unix)]
+    for (root, base, dir, suffix) in [
+        ("home", &home, ".grok", "skills/link/SKILL.md"),
+        ("home", &home, ".gemini/config/agents", "link.md"),
+        ("project", &project, ".agents/agents", "link.md"),
+    ] {
+        let outside = home.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let link = base.join(dir);
+        fs::rename(&link, link.with_extension("original")).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let path = format!("{dir}/{suffix}");
+        let req = json!({"root":root, "projectId":pid, "path":path, "content":"blocked"});
+        let (status, denied) = http_req(port, Method::POST, endpoint, Some(req)).await;
+        assert!(
+            matches!(
+                (status, denied["error"]["code"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("invalid_path"))
+                    | (StatusCode::FORBIDDEN, Some("forbidden_file"))
+            ),
+            "{path}: {denied}"
+        );
+        assert!(!outside.join(suffix).exists());
+    }
     srv.shutdown().await;
 }

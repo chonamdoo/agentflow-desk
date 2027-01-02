@@ -1311,10 +1311,9 @@ impl ProviderDescriptor {
             return true;
         }
         self.skills
-            .user_dir
-            .and_then(|dir| dir.strip_prefix(spec.dir))
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|skills_sub| {
+            .user_skill_dirs()
+            .filter_map(|dir| dir.strip_prefix(spec.dir)?.strip_prefix('/'))
+            .any(|skills_sub| {
                 clean.starts_with(&format!("{skills_sub}/")) && clean.len() > skills_sub.len() + 1
             })
     }

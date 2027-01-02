@@ -611,6 +611,7 @@ struct ResolvedAgentConfigTarget {
     read_rel: String,
     target_path: PathBuf,
     project_root: Option<PathBuf>,
+    project_id: Option<String>,
     allow_create_parent: bool,
 }
 
@@ -660,14 +661,20 @@ fn read_agent_config_baseline(
     }
 }
 
+fn normalize_config_path(rel: &str) -> String {
+    rel.trim_start_matches(['/', '\\']).replace('\\', "/")
+}
+
 fn new_subagent_file(root: &str, rel: &str, content: &str) -> Option<(String, String)> {
     if !matches!(root, "home" | "project") {
         return None;
     }
+    let rel = normalize_config_path(rel);
     let (dir, name) = rel.rsplit_once('/')?;
     let provider = SupportedProvider::ALL.into_iter().find(|provider| {
         let skills = provider.descriptor().skills;
-        skills.subagent_dir == Some(dir)
+        (skills.subagent_dir == Some(dir)
+            || (root == "project" && provider.project_subagent_dir() == Some(dir)))
             && skills.subagent_format.extension()
                 == Path::new(name).extension().and_then(|ext| ext.to_str())
     })?;
@@ -1008,13 +1015,13 @@ async fn handle_agent_config(
                     response["file"] = json!({
                         "root": root_name,
                         "path": rel,
-                        "absolutePath": resolved.target_path,
+                        "absolutePath": resolved.target_path.display().to_string(),
                         "exists": true,
                         "content": content,
                         "sha256": sha,
                     });
-                    if root_name == "project" {
-                        response["file"]["projectId"] = json!(body_project_id);
+                    if let Some(pid) = resolved.project_id {
+                        response["file"]["projectId"] = json!(pid);
                     }
                 }
                 Some(json_response_opts(
@@ -1974,6 +1981,7 @@ async fn resolve_agentflow_config_target(
         read_rel,
         target_path: target,
         project_root: None,
+        project_id: None,
         allow_create_parent: true,
     })
 }
@@ -1987,7 +1995,7 @@ async fn resolve_agent_config_file_target(
     forbidden_msg: &str,
     is_write: bool,
 ) -> Result<ResolvedAgentConfigTarget, Box<Response<Full<Bytes>>>> {
-    let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
+    let normalized_rel = normalize_config_path(rel);
     if normalized_rel.is_empty() || normalized_rel == "." || normalized_rel.contains('\0') {
         return Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -2019,8 +2027,8 @@ async fn resolve_agent_config_file_target(
         .await;
     }
 
-    let (base, config_root): (PathBuf, ConfigWriteRoot) = if root_name == "project" {
-        let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
+    let (base, config_root, resolved_pid) = if root_name == "project" {
+        let Some((pid, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
             return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -2029,7 +2037,7 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             )));
         };
-        (proj_dir, ConfigWriteRoot::Project)
+        (proj_dir, ConfigWriteRoot::Project, Some(pid))
     } else if root_name == "home" {
         if !is_allowed_home_config_relative_path(&normalized_rel) {
             return Err(Box::new(json_error_opts(
@@ -2049,7 +2057,7 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             )));
         }
-        (PathBuf::from(home), ConfigWriteRoot::Home)
+        (PathBuf::from(home), ConfigWriteRoot::Home, None)
     } else if root_name == "auto_memory" {
         let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
             return Err(Box::new(json_error_opts(
@@ -2072,7 +2080,7 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             )));
         };
-        (PathBuf::from(mem_dir), ConfigWriteRoot::AutoMemory)
+        (PathBuf::from(mem_dir), ConfigWriteRoot::AutoMemory, None)
     } else if let Some((provider, cr)) = SupportedProvider::by_config_root(root_name) {
         if !provider
             .descriptor()
@@ -2095,7 +2103,7 @@ async fn resolve_agent_config_file_target(
                 ctx.skip_csp,
             )));
         }
-        (PathBuf::from(home).join(cr.dir), cr.write_root)
+        (PathBuf::from(home).join(cr.dir), cr.write_root, None)
     } else {
         return Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
@@ -2155,6 +2163,7 @@ async fn resolve_agent_config_file_target(
         read_rel: normalized_rel,
         target_path,
         project_root: (root_name == "project").then_some(base),
+        project_id: resolved_pid,
         allow_create_parent: true,
     })
 }
