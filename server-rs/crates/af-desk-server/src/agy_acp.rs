@@ -311,6 +311,7 @@ pub struct AcpTurnPlan {
     pub lsp_bridge_mcp: Option<Box<crate::lsp_manager::bridge::LspBridgeMcpAttachment>>,
     pub inline_report_mcp: Option<Box<crate::inline_report_mcp::InlineReportMcpAttachment>>,
     pub fallback_todo_mcp: Option<Box<crate::providers::FallbackTodoMcpAttachment>>,
+    pub question_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
     pub secret_request_mcp: Option<Box<crate::providers::SessionWorkItemsMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
@@ -2444,6 +2445,7 @@ struct TurnState<F> {
     lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     fallback_todo_mcp: Option<crate::providers::FallbackTodoMcpAttachment>,
+    question_mcp: Option<SessionWorkItemsMcpAttachment>,
     secret_request_mcp: Option<crate::providers::SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
@@ -2530,6 +2532,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             tool_approval: None,
             last_permission_denied_by_user: false,
@@ -3152,6 +3155,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         {
             servers.push(fb.acp_server_entry());
             eager.push(Value::String(fb.server_name.clone()));
+        }
+        if let Some(mcp) = &self.question_mcp
+            && http_supported
+            && !crate::mcp_schema_compat::is_class_b_disabled()
+        {
+            servers.push(mcp.acp_server_entry());
+            eager.push(Value::String(mcp.server_name.clone()));
         }
         if let Some(sr) = &self.secret_request_mcp
             && http_supported
@@ -6631,6 +6641,7 @@ where
         || request.plan.lsp_bridge_mcp.is_some()
         || request.plan.inline_report_mcp.is_some()
         || request.plan.fallback_todo_mcp.is_some()
+        || request.plan.question_mcp.is_some()
         || request.plan.secret_request_mcp.is_some()
         || request.plan.external_mcp.as_deref().is_some_and(|ext| {
             ext.servers.iter().any(|srv| {
@@ -7030,6 +7041,10 @@ where
         request.plan.fallback_todo_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
+    state.question_mcp = filter_sandbox_work_items_mcp(
+        request.plan.question_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
     state.secret_request_mcp = filter_sandbox_secret_request_mcp(
         request.plan.secret_request_mcp.as_deref(),
         sandbox_session.as_ref(),
@@ -7318,6 +7333,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
@@ -8059,6 +8075,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
@@ -15586,6 +15603,7 @@ for line in sys.stdin:
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,

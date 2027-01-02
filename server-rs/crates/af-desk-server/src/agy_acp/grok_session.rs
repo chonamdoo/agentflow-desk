@@ -1162,7 +1162,13 @@ where
     for message in skipped_diagnostics {
         turn.state.record_diagnostic(message);
     }
-    let mcp_servers: Vec<Value> = entries.into_iter().map(|(_, entry)| entry).collect();
+    let mut mcp_servers: Vec<Value> = entries.into_iter().map(|(_, entry)| entry).collect();
+    if http_supported
+        && !crate::mcp_schema_compat::is_class_b_disabled()
+        && let Some(mcp) = &turn.state.question_mcp
+    {
+        mcp_servers.push(mcp.acp_server_entry());
+    }
     let mut params = json!({ "cwd": opening.cwd, "mcpServers": mcp_servers });
     if let Some(system_prompt) = opening.system_prompt {
         params["_meta"]["systemPromptOverride"] = json!(system_prompt);
@@ -1604,6 +1610,7 @@ where
     state.readable_dirs = readable_dirs;
     state.file_sink = turn_request.file_sink.take();
     state.evidence_sink = turn_request.evidence_sink.take();
+    state.question_mcp = turn_request.plan.question_mcp.as_deref().cloned();
     state.external_mcp = turn_request.plan.external_mcp.as_deref().cloned();
     state.tool_approval = turn_request.tool_approval.clone();
     if let Some(approval) = &mut state.tool_approval {

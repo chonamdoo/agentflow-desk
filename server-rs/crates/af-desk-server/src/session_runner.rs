@@ -9905,6 +9905,7 @@ struct GatedSessionAttemptCtx<'a> {
     usage_sink: &'a UsageSnapshotSink,
     file_sink: &'a FileEvidenceSink,
     pub activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
+    question_provider: Option<SupportedProvider>,
     tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
     trace: &'a InvocationTrace,
     material: Option<&'a TurnMaterial>,
@@ -10258,7 +10259,20 @@ async fn run_gated_session_turn_attempt(
             .ok()
             .flatten()
     };
-    let known_secrets = Arc::new(KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await);
+    let pending_question = match ctx.question_provider {
+        Some(provider) => crate::providers::question_mcp::prepare(provider, transport).await,
+        None => None,
+    };
+    let known_secrets = Arc::new(
+        KnownSecrets::for_turn(
+            ctx.state,
+            ctx.data_dir,
+            pending_question
+                .as_ref()
+                .map_or(transport, |q| &q.transport),
+        )
+        .await,
+    );
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
             &ctx.state.subagent_control,
@@ -10370,6 +10384,11 @@ async fn run_gated_session_turn_attempt(
         .clone()
         .map(|approval| approval.for_attempt(record_redactor(known_secrets)));
     let approval_guard = AttemptApprovalGuard(attempt_tool_approval.clone());
+    let (question_transport, question_server) = pending_question
+        .zip(attempt_tool_approval.clone())
+        .map(|(pending, approval)| pending.start(approval))
+        .unzip();
+    let transport = question_transport.as_ref().unwrap_or(transport);
     let mut outcome = {
         let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
@@ -10417,6 +10436,7 @@ async fn run_gated_session_turn_attempt(
             )),
             result = &mut cli_fut => Ok(result),
         };
+        drop(question_server);
         revoke_skill_mcp();
         match ended {
             Ok(result) => GatedSessionAttemptOutcome::Finished(Box::new(result)),
@@ -14798,20 +14818,29 @@ pub fn spawn_session_turn_holding_workspace(
             TurnExecutionEvidence::for_turn(session.resume_token.is_some()),
         ));
         let cancel_timeout = cancel_timeout_duration();
+        let question_provider = (session_autonomy_input.attended
+            && enforced_ask != af_protocol::policy::ApprovalAskPolicy::Reject
+            && crate::providers::question_mcp::enabled(provider, permission))
+        .then_some(provider);
         let tool_approval_ctx =
-            tool_approval_available.then(|| crate::tool_approvals::TurnToolApprovalContext {
-                broker: Arc::clone(&state.tool_approvals),
-                db: Arc::clone(&db),
-                realtime: Arc::clone(&realtime),
-                session_id: session.id.clone(),
-                turn_id: turn_id.clone(),
-                provider: provider.id().to_string(),
-                public_project_id,
-                cwd: Some(cli.cwd.clone()),
-                execution_cwd: None,
-                shell_sandboxed: matches!(permission.policy(), TurnPermissionPolicy::Supervised),
-                redact_for_record: record_redactor(Arc::default()),
-                attempt: Arc::default(),
+            (tool_approval_available || question_provider.is_some()).then(|| {
+                crate::tool_approvals::TurnToolApprovalContext {
+                    broker: Arc::clone(&state.tool_approvals),
+                    db: Arc::clone(&db),
+                    realtime: Arc::clone(&realtime),
+                    session_id: session.id.clone(),
+                    turn_id: turn_id.clone(),
+                    provider: provider.id().to_string(),
+                    public_project_id,
+                    cwd: Some(cli.cwd.clone()),
+                    execution_cwd: None,
+                    shell_sandboxed: matches!(
+                        permission.policy(),
+                        TurnPermissionPolicy::Supervised
+                    ),
+                    redact_for_record: record_redactor(Arc::default()),
+                    attempt: Arc::default(),
+                }
             });
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
@@ -14849,6 +14878,7 @@ pub fn spawn_session_turn_holding_workspace(
             usage_sink: &usage_sink,
             file_sink: &file_sink,
             activity_sink: &activity_sink,
+            question_provider,
             tool_approval_ctx: &tool_approval_ctx,
             trace: &trace,
             material: turn_material.as_ref(),

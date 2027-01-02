@@ -2984,6 +2984,176 @@ async fn codex_supervised_turn_skips_locked_projection_registry_lookup() {
     let _ = fs::remove_dir_all(&stage);
 }
 
+fn write_question_cli(path: &Path) {
+    write_executable(
+        path,
+        r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request, urllib.error
+
+def emit(msg):
+    print(json.dumps(msg), flush=True)
+
+def ask(url, auth):
+    def call(method, params, token=auth):
+        body = json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params}).encode()
+        req = urllib.request.Request(url, body, {"Content-Type":"application/json","Authorization":token})
+        with urllib.request.urlopen(req, timeout=20) as response:
+            return json.load(response)["result"]
+    tools = call("tools/list", {})["tools"]
+    assert [tool["name"] for tool in tools] == ["request_user_question"]
+    params = {"name":tools[0]["name"],"arguments":{"question":"Choose a color", "options":["Amber","Violet"]}}
+    if "stop" in json.dumps(current_prompt):
+        params["arguments"]["question"] += " Bearer ghp_fixture4951fixture4951fixture4951fix"
+    try:
+        call("tools/call", params, "Bearer wrong")
+        raise AssertionError("accepted wrong token")
+    except urllib.error.HTTPError as error:
+        assert error.code in (401,403)
+    forged = dict(params, arguments=dict(params["arguments"],sessionId="another"))
+    assert call("tools/call", forged)["isError"] is True
+    result = call("tools/call", params)
+    assert result["isError"] is False
+    return "chosen-" + result["content"][0]["text"]
+
+if "AFDESK_QUESTION_TOKEN" in os.environ:
+    current_prompt = sys.stdin.read()
+    token = os.environ["AFDESK_QUESTION_TOKEN"]
+    assert all(token not in arg for arg in sys.argv)
+    url = next(json.loads(a.split("=",1)[1]) for a in sys.argv if a.startswith("mcp_servers.afdesk_question.url="))
+    emit({"type":"thread.started","thread_id":"question-thread"})
+    emit({"type":"item.completed","item":{"id":"m1","type":"agent_message","text":ask(url,"Bearer "+token)}})
+    emit({"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}})
+    sys.exit(0)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    result = {}
+    if method == "initialize":
+        result = {"protocolVersion":1, "agentCapabilities":{"mcpCapabilities":{"http":True}}}
+    elif method == "session/new":
+        server = next(s for s in msg["params"]["mcpServers"] if s["name"]=="afdesk_question")
+        result = {"sessionId":"lead"}
+    elif method == "_x.ai/hooks/list":
+        result = {"result":{"hooks":[{"name":"plugin/desk-ask-first/", "matcher":m, "disabled":False}
+            for m in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$")]}}
+    elif method == "session/prompt":
+        current_prompt = msg["params"]
+        auth = next(h["value"] for h in server["headers"] if h["name"].lower()=="authorization")
+        answer = ask(server["url"],auth)
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lead",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}}}})
+        result = {"stopReason":"end_turn"}
+    if "id" in msg:
+        emit({"jsonrpc":"2.0","id":msg["id"],"result":result})
+"#,
+    );
+}
+
+#[tokio::test]
+async fn question_mcp_returns_the_choice_and_interrupt_closes_the_card() {
+    use af_desk_server::providers::SupportedProvider;
+    let stage = temp_dir("question-mcp");
+    let providers: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| {
+            provider.question_mcp().is_some()
+                && provider.descriptor().capabilities.interactive_question
+        })
+        .collect();
+    assert!(!providers.is_empty());
+    for provider in providers {
+        let bin = stage.join(provider.id());
+        write_question_cli(&bin);
+        let fx = ApprovalFixture::start(provider.id(), bin, None).await;
+        for stop in [false, true] {
+            let sid = fx.create_supervised_session(provider.id()).await;
+            fx.send_message(
+                &sid,
+                if stop {
+                    "Ask before stop"
+                } else {
+                    "Ask me to choose a color"
+                },
+            )
+            .await;
+            let path = format!("/api/inbox?status=open&sessionId={sid}");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let card = loop {
+                let (status, inbox) =
+                    send_json(fx.port, "GET", &path, None, Some(TEST_TOKEN), None).await;
+                assert_eq!(status, StatusCode::OK);
+                if let Some(card) = inbox
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["kind"] == "question")
+                {
+                    break card.clone();
+                }
+                let db = fx.server.state().db.clone().unwrap();
+                assert!(
+                    tokio::time::Instant::now() < deadline
+                        && db.get_session(&sid).unwrap().status == "running",
+                    "{provider:?} missing question: {:?}",
+                    db.list_turns(&sid).unwrap()
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            };
+            assert!(!card.to_string().contains("ghp_fixture4951"));
+            let options = &card["questions"][0]["options"];
+            assert_eq!(options[1]["label"], "Violet");
+            let answer = json!({"requestId":card["requestId"],"response":{"kind":"answer","answers":{"q0":[options[1]["id"]]}}});
+            let respond = format!("/api/sessions/{sid}/respond");
+            if stop {
+                let (status, body) = send_json(
+                    fx.port,
+                    "POST",
+                    &format!("/api/sessions/{sid}/interrupt"),
+                    None,
+                    Some(TEST_TOKEN),
+                    Some(&json!({})),
+                )
+                .await;
+                assert!(status.is_success(), "{body}");
+                let snapshot = wait_turns_terminal(&fx, &sid, 1).await;
+                assert_eq!(snapshot["turns"][0]["status"], "interrupted");
+            }
+            let (status, inbox) =
+                send_json(fx.port, "GET", &path, None, Some(TEST_TOKEN), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                inbox.as_array().unwrap().len(),
+                usize::from(!stop),
+                "{provider:?} {inbox}"
+            );
+            let (status, result) = send_json(
+                fx.port,
+                "POST",
+                &respond,
+                None,
+                Some(TEST_TOKEN),
+                Some(&answer),
+            )
+            .await;
+            if stop {
+                assert_eq!(status, StatusCode::CONFLICT, "{result}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{result}");
+                let snapshot = fx.wait_turn_done(&sid).await;
+                assert_eq!(snapshot["turns"].as_array().unwrap().len(), 1);
+                assert_eq!(snapshot["turns"][0]["status"], "completed", "{snapshot}");
+                assert!(
+                    snapshot["items"].to_string().contains("chosen-Violet"),
+                    "{snapshot}"
+                );
+            }
+        }
+        fx.finish().await;
+    }
+    fs::remove_dir_all(stage).unwrap();
+}
+
 fn write_fake_claude_ask_user_question_script(path: &Path, reply_log: &Path, steps: &Value) {
     let steps_json = serde_json::to_string(steps).expect("steps json");
     let script = r#"#!/usr/bin/env python3

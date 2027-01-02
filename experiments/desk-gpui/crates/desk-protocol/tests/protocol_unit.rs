@@ -972,7 +972,7 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert!(!grok.capabilities.auto_fallback);
     assert!(!grok.capabilities.routing_tools);
     assert!(grok.capabilities.read_only);
-    assert_eq!(grok.cli_sync_path, None);
+    assert_eq!(grok.cli_sync_path.as_deref(), Some(".grok/AGENTS.md"));
     assert_eq!(grok.config_root.as_deref(), Some("grok"));
 }
 
