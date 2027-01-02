@@ -68,6 +68,14 @@ async function applyAppTheme(server: E2eServer, page: Page, theme: "dark" | "lig
     .toBe(theme === "dark");
 }
 
+async function expectNoHorizontalOverflow(page: Page) {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth);
+}
+
 function saveShotPath(name: string) {
   mkdirSync(SCREENSHOT_DIR, { recursive: true });
   return join(SCREENSHOT_DIR, name);
@@ -110,6 +118,25 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
   page,
 }) => {
   test.setTimeout(120_000);
+  const unexpectedConsoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const unexpectedHttpErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error" && !msg.text().includes("409 (Conflict)")) {
+      unexpectedConsoleErrors.push(msg.text());
+    }
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(String(err));
+  });
+  page.on("response", (res) => {
+    const isExpectedSessionDiff409 =
+      res.status() === 409 && /\/api\/sessions\/[^/]+\/diff$/.test(res.url());
+    if (res.status() >= 400 && !isExpectedSessionDiff409) {
+      unexpectedHttpErrors.push(`${res.status()} ${res.url()}`);
+    }
+  });
+
   const server = await startServerWithStubCodex();
   try {
     await page.goto(server.launchUrl);
@@ -130,15 +157,15 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
     const noSkillSwitchProvider = descriptors.find(
       (p) => p.capabilities?.skillSwitches === false && typeof p.skillsDir === "string",
     );
-    if (noSkillSwitchProvider?.skillsDir) {
-      const relDir = noSkillSwitchProvider.skillsDir.replace(/^~\/?/, "");
-      const skillDir = join(server.userHome, relDir, "demo-real-skill");
-      mkdirSync(skillDir, { recursive: true });
-      writeFileSync(
-        join(skillDir, "SKILL.md"),
-        "---\nname: demo-real-skill\ndescription: Real server skill check\n---\n\n# Demo\n",
-      );
-    }
+    expect(noSkillSwitchProvider).toBeDefined();
+    const skillDirRel = noSkillSwitchProvider?.skillsDir?.replace(/^~\/?/, "");
+    expect(skillDirRel).toBeTruthy();
+    const skillDir = join(server.userHome, skillDirRel ?? "", "demo-real-skill");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: demo-real-skill\ndescription: Real server skill check\n---\n\n# Demo\n",
+    );
 
     const project = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
       source: { type: "local", path: server.repo },
@@ -180,6 +207,7 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
         `${server.url}/agents?tab=mcp&project=${encodeURIComponent(project.project.id)}`,
       );
       await expect(page.getByTestId("snapshot-unreadable-banner")).toHaveCount(0);
+      await expectNoHorizontalOverflow(page);
       await page.getByTestId("agents-mcp-subtab-manual").click();
       await page.getByRole("button", { name: /Add server/i }).click();
       const dialog = page.getByTestId("mcp-server-dialog");
@@ -213,6 +241,7 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
 
       await page.setViewportSize({ width: 320, height: 480 });
       await expect(dialog).toBeVisible();
+      await expectNoHorizontalOverflow(page);
       await page.screenshot({
         path: saveShotPath("mcp-sse-320-dark.png"),
         animations: "disabled",
@@ -234,14 +263,13 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
     });
 
     await test.step("Skills and subagents surfaces keep unsupported providers visible with reasons on real server", async () => {
-      if (noSkillSwitchProvider) {
-        await page.goto(
-          `${server.url}/agents?tab=skills&project=${encodeURIComponent(project.project.id)}`,
-        );
-        await expect(
-          page.getByTestId(`skill-switch-unsupported-${noSkillSwitchProvider.id}`).first(),
-        ).toBeVisible();
-      }
+      await page.goto(
+        `${server.url}/agents?tab=skills&project=${encodeURIComponent(project.project.id)}`,
+      );
+      await expect(
+        page.getByTestId(`skill-switch-unsupported-${noSkillSwitchProvider?.id ?? ""}`).first(),
+      ).toBeVisible();
+
       const noSubagentProvider = descriptors.find(
         (p) => !p.subagentDir || p.subagentFormat === "none",
       );
@@ -265,13 +293,14 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
       );
     });
 
-    await test.step("Review dialog unconditionally opens from session menu and shows non-readOnly provider reason", async () => {
+    await test.step("Review dialog unconditionally opens from session menu and shows non-readOnly provider reason across widths and themes", async () => {
       const nonReadOnly = runnerProviders.filter((p) => p.capabilities.readOnly !== true);
       expect(nonReadOnly.length).toBeGreaterThan(0);
 
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(`${server.url}/sessions/${encodeURIComponent(started.session.id)}`);
       await expect(page.getByText("real-server-turn-ok").first()).toBeVisible();
+      await expectNoHorizontalOverflow(page);
 
       await page.getByTestId("ambient-actions").click();
       const reviewItem = page.getByRole("menuitem", { name: /다른 에이전트로 리뷰|Review with/i });
@@ -296,6 +325,21 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
         path: saveShotPath("review-dialog-1280-dark.png"),
         animations: "disabled",
       });
+
+      await page.setViewportSize({ width: 320, height: 480 });
+      await expect(dialog).toBeVisible();
+      await expectNoHorizontalOverflow(page);
+      await page.screenshot({
+        path: saveShotPath("review-dialog-320-dark.png"),
+        animations: "disabled",
+      });
+
+      await applyAppTheme(server, page, "light");
+      await page.screenshot({
+        path: saveShotPath("review-dialog-320-light.png"),
+        animations: "disabled",
+      });
+
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
     });
@@ -307,6 +351,7 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
       await applyAppTheme(server, page, "light");
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(`${server.url}/settings/utility`);
+      await expectNoHorizontalOverflow(page);
       const section = page.getByTestId("settings-utility-model-section");
       await expect(section).toBeVisible();
       await section.getByRole("button").first().click();
@@ -336,6 +381,7 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
 
       await page.setViewportSize({ width: 320, height: 480 });
       await expect(picker).toBeVisible();
+      await expectNoHorizontalOverflow(page);
       await page.screenshot({
         path: saveShotPath("utility-picker-320-dark.png"),
         animations: "disabled",
@@ -350,35 +396,40 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
       const oneShotIds = runnerProviders
         .filter((p) => p.capabilities.oneShot === true)
         .map((p) => p.id);
-      if (oneShotIds.length > 0) {
-        await page.keyboard.press("Escape");
-        await expect(picker).toHaveCount(0);
-        await page.setViewportSize({ width: 1280, height: 800 });
-        await api(server, page, "PATCH", "/settings", {
-          providers: { disabled: oneShotIds },
-        });
-        await page.reload();
-        await expect(section).toBeVisible();
-        await section.getByRole("button").first().click();
-        await expect(picker).toBeVisible();
-        await expect(picker.getByTestId("model-picker-blocked")).toBeVisible();
-        for (const provider of nonOneShot) {
-          await expect(picker.locator(`[data-picker-tab="${provider.id}"]`).first()).toBeVisible();
-          await expect(
-            picker.locator(`[data-picker-tab="${provider.id}"]`).first(),
-          ).toHaveAttribute("aria-disabled", "true");
-        }
-        await page.keyboard.press("Escape");
-        await api(server, page, "PATCH", "/settings", {
-          providers: { disabled: [] },
-        });
+      expect(oneShotIds.length).toBeGreaterThan(0);
+
+      await page.keyboard.press("Escape");
+      await expect(picker).toHaveCount(0);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await api(server, page, "PATCH", "/settings", {
+        providers: { disabled: oneShotIds },
+      });
+      await page.reload();
+      await expect(section).toBeVisible();
+      await section.getByRole("button").first().click();
+      await expect(picker).toBeVisible();
+      await expect(picker.getByTestId("model-picker-blocked")).toBeVisible();
+      const firstNonOneShot = nonOneShot[0];
+      expect(firstNonOneShot).toBeDefined();
+      for (const provider of nonOneShot) {
+        const tabBtn = picker.locator(`[data-picker-tab="${provider.id}"]`).first();
+        await expect(tabBtn).toBeVisible();
+        await expect(tabBtn).toHaveAttribute("aria-disabled", "true");
       }
+      await expect(
+        picker.locator(`[data-picker-tab="${firstNonOneShot?.id ?? ""}"]`).first(),
+      ).toHaveAttribute("tabindex", "0");
+      await page.keyboard.press("Escape");
+      await api(server, page, "PATCH", "/settings", {
+        providers: { disabled: [] },
+      });
     });
 
     await test.step("Composer draft and healthy real-server snapshot stay clean with zero false warnings", async () => {
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(`${server.url}/projects/${encodeURIComponent(project.project.id)}/new`);
       await expect(page.getByTestId("snapshot-unreadable-banner")).toHaveCount(0);
+      await expectNoHorizontalOverflow(page);
 
       const draftBox = page.locator('[contenteditable="true"]').first();
       await draftBox.click();
@@ -393,6 +444,10 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
       await page.keyboard.press("Escape");
       await expect(draftBox).toContainText("실서버 초안 유지 확인");
     });
+
+    expect(unexpectedConsoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(unexpectedHttpErrors).toEqual([]);
   } finally {
     await server.stop();
   }

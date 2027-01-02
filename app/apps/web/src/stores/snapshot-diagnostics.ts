@@ -26,9 +26,15 @@ export interface ProviderDroppedModelsInfo {
 export interface SnapshotResilienceReport {
   readonly snapshotSeq: number;
   readonly snapshotGeneratedAt: string;
+  readonly runnerProviderIds: readonly string[];
   readonly unreadableCount: number;
   readonly unreadableByKind: UnreadableItemBreakdown;
   readonly droppedModelsByProvider: Readonly<Record<string, ProviderDroppedModelsInfo>>;
+}
+
+interface ProviderRefreshGuard {
+  readonly expectedSnapshotSeq?: number | null;
+  readonly expectedSnapshotRevision?: number;
 }
 
 const EMPTY_BREAKDOWN: UnreadableItemBreakdown = {
@@ -88,35 +94,43 @@ function nextDismissedFingerprint(
   previousDismissed: string | null,
   nextFingerprint: string | null,
 ): string | null {
-  if (nextFingerprint === null) return null;
+  if (nextFingerprint === null) return previousDismissed;
   return previousDismissed === nextFingerprint ? previousDismissed : null;
 }
 
-function sumSessionFetchDropped(byKey: Readonly<Record<string, number>>): number {
-  let total = 0;
-  for (const count of Object.values(byKey)) {
-    total += count;
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
   }
-  return total;
+  return true;
 }
 
 interface SnapshotDiagnosticsState {
   snapshotSeq: number | null;
   snapshotGeneratedAt: string | null;
+  snapshotRevision: number;
+  runnerProviderIds: readonly string[];
   snapshotUnreadableByKind: UnreadableItemBreakdown;
-  sessionFetchDroppedByKey: Readonly<Record<string, number>>;
+  failedSessionFetchIds: readonly string[];
   unreadableCount: number;
   unreadableByKind: UnreadableItemBreakdown;
   droppedModelsByProvider: Readonly<Record<string, ProviderDroppedModelsInfo>>;
   errorFingerprint: string | null;
   dismissedFingerprint: string | null;
   recordSnapshotReport: (report: SnapshotResilienceReport) => void;
+  syncRunnerProviders: (providerIds: readonly string[]) => void;
   recordProviderRefreshReport: (
     providerId: string,
     info: ProviderDroppedModelsInfo | null,
     unreadableModels: number,
+    guard?: ProviderRefreshGuard,
   ) => void;
-  recordSessionsFetchReport: (requestKey: string, dropped: number) => void;
+  recordSessionsFetchReport: (
+    failedIds: readonly string[],
+    resolvedIds: readonly string[],
+    clearAnonymous?: boolean,
+  ) => void;
   dismissBanner: () => void;
   reset: () => void;
 }
@@ -124,8 +138,10 @@ interface SnapshotDiagnosticsState {
 export const useSnapshotDiagnosticsStore = create<SnapshotDiagnosticsState>((set) => ({
   snapshotSeq: null,
   snapshotGeneratedAt: null,
+  snapshotRevision: 0,
+  runnerProviderIds: [],
   snapshotUnreadableByKind: EMPTY_BREAKDOWN,
-  sessionFetchDroppedByKey: {},
+  failedSessionFetchIds: [],
   unreadableCount: 0,
   unreadableByKind: EMPTY_BREAKDOWN,
   droppedModelsByProvider: {},
@@ -150,8 +166,10 @@ export const useSnapshotDiagnosticsStore = create<SnapshotDiagnosticsState>((set
       return {
         snapshotSeq: report.snapshotSeq,
         snapshotGeneratedAt: report.snapshotGeneratedAt,
+        snapshotRevision: state.snapshotRevision + 1,
+        runnerProviderIds: [...report.runnerProviderIds],
         snapshotUnreadableByKind: report.unreadableByKind,
-        sessionFetchDroppedByKey: {},
+        failedSessionFetchIds: [],
         unreadableCount: report.unreadableCount,
         unreadableByKind: report.unreadableByKind,
         droppedModelsByProvider: report.droppedModelsByProvider,
@@ -159,8 +177,62 @@ export const useSnapshotDiagnosticsStore = create<SnapshotDiagnosticsState>((set
         dismissedFingerprint: nextDismissedFingerprint(state.dismissedFingerprint, nextFingerprint),
       };
     }),
-  recordProviderRefreshReport: (providerId, info, unreadableModels) =>
+  syncRunnerProviders: (providerIds) =>
     set((state) => {
+      const nextProviderIds = [...providerIds];
+      const activeSet = new Set(nextProviderIds);
+      let removedModels = 0;
+      const nextDropped: Record<string, ProviderDroppedModelsInfo> = {};
+      for (const [id, info] of Object.entries(state.droppedModelsByProvider)) {
+        if (activeSet.has(id)) {
+          nextDropped[id] = info;
+        } else {
+          removedModels += info.count;
+        }
+      }
+      if (removedModels === 0 && sameStringList(state.runnerProviderIds, nextProviderIds)) {
+        return state;
+      }
+      const nextSnapshotBreakdown: UnreadableItemBreakdown = {
+        ...state.snapshotUnreadableByKind,
+        models: Math.max(0, state.snapshotUnreadableByKind.models - removedModels),
+      };
+      const nextByKind: UnreadableItemBreakdown = {
+        ...nextSnapshotBreakdown,
+        sessions: nextSnapshotBreakdown.sessions + state.failedSessionFetchIds.length,
+      };
+      const nextTotal = sumBreakdown(nextByKind);
+      const nextFingerprint = computeDiagnosticsFingerprint(nextTotal, nextByKind, nextDropped);
+      return {
+        snapshotRevision: state.snapshotRevision + 1,
+        runnerProviderIds: nextProviderIds,
+        snapshotUnreadableByKind: nextSnapshotBreakdown,
+        droppedModelsByProvider: nextDropped,
+        unreadableCount: nextTotal,
+        unreadableByKind: nextByKind,
+        errorFingerprint: nextFingerprint,
+        dismissedFingerprint: nextDismissedFingerprint(state.dismissedFingerprint, nextFingerprint),
+      };
+    }),
+  recordProviderRefreshReport: (providerId, info, unreadableModels, guard) =>
+    set((state) => {
+      if (
+        guard?.expectedSnapshotRevision !== undefined &&
+        state.snapshotRevision !== guard.expectedSnapshotRevision
+      ) {
+        return state;
+      }
+      if (
+        guard?.expectedSnapshotSeq !== undefined &&
+        guard.expectedSnapshotSeq !== null &&
+        state.snapshotSeq !== null &&
+        state.snapshotSeq > guard.expectedSnapshotSeq
+      ) {
+        return state;
+      }
+      if (state.snapshotSeq !== null && !state.runnerProviderIds.includes(providerId)) {
+        return state;
+      }
       const nextDropped = { ...state.droppedModelsByProvider };
       const prevMalformed = nextDropped[providerId]?.count ?? 0;
       if (info && info.count > 0) {
@@ -176,10 +248,9 @@ export const useSnapshotDiagnosticsStore = create<SnapshotDiagnosticsState>((set
         ...state.snapshotUnreadableByKind,
         models: nextModelsCount,
       };
-      const extraSessions = sumSessionFetchDropped(state.sessionFetchDroppedByKey);
       const nextByKind: UnreadableItemBreakdown = {
         ...nextSnapshotBreakdown,
-        sessions: nextSnapshotBreakdown.sessions + extraSessions,
+        sessions: nextSnapshotBreakdown.sessions + state.failedSessionFetchIds.length,
       };
       const nextTotal = sumBreakdown(nextByKind);
       const nextFingerprint = computeDiagnosticsFingerprint(nextTotal, nextByKind, nextDropped);
@@ -192,21 +263,27 @@ export const useSnapshotDiagnosticsStore = create<SnapshotDiagnosticsState>((set
         dismissedFingerprint: nextDismissedFingerprint(state.dismissedFingerprint, nextFingerprint),
       };
     }),
-  recordSessionsFetchReport: (requestKey, dropped) =>
+  recordSessionsFetchReport: (failedIds, resolvedIds, clearAnonymous = false) =>
     set((state) => {
-      const normalized = Math.max(0, dropped);
-      const prevForKey = state.sessionFetchDroppedByKey[requestKey] ?? 0;
-      if (prevForKey === normalized) return state;
-      const nextMap = { ...state.sessionFetchDroppedByKey };
-      if (normalized > 0) {
-        nextMap[requestKey] = normalized;
-      } else {
-        delete nextMap[requestKey];
+      const nextSet = new Set(state.failedSessionFetchIds);
+      if (clearAnonymous) {
+        for (const id of nextSet) {
+          if (id === "__non_array__" || id.startsWith("__unattributed_")) {
+            nextSet.delete(id);
+          }
+        }
       }
-      const extraSessions = sumSessionFetchDropped(nextMap);
+      for (const id of resolvedIds) {
+        nextSet.delete(id);
+      }
+      for (const id of failedIds) {
+        nextSet.add(id);
+      }
+      const nextFailed = [...nextSet].sort();
+      if (sameStringList(state.failedSessionFetchIds, nextFailed)) return state;
       const nextByKind: UnreadableItemBreakdown = {
         ...state.snapshotUnreadableByKind,
-        sessions: state.snapshotUnreadableByKind.sessions + extraSessions,
+        sessions: state.snapshotUnreadableByKind.sessions + nextFailed.length,
       };
       const nextTotal = sumBreakdown(nextByKind);
       const nextFingerprint = computeDiagnosticsFingerprint(
@@ -215,7 +292,7 @@ export const useSnapshotDiagnosticsStore = create<SnapshotDiagnosticsState>((set
         state.droppedModelsByProvider,
       );
       return {
-        sessionFetchDroppedByKey: nextMap,
+        failedSessionFetchIds: nextFailed,
         unreadableCount: nextTotal,
         unreadableByKind: nextByKind,
         errorFingerprint: nextFingerprint,
@@ -227,15 +304,17 @@ export const useSnapshotDiagnosticsStore = create<SnapshotDiagnosticsState>((set
       dismissedFingerprint: state.errorFingerprint,
     })),
   reset: () =>
-    set({
+    set((state) => ({
       snapshotSeq: null,
       snapshotGeneratedAt: null,
+      snapshotRevision: state.snapshotRevision + 1,
+      runnerProviderIds: [],
       snapshotUnreadableByKind: EMPTY_BREAKDOWN,
-      sessionFetchDroppedByKey: {},
+      failedSessionFetchIds: [],
       unreadableCount: 0,
       unreadableByKind: EMPTY_BREAKDOWN,
       droppedModelsByProvider: {},
       errorFingerprint: null,
       dismissedFingerprint: null,
-    }),
+    })),
 }));

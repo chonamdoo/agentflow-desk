@@ -1572,6 +1572,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         }
         case "runner":
           conn().setRunner(msg.runner, msg.runners);
+          useSnapshotDiagnosticsStore
+            .getState()
+            .syncRunnerProviders(msg.runner.providers.map((p) => p.id));
           // Pickers read providers and their models from the snapshot: keep it current.
           queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) =>
             s ? { ...s, runner: msg.runner, runners: msg.runners ?? s.runners } : s,

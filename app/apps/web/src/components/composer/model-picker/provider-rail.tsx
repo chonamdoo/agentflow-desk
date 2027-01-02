@@ -46,14 +46,12 @@ function onRailKeyDown(
   if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
   e.preventDefault();
   const reachable = tabs.filter((t) => !t.lockedReason || offersHandoff(t, onHandoff));
-  // From the tile that has focus (a handoff tile is focused, never selected), else the selection.
+  const navTabs = reachable.length > 0 ? reachable : tabs;
   const focused = (e.target as HTMLElement).closest?.<HTMLElement>("[data-picker-tab]");
   const from = focused?.dataset.pickerTab ?? selectedId;
-  const index = reachable.findIndex((t) => t.id === from);
+  const index = navTabs.findIndex((t) => t.id === from);
   const next =
-    reachable[
-      Math.min(reachable.length - 1, Math.max(0, index + (e.key === "ArrowDown" ? 1 : -1)))
-    ];
+    navTabs[Math.min(navTabs.length - 1, Math.max(0, index + (e.key === "ArrowDown" ? 1 : -1)))];
   if (!next) return;
   if (!next.lockedReason) onSelect(next.id);
   const tiles = e.currentTarget.querySelectorAll<HTMLElement>("[data-picker-tab]");
@@ -88,6 +86,7 @@ export function ProviderRail({
   accountDisplays?: Readonly<Record<string, RailAccountDisplay>>;
 }) {
   const { t } = useI18n();
+  const hasSelected = tabs.some((tab) => tab.id === selectedId);
   return (
     <div
       role="toolbar"
@@ -97,8 +96,9 @@ export function ProviderRail({
       className="flex w-[53px] shrink-0 flex-col gap-1 overflow-y-auto border-r border-[var(--line)] bg-transparent p-1 no-scrollbar"
       onKeyDown={(e) => onRailKeyDown(e, tabs, selectedId, onSelect, onFocusSearch, onHandoff)}
     >
-      {tabs.map((tab) => {
+      {tabs.map((tab, index) => {
         const selected = tab.id === selectedId;
+        const tabFocusable = selected || (!hasSelected && index === 0);
         const handoff = offersHandoff(tab, onHandoff) ? onHandoff : undefined;
         const locked = Boolean(tab.lockedReason) && !handoff;
         const account = tab.kind === "provider" ? accountDisplays?.[tab.id] : undefined;
@@ -115,7 +115,7 @@ export function ProviderRail({
                   aria-pressed={handoff ? undefined : selected}
                   aria-haspopup={handoff ? "dialog" : undefined}
                   aria-disabled={locked || undefined}
-                  tabIndex={selected ? 0 : -1}
+                  tabIndex={tabFocusable ? 0 : -1}
                   onClick={() => {
                     if (handoff) handoff(tab.id);
                     else if (!locked) onSelect(tab.id);

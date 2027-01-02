@@ -6,15 +6,19 @@ import {
   TranscriptMessage,
   Turn,
 } from "@codeden/contracts";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { evaluateAfStartProviderBlock } from "@/components/af/af-provider-policy";
 import { UnsupportedCapabilityReason } from "@/components/common/unsupported-capability";
+import { ModelPicker } from "@/components/composer/model-picker/model-picker";
+import { SnapshotDegradedBanner } from "@/components/shell/snapshot-degraded-banner";
 import { createHttpClient } from "@/lib/api/http-client";
 import { MockWorld } from "@/lib/api/mock/world";
 import { parseResilientRefreshModels, parseResilientSnapshot } from "@/lib/snapshot-resilience";
 import { applyAgentEvent, transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { useConnectionStore } from "@/stores/connection";
 import { useSnapshotDiagnosticsStore } from "@/stores/snapshot-diagnostics";
+import { renderWithClient } from "./utils";
 
 const unknownItem = {
   id: "cc_1",
@@ -78,8 +82,38 @@ describe("an item or turn kind this app does not know", () => {
 
     const world = new MockWorld();
     const baseSnap = structuredClone(world.snapshot) as unknown as Record<string, unknown>;
+    const matrixRunnerProviders = [
+      {
+        id: "claude",
+        displayName: "Claude",
+        capabilities: { readOnly: true },
+        models: [],
+      },
+      {
+        id: "codex",
+        displayName: "Codex",
+        capabilities: { readOnly: true },
+        models: [],
+      },
+      {
+        id: "agy",
+        displayName: "Antigravity",
+        capabilities: { readOnly: false },
+        models: [],
+      },
+      {
+        id: "grok",
+        displayName: "Grok",
+        capabilities: { readOnly: true },
+        models: [],
+      },
+    ];
     const matrixParsed = parseResilientSnapshot({
       ...baseSnap,
+      runner: {
+        ...world.snapshot.runner,
+        providers: matrixRunnerProviders,
+      },
       executionMatrix: {
         claude: fullMatrixRow(DENY_DECISION),
         codex: "bad",
@@ -111,6 +145,50 @@ describe("an item or turn kind this app does not know", () => {
     );
     expect(matrixParsed.report.unreadableByKind.other).toBe(8);
     expect(matrixParsed.report.unreadableCount).toBe(8);
+
+    const missingProviderRow = parseResilientSnapshot({
+      ...baseSnap,
+      providers: [
+        {
+          id: "claude",
+          displayName: "Claude",
+          capabilities: { afCodingDelegation: true },
+        },
+        {
+          id: "codex",
+          displayName: "Codex",
+          capabilities: { afCodingDelegation: true },
+        },
+      ],
+      runner: {
+        ...world.snapshot.runner,
+        providers: matrixRunnerProviders.slice(0, 2),
+      },
+      executionMatrix: {
+        claude: fullMatrixRow(ALLOW_DECISION),
+      },
+    });
+    expect(missingProviderRow.report.unreadableByKind.other).toBe(1);
+    expect(missingProviderRow.report.unreadableCount).toBe(1);
+    for (const surface of PolicySurface.options) {
+      expect(missingProviderRow.snapshot.executionMatrix?.codex?.[surface]).toMatchObject({
+        allowed: false,
+        code: "unreadable_policy",
+        effectiveAutonomy: null,
+      });
+    }
+    expect(
+      evaluateAfStartProviderBlock({
+        providerId: "codex",
+        disabledProviders: [],
+        runnerProviders: missingProviderRow.snapshot.runner.providers,
+        executionMatrix: missingProviderRow.snapshot.executionMatrix,
+        providerDescriptors: missingProviderRow.snapshot.providers,
+      }),
+    ).toMatchObject({
+      code: "unreadable_policy",
+      provider: "codex",
+    });
 
     const nonObjectMatrix = parseResilientSnapshot({
       ...baseSnap,
@@ -191,7 +269,85 @@ describe("an item or turn kind this app does not know", () => {
       }).unreadableModels,
     ).toBe(1);
 
+    useSnapshotDiagnosticsStore.getState().recordSnapshotReport(malformedModels.report);
+    const bannerView = render(<SnapshotDegradedBanner />);
+    const degradedBanner = bannerView.getByTestId("snapshot-unreadable-banner");
+    expect(degradedBanner.textContent).toContain("2");
+    fireEvent.click(bannerView.getByTestId("snapshot-unreadable-dismiss"));
+    expect(bannerView.queryByTestId("snapshot-unreadable-banner")).toBeNull();
+    useSnapshotDiagnosticsStore.getState().recordSnapshotReport({
+      snapshotSeq: malformedModels.report.snapshotSeq + 1,
+      snapshotGeneratedAt: "2027-01-02T00:00:20.000Z",
+      runnerProviderIds: malformedModels.report.runnerProviderIds,
+      unreadableCount: 0,
+      unreadableByKind: {
+        sessions: 0,
+        projects: 0,
+        inbox: 0,
+        automations: 0,
+        scheduled: 0,
+        providers: 0,
+        models: 0,
+        other: 0,
+      },
+      droppedModelsByProvider: {},
+    });
+    useSnapshotDiagnosticsStore.getState().recordSnapshotReport({
+      ...malformedModels.report,
+      snapshotSeq: malformedModels.report.snapshotSeq + 2,
+      snapshotGeneratedAt: "2027-01-02T00:00:21.000Z",
+    });
+    bannerView.rerender(<SnapshotDegradedBanner />);
+    expect(bannerView.queryByTestId("snapshot-unreadable-banner")).toBeNull();
+
+    const pickerRender = renderWithClient(
+      <ModelPicker
+        open={true}
+        providers={malformedModels.snapshot.runner.providers}
+        value={{ provider: "claude", model: null, effort: null }}
+        onChange={() => {}}
+      />,
+      undefined,
+      { withRouter: true },
+    );
+    const droppedNotice = await screen.findByTestId("model-picker-dropped-models-notice");
+    expect(droppedNotice.getAttribute("data-dropped-count")).toBe("1");
+    expect(droppedNotice.getAttribute("data-all-dropped")).toBe("false");
+    const defaultChangedNotice = await screen.findByTestId("model-picker-default-changed-notice");
+    expect(defaultChangedNotice.textContent).toContain("broken-default");
+    expect(defaultChangedNotice.textContent).toContain("Good Fallback");
+    pickerRender.unmount();
+
+    const allBlockedPicker = renderWithClient(
+      <ModelPicker
+        open={true}
+        providers={malformedModels.snapshot.runner.providers}
+        value={null}
+        onChange={() => {}}
+        providerDisabledReason={(candidate) => `${candidate.displayName}: unsupported`}
+      />,
+      undefined,
+      { withRouter: true },
+    );
+    const blockedBanner = await screen.findByTestId("model-picker-blocked");
+    expect(blockedBanner.tagName).toBe("DIV");
+    expect(blockedBanner.getAttribute("role")).toBe("note");
+    const firstTab = document.querySelector('[data-picker-tab="claude"]');
+    const secondTab = document.querySelector('[data-picker-tab="codex"]');
+    expect(firstTab?.getAttribute("aria-disabled")).toBe("true");
+    expect(firstTab?.getAttribute("tabindex")).toBe("0");
+    expect(secondTab?.getAttribute("aria-disabled")).toBe("true");
+    expect(secondTab?.getAttribute("tabindex")).toBe("-1");
+    allBlockedPicker.unmount();
+    bannerView.unmount();
+    useSnapshotDiagnosticsStore.getState().reset();
+
     useConnectionStore.getState().setAuth("ok");
+    const validSessionB = structuredClone(world.snapshot.sessions[0]);
+    if (!validSessionB) throw new Error("fixture has no sessions");
+    validSessionB.id = "s-b";
+    const validSessionA = structuredClone(validSessionB);
+    validSessionA.id = "s-a";
     const seq11Snap = {
       ...baseSnap,
       seq: 11,
@@ -206,6 +362,12 @@ describe("an item or turn kind this app does not know", () => {
             capabilities: { readOnly: true },
             models: [{ id: "broken-model" }],
           },
+          {
+            id: "codex",
+            displayName: "Codex",
+            capabilities: { readOnly: true },
+            models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: [] }],
+          },
         ],
       },
     };
@@ -215,29 +377,51 @@ describe("an item or turn kind this app does not know", () => {
       generatedAt: "2027-01-02T00:00:10.000Z",
       sessions: [],
     };
-    const seq12SameErrorSnap = {
-      ...seq11Snap,
+    const seq12ProviderGoneSnap = {
+      ...baseSnap,
       seq: 12,
       generatedAt: "2027-01-02T00:00:12.000Z",
+      sessions: [],
+      runner: {
+        ...world.snapshot.runner,
+        providers: [
+          {
+            id: "claude",
+            displayName: "Claude",
+            capabilities: { readOnly: true },
+            models: [{ id: "claude-ok", label: "Claude OK", efforts: [] }],
+          },
+        ],
+      },
     };
-    const seq13DifferentErrorSnap = {
-      ...seq11Snap,
-      seq: 13,
-      generatedAt: "2027-01-02T00:00:13.000Z",
-      projects: "bad-projects",
-    };
-    const responses = [
-      seq11Snap,
-      seq10Snap,
-      { id: "claude", models: [], status: "failed", error: "timeout", fetchedAt: null },
-      { invalid: "not-an-array" },
-      seq12SameErrorSnap,
-      seq13DifferentErrorSnap,
+    let resolveStaleRefresh!: (value: Response) => void;
+    const staleRefreshPromise = new Promise<Response>((resolve) => {
+      resolveStaleRefresh = resolve;
+    });
+    const fetchQueue: Array<Response | Promise<Response>> = [
+      Response.json(seq11Snap),
+      Response.json(seq10Snap),
+      Response.json({
+        id: "claude",
+        models: [],
+        status: "failed",
+        error: "timeout",
+        fetchedAt: null,
+      }),
+      staleRefreshPromise,
+      Response.json(seq12ProviderGoneSnap),
+      Response.json([validSessionB, { id: "s-a", broken: true }]),
+      Response.json([{ id: "s-a", broken: true }]),
+      Response.json([validSessionA]),
     ];
     let idx = 0;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => Response.json(responses[idx++])),
+      vi.fn(async () => {
+        const next = fetchQueue[idx++];
+        if (!next) throw new Error(`unexpected fetch #${idx}`);
+        return next;
+      }),
     );
     const httpClient = createHttpClient("http://desk");
     await httpClient.getSnapshot();
@@ -254,30 +438,38 @@ describe("an item or turn kind this app does not know", () => {
     expect(useSnapshotDiagnosticsStore.getState().unreadableCount).toBe(2);
     expect(useSnapshotDiagnosticsStore.getState().unreadableByKind.models).toBe(1);
 
-    const badSessions = await httpClient.getSessions(["s-bad"]);
-    expect(badSessions).toEqual([]);
-    expect(useSnapshotDiagnosticsStore.getState().unreadableByKind.sessions).toBe(2);
-    expect(useSnapshotDiagnosticsStore.getState().unreadableCount).toBe(3);
-
+    const pendingStaleRefresh = httpClient.refreshModels("codex");
     await httpClient.getSnapshot();
     expect(useSnapshotDiagnosticsStore.getState().snapshotSeq).toBe(12);
-    const fp12 = useSnapshotDiagnosticsStore.getState().errorFingerprint;
-    expect(fp12).not.toBeNull();
-    useSnapshotDiagnosticsStore.getState().dismissBanner();
-    expect(useSnapshotDiagnosticsStore.getState().dismissedFingerprint).toBe(fp12);
+    expect(useSnapshotDiagnosticsStore.getState().unreadableCount).toBe(0);
 
-    useSnapshotDiagnosticsStore.getState().recordSnapshotReport({
-      snapshotSeq: 12,
-      snapshotGeneratedAt: "2027-01-02T00:00:12.500Z",
-      unreadableCount: 2,
-      unreadableByKind: useSnapshotDiagnosticsStore.getState().unreadableByKind,
-      droppedModelsByProvider: useSnapshotDiagnosticsStore.getState().droppedModelsByProvider,
-    });
-    expect(useSnapshotDiagnosticsStore.getState().dismissedFingerprint).toBe(fp12);
+    resolveStaleRefresh(
+      Response.json({
+        id: "codex",
+        models: [{ id: "stale-broken-model" }],
+        status: "live",
+        error: null,
+        fetchedAt: "2027-01-02T00:00:11.500Z",
+      }),
+    );
+    await pendingStaleRefresh;
+    expect(useSnapshotDiagnosticsStore.getState().unreadableCount).toBe(0);
+    expect(useSnapshotDiagnosticsStore.getState().droppedModelsByProvider.codex).toBeUndefined();
 
-    await httpClient.getSnapshot();
-    expect(useSnapshotDiagnosticsStore.getState().snapshotSeq).toBe(13);
-    expect(useSnapshotDiagnosticsStore.getState().dismissedFingerprint).toBeNull();
+    const batchWithBrokenA = await httpClient.getSessions(["s-a", "s-b"]);
+    expect(batchWithBrokenA.map((s) => s.id)).toEqual(["s-b"]);
+    expect(useSnapshotDiagnosticsStore.getState().unreadableByKind.sessions).toBe(1);
+    expect(useSnapshotDiagnosticsStore.getState().unreadableCount).toBe(1);
+
+    const retryBrokenA = await httpClient.getSessions(["s-a"]);
+    expect(retryBrokenA).toEqual([]);
+    expect(useSnapshotDiagnosticsStore.getState().unreadableByKind.sessions).toBe(1);
+    expect(useSnapshotDiagnosticsStore.getState().unreadableCount).toBe(1);
+
+    const recoveredA = await httpClient.getSessions(["s-a"]);
+    expect(recoveredA.map((s) => s.id)).toEqual(["s-a"]);
+    expect(useSnapshotDiagnosticsStore.getState().unreadableByKind.sessions).toBe(0);
+    expect(useSnapshotDiagnosticsStore.getState().unreadableCount).toBe(0);
 
     const { container } = render(
       <UnsupportedCapabilityReason

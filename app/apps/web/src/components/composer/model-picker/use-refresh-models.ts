@@ -20,32 +20,34 @@ export function useRefreshModels() {
     setAsking(providerIds);
     const failures = await Promise.all(
       providerIds.map(async (id) => {
+        const baseSeq = queryClient.getQueryData<Snapshot>(snapshotKey)?.seq ?? null;
         try {
           const result = await client.refreshModels(id);
           if (result.status === "failed") return { id, reason: result.error };
-          queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-            s
-              ? {
-                  ...s,
-                  runner: {
-                    ...s.runner,
-                    providers: s.runner.providers.map((p) =>
-                      p.id === id
-                        ? {
-                            ...p,
-                            models: result.models,
-                            capabilities: {
-                              ...p.capabilities,
-                              discoveryStatus: result.status,
-                              discoveryError: null,
-                            },
-                          }
-                        : p,
-                    ),
-                  },
-                }
-              : s,
-          );
+          queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
+            if (!s) return s;
+            if (baseSeq !== null && s.seq > baseSeq) return s;
+            if (!s.runner.providers.some((p) => p.id === id)) return s;
+            return {
+              ...s,
+              runner: {
+                ...s.runner,
+                providers: s.runner.providers.map((p) =>
+                  p.id === id
+                    ? {
+                        ...p,
+                        models: result.models,
+                        capabilities: {
+                          ...p.capabilities,
+                          discoveryStatus: result.status,
+                          discoveryError: null,
+                        },
+                      }
+                    : p,
+                ),
+              },
+            };
+          });
           return null;
         } catch (error) {
           return { id, reason: (error as Error).message };

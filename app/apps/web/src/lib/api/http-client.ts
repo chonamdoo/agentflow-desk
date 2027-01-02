@@ -54,7 +54,6 @@ import {
   RevokeRecallMemoryResponse,
   remoteImagePath,
   type SendMessageRequestInit,
-  Session,
   SessionDetail,
   SessionFileContent,
   SessionFileList,
@@ -131,8 +130,8 @@ import {
   isConnectionResponseGuardCurrent,
 } from "@/lib/snapshot-inbox";
 import {
-  parseResilientList,
   parseResilientRefreshModels,
+  parseResilientSessionsFetch,
   parseResilientSnapshot,
 } from "@/lib/snapshot-resilience";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -452,15 +451,16 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       const requestLifecycle = continuityLifecycle;
       const token = requestLifecycle.captureRequestToken();
       const responseGuard = captureConnectionResponseGuard();
-      const requestKey = [...ids].sort().join(",");
       return get(`/sessions?${new URLSearchParams({ ids: ids.join(",") })}`, (v) => {
-        const res = parseResilientList(v, Session, "session");
+        const res = parseResilientSessionsFetch(v, ids);
         if (
           continuityLifecycle === requestLifecycle &&
           requestLifecycle.shouldAcceptResponse(token).accept &&
           isConnectionResponseGuardCurrent(responseGuard)
         ) {
-          useSnapshotDiagnosticsStore.getState().recordSessionsFetchReport(requestKey, res.dropped);
+          useSnapshotDiagnosticsStore
+            .getState()
+            .recordSessionsFetchReport(res.failedIds, res.resolvedIds, res.dropped === 0);
         }
         return res.items;
       });
@@ -803,6 +803,9 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       const requestLifecycle = continuityLifecycle;
       const token = requestLifecycle.captureRequestToken();
       const responseGuard = captureConnectionResponseGuard();
+      const diagBefore = useSnapshotDiagnosticsStore.getState();
+      const expectedSnapshotSeq = diagBefore.snapshotSeq;
+      const expectedSnapshotRevision = diagBefore.snapshotRevision;
       return post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) => {
         const parsed = parseResilientRefreshModels(v);
         if (
@@ -813,7 +816,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         ) {
           useSnapshotDiagnosticsStore
             .getState()
-            .recordProviderRefreshReport(providerId, parsed.droppedInfo, parsed.unreadableModels);
+            .recordProviderRefreshReport(providerId, parsed.droppedInfo, parsed.unreadableModels, {
+              expectedSnapshotSeq,
+              expectedSnapshotRevision,
+            });
         }
         return parsed.response;
       });

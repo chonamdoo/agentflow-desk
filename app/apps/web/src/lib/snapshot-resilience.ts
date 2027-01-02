@@ -40,7 +40,7 @@ function isValidProviderMatrixKey(key: string): boolean {
   );
 }
 
-export function parseResilientList<T>(
+function parseResilientList<T>(
   raw: unknown,
   schema: z.ZodType<T>,
   label: string,
@@ -67,6 +67,76 @@ export function parseResilientList<T>(
     }
   }
   return { items, dropped };
+}
+
+export function parseResilientSessionsFetch(
+  raw: unknown,
+  requestedIds: readonly string[],
+): {
+  items: Session[];
+  failedIds: string[];
+  resolvedIds: string[];
+  dropped: number;
+} {
+  const uniqueRequested = [...new Set(requestedIds.filter((id) => id.trim().length > 0))];
+  if (!Array.isArray(raw)) {
+    console.error("[resilience] non-array session list", {
+      receivedType: raw === null ? "null" : typeof raw,
+    });
+    return {
+      items: [],
+      failedIds: uniqueRequested.length > 0 ? uniqueRequested : ["__non_array__"],
+      resolvedIds: [],
+      dropped: 1,
+    };
+  }
+  const items: Session[] = [];
+  const returnedIds = new Set<string>();
+  const failedSet = new Set<string>();
+  let dropped = 0;
+  for (const entry of raw) {
+    const parsed = Session.safeParse(entry);
+    if (parsed.success) {
+      items.push(parsed.data);
+      returnedIds.add(parsed.data.id);
+    } else {
+      dropped += 1;
+      const id =
+        isPlainRecord(entry) && typeof entry.id === "string" && entry.id.trim().length > 0
+          ? entry.id
+          : undefined;
+      if (id) failedSet.add(id);
+      console.error("[resilience] unreadable session entry skipped", {
+        id,
+        issues: parsed.error.issues,
+      });
+    }
+  }
+  if (dropped === 0) {
+    return {
+      items,
+      failedIds: [],
+      resolvedIds: [...new Set([...uniqueRequested, ...returnedIds])],
+      dropped: 0,
+    };
+  }
+  let remaining = Math.max(0, dropped - failedSet.size);
+  for (const id of uniqueRequested) {
+    if (remaining <= 0) break;
+    if (!returnedIds.has(id) && !failedSet.has(id)) {
+      failedSet.add(id);
+      remaining -= 1;
+    }
+  }
+  for (let i = 0; i < remaining; i += 1) {
+    failedSet.add(`__unattributed_${i}__`);
+  }
+  return {
+    items,
+    failedIds: [...failedSet],
+    resolvedIds: [...returnedIds],
+    dropped,
+  };
 }
 
 function sanitizeProviderCapabilitiesFailClosed(
@@ -245,8 +315,7 @@ function buildFailClosedSurfaceMap(): Record<PolicySurface, ExecutionDecision> {
   return row;
 }
 
-function collectKnownProviderIds(
-  raw: Record<string, unknown>,
+function collectRegisteredProviderIds(
   descriptors: readonly SnapshotProviderDescriptor[] | undefined,
   runnerProviders: readonly Record<string, unknown>[],
 ): string[] {
@@ -258,6 +327,19 @@ function collectKnownProviderIds(
   };
   for (const item of descriptors ?? []) add(item.id);
   for (const item of runnerProviders) add(item.id);
+  return [...seen];
+}
+
+function collectFallbackProviderIds(
+  raw: Record<string, unknown>,
+  registeredProviderIds: readonly string[],
+): string[] {
+  const seen = new Set<string>(registeredProviderIds);
+  const add = (candidate: unknown) => {
+    if (typeof candidate === "string" && isValidProviderMatrixKey(candidate)) {
+      seen.add(candidate);
+    }
+  };
   if (Array.isArray(raw.providers)) {
     for (const item of raw.providers) {
       if (isPlainRecord(item)) add(item.id);
@@ -291,7 +373,8 @@ function collectKnownProviderIds(
 
 function sanitizeExecutionMatrixFailClosed(
   raw: unknown,
-  knownProviderIds: readonly string[],
+  registeredProviderIds: readonly string[],
+  fallbackProviderIds: readonly string[],
 ): {
   value: Record<string, Record<PolicySurface, ExecutionDecision>> | undefined;
   unreadable: number;
@@ -302,7 +385,7 @@ function sanitizeExecutionMatrixFailClosed(
       receivedType: raw === null ? "null" : typeof raw,
     });
     const out: Record<string, Record<PolicySurface, ExecutionDecision>> = {};
-    for (const providerId of knownProviderIds) {
+    for (const providerId of fallbackProviderIds) {
       if (isValidProviderMatrixKey(providerId)) {
         out[providerId] = buildFailClosedSurfaceMap();
       }
@@ -353,6 +436,14 @@ function sanitizeExecutionMatrixFailClosed(
     }
     out[providerId] = surfaceMap;
   }
+  for (const providerId of registeredProviderIds) {
+    if (!isValidProviderMatrixKey(providerId) || Object.hasOwn(out, providerId)) continue;
+    unreadable += 1;
+    out[providerId] = buildFailClosedSurfaceMap();
+    console.error("[resilience] missing executionMatrix provider row coerced fail-closed", {
+      providerId,
+    });
+  }
   return { value: out, unreadable };
 }
 
@@ -367,6 +458,7 @@ export function parseResilientSnapshot(raw: unknown): {
       report: {
         snapshotSeq: snapshot.seq,
         snapshotGeneratedAt: snapshot.generatedAt,
+        runnerProviderIds: snapshot.runner.providers.map((p) => p.id),
         unreadableCount: 0,
         unreadableByKind: {
           sessions: 0,
@@ -423,8 +515,16 @@ export function parseResilientSnapshot(raw: unknown): {
     console.error("[resilience] unreadable capabilities payload coerced fail-closed");
   }
 
-  const knownProviderIds = collectKnownProviderIds(raw, descriptorsRes.items, runnerProvidersList);
-  const matrixRes = sanitizeExecutionMatrixFailClosed(raw.executionMatrix, knownProviderIds);
+  const registeredProviderIds = collectRegisteredProviderIds(
+    descriptorsRes.items,
+    runnerProvidersList,
+  );
+  const fallbackProviderIds = collectFallbackProviderIds(raw, registeredProviderIds);
+  const matrixRes = sanitizeExecutionMatrixFailClosed(
+    raw.executionMatrix,
+    registeredProviderIds,
+    fallbackProviderIds,
+  );
   unreadableOther += matrixRes.unreadable;
 
   const candidate: Record<string, unknown> = {
@@ -467,6 +567,7 @@ export function parseResilientSnapshot(raw: unknown): {
     report: {
       snapshotSeq: snapshot.seq,
       snapshotGeneratedAt: snapshot.generatedAt,
+      runnerProviderIds: snapshot.runner.providers.map((p) => p.id),
       unreadableCount,
       unreadableByKind,
       droppedModelsByProvider,
