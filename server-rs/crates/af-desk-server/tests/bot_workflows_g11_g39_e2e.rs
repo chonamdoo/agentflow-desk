@@ -4620,19 +4620,40 @@ async fn workflow_handoff_race_restart_and_cancel() {
 
 #[tokio::test]
 async fn workflow_rejects_corrupt_state_and_replaced_definition() {
-    let h = TestHarness::start("corrupt-def", HostMode::Normal).await;
-    let bot_id = create_test_bot(&h, "bot-wf-corrupt").await;
-    let wf_id = create_delegate_workflow(
-        &h,
-        &bot_id,
-        json!([
-            { "kind": "ai", "stepName": "s1", "goalPrompt": "Original", "outputKey": "out" }
-        ]),
-    )
-    .await;
-    let db = std::sync::Arc::new(h.open_db());
+    let db = std::sync::Arc::new(
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+    );
+    let bot_id = "bot-wf-corrupt";
+    let now = now_millis();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+             VALUES (?1, ?1, 'Workflow Bot', 'specialist', 'ops', ?2, 'active', 1, ?3, ?3)",
+            af_desk_db::rusqlite::params![
+                bot_id,
+                af_desk_db::write::sha256_lower_hex(bot_id.as_bytes()),
+                now
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed bot");
+    let wf = db
+        .create_bot_workflow_definition(
+            bot_id,
+            &json!({
+                "name": "Delegate Workflow",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "steps": [
+                    { "kind": "ai", "stepName": "s1", "goalPrompt": "Original", "outputKey": "out" }
+                ]
+            }),
+        )
+        .expect("wf");
+    let wf_id = wf["workflowId"].as_str().expect("workflowId").to_string();
     let started = db
-        .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
+        .start_bot_workflow_run_with_delegate_af(bot_id, &wf_id, &json!({ "dryRun": false }))
         .expect("start");
     let run_id = started["workflowRun"]["workflowRunId"]
         .as_str()
@@ -4653,12 +4674,15 @@ async fn workflow_rejects_corrupt_state_and_replaced_definition() {
     .expect("bump def version");
 
     let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bots_root =
+        std::env::temp_dir().join(format!("af-wf-e2e-corrupt-def-bots-{}", std::process::id()));
     let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
         std::sync::Arc::clone(&db),
         std::sync::Arc::clone(&rt),
-        h.data_dir.join("bots"),
+        bots_root,
         std::sync::Arc::new(ScriptedWorkflowRunner {
-            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            calls: std::sync::Arc::clone(&calls),
             responder: std::sync::Arc::new(|req| {
                 Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
                     req.generation,
@@ -4706,8 +4730,10 @@ async fn workflow_rejects_corrupt_state_and_replaced_definition() {
         })
         .await;
     assert!(err2.is_err(), "corrupt state_json must block execution");
-    drop(db);
-    h.shutdown().await;
+    assert!(
+        calls.lock().unwrap_or_else(|p| p.into_inner()).is_empty(),
+        "blocked handoffs must not invoke model runner"
+    );
 }
 
 #[tokio::test]
@@ -5387,7 +5413,6 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
     let h = TestHarness::start("tamper-fail", HostMode::Normal).await;
     let bot_id = create_test_bot(&h, "bot-wf-tamper-fail").await;
     let db = std::sync::Arc::new(h.open_db());
-    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
     let (_c, _sha) =
         install_bot_skill_fixture(&db, &h.data_dir, &bot_id, "skill-tamp", "# Valid\nCheck.");
     let wf = db
@@ -5403,6 +5428,19 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         )
         .expect("wf");
     let wf_id = wf["workflowId"].as_str().expect("wf id").to_string();
+    let tampered_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let tampered_calls_cap = std::sync::Arc::clone(&tampered_calls);
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(move |req| {
+                tampered_calls_cap
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(req.workflow_run_id.clone());
+                panic!("tampered workflow skill must not invoke model");
+            }),
+        })));
     db.with_conn(|conn| {
         Ok(conn.execute_batch(
             "CREATE TRIGGER hold_tamper_handoff AFTER INSERT ON workflow_handoffs \
@@ -5441,24 +5479,15 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
         })
         .expect("release handoff");
     assert_eq!(released_rows, 1);
-    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
-        std::sync::Arc::clone(&db),
-        std::sync::Arc::clone(&rt),
-        h.data_dir.join("bots"),
-        std::sync::Arc::new(ScriptedWorkflowRunner {
-            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            responder: std::sync::Arc::new(|req| {
-                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
-                    req.generation,
-                    "never",
-                    json!({}),
-                ))
-            }),
-        }),
-        "exec-tamp",
-    );
-    let _ = exec.drain_pending_handoffs(10, now_millis()).await;
+    h.server.notify_workflow_runtime();
     wait_workflow_status(&h, &run_id, "FAILED").await;
+    assert!(
+        tampered_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty(),
+        "tampered workflow skill must not invoke model"
+    );
     let trace = db.list_workflow_steps(&run_id).expect("trace");
     assert_eq!(trace["workflowRun"]["status"], "FAILED", "{trace}");
     assert!(
@@ -6433,7 +6462,26 @@ async fn workflow_expired_unclaimed_handoff_transitions_to_needs_you() {
     )
     .await;
     let db = std::sync::Arc::new(h.open_db());
-    let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let expired_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let expired_calls_cap = std::sync::Arc::clone(&expired_calls);
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(move |req| {
+                expired_calls_cap
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(req.workflow_run_id.clone());
+                panic!("expired unclaimed handoff must not invoke model");
+            }),
+        })));
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER hold_expired_handoff AFTER INSERT ON workflow_handoffs \
+             BEGIN UPDATE workflow_handoffs SET state = 'superseded' WHERE handoff_id = NEW.handoff_id; END;",
+        )?)
+    })
+    .expect("hold handoff");
     let started = db
         .start_bot_workflow_run_with_delegate_af(&bot_id, &wf_id, &json!({ "dryRun": false }))
         .expect("start");
@@ -6446,38 +6494,31 @@ async fn workflow_expired_unclaimed_handoff_transitions_to_needs_you() {
         .expect("hid")
         .to_string();
     let now = now_millis();
-    db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE workflow_handoffs SET deadline_at = ?2 WHERE handoff_id = ?1",
-            af_desk_db::rusqlite::params![hid, now - 1_000],
-        )?;
-        Ok(())
-    })
-    .expect("expire unclaimed handoff");
-    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
-        std::sync::Arc::clone(&db),
-        std::sync::Arc::clone(&rt),
-        h.data_dir.join("bots"),
-        std::sync::Arc::new(ScriptedWorkflowRunner {
-            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            responder: std::sync::Arc::new(|req| {
-                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
-                    req.generation,
-                    "never",
-                    json!({}),
-                ))
-            }),
-        }),
-        "exec-exp",
+    let released_rows = db
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER hold_expired_handoff")?;
+            let changed = conn.execute(
+                "UPDATE workflow_handoffs SET deadline_at = ?2, state = 'queued' \
+                 WHERE handoff_id = ?1 AND state = 'superseded'",
+                af_desk_db::rusqlite::params![hid, now - 1_000],
+            )?;
+            Ok(changed)
+        })
+        .expect("expire unclaimed handoff");
+    assert_eq!(released_rows, 1);
+    wait_workflow_status(&h, &run_id, "NEEDS_YOU").await;
+    assert!(
+        expired_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty(),
+        "expired unclaimed handoff must not invoke model"
     );
-    let moved = exec
-        .recover_expired_unclaimed_handoffs(now, 10)
-        .await
-        .expect("recover expired");
-    assert_eq!(moved, 1);
     let trace = db.list_workflow_steps(&run_id).expect("trace");
     assert_eq!(trace["workflowRun"]["status"], "NEEDS_YOU", "{trace}");
-    let h_state = trace["handoffs"][0]["state"].as_str().unwrap_or("");
+    let handoffs = trace["handoffs"].as_array().expect("handoffs");
+    assert_eq!(handoffs.len(), 1, "{trace}");
+    let h_state = handoffs[0]["state"].as_str().unwrap_or("");
     assert_eq!(h_state, "expired");
     drop(db);
     h.shutdown().await;
