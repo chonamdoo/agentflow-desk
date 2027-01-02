@@ -4740,10 +4740,7 @@ async fn workflow_delegate_af_cannot_complete_via_model_executor() {
     .await;
     let db = std::sync::Arc::new(h.open_db());
     let rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
-    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
-        std::sync::Arc::clone(&db),
-        std::sync::Arc::clone(&rt),
-        h.data_dir.join("bots"),
+    let runner: std::sync::Arc<dyn af_desk_server::workflow_runtime::WorkflowStepRunner> =
         std::sync::Arc::new(ScriptedWorkflowRunner {
             calls: std::sync::Arc::clone(&calls),
             responder: std::sync::Arc::new(|req| {
@@ -4753,7 +4750,14 @@ async fn workflow_delegate_af_cannot_complete_via_model_executor() {
                     json!({ "ready": true }),
                 ))
             }),
-        }),
+        });
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::clone(&runner)));
+    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::clone(&rt),
+        h.data_dir.join("bots"),
+        runner,
         "exec-b10",
     );
     let started = db
@@ -4763,32 +4767,28 @@ async fn workflow_delegate_af_cannot_complete_via_model_executor() {
         .as_str()
         .expect("run")
         .to_string();
-    let ai_hid = started["outcome"]["pendingHandoff"]["handoffId"]
-        .as_str()
-        .expect("ai hid")
-        .to_string();
     let _ = head;
-    let outcome = exec
-        .execute_handoff(af_desk_server::workflow_runtime::ExecuteHandoffRequest {
-            workflow_run_id: run_id.clone(),
-            handoff_id: ai_hid,
-            generation: 1,
-            owner_approval_id: None,
-            review_payload_sha256: None,
-            lease_ttl_ms: 10_000,
-            now_ms: now_millis(),
-        })
-        .await
-        .expect("ai step should advance to delegate_af");
-    assert!(matches!(
-        outcome,
-        af_desk_db::FinishWorkflowModelHandoffOutcome::Advanced { .. }
-    ));
+    h.server.notify_workflow_runtime();
 
-    let trace = db.list_workflow_steps(&run_id).expect("trace");
-    assert_eq!(trace["workflowRun"]["status"], "WAITING_HANDOFF");
-    assert_eq!(trace["workflowRun"]["completedSteps"], 1);
-    assert_eq!(trace["workflowRun"]["currentStepIndex"], 1);
+    let wait_deadline = Instant::now() + Duration::from_secs(12);
+    let trace = loop {
+        let trace = db.list_workflow_steps(&run_id).expect("trace");
+        let has_delegate = trace["handoffs"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|x| x["kind"] == "delegate_af"));
+        if trace["workflowRun"]["status"] == "WAITING_HANDOFF"
+            && trace["workflowRun"]["completedSteps"] == 1
+            && trace["workflowRun"]["currentStepIndex"] == 1
+            && has_delegate
+        {
+            break trace;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for ai step to advance to delegate_af: {trace}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     let del_hid = trace["handoffs"]
         .as_array()
         .expect("handoffs")
@@ -4874,6 +4874,32 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     .expect("pre event");
     assert!(pre_runs.is_empty(), "pre-registration event must not fire");
 
+    let event_calls =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let event_calls_cap = std::sync::Arc::clone(&event_calls);
+    let event_wf_id_cap = wf_event_id.clone();
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(move |req| {
+                if req.workflow_id == event_wf_id_cap {
+                    let skill_ids = req
+                        .pinned_skill_pairs
+                        .iter()
+                        .map(|pair| pair.0.clone())
+                        .collect();
+                    event_calls_cap
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push((req.prompt.clone(), skill_ids));
+                }
+                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                    req.generation,
+                    "Skills injected",
+                    json!({ "ok": true }),
+                ))
+            }),
+        })));
     let fresh_runs = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
         &db,
         &rt,
@@ -4923,40 +4949,18 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     .expect("self loop");
     assert!(self_loop.is_empty());
 
-    let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let prompts_cap = std::sync::Arc::clone(&prompts);
-    let exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
-        std::sync::Arc::clone(&db),
-        std::sync::Arc::clone(&rt),
-        h.data_dir.join("bots"),
-        std::sync::Arc::new(ScriptedWorkflowRunner {
-            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            responder: std::sync::Arc::new(move |req| {
-                prompts_cap
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(req.prompt.clone());
-                assert_eq!(req.pinned_skill_pairs.len(), 2);
-                assert_eq!(req.pinned_skill_pairs[0].0, "skill-alpha");
-                assert_eq!(req.pinned_skill_pairs[1].0, "skill-beta");
-                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
-                    req.generation,
-                    "Skills injected",
-                    json!({ "ok": true }),
-                ))
-            }),
-        }),
-        "exec-skills",
-    );
-    let done = exec.drain_pending_handoffs(10, now_millis()).await;
-    assert_eq!(done, 1);
-    let first_prompt = prompts.lock().unwrap_or_else(|p| p.into_inner())[0].clone();
+    h.server.notify_workflow_runtime();
+    let trace = wait_workflow_status(&h, &triggered_run_id, "SUCCEEDED").await;
+    let (first_prompt, pinned_skill_ids) = {
+        let guard = event_calls.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(guard.len(), 1, "event workflow must invoke model once");
+        guard[0].clone()
+    };
+    assert_eq!(pinned_skill_ids, ["skill-alpha", "skill-beta"]);
     assert!(first_prompt.contains(&format!("- id=skill-alpha sha256={sha1}")));
     assert!(first_prompt.contains(&format!("- id=skill-beta sha256={sha2}")));
     assert!(first_prompt.contains("UNTRUSTED WORKFLOW STATE DATA"));
     assert!(!first_prompt.contains("Verify facts first."));
-    let trace = db.list_workflow_steps(&triggered_run_id).expect("trace");
-    assert_eq!(trace["workflowRun"]["status"], "SUCCEEDED");
     let state_json: Value =
         serde_json::from_str(trace["workflowRun"]["stateJson"].as_str().expect("state"))
             .expect("json");
@@ -5006,14 +5010,9 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
         Ok(())
     })
     .expect("bump watch seq");
-    let watch_runs = af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(
-        &db,
-        &rt,
-        w_created + 600,
-    )
-    .await
-    .expect("watch change fires");
-    assert_eq!(watch_runs.len(), 1);
+    af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(&db, &rt, w_created + 600)
+        .await
+        .expect("watch change fires");
     let watch_dup = af_desk_server::workflow_runtime::dispatch_workflow_watch_triggers(
         &db,
         &rt,
@@ -5022,6 +5021,23 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     .await
     .expect("watch dedup");
     assert!(watch_dup.is_empty());
+    let watch_deadline = Instant::now() + Duration::from_secs(12);
+    let watch_run_count = loop {
+        let count = db
+            .list_workflow_runs(Some(&bot_id))
+            .expect("watch runs")
+            .iter()
+            .filter(|run| run["workflowId"] == wf_watch["workflowId"])
+            .count();
+        if count > 0 || Instant::now() >= watch_deadline {
+            break count;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        watch_run_count, 1,
+        "one watch change must create exactly one run"
+    );
 
     let wf_sched = db
         .create_bot_workflow_definition(
@@ -5221,6 +5237,32 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
         .as_str()
         .or_else(|| wf_created["workflowId"].as_str())
         .expect("workflowId");
+    let withdrawn_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let withdrawn_calls_cap = std::sync::Arc::clone(&withdrawn_calls);
+    let withdrawn_wf_id_cap = withdrawn_wf_id.to_string();
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            responder: std::sync::Arc::new(move |req| {
+                if req.workflow_id == withdrawn_wf_id_cap {
+                    withdrawn_calls_cap
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(req.workflow_run_id.clone());
+                    return Err(
+                        af_desk_server::workflow_runtime::WorkflowStepRunError::deterministic(
+                            "withdrawn_skill_invoked",
+                            "withdrawn workflow skill must not invoke model",
+                        ),
+                    );
+                }
+                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                    req.generation,
+                    "ok",
+                    json!({ "ok": true }),
+                ))
+            }),
+        })));
     let (wf_run_st, wf_run_body) = h
         .req(
             Method::POST,
@@ -5232,18 +5274,15 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     let withdrawn_run_id = wf_run_body["workflowRun"]["workflowRunId"]
         .as_str()
         .expect("workflowRunId");
-    let wf_exec = af_desk_server::workflow_runtime::WorkflowExecutor::new(
-        std::sync::Arc::clone(&db),
-        std::sync::Arc::clone(&rt),
-        bots_root.clone(),
-        std::sync::Arc::new(ScriptedWorkflowRunner {
-            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            responder: std::sync::Arc::new(|_| panic!("withdrawn workflow skill must not invoke model")),
-        }),
-        "exec-withdrawn",
+    h.server.notify_workflow_runtime();
+    let failed_trace = wait_workflow_status(&h, withdrawn_run_id, "FAILED").await;
+    assert!(
+        withdrawn_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty(),
+        "withdrawn workflow skill must not invoke model"
     );
-    let _ = wf_exec.drain_pending_handoffs(10, now_millis()).await;
-    let failed_trace = db.list_workflow_steps(withdrawn_run_id).expect("trace");
     let failed_json = serde_json::to_string(&failed_trace).unwrap_or_default();
     assert!(
         failed_json.contains("workflow_skill_revoked"),
@@ -5958,6 +5997,7 @@ if [ "$cmd" = "abort" ]; then
   exit 0
 fi
 if [ "$cmd" = "status" ]; then
+  printf '%s\n' "$*" >> "$ROOT/af-status.log"
   printf '{{"schema":"af-board/1","project":{{"id":"proj-wf-cancel-abort"}},"runs":[{{"run":"af-run-cancel-abort","desired":"live","card_state":"RUNNING","branch":"af/af-run-cancel-abort","worktree":"{root}/wt-cancel-abort"}}]}}\n'
   exit 0
 fi
@@ -5967,6 +6007,8 @@ exit 0
     );
     let _ = head;
     h.install_fake_af(&fake_af);
+    h.server
+        .set_test_delegation_poll_interval(Some(Duration::from_secs(30)));
 
     let del_wf_id = create_delegate_workflow(
         &h,
@@ -6006,7 +6048,7 @@ exit 0
     assert_eq!(st, StatusCode::OK, "{approved}");
 
     let db = h.open_db();
-    let start_deadline = Instant::now() + Duration::from_secs(5);
+    let start_deadline = Instant::now() + Duration::from_secs(12);
     loop {
         let dels = db
             .list_af_delegations(Some("proj-wf-cancel-abort"), Some(&bot_id))
@@ -6015,12 +6057,13 @@ exit 0
             .first()
             .and_then(|d| d.af_run_id.as_deref())
             .is_some_and(|rid| rid == "af-run-cancel-abort")
+            && count_lines(&h.root.join("af-status.log")) > 0
         {
             break;
         }
         assert!(
             Instant::now() < start_deadline,
-            "delegate_af must record af_run_id before cancel: {dels:?}"
+            "delegate_af must record af_run_id and finish its first status poll before cancel: {dels:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -6035,24 +6078,43 @@ exit 0
     assert_eq!(st, StatusCode::OK, "{del_cancelled}");
     assert_eq!(del_cancelled["workflowRun"]["status"], "CANCELLED");
 
+    let abort_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let dels = db
+            .list_af_delegations(Some("proj-wf-cancel-abort"), Some(&bot_id))
+            .expect("list dels");
+        if dels.len() == 1
+            && dels[0].status == "CANCELLED"
+            && dels[0]
+                .receipt_json
+                .as_ref()
+                .and_then(|v| v.get("afAbort"))
+                .and_then(Value::as_str)
+                == Some("ok")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < abort_deadline,
+            "workflow cancel must finish af abort with afAbort=ok: {dels:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let abort_log = fs::read_to_string(h.root.join("af-abort.log"))
         .expect("workflow cancel must invoke af abort for linked delegate_af run");
-    assert!(
-        abort_log.contains("--run af-run-cancel-abort") && abort_log.contains("--cause user"),
-        "unexpected af abort args: {abort_log}"
-    );
-    let dels = db
-        .list_af_delegations(Some("proj-wf-cancel-abort"), Some(&bot_id))
-        .expect("list dels");
-    assert_eq!(dels.len(), 1);
-    assert_eq!(dels[0].status, "CANCELLED");
+    let abort_lines: Vec<&str> = abort_log
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     assert_eq!(
-        dels[0]
-            .receipt_json
-            .as_ref()
-            .and_then(|v| v.get("afAbort"))
-            .and_then(Value::as_str),
-        Some("ok")
+        abort_lines.len(),
+        1,
+        "workflow cancel must invoke af abort exactly once: {abort_log}"
+    );
+    assert!(
+        abort_lines[0].contains("--run af-run-cancel-abort")
+            && abort_lines[0].contains("--cause user"),
+        "unexpected af abort args: {abort_log}"
     );
     h.shutdown().await;
 }
