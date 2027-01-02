@@ -89,14 +89,20 @@ pub(crate) struct FirstChatProposalSpec {
     pub(crate) prompt_md: String,
     pub(crate) cron: String,
     pub(crate) schedule_mode: &'static str,
+    pub(crate) time_of_day: &'static str,
+    pub(crate) days_of_week: &'static [&'static str],
     pub(crate) when_ko: String,
 }
 
+const WEEKDAY_DAYS: &[&str] = &["mon", "tue", "wed", "thu", "fri"];
+const MONDAY_ONLY: &[&str] = &["mon"];
+
 pub(crate) fn first_chat_proposal_for_template(template_id: &str) -> Option<FirstChatProposalSpec> {
-    let needle = template_id.trim();
-    if needle.is_empty() {
-        return None;
-    }
+    let needle = match template_id.trim() {
+        "" => return None,
+        "codebase-gardener" => "codebase_gardener",
+        other => other,
+    };
     let entry = CATALOG.templates.iter().find(|entry| {
         entry
             .listing
@@ -125,13 +131,33 @@ pub(crate) fn first_chat_proposal_for_template(template_id: &str) -> Option<Firs
         .and_then(Value::as_str)
         .unwrap_or(title_ko)
         .to_string();
+    let (routine_id, cron, days_of_week) = match needle {
+        "codebase_gardener" => (
+            first_chat_trigger
+                .get("routineId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{needle}_follow_up")),
+            "0 9 * * 1".to_string(),
+            MONDAY_ONLY,
+        ),
+        _ => (
+            format!("{needle}_follow_up"),
+            "0 9 * * 1-5".to_string(),
+            WEEKDAY_DAYS,
+        ),
+    };
     Some(FirstChatProposalSpec {
         template_id: needle.to_string(),
-        routine_id: format!("{needle}_follow_up"),
+        routine_id,
         title: format!("{title_ko} 확인 루틴"),
         prompt_md: entry.instructions_md.clone(),
-        cron: "0 9 * * 1-5".to_string(),
+        cron,
         schedule_mode: "weekly",
+        time_of_day: "09:00",
+        days_of_week,
         when_ko,
     })
 }
@@ -156,8 +182,8 @@ pub(crate) fn build_first_chat_proposal_payload(
         "promptMd": spec.prompt_md,
         "cron": spec.cron,
         "scheduleMode": spec.schedule_mode,
-        "timeOfDay": "09:00",
-        "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"],
+        "timeOfDay": spec.time_of_day,
+        "daysOfWeek": spec.days_of_week,
         "summaryKo": spec.when_ko,
         "accepted": accepted,
     }))

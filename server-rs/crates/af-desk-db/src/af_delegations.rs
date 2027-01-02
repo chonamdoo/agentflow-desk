@@ -85,6 +85,15 @@ impl DeskDb {
             .record_af_abort_outcome(delegation_id, outcome, reason)
     }
 
+    pub fn record_af_abort_unknown_without_run_id(
+        &self,
+        delegation_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .record_af_abort_unknown_without_run_id(delegation_id, reason)
+    }
+
     pub fn mark_cancelled_af_delegation_abort_pending(
         &self,
         delegation_id: &str,
@@ -144,6 +153,23 @@ impl DeskDb {
         &self,
     ) -> Result<Vec<AfDelegationRecord>, DbError> {
         self.bots().list_active_af_delegations_for_resume()
+    }
+
+    pub fn bind_cancelled_af_delegation_run_id_for_abort(
+        &self,
+        delegation_id: &str,
+        af_run_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .bind_cancelled_af_delegation_run_id_for_abort(delegation_id, af_run_id, reason)
+    }
+
+    pub fn list_cancelled_workflow_af_delegations_needing_abort(
+        &self,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.bots()
+            .list_cancelled_workflow_af_delegations_needing_abort()
     }
 
     pub fn list_af_delegations_pending_abort(&self) -> Result<Vec<AfDelegationRecord>, DbError> {

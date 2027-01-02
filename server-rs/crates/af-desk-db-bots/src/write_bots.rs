@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 
 use crate::BotsDb;
 use crate::IsProviderDisabledFn;
+use crate::af_delegations::{
+    AF_DELEGATION_STATUS_CANCELLED, AfDelegationRecord, load_af_delegation_by_id,
+    map_af_delegation_row,
+};
 use crate::bot_answer_source::{
     AnswersBeforeWrite, BindingWriteMode, BotAnswerChange, BotBindingSwitch,
     ensure_attached_binding_can_answer_on_conn,
@@ -3071,6 +3075,11 @@ type ExistingMemoryNoteRow = (
     i64,
     Option<i64>,
 );
+
+pub struct CancelWorkflowAbortTarget {
+    pub record: AfDelegationRecord,
+    pub prev_status: String,
+}
 
 impl BotsDb<'_> {
     /// Returns the current emergency-stop flag and its last update timestamp.
@@ -7207,9 +7216,17 @@ impl BotsDb<'_> {
     }
 
     pub fn cancel_workflow_run(&self, run_id: &str) -> Result<Value, DbError> {
+        let (run, _) = self.cancel_workflow_run_with_abort_targets(run_id)?;
+        Ok(run)
+    }
+
+    pub fn cancel_workflow_run_with_abort_targets(
+        &self,
+        run_id: &str,
+    ) -> Result<(Value, Vec<CancelWorkflowAbortTarget>), DbError> {
         let now = now_millis();
         let rid = run_id.to_string();
-        self.with_conn(|conn| {
+        let abort_targets = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let status: Option<String> = tx
                     .query_row(
@@ -7239,6 +7256,114 @@ impl BotsDb<'_> {
                     &rid,
                     crate::bot_restart_continue::BotRestartContinueReason::Stopped,
                 )?;
+                let has_linked_delegations: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_af_delegations WHERE workflow_run_id = ?1)",
+                    [&rid],
+                    |r| r.get(0),
+                )?;
+                let mut abort_targets = Vec::new();
+                let workflow_cancelled = changed == 1 || status.as_deref() == Some("CANCELLED");
+                if has_linked_delegations && workflow_cancelled {
+                    let mut stmt = tx.prepare(
+                        "SELECT d.delegation_id, d.request_id, d.bot_id, d.run_id,
+                                d.step_id, d.repo_id, d.task_sha256,
+                                d.repeat_failed_task_key, d.taint, d.af_run_id,
+                                d.status, d.observed_at, d.run_done_event_sha256,
+                                d.tamper_verdict_sha256, d.receipt_json, d.start_attempted
+                         FROM workflow_af_delegations AS l
+                         JOIN af_delegations AS d
+                           ON d.delegation_id = l.delegation_id
+                         WHERE l.workflow_run_id = ?1
+                           AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
+                         ORDER BY l.created_at ASC, l.delegation_id ASC",
+                    )?;
+                    let active_rows = stmt
+                        .query_map([&rid], |r| {
+                            Ok((map_af_delegation_row(r)?, r.get::<_, i64>(15)? != 0))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    drop(stmt);
+                    for (rec, start_attempted) in active_rows {
+                        let prev_status = rec.status.clone();
+                        let af_run_id = rec
+                            .af_run_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let needs_abort = af_run_id.is_some() || start_attempted;
+                        let mut receipt_obj = rec
+                            .receipt_json
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        receipt_obj.insert("verificationPending".to_string(), Value::Bool(false));
+                        receipt_obj.insert(
+                            "terminalStatus".to_string(),
+                            Value::String("cancelled".to_string()),
+                        );
+                        receipt_obj.insert(
+                            "reason".to_string(),
+                            Value::String("workflow_cancelled".to_string()),
+                        );
+                        if let Some(ref af_rid) = af_run_id {
+                            receipt_obj.insert("afRunId".to_string(), Value::String(af_rid.clone()));
+                        }
+                        if needs_abort {
+                            receipt_obj
+                                .insert("afAbort".to_string(), Value::String("pending".to_string()));
+                            receipt_obj.remove("afAbortReason");
+                        }
+                        let receipt_raw = serde_json::to_string(&Value::Object(receipt_obj))?;
+                        let del_changed = tx.execute(
+                            "UPDATE af_delegations
+                             SET status = ?1,
+                                 observed_at = ?2,
+                                 receipt_json = ?3,
+                                 submit_json = NULL
+                             WHERE delegation_id = ?4
+                               AND status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')",
+                            params![
+                                AF_DELEGATION_STATUS_CANCELLED,
+                                now,
+                                receipt_raw,
+                                rec.delegation_id,
+                            ],
+                        )?;
+                        if del_changed == 1 {
+                            crate::bot_workflows::touch_workflow_af_delegation_updated_at_on_conn(
+                                tx,
+                                &rec.delegation_id,
+                                now,
+                            )?;
+                            let updated = load_af_delegation_by_id(tx, &rec.delegation_id)?;
+                            let mut event_payload = json!({
+                                "delegationId": updated.delegation_id,
+                                "requestId": updated.request_id,
+                                "botId": updated.bot_id,
+                                "repoId": updated.repo_id,
+                                "afRunId": updated.af_run_id,
+                                "status": updated.status,
+                            });
+                            if needs_abort {
+                                event_payload["afAbort"] = Value::String("pending".to_string());
+                            }
+                            append_event_on_conn(
+                                tx,
+                                Some(&updated.repo_id),
+                                "af.delegation.updated",
+                                &event_payload,
+                            )?;
+                            if needs_abort {
+                                abort_targets.push(CancelWorkflowAbortTarget {
+                                    record: updated,
+                                    prev_status,
+                                });
+                            }
+                        }
+                    }
+                }
                 if changed == 1 {
                     append_event_on_conn(
                         tx,
@@ -7247,16 +7372,18 @@ impl BotsDb<'_> {
                         &json!({ "workflowRunId": rid }),
                     )?;
                 }
-                Ok(())
+                Ok(abort_targets)
             })
         })?;
         let runs = self.list_workflow_runs(None)?;
-        runs.into_iter()
+        let run = runs
+            .into_iter()
             .find(|r| r.get("workflowRunId").and_then(Value::as_str) == Some(run_id))
             .ok_or_else(|| DbError::NotFound {
                 code: "workflow_run_not_found",
                 message: format!("Workflow run {run_id} not found"),
-            })
+            })?;
+        Ok((run, abort_targets))
     }
 
     pub fn upsert_bot_watch_cursor(&self, body: &Value) -> Result<Value, DbError> {
@@ -7842,6 +7969,8 @@ impl BotsDb<'_> {
         prompt_md: &str,
         cron: &str,
         schedule_mode: &str,
+        time_of_day: &str,
+        days_of_week: &[&str],
     ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
@@ -7878,8 +8007,8 @@ impl BotsDb<'_> {
             "triggerKind": "cron",
             "cron": cron,
             "scheduleMode": schedule_mode,
-            "timeOfDay": "09:00",
-            "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"]
+            "timeOfDay": time_of_day,
+            "daysOfWeek": days_of_week
         });
         let watermark_json = serde_json::to_string(&json!({ "routineMeta": meta }))?;
         let now = now_millis();

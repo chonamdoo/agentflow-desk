@@ -239,7 +239,28 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
     let (st, list) = req_json(p, "GET", "/api/bots/templates", None).await;
     assert_eq!(st, StatusCode::OK, "{list}");
     assert_eq!(list["categories"].as_array().map(Vec::len), Some(7));
-    assert_eq!(list["templates"].as_array().map(Vec::len), Some(37));
+    let all_templates = list["templates"].as_array().expect("templates array");
+    assert_eq!(all_templates.len(), 37);
+    let mut first_chat_count = 0usize;
+    let mut empty_trigger_count = 0usize;
+    for tpl in all_templates {
+        let triggers = tpl["defaultTriggers"]
+            .as_array()
+            .expect("defaultTriggers array");
+        assert!(
+            triggers.iter().all(|tr| tr["label"] != "off"),
+            "template {} must not expose fake off trigger: {triggers:?}",
+            tpl["templateId"]
+        );
+        if triggers.is_empty() {
+            empty_trigger_count += 1;
+        } else {
+            assert_eq!(triggers[0]["label"], "first_chat", "{tpl}");
+            first_chat_count += 1;
+        }
+    }
+    assert_eq!(first_chat_count, 16);
+    assert_eq!(empty_trigger_count, 21);
     assert_eq!(list["rolePacks"].as_array().map(Vec::len), Some(6));
     for (cat, expected) in [
         ("coding", 8),
@@ -310,7 +331,14 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
         gardener_entries[0]["bundledSkills"][0]["skillId"],
         "codebase-gardener"
     );
-    assert_eq!(gardener_entries[0]["defaultTriggers"][0]["label"], "off");
+    assert_eq!(
+        gardener_entries[0]["defaultTriggers"],
+        json!([{
+            "label": "first_chat",
+            "whenKo": "매주 월요일 오전 9시 (멈춤 상태로 시작)",
+            "routineId": "weekly_project_improvement"
+        }])
+    );
     let (ast, alias_prev) = req_json(
         p,
         "POST",
@@ -337,6 +365,85 @@ async fn g15_catalog_preview_two_step_approval_commit_and_tamper_guards() {
             .iter()
             .any(|pin| { pin["skillId"] == "codebase-gardener" && pin["version"] == "3.0.0" })
     );
+    let (gd_st, gdetail_before) =
+        req_json(p, "GET", &format!("/api/bots/{gardener_id}"), None).await;
+    assert_eq!(gd_st, StatusCode::OK, "{gdetail_before}");
+    assert_eq!(
+        gdetail_before["firstChatProposal"]["templateId"],
+        "codebase_gardener"
+    );
+    assert_eq!(
+        gdetail_before["firstChatProposal"]["routineId"],
+        "weekly_project_improvement"
+    );
+    assert_eq!(gdetail_before["firstChatProposal"]["cron"], "0 9 * * 1");
+    assert_eq!(
+        gdetail_before["firstChatProposal"]["scheduleMode"],
+        "weekly"
+    );
+    assert_eq!(gdetail_before["firstChatProposal"]["timeOfDay"], "09:00");
+    assert_eq!(
+        gdetail_before["firstChatProposal"]["daysOfWeek"],
+        json!(["mon"])
+    );
+    assert_eq!(gdetail_before["firstChatProposal"]["accepted"], false);
+    assert_eq!(gdetail_before["routines"], json!([]));
+
+    let (ga_st, gaccepted) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{gardener_id}/onboarding/first-chat/accept"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(ga_st, StatusCode::CREATED, "{gaccepted}");
+    assert_eq!(gaccepted["accepted"], true);
+    assert_eq!(
+        gaccepted["routineId"],
+        format!("{gardener_id}:weekly_project_improvement")
+    );
+    assert_eq!(gaccepted["paused"], true);
+    assert_eq!(gaccepted["state"], "paused");
+    assert_eq!(gaccepted["cron"], "0 9 * * 1");
+
+    let (gr_st, grepeat) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{gardener_id}/onboarding/first-chat/accept"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(gr_st, StatusCode::OK, "{grepeat}");
+    assert_eq!(grepeat["routineId"], gaccepted["routineId"]);
+    assert_eq!(grepeat["cron"], "0 9 * * 1");
+
+    let (gd2_st, gdetail_after) =
+        req_json(p, "GET", &format!("/api/bots/{gardener_id}"), None).await;
+    assert_eq!(gd2_st, StatusCode::OK, "{gdetail_after}");
+    assert_eq!(gdetail_after["firstChatProposal"]["accepted"], true);
+    let grouts = gdetail_after["routines"].as_array().expect("routines");
+    assert_eq!(grouts.len(), 1);
+    assert_eq!(grouts[0]["state"], "paused");
+    assert_eq!(grouts[0]["cron"], "0 9 * * 1");
+    assert_eq!(grouts[0]["scheduleMode"], "weekly");
+    assert_eq!(grouts[0]["timeOfDay"], "09:00");
+    assert_eq!(grouts[0]["daysOfWeek"], json!(["mon"]));
+
+    let dep_bot = check_builtin_install(p, "dependency_update").await;
+    let dep_id = dep_bot["botId"].as_str().unwrap();
+    let (dd_st, dep_detail) = req_json(p, "GET", &format!("/api/bots/{dep_id}"), None).await;
+    assert_eq!(dd_st, StatusCode::OK, "{dep_detail}");
+    assert!(dep_detail["firstChatProposal"].is_null());
+    assert_eq!(dep_detail["routines"], json!([]));
+    let (da_st, dep_reject) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/{dep_id}/onboarding/first-chat/accept"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(da_st, StatusCode::NOT_FOUND, "{dep_reject}");
+    assert_eq!(dep_reject["error"]["code"], "proposal_not_found");
 
     for spoof_origin in ["codebase_gardener", "codebase-gardener"] {
         let files = json!([
