@@ -3,6 +3,7 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionCheckFirstState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionOutcomeState
@@ -281,6 +282,7 @@ data class ProjectSessionUiState(
     val turnTiming: TurnTiming? = null,
     val worktreeConflicts: ImmutableList<WorktreeConflictNotice> = persistentListOf(),
     val failoverNotice: SessionFailoverNotice? = null,
+    val modelHandoffState: NaraModelHandoffState? = null,
 ) {
     val lastSentMessageIndex: Int
         get() = messages.indexOfLast { it.turnState.isSent }
@@ -1739,7 +1741,19 @@ class ProjectSessionViewModel internal constructor(
             selectedModelBaseProvider = current.session?.provider
             selectedModelBaseModel = current.session?.model
         }
-        mutableState.value = current.copy(selectedModel = selection)
+        mutableState.value = current.copy(
+            selectedModel = selection,
+        )
+    }
+
+    fun cancelModelHandoff() {
+        selectedModelBaseProvider = null
+        selectedModelBaseModel = null
+        mutableState.value = mutableState.value.copy(
+            selectedModel = null,
+            modelHandoffState = null,
+            errorMessage = null,
+        )
     }
 
     fun editInput(text: String) {

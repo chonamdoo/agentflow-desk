@@ -2,6 +2,7 @@ package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
 import java.net.URI
+import java.time.ZoneId
 import java.util.Locale
 
 enum class SessionFlowStepState {
@@ -205,12 +206,98 @@ data class SessionDiffSummary(
 }
 
 @Immutable
+data class SessionScheduleDraftQuestion(
+    val field: String = "schedule",
+    val reason: String,
+)
+
+@Immutable
+data class SessionScheduleDraft(
+    val id: String,
+    val revision: String,
+    val state: String = "ready",
+    val title: String,
+    val promptMd: String = "",
+    val cadenceSummary: String = "",
+    val timezone: String = "",
+    val nextRunsMs: List<Long> = emptyList(),
+    val autonomy: String = "",
+    val questions: List<SessionScheduleDraftQuestion> = emptyList(),
+) {
+    val isReady: Boolean
+        get() = state == "ready" &&
+            revision.isNotBlank() &&
+            autonomy.isNotBlank() &&
+            SessionOverviewFormatter.isValidTimezone(timezone) &&
+            nextRunsMs.size == 3 &&
+            nextRunsMs.all { it > 0L }
+}
+
+@Immutable
+data class SessionScheduleMutationResult(
+    val snapshot: SessionSchedulesSnapshot? = null,
+    val noticeTitle: String? = null,
+    val noticeMessage: String? = null,
+    val isErrorNotice: Boolean = false,
+    val reloadFailed: Boolean = false,
+    val reloadErrorMessage: String? = null,
+)
+
+class SessionScheduleConflictException(
+    val errorCode: String,
+    val refreshedSnapshot: SessionSchedulesSnapshot?,
+    message: String,
+) : IllegalStateException(message)
+
+@Immutable
+data class SessionScheduleItem(
+    val id: String,
+    val revision: String,
+    val state: String = "active",
+    val pauseReason: String? = null,
+    val title: String,
+    val promptMd: String = "",
+    val cadenceSummary: String = "",
+    val timezone: String = "",
+    val autonomy: String = "",
+    val nextRunsMs: List<Long> = emptyList(),
+    val allowedActions: Set<String> = emptySet(),
+) {
+    val isActive: Boolean
+        get() = state == "active"
+
+    val isPaused: Boolean
+        get() = state == "paused"
+}
+
+@Immutable
+data class SessionSchedulesSnapshot(
+    val revision: String = "",
+    val automationsEnabled: Boolean = true,
+    val canManage: Boolean = false,
+    val accessReason: String? = null,
+    val drafts: List<SessionScheduleDraft> = emptyList(),
+    val schedules: List<SessionScheduleItem> = emptyList(),
+) {
+    val activeCount: Int
+        get() = schedules.count { it.isActive }
+
+    val openDraftCount: Int
+        get() = drafts.count { it.state == "ready" || it.state == "needs_input" }
+
+    val totalCount: Int
+        get() = drafts.size + schedules.size
+}
+
+@Immutable
 data class SessionOverviewData(
     val sessionId: String = "",
     val flow: SessionFlowSnapshot = SessionFlowSnapshot(),
     val artifacts: List<SessionArtifactSummary> = emptyList(),
     val github: SessionGithubLinks = SessionGithubLinks(),
     val diff: SessionDiffSummary? = null,
+    val schedules: SessionSchedulesSnapshot = SessionSchedulesSnapshot(),
+    val schedulesLoadError: String? = null,
     val artifactsRefreshFailed: Boolean = false,
 )
 
@@ -291,7 +378,86 @@ object SessionOverviewFormatter {
     }
 
     fun formatDiffRowLabel(diff: SessionDiffSummary?): String? =
-        formatDiffSummary(diff)?.let { "Diff $it" }
+        formatDiffSummary(diff)?.let { "변경 파일 $it" }
+
+    fun formatSchedulesSummary(snapshot: SessionSchedulesSnapshot): String {
+        val active = snapshot.activeCount
+        val drafts = snapshot.openDraftCount
+        val paused = snapshot.schedules.count { it.isPaused }
+        return when {
+            active > 0 && drafts > 0 -> "${active}개 활성 · 초안 $drafts"
+            active > 0 -> "${active}개 활성"
+            drafts > 0 -> "초안 $drafts"
+            paused > 0 -> "${paused}개 일시정지"
+            else -> "없음"
+        }
+    }
+
+    fun isValidTimezone(raw: String): Boolean {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return false
+        return runCatching {
+            ZoneId.of(clean)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun formatScheduleAutonomy(raw: String): String? {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return null
+        val label = autonomyLabelKo(clean) ?: "확인 안 된 권한"
+        return "$label ($clean)"
+    }
+
+    fun formatScheduleQuestionReason(reason: String): String = when (reason.trim().lowercase(Locale.ROOT)) {
+        "missing_cycle" -> "반복 주기를 알려 주세요. (예: 매일, 평일, 매주 월요일, 30분마다)"
+        "missing_time" -> "실행할 시각을 알려 주세요. (예: 오전 9시, 14:30)"
+        "missing_weekday" -> "반복할 요일을 알려 주세요. (예: 매주 월·수·금)"
+        "missing_day" -> "반복할 날짜를 알려 주세요. (예: 매월 15일)"
+        "one_time" -> "한 번만 실행하는 요청은 예약할 수 없어요. 반복 주기를 알려 주세요."
+        "unsupported_cycle" -> "지원하지 않는 반복 형식이에요. 매일·평일·매주·매월·간격 형식으로 다시 알려 주세요."
+        else -> "언제 반복할지 대화에서 다시 알려 주세요."
+    }
+
+    fun formatScheduleRunRejectionReason(reason: String?): String {
+        val clean = reason?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (clean.isEmpty()) return "지금은 예약을 실행할 수 없어 건너뛰었어요."
+        return when (clean) {
+            "turn_running" -> "이미 답변을 만드는 중이라 지금 실행하지 않았어요. 답변이 끝난 뒤 다시 시도해 주세요."
+            "automations_paused" -> "전체 자동화가 일시중지 상태라 지금 실행하지 않았어요."
+            "limit_resume_waiting" -> "사용 한도 자동 이어 하기가 대기 중이라 지금 실행하지 않았어요."
+            "waiting_for_user" -> "사용자 응답이나 승인을 기다리는 중이라 지금 실행하지 않았어요."
+            "messages_waiting" -> "먼저 보낼 대기 메시지가 있어 지금 실행하지 않았어요."
+            "workspace_busy" -> "같은 작업 폴더에서 다른 작업이 실행 중이라 지금 실행하지 않았어요."
+            "missed" -> "예정된 실행 시각이 지나 건너뛰었어요."
+            "session_archived" -> "보관된 대화라 지금 실행할 수 없어요."
+            "project_archived" -> "보관된 프로젝트라 지금 실행할 수 없어요."
+            "host_restored" -> "백업 복원 뒤 멈춘 예약이에요. 다시 켠 뒤 실행해 주세요."
+            "schedule_session_not_allowed",
+            "pm_conversation",
+            "work_conversation",
+            "automated_conversation",
+            "read_only_conversation",
+            -> "이 대화에서는 예약을 실행할 수 없어요."
+            "unavailable" -> "설정을 확인하지 못해 지금 실행하지 않았어요. 잠시 후 다시 시도해 주세요."
+            "user" -> "일시정지된 예약이에요. 다시 켠 뒤 실행해 주세요."
+            else -> knownServerErrorMessageKo(clean) ?: "지금 실행할 수 없어요 ($clean)."
+        }
+    }
+
+    private val koreanCharRegex = Regex("[가-힣]")
+
+    fun sanitizeScheduleErrorMessage(raw: String?, fallback: String): String {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return fallback
+        if (text.contains("http://", ignoreCase = true) ||
+            text.contains("https://", ignoreCase = true) ||
+            !koreanCharRegex.containsMatchIn(text)
+        ) {
+            return fallback
+        }
+        return text
+    }
 
     fun formatArtifactsCount(artifacts: List<SessionArtifactSummary>): String? {
         if (artifacts.isEmpty()) return null

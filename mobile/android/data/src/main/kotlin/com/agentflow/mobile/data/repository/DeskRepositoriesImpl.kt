@@ -644,6 +644,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     everydaySessions = SessionDerivedActionMapper.mapEverydaySessions(snapBody.sessions, snapBody.af),
                     projectlessSessions = DeskMappers.mapProjectlessSessions(snapBody.sessions, snapBody.af),
                     pmWorkTasksAvailable = PmWorkTasksMapper.isAvailable(snapBody.capabilities),
+                    sessionSchedulesAvailable = com.agentflow.mobile.data.mapper.SessionOverviewMapper.isSessionSchedulesAvailable(snapBody.capabilities),
                 ),
             )
         } catch (ce: CancellationException) {
