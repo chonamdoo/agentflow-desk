@@ -258,8 +258,16 @@ for line in sys.stdin:
 
 const FAKE_AF: &str = r#"#!/bin/sh
 set -eu
-root="$(cd "$(dirname "$0")" && pwd)"
+root="${0%/*}"
+if [ "$1" = scope ] && [ "$2" = exec ]; then
+  while [ "$1" != -- ]; do shift; done
+  shift
+  case "$1" in "$root"/bin/*) exec "$@" ;; *) exit 2 ;; esac
+fi
 printf '%s human=%s\n' "$*" "${AF_HUMAN_SURFACE-unset}" >> "$root/af.log"
+if [ -f "$root/hold-$1" ] && mv "$root/hold-$1" "$root/logs/ready-$1" 2>/dev/null; then
+  while [ -d "$root/logs" ] && [ ! -f "$root/logs/go-$1" ]; do sleep 0.02; done
+fi
 case "${1:-}" in
   host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
   state-root) printf '{"resolved":"%s/state-root","source":"env"}\n' "$root" ;;
@@ -4392,6 +4400,144 @@ fn a_run_and_a_draft() -> Value {
         ),
         slice("copy", "codex", json!({ "completion": "human_approval" })),
     ])
+}
+
+async fn running_check(label: &str) -> (Fx, Desk, Value) {
+    let fx = Fx::start(label).await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.run_plan(&desk, a_run_and_a_draft()).await;
+    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&started, "app");
+    fx.board(
+        &desk,
+        app["id"].as_str().unwrap(),
+        "run-1",
+        json!({ "card_state": "WORKING" }),
+    );
+    (fx, desk, app)
+}
+
+#[tokio::test]
+async fn pause_read_precedes_resume_and_foreign_ids_never_wait() {
+    let (fx, desk, app) = running_check("pause-read").await;
+    let other = fx.project("other").await;
+    let lock = fx
+        .server
+        .as_ref()
+        .unwrap()
+        .state()
+        .batch3_state
+        .work_tasks()
+        .pause_lock(app["id"].as_str().unwrap());
+    let pause = desk.action(&app, "pause");
+    let resume = desk.action(&app, "resume");
+    fs::write(fx.root.join("hold-status"), "1").unwrap();
+    let during_read = async {
+        fx.held("status").await;
+        let queued = Arc::strong_count(&lock);
+        let release = async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while Arc::strong_count(&lock) <= queued {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("resume queued while reading status");
+            for action in ["resume", "pause"] {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fx.refused(
+                        Method::POST,
+                        &other.action(&app, action),
+                        None,
+                        (StatusCode::NOT_FOUND, "work_task_not_found"),
+                    ),
+                )
+                .await
+                .expect("foreign task waited for the lock");
+            }
+            fx.release("status");
+        };
+        let (response, ()) = tokio::join!(fx.call(Method::POST, &resume, None), release);
+        response
+    };
+    let (paused, resumed) = tokio::join!(fx.call(Method::POST, &pause, None), during_read);
+    assert_eq!(paused.0, StatusCode::OK, "{paused:?}");
+    assert_eq!(resumed.0, StatusCode::OK, "{resumed:?}");
+    assert_eq!(resumed.1["task"]["status"], "running", "{resumed:?}");
+    assert_eq!(fx.af_calls("resume").len(), 1);
+}
+
+#[tokio::test]
+async fn resume_rechecks_archive_and_survives_client_disconnect() {
+    let (mut fx, desk, app) = running_check("resume-disconnect").await;
+    let pause = desk.action(&app, "pause");
+    let resume = desk.action(&app, "resume");
+    let archive = format!("/api/sessions/{}/archive", desk.pm);
+    fx.ok(Method::POST, &pause, None).await;
+    fx.restart_as_process().await;
+    let mut request = format!("ws://127.0.0.1:{}/ws", fx.port())
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    fs::write(fx.root.join("hold-resume"), "1").unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", fx.port())).await.unwrap();
+    stream.write_all(format!("POST {resume} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: 0\r\n\r\n", fx.port()).as_bytes()).await.unwrap();
+    fx.held("resume").await;
+    drop(stream);
+    fx.release("resume");
+    let live = fx.until_status(&desk, &[("app", "running", None)]).await;
+    assert_eq!(task(&live, "app")["canResume"], false);
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg
+                && let Ok(frame) = serde_json::from_str::<Value>(&text)
+                && frame["type"] == "work_tasks"
+                && frame["sessionId"] == desk.pm
+                && frame["revision"] == live["revision"]
+            {
+                return;
+            }
+        }
+        panic!("socket closed before resume notification");
+    })
+    .await
+    .expect("resume revision on websocket");
+    fx.ok(Method::POST, &pause, None).await;
+    for file in ["logs/go-resume", "logs/ready-resume"] {
+        fs::remove_file(fx.root.join(file)).unwrap();
+    }
+    fs::write(fx.root.join("hold-resume"), "1").unwrap();
+    let put_away = async {
+        fx.held("resume").await;
+        fx.ok(Method::POST, &archive, None).await;
+        fx.release("resume");
+    };
+    let (response, ()) = tokio::join!(fx.call(Method::POST, &resume, None), put_away);
+    assert_eq!(response.0, StatusCode::CONFLICT, "{response:?}");
+    assert_eq!(response.1["error"]["code"], "work_task_not_resumable");
+    let log = fs::read_to_string(fx.root.join("af.log")).unwrap();
+    let after_resume = log.rsplit_once("resume ").unwrap().1;
+    assert!(
+        after_resume.lines().any(|line| line.starts_with("pause ")),
+        "{log}"
+    );
+    let paused = task(&fx.tasks(&desk).await, "app");
+    assert_eq!(paused["status"], "paused", "{paused}");
+    assert_eq!(paused["canResume"], false, "{paused}");
+    fx.refused(
+        Method::POST,
+        &resume,
+        None,
+        (StatusCode::CONFLICT, "work_task_not_resumable"),
+    )
+    .await;
+    assert_eq!(fx.af_calls("resume").len(), 2);
 }
 
 #[tokio::test]
@@ -8957,6 +9103,21 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
     .expect("withdraw dependent slice");
     db.start_pm_work_session("s-msg", &[], "첫 메시지")
         .expect("start msg task");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_slices SET failure_seen = 'previous' WHERE slice_id = 's-msg'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed previously seen failure");
+    db.resume_pm_work_task("s-msg")
+        .expect("resume before archive");
+    let resumed = db
+        .get_pm_work_task("s-msg")
+        .expect("get s-msg")
+        .expect("s-msg");
+    assert!(resumed.failure_seen.is_none(), "{resumed:?}");
     db.fail_pm_work_message("s-msg").expect("fail msg task");
     db.start_pm_work_session("s-old", &[], "구시도 메시지")
         .expect("start old task");
@@ -9144,17 +9305,14 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
         .await;
     assert_eq!(status, StatusCode::OK, "{dm}");
     assert_eq!(dm["updated"], 1, "{dm}");
-    db.resume_pm_work_task("s-msg").expect("resume msg task");
-    let resumed_msg = db
+    db.resume_pm_work_task("s-msg")
+        .expect_err("parent still archived");
+    let stopped = db
         .get_pm_work_task("s-msg")
         .expect("get s-msg")
         .expect("s-msg");
-    assert!(resumed_msg.failure_seen.is_none(), "{resumed_msg:?}");
-    db.fail_pm_work_message("s-msg").expect("fail msg again");
-    assert!(
-        run_failed_ids(&fx.ok(Method::GET, "/api/inbox", None).await).contains(&msg_id),
-        "same start_failed after resume must reappear"
-    );
+    assert!(stopped.failure_seen.is_some(), "{stopped:?}");
+    assert!(!run_failed_ids(&fx.ok(Method::GET, "/api/inbox", None).await).contains(&msg_id));
 
     db.archive_project(&desk.project_id)
         .expect("archive project");

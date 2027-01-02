@@ -94,6 +94,7 @@ fn request(request_type: WorkRequestType, phase: WorkRequestPhase) -> WorkReques
 
 fn snapshot(tasks: Vec<PmWorkTask>) -> WorkSnapshot {
     WorkSnapshot {
+        parent_archived: false,
         session_id: "pm".to_string(),
         project_id: "project".to_string(),
         tasks,

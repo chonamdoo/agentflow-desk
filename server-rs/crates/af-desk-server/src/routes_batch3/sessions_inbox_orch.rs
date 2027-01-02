@@ -5299,6 +5299,7 @@ pub async fn handle(
                             Vec::new()
                         };
                         let (session, seq) = db.set_session_archived(&sid_c, archive)?;
+                        drop(stopped);
                         Ok((session, seq, had_open_turn, non_held_ids))
                     })
                     .await;

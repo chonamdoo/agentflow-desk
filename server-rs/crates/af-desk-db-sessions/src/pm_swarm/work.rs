@@ -1524,6 +1524,22 @@ fn finish_send_on_conn(
     }
 }
 
+fn require_manual_resume(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbError> {
+    let task = require_resumable(conn, task_id)?;
+    let open: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND archived_at IS NULL AND status <> 'archived' AND deleted_at IS NULL)",
+        [&task.parent_session_id],
+        |row| row.get(0),
+    )?;
+    if !open {
+        return Err(conflict(
+            "work_task_not_resumable",
+            "The parent conversation is archived or unavailable",
+        ));
+    }
+    Ok(task)
+}
+
 fn require_resumable(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbError> {
     let task = require_work_task(conn, task_id)?;
     ensure_unfinished(&task)?;
@@ -2342,6 +2358,19 @@ impl SessionsDb<'_> {
             )?;
             write_plan_columns(conn, input.parent_session_id, input.tasks)?;
             Ok(revised)
+        })
+    }
+
+    pub fn pm_work_task_ids(
+        &self,
+        parent: &str,
+        task_id: Option<&str>,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT slice_id FROM pm_swarm_slices WHERE parent_session_id = ?1 AND (?2 IS NULL OR slice_id = ?2)",
+            )?;
+            Ok(stmt.query_map(params![parent, task_id], |row| row.get(0))?.collect::<Result<_, _>>()?)
         })
     }
 
@@ -3174,13 +3203,17 @@ impl SessionsDb<'_> {
         })
     }
 
-    pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {
+    pub fn check_pm_work_task_delivery(&self, task_id: &str) -> Result<(), DbError> {
         self.with_conn(|conn| require_resumable(conn, task_id).map(|_| ()))
+    }
+
+    pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| require_manual_resume(conn, task_id).map(|_| ()))
     }
 
     pub fn resume_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
         self.with_write_tx(|conn| {
-            let task = require_resumable(conn, task_id)?;
+            let task = require_manual_resume(conn, task_id)?;
             let is_renewed = renew_spent_team_of_task(conn, &task)?;
             if let Some(session_id) = task.session_id.as_deref()
                 && !task.has_active_turn()
