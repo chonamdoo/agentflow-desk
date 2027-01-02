@@ -183,6 +183,7 @@ fun resolveWorkTaskActionDisabledReason(
     isPastAttempt -> "지난 시도는 읽기 전용입니다."
     estopActive -> "전체 정지 중에는 처리할 수 없습니다."
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING -> "호스트 점검 중에는 처리할 수 없습니다."
+    hostMode == HostMode.UNKNOWN -> "호스트 상태를 확인할 수 없어 처리할 수 없습니다."
     offline -> "오프라인 상태에서는 처리할 수 없습니다."
     isTaskArchived -> "보관된 대화라 처리할 수 없습니다."
     !writable -> "보기만 권한에서는 처리할 수 없습니다."

@@ -543,6 +543,7 @@ data class InboxItemDto(
     val sessionId: String? = null,
     val requestId: String? = null,
     val createdAt: String? = null,
+    val securityWarning: String? = null,
 )
 
 @Serializable
@@ -829,9 +830,17 @@ data class SnapshotRunnerDto(
 )
 
 @Serializable
+data class OmittedModelReasonDto(
+    val reason: String = "",
+    val count: Int = 0,
+    val samples: List<String>? = null,
+)
+
+@Serializable
 data class RunnerProviderDto(
     val id: String = "",
     val capabilities: RunnerCapabilitiesDto? = null,
+    val displayName: String? = null,
 )
 
 @Serializable
@@ -839,6 +848,17 @@ data class RunnerCapabilitiesDto(
     val compact: Boolean? = null,
     val liveTodoStream: Boolean? = null,
     val liveSubagentStream: Boolean? = null,
+    val discoveryStatus: String? = null,
+    val discoveryError: String? = null,
+    val discoveryFailureKind: String? = null,
+    val omittedModelCount: Int? = null,
+    val omittedModelReasons: List<OmittedModelReasonDto>? = null,
+    val fetchedAt: String? = null,
+)
+
+@Serializable
+data class ProviderModelsResponseDto(
+    val providers: List<RunnerProviderDto> = emptyList(),
 )
 
 @Serializable
@@ -2164,6 +2184,7 @@ data class WorkflowRunDto(
     val workflowId: String = "",
     val definitionVersion: Int = 1,
     val definitionSha256: String = "",
+    val behaviorSha256: String? = null,
     val botId: String = "",
     val status: String = "PENDING",
     val stepCount: Int = 1,
@@ -2171,6 +2192,7 @@ data class WorkflowRunDto(
     val currentStepIndex: Int = 0,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val runNumber: Int? = null,
     val delegation: WorkflowDelegationProgressDto? = null,
     val verifiedStepIndexes: List<Int>? = null,
 )
@@ -2185,6 +2207,7 @@ data class WorkflowDefinitionDto(
     val workflowId: String,
     val botId: String = "",
     val version: Int = 1,
+    val behaviorSha256: String? = null,
     val name: String = "",
     val description: String = "",
     val enabled: Boolean = false,
@@ -2211,9 +2234,53 @@ data class WorkflowHandoffDto(
 )
 
 @Serializable
+data class WorkflowRunSnapshotNodeDto(
+    val nodeId: String = "",
+    val stepIndex: Int = 0,
+    val stepName: String = "",
+    val kind: String = "",
+    val outputKey: String? = null,
+    val branchCount: Int = 0,
+    val displayState: String? = null,
+    val thenNextIndex: Int? = null,
+    val elseNextIndex: Int? = null,
+)
+
+@Serializable
+data class WorkflowRunSnapshotDto(
+    val version: Int = 1,
+    val definitionSha256: String = "",
+    val behaviorSha256: String = "",
+    val nodes: List<WorkflowRunSnapshotNodeDto> = emptyList(),
+)
+
+@Serializable
+data class WorkflowStepExecutionDto(
+    val workflowRunId: String? = null,
+    val stepIndex: Int = 0,
+    val nodeId: String? = null,
+    val attempt: Int = 1,
+    val stepName: String? = null,
+    val kind: String = "",
+    val status: String = "",
+    val displayState: String? = null,
+    val outputKey: String? = null,
+    val inputSummary: String? = null,
+    val outputSummary: String? = null,
+    val reasonCode: String? = null,
+    val branchCount: Int? = null,
+    val llmCalls: Int = 0,
+    val outputJson: String = "",
+    val startedAt: Long = 0L,
+    val endedAt: Long = 0L,
+)
+
+@Serializable
 data class WorkflowRunStepsResponseDto(
     val workflowRun: WorkflowRunDto? = null,
     val handoffs: List<WorkflowHandoffDto> = emptyList(),
+    val steps: List<WorkflowStepExecutionDto> = emptyList(),
+    val snapshot: WorkflowRunSnapshotDto? = null,
 )
 
 @Serializable

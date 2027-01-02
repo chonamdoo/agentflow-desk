@@ -542,7 +542,9 @@ fun BriefingScreen(
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
         val directoryTarget = when {
             !writable || !targetAvailable || estopActive ||
-                hostStatus?.mode == HostMode.QUARANTINE || hostStatus?.mode == HostMode.ADOPTING -> null
+                hostStatus?.mode == HostMode.QUARANTINE ||
+                hostStatus?.mode == HostMode.ADOPTING ||
+                hostStatus?.mode == HostMode.UNKNOWN -> null
             state.selectedProjectId != null -> selectedProject?.projectId
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }

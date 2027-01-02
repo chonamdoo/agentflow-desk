@@ -2406,6 +2406,26 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
+    suspend fun loadWorkflowRunSteps(runId: String): Result<com.agentflow.mobile.core.model.WorkflowRunStepsDetail> {
+        val result = botOperations.loadWorkflowRunSteps(runId)
+        result.onSuccess { detail ->
+            val updated = detail.workflowRun ?: mutableState.value.workflows
+                .firstOrNull { it.workflowRunId == runId }
+                ?.copy(
+                    snapshot = detail.snapshot,
+                    steps = detail.steps,
+                    pendingHandoff = detail.handoffs.firstOrNull { it.isPending },
+                )
+            if (updated != null) {
+                mutableState.value = BotLiveReducer.reduce(
+                    mutableState.value,
+                    BotLiveUiIntent.WorkflowStepsLoaded(updated),
+                ).state
+            }
+        }
+        return result
+    }
+
     fun deleteBot(botId: String) {
         if (mutableState.value.isDeletingBot) return
         val connGeneration = connectionGeneration

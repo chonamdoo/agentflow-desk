@@ -107,8 +107,7 @@ fun ApprovalPanel(
     } else {
         !isReadOnly &&
             !estopActive &&
-            hostMode != HostMode.QUARANTINE &&
-            hostMode != HostMode.ADOPTING
+            !hostMode.isRestricted
     }
     val canAct = !isTerminal && scopeAllowsAction
     val canCheck = MobileScope.isMobileOwner(scope)

@@ -397,6 +397,8 @@ data class SessionToolApprovalDto(
     val expiresAt: String? = null,
     val decidedAt: String? = null,
     val consumedAt: String? = null,
+    val securityWarning: String? = null,
+    val toolKind: String? = null,
 )
 
 @Serializable

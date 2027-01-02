@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.SchedulePreviewFailureKind
 import com.agentflow.mobile.core.model.SchedulePreviewRequest
 import com.agentflow.mobile.core.model.SchedulePreviewResult
 import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WorkflowRunStepsDetail
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
@@ -147,9 +148,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
                 if (status.requiresOwnerAction) {
                     async {
                         val stepsRes = runSuspendCatching { api.getWorkflowRunSteps(runDto.workflowRunId) }.getOrNull()
-                        stepsRes?.body()?.handoffs
-                            ?.map(DeskMappers::mapWorkflowHandoff)
-                            ?.firstOrNull { it.isPending }
+                        stepsRes?.body()?.let { DeskMappers.mapWorkflowRunSteps(it) }
                     }
                 } else {
                     null
@@ -158,10 +157,13 @@ class BotOperationsRepositoryImpl @Inject constructor(
             val namesByWorkflowId = defsDeferred.await()?.body()?.workflows.orEmpty()
                 .associate { it.workflowId to it.name.ifBlank { it.workflowId } }
             val runs = rawRuns.mapIndexed { index, runDto ->
+                val detail = runStepsDeferreds[index]?.await()
                 DeskMappers.mapWorkflowRun(
                     dto = runDto,
                     namesByWorkflowId = namesByWorkflowId,
-                    pendingHandoff = runStepsDeferreds[index]?.await(),
+                    pendingHandoff = detail?.handoffs?.firstOrNull { it.isPending },
+                    snapshot = detail?.snapshot,
+                    steps = detail?.steps ?: kotlinx.collections.immutable.persistentListOf(),
                 )
             }.toImmutableList()
 
@@ -251,6 +253,25 @@ class BotOperationsRepositoryImpl @Inject constructor(
             )
         }
         DeskMappers.mapWorkflowRun(workflowRunDto)
+    }
+
+    override suspend fun loadWorkflowRunSteps(runId: String): Result<WorkflowRunStepsDetail> = runSuspendCatching {
+        hostRepository.requireConnectedHost()
+        val cleanRunId = runId.trim()
+        if (cleanRunId.isEmpty() || cleanRunId.contains('/') || cleanRunId.contains('\\')) {
+            throw IllegalArgumentException("워크플로 실행을 확인할 수 없습니다.")
+        }
+        val response = api.getWorkflowRunSteps(cleanRunId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                err?.message?.takeIf { it.isNotBlank() }
+                    ?: "워크플로 실행 단계를 불러오지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        DeskMappers.mapWorkflowRunSteps(body)
     }
 
     override suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>> =

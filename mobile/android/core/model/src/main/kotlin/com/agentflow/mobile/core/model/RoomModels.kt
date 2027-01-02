@@ -453,6 +453,9 @@ sealed interface DeskRealtimeEvent {
     data class SessionToolApprovalsChanged(
         val sessionId: String,
         override val timestampEpochMs: Long,
+        val approvalId: String? = null,
+        val eventType: String? = null,
+        val securityWarning: String? = null,
     ) : DeskRealtimeEvent
 
     @Immutable
@@ -755,6 +758,8 @@ sealed interface DeskRealtimeEvent {
         val eventType: String,
         val status: String? = null,
         override val timestampEpochMs: Long,
+        val approvalId: String? = null,
+        val securityWarning: String? = null,
     ) : DeskRealtimeEvent
 
     @Immutable

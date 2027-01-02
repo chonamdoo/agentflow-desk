@@ -18,6 +18,7 @@ data class BoardCard(
     val sessionId: String? = null,
     val avatarSeed: String = id,
     val parallelReview: ParallelReviewProgress? = null,
+    val securityWarning: String? = null,
 )
 
 enum class BoardFilter(val labelKo: String) {
@@ -301,6 +302,7 @@ data class NotificationEntry(
     val rawKind: String = kindTag,
     val projectId: String? = null,
     val requestId: String? = null,
+    val securityWarning: String? = null,
 ) {
     val isWorkTaskRequest: Boolean
         get() = id.startsWith(WORK_TASK_REQUEST_PREFIX) ||

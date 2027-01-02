@@ -394,6 +394,7 @@ class UpdatesRepositoryImpl @Inject constructor(
 ) : UpdatesRepository {
 
     private val lastProviders = ConcurrentHashMap<String, ProviderDirectory>()
+    private val lastHostModes = ConcurrentHashMap<String, String>()
 
     override suspend fun loadOverview(refresh: Boolean): Result<HostUpdatesOverview> = executeGuarded { host ->
         val scope = host.scope
@@ -438,6 +439,11 @@ class UpdatesRepositoryImpl @Inject constructor(
                     snapshotSucceeded = true
                     providers = mapProviderDirectory(body.providers).also { lastProviders[host.id] = it }
                     hostMode = body.hostMode?.trim()?.takeIf { it.isNotEmpty() }
+                    if (hostMode != null) {
+                        lastHostModes[host.id] = hostMode
+                    } else {
+                        lastHostModes.remove(host.id)
+                    }
                     appSelfUpdateCap = UpdatesMapper.parseCapability(
                         body.capabilities,
                         UpdatesMapper.CAPABILITY_APP_SELF_UPDATE,
@@ -525,6 +531,7 @@ class UpdatesRepositoryImpl @Inject constructor(
 
         var setupCheckedAt: String? = null
         var setupReady: Boolean? = null
+        var setupCompleted: Boolean? = null
         var setupError: String? = null
         var setupSucceeded = false
         val setupByProvider = mutableMapOf<ProviderId, SetupCheckDto>()
@@ -539,6 +546,7 @@ class UpdatesRepositoryImpl @Inject constructor(
                     setupSucceeded = true
                     setupCheckedAt = body.checkedAt.trim().takeIf { it.isNotEmpty() }
                     setupReady = body.ready
+                    setupCompleted = body.setupCompleted
                     body.checks.forEach { check ->
                         val provider = knownProviders.firstOrNull { it == providers.idOf(check.id) }
                         if (provider != null) {
@@ -669,6 +677,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             serverRuntimeBlockReason = serverUpdate?.remoteInstallBlockedReason,
             setupCheckedAt = setupCheckedAt,
             setupReady = setupReady,
+            setupCompleted = setupCompleted,
             providerCliTools = providerTools,
             systemCliTools = systemTools.toImmutableList(),
             setupWarnings = setupWarnings.toImmutableList(),
@@ -695,6 +704,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             dto = body,
             scope = host.scope,
             appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+            hostMode = lastHostModes[host.id],
         )
     }
 
@@ -706,6 +716,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             dto = body,
             scope = host.scope,
             appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+            hostMode = lastHostModes[host.id],
         )
     }
 
@@ -717,6 +728,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             dto = body,
             scope = host.scope,
             appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+            hostMode = lastHostModes[host.id],
         )
     }
 

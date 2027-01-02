@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.SecretRequestStatus
+import com.agentflow.mobile.core.model.SecurityWarningText
 import com.agentflow.mobile.core.model.SessionContextHandoffParser
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
@@ -343,7 +344,13 @@ object DeskRealtimeEventParser {
 
             "session.tool_approval.requested", "session.tool_approval.resolved" ->
                 (payload.optionalString("sessionId") ?: envelopeSessionId)?.let {
-                    DeskRealtimeEvent.SessionToolApprovalsChanged(it, timestampMs)
+                    DeskRealtimeEvent.SessionToolApprovalsChanged(
+                        sessionId = it,
+                        timestampEpochMs = timestampMs,
+                        approvalId = payload.optionalString("approvalId"),
+                        eventType = type,
+                        securityWarning = SecurityWarningText.normalizePlainText(payload.optionalString("securityWarning")),
+                    )
                 }
 
             "session.secret_request.updated" -> {
@@ -645,6 +652,8 @@ object DeskRealtimeEventParser {
                     eventType = type,
                     status = sessionObj?.optionalString("status") ?: payload.optionalString("status"),
                     timestampEpochMs = timestampMs,
+                    approvalId = payload.optionalString("approvalId"),
+                    securityWarning = SecurityWarningText.normalizePlainText(payload.optionalString("securityWarning")),
                 )
             }
 

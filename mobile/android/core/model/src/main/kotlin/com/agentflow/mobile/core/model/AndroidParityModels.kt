@@ -430,6 +430,8 @@ data class SessionToolApproval(
     val expiresAt: String,
     val decidedAt: String?,
     val consumedAt: String?,
+    val securityWarning: String? = null,
+    val toolKind: String? = null,
 )
 
 enum class ReviewFloorValue(val wire: String, val labelKo: String) {
@@ -531,7 +533,8 @@ object ParityPermissionPolicy {
             approval.riskLevel.isMobileApprovableRisk &&
             approval.status == "pending" &&
             isValidActionHash(approval.actionHash) &&
-            !isExpired(approval.expiresAt, nowEpochMs)
+            !isExpired(approval.expiresAt, nowEpochMs) &&
+            !PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval)
 
     fun canDenyTool(
         scope: String?,

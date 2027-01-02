@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.model.BotToneFile
 import com.agentflow.mobile.core.model.BotToneSnapshot
 import com.agentflow.mobile.core.model.ProjectAddReceipt
 import com.agentflow.mobile.core.model.ProjectMode
+import com.agentflow.mobile.core.model.SecurityWarningText
 import com.agentflow.mobile.core.model.SessionCompactReceipt
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
@@ -595,6 +596,8 @@ object AndroidParityMappers {
             expiresAt = requireText(dto.expiresAt, "approval.expiresAt"),
             decidedAt = dto.decidedAt,
             consumedAt = dto.consumedAt,
+            securityWarning = SecurityWarningText.normalizePlainText(dto.securityWarning),
+            toolKind = dto.toolKind?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 

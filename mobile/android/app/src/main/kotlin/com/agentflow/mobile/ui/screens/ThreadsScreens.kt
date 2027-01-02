@@ -558,6 +558,7 @@ fun BotThreadScreen(
     onRequestSchedulePreview: (SchedulePreviewRequest?, Boolean) -> Unit = { _, _ -> },
     onClearSchedulePreview: () -> Unit = {},
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    onLoadWorkflowRunSteps: (suspend (String) -> Result<com.agentflow.mobile.core.model.WorkflowRunStepsDetail>)? = null,
     qaRequests: ImmutableList<QaRequest> = persistentListOf(),
     isMutatingQa: Boolean = false,
     onApproveQa: (QaRequest) -> Unit = {},
@@ -766,7 +767,7 @@ fun BotThreadScreen(
         grantedScope.isNullOrBlank() -> "연결 권한을 확인하는 중이에요."
         !MobileScope.isMobileOwner(effectiveControlScope) -> "보기만 권한에서는 바꿀 수 없어요."
         estopActive -> "전체 봇 멈춤 중에는 바꿀 수 없어요."
-        hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING -> "지금 상태에서는 바꿀 수 없어요."
+        hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING || hostMode == HostMode.UNKNOWN -> "지금 상태에서는 바꿀 수 없어요."
         bot?.isPaused == true && hostMode == HostMode.BOOT_HOLD -> "재개 대기 중에는 봇을 다시 켤 수 없어요."
         else -> null
     }
@@ -774,7 +775,7 @@ fun BotThreadScreen(
         grantedScope.isNullOrBlank() -> "연결 권한을 확인하는 중이에요."
         !MobileScope.isMobileOwner(effectiveControlScope) -> "보기만 권한에서는 바꿀 수 없어요."
         estopActive -> "전체 봇 멈춤 중에는 바꿀 수 없어요."
-        hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING -> "지금 상태에서는 바꿀 수 없어요."
+        hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING || hostMode == HostMode.UNKNOWN -> "지금 상태에서는 바꿀 수 없어요."
         else -> null
     }
     val query = search?.trim()
@@ -1179,6 +1180,7 @@ fun BotThreadScreen(
             workflows = live.workflows,
             busyWorkflowRunIds = live.busyWorkflowRunIds,
             onResolveWorkflowHandoff = onResolveWorkflowHandoff,
+            onLoadWorkflowRunSteps = onLoadWorkflowRunSteps,
             qaRequests = qaRequests,
             isMutatingQa = isMutatingQa,
             onApproveQa = onApproveQa,
@@ -1264,7 +1266,8 @@ fun BotThreadScreen(
                 canAttach = MobileScope.isMobileOwner(scope) &&
                     !estopActive &&
                     hostMode != HostMode.QUARANTINE &&
-                    hostMode != HostMode.ADOPTING,
+                    hostMode != HostMode.ADOPTING &&
+                    hostMode != HostMode.UNKNOWN,
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
                 onRefreshModels = onRefreshModels,
@@ -1518,6 +1521,7 @@ private fun BotThreadMessageList(
     workflows: ImmutableList<WorkflowRunSummary>,
     busyWorkflowRunIds: ImmutableSet<String>,
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit,
+    onLoadWorkflowRunSteps: (suspend (String) -> Result<com.agentflow.mobile.core.model.WorkflowRunStepsDetail>)? = null,
     qaRequests: ImmutableList<QaRequest>,
     isMutatingQa: Boolean,
     onApproveQa: (QaRequest) -> Unit,
@@ -1925,6 +1929,7 @@ private fun BotThreadMessageList(
                     estopActive = estopActive,
                     onApprove = { handoffId -> onResolveWorkflowHandoff(run.workflowRunId, handoffId, true) },
                     onReject = { handoffId -> onResolveWorkflowHandoff(run.workflowRunId, handoffId, false) },
+                    onLoadSteps = onLoadWorkflowRunSteps,
                 )
             }
         }
@@ -2353,11 +2358,48 @@ internal fun WorkflowRunCard(
     estopActive: Boolean,
     onApprove: (String) -> Unit,
     onReject: (String) -> Unit,
+    onLoadSteps: (suspend (String) -> Result<com.agentflow.mobile.core.model.WorkflowRunStepsDetail>)? = null,
+    initialExpanded: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val needsOwner = run.status.requiresOwnerAction
     val barShape = RoundedCornerShape(AgentFlowRadius.pill)
-    NaraAskCard(modifier = Modifier.hidesScrollToEnd(needsOwner)) {
+    var replayExpanded by remember(run.workflowRunId) { mutableStateOf(initialExpanded) }
+    var replayLoading by remember(run.workflowRunId) { mutableStateOf(false) }
+    var replayError by remember(run.workflowRunId) { mutableStateOf<String?>(null) }
+    var loadedDetail by remember(run.workflowRunId) { mutableStateOf<com.agentflow.mobile.core.model.WorkflowRunStepsDetail?>(null) }
+    var loadedSyncKey by remember(run.workflowRunId) { mutableStateOf<String?>(null) }
+    var reloadNonce by remember(run.workflowRunId) { mutableStateOf(0) }
+    val runSyncKey = remember(
+        run.workflowRunId,
+        run.status,
+        run.completedSteps,
+        run.currentStepIndex,
+        run.updatedAtEpochMs,
+        run.pendingHandoff?.handoffId,
+        run.pendingHandoff?.state,
+    ) {
+        "${run.workflowRunId}:${run.status.name}:${run.completedSteps}:${run.currentStepIndex}:${run.updatedAtEpochMs}:${run.pendingHandoff?.handoffId.orEmpty()}:${run.pendingHandoff?.state.orEmpty()}"
+    }
+    LaunchedEffect(replayExpanded, runSyncKey, reloadNonce, onLoadSteps) {
+        if (!replayExpanded || onLoadSteps == null) return@LaunchedEffect
+        if (loadedSyncKey == runSyncKey && loadedDetail != null) return@LaunchedEffect
+        replayLoading = true
+        replayError = null
+        onLoadSteps(run.workflowRunId)
+            .onSuccess { detail ->
+                loadedDetail = detail
+                loadedSyncKey = runSyncKey
+                replayError = null
+            }
+            .onFailure { err ->
+                replayError = err.message ?: "실행 단계를 불러오지 못했습니다."
+            }
+        replayLoading = false
+    }
+    val activeSnapshot = loadedDetail?.snapshot ?: run.snapshot
+    val activeSteps = loadedDetail?.steps ?: run.steps
+    NaraAskCard(modifier = Modifier.hidesScrollToEnd(needsOwner).testTag("workflow-run-card-${run.workflowRunId}")) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -2366,9 +2408,10 @@ internal fun WorkflowRunCard(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text(run.displayTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(
-                    "${run.completedSteps} / ${run.stepCount} 단계",
+                    "${run.runVersionLabel} · ${run.completedSteps} / ${run.stepCount} 단계",
                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     color = tokens.fg3,
+                    modifier = Modifier.testTag("workflow-run-meta-${run.workflowRunId}"),
                 )
             }
             StatusPill(workflowRunProgressLabel(run), run.status.tone)
@@ -2387,6 +2430,30 @@ internal fun WorkflowRunCard(
                     .height(AgentFlowSpacing.s1_5u)
                     .background(tokens.toneColor(run.status.tone), barShape),
             )
+        }
+        if (onLoadSteps != null || activeSnapshot != null || activeSteps.isNotEmpty()) {
+            SecondaryActionButton(
+                label = if (replayExpanded) "단계 접기" else "실행 상세 보기",
+                onClick = {
+                    val nextOpen = !replayExpanded
+                    replayExpanded = nextOpen
+                    if (nextOpen && replayError != null) {
+                        reloadNonce += 1
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("workflow-run-replay-toggle-${run.workflowRunId}"),
+            )
+            if (replayExpanded) {
+                WorkflowRunReplaySection(
+                    run = run,
+                    snapshot = activeSnapshot,
+                    steps = activeSteps,
+                    loading = replayLoading,
+                    errorMessage = replayError,
+                )
+            }
         }
         val handoff = run.pendingHandoff
         if (needsOwner && handoff != null) {

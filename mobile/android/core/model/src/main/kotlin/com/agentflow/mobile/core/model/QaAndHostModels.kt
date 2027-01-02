@@ -42,12 +42,16 @@ enum class HostMode(
     NORMAL("normal", "정상", StatusTone.DONE),
     BOOT_HOLD("boot-hold", "재개 대기", StatusTone.NEEDS),
     QUARANTINE("quarantine", "격리 · Serve 오프라인", StatusTone.FAILED),
-    ADOPTING("adopting", "복원 인수 중", StatusTone.REFUSAL);
+    ADOPTING("adopting", "복원 인수 중", StatusTone.REFUSAL),
+    UNKNOWN("unknown", "상태 미확인", StatusTone.FAILED);
+
+    val isRestricted: Boolean
+        get() = this == QUARANTINE || this == ADOPTING || this == UNKNOWN
 
     companion object {
         fun fromWire(raw: String?): HostMode {
             val normalized = raw?.trim()?.lowercase().orEmpty()
-            return entries.firstOrNull { it.wire == normalized } ?: NORMAL
+            return entries.firstOrNull { it != UNKNOWN && it.wire == normalized } ?: UNKNOWN
         }
     }
 }
@@ -518,7 +522,7 @@ object BotControlPolicy {
         currentlyPaused: Boolean,
     ): Boolean {
         if (!MobileScope.isMobileOwner(scope) || estopActive) return false
-        if (hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING) return false
+        if (hostMode.isRestricted) return false
         if (currentlyPaused && hostMode == HostMode.BOOT_HOLD) return false
         return true
     }
@@ -530,7 +534,7 @@ object BotControlPolicy {
         currentlyPaused: Boolean,
     ): Boolean {
         if (!MobileScope.isMobileOwner(scope) || estopActive) return false
-        if (hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING) return false
+        if (hostMode.isRestricted) return false
         if (currentlyPaused && hostMode == HostMode.BOOT_HOLD) return false
         return true
     }
@@ -542,8 +546,7 @@ object BotControlPolicy {
     ): Boolean =
         MobileScope.isMobileOwner(scope) &&
             !estopActive &&
-            hostMode != HostMode.QUARANTINE &&
-            hostMode != HostMode.ADOPTING
+            !hostMode.isRestricted
 
     fun canRunRoutineNow(
         scope: String?,
@@ -561,8 +564,7 @@ object BotControlPolicy {
     ): Boolean =
         MobileScope.isMobileOwner(scope) &&
             !estopActive &&
-            hostMode != HostMode.QUARANTINE &&
-            hostMode != HostMode.ADOPTING
+            !hostMode.isRestricted
 
     fun canApproveOutboundSend(
         scope: String?,
@@ -580,8 +582,7 @@ object BotControlPolicy {
     ): Boolean =
         MobileScope.isMobileOwner(scope) &&
             !estopActive &&
-            hostMode != HostMode.QUARANTINE &&
-            hostMode != HostMode.ADOPTING
+            !hostMode.isRestricted
 
     fun canDeleteBot(
         scope: String?,
@@ -590,8 +591,7 @@ object BotControlPolicy {
     ): Boolean =
         MobileScope.isMobileOwner(scope) &&
             !estopActive &&
-            hostMode != HostMode.QUARANTINE &&
-            hostMode != HostMode.ADOPTING
+            !hostMode.isRestricted
 }
 
 @Immutable

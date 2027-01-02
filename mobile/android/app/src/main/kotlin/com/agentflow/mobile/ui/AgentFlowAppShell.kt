@@ -467,8 +467,11 @@ fun AgentFlowAppShell(
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionDeleted,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProjectUpdated,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SettingsUpdated,
-                is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProvidersUpdated,
                 -> homeViewModel.refresh()
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProvidersUpdated -> {
+                    workspace.clearProviderDiscovery()
+                    homeViewModel.refresh()
+                }
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionUpdated -> {
                     val existing = currentSnapshot?.let { snap ->
                         snap.projects.asSequence().flatMap { it.sessions.asSequence() }
@@ -957,10 +960,12 @@ fun AgentFlowAppShell(
         lastAuthExpired = homeState.authExpired
     }
     LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
+        workspace.clearProviderDiscovery()
         settingsViewModel.resetAccountFailoverForConnectionChange()
         settingsViewModel.syncRealtime(realtimeConnected)
         if (activeHost != null && !homeState.authExpired) {
             settingsViewModel.loadAccountFailover()
+            workspace.providerModelsDiscovery(activeHost)
         }
     }
     val effectiveHostStatus = qaState.hostStatus ?: snapshot?.hostMode
@@ -988,9 +993,9 @@ fun AgentFlowAppShell(
             !homeState.connectionLost &&
             !homeState.isHostOffline &&
             snapshot?.estop?.active != true &&
-            effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.QUARANTINE &&
-            effectiveHostStatus?.mode != com.agentflow.mobile.core.model.HostMode.ADOPTING
+            effectiveHostStatus?.mode?.isRestricted != true
     }
+    val providerDiscovery by workspace.providerDiscovery.collectAsStateWithLifecycle()
     val refreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? =
         remember(activeHost, allowEdit, workspace) {
             if (activeHost != null && allowEdit) {
@@ -1430,6 +1435,7 @@ fun AgentFlowAppShell(
                 com.agentflow.mobile.ui.components.LocalFavoriteModels provides favoriteModels,
                 com.agentflow.mobile.ui.components.LocalModelPreferences provides (snapshot?.modelPreferences ?: com.agentflow.mobile.core.model.ModelPreferences.EMPTY),
                 com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
+                com.agentflow.mobile.ui.components.LocalProviderDiscovery provides providerDiscovery,
                 com.agentflow.mobile.ui.components.LocalProviderAccounts provides remember(accountFailoverState) {
                     com.agentflow.mobile.core.model.ProviderAccountDirectory(
                         accounts = accountFailoverState.slices
@@ -3666,6 +3672,7 @@ fun AgentFlowAppShell(
                         onRequestSchedulePreview = botLiveViewModel::requestSchedulePreview,
                         onClearSchedulePreview = botLiveViewModel::clearSchedulePreview,
                         onResolveWorkflowHandoff = onResolveWorkflowHandoff,
+                        onLoadWorkflowRunSteps = botLiveViewModel::loadWorkflowRunSteps,
                         qaRequests = botQaRequests,
                         isMutatingQa = qaState.isMutating,
                         onApproveQa = qaViewModel::approve,

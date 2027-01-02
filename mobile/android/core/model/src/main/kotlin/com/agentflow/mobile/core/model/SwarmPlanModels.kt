@@ -281,6 +281,9 @@ data class SwarmBatch(
     val hasUnstartableSlice: Boolean
         get() = slices.any { it.startable == false }
 
+    val hasApprovablePlan: Boolean
+        get() = slices.isNotEmpty() && slices.all { PlanApprovalGuard.hasNonEmptyPlanText(it.task) }
+
     val retryableSliceRefs: List<String>
         get() = slices.filter { it.retryable }.map { it.ref }
 

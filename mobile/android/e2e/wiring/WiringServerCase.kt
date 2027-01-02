@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.data.repository.BotBrowserRepositoryImpl
+import com.agentflow.mobile.data.repository.BotOperationsRepositoryImpl
 import com.agentflow.mobile.data.repository.BotParityRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
@@ -24,6 +25,7 @@ import com.agentflow.mobile.data.repository.SessionDetailCache
 import com.agentflow.mobile.data.repository.SessionOverviewRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
 import com.agentflow.mobile.data.repository.SwarmBatchRepositoryImpl
+import com.agentflow.mobile.data.repository.UpdatesRepositoryImpl
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceNotes
 import com.agentflow.mobile.data.repository.WorkspaceRepository
@@ -95,6 +97,17 @@ abstract class WiringServerCase {
         val evidence = EvidenceRepositoryImpl(hosts, api)
         val realtime = DeskRealtimeRepositoryImpl(hosts, DeskRealtimeClient(http), registry, expiry)
         val bots = BotParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
+        val botOps = BotOperationsRepositoryImpl(hosts, api)
+        val updates = UpdatesRepositoryImpl(hosts, api)
+        val workspace = WorkspaceRepository(
+            hosts,
+            registry,
+            NetworkModule.provideWorkspaceApi(retrofit),
+            expiry,
+            object : dagger.Lazy<WorkspaceNotes> {
+                override fun get(): WorkspaceNotes = error("unused")
+            },
+        )
         val browser = BotBrowserRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val usage = UsageRepositoryImpl(hosts, api, registry)

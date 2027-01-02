@@ -224,7 +224,7 @@ internal fun resolveProjectSessionComposerLockReason(
     sessionLoaded: Boolean = true,
 ): ProjectSessionComposerLockReason? = when {
     estopActive -> ProjectSessionComposerLockReason.ESTOP
-    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
+    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING || hostMode == HostMode.UNKNOWN ->
         ProjectSessionComposerLockReason.HOST_MAINTENANCE
     authExpired -> ProjectSessionComposerLockReason.AUTH_EXPIRED
     isInaccessible -> ProjectSessionComposerLockReason.INACCESSIBLE
@@ -260,7 +260,7 @@ internal fun resolveQuestionDockDisabledReason(
 ): String? = when {
     isArchived -> "보관된 대화에서는 답할 수 없습니다."
     estopActive -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.ESTOP)
-    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
+    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING || hostMode == HostMode.UNKNOWN ->
         projectSessionLockNoticeText(ProjectSessionComposerLockReason.HOST_MAINTENANCE)
     isInaccessible -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.INACCESSIBLE)
     !MobileScope.isMobileOwner(scope) -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.READ_ONLY)
@@ -2254,6 +2254,7 @@ internal fun SessionMessageRow(
             } else {
                 val noticeTitle = when (code.lowercase()) {
                     "team_result_missing" -> "팀 결과 확인 필요"
+                    "inline_media_omitted" -> "그림 제외 안내"
                     SESSION_CONTEXT_HANDOFF_NOTICE_CODE -> "컨텍스트 인계"
                     else -> if (message.noticeLevel == "warning") "주의 안내" else "알림"
                 }
@@ -2267,6 +2268,22 @@ internal fun SessionMessageRow(
                         else -> NoticeTone.INFO
                     },
                     modifier = Modifier.testTag("session-notice-$code"),
+                )
+            }
+        }
+        message.isError && message.errorCode.equals("inline_media_budget_exceeded", ignoreCase = true) -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("session-error-inline-media-budget"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            ) {
+                StatusPill("다시 시도 불가", StatusTone.FAILED)
+                NaraNote(
+                    title = "대화 그림 용량이 한도를 넘어 이어갈 수 없어요",
+                    reason = message.content,
+                    isError = true,
+                    tone = NoticeTone.DANGER,
                 )
             }
         }

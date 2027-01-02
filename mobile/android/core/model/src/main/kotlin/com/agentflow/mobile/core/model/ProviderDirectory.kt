@@ -15,6 +15,7 @@ data class ProviderEntry(
     val supportsCompact: Boolean? = null,
     val liveTodoStream: Boolean? = null,
     val liveSubagentStream: Boolean? = null,
+    val discovery: ProviderDiscoveryInfo? = null,
 )
 
 @Immutable
