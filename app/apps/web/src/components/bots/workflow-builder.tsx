@@ -6,8 +6,12 @@ import {
   type WorkflowPredicate,
   type WorkflowPredicateErrorCode,
   WorkflowPredicateSchema,
+  type WorkflowRunSnapshot,
+  type WorkflowStepDisplayState,
 } from "@codeden/contracts/bots";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
+import { useContext, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useOptionalClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
   canonicalizeTimezoneAlias,
@@ -67,11 +71,29 @@ import {
   normalizeRoutineTimezone,
   SchedulePreviewSurface,
 } from "./routine-editor";
+import { formatWorkflowStepKindLabel, WorkflowTrialPanel } from "./workflow-trial-panel";
+import {
+  adoptWorkflowTrial,
+  cancelWorkflowTrial,
+  confirmWorkflowTrial,
+  createWorkflowTrial,
+  deleteWorkflowTrial,
+  formatWorkflowTrialError,
+  getWorkflowTrial,
+  getWorkflowTrialTools,
+  type WorkflowTrialRecord,
+  type WorkflowTrialToolCatalog,
+} from "./workflow-trials-api";
 
 export interface WorkflowBuilderProps {
   readonly botId: string;
   readonly estopActive?: boolean;
   readonly bootHold?: boolean;
+  readonly readOnly?: boolean;
+  readonly availableBots?: ReadonlyArray<{
+    readonly botId: string;
+    readonly name: string;
+  }>;
   readonly availableSkills?: ReadonlyArray<{
     readonly skillId: string;
     readonly name: string;
@@ -91,14 +113,80 @@ const STEP_KIND_OPTIONS: ReadonlyArray<{
   { kind: "check", label: "사전 확인 (check)" },
   { kind: "file", label: "파일 읽기/쓰기 (file)" },
   { kind: "tabular_query", label: "표 데이터 조회 (tabular_query)" },
+  { kind: "extract", label: "값 추출 (extract)" },
   { kind: "connector_read", label: "커넥터 조회 (connector_read)" },
   { kind: "decide_rule", label: "분기 규칙 (decide_rule)" },
   { kind: "code", label: "코드 실행 (code)" },
   { kind: "ai", label: "AI 단계 (ai)" },
+  { kind: "bot_turn", label: "봇 한 번 답변 (bot_turn)" },
   { kind: "review", label: "검토 (review)" },
   { kind: "ask_owner", label: "사람에게 묻기 (ask_owner)" },
   { kind: "delegate_af", label: "코드 작업 맡기기 (delegate_af)" },
 ];
+
+const KNOWN_STEP_KINDS = new Set<string>(STEP_KIND_OPTIONS.map((opt) => opt.kind));
+
+function isTerminalRunStatus(status: string): boolean {
+  return status === "SUCCEEDED" || status === "FAILED" || status === "CANCELLED";
+}
+
+function resolveDisplayStateBadge(
+  displayState: WorkflowStepDisplayState,
+  lang: "ko" | "en",
+): { readonly tone: ToneKey; readonly label: string } {
+  switch (displayState) {
+    case "succeeded":
+      return { tone: "done", label: lang === "ko" ? "완료" : "Succeeded" };
+    case "failed":
+      return { tone: "failed", label: lang === "ko" ? "실패" : "Failed" };
+    case "running":
+      return { tone: "running", label: lang === "ko" ? "실행 중" : "Running" };
+    case "skipped":
+      return { tone: "refusal", label: lang === "ko" ? "건너뜀" : "Skipped" };
+    case "not_run":
+      return { tone: "refusal", label: lang === "ko" ? "실행 안 함" : "Not run" };
+    case "awaiting_approval":
+      return { tone: "needs", label: lang === "ko" ? "승인 대기" : "Awaiting approval" };
+    case "cancelled":
+      return { tone: "refusal", label: lang === "ko" ? "중단됨" : "Cancelled" };
+  }
+}
+
+function useWorkflowTrialMutationAccess(readOnly: boolean): {
+  readonly isReadOnly: boolean;
+  readonly canMutateTrials: boolean;
+} {
+  const client = useOptionalClient();
+  const queryClient = useContext(QueryClientContext);
+  const hostKey = useConnectionStore((s) => s.hostInstanceId ?? "local");
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const draftScope = useConnectionStore((s) => s.draftScope);
+  const session = useQuery(
+    {
+      queryKey: ["auth", "status", "owner-settings", hostKey],
+      queryFn: ({ signal }) => {
+        if (!client) return Promise.resolve({ authenticated: false });
+        return client.diagnostics.getRealtimeAuthContext({ signal });
+      },
+      enabled: Boolean(client && queryClient),
+      staleTime: 30_000,
+      retry: false,
+    },
+    queryClient ?? undefined,
+  );
+  const isReadOnly = readOnly || viewOnly || session.data?.scope === "mobile:readonly";
+  if (isReadOnly) return { isReadOnly: true, canMutateTrials: false };
+  if ((draftScope && draftScope.deviceId !== null) || session.data?.deviceId) {
+    return { isReadOnly: false, canMutateTrials: false };
+  }
+  if (client && queryClient && !session.data && draftScope === null) {
+    return { isReadOnly: false, canMutateTrials: false };
+  }
+  if (session.data && session.data.mode !== "loopback" && session.data.mode !== "ssh-attach") {
+    return { isReadOnly: false, canMutateTrials: false };
+  }
+  return { isReadOnly: false, canMutateTrials: true };
+}
 
 const EMPTY_PROJECTS: readonly Project[] = [];
 
@@ -573,6 +661,7 @@ function createDefaultStep(
   kind: WorkflowStepWeb["kind"],
   index: number,
   defaultRepoId?: string,
+  defaultBotId?: string,
 ): WorkflowStepWeb {
   const stepName = `${kind}_${index + 1}`;
   switch (kind) {
@@ -599,6 +688,15 @@ function createDefaultStep(
         sourceStateKey: "tableData",
         sql: "SELECT COUNT(*) AS cnt FROM input",
         outputKey: `query_${index + 1}`,
+      };
+    case "extract":
+      return {
+        kind: "extract",
+        stepName,
+        sourceStateKey: "input",
+        pointer: "/summary",
+        valueType: "string",
+        outputKey: `extract_${index + 1}`,
       };
     case "connector_read":
       return {
@@ -633,6 +731,15 @@ function createDefaultStep(
         goalPrompt: "입력 자료를 요약해 주세요.",
         inputStateKeys: [],
         outputKey: `ai_${index + 1}`,
+      };
+    case "bot_turn":
+      return {
+        kind: "bot_turn",
+        stepName,
+        assigneeBotId: defaultBotId && defaultBotId.length > 0 ? defaultBotId : "bot_default",
+        goalPrompt: "지정된 입력을 바탕으로 JSON 객체로 답변해 주세요.",
+        inputStateKeys: [],
+        outputKey: `bot_turn_${index + 1}`,
       };
     case "review":
       return {
@@ -771,8 +878,9 @@ function createDefaultStepDraft(
   kind: WorkflowStepWeb["kind"],
   index: number,
   defaultRepoId?: string,
+  defaultBotId?: string,
 ): WorkflowStepDraft {
-  const step = createDefaultStep(kind, index, defaultRepoId);
+  const step = createDefaultStep(kind, index, defaultRepoId, defaultBotId);
   if (step.kind === "check" || step.kind === "decide_rule") {
     return {
       id: nextDraftId(),
@@ -796,6 +904,8 @@ function SingleBotWorkflowBuilder({
   botId,
   estopActive = false,
   bootHold = false,
+  readOnly = false,
+  availableBots = [],
   availableSkills = [],
   skillsState,
   onDefinitionsChanged,
@@ -804,11 +914,13 @@ function SingleBotWorkflowBuilder({
   const defaultTimezone = useMemo(() => normalizeRoutineTimezone(localTimezone()), []);
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const projects = useOptionalSnapshotData((s) => s.projects, EMPTY_PROJECTS);
+  const { isReadOnly, canMutateTrials } = useWorkflowTrialMutationAccess(readOnly);
   const handoffStepsAvailable = isCapabilityAvailable(capabilities, "bots.workflow_handoff_steps");
   const triggersSkillsAvailable = isCapabilityAvailable(
     capabilities,
     "bots.workflow_triggers_skills",
   );
+  const workflowTrialsAvailable = isCapabilityAvailable(capabilities, "bots.workflow_trials");
   const visibleStepKindOptions = STEP_KIND_OPTIONS.filter(
     (opt) => opt.kind !== "delegate_af" || handoffStepsAvailable,
   );
@@ -834,8 +946,16 @@ function SingleBotWorkflowBuilder({
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
   const [inspectedRun, setInspectedRun] = useState<WorkflowRunRecordWeb | null>(null);
   const [inspectedRunStatus, setInspectedRunStatus] = useState<string | null>(null);
+  const [inspectedSnapshot, setInspectedSnapshot] = useState<WorkflowRunSnapshot | null>(null);
   const [inspectedSteps, setInspectedSteps] = useState<readonly WorkflowStepExecutionWeb[]>([]);
   const [inspectedHandoffs, setInspectedHandoffs] = useState<readonly WorkflowHandoffWeb[]>([]);
+  const [activeTrial, setActiveTrial] = useState<WorkflowTrialRecord | null>(null);
+  const [trialTools, setTrialTools] = useState<WorkflowTrialToolCatalog | null>(null);
+  const [trialToolsLoading, setTrialToolsLoading] = useState(false);
+  const [trialBusy, setTrialBusy] = useState(false);
+  const [trialError, setTrialError] = useState<string | null>(null);
+  const [trialNotice, setTrialNotice] = useState<string | null>(null);
+  const [trialRunImmediately, setTrialRunImmediately] = useState(true);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -849,6 +969,10 @@ function SingleBotWorkflowBuilder({
   const appliedRunsLoad = useRef(0);
   const startedInspect = useRef(0);
   const appliedInspect = useRef(0);
+  const startedTrialLoad = useRef(0);
+  const appliedTrialLoad = useRef(0);
+  const activeTrialIdRef = useRef<string | null>(null);
+  activeTrialIdRef.current = activeTrial?.trialId ?? null;
   const inspectedRunIdRef = useRef<string | null>(null);
   const knownRunIdsRef = useRef(new Set<string>());
   knownRunIdsRef.current = new Set(runs.map((r) => r.workflowRunId));
@@ -869,6 +993,7 @@ function SingleBotWorkflowBuilder({
       setInspectedRunId(runId);
       setInspectedRun(details.workflowRun ?? null);
       setInspectedRunStatus(details.workflowRun?.status ?? null);
+      setInspectedSnapshot(details.snapshot ?? null);
       setInspectedSteps(details.steps);
       setInspectedHandoffs(details.handoffs);
       if (details.workflowRun && appliedRunsLoad.current <= runsSnapshotAtStart) {
@@ -985,6 +1110,28 @@ function SingleBotWorkflowBuilder({
   });
   const reloadHere = useEffectEvent(() => reload());
   const scheduleRunsRefreshHere = useEffectEvent((runId?: string) => scheduleRunsRefresh(runId));
+  const refreshTrialById = async (trialId: string, opts?: { readonly preserveError?: boolean }) => {
+    if (!workflowTrialsAvailable) return;
+    const seq = ++startedTrialLoad.current;
+    try {
+      const nextTrial = await getWorkflowTrial(botId, trialId);
+      if (!mounted.current || seq < appliedTrialLoad.current) return;
+      appliedTrialLoad.current = seq;
+      activeTrialIdRef.current = nextTrial.trialId;
+      setActiveTrial(nextTrial);
+      if (!opts?.preserveError) setTrialError(null);
+    } catch (err) {
+      if (mounted.current && seq === startedTrialLoad.current && !opts?.preserveError) {
+        setTrialError(formatWorkflowTrialError(err, lang));
+      }
+    }
+  };
+  const onTrialWsUpdatedHere = useEffectEvent((trialId: string) => {
+    if (!workflowTrialsAvailable) return;
+    if (activeTrialIdRef.current === trialId) {
+      void refreshTrialById(trialId, { preserveError: true });
+    }
+  });
 
   useEffect(() => {
     mounted.current = true;
@@ -997,6 +1144,12 @@ function SingleBotWorkflowBuilder({
       }
     });
     const stopWorkflowLifecycle = onWorkflowLifecycleEvent((event) => {
+      if (event.type === "workflow.trial.updated") {
+        if (event.botId === botId && event.trialId) {
+          onTrialWsUpdatedHere(event.trialId);
+        }
+        return;
+      }
       if (
         event.type === "workflow.definition.created" ||
         event.type === "workflow.definition.updated" ||
@@ -1177,7 +1330,7 @@ function SingleBotWorkflowBuilder({
       setErrorMsg("최소 1개 이상의 단계를 추가해 주세요.");
       return;
     }
-    const builtSteps: WorkflowStepWeb[] = [];
+    const builtSteps: StoredWorkflowStepWeb[] = [];
     const nextDrafts: WorkflowStepDraft[] = [];
     let firstError: string | null = null;
     for (let idx = 0; idx < stepsDraft.length; idx += 1) {
@@ -1227,7 +1380,7 @@ function SingleBotWorkflowBuilder({
           nextDrafts.push({ ...draft, predicateError: message });
         }
       } else {
-        builtSteps.push(draft.step as WorkflowStepWeb);
+        builtSteps.push(draft.step);
         nextDrafts.push({ ...draft, predicateError: undefined });
       }
     }
@@ -1371,6 +1524,220 @@ function SingleBotWorkflowBuilder({
     }
   };
 
+  const handleLoadTrialTools = async () => {
+    if (!workflowTrialsAvailable || !canMutateTrials || trialToolsLoading) return;
+    setTrialToolsLoading(true);
+    setTrialError(null);
+    try {
+      const catalog = await getWorkflowTrialTools(botId, triggerType);
+      if (mounted.current) {
+        setTrialTools(catalog);
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setTrialError(formatWorkflowTrialError(err, lang));
+      }
+    } finally {
+      if (mounted.current) {
+        setTrialToolsLoading(false);
+      }
+    }
+  };
+
+  const handleStartTrial = async (def: WorkflowDefinitionRecordWeb) => {
+    if (!workflowTrialsAvailable || !canMutateTrials || blockedByGuard || trialBusy) return;
+    setTrialBusy(true);
+    setTrialError(null);
+    setTrialNotice(null);
+    try {
+      const created = await createWorkflowTrial(botId, {
+        triggerProfile: def.trigger.type,
+        runImmediately: trialRunImmediately,
+        initialState: { ready: true },
+        source: {
+          kind: "workflow",
+          workflowId: def.workflowId,
+          expectedSha256: def.definitionSha256,
+        },
+      });
+      if (mounted.current) {
+        appliedTrialLoad.current = ++startedTrialLoad.current;
+        activeTrialIdRef.current = created.trialId;
+        setActiveTrial(created);
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setTrialError(formatWorkflowTrialError(err, lang));
+        if (err instanceof BotApiError && err.status === 409) {
+          await reloadOpenPanels(botId);
+          if (activeTrialIdRef.current) {
+            await refreshTrialById(activeTrialIdRef.current, { preserveError: true });
+          }
+        }
+      }
+    } finally {
+      if (mounted.current) {
+        setTrialBusy(false);
+      }
+    }
+  };
+
+  const handleInspectTrialById = async (trialId: string) => {
+    if (!workflowTrialsAvailable || trialBusy || !trialId) return;
+    setTrialBusy(true);
+    setTrialError(null);
+    setTrialNotice(null);
+    try {
+      await refreshTrialById(trialId);
+    } finally {
+      if (mounted.current) {
+        setTrialBusy(false);
+      }
+    }
+  };
+
+  const handleConfirmTrial = async () => {
+    if (
+      !workflowTrialsAvailable ||
+      !canMutateTrials ||
+      blockedByGuard ||
+      trialBusy ||
+      !activeTrial ||
+      !activeTrial.lockedSpecSha256
+    ) {
+      return;
+    }
+    setTrialBusy(true);
+    setTrialError(null);
+    setTrialNotice(null);
+    try {
+      const updated = await confirmWorkflowTrial(botId, activeTrial.trialId, {
+        expectedRevision: activeTrial.revision,
+        lockedSpecSha256: activeTrial.lockedSpecSha256,
+      });
+      if (mounted.current) {
+        appliedTrialLoad.current = ++startedTrialLoad.current;
+        setActiveTrial(updated);
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setTrialError(formatWorkflowTrialError(err, lang));
+        if (err instanceof BotApiError && err.status === 409) {
+          await refreshTrialById(activeTrial.trialId, { preserveError: true });
+        }
+      }
+    } finally {
+      if (mounted.current) {
+        setTrialBusy(false);
+      }
+    }
+  };
+
+  const handleCancelTrial = async () => {
+    if (!workflowTrialsAvailable || !canMutateTrials || trialBusy || !activeTrial) return;
+    setTrialBusy(true);
+    setTrialError(null);
+    setTrialNotice(null);
+    try {
+      const updated = await cancelWorkflowTrial(botId, activeTrial.trialId);
+      if (mounted.current) {
+        appliedTrialLoad.current = ++startedTrialLoad.current;
+        setActiveTrial(updated);
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setTrialError(formatWorkflowTrialError(err, lang));
+        if (err instanceof BotApiError && err.status === 409) {
+          await refreshTrialById(activeTrial.trialId, { preserveError: true });
+        }
+      }
+    } finally {
+      if (mounted.current) {
+        setTrialBusy(false);
+      }
+    }
+  };
+
+  const handleAdoptTrial = async () => {
+    if (
+      !workflowTrialsAvailable ||
+      !canMutateTrials ||
+      blockedByGuard ||
+      trialBusy ||
+      !activeTrial
+    ) {
+      return;
+    }
+    setTrialBusy(true);
+    setTrialError(null);
+    setTrialNotice(null);
+    try {
+      const adopted = await adoptWorkflowTrial(botId, activeTrial.trialId, {
+        expectedRevision: activeTrial.revision,
+        ...(activeTrial.sourceWorkflowId
+          ? {
+              workflowId: activeTrial.sourceWorkflowId,
+              ...(typeof activeTrial.sourceExpectedVersion === "number"
+                ? { awaitingRevision: activeTrial.sourceExpectedVersion }
+                : {}),
+              ...(activeTrial.sourceExpectedSha256
+                ? { expectedSha256: activeTrial.sourceExpectedSha256 }
+                : {}),
+            }
+          : {}),
+      });
+      await reloadOpenPanels(botId);
+      await refreshTrialById(adopted.trialId, { preserveError: true });
+      if (mounted.current) {
+        setTrialNotice(
+          lang === "ko"
+            ? "시범 결과를 워크플로우에 반영했어요."
+            : "Adopted the verified trial into the workflow.",
+        );
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setTrialError(formatWorkflowTrialError(err, lang));
+        if (err instanceof BotApiError && err.status === 409) {
+          await reloadOpenPanels(botId);
+          await refreshTrialById(activeTrial.trialId, { preserveError: true });
+        }
+      }
+    } finally {
+      if (mounted.current) {
+        setTrialBusy(false);
+      }
+    }
+  };
+
+  const handleDeleteTrial = async () => {
+    if (!workflowTrialsAvailable || !canMutateTrials || trialBusy || !activeTrial) return;
+    setTrialBusy(true);
+    setTrialError(null);
+    setTrialNotice(null);
+    try {
+      await deleteWorkflowTrial(botId, activeTrial.trialId);
+      if (mounted.current) {
+        activeTrialIdRef.current = null;
+        setActiveTrial(null);
+        setTrialNotice(
+          lang === "ko" ? "시범 실행 기록을 삭제했어요." : "Deleted the trial record.",
+        );
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setTrialError(formatWorkflowTrialError(err, lang));
+        if (err instanceof BotApiError && err.status === 409) {
+          await refreshTrialById(activeTrial.trialId, { preserveError: true });
+        }
+      }
+    } finally {
+      if (mounted.current) {
+        setTrialBusy(false);
+      }
+    }
+  };
+
   const moveStep = (index: number, delta: -1 | 1) => {
     const nextIdx = index + delta;
     if (nextIdx < 0 || nextIdx >= stepsDraft.length) return;
@@ -1393,7 +1760,11 @@ function SingleBotWorkflowBuilder({
     );
   };
 
-  const updateStepField = (index: number, key: string, value: string | number) => {
+  const updateStepField = (
+    index: number,
+    key: string,
+    value: string | number | readonly string[],
+  ) => {
     setStepsDraft((prev) =>
       prev.map((draft, i) =>
         i === index
@@ -1446,14 +1817,16 @@ function SingleBotWorkflowBuilder({
         <span className="text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
           다단계 워크플로우 ({definitions.length})
         </span>
-        <button
-          type="button"
-          data-testid="workflow-create-btn"
-          onClick={openCreator}
-          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
-        >
-          + 새 워크플로우
-        </button>
+        {!isReadOnly ? (
+          <button
+            type="button"
+            data-testid="workflow-create-btn"
+            onClick={openCreator}
+            className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
+          >
+            + 새 워크플로우
+          </button>
+        ) : null}
       </div>
 
       {bootHold ? (
@@ -2019,6 +2392,105 @@ function SingleBotWorkflowBuilder({
                       placeholder="단계 지침"
                       className={AF_INPUT_CLASS}
                     />
+                  ) : step.kind === "bot_turn" ? (
+                    <div className="flex flex-col gap-[var(--s1_5u)]">
+                      <div className="flex flex-col gap-[var(--s0_5u)]">
+                        <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                          {lang === "ko" ? "담당 봇" : "Assignee bot"}
+                        </span>
+                        {availableBots.length > 0 ? (
+                          <select
+                            aria-label={lang === "ko" ? "담당 봇" : "Assignee bot"}
+                            data-testid={`workflow-bot-turn-assignee-${idx}`}
+                            value={String(step.assigneeBotId ?? botId)}
+                            onChange={(e) => updateStepField(idx, "assigneeBotId", e.target.value)}
+                            className={`${AF_INPUT_CLASS} font-mono`}
+                          >
+                            {step.assigneeBotId &&
+                            !availableBots.some((b) => b.botId === step.assigneeBotId) ? (
+                              <option value={String(step.assigneeBotId)}>
+                                {String(step.assigneeBotId)}
+                              </option>
+                            ) : null}
+                            {availableBots.map((candidate) => (
+                              <option key={candidate.botId} value={candidate.botId}>
+                                {candidate.name} ({candidate.botId})
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            aria-label={lang === "ko" ? "담당 봇" : "Assignee bot"}
+                            data-testid={`workflow-bot-turn-assignee-${idx}`}
+                            value={String(step.assigneeBotId ?? botId)}
+                            onChange={(e) => updateStepField(idx, "assigneeBotId", e.target.value)}
+                            placeholder="assigneeBotId"
+                            className={`${AF_INPUT_CLASS} font-mono`}
+                          />
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        data-testid={`workflow-bot-turn-prompt-${idx}`}
+                        value={String(step.goalPrompt ?? "")}
+                        onChange={(e) => updateStepField(idx, "goalPrompt", e.target.value)}
+                        placeholder={lang === "ko" ? "봇에게 전달할 지시" : "Prompt for bot turn"}
+                        className={AF_INPUT_CLASS}
+                      />
+                      <input
+                        type="text"
+                        data-testid={`workflow-bot-turn-output-${idx}`}
+                        value={String(step.outputKey ?? "")}
+                        onChange={(e) => updateStepField(idx, "outputKey", e.target.value)}
+                        placeholder={lang === "ko" ? "출력 저장 이름" : "Output key"}
+                        className={`${AF_INPUT_CLASS} font-mono`}
+                      />
+                    </div>
+                  ) : step.kind === "extract" ? (
+                    <div className="grid grid-cols-2 gap-[var(--s1_5u)]">
+                      <input
+                        type="text"
+                        value={String(step.sourceStateKey ?? "")}
+                        onChange={(e) => updateStepField(idx, "sourceStateKey", e.target.value)}
+                        placeholder={lang === "ko" ? "입력 원본 이름" : "Source key"}
+                        className={`${AF_INPUT_CLASS} font-mono`}
+                      />
+                      <input
+                        type="text"
+                        value={String(step.pointer ?? "")}
+                        onChange={(e) => updateStepField(idx, "pointer", e.target.value)}
+                        placeholder="/path"
+                        className={`${AF_INPUT_CLASS} font-mono`}
+                      />
+                      <select
+                        value={String(step.valueType ?? "string")}
+                        onChange={(e) => updateStepField(idx, "valueType", e.target.value)}
+                        className={AF_INPUT_CLASS}
+                      >
+                        <option value="string">string</option>
+                        <option value="number">number</option>
+                        <option value="boolean">boolean</option>
+                        <option value="array">array</option>
+                        <option value="object">object</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={String(step.outputKey ?? "")}
+                        onChange={(e) => updateStepField(idx, "outputKey", e.target.value)}
+                        placeholder={lang === "ko" ? "출력 저장 이름" : "Output key"}
+                        className={`${AF_INPUT_CLASS} font-mono`}
+                      />
+                    </div>
+                  ) : !KNOWN_STEP_KINDS.has(step.kind) ? (
+                    <div
+                      data-testid={`workflow-step-unknown-${idx}`}
+                      className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s2u)] py-[var(--s1_5u)] text-[length:var(--t-3xs)] text-muted-foreground"
+                    >
+                      {lang === "ko"
+                        ? `알 수 없는 단계 형식 (${step.kind})입니다. 기존 설정을 그대로 보존합니다.`
+                        : `Unknown step kind (${step.kind}). Preserved without modifying its fields.`}
+                    </div>
                   ) : step.kind === "delegate_af" ? (
                     <div className="flex flex-col gap-1.5">
                       <div className="flex flex-col gap-0.5">
@@ -2096,7 +2568,7 @@ function SingleBotWorkflowBuilder({
                   setStepsDraft((prev) =>
                     reconcileDecideRuleTargets(prev, [
                       ...prev,
-                      createDefaultStepDraft(activeStepKind, prev.length, projects[0]?.id),
+                      createDefaultStepDraft(activeStepKind, prev.length, projects[0]?.id, botId),
                     ]),
                   )
                 }
@@ -2170,56 +2642,98 @@ function SingleBotWorkflowBuilder({
                     </p>
                   ) : null}
                 </div>
-                <div className="flex flex-wrap gap-1">
-                  <button
-                    type="button"
-                    data-testid={`workflow-dry-run-${def.workflowId}`}
-                    disabled={busy}
-                    onClick={() => void handleDryRun(def.workflowId)}
-                    className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
-                  >
-                    안전 테스트
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`workflow-run-${def.workflowId}`}
-                    disabled={
-                      busy ||
-                      blockedByGuard ||
-                      delegateRunBlocked ||
-                      hasUnsupportedWorkflowStep(def, handoffStepsAvailable)
-                    }
-                    title={
-                      hasUnsupportedWorkflowStep(def, handoffStepsAvailable)
-                        ? t("bots.workflows.delegation.unsupportedStepBlocked")
-                        : undefined
-                    }
-                    onClick={() => void handleRun(def.workflowId)}
-                    className={`${AF_BTN_ACTION} px-2 py-1 text-[length:var(--t-2xs)]`}
-                  >
-                    실행하기
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openEditor(def)}
-                    className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
-                  >
-                    편집
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleDelete(def.workflowId)}
-                    className={`${AF_BTN_DANGER} px-2 py-1 text-[length:var(--t-2xs)]`}
-                  >
-                    삭제
-                  </button>
-                </div>
+                {!isReadOnly ? (
+                  <div className="flex flex-wrap gap-1">
+                    {workflowTrialsAvailable && canMutateTrials ? (
+                      <button
+                        type="button"
+                        data-testid={`workflow-trial-start-${def.workflowId}`}
+                        disabled={busy || trialBusy || blockedByGuard}
+                        onClick={() => void handleStartTrial(def)}
+                        className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
+                      >
+                        {lang === "ko" ? "시범 실행" : "Run trial"}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-testid={`workflow-dry-run-${def.workflowId}`}
+                      disabled={busy}
+                      onClick={() => void handleDryRun(def.workflowId)}
+                      className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
+                    >
+                      안전 테스트
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`workflow-run-${def.workflowId}`}
+                      disabled={
+                        busy ||
+                        blockedByGuard ||
+                        delegateRunBlocked ||
+                        hasUnsupportedWorkflowStep(def, handoffStepsAvailable)
+                      }
+                      title={
+                        hasUnsupportedWorkflowStep(def, handoffStepsAvailable)
+                          ? t("bots.workflows.delegation.unsupportedStepBlocked")
+                          : undefined
+                      }
+                      onClick={() => void handleRun(def.workflowId)}
+                      className={`${AF_BTN_ACTION} px-2 py-1 text-[length:var(--t-2xs)]`}
+                    >
+                      실행하기
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditor(def)}
+                      className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
+                    >
+                      편집
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleDelete(def.workflowId)}
+                      className={`${AF_BTN_DANGER} px-2 py-1 text-[length:var(--t-2xs)]`}
+                    >
+                      삭제
+                    </button>
+                  </div>
+                ) : null}
               </div>
             </div>
           );
         })
       )}
+
+      {workflowTrialsAvailable ? (
+        <WorkflowTrialPanel
+          canMutate={canMutateTrials}
+          blockedByGuard={blockedByGuard}
+          definitions={definitions}
+          trial={activeTrial}
+          toolCatalog={trialTools}
+          toolsLoading={trialToolsLoading}
+          busy={trialBusy}
+          errorMsg={trialError}
+          noticeMsg={trialNotice}
+          runImmediately={trialRunImmediately}
+          onRunImmediatelyChange={setTrialRunImmediately}
+          onLoadTools={() => void handleLoadTrialTools()}
+          onStartTrial={(def) => void handleStartTrial(def)}
+          onInspectTrialById={(trialId) => void handleInspectTrialById(trialId)}
+          onConfirmTrial={() => void handleConfirmTrial()}
+          onCancelTrial={() => void handleCancelTrial()}
+          onAdoptTrial={() => void handleAdoptTrial()}
+          onDeleteTrial={() => void handleDeleteTrial()}
+          onClearTrial={() => {
+            activeTrialIdRef.current = null;
+            setActiveTrial(null);
+            setTrialError(null);
+            setTrialNotice(null);
+          }}
+        />
+      ) : null}
 
       {runs.length > 0 ? (
         <div className="flex flex-col gap-1.5 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5">
@@ -2239,10 +2753,26 @@ function SingleBotWorkflowBuilder({
               <div
                 key={run.workflowRunId}
                 data-testid={`workflow-run-row-${run.workflowRunId}`}
-                className="flex items-center justify-between gap-2 text-[length:var(--t-2xs)]"
+                className="flex flex-wrap items-center justify-between gap-2 text-[length:var(--t-2xs)]"
               >
-                <span className="truncate font-mono text-foreground">
-                  {run.workflowId} ({run.completedSteps}/{run.stepCount})
+                <span className="flex min-w-0 items-center gap-[var(--s1u)] truncate font-mono text-foreground">
+                  {typeof run.runNumber === "number" && run.runNumber > 0 ? (
+                    <span
+                      data-testid={`workflow-run-number-${run.workflowRunId}`}
+                      className="shrink-0 text-muted-foreground"
+                    >
+                      #{run.runNumber}
+                    </span>
+                  ) : null}
+                  <span
+                    data-testid={`workflow-run-version-${run.workflowRunId}`}
+                    className="shrink-0 rounded-[var(--r-sm)] bg-[var(--s2,var(--secondary))] px-[var(--s1u)] text-[length:var(--t-3xs)] text-muted-foreground"
+                  >
+                    v{run.definitionVersion}
+                  </span>
+                  <span className="truncate">
+                    {run.workflowId} ({run.completedSteps}/{run.stepCount})
+                  </span>
                 </span>
                 <div className="flex items-center gap-1.5">
                   <ToneBadge
@@ -2254,6 +2784,7 @@ function SingleBotWorkflowBuilder({
                   </ToneBadge>
                   <button
                     type="button"
+                    data-testid={`workflow-run-inspect-${run.workflowRunId}`}
                     onClick={() => void inspectRun(run.workflowRunId)}
                     className={`${AF_BTN_SECONDARY} px-1.5 py-0.5 text-[length:var(--t-2xs)]`}
                   >
@@ -2282,20 +2813,130 @@ function SingleBotWorkflowBuilder({
                   t,
                 )
               : null;
+            const currentDef = currentRun
+              ? definitions.find((d) => d.workflowId === currentRun.workflowId)
+              : undefined;
+            const isHistoricalSnapshot = Boolean(
+              inspectedSnapshot &&
+                currentDef &&
+                (currentDef.version !== inspectedSnapshot.version ||
+                  currentDef.definitionSha256 !== inspectedSnapshot.definitionSha256),
+            );
+            const canCancelRun = Boolean(
+              !isReadOnly && currentRun && !isTerminalRunStatus(currentRun.status),
+            );
             return (
               <>
-                <div className="flex items-center justify-between">
-                  <span className="font-mono font-semibold text-foreground">{inspectedRunId}</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void cancelBotWorkflowRun(inspectedRunId).then(() => reloadOpenPanels(botId))
-                    }
-                    className={`${AF_BTN_DANGER} px-2 py-0.5 text-[length:var(--t-3xs)]`}
-                  >
-                    실행 중단
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)]">
+                  <div className="flex min-w-0 flex-wrap items-center gap-[var(--s1_5u)]">
+                    <span className="font-mono font-semibold text-foreground">
+                      {inspectedRunId}
+                    </span>
+                    {typeof currentRun?.runNumber === "number" && currentRun.runNumber > 0 ? (
+                      <span
+                        data-testid="workflow-inspector-run-number"
+                        className="font-mono text-[length:var(--t-3xs)] text-muted-foreground"
+                      >
+                        #{currentRun.runNumber}
+                      </span>
+                    ) : null}
+                    {currentRun ? (
+                      <ToneBadge
+                        tone="refusal"
+                        testId="workflow-inspector-version-badge"
+                        dataAttr={{ "data-version": String(currentRun.definitionVersion) }}
+                      >
+                        v{currentRun.definitionVersion} ·{" "}
+                        {lang === "ko" ? "읽기 전용" : "Read-only"}
+                      </ToneBadge>
+                    ) : null}
+                  </div>
+                  {canCancelRun ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void cancelBotWorkflowRun(inspectedRunId).then(() =>
+                          reloadOpenPanels(botId),
+                        )
+                      }
+                      className={`${AF_BTN_DANGER} px-2 py-0.5 text-[length:var(--t-3xs)]`}
+                    >
+                      실행 중단
+                    </button>
+                  ) : null}
                 </div>
+                {inspectedSnapshot ? (
+                  <div
+                    data-testid="workflow-run-snapshot"
+                    data-snapshot-version={inspectedSnapshot.version}
+                    data-readonly="true"
+                    className="flex flex-col gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s2u)]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-[var(--s1u)]">
+                      <span className="font-semibold text-foreground">
+                        {lang === "ko"
+                          ? `실행 당시 v${inspectedSnapshot.version} 판 기록 (읽기 전용)`
+                          : `Immutable v${inspectedSnapshot.version} run replay (read-only)`}
+                      </span>
+                      <span className="font-mono text-[length:var(--t-3xs)] text-muted-foreground">
+                        {inspectedSnapshot.nodes.length}
+                        {lang === "ko" ? "단계" : " steps"}
+                      </span>
+                    </div>
+                    {isHistoricalSnapshot && currentDef ? (
+                      <p
+                        data-testid="workflow-run-snapshot-historical-note"
+                        className="text-[length:var(--t-3xs)] text-muted-foreground"
+                      >
+                        {lang === "ko"
+                          ? `현재 정의는 v${currentDef.version}이며, 이 화면은 실행 당시 v${inspectedSnapshot.version} 정의를 읽기 전용으로 유지합니다.`
+                          : `Current workflow is v${currentDef.version}; this replay preserves the v${inspectedSnapshot.version} snapshot read-only.`}
+                      </p>
+                    ) : null}
+                    <div className="flex flex-col gap-[var(--s1u)]">
+                      {inspectedSnapshot.nodes.map((node) => {
+                        const badge = resolveDisplayStateBadge(node.displayState, lang);
+                        return (
+                          <div
+                            key={node.nodeId}
+                            data-testid={`workflow-snapshot-node-${node.stepIndex}`}
+                            data-display-state={node.displayState}
+                            data-step-kind={node.kind}
+                            className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)] border-t border-[var(--line,var(--border))] pt-[var(--s1u)]"
+                          >
+                            <div className="flex min-w-0 flex-wrap items-center gap-[var(--s1_5u)]">
+                              <span className="font-mono text-[length:var(--t-3xs)] text-muted-foreground">
+                                #{node.stepIndex + 1}
+                              </span>
+                              <span className="font-semibold text-foreground">
+                                {node.stepName || formatWorkflowStepKindLabel(node.kind, lang)}
+                              </span>
+                              <span className="text-[length:var(--t-3xs)] text-muted-foreground">
+                                {formatWorkflowStepKindLabel(node.kind, lang)}
+                              </span>
+                              {node.kind === "decide_rule" &&
+                              typeof node.thenNextIndex === "number" &&
+                              typeof node.elseNextIndex === "number" ? (
+                                <span className="font-mono text-[length:var(--t-3xs)] text-muted-foreground">
+                                  {lang === "ko"
+                                    ? `참→#${node.thenNextIndex + 1} / 거짓→#${node.elseNextIndex + 1}`
+                                    : `then→#${node.thenNextIndex + 1} / else→#${node.elseNextIndex + 1}`}
+                                </span>
+                              ) : null}
+                            </div>
+                            <ToneBadge
+                              tone={badge.tone}
+                              testId={`workflow-snapshot-node-state-${node.stepIndex}`}
+                              dataAttr={{ "data-display-state": node.displayState }}
+                            >
+                              {badge.label}
+                            </ToneBadge>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
                 {currentRun &&
                 currentDisplay &&
                 (currentRun.delegation ||

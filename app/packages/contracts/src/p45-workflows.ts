@@ -195,10 +195,12 @@ export const WorkflowStepKindSchema = z.enum([
   "check",
   "file",
   "tabular_query",
+  "extract",
   "connector_read",
   "decide_rule",
   "code",
   "ai",
+  "bot_turn",
   "review",
   "ask_owner",
   "delegate_af",
@@ -218,7 +220,7 @@ export const WorkflowRunStatusSchema = z.enum([
 
 export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatusSchema>;
 
-export const HandoffKindSchema = z.enum(["ai", "review", "ask_owner", "delegate_af"]);
+export const HandoffKindSchema = z.enum(["ai", "bot_turn", "review", "ask_owner", "delegate_af"]);
 
 export type HandoffKind = z.infer<typeof HandoffKindSchema>;
 
@@ -340,6 +342,15 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     outputKey: z.string().min(1).max(128),
   }),
   z.strictObject({
+    kind: z.literal("extract"),
+    stepName: NonEmptyIdSchema,
+    sourceStateKey: z.string().min(1).max(128),
+    pointer: z.string().max(512),
+    valueType: z.enum(["string", "number", "boolean", "array", "object"]),
+    maxBytes: z.number().int().min(1).max(65_536).optional(),
+    outputKey: z.string().min(1).max(128),
+  }),
+  z.strictObject({
     kind: z.literal("connector_read"),
     stepName: NonEmptyIdSchema,
     connectorId: NonEmptyIdSchema,
@@ -372,6 +383,21 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     goalPrompt: z.string().min(1).max(2_048),
     inputStateKeys: z.array(z.string().min(1).max(128)).max(16).default([]),
     deadlineMs: z.number().int().min(1_000).max(3_600_000).default(300_000),
+    outputKey: z.string().min(1).max(128),
+  }),
+  z.strictObject({
+    kind: z.literal("bot_turn"),
+    stepName: NonEmptyIdSchema,
+    assigneeBotId: NonEmptyIdSchema,
+    goalPrompt: z.string().min(1).max(2_048),
+    inputStateKeys: z.array(z.string().min(1).max(128)).max(16).optional(),
+    outputSchema: z
+      .strictObject({
+        type: z.literal("object"),
+        required: z.array(z.string().min(1)).optional(),
+      })
+      .optional(),
+    deadlineMs: z.number().int().min(1_000).max(3_600_000).optional(),
     outputKey: z.string().min(1).max(128),
   }),
   z.strictObject({
@@ -532,6 +558,7 @@ export const WorkflowRunRecordSchema = z.strictObject({
   policyEpoch: z.number().int().min(1),
   createdAt: z.number().int().min(0),
   updatedAt: z.number().int().min(0),
+  runNumber: z.number().int().min(1).nullable().optional(),
   delegation: WorkflowDelegationProgressSchema.optional(),
   verifiedStepIndexes: z.array(z.number().int().min(0)).optional(),
 });
@@ -543,6 +570,7 @@ export const WorkflowDefinitionRecordSchema = z.strictObject({
   botId: NonEmptyIdSchema,
   version: z.number().int().min(1),
   definitionSha256: Sha256HexSchema,
+  behaviorSha256: Sha256HexSchema.optional(),
   name: z.string().trim().min(1).max(160),
   description: z.string().max(1_024),
   enabled: z.boolean(),
@@ -555,11 +583,58 @@ export const WorkflowDefinitionRecordSchema = z.strictObject({
 
 export type WorkflowDefinitionRecord = z.infer<typeof WorkflowDefinitionRecordSchema>;
 
-export const WorkflowStepExecutionRecordSchema = z.strictObject({
+export const WorkflowStepDisplayStateSchema = z.enum([
+  "succeeded",
+  "failed",
+  "running",
+  "skipped",
+  "not_run",
+  "awaiting_approval",
+  "cancelled",
+]);
+
+export type WorkflowStepDisplayState = z.infer<typeof WorkflowStepDisplayStateSchema>;
+
+export const WorkflowRunSnapshotNodeSchema = z.strictObject({
+  nodeId: z.string().min(1),
   stepIndex: z.number().int().min(0),
+  stepName: z.string(),
+  kind: z.string().min(1),
+  outputKey: z.string().nullable().optional(),
+  branchCount: z.number().int().min(0),
+  displayState: WorkflowStepDisplayStateSchema,
+  thenNextIndex: z.number().int().min(0).optional(),
+  elseNextIndex: z.number().int().min(0).optional(),
+});
+
+export type WorkflowRunSnapshotNode = z.infer<typeof WorkflowRunSnapshotNodeSchema>;
+
+export const WorkflowRunSnapshotSchema = z.strictObject({
+  version: z.number().int().min(1),
+  definitionSha256: Sha256HexSchema,
+  behaviorSha256: Sha256HexSchema,
+  nodes: z.array(WorkflowRunSnapshotNodeSchema),
+});
+
+export type WorkflowRunSnapshot = z.infer<typeof WorkflowRunSnapshotSchema>;
+
+export const WorkflowStepExecutionRecordSchema = z.strictObject({
+  workflowRunId: NonEmptyIdSchema.optional(),
+  stepIndex: z.number().int().min(0),
+  nodeId: z.string().min(1).optional(),
   attempt: z.number().int().min(1),
-  kind: WorkflowStepKindSchema,
+  stepName: z.string().optional(),
+  kind: z.string().min(1),
   status: z.enum(["succeeded", "failed", "waiting_handoff", "skipped", "rejected"]),
+  displayState: WorkflowStepDisplayStateSchema.optional(),
+  outputKey: z.string().nullable().optional(),
+  inputSha256: z.string().optional(),
+  outputSha256: z.string().optional(),
+  inputSummary: z.string().optional(),
+  outputSummary: z.string().optional(),
+  reasonCode: z.string().nullable().optional(),
+  branchCount: z.number().int().min(0).optional(),
+  output: z.unknown().optional(),
   llmCalls: z.number().int().min(0),
   outputJson: z.string(),
   startedAt: z.number().int().min(0),
@@ -567,6 +642,227 @@ export const WorkflowStepExecutionRecordSchema = z.strictObject({
 });
 
 export type WorkflowStepExecutionRecord = z.infer<typeof WorkflowStepExecutionRecordSchema>;
+
+export const WorkflowTrialStatusSchema = z.enum([
+  "drafting",
+  "awaiting_confirmation",
+  "running",
+  "repairing",
+  "confirming",
+  "passed",
+  "adopted",
+  "needs_human_review",
+  "exhausted",
+  "blocked",
+  "cancelled",
+  "interrupted",
+  "expired",
+  "failed",
+]);
+
+export type WorkflowTrialStatus = z.infer<typeof WorkflowTrialStatusSchema>;
+
+export const WorkflowTrialToolEntrySchema = z.object({
+  toolId: z.string().min(1),
+  actionClass: z.string().nullable().optional(),
+  decision: z.string().min(1),
+  trialMode: z.string().min(1),
+  reason: z.string().nullable().optional(),
+});
+
+export type WorkflowTrialToolEntry = z.infer<typeof WorkflowTrialToolEntrySchema>;
+
+export const WorkflowTrialToolCatalogSchema = z.object({
+  schema: z.number().int().min(1),
+  catalogVersion: z.number().int().min(1),
+  botId: NonEmptyIdSchema,
+  projectId: z.string().nullable().optional(),
+  triggerProfile: z.string().min(1),
+  policyEpoch: z.number().int().min(0),
+  tools: z.array(WorkflowTrialToolEntrySchema),
+  toolsSha256: Sha256HexSchema,
+  botPolicyPins: z.unknown().nullable().optional(),
+  requiresHoldout: z.boolean().optional(),
+});
+
+export type WorkflowTrialToolCatalog = z.infer<typeof WorkflowTrialToolCatalogSchema>;
+
+export const WorkflowTrialReceiptVerdictSchema = z.enum([
+  "passed_wiring_only",
+  "passed_with_simulation",
+]);
+
+export type WorkflowTrialReceiptVerdict = z.infer<typeof WorkflowTrialReceiptVerdictSchema>;
+
+export const WorkflowTrialReceiptBadgeStatusSchema = z.enum(["valid", "stale", "expired"]);
+
+export type WorkflowTrialReceiptBadgeStatus = z.infer<typeof WorkflowTrialReceiptBadgeStatusSchema>;
+
+export const WorkflowTrialReceiptSchema = z.object({
+  schema: z.number().int().min(1).optional(),
+  receiptId: NonEmptyIdSchema,
+  trialId: NonEmptyIdSchema,
+  botId: NonEmptyIdSchema,
+  workflowId: NonEmptyIdSchema.nullable().optional(),
+  verdict: z.string().min(1),
+  behaviorSha256: Sha256HexSchema,
+  lockedSpecSha256: Sha256HexSchema,
+  toolsSha256: Sha256HexSchema,
+  engineVersion: z.number().int().min(1).optional(),
+  policyEpoch: z.number().int().min(0),
+  generation: z.number().int().min(1),
+  triggerProfile: z.string().optional(),
+  evidence: z
+    .object({
+      real: z.number().int().min(0).optional(),
+      overlay: z.number().int().min(0).optional(),
+      assumed: z.number().int().min(0).optional(),
+      simulated: z.number().int().min(0).optional(),
+      notReached: z.number().int().min(0).optional(),
+      taint: z.number().int().min(0).optional(),
+      authorityCeiling: z.number().int().min(0).optional(),
+    })
+    .optional(),
+  attempts: z.number().int().min(0).optional(),
+  inputCoverage: z.string().optional(),
+  modelCalls: z.number().int().min(0).optional(),
+  botPolicyPins: z.unknown().nullable().optional(),
+  receiptSha256: Sha256HexSchema,
+  issuedAt: z.number().int().min(0),
+  adoptionExpiresAt: z.number().int().min(0),
+  badgeExpiresAt: z.number().int().min(0),
+  consumedAt: z.number().int().min(0).nullable().optional(),
+  consumed: z.boolean(),
+  adoptionExpired: z.boolean(),
+  status: z.string().min(1),
+  isRunDoneTruth: z.boolean(),
+});
+
+export type WorkflowTrialReceipt = z.infer<typeof WorkflowTrialReceiptSchema>;
+
+export const WorkflowTrialStepSchema = z.object({
+  attempt: z.number().int().min(1),
+  inputRole: z.string().min(1),
+  index: z.number().int().min(0),
+  kind: z.string().min(1),
+  name: z.string(),
+  evidence: z.string().min(1),
+  state: z.string().min(1),
+  inputSha256: z.string(),
+  output: z.unknown().optional(),
+  errorCode: z.string().nullable().optional(),
+  startedAt: z.number().int().min(0),
+  endedAt: z.number().int().min(0),
+});
+
+export type WorkflowTrialStep = z.infer<typeof WorkflowTrialStepSchema>;
+
+export const WorkflowTrialAttemptSchema = z.object({
+  attempt: z.number().int().min(1),
+  inputRole: z.string().min(1),
+  steps: z.array(z.unknown()).optional(),
+  behaviorSha256: z.string(),
+  status: z.string().min(1),
+  observation: z.unknown().nullable().optional(),
+  evidence: z.array(z.unknown()).optional(),
+  acceptance: z.array(z.unknown()).optional(),
+  startedAt: z.number().int().min(0),
+  endedAt: z.number().int().min(0).nullable().optional(),
+});
+
+export type WorkflowTrialAttempt = z.infer<typeof WorkflowTrialAttemptSchema>;
+
+export const WorkflowTrialEffectSchema = z.object({
+  attempt: z.number().int().min(1),
+  inputRole: z.string().min(1),
+  stepIndex: z.number().int().min(0),
+  effectIndex: z.number().int().min(0),
+  generation: z.number().int().min(1),
+  effectKind: z.string().min(1),
+  disposition: z.string().min(1),
+  targetLabel: z.string(),
+  payloadSha256: z.string(),
+  payloadBytes: z.number().int().min(0),
+  dispatchable: z.boolean(),
+  capturedAt: z.number().int().min(0),
+});
+
+export type WorkflowTrialEffect = z.infer<typeof WorkflowTrialEffectSchema>;
+
+export const WorkflowTrialRecordSchema = z.object({
+  trialId: NonEmptyIdSchema,
+  botId: NonEmptyIdSchema,
+  projectId: z.string().nullable().optional(),
+  requestId: z.string().min(1),
+  sourceWorkflowId: NonEmptyIdSchema.nullable().optional(),
+  sourceExpectedVersion: z.number().int().min(1).nullable().optional(),
+  sourceExpectedSha256: z.string().nullable().optional(),
+  status: z.string().min(1),
+  reasonCode: z.string().nullable().optional(),
+  revision: z.number().int().min(1),
+  generation: z.number().int().min(1),
+  attempt: z.number().int().min(0),
+  triggerProfile: z.string().min(1),
+  policyEpoch: z.number().int().min(0),
+  tools: WorkflowTrialToolCatalogSchema.partial().optional(),
+  toolsSha256: Sha256HexSchema,
+  draftDefinition: z.record(z.string(), z.unknown()).nullable().optional(),
+  lockedSpec: z.record(z.string(), z.unknown()).nullable().optional(),
+  lockedSpecSha256: Sha256HexSchema.nullable().optional(),
+  usage: z.object({
+    modelCalls: z.number().int().min(0),
+    tokens: z.number().int().min(0).nullable().optional(),
+    elapsedMs: z.number().int().min(0).nullable().optional(),
+  }),
+  deadlineAt: z.number().int().min(0).nullable().optional(),
+  steps: z.array(WorkflowTrialStepSchema),
+  attempts: z.array(WorkflowTrialAttemptSchema),
+  effects: z.array(WorkflowTrialEffectSchema),
+  verifiedTrialReceipt: WorkflowTrialReceiptSchema.nullable().optional(),
+  nextAction: z.string().min(1),
+  isRunDoneTruth: z.boolean(),
+  createdAt: z.number().int().min(0),
+  updatedAt: z.number().int().min(0),
+});
+
+export type WorkflowTrialRecord = z.infer<typeof WorkflowTrialRecordSchema>;
+
+export const WorkflowTrialDetailResponseSchema = z.object({
+  trial: WorkflowTrialRecordSchema,
+});
+
+export type WorkflowTrialDetailResponse = z.infer<typeof WorkflowTrialDetailResponseSchema>;
+
+export const WorkflowTrialAdoptResponseSchema = z.object({
+  workflow: z.record(z.string(), z.unknown()),
+  receipt: WorkflowTrialReceiptSchema,
+  trialId: NonEmptyIdSchema,
+  revision: z.number().int().min(1),
+  status: z.string().min(1),
+});
+
+export type WorkflowTrialAdoptResponse = z.infer<typeof WorkflowTrialAdoptResponseSchema>;
+
+export const WorkflowTrialDeleteResponseSchema = z.object({
+  deleted: z.boolean(),
+  trialId: NonEmptyIdSchema,
+  botId: NonEmptyIdSchema,
+});
+
+export type WorkflowTrialDeleteResponse = z.infer<typeof WorkflowTrialDeleteResponseSchema>;
+
+export const WorkflowTrialUpdatedPayloadSchema = z.object({
+  projectId: z.string().nullable().optional(),
+  botId: NonEmptyIdSchema,
+  trialId: NonEmptyIdSchema,
+  revision: z.number().int().min(1),
+  status: z.string().min(1),
+  attempt: z.number().int().min(1).optional(),
+  stepIndex: z.number().int().min(0).optional(),
+  stepState: z.string().min(1).optional(),
+});
+
+export type WorkflowTrialUpdatedPayload = z.infer<typeof WorkflowTrialUpdatedPayloadSchema>;
 
 export const PlaybookStatusSchema = z.enum([
   "draft",

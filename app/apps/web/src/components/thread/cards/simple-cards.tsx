@@ -228,6 +228,7 @@ function unknownKindOf({ data }: ItemOf<"notice">) {
 
 const FULL_TEXT_NOTICES = new Set([
   "continued_after_restart",
+  "inline_media_omitted",
   "not_continued_after_restart",
   "team_result_missing",
   "waiting_to_continue_after_restart",
@@ -255,15 +256,17 @@ export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
   const Icon = warn ? AlertTriangle : Info;
   return (
     <div
+      data-notice-code={item.code ?? undefined}
       className={cn(
-        "flex items-center gap-2 rounded-lg border px-3 py-1.5 text-2xs",
+        "flex gap-2 rounded-lg border px-3 py-1.5 text-2xs",
+        fullText ? "items-start" : "items-center",
         warn
           ? "border-status-waiting/25 bg-status-waiting/[0.06] text-status-waiting"
           : "border-border/70 bg-muted/30 text-muted-foreground",
       )}
     >
-      <Icon className="size-3.5 shrink-0" />
-      <span className={cn("min-w-0", fullText ? "break-keep" : "truncate")}>
+      <Icon className={cn("size-3.5 shrink-0", fullText && "mt-0.5")} />
+      <span className={cn("min-w-0", fullText ? "break-keep whitespace-pre-wrap" : "truncate")}>
         {unknown ? t("thread.item.unknown") : item.message}
       </span>
       {code && !fullText && (
@@ -508,6 +511,46 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
   );
 }
 
+function InlineMediaBudgetErrorCard({ item }: { item: ItemOf<"error"> }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  return (
+    <div
+      role="alert"
+      data-testid="inline-media-budget-error"
+      data-error-code="inline_media_budget_exceeded"
+      data-retryable="false"
+      className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06] px-3.5 py-3"
+    >
+      <div className="flex items-start gap-2.5">
+        <OctagonX className="mt-0.5 size-4 shrink-0 text-status-failed" />
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-[length:var(--t-ui)] font-medium text-foreground">
+              {isKo
+                ? "대화 그림 용량이 한도를 넘어 이어갈 수 없어요"
+                : "Included media size exceeded the conversation limit"}
+            </p>
+            <span className="rounded-[var(--r-sm)] bg-[var(--s2)] px-1.5 py-0.5 text-3xs text-muted-foreground">
+              {isKo ? "다시 시도 불가" : "Cannot retry"}
+            </span>
+          </div>
+          <p className="break-keep text-2xs whitespace-pre-wrap text-foreground/90">
+            {isKo
+              ? item.error.message
+              : "This turn cannot be retried automatically. Original images and conversation history remain intact. Send your next message to continue in a new conversation with text history only."}
+          </p>
+          {item.error.detail && item.error.detail !== item.error.message && (
+            <pre className="mt-1.5 font-mono text-2xs whitespace-pre-wrap text-muted-foreground">
+              {item.error.detail}
+            </pre>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function PlainErrorCard({
   item,
   pending,
@@ -649,6 +692,9 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
         retry={{ pending: retry.isPending, run: handleRetry }}
       />
     );
+  }
+  if (item.error.code === "inline_media_budget_exceeded") {
+    return <InlineMediaBudgetErrorCard item={item} />;
   }
   return <PlainErrorCard item={item} pending={retry.isPending} onRetry={handleRetry} />;
 }

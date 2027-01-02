@@ -63,6 +63,7 @@ const OWN_CARD_ERRORS = new Set([
   "account_identity_unverified",
   "auth_required",
   "usage_limit_reached",
+  "inline_media_budget_exceeded",
 ]);
 
 /** True for a hook run that failed or blocked something: it gets a row of its own. */

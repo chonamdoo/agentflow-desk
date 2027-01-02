@@ -37,17 +37,18 @@ import { GITHUB_EVENT_PAYLOADS } from "./github";
 import { HostModeChangedPayload, HostResourcesChangedPayload } from "./host-mode";
 import { ConflictRecord, Notice } from "./orchestration";
 import { PageVisibilitySchema } from "./p45-pages";
+import { WorkflowTrialUpdatedPayloadSchema } from "./p45-workflows";
 import { ProviderAccountId } from "./provider-accounts";
 import { QaResultEvent } from "./qa";
 import { PtyId } from "./runner/commands";
 import { RunnerDeletedPayload, RunnerRecordRef, RunnerRegisteredPayload } from "./runners";
 import { SessionSecretRequestUpdatedPayload } from "./secret-request";
+import { SessionFlowUpdatedPayload } from "./session-flow";
 import { Settings } from "./settings";
 import {
   SessionToolApprovalRequestedPayload,
   SessionToolApprovalResolvedPayload,
 } from "./tool-approvals";
-import { SessionFlowUpdatedPayload } from "./session-flow";
 import { SessionWorkItemsUpdatedPayload } from "./work-items";
 import { Checkpoint, QueuedMessage, SetupStep } from "./workbench";
 
@@ -831,6 +832,15 @@ export const RoomProgressEnvelope = z.object({
 });
 export type RoomProgressEnvelope = z.infer<typeof RoomProgressEnvelope>;
 
+export const WorkflowTrialUpdatedEnvelope = z.object({
+  seq: z.int().nonnegative(),
+  sessionId: Id.nullable(),
+  type: z.literal("workflow.trial.updated"),
+  payload: WorkflowTrialUpdatedPayloadSchema,
+  ts: z.union([Timestamp, z.int().nonnegative()]),
+});
+export type WorkflowTrialUpdatedEnvelope = z.infer<typeof WorkflowTrialUpdatedEnvelope>;
+
 const EPHEMERAL_EVENT_TYPES = new Set<string>([
   "agent.turn.progress",
   "bot.chat.progress",
@@ -1228,6 +1238,7 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("bot.estop_changed", BOT_EVENT_PAYLOADS["bot.estop_changed"]),
   globalEvent("bot.deliverable_sealed", BOT_EVENT_PAYLOADS["bot.deliverable_sealed"]),
   globalEvent("bot.workflow_updated", BOT_EVENT_PAYLOADS["bot.workflow_updated"]),
+  globalEvent("workflow.trial.updated", WorkflowTrialUpdatedPayloadSchema),
   globalEvent("bot.page_updated", BOT_EVENT_PAYLOADS["bot.page_updated"]),
   globalEvent("bot.memory.changed", BOT_EVENT_PAYLOADS["bot.memory.changed"]),
   globalEvent("bot.memory.forgotten", BOT_EVENT_PAYLOADS["bot.memory.forgotten"]),

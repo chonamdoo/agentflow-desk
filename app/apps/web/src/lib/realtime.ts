@@ -107,7 +107,12 @@ import {
   refreshActiveSwarmBatches,
 } from "./swarm-batch-events";
 import { invalidatePendingToolApprovals, invalidateSessionToolApprovals } from "./tool-approvals";
-import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
+import {
+  clearRoomProgress,
+  recordRoomProgress,
+  recordTurnProgress,
+  resetTurnProgress,
+} from "./turn-progress";
 import { updatesHostKey, updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope, prevSnapshotSeq?: number) => void;
@@ -118,6 +123,13 @@ type WorkflowLifecycleListener = (event: {
   readonly workflowRunId?: string;
   readonly workflowId?: string;
   readonly botId?: string;
+  readonly trialId?: string;
+  readonly projectId?: string | null;
+  readonly revision?: number;
+  readonly status?: string;
+  readonly attempt?: number;
+  readonly stepIndex?: number;
+  readonly stepState?: string;
 }) => void;
 type ChannelEventListener = (event: {
   readonly type: string;
@@ -141,6 +153,7 @@ const WORKFLOW_LIFECYCLE_EVENTS = new Set<string>([
   "workflow.model_handoff.failed",
   "workflow.model_handoff.needs_you",
   "workflow.model_handoff.succeeded",
+  "workflow.trial.updated",
 ]);
 const CHANNEL_EVENTS = new Set<string>([
   "connector.created",
@@ -796,6 +809,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       useTranscriptsStore.getState().clearSubagentControls();
       useFailoverNoticesStore.getState().clear();
       resetBotChatProgressStore();
+      resetTurnProgress();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       clearSnapshotCoalesce(client);
@@ -823,6 +837,20 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
       return;
+    }
+    if (
+      (raw.type === "room.completed" ||
+        raw.type === "room.chain_completed" ||
+        raw.type === "room.halted" ||
+        raw.type === "room.halted_budget" ||
+        raw.type === "room.halted_loop" ||
+        raw.type === "room.policy_stopped") &&
+      raw.payload &&
+      typeof raw.payload === "object" &&
+      "roomId" in raw.payload &&
+      typeof (raw.payload as { roomId?: unknown }).roomId === "string"
+    ) {
+      clearRoomProgress((raw.payload as { roomId: string }).roomId);
     }
     const roomCardUpdate = applyRoomCardRealtimeEvent(queryClient, raw);
     if (roomCardUpdate.handled) {
@@ -858,6 +886,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         payload: roomProgress.data.payload,
         ts: roomProgress.data.ts,
       };
+      recordRoomProgress(event.payload);
       for (const listener of roomProgressListeners) listener(event);
       return;
     }
@@ -904,12 +933,29 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const workflowRunId =
         typeof payload?.workflowRunId === "string" ? payload.workflowRunId : undefined;
       const workflowId = typeof payload?.workflowId === "string" ? payload.workflowId : undefined;
+      const trialId = typeof payload?.trialId === "string" ? payload.trialId : undefined;
+      const projectId =
+        typeof payload?.projectId === "string" || payload?.projectId === null
+          ? payload.projectId
+          : undefined;
+      const revision = typeof payload?.revision === "number" ? payload.revision : undefined;
+      const status = typeof payload?.status === "string" ? payload.status : undefined;
+      const attempt = typeof payload?.attempt === "number" ? payload.attempt : undefined;
+      const stepIndex = typeof payload?.stepIndex === "number" ? payload.stepIndex : undefined;
+      const stepState = typeof payload?.stepState === "string" ? payload.stepState : undefined;
       for (const listener of workflowLifecycleListeners) {
         listener({
           type: raw.type,
           workflowRunId,
           workflowId,
           botId: typeof payload?.botId === "string" ? payload.botId : undefined,
+          trialId,
+          projectId,
+          revision,
+          status,
+          attempt,
+          stepIndex,
+          stepState,
         });
       }
       return;

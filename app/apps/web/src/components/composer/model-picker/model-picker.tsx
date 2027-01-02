@@ -37,6 +37,7 @@ import {
   useSnapshotDiagnosticsStore,
 } from "@/stores/snapshot-diagnostics";
 import { isCustom, withCustomModels } from "./custom";
+import { resolveProviderDiscoverySummary } from "./discovery-status";
 import { EffortColumn, focusEffort } from "./effort-column";
 import { isHidden, visibleRows } from "./hidden";
 import {
@@ -620,6 +621,12 @@ function ConnectedModelPicker({
     !searching && tab?.kind === "provider"
       ? resolveProviderDroppedInfo(tab.provider, droppedModelsByProvider)
       : null;
+  const tabServerDiscovery =
+    !searching && tab?.kind === "provider"
+      ? resolveProviderDiscoverySummary(tab.provider.capabilities, lang)
+      : { kind: "none" as const };
+  const tabServerPartialOmitted =
+    tabServerDiscovery.kind === "partial_omitted" ? tabServerDiscovery : null;
   const shownDropped = resolveProviderDroppedInfo(provider, droppedModelsByProvider);
   const connectionNotice =
     !searching && tab?.kind === "provider"
@@ -651,6 +658,7 @@ function ConnectedModelPicker({
       : null;
   const hasInlineNotice = Boolean(
     (tab?.kind === "provider" && connectionNotice) ||
+      tabServerPartialOmitted ||
       tabDropped ||
       defaultChangedMessage ||
       missingSavedModelMessage,
@@ -663,6 +671,18 @@ function ConnectedModelPicker({
           notice={connectionNotice}
           onNavigate={navigateToConnection}
         />
+      )}
+      {tabServerPartialOmitted && (
+        <p
+          role="status"
+          data-testid="model-picker-omitted-models-notice"
+          data-omitted-count={tabServerPartialOmitted.omittedCount}
+          className="mb-1.5 rounded-md border border-[var(--line)] bg-[var(--s2)] px-2.5 py-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+        >
+          {tabServerPartialOmitted.reasonsText
+            ? `${tabServerPartialOmitted.title} · ${tabServerPartialOmitted.reasonsText}`
+            : tabServerPartialOmitted.title}
+        </p>
       )}
       {tabDropped && tabDropped.count > 0 && (
         <p

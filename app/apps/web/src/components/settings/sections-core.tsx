@@ -5,6 +5,7 @@ import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
 import { type CSSProperties, useSyncExternalStore } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
+import { resolveProviderDiscoverySummary } from "@/components/composer/model-picker/discovery-status";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
 import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
@@ -547,31 +548,43 @@ export function ProviderSettings({
           {providers.map((p) => {
             const availability = providerAvailability(p.id, checks);
             const disabled = disabledSet.has(p.id);
-            return (
-              <SettingRow
-                key={p.id}
-                label={p.displayName}
-                help={
-                  disabled
+            const discovery = resolveProviderDiscoverySummary(p.capabilities, ko ? "ko" : "en");
+            const discoveryFailed =
+              discovery.kind === "auth_required" ||
+              discovery.kind === "all_omitted" ||
+              discovery.kind === "unavailable";
+            const ready = availability.ready && !discoveryFailed;
+            const statusReason = !availability.ready
+              ? availability.reason
+              : discoveryFailed
+                ? discovery.title
+                : null;
+            const helpText = disabled
+              ? ko
+                ? "새 대화에서 제외됩니다."
+                : "Disabled for new sessions."
+              : !availability.ready
+                ? (availability.detail ?? undefined)
+                : discoveryFailed
+                  ? discovery.detail
+                  : discovery.kind === "partial_omitted"
                     ? ko
-                      ? "새 대화에서 제외됩니다."
-                      : "Disabled for new sessions."
-                    : availability.ready
-                      ? ko
-                        ? `모델 ${p.models.length}개 · 사용 가능`
-                        : `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
-                      : (availability.detail ?? undefined)
-                }
-              >
+                      ? `모델 ${p.models.length}개 · ${discovery.omittedCount}개 제외됨${discovery.reasonsText ? ` (${discovery.reasonsText})` : ""}`
+                      : `${p.models.length} models · ${discovery.omittedCount} omitted${discovery.reasonsText ? ` (${discovery.reasonsText})` : ""}`
+                    : ko
+                      ? `모델 ${p.models.length}개 · 사용 가능`
+                      : `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`;
+            return (
+              <SettingRow key={p.id} label={p.displayName} help={helpText}>
                 <div className="flex items-center gap-[var(--s2_5u)]">
                   <span
                     className="mk shrink-0"
-                    data-r={disabled ? "idle" : availability.ready ? "ok" : "warn"}
+                    data-r={disabled ? "idle" : ready ? "ok" : "warn"}
                     aria-hidden="true"
                   >
                     {disabled ? (
                       <CircleMinus className="size-[var(--s3_5u)]" />
-                    ) : availability.ready ? (
+                    ) : ready ? (
                       <CheckCircle2 className="size-[var(--s4u)]" />
                     ) : (
                       <AlertTriangle className="size-[var(--s3_5u)]" />
@@ -586,13 +599,13 @@ export function ProviderSettings({
                   />
                   {disabled ? (
                     <span className="chip t-2xs">{ko ? "꺼짐" : "Disabled"}</span>
-                  ) : availability.ready ? (
+                  ) : ready ? (
                     <span className="badge" style={{ "--tone": "var(--done)" } as CSSProperties}>
                       {ko ? "사용 가능" : "Ready"}
                     </span>
                   ) : (
                     <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
-                      {availability.reason}
+                      {statusReason}
                     </span>
                   )}
                   <Switch

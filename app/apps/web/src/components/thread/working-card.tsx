@@ -65,6 +65,7 @@ export interface WorkingCardProps {
   readonly lateThresholdMs?: number;
   readonly statusText?: string;
   readonly liveText?: string;
+  readonly progressLabel?: string | null;
   readonly steps?: readonly WorkingStep[];
   readonly streamingText?: string | null;
   readonly note?: WorkingNote | null;
@@ -89,6 +90,7 @@ export interface WorkingRoomItem {
   readonly lastActivityAt?: string | number | null;
   readonly statusText?: string;
   readonly liveText?: string;
+  readonly progressLabel?: string | null;
   readonly steps?: readonly WorkingStep[];
   readonly streamingText?: string | null;
   readonly note?: WorkingNote | null;
@@ -137,6 +139,11 @@ export function formatWorkingElapsed(
 function formatSec(sec: number): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
   return Number.isInteger(safe) ? `${safe}초` : `${safe.toFixed(1)}초`;
+}
+
+function resolveWorkingProgressLabel(label: string | null | undefined, fallback: string): string {
+  const trimmed = label?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : fallback;
 }
 
 function defaultStageLiveText(stage: WorkingStage): string {
@@ -515,6 +522,7 @@ export function WorkingCard({
   lateThresholdMs = DEFAULT_LATE_THRESHOLD_MS,
   statusText,
   liveText,
+  progressLabel,
   steps,
   streamingText,
   note,
@@ -572,9 +580,14 @@ export function WorkingCard({
   const elapsedLabel = formatWorkingElapsed(computedElapsedMs, {
     precise: effectiveStatus === "done",
   });
+  const normalizedStatusText = statusText?.trim() || null;
+  const normalizedLiveText = liveText?.trim() || null;
   const resolvedStatusText =
-    statusText ?? defaultStatusText(effectiveStatus, effectiveSteps, details);
-  const resolvedLiveText = liveText ?? defaultStageLiveText(stage);
+    normalizedStatusText ?? defaultStatusText(effectiveStatus, effectiveSteps, details);
+  const resolvedLiveText = resolveWorkingProgressLabel(
+    progressLabel,
+    normalizedLiveText ?? defaultStageLiveText(stage),
+  );
   const isActive = effectiveStatus === "running" || effectiveStatus === "late";
   const showLiveBar = effectiveStatus === "running" && resolvedLiveText.length > 0;
   const showDetailsBlock =
@@ -738,7 +751,7 @@ export function WorkingCard({
       ) : null}
 
       {showLiveBar ? (
-        <div className="wk-live">
+        <div className="wk-live" data-testid="working-card-live-label">
           <span className="spin" aria-hidden="true" />
           <span>{resolvedLiveText}</span>
         </div>
@@ -903,6 +916,7 @@ export function WorkingRoom({
             lastActivityAt={item.lastActivityAt}
             statusText={item.statusText}
             liveText={item.liveText}
+            progressLabel={item.progressLabel}
             steps={item.steps}
             streamingText={item.streamingText}
             note={item.note}
